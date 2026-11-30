@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import re
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -743,6 +744,46 @@ _KNOWN_VALUE_FLAGS: frozenset[str] = frozenset(
 )
 
 
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*")
+_INTERPRETER_NAME_RE = re.compile(
+    r"^(?:python|pypy|ipython)(?:\d+(?:\.\d+)*t?)?(?:-dbg|-config)?$", re.IGNORECASE
+)
+_ENV_VALUE_FLAGS: frozenset[str] = frozenset(
+    {"-C", "-S", "-a", "-u", "--argv0", "--chdir", "--split-string", "--unset"}
+)
+_ENV_BOOL_FLAGS: frozenset[str] = frozenset(
+    {"-0", "-i", "-v", "--debug", "--ignore-environment", "--null", "--verbose"}
+)
+_WRAPPER_PREFIX_NAMES: frozenset[str] = frozenset(
+    {"time", "nice", "nohup", "srun", "mpirun", "mpiexec", "torchrun", "accelerate"}
+)
+_SHELL_INTERPRETERS: frozenset[str] = frozenset({"bash", "sh", "zsh", "dash", "fish"})
+
+
+def _is_interpreter_name(name: str) -> bool:
+    return bool(_INTERPRETER_NAME_RE.fullmatch(name))
+
+
+def _is_interpreter_or_bin_entry(raw_token: str, candidate: Path, rel: Path | None) -> bool:
+    """Return True for interpreter binaries, executables under ``bin/``, or symlinks to interpreters."""
+    if _is_interpreter_name(Path(raw_token).name) or _is_interpreter_name(candidate.name):
+        return True
+    if rel is not None and "bin" in rel.parts[:-1]:
+        return True
+    if Path(raw_token).parent.name == "bin":
+        return True
+    if candidate.is_symlink():
+        try:
+            target = candidate.resolve()
+        except OSError:
+            return False
+        if _is_interpreter_name(target.name) or target.name in {"env", "uv", *_SHELL_INTERPRETERS}:
+            return True
+        if "bin" in target.parts[:-1] and candidate.suffix != ".py":
+            return True
+    return False
+
+
 def _flag_takes_value(flag: str) -> str:
     """Classify a CLI flag token as ``'value'``, ``'bool'``, or ``'unknown'``."""
     if "=" in flag:
@@ -765,9 +806,10 @@ def _script_from_command(command: str, workspace_root: Path) -> Path | None:
     """The run's script, from its recorded command string, or None.
 
     Only tokens inside the workspace and outside `PRUNE_DIRS` count, and a `.py` token
-    wins over any other existing file. Otherwise an absolute interpreter such as
-    `/abs/.venv/bin/python3` is taken for the script, and the postmortem lands in
-    `.venv/bin/` (EDQUOT on Engaging, debt #3046) where no walk can find it.
+    wins over any other existing file. Wrapper prefixes (`env`, `KEY=VAL`, `uv run`,
+    `bash`/`sh`), interpreter binaries (`python`, `python3`, `python3.*`), executables in
+    `bin/`, and symlinks to Python interpreters are skipped so an interpreter such as
+    `/abs/.venv/bin/python3` is never mistaken for the script (debts #3046, #3050).
 
     Value-taking flags (`--config cfg.py run.py` -> `run.py`, debt #3061) are skipped
     so flag arguments do not shadow the actual script. Unflagged positional tokens outrank
@@ -785,9 +827,15 @@ def _script_from_command(command: str, workspace_root: Path) -> Path | None:
     unflagged: list[Path] = []
     after_unknown_flag: list[Path] = []
 
-    tokens = shlex.split(command) if command else []
+    try:
+        tokens = shlex.split(command) if command else []
+    except ValueError:
+        tokens = command.split()
     end_of_options = False
     pending_flag: str | None = None
+    in_prefix = True
+    in_env = False
+    saw_uv = False
 
     for part in tokens:
         if pending_flag == "value":
@@ -797,15 +845,57 @@ def _script_from_command(command: str, workspace_root: Path) -> Path | None:
         if not end_of_options and part == "--":
             end_of_options = True
             pending_flag = None
+            in_env = False
+            saw_uv = False
             continue
 
         if not end_of_options and part.startswith("-") and part != "-":
-            kind = _flag_takes_value(part)
+            if in_env:
+                if "=" in part or part in _ENV_BOOL_FLAGS:
+                    kind = "bool"
+                elif part in _ENV_VALUE_FLAGS:
+                    kind = "value"
+                else:
+                    kind = _flag_takes_value(part)
+            else:
+                kind = _flag_takes_value(part)
             pending_flag = kind if kind in ("value", "unknown") else None
             continue
 
         was_unknown_value = pending_flag == "unknown"
         pending_flag = None
+
+        if in_prefix and not was_unknown_value:
+            base = Path(part).name
+            if base == "env":
+                in_env = True
+                saw_uv = False
+                continue
+            if _ENV_ASSIGN_RE.fullmatch(part):
+                continue
+            if base == "uv":
+                in_env = False
+                saw_uv = True
+                continue
+            if saw_uv and base == "run":
+                saw_uv = False
+                continue
+            if base == "uvx":
+                in_env = False
+                saw_uv = False
+                continue
+            if base in _WRAPPER_PREFIX_NAMES:
+                in_env = False
+                saw_uv = False
+                continue
+            if _is_interpreter_name(base) or base in _SHELL_INTERPRETERS:
+                in_env = False
+                saw_uv = False
+                in_prefix = False
+                continue
+
+        in_env = False
+        saw_uv = False
 
         p = Path(os.path.normpath(given / part))
         rel = None
@@ -816,7 +906,12 @@ def _script_from_command(command: str, workspace_root: Path) -> Path | None:
             except ValueError:
                 continue
         if rel is None or PRUNE_DIRS.intersection(rel.parts):
+            in_prefix = False
             continue
+        if _is_interpreter_or_bin_entry(part, p, rel):
+            in_prefix = False
+            continue
+        in_prefix = False
         if was_unknown_value:
             after_unknown_flag.append(p)
         else:
@@ -824,7 +919,7 @@ def _script_from_command(command: str, workspace_root: Path) -> Path | None:
 
     for candidates in (unflagged, after_unknown_flag):
         for p in candidates:
-            if p.suffix == ".py":
+            if p.suffix == ".py" and not p.is_dir():
                 return p
         for p in candidates:
             if p.is_file():

@@ -18,6 +18,7 @@ Contract with the parent (``bathos.env_capture``):
 Nothing here imports a framework (jax, torch, numpy): versions come from package metadata.
 """
 
+import contextlib
 import importlib.metadata
 import json
 import os
@@ -129,6 +130,16 @@ def _checked_plugin_result(value):
     return {"status": "captured", "fields": fields}
 
 
+def _on_alarm(_signum: int, _frame: Any) -> None:
+    raise _PluginTimeout()
+
+
+def _disarm() -> None:
+    """Cancel the per-plugin timer. Never raises: it runs in ``finally`` blocks."""
+    with contextlib.suppress(Exception):
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
 def _run_plugins():
     from importlib.metadata import entry_points
 
@@ -139,10 +150,6 @@ def _run_plugins():
         return
     alarm_ok = True
     try:
-
-        def _on_alarm(_signum: int, _frame: Any) -> None:
-            raise _PluginTimeout()
-
         signal.signal(signal.SIGALRM, _on_alarm)
     except (ValueError, OSError, AttributeError):  # not the main thread / no SIGALRM
         alarm_ok = False
@@ -150,6 +157,9 @@ def _run_plugins():
         _state["running"] = ep.name
         _write()
         if alarm_ok:
+            # Re-install our handler before each plugin: a previous plugin may have replaced it.
+            with contextlib.suppress(Exception):
+                signal.signal(signal.SIGALRM, _on_alarm)
             signal.setitimer(signal.ITIMER_REAL, _plugin_timeout_s)
         try:
             result = _checked_plugin_result(ep.load()())
@@ -162,7 +172,7 @@ def _run_plugins():
             result = {"status": f"failed:plugin_raised:{type(exc).__name__}"}
         finally:
             if alarm_ok:
-                signal.setitimer(signal.ITIMER_REAL, 0)
+                _disarm()
         _state["plugins"][ep.name] = result
         _state["running"] = None
         _write()
@@ -179,8 +189,18 @@ def main():
         _write()
         _run_plugins()
         _state["done"] = True
+    except _PluginTimeout:
+        # The alarm fired outside a plugin call (or inside a plugin's finally). The plugin that
+        # was running is the one that ran past the bound; later plugins are not run.
+        running = _state.get("running")
+        if running:
+            _state["plugins"][running] = {"status": "failed:timeout"}
+            _state["running"] = None
+        _state["error"] = "_PluginTimeout"
     except BaseException as exc:  # noqa: BLE001 - record, do not lose what was gathered
         _state["error"] = f"{type(exc).__name__}"
+    finally:
+        _disarm()
     _write()
 
 

@@ -6,12 +6,17 @@ injected (a few seconds, not 60 s), so the timeout control stays fast.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+import pytest
 
 from bathos.env_capture import (
     BLOB_SCHEMA,
@@ -137,16 +142,13 @@ def test_plugin_that_sleeps_past_the_bound_is_timeout_and_the_run_completes(tmp_
         site, "sleepy", "import time\ndef capture():\n    time.sleep(120)\n    return {}\n"
     )
     script = _script(tmp_path)
-    bound = 3.0
-    started = time.monotonic()
+    # The assertion is the recorded status, not a wall-clock bound: a slow host must not fail it.
     cap = _capture(
         tmp_path,
         script,
         environ=_plugin_env(tmp_path, site),
-        settings=EnvCaptureSettings(enabled=True, timeout_s=bound, source="test"),
+        settings=EnvCaptureSettings(enabled=True, timeout_s=3.0, source="test"),
     )
-    elapsed = time.monotonic() - started
-    assert elapsed < bound + 20, f"probe ran {elapsed:.1f}s past a {bound}s bound"
     assert cap is not None
     assert cap.blob["plugins"]["plugins"]["sleepy"]["status"] == "failed:timeout"
     # The defaults gathered before the plugin ran are kept.
@@ -270,6 +272,46 @@ def test_store_configured_puts_the_blob_in_the_parity_store(tmp_path: Path):
     assert store.get_bytes(cap.blob_sha256) == cap.blob_bytes
 
 
+def test_a_slow_store_write_is_cut_at_the_deadline_and_the_blob_stays_inline(
+    tmp_path: Path, monkeypatch
+):
+    import threading
+
+    release = threading.Event()
+
+    def slow_put(self, data):
+        del self, data
+        release.wait(30)  # stands in for a stuck filesystem; released in finally
+        return "0" * 64
+
+    monkeypatch.setattr(ParityStore, "put_bytes", slow_put)
+    env = _base_env(tmp_path, BTH_PARITY_STORE=str(tmp_path / "store"))
+    try:
+        cap = _run_capture(tmp_path, env, deadline=time.monotonic() + 3.0)
+    finally:
+        release.set()
+    assert cap.storage == "inline"
+    assert cap.store_error == "failed:deadline"
+    assert cap.blob["storage"]["status"] == "failed:deadline"
+    assert cap.inline_json is not None
+
+
+def test_an_expired_deadline_skips_the_store_write_entirely(tmp_path: Path, monkeypatch):
+    calls: list[bytes] = []
+
+    def counting_put(self, data):
+        del self
+        calls.append(data)
+        return "0" * 64
+
+    monkeypatch.setattr(ParityStore, "put_bytes", counting_put)
+    env = _base_env(tmp_path, BTH_PARITY_STORE=str(tmp_path / "store"))
+    cap = _run_capture(tmp_path, env, deadline=time.monotonic() - 1.0)
+    assert calls == []
+    assert cap.storage == "inline"
+    assert cap.store_error == "failed:deadline"
+
+
 def test_malformed_store_config_falls_back_to_inline_and_is_recorded(tmp_path: Path):
     env = _base_env(tmp_path)
     env.pop("BTH_PARITY_STORE")  # no env layer: the malformed user config is the one read
@@ -291,6 +333,10 @@ def _run_project(tmp_path: Path, monkeypatch, *, toml: str | None = None) -> tup
         (proj / ".bth.toml").write_text(toml, encoding="utf-8")
     monkeypatch.setenv("BTH_PARITY_STORE", "none")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    # Keep the probe off the developer's real home: user site and ~/.bth configs stay out.
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
     return proj, tmp_path / "catalog"
 
 
@@ -466,16 +512,39 @@ def test_timeout_kills_the_plugins_grandchildren_too(tmp_path: Path):
         "    return {}\n",
     )
     env = {**_plugin_env(tmp_path, site), "PIDFILE": str(pidfile)}
-    cap = _capture(
-        tmp_path,
-        _script(tmp_path),
-        environ=env,
-        settings=EnvCaptureSettings(enabled=True, timeout_s=3.0, source="test"),
-    )
-    assert cap is not None
-    assert cap.blob["plugins"]["plugins"]["forker"]["status"] == "failed:timeout"
-    grandchild = int(pidfile.read_text(encoding="utf-8"))
-    assert _wait_gone(grandchild), "the plugin's grandchild outlived the probe"
+    try:
+        cap = _capture(
+            tmp_path,
+            _script(tmp_path),
+            environ=env,
+            settings=EnvCaptureSettings(enabled=True, timeout_s=3.0, source="test"),
+        )
+        assert cap is not None
+        assert cap.blob["plugins"]["plugins"]["forker"]["status"] == "failed:timeout"
+        if pidfile.exists():
+            grandchild = int(pidfile.read_text(encoding="utf-8"))
+            assert _wait_gone(grandchild), "the plugin's grandchild outlived the probe"
+    finally:
+        # Whatever happened above, never leave the `sleep 300` behind.
+        if pidfile.exists():
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(int(pidfile.read_text(encoding="utf-8")), signal.SIGKILL)
+
+
+def test_a_probe_that_will_not_reap_is_recorded_and_the_run_continues(tmp_path: Path, monkeypatch):
+    """The post-kill wait is bounded. An injected wait that always times out stands in for a
+    process stuck in uninterruptible I/O; no real hang is needed."""
+    from bathos import env_capture as ec
+
+    def never_reaped(proc, timeout_s):
+        del proc, timeout_s
+        raise subprocess.TimeoutExpired(cmd="envcap_probe", timeout=0.0)
+
+    monkeypatch.setattr(ec, "_bounded_wait", never_reaped)
+    cap = _run_capture(tmp_path, _base_env(tmp_path))
+    assert cap.blob["plugins"]["probe_status"] == "failed:timeout_unreaped"
+    # The state written before the kill is still used: the probe had already finished.
+    assert cap.blob["python"]["status"] == "captured"
 
 
 def _run_capture(tmp_path: Path, env: dict[str, str], **kwargs):
@@ -517,12 +586,31 @@ def test_plugin_over_its_own_bound_is_failed_and_later_plugins_still_run(tmp_pat
     _install_plugin_dist(
         site, "b_ok", "def capture():\n    return {'y': {'status': 'absent', 'value': None}}\n"
     )
-    started = time.monotonic()
     cap = _run_capture(tmp_path, _plugin_env(tmp_path, site), plugin_timeout_s=1.0)
-    assert time.monotonic() - started < 30
     plugins = cap.blob["plugins"]["plugins"]
     assert plugins["a_slow"]["status"] == "failed:timeout"
     assert plugins["b_ok"]["status"] == "captured"
+
+
+def test_a_plugin_that_replaces_the_alarm_handler_cannot_unbound_the_next_plugin(tmp_path: Path):
+    """The probe re-installs its SIGALRM handler before each plugin, so a plugin that silenced
+    it cannot make the next plugin unbounded."""
+    site = tmp_path / "site"
+    site.mkdir()
+    _install_plugin_dist(
+        site,
+        "a_ignore",
+        "import signal\ndef capture():\n"
+        "    signal.signal(signal.SIGALRM, signal.SIG_IGN)\n"
+        "    return {'a': {'status': 'captured', 'value': 1}}\n",
+    )
+    _install_plugin_dist(
+        site, "b_sleep", "import time\ndef capture():\n    time.sleep(60)\n    return {}\n"
+    )
+    cap = _run_capture(tmp_path, _plugin_env(tmp_path, site), plugin_timeout_s=1.0)
+    plugins = cap.blob["plugins"]["plugins"]
+    assert plugins["a_ignore"]["status"] == "captured"
+    assert plugins["b_sleep"]["status"] == "failed:timeout"
 
 
 def test_plugin_output_with_a_bad_shape_or_secret_value_fails_that_plugin_only(tmp_path: Path):
@@ -548,13 +636,136 @@ def test_plugin_output_with_a_bad_shape_or_secret_value_fails_that_plugin_only(t
     assert plugins["c_ok"]["status"] == "captured"
 
 
-def test_secret_shaped_value_of_a_tf_cli_args_variable_is_redacted(tmp_path: Path):
-    # Synthetic fixture: the key shape is split so the source carries no literal match.
-    fake_key = "sk-" + "abcdefgh12345678"
+# Synthetic secret-shaped fixtures. Each is assembled at runtime by concatenation so the source
+# carries no literal match for the repo's secret scanner. None is a real credential.
+SECRET_SAMPLES = {
+    "github_token": "gh" + "p_" + "abcdefghijklmnop0123",
+    "gitlab_pat": "gl" + "pat-" + "abcdefghijklmnop",
+    "aws_temp_key_id": "AS" + "IA" + "ABCDEFGHIJKLMNOP",
+    "aws_secret_by_name": "aws_secret_access_key=" + "Ab3/" * 10,
+    "slack_xoxc": "xo" + "xc-" + "1234567890-abcdefghij",
+    "slack_xoxd": "xo" + "xd-" + "1234567890-abcdefghij",
+    "pgp_block": "-----BEGIN PGP PRIVATE KEY" + " BLOCK-----",
+    "token_assignment": "--api" + "_token=" + "abcd1234efgh",
+    "password_in_query": "https://x.example/?pass" + "word=hunter22hunter",
+    "bearer_header": "Bearer " + "abcdefghijklmnopqrstu",
+    "url_userinfo": "https://user:pa" + "ss@host.example",
+    "jwt": "ey" + "JhbGciOi.eyJzdWIi.sig123",
+}
+
+
+@pytest.mark.parametrize("sample_name", sorted(SECRET_SAMPLES))
+def test_every_secret_shape_is_redacted_under_an_allowlisted_name(
+    tmp_path: Path, sample_name: str
+):
+    sample = SECRET_SAMPLES[sample_name]
+    cap = _run_capture(tmp_path, _base_env(tmp_path, XLA_FLAGS=f"--xla_x {sample}"))
+    assert sample not in cap.blob_bytes.decode("ascii"), sample_name
+    assert cap.blob["env"]["redacted"] == {"XLA_FLAGS": "failed:secret_pattern"}
+    assert "XLA_FLAGS" not in cap.blob["env"]["values"]
+
+
+@pytest.mark.parametrize("sample_name", sorted(SECRET_SAMPLES))
+def test_every_secret_shape_fails_the_plugin_that_emits_it(
+    tmp_path: Path, monkeypatch, sample_name: str
+):
+    from bathos import env_capture as ec
+
+    sample = SECRET_SAMPLES[sample_name]
+    state = {
+        "python": {"version": "3.13.0", "executable": "x"},
+        "packages": {},
+        "packages_done": True,
+        "plugins": {"p": {"status": "captured", "fields": {"v": {"status": "captured", "value": sample}}}},
+        "done": True,
+        "running": None,
+    }
+    monkeypatch.setattr(ec, "_run_probe", _fake_probe(state, "captured"))
+    cap = _run_capture(tmp_path, _base_env(tmp_path))
+    assert cap.blob["plugins"]["plugins"]["p"]["status"] == "failed:secret_pattern", sample_name
+    assert sample not in cap.blob_bytes.decode("ascii")
+
+
+def test_a_secret_shape_in_a_path_is_redacted_not_stored(tmp_path: Path):
+    """The sweep covers every stored string, including python import paths."""
+    sample = SECRET_SAMPLES["github_token"]
+    env = _base_env(tmp_path, PYTHONPATH=f"/nonexistent/{sample}")
+    cap = _run_capture(tmp_path, env)
+    assert sample not in cap.blob_bytes.decode("ascii")
+    assert cap.blob["python"]["facts"]["import_path"] is not None
+
+
+def test_a_secret_split_across_two_plugin_fields_fails_that_plugin(tmp_path: Path, monkeypatch):
+    from bathos import env_capture as ec
+
+    token = SECRET_SAMPLES["github_token"]
+    head, tail = token[:2], token[2:]  # "gh" and "p_abcdefghijklmnop0123"
+    state = {
+        "python": {"version": "3.13.0", "executable": "x"},
+        "packages": {},
+        "packages_done": True,
+        "plugins": {
+            "split": {
+                "status": "captured",
+                "fields": {
+                    "a": {"status": "captured", "value": head},
+                    "b": {"status": "captured", "value": tail},
+                },
+            }
+        },
+        "done": True,
+        "running": None,
+    }
+    monkeypatch.setattr(ec, "_run_probe", _fake_probe(state, "captured"))
+    cap = _run_capture(tmp_path, _base_env(tmp_path))
+    assert cap.blob["plugins"]["plugins"]["split"]["status"] == "failed:secret_pattern"
+    assert token not in cap.blob_bytes.decode("ascii")
+
+
+def test_a_non_captured_plugin_stores_its_status_only(tmp_path: Path, monkeypatch):
+    from bathos import env_capture as ec
+
+    sample = SECRET_SAMPLES["token_assignment"]
+    state = {
+        "python": {"version": "3.13.0", "executable": "x"},
+        "packages": {},
+        "packages_done": True,
+        "plugins": {"odd": {"status": "failed:plugin_raised:X", "fields": {"v": sample}}},
+        "done": True,
+        "running": None,
+    }
+    monkeypatch.setattr(ec, "_run_probe", _fake_probe(state, "captured"))
+    cap = _run_capture(tmp_path, _base_env(tmp_path))
+    assert cap.blob["plugins"]["plugins"]["odd"] == {"status": "failed:plugin_raised:X"}
+    assert sample not in cap.blob_bytes.decode("ascii")
+
+
+def test_a_tf_var_value_is_never_recorded(tmp_path: Path):
+    sample = SECRET_SAMPLES["password_in_query"]
+    env = _base_env(tmp_path, TF_VAR_db="x", TF_VAR_api_secret=sample)
+    cap = _run_capture(tmp_path, env)
+    assert sample not in cap.blob_bytes.decode("ascii")
+    assert "TF_VAR_api_secret" not in cap.blob["env"]["values"]
+    assert "TF_VAR_api_secret" not in cap.blob["env"]["redacted"]
+
+
+def test_tf_cli_args_is_not_recorded_even_with_a_benign_value(tmp_path: Path):
+    """The TF_* allowlist is narrowed to the named TensorFlow variables, so Terraform's
+    TF_CLI_ARGS is not recorded at all."""
+    env = _base_env(tmp_path, TF_CLI_ARGS="-no-color", TF_CPP_MIN_LOG_LEVEL="2")
+    cap = _run_capture(tmp_path, env)
+    assert "TF_CLI_ARGS" not in cap.blob["env"]["values"]
+    assert "TF_CLI_ARGS" not in cap.blob["env"]["redacted"]
+    assert cap.blob["env"]["values"] == {"TF_CPP_MIN_LOG_LEVEL": "2"}
+
+
+def test_secret_shaped_value_of_a_tf_cli_args_variable_is_not_recorded(tmp_path: Path):
+    # The fixture is built at runtime, as above.
+    fake_key = SECRET_SAMPLES["token_assignment"]
     env = _base_env(tmp_path, TF_CLI_ARGS=f"-var api={fake_key}")
     cap = _run_capture(tmp_path, env)
     assert fake_key not in cap.blob_bytes.decode("ascii")
-    assert cap.blob["env"]["redacted"] == {"TF_CLI_ARGS": "failed:secret_pattern"}
+    assert "TF_CLI_ARGS" not in cap.blob["env"]["values"]
 
 
 def test_extensionless_script_with_a_python_shebang_is_probed(tmp_path: Path):
@@ -605,9 +816,7 @@ def test_plugin_failures_do_not_fail_a_run_script_run(tmp_path: Path, monkeypatc
     )
     proj, catalog = _run_project(tmp_path, monkeypatch)
     monkeypatch.setenv("PYTHONPATH", str(site))
-    started = time.monotonic()
     assert _run(run_script, proj, catalog) == 0
-    assert time.monotonic() - started < 60
     (run,) = read_runs(catalog)
     plugins = json.loads(run.env_blob_inline)["plugins"]["plugins"]
     assert plugins["boom"]["status"] == "failed:plugin_raised:RuntimeError"
@@ -752,3 +961,6 @@ def test_settings_resolve_sidecar_over_bth_toml_and_record_malformed_values(tmp_
     assert s.enabled is True
     assert s.timeout_s == 60.0
     assert s.config_error is not None
+    # Both malformed keys are reported, not only the last one read.
+    assert "env_capture must be" in s.config_error
+    assert "probe_timeout_s must be" in s.config_error

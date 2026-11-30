@@ -163,3 +163,64 @@ def test_python_module_and_end_of_options_marker(tmp_path):
     script = _touch(tmp_path / "scripts" / "run.py")
     out_sep = scaffold_postmortem_template("python -- scripts/run.py", RUN_ID, tmp_path)
     assert out_sep == script.parent / f"run.py.{RUN_ID}.bth.postmortem.toml"
+
+
+def test_env_var_and_venv_python3_selects_script(tmp_path):
+    """Debt #3050: `env FOO=1 /tmp/.../bin/python3 scripts/experiments/foo.py` scaffolds beside foo.py."""
+    ext_interp = _touch(tmp_path / "ext_venv" / "bin" / "python3")
+    ws = tmp_path / "ws"
+    ws_interp = _touch(ws / "custom_venv" / "bin" / "python3")
+    script = _touch(ws / "scripts" / "experiments" / "foo.py")
+
+    out_ext = scaffold_postmortem_template(
+        f"env FOO=1 BAR=baz {ext_interp} scripts/experiments/foo.py", RUN_ID, ws
+    )
+    assert out_ext == script.parent / f"foo.py.{RUN_ID}.bth.postmortem.toml"
+    assert not list(ext_interp.parent.glob("*.bth.postmortem.toml"))
+
+    out_ws = scaffold_postmortem_template(
+        f"env FOO=1 {ws_interp} scripts/experiments/foo.py", RUN_ID, ws
+    )
+    assert out_ws == script.parent / f"foo.py.{RUN_ID}.bth.postmortem.toml"
+    assert not list(ws_interp.parent.glob("*.bth.postmortem.toml"))
+
+
+def test_env_flags_uv_run_no_sync_and_versioned_python_selects_script(tmp_path):
+    ws = tmp_path / "ws"
+    _touch(ws / "env")
+    _touch(ws / "uv")
+    _touch(ws / "run")
+    _touch(ws / "PYTHONPATH")
+    interp = _touch(ws / "myvenv" / "bin" / "python3.13")
+    script = _touch(ws / "scripts" / "experiments" / "foo.py")
+
+    cmd = f"/usr/bin/env -u PYTHONPATH FOO=1 uv run --no-sync {interp} -u scripts/experiments/foo.py"
+    out = scaffold_postmortem_template(cmd, RUN_ID, ws)
+
+    assert out == script.parent / f"foo.py.{RUN_ID}.bth.postmortem.toml"
+    assert not list(interp.parent.glob("*.bth.postmortem.toml"))
+
+
+def test_symlink_to_python_interpreter_is_skipped(tmp_path):
+    real_py = _touch(tmp_path / "sys" / "bin" / "python3.13")
+    ws = tmp_path / "ws"
+    py_link = ws / "tools" / "py_interp"
+    py_link.parent.mkdir(parents=True)
+    py_link.symlink_to(real_py)
+    script = _touch(ws / "scripts" / "experiments" / "foo.py")
+
+    out = scaffold_postmortem_template(f"env FOO=1 {py_link} scripts/experiments/foo.py", RUN_ID, ws)
+
+    assert out == script.parent / f"foo.py.{RUN_ID}.bth.postmortem.toml"
+    assert not list(py_link.parent.glob("*.bth.postmortem.toml"))
+
+
+def test_env_venv_python_without_script_falls_back_to_bth_postmortems(tmp_path):
+    """Negative control: even with a non-pruned venv inside workspace, never write beside python3."""
+    ws = tmp_path / "ws"
+    interp = _touch(ws / "custom_venv" / "bin" / "python3")
+
+    out = scaffold_postmortem_template(f"env FOO=1 {interp} -m pkg.train", RUN_ID, ws)
+
+    assert out == ws / ".bth" / "postmortems" / f"run_{RUN_ID}.bth.postmortem.toml"
+    assert not list(interp.parent.glob("*.bth.postmortem.toml"))

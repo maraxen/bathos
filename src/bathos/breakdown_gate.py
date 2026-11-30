@@ -397,11 +397,24 @@ def fetch_member_runs(
     missing = [rid for rid in wanted if rid not in found]
     if missing and catalog_dir is not None:
         if cool_runs is None:
-            from bathos.catalog import read_runs
+            from bathos.catalog import read_run_fragment, read_runs
 
-            cool_runs = read_runs(catalog_dir)
-        by_id = {r.id: r for r in cool_runs}
-        for rid in missing:
-            if rid in by_id:
-                found[rid] = by_id[rid]
+            still_missing: list[str] = []
+            for rid in missing:
+                run_obj = read_run_fragment(catalog_dir, rid)
+                if run_obj is not None:
+                    found[rid] = run_obj
+                else:
+                    still_missing.append(rid)
+            if still_missing:
+                cool_runs = read_runs(catalog_dir)
+                by_id = {r.id: r for r in cool_runs}
+                for rid in still_missing:
+                    if rid in by_id:
+                        found[rid] = by_id[rid]
+        else:
+            by_id = {r.id: r for r in cool_runs}
+            for rid in missing:
+                if rid in by_id:
+                    found[rid] = by_id[rid]
     return {rid: found.get(rid) for rid in wanted}

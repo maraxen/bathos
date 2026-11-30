@@ -192,6 +192,15 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     REMOTE_OUTPUTS_UNDECLARED = "remote_outputs_undeclared"
     REMOTE_LAUNCH_FAILED = "remote_launch_failed"
 
+    # Closing verification & 1-unit closing dry-run (#6871).
+    CLOSING_SPEC_INVALID = "closing_spec_invalid"
+    CLOSING_VERIFICATION_FAILED = "closing_verification_failed"
+    CLOSING_MIN_RUNS_NOT_MET = "closing_min_runs_not_met"
+    CLOSING_TTL_EXPIRED = "closing_ttl_expired"
+    CLOSING_OUTPUTS_INVALID = "closing_outputs_invalid"
+    CLOSING_APPROVAL_FAILED = "closing_approval_failed"
+    CLOSING_DRY_RUN_FAILED = "closing_dry_run_failed"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -325,6 +334,14 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.RUN_IMPORT_CONFLICT: "Incoming run events conflict with existing records in the local catalog (equivocation on eid, genesis, terminal status, or run_end hashes); inspect `bth show` and resolve before retrying.",
     BathosErrorCode.REMOTE_OUTPUTS_UNDECLARED: "Declare [outputs] roots in the sidecar, pass --output-paths, or set BTH_OUTPUT_DIR before launching remotely (or pass --bth-allow-unbound-outputs).",
     BathosErrorCode.REMOTE_LAUNCH_FAILED: "Verify SSH connectivity (`bth remote test <name>`), remote `bth` availability, and [remotes.<name>] config in .bth.toml; if the job already started remotely, recover via `bth sync --pull --remote-name <remote> --run <run_id>`.",
+    # Closing verification & 1-unit closing dry-run (#6871).
+    BathosErrorCode.CLOSING_SPEC_INVALID: "Fix the closing TOML manifest: ensure at least one [[run]] group is defined with valid min_runs (>= 0), outcomes/expect_outcome, and non-negative TTL values.",
+    BathosErrorCode.CLOSING_VERIFICATION_FAILED: "Inspect the per-group closing report errors (`bth closing verify --json`) and re-run or fix the failing group's runs, sidecar binding, outputs, or TTL.",
+    BathosErrorCode.CLOSING_MIN_RUNS_NOT_MET: "Run additional matching experiments until each required [[run]] group meets its declared min_runs threshold.",
+    BathosErrorCode.CLOSING_TTL_EXPIRED: "A matched run's timestamp exceeds the configured TTL (ttl_hours/max_age_seconds/ttl_days); re-run the experiment within the validity window.",
+    BathosErrorCode.CLOSING_OUTPUTS_INVALID: "One or more matched runs failed outputs-hash integrity (missing reference hashes, drifted files, or missing files); inspect `bth outputs hash <run_id>` and re-run.",
+    BathosErrorCode.CLOSING_APPROVAL_FAILED: "Campaign approval check failed for a closing group; verify campaign approval bindings, hashes, and TTL before closing.",
+    BathosErrorCode.CLOSING_DRY_RUN_FAILED: "The 1-unit closing dry-run failed execution or post-run closing verification; fix the smoke script, sidecar, or outputs before launching a full sweep.",
 }
 
 
@@ -560,8 +577,16 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     # Parity WP02 ledger (spec 261123), same codes as the parity store and declare errors
     "ParityLedgerError": BathosErrorCode.CATALOG_ERROR,
     "ParityLedgerAppendError": BathosErrorCode.CATALOG_ERROR,
-    "ParityLedgerTamperedError": BathosErrorCode.INVALID_PARAM,
+    "ParityLedgerTamperedError": BathosErrorCode.CATALOG_ERROR,
     "PriorDeclarationBlobError": BathosErrorCode.CATALOG_ERROR,
+    # Parity WP14 judgement records (spec 261123 §10.2)
+    "JudgementError": BathosErrorCode.CATALOG_ERROR,
+    "JudgementInvalidError": BathosErrorCode.DOCUMENT_INVALID,
+    "JudgementSecretError": BathosErrorCode.DOCUMENT_INVALID,
+    "JudgementNotFoundError": BathosErrorCode.CATALOG_ERROR,
+    "JudgementConflictError": BathosErrorCode.INVALID_PARAM,
+    "JudgementAppendError": BathosErrorCode.CATALOG_ERROR,
+    "JudgementTranscriptError": BathosErrorCode.INVALID_PARAM,
     # Cross-host run bundles & remote import (spec 261125)
     "RunBundleInvalidError": BathosErrorCode.RUN_BUNDLE_INVALID,
     "RunBundleTamperedError": BathosErrorCode.RUN_BUNDLE_TAMPERED,
@@ -569,6 +594,15 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "RunImportConflictError": BathosErrorCode.RUN_IMPORT_CONFLICT,
     "RemoteOutputsUndeclaredError": BathosErrorCode.REMOTE_OUTPUTS_UNDECLARED,
     "RemoteLaunchError": BathosErrorCode.REMOTE_LAUNCH_FAILED,
+    # Closing verification & 1-unit closing dry-run (#6871)
+    "ClosingError": BathosErrorCode.CLOSING_VERIFICATION_FAILED,
+    "ClosingSpecError": BathosErrorCode.CLOSING_SPEC_INVALID,
+    "ClosingVerificationError": BathosErrorCode.CLOSING_VERIFICATION_FAILED,
+    "ClosingMinRunsError": BathosErrorCode.CLOSING_MIN_RUNS_NOT_MET,
+    "ClosingTtlExpiredError": BathosErrorCode.CLOSING_TTL_EXPIRED,
+    "ClosingOutputsError": BathosErrorCode.CLOSING_OUTPUTS_INVALID,
+    "ClosingApprovalError": BathosErrorCode.CLOSING_APPROVAL_FAILED,
+    "ClosingDryRunError": BathosErrorCode.CLOSING_DRY_RUN_FAILED,
 }
 
 
@@ -994,3 +1028,38 @@ class RemoteOutputsUndeclaredError(BathosError):
 
 class RemoteLaunchError(BathosError):
     """Remote SSH launch, BTH_RUN_ID propagation, preflight, or push-back failed."""
+
+
+# ── Closing Verification & 1-Unit Dry-Run Exceptions (#6871) ──────────────────
+
+
+class ClosingError(BathosError):
+    """Base error for closing manifest parsing, verification, and dry-run."""
+
+
+class ClosingSpecError(ClosingError):
+    """Closing TOML manifest is missing, malformed, or violates schema rules."""
+
+
+class ClosingVerificationError(ClosingError):
+    """Closing verification failed for one or more [[run]] groups."""
+
+
+class ClosingMinRunsError(ClosingVerificationError):
+    """A required [[run]] group did not meet its min_runs threshold."""
+
+
+class ClosingTtlExpiredError(ClosingVerificationError):
+    """A matched run exceeded the configured TTL window."""
+
+
+class ClosingOutputsError(ClosingVerificationError):
+    """Outputs-hash integrity check failed for a matched run."""
+
+
+class ClosingApprovalError(ClosingVerificationError):
+    """Campaign approval check failed for a closing [[run]] group."""
+
+
+class ClosingDryRunError(ClosingError):
+    """The 1-unit closing dry-run failed execution or verification."""

@@ -1936,9 +1936,9 @@ def attestation_validate_tool(
     try:
         attestation = parse_attestation(attestation_path)
     except FileNotFoundError as e:
-        return {"ok": False, "error": str(e), "error_code": "file_not_found"}
+        return {"ok": False, "error": str(e) or type(e).__name__, "error_code": "file_not_found"}
     except ValueError as e:
-        return {"ok": False, "error": str(e), "error_code": "parse_error"}
+        return {"ok": False, "error": str(e) or type(e).__name__, "error_code": "parse_error"}
 
     result = validate_attestation(attestation)
     if result.ok:
@@ -3556,6 +3556,8 @@ def campaign_create_tool(
                     f"{len(existing)} open campaign(s) named {name!r} already exist: {ids}"
                 )
             return result
+        except CampaignError as e:
+            return {"error": str(e) or type(e).__name__}
         finally:
             db.close()
 
@@ -3718,7 +3720,7 @@ def campaign_conclude_tool(
             )
             return {"error": str(e), "error_code": err_code}
         except CampaignError as e:
-            return {"error": str(e)}
+            return {"error": str(e) or type(e).__name__}
         finally:
             db.close()
 
@@ -3766,8 +3768,9 @@ def campaign_attest_parity_tool(
 
         ws = resolve_workspace().fs_root
 
-    from bathos.campaigns import connect_catalog_db
+    from bathos.campaigns import CampaignError, connect_catalog_db
     from bathos.claim import attest_parity
+    from bathos.errors import BathosError
     from bathos.runlog.emit import unit_of_work
 
     # After cut-over this is the index, not the frozen `bathos.db`; attest_parity
@@ -3783,8 +3786,8 @@ def campaign_attest_parity_tool(
                 "parity_run_id": parity_run_id,
                 "message": f"Attested parity run {parity_run_id} on campaign {campaign_id}",
             }
-        except (ValueError, RuntimeError, FileNotFoundError) as e:
-            return {"error": str(e)}
+        except (ValueError, RuntimeError, FileNotFoundError, CampaignError, BathosError) as e:
+            return {"error": str(e) or type(e).__name__}
         finally:
             db.close()
 
@@ -5478,10 +5481,9 @@ def claim_scaffold_tool(
 
         ws = resolve_workspace().fs_root
 
+    db = connect_read(cat_dir)
     try:
-        db = connect_read(cat_dir)
         claim_path = scaffold_claim(campaign_id, db, ws)
-        db.close()
         return {
             "ok": True,
             "path": str(claim_path),
@@ -5489,7 +5491,9 @@ def claim_scaffold_tool(
             "message": f"Claim template created at {claim_path}",
         }
     except Exception as e:
-        return {"ok": False, "error": str(e), "error_code": "scaffold_failed"}
+        return {"ok": False, "error": str(e) or type(e).__name__, "error_code": "scaffold_failed"}
+    finally:
+        db.close()
 
 
 @cisternal.tool(registry="bathos-cli", name="claim_validate", cli_group="claim", cli_name="validate")
@@ -5510,9 +5514,9 @@ def claim_validate_tool(
     try:
         claim = parse_claim(claim_path)
     except FileNotFoundError as e:
-        return {"ok": False, "error": str(e), "error_code": "file_not_found"}
+        return {"ok": False, "error": str(e) or type(e).__name__, "error_code": "file_not_found"}
     except ValueError as e:
-        return {"ok": False, "error": str(e), "error_code": "parse_error"}
+        return {"ok": False, "error": str(e) or type(e).__name__, "error_code": "parse_error"}
 
     # Optionally query catalog for regime coverage (Phase 2)
     db = None
@@ -5542,9 +5546,11 @@ def claim_validate_tool(
             "warnings": result.warnings,
             "infos": result.infos,
         }
+    errors = [e.message for e in result.errors]
     return {
         "ok": False,
-        "errors": [e.message for e in result.errors],
+        "errors": errors,
+        "error": "; ".join(errors) if errors else "Claim validation failed",
         "warnings": result.warnings,
         "infos": result.infos,
         "error_code": "validation_failed",
@@ -5581,7 +5587,12 @@ async def claim_validate(
 
     Returns {'ok': True} on success or {'ok': False, 'errors': [...]} on failure.
     """
-    return claim_validate_tool(path, catalog_dir=catalog_dir)
+    result = claim_validate_tool(path, catalog_dir=catalog_dir)
+    # Only strip the CLI-injected "error" when validation errors are already in "errors"
+    # (mirrors mcp_lint_tool/mcp_verify_tool); preserve file-not-found / parse errors.
+    if result.get("error_code") == "validation_failed":
+        result.pop("error", None)
+    return result
 
 
 def _missing_catalog_message(db_path: Path, cat_dir: Path) -> str:
@@ -5660,14 +5671,14 @@ def _claim_register_sync(
         except CampaignError as e:
             return {
                 "ok": False,
-                "error": str(e),
+                "error": str(e) or type(e).__name__,
                 "error_code": BathosErrorCode.CAMPAIGN_ERROR.value,
             }
         except BathosError as e:
             raw_code = getattr(e, "code", None)
             return {
                 "ok": False,
-                "error": str(e),
+                "error": str(e) or type(e).__name__,
                 "error_code": (
                     str(raw_code.value)
                     if isinstance(raw_code, Enum)
@@ -5675,7 +5686,24 @@ def _claim_register_sync(
                 ),
             }
         except (RuntimeError, FileNotFoundError) as e:
-            return {"ok": False, "error": str(e), "error_code": "register_failed"}
+            return {
+                "ok": False,
+                "error": str(e) or type(e).__name__,
+                "error_code": "register_failed",
+            }
+        except Exception as e:  # noqa: BLE001 — surface Arrow/catalog/validation failures cleanly
+            import pyarrow as pa
+
+            err_code = (
+                BathosErrorCode.CATALOG_ERROR.value
+                if isinstance(e, pa.ArrowException)
+                else "register_failed"
+            )
+            return {
+                "ok": False,
+                "error": f"{type(e).__name__}: {e}",
+                "error_code": err_code,
+            }
         finally:
             db.close()
 
@@ -8878,9 +8906,278 @@ async def mcp_get_run_parents_tool(
     )
 
 
+# ---------------------------------------------------------------------------
+# Closing verification & 1-unit closing dry-run (#6871)
+# ---------------------------------------------------------------------------
+
+
+def _closing_error_code(exc: BaseException) -> BathosErrorCode:
+    from bathos.errors import EXCEPTION_TO_CODE
+
+    for cls in type(exc).__mro__:
+        if cls.__name__ in EXCEPTION_TO_CODE:
+            return EXCEPTION_TO_CODE[cls.__name__]
+    return BathosErrorCode.CLOSING_VERIFICATION_FAILED
+
+
+@cisternal.tool(
+    registry="bathos-cli", name="closing_verify", cli_group="closing", cli_name="verify"
+)
+def closing_verify_tool(
+    spec_path: str = "",
+    run_ids: list[str] | None = None,
+    project_slug: str = "",
+    project_root: str = "",
+    catalog_dir: str = "",
+    worktree_root: str = "",
+    ttl_hours: float | None = None,
+    require_clean_git: bool = False,
+    json_output: bool = False,
+) -> dict:
+    """Verify catalog runs against a closing TOML [[run]] specification (#6871)."""
+    if not spec_path:
+        return {
+            "ok": False,
+            "error_code": BathosErrorCode.INVALID_PARAM.value,
+            "error": "spec_path parameter is required",
+            "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+        }
+
+    from bathos.closing import verify_closing
+    from bathos.errors import ClosingError
+
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    try:
+        report = verify_closing(
+            spec_path,
+            catalog_dir=cat_dir,
+            project_root=project_root or None,
+            project_slug=project_slug or None,
+            run_ids=run_ids,
+            ttl_hours=ttl_hours,
+            worktree_root=worktree_root or None,
+            require_clean_git=require_clean_git,
+            raise_on_error=False,
+        )
+    except ClosingError as exc:
+        code = _closing_error_code(exc)
+        return {
+            "ok": False,
+            "error_code": code.value,
+            "error": str(exc),
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+        }
+
+    out = report.to_dict()
+    if not report.ok:
+        err_code = report.error_code or BathosErrorCode.CLOSING_VERIFICATION_FAILED.value
+        hint = ""
+        with contextlib.suppress(ValueError):
+            hint = RESOLUTION_HINTS.get(BathosErrorCode(err_code), "")
+        out["error_code"] = err_code
+        out["error"] = "; ".join(report.errors) or "Closing verification failed"
+        out["resolution_hint"] = hint
+        return out
+
+    if not json_output:
+        out["message"] = (
+            f"Closing verification PASSED (groups={len(report.groups)}, "
+            f"matched_runs={report.total_matched_runs}, "
+            f"skipped_empty_optional={report.skipped_empty_optional_groups})"
+        )
+    return out
+
+
+closing_verify_tool.__annotations__["json_output"] = Annotated[
+    bool, cyclopts.Parameter(name="--json")
+]
+
+
+@cisternal.tool(registry="bathos", name="closing_verify")
+@traced_tool
+async def mcp_closing_verify_tool(
+    spec_path: str = "",
+    run_ids: list[str] | None = None,
+    project_slug: str = "",
+    project_root: str = "",
+    catalog_dir: str = "",
+    worktree_root: str = "",
+    ttl_hours: float | None = None,
+    require_clean_git: bool = False,
+    json_output: bool = False,
+) -> dict:
+    """Verify catalog runs against a closing TOML [[run]] specification (#6871)."""
+    return closing_verify_tool(
+        spec_path=spec_path,
+        run_ids=run_ids,
+        project_slug=project_slug,
+        project_root=project_root,
+        catalog_dir=catalog_dir,
+        worktree_root=worktree_root,
+        ttl_hours=ttl_hours,
+        require_clean_git=require_clean_git,
+        json_output=json_output,
+    )
+
+
+@cisternal.tool(
+    registry="bathos-cli", name="closing_dry_run", cli_group="closing", cli_name="dry-run"
+)
+def closing_dry_run_tool(
+    spec_path: str = "",
+    script_path: str = "",
+    args: list[str] | None = None,
+    run_id: str = "",
+    group_index: int | None = None,
+    sidecar: str = "",
+    campaign_id: str = "",
+    output_paths: list[str] | None = None,
+    tags: list[str] | None = None,
+    no_sidecar: bool = False,
+    allow_stale: bool = False,
+    project_slug: str = "",
+    project_root: str = "",
+    catalog_dir: str = "",
+    worktree_root: str = "",
+    ttl_hours: float | None = None,
+    require_clean_git: bool = False,
+    json_output: bool = False,
+) -> dict:
+    """Run a fast 1-unit closing dry-run (optional smoke script + closing verification) (#6871)."""
+    if not spec_path:
+        return {
+            "ok": False,
+            "error_code": BathosErrorCode.INVALID_PARAM.value,
+            "error": "spec_path parameter is required",
+            "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+        }
+
+    from bathos.closing import run_closing_dry_run
+    from bathos.errors import ClosingError
+
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    try:
+        res = run_closing_dry_run(
+            spec_path,
+            script_path=script_path or None,
+            args=args or (),
+            run_id=run_id or None,
+            group_index=group_index,
+            catalog_dir=cat_dir,
+            project_root=project_root or None,
+            project_slug=project_slug or None,
+            sidecar_path=sidecar or None,
+            campaign_id=campaign_id or None,
+            output_paths=normalise_output_paths(output_paths),
+            tags=normalise_tags(tags),
+            no_sidecar=no_sidecar,
+            allow_stale=allow_stale,
+            ttl_hours=ttl_hours,
+            worktree_root=worktree_root or None,
+            require_clean_git=require_clean_git,
+            raise_on_error=False,
+        )
+    except ClosingError as exc:
+        code = _closing_error_code(exc)
+        return {
+            "ok": False,
+            "error_code": code.value,
+            "error": str(exc),
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+        }
+
+    out = res.to_dict()
+    if not res.ok:
+        err_code = res.error_code or BathosErrorCode.CLOSING_DRY_RUN_FAILED.value
+        hint = ""
+        with contextlib.suppress(ValueError):
+            hint = RESOLUTION_HINTS.get(BathosErrorCode(err_code), "")
+        out["error_code"] = err_code
+        out["error"] = "; ".join(res.errors) or "1-unit closing dry-run failed"
+        out["resolution_hint"] = hint
+        return out
+
+    if not json_output:
+        rid_note = f" run_id={res.run_id}" if res.run_id else ""
+        out["message"] = (
+            f"1-unit closing dry-run PASSED (group={res.group_index}, "
+            f"executed={res.executed}{rid_note})"
+        )
+    return out
+
+
+closing_dry_run_tool.__annotations__["json_output"] = Annotated[
+    bool, cyclopts.Parameter(name="--json")
+]
+
+
+@cisternal.tool(registry="bathos", name="closing_dry_run")
+@traced_tool
+@require_write_token
+async def mcp_closing_dry_run_tool(
+    spec_path: str = "",
+    script_path: str = "",
+    args: list[str] | None = None,
+    run_id: str = "",
+    group_index: int | None = None,
+    sidecar: str = "",
+    campaign_id: str = "",
+    output_paths: list[str] | None = None,
+    tags: list[str] | None = None,
+    no_sidecar: bool = False,
+    allow_stale: bool = False,
+    project_slug: str = "",
+    project_root: str = "",
+    catalog_dir: str = "",
+    worktree_root: str = "",
+    ttl_hours: float | None = None,
+    require_clean_git: bool = False,
+    json_output: bool = False,
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Run a fast 1-unit closing dry-run (optional smoke script + closing verification) (#6871).
+
+    Requires token= (~/.bth/mcp_token) except over stdio (debt #619, #2841)."""
+    return closing_dry_run_tool(
+        spec_path=spec_path,
+        script_path=script_path,
+        args=args,
+        run_id=run_id,
+        group_index=group_index,
+        sidecar=sidecar,
+        campaign_id=campaign_id,
+        output_paths=output_paths,
+        tags=tags,
+        no_sidecar=no_sidecar,
+        allow_stale=allow_stale,
+        project_slug=project_slug,
+        project_root=project_root,
+        catalog_dir=catalog_dir,
+        worktree_root=worktree_root,
+        ttl_hours=ttl_hours,
+        require_clean_git=require_clean_git,
+        json_output=json_output,
+    )
+
+
 if __name__ == "__main__":
     init_server_telemetry()
     app.run()
+
+
+@cisternal.tool(registry="bathos", name="judgement_record")
+@traced_tool
+@require_write_token
+async def mcp_judgement_record_tool(
+    judgement: dict,
+    transcript_path: str = "",
+    parity_store: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Record one judgement (spec 261123 §10.2) in the parity store's judgement chain."""
+    from bathos.parity.judgement_mcp import record_judgement
+
+    return record_judgement(judgement, transcript_path=transcript_path, parity_store=parity_store)
 
 
 _WIRED = wire(
@@ -8888,6 +9185,7 @@ _WIRED = wire(
     registry="bathos",
     expected=[
         "list_runs",
+        "judgement_record",
         "find_runs",
         "get_run",
         "cite_run",
@@ -9000,6 +9298,8 @@ _WIRED = wire(
         "bearings_compare",
         "observe",
         "appraise",
+        "closing_verify",
+        "closing_dry_run",
     ],
 )
 

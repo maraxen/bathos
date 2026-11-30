@@ -71,7 +71,16 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["run_id", "outcome", "validity_state", "env_blob_sha256", "declaration_blob_sha256"],
+        "required": [
+          "run_id",
+          "outcome",
+          "validity_state",
+          "env_blob_sha256",
+          "declaration_blob_sha256",
+          "git_hash",
+          "git_provenance_source",
+          "cited_by_counted_cell"
+        ],
         "properties": {
           "git_dirty": { "type": "boolean" },
           "git_hash": { "type": ["string", "null"] },
@@ -149,7 +158,8 @@
         "declared_deviations",
         "registry_knobs_non_excluded",
         "registry_knobs_covered",
-        "unplanned_knobs"
+        "unplanned_knobs",
+        "dirty_runs"
       ]
     },
     "clauses": {

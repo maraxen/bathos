@@ -202,9 +202,35 @@ def test_tampered_index_count_fails_the_comparison(tmp_path: Path) -> None:
     idx["pairs"][key] = idx["pairs"][key] + ["rec-ghost"]  # over-count, high-water left intact
     idx_path.write_text(json.dumps(idx), encoding="utf-8")
 
-    indexed = _indexed(store, "rec-a", "git@x:impl.git", "1")
-    assert indexed != scanned  # the check must fail on this store
-    assert indexed == scanned + 1
+    # Grading never reads the persisted pairs, so the published count stays the true one.
+    assert _indexed(store, "rec-a", "git@x:impl.git", "1") == scanned
+    # The audit check reads the file against the ledger as of its mark, and fails on it.
+    from bathos.parity.grader import _count_prior_records_on_pair
+    from bathos.parity.ledger import check_index_against_scan
+
+    bad = check_index_against_scan(store, _count_prior_records_on_pair)
+    assert not bad.ok
+    assert "ledger_index.json" in (bad.reason or "")
+
+
+def test_grading_ignores_a_persisted_pair_removed_by_hand(tmp_path: Path) -> None:
+    from bathos.parity.grader import _count_prior_records_on_pair
+    from bathos.parity.ledger import check_index_against_scan
+
+    store = tmp_path / "store"
+    _three_record_store(store)
+    scanned = _scan(store, "rec-a", "git@x:impl.git", "1")  # 1: rec-b
+    refresh_index(store, persist=True)
+    idx_path = store / "ledger_index.json"
+    idx = json.loads(idx_path.read_text(encoding="utf-8"))
+    key = next(k for k, v in idx["pairs"].items() if "rec-b" in v)
+    idx["pairs"][key] = [r for r in idx["pairs"][key] if r != "rec-b"]  # hide a retrospective record
+    idx_path.write_text(json.dumps(idx), encoding="utf-8")
+
+    assert _indexed(store, "rec-a", "git@x:impl.git", "1") == scanned == 1
+    bad = check_index_against_scan(store, _count_prior_records_on_pair)
+    assert not bad.ok
+    assert "ledger_index.json" in (bad.reason or "")
 
 
 def test_deleted_index_is_rebuilt_with_the_same_counts_and_entries(tmp_path: Path) -> None:
@@ -348,6 +374,9 @@ def test_deleted_middle_entry_is_a_gap_at_the_missing_id(tmp_path: Path) -> None
     verdict = verify_chain(store)
     assert not verdict.ok
     assert verdict.first_broken == e2.entry_id
+    # Pin the gap branch itself: without it the same id is reported as an unreadable entry.
+    assert "missing entry" in (verdict.reason or "")
+    assert e2.entry_id in (verdict.reason or "")
 
 
 def test_store_ledger_is_untouched_by_catalog_force_rebuild(tmp_path: Path) -> None:
@@ -416,8 +445,7 @@ def test_index_check_passes_on_untampered_store_and_fails_on_tampered(tmp_path: 
 
     bad = check_index_against_scan(store, _count_prior_records_on_pair)
     assert not bad.ok
-    assert bad.first_mismatch == "rec-a"
-    assert "indexed 2 != scanned 1" in (bad.reason or "")
+    assert "ledger_index.json" in (bad.reason or "")  # the file no longer matches the ledger
 
 
 def test_index_check_refuses_when_a_version_has_no_ledger_entry(tmp_path: Path) -> None:
@@ -599,10 +627,13 @@ def test_corrupt_blob_of_a_ledgered_record_raises_in_index_and_scan_alike(tmp_pa
     ParityStore(store).blob_path(rec_b_entry.declaration_sha256).write_bytes(b"not a declaration")
 
     decl = _decl_data("git@x:impl.git", "1")
-    with pytest.raises(ParityDeclareError, match="Failed to load prior declaration blob"):
+    with pytest.raises(ParityDeclareError) as via_index:
         _prior_records_count(ParityStore(store), decl, "rec-a")
-    with pytest.raises(ParityDeclareError, match="Failed to load prior declaration blob"):
+    with pytest.raises(ParityDeclareError) as via_scan:
         _count_prior_records_on_pair(ParityStore(store), decl, "rec-a")
+    # One message, byte for byte, naming the metadata file the scan reaches first for rec-b.
+    assert str(via_index.value) == str(via_scan.value)
+    assert f"referenced by {store / 'declarations' / 'rec-b' / 'first.json'}" in str(via_index.value)
 
 
 def test_index_with_a_reused_tail_id_is_not_trusted(tmp_path: Path) -> None:
@@ -621,11 +652,26 @@ def test_index_with_a_reused_tail_id_is_not_trusted(tmp_path: Path) -> None:
     assert _indexed(store, "rec-a", "git@x:impl.git", "1") == _scan(store, "rec-a", "git@x:impl.git", "1")
 
 
-def test_declare_records_the_on_disk_metadata_when_the_version_is_already_known(tmp_path: Path) -> None:
-    import time
+def test_declare_records_the_on_disk_metadata_when_the_version_is_already_known(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datetime as _dt
 
+    from bathos.parity import declare as declare_mod
     from bathos.parity.declare import declare_parity_record
     from bathos.parity.schema import render_declaration_scaffold
+
+    # Injected clock with two distinct fixed stamps: the second declare must not be what is recorded.
+    first_stamp = _dt.datetime(2026, 1, 1, tzinfo=_dt.UTC)
+    second_stamp = _dt.datetime(2030, 1, 1, tzinfo=_dt.UTC)
+    stamps = iter([first_stamp, second_stamp])
+
+    class _Clock:
+        @staticmethod
+        def now(_tz: object = None) -> _dt.datetime:
+            return next(stamps)
+
+    monkeypatch.setattr(declare_mod, "datetime", _Clock)
 
     repo = tmp_path / "repo"
     _git_repo(repo)
@@ -638,11 +684,12 @@ def test_declare_records_the_on_disk_metadata_when_the_version_is_already_known(
     # Pre-WP02 state: metadata exists, no ledger entry. A later declare must record what is on disk.
     for entry_file in (store / "ledger").glob("entry_*.parquet"):
         entry_file.unlink()
-    time.sleep(0.01)
     declare_parity_record(decl, parity_store=store)
 
     (entry,) = read_entries(store)
-    assert json.loads(entry.payload)["declared_at"] == on_disk["declared_at"]
+    assert on_disk["declared_at"] == first_stamp.isoformat()
+    assert json.loads(entry.payload)["declared_at"] == first_stamp.isoformat()
+    assert json.loads(entry.payload)["declared_at"] != second_stamp.isoformat()
 
 
 def test_stray_file_in_the_ledger_directory_gives_a_clear_error(tmp_path: Path) -> None:
@@ -695,4 +742,33 @@ def test_concurrent_appends_collide_on_one_id_and_retry_without_forking(
     assert len(entries) == n
     assert len({e.entry_id for e in entries}) == n
     assert verify_chain(store).ok
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(lambda: pl.ParityLedgerError("stray file in the ledger"), id="ledger-error"),
+        pytest.param(lambda: OSError(38, "flock not supported on this filesystem"), id="oserror"),
+    ],
+)
+def test_declare_cli_turns_ledger_and_os_failures_into_an_error_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: object
+) -> None:
+    from bathos.cli_cyclopts import app
+    from bathos.parity import declare as declare_mod
+    from bathos.parity.schema import render_declaration_scaffold
+
+    repo = tmp_path / "repo"
+    _git_repo(repo)
+    decl = repo / "demo.parity.bth.toml"
+    decl.write_text(render_declaration_scaffold("demo-record-v1"), encoding="utf-8")
+    monkeypatch.setenv("BTH_PARITY_STORE", str(tmp_path / "store"))
+
+    def _fail(*_args: object, **_kwargs: object) -> None:
+        raise failure()  # type: ignore[operator]
+
+    monkeypatch.setattr(declare_mod, "append_declaration_once", _fail)
+    with pytest.raises(SystemExit) as info:
+        app(["parity", "declare", str(decl), "--json"], exit_on_error=False)
+    assert info.value.code == 1  # the same error path as the other parity declare errors
 

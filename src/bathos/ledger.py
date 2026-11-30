@@ -163,13 +163,18 @@ class AppendOnlyLedger[RecordT]:
                     if idx != -1:
                         col_type = tbl.schema.field(idx).type
                         if col_type != field.type and not pa.types.is_null(col_type):
-                            pa.concat_tables(
-                                [
-                                    pa.table({field.name: pa.array([], type=field.type)}),
-                                    tbl.select([field.name]),
-                                ],
-                                promote_options="permissive",
-                            )
+                            if pa.types.is_timestamp(field.type):
+                                from bathos.schema import normalize_timestamp_column
+
+                                tbl = normalize_timestamp_column(tbl, field.name)
+                            else:
+                                pa.concat_tables(
+                                    [
+                                        pa.table({field.name: pa.array([], type=field.type)}),
+                                        tbl.select([field.name]),
+                                    ],
+                                    promote_options="permissive",
+                                )
                 pydict = tbl.to_pydict()
                 file_records: list[RecordT] = []
                 for i in range(tbl.num_rows):

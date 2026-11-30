@@ -115,6 +115,9 @@ def write_lock_ref(
 
     Raises :class:`LockRefError` on any failure, including a read-back whose sha256 differs from ``body``.
     """
+    rel_p = Path(relpath)
+    if not relpath or rel_p.is_absolute() or ".." in rel_p.parts:
+        raise LockRefError(f"unsafe lock relpath: {relpath!r}")
     has_parent = _git("cat-file", "-e", f"{git_hash}^{{commit}}", cwd=root).returncode == 0
     with tempfile.TemporaryDirectory(prefix="bathos-lock-index-") as tmp:
         idx = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
@@ -175,8 +178,31 @@ def write_lock_ref(
 
 
 def _cat_blob(git_dir: Path, ref: str, relpath: str) -> bytes | None:
-    proc = _git("--git-dir", str(git_dir), "cat-file", "blob", f"{ref}:{relpath}", cwd=Path.cwd())
+    cwd = git_dir if git_dir.is_dir() else Path.cwd()
+    proc = _git("--git-dir", str(git_dir), "cat-file", "blob", f"{ref}:{relpath}", cwd=cwd)
     return proc.stdout if proc.returncode == 0 else None
+
+
+def _find_lock_blob_in_ref(
+    git_dir: Path, run_id: str, filename: str, rel_hint: str | None = None
+) -> bytes | None:
+    """Fallback lookup inside ``refs/bathos/locks/<run_id>`` for relocated worktree locks."""
+    ref = lock_ref_name(run_id)
+    cwd = git_dir if git_dir.is_dir() else Path.cwd()
+    proc = _git("--git-dir", str(git_dir), "ls-tree", "-r", "--name-only", "-z", ref, cwd=cwd)
+    if proc.returncode != 0:
+        return None
+    names = [n for n in proc.stdout.decode(errors="replace").split("\0") if n]
+    if rel_hint:
+        # Worktree nested inside the main repo (e.g. `.claude/worktrees/wt1/scripts/x.lock`):
+        # `rel_hint` is `.claude/worktrees/wt1/scripts/x.lock`, while the ref holds `scripts/x.lock`.
+        for n in names:
+            if rel_hint == n or rel_hint.endswith(f"/{n}"):
+                return _cat_blob(git_dir, ref, n)
+    matches = [n for n in names if Path(n).name == filename]
+    if len(matches) == 1:
+        return _cat_blob(git_dir, ref, matches[0])
+    return None
 
 
 def _repo_near(path: Path) -> tuple[Path, Path] | None:
@@ -248,20 +274,30 @@ def locate_lock_bytes(
     except OSError:
         pass
     found = _repo_near(path)
+    if found is None and sidecar_path:
+        found = _repo_near(Path(sidecar_path))
     if found is None or run_id is None:
         return LockLookup(None, "lock_unlocatable")
     common, root = found
     probe = path
     while not probe.exists() and probe.parent != probe:
         probe = probe.parent
-    try:
-        rel = (probe.resolve() / path.relative_to(probe)).relative_to(root.resolve()).as_posix()
-    except ValueError:
+    rel: str | None = None
+    if probe.exists():
+        try:
+            rel = (probe.resolve() / path.relative_to(probe)).relative_to(root.resolve()).as_posix()
+        except ValueError:
+            rel = None
+    if rel is not None:
+        data = _cat_blob(common, lock_ref_name(run_id), rel)
+        if data is not None:
+            return LockLookup(data, "ok", f"relocated:{common}")
+    data = _find_lock_blob_in_ref(common, run_id, path.name, rel)
+    if data is not None:
+        return LockLookup(data, "ok", f"relocated:{common}")
+    if rel is None and not sidecar_path:
         return LockLookup(None, "lock_unlocatable")
-    data = _cat_blob(common, lock_ref_name(run_id), rel)
-    if data is None:
-        return LockLookup(None, "lock_not_found")
-    return LockLookup(data, "ok", f"relocated:{common}")
+    return LockLookup(None, "lock_not_found")
 
 
 def read_lock_bytes(manifest_path: str, run_id: str | None = None, sidecar_path: str = "") -> bytes:

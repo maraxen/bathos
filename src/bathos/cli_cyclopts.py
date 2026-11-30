@@ -26,6 +26,7 @@ from cisternal.registration.wired import wire
 
 from bathos.cli_render import cyclopts_result_action
 from bathos.mcp_auth import get_or_create_token
+from bathos.parity.judgement_cli import judgement_app
 from bathos.telemetry import init_telemetry
 
 if TYPE_CHECKING:
@@ -161,6 +162,9 @@ wire(
         # exploratory observations & appraisals (spec 261015 S3)
         "observe",
         "appraise",
+        # closing verification & 1-unit dry-run (#6871)
+        "closing_verify",
+        "closing_dry_run",
     ],
 )
 
@@ -2768,6 +2772,7 @@ def bearings_shadow_check_cmd(
 
 parity_app = cyclopts.App(name="parity", help="Parity-record and comparison-evidence standard commands.")
 app.command(parity_app)
+app.command(judgement_app)
 
 
 def _emit_parity_cli_error(exc: Exception, *, json_out: bool) -> None:
@@ -2874,6 +2879,7 @@ def parity_declare_cmd(
 ) -> None:
     """Validate a declaration and store its content-addressed blob + HEAD commit."""
     from bathos.parity.declare import ParityDeclareError, declare_parity_record
+    from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.schema import ParityValidationError
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
 
@@ -2884,10 +2890,12 @@ def parity_declare_cmd(
         )
     except (
         ParityDeclareError,
+        ParityLedgerError,
         ParityValidationError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
         ValueError,
+        OSError,  # flock or os.link failing on the store's filesystem
     ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
 
@@ -2954,6 +2962,7 @@ def parity_grade_cmd(
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
     from bathos.parity.grader import ParityGradeError, ParityVerifyError, grade_parity_record
+    from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.schema import ParityValidationError
     from bathos.parity.sealed_dump import SealedDumpError
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
@@ -2970,6 +2979,7 @@ def parity_grade_cmd(
         )
     except (
         ParityDeclareError,
+        ParityLedgerError,
         ParityGradeError,
         ParityValidationError,
         ParityVerifyError,
@@ -2984,7 +2994,8 @@ def parity_grade_cmd(
 
     if verify and json_out:
         # The stored result, not the replayed one: the replay carries the verifier's numpy and store.
-        stored = json.loads(Path(res.result_path).read_text(encoding="utf-8"))
+        # Print the object parsed from the bytes that were verified; the file is not read again.
+        stored = res.stored_result
         verify_payload = {
             "verified": True,
             "result_verified": True,
