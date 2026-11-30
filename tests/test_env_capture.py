@@ -378,6 +378,7 @@ def test_v20_fragment_on_disk_reads_and_compacts_with_null_v21_columns(tmp_path:
     import duckdb
     import pyarrow as pa
     import pyarrow.parquet as pq
+
     from bathos.catalog import init_catalog, read_runs, write_run
     from bathos.compact import compact
     from bathos.schema import Run
@@ -649,6 +650,7 @@ def test_capture_internal_error_is_recorded_and_never_raised(tmp_path: Path, mon
 
 def test_run_row_env_columns_survive_compact(tmp_path: Path, monkeypatch):
     import duckdb
+
     from bathos.catalog import read_runs
     from bathos.compact import compact
     from bathos.runner import run_script
@@ -672,6 +674,7 @@ def test_migrate_catalog_v20_to_v21_backfills_env_columns_to_null(tmp_path: Path
     """Modelled on test_migrate_v19_to_v20_toolchain_version_source_null_backfill."""
     import pyarrow as pa
     import pyarrow.parquet as pq
+
     from bathos.compact import MIGRATIONS
     from bathos.migrate import migrate_catalog
     from bathos.schema import COOL_SCHEMA, CURRENT_SCHEMA_VERSION, Run
