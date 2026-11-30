@@ -1219,37 +1219,41 @@ def parse_sidecar(path: Path) -> Sidecar:
                     logger.warning(f"Unknown key in [provenance]: {key!r}")
 
     # Parse [parity] block (optional, WP19): names the parity record this run is a pilot or
-    # evidence run of. Strict, like [holdout]: a malformed record is a sidecar error, not a
-    # silently unanchored run. Same shape as a declaration's record_id (spec §3.2).
+    # evidence run of. Stored sidecars predate this key: an existing `[parity] run_type = ...`
+    # table (tests/test_outputs_remote_binding.py) must keep parsing, so only the `record` binding
+    # is validated, and only when it is present. Unknown keys warn, as [provenance] does. A
+    # malformed record or declaration is an error, because `record` did not exist before WP19.
     if "parity" in data:
         parity_data = data.get("parity")
-        if not isinstance(parity_data, dict):
-            raise SidecarError(f"{path}: [parity] must be a table")
         allowed = ", ".join(sorted(PARITY_SIDECAR_KEYS))
-        unknown_parity = sorted(set(parity_data) - PARITY_SIDECAR_KEYS)
-        if unknown_parity:
-            raise SidecarError(
-                f"{path}: unknown key(s) in [parity]: "
-                f"{', '.join(repr(k) for k in unknown_parity)} (allowed keys: {allowed})"
-            )
-        raw_record = parity_data.get("record")
-        if not isinstance(raw_record, str) or not _PARITY_RECORD_ID_RE.fullmatch(raw_record):
-            raise SidecarError(
-                f"{path}: [parity] record must match {_PARITY_RECORD_ID_RE.pattern} "
-                f"(got {raw_record!r}; allowed keys: {allowed})"
-            )
-        raw_decl = parity_data.get("declaration")
-        if not isinstance(raw_decl, str) or not raw_decl.strip():
-            raise SidecarError(
-                f"{path}: [parity] declaration is required with record: a path, relative to "
-                f"this sidecar, to the record's *.parity.bth.toml (allowed keys: {allowed})"
-            )
-        if Path(raw_decl).is_absolute():
-            raise SidecarError(
-                f"{path}: [parity] declaration must be relative to the sidecar (got {raw_decl!r})"
-            )
-        sidecar.parity_record = raw_record
-        sidecar.parity_declaration = raw_decl.strip()
+        if not isinstance(parity_data, dict):
+            logger.warning(f"{path}: [parity] is not a table; ignoring")
+            parity_data = {}
+        for key in parity_data:
+            if key not in PARITY_SIDECAR_KEYS:
+                logger.warning(
+                    f"{path}: unknown key in [parity]: {key!r} (allowed keys: {allowed})"
+                )
+        if "record" in parity_data:
+            raw_record = parity_data.get("record")
+            if not isinstance(raw_record, str) or not _PARITY_RECORD_ID_RE.fullmatch(raw_record):
+                raise SidecarError(
+                    f"{path}: [parity] record must match {_PARITY_RECORD_ID_RE.pattern} "
+                    f"(got {raw_record!r}; allowed keys: {allowed})"
+                )
+            raw_decl = parity_data.get("declaration")
+            if not isinstance(raw_decl, str) or not raw_decl.strip():
+                raise SidecarError(
+                    f"{path}: [parity] declaration is required with record: a path, relative to "
+                    f"this sidecar, to the record's *.parity.bth.toml (allowed keys: {allowed})"
+                )
+            if Path(raw_decl).is_absolute():
+                raise SidecarError(
+                    f"{path}: [parity] declaration must be relative to the sidecar "
+                    f"(got {raw_decl!r})"
+                )
+            sidecar.parity_record = raw_record
+            sidecar.parity_declaration = raw_decl.strip()
 
     # Parse [holdout] block (optional, experiment sidecars, spec 261015 §3.4)
     if "holdout" in data:

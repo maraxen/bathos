@@ -52,9 +52,17 @@ def test_malformed_parity_record_is_rejected(tmp_path: Path, bad: str) -> None:
         parse_sidecar(path)
 
 
-def test_parity_table_without_record_is_rejected(tmp_path: Path) -> None:
-    with pytest.raises(SidecarError):
-        parse_sidecar(_write_sidecar(tmp_path, '\n[parity]\ndeclaration = "d.toml"\n'))
+def test_existing_parity_run_type_table_still_parses(tmp_path: Path) -> None:
+    # Stored sidecars predate WP19: `[parity] run_type = "literature_parity"` is what
+    # tests/test_outputs_remote_binding.py writes for an imported parity run. It must parse,
+    # with no record binding.
+    sc = parse_sidecar(_write_sidecar(tmp_path, '\n[parity]\nrun_type = "literature_parity"\n'))
+    assert sc.parity_record == "" and sc.parity_declaration == ""
+
+
+def test_parity_table_without_record_is_not_a_binding(tmp_path: Path) -> None:
+    sc = parse_sidecar(_write_sidecar(tmp_path, '\n[parity]\ndeclaration = "d.toml"\n'))
+    assert sc.parity_record == ""
 
 
 def test_record_without_declaration_is_rejected(tmp_path: Path) -> None:
@@ -68,10 +76,12 @@ def test_absolute_declaration_path_is_rejected(tmp_path: Path) -> None:
         parse_sidecar(_write_sidecar(tmp_path, text))
 
 
-def test_unknown_parity_key_error_names_the_allowed_keys(tmp_path: Path) -> None:
+def test_unknown_parity_key_warns_and_names_the_allowed_keys(tmp_path: Path, caplog) -> None:
     text = _GOOD_PARITY + 'mode = "confirmatory"\n'
-    with pytest.raises(SidecarError, match=r"allowed keys: declaration, record"):
-        parse_sidecar(_write_sidecar(tmp_path, text))
+    with caplog.at_level("WARNING"):
+        sc = parse_sidecar(_write_sidecar(tmp_path, text))
+    assert sc.parity_record == "aminx-ligandmpnn-score-v1"
+    assert "allowed keys: declaration, record" in caplog.text
 
 
 def test_anchor_budget_defaults_to_ten_seconds(tmp_path: Path) -> None:
