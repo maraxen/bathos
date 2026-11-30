@@ -2957,6 +2957,7 @@ def parity_grade_cmd(
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
     from bathos.parity.grader import ParityGradeError, ParityVerifyError, grade_parity_record
+    from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.schema import ParityValidationError
     from bathos.parity.sealed_dump import SealedDumpError
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
@@ -2973,6 +2974,7 @@ def parity_grade_cmd(
         )
     except (
         ParityDeclareError,
+        ParityLedgerError,
         ParityGradeError,
         ParityValidationError,
         ParityVerifyError,

@@ -202,9 +202,35 @@ def test_tampered_index_count_fails_the_comparison(tmp_path: Path) -> None:
     idx["pairs"][key] = idx["pairs"][key] + ["rec-ghost"]  # over-count, high-water left intact
     idx_path.write_text(json.dumps(idx), encoding="utf-8")
 
-    indexed = _indexed(store, "rec-a", "git@x:impl.git", "1")
-    assert indexed != scanned  # the check must fail on this store
-    assert indexed == scanned + 1
+    # Grading never reads the persisted pairs, so the published count stays the true one.
+    assert _indexed(store, "rec-a", "git@x:impl.git", "1") == scanned
+    # The audit check reads the file against the ledger as of its mark, and fails on it.
+    from bathos.parity.grader import _count_prior_records_on_pair
+    from bathos.parity.ledger import check_index_against_scan
+
+    bad = check_index_against_scan(store, _count_prior_records_on_pair)
+    assert not bad.ok
+    assert "ledger_index.json" in (bad.reason or "")
+
+
+def test_grading_ignores_a_persisted_pair_removed_by_hand(tmp_path: Path) -> None:
+    from bathos.parity.grader import _count_prior_records_on_pair
+    from bathos.parity.ledger import check_index_against_scan
+
+    store = tmp_path / "store"
+    _three_record_store(store)
+    scanned = _scan(store, "rec-a", "git@x:impl.git", "1")  # 1: rec-b
+    refresh_index(store, persist=True)
+    idx_path = store / "ledger_index.json"
+    idx = json.loads(idx_path.read_text(encoding="utf-8"))
+    key = next(k for k, v in idx["pairs"].items() if "rec-b" in v)
+    idx["pairs"][key] = [r for r in idx["pairs"][key] if r != "rec-b"]  # hide a retrospective record
+    idx_path.write_text(json.dumps(idx), encoding="utf-8")
+
+    assert _indexed(store, "rec-a", "git@x:impl.git", "1") == scanned == 1
+    bad = check_index_against_scan(store, _count_prior_records_on_pair)
+    assert not bad.ok
+    assert "ledger_index.json" in (bad.reason or "")
 
 
 def test_deleted_index_is_rebuilt_with_the_same_counts_and_entries(tmp_path: Path) -> None:
@@ -419,8 +445,7 @@ def test_index_check_passes_on_untampered_store_and_fails_on_tampered(tmp_path: 
 
     bad = check_index_against_scan(store, _count_prior_records_on_pair)
     assert not bad.ok
-    assert bad.first_mismatch == "rec-a"
-    assert "indexed 2 != scanned 1" in (bad.reason or "")
+    assert "ledger_index.json" in (bad.reason or "")  # the file no longer matches the ledger
 
 
 def test_index_check_refuses_when_a_version_has_no_ledger_entry(tmp_path: Path) -> None:

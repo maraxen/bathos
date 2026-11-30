@@ -372,6 +372,11 @@ def _read_index(store_root: Path | str) -> dict[str, Any] | None:
     return data
 
 
+def _normalised(pairs: Mapping[str, Any]) -> dict[str, list[str]]:
+    """Order-free form of a pairs mapping, for comparing a stored index with the ledger."""
+    return {k: sorted(v) for k, v in pairs.items()}
+
+
 def _fold_into_pairs(pairs: dict[str, list[str]], entries: Iterable[ParityLedgerEntry]) -> None:
     for e in entries:
         bucket = pairs.setdefault(e.pair_key, [])
@@ -520,6 +525,22 @@ def check_index_against_scan(
         return IndexVerdict(
             False, 0, rid, f"{len(gaps)} declaration version(s) with no ledger entry; first is {rid} {sha}"
         )
+    stored = _read_index(root)
+    if stored is not None:
+        mark = stored["high_water"]
+        mark_entry = next((e for e in entries if e.entry_id == mark), None)
+        if mark is None or (mark_entry is not None and mark_entry.entry_hash == stored.get("high_water_hash")):
+            # The file claims to be the ledger as of its mark: its pairs must be exactly that.
+            as_of: dict[str, list[str]] = {}
+            _fold_into_pairs(as_of, [e for e in entries if mark is not None and e.entry_id <= mark])
+            if _normalised(stored["pairs"]) != _normalised(as_of):
+                return IndexVerdict(
+                    False,
+                    0,
+                    None,
+                    f"{_index_path(root).name} pairs differ from the ledger as of its mark {mark}; "
+                    "the file was edited or is corrupt",
+                )
     idx = refresh_index(root, persist=True, entries=entries)
     store = ParityStore(root)
     latest = latest_per_record(entries)
@@ -549,13 +570,21 @@ def indexed_prior_count(
     key = pair_identity_key(declaration)
     if not key[0]:
         return 0
+    chain = verify_chain(store_root)
+    if not chain.ok:
+        raise ParityLedgerError(
+            f"parity ledger chain is broken at {chain.first_broken}: {chain.reason}; "
+            "refusing to count prior records from it"
+        )
     entries = read_entries(store_root)
     if ledger_coverage_gap(store_root, entries):
         return None
-    # Read-only: a stale index is recomputed in memory and never written by grading.
-    idx = refresh_index(store_root, persist=False, entries=entries)
+    # Grading folds the pairs from the ledger entries it has just verified. The persisted
+    # ledger_index.json is never read here: it is a cache, checked by check_index_against_scan.
+    pairs: dict[str, list[str]] = {}
+    _fold_into_pairs(pairs, entries)
     pk = pair_key_string(key)
-    counted = sorted({rid for rid in idx["pairs"].get(pk, []) if rid != record_id})
+    counted = sorted({rid for rid in pairs.get(pk, []) if rid != record_id})
     # The scan opens every counted record's blob; so does this path, so a corrupt blob
     # raises here too instead of being silently counted.
     store = ParityStore(store_root)
