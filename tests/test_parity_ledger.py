@@ -602,10 +602,13 @@ def test_corrupt_blob_of_a_ledgered_record_raises_in_index_and_scan_alike(tmp_pa
     ParityStore(store).blob_path(rec_b_entry.declaration_sha256).write_bytes(b"not a declaration")
 
     decl = _decl_data("git@x:impl.git", "1")
-    with pytest.raises(ParityDeclareError, match="Failed to load prior declaration blob"):
+    with pytest.raises(ParityDeclareError) as via_index:
         _prior_records_count(ParityStore(store), decl, "rec-a")
-    with pytest.raises(ParityDeclareError, match="Failed to load prior declaration blob"):
+    with pytest.raises(ParityDeclareError) as via_scan:
         _count_prior_records_on_pair(ParityStore(store), decl, "rec-a")
+    # One message, byte for byte, naming the metadata file the scan reaches first for rec-b.
+    assert str(via_index.value) == str(via_scan.value)
+    assert f"referenced by {store / 'declarations' / 'rec-b' / 'first.json'}" in str(via_index.value)
 
 
 def test_index_with_a_reused_tail_id_is_not_trusted(tmp_path: Path) -> None:

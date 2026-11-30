@@ -431,16 +431,31 @@ class PriorDeclarationBlobError(ParityLedgerError):
     """A ledgered declaration version's blob is missing, corrupt or unparsable."""
 
 
+def prior_blob_error_message(sha: str, meta_path: Path | str, exc: BaseException) -> str:
+    """The one message for an unloadable prior declaration blob, shared by the scan and the index."""
+    return f"Failed to load prior declaration blob {sha} referenced by {meta_path}: {exc}"
+
+
+def _scan_order_meta_path(store_root: Path | str, record_id: str, sha: str) -> Path:
+    """The metadata file the Ring 0 scan reaches first for this sha: ``first.json`` when it holds it."""
+    rec_dir = Path(store_root) / "declarations" / record_id
+    first = rec_dir / "first.json"
+    try:
+        if first.is_file() and json.loads(first.read_text(encoding="utf-8")).get("declaration_sha256") == sha:
+            return first
+    except (OSError, UnicodeDecodeError, ValueError, AttributeError):
+        pass
+    return rec_dir / f"{sha}.json"
+
+
 def _verify_ledgered_blob(store: ParityStore, entry: ParityLedgerEntry) -> None:
-    """Raise as the Ring 0 scan does when a counted version's blob cannot be loaded and parsed."""
+    """Raise, with the scan's message, when a counted version's blob cannot be loaded and parsed."""
     try:
         raw = store.get_bytes(entry.declaration_sha256)
         tomllib.loads(raw.decode("utf-8"))
     except (FileNotFoundError, ValueError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        raise PriorDeclarationBlobError(
-            f"Failed to load prior declaration blob {entry.declaration_sha256} "
-            f"referenced by ledger entry {entry.entry_id}: {exc}"
-        ) from exc
+        meta = _scan_order_meta_path(store.root, entry.record_id, entry.declaration_sha256)
+        raise PriorDeclarationBlobError(prior_blob_error_message(entry.declaration_sha256, meta, exc)) from exc
 
 
 def ledger_coverage_gap(
