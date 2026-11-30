@@ -82,6 +82,21 @@ PARTIAL = "partial"
 OFF = "off"
 
 #: Environment variables whose VALUES are recorded (spec §6.2 "Threads and precision env").
+#: The spec names ``TF_*``, which would also match Terraform's ``TF_CLI_ARGS*`` and ``TF_VAR_*``.
+#: The allowlist therefore names the TensorFlow thread, determinism and precision variables
+#: explicitly. Anything else under ``TF_`` is not recorded.
+_TENSORFLOW_ALLOWED = (
+    "TF_NUM_INTEROP_THREADS",
+    "TF_NUM_INTRAOP_THREADS",
+    "TF_ENABLE_ONEDNN_OPTS",
+    "TF_CPP_MIN_LOG_LEVEL",
+    "TF_DETERMINISTIC_OPS",
+    "TF_CUDNN_DETERMINISTIC",
+    "TF_FORCE_GPU_ALLOW_GROWTH",
+    "TF_ENABLE_AUTO_MIXED_PRECISION",
+    "TF_GPU_THREAD_MODE",
+    "TF_XLA_FLAGS",
+)
 _VALUE_ALLOWLIST_PATTERNS = (
     "OMP_NUM_THREADS",
     "MKL_*",
@@ -89,7 +104,7 @@ _VALUE_ALLOWLIST_PATTERNS = (
     "XLA_FLAGS",
     "XLA_PYTHON_CLIENT_*",
     "CUDA_VISIBLE_DEVICES",
-    "TF_*",
+    *_TENSORFLOW_ALLOWED,
     "CUBLAS_WORKSPACE_CONFIG",
 )
 _SECRET_NAME_RE = re.compile(
@@ -99,10 +114,57 @@ _SECRET_NAME_RE = re.compile(
 #: Values that look like credentials whatever their name (spec §6.2: "never values matching
 #: secret patterns"). Used for allowlisted env values and for plugin output.
 _SECRET_VALUE_RE = re.compile(
-    r"(?:gh[pousr]_[A-Za-z0-9]+|github_pat_\w+|sk-[A-Za-z0-9_-]{8,}|xox[abprs]-[A-Za-z0-9-]+"
-    r"|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[\w-]+\.[\w-]+\.[\w-]+"
-    r"|://[^/\s:@]+:[^/\s@]+@)"
+    r"(?:gh[pousr]_[A-Za-z0-9]+"  # GitHub tokens
+    r"|github_pat_\w+"
+    r"|glpat-[A-Za-z0-9_\-]{8,}"  # GitLab personal access tokens
+    r"|sk-[A-Za-z0-9_-]{8,}"  # OpenAI-style keys
+    r"|xox[abcdeprs]-[A-Za-z0-9-]+"  # Slack tokens (incl. xoxc-, xoxd-)
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}"  # AWS access key ids (long-term and temporary)
+    r"|aws_secret_access_key\s*[=:]\s*[A-Za-z0-9/+=]{40}"  # AWS secret key, by its name
+    r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----"  # PEM/PGP/OpenSSH private key blocks
+    r"|eyJ[\w-]+\.[\w-]+\.[\w-]+"  # JWT
+    r"|://[^/\s:@]+:[^/\s@]+@"  # scheme://user:password@host
+    r"|Bearer\s+[A-Za-z0-9._\-]{16,}"  # HTTP bearer credentials
+    # credential assignments inside a larger string (flags, query strings, URLs)
+    r"|(?i:token|password|passwd|secret|api[_-]?key|access[_-]?key)=[^\s&;'\"]{4,})"
 )
+_REDACTED = "redacted:secret_pattern"
+
+
+def _is_secret(text: str) -> bool:
+    return _SECRET_VALUE_RE.search(text) is not None
+
+
+def _string_leaves(obj: Any):
+    """Every string value in a nested dict/list structure (keys are not values)."""
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for value in obj.values():
+            yield from _string_leaves(value)
+    elif isinstance(obj, (list, tuple)):
+        for value in obj:
+            yield from _string_leaves(value)
+
+
+def _any_secret_in(leaves: list[str]) -> bool:
+    """True when a leaf matches, or when the leaves matches once concatenated with no separator
+    (so a token split across two fields is caught)."""
+    return any(_is_secret(s) for s in leaves) or _is_secret("".join(leaves))
+
+
+def _redact_tree(obj: Any) -> Any:
+    """A copy of ``obj`` in which every string that matches a secret pattern is replaced by the
+    ``redacted:secret_pattern`` status. Applied to every stored group, not only plugin output."""
+    if isinstance(obj, str):
+        return _REDACTED if _is_secret(obj) else obj
+    if isinstance(obj, dict):
+        return {k: _redact_tree(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redact_tree(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_redact_tree(v) for v in obj]
+    return obj
 _SCHEDULER_VARS = (
     "SLURM_JOB_ID",
     "SLURM_ARRAY_JOB_ID",
@@ -213,7 +275,7 @@ def _env_group(environ: Mapping[str, str]) -> dict[str, Any]:
             continue
         if _SECRET_NAME_RE.search(name):
             redacted[name] = "failed:secret_name"
-        elif _SECRET_VALUE_RE.search(environ[name]):
+        elif _is_secret(environ[name]):
             redacted[name] = "failed:secret_pattern"
         else:
             values[name] = environ[name]
@@ -462,14 +524,19 @@ def _screen_plugins(plugins: Mapping[str, Any]) -> dict[str, Any]:
             screened[name] = {"status": "failed:plugin_bad_shape"}
             continue
         if result["status"] != "captured":
-            screened[name] = dict(result)
+            # Store the status only: whatever else the plugin put in the object is not kept.
+            screened[name] = {"status": result["status"]}
             continue
         fields = result.get("fields")
         if not isinstance(fields, dict):
             screened[name] = {"status": "failed:plugin_bad_shape"}
             continue
         text = json.dumps(fields, sort_keys=True, default=str)
-        if _SECRET_VALUE_RE.search(text):
+        # The leaves are the field VALUES. Status words are not part of the payload, and would
+        # otherwise sit between two fragments of a split token.
+        values = [entry.get("value") for entry in fields.values() if isinstance(entry, dict)]
+        if _any_secret_in(list(_string_leaves(values))) or _is_secret(text):
+            # One plugin fails; the value is not stored anywhere.
             screened[name] = {"status": "failed:secret_pattern"}
             continue
         screened[name] = {"status": "captured", "fields": fields}
@@ -744,6 +811,9 @@ def capture_env(
             "env": _env_group(env),
             "plugins": plugins_group,
         }
+        # Every stored string is scanned, not only plugin output and allowlisted values: paths
+        # (import_path, executable, venv), launcher and foreign-runtime fields, git and host text.
+        parts = _redact_tree(parts)
         plan = _plan_store(cwd, env)
         blob, blob_bytes, digest = _build(parts, plan.status)
         storage, storage_status = "inline", plan.status
