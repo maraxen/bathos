@@ -101,7 +101,8 @@ def test_secret_in_defining_path_is_not_stored(tmp_path: Path) -> None:
     with compared_call(side="ours", frameworks=["none"]) as cc:
         assert cc.call(mod.worker, 1) == 2
     (rec,) = cc.records
-    assert rec["entry"]["file"] == "failed:secret_in_path"
+    assert rec["entry"]["file"] == "redacted:secret_pattern"
+    assert rec["outcome"] == "returned"  # the record is kept; only the path is redacted
     assert secret_name not in repr(rec)
     assert rec["entry"]["file_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -192,3 +193,53 @@ def test_digest_is_order_independent_for_mappings_and_exact_for_floats() -> None
     assert digest_value(0.0) != digest_value(-0.0)
     assert digest_value(float("nan")) == digest_value(float("nan"))
     assert digest_value(True) != digest_value(1)
+
+
+def test_generator_result_is_recorded_as_deferred_and_still_returned() -> None:
+    def gen():
+        yield 1
+
+    with compared_call(side="ours", frameworks=["none"]) as cc:
+        out = cc.call(lambda: gen())
+    assert list(out) == [1]
+    (rec,) = cc.records
+    assert rec["outcome"] == "deferred"
+    assert rec["output_sha256"] is None
+
+
+def test_big_endian_array_digests_like_its_little_endian_values() -> None:
+    values = np.arange(5, dtype="<f8")
+    big = values.astype(">f8")
+    assert digest_value(big) == digest_value(values)
+
+
+def test_non_host_array_is_refused_not_copied() -> None:
+    class DeviceLike:
+        """Has dtype and shape and tobytes, but no host buffer: stands in for a device array."""
+
+        dtype = np.dtype("<f4")
+        shape = (2,)
+
+        def tobytes(self, *_args, **_kwargs):  # pragma: no cover - must not be reached
+            raise AssertionError("a device array must not be copied to the host")
+
+    with compared_call(side="ours", frameworks=["none"]) as cc:
+        cc.call(lambda: DeviceLike())
+    (rec,) = cc.records
+    assert rec["output_sha256"] == "failed:not_host_array"
+
+
+def test_non_contiguous_host_array_is_digested_once() -> None:
+    base = np.arange(12, dtype="<f8").reshape(3, 4)
+    view = base[:, ::2]
+    assert digest_value(view) == digest_value(np.ascontiguousarray(view))
+
+
+def test_entry_path_under_home_collapses_to_tilde(monkeypatch: pytest.MonkeyPatch) -> None:
+    home = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("HOME", str(home))
+    with compared_call(side="ours", frameworks=["none"]) as cc:
+        cc.call(_double, 1)
+    path = cc.records[0]["entry"]["file"]
+    assert path.startswith("~/"), path
+    assert str(home) not in path

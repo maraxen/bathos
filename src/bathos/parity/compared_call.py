@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from bathos.parity.npy_stdlib import canonical_array_digest, coerce_to_raw_array
+from bathos.parity.pathdisplay import path_for_record
 
 logger = logging.getLogger(__name__)
 
@@ -89,9 +90,45 @@ def digest_value(value: Any) -> str:
     elif isinstance(value, (list, tuple)):
         tag = ["seq", [digest_value(v) for v in value]]
     else:
-        raw = coerce_to_raw_array(value)
-        tag = ["array", canonical_array_digest(raw.dtype, raw.shape, raw.data)]
+        tag = ["array", _array_digest(value)]
     return hashlib.sha256(_canonical_bytes(tag)).hexdigest()
+
+
+#: Message of the TypeError raised for an array that is not a host buffer. ``_safe`` maps it to
+#: ``failed:not_host_array``. A builtin type is used so the error-registration test has nothing to add.
+NOT_HOST = "not_host_array"
+
+
+def _array_digest(value: Any) -> str:
+    """The cell-evidence array digest, computed over the host buffer without copying it.
+
+    A device array is refused (``NOT_HOST``), never moved to the host. A big-endian array takes the
+    copying path, because the canonical bytes are little-endian. A non-contiguous host array is copied
+    once, through ``tobytes``.
+    """
+    dtype = getattr(value, "dtype", None)
+    shape = getattr(value, "shape", None)
+    if dtype is None or shape is None:
+        raise TypeError(f"unsupported type {type(value).__qualname__}")
+    dtype_str = str(getattr(dtype, "str", None) or dtype)
+    device = getattr(value, "device", None)
+    if device is not None and str(device) != "cpu":
+        raise TypeError(NOT_HOST)
+    if dtype_str.startswith(">"):
+        raw = coerce_to_raw_array(value)
+        return canonical_array_digest(raw.dtype, raw.shape, raw.data)
+    try:
+        view = memoryview(value)
+    except TypeError as exc:
+        raise TypeError(NOT_HOST) from exc
+    if not view.c_contiguous:
+        view = memoryview(value.tobytes(order="C"))
+    return canonical_array_digest(dtype_str, [int(d) for d in shape], view.cast("B"))
+
+
+def _is_deferred(result: Any) -> bool:
+    """A generator or coroutine: its work happens later, so there is no output to digest yet."""
+    return inspect.isgenerator(result) or inspect.isasyncgen(result) or inspect.isawaitable(result)
 
 
 def _safe(fn: Callable[[], Any]) -> Any:
@@ -99,6 +136,8 @@ def _safe(fn: Callable[[], Any]) -> Any:
     try:
         return fn()
     except Exception as exc:  # noqa: BLE001 - recording never fails the wrapped call
+        if isinstance(exc, TypeError) and str(exc) == NOT_HOST:
+            return f"failed:{NOT_HOST}"
         return f"failed:{type(exc).__name__}"
 
 
@@ -208,26 +247,36 @@ def _runtime_complete(snapshot: Mapping[str, Any]) -> bool:
 
 
 def _entry_identity(entry: Any) -> dict[str, Any]:
-    """Qualified name, defining file (scanned) and its content hash. Never raises."""
+    """Qualified name, stored defining path and its content hash. Never raises.
+
+    The whole body is guarded, so nothing can raise before the wrapped call.
+    """
     try:
-        module = getattr(entry, "__module__", None) or "<unknown>"
-        qualname = getattr(entry, "__qualname__", None) or type(entry).__qualname__
-        name = _scrub(f"{module}.{qualname}", "entry_name")
-    except Exception as exc:  # noqa: BLE001
-        name = f"failed:{type(exc).__name__}"
-    try:
-        source = inspect.getsourcefile(entry) or inspect.getfile(entry)
-    except (TypeError, OSError):
-        return {"qualname": name, "file": "failed:no_source_file", "file_sha256": "failed:no_source_file"}
-    path = _scrub(str(source), "path")
-    return {"qualname": name, "file": path, "file_sha256": _safe(lambda: _hash_file(Path(source)))}
+        try:
+            module = getattr(entry, "__module__", None) or "<unknown>"
+            qualname = getattr(entry, "__qualname__", None) or type(entry).__qualname__
+            name = _scrub(f"{module}.{qualname}", "entry_name")
+        except Exception as exc:  # noqa: BLE001
+            name = f"failed:{type(exc).__name__}"
+        try:
+            source = inspect.getsourcefile(entry) or inspect.getfile(entry)
+        except (TypeError, OSError):
+            return {"qualname": name, "file": "failed:no_source_file", "file_sha256": "failed:no_source_file"}
+        path = path_for_record(str(source))
+        return {"qualname": name, "file": path, "file_sha256": _safe(lambda: _hash_file(Path(source)))}
+    except Exception as exc:  # noqa: BLE001 - recording never fails the wrapped call
+        return {"qualname": f"failed:{type(exc).__name__}", "file": "failed:identity", "file_sha256": "failed:identity"}
 
 
 def _hash_file(path: Path) -> str:
-    size = path.stat().st_size
-    if size > MAX_HASHED_FILE_BYTES:
+    """Streamed sha256 of a defining file, with the size cap checked first."""
+    if path.stat().st_size > MAX_HASHED_FILE_BYTES:
         return "failed:file_too_large"
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 class CompareCallSession:
@@ -266,7 +315,11 @@ class CompareCallSession:
         except BaseException as exc:
             self._append(base, outcome="raised", output_sha256=None, exc=exc)
             raise
-        self._append(base, outcome="returned", output_sha256=_safe(lambda: digest_value(result)))
+        if _is_deferred(result):
+            # A generator or coroutine has no output yet. Documented: outcome "deferred", no digest.
+            self._append(base, outcome="deferred", output_sha256=None)
+        else:
+            self._append(base, outcome="returned", output_sha256=_safe(lambda: digest_value(result)))
         return result
 
     def _append(
