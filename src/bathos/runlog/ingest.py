@@ -104,7 +104,7 @@ from bathos.runlog.fold_observations import (
     fold_appraisal,
     fold_observation,
 )
-from bathos.runlog.fold_output_copies import OUTPUT_COPY_KINDS, fold_output_copy
+from bathos.runlog.fold_output_copies import OUTPUT_COPY_KINDS, copy_id_for, fold_output_copy
 from bathos.runlog.fold_runs import fold_run
 from bathos.runlog.index import (
     ACKNOWLEDGMENT_LEDGER_COLUMNS,
@@ -123,7 +123,13 @@ from bathos.runlog.index import (
     index_db_path,
     init_index_schema,
 )
-from bathos.runlog.mode import RunLogError, is_log_mode, lock_holders
+from bathos.runlog.mode import (
+    LogModeRefusedError,
+    RunLogError,
+    cutover_marker_path,
+    is_log_mode,
+    lock_holders,
+)
 from bathos.runlog.project_id import list_registered_roots
 
 logger = logging.getLogger(__name__)
@@ -197,6 +203,16 @@ class IngestWalRemainsError(RunLogError):
     is refused (the staged tmp file and its wal are deleted) rather than
     ever replacing the real `index.db` with a copy that might not have
     flushed cleanly."""
+
+
+class IndexRebuildDataLossError(RunLogError):
+    """#3372: an index.db rebuild/swap would drop runs, events, or projects
+    present in the existing index.db and is refused fail-closed."""
+
+
+class IndexRebuildScopeError(RunLogError):
+    """#3372: index.db rebuild was invoked outside full-catalog rebuild scope
+    (e.g. on a SLURM node, with BTH_NO_INGEST=1, or outside log mode)."""
 
 
 def ingest_lock_path(catalog_dir: Path | None = None) -> Path:
@@ -324,6 +340,21 @@ def _marker_staging_roots(catalog_dir: Path) -> list[tuple[str, str, Path]]:
     return staging_roots_for_attempt(str(attempt))
 
 
+def _all_staging_roots() -> list[tuple[str, str, Path]]:
+    """Every `(root_kind="staging", root_id, log_dir)` across all attempt
+    directories under `~/.bth/log/import-staging/`. Used in log mode so an
+    `index.db` rebuild never silently drops cross-project staged segments
+    from attempts outside `cutover.json`."""
+    staging_base = Path.home() / ".bth" / "log" / "import-staging"
+    if not staging_base.is_dir():
+        return []
+    roots: list[tuple[str, str, Path]] = []
+    for attempt_dir in sorted(staging_base.iterdir()):
+        if attempt_dir.is_dir():
+            roots.extend(staging_roots_for_attempt(attempt_dir.name, staging_root=attempt_dir))
+    return roots
+
+
 def remote_root_id(main_root: Path, remote: str) -> str:
     """`root_id` for the `remote-log`/`remote-fallback`/`remote-mirror` root
     kinds (spec: "root id ... (main_root, remote)"), packed into a single
@@ -409,9 +440,15 @@ def discover_roots(catalog_dir: Path | None = None) -> list[tuple[str, str, Path
 
     global_imported_dir = Path.home() / ".bth" / "log" / "imported"
     if global_imported_dir.is_dir():
+        if any(global_imported_dir.glob("*.jsonl")) or any(
+            global_imported_dir.glob("*.receipt.json")
+        ):
+            roots.append(("imported", "_unaffiliated::_root", global_imported_dir))
         for slug_entry in sorted(global_imported_dir.iterdir()):
             if not slug_entry.is_dir():
                 continue
+            if any(slug_entry.glob("*.jsonl")) or any(slug_entry.glob("*.receipt.json")):
+                roots.append(("imported", f"_unaffiliated::{slug_entry.name}", slug_entry))
             for host_entry in sorted(slug_entry.iterdir()):
                 if host_entry.is_dir():
                     roots.append(
@@ -422,7 +459,20 @@ def discover_roots(catalog_dir: Path | None = None) -> list[tuple[str, str, Path
                         )
                     )
 
-    roots.extend(_marker_staging_roots(catalog_dir or default_catalog_dir()))
+    cd = catalog_dir or default_catalog_dir()
+    seen_staging: set[tuple[str, str]] = set()
+    for root in _marker_staging_roots(cd):
+        seen_staging.add((root[0], root[1]))
+        roots.append(root)
+    log_mode_active = cutover_marker_path(cd).exists()
+    if not log_mode_active:
+        with contextlib.suppress(LogModeRefusedError):
+            log_mode_active = is_log_mode(cd)
+    if log_mode_active:
+        for root in _all_staging_roots():
+            if (root[0], root[1]) not in seen_staging:
+                seen_staging.add((root[0], root[1]))
+                roots.append(root)
 
     return roots
 
@@ -1238,6 +1288,31 @@ def _refold_submit(
     _insert_row(con, "submits", SUBMITS_COLUMNS, folded)
 
 
+def _output_copy_entity_key(ev: dict) -> tuple[str, str] | None:
+    """Extract `(run_id, copy_id)` for any `output_copy.*` event.
+
+    Standard envelopes carry `entity = [run_id, copy_id]`; if `entity` is
+    incomplete, fall back to `data.run_id` / `data.copy_id` (or `copy_id_for`)
+    so no stored `output_copy.recorded` event can silently skip folding.
+    """
+    entity = ev.get("entity") or []
+    if len(entity) >= 2 and entity[0] and entity[1]:
+        return (str(entity[0]), str(entity[1]))
+    data = ev.get("data") or {}
+    run_id = (entity[0] if entity else None) or data.get("run_id")
+    copy_id = data.get("copy_id")
+    if not copy_id and run_id and data.get("host") and data.get("path"):
+        copy_id = copy_id_for(
+            str(run_id),
+            str(data.get("host")),
+            data.get("profile"),
+            str(data.get("path")),
+        )
+    if run_id and copy_id:
+        return (str(run_id), str(copy_id))
+    return None
+
+
 def _refold_output_copy(
     con: duckdb.DuckDBPyConnection,
     run_id: str,
@@ -1245,7 +1320,14 @@ def _refold_output_copy(
     lookup: _FoldLookup | None = None,
 ) -> None:
     """Refold one ``[run_id, copy_id]``: the live row and the renamed-aside rows its ``superseded`` events name."""
-    events = _resolve_lookup(con, lookup).events_for_entity_key([run_id, copy_id])
+    lk = _resolve_lookup(con, lookup)
+    events = lk.events_for_entity_key([run_id, copy_id])
+    if not events:
+        events = [
+            ev
+            for ev in lk.by_kinds(OUTPUT_COPY_KINDS)
+            if _output_copy_entity_key(ev) == (run_id, copy_id)
+        ]
     con.execute(
         "DELETE FROM output_copies WHERE run_id = ? AND (copy_id = ? OR renamed_from = ?)",
         [run_id, copy_id, copy_id],
@@ -1403,14 +1485,67 @@ def ingest_after_write(
     return report
 
 
+def _index_stats(db_path: Path) -> tuple[int, int, set[str]]:
+    """Read `(run_count, event_count, project_names)` from an `index.db` file."""
+    con = duckdb.connect(str(db_path), read_only=True)
+    try:
+        try:
+            row = con.execute("SELECT COUNT(*) FROM runs").fetchone()
+            run_count = int(row[0]) if row is not None else 0
+        except duckdb.CatalogException:
+            run_count = 0
+        try:
+            row = con.execute("SELECT COUNT(*) FROM events").fetchone()
+            event_count = int(row[0]) if row is not None else 0
+        except duckdb.CatalogException:
+            event_count = 0
+        projects: set[str] = set()
+        with contextlib.suppress(duckdb.CatalogException):
+            for r in con.execute(
+                "SELECT DISTINCT project_slug FROM runs "
+                "WHERE project_slug IS NOT NULL AND project_slug != ''"
+            ).fetchall():
+                projects.add(str(r[0]))
+        with contextlib.suppress(duckdb.CatalogException):
+            for r in con.execute(
+                "SELECT DISTINCT project FROM events WHERE project IS NOT NULL AND project != ''"
+            ).fetchall():
+                projects.add(str(r[0]))
+        return run_count, event_count, projects
+    finally:
+        con.close()
+
+
+def _backup_index_db(db_path: Path) -> None:
+    """Create a timestamped backup of `index.db` before a full rebuild swap (keep max 3)."""
+    if not db_path.exists():
+        return
+    try:
+        timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+        backup_path = db_path.parent / f"index.db.bak-{timestamp}"
+        shutil.copy2(db_path, backup_path)
+        bak_files = sorted(
+            db_path.parent.glob("index.db.bak-*"),
+            key=lambda p: p.stat().st_mtime,
+        )
+        for old_backup in bak_files[:-3]:
+            old_backup.unlink()
+    except Exception as exc:
+        logger.warning("Failed to backup index.db before rebuild swap: %s", exc)
+
+
 def _ingest_locked(
     cd: Path, *, extra_roots: list[tuple[str, str, Path]] | None = None
 ) -> IngestReport:
     cd.mkdir(parents=True, exist_ok=True)
     real_path = index_db_path(cd)
     tmp_path = cd / f"index.db.{uuid.uuid4().hex[:12]}.tmp"
-    if real_path.exists():
+    had_existing = real_path.exists()
+    old_stats: tuple[int, int, set[str]] | None = None
+    if had_existing:
         shutil.copy2(real_path, tmp_path)
+        with contextlib.suppress(duckdb.Error):
+            old_stats = _index_stats(tmp_path)
 
     try:
         roots = discover_roots(cd)
@@ -1418,6 +1553,16 @@ def _ingest_locked(
             roots = [*roots, *extra_roots]
 
         report = fold_roots_into(tmp_path, roots)
+
+        if had_existing and old_stats is not None:
+            new_runs, new_events, _new_projects = _index_stats(tmp_path)
+            old_runs, old_events, _old_projects = old_stats
+            if new_runs < old_runs or new_events < old_events:
+                raise IndexRebuildDataLossError(
+                    f"Refusing index.db swap for {real_path}: staged index has "
+                    f"{new_runs} run(s) and {new_events} event(s), fewer than "
+                    f"existing index.db ({old_runs} run(s), {old_events} event(s))."
+                )
 
         _check_no_wal(tmp_path)
         os.replace(tmp_path, real_path)
@@ -1430,6 +1575,79 @@ def _ingest_locked(
         raise
 
     return report
+
+
+def rebuild_index(
+    catalog_dir: Path | None = None,
+    *,
+    allow_data_loss: bool = False,
+    require_log_mode: bool = True,
+    lock_timeout_s: float | None = None,
+) -> IngestReport:
+    """Rebuild `index.db` from all discovered log segments with fail-closed count verification.
+
+    Refuses if running on a SLURM node (`SLURM_JOB_ID`), under `BTH_NO_INGEST=1`,
+    outside log mode (when `require_log_mode=True`), or if the rebuilt index would
+    drop runs, events, or projects present in an existing `index.db` (unless
+    `allow_data_loss=True`).
+    """
+    if os.environ.get("SLURM_JOB_ID") or os.environ.get("BTH_NO_INGEST") == "1":
+        raise IndexRebuildScopeError(
+            "Refusing index.db rebuild on a SLURM node or with BTH_NO_INGEST=1: "
+            "not in full-catalog rebuild scope."
+        )
+    cd = catalog_dir or default_catalog_dir()
+    if require_log_mode and not is_log_mode(cd):
+        raise IndexRebuildScopeError("index.db rebuild is only supported in log mode.")
+
+    with ingest_lock(cd, timeout_s=lock_timeout_s):
+        if require_log_mode and not is_log_mode(cd):
+            raise IndexRebuildScopeError("index.db rebuild is only supported in log mode.")
+        cd.mkdir(parents=True, exist_ok=True)
+        real_path = index_db_path(cd)
+        had_existing = real_path.exists()
+        old_stats: tuple[int, int, set[str]] | None = None
+        if had_existing:
+            try:
+                old_stats = _index_stats(real_path)
+            except duckdb.Error as exc:
+                if not allow_data_loss:
+                    raise IndexRebuildDataLossError(
+                        f"Existing {real_path} could not be read for count verification "
+                        f"({exc}); refusing rebuild without allow_data_loss=True."
+                    ) from exc
+
+        tmp_path = cd / f"index.db.{uuid.uuid4().hex[:12]}.tmp"
+        try:
+            roots = discover_roots(cd)
+            report = fold_roots_into(tmp_path, roots)
+
+            if had_existing and old_stats is not None and not allow_data_loss:
+                old_runs, old_events, old_projects = old_stats
+                new_runs, new_events, new_projects = _index_stats(tmp_path)
+                missing_projects = sorted(old_projects - new_projects)
+                if new_runs < old_runs or new_events < old_events or missing_projects:
+                    raise IndexRebuildDataLossError(
+                        f"Refusing index.db rebuild for {real_path}: rebuilt index has "
+                        f"{new_runs} run(s) and {new_events} event(s) "
+                        f"(projects={sorted(new_projects)}), which would drop data from "
+                        f"existing index.db ({old_runs} run(s), {old_events} event(s), "
+                        f"missing_projects={missing_projects}). Verify all project roots in "
+                        "~/.bth/projects.toml and import-staging/imported segments are "
+                        "discoverable, or pass allow_data_loss=True (--allow-data-loss) "
+                        "to override."
+                    )
+
+            _check_no_wal(tmp_path)
+            if had_existing:
+                _backup_index_db(real_path)
+            os.replace(tmp_path, real_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            Path(f"{tmp_path}.wal").unlink(missing_ok=True)
+            raise
+
+        return report
 
 
 def _receipt_row_tuple(receipt: dict) -> tuple:
@@ -1602,8 +1820,10 @@ def fold_roots_into(db_path: Path, roots: list[tuple[str, str, Path]]) -> Ingest
                         affected_submit_ids.add(entity[0])
                     elif kind in _SUPERSESSION_KINDS and len(entity) == 1:
                         affected_supersession_ids.add(entity[0])
-                    elif kind in _OUTPUT_COPY_KINDS and len(entity) == 2:
-                        affected_output_copy_keys.add((entity[0], entity[1]))
+                    elif kind in _OUTPUT_COPY_KINDS:
+                        oc_key = _output_copy_entity_key(obj)
+                        if oc_key is not None:
+                            affected_output_copy_keys.add(oc_key)
                     elif kind in _CHARTER_KINDS and len(entity) == 1:
                         affected_charter_projects.add(entity[0])
                     elif kind in _BEARINGS_KINDS and len(entity) == 2:
@@ -1619,6 +1839,20 @@ def fold_roots_into(db_path: Path, roots: list[tuple[str, str, Path]]) -> Ingest
         # Every event is now in `events`; the refold section below only ever
         # writes derived tables, so one lookup cache is valid for all of it.
         _bulk_insert_events(con, pending_event_rows)
+        # Ensure any stored output_copy.recorded event missing from output_copies
+        # (e.g. from an earlier index.db or skipped fold) is folded into output_copies.
+        present_oc = set(con.execute("SELECT run_id, copy_id FROM output_copies").fetchall())
+        for raw_ent, raw_data in con.execute(
+            "SELECT entity, data FROM events WHERE kind = 'output_copy.recorded'"
+        ).fetchall():
+            try:
+                ent = json.loads(raw_ent) if isinstance(raw_ent, str) else (raw_ent or [])
+                dat = json.loads(raw_data) if isinstance(raw_data, str) else (raw_data or {})
+            except (ValueError, TypeError):
+                continue
+            oc_key = _output_copy_entity_key({"entity": ent, "data": dat})
+            if oc_key is not None and oc_key not in present_oc:
+                affected_output_copy_keys.add(oc_key)
         lookup = _FoldLookup(con)
         known_cids = lookup.known_campaign_ids()
         for cid in candidate_run_cids:
@@ -1874,6 +2108,95 @@ def reconcile_index_campaign_runs(
             raise
 
 
+def refold_output_copies_in_con(con: duckdb.DuckDBPyConnection) -> dict[str, int]:
+    """Detect and refold any `output_copy.*` events whose rows are missing or differ in `output_copies`."""
+    events = _fetch_events_by_kinds(con, OUTPUT_COPY_KINDS)
+    cols = ", ".join(OUTPUT_COPIES_COLUMNS)
+    actual: dict[str, dict] = {
+        r[0]: dict(zip(OUTPUT_COPIES_COLUMNS, r, strict=True))
+        for r in con.execute(f"SELECT {cols} FROM output_copies").fetchall()  # noqa: S608
+    }
+
+    by_entity: dict[tuple[str, str], list[dict]] = {}
+    for ev in events:
+        key = _output_copy_entity_key(ev)
+        if key is not None:
+            by_entity.setdefault(key, []).append(ev)
+
+    expected_by_entity: dict[tuple[str, str], list[dict]] = {}
+    expected_rows: dict[str, dict] = {}
+    for key, evs in by_entity.items():
+        folded_rows = fold_output_copy(evs)
+        expected_by_entity[key] = folded_rows
+        for row in folded_rows:
+            expected_rows[row["copy_id"]] = row
+
+    refolded_entities = 0
+    rows_written = 0
+    lk = _FoldLookup(con)
+    for (run_id, copy_id), folded_rows in expected_by_entity.items():
+        needs_refold = False
+        for want in folded_rows:
+            got = actual.get(want["copy_id"])
+            if got is None or any(want.get(c) != got.get(c) for c in OUTPUT_COPIES_COLUMNS):
+                needs_refold = True
+                break
+        if needs_refold:
+            _refold_output_copy(con, run_id, copy_id, lookup=lk)
+            refolded_entities += 1
+            rows_written += len(folded_rows)
+
+    orphan_ids = sorted(set(actual) - set(expected_rows))
+    deleted_orphans = 0
+    for cid in orphan_ids:
+        con.execute("DELETE FROM output_copies WHERE copy_id = ?", [cid])
+        deleted_orphans += 1
+
+    return {
+        "refolded_entities": refolded_entities,
+        "rows_written": rows_written,
+        "deleted_orphans": deleted_orphans,
+    }
+
+
+def refold_index_output_copies(
+    catalog_dir: Path | None = None, *, lock_timeout_s: float | None = 60.0
+) -> dict[str, int]:
+    """Safely refold missing or drifted `output_copies` rows in `index.db` via generation swap."""
+    cd = catalog_dir or default_catalog_dir()
+    real_path = index_db_path(cd)
+    if not real_path.exists():
+        return {"refolded_entities": 0, "rows_written": 0, "deleted_orphans": 0}
+    with ingest_lock(cd, timeout_s=lock_timeout_s):
+        tmp_path = cd / f"index.db.{uuid.uuid4().hex[:12]}.tmp"
+        shutil.copy2(real_path, tmp_path)
+        try:
+            con = duckdb.connect(str(tmp_path))
+            in_txn = False
+            try:
+                init_index_schema(con)
+                con.execute("BEGIN")
+                in_txn = True
+                counts = refold_output_copies_in_con(con)
+                con.execute("COMMIT")
+                in_txn = False
+                con.execute("CHECKPOINT")
+            except BaseException:
+                if in_txn:
+                    with contextlib.suppress(duckdb.Error):
+                        con.execute("ROLLBACK")
+                raise
+            finally:
+                con.close()
+            _check_no_wal(tmp_path)
+            os.replace(tmp_path, real_path)
+            return counts
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            Path(f"{tmp_path}.wal").unlink(missing_ok=True)
+            raise
+
+
 def delete_staging_watermarks(catalog_dir: Path, attempt: str) -> None:
     """Delete the `staging` root kind's `ingest_watermarks` rows for one
     migration attempt from the real `index.db` (Migration step 4(e): "delete
@@ -1896,6 +2219,8 @@ def delete_staging_watermarks(catalog_dir: Path, attempt: str) -> None:
 
 
 __all__ = [
+    "IndexRebuildDataLossError",
+    "IndexRebuildScopeError",
     "IngestReport",
     "IngestWalRemainsError",
     "delete_staging_watermarks",
@@ -1904,8 +2229,11 @@ __all__ = [
     "ingest_lock",
     "ingest_lock_path",
     "read_folded_tables",
+    "rebuild_index",
     "reconcile_campaign_runs",
     "reconcile_index_campaign_runs",
+    "refold_index_output_copies",
+    "refold_output_copies_in_con",
     "remote_root_id",
     "run_ingest",
     "staging_roots_for_attempt",

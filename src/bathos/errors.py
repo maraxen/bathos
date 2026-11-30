@@ -201,6 +201,10 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     CLOSING_APPROVAL_FAILED = "closing_approval_failed"
     CLOSING_DRY_RUN_FAILED = "closing_dry_run_failed"
 
+    # Runlog index.db rebuild safety (#3372).
+    INDEX_REBUILD_DATA_LOSS = "index_rebuild_data_loss"
+    INDEX_REBUILD_SCOPE_REFUSED = "index_rebuild_scope_refused"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -342,6 +346,8 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.CLOSING_OUTPUTS_INVALID: "One or more matched runs failed outputs-hash integrity (missing reference hashes, drifted files, or missing files); inspect `bth outputs hash <run_id>` and re-run.",
     BathosErrorCode.CLOSING_APPROVAL_FAILED: "Campaign approval check failed for a closing group; verify campaign approval bindings, hashes, and TTL before closing.",
     BathosErrorCode.CLOSING_DRY_RUN_FAILED: "The 1-unit closing dry-run failed execution or post-run closing verification; fix the smoke script, sidecar, or outputs before launching a full sweep.",
+    BathosErrorCode.INDEX_REBUILD_DATA_LOSS: "Rebuilding index.db would drop existing runs, events, or projects. Verify all project roots in ~/.bth/projects.toml and import-staging/imported segments are discoverable, or pass --allow-data-loss after backing up index.db.",
+    BathosErrorCode.INDEX_REBUILD_SCOPE_REFUSED: "Run index.db rebuild on the local catalog host outside SLURM (with BTH_NO_INGEST unset) where all registered project roots are discoverable.",
 }
 
 
@@ -601,6 +607,9 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "ClosingOutputsError": BathosErrorCode.CLOSING_OUTPUTS_INVALID,
     "ClosingApprovalError": BathosErrorCode.CLOSING_APPROVAL_FAILED,
     "ClosingDryRunError": BathosErrorCode.CLOSING_DRY_RUN_FAILED,
+    # Runlog index.db rebuild safety (#3372).
+    "IndexRebuildDataLossError": BathosErrorCode.INDEX_REBUILD_DATA_LOSS,
+    "IndexRebuildScopeError": BathosErrorCode.INDEX_REBUILD_SCOPE_REFUSED,
 }
 
 

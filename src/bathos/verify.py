@@ -764,7 +764,7 @@ def _output_copy_findings(catalog_dir: Path) -> list[dict]:
     fold and the table drifted apart."""
     from bathos.index import OUTPUT_COPIES_COLUMNS, connect_read
     from bathos.runlog.fold_output_copies import OUTPUT_COPY_KINDS, fold_output_copy
-    from bathos.runlog.ingest import _fetch_events_by_kinds
+    from bathos.runlog.ingest import _fetch_events_by_kinds, _output_copy_entity_key
 
     con = connect_read(catalog_dir)
     try:
@@ -777,9 +777,11 @@ def _output_copy_findings(catalog_dir: Path) -> list[dict]:
     finally:
         con.close()
 
-    by_entity: dict[tuple[str, ...], list[dict]] = {}
+    by_entity: dict[tuple[str, str], list[dict]] = {}
     for ev in events:
-        by_entity.setdefault(tuple(ev.get("entity") or []), []).append(ev)
+        key = _output_copy_entity_key(ev)
+        if key is not None:
+            by_entity.setdefault(key, []).append(ev)
     expected: dict[str, dict] = {}
     for evs in by_entity.values():
         for row in fold_output_copy(evs):

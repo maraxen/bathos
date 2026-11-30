@@ -52,7 +52,16 @@ from .fold_edges import fold_edge
 from .fold_ledgers import fold_archived_item, fold_blast_radius, fold_submit, fold_trust_ledger
 from .fold_runs import fold_run
 from .index import connect_read, index_db_path
-from .ingest import IngestReport, IngestWalRemainsError, discover_roots, run_ingest
+from .ingest import (
+    IndexRebuildDataLossError,
+    IndexRebuildScopeError,
+    IngestReport,
+    IngestWalRemainsError,
+    discover_roots,
+    rebuild_index,
+    refold_index_output_copies,
+    run_ingest,
+)
 from .mode import (
     LogModeRefusedError,
     RunLogError,
@@ -95,6 +104,8 @@ from .writer import (
 __all__ = [
     "AppendOutcome",
     "AssignResult",
+    "IndexRebuildDataLossError",
+    "IndexRebuildScopeError",
     "IngestReport",
     "IngestWalRemainsError",
     "LogModeRefusedError",
@@ -137,6 +148,8 @@ __all__ = [
     "mirror_dir_for",
     "prune_vanished_roots",
     "read_project_id",
+    "rebuild_index",
+    "refold_index_output_copies",
     "register_main_root",
     "require_log_ignored",
     "require_project_id",

@@ -910,21 +910,39 @@ def _ingest_stepback_fragments(con: duckdb.DuckDBPyConnection, catalog_dir: Path
     return ingest_stepback_fragments(con, catalog_dir)
 
 
-def _compact_log_mode(catalog_dir: Path, force_rebuild: bool, start_time: float) -> CompactResult:
+def _compact_log_mode(
+    catalog_dir: Path,
+    force_rebuild: bool,
+    start_time: float,
+    *,
+    rebuild_index: bool = False,
+    allow_data_loss: bool = False,
+    lock_timeout_s: float | None = 30.0,
+) -> CompactResult:
     """`bth compact` after cutover: fold new log events into `index.db`.
 
     The legacy cool->warm path must not run here: it would create an empty
     `bathos.db` beside the frozen one and make rollback ambiguous.
     """
+    from bathos.runlog.ingest import rebuild_index as _rebuild_index
     from bathos.runlog.ingest import run_ingest
 
-    if force_rebuild:
+    if force_rebuild and not rebuild_index:
         raise ValueError(
-            "force_rebuild is not supported in log mode: index.db is derived data. "
-            f"Delete {catalog_dir / 'index.db'} and run `bth compact` to rebuild it "
-            "from the logs."
+            "force_rebuild is not supported in log mode (bathos.db is frozen). "
+            "Do NOT delete index.db directly: deleting it loses cross-project, "
+            "imported, and import-staging segments if they are not all in current "
+            "discovery scope. Use `bth compact --rebuild-index` (which verifies "
+            "run/event counts against the existing index.db before swapping)."
         )
-    report = run_ingest(catalog_dir)
+    if rebuild_index:
+        report = _rebuild_index(
+            catalog_dir,
+            allow_data_loss=allow_data_loss,
+            lock_timeout_s=lock_timeout_s,
+        )
+    else:
+        report = run_ingest(catalog_dir)
     return CompactResult(
         ingested=report.new_events,
         skipped=report.skipped_existing,
@@ -985,6 +1003,8 @@ def compact(
     catalog_dir: Path,
     force_rebuild: bool = False,
     *,
+    rebuild_index: bool = False,
+    allow_data_loss: bool = False,
     lock_timeout_s: float | None = 30.0,
 ) -> CompactResult:
     """Ingest all cool fragments into bathos.db DuckDB database.
@@ -997,6 +1017,8 @@ def compact(
     Args:
         catalog_dir: Path to catalog root (contains runs/ and bathos.db target)
         force_rebuild: If True, remove existing bathos.db before compacting (for recovery from corruption)
+        rebuild_index: In log mode, rebuild index.db from discovered logs with count verification.
+        allow_data_loss: Allow index.db rebuild even if run/event counts decrease.
         lock_timeout_s: Seconds to wait for the advisory compaction lock before
             raising `CompactionLockedError` (`None` waits indefinitely).
 
@@ -1008,7 +1030,16 @@ def compact(
     from bathos.runlog.mode import is_log_mode
 
     if is_log_mode(catalog_dir):
-        return _compact_log_mode(catalog_dir, force_rebuild, start_time)
+        return _compact_log_mode(
+            catalog_dir,
+            force_rebuild,
+            start_time,
+            rebuild_index=rebuild_index,
+            allow_data_loss=allow_data_loss,
+            lock_timeout_s=lock_timeout_s,
+        )
+    if rebuild_index:
+        raise ValueError("rebuild_index is only supported in log mode")
 
     with _compact_lock(catalog_dir, timeout_s=lock_timeout_s):
         # Count cool files at start for telemetry

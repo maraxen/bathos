@@ -70,6 +70,17 @@ def fold_output_copy(events: list[dict]) -> list[dict[str, Any]]:
         return []
     entity = events[0].get("entity") or []
     run_id, copy_id = (entity + [None, None])[:2]
+    if not run_id or not copy_id:
+        first_data = events[0].get("data") or {}
+        run_id = run_id or first_data.get("run_id")
+        copy_id = copy_id or first_data.get("copy_id")
+        if not copy_id and run_id and first_data.get("host") and first_data.get("path"):
+            copy_id = copy_id_for(
+                str(run_id),
+                str(first_data.get("host")),
+                first_data.get("profile"),
+                str(first_data.get("path")),
+            )
 
     rows: list[dict[str, Any]] = []
     base_ev = _latest(events, frozenset({KIND_RECORDED}))
