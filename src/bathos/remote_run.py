@@ -546,6 +546,9 @@ def launch_remote_run(
         campaign_id=campaign_id or "",
         script_sha256=script_sha256_val,
         seed=seed,
+        # WP19: the remote host records its own prereg status; this local stub cannot check it.
+        prereg_status="unverifiable",
+        metadata='{"prereg_anchor": {"status": "unverifiable", "reason": "remote_launch"}}',
     )
     _emit_remote_dispatched_stub(
         run=stub_run,

@@ -877,6 +877,51 @@ def test_cli_and_mcp_remote_run_wiring(tmp_path: Path, monkeypatch):
         assert captured[1]["remote_bth"] == "/opt/bth2"
 
 
+def test_remote_stub_row_records_prereg_unverifiable_with_remote_launch_reason(
+    tmp_path: Path, monkeypatch
+):
+    # WP19: the local stub cannot check the remote's sidecar, so it says so. The remote host records
+    # its own prereg status on its own row.
+    import json
+
+    from bathos import remote_run as remote_run_mod
+
+    monkeypatch.setenv("HOME", str(tmp_path / "loc_home"))
+    loc_cat = tmp_path / "loc_cat"
+    rem_cat = tmp_path / "rem_cat"
+    _init_log_catalog(loc_cat)
+    loc_repo, _, _script = _setup_project(
+        tmp_path / "loc_repo", remote_root=str(tmp_path / "rem_repo")
+    )
+    shutil.copytree(loc_repo, tmp_path / "rem_repo")
+    fake_run, fake_pull = _make_simulated_ssh_harness(
+        rem_home=tmp_path / "rem_home",
+        rem_cat=rem_cat,
+        remote_log_mode=False,
+        record_cmds=[],
+    )
+    monkeypatch.setattr("bathos.remote_run.subprocess.run", fake_run)
+    monkeypatch.setattr("bathos.remote_run.pull_path", fake_pull)
+    stubs: list = []
+    real_emit = remote_run_mod._emit_remote_dispatched_stub
+
+    def _capture(**kwargs):
+        stubs.append(kwargs["run"])
+        return real_emit(**kwargs)
+
+    monkeypatch.setattr(remote_run_mod, "_emit_remote_dispatched_stub", _capture)
+    launch_remote_run(
+        script_path="scripts/experiments/probe.py",
+        remote_name="titanix",
+        project_slug="proj",
+        catalog_dir=loc_cat,
+        cwd=loc_repo,
+    )
+    assert len(stubs) == 1
+    assert stubs[0].prereg_status == "unverifiable"
+    assert json.loads(stubs[0].metadata)["prereg_anchor"]["reason"] == "remote_launch"
+
+
 def test_nc7_and_nc10_export_untouched_and_zero_myxcel_imports():
     repo_root = Path(__file__).resolve().parents[1]
     base_ref: str | None = None
