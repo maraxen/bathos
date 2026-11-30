@@ -1,0 +1,691 @@
+"""Runtime-environment capture for ``bth run`` (WP12a, spec 261123 §6).
+
+Each run gets one canonical-JSON **env blob** describing the static environment it ran in:
+host, python, installed packages, lockfile, git state, scheduler, the thread/precision
+variables, accelerator versions, the launcher, and the output of any ``bathos.env_capture``
+plugin. The blob's sha256 goes in the run row (``env_blob_sha256``). The blob itself goes to the
+parity store when one is configured, and is carried inline in the run row otherwise.
+
+Rules this module keeps (spec §6.3, §6.4):
+
+- Capture never raises into the run. Every failure becomes a ``failed:<reason>`` status, and
+  the failure is recorded in the blob (``storage.status``, ``capture_error``).
+- The NEW capture (child probe, plugins, nvidia-smi) shares one time budget
+  (``[provenance] probe_timeout_s``, default 60 s). The #2946 dependency probe is outside it and
+  keeps its own 300 s bound, so total capture time can exceed 60 s by up to that until #2946 is
+  folded in (owner decision 2026-11-30).
+  The child probe, the plugins (each bounded at 10 s) and ``nvidia-smi`` all draw from it.
+- A field that cannot be read is recorded by name, never as a silent "unknown".
+- ``env_completeness`` is ``complete`` when every static pool-critical field is ``captured``
+  or ``not_applicable``, and ``partial`` otherwise. The blob states its scope is ``static``:
+  the runtime fields (WP12c) are not yet part of completeness.
+- ``[provenance] env_capture = "off"`` is honoured only for exploratory runs, and that is
+  recorded as ``env_completeness = "off"``. For any other run capture stays on.
+- Environment VALUES are recorded only for an explicit allowlist (the thread/precision set of
+  §6.2), and never when the name or the value looks secret. Names of all variables are
+  recorded, sorted.
+- Plugin output is shape-checked and secret-scanned. A bad plugin result is ``failed:`` for
+  that plugin only.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import fnmatch
+import hashlib
+import json
+import logging
+import os
+import platform
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from bathos.dependency_provenance import _PYTHON_RE, _load_toml, _nearest, probe_command
+
+logger = logging.getLogger(__name__)
+
+BLOB_SCHEMA = "bathos.env_blob/1"
+COMPLETENESS_SCOPE = "static"
+PLUGIN_GROUP = "bathos.env_capture"
+
+#: Total time budget for one capture (spec §6.1), configurable via ``[provenance] probe_timeout_s``.
+DEFAULT_CAPTURE_BUDGET_S = 60.0
+#: Bound for one ``bathos.env_capture`` plugin (spec WP13: "bounded at 10 s").
+PLUGIN_TIMEOUT_S = 10.0
+#: Upper bound for the ``nvidia-smi`` query, which can hang on a bad driver.
+NVIDIA_SMI_TIMEOUT_S = 10.0
+
+#: The three values of ``env_completeness``. ``OFF`` is ours: the spec defines only the first two.
+COMPLETE = "complete"
+PARTIAL = "partial"
+OFF = "off"
+
+#: Environment variables whose VALUES are recorded (spec §6.2 "Threads and precision env").
+_VALUE_ALLOWLIST_PATTERNS = (
+    "OMP_NUM_THREADS",
+    "MKL_*",
+    "OPENBLAS_*",
+    "XLA_FLAGS",
+    "XLA_PYTHON_CLIENT_*",
+    "CUDA_VISIBLE_DEVICES",
+    "TF_*",
+    "CUBLAS_WORKSPACE_CONFIG",
+)
+_SECRET_NAME_RE = re.compile(
+    r"(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|APIKEY|API_KEY|PRIVATE|AUTH|COOKIE|SESSION)",
+    re.IGNORECASE,
+)
+#: Values that look like credentials whatever their name (spec §6.2: "never values matching
+#: secret patterns"). Used for allowlisted env values and for plugin output.
+_SECRET_VALUE_RE = re.compile(
+    r"(?:gh[pousr]_[A-Za-z0-9]+|github_pat_\w+|sk-[A-Za-z0-9_-]{8,}|xox[abprs]-[A-Za-z0-9-]+"
+    r"|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[\w-]+\.[\w-]+\.[\w-]+"
+    r"|://[^/\s:@]+:[^/\s@]+@)"
+)
+_SCHEDULER_VARS = (
+    "SLURM_JOB_ID",
+    "SLURM_ARRAY_JOB_ID",
+    "SLURM_ARRAY_TASK_ID",
+    "SLURM_JOB_PARTITION",
+    "SLURM_JOB_NODELIST",
+    "SLURM_JOB_GPUS",
+    "SLURM_GPUS_ON_NODE",
+)
+#: Pool-critical static fields that feed ``env_completeness`` (spec §6.4, static subset).
+POOL_CRITICAL_STATIC = (
+    "python.version",
+    "accelerators.jax",
+    "accelerators.jaxlib",
+    "accelerators.torch",
+    "accelerators.cuda",
+    "accelerators.cudnn",
+    "accelerators.driver",
+    "git.commit",
+)
+_COMPLETE_STATUSES = ("captured", "not_applicable")
+_ALLOWED_OFF_EPISTEMIC_CLASS = "exploratory"
+
+
+@dataclass(frozen=True)
+class EnvCaptureSettings:
+    #: What the configuration asks for. ``False`` means ``env_capture = "off"``.
+    enabled: bool
+    timeout_s: float
+    #: Which layer decided: "default" or "<path> [provenance]".
+    source: str
+    config_error: str | None = None
+
+
+def pool_complete(env_completeness: str | None) -> bool:
+    """The one answer to "may this run be pooled on its environment?".
+
+    Callers ask this instead of comparing the string. ``off`` and a missing value are both
+    not complete, so an uncaptured run cannot pool as if it were.
+    """
+    return env_completeness == COMPLETE
+
+
+def resolve_env_capture_settings(sidecar_path: Path | None, start: Path) -> EnvCaptureSettings:
+    """``env_capture`` and ``probe_timeout_s`` from the sidecar's ``[provenance]`` table, then
+    the nearest ``.bth.toml`` ``[provenance]`` table; the sidecar outranks ``.bth.toml`` per key.
+
+    A malformed value falls back to the default and is recorded in ``config_error``, because
+    capture must never fail the run.
+    """
+    enabled, timeout_s, source, error = True, DEFAULT_CAPTURE_BUDGET_S, "default", None
+    candidates: list[Path] = []
+    if sidecar_path is not None and sidecar_path.is_file():
+        candidates.append(sidecar_path)
+    bth_toml = _nearest(start, ".bth.toml")
+    if bth_toml is not None:
+        candidates.append(bth_toml)
+    seen_enabled = seen_timeout = False
+    for path in candidates:
+        section = _load_toml(path).get("provenance", {})
+        if not isinstance(section, dict):
+            continue
+        if "env_capture" in section and not seen_enabled:
+            seen_enabled = True
+            value = section["env_capture"]
+            if value in ("on", "off"):
+                enabled, source = value == "on", f"{path} [provenance]"
+            else:
+                error = f'{path} [provenance] env_capture must be "on" or "off", got {value!r}'
+        if "probe_timeout_s" in section and not seen_timeout:
+            seen_timeout = True
+            value = section["probe_timeout_s"]
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                timeout_s, source = float(value), f"{path} [provenance]"
+            else:
+                error = f"{path} [provenance] probe_timeout_s must be a positive number"
+    return EnvCaptureSettings(enabled, timeout_s, source, error)
+
+
+def _field(status: str, value: Any = None) -> dict[str, Any]:
+    return {"status": status, "value": value}
+
+
+def canonical_json(blob: Mapping[str, Any]) -> bytes:
+    return json.dumps(
+        blob, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str
+    ).encode("ascii")
+
+
+def _is_allowlisted(name: str) -> bool:
+    # TF_VAR_* is Terraform's input channel and routinely carries credentials: never recorded,
+    # even though TF_* is in the thread/precision set.
+    if name.startswith("TF_VAR_"):
+        return False
+    return any(fnmatch.fnmatchcase(name, pat) for pat in _VALUE_ALLOWLIST_PATTERNS)
+
+
+def _env_group(environ: Mapping[str, str]) -> dict[str, Any]:
+    values: dict[str, str] = {}
+    redacted: dict[str, str] = {}
+    for name in sorted(environ):
+        if not _is_allowlisted(name):
+            continue
+        if _SECRET_NAME_RE.search(name):
+            redacted[name] = "failed:secret_name"
+        elif _SECRET_VALUE_RE.search(environ[name]):
+            redacted[name] = "failed:secret_pattern"
+        else:
+            values[name] = environ[name]
+    return {
+        "status": "captured",
+        "names": sorted(environ),
+        "values": values,
+        "redacted": redacted,
+    }
+
+
+def _scheduler_group(environ: Mapping[str, str]) -> dict[str, Any]:
+    found = {k: environ[k] for k in _SCHEDULER_VARS if k in environ}
+    if not found:
+        return {"status": "not_applicable", "fields": {}}
+    return {"status": "captured", "fields": dict(sorted(found.items()))}
+
+
+def _host_group() -> dict[str, Any]:
+    try:
+        text = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
+        match = re.search(r"^model name\s*:\s*(.+)$", text, re.MULTILINE)
+        cpu_model = _field("captured", match.group(1).strip()) if match else _field("absent")
+    except OSError:
+        cpu_model = _field("failed:unreadable_cpuinfo")
+    try:
+        text = Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace")
+        match = re.search(r"^MemTotal:\s+(\d+)\s+kB", text, re.MULTILINE)
+        mem = _field("captured", int(match.group(1)) * 1024) if match else _field("absent")
+    except OSError:
+        mem = _field("failed:unreadable_meminfo")
+    return {
+        "hostname": _field("captured", socket.gethostname()),
+        "os_name": _field("captured", platform.system()),
+        "os_version": _field("captured", platform.version()),
+        "kernel": _field("captured", platform.release()),
+        "arch": _field("captured", platform.machine()),
+        "cpu_model": cpu_model,
+        "logical_cpus": _field("captured", os.cpu_count()),
+        "memory_total_bytes": mem,
+    }
+
+
+def _git_group(git: Any) -> dict[str, Any]:
+    """``git`` is a ``cisternal.provenance.channels.GitState`` (see ``bathos.git``)."""
+    if git is None:
+        return {"status": "failed:not_computed", "commit": _field("failed:not_computed")}
+    sha = getattr(git, "sha", None)
+    if sha is None:
+        # cisternal reports provenance_source "none" (hash "unknown") outside any work tree.
+        no_repo = git.provenance_source == "none"
+        status = "failed:not_a_repo" if no_repo else "failed:no_verified_sha"
+        return {
+            "status": status,
+            "commit": _field(status),
+            "branch": _field(status),
+            "dirty": _field(status),
+            "source": git.provenance_source,
+        }
+    return {
+        "status": "captured",
+        "commit": _field("captured", sha),
+        "branch": _field("captured", git.branch),
+        "dirty": _field("captured", bool(git.dirty)),
+        "dirty_content_id": _field("captured", git.dirty_content_id),
+        "source": git.provenance_source,
+    }
+
+
+def _nvidia_smi_driver(timeout_s: float) -> dict[str, Any]:
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except FileNotFoundError:
+        return _field("not_applicable")
+    except subprocess.TimeoutExpired:
+        return _field("failed:timeout")
+    except OSError as exc:
+        return _field(f"failed:{type(exc).__name__}")
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if proc.returncode != 0 or not lines:
+        return _field(f"failed:nvidia_smi_exit_{proc.returncode}")
+    return _field("captured", lines[0])
+
+
+def _versions_from_packages(packages: Mapping[str, str]) -> dict[str, str | None]:
+    """jax, jaxlib, torch from metadata; CUDA and cuDNN from the nvidia runtime packages."""
+
+    def exact(name: str) -> str | None:
+        return packages.get(name)
+
+    def prefix(text: str) -> str | None:
+        for name in sorted(packages):
+            if name.startswith(text):
+                return packages[name]
+        return None
+
+    return {
+        "jax": exact("jax"),
+        "jaxlib": exact("jaxlib"),
+        "torch": exact("torch"),
+        "cuda": prefix("nvidia-cuda-runtime"),
+        "cudnn": prefix("nvidia-cudnn"),
+    }
+
+
+def _launch_command(argv: list[str], cwd: Path) -> tuple[list[str], str | None] | None:
+    """Interpreter prefix and ``sys.path[0]`` for the probe, or None when no Python runs.
+
+    The existing ``probe_command`` handles ``python``, ``uv run``, wrappers and ``*.py`` files
+    with a shebang. This adds the extensionless case: a file (or a PATH entry) whose first line
+    is a ``#!`` naming a python interpreter. Its shebang interpreter runs the probe, and the
+    script itself never runs.
+    """
+    cmd = probe_command(argv, cwd)
+    if cmd is not None or not argv:
+        return cmd
+    exe = argv[0]
+    script = Path(exe) if os.sep in exe else None
+    if script is None:
+        found = shutil.which(exe)
+        script = Path(found) if found else None
+    if script is None:
+        return None
+    if not script.is_absolute():
+        script = cwd / script
+    try:
+        with script.open("rb") as fh:
+            first = fh.readline(512).decode("utf-8", "replace").strip()
+    except OSError:
+        return None
+    if not first.startswith("#!"):
+        return None
+    parts = first[2:].split()
+    if parts and Path(parts[0]).name == "env":
+        parts = parts[1:]
+    if not parts or not _PYTHON_RE.match(Path(parts[0]).name.lower()):
+        return None
+    return [parts[0]], str(script.resolve().parent)
+
+
+def _run_probe(
+    argv: list[str],
+    cwd: Path,
+    environ: Mapping[str, str],
+    timeout_s: float,
+    plugin_timeout_s: float,
+) -> tuple[dict[str, Any] | None, str]:
+    """Run ``envcap_probe.py`` in the script's interpreter. Returns (state, probe_status).
+
+    The child leads its own process group, and the whole group is killed when the probe ends
+    or the bound hits, so a plugin's grandchildren cannot outlive the capture. The child's
+    stderr goes to a file, not a pipe, so an open descendant cannot hold a read open.
+    """
+    cmd = _launch_command(argv, cwd)
+    if cmd is None:
+        return None, "failed:no_python_interpreter"
+    command, path0 = cmd
+    source = (Path(__file__).parent / "envcap_probe.py").read_text(encoding="utf-8")
+    env = dict(environ)
+    with tempfile.TemporaryDirectory(prefix="bth-envcap-") as tmp:
+        out_path = Path(tmp) / "probe.json"
+        env["BTH_PROBE_OUT"] = str(out_path)
+        env["BTH_PROBE_PLUGIN_GROUP"] = PLUGIN_GROUP
+        env["BTH_PROBE_PLUGIN_TIMEOUT_S"] = repr(float(plugin_timeout_s))
+        if path0:
+            env["BTH_PROBE_PATH0"] = path0
+        status = "captured"
+        with open(Path(tmp) / "probe.stderr", "wb") as err:
+            try:
+                proc = subprocess.Popen(
+                    [*command, "-c", source],
+                    cwd=cwd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=err,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                return None, f"failed:launch_{type(exc).__name__}"
+            try:
+                returncode = proc.wait(timeout=timeout_s)
+                if returncode != 0:
+                    status = f"failed:probe_exit_{returncode}"
+            except subprocess.TimeoutExpired:
+                status = "failed:timeout"
+            # Whatever the outcome, nothing the probe started may outlive it.
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+        if not out_path.is_file():
+            return None, status if status != "captured" else "failed:no_output"
+        try:
+            state = json.loads(out_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None, "failed:unreadable_output"
+        if status == "failed:timeout" and state.get("running"):
+            # The plugin that was running when the bound hit is the one that ran past it.
+            state.setdefault("plugins", {})[state["running"]] = {"status": "failed:timeout"}
+        return state, status
+
+
+def _screen_plugins(plugins: Mapping[str, Any]) -> dict[str, Any]:
+    """Re-check each plugin's shape and secret-scan its output. One plugin's failure is its own."""
+    screened: dict[str, Any] = {}
+    for name, result in sorted(plugins.items()):
+        if not isinstance(result, dict) or not isinstance(result.get("status"), str):
+            screened[name] = {"status": "failed:plugin_bad_shape"}
+            continue
+        if result["status"] != "captured":
+            screened[name] = dict(result)
+            continue
+        fields = result.get("fields")
+        if not isinstance(fields, dict):
+            screened[name] = {"status": "failed:plugin_bad_shape"}
+            continue
+        text = json.dumps(fields, sort_keys=True, default=str)
+        if _SECRET_VALUE_RE.search(text):
+            screened[name] = {"status": "failed:secret_pattern"}
+            continue
+        screened[name] = {"status": "captured", "fields": fields}
+    return screened
+
+
+def _python_groups(
+    state: dict[str, Any] | None, probe_status: str
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Return (python, packages, plugins) groups from the probe state."""
+    if state is None or not state.get("python"):
+        failed = probe_status if probe_status.startswith("failed:") else "failed:no_probe_output"
+        return (
+            {"status": failed, "version": _field(failed), "facts": {}},
+            {"status": failed, "packages": {}},
+            {"status": failed, "plugins": {}},
+        )
+    facts = dict(state["python"])
+    # Only a scan the probe FINISHED counts. A probe killed or failing mid-scan leaves
+    # packages_done unset, and an empty package set then means "not scanned", not "none".
+    if state.get("packages_done") is True:
+        packages_group = {
+            "status": "captured",
+            "packages": dict(state.get("packages") or {}),
+            "skipped": int(state.get("packages_skipped") or 0),
+        }
+    else:
+        reason = (
+            probe_status if probe_status.startswith("failed:") else "failed:packages_not_scanned"
+        )
+        packages_group = {"status": reason, "packages": {}}
+    plugins_state = state.get("plugins")
+    plugins = _screen_plugins(plugins_state if isinstance(plugins_state, dict) else {})
+    # A probe that did not reach its end may have skipped plugins: say so, rather than let
+    # their absence read as "no plugin registered".
+    if state.get("done") is True:
+        plugins_group: dict[str, Any] = {"status": "captured", "plugins": plugins}
+    else:
+        plugins_group = {
+            "status": "failed:probe_incomplete",
+            "plugins": plugins,
+            "probe_error": state.get("error"),
+        }
+    if probe_status != "captured":
+        plugins_group["probe_status"] = probe_status
+    return (
+        {
+            "status": "captured",
+            "version": _field("captured", facts.get("version")),
+            "facts": facts,
+        },
+        packages_group,
+        plugins_group,
+    )
+
+
+def _accelerator_group(
+    packages: Mapping[str, str] | None, unknown_status: str, driver: dict[str, Any]
+) -> dict[str, Any]:
+    """Accelerator versions. Without a finished package scan they are unknown, not absent."""
+    if packages is None:
+        versions = {k: _field(unknown_status) for k in ("jax", "jaxlib", "torch", "cuda", "cudnn")}
+    else:
+        versions = {
+            key: _field("captured", value) if value else _field("not_applicable")
+            for key, value in _versions_from_packages(packages).items()
+        }
+    versions["driver"] = driver
+    return versions
+
+
+def _completeness(blob: Mapping[str, Any]) -> str:
+    for dotted in POOL_CRITICAL_STATIC:
+        group, _, key = dotted.partition(".")
+        entry = blob.get(group, {}).get(key)
+        status = entry.get("status") if isinstance(entry, dict) else None
+        if status not in _COMPLETE_STATUSES:
+            return PARTIAL
+    return COMPLETE
+
+
+@dataclass
+class EnvCapture:
+    """One capture. ``blob_bytes`` is the canonical JSON whose sha256 is ``blob_sha256``."""
+
+    blob: dict[str, Any]
+    blob_bytes: bytes
+    blob_sha256: str
+    completeness: str
+    #: "parity_store" or "inline".
+    storage: str
+    #: ``failed:<reason>`` when the parity store was configured but could not take the blob,
+    #: or the store configuration could not be read. The same string is in ``blob.storage``.
+    store_error: str | None
+
+    @property
+    def inline_json(self) -> str | None:
+        return self.blob_bytes.decode("ascii") if self.storage == "inline" else None
+
+
+@dataclass(frozen=True)
+class _StorePlan:
+    #: "parity_store" (a store is configured), "inline" (none), or "failed:<reason>".
+    status: str
+    path: Path | None = None
+    max_files: int | None = None
+    max_bytes: int | None = None
+
+
+def _plan_store(cwd: Path, environ: Mapping[str, str]) -> _StorePlan:
+    """Resolve the parity store. Never raises: an unreadable configuration is a status."""
+    from bathos.parity.store import ParityStoreConfigError, resolve_parity_store
+
+    try:
+        resolution = resolve_parity_store(start_dir=cwd, env=environ)
+    except ParityStoreConfigError as exc:
+        logger.warning("parity store config is malformed (%s); env blob stored inline", exc)
+        return _StorePlan("failed:parity_store_config")
+    except Exception as exc:  # noqa: BLE001 - capture must not fail the run
+        logger.warning("parity store could not be resolved (%s); env blob stored inline", exc)
+        return _StorePlan(f"failed:{type(exc).__name__}")
+    if resolution.path is None:
+        return _StorePlan("inline")
+    return _StorePlan("parity_store", resolution.path, resolution.max_files, resolution.max_bytes)
+
+
+def _build(parts: dict[str, Any], storage_status: str) -> tuple[dict[str, Any], bytes, str]:
+    blob: dict[str, Any] = {
+        "schema": BLOB_SCHEMA,
+        "completeness_scope": COMPLETENESS_SCOPE,
+        "storage": {"status": storage_status},
+        **parts,
+    }
+    blob["env_completeness"] = _completeness(blob)
+    blob_bytes = canonical_json(blob)
+    return blob, blob_bytes, hashlib.sha256(blob_bytes).hexdigest()
+
+
+def _fallback(error: BaseException) -> EnvCapture:
+    """The blob recording that capture itself failed. Built without any call that can fail."""
+    blob: dict[str, Any] = {
+        "schema": BLOB_SCHEMA,
+        "completeness_scope": COMPLETENESS_SCOPE,
+        "capture_error": f"failed:{type(error).__name__}",
+        "storage": {"status": "inline"},
+        "env_completeness": PARTIAL,
+    }
+    blob_bytes = canonical_json(blob)
+    return EnvCapture(
+        blob=blob,
+        blob_bytes=blob_bytes,
+        blob_sha256=hashlib.sha256(blob_bytes).hexdigest(),
+        completeness=PARTIAL,
+        storage="inline",
+        store_error=None,
+    )
+
+
+def capture_env(
+    *,
+    argv: list[str],
+    cwd: Path,
+    git: Any,
+    lock_sha256: str | None,
+    sidecar_path: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+    settings: EnvCaptureSettings | None = None,
+    deadline: float | None = None,
+    allow_off: bool = False,
+    plugin_timeout_s: float | None = None,
+) -> EnvCapture | None:
+    """Capture, build and store the env blob for one run. Never raises.
+
+    Returns None only when the run asked for ``env_capture = "off"`` AND ``allow_off`` is set
+    (the caller passes ``True`` for exploratory runs). Otherwise an "off" request is refused and
+    recorded in the blob. ``deadline`` is a ``time.monotonic()`` instant; by default the budget
+    starts now. ``environ`` (default ``os.environ``) is what the child sees and selects the
+    parity store, through the same layers as ``resolve_parity_store``.
+    """
+    env = dict(os.environ if environ is None else environ)
+    try:
+        settings = settings or resolve_env_capture_settings(sidecar_path, cwd)
+        if not settings.enabled:
+            if allow_off:
+                return None
+            refusal = (
+                '[provenance] env_capture = "off" is allowed only for exploratory runs '
+                "(spec 261123 §6.1); capture stays on for this run"
+            )
+            settings = dataclasses.replace(settings, enabled=True, config_error=refusal)
+        budget = settings.timeout_s
+        if deadline is None:
+            deadline = time.monotonic() + budget
+        remaining = max(0.0, deadline - time.monotonic())
+        # Keep a slice of the budget for nvidia-smi, so the total stays within the budget.
+        reserve = min(NVIDIA_SMI_TIMEOUT_S, 0.2 * remaining)
+        plugin_bound = (
+            min(PLUGIN_TIMEOUT_S, budget) if plugin_timeout_s is None else plugin_timeout_s
+        )
+        state, probe_status = _run_probe(
+            argv, cwd, env, max(0.5, remaining - reserve), plugin_bound
+        )
+        driver = _nvidia_smi_driver(
+            max(0.5, min(NVIDIA_SMI_TIMEOUT_S, deadline - time.monotonic()))
+        )
+        py, packages_group, plugins_group = _python_groups(state, probe_status)
+        scanned = packages_group["status"] == "captured"
+        no_python = probe_status == "failed:no_python_interpreter"
+        argv0 = Path(argv[0]).name if argv else ""
+        parts: dict[str, Any] = {
+            "capture_settings": {
+                "budget_s": budget,
+                "source": settings.source,
+                "config_error": settings.config_error,
+            },
+            "host": _host_group(),
+            "python": py,
+            "packages": packages_group,
+            "accelerators": _accelerator_group(
+                packages_group["packages"] if scanned else None,
+                str(packages_group["status"]),
+                driver,
+            ),
+            "launcher": {"status": "captured", "argv0": argv0, "python": not no_python},
+            "foreign_runtime": (
+                {"status": "captured", "engine": argv0, "version": _field("failed:not_probed")}
+                if no_python
+                else {"status": "not_applicable"}
+            ),
+            "lock": {
+                "status": "captured" if lock_sha256 else "absent",
+                "sha256": lock_sha256,
+            },
+            "git": _git_group(git),
+            "scheduler": _scheduler_group(env),
+            "env": _env_group(env),
+            "plugins": plugins_group,
+        }
+        plan = _plan_store(cwd, env)
+        blob, blob_bytes, digest = _build(parts, plan.status)
+        storage, storage_status = "inline", plan.status
+        if plan.status == "parity_store":
+            try:
+                from bathos.parity.store import ParityStore
+
+                if plan.path is None:
+                    raise RuntimeError("parity_store plan without a path")
+                store = ParityStore(plan.path, max_files=plan.max_files, max_bytes=plan.max_bytes)
+                if store.put_bytes(blob_bytes) != digest:
+                    raise RuntimeError("store digest differs from the canonical blob digest")
+                storage, storage_status = "parity_store", "parity_store"
+            except Exception as exc:  # noqa: BLE001 - fall back to inline, never fail the run
+                logger.warning("env blob not stored in the parity store (%s); inline", exc)
+                storage_status = f"failed:{type(exc).__name__}"
+                blob, blob_bytes, digest = _build(parts, storage_status)
+        return EnvCapture(
+            blob=blob,
+            blob_bytes=blob_bytes,
+            blob_sha256=digest,
+            completeness=str(blob["env_completeness"]),
+            storage=storage,
+            store_error=storage_status if storage_status.startswith("failed:") else None,
+        )
+    except Exception as exc:  # noqa: BLE001 - capture must never fail the run
+        logger.warning("env capture failed: %s", exc)
+        return _fallback(exc)

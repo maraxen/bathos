@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pyarrow as pa
 
-CURRENT_SCHEMA_VERSION = "20"
+CURRENT_SCHEMA_VERSION = "21"
 
 # Format validator for stage_name values — used by linter.check_canonical_stage_names.
 # Enforcement at parse time uses CANONICAL_STAGES set-membership (parse_sidecar); this
@@ -100,6 +100,15 @@ COOL_SCHEMA = pa.schema(
         pa.field("dependency_provenance", pa.string(), nullable=True),
         # v20 (spec 261106): 4-tier resolved toolchain version source.
         pa.field("toolchain_version_source", pa.string(), nullable=True),
+        # v21 (WP12a, spec 261123 §6): runtime-environment capture. The blob lives in the parity
+        # store when one is configured; env_blob_inline carries it otherwise.
+        pa.field("env_blob_sha256", pa.string(), nullable=True),
+        pa.field("env_completeness", pa.string(), nullable=True),
+        pa.field("env_blob_inline", pa.string(), nullable=True),
+        # v21 (WP12a): input digests (populated by step 4, not yet built); WP19 prereg columns.
+        pa.field("input_digests", pa.string(), nullable=True),
+        pa.field("prereg_status", pa.string(), nullable=True),
+        pa.field("declaration_blob_sha256", pa.string(), nullable=True),
     ]
 )
 
@@ -173,6 +182,13 @@ WARM_SCHEMA = pa.schema(
         pa.field("dependency_provenance", pa.string(), nullable=True),
         # v20 (spec 261106): 4-tier resolved toolchain version source.
         pa.field("toolchain_version_source", pa.string(), nullable=True),
+        # v21 (WP12a): see COOL_SCHEMA.
+        pa.field("env_blob_sha256", pa.string(), nullable=True),
+        pa.field("env_completeness", pa.string(), nullable=True),
+        pa.field("env_blob_inline", pa.string(), nullable=True),
+        pa.field("input_digests", pa.string(), nullable=True),
+        pa.field("prereg_status", pa.string(), nullable=True),
+        pa.field("declaration_blob_sha256", pa.string(), nullable=True),
     ]
 )
 
@@ -263,6 +279,18 @@ class Run:
     #: v20 (spec 261106). Resolved toolchain version source:
     #: "recorded" | "verified-from-lock" | "inferred-from-commit" | "unknown" | None.
     toolchain_version_source: str | None = None
+    #: v21 (WP12a, spec 261123 §6). sha256 of the canonical env blob (`bathos.env_capture`).
+    env_blob_sha256: str | None = None
+    #: v21. "complete" | "partial" | "off" (capture disabled by `[provenance] env_capture`).
+    env_completeness: str | None = None
+    #: v21. The canonical env blob itself, only when no parity store took it.
+    env_blob_inline: str | None = None
+    #: v21. JSON object of declared-input digests. Null until WP12a step 4 (no declaration yet).
+    input_digests: str | None = None
+    #: v21 (WP19). prereg_status at launch; null until WP19 populates it.
+    prereg_status: str | None = None
+    #: v21 (WP19). Declaration blob sha256 at launch; null until WP19 populates it.
+    declaration_blob_sha256: str | None = None
     #: Cross-host bundle import provenance (spec 261125, index-folded from import_receipts).
     imported_from_host: str | None = None
     imported_at: str | None = None
@@ -335,6 +363,12 @@ class Run:
                 "agent_session": [self.agent_session],
                 "dependency_provenance": [self.dependency_provenance],
                 "toolchain_version_source": [self.toolchain_version_source],
+                "env_blob_sha256": [self.env_blob_sha256],
+                "env_completeness": [self.env_completeness],
+                "env_blob_inline": [self.env_blob_inline],
+                "input_digests": [self.input_digests],
+                "prereg_status": [self.prereg_status],
+                "declaration_blob_sha256": [self.declaration_blob_sha256],
                 "metadata": [self.metadata],
                 "output_metadata": [self.output_metadata],
             },
@@ -486,6 +520,24 @@ class Run:
             else None,
             toolchain_version_source=pydict.get("toolchain_version_source", [None])[i]
             if "toolchain_version_source" in pydict
+            else None,
+            env_blob_sha256=pydict.get("env_blob_sha256", [None])[i]
+            if "env_blob_sha256" in pydict
+            else None,
+            env_completeness=pydict.get("env_completeness", [None])[i]
+            if "env_completeness" in pydict
+            else None,
+            env_blob_inline=pydict.get("env_blob_inline", [None])[i]
+            if "env_blob_inline" in pydict
+            else None,
+            input_digests=pydict.get("input_digests", [None])[i]
+            if "input_digests" in pydict
+            else None,
+            prereg_status=pydict.get("prereg_status", [None])[i]
+            if "prereg_status" in pydict
+            else None,
+            declaration_blob_sha256=pydict.get("declaration_blob_sha256", [None])[i]
+            if "declaration_blob_sha256" in pydict
             else None,
             metadata=(pydict.get("metadata", ["{}"])[i] or "{}") if "metadata" in pydict else "{}",
             output_metadata=(pydict.get("output_metadata", ["[]"])[i] or "[]")

@@ -222,6 +222,13 @@ def _default_array(arrow_type: pa.DataType, n: int, field_name: str = "") -> pa.
         "agent_session",
         "dependency_provenance",
         "toolchain_version_source",
+        # v21 (WP12a): pre-v21 fragments have no env capture; backfill null, not "".
+        "env_blob_sha256",
+        "env_completeness",
+        "env_blob_inline",
+        "input_digests",
+        "prereg_status",
+        "declaration_blob_sha256",
     ) and (pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type)):
         return pa.array([None] * n, type=arrow_type)
     # B2-02: seed/baseline_hpo_trials/baseline_hpo_compute_budget/differential_effect must

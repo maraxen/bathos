@@ -1420,6 +1420,13 @@ def _handle_reexport_from_warm(
                 adversarial_check_status=row_dict.get("adversarial_check_status", ""),
                 adversarial_check_result=row_dict.get("adversarial_check_result"),
                 dependency_provenance=row_dict.get("dependency_provenance"),
+                # v21 (WP12a): env capture and WP19 columns round-trip through a rebuild.
+                env_blob_sha256=row_dict.get("env_blob_sha256"),
+                env_completeness=row_dict.get("env_completeness"),
+                env_blob_inline=row_dict.get("env_blob_inline"),
+                input_digests=row_dict.get("input_digests"),
+                prereg_status=row_dict.get("prereg_status"),
+                declaration_blob_sha256=row_dict.get("declaration_blob_sha256"),
             )
 
             # Check if cool fragment already exists (safety check)

@@ -1714,6 +1714,10 @@ def _run_script_impl(
     # Probe only once the gates have let the run through: a refused run must not first spend
     # up to PROBE_TIMEOUT_S (or a `uv run` sync) describing an environment it will never use.
     # capture_dependency_provenance never raises.
+    # Dependency probe (#2946): keeps its own default bound (PROBE_TIMEOUT_S, 300 s), exactly as
+    # on main. It is NOT part of the WP12a env-capture budget below. Owner decision 2026-11-30:
+    # until #2946 is folded into the env probe, total capture time can exceed the spec's 60 s by
+    # up to this probe's 300 s.
     dependency_provenance = capture_dependency_provenance(tracked_packages, argv, cwd)
     if dependency_provenance is not None:
         if dependency_provenance.get("probe_status") != "ok":
@@ -1738,6 +1742,37 @@ def _run_script_impl(
             probe_status=dependency_provenance.get("probe_status"),
             shadowed=shadowed,
         )
+
+    # Runtime-environment capture (WP12a, spec 261123 §6): default-on, and it never fails the
+    # run. A disabled capture is recorded as env_completeness "off", not as a silent null.
+    # Its budget, [provenance] probe_timeout_s (default 60 s), is a total for the NEW capture
+    # only (child probe, plugins, nvidia-smi). It starts here, after the dependency probe above.
+    from bathos.env_capture import OFF, capture_env, pool_complete, resolve_env_capture_settings
+
+    env_settings = resolve_env_capture_settings(
+        bundle.path if bundle and bundle.found else None, cwd
+    )
+    env_deadline = time.monotonic() + env_settings.timeout_s
+
+    # `env_capture = "off"` is honoured only for exploratory runs (spec 261123 §6.1); for any
+    # other run it is refused and recorded in the blob, and capture stays on.
+    env_capture = capture_env(
+        argv=argv,
+        cwd=cwd,
+        git=git,
+        lock_sha256=dependency_lock_sha256,
+        settings=env_settings,
+        deadline=env_deadline,
+        allow_off=epistemic_class == "exploratory",
+    )
+    env_completeness_value = env_capture.completeness if env_capture else OFF
+    event(
+        "run.env_capture",
+        completeness=env_completeness_value,
+        pool_complete=pool_complete(env_completeness_value),
+        storage=env_capture.storage if env_capture else OFF,
+        store_error=env_capture.store_error if env_capture else None,
+    )
 
     # Determine sidecar_mode string
     if no_sidecar:
@@ -1812,6 +1847,10 @@ def _run_script_impl(
         # land in the run's free-form metadata JSON.
         metadata=json.dumps(initial_meta) if initial_meta else "{}",
         toolchain_version_source="recorded" if dependency_provenance is not None else None,
+        # v21 (WP12a): env capture. WP19 prereg columns and input digests stay null (see schema).
+        env_blob_sha256=env_capture.blob_sha256 if env_capture else None,
+        env_completeness=env_completeness_value,
+        env_blob_inline=env_capture.inline_json if env_capture else None,
     )
     run_uuid_var.set(run.id)
     # Spec 261104 T7 (owner 261110): a sidecar's `[charter] purpose` becomes an at-work shadow label. Inert unless a
