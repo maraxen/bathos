@@ -348,6 +348,9 @@ def test_deleted_middle_entry_is_a_gap_at_the_missing_id(tmp_path: Path) -> None
     verdict = verify_chain(store)
     assert not verdict.ok
     assert verdict.first_broken == e2.entry_id
+    # Pin the gap branch itself: without it the same id is reported as an unreadable entry.
+    assert "missing entry" in (verdict.reason or "")
+    assert e2.entry_id in (verdict.reason or "")
 
 
 def test_store_ledger_is_untouched_by_catalog_force_rebuild(tmp_path: Path) -> None:
@@ -621,11 +624,26 @@ def test_index_with_a_reused_tail_id_is_not_trusted(tmp_path: Path) -> None:
     assert _indexed(store, "rec-a", "git@x:impl.git", "1") == _scan(store, "rec-a", "git@x:impl.git", "1")
 
 
-def test_declare_records_the_on_disk_metadata_when_the_version_is_already_known(tmp_path: Path) -> None:
-    import time
+def test_declare_records_the_on_disk_metadata_when_the_version_is_already_known(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datetime as _dt
 
+    from bathos.parity import declare as declare_mod
     from bathos.parity.declare import declare_parity_record
     from bathos.parity.schema import render_declaration_scaffold
+
+    # Injected clock with two distinct fixed stamps: the second declare must not be what is recorded.
+    first_stamp = _dt.datetime(2026, 1, 1, tzinfo=_dt.UTC)
+    second_stamp = _dt.datetime(2030, 1, 1, tzinfo=_dt.UTC)
+    stamps = iter([first_stamp, second_stamp])
+
+    class _Clock:
+        @staticmethod
+        def now(_tz: object = None) -> _dt.datetime:
+            return next(stamps)
+
+    monkeypatch.setattr(declare_mod, "datetime", _Clock)
 
     repo = tmp_path / "repo"
     _git_repo(repo)
@@ -638,11 +656,12 @@ def test_declare_records_the_on_disk_metadata_when_the_version_is_already_known(
     # Pre-WP02 state: metadata exists, no ledger entry. A later declare must record what is on disk.
     for entry_file in (store / "ledger").glob("entry_*.parquet"):
         entry_file.unlink()
-    time.sleep(0.01)
     declare_parity_record(decl, parity_store=store)
 
     (entry,) = read_entries(store)
-    assert json.loads(entry.payload)["declared_at"] == on_disk["declared_at"]
+    assert on_disk["declared_at"] == first_stamp.isoformat()
+    assert json.loads(entry.payload)["declared_at"] == first_stamp.isoformat()
+    assert json.loads(entry.payload)["declared_at"] != second_stamp.isoformat()
 
 
 def test_stray_file_in_the_ledger_directory_gives_a_clear_error(tmp_path: Path) -> None:
