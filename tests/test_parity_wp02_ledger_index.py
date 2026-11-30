@@ -326,6 +326,162 @@ class TestParityLedgerAdoptionAndChain:
         assert folded_ev is not None
         assert folded_ev["entry_hash"] == e1.entry_hash
 
+    def test_nc_log_mode_edited_jsonl_middle_entry_fails_chain_and_audit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from bathos.runlog.project_id import assign_project_id, register_main_root
+
+        repo = tmp_path / "log_tamper_repo"
+        repo.mkdir()
+        _init_git_repo(repo)
+        (repo / ".gitignore").write_text("/.bth/log/\n", encoding="utf-8")
+        (repo / ".bth.toml").write_text('[project]\nslug = "demo-log-tamper"\n', encoding="utf-8")
+        assign_project_id(repo)
+        register_main_root(repo)
+        monkeypatch.chdir(repo)
+
+        cat = tmp_path / "catalog"
+        cat.mkdir()
+        (cat / "cutover.json").write_text('{"attempt":"test"}\n', encoding="utf-8")
+        monkeypatch.setenv("BTH_CATALOG_DIR", str(cat))
+
+        append_parity_entry(
+            cat, entity_type="declaration", entity_id="r1", payload={"v": 1}, entry_id="jl-1", cwd=repo
+        )
+        e2 = append_parity_entry(
+            cat, entity_type="declaration", entity_id="r2", payload={"v": 2}, entry_id="jl-2", cwd=repo
+        )
+        append_parity_entry(
+            cat, entity_type="declaration", entity_id="r3", payload={"v": 3}, entry_id="jl-3", cwd=repo
+        )
+        run_ingest(cat)
+
+        # Edit middle event directly inside .bth/log/*.jsonl after ingest watermark advanced
+        log_files = sorted((repo / ".bth" / "log").glob("*.jsonl"))
+        assert log_files
+        edited = False
+        for lf in log_files:
+            lines = lf.read_text(encoding="utf-8").splitlines()
+            new_lines = []
+            for line in lines:
+                obj = json.loads(line)
+                if obj.get("entity") == [e2.entry_id]:
+                    obj["data"]["payload_json"] = '{"v":999}'
+                    edited = True
+                new_lines.append(json.dumps(obj, sort_keys=True))
+            lf.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        assert edited
+
+        # Even after another run_ingest(), verify_parity_ledger_chain and bth parity audit catch it
+        run_ingest(cat)
+        with pytest.raises(ParityLedgerChainBrokenError) as exc_info:
+            verify_parity_ledger_chain(cat)
+        assert e2.entry_id in str(exc_info.value)
+
+        proc = _run_bth_cli("parity", "audit", "--catalog-dir", str(cat), "--json", cwd=repo)
+        assert proc.returncode != 0
+        err = json.loads(proc.stdout)
+        assert err["error_code"] == BathosErrorCode.PARITY_LEDGER_CHAIN_BROKEN.value
+        assert e2.entry_id in err["error"]
+
+    def test_concurrent_appends_and_uncompacted_or_no_ingest_chaining(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        # 1. Concurrent thread appends serialize with linear hash chain & zero DuckDB conflicts
+        cat_conc = tmp_path / "cat_conc"
+        init_catalog(cat_conc)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [
+                pool.submit(
+                    append_parity_entry,
+                    cat_conc,
+                    entity_type="declaration",
+                    entity_id=f"conc-{i}",
+                    payload={"i": i},
+                    entry_id=f"c-{i}",
+                )
+                for i in range(6)
+            ]
+            recs = [f.result() for f in futs]
+        assert len(recs) == 6
+        verified = verify_parity_ledger_chain(cat_conc)
+        assert len(verified) == 6
+        assert verified[0].prev_hash == ""
+        for idx in range(1, len(verified)):
+            assert verified[idx].prev_hash == verified[idx - 1].entry_hash
+
+        # 2. Appending after an uncompacted cool fragment in legacy mode chains cleanly
+        cat_uncomp = tmp_path / "cat_uncomp"
+        init_catalog(cat_uncomp)
+        a1 = append_parity_entry(
+            cat_uncomp, entity_type="declaration", entity_id="u1", payload={"v": 1}, entry_id="u-1"
+        )
+        # Write a cool-only fragment a2 bypassing warm DB
+        from bathos.parity.ledger import (
+            ParityLedgerRecord,
+            compute_parity_entry_hash,
+            write_ledger_fragment,
+        )
+
+        rec_at_2 = "2099-01-01T00:00:00+00:00"
+        h2 = compute_parity_entry_hash(
+            entry_id="u-2",
+            entity_type="declaration",
+            entity_id="u2",
+            action="append",
+            payload_json='{"v":2}',
+            supersedes_entry_id=None,
+            prev_hash=a1.entry_hash,
+            recorded_at=rec_at_2,
+        )
+        a2 = ParityLedgerRecord(
+            entry_id="u-2",
+            entity_type="declaration",
+            entity_id="u2",
+            action="append",
+            payload_json='{"v":2}',
+            supersedes_entry_id=None,
+            prev_hash=a1.entry_hash,
+            entry_hash=h2,
+            recorded_at=rec_at_2,
+        )
+        write_ledger_fragment(a2, cat_uncomp)
+        a3 = append_parity_entry(
+            cat_uncomp, entity_type="declaration", entity_id="u3", payload={"v": 3}, entry_id="u-3"
+        )
+        assert a3.prev_hash == a2.entry_hash
+        verify_parity_ledger_chain(cat_uncomp)
+
+        # 3. Log mode with BTH_NO_INGEST=1 chains subsequent appends onto un-ingested runlog events
+        from bathos.runlog.project_id import assign_project_id, register_main_root
+
+        repo = tmp_path / "no_ingest_repo"
+        repo.mkdir()
+        _init_git_repo(repo)
+        (repo / ".gitignore").write_text("/.bth/log/\n", encoding="utf-8")
+        (repo / ".bth.toml").write_text('[project]\nslug = "demo-no-ingest"\n', encoding="utf-8")
+        assign_project_id(repo)
+        register_main_root(repo)
+        monkeypatch.chdir(repo)
+
+        cat_ni = tmp_path / "cat_no_ingest"
+        cat_ni.mkdir()
+        (cat_ni / "cutover.json").write_text('{"attempt":"test"}\n', encoding="utf-8")
+        monkeypatch.setenv("BTH_CATALOG_DIR", str(cat_ni))
+        monkeypatch.setenv("BTH_NO_INGEST", "1")
+
+        l1 = append_parity_entry(
+            cat_ni, entity_type="declaration", entity_id="ni-1", payload={"v": 1}, entry_id="ni-e1", cwd=repo
+        )
+        l2 = append_parity_entry(
+            cat_ni, entity_type="declaration", entity_id="ni-2", payload={"v": 2}, entry_id="ni-e2", cwd=repo
+        )
+        assert l1.prev_hash == ""
+        assert l2.prev_hash == l1.entry_hash
+        verify_parity_ledger_chain(cat_ni)
+
 
 class TestStoreDeclarationIndexAndDeclare:
     def _make_repo_and_decl(
@@ -506,3 +662,35 @@ class TestStoreDeclarationIndexAndDeclare:
         out = json.loads(capsys.readouterr().out)
         assert out["ok"] is True
         assert out["ledger_entries"] == 2
+
+    def test_concurrent_declare_preserves_all_index_and_ledger_entries(
+        self, tmp_path: Path
+    ) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        repo = tmp_path / "conc_repo"
+        store_dir = tmp_path / "conc_store"
+        cat = tmp_path / "conc_cat"
+        init_catalog(cat)
+
+        decls = [self._make_repo_and_decl(repo, f"conc-decl-{i}") for i in range(6)]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [
+                pool.submit(
+                    declare_parity_record,
+                    dp,
+                    parity_store=store_dir,
+                    repo_root=repo,
+                    catalog_dir=cat,
+                )
+                for dp in decls
+            ]
+            results = [f.result() for f in futs]
+
+        assert len(results) == 6
+        store = ParityStore(store_dir)
+        idx_data = verify_declaration_index(store)
+        total_indexed = sum(len(v) for v in idx_data["pairs"].values())
+        assert total_indexed == 6
+        verified = verify_parity_ledger_chain(cat)
+        assert len(verified) == 6

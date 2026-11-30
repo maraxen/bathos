@@ -23,7 +23,7 @@ from typing import Any
 
 from bathos.errors import ParityIndexMismatchError
 from bathos.parity.schema import canonical_json
-from bathos.parity.store import ParityStore, atomic_write_json
+from bathos.parity.store import ParityStore, atomic_write_json, reentrant_file_lock
 
 DECLARATION_INDEX_SCHEMA_VERSION = "parity_decl_index.v1"
 
@@ -31,6 +31,10 @@ DECLARATION_INDEX_SCHEMA_VERSION = "parity_decl_index.v1"
 def declaration_index_path(store: ParityStore) -> Path:
     """Return ``<store>/declarations/index.json``."""
     return store.root / "declarations" / "index.json"
+
+
+def _declaration_index_lock(store: ParityStore):
+    return reentrant_file_lock(store.root / "declarations" / ".index.lock")
 
 
 def pair_identity_key(declaration: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -141,12 +145,13 @@ def _validate_index_payload(raw: Any, idx_path: Path) -> dict[str, Any]:
 
 def rebuild_declaration_index(store: ParityStore) -> dict[str, Any]:
     """Rebuild ``<store>/declarations/index.json`` from ``<store>/declarations/*/*.json``."""
-    payload: dict[str, Any] = {
-        "schema_version": DECLARATION_INDEX_SCHEMA_VERSION,
-        "pairs": scan_declaration_pairs(store),
-    }
-    atomic_write_json(declaration_index_path(store), payload)
-    return payload
+    with _declaration_index_lock(store):
+        payload: dict[str, Any] = {
+            "schema_version": DECLARATION_INDEX_SCHEMA_VERSION,
+            "pairs": scan_declaration_pairs(store),
+        }
+        atomic_write_json(declaration_index_path(store), payload)
+        return payload
 
 
 def read_declaration_index(
@@ -158,8 +163,11 @@ def read_declaration_index(
     idx_path = declaration_index_path(store)
     if not idx_path.is_file():
         if rebuild_if_missing:
-            return rebuild_declaration_index(store)
-        raise ParityIndexMismatchError(f"Declaration index missing at {idx_path}")
+            with _declaration_index_lock(store):
+                if not idx_path.is_file():
+                    return rebuild_declaration_index(store)
+        else:
+            raise ParityIndexMismatchError(f"Declaration index missing at {idx_path}")
     try:
         raw = json.loads(idx_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -175,32 +183,33 @@ def update_declaration_index(
     declaration: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Insert ``{record_id, declaration_sha256}`` into ``declarations/index.json``."""
-    idx_path = declaration_index_path(store)
-    if not idx_path.is_file():
-        data = rebuild_declaration_index(store)
-    else:
-        data = read_declaration_index(store, rebuild_if_missing=False)
+    with _declaration_index_lock(store):
+        idx_path = declaration_index_path(store)
+        if not idx_path.is_file():
+            data = rebuild_declaration_index(store)
+        else:
+            data = read_declaration_index(store, rebuild_if_missing=False)
 
-    pair = pair_identity_key(declaration)
-    if not pair[0]:
-        return data
+        pair = pair_identity_key(declaration)
+        if not pair[0]:
+            return data
 
-    k = pair_key_str(pair)
-    pairs = dict(data.get("pairs", {}))
-    existing_items = list(pairs.get(k, []))
-    entry_set = {
-        (str(item["record_id"]), str(item["declaration_sha256"])) for item in existing_items
-    }
-    entry_set.add((record_id, declaration_sha256))
-    pairs[k] = [
-        {"record_id": rid, "declaration_sha256": sha} for rid, sha in sorted(entry_set)
-    ]
-    updated = {
-        "schema_version": DECLARATION_INDEX_SCHEMA_VERSION,
-        "pairs": dict(sorted(pairs.items())),
-    }
-    atomic_write_json(idx_path, updated)
-    return updated
+        k = pair_key_str(pair)
+        pairs = dict(data.get("pairs", {}))
+        existing_items = list(pairs.get(k, []))
+        entry_set = {
+            (str(item["record_id"]), str(item["declaration_sha256"])) for item in existing_items
+        }
+        entry_set.add((record_id, declaration_sha256))
+        pairs[k] = [
+            {"record_id": rid, "declaration_sha256": sha} for rid, sha in sorted(entry_set)
+        ]
+        updated = {
+            "schema_version": DECLARATION_INDEX_SCHEMA_VERSION,
+            "pairs": dict(sorted(pairs.items())),
+        }
+        atomic_write_json(idx_path, updated)
+        return updated
 
 
 def verify_declaration_index(store: ParityStore) -> dict[str, Any]:

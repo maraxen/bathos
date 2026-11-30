@@ -82,6 +82,7 @@ _TABLE_KEYS: dict[str, list[str]] = {
     "sidecar_anchors": ["id"],
     "blast_radius_ledger": ["id"],
     "trust_ledger": ["id"],
+    "parity_ledger": ["entry_id"],
     "archived_items": ["record_id"],
     "submits": ["id"],
 }
@@ -831,6 +832,29 @@ def _route_candidates(
             return run_project.get(src)
         if cand.kind == "trust_ledger.imported":
             return run_project.get(fields.get("run_id"))
+        if cand.kind == "parity_ledger.imported":
+            etype = fields.get("entity_type")
+            eid = fields.get("entity_id")
+            if etype == "run":
+                return run_project.get(eid)
+            if etype == "campaign":
+                return campaign_project.get(eid)
+            raw_payload = fields.get("payload_json")
+            if isinstance(raw_payload, str) and raw_payload:
+                try:
+                    pdata = json.loads(raw_payload)
+                except (TypeError, ValueError):
+                    pdata = None
+                if isinstance(pdata, dict):
+                    src_path = pdata.get("source_path")
+                    if isinstance(src_path, str) and src_path:
+                        p = Path(src_path)
+                        if p.is_absolute():
+                            for resolved, root in resolved_roots.items():
+                                with contextlib.suppress(ValueError):
+                                    p.relative_to(resolved)
+                                    return root_to_slug.get(root)
+            return None
         if cand.kind == "blast_radius.imported":
             etype = fields.get("entity_type")
             eid = fields.get("entity_id")

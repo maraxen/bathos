@@ -38,6 +38,7 @@ from bathos.errors import (
 from bathos.index import connect_read
 from bathos.ledger import AppendOnlyLedger, now_iso
 from bathos.parity.schema import canonical_json
+from bathos.parity.store import reentrant_file_lock
 
 _LEDGER_TABLE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS parity_ledger (
@@ -210,25 +211,26 @@ def _fetch_all_from_conn(con: duckdb.DuckDBPyConnection) -> list[ParityLedgerRec
     return [_record_from_values(dict(zip(_LEDGER_COLUMNS, row, strict=True))) for row in rows]
 
 
-def _read_all_records(catalog_dir: Path | str) -> list[ParityLedgerRecord]:
-    from bathos.runlog.mode import is_log_mode
+def _parity_ledger_lock(catalog_dir: Path | str):
+    return reentrant_file_lock(Path(catalog_dir) / "parity_ledger.lock")
 
-    cat = Path(catalog_dir)
-    if is_log_mode(cat):
-        con = connect_read(cat, read_only=True, wire_validity=False, missing="empty")
-        try:
-            return _sort_chronologically(_fetch_all_from_conn(con))
-        except duckdb.Error as exc:
-            if _LEDGER.is_missing_table_error(exc):
-                return []
-            raise
-        finally:
-            con.close()
 
+def _read_index_db_records(cat: Path) -> list[ParityLedgerRecord]:
+    con = connect_read(cat, read_only=True, wire_validity=False, missing="empty")
+    try:
+        return _sort_chronologically(_fetch_all_from_conn(con))
+    except duckdb.Error as exc:
+        if _LEDGER.is_missing_table_error(exc):
+            return []
+        raise
+    finally:
+        con.close()
+
+
+def _read_warm_db_records(cat: Path) -> list[ParityLedgerRecord]:
     db_path = cat / "bathos.db"
     if not db_path.exists():
-        return _sort_chronologically(_LEDGER.read_fragments(cat))
-
+        return []
     try:
         con = connect_read(cat, read_only=True, wire_validity=False)
     except duckdb.ConnectionException as exc:
@@ -239,10 +241,96 @@ def _read_all_records(catalog_dir: Path | str) -> list[ParityLedgerRecord]:
         return _sort_chronologically(_fetch_all_from_conn(con))
     except duckdb.Error as exc:
         if _LEDGER.is_missing_table_error(exc):
-            return _sort_chronologically(_LEDGER.read_fragments(cat))
+            return []
         raise
     finally:
         con.close()
+
+
+def _read_log_mode_event_records(cat: Path) -> list[ParityLedgerRecord]:
+    from bathos.runlog.envelope import compute_envelope_sha256
+    from bathos.runlog.fold_ledgers import fold_parity_ledger
+    from bathos.runlog.ingest import discover_roots
+
+    seen_eids: dict[str, str] = {}
+    events_by_entry_id: dict[str, list[dict[str, Any]]] = {}
+    for _root_kind, _root_id, log_dir in discover_roots(cat):
+        if not log_dir.is_dir():
+            continue
+        for seg in sorted(log_dir.glob("*.jsonl")):
+            try:
+                raw_lines = seg.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                continue
+            for raw in raw_lines:
+                stripped = raw.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    if "parity_ledger." in stripped:
+                        raise ParityLedgerChainBrokenError(
+                            f"Parity ledger (runlog) corrupt JSONL event in {seg}: {exc}"
+                        ) from exc
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("kind") not in ("parity_ledger.recorded", "parity_ledger.imported"):
+                    continue
+                entity = obj.get("entity")
+                eid = obj.get("eid")
+                if (
+                    not isinstance(entity, list)
+                    or len(entity) != 1
+                    or not isinstance(entity[0], str)
+                    or not isinstance(eid, str)
+                ):
+                    raise ParityLedgerChainBrokenError(
+                        f"Parity ledger (runlog) malformed event envelope in {seg}"
+                    )
+                entry_id = entity[0]
+                env_sha = compute_envelope_sha256(obj)
+                prior_sha = seen_eids.get(eid)
+                if prior_sha is not None and prior_sha != env_sha:
+                    raise ParityLedgerChainBrokenError(
+                        f"Parity ledger (runlog) equivocating event eid={eid!r} for entry {entry_id!r} in {seg}",
+                        entry_id=entry_id,
+                    )
+                seen_eids[eid] = env_sha
+                events_by_entry_id.setdefault(entry_id, []).append(obj)
+
+    records: list[ParityLedgerRecord] = []
+    for entry_id, evs in events_by_entry_id.items():
+        folded = fold_parity_ledger(evs)
+        if folded is None:
+            continue
+        if folded.get("entry_id") != entry_id:
+            raise ParityLedgerChainBrokenError(
+                f"Parity ledger (runlog) event payload entry_id={folded.get('entry_id')!r} "
+                f"disagrees with entity {entry_id!r}",
+                entry_id=entry_id,
+            )
+        records.append(_record_from_values(folded))
+    return _sort_chronologically(records)
+
+
+def _read_all_records(catalog_dir: Path | str) -> list[ParityLedgerRecord]:
+    from bathos.runlog.mode import is_log_mode
+
+    cat = Path(catalog_dir)
+    if is_log_mode(cat):
+        idx_recs = _read_index_db_records(cat)
+        ev_recs = _read_log_mode_event_records(cat)
+        merged = {r.entry_id: r for r in idx_recs}
+        merged.update({r.entry_id: r for r in ev_recs})
+        return _sort_chronologically(list(merged.values()))
+
+    frag_recs = _LEDGER.read_fragments(cat)
+    warm_recs = _read_warm_db_records(cat)
+    merged = {r.entry_id: r for r in frag_recs}
+    merged.update({r.entry_id: r for r in warm_recs})
+    return _sort_chronologically(list(merged.values()))
 
 
 def _normalize_payload(payload: Mapping[str, Any] | str) -> str:
@@ -293,44 +381,45 @@ def append_parity_entry(
         raise ParityLedgerError("action='append' cannot set supersedes_entry_id")
 
     payload_json = _normalize_payload(payload)
-    existing = _read_all_records(catalog_dir)
-    if supersedes_entry_id is not None and not any(
-        r.entry_id == supersedes_entry_id for r in existing
-    ):
-        raise ParityLedgerError(
-            f"Cannot supersede unknown parity ledger entry: {supersedes_entry_id!r}"
-        )
+    with _parity_ledger_lock(catalog_dir):
+        existing = _read_all_records(catalog_dir)
+        if supersedes_entry_id is not None and not any(
+            r.entry_id == supersedes_entry_id for r in existing
+        ):
+            raise ParityLedgerError(
+                f"Cannot supersede unknown parity ledger entry: {supersedes_entry_id!r}"
+            )
 
-    new_entry_id = entry_id or str(uuid.uuid4())
-    if any(r.entry_id == new_entry_id for r in existing):
-        raise ParityLedgerImmutableError(
-            f"Parity ledger entry {new_entry_id!r} already exists; in-place overwrite is forbidden"
-        )
+        new_entry_id = entry_id or str(uuid.uuid4())
+        if any(r.entry_id == new_entry_id for r in existing):
+            raise ParityLedgerImmutableError(
+                f"Parity ledger entry {new_entry_id!r} already exists; in-place overwrite is forbidden"
+            )
 
-    prev_hash = existing[-1].entry_hash if existing else ""
-    recorded_at = _next_recorded_at(existing)
-    entry_hash = compute_parity_entry_hash(
-        entry_id=new_entry_id,
-        entity_type=entity_type,
-        entity_id=entity_id,
-        action=action,
-        payload_json=payload_json,
-        supersedes_entry_id=supersedes_entry_id,
-        prev_hash=prev_hash,
-        recorded_at=recorded_at,
-    )
-    record = ParityLedgerRecord(
-        entry_id=new_entry_id,
-        entity_type=entity_type,
-        entity_id=entity_id,
-        action=action,
-        payload_json=payload_json,
-        supersedes_entry_id=supersedes_entry_id,
-        prev_hash=prev_hash,
-        entry_hash=entry_hash,
-        recorded_at=recorded_at,
-    )
-    return _LEDGER.append_record(record, catalog_dir, con=con, cwd=cwd)
+        prev_hash = existing[-1].entry_hash if existing else ""
+        recorded_at = _next_recorded_at(existing)
+        entry_hash = compute_parity_entry_hash(
+            entry_id=new_entry_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            action=action,
+            payload_json=payload_json,
+            supersedes_entry_id=supersedes_entry_id,
+            prev_hash=prev_hash,
+            recorded_at=recorded_at,
+        )
+        record = ParityLedgerRecord(
+            entry_id=new_entry_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            action=action,
+            payload_json=payload_json,
+            supersedes_entry_id=supersedes_entry_id,
+            prev_hash=prev_hash,
+            entry_hash=entry_hash,
+            recorded_at=recorded_at,
+        )
+        return _LEDGER.append_record(record, catalog_dir, con=con, cwd=cwd)
 
 
 def supersede_parity_entry(
@@ -345,30 +434,31 @@ def supersede_parity_entry(
     cwd: Path | None = None,
 ) -> ParityLedgerRecord:
     """Append a ``supersede`` entry pointing to ``supersedes_entry_id``."""
-    existing = _read_all_records(catalog_dir)
-    target = next((r for r in existing if r.entry_id == supersedes_entry_id), None)
-    if target is None:
-        raise ParityLedgerError(
-            f"Cannot supersede unknown parity ledger entry: {supersedes_entry_id!r}"
+    with _parity_ledger_lock(catalog_dir):
+        existing = _read_all_records(catalog_dir)
+        target = next((r for r in existing if r.entry_id == supersedes_entry_id), None)
+        if target is None:
+            raise ParityLedgerError(
+                f"Cannot supersede unknown parity ledger entry: {supersedes_entry_id!r}"
+            )
+        eff_type = entity_type if entity_type is not None else target.entity_type
+        eff_id = entity_id if entity_id is not None else target.entity_id
+        if eff_type != target.entity_type or eff_id != target.entity_id:
+            raise ParityLedgerError(
+                f"Supersession target ({target.entity_type}, {target.entity_id}) does not match "
+                f"({eff_type}, {eff_id})"
+            )
+        return append_parity_entry(
+            catalog_dir,
+            entity_type=eff_type,
+            entity_id=eff_id,
+            payload=payload,
+            action="supersede",
+            supersedes_entry_id=supersedes_entry_id,
+            entry_id=entry_id,
+            con=con,
+            cwd=cwd,
         )
-    eff_type = entity_type if entity_type is not None else target.entity_type
-    eff_id = entity_id if entity_id is not None else target.entity_id
-    if eff_type != target.entity_type or eff_id != target.entity_id:
-        raise ParityLedgerError(
-            f"Supersession target ({target.entity_type}, {target.entity_id}) does not match "
-            f"({eff_type}, {eff_id})"
-        )
-    return append_parity_entry(
-        catalog_dir,
-        entity_type=eff_type,
-        entity_id=eff_id,
-        payload=payload,
-        action="supersede",
-        supersedes_entry_id=supersedes_entry_id,
-        entry_id=entry_id,
-        con=con,
-        cwd=cwd,
-    )
 
 
 def read_parity_ledger(
@@ -426,13 +516,33 @@ def fold_latest_parity_entries(
     return folded
 
 
+def _verify_entry_integrity(rec: ParityLedgerRecord, *, source_label: str) -> None:
+    if rec.action not in VALID_ACTIONS:
+        raise ParityLedgerChainBrokenError(
+            f"Parity ledger ({source_label}) entry {rec.entry_id!r} has invalid action {rec.action!r}",
+            entry_id=rec.entry_id,
+        )
+    expected_hash = compute_parity_entry_hash(
+        entry_id=rec.entry_id,
+        entity_type=rec.entity_type,
+        entity_id=rec.entity_id,
+        action=rec.action,
+        payload_json=rec.payload_json,
+        supersedes_entry_id=rec.supersedes_entry_id,
+        prev_hash=rec.prev_hash,
+        recorded_at=rec.recorded_at,
+    )
+    if rec.entry_hash != expected_hash:
+        raise ParityLedgerChainBrokenError(
+            f"Parity ledger ({source_label}) entry {rec.entry_id!r} hash mismatch: "
+            f"stored={rec.entry_hash!r} != computed={expected_hash!r}",
+            entry_id=rec.entry_id,
+        )
+
+
 def _verify_records_chain(records: Sequence[ParityLedgerRecord], *, source_label: str) -> None:
     for idx, rec in enumerate(records):
-        if rec.action not in VALID_ACTIONS:
-            raise ParityLedgerChainBrokenError(
-                f"Parity ledger ({source_label}) entry {rec.entry_id!r} has invalid action {rec.action!r}",
-                entry_id=rec.entry_id,
-            )
+        _verify_entry_integrity(rec, source_label=source_label)
         expected_prev = "" if idx == 0 else records[idx - 1].entry_hash
         if rec.prev_hash != expected_prev:
             prev_note = (
@@ -445,21 +555,34 @@ def _verify_records_chain(records: Sequence[ParityLedgerRecord], *, source_label
                 f"prev_hash={rec.prev_hash!r} != expected {expected_prev!r}",
                 entry_id=rec.entry_id,
             )
-        expected_hash = compute_parity_entry_hash(
-            entry_id=rec.entry_id,
-            entity_type=rec.entity_type,
-            entity_id=rec.entity_id,
-            action=rec.action,
-            payload_json=rec.payload_json,
-            supersedes_entry_id=rec.supersedes_entry_id,
-            prev_hash=rec.prev_hash,
-            recorded_at=rec.recorded_at,
-        )
-        if rec.entry_hash != expected_hash:
+
+
+def _verify_derived_against_authoritative(
+    derived: Sequence[ParityLedgerRecord],
+    authoritative: Sequence[ParityLedgerRecord],
+    *,
+    derived_label: str,
+    auth_label: str,
+) -> None:
+    if not derived:
+        return
+    if not authoritative:
+        _verify_records_chain(derived, source_label=derived_label)
+        return
+    auth_by_id = {r.entry_id: r for r in authoritative}
+    for d_rec in derived:
+        _verify_entry_integrity(d_rec, source_label=derived_label)
+        a_rec = auth_by_id.get(d_rec.entry_id)
+        if a_rec is None:
             raise ParityLedgerChainBrokenError(
-                f"Parity ledger ({source_label}) entry {rec.entry_id!r} hash mismatch: "
-                f"stored={rec.entry_hash!r} != computed={expected_hash!r}",
-                entry_id=rec.entry_id,
+                f"Parity ledger entry {d_rec.entry_id!r} exists in {derived_label} "
+                f"but is missing from {auth_label}",
+                entry_id=d_rec.entry_id,
+            )
+        if a_rec != d_rec:
+            raise ParityLedgerChainBrokenError(
+                f"Parity ledger entry {d_rec.entry_id!r} differs between {derived_label} and {auth_label}",
+                entry_id=d_rec.entry_id,
             )
 
 
@@ -468,22 +591,28 @@ def verify_parity_ledger_chain(catalog_dir: Path | str) -> list[ParityLedgerReco
     from bathos.runlog.mode import is_log_mode
 
     cat = Path(catalog_dir)
-    entries = _read_all_records(cat)
-    _verify_records_chain(entries, source_label="active")
+    if is_log_mode(cat):
+        ev_recs = _read_log_mode_event_records(cat)
+        if ev_recs:
+            _verify_records_chain(ev_recs, source_label="runlog")
+        idx_recs = _read_index_db_records(cat)
+        _verify_derived_against_authoritative(
+            idx_recs, ev_recs, derived_label="index_db", auth_label="runlog"
+        )
+        merged = _read_all_records(cat)
+        _verify_records_chain(merged, source_label="active")
+        return merged
 
-    if not is_log_mode(cat):
-        frags = _sort_chronologically(_LEDGER.read_fragments(cat))
-        if frags:
-            _verify_records_chain(frags, source_label="cool_fragments")
-            active_by_id = {r.entry_id: r for r in entries}
-            for frag in frags:
-                warm_rec = active_by_id.get(frag.entry_id)
-                if warm_rec is not None and warm_rec != frag:
-                    raise ParityLedgerChainBrokenError(
-                        f"Parity ledger entry {frag.entry_id!r} differs between warm table and cool fragment",
-                        entry_id=frag.entry_id,
-                    )
-    return entries
+    frags = _sort_chronologically(_LEDGER.read_fragments(cat))
+    if frags:
+        _verify_records_chain(frags, source_label="cool_fragments")
+    warm_recs = _read_warm_db_records(cat)
+    _verify_derived_against_authoritative(
+        warm_recs, frags, derived_label="warm_db", auth_label="cool_fragments"
+    )
+    merged = _read_all_records(cat)
+    _verify_records_chain(merged, source_label="active")
+    return merged
 
 
 def update_parity_entry(

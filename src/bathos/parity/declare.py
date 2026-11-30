@@ -155,7 +155,7 @@ def declare_parity_record(
         declaration=data,
     )
 
-    cat_dir = _resolve_declare_catalog_dir(catalog_dir, start_dir=path.parent)
+    cat_dir = _resolve_declare_catalog_dir(catalog_dir, start_dir=head_dir)
     ledger_record = append_parity_entry(
         cat_dir,
         entity_type="declaration",
@@ -169,7 +169,7 @@ def declare_parity_record(
             "store_root": str(store.root),
             "source_path": str(path),
         },
-        cwd=path.parent,
+        cwd=head_dir,
     )
 
     return DeclareResult(

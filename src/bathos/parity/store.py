@@ -16,16 +16,19 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import errno
+import fcntl
 import hashlib
 import json
 import logging
 import os
 import re
 import shutil
+import threading
 import tomllib
 import uuid
 import warnings
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -428,6 +431,61 @@ def atomic_write_json(target: Path, payload: Any) -> None:
     """Deterministically serialize *payload* as JSON and write atomically."""
     text = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
     atomic_write_bytes(target, text.encode("utf-8"))
+
+
+_FILE_LOCK_GUARD = threading.Lock()
+_FILE_THREAD_LOCKS: dict[Path, threading.RLock] = {}
+_FILE_LOCK_DEPTHS: dict[tuple[Path, int], tuple[int, int]] = {}
+
+
+@contextlib.contextmanager
+def reentrant_file_lock(lock_path: Path) -> Iterator[None]:
+    """Serialize both threads (``RLock``) and processes (``fcntl.flock``) on *lock_path*."""
+    resolved = lock_path.resolve()
+    with _FILE_LOCK_GUARD:
+        rlock = _FILE_THREAD_LOCKS.setdefault(resolved, threading.RLock())
+    tid = threading.get_ident()
+    key = (resolved, tid)
+    rlock.acquire()
+    try:
+        with _FILE_LOCK_GUARD:
+            cur_depth, cur_fd = _FILE_LOCK_DEPTHS.get(key, (0, -1))
+        if cur_depth == 0:
+            resolved.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(resolved, os.O_CREAT | os.O_RDWR, 0o644)
+            try:
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX)
+                        break
+                    except OSError as exc:
+                        if exc.errno != errno.EINTR:
+                            raise
+            except BaseException:
+                os.close(fd)
+                raise
+            with _FILE_LOCK_GUARD:
+                _FILE_LOCK_DEPTHS[key] = (1, fd)
+        else:
+            fd = cur_fd
+            with _FILE_LOCK_GUARD:
+                _FILE_LOCK_DEPTHS[key] = (cur_depth + 1, fd)
+        try:
+            yield
+        finally:
+            with _FILE_LOCK_GUARD:
+                depth, open_fd = _FILE_LOCK_DEPTHS[key]
+                if depth <= 1:
+                    _FILE_LOCK_DEPTHS.pop(key, None)
+                else:
+                    _FILE_LOCK_DEPTHS[key] = (depth - 1, open_fd)
+            if depth <= 1:
+                try:
+                    fcntl.flock(open_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(open_fd)
+    finally:
+        rlock.release()
 
 
 class ParityStore:
