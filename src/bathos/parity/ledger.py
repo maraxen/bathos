@@ -210,6 +210,67 @@ def latest_per_record(entries: Iterable[ParityLedgerEntry]) -> dict[str, ParityL
     return latest
 
 
+def _ids_up_to_newest_first(store_root: Path | str, up_to: str) -> list[str]:
+    """Entry ids at or below ``up_to``, newest first. Listing reads no entry file."""
+    return [i for i in reversed(_listed_ids(store_root)) if i <= up_to]
+
+
+def _read_entry_for_lookup(store_root: Path | str, entry_id: str) -> ParityLedgerEntry:
+    """Read one entry for a lookup. Any failure (bad parquet, missing column) is a
+    :class:`ParityLedgerError`, so a caller can record ``ledger_unreadable``."""
+    try:
+        return _read_entry_file(_entry_path(store_root, entry_id))
+    except ParityLedgerError:
+        raise
+    except Exception as exc:
+        raise ParityLedgerError(f"ledger entry {entry_id} is unreadable: {exc}") from exc
+
+
+def find_declaration_entry(
+    store_root: Path | str,
+    record_id: str,
+    declaration_sha256: str,
+    *,
+    up_to: str,
+    check: Callable[[], None] | None = None,
+) -> ParityLedgerEntry | None:
+    """The declaration entry for ``(record_id, declaration_sha256)`` at or below ``up_to``.
+
+    Newest first, stopping at the first match: a lookup reads only the entries newer than its
+    match, not the whole ledger. Matching by sha rather than by latest is what makes a revert to
+    an older version (v1, v2, back to v1) resolve to v1. ``check`` is called before each entry
+    read; it may raise to stop the lookup (the run's deadline).
+    """
+    for entry_id in _ids_up_to_newest_first(store_root, up_to):
+        if check is not None:
+            check()
+        entry = _read_entry_for_lookup(store_root, entry_id)
+        if (
+            entry.kind == KIND_DECLARATION
+            and entry.record_id == record_id
+            and entry.declaration_sha256 == declaration_sha256
+        ):
+            return entry
+    return None
+
+
+def has_record_entry(
+    store_root: Path | str,
+    record_id: str,
+    *,
+    up_to: str,
+    check: Callable[[], None] | None = None,
+) -> bool:
+    """True when any declaration entry for ``record_id`` exists at or below ``up_to``."""
+    for entry_id in _ids_up_to_newest_first(store_root, up_to):
+        if check is not None:
+            check()
+        entry = _read_entry_for_lookup(store_root, entry_id)
+        if entry.kind == KIND_DECLARATION and entry.record_id == record_id:
+            return True
+    return False
+
+
 _retry_lock = threading.Lock()
 _claim_retries = 0
 

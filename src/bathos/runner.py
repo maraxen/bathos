@@ -572,6 +572,23 @@ def _parse_result_dict(metadata: str) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _merge_prereg_anchor(metadata: str, anchor: dict[str, object]) -> str:
+    """Put the run's prereg anchor into the metadata, whatever the script's result is (WP19).
+
+    An object gets ``prereg_anchor`` set, overwriting any key of that name the script wrote. A
+    non-object result (a list, a string, invalid JSON) is kept under ``script_result`` beside the
+    anchor, so the anchor is never dropped and the script cannot remove or replace it.
+    """
+    try:
+        parsed: object = json.loads(metadata) if metadata else {}
+    except (json.JSONDecodeError, TypeError):
+        parsed = metadata
+    if isinstance(parsed, dict):
+        parsed["prereg_anchor"] = anchor
+        return json.dumps(parsed)
+    return json.dumps({"prereg_anchor": anchor, "script_result": parsed})
+
+
 def _with_metadata_key(metadata: str, key: str, value: object, *, append: bool = False) -> str:
     """Return `metadata` with `key` set (or `value` appended to a list at `key`).
 
@@ -2165,6 +2182,26 @@ def _run_script_impl(
                 )
             validated_run_id = str(parsed_uuid)
 
+    # WP19 (spec 261123 §7.3): every run records its prereg status. --no-sidecar is `bypassed`;
+    # otherwise the sidecar is checked against HEAD, and a parity-bound sidecar is also anchored to
+    # its declaration version. The whole evaluation is bounded by [provenance] anchor_timeout_s
+    # and never fails the run. Reasons go to the event and, for parity-bound runs, to metadata.
+    from bathos.prereg_status import DEFAULT_ANCHOR_TIMEOUT_S, evaluate_prereg
+
+    prereg = evaluate_prereg(
+        no_sidecar=no_sidecar,
+        sidecar_path=bundle.path if sidecar is not None and bundle is not None else None,
+        # The sha of the bytes the sidecar was parsed from, not a separate earlier read (WP19 review 7).
+        sidecar_sha256=sidecar.source_sha256 if sidecar is not None else None,
+        parity_record=sidecar.parity_record if sidecar is not None else "",
+        parity_declaration=sidecar.parity_declaration if sidecar is not None else "",
+        parity_binding_error=sidecar.parity_binding_error if sidecar is not None else "",
+        budget_s=sidecar.anchor_timeout_s if sidecar is not None else DEFAULT_ANCHOR_TIMEOUT_S,
+    )
+    event("run.prereg_status", status=prereg.status, reason=prereg.reason)
+    if sidecar is not None and (sidecar.parity_record or sidecar.parity_binding_error):
+        initial_meta["prereg_anchor"] = prereg.as_metadata()
+
     run = Run(
         id=validated_run_id if validated_run_id is not None else str(uuid.uuid4()),
         project_slug=project_slug,
@@ -2225,6 +2262,10 @@ def _run_script_impl(
         env_blob_sha256=env_capture.blob_sha256 if env_capture else None,
         env_completeness=env_completeness_value,
         env_blob_inline=env_capture.inline_json if env_capture else None,
+        # v21 (WP19): prereg status for every run; the declaration blob sha only for a parity-bound
+        # sidecar whose declaration is ledgered.
+        prereg_status=prereg.status,
+        declaration_blob_sha256=prereg.declaration_blob_sha256,
     )
     run_uuid_var.set(run.id)
     # Spec 261104 T7 (owner 261110): a sidecar's `[charter] purpose` becomes an at-work shadow label. Inert unless a
@@ -2969,6 +3010,9 @@ def _run_script_impl(
         metadata = _with_metadata_key(metadata, "holdout_verified", False)
     if sanity_check_record is not None:
         metadata = _with_metadata_key(metadata, "sanity_check", sanity_check_record)
+    if sidecar is not None and (sidecar.parity_record or sidecar.parity_binding_error):
+        # WP19: the script's result JSON replaces the Run's metadata; merge the anchor back in.
+        metadata = _merge_prereg_anchor(metadata, prereg.as_metadata())
 
     explicit_run_label = _resolve_explicit_run_label(tags)
     parsed_result_dict = _parse_result_dict(metadata)
