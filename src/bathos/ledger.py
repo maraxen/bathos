@@ -18,6 +18,7 @@ AST check on catalog connections continues to track each legacy write site.
 
 from __future__ import annotations
 
+import os
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -80,8 +81,16 @@ class AppendOnlyLedger[RecordT]:
         """Return the ordering timestamp string for *record*."""
         return str(getattr(record, self.order_col) or "")
 
-    def write_fragment(self, record: RecordT, catalog_dir: Path | str) -> None:
-        """Write an immutable cool-tier Parquet fragment for one ledger record."""
+    def write_fragment(
+        self, record: RecordT, catalog_dir: Path | str, *, exclusive: bool = False
+    ) -> None:
+        """Write an immutable cool-tier Parquet fragment for one ledger record.
+
+        Default (``exclusive=False``) is the landed behaviour: an existing fragment
+        with the same primary key is silently replaced by the rename. With
+        ``exclusive=True`` the target is created with ``os.link``, which fails with
+        ``FileExistsError`` instead of overwriting (#1474 parity adoption, WP02).
+        """
         frag_dir = self.fragments_dir(catalog_dir)
         frag_dir.mkdir(parents=True, exist_ok=True)
         pk = self.pk_of(record)
@@ -97,7 +106,13 @@ class AppendOnlyLedger[RecordT]:
         t_start = time.monotonic()
         table = pa.table(row_dict, schema=self.fragment_schema)
         pq.write_table(table, tmp)
-        tmp.rename(target)  # atomic on POSIX
+        if exclusive:
+            try:
+                os.link(tmp, target)  # fails if target exists; never overwrites
+            finally:
+                tmp.unlink(missing_ok=True)
+        else:
+            tmp.rename(target)  # atomic on POSIX
         duration_ms = (time.monotonic() - t_start) * 1000
 
         event(
