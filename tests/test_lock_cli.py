@@ -267,6 +267,18 @@ def test_relocate_rejects_symlink_and_path_traversal(repo, tmp_path):
     assert _git(repo, "for-each-ref", "refs/bathos/locks") == ""
 
 
+def test_relocate_skips_locks_inside_pruned_venv_dir(repo):
+    """Negative control: lock files inside PRUNE_DIRS (e.g. `.venv/`) are never discovered or relocated."""
+    venv_lock = repo / ".venv" / "lib" / f"ignored.bth.{_RUN_ID}.bth.lock.toml"
+    venv_lock.parent.mkdir(parents=True)
+    venv_lock.write_text('[manifest]\nrun_id = "11111111-2222-3333-4444-555555555555"\n')
+
+    result = lock_relocate(repo, None, apply=True)
+    assert result["locks"] == []
+    assert result["safe_to_delete"] == []
+    assert _git(repo, "for-each-ref", "refs/bathos/locks") == ""
+
+
 # -- untrack -------------------------------------------------------------------------------------
 
 

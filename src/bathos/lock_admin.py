@@ -223,10 +223,18 @@ def lock_relocate(project_root: Path, catalog_dir: Path | None = None, apply: bo
         if n
     }
     # Omit `--exclude-standard` so gitignored lock files (e.g. inside worktrees about to be
-    # removed) are still relocated into refs/bathos/locks/.
+    # removed) are still relocated into refs/bathos/locks/, while pruning PRUNE_DIRS in git itself.
     untracked = {
         n
-        for n in _git(root, "ls-files", "-z", "--others", "--", f"*{_LOCK_SUFFIX}")
+        for n in _git(
+            root,
+            "ls-files",
+            "-z",
+            "--others",
+            *(f"--exclude={d}" for d in sorted(PRUNE_DIRS)),
+            "--",
+            f"*{_LOCK_SUFFIX}",
+        )
         .stdout.decode()
         .split("\0")
         if n
