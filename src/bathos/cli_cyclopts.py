@@ -161,6 +161,9 @@ wire(
         # exploratory observations & appraisals (spec 261015 S3)
         "observe",
         "appraise",
+        # closing verification & 1-unit dry-run (#6871)
+        "closing_verify",
+        "closing_dry_run",
     ],
 )
 
