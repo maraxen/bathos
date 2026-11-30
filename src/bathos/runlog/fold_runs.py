@@ -246,7 +246,7 @@ def _expand_claims(events: list[dict]) -> list[_Claim]:
         data = ev.get("data") or {}
         ts = ev.get("ts", "")
         eid = ev.get("eid", "")
-        if kind == "run.started":
+        if kind in ("run.remote_dispatched", "run.started"):
             claims.append(_Claim(0, False, ev, ts, eid))
         elif kind == "run.finished":
             claims.append(_Claim(2, False, ev, ts, eid))
@@ -354,7 +354,15 @@ def _running_claim(claims: list[_Claim]) -> _Claim | None:
     rank0 = [c for c in claims if c.rank == 0]
     if not rank0:
         return None
-    return max(rank0, key=lambda c: c.tie_key)
+    return max(
+        rank0,
+        key=lambda c: (
+            c.tie_key[0],
+            c.tie_key[1],
+            0 if c.ev.get("kind") == "run.remote_dispatched" else 1,
+            c.tie_key[2],
+        ),
+    )
 
 
 def _parity_run_type(claims: list[_Claim]) -> Any:
@@ -462,8 +470,16 @@ def fold_run(events: list[dict]) -> dict[str, Any]:
     # among the imports.
     imported_general = [ev for ev in events if ev.get("kind") == "run.imported"]
     live_general = sorted(
-        (ev for ev in events if ev.get("kind") in ("run.started", "run.finished")),
-        key=lambda ev: (ev.get("ts", ""), ev.get("eid", "")),
+        (
+            ev
+            for ev in events
+            if ev.get("kind") in ("run.remote_dispatched", "run.started", "run.finished")
+        ),
+        key=lambda ev: (
+            ev.get("ts", ""),
+            0 if ev.get("kind") == "run.remote_dispatched" else 1,
+            ev.get("eid", ""),
+        ),
     )
     row.update(stage1_field_merge(imported_general, GENERAL_FIELDS))
     for ev in live_general:

@@ -190,6 +190,7 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     RUN_BUNDLE_UNSAFE_PATH = "run_bundle_unsafe_path"
     RUN_IMPORT_CONFLICT = "run_import_conflict"
     REMOTE_OUTPUTS_UNDECLARED = "remote_outputs_undeclared"
+    REMOTE_LAUNCH_FAILED = "remote_launch_failed"
 
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
@@ -323,6 +324,7 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.RUN_BUNDLE_UNSAFE_PATH: "Bundle contains an unsafe member path, link, special file, or exceeds archive limits; reject the archive and re-export from a trusted source.",
     BathosErrorCode.RUN_IMPORT_CONFLICT: "Incoming run events conflict with existing records in the local catalog (equivocation on eid, genesis, terminal status, or run_end hashes); inspect `bth show` and resolve before retrying.",
     BathosErrorCode.REMOTE_OUTPUTS_UNDECLARED: "Declare [outputs] roots in the sidecar, pass --output-paths, or set BTH_OUTPUT_DIR before launching remotely (or pass --bth-allow-unbound-outputs).",
+    BathosErrorCode.REMOTE_LAUNCH_FAILED: "Verify SSH connectivity (`bth remote test <name>`), remote `bth` availability, and [remotes.<name>] config in .bth.toml; if the job already started remotely, recover via `bth sync --pull --remote-name <remote> --run <run_id>`.",
 }
 
 
@@ -564,6 +566,7 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "RunBundleUnsafePathError": BathosErrorCode.RUN_BUNDLE_UNSAFE_PATH,
     "RunImportConflictError": BathosErrorCode.RUN_IMPORT_CONFLICT,
     "RemoteOutputsUndeclaredError": BathosErrorCode.REMOTE_OUTPUTS_UNDECLARED,
+    "RemoteLaunchError": BathosErrorCode.REMOTE_LAUNCH_FAILED,
 }
 
 
@@ -985,3 +988,7 @@ class RunImportConflictError(BathosError):
 
 class RemoteOutputsUndeclaredError(BathosError):
     """Remote launch lacked declared outputs or run_end output capture was refused."""
+
+
+class RemoteLaunchError(BathosError):
+    """Remote SSH launch, BTH_RUN_ID propagation, preflight, or push-back failed."""

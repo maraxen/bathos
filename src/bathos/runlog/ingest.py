@@ -136,6 +136,7 @@ _REQUIRED_ENVELOPE_KEYS = ("v", "eid", "kind", "entity", "ts", "data")
 # not from a kind allow-list.
 _RUN_KINDS = frozenset(
     {
+        "run.remote_dispatched",
         "run.started",
         "run.finished",
         "run.reaped",

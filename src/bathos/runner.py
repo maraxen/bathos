@@ -1238,6 +1238,10 @@ def run_script(
     seed: int | None = None,
     from_observation: str | None = None,
     allow_unbound_outputs: bool = False,
+    on_remote: str | None = None,
+    remote_worktree: str | None = None,
+    push_bundle: bool = False,
+    remote_bth: str | None = None,
 ) -> int:
     """Public entry point: one call is one `bth run` unit of work (runlog
     Mode section). `unit_of_work()` fixes the log-mode flag for the whole
@@ -1246,6 +1250,36 @@ def run_script(
     long-running script can never straddle a cut-over mid-process."""
     init_telemetry()
     effective_cwd = Path.cwd() if cwd is None else cwd
+    if on_remote:
+        from bathos.remote_run import launch_remote_run
+
+        res = launch_remote_run(
+            script_path=argv[0] if argv else "",
+            args=argv[1:] if len(argv) > 1 else [],
+            remote_name=on_remote,
+            project_slug=project_slug,
+            catalog_dir=catalog_dir,
+            output_paths=output_paths,
+            tags=tags,
+            cwd=effective_cwd,
+            agent_mode=agent_mode,
+            no_sidecar=no_sidecar,
+            sidecar_path=sidecar_path,
+            allow_stale=allow_stale,
+            derived_from=derived_from,
+            campaign_id=campaign_id,
+            component_id=component_id,
+            component_sidecar_sha256=component_sidecar_sha256,
+            seed=seed,
+            from_observation=from_observation,
+            allow_unbound_outputs=allow_unbound_outputs,
+            remote_worktree=remote_worktree,
+            push_bundle=push_bundle,
+            remote_bth=remote_bth,
+        )
+        run_uuid_var.set(res["run_id"])
+        run_outcome_var.set((res.get("outcome") or "", ""))
+        return int(res["exit_code"])
     # Log mode: the unit's outermost exit folds this run's events into index.db
     # (debt #2811); there is no separate ingest call here, so one per command.
     with unit_of_work(catalog_dir):
@@ -1792,7 +1826,27 @@ def _run_script_impl(
     if holdout_record is not None:
         initial_meta["holdout"] = holdout_record
         initial_meta["holdout_verified"] = False
+
+    validated_run_id: str | None = None
+    if os.environ.get("BTH_REMOTE_LAUNCH") == "1":
+        raw_run_id = os.environ.get("BTH_RUN_ID", "").strip()
+        if raw_run_id:
+            from bathos.errors import RemoteLaunchError
+
+            try:
+                parsed_uuid = uuid.UUID(raw_run_id)
+            except (ValueError, AttributeError) as exc:
+                raise RemoteLaunchError(
+                    f"Invalid BTH_RUN_ID {raw_run_id!r}: expected canonical UUID"
+                ) from exc
+            if str(parsed_uuid) != raw_run_id.lower():
+                raise RemoteLaunchError(
+                    f"Invalid BTH_RUN_ID {raw_run_id!r}: expected canonical hyphenated UUID"
+                )
+            validated_run_id = str(parsed_uuid)
+
     run = Run(
+        id=validated_run_id if validated_run_id is not None else str(uuid.uuid4()),
         project_slug=project_slug,
         command=" ".join(argv),
         argv=argv,
