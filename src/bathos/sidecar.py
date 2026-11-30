@@ -405,6 +405,10 @@ class ReagentSpec:
     max_cost_per_rxn_usd: float | None = None
 
 
+#: Default total budget for run-start anchoring (git plus store), `[provenance] anchor_timeout_s`.
+DEFAULT_ANCHOR_TIMEOUT_S: float = 10.0
+
+
 @dataclass
 class Sidecar:
     kind: SidecarKind
@@ -490,8 +494,12 @@ class Sidecar:
     # observation promotion & holdout attestation (spec 261015 §3.4, S4)
     derived_from_observation: str = ""
     holdout: HoldoutSpec | None = None
-    # parity evidence binding (spec 261123 §3.13, WP19): `[parity] record`, "" when absent
+    # parity evidence binding (spec 261123 §3.13, WP19): `[parity] record` and its declaration
+    # path (relative to the sidecar), "" when absent
     parity_record: str = ""
+    parity_declaration: str = ""
+    # total run-start anchoring budget in seconds, `[provenance] anchor_timeout_s`
+    anchor_timeout_s: float = DEFAULT_ANCHOR_TIMEOUT_S
 
     def to_declaration(self) -> dict[str, typing.Any]:
         """Serialize this Sidecar to a JSON-safe declaration dict (symmetric with `from_declaration`)."""
@@ -627,11 +635,14 @@ FORBIDDEN_HOLDOUT_KINDS: frozenset[str] = frozenset({"frame_split", "time_split"
 HOLDOUT_KEYS: frozenset[str] = frozenset(
     {"kind", "unit", "split_manifest", "description", "attestation"}
 )
-PROVENANCE_KEYS: frozenset[str] = frozenset({"derived_from_observation", "track_packages"})
+PROVENANCE_KEYS: frozenset[str] = frozenset(
+    {"derived_from_observation", "track_packages", "anchor_timeout_s"}
+)
 
-#: Keys the sidecar `[parity]` table accepts (WP19). Only `record`; the rest of the parity
-#: declaration (mode, prior_runs, cells) lives in the `*.parity.bth.toml` file, not here.
-PARITY_SIDECAR_KEYS: frozenset[str] = frozenset({"record"})
+#: Keys the sidecar `[parity]` table accepts (WP19). `record` names the parity record; `declaration`
+#: is the path, relative to the sidecar, of the record's `*.parity.bth.toml`. The rest of the
+#: declaration (mode, prior_runs, cells) lives in that file, not here.
+PARITY_SIDECAR_KEYS: frozenset[str] = frozenset({"record", "declaration"})
 #: A parity record id, as in a declaration (spec 261123 §3.2).
 _PARITY_RECORD_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{2,80}")
 
@@ -1191,6 +1202,18 @@ def parse_sidecar(path: Path) -> Sidecar:
             raw_dfo = prov_data.get("derived_from_observation")
             if raw_dfo is not None:
                 sidecar.derived_from_observation = str(raw_dfo).strip()
+            if "anchor_timeout_s" in prov_data:
+                raw_budget = prov_data["anchor_timeout_s"]
+                if (
+                    isinstance(raw_budget, bool)
+                    or not isinstance(raw_budget, int | float)
+                    or not 0 < raw_budget <= 600
+                ):
+                    raise SidecarError(
+                        f"{path}: [provenance] anchor_timeout_s must be a number in (0, 600] "
+                        f"(got {raw_budget!r})"
+                    )
+                sidecar.anchor_timeout_s = float(raw_budget)
             for key in prov_data:
                 if key not in PROVENANCE_KEYS:
                     logger.warning(f"Unknown key in [provenance]: {key!r}")
@@ -1202,17 +1225,31 @@ def parse_sidecar(path: Path) -> Sidecar:
         parity_data = data.get("parity")
         if not isinstance(parity_data, dict):
             raise SidecarError(f"{path}: [parity] must be a table")
+        allowed = ", ".join(sorted(PARITY_SIDECAR_KEYS))
         unknown_parity = sorted(set(parity_data) - PARITY_SIDECAR_KEYS)
         if unknown_parity:
             raise SidecarError(
-                f"{path}: unknown key(s) in [parity]: {', '.join(repr(k) for k in unknown_parity)}"
+                f"{path}: unknown key(s) in [parity]: "
+                f"{', '.join(repr(k) for k in unknown_parity)} (allowed keys: {allowed})"
             )
         raw_record = parity_data.get("record")
         if not isinstance(raw_record, str) or not _PARITY_RECORD_ID_RE.fullmatch(raw_record):
             raise SidecarError(
-                f"{path}: [parity] record must match {_PARITY_RECORD_ID_RE.pattern} (got {raw_record!r})"
+                f"{path}: [parity] record must match {_PARITY_RECORD_ID_RE.pattern} "
+                f"(got {raw_record!r}; allowed keys: {allowed})"
+            )
+        raw_decl = parity_data.get("declaration")
+        if not isinstance(raw_decl, str) or not raw_decl.strip():
+            raise SidecarError(
+                f"{path}: [parity] declaration is required with record: a path, relative to "
+                f"this sidecar, to the record's *.parity.bth.toml (allowed keys: {allowed})"
+            )
+        if Path(raw_decl).is_absolute():
+            raise SidecarError(
+                f"{path}: [parity] declaration must be relative to the sidecar (got {raw_decl!r})"
             )
         sidecar.parity_record = raw_record
+        sidecar.parity_declaration = raw_decl.strip()
 
     # Parse [holdout] block (optional, experiment sidecars, spec 261015 §3.4)
     if "holdout" in data:
