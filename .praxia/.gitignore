@@ -1,0 +1,62 @@
+# >>> praxia managed >>>
+# Managed by `praxia init`. Re-running `praxia init --repair` refreshes only
+# this block; add project-specific overrides below the end marker.
+
+# Per-machine & local state
+/identity.json
+/vsm_state.json
+/workspace.id
+/worktree_registry.json
+/ui_seam_token
+/*.json.processed
+
+# Locks & temp files
+*.lock
+*.tmp.*
+*.raw
+/work_tick.off
+
+# Ephemeral, cache & runtime directories
+/active/
+/backups/
+/cache/
+/claude-plugin/
+/design/
+/eph/
+/eval-worktree/
+/graphify-cache/
+/history/
+/hook_payloads/
+/logs/
+/patches/
+/staging/
+/subagent_outputs/
+/ui_review_captures/
+/user_inputs/
+/vendor-edit/
+/vision_captures/
+.fastembed_cache/
+
+# High-churn operational & telemetry logs
+*.jsonl
+/harness_trace*
+/hook_*_debug*
+/research/*.tar.zst
+/research/extracted/
+
+# Explicit allow overrides (last match wins).
+# `JournalKind` operational files (daily.jsonl, plans.jsonl, recon.jsonl,
+# backlog.jsonl, research/synthesis.jsonl) are high-churn local logs and stay
+# ignored by `*.jsonl` above, while file-only transport & project ledgers stay tracked.
+!/ideas.jsonl
+!/lessons.jsonl
+!/offline_journal.jsonl
+!/resync_conflicts.jsonl
+!/manifest.toml
+!/praxia.just
+!/framework.md
+!/docs/
+!/docs/**
+# <<< praxia managed <<<
+
+# Project-specific overrides below take precedence (last match wins in gitignore).
