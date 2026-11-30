@@ -323,9 +323,33 @@ def union_campaign_member_ids(
         except duckdb.Error:
             pass
     if catalog_dir is not None:
+        if cool_runs is None and db is not None and _log_mode(catalog_dir):
+            # In log mode, index.db already holds folded runs (including runs.campaign_id);
+            # avoid scanning legacy cool-tier Parquet fragments on every claim/campaign call.
+            known_ids: set[str] | None = None
+            try:
+                rows = db.execute(
+                    "SELECT id, campaign_id FROM runs "
+                    "WHERE campaign_id IS NOT NULL AND campaign_id != ''"
+                ).fetchall()
+            except duckdb.Error:
+                rows = []
+            for rid, r_cid in rows:
+                if not rid or not r_cid:
+                    continue
+                if r_cid == campaign_id:
+                    ids.add(rid)
+                elif campaign_id.startswith(r_cid) and len(r_cid) >= 4:
+                    if known_ids is None:
+                        known_ids = _known_campaign_ids(db, catalog_dir)
+                        known_ids.add(campaign_id)
+                    if _resolve_existing_campaign_id(known_ids, r_cid) == campaign_id:
+                        ids.add(rid)
+            return sorted(ids)
+
         from bathos.catalog import read_runs
 
-        known_ids: set[str] | None = None
+        known_ids = None
         for run in cool_runs if cool_runs is not None else read_runs(catalog_dir):
             if not run.campaign_id:
                 continue

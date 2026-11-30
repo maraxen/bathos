@@ -1,13 +1,108 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from uuid import uuid4
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 CURRENT_SCHEMA_VERSION = "21"
+UTC_TIMESTAMP_TYPE = pa.timestamp("us", tz="UTC")
+
+
+def coerce_utc_timestamp(value: datetime | str) -> datetime:
+    """Parse an ISO-8601 string or normalize a datetime into a UTC-aware datetime."""
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise ValueError("Empty timestamp string")
+        dt = datetime.fromisoformat(raw)
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    raise TypeError(f"Expected datetime or ISO-8601 str, got {type(value).__name__}")
+
+
+def normalize_timestamp_column(table: pa.Table, col_name: str = "timestamp") -> pa.Table:
+    """Coerce *col_name* in *table* to ``pa.timestamp("us", tz="UTC")`` if present.
+
+    Handles ISO-8601 strings (``Z``, ``+00:00``, offsets, naive strings -> UTC),
+    naive or other-unit/tz Arrow timestamps, null-typed columns, and 0-row tables.
+    Raises ``ValueError`` on malformed non-timestamp strings and ``pa.ArrowTypeError``
+    on unsupported non-timestamp column types.
+    """
+    if col_name not in table.column_names:
+        return table
+    idx = table.schema.get_field_index(col_name)
+    field_obj = table.schema.field(idx)
+    if field_obj.type == UTC_TIMESTAMP_TYPE:
+        return table
+
+    target_field = pa.field(col_name, UTC_TIMESTAMP_TYPE, nullable=field_obj.nullable)
+    if table.num_rows == 0:
+        return table.set_column(idx, target_field, pa.array([], type=UTC_TIMESTAMP_TYPE))
+
+    col = table.column(idx)
+    if pa.types.is_null(field_obj.type):
+        return table.set_column(
+            idx,
+            pa.field(col_name, UTC_TIMESTAMP_TYPE, nullable=True),
+            pa.nulls(table.num_rows, type=UTC_TIMESTAMP_TYPE),
+        )
+
+    if pa.types.is_timestamp(field_obj.type):
+        if field_obj.type.tz is None:
+            col_us = (
+                col
+                if field_obj.type.unit == "us"
+                else pc.cast(col, pa.timestamp("us"))
+            )
+            converted = getattr(pc, "assume_timezone")(col_us, "UTC")
+        else:
+            converted = pc.cast(col, UTC_TIMESTAMP_TYPE)
+        return table.set_column(idx, target_field, converted)
+
+    if pa.types.is_string(field_obj.type) or pa.types.is_large_string(field_obj.type):
+        parsed = [None if v is None else coerce_utc_timestamp(v) for v in col.to_pylist()]
+        arr = pa.array(parsed, type=UTC_TIMESTAMP_TYPE)
+        return table.set_column(idx, target_field, arr)
+
+    raise pa.ArrowTypeError(
+        f"Cannot normalize column {col_name!r} of type {field_obj.type} to {UTC_TIMESTAMP_TYPE}"
+    )
+
+
+def concat_tables_normalized(
+    tables: list[pa.Table],
+    *,
+    timestamp_columns: Sequence[str] = ("timestamp",),
+    promote_options: str = "permissive",
+) -> pa.Table:
+    """Normalize timestamp columns across *tables* before ``pa.concat_tables``.
+
+    PyArrow's ``promote_options="permissive"`` does not coerce ``string`` <->
+    ``timestamp[us, tz=UTC]``. Any column listed in *timestamp_columns* (plus any
+    column typed as ``pa.timestamp`` in at least one table) is normalized to
+    ``pa.timestamp("us", tz="UTC")`` before concatenation.
+    """
+    ts_cols = set(timestamp_columns)
+    for tbl in tables:
+        for field_obj in tbl.schema:
+            if pa.types.is_timestamp(field_obj.type):
+                ts_cols.add(field_obj.name)
+
+    normalized: list[pa.Table] = []
+    for tbl in tables:
+        cur = tbl
+        for col_name in sorted(ts_cols):
+            if col_name in cur.column_names:
+                cur = normalize_timestamp_column(cur, col_name)
+        normalized.append(cur)
+
+    return pa.concat_tables(normalized, promote_options=promote_options)
 
 # Format validator for stage_name values — used by linter.check_canonical_stage_names.
 # Enforcement at parse time uses CANONICAL_STAGES set-membership (parse_sidecar); this
@@ -298,6 +393,7 @@ class Run:
     bundle_sha256: str | None = None
 
     def to_arrow(self) -> pa.Table:
+        ts = coerce_utc_timestamp(self.timestamp)
         return pa.table(
             {
                 "id": [self.id],
@@ -307,7 +403,7 @@ class Run:
                 "git_hash": [self.git_hash],
                 "git_branch": [self.git_branch],
                 "git_dirty": [self.git_dirty],
-                "timestamp": pa.array([self.timestamp], type=pa.timestamp("us", tz="UTC")),
+                "timestamp": pa.array([ts], type=UTC_TIMESTAMP_TYPE),
                 "duration_s": [self.duration_s],
                 "exit_code": [self.exit_code],
                 "status": [self.status],
@@ -378,11 +474,9 @@ class Run:
     @classmethod
     def from_arrow_row(cls, pydict: dict, i: int) -> Run:
         ts = pydict["timestamp"][i]
-        if not isinstance(ts, datetime):
+        if hasattr(ts, "as_py"):
             ts = ts.as_py()
-        # Ensure timestamp is timezone-aware in UTC for internal comparisons
-        if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=UTC)
+        ts = coerce_utc_timestamp(ts)
         return cls(
             id=pydict["id"][i],
             project_slug=pydict["project_slug"][i],
