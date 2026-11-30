@@ -18,8 +18,10 @@ AST check on catalog connections continues to track each legacy write site.
 
 from __future__ import annotations
 
+import os
 import re
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -37,6 +39,15 @@ from bathos.telemetry import event
 def now_iso() -> str:
     """Return current UTC timestamp in ISO-8601 format."""
     return datetime.now(UTC).isoformat()
+
+
+def _fsync_path(path: Path) -> None:
+    """fsync a file, or a directory so a new name in it is durable (POSIX)."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _default_row_to_values(record: Any, columns: tuple[str, ...]) -> list[Any]:
@@ -80,13 +91,24 @@ class AppendOnlyLedger[RecordT]:
         """Return the ordering timestamp string for *record*."""
         return str(getattr(record, self.order_col) or "")
 
-    def write_fragment(self, record: RecordT, catalog_dir: Path | str) -> None:
-        """Write an immutable cool-tier Parquet fragment for one ledger record."""
+    def write_fragment(
+        self, record: RecordT, catalog_dir: Path | str, *, exclusive: bool = False
+    ) -> None:
+        """Write an immutable cool-tier Parquet fragment for one ledger record.
+
+        Default (``exclusive=False``) is the landed behaviour: an existing fragment
+        with the same primary key is silently replaced by the rename. With
+        ``exclusive=True`` the target is created with ``os.link``, which fails with
+        ``FileExistsError`` instead of overwriting (#1474 parity adoption, WP02).
+        """
         frag_dir = self.fragments_dir(catalog_dir)
         frag_dir.mkdir(parents=True, exist_ok=True)
         pk = self.pk_of(record)
         target = frag_dir / f"{self.fragment_prefix}_{pk}.parquet"
-        tmp = frag_dir / f"{self.fragment_prefix}_{pk}.tmp.parquet"
+        # Exclusive writers may race on one primary key, so each gets its own temp file;
+        # a shared temp name would let two writers interleave bytes in one file.
+        tmp_stem = f"{self.fragment_prefix}_{pk}" + (f".{uuid.uuid4().hex}" if exclusive else "")
+        tmp = frag_dir / f"{tmp_stem}.tmp.parquet"
 
         row_dict = (
             self.record_to_fragment_row(record)
@@ -97,7 +119,15 @@ class AppendOnlyLedger[RecordT]:
         t_start = time.monotonic()
         table = pa.table(row_dict, schema=self.fragment_schema)
         pq.write_table(table, tmp)
-        tmp.rename(target)  # atomic on POSIX
+        if exclusive:
+            _fsync_path(tmp)  # the entry bytes are durable before the id is claimed
+            try:
+                os.link(tmp, target)  # fails if target exists; never overwrites
+            finally:
+                tmp.unlink(missing_ok=True)
+            _fsync_path(frag_dir)  # the new name is durable too
+        else:
+            tmp.rename(target)  # atomic on POSIX
         duration_ms = (time.monotonic() - t_start) * 1000
 
         event(

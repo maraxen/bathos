@@ -548,6 +548,11 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "ParityStoreUnavailableError": BathosErrorCode.CATALOG_ERROR,
     # Parity Ring 1 WP17 gate ladder kit
     "GateLadderConfigError": BathosErrorCode.GATE_LADDER_CONFIG_INVALID,
+    # Parity WP02 ledger (spec 261123), same codes as the parity store and declare errors
+    "ParityLedgerError": BathosErrorCode.CATALOG_ERROR,
+    "ParityLedgerAppendError": BathosErrorCode.CATALOG_ERROR,
+    "ParityLedgerTamperedError": BathosErrorCode.INVALID_PARAM,
+    "PriorDeclarationBlobError": BathosErrorCode.CATALOG_ERROR,
     # Cross-host run bundles & remote import (spec 261125)
     "RunBundleInvalidError": BathosErrorCode.RUN_BUNDLE_INVALID,
     "RunBundleTamperedError": BathosErrorCode.RUN_BUNDLE_TAMPERED,

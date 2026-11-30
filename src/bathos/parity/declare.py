@@ -1,10 +1,11 @@
 """Parity declaration command (`bth parity declare`, WP03a).
 
-In Ring 0, ``declare_parity_record`` validates the declaration (G01/G02),
-captures git ``HEAD`` from the declaration repository, writes the exact raw
-TOML bytes to the content-addressed parity store, and records the first/known
-declaration metadata in the store. Ledger appending is deferred to WP02 (Ring 1)
-without modifying the stored Ring 0 blob.
+``declare_parity_record`` validates the declaration (G01/G02), captures git
+``HEAD`` from the declaration repository, writes the exact raw TOML bytes to the
+content-addressed parity store, and records the first/known declaration metadata
+in the store. WP02 (spec 261123) also appends each declaration version to the
+hash-chained parity ledger (``bathos.parity.ledger``). The stored blob is not
+modified by the append. A version already in the ledger is not appended again.
 """
 
 from __future__ import annotations
@@ -17,6 +18,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from bathos.parity.ledger import (
+    append_declaration_once,
+    pair_identity_key,
+    pair_key_string,
+    refresh_index,
+)
 from bathos.parity.schema import ParityValidationError, validate_declaration
 from bathos.parity.store import (
     ParityStore,
@@ -76,6 +83,29 @@ def load_parsed_declaration(decl_path: Path) -> tuple[bytes, dict[str, Any]]:
     return raw_bytes, data
 
 
+def _append_declaration_entry(
+    store_root: Path,
+    record_id: str,
+    decl_sha: str,
+    data: dict[str, Any],
+    meta_payload: dict[str, Any],
+) -> None:
+    """Append this declaration version to the ledger unless the ledger already holds it.
+
+    The version is superseded by the record's previous entry, if there is one. Dedupe keys on
+    (record_id, declaration_sha256), so re-declaring identical bytes adds no entry.
+    """
+    append_declaration_once(
+        store_root,
+        record_id=record_id,
+        declaration_sha256=decl_sha,
+        pair_key=pair_key_string(pair_identity_key(data)),
+        payload=meta_payload,
+    )
+    # declare is one of the two writers allowed to persist the index (the other is the audit check).
+    refresh_index(store_root, persist=True)
+
+
 def declare_parity_record(
     decl_path: Path | str,
     *,
@@ -111,8 +141,12 @@ def declare_parity_record(
         "declared_at": datetime.now(UTC).isoformat(),
         "source_path": str(path),
     }
-    if not version_meta_path.is_file():
+    if version_meta_path.is_file():
+        # The version already has metadata on disk; the ledger records that, not this run's values.
+        ledger_payload = json.loads(version_meta_path.read_text(encoding="utf-8"))
+    else:
         atomic_write_json(version_meta_path, meta_payload)
+        ledger_payload = meta_payload
 
     is_first = not first_meta_path.is_file()
     if is_first:
@@ -121,6 +155,8 @@ def declare_parity_record(
     else:
         first_data = json.loads(first_meta_path.read_text(encoding="utf-8"))
         first_sha = str(first_data["declaration_sha256"])
+
+    _append_declaration_entry(store.root, record_id, decl_sha, data, ledger_payload)
 
     return DeclareResult(
         record_id=record_id,
