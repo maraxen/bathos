@@ -7,14 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.19.0a1] - 2026-11-30
-
-### Changed
-- Parity revision 11: `dirty runs (k)` replaces the `+dirty` revision suffix at T0 and T1; `k` counts only runs cited by a counted cell, and a run with no usable git state counts.
-- `grade --verify` and `report verify` treat a difference in comparison-library version or parity-store path or layer as an environment difference; content differences still fail.
-- A result recorded under a different grader version fails verification and names both versions.
-- Results written before the revision 11 `evidence_runs[]` fields are refused by `report build` with a named error; regenerate them with `bth parity grade`.
-
 ## [0.18.0] - 2026-11-24
 
 ### Added
