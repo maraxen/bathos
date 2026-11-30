@@ -205,6 +205,10 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     INDEX_REBUILD_DATA_LOSS = "index_rebuild_data_loss"
     INDEX_REBUILD_SCOPE_REFUSED = "index_rebuild_scope_refused"
 
+    # Sidecar / runner hardening (#6870, #6872).
+    OUTPUT_WRITE_ISOLATION = "output_write_isolation"
+    SYNTHETIC_GUARD_VIOLATED = "synthetic_guard_violated"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -348,6 +352,8 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.CLOSING_DRY_RUN_FAILED: "The 1-unit closing dry-run failed execution or post-run closing verification; fix the smoke script, sidecar, or outputs before launching a full sweep.",
     BathosErrorCode.INDEX_REBUILD_DATA_LOSS: "Rebuilding index.db would drop existing runs, events, or projects. Verify all project roots in ~/.bth/projects.toml and import-staging/imported segments are discoverable, or pass --allow-data-loss after backing up index.db.",
     BathosErrorCode.INDEX_REBUILD_SCOPE_REFUSED: "Run index.db rebuild on the local catalog host outside SLURM (with BTH_NO_INGEST unset) where all registered project roots are discoverable.",
+    BathosErrorCode.OUTPUT_WRITE_ISOLATION: "Redirect stdout/stderr logs and runner-managed log/state paths outside declared [outputs] roots (e.g. under logs/ or /tmp) so output hashing and write isolation are not violated.",
+    BathosErrorCode.SYNTHETIC_GUARD_VIOLATED: "Do not mix --synthetic (or synthetic=True payloads) with real input-path CLI flags (--real-dir, --input-dir, --data-dir, --inputs); run synthetic sanity checks separately from real-data runs.",
 }
 
 
@@ -610,6 +616,9 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     # Runlog index.db rebuild safety (#3372).
     "IndexRebuildDataLossError": BathosErrorCode.INDEX_REBUILD_DATA_LOSS,
     "IndexRebuildScopeError": BathosErrorCode.INDEX_REBUILD_SCOPE_REFUSED,
+    # Sidecar / runner hardening (#6870, #6872)
+    "OutputWriteIsolationError": BathosErrorCode.OUTPUT_WRITE_ISOLATION,
+    "SyntheticGuardError": BathosErrorCode.SYNTHETIC_GUARD_VIOLATED,
 }
 
 
@@ -1070,3 +1079,11 @@ class ClosingApprovalError(ClosingVerificationError):
 
 class ClosingDryRunError(ClosingError):
     """The 1-unit closing dry-run failed execution or verification."""
+
+
+class OutputWriteIsolationError(BathosError):
+    """Redirected stdout/stderr or runner-managed log path resolves inside a declared [outputs] root."""
+
+
+class SyntheticGuardError(BathosError):
+    """--synthetic flag or synthetic=True emission conflicted with real input-path CLI flags."""

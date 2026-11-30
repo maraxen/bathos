@@ -407,8 +407,12 @@ def lint_project(project_root: Path) -> list[LintIssue]:
         # Tier-1 check: uncorrected multiple-comparisons in outcome conditions (debt #1071)
         issues.extend(check_multiple_comparisons(project_root))
 
-        # Worst-case aggregates gating a verdict with no [breakdown] (spec 261026 D4)
+        # Worst-case aggregates gating a verdict with no [breakdown] (spec 261026 D4, #6872)
         issues.extend(check_aggregate_without_breakdown(project_root))
+
+        # Outcomes SQL column binding vs [result_schema] (#3619) and static [outputs] write-isolation (#6870)
+        issues.extend(check_outcome_schema_columns(project_root))
+        issues.extend(check_outputs_write_isolation(project_root))
 
         # Epistemic-class contract: stage_name canonicality, restage hints, source grammar (spec §3.1-3.2)
         issues.extend(check_epistemic_sidecars(project_root))
@@ -587,12 +591,14 @@ def check_positive_control_missing(project_root: Path) -> list[LintIssue]:
 def check_aggregate_without_breakdown(project_root: Path) -> list[LintIssue]:
     """Flag sidecars whose verdict rests on a worst-case aggregate with no `[breakdown]` (STAT-005).
 
-    Filesystem-only (Tier-1, WARNING). A maximum over units says nothing about how many units
-    produced it; `[breakdown]` makes the run emit the worst unit, the runner-up, the median and
-    the count over the bound. Covered by a `[breakdown.aggregates]` entry or a run-time `waive`.
+    Filesystem-only (Tier-1): ERROR for confirmatory sidecars whose `[outcomes]` rest on an
+    uncovered worst-case aggregate (#6872), WARNING for exploratory/calibrating/legacy sidecars.
+    A maximum over units says nothing about how many units produced it; `[breakdown]` makes the
+    run emit the worst unit, the runner-up, the median and the count over the bound. Covered by a
+    `[breakdown.aggregates]` entry or a run-time `waive`.
     Detection is `bathos.sidecar.uncovered_aggregates` (the same one `bth run` prints from).
     """
-    from bathos.sidecar import parse_sidecar, uncovered_aggregates
+    from bathos.sidecar import parse_sidecar, resolve_epistemic_class, uncovered_aggregates
 
     scripts_dir = project_root / "scripts"
     if not scripts_dir.exists():
@@ -613,13 +619,20 @@ def check_aggregate_without_breakdown(project_root: Path) -> list[LintIssue]:
             except Exception:
                 # Unparseable sidecars are reported by the other checks
                 continue
+            cls = resolve_epistemic_class(sidecar, stem_has_prior_runs=False)
             for u in uncovered_aggregates(sidecar):
+                sev = (
+                    IssueSeverity.ERROR
+                    if cls == "confirmatory"
+                    and any(src.startswith("outcomes.") for src in u.sources)
+                    else IssueSeverity.WARNING
+                )
                 issues.append(
                     LintIssue(
                         path=script,
                         directory=dir_name,
                         issue="AGGREGATE_WITHOUT_BREAKDOWN",
-                        severity=IssueSeverity.WARNING,
+                        severity=sev,
                         detail=(
                             f"{u.column!r} gates a verdict ({', '.join(u.sources)}) with no "
                             f"[breakdown]; declare [breakdown.aggregates.{u.column}] or "
@@ -627,6 +640,151 @@ def check_aggregate_without_breakdown(project_root: Path) -> list[LintIssue]:
                         ),
                     )
                 )
+    return issues
+
+
+def check_outcome_schema_columns(project_root: Path) -> list[LintIssue]:
+    """Parse every sidecar `[outcomes]` condition via DuckDB against `[result_schema]` (#3619).
+
+    Emits an ERROR LintIssue when an outcome condition or `adversarial_check` references a column
+    not declared in `[result_schema]` or has a DuckDB SQL syntax/binder error.
+    """
+    from bathos.sidecar import parse_sidecar
+    from bathos.validate import _validate_sql_condition
+
+    scripts_dir = project_root / "scripts"
+    if not scripts_dir.exists():
+        return []
+
+    issues: list[LintIssue] = []
+    for sidecar_path in iter_project_sidecars(project_root):
+        try:
+            sidecar = parse_sidecar(sidecar_path)
+        except Exception:
+            continue
+        if not sidecar.outcomes:
+            continue
+        dir_name = sidecar_path.parent.name
+        for label, spec in sidecar.outcomes.items():
+            for sql_field, expr in (
+                ("condition", spec.condition),
+                ("adversarial_check", spec.adversarial_check),
+            ):
+                if not expr or "${" in expr:
+                    continue
+                sql_err = _validate_sql_condition(expr, sidecar.result_schema)
+                if sql_err is not None:
+                    issues.append(
+                        LintIssue(
+                            path=sidecar_path,
+                            directory=dir_name,
+                            issue="OUTCOME_UNDECLARED_COLUMN",
+                            severity=IssueSeverity.ERROR,
+                            detail=f"outcomes.{label}.{sql_field}: {sql_err}",
+                        )
+                    )
+    return issues
+
+
+def check_outputs_write_isolation(project_root: Path) -> list[LintIssue]:
+    """Detect statically visible log/redirect paths inside declared `[outputs]` roots (#6870)."""
+    from bathos.output_tiers.reference import path_in_declared_roots
+    from bathos.sidecar import parse_sidecar
+    from bathos.validate import validate_outputs_write_isolation
+
+    scripts_dir = project_root / "scripts"
+    if not scripts_dir.exists():
+        return []
+
+    issues: list[LintIssue] = []
+    all_roots: list[tuple[Path, tuple[str, ...]]] = []
+
+    bth_toml = project_root / ".bth.toml"
+    project_slurm_log_dir: str | None = None
+    if bth_toml.is_file():
+        try:
+            cfg = tomllib.loads(bth_toml.read_text(encoding="utf-8"))
+            slurm_cfg = cfg.get("slurm")
+            if isinstance(slurm_cfg, dict) and isinstance(slurm_cfg.get("log_dir"), str):
+                project_slurm_log_dir = slurm_cfg["log_dir"].strip() or None
+        except Exception:
+            pass
+
+    for sidecar_path in iter_project_sidecars(project_root):
+        try:
+            sidecar = parse_sidecar(sidecar_path)
+        except Exception:
+            continue
+        if sidecar.outputs is None or not sidecar.outputs.roots:
+            continue
+        dir_name = sidecar_path.parent.name
+        all_roots.append((sidecar_path, sidecar.outputs.roots))
+        for val_err in validate_outputs_write_isolation(sidecar, sidecar_path):
+            issues.append(
+                LintIssue(
+                    path=sidecar_path,
+                    directory=dir_name,
+                    issue="OUTPUT_WRITE_ISOLATION",
+                    severity=IssueSeverity.ERROR,
+                    detail=f"[{val_err.field}] {val_err.message}",
+                )
+            )
+        if project_slurm_log_dir:
+            cand = (
+                Path(project_slurm_log_dir)
+                if Path(project_slurm_log_dir).is_absolute()
+                else (project_root / project_slurm_log_dir)
+            )
+            matched = path_in_declared_roots(cand, sidecar.outputs.roots, project_root)
+            if matched is not None:
+                issues.append(
+                    LintIssue(
+                        path=sidecar_path,
+                        directory=dir_name,
+                        issue="OUTPUT_WRITE_ISOLATION",
+                        severity=IssueSeverity.ERROR,
+                        detail=(
+                            f".bth.toml [slurm].log_dir={project_slurm_log_dir!r} resolves inside "
+                            f"declared [outputs] root {matched!r}"
+                        ),
+                    )
+                )
+
+    slurm_dir = scripts_dir / "slurm"
+    if all_roots and slurm_dir.is_dir():
+        sbatch_out_re = re.compile(
+            r"^\s*#SBATCH\s+(?:--output|--error|-o|-e)(?:=|\s+)(\S+)", re.MULTILINE
+        )
+        for slurm_file in sorted(slurm_dir.glob("*.slurm")):
+            try:
+                text = slurm_file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for m in sbatch_out_re.finditer(text):
+                raw_target = m.group(1).strip().strip("\"'")
+                if not raw_target:
+                    continue
+                cand = (
+                    Path(raw_target)
+                    if Path(raw_target).is_absolute()
+                    else (project_root / raw_target)
+                )
+                for _sc_path, roots in all_roots:
+                    matched = path_in_declared_roots(cand, roots, project_root)
+                    if matched is not None:
+                        issues.append(
+                            LintIssue(
+                                path=slurm_file,
+                                directory="slurm",
+                                issue="OUTPUT_WRITE_ISOLATION",
+                                severity=IssueSeverity.ERROR,
+                                detail=(
+                                    f"#SBATCH log target {raw_target!r} resolves inside declared "
+                                    f"[outputs] root {matched!r}"
+                                ),
+                            )
+                        )
+                        break
     return issues
 
 

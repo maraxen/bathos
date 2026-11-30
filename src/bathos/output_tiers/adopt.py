@@ -28,9 +28,11 @@ from bathos.output_tiers.reference import (
     ReferenceEntry,
     check_root_syntax,
     expand_roots,
+    filter_output_relpath,
     hash_file,
     normalize_relpath,
     reference_hashes,
+    relpath_under_any_root,
     unresolved_legacy_paths,
 )
 from bathos.output_tiers.run_context import (
@@ -165,6 +167,22 @@ def _live_state(
     }
 
 
+def _outputs_filter_from_events(
+    events: list[dict],
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Extract ``(roots, include, exclude)`` from the run's ``run.started`` sidecar declaration."""
+    for ev in events:
+        if ev.get("kind") == "run.started":
+            out = ((ev.get("data") or {}).get("sidecar") or {}).get("outputs")
+            if isinstance(out, dict):
+                return (
+                    tuple(str(x) for x in (out.get("roots") or []) if isinstance(x, str)),
+                    tuple(str(x) for x in (out.get("include") or []) if isinstance(x, str)),
+                    tuple(str(x) for x in (out.get("exclude") or []) if isinstance(x, str)),
+                )
+    return (), (), ()
+
+
 def hash_outputs(
     catalog_dir: Path, run_prefix: str, *, worktree_root: str | None = None
 ) -> dict[str, Any]:
@@ -184,6 +202,16 @@ def hash_outputs(
             raise
     _check_legacy_resolvable(ctx)
     ref = reference_hashes(ctx.events, imported_root=ctx.imported_root)
+    decl_roots, decl_include, decl_exclude = _outputs_filter_from_events(ctx.events)
+    if decl_include or decl_exclude:
+        ref = {
+            rel: entry
+            for rel, entry in ref.items()
+            if (decl_roots and not relpath_under_any_root(rel, decl_roots))
+            or filter_output_relpath(
+                rel, include=decl_include, exclude=decl_exclude, roots=decl_roots
+            )
+        }
     if not ref:
         raise OutputTierError(NO_REFERENCE_HASHES, ctx.run_id)
     files: list[dict[str, Any]] = []

@@ -2641,7 +2641,7 @@ def check_tool(
                 output_status.append(
                     {"run_id": r.run_id, "path": out_result.path, "status": out_result.status}
                 )
-            for drift in check_output_sha_drift(run):
+            for drift in check_output_sha_drift(run, worktree_root=proj_root, catalog_dir=cat_dir):
                 if drift.status == "UNRECORDED":
                     continue
                 if drift.status != "OK":

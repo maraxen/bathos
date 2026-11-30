@@ -24,6 +24,7 @@ from bathos.sidecar import (
     SidecarError,
     SidecarKind,
     _condition_value,
+    _quote_sql_ident,
     breakdown_summary_columns,
     check_sanity_expr,
     columns_referenced,
@@ -34,42 +35,13 @@ from bathos.sidecar import (
     holdout_rank,
     parse_source,
     resolve_epistemic_class,
+    schema_type_to_sql,
     uncovered_aggregate_message,
     uncovered_aggregates,
 )
 from bathos.telemetry import event
 
-
-def _map_type_to_sql(python_type: str) -> str:
-    """Map Python type strings to DuckDB SQL types."""
-    mapping = {
-        "int": "INTEGER",
-        "float": "DOUBLE",
-        "str": "VARCHAR",
-        "bool": "BOOLEAN",
-    }
-    return mapping.get(python_type, "VARCHAR")
-
-
-def _quote_sql_ident(name: str) -> str:
-    escaped = str(name).replace('"', '""')
-    return f'"{escaped}"'
-
-
-def _schema_type_to_sql(spec_val: object) -> str | None:
-    """Map a `[result_schema]` value (scalar type string or nested table dict) to DuckDB SQL."""
-    if isinstance(spec_val, str):
-        return _map_type_to_sql(spec_val)
-    if isinstance(spec_val, dict):
-        fields: list[str] = []
-        for sub_k, sub_v in spec_val.items():
-            sub_sql = _schema_type_to_sql(sub_v)
-            if sub_sql is not None:
-                fields.append(f"{_quote_sql_ident(sub_k)} {sub_sql}")
-        if fields:
-            return f"STRUCT({', '.join(fields)})"
-        return "VARCHAR"
-    return None
+_schema_type_to_sql = schema_type_to_sql
 
 
 def _collect_schema_field_names(schema: dict[str, Any], prefix: str = "") -> set[str]:
@@ -899,7 +871,9 @@ def validate_result_against_sidecar(
             if not spec.condition or "${" in spec.condition:
                 continue
             try:
-                val = _condition_value(spec.condition, result)
+                val = _condition_value(
+                    spec.condition, result, result_schema=sidecar.result_schema
+                )
             except Exception as e:
                 eval_errored = True
                 errors.append(
@@ -2281,12 +2255,17 @@ def _bound_in_condition_literals(bound: float, condition: str) -> bool:
     return False
 
 
-def validate_breakdown_block(sidecar: Sidecar) -> tuple[list[ValidationError], list[str]]:
+def validate_breakdown_block(
+    sidecar: Sidecar,
+    *,
+    epistemic_class: str | None = None,
+) -> tuple[list[ValidationError], list[str]]:
     """Validate `[breakdown]` and `[result_schema_meta]` (spec 261026 D1/D2).
 
-    Returns (errors, warnings). Warnings are the advisories (uncovered aggregates, a `bound`
-    that no outcome condition uses); neither the absence of `[breakdown]` nor an uncovered
-    aggregate ever errors here -- the claim-bound gates are what refuse.
+    Returns (errors, warnings). For exploratory/calibrating/legacy sidecars, uncovered
+    aggregates remain warnings; for confirmatory sidecars (`#6872`, rule STAT-005), an
+    uncovered worst-case aggregate in `[outcomes]` without `[breakdown]` or `[breakdown] waive`
+    fails closed with a ``ValidationError``.
     """
     errors: list[ValidationError] = []
     warnings: list[str] = []
@@ -2383,9 +2362,119 @@ def validate_breakdown_block(sidecar: Sidecar) -> tuple[list[ValidationError], l
                     "in any outcome condition referencing it"
                 )
 
+    effective_cls = epistemic_class
+    if effective_cls is None and sidecar.kind == SidecarKind.EXPERIMENT:
+        effective_cls = resolve_epistemic_class(sidecar, stem_has_prior_runs=False)
+
     for u in uncovered_aggregates(sidecar):
-        warnings.append(f"breakdown.aggregates.{u.column}: {uncovered_aggregate_message(u)}")
+        msg = uncovered_aggregate_message(u)
+        if effective_cls == "confirmatory" and any(
+            src.startswith("outcomes.") for src in u.sources
+        ):
+            errors.append(ValidationError(f"breakdown.aggregates.{u.column}", msg))
+        else:
+            warnings.append(f"breakdown.aggregates.{u.column}: {msg}")
     return errors, warnings
+
+
+def validate_outputs_write_isolation(
+    sidecar: Sidecar,
+    sidecar_path: Path | None = None,
+) -> list[ValidationError]:
+    """Check statically visible log/redirect paths against declared ``[outputs] roots`` (#6870)."""
+    if sidecar.outputs is None or not sidecar.outputs.roots:
+        return []
+    from bathos.output_tiers.reference import extract_log_flag_paths, path_in_declared_roots
+
+    roots = sidecar.outputs.roots
+    fs_root = Path("/_bth_static_root")
+    if sidecar_path is not None:
+        try:
+            from bathos.workspace import resolve_workspace
+
+            ws = resolve_workspace(sidecar_path.parent)
+            fs_root = ws.fs_root if ws.source != "cwd" else sidecar_path.parent
+        except Exception:
+            fs_root = sidecar_path.parent
+
+    errors: list[ValidationError] = []
+    for bookkeeping_rel in (".bth", ".bth/log", ".bth/telemetry", ".bth/refs"):
+        matched = path_in_declared_roots(fs_root / bookkeeping_rel, roots, fs_root)
+        if matched is not None:
+            errors.append(
+                ValidationError(
+                    "outputs.roots",
+                    f"Declared [outputs] root {matched!r} overlaps runner bookkeeping/log path "
+                    f"{bookkeeping_rel!r}; narrow [outputs].roots to keep runner logs isolated.",
+                )
+            )
+            break
+
+    if sidecar.sanity is not None and sidecar.sanity.argv_suffix:
+        for flag, val in extract_log_flag_paths(sidecar.sanity.argv_suffix):
+            cand = Path(val) if Path(val).is_absolute() else (fs_root / val)
+            matched = path_in_declared_roots(cand, roots, fs_root)
+            if matched is not None:
+                errors.append(
+                    ValidationError(
+                        "sanity.argv_suffix",
+                        f"[sanity].argv_suffix {flag} {val!r} resolves inside declared [outputs] root "
+                        f"{matched!r}; redirect logs outside [outputs] roots.",
+                    )
+                )
+
+    if sidecar_path is not None and sidecar_path.is_file():
+        try:
+            raw = tomllib.loads(sidecar_path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            raw = {}
+        cluster_tbl = raw.get("cluster")
+        if isinstance(cluster_tbl, dict):
+            for key in ("log_dir", "output", "error"):
+                val = cluster_tbl.get(key)
+                if isinstance(val, str) and val.strip():
+                    cand = Path(val) if Path(val).is_absolute() else (fs_root / val)
+                    matched = path_in_declared_roots(cand, roots, fs_root)
+                    if matched is not None:
+                        errors.append(
+                            ValidationError(
+                                f"cluster.{key}",
+                                f"[cluster].{key}={val!r} resolves inside declared [outputs] root "
+                                f"{matched!r}; redirect cluster logs outside [outputs] roots.",
+                            )
+                        )
+            sbatch_args = cluster_tbl.get("sbatch_args")
+            if isinstance(sbatch_args, list):
+                tokens = [str(t) for t in sbatch_args]
+                i = 0
+                while i < len(tokens):
+                    tok = tokens[i]
+                    val_str = None
+                    flag_name = None
+                    for opt in ("--output", "--error", "-o", "-e"):
+                        if tok == opt and i + 1 < len(tokens):
+                            flag_name = opt
+                            val_str = tokens[i + 1]
+                            i += 1
+                            break
+                        if tok.startswith(opt + "="):
+                            flag_name = opt
+                            val_str = tok[len(opt) + 1 :]
+                            break
+                    if flag_name and val_str:
+                        cand = Path(val_str) if Path(val_str).is_absolute() else (fs_root / val_str)
+                        matched = path_in_declared_roots(cand, roots, fs_root)
+                        if matched is not None:
+                            errors.append(
+                                ValidationError(
+                                    "cluster.sbatch_args",
+                                    f"[cluster].sbatch_args {flag_name} {val_str!r} resolves inside "
+                                    f"declared [outputs] root {matched!r}; redirect logs outside [outputs] roots.",
+                                )
+                            )
+                    i += 1
+
+    return errors
 
 
 
@@ -3064,21 +3153,25 @@ def validate_sidecar(
                         )
 
         # DuckDB SQL must parse. A placeholder condition is reported above; it is not parsed here.
-        if spec.condition and "${" not in spec.condition:
-            sql_err = _validate_sql_condition(spec.condition, sidecar.result_schema)
-            if sql_err is not None:
-                err = ValidationError(
-                    f"outcomes.{label}.condition",
-                    f"DuckDB parse error: {sql_err}",
-                )
-                errors.append(err)
-                if sidecar_path:
-                    event(
-                        "sidecar.validate_error",
-                        path=str(sidecar_path),
-                        field=f"outcomes.{label}.condition",
-                        reason=f"DuckDB parse error: {sql_err}",
+        for sql_field, expr in (
+            ("condition", spec.condition),
+            ("adversarial_check", spec.adversarial_check),
+        ):
+            if expr and "${" not in expr:
+                sql_err = _validate_sql_condition(expr, sidecar.result_schema)
+                if sql_err is not None:
+                    err = ValidationError(
+                        f"outcomes.{label}.{sql_field}",
+                        f"DuckDB parse error: {sql_err}",
                     )
+                    errors.append(err)
+                    if sidecar_path:
+                        event(
+                            "sidecar.validate_error",
+                            path=str(sidecar_path),
+                            field=f"outcomes.{label}.{sql_field}",
+                            reason=f"DuckDB parse error: {sql_err}",
+                        )
 
     # Catch shadowed / duplicate / unsatisfiable outcome branches
     if sidecar.outcomes:
@@ -3167,10 +3260,13 @@ def validate_sidecar(
     if claim is not None:
         errors.extend(validate_claim_discriminability(sidecar, claim, sidecar_path))
 
-    # Validate [breakdown] / [result_schema_meta] and surface the aggregate advisories (spec 261026)
-    breakdown_errors, breakdown_warnings = validate_breakdown_block(sidecar)
+    # Validate [breakdown] / [result_schema_meta] and enforce STAT-005 for confirmatory sidecars (spec 261026, #6872)
+    breakdown_errors, breakdown_warnings = validate_breakdown_block(sidecar, epistemic_class=cls)
     errors.extend(breakdown_errors)
     warnings.extend(breakdown_warnings)
+
+    # Static write-isolation guard for [outputs] roots (#6870)
+    errors.extend(validate_outputs_write_isolation(sidecar, sidecar_path))
 
     # Validate [holdout] and [provenance].derived_from_observation (spec 261015 §3.4, S4)
     validate_holdout_and_observation(
