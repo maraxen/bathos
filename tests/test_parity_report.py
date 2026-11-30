@@ -378,7 +378,8 @@ class TestReportGenerationAndNegativeControls:
         )
         res_obj["clauses"] = cl
         res_obj["gates"] = g
-        res_obj["cell_counts"] = cnt
+        # Keep the revision 11 count from the original result: the forgery is a verdict, not a missing field.
+        res_obj["cell_counts"] = {**cnt, "dirty_runs": res_obj["cell_counts"]["dirty_runs"]}
         nc_res_path = tmp_path / "nc.parity.result.json"
         nc_res_path.write_text(json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         with pytest.raises(ParityVerifyError):
@@ -1495,6 +1496,46 @@ class TestRing1Findings5And6Report:
         with pytest.raises(ParityVerifyError) as exc_info:
             verify_parity_report(rep, parity_store=store_dir, catalog_dir=cat_dir)
         assert str(exc_info.value).startswith(f"recorded under grader {recorded!r}, this is grader '9.9.9-other': ")
+
+    def test_report_verify_names_pre_revision11_result_first(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from bathos.cli_cyclopts import app
+        from bathos.parity.grader import _package_version
+        from bathos.parity.metrics import get_backend_identity as real_get_backend_identity
+
+        real_np = str(real_get_backend_identity()["numpy_version"])
+        sub = tmp_path / "pre_rev11"
+        sub.mkdir()
+        _decl, res_path, rep_path, store_dir, cat_dir = self._build_report_with_backend(
+            sub, monkeypatch, recorded_numpy=real_np
+        )
+        res_obj = json.loads(res_path.read_text(encoding="utf-8"))
+        for er in res_obj["evidence_runs"]:
+            for key in ("git_hash", "git_provenance_source", "cited_by_counted_cell"):
+                er.pop(key, None)
+        res_obj["cell_counts"].pop("dirty_runs", None)
+        res_path.write_text(json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        rep_obj = json.loads(rep_path.read_text(encoding="utf-8"))
+        rep_obj["result_sha256"] = hashlib.sha256(res_path.read_bytes()).hexdigest()
+        rep_obj = _recompute_badge(rep_obj)
+        rep_path.write_bytes(canonical_report_bytes(rep_obj))
+
+        running = _package_version()
+        with pytest.raises(ParityVerifyError) as exc_info:
+            verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)
+        assert str(exc_info.value).startswith(
+            "this result predates the dirty-run fields (revision 11) and was graded by an earlier build "
+            f"of grader {running!r}; regrade it"
+        )
+        with pytest.raises(SystemExit) as sysexit:
+            app(
+                ["parity", "report", "verify", str(rep_path), "--parity-store", str(store_dir), "--catalog-dir", str(cat_dir)],
+                exit_on_error=False,
+            )
+        assert sysexit.value.code == 1
+        captured = capsys.readouterr()
+        assert "predates the dirty-run fields (revision 11)" in captured.err + captured.out
 
     def test_report_verify_under_moved_store_is_environment(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

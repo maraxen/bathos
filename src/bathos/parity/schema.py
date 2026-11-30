@@ -1208,6 +1208,23 @@ def missing_evidence_run_fields(entry: Mapping[str, Any]) -> list[str]:
     return [key for key in EVIDENCE_RUN_COUNT_KEYS if key not in entry]
 
 
+def revision11_missing_fields(result: Mapping[str, Any]) -> list[str]:
+    """Return every revision 11 dirty-run field a stored result lacks, as dotted names (empty when complete).
+
+    Covers each ``evidence_runs[]`` entry's ``git_hash``, ``git_provenance_source`` and
+    ``cited_by_counted_cell``, and ``cell_counts.dirty_runs``. A result written before revision 11 lacks
+    some of them; the grader's verify and the report builder both use this one detection.
+    """
+    missing: list[str] = []
+    for idx, entry in enumerate(result.get("evidence_runs", []) or []):
+        if isinstance(entry, Mapping):
+            missing.extend(f"evidence_runs[{idx}].{key}" for key in missing_evidence_run_fields(entry))
+    counts = result.get("cell_counts")
+    if not (isinstance(counts, Mapping) and "dirty_runs" in counts):
+        missing.append("cell_counts.dirty_runs")
+    return missing
+
+
 def evidence_run_counts_as_dirty(entry: Mapping[str, Any]) -> bool:
     """Return True when an ``evidence_runs[]`` entry counts toward ``dirty runs (k)`` (spec §3.11.2).
 

@@ -31,7 +31,7 @@ from bathos.parity.schema import (
     ValidationIssue,
     canonical_json,
     evidence_run_counts_as_dirty,
-    missing_evidence_run_fields,
+    revision11_missing_fields,
 )
 from bathos.parity.store import (
     ParityStore,
@@ -312,14 +312,13 @@ def build_parity_report(
     res_bytes = rpath.read_bytes()
     result = json.loads(res_bytes.decode("utf-8"))
     result_sha = hashlib.sha256(res_bytes).hexdigest()
-    for idx, er in enumerate(result.get("evidence_runs", [])):
-        missing = missing_evidence_run_fields(er) if isinstance(er, Mapping) else []
-        if missing:
-            raise ParityReportVerifyError(
-                f"Result evidence_runs[{idx}] has no {missing}: it was recorded before the revision 11 "
-                "fields existed, and the spec gives no migration rule. Regenerate the result with "
-                "`bth parity grade`; no report is built from it."
-            )
+    missing_rev11 = revision11_missing_fields(result)
+    if missing_rev11:
+        raise ParityReportVerifyError(
+            f"Result lacks the revision 11 fields {missing_rev11}: it was recorded before they existed, and "
+            "the spec gives no migration rule. Regenerate the result with `bth parity grade`; no report is "
+            "built from it."
+        )
 
     dpath = Path(decl_path).resolve() if decl_path is not None else _default_decl_path(rpath)
     raw_decl, declaration = load_parsed_declaration(dpath)
