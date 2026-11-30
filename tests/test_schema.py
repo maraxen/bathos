@@ -1107,7 +1107,7 @@ def test_migration_v15_to_v16_adds_metadata_output_metadata(sample_run: Run):
     v15_run = dataclasses.replace(sample_run, schema_version="15")
     result = _apply_migrations(v15_run)
 
-    assert result.schema_version == "20"
+    assert result.schema_version == "21"
     assert result.metadata == "{}"
     assert result.output_metadata == "[]"
 
@@ -1121,6 +1121,6 @@ def test_migration_chain_v0_to_v16_includes_metadata_fields(sample_run: Run):
     v0_run = dataclasses.replace(sample_run, schema_version="0")
     result = _apply_migrations(v0_run)
 
-    assert result.schema_version == "20"
+    assert result.schema_version == "21"
     assert result.metadata == "{}"
     assert result.output_metadata == "[]"

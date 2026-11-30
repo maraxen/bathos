@@ -67,6 +67,13 @@ _SECRET_NAME_RE = re.compile(
     r"(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|APIKEY|API_KEY|PRIVATE|AUTH|COOKIE|SESSION)",
     re.IGNORECASE,
 )
+#: Values that look like credentials whatever their name (spec §6.2: "never values matching
+#: secret patterns"). A match drops the value and records ``failed:secret_pattern``.
+_SECRET_VALUE_RE = re.compile(
+    r"(?:gh[pousr]_[A-Za-z0-9]+|github_pat_\w+|sk-[A-Za-z0-9_-]{8,}|xox[abprs]-[A-Za-z0-9-]+"
+    r"|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[\w-]+\.[\w-]+\.[\w-]+"
+    r"|://[^/\s:@]+:[^/\s@]+@)"
+)
 _SCHEDULER_VARS = (
     "SLURM_JOB_ID",
     "SLURM_ARRAY_JOB_ID",
@@ -146,16 +153,31 @@ def canonical_json(blob: Mapping[str, Any]) -> bytes:
 
 
 def _is_allowlisted(name: str) -> bool:
+    # TF_VAR_* is Terraform's input channel and routinely carries credentials: never recorded,
+    # even though TF_* is in the thread/precision set.
+    if name.startswith("TF_VAR_"):
+        return False
     return any(fnmatch.fnmatchcase(name, pat) for pat in _VALUE_ALLOWLIST_PATTERNS)
 
 
 def _env_group(environ: Mapping[str, str]) -> dict[str, Any]:
-    values = {
-        name: environ[name]
-        for name in sorted(environ)
-        if _is_allowlisted(name) and not _SECRET_NAME_RE.search(name)
+    values: dict[str, str] = {}
+    redacted: dict[str, str] = {}
+    for name in sorted(environ):
+        if not _is_allowlisted(name):
+            continue
+        if _SECRET_NAME_RE.search(name):
+            redacted[name] = "failed:secret_name"
+        elif _SECRET_VALUE_RE.search(environ[name]):
+            redacted[name] = "failed:secret_pattern"
+        else:
+            values[name] = environ[name]
+    return {
+        "status": "captured",
+        "names": sorted(environ),
+        "values": values,
+        "redacted": redacted,
     }
-    return {"status": "captured", "names": sorted(environ), "values": values}
 
 
 def _scheduler_group(environ: Mapping[str, str]) -> dict[str, Any]:
@@ -327,7 +349,19 @@ def _python_groups(
             {"status": failed, "plugins": {}},
         )
     facts = dict(state["python"])
-    packages = state.get("packages") or {}
+    # Only a scan the probe FINISHED counts. A probe killed or failing mid-scan leaves
+    # packages_done unset, and an empty package set then means "not scanned", not "none".
+    if state.get("packages_done") is True:
+        packages_group = {
+            "status": "captured",
+            "packages": dict(state.get("packages") or {}),
+            "skipped": int(state.get("packages_skipped") or 0),
+        }
+    else:
+        reason = (
+            probe_status if probe_status.startswith("failed:") else "failed:packages_not_scanned"
+        )
+        packages_group = {"status": reason, "packages": {}}
     plugins: dict[str, Any] = {"status": "captured", "plugins": state.get("plugins") or {}}
     if probe_status != "captured":
         plugins["probe_status"] = probe_status
@@ -337,20 +371,17 @@ def _python_groups(
             "version": _field("captured", facts.get("version")),
             "facts": facts,
         },
-        {
-            "status": "captured" if packages else "failed:no_packages",
-            "packages": packages,
-        },
+        packages_group,
         plugins,
     )
 
 
 def _accelerator_group(
-    packages: Mapping[str, str] | None, python_status: str, driver: dict[str, Any]
+    packages: Mapping[str, str] | None, unknown_status: str, driver: dict[str, Any]
 ) -> dict[str, Any]:
-    """Accelerator versions. Without a probe they are unknown, so they carry its status."""
+    """Accelerator versions. Without a finished package scan they are unknown, not absent."""
     if packages is None:
-        versions = {k: _field(python_status) for k in ("jax", "jaxlib", "torch", "cuda", "cudnn")}
+        versions = {k: _field(unknown_status) for k in ("jax", "jaxlib", "torch", "cuda", "cudnn")}
     else:
         versions = {
             key: _field("captured", value) if value else _field("not_applicable")
@@ -412,7 +443,9 @@ def capture_env(
             return None
         state, probe_status = _run_probe(argv, cwd, env, settings.timeout_s)
         py, packages_group, plugins_group = _python_groups(state, probe_status)
-        raw_packages = (state or {}).get("packages") if state else None
+        scanned = packages_group["status"] == "captured"
+        raw_packages = packages_group["packages"] if scanned else None
+        unknown_status = str(packages_group["status"])
         blob: dict[str, Any] = {
             "schema": BLOB_SCHEMA,
             "completeness_scope": COMPLETENESS_SCOPE,
@@ -424,7 +457,7 @@ def capture_env(
             "host": _host_group(),
             "python": py,
             "packages": packages_group,
-            "accelerators": _accelerator_group(raw_packages, py["status"], _nvidia_smi_driver()),
+            "accelerators": _accelerator_group(raw_packages, unknown_status, _nvidia_smi_driver()),
             "lock": {
                 "status": "captured" if lock_sha256 else "absent",
                 "sha256": lock_sha256,

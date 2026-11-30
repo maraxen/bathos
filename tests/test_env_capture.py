@@ -198,10 +198,66 @@ def test_secret_looking_variable_value_is_not_recorded_anywhere(tmp_path: Path):
     assert "MY_SERVICE_TOKEN" not in cap.blob["env"]["values"]
 
 
-def test_allowlisted_name_whose_value_is_secret_looking_is_dropped(tmp_path: Path):
-    env = _base_env(tmp_path, XLA_PYTHON_CLIENT_TOKEN_FILE="hunter2-secret")
+def test_allowlisted_name_with_a_secret_shaped_value_is_redacted(tmp_path: Path):
+    token = "ghp_abcdefghijklmnop0123"  # gitleaks:allow - synthetic fixture, not a credential
+    env = _base_env(tmp_path, XLA_FLAGS=f"--xla_gpu_deterministic_ops {token}")
     cap = _capture(tmp_path, _script(tmp_path), environ=env)
-    assert "hunter2-secret" not in cap.blob_bytes.decode("ascii")
+    assert token not in cap.blob_bytes.decode("ascii")
+    assert cap.blob["env"]["redacted"] == {"XLA_FLAGS": "failed:secret_pattern"}
+    assert "XLA_FLAGS" not in cap.blob["env"]["values"]
+
+
+def test_benign_allowlisted_value_is_still_recorded(tmp_path: Path):
+    env = _base_env(tmp_path, XLA_FLAGS="--xla_gpu_deterministic_ops=true")
+    cap = _capture(tmp_path, _script(tmp_path), environ=env)
+    assert cap.blob["env"]["values"] == {"XLA_FLAGS": "--xla_gpu_deterministic_ops=true"}
+    assert cap.blob["env"]["redacted"] == {}
+
+
+def test_terraform_input_variables_are_never_recorded_even_under_tf_star(tmp_path: Path):
+    env = _base_env(tmp_path, TF_VAR_db_password="pw-TERRAFORM-9981", TF_CPP_MIN_LOG_LEVEL="2")
+    cap = _capture(tmp_path, _script(tmp_path), environ=env)
+    assert "pw-TERRAFORM-9981" not in cap.blob_bytes.decode("ascii")
+    assert "TF_VAR_db_password" not in cap.blob["env"]["values"]
+    assert cap.blob["env"]["values"] == {"TF_CPP_MIN_LOG_LEVEL": "2"}
+
+
+def _fake_probe(state: dict, status: str):
+    """Stand-in for ``_run_probe`` that returns a canned probe state."""
+
+    def probe(*args, **kwargs):
+        del args, kwargs
+        return state, status
+
+    return probe
+
+
+def test_probe_that_stops_before_the_package_scan_finishes_is_partial(tmp_path: Path, monkeypatch):
+    """Python facts with no finished scan must not read as "no packages, so no accelerators"."""
+    from bathos import env_capture as ec
+
+    state = {"python": {"version": "3.13.0", "executable": "x"}, "packages": {}, "running": None}
+    fake_probe = _fake_probe(state, "failed:probe_exit_1")
+    monkeypatch.setattr(ec, "_run_probe", fake_probe)
+    cap = _capture(tmp_path, _script(tmp_path))
+    assert cap.blob["packages"]["status"] == "failed:probe_exit_1"
+    assert cap.blob["accelerators"]["jax"]["status"] == "failed:probe_exit_1"
+    assert cap.completeness == "partial"
+
+
+def test_finished_scan_of_an_empty_environment_is_captured_not_absent(tmp_path: Path, monkeypatch):
+    from bathos import env_capture as ec
+
+    state = {
+        "python": {"version": "3.13.0", "executable": "x"},
+        "packages": {},
+        "packages_done": True,
+        "running": None,
+    }
+    monkeypatch.setattr(ec, "_run_probe", _fake_probe(state, "captured"))
+    cap = _capture(tmp_path, _script(tmp_path))
+    assert cap.blob["packages"]["status"] == "captured"
+    assert cap.blob["accelerators"]["jax"]["status"] == "not_applicable"
 
 
 def test_store_configured_puts_the_blob_in_the_parity_store(tmp_path: Path):
@@ -278,10 +334,31 @@ def test_env_capture_off_in_bth_toml_is_recorded_as_off(tmp_path: Path, monkeypa
     assert run.env_blob_sha256 is None and run.env_blob_inline is None
 
 
-def test_pre_v21_run_row_reads_with_the_new_columns_null():
-    """A row written before the v21 bump (no env columns) still reads, with nulls."""
-    from bathos.schema import COOL_SCHEMA, Run
+V21_COLUMNS = (
+    "env_blob_sha256",
+    "env_completeness",
+    "env_blob_inline",
+    "input_digests",
+    "prereg_status",
+    "declaration_blob_sha256",
+)
 
+
+def test_v20_fragment_on_disk_reads_and_compacts_with_null_v21_columns(tmp_path: Path):
+    """A cool fragment written before the v21 bump still reads, and compacts, with NULLs.
+
+    The fragment is written by the current code, then rewritten without the six v21 columns
+    and with schema_version "20", which is what a v20 writer left on disk.
+    """
+    import duckdb
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from bathos.catalog import init_catalog, read_runs, write_run
+    from bathos.compact import compact
+    from bathos.schema import Run
+
+    catalog = tmp_path / "catalog"
+    init_catalog(catalog)
     run = Run(
         project_slug="proj",
         command="python foo.py",
@@ -290,23 +367,30 @@ def test_pre_v21_run_row_reads_with_the_new_columns_null():
         git_branch="main",
         git_dirty=False,
     )
-    table = run.to_arrow()
-    v21_only = {
-        "env_blob_sha256",
-        "env_completeness",
-        "env_blob_inline",
-        "input_digests",
-        "prereg_status",
-        "declaration_blob_sha256",
-    }
-    pydict = {k: v for k, v in table.to_pydict().items() if k not in v21_only}
-    assert v21_only.isdisjoint(pydict)
-    old = Run.from_arrow_row(pydict, 0)
+    write_run(run, catalog)
+    (fragment,) = (catalog / "runs" / "proj").glob("run_*.parquet")
+    table = pq.read_table(fragment).drop_columns(list(V21_COLUMNS))
+    idx = table.schema.get_field_index("schema_version")
+    table = table.set_column(idx, "schema_version", pa.array(["20"], type=pa.string()))
+    pq.write_table(table, fragment)
+
+    (old,) = read_runs(catalog)
+    assert old.schema_version == "20"  # read_runs does not migrate; compact does
     assert old.env_blob_sha256 is None
     assert old.env_completeness is None
+    assert old.env_blob_inline is None
     assert old.prereg_status is None
-    assert old.project_slug == "proj"
-    assert "env_blob_sha256" in COOL_SCHEMA.names
+    assert old.declaration_blob_sha256 is None
+
+    compact(catalog)
+    con = duckdb.connect(str(catalog / "bathos.db"), read_only=True)
+    try:
+        rows = con.execute(
+            "SELECT env_blob_sha256 IS NULL, env_completeness IS NULL, schema_version FROM runs"
+        ).fetchall()
+    finally:
+        con.close()
+    assert rows == [(True, True, "21")]
 
 
 def test_env_capture_off_returns_none(tmp_path: Path):

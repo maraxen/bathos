@@ -428,6 +428,28 @@ def _migrate_v19(run_dict: dict) -> dict:
     return run_dict
 
 
+def _migrate_v20(run_dict: dict) -> dict:
+    """Migrate v20 fragment to v21 by adding the nullable WP12a env-capture columns.
+
+    Null is the honest backfill: a pre-v21 run was never env-captured, so its completeness is
+    unknown, not "" or "off".
+    """
+    for key in _V21_NULLABLE_COLUMNS:
+        run_dict.setdefault(key, None)
+    run_dict["schema_version"] = "21"
+    return run_dict
+
+
+_V21_NULLABLE_COLUMNS = (
+    "env_blob_sha256",
+    "env_completeness",
+    "env_blob_inline",
+    "input_digests",
+    "prereg_status",
+    "declaration_blob_sha256",
+)
+
+
 MIGRATIONS["0"] = _migrate_v0
 MIGRATIONS["1"] = _migrate_v1
 MIGRATIONS["2"] = _migrate_v2
@@ -448,6 +470,7 @@ MIGRATIONS["16"] = _migrate_v16
 MIGRATIONS["17"] = _migrate_v17
 MIGRATIONS["18"] = _migrate_v18
 MIGRATIONS["19"] = _migrate_v19
+MIGRATIONS["20"] = _migrate_v20
 
 
 _RUNS_TABLE_SCHEMA = """
@@ -514,7 +537,13 @@ CREATE TABLE IF NOT EXISTS runs (
     epistemic_class TEXT,
     tentative_outcome TEXT,
     agent_session TEXT,
-    dependency_provenance TEXT
+    dependency_provenance TEXT,
+    env_blob_sha256 TEXT,
+    env_completeness TEXT,
+    env_blob_inline TEXT,
+    input_digests TEXT,
+    prereg_status TEXT,
+    declaration_blob_sha256 TEXT
 )
 """
 
@@ -1088,6 +1117,12 @@ def compact(
                 "ALTER TABLE runs ADD COLUMN IF NOT EXISTS differential_off_value TEXT",
                 "ALTER TABLE runs ADD COLUMN IF NOT EXISTS differential_on_value TEXT",
                 "ALTER TABLE runs ADD COLUMN IF NOT EXISTS differential_effect DOUBLE",
+                "ALTER TABLE runs ADD COLUMN IF NOT EXISTS env_blob_sha256 TEXT",
+                "ALTER TABLE runs ADD COLUMN IF NOT EXISTS env_completeness TEXT",
+                "ALTER TABLE runs ADD COLUMN IF NOT EXISTS env_blob_inline TEXT",
+                "ALTER TABLE runs ADD COLUMN IF NOT EXISTS input_digests TEXT",
+                "ALTER TABLE runs ADD COLUMN IF NOT EXISTS prereg_status TEXT",
+                "ALTER TABLE runs ADD COLUMN IF NOT EXISTS declaration_blob_sha256 TEXT",
                 "ALTER TABLE runs ADD COLUMN IF NOT EXISTS dependency_lock_sha256 TEXT",
                 "ALTER TABLE runs ADD COLUMN IF NOT EXISTS adversarial_check_result TEXT",
                 "ALTER TABLE runs ADD COLUMN IF NOT EXISTS git_dirty_content_id TEXT",

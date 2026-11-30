@@ -71,12 +71,19 @@ def _python_facts():
 
 
 def _packages():
+    """Installed distributions. One broken dist-info is skipped and counted, never fatal."""
     found = {}
+    skipped = 0
     for dist in importlib.metadata.distributions():
-        name = dist.metadata["Name"]
-        if not name:
+        try:
+            name = dist.metadata["Name"]
+            version = dist.version
+        except Exception:  # noqa: BLE001 - a malformed dist-info must not end the scan
+            skipped += 1
             continue
-        found.setdefault(_normalise(name), dist.version)
+        if name:
+            found.setdefault(_normalise(name), version)
+    _state["packages_skipped"] = skipped
     return dict(sorted(found.items()))
 
 
@@ -107,6 +114,9 @@ def main():
     _state["python"] = _python_facts()
     _write()
     _state["packages"] = _packages()
+    # Set only after the whole scan: a probe killed or failing mid-scan must not look like a
+    # finished scan that found no packages.
+    _state["packages_done"] = True
     _write()
     _run_plugins()
     _state["done"] = True
