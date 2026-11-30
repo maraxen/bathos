@@ -1,10 +1,11 @@
 """Parity declaration command (`bth parity declare`, WP03a).
 
-In Ring 0, ``declare_parity_record`` validates the declaration (G01/G02),
-captures git ``HEAD`` from the declaration repository, writes the exact raw
-TOML bytes to the content-addressed parity store, and records the first/known
-declaration metadata in the store. Ledger appending is deferred to WP02 (Ring 1)
-without modifying the stored Ring 0 blob.
+``declare_parity_record`` validates the declaration (G01/G02), captures git
+``HEAD`` from the declaration repository, writes the exact raw TOML bytes to the
+content-addressed parity store, and records the first/known declaration metadata
+in the store. WP02 (spec 261123) also appends each declaration version to the
+hash-chained parity ledger (``bathos.parity.ledger``). The stored blob is not
+modified by the append. A version already in the ledger is not appended again.
 """
 
 from __future__ import annotations
@@ -17,6 +18,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from bathos.parity.ledger import (
+    KIND_DECLARATION,
+    append_entry,
+    latest_per_record,
+    pair_identity_key,
+    pair_key_string,
+    read_entries,
+)
 from bathos.parity.schema import ParityValidationError, validate_declaration
 from bathos.parity.store import (
     ParityStore,
@@ -76,6 +85,33 @@ def load_parsed_declaration(decl_path: Path) -> tuple[bytes, dict[str, Any]]:
     return raw_bytes, data
 
 
+def _append_declaration_entry(
+    store_root: Path,
+    record_id: str,
+    decl_sha: str,
+    data: dict[str, Any],
+    meta_payload: dict[str, Any],
+) -> None:
+    """Append this declaration version to the ledger unless the ledger already holds it.
+
+    The version is superseded by the record's previous entry, if there is one. Dedupe keys on
+    (record_id, declaration_sha256), so re-declaring identical bytes adds no entry.
+    """
+    entries = read_entries(store_root)
+    if any(e.record_id == record_id and e.declaration_sha256 == decl_sha for e in entries):
+        return
+    prior = latest_per_record(entries).get(record_id)
+    append_entry(
+        store_root,
+        kind=KIND_DECLARATION,
+        record_id=record_id,
+        declaration_sha256=decl_sha,
+        pair_key=pair_key_string(pair_identity_key(data)),
+        payload=meta_payload,
+        supersedes=prior.entry_id if prior is not None else "",
+    )
+
+
 def declare_parity_record(
     decl_path: Path | str,
     *,
@@ -121,6 +157,8 @@ def declare_parity_record(
     else:
         first_data = json.loads(first_meta_path.read_text(encoding="utf-8"))
         first_sha = str(first_data["declaration_sha256"])
+
+    _append_declaration_entry(store.root, record_id, decl_sha, data, meta_payload)
 
     return DeclareResult(
         record_id=record_id,

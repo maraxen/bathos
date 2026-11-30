@@ -360,13 +360,15 @@ def refresh_index(store_root: Path | str) -> dict[str, Any]:
 
 
 def ledger_coverage_gap(store_root: Path | str) -> list[tuple[str, str]]:
-    """Declaration versions on disk with no ledger entry (declared before WP02 appended).
+    """Declaration versions on disk that the ledger does not hold.
 
-    Compares file names under ``declarations/<record_id>/<sha>.json`` with the ledger; no blob is
-    read. A non-empty result means the index cannot answer from the ledger alone.
+    Every ``declarations/<record_id>/<sha>.json`` and the sha named by ``first.json`` count as
+    versions. Blobs are not read. An unreadable ``first.json`` is reported as a gap, so the scan
+    still decides and raises on it. A non-empty result means the index cannot answer alone.
     """
     decl_root = Path(store_root) / "declarations"
     on_disk: set[tuple[str, str]] = set()
+    gaps: set[tuple[str, str]] = set()
     if decl_root.is_dir():
         for rec_dir in decl_root.iterdir():
             if not rec_dir.is_dir():
@@ -374,8 +376,16 @@ def ledger_coverage_gap(store_root: Path | str) -> list[tuple[str, str]]:
             for jf in rec_dir.glob("*.json"):
                 if jf.name != "first.json":
                     on_disk.add((rec_dir.name, jf.stem))
+            first = rec_dir / "first.json"
+            if first.is_file():
+                try:
+                    sha = json.loads(first.read_text(encoding="utf-8"))["declaration_sha256"]
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError):
+                    gaps.add((rec_dir.name, "<unreadable first.json>"))
+                else:
+                    on_disk.add((rec_dir.name, str(sha)))
     in_ledger = {(e.record_id, e.declaration_sha256) for e in read_entries(store_root)}
-    return sorted(on_disk - in_ledger)
+    return sorted((on_disk - in_ledger) | gaps)
 
 
 def indexed_prior_count(

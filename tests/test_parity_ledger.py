@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -97,6 +99,77 @@ def _indexed(store: Path, record_id: str, repo: str, identity_version: str) -> i
     return indexed_prior_count(store, _decl_data(repo, identity_version), record_id)
 
 
+def _git_repo(repo: Path) -> None:
+    """A throwaway git repo with one commit, so ``declare`` can capture HEAD."""
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@e",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@e",
+    }
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True, env=env)
+    (repo / "README.md").write_text("demo\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, env=env)
+    subprocess.run(["git", "commit", "-q", "--no-verify", "-m", "init"], cwd=repo, check=True, env=env)
+
+
+def test_declare_before_and_after_package_blob_unchanged_and_second_run_appends(tmp_path: Path) -> None:
+    from bathos.parity.declare import declare_parity_record
+    from bathos.parity.schema import render_declaration_scaffold
+    from bathos.parity.store import ParityStore, atomic_write_json
+
+    repo = tmp_path / "repo"
+    _git_repo(repo)
+    store = tmp_path / "store"
+    decl = repo / "demo.parity.bth.toml"
+    raw_v1 = render_declaration_scaffold("demo-record-v1").encode("utf-8")
+    decl.write_bytes(raw_v1)
+
+    # State left by the pre-WP02 declare: blob, version metadata and first.json, no ledger.
+    ps = ParityStore(store)
+    sha = ps.put_bytes(raw_v1)
+    blob = ps.blob_path(sha)
+    before_blob = blob.read_bytes()
+    decl_dir = store / "declarations" / "demo-record-v1"
+    meta = {
+        "record_id": "demo-record-v1",
+        "declaration_sha256": sha,
+        "head_commit": "unused",
+        "declared_at": "2026-11-29T00:00:00+00:00",
+        "source_path": str(decl.resolve()),
+    }
+    atomic_write_json(decl_dir / f"{sha}.json", meta)
+    atomic_write_json(decl_dir / "first.json", meta)
+    assert read_entries(store) == []
+
+    # The first run after the package appends exactly one entry; blob bytes are unchanged.
+    res1 = declare_parity_record(decl, parity_store=store)
+    assert res1.declaration_sha256 == sha
+    assert blob.read_bytes() == before_blob == raw_v1
+    entries = read_entries(store)
+    assert [(e.record_id, e.declaration_sha256, e.supersedes) for e in entries] == [("demo-record-v1", sha, "")]
+    assert verify_chain(store).ok
+
+    # Re-declaring identical bytes is not a new version: no second entry.
+    declare_parity_record(decl, parity_store=store)
+    assert len(read_entries(store)) == 1
+
+    # An edited declaration is a new version and supersedes the first entry.
+    raw_v2 = raw_v1.replace(b"atol = 1e-4", b"atol = 1e-2")
+    assert raw_v2 != raw_v1
+    decl.write_bytes(raw_v2)
+    res2 = declare_parity_record(decl, parity_store=store)
+    assert res2.declaration_sha256 != sha
+    entries = read_entries(store)
+    assert len(entries) == 2
+    assert entries[1].supersedes == entries[0].entry_id
+    assert latest_per_record(entries)["demo-record-v1"].declaration_sha256 == res2.declaration_sha256
+    assert verify_chain(store).ok
+    assert ps.blob_path(sha).read_bytes() == raw_v1  # the first blob is untouched by the second declare
+
+
 def _three_record_store(store: Path) -> None:
     _declared(store, "rec-a", "git@x:impl.git", "1")
     _declared(store, "rec-b", "git@x:impl.git", "1")
@@ -152,6 +225,18 @@ def test_index_extends_from_the_high_water_mark_after_new_appends(tmp_path: Path
     _declared(store, "rec-e", "git@x:impl.git", "1")
     assert _indexed(store, "rec-a", "git@x:impl.git", "1") == 2
     assert _indexed(store, "rec-a", "git@x:impl.git", "1") == _scan(store, "rec-a", "git@x:impl.git", "1") == 2
+
+
+def test_first_json_alone_with_no_ledger_entry_makes_index_decline(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _three_record_store(store)
+    orphan = store / "declarations" / "rec-orphan"
+    orphan.mkdir(parents=True)
+    (orphan / "first.json").write_text(json.dumps({"declaration_sha256": "e" * 64}), encoding="utf-8")
+    assert _indexed(store, "rec-a", "git@x:impl.git", "1") is None
+    # A corrupt first.json is also a gap, so the scan gets to raise on it.
+    (orphan / "first.json").write_text("{corrupt", encoding="utf-8")
+    assert _indexed(store, "rec-a", "git@x:impl.git", "1") is None
 
 
 def test_undeclared_version_on_disk_makes_index_decline_and_grader_fall_back_to_scan(tmp_path: Path) -> None:
