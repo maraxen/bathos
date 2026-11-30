@@ -101,12 +101,155 @@ def _format_findings(
     return needs_recheck, settled, open_items
 
 
+def _truncate_text(text: str, max_len: int = 80) -> str:
+    clean = " ".join(text.split())
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max_len - 3].rstrip() + "..."
+
+
+def _format_avenues(
+    catalog_dir: Path | str | None,
+    main_root: Path,
+) -> tuple[list[str], dict[str, Any]]:
+    """Format up to 3 compact closure-register highlight lines (never starting with '! ')."""
+    summary: dict[str, Any] = {
+        "total": 0,
+        "needs_recheck_count": 0,
+        "counts_by_status": {},
+    }
+    try:
+        from bathos.closures import list_avenues
+
+        avenues = list_avenues(
+            catalog_dir=catalog_dir,
+            workspace_root=main_root,
+            check_validity=True,
+            include_untested=True,
+        )
+    except Exception as exc:
+        logger.debug("Avenues list unavailable: %s", exc)
+        return [], summary
+
+    counts: dict[str, int] = {}
+    recheck_count = 0
+    for av in avenues:
+        counts[av.status] = counts.get(av.status, 0) + 1
+        if av.effective_validity == "needs_recheck":
+            recheck_count += 1
+    summary = {
+        "total": len(avenues),
+        "needs_recheck_count": recheck_count,
+        "counts_by_status": counts,
+    }
+
+    priority_order = {
+        "CLOSED-MECHANISM": 1,
+        "VOID": 2,
+        "CLOSED-SCOPED": 3,
+        "COMPARATOR-ONLY": 4,
+        "POSITIVE": 5,
+        "PARKED": 6,
+    }
+    candidates = [av for av in avenues if av.status != "UNTESTED"]
+    candidates.sort(
+        key=lambda av: (
+            0 if av.effective_validity == "needs_recheck" else priority_order.get(av.status, 99),
+            av.id,
+        )
+    )
+
+    lines: list[str] = []
+    for av in candidates[:3]:
+        if av.effective_validity == "needs_recheck":
+            lines.append(f"? AVENUE RECHECK: '{av.id}' (supporting evidence invalid/hidden)")
+        elif av.status == "CLOSED-MECHANISM":
+            mech = _truncate_text(av.limiting_mechanism, 60)
+            lines.append(f"x CLOSED-MECHANISM: '{av.id}' ({mech})")
+        elif av.status == "VOID":
+            mech = _truncate_text(av.limiting_mechanism, 60)
+            lines.append(f"x VOID: '{av.id}' ({mech})")
+        elif av.status == "CLOSED-SCOPED":
+            parts: list[str] = []
+            if av.scope.n is not None:
+                parts.append(f"n={av.scope.n}")
+            if av.scope.model:
+                parts.append(f"model={_truncate_text(av.scope.model, 24)}")
+            if av.scope.regime:
+                parts.append(f"regime={_truncate_text(av.scope.regime, 24)}")
+            scope_str = ", ".join(parts) if parts else "scoped"
+            lines.append(f"~ CLOSED-SCOPED: '{av.id}' [{scope_str}]")
+        elif av.status == "COMPARATOR-ONLY":
+            mech = _truncate_text(av.limiting_mechanism, 60)
+            lines.append(f"~ COMPARATOR-ONLY: '{av.id}' ({mech})")
+        elif av.status == "POSITIVE":
+            title_short = _truncate_text(av.title, 60)
+            lines.append(f"+ POSITIVE: '{av.id}' ({title_short})")
+        elif av.status == "PARKED":
+            rc_short = _truncate_text(av.reopen_condition, 60)
+            lines.append(f"~ PARKED: '{av.id}' ({rc_short})")
+
+    return lines, summary
+
+
+def _format_branch_warnings(
+    catalog_dir: Path | str | None,
+    main_root: Path,
+) -> tuple[list[str], list[str]]:
+    """Format up to 2 compact branch-awareness lines and return full branch_warnings."""
+    try:
+        from bathos.branch_records import scan_branch_records
+
+        report = scan_branch_records(main_root, catalog_dir)
+    except Exception as exc:
+        logger.debug("Branch records scan unavailable: %s", exc)
+        return [], []
+
+    lines: list[str] = []
+    n_files = len(report.off_head_files) + len(report.closure_divergences)
+    if n_files > 0:
+        branches: list[str] = []
+        samples: list[str] = []
+        for art in report.off_head_files:
+            for b in art.branches:
+                if b not in branches:
+                    branches.append(b)
+            if art.path not in samples and len(samples) < 2:
+                samples.append(art.path)
+        for div in report.closure_divergences:
+            for b in div.branches:
+                if b not in branches:
+                    branches.append(b)
+            if ".bth/closures.toml" not in samples and len(samples) < 2:
+                samples.append(".bth/closures.toml")
+        br_str = ", ".join(branches[:3]) if branches else "other branch"
+        if len(branches) > 3:
+            br_str += ", ..."
+        sample_str = ", ".join(samples)
+        lines.append(
+            f"~ BRANCH FILES: {n_files} off-HEAD record(s) on {br_str} (e.g. {sample_str}) — run 'bth check'"
+        )
+
+    n_runs = len(report.non_ancestor_runs)
+    n_campaigns = len(report.non_ancestor_campaigns)
+    n_cites = len(report.off_head_citations)
+    if n_runs > 0 or n_campaigns > 0 or n_cites > 0:
+        lines.append(
+            f"~ BRANCH RUNS: {n_runs} run(s), {n_campaigns} campaign(s), {n_cites} citation(s) "
+            "off-HEAD ancestor — run 'bth check'"
+        )
+
+    return lines[:2], report.branch_warnings
+
+
 def _pack_within_budget(
     alerts: list[str],
     needs_recheck: list[str],
     settled: list[str],
     open_items: list[str],
     byte_cap: int = 2048,
+    *,
+    tail_groups: tuple[list[str], ...] = (),
 ) -> str:
     """Pack items into lines preserving priority order within byte_cap budget."""
     chosen_lines: list[str] = []
@@ -121,6 +264,15 @@ def _pack_within_budget(
             chosen_lines.append(line)
             current_bytes += extra + encoded_len
 
+    for group in tail_groups:
+        for line in group:
+            encoded_len = len(line.encode("utf-8"))
+            extra = 1 if chosen_lines else 0
+            if current_bytes + extra + encoded_len > byte_cap:
+                continue
+            chosen_lines.append(line)
+            current_bytes += extra + encoded_len
+
     return "\n".join(chosen_lines)
 
 
@@ -128,6 +280,8 @@ def generate_session_start_cache(
     catalog_dir: Path | str | None = None,
     workspace_root: Path | None = None,
     byte_cap: int = 2048,
+    include_branches: bool = True,
+    include_avenues: bool = True,
 ) -> dict[str, Any]:
     """Generate and write <main_root>/.bth/cache/session_start.json within byte_cap budget."""
     if workspace_root is None:
@@ -139,7 +293,28 @@ def generate_session_start_cache(
     alerts = _format_defect_alerts(registries)
     rechecks, settled, open_items = _format_findings(catalog_dir, main_root)
 
-    summary = _pack_within_budget(alerts, rechecks, settled, open_items, byte_cap=byte_cap)
+    avenue_lines: list[str] = []
+    avenue_summary: dict[str, Any] = {
+        "total": 0,
+        "needs_recheck_count": 0,
+        "counts_by_status": {},
+    }
+    if include_avenues:
+        avenue_lines, avenue_summary = _format_avenues(catalog_dir, main_root)
+
+    branch_lines: list[str] = []
+    branch_warnings: list[str] = []
+    if include_branches:
+        branch_lines, branch_warnings = _format_branch_warnings(catalog_dir, main_root)
+
+    summary = _pack_within_budget(
+        alerts,
+        rechecks,
+        settled,
+        open_items,
+        byte_cap=byte_cap,
+        tail_groups=(avenue_lines, branch_lines),
+    )
 
     cache_dir = main_root / ".bth" / "cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -161,4 +336,7 @@ def generate_session_start_cache(
         "hookSpecificOutput": payload["hookSpecificOutput"],
         "path": str(cache_file),
         "byte_count": len(summary.encode("utf-8")),
+        "branch_warnings": branch_warnings,
+        "branch_warning_count": len(branch_warnings),
+        "avenue_summary": avenue_summary,
     }

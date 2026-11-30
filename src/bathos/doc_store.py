@@ -309,6 +309,7 @@ _RUN_PROSE_RE = re.compile(r"\bRun\s+([0-9a-f]{8,36})\b")
 _CAMPAIGN_PREFIX_RE = re.compile(r"\bcampaign[:_]\s*([A-Za-z0-9_.-]{4,64})\b", re.IGNORECASE)
 _FINDING_PREFIX_RE = re.compile(r"\bfinding[:]\s*([A-Za-z0-9_.-]{3,64})\b", re.IGNORECASE)
 _FINDING_ID_RE = re.compile(r"\b(finding-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4})\b", re.IGNORECASE)
+_AVENUE_PREFIX_RE = re.compile(r"\bavenue[:]\s*([a-z0-9][a-z0-9_-]{1,79})\b", re.IGNORECASE)
 
 _RUN_FRONTMATTER_KEYS = ("run_id", "run_ids", "runs", "cited_runs", "supporting_runs")
 _CAMPAIGN_FRONTMATTER_KEYS = (
@@ -318,12 +319,13 @@ _CAMPAIGN_FRONTMATTER_KEYS = (
     "cited_campaigns",
 )
 _FINDING_FRONTMATTER_KEYS = ("finding_id", "finding_ids", "findings", "cited_findings")
+_AVENUE_FRONTMATTER_KEYS = ("avenue_id", "avenue_ids", "avenues", "cited_avenues")
 _ACK_FRONTMATTER_KEYS = ("acknowledged_overrides", "acknowledged_postmortems")
 
 
 @dataclass(frozen=True)
 class DocCitations:
-    """Bathos run/campaign/finding citations extracted from a decision document."""
+    """Bathos run/campaign/finding/avenue citations extracted from a decision document."""
 
     run_ids: tuple[str, ...] = ()
     campaign_ids: tuple[str, ...] = ()
@@ -331,6 +333,7 @@ class DocCitations:
     doc_status: str = ""
     stated_verdict: str = ""
     acknowledged_overrides: tuple[str, ...] = ()
+    avenue_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -384,6 +387,7 @@ def extract_doc_citations(content: str) -> DocCitations:
     run_ids: list[str] = []
     campaign_ids: list[str] = []
     finding_ids: list[str] = []
+    avenue_ids: list[str] = []
     ack_ids: list[str] = []
 
     def _add_unique(bucket: list[str], item: str) -> None:
@@ -409,6 +413,12 @@ def extract_doc_citations(content: str) -> DocCitations:
             if val.lower().startswith("finding:"):
                 val = val[8:].strip()
             _add_unique(finding_ids, val)
+
+    for key in _AVENUE_FRONTMATTER_KEYS:
+        for val in _iter_str_values(meta.get(key)):
+            if val.lower().startswith("avenue:"):
+                val = val[7:].strip()
+            _add_unique(avenue_ids, val)
 
     for key in _ACK_FRONTMATTER_KEYS:
         for val in _iter_str_values(meta.get(key)):
@@ -441,6 +451,8 @@ def extract_doc_citations(content: str) -> DocCitations:
         _add_unique(finding_ids, m.group(1))
     for m in _FINDING_ID_RE.finditer(joined):
         _add_unique(finding_ids, m.group(1).lower())
+    for m in _AVENUE_PREFIX_RE.finditer(joined):
+        _add_unique(avenue_ids, m.group(1))
 
     doc_status = str(meta.get("status", "") or "").strip()
     stated_verdict = str(meta.get("verdict") or meta.get("outcome") or "").strip()
@@ -452,6 +464,7 @@ def extract_doc_citations(content: str) -> DocCitations:
         doc_status=doc_status,
         stated_verdict=stated_verdict,
         acknowledged_overrides=tuple(ack_ids),
+        avenue_ids=tuple(avenue_ids),
     )
 
 

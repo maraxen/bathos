@@ -441,6 +441,65 @@ def lint_project(project_root: Path) -> list[LintIssue]:
     # AC-06 (#2199): wire check_single_cell_gate into lint_project when a project catalog exists
     issues.extend(_lint_single_cell_campaigns(project_root))
 
+    # Closure Register (#3350): validate .bth/closures.toml if present
+    issues.extend(check_closures(project_root))
+
+    return issues
+
+
+def check_closures(project_root: Path) -> list[LintIssue]:
+    """Validate <project_root>/.bth/closures.toml schema, supersedes, and read-time validity."""
+    closures_path = project_root / ".bth" / "closures.toml"
+    if not closures_path.exists():
+        return []
+
+    from bathos.closures import CLOSED_OR_VOID_STATUSES, validate_closures
+
+    issues: list[LintIssue] = []
+    # Check schema + supersedes offline; check links when findings/catalog exist
+    has_findings_dir = (project_root / ".bth" / "findings").is_dir()
+    report = validate_closures(project_root, check_links=False)
+    for err in report.errors:
+        issues.append(
+            LintIssue(
+                path=closures_path,
+                directory=".bth",
+                issue="closure_invalid",
+                severity=IssueSeverity.ERROR,
+                detail=err,
+            )
+        )
+
+    if not report.ok:
+        return issues
+
+    for rec in report.avenues:
+        if rec.effective_validity == "needs_recheck":
+            detail = "; ".join(rec.validity_warnings) or (
+                f"Avenue '{rec.id}' requires recheck due to hidden runs or invalid findings"
+            )
+            issues.append(
+                LintIssue(
+                    path=closures_path,
+                    directory=".bth",
+                    issue="closure_needs_recheck",
+                    severity=IssueSeverity.WARNING,
+                    detail=detail,
+                )
+            )
+        elif rec.finding_ids and (has_findings_dir or rec.status in CLOSED_OR_VOID_STATUSES):
+            for vw in rec.validity_warnings:
+                if "finding" in vw and "not found" in vw:
+                    issues.append(
+                        LintIssue(
+                            path=closures_path,
+                            directory=".bth",
+                            issue="closure_unlinked_finding",
+                            severity=IssueSeverity.WARNING,
+                            detail=f"Avenue '{rec.id}': {vw}",
+                        )
+                    )
+
     return issues
 
 

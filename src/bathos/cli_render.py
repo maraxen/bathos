@@ -43,6 +43,9 @@ def render_or_exit(result: dict, success_template: str | None = None) -> None:
             instead of the default rendering (result's own `message` field
             if present, else pretty-printed JSON).
     """
+    if result.get("branch_warnings"):
+        _print_branch_warning_block(result["branch_warnings"])
+
     error = result.get("error")
     if error:
         report = result.get("outputs_report")
@@ -61,6 +64,17 @@ def render_or_exit(result: dict, success_template: str | None = None) -> None:
         print(result["message"])
     else:
         print(json.dumps(result, indent=2, default=str))
+
+
+def _print_branch_warning_block(warnings: list[str]) -> None:
+    """Emit branch-aware record diagnostics to stderr before any exit(1) or stdout JSON."""
+    print(
+        "WARNING: branch-aware record diagnostics detected:",
+        file=sys.stderr,
+    )
+    for w in warnings:
+        print(f"  WARNING: {w}", file=sys.stderr)
+    print(file=sys.stderr)
 
 
 def _is_blast_radius_report(result: dict) -> bool:
