@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from bathos.parity.compared_call import COMPARED_CALL_SCHEMA
 from bathos.parity.npy_stdlib import (
     RawArray,
     canonical_array_digest,
@@ -27,6 +28,7 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 
 
 VALID_EVIDENCE_LEVELS = frozenset({"self_reported", "reexecuted"})
+COMPARED_CALL_SIDES = ("ours", "reference")
 
 
 class CellEvidenceError(ValueError):
@@ -340,7 +342,66 @@ def validate_cell_evidence(
             f"invalid 'evidence_level': {ev_level!r} (expected one of {sorted(VALID_EVIDENCE_LEVELS)})"
         )
 
+    _validate_compared_calls(manifest, errors)
     return errors
+
+
+def _record_shape_errors(index: int, rec: Any) -> list[str]:
+    """Presence and shape of one compared-call record. Digest equality is G25's job, not ingest's."""
+    where = f"compared_calls[{index}]"
+    if not isinstance(rec, Mapping):
+        return [f"{where} must be a mapping"]
+    problems: list[str] = []
+    if rec.get("schema") != COMPARED_CALL_SCHEMA:
+        problems.append(f"{where}.schema must be {COMPARED_CALL_SCHEMA!r}")
+    if rec.get("side") not in COMPARED_CALL_SIDES:
+        problems.append(f"{where}.side must be one of {list(COMPARED_CALL_SIDES)}")
+    entry = rec.get("entry")
+    if not isinstance(entry, Mapping):
+        problems.append(f"{where}.entry must be a mapping")
+    else:
+        if not isinstance(entry.get("qualname"), str) or not entry.get("qualname"):
+            problems.append(f"{where}.entry.qualname must be a non-empty string")
+        if not isinstance(entry.get("file_sha256"), str) or not entry.get("file_sha256"):
+            problems.append(f"{where}.entry.file_sha256 must be a non-empty string")
+    if not isinstance(rec.get("input_sha256"), str) or not rec.get("input_sha256"):
+        problems.append(f"{where}.input_sha256 must be a non-empty string")
+    outcome = rec.get("outcome")
+    if outcome not in ("returned", "raised") and not (isinstance(outcome, str) and outcome.startswith("failed:")):
+        problems.append(f"{where}.outcome must be 'returned' or 'raised'")
+    out_sha = rec.get("output_sha256")
+    if out_sha is not None and not isinstance(out_sha, str):
+        problems.append(f"{where}.output_sha256 must be a string or null")
+    count = rec.get("call_count")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        problems.append(f"{where}.call_count must be an integer >= 1")
+    pid = rec.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid < 1:
+        problems.append(f"{where}.pid must be a positive integer")
+    return problems
+
+
+def _validate_compared_calls(manifest: Mapping[str, Any], errors: list[str]) -> None:
+    """Required for every side that runs (spec 261123 §3.11.1, WP12c).
+
+    The ours side always runs. The reference side runs when it has arrays; a sealed dump (a
+    ``reference_dump_sha256`` with no arrays) is not called, so it needs no record. Presence and
+    shape are checked here. Whether a record's digests match the stored arrays is G25's check.
+    """
+    records = manifest.get("compared_calls")
+    if not isinstance(records, list):
+        errors.append(
+            "compared_calls is required: a list of compared-call records for each side that runs"
+        )
+        return
+    for index, rec in enumerate(records):
+        errors.extend(_record_shape_errors(index, rec))
+    running = ["ours"]
+    if manifest.get("reference_arrays") is not None:
+        running.append("reference")
+    for side in running:
+        if not any(isinstance(r, Mapping) and r.get("side") == side for r in records):
+            errors.append(f"compared_calls has no record for side {side!r}, which runs (side_not_invoked)")
 
 
 def load_cell_evidence_for_record(store: ParityStore, record_id: str) -> list[dict[str, Any]]:

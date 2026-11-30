@@ -29,6 +29,7 @@ from bathos.parity.npy_stdlib import (
     encode_npz,
 )
 from bathos.parity.store import ParityStore
+from tests._parity_compared_calls import both_sides
 
 
 class TestCellEvidenceStdlib:
@@ -53,6 +54,13 @@ from bathos.parity.evidence import write_cell_evidence
 from bathos.parity.npy_stdlib import RawArray
 
 arr = RawArray.from_sequence([[1.5, -2.25], [3.0, 0.5]], dtype="<f4")
+from bathos.parity.compared_call import compared_call
+
+def _entry(x):
+    return x
+
+with compared_call(side="ours", frameworks=["none"]) as cc:
+    cc.call(_entry, 0)
 sha, manifest = write_cell_evidence(
     store=Path({str(store_dir)!r}),
     record_id="demo-v1",
@@ -60,6 +68,7 @@ sha, manifest = write_cell_evidence(
     run_id="run-1",
     ours_arrays={{"scores": arr}},
     input_sha256={{"ours": ["a" * 64], "reference": ["b" * 64]}},
+    compared_calls=cc.records,
 )
 print(manifest["ours_bundle_sha256"])
 """
@@ -87,7 +96,7 @@ print(manifest["ours_bundle_sha256"])
             cell_id="cell-1",
             run_id="run-1",
             ours_arrays={"scores": arr},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         assert validate_cell_evidence(manifest, store=store) == []
 
@@ -137,7 +146,7 @@ print(manifest["ours_bundle_sha256"])
             run_id="r1",
             ours_arrays={"out": arr},
             reference_arrays={"out": arr},
-            input_sha256={"ours": ["c" * 64], "reference": ["d" * 64]},
+            input_sha256={"ours": ["c" * 64], "reference": ["d" * 64]}, compared_calls=both_sides(),
         )
         loaded = load_cell_evidence_for_record(store, "rec-1")
         assert len(loaded) == 1
@@ -159,7 +168,7 @@ print(manifest["ours_bundle_sha256"])
             run_id="r1",
             ours_arrays={"y": arr},
             reference_arrays={"y": arr},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         assert validate_cell_evidence(manifest, store=store) == []
 
@@ -206,7 +215,7 @@ print(manifest["ours_bundle_sha256"])
                 write_cell_evidence(
                     store=store,
                     ours_arrays={"y": arr},
-                    input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+                    input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
                     **bad_kwargs,
                 )
         with pytest.raises(ValueError):
@@ -219,7 +228,7 @@ print(manifest["ours_bundle_sha256"])
             cell_id="c1",
             run_id="r1",
             ours_arrays={"y.npy": arr},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         assert "y" in m_npy["ours_arrays"]
         assert m_npy["ours_arrays"]["y"]["member_name"] == "y.npy"
@@ -232,7 +241,7 @@ print(manifest["ours_bundle_sha256"])
                 cell_id="c2",
                 run_id="r1",
                 ours_arrays={"y": arr, "y.npy": arr},
-                input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+                input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
             )
         with pytest.raises(ValueError, match="Duplicate array member"):
             encode_npz({"y": arr, "y.npy": arr})
@@ -264,7 +273,7 @@ print(manifest["ours_bundle_sha256"])
                 cell_id="c1",
                 run_id="r1",
                 ours_arrays={"y": empty},
-                input_sha256={"ours": ["not-64-hex"], "reference": ["b" * 64]},
+                input_sha256={"ours": ["not-64-hex"], "reference": ["b" * 64]}, compared_calls=both_sides(),
             )
 
     def test_numpy_in_pyproject_dependencies(self) -> None:
@@ -284,7 +293,7 @@ class TestCellEvidenceV1:
             cell_id="cell-a",
             run_id="r1",
             ours_arrays={"scores": arr},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         foreign_idx = store.root / "evidence" / "other-record-v1" / "r1" / "cell-a.json"
         dest_dir = store.root / "evidence" / "target-record-v1" / "r1"
@@ -301,7 +310,7 @@ class TestCellEvidenceV1:
             cell_id="real-cell",
             run_id="r1",
             ours_arrays={"scores": arr},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         real_idx = store2.root / "evidence" / "rec-mismatch" / "r1" / "real-cell.json"
         (store2.root / "evidence" / "rec-mismatch" / "r1" / "other-cell.json").write_text(
@@ -318,7 +327,7 @@ class TestCellEvidenceV1:
             cell_id="c1",
             run_id="r-real",
             ours_arrays={"scores": arr},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         r_idx = store3.root / "evidence" / "rec-run-mm" / "r-real" / "c1.json"
         wrong_run_dir = store3.root / "evidence" / "rec-run-mm" / "r-other"

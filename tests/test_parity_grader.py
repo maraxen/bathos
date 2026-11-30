@@ -43,6 +43,7 @@ from bathos.parity.schema import (
 from bathos.parity.sealed_dump import ingest_sealed_dump
 from bathos.parity.store import ParityStore, atomic_write_json
 from bathos.schema import Run
+from tests._parity_compared_calls import both_sides
 
 
 def _run_bth_cli(*args: str, env_extra: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -233,7 +234,7 @@ class TestMinimalGraderAndNCs:
             run_id="run-good",
             ours_arrays={"scores": ours},
             reference_arrays={"scores": ref},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
 
         graded = grade_parity_record(
@@ -265,7 +266,7 @@ class TestMinimalGraderAndNCs:
             run_id="run-unknown-not-in-catalog",
             ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
 
         g_unknown = grade_parity_record(
@@ -300,7 +301,7 @@ class TestMinimalGraderAndNCs:
                 run_id=rid,
                 ours_arrays={"scores": arr},
                 reference_arrays={"scores": arr},
-                input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+                input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
             )
             g = grade_parity_record(
                 decl_path, parity_store=store, catalog_dir=cat, evidence_run_ids=[rid], track_run=False
@@ -353,7 +354,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-subset",
             ours_arrays={"hidden": np.array([3.0, 4.0], dtype=np.float32)},
             reference_dump_sha256=dump_sha,
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g_sub = grade_parity_record(
             decl_path, parity_store=store_dir, catalog_dir=cat, evidence_run_ids=["r-subset"], track_run=False
@@ -393,7 +394,7 @@ class TestMinimalGraderAndNCs:
             ours_arrays={"out": np.array([3.0, 4.0], dtype=np.float32)},
             reference_dump_sha256=dump_sha,
             reference_dump_keys={"out": "hidden"},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g_map = grade_parity_record(
             rm_path, parity_store=store_dir, catalog_dir=cat, evidence_run_ids=["r-map-mismatch"], track_run=False
@@ -422,7 +423,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-miss-member",
             ours_arrays={"out": np.array([1.0, 2.0], dtype=np.float32)},
             reference_dump_sha256=dump_sha,
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g_miss = grade_parity_record(
             miss_path, parity_store=store_dir, catalog_dir=cat, evidence_run_ids=["r-miss-member"], track_run=False
@@ -476,7 +477,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-inv",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g3 = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, evidence_run_ids=["r-inv"], track_run=False)
         assert g3.result["cells"][0]["verdict"] == "fail"
@@ -494,7 +495,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-arch",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         compact(cat)
         append_archived_item_record(
@@ -529,7 +530,7 @@ class TestMinimalGraderAndNCs:
             run_id="r1",
             ours_arrays={"scores": np.array([1.001], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         first_grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
         assert first_grade.result["cells"][0]["verdict"] == "fail"
@@ -672,7 +673,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-spoof-bundle",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g_spoof1 = grade_parity_record(
             decl_path, parity_store=store_dir, catalog_dir=cat, evidence_run_ids=["r-spoof-bundle"], track_run=False
@@ -688,7 +689,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-spoof-dump",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_dump_sha256=fake_sha,
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g_spoof2 = grade_parity_record(
             decl_path, parity_store=store_dir, catalog_dir=cat, evidence_run_ids=["r-spoof-dump"], track_run=False
@@ -704,7 +705,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-ok",
             ours_arrays={"scores": np.array([100.0], dtype=np.float32)},
             reference_dump_sha256=real_sha,
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g_ok = grade_parity_record(
             decl_path, parity_store=store_dir, catalog_dir=cat, evidence_run_ids=["r-ok"], track_run=False
@@ -730,7 +731,7 @@ class TestMinimalGraderAndNCs:
             run_id="r1",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         graded = grade_parity_record(
             decl_path, parity_store=store, catalog_dir=cat, cell_runs={cid: ["r1"]}, as_of="2026-11-24T12:00:00Z"
@@ -761,7 +762,7 @@ class TestMinimalGraderAndNCs:
             run_id="r2-added",
             ours_arrays={"scores": np.array([99.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         with pytest.raises(ParityVerifyError):
             grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
@@ -788,7 +789,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-fail-ok",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g_ok = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat, evidence_run_ids=["r-fail-ok"], track_run=False)
         assert g_ok.result["cells"][0]["verdict"] == "pass"
@@ -820,7 +821,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-cool-arch",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         assert not (cool_cat / "bathos.db").exists()
         g_cool = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cool_cat, evidence_run_ids=["r-cool-arch"], track_run=False)
@@ -839,7 +840,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-shape",
             ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g_shape = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat, evidence_run_ids=["r-shape"], track_run=False)
         assert g_shape.result["cells"][0]["verdict"] == "fail"
@@ -853,7 +854,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-f64",
             ours_arrays={"scores": np.array([1.0], dtype=np.float64)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float64)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g_tol = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat, evidence_run_ids=["r-f64"], track_run=False)
         assert g_tol.result["cells"][0]["verdict"] == "fail"
@@ -867,7 +868,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-missing-ours",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32), "extra": np.array([2.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g_miss = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat, evidence_run_ids=["r-missing-ours"], track_run=False)
         assert g_miss.result["cells"][0]["verdict"] == "fail"
@@ -886,7 +887,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-bw-zero",
             ours_arrays={"scores": np.array([0.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([-0.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g_bw = grade_parity_record(bw_path, parity_store=store_dir, catalog_dir=cat, evidence_run_ids=["r-bw-zero"], track_run=False)
         assert g_bw.result["cells"][0]["verdict"] == "fail"
@@ -991,6 +992,7 @@ class TestMinimalGraderAndNCs:
             "reference_bundle_sha256": ref_sha,
             "reference_arrays": ref_desc,
             "adapter": {"name": "raw.zipfile", "version": "1.0.0"},
+            "compared_calls": both_sides(),
             "created_at": "2026-11-24T10:00:00Z",
         }
         m_bytes = (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
@@ -1056,7 +1058,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-tight",
             ours_arrays={"scores": np.array([1.001], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         tight_toml = loose_toml.replace("atol = 1e-2", "atol = 1e-6").replace("rtol = 1e-4", "rtol = 0.0")
         decl_path.write_text(tight_toml, encoding="utf-8")
@@ -1077,7 +1079,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-dtype-mm",
             ours_arrays={"scores": np.array([1.0], dtype=np.float64)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g_mm = grade_parity_record(
             decl_path, parity_store=store_dir, catalog_dir=cat, evidence_run_ids=["r-dtype-mm"], track_run=False
@@ -1122,7 +1124,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-pool-1",
             ours_arrays={"scores": np.array([1.5], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         _s2, _ = write_cell_evidence(
             store=store,
@@ -1131,7 +1133,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-pool-2",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
 
         # Backdate r-pool-2's manifest created_at before r-pool-1 to prove catalog timestamp controls sort order
@@ -1166,17 +1168,17 @@ class TestMinimalGraderAndNCs:
         write_cell_evidence(
             store=store, record_id="demo-per-input-v1", cell_id=pi_cid, run_id="r-pool-1",
             ours_arrays={"scores": np.array([1.5], dtype=np.float32)}, reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         write_cell_evidence(
             store=store, record_id="demo-per-input-v1", cell_id=pi_cid, run_id="r-pool-2",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)}, reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         write_cell_evidence(
             store=store, record_id="demo-per-input-v1", cell_id=pi_cid, run_id="r-pool-3",
             ours_arrays={"scores": np.array([2.0], dtype=np.float32)}, reference_arrays={"scores": np.array([2.0], dtype=np.float32)},
-            input_sha256={"ours": ["c" * 64], "reference": ["d" * 64]},
+            input_sha256={"ours": ["c" * 64], "reference": ["d" * 64]}, compared_calls=both_sides(),
         )
         g_pi = grade_parity_record(pi_path, parity_store=store_dir, catalog_dir=cat, track_run=False)
         c_pi = g_pi.result["cells"][0]
@@ -1215,7 +1217,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-s4",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g = grade_parity_record(
             decl_path,
@@ -1249,7 +1251,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-s6",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
 
         def _custom_hook(_cell: dict, _decl: dict) -> list[str]:
@@ -1305,7 +1307,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-s5",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         arch_dir = cool_cat / "archived_items"
         arch_dir.mkdir(parents=True)
@@ -1348,7 +1350,7 @@ class TestMinimalGraderAndNCs:
             run_id="run-exact",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g_prefix = grade_parity_record(
             decl_path, parity_store=store_dir, catalog_dir=cat, evidence_run_ids=["run-exact"], track_run=False
@@ -1363,7 +1365,7 @@ class TestMinimalGraderAndNCs:
             run_id=full_rid,
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g_ok = grade_parity_record(
             decl_path, parity_store=store_dir, catalog_dir=cat, evidence_run_ids=[full_rid], as_of="2026-11-24T12:00:00Z", track_run=False
@@ -1404,7 +1406,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-other-proj",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g_a = grade_parity_record(
             decl_path, parity_store=store_dir, catalog_dir=cat, evidence_run_ids=["r-other-proj"], track_run=False
@@ -1436,7 +1438,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-status-failed",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g_b1 = grade_parity_record(
             decl_path, parity_store=store_dir, catalog_dir=cat, evidence_run_ids=["r-status-failed"], track_run=False
@@ -1466,7 +1468,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-completed-outcome-fail",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g_b2 = grade_parity_record(
             decl_path,
@@ -1500,7 +1502,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-known-pass",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         write_cell_evidence(
             store=store,
@@ -1509,7 +1511,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-unknown-beside",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g_c = grade_parity_record(
             decl_path,
@@ -1559,7 +1561,7 @@ class TestMinimalGraderAndNCs:
             run_id="r-unplanned",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         with pytest.raises(CellEvidenceError, match="cell_id"):
             grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat, track_run=False)
@@ -1688,7 +1690,7 @@ class TestMinimalGraderAndNCs:
                 run_id=f"r-c1-{name}",
                 ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
                 reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-                input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+                input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
             )
             return repo, store_dir, cat_dir, decl_path, cid0, cid1
 
@@ -1718,7 +1720,7 @@ class TestMinimalGraderAndNCs:
                 run_id=run_id,
                 ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
                 reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-                input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+                input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
             )
 
         # 1. Failed run + later passing run with NO supersession edge -> inconclusive (run_failed)
@@ -1853,7 +1855,7 @@ class TestRing1FindingsWeightsAndDirtyRuns:
             run_id="r-ev-1",
             ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         return repo, store, cat, decl_path, decl
 
@@ -2096,7 +2098,7 @@ class TestRing1Finding5BackendVersionMismatch:
             run_id="r-f5-1",
             ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
 
         def _fake_recorded_backend() -> dict[str, str]:
@@ -2343,7 +2345,7 @@ class TestRing1Finding6AminxMultiRunSingleStore:
                     run_id=rid,
                     ours_arrays={"scores": np.array([1.0, 2.0, 3.0], dtype=np.float32)},
                     reference_dump_sha256=dump_sha,
-                    input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+                    input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
                 )
         return repo, store_dir, cat_dir, decl_path, cids
 
@@ -2529,7 +2531,7 @@ class TestRing1Finding6AminxMultiRunSingleStore:
                 run_id=rid,
                 ours_arrays={"scores": np.array([1.0, 2.0, 3.0], dtype=np.float32)},
                 reference_dump_sha256=dump_sha,
-                input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+                input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
             )
         compact(cat_dir)
         add_supersession_edge(
@@ -2621,7 +2623,7 @@ class TestRing1Finding6AminxMultiRunSingleStore:
                     run_id=rid,
                     ours_arrays={"scores": np.array([1.0, 2.0, 3.0], dtype=np.float32)},
                     reference_dump_sha256=dump_sha,
-                    input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+                    input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
                 )
         compact(cat_dir)
         add_supersession_edge(

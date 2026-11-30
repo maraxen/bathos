@@ -36,6 +36,7 @@ from bathos.parity.grader import grade_parity_record
 from bathos.parity.report import build_parity_report
 from bathos.parity.schema import compute_cell_id, render_declaration_scaffold
 from bathos.schema import Run
+from tests._parity_compared_calls import both_sides
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REPO_MODE_STATE_DIR = REPO_ROOT / ".praxia" / "mode_state"
@@ -353,7 +354,7 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
         run_id="r-wp17",
         ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
         reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
     )
 
     ms_dir = tmp_path / "mode_state"

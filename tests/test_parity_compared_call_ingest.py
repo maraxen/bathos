@@ -1,0 +1,86 @@
+"""Ingest validation of compared-call records in cell_evidence.v1 (WP12c; spec 261123 §3.11.1, G25)."""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from bathos.parity.evidence import CellEvidenceError, validate_cell_evidence, write_cell_evidence
+from tests._parity_compared_calls import both_sides
+
+
+def _write(tmp_path: Path, **overrides: Any) -> tuple[str, dict[str, Any]]:
+    kwargs: dict[str, Any] = {
+        "store": tmp_path / "store",
+        "record_id": "rec-v1",
+        "cell_id": "0123456789abcdef",
+        "run_id": "run-1",
+        "ours_arrays": {"scores": np.arange(4.0)},
+        "reference_arrays": {"scores": np.arange(4.0)},
+        "input_sha256": {"ours": ["a" * 64], "reference": ["b" * 64]},
+        "compared_calls": both_sides(),
+    }
+    kwargs.update(overrides)
+    return write_cell_evidence(**kwargs)
+
+
+def test_manifest_without_compared_calls_is_an_ingest_error(tmp_path: Path) -> None:
+    with pytest.raises(CellEvidenceError, match="compared_calls is required"):
+        _write(tmp_path, compared_calls=None)
+
+
+def test_side_that_runs_without_a_record_is_refused(tmp_path: Path) -> None:
+    ours_only = [r for r in both_sides() if r["side"] == "ours"]
+    with pytest.raises(CellEvidenceError, match="no record for side 'reference'"):
+        _write(tmp_path, compared_calls=ours_only)
+
+
+def test_sealed_dump_reference_needs_no_record(tmp_path: Path) -> None:
+    ours_only = [r for r in both_sides() if r["side"] == "ours"]
+    _sha, manifest = _write(
+        tmp_path,
+        reference_arrays=None,
+        reference_dump_sha256="c" * 64,
+        compared_calls=ours_only,
+    )
+    assert manifest["compared_calls"] == ours_only
+
+
+def test_malformed_record_is_refused(tmp_path: Path) -> None:
+    records = both_sides()
+    records[0]["schema"] = "something/else"
+    with pytest.raises(CellEvidenceError, match=r"compared_calls\[0\].schema"):
+        _write(tmp_path, compared_calls=records)
+
+
+def test_ingest_checks_presence_not_digest_equality(tmp_path: Path) -> None:
+    """A record whose output digest disagrees with the stored arrays is G25's `digest_mismatch`,
+    not an ingest refusal, so the mismatch can still be produced and graded."""
+    records = both_sides()
+    for rec in records:
+        rec["output_sha256"] = "f" * 64
+    _sha, manifest = _write(tmp_path, compared_calls=records)
+    assert validate_cell_evidence(manifest) == []
+
+
+def test_rejection_record_counts_as_an_invocation(tmp_path: Path) -> None:
+    records = both_sides()
+    for rec in records:
+        if rec["side"] == "reference":
+            rec["outcome"] = "raised"
+            rec["exception"] = "ValueError"
+            rec["output_sha256"] = None
+    _sha, manifest = _write(tmp_path, compared_calls=records)
+    assert manifest["compared_calls"][-1]["outcome"] == "raised"
+
+
+def test_stripped_records_fail_validation_on_a_stored_manifest(tmp_path: Path) -> None:
+    _sha, manifest = _write(tmp_path)
+    broken = copy.deepcopy(manifest)
+    del broken["compared_calls"]
+    errors = validate_cell_evidence(broken)
+    assert any("compared_calls is required" in e for e in errors)
