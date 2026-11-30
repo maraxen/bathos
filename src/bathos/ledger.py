@@ -167,6 +167,15 @@ class AppendOnlyLedger[RecordT]:
                                 from bathos.schema import normalize_timestamp_column
 
                                 tbl = normalize_timestamp_column(tbl, field.name)
+                            elif (
+                                pa.types.is_list(field.type) or pa.types.is_large_list(field.type)
+                            ) and (
+                                pa.types.is_string(field.type.value_type)
+                                or pa.types.is_large_string(field.type.value_type)
+                            ):
+                                from bathos.schema import normalize_string_list_column
+
+                                tbl = normalize_string_list_column(tbl, field.name)
                             else:
                                 pa.concat_tables(
                                     [

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -11,6 +12,37 @@ import pyarrow.compute as pc
 
 CURRENT_SCHEMA_VERSION = "21"
 UTC_TIMESTAMP_TYPE = pa.timestamp("us", tz="UTC")
+STRING_LIST_TYPE = pa.list_(pa.string())
+
+
+def coerce_string_list(value: object) -> list[str]:
+    """Coerce None, list/tuple, or serialized string into a ``list[str]``."""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [str(item) for item in value if item is not None]
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return []
+        if raw.startswith("["):
+            parsed = json.loads(raw)
+            if not isinstance(parsed, list):
+                raise ValueError(f"Expected JSON list, got {type(parsed).__name__}: {raw!r}")
+            return [str(item) for item in parsed if item is not None]
+        if raw.startswith("{"):
+            raise ValueError(f"Expected list or string, got JSON object: {raw!r}")
+        if raw.startswith('"') and raw.endswith('"'):
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, str):
+                return [parsed] if parsed else []
+        if "," in raw:
+            return [part.strip() for part in raw.split(",") if part.strip()]
+        return [raw]
+    raise TypeError(f"Expected list, tuple, str, or None, got {type(value).__name__}")
 
 
 def coerce_utc_timestamp(value: datetime | str) -> datetime:
@@ -86,20 +118,90 @@ def normalize_timestamp_column(table: pa.Table, col_name: str = "timestamp") -> 
     )
 
 
+def normalize_string_list_column(table: pa.Table, col_name: str) -> pa.Table:
+    """Coerce *col_name* in *table* to ``pa.list_(pa.string())`` if present.
+
+    Handles string/large_string (via :func:`coerce_string_list`), dictionary-encoded
+    columns, null-typed columns, list/large_list/fixed_size_list with string,
+    large_string, or null value types, and 0-row tables.
+    """
+    if col_name not in table.column_names:
+        return table
+    idx = table.schema.get_field_index(col_name)
+    field_obj = table.schema.field(idx)
+    if field_obj.type == STRING_LIST_TYPE:
+        return table
+
+    target_field = pa.field(col_name, STRING_LIST_TYPE, nullable=field_obj.nullable)
+    if table.num_rows == 0:
+        return table.set_column(idx, target_field, pa.array([], type=STRING_LIST_TYPE))
+
+    col = table.column(idx)
+    if pa.types.is_dictionary(field_obj.type):
+        val_type = field_obj.type.value_type
+        decoded = pc.cast(col, val_type)
+        table = table.set_column(
+            idx, pa.field(col_name, val_type, nullable=field_obj.nullable), decoded
+        )
+        field_obj = table.schema.field(idx)
+        col = table.column(idx)
+        if field_obj.type == STRING_LIST_TYPE:
+            return table
+
+    ftype = field_obj.type
+    if pa.types.is_null(ftype):
+        return table.set_column(
+            idx,
+            pa.field(col_name, STRING_LIST_TYPE, nullable=True),
+            pa.nulls(table.num_rows, type=STRING_LIST_TYPE),
+        )
+
+    if (
+        pa.types.is_list(ftype)
+        or pa.types.is_large_list(ftype)
+        or pa.types.is_fixed_size_list(ftype)
+    ):
+        if pa.types.is_string(ftype.value_type) or pa.types.is_large_string(ftype.value_type):
+            converted = pc.cast(col, STRING_LIST_TYPE)
+        elif pa.types.is_null(ftype.value_type):
+            converted = pa.array(
+                [None if v is None else [] for v in col.to_pylist()],
+                type=STRING_LIST_TYPE,
+            )
+        else:
+            raise pa.ArrowTypeError(
+                f"Cannot normalize column {col_name!r} of type {ftype} to {STRING_LIST_TYPE}"
+            )
+        return table.set_column(idx, target_field, converted)
+
+    if pa.types.is_string(ftype) or pa.types.is_large_string(ftype):
+        parsed = [None if v is None else coerce_string_list(v) for v in col.to_pylist()]
+        arr = pa.array(parsed, type=STRING_LIST_TYPE)
+        return table.set_column(idx, target_field, arr)
+
+    raise pa.ArrowTypeError(
+        f"Cannot normalize column {col_name!r} of type {ftype} to {STRING_LIST_TYPE}"
+    )
+
+
 def concat_tables_normalized(
     tables: list[pa.Table],
     *,
     timestamp_columns: Sequence[str] = ("timestamp",),
+    string_list_columns: Sequence[str] = (),
     promote_options: str = "permissive",
 ) -> pa.Table:
-    """Normalize timestamp columns across *tables* before ``pa.concat_tables``.
+    """Normalize timestamp and string-list columns across *tables* before ``pa.concat_tables``.
 
     PyArrow's ``promote_options="permissive"`` does not coerce ``string`` <->
-    ``timestamp[us, tz=UTC]``. Any column listed in *timestamp_columns* (plus any
-    column typed as ``pa.timestamp`` in at least one table, including dictionary-encoded
-    timestamps) is normalized to ``pa.timestamp("us", tz="UTC")`` before concatenation.
+    ``timestamp[us, tz=UTC]`` or ``string`` <-> ``list<string>``. Any column listed in
+    *timestamp_columns* (or typed as ``pa.timestamp`` in any table) is normalized to
+    ``pa.timestamp("us", tz="UTC")``, and any column listed in *string_list_columns*
+    (or typed as a string list in any table) is normalized to ``pa.list_(pa.string())``
+    before concatenation.
     """
     ts_cols = set(timestamp_columns)
+    list_cols = set(string_list_columns)
     for tbl in tables:
         for field_obj in tbl.schema:
             ftype = (
@@ -109,6 +211,15 @@ def concat_tables_normalized(
             )
             if pa.types.is_timestamp(ftype):
                 ts_cols.add(field_obj.name)
+            elif (
+                pa.types.is_list(ftype)
+                or pa.types.is_large_list(ftype)
+                or pa.types.is_fixed_size_list(ftype)
+            ) and (
+                pa.types.is_string(ftype.value_type)
+                or pa.types.is_large_string(ftype.value_type)
+            ):
+                list_cols.add(field_obj.name)
 
     normalized: list[pa.Table] = []
     for tbl in tables:
@@ -116,6 +227,9 @@ def concat_tables_normalized(
         for col_name in sorted(ts_cols):
             if col_name in cur.column_names:
                 cur = normalize_timestamp_column(cur, col_name)
+        for col_name in sorted(list_cols - ts_cols):
+            if col_name in cur.column_names:
+                cur = normalize_string_list_column(cur, col_name)
         normalized.append(cur)
 
     return pa.concat_tables(normalized, promote_options=promote_options)
@@ -415,7 +529,7 @@ class Run:
                 "id": [self.id],
                 "project_slug": [self.project_slug],
                 "command": [self.command],
-                "argv": [self.argv],
+                "argv": [coerce_string_list(self.argv)],
                 "git_hash": [self.git_hash],
                 "git_branch": [self.git_branch],
                 "git_dirty": [self.git_dirty],
@@ -423,8 +537,8 @@ class Run:
                 "duration_s": [self.duration_s],
                 "exit_code": [self.exit_code],
                 "status": [self.status],
-                "output_paths": [self.output_paths],
-                "tags": [self.tags],
+                "output_paths": [coerce_string_list(self.output_paths)],
+                "tags": [coerce_string_list(self.tags)],
                 "schema_version": [self.schema_version],
                 "slurm_job_id": [self.slurm_job_id],
                 "slurm_array_task_id": [self.slurm_array_task_id],
@@ -497,7 +611,7 @@ class Run:
             id=pydict["id"][i],
             project_slug=pydict["project_slug"][i],
             command=pydict["command"][i],
-            argv=list(pydict["argv"][i]),
+            argv=coerce_string_list(pydict["argv"][i]),
             git_hash=pydict["git_hash"][i],
             git_branch=pydict["git_branch"][i],
             git_dirty=bool(pydict["git_dirty"][i]),
@@ -505,8 +619,8 @@ class Run:
             duration_s=float(pydict["duration_s"][i]),
             exit_code=int(pydict["exit_code"][i]),
             status=pydict["status"][i],
-            output_paths=list(pydict["output_paths"][i]),
-            tags=list(pydict["tags"][i]),
+            output_paths=coerce_string_list(pydict["output_paths"][i]),
+            tags=coerce_string_list(pydict["tags"][i]),
             schema_version=pydict.get("schema_version", ["1"])[i]
             if "schema_version" in pydict
             else "1",
