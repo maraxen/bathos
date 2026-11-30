@@ -56,6 +56,7 @@ from bathos.parity.schema import (
     ParityValidationError,
     canonical_json,
     compute_cell_id,
+    evidence_run_counts_as_dirty,
     is_sha256_hex,
     validate_declaration,
 )
@@ -181,6 +182,9 @@ class GradeResult:
     result: dict[str, Any]
     grade_run_id: str | None
     verified: bool
+    #: Set by ``--verify`` when the content matches and only environment fields differ
+    #: (``VERIFIED (environment differs: ...)``, spec §3.11 and §9.3.3). Never rewrites the result.
+    environment_note: str | None = None
 
 
 def _package_version() -> str:
@@ -1377,12 +1381,7 @@ def _build_result_payload(
         else:
             eff_state = val.state
             eff_hidden = bool(val.is_hidden)
-        if run is None:
-            run_dirty = False
-        elif isinstance(run, Mapping):
-            run_dirty = bool(run.get("git_dirty", False))
-        else:
-            run_dirty = bool(getattr(run, "git_dirty", False))
+        git_fields = _run_git_fields(run)
         evidence_runs_summary.append(
             {
                 "run_id": rid,
@@ -1390,15 +1389,19 @@ def _build_result_payload(
                 "outcome": run.outcome if run else "",
                 "validity_state": eff_state,
                 "is_hidden": eff_hidden,
-                "git_dirty": run_dirty,
+                "git_hash": git_fields["git_hash"],
+                "git_dirty": git_fields["git_dirty"],
+                "git_provenance_source": git_fields["git_provenance_source"],
                 "env_blob_sha256": None,
                 "declaration_blob_sha256": manifest_decl_sha_by_run.get(rid, decl_sha),
             }
         )
     dirty_evidence_run_ids = sorted(
-        str(er["run_id"])
-        for er in evidence_runs_summary
-        if er.get("git_dirty") and not er.get("is_hidden")
+        {
+            str(er["run_id"])
+            for er in evidence_runs_summary
+            if evidence_run_counts_as_dirty(er)
+        }
     )
     has_dirty_evidence_run = bool(dirty_evidence_run_ids)
 
@@ -1509,7 +1512,7 @@ def _build_result_payload(
         "components": [],
         "supplementary": [],
         "checks_admissibility": [],
-        "cell_counts": cell_counts,
+        "cell_counts": {**cell_counts, "dirty_runs": len(dirty_evidence_run_ids)},
         "clauses": clauses,
         "gates": gates,
         "amendments": [],
@@ -1526,6 +1529,74 @@ def serialize_result(result: Mapping[str, Any]) -> bytes:
     """Deterministically serialize a result dictionary to UTF-8 JSON bytes."""
     text = json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n"
     return text.encode("utf-8")
+
+
+def _run_git_fields(run: Any) -> dict[str, Any]:
+    """Read the git fields an ``evidence_runs[]`` entry records, from a ``Run`` or a mapping."""
+
+    def _get(name: str, default: Any) -> Any:
+        if run is None:
+            return default
+        if isinstance(run, Mapping):
+            return run.get(name, default)
+        return getattr(run, name, default)
+
+    return {
+        "git_hash": _get("git_hash", None),
+        "git_dirty": bool(_get("git_dirty", False)),
+        "git_provenance_source": _get("git_provenance_source", None),
+    }
+
+
+# Environment fields of a result (spec §9.3.3, revision 11): where the grader ran and which
+# comparison library did the comparing. Everything else in a result is content.
+_ENV_STORE_KEYS = ("path", "layer")
+
+
+def _strip_environment(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a deep copy of ``result`` with the environment fields removed."""
+    obj: dict[str, Any] = json.loads(json.dumps(result))
+    gi = obj.get("grade_inputs")
+    if isinstance(gi, dict):
+        backend = gi.get("comparison_backend")
+        if isinstance(backend, dict):
+            backend.pop("numpy_version", None)
+        store = gi.get("parity_store")
+        if isinstance(store, dict):
+            for key in _ENV_STORE_KEYS:
+                store.pop(key, None)
+    top_store = obj.get("parity_store")
+    if isinstance(top_store, dict):
+        for key in _ENV_STORE_KEYS:
+            top_store.pop(key, None)
+    return obj
+
+
+def _environment_differences(
+    replayed: Mapping[str, Any], recorded: Mapping[str, Any]
+) -> list[tuple[str, Any, Any]]:
+    """List ``(field, replay value, recorded value)`` for each environment field that differs."""
+    diffs: list[tuple[str, Any, Any]] = []
+
+    def _nested(obj: Mapping[str, Any], *keys: str) -> Any:
+        cur: Any = obj
+        for key in keys:
+            if not isinstance(cur, Mapping):
+                return None
+            cur = cur.get(key)
+        return cur
+
+    pairs = [
+        ("numpy", ("grade_inputs", "comparison_backend", "numpy_version")),
+        ("parity_store.path", ("grade_inputs", "parity_store", "path")),
+        ("parity_store.layer", ("grade_inputs", "parity_store", "layer")),
+    ]
+    for field, keys in pairs:
+        replay_val = _nested(replayed, *keys)
+        recorded_val = _nested(recorded, *keys)
+        if replay_val != recorded_val:
+            diffs.append((field, replay_val, recorded_val))
+    return diffs
 
 
 def _format_backend_mismatch_message(
@@ -1637,6 +1708,12 @@ def grade_parity_record(
         if not isinstance(recorded_inputs, Mapping) or not recorded_inputs.get("as_of"):
             raise ParityVerifyError(f"Result JSON at {out_p} missing grade_inputs.as_of")
         replay_as_of = str(recorded_inputs["as_of"])
+        # The store path and layer are recorded twice; a result whose copies disagree is refused.
+        if recorded_inputs.get("parity_store") != existing_obj.get("parity_store"):
+            raise ParityVerifyError(
+                f"Result JSON at {out_p} records two different parity stores "
+                "(grade_inputs.parity_store and top-level parity_store disagree); refusing to verify"
+            )
         # Always recompute gate_stages and comparison_backend; never trust recorded values on verify.
         replay_gate_stages = effective_gate_stages
         replay_backend = get_backend_identity()
@@ -1673,6 +1750,23 @@ def grade_parity_record(
         )
         replayed_bytes = serialize_result(replayed)
         if replayed_bytes != existing_bytes:
+            # Same content, different environment: verify passes and reports the environment
+            # difference. The stored file is not rewritten.
+            env_diffs = _environment_differences(replayed, existing_obj)
+            stored_is_canonical = serialize_result(existing_obj) == existing_bytes
+            same_content = serialize_result(_strip_environment(replayed)) == serialize_result(
+                _strip_environment(existing_obj)
+            )
+            if env_diffs and same_content and stored_is_canonical:
+                listed = "; ".join(f"{field} {rep} vs {rec}" for field, rep, rec in env_diffs)
+                return GradeResult(
+                    record_id=record_id,
+                    result_path=out_p,
+                    result=replayed,
+                    grade_run_id=None,
+                    verified=True,
+                    environment_note=f"VERIFIED (environment differs: {listed})",
+                )
             recorded_backend = recorded_inputs.get("comparison_backend")
             if isinstance(recorded_backend, Mapping) and dict(recorded_backend) != dict(replay_backend):
                 semantic_replayed = _build_result_payload(

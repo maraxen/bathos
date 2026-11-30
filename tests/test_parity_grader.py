@@ -12,8 +12,10 @@ import subprocess
 import sys
 import tomllib
 import zipfile
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import jsonschema
 import numpy as np
@@ -2003,7 +2005,8 @@ class TestRing1FindingsWeightsAndDirtyRuns:
         # Does NOT block cell verdict yet
         assert gd.result["cells"][0]["verdict"] == "pass"
 
-        # Mock run without git_dirty attribute defaults cleanly to False; mock with git_dirty=True preserves True
+        # Mock run without git_dirty attribute defaults cleanly to False; mock with git_dirty=True preserves True.
+        # The mock carries a 40-hex git_hash: a run with no usable git state counts as dirty (spec §3.11.2).
         from types import SimpleNamespace
 
         monkeypatch.setattr(
@@ -2015,6 +2018,7 @@ class TestRing1FindingsWeightsAndDirtyRuns:
                     status="completed",
                     outcome="pass",
                     timestamp="2026-11-24T00:00:00Z",
+                    git_hash="0" * 40,
                 )
             },
         )
@@ -2110,13 +2114,12 @@ class TestRing1Finding5BackendVersionMismatch:
         )
         return repo, store, cat, decl_path, graded.result
 
-    def test_verify_backend_version_mismatch_semantic_match_true(
+    def test_verify_numpy_only_difference_is_environment_not_failure(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from bathos.errors import (
             EXCEPTION_TO_CODE,
             BathosErrorCode,
-            ParityBackendVersionMismatchError,
         )
         from bathos.parity.metrics import get_backend_identity as real_get_backend_identity
 
@@ -2132,19 +2135,14 @@ class TestRing1Finding5BackendVersionMismatch:
             return ident
 
         monkeypatch.setattr("bathos.parity.grader.get_backend_identity", _fake_local_backend)
-        with pytest.raises(ParityBackendVersionMismatchError) as exc_info:
-            grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
-
-        exc = exc_info.value
-        assert isinstance(exc, ParityVerifyError)
-        assert exc.semantic_match is True
-        assert exc.recorded_backend["numpy_version"] == "2.5.5"
-        assert exc.local_backend["numpy_version"] == "2.5.1"
-        msg = str(exc)
-        assert "2.5.5" in msg
-        assert "2.5.1" in msg
-        assert "numpy_version" in msg
-        assert "semantic_match=True" in msg
+        res_path = _repo / "demo.parity.result.json"
+        stored_bytes = res_path.read_bytes()
+        # Revision 11: a numpy-only difference is environment, so verify passes (spec §9.3.3).
+        # The earlier behaviour (a ParityBackendVersionMismatchError) is retired.
+        graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+        assert graded.verified is True
+        assert graded.environment_note == "VERIFIED (environment differs: numpy 2.5.1 vs 2.5.5)"
+        assert res_path.read_bytes() == stored_bytes
 
     def test_verify_backend_version_mismatch_semantic_match_false_with_tampered_cell(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2217,47 +2215,24 @@ class TestRing1Finding5BackendVersionMismatch:
             return ident
 
         monkeypatch.setattr("bathos.parity.grader.get_backend_identity", _fake_local_backend)
-        with pytest.raises(SystemExit) as sysexit:
-            app(
-                [
-                    "parity",
-                    "grade",
-                    str(decl_path),
-                    "--parity-store",
-                    str(store),
-                    "--catalog-dir",
-                    str(cat),
-                    "--verify",
-                    "--json",
-                ],
-                exit_on_error=False,
-            )
-        assert sysexit.value.code == 1
-        err_payload = json.loads(capsys.readouterr().out)
-        assert err_payload["ok"] is False
-        assert err_payload["error_code"] == "parity_backend_version_mismatch"
-        assert err_payload["semantic_match"] is True
-        assert err_payload["recorded_backend"]["numpy_version"] == "2.5.5"
-        assert err_payload["local_backend"]["numpy_version"] == "2.5.1"
-        assert "2.5.5" in err_payload["error"] and "2.5.1" in err_payload["error"]
-
-        with pytest.raises(SystemExit) as sysexit_txt:
-            app(
-                [
-                    "parity",
-                    "grade",
-                    str(decl_path),
-                    "--parity-store",
-                    str(store),
-                    "--catalog-dir",
-                    str(cat),
-                    "--verify",
-                ],
-                exit_on_error=False,
-            )
-        assert sysexit_txt.value.code == 1
-        stderr_txt = capsys.readouterr().err
-        assert "2.5.5" in stderr_txt and "2.5.1" in stderr_txt and "semantic_match=True" in stderr_txt
+        # Revision 11: numpy-only is environment, so the CLI verify exits 0. The CLI prints
+        # "VERIFIED: <path>"; the environment note is carried on GradeResult.environment_note.
+        app(
+            [
+                "parity",
+                "grade",
+                str(decl_path),
+                "--parity-store",
+                str(store),
+                "--catalog-dir",
+                str(cat),
+                "--verify",
+            ],
+            exit_on_error=False,
+        )
+        out_txt = capsys.readouterr().out
+        assert out_txt.startswith("VERIFIED:")
+        assert "parity_backend_version_mismatch" not in out_txt
 
 
 class TestRing1Finding6AminxMultiRunSingleStore:
@@ -2645,5 +2620,163 @@ class TestRing1Finding6AminxMultiRunSingleStore:
         assert ev_by_id[self.RUN_MID_DIRTY]["validity_state"] == "current"
         assert graded.result["has_dirty_evidence_run"] is True
         assert graded.result["dirty_evidence_run_ids"] == [self.RUN_MID_DIRTY]
+
+
+class TestRevision11VerifySeparatesEnvironment:
+    """Spec §9.3.3 (revision 11): verify compares content and environment separately.
+
+    Environment fields are `grade_inputs.comparison_backend.numpy_version` and the store path and
+    layer (in `grade_inputs.parity_store` and at the top level). Every other field is content.
+    """
+
+    def _setup(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path, Path, Path]:
+        from bathos.parity.metrics import get_backend_identity as real_get_backend_identity
+
+        helper = TestRing1Finding5BackendVersionMismatch()
+        repo, store, cat, decl_path, _res = helper._setup_graded_record(
+            tmp_path,
+            monkeypatch,
+            recorded_numpy=str(real_get_backend_identity()["numpy_version"]),
+        )
+        return repo, store, cat, decl_path, repo / "demo.parity.result.json"
+
+    @staticmethod
+    def _edit(res_path: Path, mutate: Callable[[dict[str, Any]], None]) -> None:
+        obj = json.loads(res_path.read_text(encoding="utf-8"))
+        mutate(obj)
+        res_path.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    def test_clean_replay_has_no_environment_note(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        _repo, store, cat, decl_path, _res = self._setup(tmp_path, monkeypatch)
+        graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+        assert graded.verified is True
+        assert graded.environment_note is None
+
+    def test_store_path_edited_in_both_copies_is_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _repo, store, cat, decl_path, res_path = self._setup(tmp_path, monkeypatch)
+
+        def _mut(obj: dict[str, Any]) -> None:
+            obj["grade_inputs"]["parity_store"]["path"] = "/elsewhere/store"
+            obj["parity_store"]["path"] = "/elsewhere/store"
+
+        self._edit(res_path, _mut)
+        edited = res_path.read_bytes()
+        graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+        assert graded.verified is True
+        assert graded.environment_note is not None
+        assert graded.environment_note.startswith("VERIFIED (environment differs: parity_store.path ")
+        assert "vs /elsewhere/store" in graded.environment_note
+        assert res_path.read_bytes() == edited
+
+    def test_store_layer_edited_in_both_copies_is_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _repo, store, cat, decl_path, res_path = self._setup(tmp_path, monkeypatch)
+
+        def _mut(obj: dict[str, Any]) -> None:
+            obj["grade_inputs"]["parity_store"]["layer"] = "env_override"
+            obj["parity_store"]["layer"] = "env_override"
+
+        self._edit(res_path, _mut)
+        graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+        assert graded.verified is True
+        assert graded.environment_note is not None
+        assert "parity_store.layer" in graded.environment_note
+        assert "vs env_override" in graded.environment_note
+
+    def test_store_path_edited_in_one_copy_only_fails(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        _repo, store, cat, decl_path, res_path = self._setup(tmp_path, monkeypatch)
+
+        def _mut(obj: dict[str, Any]) -> None:
+            obj["grade_inputs"]["parity_store"]["path"] = "/elsewhere/store"
+
+        self._edit(res_path, _mut)
+        with pytest.raises(ParityVerifyError, match="two different parity stores"):
+            grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+
+    def test_numpy_only_difference_passes_with_exact_statement(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from bathos.parity.metrics import get_backend_identity as real_get_backend_identity
+
+        _repo, store, cat, decl_path, res_path = self._setup(tmp_path, monkeypatch)
+        stored = res_path.read_bytes()
+        recorded_np = str(real_get_backend_identity()["numpy_version"])
+
+        def _fake_local() -> dict[str, str]:
+            ident = real_get_backend_identity()
+            ident["numpy_version"] = "9.9.9"
+            return ident
+
+        monkeypatch.setattr("bathos.parity.grader.get_backend_identity", _fake_local)
+        graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+        assert graded.environment_note == f"VERIFIED (environment differs: numpy 9.9.9 vs {recorded_np})"
+        assert res_path.read_bytes() == stored
+
+    def test_numpy_plus_metric_difference_fails(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from bathos.errors import ParityBackendVersionMismatchError
+        from bathos.parity.metrics import get_backend_identity as real_get_backend_identity
+
+        _repo, store, cat, decl_path, res_path = self._setup(tmp_path, monkeypatch)
+        self._edit(res_path, lambda obj: obj["cells"][0].__setitem__("verdict", "fail"))
+
+        def _fake_local() -> dict[str, str]:
+            ident = real_get_backend_identity()
+            ident["numpy_version"] = "9.9.9"
+            return ident
+
+        monkeypatch.setattr("bathos.parity.grader.get_backend_identity", _fake_local)
+        with pytest.raises(ParityVerifyError) as exc_info:
+            grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+        assert isinstance(exc_info.value, ParityBackendVersionMismatchError)
+
+    def test_grader_version_edit_fails(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        _repo, store, cat, decl_path, res_path = self._setup(tmp_path, monkeypatch)
+        self._edit(res_path, lambda obj: obj.__setitem__("grader_version", "0.0.0-edited"))
+        with pytest.raises(ParityVerifyError, match="regenerated bytes differ"):
+            grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+
+    @pytest.mark.parametrize("field", ["file_sha256", "name", "distribution"])
+    def test_backend_content_field_edit_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str
+    ) -> None:
+        _repo, store, cat, decl_path, res_path = self._setup(tmp_path, monkeypatch)
+        self._edit(
+            res_path,
+            lambda obj: obj["grade_inputs"]["comparison_backend"].__setitem__(field, "edited"),
+        )
+        with pytest.raises(ParityVerifyError):
+            grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+
+    def test_numpy_and_grader_version_both_edited_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _repo, store, cat, decl_path, res_path = self._setup(tmp_path, monkeypatch)
+
+        def _mut(obj: dict[str, Any]) -> None:
+            obj["grade_inputs"]["comparison_backend"]["numpy_version"] = "0.0.1"
+            obj["grader_version"] = "0.0.0-edited"
+
+        self._edit(res_path, _mut)
+        with pytest.raises(ParityVerifyError):
+            grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+
+
+class TestDirtyRunPredicate:
+    """Spec §3.11.2: a run counts toward `dirty runs (k)` when it is dirty or has no usable git state."""
+
+    def test_predicate_cases(self) -> None:
+        from bathos.parity.schema import evidence_run_counts_as_dirty
+
+        sha = "a" * 40
+        assert evidence_run_counts_as_dirty({"git_hash": sha, "git_dirty": False, "git_provenance_source": "git"}) is False
+        assert evidence_run_counts_as_dirty({"git_hash": sha, "git_dirty": True}) is True
+        assert evidence_run_counts_as_dirty({"git_hash": "unknown", "git_dirty": False}) is True
+        assert evidence_run_counts_as_dirty({"git_hash": "failed:not_a_repo", "git_dirty": False}) is True
+        assert evidence_run_counts_as_dirty({"git_hash": sha, "git_dirty": False, "git_provenance_source": "none"}) is True
+        assert evidence_run_counts_as_dirty({"git_hash": "A" * 40, "git_dirty": False}) is True
+        assert evidence_run_counts_as_dirty({"git_hash": "unknown", "git_dirty": True, "is_hidden": True}) is False
 
 

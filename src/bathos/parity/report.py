@@ -26,7 +26,12 @@ from bathos.parity.badge import (
 from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.evidence import load_cell_evidence_for_record
 from bathos.parity.grader import CellOverlayHook, grade_parity_record
-from bathos.parity.schema import WEIGHTS_CHECKPOINT_STATUSES, ValidationIssue, canonical_json
+from bathos.parity.schema import (
+    WEIGHTS_CHECKPOINT_STATUSES,
+    ValidationIssue,
+    canonical_json,
+    evidence_run_counts_as_dirty,
+)
 from bathos.parity.store import (
     ParityStore,
     atomic_write_bytes,
@@ -370,12 +375,9 @@ def build_parity_report(
     ev_runs = list(result.get("evidence_runs", []))
     dirty_run_ids = sorted(
         {
-            *(
-                str(r["run_id"])
-                for r in ev_runs
-                if isinstance(r, Mapping) and r.get("git_dirty") and not r.get("is_hidden") and r.get("run_id")
-            ),
-            *(str(rid) for rid in result.get("dirty_evidence_run_ids", []) if rid),
+            str(r["run_id"])
+            for r in ev_runs
+            if isinstance(r, Mapping) and r.get("run_id") and evidence_run_counts_as_dirty(r)
         }
     )
     has_dirty_evidence_run = bool(result.get("has_dirty_evidence_run")) or bool(dirty_run_ids)
@@ -392,11 +394,7 @@ def build_parity_report(
     raw_impl_rev = str(
         result.get("grade_inputs", {}).get("target_revisions", {}).get("implementation", "0" * 40)
     )
-    impl_rev = (
-        raw_impl_rev
-        if raw_impl_rev.endswith("+dirty") or not has_dirty_evidence_run
-        else f"{raw_impl_rev}+dirty"
-    )
+    impl_rev = raw_impl_rev
 
     opt = dict(optional_sections or {})
     cells_sorted = sorted(result.get("cells", []), key=lambda c: str(c["cell_id"]))
@@ -719,6 +717,7 @@ def verify_parity_report(
                 )
 
     result_verified = False
+    environment_note: str | None = None
     if res_p is not None and dpath is not None:
         if not res_p.is_file():
             raise ParityReportVerifyError(f"Result file not found: {res_p}")
@@ -728,7 +727,7 @@ def verify_parity_report(
             raise ParityReportVerifyError(
                 f"TIER_LINK_BROKEN:T2 result_sha256 mismatch: report={report.get('result_sha256')!r}, actual={actual_res_sha!r}"
             )
-        grade_parity_record(
+        replay = grade_parity_record(
             dpath,
             parity_store=parity_store,
             catalog_dir=catalog_dir,
@@ -740,6 +739,7 @@ def verify_parity_report(
             track_run=False,
             overlay_hooks=overlay_hooks,
         )
+        environment_note = replay.environment_note
         result_obj = json.loads(res_bytes.decode("utf-8"))
         _raw_decl, decl_obj = load_parsed_declaration(dpath)
         recomputed_bundle_sha, _ = build_t3_bundle_manifest(
@@ -793,6 +793,7 @@ def verify_parity_report(
         "present_members": present_count,
         "absent_members": absent_count,
         "result_verified": result_verified,
+        "environment_note": environment_note,
     }
 
 
@@ -850,10 +851,7 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
     checks_pending = (not clauses_list) or any(
         cl["axes"]["assurance"]["value"] == "PROVISIONAL" for cl in clauses_list
     )
-    impl_rev_disp = format_impl_revision(
-        str(tool["revision"]),
-        dirty=bool(report.get("parity_metadata", {}).get("has_dirty_evidence_run")),
-    )
+    impl_rev_disp = format_impl_revision(str(tool["revision"]))
     weights_prov = _weights_provenance_text(report)
 
     lines: list[str] = [
@@ -940,10 +938,7 @@ def render_report_html(report: Mapping[str, Any]) -> str:
     def _e(v: Any) -> str:
         return html.escape(str(v), quote=True)
 
-    impl_rev_disp = format_impl_revision(
-        str(tool["revision"]),
-        dirty=bool(report.get("parity_metadata", {}).get("has_dirty_evidence_run")),
-    )
+    impl_rev_disp = format_impl_revision(str(tool["revision"]))
     weights_prov = _weights_provenance_text(report)
     weights_prov_html = (
         f"<li><strong>Weights provenance:</strong> {_e(weights_prov)}</li>"

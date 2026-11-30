@@ -1195,6 +1195,26 @@ def validate_declaration(data: Mapping[str, Any]) -> list[ValidationIssue]:
     return issues
 
 
+_FULL_GIT_SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
+
+
+def evidence_run_counts_as_dirty(entry: Mapping[str, Any]) -> bool:
+    """Return True when an ``evidence_runs[]`` entry counts toward ``dirty runs (k)`` (spec §3.11.2).
+
+    A run counts when it is not hidden (superseded) and either its tree was dirty (``git_dirty``),
+    or it has no usable git state: ``git_hash`` is not a 40-hex sha, or ``git_provenance_source``
+    is ``"none"``. The grader, the report and the badge validator all use this one predicate.
+    """
+    if entry.get("is_hidden"):
+        return False
+    if bool(entry.get("git_dirty")):
+        return True
+    git_hash = entry.get("git_hash")
+    if not isinstance(git_hash, str) or not _FULL_GIT_SHA_RE.fullmatch(git_hash):
+        return True
+    return entry.get("git_provenance_source") == "none"
+
+
 def validate_result_structure(result: Mapping[str, Any]) -> list[ValidationIssue]:
     """Validate structural conformance of a parity result object against WP03a/§3.2 result schema."""
     issues: list[ValidationIssue] = []
