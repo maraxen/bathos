@@ -396,8 +396,9 @@ def _record_shape_errors(index: int, rec: Any) -> list[str]:
     else:
         if not isinstance(entry.get("qualname"), str) or not entry.get("qualname"):
             problems.append(f"{where}.entry.qualname must be a non-empty string")
-        if not isinstance(entry.get("file_sha256"), str) or not entry.get("file_sha256"):
-            problems.append(f"{where}.entry.file_sha256 must be a non-empty string")
+        fsha = entry.get("file_sha256")
+        if not (isinstance(fsha, str) and (_HEX64_RE.match(fsha) or _is_failed(fsha))):
+            problems.append(f"{where}.entry.file_sha256 must be 64 lowercase hex or failed:<reason>")
     inp = rec.get("input_sha256")
     if not (isinstance(inp, str) and (_HEX64_RE.match(inp) or _is_failed(inp))):
         problems.append(f"{where}.input_sha256 must be 64 lowercase hex or failed:<reason>")

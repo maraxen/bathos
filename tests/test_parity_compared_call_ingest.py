@@ -50,6 +50,23 @@ def test_sealed_dump_reference_needs_no_record(tmp_path: Path) -> None:
     assert manifest["compared_calls"] == ours_only
 
 
+@pytest.mark.parametrize("bad", ["", "abc", "a" * 63, "A" * 64, "g" * 64, None])
+def test_entry_file_sha256_must_be_hex_or_failed_at_ingest(tmp_path: Path, bad: Any) -> None:
+    records = both_sides()
+    records[0]["entry"]["file_sha256"] = bad
+    pattern = r"compared_calls\[0\]\.entry\.file_sha256 must be 64 lowercase hex or failed:<reason>"
+    with pytest.raises(CellEvidenceError, match=pattern):
+        _write(tmp_path, compared_calls=records)
+
+
+@pytest.mark.parametrize("good", ["a" * 64, "0123456789abcdef" * 4, "failed:file_too_large"])
+def test_entry_file_sha256_accepts_hex_or_failed(tmp_path: Path, good: str) -> None:
+    records = both_sides()
+    records[0]["entry"]["file_sha256"] = good
+    _sha, manifest = _write(tmp_path, compared_calls=records)
+    assert manifest["compared_calls"][0]["entry"]["file_sha256"] == good
+
+
 def test_malformed_record_is_refused(tmp_path: Path) -> None:
     records = both_sides()
     records[0]["schema"] = "something/else"
