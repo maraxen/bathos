@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import importlib.resources
 import json
@@ -377,7 +378,8 @@ class TestReportGenerationAndNegativeControls:
         )
         res_obj["clauses"] = cl
         res_obj["gates"] = g
-        res_obj["cell_counts"] = cnt
+        # Keep the revision 11 count from the original result: the forgery is a verdict, not a missing field.
+        res_obj["cell_counts"] = {**cnt, "dirty_runs": res_obj["cell_counts"]["dirty_runs"]}
         nc_res_path = tmp_path / "nc.parity.result.json"
         nc_res_path.write_text(json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         with pytest.raises(ParityVerifyError):
@@ -1311,30 +1313,61 @@ class TestReportCoreAndDisclosureTiers:
         )
         assert rep["parity_metadata"]["has_dirty_evidence_run"] is True
         assert rep["parity_metadata"]["dirty_evidence_run_ids"] == ["r-dirty-1"]
-        expected_tok = f"aminx@{head_sha[:12]}+dirty"
+        # Revision 11 (spec §9.3.4): no '+dirty' on the revision; the qualifier is 'dirty runs (k)' at T0 and T1.
+        expected_tok = f"aminx@{head_sha[:12]} vs "
         assert expected_tok in rep["badge"]["t0"]
         assert expected_tok in rep["badge"]["t1"]
-        assert rep["tool"]["revision"].endswith("+dirty")
-        assert "dirty evidence run" in rep["badge"]["t1"].split(" · ")
-        assert "dirty evidence run" not in rep["badge"]["t0"].split(" · ")
-        assert expected_tok in render_report_markdown(rep)
-        assert expected_tok in render_report_html(rep)
+        assert "+dirty" not in rep["badge"]["t0"]
+        assert "+dirty" not in rep["badge"]["t1"]
+        assert "dirty runs (1)" in rep["badge"]["t0"].split(" · ")
+        assert "dirty runs (1)" in rep["badge"]["t1"].split(" · ")
+        assert "dirty evidence run" not in rep["badge"]["t1"]
+        assert head_sha[:12] in render_report_markdown(rep)
+        assert head_sha[:12] in render_report_html(rep)
+        assert "+dirty" not in render_report_markdown(rep)
+        assert "+dirty" not in render_report_html(rep)
 
         rep_schema = json.loads(
             importlib.resources.files("bathos").joinpath("schemas", "parity_report.v1.json").read_text(encoding="utf-8")
         )
         jsonschema.validate(instance=rep, schema=rep_schema)
 
-        # Enforced by verify_report_tier_chain_in_memory if 'dirty evidence run' or '+dirty' is stripped
+        # Enforced by validate_badge if 'dirty runs (1)' is stripped from T1
         body = {k: v for k, v in rep.items() if k != "badge"}
-        t1_no_qual = " · ".join(s for s in rep["badge"]["t1"].split(" · ") if s != "dirty evidence run")
-        assert any("dirty evidence run" in e for e in validate_badge(rep["badge"]["t0"], t1_no_qual, body))
+        t1_no_qual = " · ".join(s for s in rep["badge"]["t1"].split(" · ") if s != "dirty runs (1)")
+        assert any("dirty runs (1)" in e for e in validate_badge(rep["badge"]["t0"], t1_no_qual, body))
         tampered_t1 = dict(rep)
         tampered_t1["badge"] = {**rep["badge"], "t1": t1_no_qual}
         with pytest.raises(ParityReportVerifyError):
             verify_report_tier_chain_in_memory(tampered_t1)
 
         assert verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)["verified"] is True
+
+        # Revision 11: k is recomputed from environment.evidence_runs[] (spec §9.3.4). The rendered badge
+        # carries k = 1; a body with three dirty runs must fail validation on the token...
+        three_dirty = copy.deepcopy(body)
+        three_dirty["environment"]["evidence_runs"] = [
+            {**body["environment"]["evidence_runs"][0], "run_id": f"dirty-{i}", "git_dirty": True, "is_hidden": False}
+            for i in range(3)
+        ]
+        errs_three = validate_badge(rep["badge"]["t0"], rep["badge"]["t1"], three_dirty)
+        assert "T0 missing 'dirty runs (3)' qualifier" in errs_three
+        assert "T1 missing 'dirty runs (3)' qualifier" in errs_three
+        # ...and a clean body (k = 0) must fail on the token that is still printed.
+        clean = copy.deepcopy(body)
+        clean["environment"]["evidence_runs"] = [
+            {**er, "git_dirty": False, "git_hash": "a" * 40, "git_provenance_source": "git"}
+            for er in body["environment"]["evidence_runs"]
+        ]
+        errs_clean = validate_badge(rep["badge"]["t0"], rep["badge"]["t1"], clean)
+        assert "T0 must not contain 'dirty runs (k)' when k = 0" in errs_clean
+        assert "T1 must not contain 'dirty runs (k)' when k = 0" in errs_clean
+        # A run whose git_hash is "unknown" counts as dirty (spec §3.11.2), so the k = 1 token still validates.
+        unknown = copy.deepcopy(body)
+        unknown["environment"]["evidence_runs"] = [
+            {**er, "git_dirty": False, "git_hash": "unknown"} for er in body["environment"]["evidence_runs"]
+        ]
+        assert not [e for e in validate_badge(rep["badge"]["t0"], rep["badge"]["t1"], unknown) if "dirty runs" in e]
 
 
 class TestRing1Findings5And6Report:
@@ -1370,7 +1403,7 @@ class TestRing1Findings5And6Report:
         from bathos.errors import ParityBackendVersionMismatchError
         from bathos.parity.metrics import get_backend_identity as real_get_backend_identity
 
-        # (a) Recorded 2.5.5 vs local 2.5.1 with identical cells -> semantic_match=True
+        # (a) Recorded 2.5.5 vs local 2.5.1 with identical content -> revision 11: environment only, verify passes
         sub_a = tmp_path / "case_a"
         sub_a.mkdir()
         _decl_a, _res_a, rep_a, store_a, cat_a = self._build_report_with_backend(
@@ -1383,35 +1416,28 @@ class TestRing1Findings5And6Report:
             return ident
 
         monkeypatch.setattr("bathos.parity.grader.get_backend_identity", _fake_local)
-        with pytest.raises(ParityBackendVersionMismatchError) as exc_a:
-            verify_parity_report(rep_a, parity_store=store_a, catalog_dir=cat_a)
-        assert exc_a.value.semantic_match is True
-        assert "2.5.5" in str(exc_a.value)
-        assert "2.5.1" in str(exc_a.value)
+        info_a = verify_parity_report(rep_a, parity_store=store_a, catalog_dir=cat_a)
+        assert info_a["verified"] is True
+        assert info_a["result_verified"] is True
+        assert info_a["environment_note"] == "VERIFIED (environment differs: numpy 2.5.1 vs 2.5.5)"
 
-        # CLI `bth parity report verify --json` exits 1 with clean error payload
-        with pytest.raises(SystemExit) as sysexit:
-            app(
-                [
-                    "parity",
-                    "report",
-                    "verify",
-                    str(rep_a),
-                    "--parity-store",
-                    str(store_a),
-                    "--catalog-dir",
-                    str(cat_a),
-                    "--json",
-                ],
-                exit_on_error=False,
-            )
-        assert sysexit.value.code == 1
-        err_payload = json.loads(capsys.readouterr().out)
-        assert err_payload["ok"] is False
-        assert err_payload["error_code"] == "parity_backend_version_mismatch"
-        assert err_payload["semantic_match"] is True
-        assert err_payload["recorded_backend"]["numpy_version"] == "2.5.5"
-        assert err_payload["local_backend"]["numpy_version"] == "2.5.1"
+        # CLI `bth parity report verify` exits 0 (the CLI prints VERIFIED: <report>)
+        app(
+            [
+                "parity",
+                "report",
+                "verify",
+                str(rep_a),
+                "--parity-store",
+                str(store_a),
+                "--catalog-dir",
+                str(cat_a),
+            ],
+            exit_on_error=False,
+        )
+        out_a = capsys.readouterr().out.splitlines()
+        assert out_a[0] == "VERIFIED (environment differs: numpy 2.5.1 vs 2.5.5)"
+        assert out_a[1].startswith("VERIFIED: ")
 
         # (b) Recorded 2.5.5 vs local 2.5.1 + tampered cell verdict -> semantic_match=False
         sub_b = tmp_path / "case_b"
@@ -1428,11 +1454,11 @@ class TestRing1Findings5And6Report:
         rep_b.write_bytes(canonical_report_bytes(rep_obj_b))
 
         monkeypatch.setattr("bathos.parity.grader.get_backend_identity", _fake_local)
-        with pytest.raises(ParityBackendVersionMismatchError) as exc_b:
+        # Content differs and numpy differs: the plain verify error, with numpy only as a secondary line.
+        with pytest.raises(ParityVerifyError, match="regenerated bytes differ") as exc_b:
             verify_parity_report(rep_b, parity_store=store_b, catalog_dir=cat_b)
-        assert exc_b.value.semantic_match is False
-        assert "2.5.5" in str(exc_b.value)
-        assert "2.5.1" in str(exc_b.value)
+        assert not isinstance(exc_b.value, ParityBackendVersionMismatchError)
+        assert "numpy 2.5.1 vs 2.5.5" in str(exc_b.value)
 
         # (c) Matching backend + tampered cell -> base ParityVerifyError (NOT ParityBackendVersionMismatchError)
         sub_c = tmp_path / "case_c"
@@ -1452,6 +1478,132 @@ class TestRing1Findings5And6Report:
         with pytest.raises(ParityVerifyError, match="regenerated bytes differ") as exc_c:
             verify_parity_report(rep_c, parity_store=store_c, catalog_dir=cat_c)
         assert not isinstance(exc_c.value, ParityBackendVersionMismatchError)
+
+    def test_report_verify_refuses_result_recorded_under_another_grader(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from bathos.parity.grader import _package_version
+        from bathos.parity.metrics import get_backend_identity as real_get_backend_identity
+
+        real_np = str(real_get_backend_identity()["numpy_version"])
+        sub = tmp_path / "grader_mismatch"
+        sub.mkdir()
+        _decl, _res, rep, store_dir, cat_dir = self._build_report_with_backend(
+            sub, monkeypatch, recorded_numpy=real_np
+        )
+        recorded = _package_version()
+        monkeypatch.setattr("bathos.parity.grader._package_version", lambda: "9.9.9-other")
+        with pytest.raises(ParityVerifyError) as exc_info:
+            verify_parity_report(rep, parity_store=store_dir, catalog_dir=cat_dir)
+        assert str(exc_info.value).startswith(f"recorded under grader {recorded!r}, this is grader '9.9.9-other': ")
+
+    def test_report_verify_names_pre_revision11_result_first(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from bathos.cli_cyclopts import app
+        from bathos.parity.grader import _package_version
+        from bathos.parity.metrics import get_backend_identity as real_get_backend_identity
+
+        real_np = str(real_get_backend_identity()["numpy_version"])
+        sub = tmp_path / "pre_rev11"
+        sub.mkdir()
+        _decl, res_path, rep_path, store_dir, cat_dir = self._build_report_with_backend(
+            sub, monkeypatch, recorded_numpy=real_np
+        )
+        res_obj = json.loads(res_path.read_text(encoding="utf-8"))
+        for er in res_obj["evidence_runs"]:
+            for key in ("git_hash", "git_provenance_source", "cited_by_counted_cell"):
+                er.pop(key, None)
+        res_obj["cell_counts"].pop("dirty_runs", None)
+        res_path.write_text(json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        rep_obj = json.loads(rep_path.read_text(encoding="utf-8"))
+        rep_obj["result_sha256"] = hashlib.sha256(res_path.read_bytes()).hexdigest()
+        rep_obj = _recompute_badge(rep_obj)
+        rep_path.write_bytes(canonical_report_bytes(rep_obj))
+
+        running = _package_version()
+        with pytest.raises(ParityVerifyError) as exc_info:
+            verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)
+        assert str(exc_info.value).startswith(
+            "this result predates the dirty-run fields (revision 11) and was graded by an earlier build "
+            f"of grader {running!r}; regrade it"
+        )
+        with pytest.raises(SystemExit) as sysexit:
+            app(
+                ["parity", "report", "verify", str(rep_path), "--parity-store", str(store_dir), "--catalog-dir", str(cat_dir)],
+                exit_on_error=False,
+            )
+        assert sysexit.value.code == 1
+        captured = capsys.readouterr()
+        assert "predates the dirty-run fields (revision 11)" in captured.err + captured.out
+
+    def test_report_verify_under_moved_store_is_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil
+
+        from bathos.parity.metrics import get_backend_identity as real_get_backend_identity
+
+        real_np = str(real_get_backend_identity()["numpy_version"])
+        sub = tmp_path / "moved"
+        sub.mkdir()
+        _decl, _res, rep, store_dir, cat_dir = self._build_report_with_backend(
+            sub, monkeypatch, recorded_numpy=real_np
+        )
+        moved = tmp_path / "moved_store"
+        shutil.copytree(store_dir, moved)
+        info = verify_parity_report(rep, parity_store=moved, catalog_dir=cat_dir)
+        assert info["verified"] is True
+        assert info["result_verified"] is True
+        # The store is environment, so the same content verifies and the store difference is listed.
+        assert [d["field"] for d in info["environment_differs"]] == ["parity_store.path"]
+        assert Path(info["environment_differs"][0]["replay"]).resolve() == moved.resolve()
+        assert info["environment_note"].startswith("VERIFIED (environment differs: parity_store.path ")
+
+    def test_report_build_refuses_result_without_revision11_fields(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from bathos.parity.metrics import get_backend_identity as real_get_backend_identity
+
+        real_np = str(real_get_backend_identity()["numpy_version"])
+        sub = tmp_path / "old"
+        sub.mkdir()
+        decl, res, _rep, store_dir, cat_dir = self._build_report_with_backend(
+            sub, monkeypatch, recorded_numpy=real_np
+        )
+        obj = json.loads(res.read_text(encoding="utf-8"))
+        assert obj["evidence_runs"], "fixture must cite at least one evidence run"
+        for er in obj["evidence_runs"]:
+            for key in ("git_hash", "git_provenance_source", "cited_by_counted_cell"):
+                er.pop(key, None)
+        res.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        with pytest.raises(ParityReportVerifyError, match="git_hash") as exc_info:
+            build_parity_report(res, decl_path=decl, parity_store=store_dir, catalog_dir=cat_dir, write=False)
+        assert "revision 11" in str(exc_info.value)
+
+    def test_validate_badge_reports_bad_dirty_tokens_as_errors(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from bathos.parity.metrics import get_backend_identity as real_get_backend_identity
+
+        real_np = str(real_get_backend_identity()["numpy_version"])
+        sub = tmp_path / "tok"
+        sub.mkdir()
+        _decl, _res, rep_path, _store, _cat = self._build_report_with_backend(sub, monkeypatch, recorded_numpy=real_np)
+        rep = json.loads(rep_path.read_text(encoding="utf-8"))
+        body = {k: v for k, v in rep.items() if k != "badge"}
+        t0, t1 = rep["badge"]["t0"], rep["badge"]["t1"]
+        # A hand-edited non-numeric k is an error string, not a ValueError.
+        errs = validate_badge(t0 + " · dirty runs (x)", t1, body)
+        assert any("dirty runs (k)" in e for e in errs)
+        # A duplicate token fails.
+        errs = validate_badge(t0 + " · dirty runs (0) · dirty runs (0)", t1, body)
+        assert any("2 'dirty runs (k)' tokens" in e for e in errs)
+        # A non-integer cell_counts.dirty_runs is an error string.
+        bad_body = copy.deepcopy(body)
+        bad_body["cell_counts"]["dirty_runs"] = "x"
+        errs = validate_badge(t0, t1, bad_body)
+        assert any("is not an integer" in e for e in errs)
 
     def _setup_aminx_report_env(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1551,9 +1703,11 @@ class TestRing1Findings5And6Report:
         rep_path_a, rep_a = build_parity_report(
             ga.result_path, decl_path=decl_a, parity_store=store_a, catalog_dir=cat_a
         )
-        assert "aminx@f530f9190000+dirty" in rep_a["badge"]["t0"]
-        assert "aminx@f530f9190000+dirty" in rep_a["badge"]["t1"]
-        assert "dirty evidence run" in rep_a["badge"]["t1"].split(" · ")
+        assert "aminx@f530f9190000 vs " in rep_a["badge"]["t0"]
+        assert "aminx@f530f9190000 vs " in rep_a["badge"]["t1"]
+        assert "+dirty" not in rep_a["badge"]["t0"] and "+dirty" not in rep_a["badge"]["t1"]
+        assert "dirty runs (1)" in rep_a["badge"]["t0"].split(" · ")
+        assert "dirty runs (1)" in rep_a["badge"]["t1"].split(" · ")
         assert verify_parity_report(rep_path_a, parity_store=store_a, catalog_dir=cat_a)["verified"] is True
 
         # (b) Valid forward supersession edge (211bdde3 supersedes 1559f25c) -> clean T0 without +dirty, T1 has superseded runs (1)
@@ -1578,7 +1732,8 @@ class TestRing1Findings5And6Report:
         assert "aminx@f530f9190000" in rep_b["badge"]["t0"]
         assert "+dirty" not in rep_b["badge"]["t0"]
         assert "+dirty" not in rep_b["badge"]["t1"]
-        assert "dirty evidence run" not in rep_b["badge"]["t1"].split(" · ")
+        assert not any(s.startswith("dirty runs (") for s in rep_b["badge"]["t0"].split(" · "))
+        assert not any(s.startswith("dirty runs (") for s in rep_b["badge"]["t1"].split(" · "))
         assert "superseded runs (1)" in rep_b["badge"]["t1"].split(" · ")
         assert verify_parity_report(rep_path_b, parity_store=store_b, catalog_dir=cat_b)["verified"] is True
 
@@ -1594,8 +1749,9 @@ class TestRing1Findings5And6Report:
         _, rep_c1 = build_parity_report(
             gc1.result_path, decl_path=decl_c1, parity_store=store_c1, catalog_dir=cat_c1
         )
-        assert "aminx@f530f9190000+dirty" in rep_c1["badge"]["t0"]
-        assert "dirty evidence run" in rep_c1["badge"]["t1"].split(" · ")
+        assert "aminx@f530f9190000 vs " in rep_c1["badge"]["t0"]
+        assert "+dirty" not in rep_c1["badge"]["t0"]
+        assert "dirty runs (1)" in rep_c1["badge"]["t1"].split(" · ")
         assert not any(s.startswith("superseded runs (") for s in rep_c1["badge"]["t1"].split(" · "))
 
         sub_c2 = tmp_path / "invalid_reverse"
@@ -1616,8 +1772,9 @@ class TestRing1Findings5And6Report:
         _, rep_c2 = build_parity_report(
             gc2.result_path, decl_path=decl_c2, parity_store=store_c2, catalog_dir=cat_c2
         )
-        assert "aminx@f530f9190000+dirty" in rep_c2["badge"]["t0"]
-        assert "dirty evidence run" in rep_c2["badge"]["t1"].split(" · ")
+        assert "aminx@f530f9190000 vs " in rep_c2["badge"]["t0"]
+        assert "+dirty" not in rep_c2["badge"]["t0"]
+        assert "dirty runs (1)" in rep_c2["badge"]["t1"].split(" · ")
         assert not any(s.startswith("superseded runs (") for s in rep_c2["badge"]["t1"].split(" · "))
 
     def test_finding6_partial_cell_supersession_and_other_cell_dirty_report_badges(
@@ -1714,8 +1871,9 @@ class TestRing1Findings5And6Report:
         rep_p1, rep1 = build_parity_report(
             g1.result_path, decl_path=decl1, parity_store=store_dir1, catalog_dir=cat1
         )
-        assert "aminx@f530f9190000+dirty" in rep1["badge"]["t0"]
-        assert "dirty evidence run" in rep1["badge"]["t1"].split(" · ")
+        assert "aminx@f530f9190000 vs " in rep1["badge"]["t0"]
+        assert "+dirty" not in rep1["badge"]["t0"]
+        assert "dirty runs (1)" in rep1["badge"]["t1"].split(" · ")
         assert "superseded runs (1)" in rep1["badge"]["t1"].split(" · ")
         assert verify_parity_report(rep_p1, parity_store=store_dir1, catalog_dir=cat1)["verified"] is True
 
@@ -1765,8 +1923,10 @@ class TestRing1Findings5And6Report:
         )
         assert rep2["parity_metadata"]["has_dirty_evidence_run"] is True
         assert rep2["parity_metadata"]["dirty_evidence_run_ids"] == [self.RUN_MID_DIRTY]
-        assert "aminx@f530f9190000+dirty" in rep2["badge"]["t0"]
-        assert "aminx@f530f9190000+dirty" in rep2["badge"]["t1"]
-        assert "dirty evidence run" in rep2["badge"]["t1"].split(" · ")
+        assert "aminx@f530f9190000 vs " in rep2["badge"]["t0"]
+        assert "aminx@f530f9190000 vs " in rep2["badge"]["t1"]
+        assert "+dirty" not in rep2["badge"]["t0"] and "+dirty" not in rep2["badge"]["t1"]
+        assert "dirty runs (1)" in rep2["badge"]["t0"].split(" · ")
+        assert "dirty runs (1)" in rep2["badge"]["t1"].split(" · ")
         assert "superseded runs (1)" in rep2["badge"]["t1"].split(" · ")
         assert verify_parity_report(rep_p2, parity_store=store_dir2, catalog_dir=cat2)["verified"] is True

@@ -1195,6 +1195,64 @@ def validate_declaration(data: Mapping[str, Any]) -> list[ValidationIssue]:
     return issues
 
 
+_FULL_GIT_SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
+
+
+#: Keys an ``evidence_runs[]`` entry must carry to be counted (revision 11). An entry without them was
+#: written by a grader that predates them; the spec gives no migration rule, so it is refused, not guessed.
+EVIDENCE_RUN_COUNT_KEYS = ("git_hash", "git_provenance_source", "cited_by_counted_cell")
+
+
+def missing_evidence_run_fields(entry: Mapping[str, Any]) -> list[str]:
+    """Return the revision 11 fields an ``evidence_runs[]`` entry lacks (empty when complete)."""
+    return [key for key in EVIDENCE_RUN_COUNT_KEYS if key not in entry]
+
+
+def revision11_missing_fields(result: Mapping[str, Any]) -> list[str]:
+    """Return every revision 11 dirty-run field a stored result lacks, as dotted names (empty when complete).
+
+    Covers each ``evidence_runs[]`` entry's ``git_hash``, ``git_provenance_source`` and
+    ``cited_by_counted_cell``, and ``cell_counts.dirty_runs``. A result written before revision 11 lacks
+    some of them; the grader's verify and the report builder both use this one detection.
+    """
+    missing: list[str] = []
+    for idx, entry in enumerate(result.get("evidence_runs", []) or []):
+        if isinstance(entry, Mapping):
+            missing.extend(f"evidence_runs[{idx}].{key}" for key in missing_evidence_run_fields(entry))
+    counts = result.get("cell_counts")
+    if not (isinstance(counts, Mapping) and "dirty_runs" in counts):
+        missing.append("cell_counts.dirty_runs")
+    return missing
+
+
+def evidence_run_counts_as_dirty(entry: Mapping[str, Any]) -> bool:
+    """Return True when an ``evidence_runs[]`` entry counts toward ``dirty runs (k)`` (spec §3.11.2).
+
+    A run counts when it is cited by a counted cell of the graded declaration, is not hidden
+    (superseded), and either its tree was dirty (``git_dirty``) or it has no usable git state:
+    ``git_hash`` is not a 40-hex sha, or ``git_provenance_source`` is ``"none"``. A run cited by a
+    counted cell whose catalog row is missing has ``git_hash = None`` here and counts: the badge cannot
+    say the tree was clean when nothing recorded it. The grader, the report and the badge validator all
+    use this one predicate.
+
+    Raises ValueError when the entry predates the revision 11 fields.
+    """
+    missing = missing_evidence_run_fields(entry)
+    if missing:
+        raise ValueError(
+            f"evidence_runs entry {entry.get('run_id')!r} has no {missing}: it was recorded before "
+            "the revision 11 fields existed; regenerate the result with `bth parity grade`"
+        )
+    if entry.get("is_hidden") or not entry.get("cited_by_counted_cell"):
+        return False
+    if bool(entry.get("git_dirty")):
+        return True
+    git_hash = entry.get("git_hash")
+    if not isinstance(git_hash, str) or not _FULL_GIT_SHA_RE.fullmatch(git_hash):
+        return True
+    return entry.get("git_provenance_source") == "none"
+
+
 def validate_result_structure(result: Mapping[str, Any]) -> list[ValidationIssue]:
     """Validate structural conformance of a parity result object against WP03a/§3.2 result schema."""
     issues: list[ValidationIssue] = []

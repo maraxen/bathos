@@ -14,6 +14,7 @@ from bathos.parity.schema import (
     PARITY_KINDS_ORDER,
     STANDARD_VERSION,
     WEIGHTS_CHECKPOINT_STATUSES,
+    evidence_run_counts_as_dirty,
 )
 
 # Word 'parity' MUST be followed by one of: a kind word, "record(s)", or "report(s)" (§9.3.4, Rev 9 L2260).
@@ -266,29 +267,23 @@ def _evidence_token(ev_level: str) -> str:
     return "self-reported"
 
 
-def format_impl_revision(raw_rev: str, *, dirty: bool = False) -> str:
-    """Format the 12-char implementation revision token, preserving/appending ``+dirty``."""
-    rev = str(raw_rev or "000000000000")
-    if rev.endswith("+dirty"):
-        base = rev[: -len("+dirty")]
-        return f"{base[:12]}+dirty"
-    short = rev[:12]
-    return f"{short}+dirty" if dirty else short
+def format_impl_revision(raw_rev: str) -> str:
+    """Format the 12-char implementation revision token (spec §9.3.4: ``<IMPL>@<rev>``, no suffix)."""
+    return str(raw_rev or "000000000000")[:12]
 
 
-def _has_dirty_evidence(report_body: Mapping[str, Any]) -> bool:
-    parity_meta = report_body.get("parity_metadata", {})
-    tool = report_body.get("tool", {})
+def _dirty_runs_count(report_body: Mapping[str, Any]) -> int:
+    """Return ``k``, the distinct evidence runs that count as dirty (spec §3.11.2).
+
+    Recomputed from ``environment.evidence_runs`` with the same predicate the grader uses.
+    """
     ev_runs = report_body.get("environment", {}).get("evidence_runs", [])
-    any_ev_dirty = any(
-        isinstance(er, Mapping) and bool(er.get("git_dirty")) and not bool(er.get("is_hidden"))
-        for er in ev_runs
-    )
-    return (
-        bool(parity_meta.get("has_dirty_evidence_run"))
-        or bool(parity_meta.get("dirty_evidence_run_ids"))
-        or str(tool.get("revision", "")).endswith("+dirty")
-        or any_ev_dirty
+    return len(
+        {
+            str(er.get("run_id"))
+            for er in ev_runs
+            if isinstance(er, Mapping) and er.get("run_id") and evidence_run_counts_as_dirty(er)
+        }
     )
 
 
@@ -367,8 +362,9 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
         quals.append("control")
     if parity_meta.get("legacy"):
         quals.append("legacy")
-    if _has_dirty_evidence(report_body):
-        quals.append("dirty evidence run")
+    dirty_k = _dirty_runs_count(report_body)
+    if dirty_k > 0:
+        quals.append(f"dirty runs ({dirty_k})")
 
     ev_level = str(report_body.get("evidence_level", "self_reported"))
     quals.append(_evidence_token(ev_level))
@@ -408,7 +404,7 @@ def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
         parts.append(dual_txt)
 
     impl_name = str(tool.get("name", "unknown"))
-    impl_rev = format_impl_revision(str(tool.get("revision", "000000000000")), dirty=_has_dirty_evidence(report_body))
+    impl_rev = format_impl_revision(str(tool.get("revision", "000000000000")))
     ref_qual = format_reference_qualifier(report_body.get("references", []))
     parts.append(f"{impl_name}@{impl_rev} vs {ref_qual}")
 
@@ -461,12 +457,15 @@ def render_t0(report_body: Mapping[str, Any], h1_full: str) -> str:
         parts.append(dual_txt)
 
     impl_name = str(tool.get("name", "unknown"))
-    impl_rev = format_impl_revision(str(tool.get("revision", "000000000000")), dirty=_has_dirty_evidence(report_body))
+    impl_rev = format_impl_revision(str(tool.get("revision", "000000000000")))
     ref_qual = format_reference_qualifier(report_body.get("references", []))
     parts.append(f"{impl_name}@{impl_rev} vs {ref_qual}")
 
     if parity_meta.get("has_owner_stated_tolerance"):
         parts.append("owner-stated tolerance")
+    dirty_k = _dirty_runs_count(report_body)
+    if dirty_k > 0:
+        parts.append(f"dirty runs ({dirty_k})")
 
     ev_level = str(report_body.get("evidence_level", "self_reported"))
     parts.append(_evidence_token(ev_level))
@@ -579,22 +578,32 @@ def validate_badge(t0: str, t1: str, report_body: Mapping[str, Any]) -> list[str
     if not is_attested_only and "weights attested-only" in t1_segs:
         errors.append("T1 must not contain 'weights attested-only' when weights are not attested-only")
 
-    tool = report_body.get("tool", {})
-    has_dirty = _has_dirty_evidence(report_body)
-    if has_dirty:
-        if "dirty evidence run" not in t1_segs:
-            errors.append("T1 missing 'dirty evidence run' qualifier")
-        if "dirty evidence run" in t0_segs:
-            errors.append("T0 must not contain 'dirty evidence run' qualifier")
-        impl_name = str(tool.get("name", "unknown"))
-        expected_rev = format_impl_revision(str(tool.get("revision", "000000000000")), dirty=True)
-        expected_prefix = f"{impl_name}@{expected_rev} vs "
-        if not any(s.startswith(expected_prefix) for s in t0_segs):
-            errors.append(f"T0 missing '+dirty' on implementation revision ({expected_prefix}...)")
-        if not any(s.startswith(expected_prefix) for s in t1_segs):
-            errors.append(f"T1 missing '+dirty' on implementation revision ({expected_prefix}...)")
-    elif "dirty evidence run" in t1_segs:
-        errors.append("T1 must not contain 'dirty evidence run' when no evidence run is dirty")
+    try:
+        dirty_k: int | None = _dirty_runs_count(report_body)
+    except ValueError as exc:
+        errors.append(str(exc))
+        dirty_k = None
+    if dirty_k is not None:
+        expected_dirty_tok = f"dirty runs ({dirty_k})"
+        counted_cell_k = report_body.get("cell_counts", {}).get("dirty_runs")
+        if counted_cell_k is not None:
+            try:
+                counted_value: int | None = int(counted_cell_k)
+            except (TypeError, ValueError):
+                counted_value = None
+                errors.append(f"cell_counts.dirty_runs {counted_cell_k!r} is not an integer")
+            if counted_value is not None and counted_value != dirty_k:
+                errors.append(
+                    f"cell_counts.dirty_runs {counted_cell_k!r} disagrees with evidence_runs[] (k = {dirty_k})"
+                )
+        for label, segs in (("T0", t0_segs), ("T1", t1_segs)):
+            dirty_tokens = [s for s in segs if s.startswith("dirty runs (")]
+            if len(dirty_tokens) > 1:
+                errors.append(f"{label} has {len(dirty_tokens)} 'dirty runs (k)' tokens; expected one")
+            if dirty_k > 0 and expected_dirty_tok not in segs:
+                errors.append(f"{label} missing {expected_dirty_tok!r} qualifier")
+            if dirty_k == 0 and dirty_tokens:
+                errors.append(f"{label} must not contain 'dirty runs (k)' when k = 0")
     sup_cnt = int(parity_meta.get("superseded_runs_count") or 0)
     if sup_cnt > 0:
         expected_sup_tok = f"superseded runs ({sup_cnt})"

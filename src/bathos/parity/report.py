@@ -25,8 +25,14 @@ from bathos.parity.badge import (
 )
 from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.evidence import load_cell_evidence_for_record
-from bathos.parity.grader import CellOverlayHook, grade_parity_record
-from bathos.parity.schema import WEIGHTS_CHECKPOINT_STATUSES, ValidationIssue, canonical_json
+from bathos.parity.grader import CellOverlayHook, environment_note, grade_parity_record
+from bathos.parity.schema import (
+    WEIGHTS_CHECKPOINT_STATUSES,
+    ValidationIssue,
+    canonical_json,
+    evidence_run_counts_as_dirty,
+    revision11_missing_fields,
+)
 from bathos.parity.store import (
     ParityStore,
     atomic_write_bytes,
@@ -295,12 +301,24 @@ def build_parity_report(
     output_path: Path | str | None = None,
     optional_sections: Mapping[str, Any] | None = None,
     write: bool = True,
+    pinned_store_meta: Mapping[str, str] | None = None,
 ) -> tuple[Path, dict[str, Any]]:
-    """Build T2 report JSON (`parity_report.v1`), T3 manifest, and T0/T1 badge."""
+    """Build T2 report JSON (`parity_report.v1`), T3 manifest, and T0/T1 badge.
+
+    `pinned_store_meta` is used only by `verify_parity_report`: it pins the recorded store path and layer
+    so that the rebuilt report is compared on content, with the store as an environment difference.
+    """
     rpath = Path(result_path).resolve()
     res_bytes = rpath.read_bytes()
     result = json.loads(res_bytes.decode("utf-8"))
     result_sha = hashlib.sha256(res_bytes).hexdigest()
+    missing_rev11 = revision11_missing_fields(result)
+    if missing_rev11:
+        raise ParityReportVerifyError(
+            f"Result lacks the revision 11 fields {missing_rev11}: it was recorded before they existed, and "
+            "the spec gives no migration rule. Regenerate the result with `bth parity grade`; no report is "
+            "built from it."
+        )
 
     dpath = Path(decl_path).resolve() if decl_path is not None else _default_decl_path(rpath)
     raw_decl, declaration = load_parsed_declaration(dpath)
@@ -331,7 +349,11 @@ def build_parity_report(
     )
 
     store, store_res = require_parity_store(explicit=parity_store, start_dir=resolve_start_dir(dpath))
-    store_meta = {"path": str(store.root), "layer": store_res.source}
+    store_meta = (
+        dict(pinned_store_meta)
+        if pinned_store_meta is not None
+        else {"path": str(store.root), "layer": store_res.source}
+    )
     bundle_sha, _t3_manifest = build_t3_bundle_manifest(
         result=result, declaration=declaration, store=store, store_meta=store_meta, write=write
     )
@@ -370,12 +392,9 @@ def build_parity_report(
     ev_runs = list(result.get("evidence_runs", []))
     dirty_run_ids = sorted(
         {
-            *(
-                str(r["run_id"])
-                for r in ev_runs
-                if isinstance(r, Mapping) and r.get("git_dirty") and not r.get("is_hidden") and r.get("run_id")
-            ),
-            *(str(rid) for rid in result.get("dirty_evidence_run_ids", []) if rid),
+            str(r["run_id"])
+            for r in ev_runs
+            if isinstance(r, Mapping) and r.get("run_id") and evidence_run_counts_as_dirty(r)
         }
     )
     has_dirty_evidence_run = bool(result.get("has_dirty_evidence_run")) or bool(dirty_run_ids)
@@ -392,11 +411,7 @@ def build_parity_report(
     raw_impl_rev = str(
         result.get("grade_inputs", {}).get("target_revisions", {}).get("implementation", "0" * 40)
     )
-    impl_rev = (
-        raw_impl_rev
-        if raw_impl_rev.endswith("+dirty") or not has_dirty_evidence_run
-        else f"{raw_impl_rev}+dirty"
-    )
+    impl_rev = raw_impl_rev
 
     opt = dict(optional_sections or {})
     cells_sorted = sorted(result.get("cells", []), key=lambda c: str(c["cell_id"]))
@@ -719,6 +734,7 @@ def verify_parity_report(
                 )
 
     result_verified = False
+    environment_differs: list[dict[str, Any]] = []
     if res_p is not None and dpath is not None:
         if not res_p.is_file():
             raise ParityReportVerifyError(f"Result file not found: {res_p}")
@@ -728,7 +744,7 @@ def verify_parity_report(
             raise ParityReportVerifyError(
                 f"TIER_LINK_BROKEN:T2 result_sha256 mismatch: report={report.get('result_sha256')!r}, actual={actual_res_sha!r}"
             )
-        grade_parity_record(
+        replay = grade_parity_record(
             dpath,
             parity_store=parity_store,
             catalog_dir=catalog_dir,
@@ -740,6 +756,20 @@ def verify_parity_report(
             track_run=False,
             overlay_hooks=overlay_hooks,
         )
+        environment_differs.extend(replay.environment_differs)
+        # The store path and layer are environment (spec §9.3.3): the rebuild below is pinned to the
+        # recorded store, so the comparison is over content, and the store difference is reported here.
+        recorded_store = report.get("parity_store") if isinstance(report.get("parity_store"), Mapping) else None
+        local_store = {"path": str(store.root), "layer": _store_res.source}
+        if recorded_store is not None:
+            for key in ("path", "layer"):
+                field = f"parity_store.{key}"
+                if recorded_store.get(key) != local_store[key] and field not in {
+                    d["field"] for d in environment_differs
+                }:
+                    environment_differs.append(
+                        {"field": field, "replay": local_store[key], "recorded": recorded_store.get(key)}
+                    )
         result_obj = json.loads(res_bytes.decode("utf-8"))
         _raw_decl, decl_obj = load_parsed_declaration(dpath)
         recomputed_bundle_sha, _ = build_t3_bundle_manifest(
@@ -765,6 +795,7 @@ def verify_parity_report(
                 cell_runs=cell_runs,
                 overlay_hooks=overlay_hooks,
                 write=False,
+                pinned_store_meta=recorded_store,
             )
         except (BadgeValidationError, ReportLintError, ValueError) as exc:
             raise ParityReportVerifyError(
@@ -793,6 +824,8 @@ def verify_parity_report(
         "present_members": present_count,
         "absent_members": absent_count,
         "result_verified": result_verified,
+        "environment_differs": environment_differs,
+        "environment_note": environment_note(environment_differs) if environment_differs else None,
     }
 
 
@@ -850,10 +883,7 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
     checks_pending = (not clauses_list) or any(
         cl["axes"]["assurance"]["value"] == "PROVISIONAL" for cl in clauses_list
     )
-    impl_rev_disp = format_impl_revision(
-        str(tool["revision"]),
-        dirty=bool(report.get("parity_metadata", {}).get("has_dirty_evidence_run")),
-    )
+    impl_rev_disp = format_impl_revision(str(tool["revision"]))
     weights_prov = _weights_provenance_text(report)
 
     lines: list[str] = [
@@ -940,10 +970,7 @@ def render_report_html(report: Mapping[str, Any]) -> str:
     def _e(v: Any) -> str:
         return html.escape(str(v), quote=True)
 
-    impl_rev_disp = format_impl_revision(
-        str(tool["revision"]),
-        dirty=bool(report.get("parity_metadata", {}).get("has_dirty_evidence_run")),
-    )
+    impl_rev_disp = format_impl_revision(str(tool["revision"]))
     weights_prov = _weights_provenance_text(report)
     weights_prov_html = (
         f"<li><strong>Weights provenance:</strong> {_e(weights_prov)}</li>"

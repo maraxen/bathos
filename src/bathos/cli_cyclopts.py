@@ -2982,10 +2982,25 @@ def parity_grade_cmd(
     ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
 
-    if json_out:
+    if verify and json_out:
+        # The stored result, not the replayed one: the replay carries the verifier's numpy and store.
+        stored = json.loads(Path(res.result_path).read_text(encoding="utf-8"))
+        verify_payload = {
+            "verified": True,
+            "result_verified": True,
+            "environment_note": res.environment_note,
+            "environment_differs": res.environment_differs,
+            "result_path": str(res.result_path),
+            "result": stored,
+        }
+        print(json.dumps(verify_payload, indent=2, sort_keys=True))
+    elif json_out:
         print(json.dumps(res.result, indent=2, sort_keys=True))
     elif verify:
+        if res.environment_note:
+            print(res.environment_note)
         print(f"VERIFIED: {res.result_path}")
+        print("result_verified: true")
     else:
         clauses = res.result.get("clauses", [])
         clause_parts: list[str] = []
@@ -3121,6 +3136,8 @@ def parity_report_verify_cmd(
     if json_out:
         print(json.dumps(info, indent=2, sort_keys=True))
     else:
+        if info.get("environment_note"):
+            print(info["environment_note"])
         print(
             f"VERIFIED: {info['report_path']} "
             f"(bundle={info['bundle_sha256'][:12]}, present={info['present_members']}, "
