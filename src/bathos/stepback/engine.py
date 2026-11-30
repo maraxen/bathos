@@ -6,6 +6,7 @@ Provides unified operational logic for both FastMCP tools and Cyclopts CLI comma
 - stepback_record / stepback_review
 - stepback_escalate
 - stepback_show
+- stepback_list
 - stepback_resolve
 """
 
@@ -965,6 +966,122 @@ def show_stepback(
             return {"ok": True, "reviews": [dataclasses.asdict(r) for r in reviews]}
 
         raise StepBackInvalidSchemaError("Either campaign_id or review_id must be provided")
+    finally:
+        if owns_db and con is not None:
+            con.close()
+
+
+_VALID_STEPBACK_LIST_STATUSES = frozenset(
+    {"", "all", "active", "open", "resolved", "snoozed", "superseded"}
+)
+
+
+def list_stepback(
+    campaign_id: str | None = None,
+    *,
+    status: str | None = None,
+    catalog_dir: Path | str | None = None,
+    workspace_root: Path | None = None,
+    db: Any | None = None,
+) -> dict[str, Any]:
+    """List step-back reviews and escalations across the catalog (or one campaign).
+
+    Optional ``status`` filters to ``active``/``open``, ``resolved``, ``snoozed``,
+    ``superseded``, or ``all`` (default ``""`` returns all records).
+    """
+    status_norm = (status or "").strip().lower()
+    if status_norm not in _VALID_STEPBACK_LIST_STATUSES:
+        raise StepBackInvalidSchemaError(
+            f"Invalid stepback status filter {status!r}; expected one of: "
+            "all, active, open, resolved, snoozed, superseded"
+        )
+
+    cat_dir, con, owns_db = resolve_catalog_and_db(catalog_dir, db, read_only=True)
+    try:
+        filter_cid = campaign_id.strip() if campaign_id else None
+        if filter_cid:
+            camp = get_campaign(con, filter_cid, catalog_dir=cat_dir)
+            if camp is not None:
+                filter_cid = camp.id
+
+        all_reviews = list_reviews(
+            campaign_id=filter_cid,
+            catalog_dir=cat_dir,
+            workspace_root=workspace_root,
+            db=con,
+        )
+        all_escalations = list_escalations(
+            campaign_id=filter_cid,
+            catalog_dir=cat_dir,
+            db=con,
+        )
+
+        # Compute per-campaign state for all referenced campaigns so status filtering
+        # and summary reporting stay consistent with get_escalation_state().
+        referenced_cids = sorted(
+            {r.campaign_id for r in all_reviews} | {e.campaign_id for e in all_escalations}
+        )
+        states = {
+            cid: get_escalation_state(cid, catalog_dir=cat_dir, db=con)
+            for cid in referenced_cids
+        }
+
+        if status_norm in ("active", "open"):
+            filtered_escalations = [e for e in all_escalations if e.status == "active"]
+            active_cids = {e.campaign_id for e in filtered_escalations} | {
+                cid for cid, st in states.items() if st.current_level > 0
+            }
+            filtered_reviews = [
+                r
+                for r in all_reviews
+                if r.campaign_id in active_cids and r.escalation_level > 0
+            ]
+        elif status_norm == "resolved":
+            filtered_escalations = [e for e in all_escalations if e.status == "resolved"]
+            resolved_cids = {e.campaign_id for e in filtered_escalations}
+            filtered_reviews = [
+                r
+                for r in all_reviews
+                if r.campaign_id in resolved_cids and states[r.campaign_id].current_level == 0
+            ]
+        elif status_norm in ("snoozed", "superseded"):
+            filtered_escalations = [e for e in all_escalations if e.status == status_norm]
+            matched_cids = {e.campaign_id for e in filtered_escalations}
+            filtered_reviews = [r for r in all_reviews if r.campaign_id in matched_cids]
+        else:
+            filtered_escalations = all_escalations
+            filtered_reviews = all_reviews
+
+        summary_cids = sorted(
+            {r.campaign_id for r in filtered_reviews}
+            | {e.campaign_id for e in filtered_escalations}
+        )
+        campaign_summaries = [
+            {
+                "campaign_id": cid,
+                "escalation_level": states[cid].current_level,
+                "status": states[cid].status,
+                "active_escalation_id": states[cid].active_escalation_id,
+                "active_triggers": list(states[cid].active_triggers),
+                "latest_review_id": states[cid].latest_review_id,
+                "latest_recommendation": states[cid].latest_recommendation,
+            }
+            for cid in summary_cids
+        ]
+
+        return {
+            "ok": True,
+            "campaign_id": filter_cid,
+            "status_filter": status_norm or "all",
+            "reviews": [dataclasses.asdict(r) for r in filtered_reviews],
+            "escalations": [dataclasses.asdict(e) for e in filtered_escalations],
+            "review_count": len(filtered_reviews),
+            "escalation_count": len(filtered_escalations),
+            "active_escalation_count": sum(
+                1 for e in filtered_escalations if e.status == "active"
+            ),
+            "campaigns": campaign_summaries,
+        }
     finally:
         if owns_db and con is not None:
             con.close()

@@ -125,6 +125,31 @@ def _advise(code: str, message: str, **fields: object) -> None:
         collected.append({"code": code, "message": message, **fields})
 
 
+def _notify_if_slurm_ingest_skipped(run_id: str) -> None:
+    """Emit an explicit stderr + advisory notice when warm/index ingest is skipped under SLURM (#3658).
+
+    Under SLURM (`SLURM_JOB_ID` set), `bth run` writes only to the runlog segment / cool-tier
+    Parquet fragment and skips warm/index ingest so cluster jobs never take catalog locks or
+    touch shared DuckDB files (`#2297`). Surface that skip visibly without affecting stdout
+    JSON or the wrapped script's exit code.
+    """
+    slurm_job_id = os.environ.get("SLURM_JOB_ID", "").strip()
+    if not slurm_job_id:
+        return
+    msg = (
+        f"Run {run_id[:8]} recorded to segment/cool tier only (not ingested under SLURM); "
+        "run `bth compact` off-cluster to index this run."
+    )
+    _advise(
+        "slurm_ingest_skipped",
+        msg,
+        run_id=run_id,
+        slurm_job_id=slurm_job_id,
+        reason="SLURM_JOB_ID",
+    )
+    event("run.slurm_ingest_skipped", run_uuid=run_id, slurm_job_id=slurm_job_id)
+
+
 # Command-wrapper prefixes that run the real command after consuming their own options and a fixed
 # number of positionals (debt #2725). name -> (options taking the NEXT token as a value,
 # positionals consumed after the options, `NAME=value` tokens allowed among the options).
@@ -559,19 +584,26 @@ def _sanity_failures(sanity_exprs: list[str], result: dict) -> list[str]:
     does an empty result: nothing was measured, so no instrument check can have passed.
     """
     failures: list[str] = []
-    for expr in sanity_exprs:
-        ok = False
-        if result:
+    if not sanity_exprs:
+        return failures
+    if not result:
+        return [f"sanity:{expr}" for expr in sanity_exprs]
+    con = duckdb.connect(":memory:")
+    try:
+        for expr in sanity_exprs:
+            ok = False
             try:
-                rows = duckdb.execute(
+                rows = con.execute(
                     f"SELECT ({expr}) FROM (SELECT {single_row_projection(result)})"
                 ).fetchall()
                 value = rows[0][0] if rows else None
                 ok = value is not None and bool(value)
             except Exception as e:
                 logger.debug(f"sanity expression {expr!r} did not evaluate: {e}")
-        if not ok:
-            failures.append(f"sanity:{expr}")
+            if not ok:
+                failures.append(f"sanity:{expr}")
+    finally:
+        con.close()
     return failures
 
 
@@ -1077,7 +1109,7 @@ def _has_cached_sanity_pass(catalog_dir: Path, script_sha256: str, sidecar_sha25
         from bathos.index import catalog_readable, connect_read
 
         if catalog_readable(catalog_dir):
-            db = connect_read(catalog_dir, read_only=True)
+            db = connect_read(catalog_dir, read_only=True, wire_validity=False)
             try:
                 rows = db.execute(
                     "SELECT metadata, outcome FROM runs WHERE script_sha256 = ?",
@@ -2143,6 +2175,7 @@ def _run_script_impl(
                     raise
             print(json.dumps(dataclasses.asdict(payload)), file=sys.stderr)
             run_outcome_var.set((run.outcome, run.outcome_error_reason))
+            _notify_if_slurm_ingest_skipped(run.id)
             return finish_exit_code
         event("run.differential_preflight_passed", run_uuid=run.id)
 
@@ -2211,6 +2244,7 @@ def _run_script_impl(
                     raise
             print(json.dumps(dataclasses.asdict(payload)), file=sys.stderr)
             run_outcome_var.set((run.outcome, run.outcome_error_reason))
+            _notify_if_slurm_ingest_skipped(run.id)
             return finish_exit_code
         sanity_check_record = {
             "status": "cached" if sanity_preflight.cached else "passed",
@@ -2317,6 +2351,7 @@ def _run_script_impl(
                 data=run_event_data(run),
                 cwd=cwd,
             )
+            _notify_if_slurm_ingest_skipped(run.id)
             return apply_run_finished_exit_semantics(spawn_exit_code, finish_outcome)
         try:
             write_run(run, catalog_dir)
@@ -2329,6 +2364,7 @@ def _run_script_impl(
             )
             raise
         run_outcome_var.set((run.outcome, run.outcome_error_reason))
+        _notify_if_slurm_ingest_skipped(run.id)
         return spawn_exit_code
     finally:
         if heartbeat_stop:
@@ -2819,6 +2855,7 @@ def _run_script_impl(
             event("run.error", phase="observation_promote", exc_type=type(e).__name__, exc_msg=str(e))
 
     run_outcome_var.set((run.outcome, run.outcome_error_reason))
+    _notify_if_slurm_ingest_skipped(run.id)
 
     # Link this run into campaign_runs (the table campaign review/conclude actually
     # read from). The run only exists in the cool tier until compacted, so compact

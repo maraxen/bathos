@@ -19,6 +19,7 @@ import re
 import subprocess
 import time
 import tomllib
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -335,6 +336,12 @@ def ensure_validity_cache(
         except Exception:
             pass
 
+    # Shared-FS safety (#2297): under SLURM (or BTH_NO_INGEST=1), cluster nodes must
+    # never acquire shared-FS locks or mutate validity_cache.db while concurrent jobs
+    # may be reading/ATTACHing it.
+    if os.environ.get("SLURM_JOB_ID") or os.environ.get("BTH_NO_INGEST") == "1":
+        return
+
     # Cache is missing or stale: acquire lock and populate
     fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o644)
     try:
@@ -385,8 +392,14 @@ def ensure_validity_cache(
                 con.close()
                 con = None
 
-        # Write to validity_cache.db
-        w_con = duckdb.connect(str(cache_db))
+        # Write to a sibling temporary DuckDB file and atomically replace cache_db
+        # (#2297: never truncate/overwrite an attached DuckDB file in-place;
+        # keep the filename ending in `validity_cache.db` so read-only catalog
+        # connection guards can identify it by suffix).
+        tmp_cache_db = cache_db.with_name(
+            f".tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}.{cache_db.name}"
+        )
+        w_con = duckdb.connect(str(tmp_cache_db))
         try:
             w_con.execute(VALIDITY_CACHE_META_DDL)
             w_con.execute(VALIDITY_CACHE_DDL)
@@ -426,7 +439,15 @@ def ensure_validity_cache(
             w_con.execute("CHECKPOINT")
         finally:
             w_con.close()
+        tmp_wal = tmp_cache_db.with_name(tmp_cache_db.name + ".wal")
+        if tmp_wal.exists():
+            with contextlib.suppress(OSError):
+                tmp_wal.unlink()
+        os.replace(tmp_cache_db, cache_db)
     finally:
+        with contextlib.suppress(OSError):
+            if "tmp_cache_db" in locals() and tmp_cache_db.exists():
+                tmp_cache_db.unlink()
         with contextlib.suppress(Exception):
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
