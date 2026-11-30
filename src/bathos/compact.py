@@ -881,6 +881,48 @@ def _ingest_stepback_fragments(con: duckdb.DuckDBPyConnection, catalog_dir: Path
     return ingest_stepback_fragments(con, catalog_dir)
 
 
+def _ingest_parity_ledger_fragments(con: duckdb.DuckDBPyConnection, catalog_dir: Path) -> int:
+    """Re-derive the warm ``parity_ledger`` table from cool-tier fragments (WP02)."""
+    from bathos.parity.ledger import (
+        _LEDGER_COLUMNS,
+        _LEDGER_TABLE_SCHEMA,
+    )
+    from bathos.parity.ledger import (
+        read_ledger_fragments as read_parity_ledger_fragments,
+    )
+
+    records = read_parity_ledger_fragments(catalog_dir)
+    if not records:
+        return 0
+
+    con.execute(_LEDGER_TABLE_SCHEMA)
+    cols_sql = ", ".join(_LEDGER_COLUMNS)
+    placeholders = ", ".join("?" for _ in _LEDGER_COLUMNS)
+    ingested = 0
+    for record in records:
+        existing = con.execute(
+            "SELECT entry_id FROM parity_ledger WHERE entry_id = ?", [record.entry_id]
+        ).fetchone()
+        if existing:
+            continue
+        con.execute(
+            f"INSERT INTO parity_ledger ({cols_sql}) VALUES ({placeholders})",  # noqa: S608
+            [
+                record.entry_id,
+                record.entity_type,
+                record.entity_id,
+                record.action,
+                record.payload_json,
+                record.supersedes_entry_id,
+                record.prev_hash,
+                record.entry_hash,
+                record.recorded_at,
+            ],
+        )
+        ingested += 1
+    return ingested
+
+
 def _compact_log_mode(catalog_dir: Path, force_rebuild: bool, start_time: float) -> CompactResult:
     """`bth compact` after cutover: fold new log events into `index.db`.
 
@@ -1148,6 +1190,10 @@ def compact(
             # Step-back reviews & escalations (spec 261027 Section 8.2/8.3): re-derive
             # stepback_reviews and stepback_escalations from cool-tier fragments.
             _ingest_stepback_fragments(con, catalog_dir)
+
+            # Parity ledger (WP02, #6832): re-derive parity_ledger from cool-tier fragments,
+            # fires on force_rebuild too.
+            _ingest_parity_ledger_fragments(con, catalog_dir)
 
             # Track ingested and skipped counts
             ingested = 0

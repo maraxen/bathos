@@ -48,13 +48,13 @@ from bathos.parity.evidence import (
     validate_cell_evidence,
 )
 from bathos.parity.gate_ladder import load_parity_gate_stages
+from bathos.parity.index import count_prior_records_on_pair_indexed, pair_identity_key
 from bathos.parity.metrics import compare_bitwise, compare_within_tolerance, get_backend_identity
 from bathos.parity.schema import (
     PARITY_KINDS_ORDER,
     STANDARD_VERSION,
     WEIGHTS_CHECKPOINT_STATUSES,
     ParityValidationError,
-    canonical_json,
     compute_cell_id,
     is_sha256_hex,
     validate_declaration,
@@ -456,13 +456,7 @@ def _finite_or_none(val: float | None) -> float | None:
 
 
 def _pair_identity_key(declaration: Mapping[str, Any]) -> tuple[str, str, str]:
-    impl_repo = str(declaration.get("implementation", {}).get("repo", "")).strip()
-    refs = declaration.get("reference", [])
-    primary_ref = refs[0] if refs and isinstance(refs[0], Mapping) else {}
-    ref_kind = str(primary_ref.get("kind", "")).strip()
-    ref_identity = primary_ref.get("identity", {})
-    ident_json = canonical_json(ref_identity) if isinstance(ref_identity, Mapping) else "{}"
-    return (impl_repo, ref_kind, ident_json)
+    return pair_identity_key(declaration)
 
 
 def _count_prior_records_on_pair(
@@ -471,46 +465,7 @@ def _count_prior_records_on_pair(
     current_record_id: str,
 ) -> int:
     """Count distinct other record_ids in store sharing (implementation.repo, comparator identity) (§3.17.1)."""
-    decl_root = store.root / "declarations"
-    if not decl_root.is_dir():
-        return 0
-    target_key = _pair_identity_key(declaration)
-    if not target_key[0]:
-        return 0
-    count = 0
-    for rec_dir in sorted(decl_root.iterdir()):
-        if not rec_dir.is_dir() or rec_dir.name == current_record_id:
-            continue
-        meta_files: list[Path] = []
-        first_file = rec_dir / "first.json"
-        if first_file.is_file():
-            meta_files.append(first_file)
-        for jf in sorted(rec_dir.glob("*.json")):
-            if jf != first_file:
-                meta_files.append(jf)
-        matched = False
-        for mf in meta_files:
-            try:
-                meta = json.loads(mf.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise ParityDeclareError(f"Failed to read prior declaration metadata {mf}: {exc}") from exc
-            if not isinstance(meta, Mapping):
-                raise ParityDeclareError(f"Prior declaration metadata {mf} must be a JSON object")
-            decl_sha = meta.get("declaration_sha256")
-            if not isinstance(decl_sha, str) or not decl_sha.strip():
-                raise ParityDeclareError(f"Prior declaration metadata {mf} missing valid declaration_sha256")
-            try:
-                other_decl = tomllib.loads(store.get_bytes(decl_sha).decode("utf-8"))
-            except (FileNotFoundError, ValueError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-                raise ParityDeclareError(
-                    f"Failed to load prior declaration blob {decl_sha} referenced by {mf}: {exc}"
-                ) from exc
-            if _pair_identity_key(other_decl) == target_key:
-                matched = True
-                break
-        if matched:
-            count += 1
-    return count
+    return count_prior_records_on_pair_indexed(store, declaration, current_record_id)
 
 
 def _target_revisions_from_decl(declaration: Mapping[str, Any], impl_rev: str) -> dict[str, Any]:

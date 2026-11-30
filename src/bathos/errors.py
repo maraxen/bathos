@@ -191,6 +191,12 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     RUN_IMPORT_CONFLICT = "run_import_conflict"
     REMOTE_OUTPUTS_UNDECLARED = "remote_outputs_undeclared"
 
+    # Parity Ring 1 WP02: append-only hash-chained parity ledger and store declaration index.
+    PARITY_LEDGER_ERROR = "parity_ledger_error"
+    PARITY_LEDGER_IMMUTABLE = "parity_ledger_immutable"
+    PARITY_LEDGER_CHAIN_BROKEN = "parity_ledger_chain_broken"
+    PARITY_INDEX_MISMATCH = "parity_index_mismatch"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -323,6 +329,11 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.RUN_BUNDLE_UNSAFE_PATH: "Bundle contains an unsafe member path, link, special file, or exceeds archive limits; reject the archive and re-export from a trusted source.",
     BathosErrorCode.RUN_IMPORT_CONFLICT: "Incoming run events conflict with existing records in the local catalog (equivocation on eid, genesis, terminal status, or run_end hashes); inspect `bth show` and resolve before retrying.",
     BathosErrorCode.REMOTE_OUTPUTS_UNDECLARED: "Declare [outputs] roots in the sidecar, pass --output-paths, or set BTH_OUTPUT_DIR before launching remotely (or pass --bth-allow-unbound-outputs).",
+    # Parity Ring 1 WP02: append-only hash-chained parity ledger and store declaration index.
+    BathosErrorCode.PARITY_LEDGER_ERROR: "Inspect the parity ledger state and high-water mark in the catalog; run `bth parity audit` to verify.",
+    BathosErrorCode.PARITY_LEDGER_IMMUTABLE: "The parity ledger is append-only; use supersede_parity_entry() instead of updating or deleting existing entries.",
+    BathosErrorCode.PARITY_LEDGER_CHAIN_BROKEN: "The parity ledger hash chain failed verification at the named entry; restore from backup or inspect tampered fragments/rows.",
+    BathosErrorCode.PARITY_INDEX_MISMATCH: "Rebuild the parity store declaration index with rebuild_declaration_index() or remove declarations/index.json so it auto-rebuilds.",
 }
 
 
@@ -554,6 +565,11 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "RunBundleUnsafePathError": BathosErrorCode.RUN_BUNDLE_UNSAFE_PATH,
     "RunImportConflictError": BathosErrorCode.RUN_IMPORT_CONFLICT,
     "RemoteOutputsUndeclaredError": BathosErrorCode.REMOTE_OUTPUTS_UNDECLARED,
+    # Parity Ring 1 WP02
+    "ParityLedgerError": BathosErrorCode.PARITY_LEDGER_ERROR,
+    "ParityLedgerImmutableError": BathosErrorCode.PARITY_LEDGER_IMMUTABLE,
+    "ParityLedgerChainBrokenError": BathosErrorCode.PARITY_LEDGER_CHAIN_BROKEN,
+    "ParityIndexMismatchError": BathosErrorCode.PARITY_INDEX_MISMATCH,
 }
 
 
@@ -975,3 +991,26 @@ class RunImportConflictError(BathosError):
 
 class RemoteOutputsUndeclaredError(BathosError):
     """Remote launch lacked declared outputs or run_end output capture was refused."""
+
+
+# ── Parity Ring 1 WP02 Domain Exceptions (backlog #6832) ─────────────────────
+
+
+class ParityLedgerError(BathosError):
+    """Parity ledger operation or high-water mark lookup failed."""
+
+
+class ParityLedgerImmutableError(ParityLedgerError):
+    """Attempted in-place update or delete on append-only parity ledger."""
+
+
+class ParityLedgerChainBrokenError(ParityLedgerError):
+    """Parity ledger hash-chain verification failed at a named entry."""
+
+    def __init__(self, message: str, *, entry_id: str | None = None) -> None:
+        super().__init__(message)
+        self.entry_id = entry_id
+
+
+class ParityIndexMismatchError(BathosError):
+    """Parity store declaration index counts or entries disagree with store scan."""

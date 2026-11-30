@@ -103,6 +103,10 @@ ALLOWLIST: dict[tuple[str, str], str] = {
         "archived-items writable connection (DDL + inserts); writes flag-gated "
         "at call sites"
     ),
+    ("parity/ledger.py", "_connect"): (
+        "parity-ledger writable connection (DDL + inserts); writes flag-gated "
+        "at call sites"
+    ),
     ("checker.py", "_legacy_write"): (
         "output_metadata backfill UPDATE; already named for its flag-off-only role"
     ),

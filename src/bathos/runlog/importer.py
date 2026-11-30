@@ -322,6 +322,22 @@ def _warm_trust_ledger_candidates(
     return out
 
 
+def _warm_parity_ledger_candidates(
+    rows: list[dict[str, Any]], source_class: str, locator_prefix: str
+) -> list[ImportCandidate]:
+    locator = f"{locator_prefix}:parity_ledger"
+    out = []
+    for row in rows:
+        entry_id = row.get("entry_id")
+        if not entry_id:
+            continue
+        ts = row.get("recorded_at") or ""
+        out.append(
+            ImportCandidate("parity_ledger.imported", [entry_id], row, ts, source_class, locator)
+        )
+    return out
+
+
 def _warm_archived_item_candidates(
     rows: list[dict[str, Any]], source_class: str, locator_prefix: str
 ) -> list[ImportCandidate]:
@@ -643,6 +659,20 @@ def _blast_radius_fragment_candidates(
     )
 
 
+def _parity_ledger_fragment_candidates(
+    catalog_dir: Path, report: ImportReport
+) -> list[ImportCandidate]:
+    return _ledger_fragment_candidates(
+        catalog_dir,
+        report,
+        dirname="parity_ledger",
+        glob="parity_ledger_*.parquet",
+        kind="parity_ledger.imported",
+        id_field="entry_id",
+        ts_field="recorded_at",
+    )
+
+
 # --- warm dispatch ----------------------------------------------------
 
 
@@ -708,6 +738,11 @@ def _warm_candidates(catalog_dir: Path, report: ImportReport) -> list[ImportCand
                 )
             )
             out.extend(
+                _warm_parity_ledger_candidates(
+                    _read_table_rows(con, "parity_ledger"), source_class, locator_prefix
+                )
+            )
+            out.extend(
                 _warm_archived_item_candidates(
                     _read_table_rows(con, "archived_items"), source_class, locator_prefix
                 )
@@ -728,6 +763,7 @@ def _all_candidates(catalog_dir: Path, report: ImportReport) -> list[ImportCandi
     out.extend(_trust_ledger_fragment_candidates(catalog_dir, report))
     out.extend(_archived_item_fragment_candidates(catalog_dir, report))
     out.extend(_blast_radius_fragment_candidates(catalog_dir, report))
+    out.extend(_parity_ledger_fragment_candidates(catalog_dir, report))
     return out
 
 

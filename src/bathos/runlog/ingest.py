@@ -95,6 +95,7 @@ from bathos.runlog.fold_ledgers import (
     fold_acknowledgment,
     fold_archived_item,
     fold_blast_radius,
+    fold_parity_ledger,
     fold_submit,
     fold_trust_ledger,
 )
@@ -114,6 +115,7 @@ from bathos.runlog.index import (
     CAMPAIGN_RUNS_COLUMNS,
     CAMPAIGNS_COLUMNS,
     OUTPUT_COPIES_COLUMNS,
+    PARITY_LEDGER_COLUMNS,
     RUN_EDGES_COLUMNS,
     RUNS_COLUMNS,
     SIDECAR_ANCHORS_COLUMNS,
@@ -173,6 +175,7 @@ _EDGE_KINDS = frozenset({"edge.added", "edge.imported"})
 _ANCHOR_KINDS = frozenset({"anchor.recorded", "anchor.imported"})
 _BLAST_RADIUS_KINDS = frozenset({"blast_radius.recorded", "blast_radius.imported"})
 _TRUST_LEDGER_KINDS = frozenset({"trust_ledger.recorded", "trust_ledger.imported"})
+_PARITY_LEDGER_KINDS = frozenset({"parity_ledger.recorded", "parity_ledger.imported"})
 _ARCHIVED_ITEM_KINDS = frozenset({"archived_item.recorded", "archived_item.imported"})
 _SUBMIT_KINDS = frozenset({"submit.recorded", "submit.imported"})
 _ACKNOWLEDGMENT_KINDS = frozenset(
@@ -1193,6 +1196,17 @@ def _refold_trust_ledger(
     _insert_row(con, "trust_ledger", TRUST_LEDGER_COLUMNS, folded)
 
 
+def _refold_parity_ledger(
+    con: duckdb.DuckDBPyConnection, entry_id: str, lookup: _FoldLookup | None = None
+) -> None:
+    events = _resolve_lookup(con, lookup).events_for_entity_key([entry_id])
+    con.execute("DELETE FROM parity_ledger WHERE entry_id = ?", [entry_id])
+    folded = fold_parity_ledger(events)
+    if folded is None:
+        return
+    _insert_row(con, "parity_ledger", PARITY_LEDGER_COLUMNS, folded)
+
+
 def _refold_archived_item(
     con: duckdb.DuckDBPyConnection, record_id: str, lookup: _FoldLookup | None = None
 ) -> None:
@@ -1477,6 +1491,7 @@ def fold_roots_into(db_path: Path, roots: list[tuple[str, str, Path]]) -> Ingest
     affected_anchor_ids: set[str] = set()
     affected_blast_radius_ids: set[str] = set()
     affected_trust_ledger_ids: set[str] = set()
+    affected_parity_ledger_ids: set[str] = set()
     affected_archived_item_ids: set[str] = set()
     affected_ack_ids: set[str] = set()
     affected_submit_ids: set[str] = set()
@@ -1593,6 +1608,8 @@ def fold_roots_into(db_path: Path, roots: list[tuple[str, str, Path]]) -> Ingest
                         affected_blast_radius_ids.add(entity[0])
                     elif kind in _TRUST_LEDGER_KINDS and len(entity) == 1:
                         affected_trust_ledger_ids.add(entity[0])
+                    elif kind in _PARITY_LEDGER_KINDS and len(entity) == 1:
+                        affected_parity_ledger_ids.add(entity[0])
                     elif kind in _ARCHIVED_ITEM_KINDS and len(entity) == 1:
                         affected_archived_item_ids.add(entity[0])
                     elif kind in _ACKNOWLEDGMENT_KINDS and len(entity) == 1:
@@ -1651,6 +1668,7 @@ def fold_roots_into(db_path: Path, roots: list[tuple[str, str, Path]]) -> Ingest
             + [[a] for a in affected_anchor_ids]
             + [[b] for b in affected_blast_radius_ids]
             + [[t] for t in affected_trust_ledger_ids]
+            + [[p] for p in affected_parity_ledger_ids]
             + [[a] for a in affected_archived_item_ids]
             + [[a] for a in affected_ack_ids]
             + [[s] for s in affected_submit_ids]
@@ -1682,6 +1700,8 @@ def fold_roots_into(db_path: Path, roots: list[tuple[str, str, Path]]) -> Ingest
                 _refold_blast_radius(con, record_id, lookup=lookup)
             for record_id in affected_trust_ledger_ids:
                 _refold_trust_ledger(con, record_id, lookup=lookup)
+            for entry_id in affected_parity_ledger_ids:
+                _refold_parity_ledger(con, entry_id, lookup=lookup)
             for record_id in affected_archived_item_ids:
                 _refold_archived_item(con, record_id, lookup=lookup)
             for record_id in affected_ack_ids:

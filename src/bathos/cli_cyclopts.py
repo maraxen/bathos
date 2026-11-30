@@ -2771,7 +2771,12 @@ app.command(parity_app)
 
 
 def _emit_parity_cli_error(exc: Exception, *, json_out: bool) -> None:
-    from bathos.errors import BathosErrorCode, ParityBackendVersionMismatchError
+    from bathos.errors import (
+        EXCEPTION_TO_CODE,
+        BathosErrorCode,
+        ParityBackendVersionMismatchError,
+        ParityLedgerChainBrokenError,
+    )
 
     if json_out:
         payload: dict[str, object] = {"ok": False, "error": str(exc)}
@@ -2780,6 +2785,12 @@ def _emit_parity_cli_error(exc: Exception, *, json_out: bool) -> None:
             payload["recorded_backend"] = exc.recorded_backend
             payload["local_backend"] = exc.local_backend
             payload["semantic_match"] = exc.semantic_match
+        else:
+            code = EXCEPTION_TO_CODE.get(type(exc).__name__)
+            if code is not None:
+                payload["error_code"] = code.value
+            if isinstance(exc, ParityLedgerChainBrokenError) and exc.entry_id:
+                payload["entry_id"] = exc.entry_id
         print(json.dumps(payload))
     else:
         print(f"Error: {exc}", file=sys.stderr)
@@ -2870,9 +2881,11 @@ def parity_declare_cmd(
     declaration_path: str,
     *,
     parity_store: str = "",
+    catalog_dir: str = "",
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Validate a declaration and store its content-addressed blob + HEAD commit."""
+    from bathos.errors import ParityLedgerError
     from bathos.parity.declare import ParityDeclareError, declare_parity_record
     from bathos.parity.schema import ParityValidationError
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
@@ -2881,12 +2894,14 @@ def parity_declare_cmd(
         res = declare_parity_record(
             declaration_path,
             parity_store=parity_store or None,
+            catalog_dir=catalog_dir or None,
         )
     except (
         ParityDeclareError,
         ParityValidationError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
+        ParityLedgerError,
         ValueError,
     ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
@@ -2898,6 +2913,7 @@ def parity_declare_cmd(
         "blob_path": str(res.blob_path),
         "is_first_declaration": res.is_first_declaration,
         "first_declaration_sha256": res.first_declaration_sha256,
+        "ledger_entry_id": res.ledger_entry_id,
     }
     if json_out:
         print(json.dumps(payload, indent=2, sort_keys=True))
@@ -2906,6 +2922,76 @@ def parity_declare_cmd(
             f"declared {res.record_id}: sha256={res.declaration_sha256[:12]} "
             f"head={res.head_commit[:12]} blob={res.blob_path}"
         )
+
+
+@parity_app.command(name="audit")
+def parity_audit_cmd(
+    *,
+    catalog_dir: str = "",
+    parity_store: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Verify parity ledger hash chain and parity store declaration index consistency."""
+    from bathos.cli_common import catalog_dir as resolve_catalog_dir
+    from bathos.errors import (
+        ParityIndexMismatchError,
+        ParityLedgerChainBrokenError,
+        ParityLedgerError,
+    )
+    from bathos.parity.declare import ParityDeclareError
+    from bathos.parity.index import verify_declaration_index
+    from bathos.parity.ledger import verify_parity_ledger_chain
+    from bathos.parity.store import (
+        ParityStore,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        require_parity_store,
+        resolve_parity_store,
+    )
+
+    cat_dir = Path(catalog_dir).resolve() if catalog_dir else resolve_catalog_dir()
+    try:
+        entries = verify_parity_ledger_chain(cat_dir)
+        store: ParityStore | None = None
+        if parity_store:
+            store, _res = require_parity_store(explicit=parity_store)
+        else:
+            res = resolve_parity_store()
+            if res.path is not None:
+                store = ParityStore(res.path, max_files=res.max_files, max_bytes=res.max_bytes)
+
+        index_data: dict[str, object] | None = None
+        if store is not None:
+            index_data = verify_declaration_index(store)
+    except (
+        ParityLedgerChainBrokenError,
+        ParityLedgerError,
+        ParityIndexMismatchError,
+        ParityDeclareError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        ValueError,
+        OSError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+
+    pairs_obj = index_data.get("pairs") if isinstance(index_data, dict) else None
+    index_pairs = len(pairs_obj) if isinstance(pairs_obj, dict) else None
+    payload = {
+        "ok": True,
+        "catalog_dir": str(cat_dir),
+        "ledger_entries": len(entries),
+        "ledger_tip_entry_id": entries[-1].entry_id if entries else None,
+        "ledger_tip_hash": entries[-1].entry_hash if entries else None,
+        "parity_store": str(store.root) if store is not None else None,
+        "index_verified": store is not None,
+        "index_pairs": index_pairs,
+    }
+    if json_out:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        store_note = f", store={store.root} index_pairs={index_pairs}" if store is not None else ""
+        print(f"OK: parity audit passed (ledger_entries={len(entries)}{store_note})")
 
 
 @parity_app.command(name="scaffold")

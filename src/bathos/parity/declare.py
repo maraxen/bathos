@@ -10,6 +10,7 @@ without modifying the stored Ring 0 blob.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tomllib
 from dataclasses import dataclass
@@ -17,6 +18,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from bathos.parity.index import update_declaration_index
+from bathos.parity.ledger import append_parity_entry
 from bathos.parity.schema import ParityValidationError, validate_declaration
 from bathos.parity.store import (
     ParityStore,
@@ -41,6 +44,28 @@ class DeclareResult:
     blob_path: Path
     is_first_declaration: bool
     first_declaration_sha256: str
+    ledger_entry_id: str | None = None
+
+
+def _resolve_declare_catalog_dir(
+    catalog_dir: Path | str | None,
+    *,
+    start_dir: Path,
+) -> Path:
+    if catalog_dir is not None:
+        return Path(catalog_dir).resolve()
+    env_cat = os.environ.get("BTH_CATALOG_DIR")
+    if env_cat:
+        return Path(env_cat).resolve()
+    from bathos.config import default_catalog_dir, find_project_config, load_project_config
+
+    cfg_path = find_project_config(start_dir)
+    if cfg_path is not None:
+        try:
+            return load_project_config(cfg_path).catalog_dir
+        except Exception:
+            pass
+    return default_catalog_dir()
 
 
 def _capture_git_head(repo_dir: Path) -> str:
@@ -81,8 +106,9 @@ def declare_parity_record(
     *,
     parity_store: Path | str | None = None,
     repo_root: Path | None = None,
+    catalog_dir: Path | str | None = None,
 ) -> DeclareResult:
-    """Validate and write a declaration blob + HEAD metadata to the parity store."""
+    """Validate and write a declaration blob + HEAD metadata, index entry, and ledger entry."""
     path = Path(decl_path).resolve()
     raw_bytes, data = load_parsed_declaration(path)
     issues = validate_declaration(data)
@@ -122,6 +148,30 @@ def declare_parity_record(
         first_data = json.loads(first_meta_path.read_text(encoding="utf-8"))
         first_sha = str(first_data["declaration_sha256"])
 
+    update_declaration_index(
+        store,
+        record_id=record_id,
+        declaration_sha256=decl_sha,
+        declaration=data,
+    )
+
+    cat_dir = _resolve_declare_catalog_dir(catalog_dir, start_dir=path.parent)
+    ledger_record = append_parity_entry(
+        cat_dir,
+        entity_type="declaration",
+        entity_id=record_id,
+        payload={
+            "record_id": record_id,
+            "declaration_sha256": decl_sha,
+            "head_commit": head_commit,
+            "is_first_declaration": is_first,
+            "first_declaration_sha256": first_sha,
+            "store_root": str(store.root),
+            "source_path": str(path),
+        },
+        cwd=path.parent,
+    )
+
     return DeclareResult(
         record_id=record_id,
         declaration_sha256=decl_sha,
@@ -129,6 +179,7 @@ def declare_parity_record(
         blob_path=blob_path,
         is_first_declaration=is_first,
         first_declaration_sha256=first_sha,
+        ledger_entry_id=ledger_record.entry_id,
     )
 
 

@@ -72,6 +72,23 @@ def fold_trust_ledger(events: list[dict]) -> dict[str, Any] | None:
     }
 
 
+def fold_parity_ledger(events: list[dict]) -> dict[str, Any] | None:
+    data = _latest_data(events, "parity_ledger.recorded", "parity_ledger.imported")
+    if data is None:
+        return None
+    return {
+        "entry_id": data.get("entry_id"),
+        "entity_type": data.get("entity_type"),
+        "entity_id": data.get("entity_id"),
+        "action": data.get("action"),
+        "payload_json": data.get("payload_json"),
+        "supersedes_entry_id": data.get("supersedes_entry_id"),
+        "prev_hash": data.get("prev_hash"),
+        "entry_hash": data.get("entry_hash"),
+        "recorded_at": data.get("recorded_at"),
+    }
+
+
 def fold_archived_item(events: list[dict]) -> dict[str, Any] | None:
     data = _latest_data(events, "archived_item.recorded", "archived_item.imported")
     if data is None:
@@ -171,6 +188,7 @@ __all__ = [
     "fold_acknowledgment",
     "fold_archived_item",
     "fold_blast_radius",
+    "fold_parity_ledger",
     "fold_submit",
     "fold_trust_ledger",
 ]

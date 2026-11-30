@@ -280,6 +280,20 @@ CREATE TABLE IF NOT EXISTS trust_ledger (
 )
 """
 
+PARITY_LEDGER_DDL = """
+CREATE TABLE IF NOT EXISTS parity_ledger (
+    entry_id VARCHAR PRIMARY KEY,
+    entity_type VARCHAR NOT NULL,
+    entity_id VARCHAR NOT NULL,
+    action VARCHAR NOT NULL,
+    payload_json VARCHAR NOT NULL,
+    supersedes_entry_id VARCHAR,
+    prev_hash VARCHAR NOT NULL,
+    entry_hash VARCHAR NOT NULL,
+    recorded_at VARCHAR NOT NULL
+)
+"""
+
 ARCHIVED_ITEMS_DDL = """
 CREATE TABLE IF NOT EXISTS archived_items (
     id VARCHAR,
@@ -543,6 +557,7 @@ RUN_EDGES_COLUMNS: list[str] = _columns_of(RUN_EDGES_DDL)
 SIDECAR_ANCHORS_COLUMNS: list[str] = _columns_of(SIDECAR_ANCHORS_DDL)
 BLAST_RADIUS_LEDGER_COLUMNS: list[str] = _columns_of(BLAST_RADIUS_LEDGER_DDL)
 TRUST_LEDGER_COLUMNS: list[str] = _columns_of(TRUST_LEDGER_DDL)
+PARITY_LEDGER_COLUMNS: list[str] = _columns_of(PARITY_LEDGER_DDL)
 ARCHIVED_ITEMS_COLUMNS: list[str] = _columns_of(ARCHIVED_ITEMS_DDL)
 ACKNOWLEDGMENT_LEDGER_COLUMNS: list[str] = _columns_of(ACKNOWLEDGMENT_LEDGER_DDL)
 SUPERSESSION_EDGES_COLUMNS: list[str] = _columns_of(SUPERSESSION_EDGES_DDL)
@@ -604,6 +619,7 @@ def init_index_schema(con: duckdb.DuckDBPyConnection) -> None:
     con.execute(SIDECAR_ANCHORS_DDL)
     con.execute(BLAST_RADIUS_LEDGER_DDL)
     con.execute(TRUST_LEDGER_DDL)
+    con.execute(PARITY_LEDGER_DDL)
     con.execute(ARCHIVED_ITEMS_DDL)
     _add_missing_columns(con, "archived_items", ARCHIVED_ITEMS_DDL)
     con.execute(ACKNOWLEDGMENT_LEDGER_DDL)
@@ -896,6 +912,7 @@ def connect_read(
             ("observation_statuses", OBSERVATION_STATUSES_DDL),
             ("appraisals", APPRAISALS_DDL),
             ("import_receipts", IMPORT_RECEIPTS_DDL),
+            ("parity_ledger", PARITY_LEDGER_DDL),
         ):
             have_tbl = con.execute(
                 "SELECT count(*) FROM duckdb_tables() "
@@ -1040,6 +1057,8 @@ __all__ = [
     "OBSERVATION_STATUSES_DDL",
     "OUTPUT_COPIES_COLUMNS",
     "OUTPUT_COPIES_DDL",
+    "PARITY_LEDGER_COLUMNS",
+    "PARITY_LEDGER_DDL",
     "QUARANTINE_DDL",
     "RUNS_COLUMNS",
     "RUNS_DDL",
