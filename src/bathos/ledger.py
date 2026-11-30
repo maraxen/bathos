@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import re
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -95,7 +96,10 @@ class AppendOnlyLedger[RecordT]:
         frag_dir.mkdir(parents=True, exist_ok=True)
         pk = self.pk_of(record)
         target = frag_dir / f"{self.fragment_prefix}_{pk}.parquet"
-        tmp = frag_dir / f"{self.fragment_prefix}_{pk}.tmp.parquet"
+        # Exclusive writers may race on one primary key, so each gets its own temp file;
+        # a shared temp name would let two writers interleave bytes in one file.
+        tmp_stem = f"{self.fragment_prefix}_{pk}" + (f".{uuid.uuid4().hex}" if exclusive else "")
+        tmp = frag_dir / f"{tmp_stem}.tmp.parquet"
 
         row_dict = (
             self.record_to_fragment_row(record)

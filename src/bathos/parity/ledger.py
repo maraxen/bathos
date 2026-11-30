@@ -24,7 +24,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable, Mapping
+import tomllib
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,7 +36,7 @@ import pyarrow.parquet as pq
 
 from bathos.ledger import AppendOnlyLedger
 from bathos.parity.schema import canonical_json
-from bathos.parity.store import atomic_write_json
+from bathos.parity.store import ParityStore, atomic_write_json
 
 LEDGER_DIRNAME = "ledger"
 FRAGMENT_PREFIX = "entry"
@@ -206,8 +207,9 @@ def append_entry(
 ) -> ParityLedgerEntry:
     """Append one hash-chained entry and return it.
 
-    The entry id is claimed with an exclusive create, so two appenders can never
-    write the same id or fork the chain; the loser re-reads the tail and retries.
+    The entry id is claimed with an exclusive create (``os.link``). A second appender for the same
+    id fails the link and re-reads the tail, so the chain does not fork. This is tested with
+    threads on one host. It is not tested across hosts on network filesystems.
     """
     root = Path(store_root)
     for _ in range(MAX_APPEND_ATTEMPTS):
@@ -386,6 +388,51 @@ def ledger_coverage_gap(store_root: Path | str) -> list[tuple[str, str]]:
                     on_disk.add((rec_dir.name, str(sha)))
     in_ledger = {(e.record_id, e.declaration_sha256) for e in read_entries(store_root)}
     return sorted((on_disk - in_ledger) | gaps)
+
+
+@dataclass(frozen=True)
+class IndexVerdict:
+    """Result of :func:`check_index_against_scan`. ``first_mismatch`` names the record that disagrees."""
+
+    ok: bool
+    records_checked: int
+    first_mismatch: str | None
+    reason: str | None
+
+
+def check_index_against_scan(
+    store_root: Path | str,
+    scan_count: Callable[[ParityStore, Mapping[str, Any], str], int],
+) -> IndexVerdict:
+    """Check the index against an independent count, for each record's latest declaration.
+
+    *scan_count* is the Ring 0 scan (``store, declaration, record_id``), injected so this module
+    does not import the grader. The check fails if a declaration version has no ledger entry (the
+    index cannot answer), or if any record's indexed count differs from the scan. Blobs are read
+    here, so this is the audit-side check; grading does not read them.
+    """
+    root = Path(store_root)
+    gaps = ledger_coverage_gap(root)
+    if gaps:
+        rid, sha = gaps[0]
+        return IndexVerdict(
+            False, 0, rid, f"{len(gaps)} declaration version(s) with no ledger entry; first is {rid} {sha}"
+        )
+    idx = refresh_index(root)
+    store = ParityStore(root)
+    latest = latest_per_record(read_entries(root))
+    checked = 0
+    for rid in sorted(latest):
+        decl = tomllib.loads(store.get_bytes(latest[rid].declaration_sha256).decode("utf-8"))
+        key = pair_identity_key(decl)
+        indexed = 0 if not key[0] else sum(
+            1 for other in idx["pairs"].get(pair_key_string(key), []) if other != rid
+        )
+        scanned = scan_count(store, decl, rid)
+        checked += 1
+        if indexed != scanned:
+            return IndexVerdict(False, checked, rid, f"indexed {indexed} != scanned {scanned}")
+    return IndexVerdict(True, checked, None, None)
 
 
 def indexed_prior_count(

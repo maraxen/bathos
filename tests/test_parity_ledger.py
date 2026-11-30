@@ -346,6 +346,7 @@ def test_deleted_middle_entry_is_a_gap_at_the_missing_id(tmp_path: Path) -> None
 
 def test_store_ledger_is_untouched_by_catalog_force_rebuild(tmp_path: Path) -> None:
     """The ledger sits in the parity store, outside any catalog, so a warm-cache rebuild cannot touch it."""
+    from bathos.catalog import init_catalog
     from bathos.compact import compact
 
     store = tmp_path / "store"
@@ -354,9 +355,73 @@ def test_store_ledger_is_untouched_by_catalog_force_rebuild(tmp_path: Path) -> N
     before = sorted(e.entry_hash for e in read_entries(store))
 
     catalog = tmp_path / "catalog"
-    catalog.mkdir()
+    init_catalog(catalog)
+    compact(catalog)  # builds the warm bathos.db that force_rebuild will back up and replace
+    warm = catalog / "bathos.db"
+    assert warm.is_file(), "precondition: a warm bathos.db exists before the forced rebuild"
     compact(catalog, force_rebuild=True)
+    # The rebuild really happened: the previous warm DB was backed up before deletion.
+    assert list(catalog.glob("bathos.db.bak-*")), "force_rebuild did not back up bathos.db"
 
     assert sorted(e.entry_hash for e in read_entries(store)) == before
     assert verify_chain(store).ok
+
+
+def test_concurrent_appends_for_the_same_id_never_fork_the_chain(tmp_path: Path) -> None:
+    import threading
+
+    store = tmp_path / "store"
+    errors: list[BaseException] = []
+
+    def _worker(n: int) -> None:
+        try:
+            for i in range(5):
+                _decl(store, f"rec-{n}-{i}", SHA_A)
+        except BaseException as exc:  # noqa: BLE001 - surfaced below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(n,)) for n in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors, errors
+    entries = read_entries(store)
+    assert len(entries) == 40
+    assert len({e.entry_id for e in entries}) == 40
+    assert verify_chain(store).ok
+
+
+def test_index_check_passes_on_untampered_store_and_fails_on_tampered(tmp_path: Path) -> None:
+    from bathos.parity.grader import _count_prior_records_on_pair
+    from bathos.parity.ledger import check_index_against_scan
+
+    store = tmp_path / "store"
+    _three_record_store(store)
+    ok = check_index_against_scan(store, _count_prior_records_on_pair)
+    assert ok.ok and ok.records_checked == 4 and ok.first_mismatch is None
+
+    idx_path = store / "ledger_index.json"
+    idx = json.loads(idx_path.read_text(encoding="utf-8"))
+    key = next(k for k, v in idx["pairs"].items() if "rec-b" in v)
+    idx["pairs"][key] = idx["pairs"][key] + ["rec-ghost"]
+    idx_path.write_text(json.dumps(idx), encoding="utf-8")
+
+    bad = check_index_against_scan(store, _count_prior_records_on_pair)
+    assert not bad.ok
+    assert bad.first_mismatch == "rec-a"
+    assert "indexed 2 != scanned 1" in (bad.reason or "")
+
+
+def test_index_check_refuses_when_a_version_has_no_ledger_entry(tmp_path: Path) -> None:
+    from bathos.parity.grader import _count_prior_records_on_pair
+    from bathos.parity.ledger import check_index_against_scan
+
+    store = tmp_path / "store"
+    _three_record_store(store)
+    _declared(store, "rec-old", "git@x:impl.git", "1", ledgered=False)
+    verdict = check_index_against_scan(store, _count_prior_records_on_pair)
+    assert not verdict.ok
+    assert "no ledger entry" in (verdict.reason or "")
 
