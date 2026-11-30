@@ -2061,21 +2061,30 @@ def compact_tool(
     catalog_dir: str = "",
     force_rebuild: bool = False,
     strict: bool = False,
+    rebuild_index: bool = False,
+    allow_data_loss: bool = False,
 ) -> dict:
     """Compact cool-tier Parquet to warm-tier DuckDB.
 
     Args:
         catalog_dir: Catalog directory (empty = use default)
-        force_rebuild: Rebuild bathos.db from cool fragments if corrupt
+        force_rebuild: Rebuild bathos.db from cool fragments if corrupt (legacy mode only)
         strict: Exit non-zero if any cool-tier fragment is corrupt/unreadable
             (default: skip corrupt fragments and report them, so maintenance
             always completes)
+        rebuild_index: In log mode, rebuild index.db from discovered logs with count verification
+        allow_data_loss: Allow index.db rebuild even if run/event counts decrease
 
     Returns:
         Dict with result summary
     """
     cat_dir = _get_catalog_dir(catalog_dir or None)
-    result = compact_catalog(cat_dir, force_rebuild=force_rebuild)
+    result = compact_catalog(
+        cat_dir,
+        force_rebuild=force_rebuild,
+        rebuild_index=rebuild_index,
+        allow_data_loss=allow_data_loss,
+    )
     result_dict = {
         "ingested": result.ingested,
         "skipped": result.skipped,
@@ -4645,12 +4654,18 @@ async def mcp_lock_fetch_tool(
 @require_write_token
 async def mcp_compact_tool(
     catalog_dir: str = "",
+    rebuild_index: bool = False,
+    allow_data_loss: bool = False,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
-    """Compact cool-tier Parquet to warm-tier DuckDB.
+    """Compact cool-tier Parquet to warm-tier DuckDB (or ingest/rebuild index.db in log mode).
 
     Requires token= (~/.bth/mcp_token) except over stdio (debt #619, #2841)."""
-    return compact_tool(catalog_dir=catalog_dir)
+    return compact_tool(
+        catalog_dir=catalog_dir,
+        rebuild_index=rebuild_index,
+        allow_data_loss=allow_data_loss,
+    )
 
 
 @cisternal.tool(registry="bathos", name="archive")
@@ -7445,9 +7460,10 @@ def repair_tool(
     catalog_dir: str | None = None,
     tier: str = "all",
     dry_run: bool = True,
+    apply: bool = False,
     acknowledge_warm_loss: bool = False,
 ) -> dict:
-    """Run catalog repair. dry_run=True (default) is safe; set dry_run=False to apply.
+    """Run catalog repair. dry_run=True (default) is safe; pass apply=True or dry_run=False to apply.
 
     Pass acknowledge_warm_loss=True only when warm-tier data loss is acceptable.
 
@@ -7455,6 +7471,7 @@ def repair_tool(
         catalog_dir: Catalog directory (empty = use default)
         tier: Repair scope: 'cool', 'warm', 'archive', or 'all'
         dry_run: If True (default), plan actions without executing
+        apply: If True, execute repair actions (overrides dry_run)
         acknowledge_warm_loss: If True, proceed with warm DB rebuild even if data loss
 
     Returns:
@@ -7463,11 +7480,12 @@ def repair_tool(
     from bathos.repair import repair as _repair
 
     cat_dir = _get_catalog_dir(catalog_dir)
+    effective_dry_run = False if apply else dry_run
     try:
         manifest = _repair(
             catalog_dir=cat_dir,
             tier=tier,
-            dry_run=dry_run,
+            dry_run=effective_dry_run,
             acknowledge_warm_loss=acknowledge_warm_loss,
         )
         manifest_dict = {
@@ -7497,10 +7515,11 @@ async def mcp_repair_tool(
     catalog_dir: str | None = None,
     tier: str = "all",
     dry_run: bool = True,
+    apply: bool = False,
     acknowledge_warm_loss: bool = False,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
-    """Run catalog repair. dry_run=True (default) is safe; set dry_run=False to apply.
+    """Run catalog repair. dry_run=True (default) is safe; pass apply=True or dry_run=False to apply.
 
     Pass acknowledge_warm_loss=True only when warm-tier data loss is acceptable.
 
@@ -7508,6 +7527,7 @@ async def mcp_repair_tool(
         catalog_dir: Catalog directory (empty = use default)
         tier: Repair scope: 'cool', 'warm', 'archive', or 'all'
         dry_run: If True (default), plan actions without executing
+        apply: If True, execute repair actions (overrides dry_run)
         acknowledge_warm_loss: If True, proceed with warm DB rebuild even if data loss
 
     Returns:
@@ -7520,6 +7540,7 @@ async def mcp_repair_tool(
         catalog_dir=catalog_dir,
         tier=tier,
         dry_run=dry_run,
+        apply=apply,
         acknowledge_warm_loss=acknowledge_warm_loss,
     )
 

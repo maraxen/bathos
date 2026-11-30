@@ -30,7 +30,7 @@ class RepairAction:
     Attributes:
         action: Action type: "delete_tmp", "quarantine_bak", "quarantine_corrupt",
                 "backup_warm", "rebuild_warm", "reexport_from_warm",
-                "quarantine_archive", "reconcile_campaign_runs"
+                "quarantine_archive", "reconcile_campaign_runs", "refold_output_copies"
         path: Source path of the file/database affected
         detail: Human-readable description of the action
         dry_run: Always True for scan(); can be False for repair()
@@ -107,7 +107,7 @@ def scan(
 
         if is_log_mode(catalog_dir):
             from bathos.index import index_db_path
-            from bathos.verify import _orphaned_campaign_run_findings
+            from bathos.verify import _orphaned_campaign_run_findings, _output_copy_findings
 
             orphan_findings = _orphaned_campaign_run_findings(catalog_dir)
             if orphan_findings:
@@ -123,6 +123,22 @@ def scan(
                         action="reconcile_campaign_runs",
                         path=str(index_db_path(catalog_dir)),
                         detail=detail,
+                    )
+                )
+
+            oc_findings = _output_copy_findings(catalog_dir)
+            if oc_findings:
+                missing_n = sum(1 for f in oc_findings if f.get("detail") == "missing_from_index")
+                diff_n = sum(1 for f in oc_findings if f.get("detail") == "differs_from_fold")
+                orphan_n = sum(1 for f in oc_findings if f.get("detail") == "orphan_row")
+                actions.append(
+                    RepairAction(
+                        action="refold_output_copies",
+                        path=str(index_db_path(catalog_dir)),
+                        detail=(
+                            f"Refold {len(oc_findings)} output_copies fold-parity mismatch(es) "
+                            f"in index.db (missing={missing_n}, differs={diff_n}, orphan={orphan_n})"
+                        ),
                     )
                 )
         elif warm_result.stats.get("orphaned_campaign_runs", 0) > 0:
@@ -278,8 +294,10 @@ def _actions_from_warm_verify(result, catalog_dir: Path) -> tuple[list[RepairAct
         if result.errors:
             warnings.append(
                 f"Warm database {db_path} reported errors but is frozen in log mode; not "
-                "rebuilding it. index.db is the live read tier (delete it and run "
-                "`bth compact` to rebuild it from the logs)."
+                "rebuilding it. index.db is the live read tier (use "
+                "`bth compact --rebuild-index` to rebuild safely with count verification; "
+                "do not delete index.db directly as cross-project, imported, or "
+                "import-staging segments outside current discovery scope would be lost)."
             )
         return actions, warnings
 
@@ -453,6 +471,8 @@ def repair(
     acknowledge_warm_loss: bool = False,
     from_warm: bool = False,
     archive_root: Path | str | None = None,
+    *,
+    apply: bool | None = None,
 ) -> RepairManifest:
     """Execute repair actions on the catalog.
 
@@ -468,6 +488,7 @@ def repair(
         acknowledge_warm_loss: If True and warm rebuild is needed, proceed anyway
         from_warm: If True, detect and re-export runs present in warm DB but missing from cool
         archive_root: Archive root directory (default: ~/.bth/archive)
+        apply: Optional override: when True, sets dry_run=False; when False, sets dry_run=True
 
     Returns:
         RepairManifest with actions taken and any warnings
@@ -475,6 +496,8 @@ def repair(
     Raises:
         SystemExit(1): If warm DB rebuild is needed but acknowledge_warm_loss is False
     """
+    if apply is not None:
+        dry_run = not apply
     if catalog_dir is None:
         catalog_dir = default_catalog_dir()
     catalog_dir = Path(catalog_dir)
@@ -765,6 +788,9 @@ def _execute_repair_action(
 
     elif action.action == "reconcile_campaign_runs":
         _handle_reconcile_campaign_runs(action, catalog_dir)
+
+    elif action.action == "refold_output_copies":
+        _handle_refold_output_copies(action, catalog_dir)
 
     else:
         raise ValueError(f"Unknown repair action: {action.action}")
@@ -1257,6 +1283,23 @@ def _handle_reconcile_campaign_runs(action: RepairAction, catalog_dir: Path) -> 
     logger.info(action.detail)
 
 
+def _handle_refold_output_copies(action: RepairAction, catalog_dir: Path) -> None:
+    """Refold missing or drifted `output_copies` rows from stored `output_copy.*` events."""
+    from bathos.runlog.ingest import refold_index_output_copies
+    from bathos.runlog.mode import is_log_mode
+
+    if not is_log_mode(catalog_dir):
+        action.detail = "Skipped refold_output_copies: catalog is not in log mode"
+        return
+
+    counts = refold_index_output_copies(catalog_dir)
+    action.detail = (
+        f"Refolded output_copies in index.db: {counts['refolded_entities']} entity(ies), "
+        f"{counts['rows_written']} row(s) written, {counts['deleted_orphans']} orphan(s) removed"
+    )
+    logger.info(action.detail)
+
+
 def _handle_rebuild_warm(action: RepairAction, catalog_dir: Path) -> None:
     """Rebuild warm database (bathos.db) from cool fragments.
 
@@ -1269,7 +1312,9 @@ def _handle_rebuild_warm(action: RepairAction, catalog_dir: Path) -> None:
     if is_log_mode(catalog_dir):
         raise RuntimeError(
             "rebuild_warm is not applicable in log mode: bathos.db is frozen and index.db "
-            "is rebuilt from the logs (delete it and run `bth compact`)."
+            "is rebuilt from the logs via `bth compact --rebuild-index` (do not delete "
+            "index.db directly as cross-project, imported, or import-staging segments outside "
+            "current discovery scope would be lost)."
         )
 
     db_path = Path(action.path)
