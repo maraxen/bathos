@@ -1640,3 +1640,204 @@ def test_reproduction_sha256_pin_validation(tmp_path: Path):
     good_pin = tmp_path / "good_pin.bth.toml"
     good_pin.write_text(bad_pin.read_text().replace("not-a-hex-digest", "a" * 64))
     assert validate_sidecar(parse_sidecar(good_pin)).ok is True
+
+
+# ── Scope premises (#3711) ────────────────────────────────────────────────────
+
+
+def test_validate_premises_conditional_owner_ruling_non_promotion_and_warnings(tmp_path: Path):
+    """D3/FR-2: owner_ruling assuming agent_default becomes conditional_owner_ruling and never promotes P."""
+    from bathos.mcp import validate_sidecar_tool
+    from bathos.sidecar import parse_sidecar
+    from bathos.validate import validate_sidecar
+
+    p = _write_toml(
+        tmp_path,
+        """
+        [experiment]
+        hypothesis = "Conditional ruling test"
+        stage_name = "validation"
+        [outcomes.pass]
+        condition = "x > 0"
+        decision = "go"
+        reasoning = "ok"
+        [outcomes.fail]
+        condition = "x <= 0"
+        decision = "stop"
+        reasoning = "fallback"
+        is_residual = true
+        [result_schema]
+        x = "float"
+
+        [[premises]]
+        id = "P"
+        scope_restriction = "Subsample N=50"
+        reason = "Runtime budget"
+        consequence = "Tail regime unmeasured"
+        decided_by = "agent_default"
+
+        [[premises]]
+        id = "X"
+        exclusion = "Excluded x <= 0"
+        reason = "Physical positivity"
+        consequence = "Applies to positive domain assuming P"
+        decided_by = "owner_ruling"
+        quote = "Assuming P holds, exclude x <= 0."
+        date = "2026-11-30"
+        assumes_premises = ["P"]
+        """,
+    )
+    res = validate_sidecar(parse_sidecar(p), sidecar_path=p)
+    assert res.ok is True
+    assert any("conditional_owner_ruling" in w and "'X'" in w for w in res.warnings)
+    assert any("agent_default" in w and "'P'" in w for w in res.warnings)
+    assert any("sensitivity_check" in w for w in res.warnings)
+
+    tool_out = validate_sidecar_tool(str(p))
+    assert tool_out["validation_ok"] is True
+    sp = tool_out["scope_premises"]
+    by_id = {entry["id"]: entry for entry in sp["premises"]}
+    assert by_id["P"]["effective_status"] == "agent_default"  # never promoted!
+    assert by_id["X"]["effective_status"] == "conditional_owner_ruling"
+    assert by_id["X"]["transitive_non_owner_deps"] == ["P"]
+    assert sp["conditional_owner_ruling_count"] == 1
+    assert sp["non_owner_ruling_count"] == 1
+
+
+def test_validate_premises_cycles_unresolved_refs_and_inherited_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """FR-2: unresolved assumes_premises, intra-sidecar cycles, and missing inherited sources fail closed."""
+    from bathos.catalog import init_catalog, write_run
+    from bathos.compact import compact
+    from bathos.mcp import validate_sidecar_tool
+    from bathos.schema import Run
+    from bathos.sidecar import OutcomeSpec, PremiseSpec, Sidecar, SidecarKind, parse_sidecar
+    from bathos.validate import validate_sidecar
+
+    # 1. Intra-sidecar cycle A -> B -> A
+    cyc_path = tmp_path / "cyc.bth.toml"
+    cyc_path.write_text(
+        '[experiment]\nhypothesis = "h"\n'
+        '[outcomes.pass]\ncondition = "x > 0"\ndecision = "go"\nreasoning = "r"\nis_residual = true\n'
+        '[result_schema]\nx = "float"\n'
+        '[[premises]]\nid = "A"\nexclusion = "eA"\nreason = "r"\nconsequence = "c"\ndecided_by = "agent_default"\nassumes_premises = ["B"]\n'
+        '[[premises]]\nid = "B"\nexclusion = "eB"\nreason = "r"\nconsequence = "c"\ndecided_by = "agent_default"\nassumes_premises = ["A"]\n',
+        encoding="utf-8",
+    )
+    cyc_res = validate_sidecar(parse_sidecar(cyc_path), sidecar_path=cyc_path)
+    assert cyc_res.ok is False
+    assert any("cycle" in e.message for e in cyc_res.errors)
+
+    # 2. Programmatic self-reference and unknown assumes_premises / outcome.premises
+    prog_sc = Sidecar(
+        kind=SidecarKind.EXPERIMENT,
+        result_schema={"x": "float"},
+        outcomes={"pass": OutcomeSpec(condition="x > 0", decision="go", reasoning="r", is_residual=True)},
+        premises=(
+            PremiseSpec(
+                id="self_p",
+                exclusion="e",
+                reason="r",
+                consequence="c",
+                decided_by="agent_default",
+                assumes_premises=("self_p", "missing_p"),
+            ),
+        ),
+    )
+    prog_res = validate_sidecar(prog_sc)
+    assert prog_res.ok is False
+    assert any("cannot assume itself" in e.message for e in prog_res.errors)
+    assert any("unknown premise ID 'missing_p'" in e.message for e in prog_res.errors)
+
+    # 3. Missing inherited source targets (sidecar:, doc:, avenue:, run:)
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    compact(cat)
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(cat))
+
+    bad_inh = tmp_path / "bad_inh.bth.toml"
+    bad_inh.write_text(
+        '[experiment]\nhypothesis = "h"\n'
+        '[outcomes.pass]\ncondition = "x > 0"\ndecision = "go"\nreasoning = "r"\nis_residual = true\n'
+        '[result_schema]\nx = "float"\n'
+        '[[premises]]\nid = "p_run"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "inherited"\nsource = "run:no-such-run:p1"\n'
+        '[[premises]]\nid = "p_doc"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "inherited"\nsource = "doc:missing_doc.md"\n',
+        encoding="utf-8",
+    )
+    inh_tool = validate_sidecar_tool(str(bad_inh))
+    assert inh_tool["validation_ok"] is False
+    assert any("not found" in err for err in inh_tool["errors"])
+
+    # 4. Valid inherited run:<id>:<pid> resolves to inherited_owner_ruling when upstream is owner_ruling
+    up_sc = tmp_path / "upstream.bth.toml"
+    up_sc.write_text(
+        '[experiment]\nhypothesis = "h"\n'
+        '[outcomes.pass]\ncondition = "x > 0"\ndecision = "go"\nreasoning = "r"\nis_residual = true\n'
+        '[result_schema]\nx = "float"\n'
+        '[[premises]]\nid = "up_p"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\n'
+        'decided_by = "owner_ruling"\nquote = "Owner approved."\ndate = "2026-11-30"\n',
+        encoding="utf-8",
+    )
+    import hashlib
+
+    up_sha = hashlib.sha256(up_sc.read_bytes()).hexdigest()
+    write_run(
+        Run(
+            id="run-up-valid-1",
+            project_slug="p",
+            command="python u.py",
+            argv=["python", "u.py"],
+            git_hash="abc",
+            git_branch="main",
+            git_dirty=False,
+            status="completed",
+            exit_code=0,
+            outcome="pass",
+            sidecar_path=str(up_sc),
+            sidecar_sha256=up_sha,
+        ),
+        cat,
+    )
+    compact(cat)
+
+    ok_inh = tmp_path / "ok_inh.bth.toml"
+    ok_inh.write_text(
+        '[experiment]\nhypothesis = "h"\n'
+        '[outcomes.pass]\ncondition = "x > 0"\ndecision = "go"\nreasoning = "r"\nis_residual = true\n'
+        '[result_schema]\nx = "float"\n'
+        '[[premises]]\nid = "up_p"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\n'
+        'decided_by = "inherited"\nsource = "run:run-up-valid-1:up_p"\n',
+        encoding="utf-8",
+    )
+    ok_inh_tool = validate_sidecar_tool(str(ok_inh))
+    assert ok_inh_tool["validation_ok"] is True
+    assert ok_inh_tool["scope_premises"]["premises"][0]["effective_status"] == "inherited_owner_ruling"
+
+
+def test_validate_sidecar_excluded_levels_without_premise_warns(tmp_path: Path):
+    """FR-1/FR-2: bare [excluded_levels] emits excluded_levels_without_premise warning."""
+    from bathos.sidecar import parse_sidecar
+    from bathos.validate import validate_sidecar
+
+    p = _write_toml(
+        tmp_path,
+        """
+        [experiment]
+        hypothesis = "h"
+        [factors.declared_levels]
+        arm = ["a", "b"]
+        [factors.excluded_levels]
+        "arm.b" = "omitted"
+        [outcomes.pass]
+        condition = "x > 0"
+        decision = "go"
+        reasoning = "r"
+        is_residual = true
+        [result_schema]
+        x = "float"
+        """,
+    )
+    res = validate_sidecar(parse_sidecar(p), sidecar_path=p)
+    assert res.ok is True
+    assert any("excluded_levels_without_premise" in w for w in res.warnings)

@@ -1649,3 +1649,101 @@ def test_campaign_member_sidecar_survives_disappeared_tmp_worktree(tmp_catalog: 
         assert cr2 == (9.0, 1)
     finally:
         db.close()
+
+
+def test_conclude_campaign_scope_premises_downgrade_bypass_and_exploration(tmp_path: Path):
+    """FR-2/FR-4: conclude_campaign downgrades confirmation on unrun sensitivity (unless force_verdict),
+    warns in exploration, and emits scope_premises into campaign_report.json & review_campaign."""
+    import hashlib
+
+    from bathos.campaign_report import CampaignReport
+    from bathos.campaigns import (
+        add_run_to_campaign,
+        conclude_campaign,
+        create_campaign,
+        emit_campaign_report,
+        review_campaign,
+    )
+    from bathos.catalog import init_catalog, write_run
+    from bathos.compact import compact
+    from bathos.schema import Run
+
+    for mode, force_verdict, expected_outcome in [
+        ("confirmation", False, "confounded"),
+        ("confirmation", True, "success"),
+        ("exploration", False, "success"),
+    ]:
+        ws = tmp_path / f"{mode}_{force_verdict}"
+        cat = ws / "catalog"
+        init_catalog(cat)
+        compact(cat)
+        (ws / ".bth.toml").write_text(f'[project]\nslug = "proj"\nroot = "."\ncatalog_dir = "{cat}"\n')
+
+        sc_dir = ws / "scripts" / "experiments"
+        sc_dir.mkdir(parents=True)
+        sc_path = sc_dir / "exp.bth.toml"
+        sc_path.write_text(
+            '[experiment]\nhypothesis = "h"\nstage_name = "validation"\n'
+            '[outcomes.pass]\ncondition = "x > 0"\ndecision = "go"\nreasoning = "r"\n'
+            '[outcomes.fail]\ncondition = "x <= 0"\ndecision = "stop"\nreasoning = "r"\nis_residual = true\n'
+            '[result_schema]\nx = "float"\n'
+            '[[premises]]\nid = "p_unrun"\nexclusion = "Excluded T > 400K"\n'
+            'reason = "budget"\nconsequence = "high T unverified"\n'
+            'decided_by = "agent_default"\nsensitivity_check = "not run"\n',
+            encoding="utf-8",
+        )
+        sha = hashlib.sha256(sc_path.read_bytes()).hexdigest()
+        from datetime import datetime, timedelta
+
+        db = duckdb.connect(str(cat / "bathos.db"))
+        try:
+            camp = create_campaign(db, name=f"camp-{mode}", project_slug="proj", mode=mode, catalog_dir=cat)
+            run_ts = datetime.fromisoformat(camp.started_at) + timedelta(minutes=1)
+            run = Run(
+                id=f"run-{mode}-{force_verdict}",
+                project_slug="proj",
+                command="python exp.py",
+                argv=["python", "exp.py"],
+                git_hash="abc",
+                git_branch="main",
+                git_dirty=False,
+                timestamp=run_ts,
+                status="completed",
+                exit_code=0,
+                outcome="pass",
+                sidecar_path=str(sc_path),
+                sidecar_sha256=sha,
+            )
+            db.close()
+            write_run(run, cat)
+            compact(cat)
+            db = duckdb.connect(str(cat / "bathos.db"))
+            add_run_to_campaign(db, camp.id, run.id, catalog_dir=cat)
+
+            conclude_campaign(
+                db,
+                camp.id,
+                "success",
+                "done",
+                catalog_dir=cat,
+                force_verdict=force_verdict,
+                workspace_root=ws,
+            )
+            row = db.execute("SELECT outcome_label, claim_mode FROM campaigns WHERE id = ?", [camp.id]).fetchone()
+            assert row is not None
+            assert row[0] == expected_outcome
+            if mode == "confirmation" and force_verdict:
+                assert row[1] == "bypassed"
+
+            rev = review_campaign(db, camp.id, catalog_dir=cat, workspace_root=ws)
+            assert rev["scope_premises"]["total_premises"] == 1
+            assert rev["scope_premises"]["unrun_sensitivity_count"] == 1
+
+            emit_campaign_report(db, str(cat), camp.id)
+            report_path = cat / "sidecars" / camp.id / "campaign_report.json"
+            loaded = CampaignReport.read_report(report_path)
+            assert loaded.scope_premises is not None
+            assert loaded.scope_premises.total_premises == 1
+            assert loaded.scope_premises.premises[0].id == "p_unrun"
+        finally:
+            db.close()

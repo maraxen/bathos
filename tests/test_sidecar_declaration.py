@@ -242,3 +242,55 @@ def test_round_trip_with_stoichiometry_and_reagents_equals_parsed(tmp_path: Path
     assert restored.stoichiometry.subpools["pool_one"].weight == 1.0
     assert restored.reagents["int_rxns"].experiment_rxns == 100
     assert restored.reagents["float_rxns"].experiment_rxns == 0.9
+
+
+def test_round_trip_with_premises_and_pre_premises_hydration(tmp_path: Path):
+    """D1/FR-1: Sidecar.from_declaration round-trips premises + OutcomeSpec/InvariantSpec.premises
+    and hydrates pre-change declarations without premises as premises=()."""
+    rich_with_premises = _RICH + textwrap.dedent(
+        """
+        [invariants.finite]
+        condition = "e_max_placement >= 0"
+        reasoning = "physical"
+        premises = ["p_owner"]
+
+        [[premises]]
+        id = "p_owner"
+        exclusion = "Excluded negative values"
+        scope_restriction = "Non-negative domain"
+        reason = "Physical lower bound"
+        consequence = "Negative inputs unvalidated"
+        decided_by = "owner_ruling"
+        quote = "Restrict to non-negative domain."
+        date = "2026-11-30"
+        assumes_premises = ["p_agent"]
+
+        [[premises]]
+        id = "p_agent"
+        scope_restriction = "Top 24 binders"
+        reason = "Batch budget"
+        consequence = "Tail binders unmeasured"
+        decided_by = "agent_default"
+        sensitivity_check = "not run"
+        """
+    )
+    path = tmp_path / "s_premises.bth.toml"
+    path.write_text(rich_with_premises, encoding="utf-8")
+    original = parse_sidecar(path)
+    decl = _wire(sidecar_declaration_for_event(original))
+    restored = Sidecar.from_declaration(decl)
+    assert restored == original
+    assert len(restored.premises) == 2
+    assert restored.premises[0].assumes_premises == ("p_agent",)
+    assert restored.invariants["finite"].premises == ("p_owner",)
+
+    # Backward compatibility: pre-change declaration lacking premises fields
+    legacy_decl = _wire(sidecar_declaration_for_event(original))
+    legacy_decl.pop("premises", None)
+    for out_d in legacy_decl.get("outcomes", {}).values():
+        out_d.pop("premises", None)
+    for inv_d in legacy_decl.get("invariants", {}).values():
+        inv_d.pop("premises", None)
+    legacy_restored = Sidecar.from_declaration(legacy_decl)
+    assert legacy_restored.premises == ()
+    assert legacy_restored.invariants["finite"].premises == ()

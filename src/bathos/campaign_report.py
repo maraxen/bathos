@@ -51,7 +51,43 @@ Example usage (from maraxiom consumer):
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
+
+
+class ScopePremiseReportEntry(BaseModel):
+    """Single deduplicated effective scope premise rolled up into a CampaignReport (#3711)."""
+
+    id: str
+    exclusion: str = ""
+    scope_restriction: str = ""
+    reason: str = ""
+    consequence: str = ""
+    decided_by: str
+    effective_status: str
+    assumes_premises: list[str] = Field(default_factory=list)
+    transitive_non_owner_deps: list[str] = Field(default_factory=list)
+    quote: str = ""
+    date: str = ""
+    source: str = ""
+    sensitivity_check: str | None = None
+    origin_run_id: str = ""
+    origin_run_ids: list[str] = Field(default_factory=list)
+    inherited: bool = False
+    affected_run_ids: list[str] = Field(default_factory=list)
+    conflict: bool = False
+
+
+class ScopePremisesReport(BaseModel):
+    """Aggregated scope premise summary on CampaignReport (#3711)."""
+
+    premises: list[ScopePremiseReportEntry] = Field(default_factory=list)
+    total_premises: int = 0
+    owner_ruling_count: int = 0
+    conditional_owner_ruling_count: int = 0
+    non_owner_ruling_count: int = 0
+    inherited_count: int = 0
+    unrun_sensitivity_count: int = 0
+    conflict_count: int = 0
 
 
 class CampaignReport(BaseModel):
@@ -96,6 +132,9 @@ class CampaignReport(BaseModel):
 
     figure_manifest_ref: str | None = None
     """Path reference to the figure manifest (optional). Example: 'sidecars/<campaign_id>/figure_manifest.json'."""
+
+    scope_premises: ScopePremisesReport | None = None
+    """Optional deduplicated scope premises rollup across member runs (#3711)."""
 
     @field_validator("residual_rate", "bypass_rate", "unknown_rate")
     @classmethod

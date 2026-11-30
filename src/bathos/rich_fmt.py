@@ -2,8 +2,10 @@
 
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from rich.console import Console
+from rich.markup import escape as _escape_markup
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -75,12 +77,22 @@ def render_runs_table(runs: list[Run], console: Console | None = None) -> None:
     console.print(table)
 
 
-def render_run_detail(run: Run, console: Console | None = None) -> None:
+def render_run_detail(
+    run: Run,
+    console: Console | None = None,
+    *,
+    catalog_dir: Path | None = None,
+    workspace_root: Path | None = None,
+    premises: list[Any] | None = None,
+) -> None:
     """Render detailed information about a single run.
 
     Args:
         run: Run object to display
         console: Rich Console instance. If None, creates a default Console.
+        catalog_dir: Optional catalog directory for resolving effective scope premises.
+        workspace_root: Optional workspace root for resolving effective scope premises.
+        premises: Optional pre-computed effective premises list.
     """
     if console is None:
         console = Console()
@@ -168,6 +180,65 @@ def render_run_detail(run: Run, console: Console | None = None) -> None:
             f"[bold]Path:[/bold] {run.postmortem_path or '—'}"
         )
         console.print(Panel(postmortem_info, title="Postmortem", expand=False))
+
+    # Scope Premises (Effective) section (#3711)
+    eff_premises = premises
+    if eff_premises is None:
+        try:
+            import os
+
+            from bathos.premises import effective_premises
+
+            resolved_cat = catalog_dir
+            if resolved_cat is None and os.environ.get("BTH_CATALOG_DIR"):
+                resolved_cat = Path(os.environ["BTH_CATALOG_DIR"])
+            eff_premises = effective_premises(
+                run.id, catalog_dir=resolved_cat, workspace_root=workspace_root
+            )
+        except Exception:
+            eff_premises = []
+
+    if eff_premises:
+        premise_lines: list[str] = []
+        for p in eff_premises:
+            if isinstance(p, dict):
+                pid = str(p.get("id", ""))
+                inherited = bool(p.get("inherited", False))
+                origin_id = str(p.get("origin_run_id", ""))
+                decided_by = str(p.get("effective_decided_by") or p.get("decided_by", ""))
+                eff_status = str(p.get("effective_status", ""))
+                assumes = p.get("assumes_premises") or []
+                excl = str(p.get("exclusion", ""))
+                scope_rest = str(p.get("scope_restriction", ""))
+                consequence = str(p.get("consequence", ""))
+                sens = p.get("sensitivity_check")
+            else:
+                pid = str(getattr(p, "id", ""))
+                inherited = bool(getattr(p, "inherited", False))
+                origin_id = str(getattr(p, "origin_run_id", ""))
+                decided_by = str(
+                    getattr(p, "effective_decided_by", "") or getattr(p, "decided_by", "")
+                )
+                eff_status = str(getattr(p, "effective_status", ""))
+                assumes = getattr(p, "assumes_premises", ()) or ()
+                excl = str(getattr(p, "exclusion", ""))
+                scope_rest = str(getattr(p, "scope_restriction", ""))
+                consequence = str(getattr(p, "consequence", ""))
+                sens = getattr(p, "sensitivity_check", None)
+
+            tag = f" [inherited from {origin_id[:8]}]" if inherited and origin_id else ""
+            scope_text = " | ".join(part for part in (excl, scope_rest) if part) or "—"
+            assumes_str = f" assumes={','.join(str(a) for a in assumes)}" if assumes else ""
+            sens_str = sens if sens is not None else "none"
+            premise_lines.append(
+                f"[bold]{_escape_markup(pid)}[/bold]{_escape_markup(tag)}: "
+                f"{_escape_markup(decided_by)}/{_escape_markup(eff_status)}{_escape_markup(assumes_str)} | "
+                f"{_escape_markup(scope_text)} | consequence: {_escape_markup(consequence)} | "
+                f"sensitivity_check: {_escape_markup(str(sens_str))}"
+            )
+        console.print(
+            Panel("\n".join(premise_lines), title="Scope Premises (Effective)", expand=False)
+        )
 
 
 def render_campaign_table(campaigns: list[Campaign], console: Console | None = None) -> None:
@@ -277,6 +348,41 @@ def render_campaign_review(
         for w in waivers:
             waiver_table.add_row(str(w.get("run_id", ""))[:8], str(w.get("reason", "")))
         console.print(waiver_table)
+
+    # Scope Premises table (#3711)
+    scope_premises = review.get("scope_premises") or {}
+    premise_rows = scope_premises.get("premises", []) if isinstance(scope_premises, dict) else []
+    if premise_rows:
+        prem_table = Table(title="Scope Premises")
+        prem_table.add_column("ID", style="cyan")
+        prem_table.add_column("Status", style="yellow")
+        prem_table.add_column("Scope / Exclusion")
+        prem_table.add_column("Origin")
+        prem_table.add_column("Sensitivity")
+        prem_table.add_column("Affected Runs")
+        prem_table.add_column("Consequence")
+        for pr in premise_rows:
+            scope_text = " | ".join(
+                part for part in (pr.get("exclusion", ""), pr.get("scope_restriction", "")) if part
+            ) or "—"
+            origin_id = str(pr.get("origin_run_id", ""))[:8] or "—"
+            if pr.get("inherited"):
+                origin_id = f"inherited:{origin_id}"
+            if pr.get("conflict"):
+                origin_id += " [CONFLICT]"
+            sens = pr.get("sensitivity_check")
+            sens_str = str(sens) if sens is not None else "none"
+            affected = ", ".join(str(r)[:8] for r in (pr.get("affected_run_ids") or [])) or "—"
+            prem_table.add_row(
+                Text(str(pr.get("id", ""))),
+                Text(str(pr.get("effective_status", ""))),
+                Text(scope_text),
+                Text(origin_id),
+                Text(sens_str),
+                Text(affected),
+                Text(str(pr.get("consequence", ""))),
+            )
+        console.print(prem_table)
 
     # AC-12 slice (Phase 2a, #4552): informational, non-gating blast-radius status.
     # campaigns.review_campaign() always populates these keys when catalog_dir was

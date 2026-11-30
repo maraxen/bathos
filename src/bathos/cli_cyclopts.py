@@ -74,6 +74,7 @@ wire(
         "list_runs",
         "find_runs",
         "get_run",
+        "run_premises",
         "run_sql",
         "compact",
         "archive",
