@@ -26,6 +26,16 @@ Rules this module keeps (spec §6.3, §6.4):
   recorded, sorted.
 - Plugin output is shape-checked and secret-scanned. A bad plugin result is ``failed:`` for
   that plugin only.
+
+Limits (documented, not worked around without privileges):
+
+- The probe and its plugins run in their own process group, which is killed at the bound. A
+  descendant that leaves the group (``setsid``/``setpgrp``) survives that kill. Without
+  namespaces or prctl, this module cannot reach it.
+- A process that survives SIGKILL and does not reap within ``REAP_TIMEOUT_S`` is recorded as
+  ``failed:timeout_unreaped``, and the run continues.
+- Secret detection is pattern based. It catches the shapes listed in ``_SECRET_VALUE_RE``, not
+  every possible credential.
 """
 
 from __future__ import annotations
@@ -44,6 +54,7 @@ import signal
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -142,7 +153,8 @@ def resolve_env_capture_settings(sidecar_path: Path | None, start: Path) -> EnvC
     A malformed value falls back to the default and is recorded in ``config_error``, because
     capture must never fail the run.
     """
-    enabled, timeout_s, source, error = True, DEFAULT_CAPTURE_BUDGET_S, "default", None
+    enabled, timeout_s, source = True, DEFAULT_CAPTURE_BUDGET_S, "default"
+    errors: list[str] = []
     candidates: list[Path] = []
     if sidecar_path is not None and sidecar_path.is_file():
         candidates.append(sidecar_path)
@@ -160,14 +172,18 @@ def resolve_env_capture_settings(sidecar_path: Path | None, start: Path) -> EnvC
             if value in ("on", "off"):
                 enabled, source = value == "on", f"{path} [provenance]"
             else:
-                error = f'{path} [provenance] env_capture must be "on" or "off", got {value!r}'
+                errors.append(
+                    f'{path} [provenance] env_capture must be "on" or "off", got {value!r}'
+                )
         if "probe_timeout_s" in section and not seen_timeout:
             seen_timeout = True
             value = section["probe_timeout_s"]
             if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
                 timeout_s, source = float(value), f"{path} [provenance]"
             else:
-                error = f"{path} [provenance] probe_timeout_s must be a positive number"
+                errors.append(f"{path} [provenance] probe_timeout_s must be a positive number")
+    # Every malformed key is reported, not just the last one seen.
+    error = "; ".join(errors) if errors else None
     return EnvCaptureSettings(enabled, timeout_s, source, error)
 
 
@@ -345,6 +361,37 @@ def _launch_command(argv: list[str], cwd: Path) -> tuple[list[str], str | None] 
     return [parts[0]], str(script.resolve().parent)
 
 
+#: How long the parent waits for a killed probe to be reaped before it gives up and records
+#: ``failed:timeout_unreaped``. Bounded so a process stuck in uninterruptible I/O cannot hold
+#: the run past its capture budget.
+REAP_TIMEOUT_S = 5.0
+
+
+def _bounded_wait(proc: subprocess.Popen, timeout_s: float) -> int:
+    """Wait for ``proc``. Raises ``subprocess.TimeoutExpired`` when it has not exited in time."""
+    return proc.wait(timeout=timeout_s)
+
+
+def _kill_and_reap(proc: subprocess.Popen) -> bool:
+    """SIGKILL the probe's process group, then reap it within ``REAP_TIMEOUT_S``.
+
+    Returns False when the probe is still not reaped at the bound; the caller then records
+    ``failed:timeout_unreaped`` and the run continues. Never raises.
+
+    LIMIT: the kill reaches the probe's process group only. A descendant that calls ``setsid``
+    or ``setpgrp`` leaves that group and survives the kill. This module does not use namespaces
+    or prctl, so it cannot reach such a descendant without privileges. Plugins that daemonise
+    are a known gap, bounded only by the probe's own exit.
+    """
+    with contextlib.suppress(OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    try:
+        _bounded_wait(proc, REAP_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
+
+
 def _run_probe(
     argv: list[str],
     cwd: Path,
@@ -391,17 +438,17 @@ def _run_probe(
                     status = f"failed:probe_exit_{returncode}"
             except subprocess.TimeoutExpired:
                 status = "failed:timeout"
-            # Whatever the outcome, nothing the probe started may outlive it.
-            with contextlib.suppress(OSError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
+            # Whatever the outcome, nothing the probe started may outlive it. A process stuck in
+            # uninterruptible I/O can survive SIGKILL, so the reap is bounded too.
+            if not _kill_and_reap(proc):
+                status = "failed:timeout_unreaped"
         if not out_path.is_file():
             return None, status if status != "captured" else "failed:no_output"
         try:
             state = json.loads(out_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return None, "failed:unreadable_output"
-        if status == "failed:timeout" and state.get("running"):
+        if status.startswith("failed:timeout") and state.get("running"):
             # The plugin that was running when the bound hit is the one that ran past it.
             state.setdefault("plugins", {})[state["running"]] = {"status": "failed:timeout"}
         return state, status
@@ -561,6 +608,42 @@ def _build(parts: dict[str, Any], storage_status: str) -> tuple[dict[str, Any], 
     return blob, blob_bytes, hashlib.sha256(blob_bytes).hexdigest()
 
 
+def _put_bounded(plan: _StorePlan, blob_bytes: bytes, digest: str, deadline: float) -> str | None:
+    """Write the blob to the parity store, but never past the capture deadline.
+
+    Returns None on success, else the failure status. A write that has not finished by the
+    deadline gives ``failed:deadline``; the caller keeps the blob inline. An expired deadline
+    skips the write entirely. The write runs on a daemon thread, so a hung filesystem cannot
+    hold the run; a write that is still in progress after the run returns can only add a
+    content-addressed blob that the row does not reference.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return "failed:deadline"
+    outcome: list[str | None] = []
+
+    def write() -> None:
+        try:
+            from bathos.parity.store import ParityStore
+
+            if plan.path is None:
+                raise RuntimeError("parity_store plan without a path")
+            store = ParityStore(plan.path, max_files=plan.max_files, max_bytes=plan.max_bytes)
+            if store.put_bytes(blob_bytes) != digest:
+                raise RuntimeError("store digest differs from the canonical blob digest")
+            outcome.append(None)
+        except Exception as exc:  # noqa: BLE001 - fall back to inline, never fail the run
+            logger.warning("env blob not stored in the parity store (%s); inline", exc)
+            outcome.append(f"failed:{type(exc).__name__}")
+
+    worker = threading.Thread(target=write, name="bth-envcap-store", daemon=True)
+    worker.start()
+    worker.join(remaining)
+    if worker.is_alive():
+        return "failed:deadline"
+    return outcome[0] if outcome else "failed:deadline"
+
+
 def _fallback(error: BaseException) -> EnvCapture:
     """The blob recording that capture itself failed. Built without any call that can fail."""
     blob: dict[str, Any] = {
@@ -665,18 +748,12 @@ def capture_env(
         blob, blob_bytes, digest = _build(parts, plan.status)
         storage, storage_status = "inline", plan.status
         if plan.status == "parity_store":
-            try:
-                from bathos.parity.store import ParityStore
-
-                if plan.path is None:
-                    raise RuntimeError("parity_store plan without a path")
-                store = ParityStore(plan.path, max_files=plan.max_files, max_bytes=plan.max_bytes)
-                if store.put_bytes(blob_bytes) != digest:
-                    raise RuntimeError("store digest differs from the canonical blob digest")
+            outcome = _put_bounded(plan, blob_bytes, digest, deadline)
+            if outcome is None:
                 storage, storage_status = "parity_store", "parity_store"
-            except Exception as exc:  # noqa: BLE001 - fall back to inline, never fail the run
-                logger.warning("env blob not stored in the parity store (%s); inline", exc)
-                storage_status = f"failed:{type(exc).__name__}"
+            else:
+                # Inline fallback. The status is recorded in the blob and in store_error.
+                storage_status = outcome
                 blob, blob_bytes, digest = _build(parts, storage_status)
         return EnvCapture(
             blob=blob,

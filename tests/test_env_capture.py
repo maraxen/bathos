@@ -270,6 +270,46 @@ def test_store_configured_puts_the_blob_in_the_parity_store(tmp_path: Path):
     assert store.get_bytes(cap.blob_sha256) == cap.blob_bytes
 
 
+def test_a_slow_store_write_is_cut_at_the_deadline_and_the_blob_stays_inline(
+    tmp_path: Path, monkeypatch
+):
+    import threading
+
+    release = threading.Event()
+
+    def slow_put(self, data):
+        del self, data
+        release.wait(30)  # stands in for a stuck filesystem; released in finally
+        return "0" * 64
+
+    monkeypatch.setattr(ParityStore, "put_bytes", slow_put)
+    env = _base_env(tmp_path, BTH_PARITY_STORE=str(tmp_path / "store"))
+    try:
+        cap = _run_capture(tmp_path, env, deadline=time.monotonic() + 3.0)
+    finally:
+        release.set()
+    assert cap.storage == "inline"
+    assert cap.store_error == "failed:deadline"
+    assert cap.blob["storage"]["status"] == "failed:deadline"
+    assert cap.inline_json is not None
+
+
+def test_an_expired_deadline_skips_the_store_write_entirely(tmp_path: Path, monkeypatch):
+    calls: list[bytes] = []
+
+    def counting_put(self, data):
+        del self
+        calls.append(data)
+        return "0" * 64
+
+    monkeypatch.setattr(ParityStore, "put_bytes", counting_put)
+    env = _base_env(tmp_path, BTH_PARITY_STORE=str(tmp_path / "store"))
+    cap = _run_capture(tmp_path, env, deadline=time.monotonic() - 1.0)
+    assert calls == []
+    assert cap.storage == "inline"
+    assert cap.store_error == "failed:deadline"
+
+
 def test_malformed_store_config_falls_back_to_inline_and_is_recorded(tmp_path: Path):
     env = _base_env(tmp_path)
     env.pop("BTH_PARITY_STORE")  # no env layer: the malformed user config is the one read
@@ -478,6 +518,22 @@ def test_timeout_kills_the_plugins_grandchildren_too(tmp_path: Path):
     assert _wait_gone(grandchild), "the plugin's grandchild outlived the probe"
 
 
+def test_a_probe_that_will_not_reap_is_recorded_and_the_run_continues(tmp_path: Path, monkeypatch):
+    """The post-kill wait is bounded. An injected wait that always times out stands in for a
+    process stuck in uninterruptible I/O; no real hang is needed."""
+    from bathos import env_capture as ec
+
+    def never_reaped(proc, timeout_s):
+        del proc, timeout_s
+        raise subprocess.TimeoutExpired(cmd="envcap_probe", timeout=0.0)
+
+    monkeypatch.setattr(ec, "_bounded_wait", never_reaped)
+    cap = _run_capture(tmp_path, _base_env(tmp_path))
+    assert cap.blob["plugins"]["probe_status"] == "failed:timeout_unreaped"
+    # The state written before the kill is still used: the probe had already finished.
+    assert cap.blob["python"]["status"] == "captured"
+
+
 def _run_capture(tmp_path: Path, env: dict[str, str], **kwargs):
     script = _script(tmp_path)
     return capture_env(
@@ -523,6 +579,27 @@ def test_plugin_over_its_own_bound_is_failed_and_later_plugins_still_run(tmp_pat
     plugins = cap.blob["plugins"]["plugins"]
     assert plugins["a_slow"]["status"] == "failed:timeout"
     assert plugins["b_ok"]["status"] == "captured"
+
+
+def test_a_plugin_that_replaces_the_alarm_handler_cannot_unbound_the_next_plugin(tmp_path: Path):
+    """The probe re-installs its SIGALRM handler before each plugin, so a plugin that silenced
+    it cannot make the next plugin unbounded."""
+    site = tmp_path / "site"
+    site.mkdir()
+    _install_plugin_dist(
+        site,
+        "a_ignore",
+        "import signal\ndef capture():\n"
+        "    signal.signal(signal.SIGALRM, signal.SIG_IGN)\n"
+        "    return {'a': {'status': 'captured', 'value': 1}}\n",
+    )
+    _install_plugin_dist(
+        site, "b_sleep", "import time\ndef capture():\n    time.sleep(60)\n    return {}\n"
+    )
+    cap = _run_capture(tmp_path, _plugin_env(tmp_path, site), plugin_timeout_s=1.0)
+    plugins = cap.blob["plugins"]["plugins"]
+    assert plugins["a_ignore"]["status"] == "captured"
+    assert plugins["b_sleep"]["status"] == "failed:timeout"
 
 
 def test_plugin_output_with_a_bad_shape_or_secret_value_fails_that_plugin_only(tmp_path: Path):
@@ -752,3 +829,6 @@ def test_settings_resolve_sidecar_over_bth_toml_and_record_malformed_values(tmp_
     assert s.enabled is True
     assert s.timeout_s == 60.0
     assert s.config_error is not None
+    # Both malformed keys are reported, not only the last one read.
+    assert "env_capture must be" in s.config_error
+    assert "probe_timeout_s must be" in s.config_error
