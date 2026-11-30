@@ -547,6 +547,8 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "ParityBackendVersionMismatchError": BathosErrorCode.PARITY_BACKEND_VERSION_MISMATCH,
     "ParityReportVerifyError": BathosErrorCode.DOCUMENT_INVALID,
     "CellEvidenceError": BathosErrorCode.DOCUMENT_INVALID,
+    "PinCopyError": BathosErrorCode.DOCUMENT_INVALID,
+    "ExitShimError": BathosErrorCode.DOCUMENT_INVALID,
     "BadgeValidationError": BathosErrorCode.DOCUMENT_INVALID,
     "ReportLintError": BathosErrorCode.DOCUMENT_INVALID,
     "InputStoreError": BathosErrorCode.CATALOG_ERROR,

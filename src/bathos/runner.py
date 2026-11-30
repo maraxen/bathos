@@ -2257,6 +2257,11 @@ def _run_script_impl(
     env["BTH_OUTPUT_DIR"] = str(bth_output_dir)
     # WP12c: the child learns its own run id, so it can find its pin entry (A106, spec §3.11.2).
     env["BTH_RUN_ID"] = run.id
+    # WP12c exit shim (spec 261123 §6.1): per-process loaded-files records and the BTH_SEED counter.
+    from bathos.parity.exit_shim import prepare_shim
+
+    shim_dir, shim_status = prepare_shim(results_temp_dir, run.id, env)
+    event("run.shim_prepare", run_uuid=run.id, status=shim_status)
     if seed is not None:
         # The recorded seed is only a claim about the run if the script can read the same
         # value. bathos does not seed anything itself; the script must honour $BTH_SEED.
@@ -2291,6 +2296,11 @@ def _run_script_impl(
 
         exit_code = proc.wait()
         status = "completed" if exit_code == 0 else "failed"
+        # WP12c exit shim: merge the per-process records now that the child has exited. Never raises.
+        from bathos.parity.exit_shim import finish_shim
+
+        shim_merge_status = finish_shim(shim_dir, run_id=run.id, cwd=cwd, environ=os.environ)
+        event("run.shim_merge", run_uuid=run.id, status=shim_merge_status)
     except KeyboardInterrupt:
         try:
             proc.terminate()
