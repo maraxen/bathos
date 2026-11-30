@@ -26,6 +26,16 @@ Rules this module keeps (spec §6.3, §6.4):
   recorded, sorted.
 - Plugin output is shape-checked and secret-scanned. A bad plugin result is ``failed:`` for
   that plugin only.
+
+Limits (documented, not worked around without privileges):
+
+- The probe and its plugins run in their own process group, which is killed at the bound. A
+  descendant that leaves the group (``setsid``/``setpgrp``) survives that kill. Without
+  namespaces or prctl, this module cannot reach it.
+- A process that survives SIGKILL and does not reap within ``REAP_TIMEOUT_S`` is recorded as
+  ``failed:timeout_unreaped``, and the run continues.
+- Secret detection is pattern based. It catches the shapes listed in ``_SECRET_VALUE_RE``, not
+  every possible credential.
 """
 
 from __future__ import annotations
@@ -44,6 +54,7 @@ import signal
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -71,6 +82,21 @@ PARTIAL = "partial"
 OFF = "off"
 
 #: Environment variables whose VALUES are recorded (spec §6.2 "Threads and precision env").
+#: The spec names ``TF_*``, which would also match Terraform's ``TF_CLI_ARGS*`` and ``TF_VAR_*``.
+#: The allowlist therefore names the TensorFlow thread, determinism and precision variables
+#: explicitly. Anything else under ``TF_`` is not recorded.
+_TENSORFLOW_ALLOWED = (
+    "TF_NUM_INTEROP_THREADS",
+    "TF_NUM_INTRAOP_THREADS",
+    "TF_ENABLE_ONEDNN_OPTS",
+    "TF_CPP_MIN_LOG_LEVEL",
+    "TF_DETERMINISTIC_OPS",
+    "TF_CUDNN_DETERMINISTIC",
+    "TF_FORCE_GPU_ALLOW_GROWTH",
+    "TF_ENABLE_AUTO_MIXED_PRECISION",
+    "TF_GPU_THREAD_MODE",
+    "TF_XLA_FLAGS",
+)
 _VALUE_ALLOWLIST_PATTERNS = (
     "OMP_NUM_THREADS",
     "MKL_*",
@@ -78,7 +104,7 @@ _VALUE_ALLOWLIST_PATTERNS = (
     "XLA_FLAGS",
     "XLA_PYTHON_CLIENT_*",
     "CUDA_VISIBLE_DEVICES",
-    "TF_*",
+    *_TENSORFLOW_ALLOWED,
     "CUBLAS_WORKSPACE_CONFIG",
 )
 _SECRET_NAME_RE = re.compile(
@@ -88,10 +114,57 @@ _SECRET_NAME_RE = re.compile(
 #: Values that look like credentials whatever their name (spec §6.2: "never values matching
 #: secret patterns"). Used for allowlisted env values and for plugin output.
 _SECRET_VALUE_RE = re.compile(
-    r"(?:gh[pousr]_[A-Za-z0-9]+|github_pat_\w+|sk-[A-Za-z0-9_-]{8,}|xox[abprs]-[A-Za-z0-9-]+"
-    r"|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[\w-]+\.[\w-]+\.[\w-]+"
-    r"|://[^/\s:@]+:[^/\s@]+@)"
+    r"(?:gh[pousr]_[A-Za-z0-9]+"  # GitHub tokens
+    r"|github_pat_\w+"
+    r"|glpat-[A-Za-z0-9_\-]{8,}"  # GitLab personal access tokens
+    r"|sk-[A-Za-z0-9_-]{8,}"  # OpenAI-style keys
+    r"|xox[abcdeprs]-[A-Za-z0-9-]+"  # Slack tokens (incl. xoxc-, xoxd-)
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}"  # AWS access key ids (long-term and temporary)
+    r"|aws_secret_access_key\s*[=:]\s*[A-Za-z0-9/+=]{40}"  # AWS secret key, by its name
+    r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----"  # PEM/PGP/OpenSSH private key blocks
+    r"|eyJ[\w-]+\.[\w-]+\.[\w-]+"  # JWT
+    r"|://[^/\s:@]+:[^/\s@]+@"  # scheme://user:password@host
+    r"|Bearer\s+[A-Za-z0-9._\-]{16,}"  # HTTP bearer credentials
+    # credential assignments inside a larger string (flags, query strings, URLs)
+    r"|(?i:token|password|passwd|secret|api[_-]?key|access[_-]?key)=[^\s&;'\"]{4,})"
 )
+_REDACTED = "redacted:secret_pattern"
+
+
+def _is_secret(text: str) -> bool:
+    return _SECRET_VALUE_RE.search(text) is not None
+
+
+def _string_leaves(obj: Any):
+    """Every string value in a nested dict/list structure (keys are not values)."""
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for value in obj.values():
+            yield from _string_leaves(value)
+    elif isinstance(obj, (list, tuple)):
+        for value in obj:
+            yield from _string_leaves(value)
+
+
+def _any_secret_in(leaves: list[str]) -> bool:
+    """True when a leaf matches, or when the leaves matches once concatenated with no separator
+    (so a token split across two fields is caught)."""
+    return any(_is_secret(s) for s in leaves) or _is_secret("".join(leaves))
+
+
+def _redact_tree(obj: Any) -> Any:
+    """A copy of ``obj`` in which every string that matches a secret pattern is replaced by the
+    ``redacted:secret_pattern`` status. Applied to every stored group, not only plugin output."""
+    if isinstance(obj, str):
+        return _REDACTED if _is_secret(obj) else obj
+    if isinstance(obj, dict):
+        return {k: _redact_tree(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redact_tree(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_redact_tree(v) for v in obj]
+    return obj
 _SCHEDULER_VARS = (
     "SLURM_JOB_ID",
     "SLURM_ARRAY_JOB_ID",
@@ -142,7 +215,8 @@ def resolve_env_capture_settings(sidecar_path: Path | None, start: Path) -> EnvC
     A malformed value falls back to the default and is recorded in ``config_error``, because
     capture must never fail the run.
     """
-    enabled, timeout_s, source, error = True, DEFAULT_CAPTURE_BUDGET_S, "default", None
+    enabled, timeout_s, source = True, DEFAULT_CAPTURE_BUDGET_S, "default"
+    errors: list[str] = []
     candidates: list[Path] = []
     if sidecar_path is not None and sidecar_path.is_file():
         candidates.append(sidecar_path)
@@ -160,14 +234,18 @@ def resolve_env_capture_settings(sidecar_path: Path | None, start: Path) -> EnvC
             if value in ("on", "off"):
                 enabled, source = value == "on", f"{path} [provenance]"
             else:
-                error = f'{path} [provenance] env_capture must be "on" or "off", got {value!r}'
+                errors.append(
+                    f'{path} [provenance] env_capture must be "on" or "off", got {value!r}'
+                )
         if "probe_timeout_s" in section and not seen_timeout:
             seen_timeout = True
             value = section["probe_timeout_s"]
             if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
                 timeout_s, source = float(value), f"{path} [provenance]"
             else:
-                error = f"{path} [provenance] probe_timeout_s must be a positive number"
+                errors.append(f"{path} [provenance] probe_timeout_s must be a positive number")
+    # Every malformed key is reported, not just the last one seen.
+    error = "; ".join(errors) if errors else None
     return EnvCaptureSettings(enabled, timeout_s, source, error)
 
 
@@ -197,7 +275,7 @@ def _env_group(environ: Mapping[str, str]) -> dict[str, Any]:
             continue
         if _SECRET_NAME_RE.search(name):
             redacted[name] = "failed:secret_name"
-        elif _SECRET_VALUE_RE.search(environ[name]):
+        elif _is_secret(environ[name]):
             redacted[name] = "failed:secret_pattern"
         else:
             values[name] = environ[name]
@@ -345,6 +423,37 @@ def _launch_command(argv: list[str], cwd: Path) -> tuple[list[str], str | None] 
     return [parts[0]], str(script.resolve().parent)
 
 
+#: How long the parent waits for a killed probe to be reaped before it gives up and records
+#: ``failed:timeout_unreaped``. Bounded so a process stuck in uninterruptible I/O cannot hold
+#: the run past its capture budget.
+REAP_TIMEOUT_S = 5.0
+
+
+def _bounded_wait(proc: subprocess.Popen, timeout_s: float) -> int:
+    """Wait for ``proc``. Raises ``subprocess.TimeoutExpired`` when it has not exited in time."""
+    return proc.wait(timeout=timeout_s)
+
+
+def _kill_and_reap(proc: subprocess.Popen) -> bool:
+    """SIGKILL the probe's process group, then reap it within ``REAP_TIMEOUT_S``.
+
+    Returns False when the probe is still not reaped at the bound; the caller then records
+    ``failed:timeout_unreaped`` and the run continues. Never raises.
+
+    LIMIT: the kill reaches the probe's process group only. A descendant that calls ``setsid``
+    or ``setpgrp`` leaves that group and survives the kill. This module does not use namespaces
+    or prctl, so it cannot reach such a descendant without privileges. Plugins that daemonise
+    are a known gap, bounded only by the probe's own exit.
+    """
+    with contextlib.suppress(OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    try:
+        _bounded_wait(proc, REAP_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
+
+
 def _run_probe(
     argv: list[str],
     cwd: Path,
@@ -391,17 +500,17 @@ def _run_probe(
                     status = f"failed:probe_exit_{returncode}"
             except subprocess.TimeoutExpired:
                 status = "failed:timeout"
-            # Whatever the outcome, nothing the probe started may outlive it.
-            with contextlib.suppress(OSError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
+            # Whatever the outcome, nothing the probe started may outlive it. A process stuck in
+            # uninterruptible I/O can survive SIGKILL, so the reap is bounded too.
+            if not _kill_and_reap(proc):
+                status = "failed:timeout_unreaped"
         if not out_path.is_file():
             return None, status if status != "captured" else "failed:no_output"
         try:
             state = json.loads(out_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return None, "failed:unreadable_output"
-        if status == "failed:timeout" and state.get("running"):
+        if status.startswith("failed:timeout") and state.get("running"):
             # The plugin that was running when the bound hit is the one that ran past it.
             state.setdefault("plugins", {})[state["running"]] = {"status": "failed:timeout"}
         return state, status
@@ -415,14 +524,19 @@ def _screen_plugins(plugins: Mapping[str, Any]) -> dict[str, Any]:
             screened[name] = {"status": "failed:plugin_bad_shape"}
             continue
         if result["status"] != "captured":
-            screened[name] = dict(result)
+            # Store the status only: whatever else the plugin put in the object is not kept.
+            screened[name] = {"status": result["status"]}
             continue
         fields = result.get("fields")
         if not isinstance(fields, dict):
             screened[name] = {"status": "failed:plugin_bad_shape"}
             continue
         text = json.dumps(fields, sort_keys=True, default=str)
-        if _SECRET_VALUE_RE.search(text):
+        # The leaves are the field VALUES. Status words are not part of the payload, and would
+        # otherwise sit between two fragments of a split token.
+        values = [entry.get("value") for entry in fields.values() if isinstance(entry, dict)]
+        if _any_secret_in(list(_string_leaves(values))) or _is_secret(text):
+            # One plugin fails; the value is not stored anywhere.
             screened[name] = {"status": "failed:secret_pattern"}
             continue
         screened[name] = {"status": "captured", "fields": fields}
@@ -561,6 +675,42 @@ def _build(parts: dict[str, Any], storage_status: str) -> tuple[dict[str, Any], 
     return blob, blob_bytes, hashlib.sha256(blob_bytes).hexdigest()
 
 
+def _put_bounded(plan: _StorePlan, blob_bytes: bytes, digest: str, deadline: float) -> str | None:
+    """Write the blob to the parity store, but never past the capture deadline.
+
+    Returns None on success, else the failure status. A write that has not finished by the
+    deadline gives ``failed:deadline``; the caller keeps the blob inline. An expired deadline
+    skips the write entirely. The write runs on a daemon thread, so a hung filesystem cannot
+    hold the run; a write that is still in progress after the run returns can only add a
+    content-addressed blob that the row does not reference.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return "failed:deadline"
+    outcome: list[str | None] = []
+
+    def write() -> None:
+        try:
+            from bathos.parity.store import ParityStore
+
+            if plan.path is None:
+                raise RuntimeError("parity_store plan without a path")
+            store = ParityStore(plan.path, max_files=plan.max_files, max_bytes=plan.max_bytes)
+            if store.put_bytes(blob_bytes) != digest:
+                raise RuntimeError("store digest differs from the canonical blob digest")
+            outcome.append(None)
+        except Exception as exc:  # noqa: BLE001 - fall back to inline, never fail the run
+            logger.warning("env blob not stored in the parity store (%s); inline", exc)
+            outcome.append(f"failed:{type(exc).__name__}")
+
+    worker = threading.Thread(target=write, name="bth-envcap-store", daemon=True)
+    worker.start()
+    worker.join(remaining)
+    if worker.is_alive():
+        return "failed:deadline"
+    return outcome[0] if outcome else "failed:deadline"
+
+
 def _fallback(error: BaseException) -> EnvCapture:
     """The blob recording that capture itself failed. Built without any call that can fail."""
     blob: dict[str, Any] = {
@@ -661,22 +811,19 @@ def capture_env(
             "env": _env_group(env),
             "plugins": plugins_group,
         }
+        # Every stored string is scanned, not only plugin output and allowlisted values: paths
+        # (import_path, executable, venv), launcher and foreign-runtime fields, git and host text.
+        parts = _redact_tree(parts)
         plan = _plan_store(cwd, env)
         blob, blob_bytes, digest = _build(parts, plan.status)
         storage, storage_status = "inline", plan.status
         if plan.status == "parity_store":
-            try:
-                from bathos.parity.store import ParityStore
-
-                if plan.path is None:
-                    raise RuntimeError("parity_store plan without a path")
-                store = ParityStore(plan.path, max_files=plan.max_files, max_bytes=plan.max_bytes)
-                if store.put_bytes(blob_bytes) != digest:
-                    raise RuntimeError("store digest differs from the canonical blob digest")
+            outcome = _put_bounded(plan, blob_bytes, digest, deadline)
+            if outcome is None:
                 storage, storage_status = "parity_store", "parity_store"
-            except Exception as exc:  # noqa: BLE001 - fall back to inline, never fail the run
-                logger.warning("env blob not stored in the parity store (%s); inline", exc)
-                storage_status = f"failed:{type(exc).__name__}"
+            else:
+                # Inline fallback. The status is recorded in the blob and in store_error.
+                storage_status = outcome
                 blob, blob_bytes, digest = _build(parts, storage_status)
         return EnvCapture(
             blob=blob,
