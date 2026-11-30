@@ -586,23 +586,28 @@ def validate_badge(t0: str, t1: str, report_body: Mapping[str, Any]) -> list[str
     if dirty_k is not None:
         expected_dirty_tok = f"dirty runs ({dirty_k})"
         counted_cell_k = report_body.get("cell_counts", {}).get("dirty_runs")
+        # A result always records cell_counts.dirty_runs (the result schema requires it); a synthetic body
+        # that omits it is not checked here. A present value must be a non-bool int equal to k.
         if counted_cell_k is not None:
-            try:
-                counted_value: int | None = int(counted_cell_k)
-            except (TypeError, ValueError):
-                counted_value = None
-                errors.append(f"cell_counts.dirty_runs {counted_cell_k!r} is not an integer")
-            if counted_value is not None and counted_value != dirty_k:
+            if not (isinstance(counted_cell_k, int) and not isinstance(counted_cell_k, bool)):
+                errors.append(f"cell_counts.dirty_runs {counted_cell_k!r} must be an integer (not bool)")
+            elif counted_cell_k != dirty_k:
                 errors.append(
                     f"cell_counts.dirty_runs {counted_cell_k!r} disagrees with evidence_runs[] (k = {dirty_k})"
                 )
         for label, segs in (("T0", t0_segs), ("T1", t1_segs)):
-            dirty_tokens = [s for s in segs if s.startswith("dirty runs (")]
-            if len(dirty_tokens) > 1:
-                errors.append(f"{label} has {len(dirty_tokens)} 'dirty runs (k)' tokens; expected one")
+            # Any segment that mentions a dirty-runs claim must be exactly 'dirty runs (<n>)': a claim
+            # embedded in another segment (for example 'self-reported dirty runs (3)') is refused.
+            claims = [s for s in segs if "dirty runs" in s]
+            exact = [s for s in claims if re.fullmatch(r"dirty runs \((\d+)\)", s)]
+            for s in claims:
+                if s not in exact:
+                    errors.append(f"{label} has a dirty-runs segment that is not exactly 'dirty runs (<n>)': {s!r}")
+            if len(exact) > 1:
+                errors.append(f"{label} has {len(exact)} 'dirty runs (k)' tokens; expected one")
             if dirty_k > 0 and expected_dirty_tok not in segs:
                 errors.append(f"{label} missing {expected_dirty_tok!r} qualifier")
-            if dirty_k == 0 and dirty_tokens:
+            if dirty_k == 0 and exact:
                 errors.append(f"{label} must not contain 'dirty runs (k)' when k = 0")
     sup_cnt = int(parity_meta.get("superseded_runs_count") or 0)
     if sup_cnt > 0:

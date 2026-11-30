@@ -134,6 +134,7 @@ class TestParitySchemaCore:
                 "registry_knobs_non_excluded": None,
                 "registry_knobs_covered": None,
                 "unplanned_knobs": None,
+                "dirty_runs": 0,
             },
             "clauses": [
                 {

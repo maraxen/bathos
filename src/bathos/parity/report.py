@@ -27,11 +27,13 @@ from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.evidence import load_cell_evidence_for_record
 from bathos.parity.grader import CellOverlayHook, environment_note, grade_parity_record
 from bathos.parity.schema import (
+    ENVIRONMENT_STORE_KEYS,
     WEIGHTS_CHECKPOINT_STATUSES,
     ValidationIssue,
     canonical_json,
     evidence_run_counts_as_dirty,
     revision11_missing_fields,
+    split_store_environment,
 )
 from bathos.parity.store import (
     ParityStore,
@@ -757,19 +759,33 @@ def verify_parity_report(
             overlay_hooks=overlay_hooks,
         )
         environment_differs.extend(replay.environment_differs)
-        # The store path and layer are environment (spec §9.3.3): the rebuild below is pinned to the
-        # recorded store, so the comparison is over content, and the store difference is reported here.
-        recorded_store = report.get("parity_store") if isinstance(report.get("parity_store"), Mapping) else None
+        # Store path and layer are environment (spec §9.3.3), the same ENVIRONMENT_STORE_KEYS grade verify
+        # strips. Any other parity_store key is content: it is refused here, not passed through the rebuild.
+        recorded_store = report.get("parity_store")
+        if not isinstance(recorded_store, Mapping):
+            raise ParityReportVerifyError("TIER_LINK_BROKEN:T2 report has no parity_store object")
+        recorded_env, recorded_content = split_store_environment(recorded_store)
+        if recorded_content:
+            raise ParityReportVerifyError(
+                "TIER_LINK_BROKEN:T2 report parity_store has content keys outside the environment fields "
+                f"{list(ENVIRONMENT_STORE_KEYS)}: {sorted(recorded_content)}"
+            )
         local_store = {"path": str(store.root), "layer": _store_res.source}
-        if recorded_store is not None:
-            for key in ("path", "layer"):
-                field = f"parity_store.{key}"
-                if recorded_store.get(key) != local_store[key] and field not in {
-                    d["field"] for d in environment_differs
-                }:
-                    environment_differs.append(
-                        {"field": field, "replay": local_store[key], "recorded": recorded_store.get(key)}
-                    )
+        listed = {d["field"]: d for d in environment_differs}
+        for key in ENVIRONMENT_STORE_KEYS:
+            recorded_value = recorded_env.get(key)
+            if recorded_value == local_store[key]:
+                continue
+            grade_entry = listed.get(f"parity_store.{key}")
+            if grade_entry is not None and grade_entry["recorded"] == recorded_value:
+                continue  # the result already lists this difference with the same recorded value
+            environment_differs.append(
+                {
+                    "field": f"report.parity_store.{key}",
+                    "replay": local_store[key],
+                    "recorded": recorded_value,
+                }
+            )
         result_obj = json.loads(res_bytes.decode("utf-8"))
         _raw_decl, decl_obj = load_parsed_declaration(dpath)
         recomputed_bundle_sha, _ = build_t3_bundle_manifest(
@@ -795,7 +811,7 @@ def verify_parity_report(
                 cell_runs=cell_runs,
                 overlay_hooks=overlay_hooks,
                 write=False,
-                pinned_store_meta=recorded_store,
+                pinned_store_meta=recorded_env,
             )
         except (BadgeValidationError, ReportLintError, ValueError) as exc:
             raise ParityReportVerifyError(

@@ -1537,6 +1537,40 @@ class TestRing1Findings5And6Report:
         captured = capsys.readouterr()
         assert "predates the dirty-run fields (revision 11)" in captured.err + captured.out
 
+    def test_report_verify_refuses_extra_key_in_recorded_report_store(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from bathos.parity.metrics import get_backend_identity as real_get_backend_identity
+
+        real_np = str(real_get_backend_identity()["numpy_version"])
+        sub = tmp_path / "extra_key"
+        sub.mkdir()
+        _decl, _res, rep_path, store_dir, cat_dir = self._build_report_with_backend(
+            sub, monkeypatch, recorded_numpy=real_np
+        )
+        rep = json.loads(rep_path.read_text(encoding="utf-8"))
+        rep["parity_store"]["note"] = "extra"
+        rep = _recompute_badge(rep)
+        rep_path.write_bytes(canonical_report_bytes(rep))
+        with pytest.raises(ParityReportVerifyError, match="content keys outside the environment fields") as exc_info:
+            verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)
+        assert "['note']" in str(exc_info.value)
+
+    def test_report_verify_layer_only_difference_passes_with_its_note(self, tmp_path: Path) -> None:
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
+        rep_path, _rep = build_parity_report(
+            res_path,
+            decl_path=decl_path,
+            parity_store=store_dir,
+            catalog_dir=cat_dir,
+            pinned_store_meta={"path": str(store_dir), "layer": "other"},
+        )
+        info = verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)
+        assert info["result_verified"] is True
+        assert [d["field"] for d in info["environment_differs"]] == ["report.parity_store.layer"]
+        assert info["environment_differs"][0]["recorded"] == "other"
+        assert info["environment_note"].startswith("VERIFIED (environment differs: report.parity_store.layer ")
+
     def test_report_verify_under_moved_store_is_environment(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1595,7 +1629,7 @@ class TestRing1Findings5And6Report:
         t0, t1 = rep["badge"]["t0"], rep["badge"]["t1"]
         # A hand-edited non-numeric k is an error string, not a ValueError.
         errs = validate_badge(t0 + " · dirty runs (x)", t1, body)
-        assert any("dirty runs (k)" in e for e in errs)
+        assert any("not exactly 'dirty runs (<n>)'" in e for e in errs)
         # A duplicate token fails.
         errs = validate_badge(t0 + " · dirty runs (0) · dirty runs (0)", t1, body)
         assert any("2 'dirty runs (k)' tokens" in e for e in errs)
@@ -1603,7 +1637,18 @@ class TestRing1Findings5And6Report:
         bad_body = copy.deepcopy(body)
         bad_body["cell_counts"]["dirty_runs"] = "x"
         errs = validate_badge(t0, t1, bad_body)
-        assert any("is not an integer" in e for e in errs)
+        assert any("must be an integer (not bool)" in e for e in errs)
+        # A dirty-runs claim embedded in another segment is refused, whatever k is.
+        errs = validate_badge(t0 + " · self-reported dirty runs (3)", t1, body)
+        assert any("not exactly 'dirty runs (<n>)'" in e for e in errs)
+        errs = validate_badge(t0 + " · x dirty runs (0)", t1, body)
+        assert any("not exactly 'dirty runs (<n>)'" in e for e in errs)
+        # cell_counts.dirty_runs must be a non-bool int: True, "3" and 3.7 are refused, not coerced.
+        for bad in (True, "3", 3.7):
+            coerced = copy.deepcopy(body)
+            coerced["cell_counts"]["dirty_runs"] = bad
+            errs = validate_badge(t0, t1, coerced)
+            assert any("must be an integer (not bool)" in e for e in errs), bad
 
     def _setup_aminx_report_env(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

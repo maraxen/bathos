@@ -58,6 +58,7 @@ from bathos.parity.ledger import (
 from bathos.parity.metrics import compare_bitwise, compare_within_tolerance, get_backend_identity
 from bathos.parity.schema import (
     DATA_TIER_RANK,
+    ENVIRONMENT_BACKEND_KEYS,
     PARITY_KINDS_ORDER,
     STANDARD_VERSION,
     WEIGHTS_CHECKPOINT_STATUSES,
@@ -66,6 +67,7 @@ from bathos.parity.schema import (
     evidence_run_counts_as_dirty,
     is_sha256_hex,
     revision11_missing_fields,
+    split_store_environment,
     validate_declaration,
 )
 from bathos.parity.sealed_dump import SealedDumpError, load_sealed_dump_arrays
@@ -195,6 +197,8 @@ class GradeResult:
     environment_note: str | None = None
     #: The same differences as structured ``{field, replay, recorded}`` entries (spec §9.3.3).
     environment_differs: list[dict[str, Any]] = dc_field(default_factory=list)
+    #: On ``--verify``, the stored result parsed from the same bytes that were verified (read once).
+    stored_result: dict[str, Any] | None = None
 
 
 def _package_version() -> str:
@@ -1580,27 +1584,25 @@ def _run_git_fields(run: Any) -> dict[str, Any]:
     }
 
 
-# Environment fields of a result (spec §9.3.3, revision 11): where the grader ran and which
-# comparison library did the comparing. Everything else in a result is content.
-_ENV_STORE_KEYS = ("path", "layer")
-
-
 def _strip_environment(result: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a deep copy of ``result`` with the environment fields removed."""
+    """Return a deep copy of ``result`` with the environment fields removed.
+
+    The environment fields are the shared constants in ``schema`` (spec §3.11, revision 11), the same set
+    ``report.verify_parity_report`` pins. Any other key, in either parity_store copy, is content.
+    """
     obj: dict[str, Any] = json.loads(json.dumps(result))
     gi = obj.get("grade_inputs")
     if isinstance(gi, dict):
         backend = gi.get("comparison_backend")
         if isinstance(backend, dict):
-            backend.pop("numpy_version", None)
+            for key in ENVIRONMENT_BACKEND_KEYS:
+                backend.pop(key, None)
         store = gi.get("parity_store")
         if isinstance(store, dict):
-            for key in _ENV_STORE_KEYS:
-                store.pop(key, None)
+            gi["parity_store"] = split_store_environment(store)[1]
     top_store = obj.get("parity_store")
     if isinstance(top_store, dict):
-        for key in _ENV_STORE_KEYS:
-            top_store.pop(key, None)
+        obj["parity_store"] = split_store_environment(top_store)[1]
     return obj
 
 
@@ -1792,6 +1794,7 @@ def grade_parity_record(
                     verified=True,
                     environment_note=environment_note(diffs),
                     environment_differs=diffs,
+                    stored_result=existing_obj,
                 )
             # Content differs. The cause is content, so the error is the plain verify error; any
             # environment difference is named only as a secondary line (spec §3.11, revision 11).
@@ -1806,6 +1809,7 @@ def grade_parity_record(
             result=replayed,
             grade_run_id=None,
             verified=True,
+            stored_result=existing_obj,
         )
 
     effective_as_of = as_of or datetime.now(UTC).isoformat()
