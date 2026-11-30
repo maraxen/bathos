@@ -163,3 +163,20 @@ def test_blast_radius_text_source_falls_back_to_the_sidecar_repo(tmp_path, sampl
     assert ctx.text_of(moved) is None  # without the run context it cannot be located
     text = _MatchContext(repo).text_of(moved, run.id, run.sidecar_path)
     assert text is not None and f'run_id = "{_RUN_ID}"' in text
+
+
+def test_relocated_external_worktree_lock_found_via_sidecar_repo(tmp_path, sample_run):
+    """A relocated plain-path lock from a removed external worktree resolves via sidecar_path's repo."""
+    from bathos.lock_ref import locate_lock_bytes
+
+    run, repo = _locked_run(tmp_path, sample_run, lock_location="tree")
+    lock = Path(run.manifest_path)
+    rel = lock.resolve().relative_to(repo.resolve()).as_posix()
+    expected = lock.read_bytes()
+    write_lock_ref(repo, run.git_hash, run.id, rel, expected)
+    lock.unlink()
+
+    ext_manifest = str(tmp_path / "removed-wt" / rel)
+    lookup = locate_lock_bytes(ext_manifest, run.id, str(repo / "scripts" / "x.bth.toml"))
+    assert lookup.reason == "ok"
+    assert lookup.data == expected

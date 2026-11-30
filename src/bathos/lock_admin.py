@@ -22,6 +22,7 @@ from cisternal.provenance.capture import clean_git_env
 from bathos.errors import BathosErrorCode
 from bathos.git_pin import MANIFEST_RELPATH, ensure_bookkeeping_ignored
 from bathos.lock_ref import LOCK_REF_PREFIX, LockRefError, lock_ref_name, write_lock_ref
+from bathos.walk import PRUNE_DIRS
 
 _GIT_TIMEOUT = 120.0
 LOCK_REFSPEC = f"{LOCK_REF_PREFIX}/*:{LOCK_REF_PREFIX}/*"
@@ -207,34 +208,52 @@ def lock_relocate(project_root: Path, catalog_dir: Path | None = None, apply: bo
     """Classify in-tree locks and, on apply, make sure each has ``refs/bathos/locks/<run_id>`` holding that blob.
 
     * **Tracked** locks are ``keep (committed evidence)``: never deletion candidates (praxia G19 reads them).
-    * **Untracked** locks whose sha256 equals a catalog run's ``manifest_sha256`` are ``safe to delete``.
+    * **Untracked** (including gitignored) locks whose sha256 equals a catalog run's ``manifest_sha256`` are
+      ``safe to delete``.
     * Any other untracked lock is ``unmatched`` and is left alone.
 
     Never deletes anything. An existing ref holding a different blob is reported as ``ref_conflict`` and not
     replaced.
     """
     root = repo_toplevel(project_root)
+    resolved_root = root.resolve()
     tracked = {
         n
         for n in _git(root, "ls-files", "-z", "--", f"*{_LOCK_SUFFIX}").stdout.decode().split("\0")
         if n
     }
+    # Omit `--exclude-standard` so gitignored lock files (e.g. inside worktrees about to be
+    # removed) are still relocated into refs/bathos/locks/.
     untracked = {
         n
-        for n in _git(
-            root, "ls-files", "-z", "--others", "--exclude-standard", "--", f"*{_LOCK_SUFFIX}"
-        )
+        for n in _git(root, "ls-files", "-z", "--others", "--", f"*{_LOCK_SUFFIX}")
         .stdout.decode()
         .split("\0")
         if n
     }
     entries: list[dict] = []
     for relpath in sorted(tracked | untracked):
+        rel_p = Path(relpath)
+        if PRUNE_DIRS.intersection(rel_p.parts):
+            continue
         is_tracked = relpath in tracked
         entry: dict = {"relpath": relpath, "tracked": is_tracked, "run_id": _run_id_of(relpath)}
-        path = root / relpath
+        if rel_p.is_absolute() or ".." in rel_p.parts:
+            entry.update(action="unsafe_path", ref="skipped")
+            entries.append(entry)
+            continue
+        path = root / rel_p
+        if path.is_symlink():
+            entry.update(action="unsafe_path", ref="skipped")
+            entries.append(entry)
+            continue
         try:
-            body = path.read_bytes()
+            resolved_path = path.resolve()
+            if not resolved_path.is_relative_to(resolved_root):
+                entry.update(action="unsafe_path", ref="skipped")
+                entries.append(entry)
+                continue
+            body = resolved_path.read_bytes()
         except OSError:
             entry.update(action="unreadable", ref="skipped")
             entries.append(entry)

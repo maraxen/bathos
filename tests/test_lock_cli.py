@@ -28,7 +28,8 @@ from bathos.lock_admin import (
     lock_relocate,
     lock_untrack,
 )
-from bathos.lock_ref import read_lock_bytes
+from bathos.lock_ref import locate_lock_bytes, read_lock_bytes
+from bathos.prereg import verify_run_manifest
 from bathos.runner import _write_manifest
 from bathos.schema import Run
 from tests._cyclopts_runner import CyclopticRunner
@@ -199,6 +200,71 @@ def test_relocate_is_idempotent(repo, sample_run, tmp_path):
     tip = _git(repo, "rev-parse", f"refs/bathos/locks/{_RUN_ID}")
     lock_relocate(repo, cat, apply=True)
     assert _git(repo, "rev-parse", f"refs/bathos/locks/{_RUN_ID}") == tip
+
+
+def test_relocate_includes_gitignored_lock_in_worktree_and_survives_removal(
+    repo, sample_run, tmp_path
+):
+    """Debt #3376: gitignored *.bth.lock.toml in a worktree is relocated and stays readable after removal."""
+    (repo / ".gitignore").write_text("*.bth.lock.toml\n.claude/\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-qm", "ignore lock files and .claude")
+
+    wt = repo / ".claude" / "worktrees" / "wt-del"
+    _git(repo, "worktree", "add", "-q", "-b", "wt-del", str(wt))
+    run = _lock(sample_run, wt, tmp_path, location="tree", run_id=_RUN_ID)
+    lock_file = Path(run.manifest_path)
+    assert lock_file.is_file()
+    original_bytes = lock_file.read_bytes()
+    cat = _catalog_with(run, tmp_path)
+
+    dry = lock_relocate(wt, cat)
+    assert len(dry["locks"]) == 1
+    assert dry["locks"][0]["ref"] == "would create"
+    assert dry["safe_to_delete"] == []
+
+    applied = lock_relocate(wt, cat, apply=True)
+    assert applied["locks"][0]["ref"] == "created"
+    assert applied["safe_to_delete"] == [_relpath()]
+
+    # Remove the worktree entirely and verify locate_lock_bytes + verify_run_manifest still succeed.
+    _git(repo, "worktree", "remove", "--force", str(wt))
+    assert not wt.exists()
+
+    lookup = locate_lock_bytes(run.manifest_path, run.id, run.sidecar_path or "")
+    assert lookup.reason == "ok"
+    assert lookup.data == original_bytes
+    assert verify_run_manifest(run) is True
+
+
+def test_relocate_gitignored_unmatched_sha_is_not_safe_to_delete(repo, sample_run, tmp_path):
+    """Negative control: a gitignored lock whose sha256 mismatches catalog manifest_sha256 is not safe."""
+    (repo / ".gitignore").write_text("*.bth.lock.toml\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-qm", "ignore lock files")
+
+    run = _lock(sample_run, repo, tmp_path, location="tree", run_id=_RUN_ID)
+    bad_cat = _catalog_with(dataclasses.replace(run, manifest_sha256="0" * 64), tmp_path)
+
+    result = lock_relocate(repo, bad_cat, apply=True)
+    assert len(result["locks"]) == 1
+    assert result["locks"][0]["action"] == "unmatched"
+    assert result["safe_to_delete"] == []
+
+
+def test_relocate_rejects_symlink_and_path_traversal(repo, tmp_path):
+    """Negative control: symlinked lock paths cannot exfiltrate files outside the repo."""
+    secret = tmp_path / "outside_secret.txt"
+    secret.write_text("secret-data\n")
+    link = repo / "scripts" / f"evil.bth.{_RUN_ID}.bth.lock.toml"
+    link.symlink_to(secret)
+
+    result = lock_relocate(repo, None, apply=True)
+    by_path = {e["relpath"]: e for e in result["locks"]}
+    entry = by_path[f"scripts/evil.bth.{_RUN_ID}.bth.lock.toml"]
+    assert entry["action"] == "unsafe_path"
+    assert entry["ref"] == "skipped"
+    assert _git(repo, "for-each-ref", "refs/bathos/locks") == ""
 
 
 # -- untrack -------------------------------------------------------------------------------------
