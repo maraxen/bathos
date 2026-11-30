@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -71,6 +72,7 @@ from bathos.sidecar import (
     is_in_enforced_dir,
     label_names_nonresidual_outcome,
     missing_breakdown_columns,
+    missing_result_schema_fields,
     parse_sidecar,
     resolve_epistemic_class,
     single_row_projection,
@@ -88,11 +90,8 @@ run_outcome_var: ContextVar[tuple[str, str] | None] = ContextVar(
 )
 
 
-def _campaign_is_claim_bound(catalog_dir: Path, campaign_id: str) -> bool:
-    """Is the campaign claim-bound (`claim_path IS NOT NULL`)? A READ failure (unreadable catalog,
-    unknown campaign) answers False and is reported loudly (log, stderr and the advisory
-    channel): the gate then stays advisory, per spec D3, rather than refusing on a catalog it
-    could not read. Anything else is a bug and propagates."""
+def _lookup_campaign(catalog_dir: Path, campaign_id: str):
+    """Best-effort read-only campaign lookup returning ``(campaign, error)``."""
     import duckdb
 
     from bathos.campaigns import CampaignError, connect_catalog_db, get_campaign
@@ -101,19 +100,37 @@ def _campaign_is_claim_bound(catalog_dir: Path, campaign_id: str) -> bool:
     try:
         # The flag-aware connection: the folded index after cut-over, else `bathos.db`.
         db = connect_catalog_db(catalog_dir, read_only=True)
-        campaign = get_campaign(db, campaign_id, catalog_dir=catalog_dir)
-        return bool(campaign and campaign.claim_path)
+        return get_campaign(db, campaign_id, catalog_dir=catalog_dir), None
     except (duckdb.Error, OSError, CampaignError) as e:
+        return None, e
+    finally:
+        if db is not None:
+            db.close()
+
+
+def _campaign_is_claim_bound(catalog_dir: Path, campaign_id: str) -> bool:
+    """Is the campaign claim-bound (`claim_path IS NOT NULL`)? A READ failure (unreadable catalog,
+    unknown campaign) answers False and is reported loudly (log, stderr and the advisory
+    channel): the gate then stays advisory, per spec D3, rather than refusing on a catalog it
+    could not read. Anything else is a bug and propagates."""
+    campaign, err = _lookup_campaign(catalog_dir, campaign_id)
+    if err is not None:
         message = (
-            f"could not read the claim binding of campaign {campaign_id[:8]} ({e}); the "
+            f"could not read the claim binding of campaign {campaign_id[:8]} ({err}); the "
             "breakdown gate for a claim-bound campaign is NOT applied to this run"
         )
         logger.warning(message)
         _advise("claim_binding_unreadable", message, campaign_id=campaign_id)
         return False
-    finally:
-        if db is not None:
-            db.close()
+    return bool(campaign and campaign.claim_path)
+
+
+def _campaign_is_confirmatory(catalog_dir: Path, campaign_id: str) -> bool:
+    """Return True when ``campaign_id`` is a confirmatory (``mode == 'confirmation'``) campaign."""
+    campaign, err = _lookup_campaign(catalog_dir, campaign_id)
+    if err is not None:
+        return False
+    return bool(campaign and campaign.mode == "confirmation")
 
 
 def _advise(code: str, message: str, **fields: object) -> None:
@@ -496,6 +513,7 @@ _INTERNAL_METADATA_KEYS = frozenset(
         "outcome_values",
         "run_label",
         "metadata",
+        "warnings",
     }
 )
 
@@ -1211,6 +1229,192 @@ def _portable_sidecar_path(path: Path, cwd: Path) -> str:
     return str(path)
 
 
+_REAL_INPUT_EXACT_FLAGS: frozenset[str] = frozenset(
+    {
+        "--real",
+        "--real-dir",
+        "--real_dir",
+        "--real-data",
+        "--real_data",
+        "--real-data-dir",
+        "--real_data_dir",
+        "--real-path",
+        "--real_path",
+        "--real-inputs",
+        "--real_inputs",
+        "--real-input",
+        "--real_input",
+        "--input",
+        "--inputs",
+        "--input-dir",
+        "--input_dir",
+        "--input-path",
+        "--input_path",
+        "--input-file",
+        "--input_file",
+        "--data-dir",
+        "--data_dir",
+        "--data-path",
+        "--data_path",
+        "--dataset",
+        "--dataset-dir",
+        "--dataset_dir",
+    }
+)
+_REAL_INPUT_PREFIXES: tuple[str, ...] = (
+    "--real-",
+    "--real_",
+    "--input-",
+    "--input_",
+    "--data-",
+    "--data_",
+    "--dataset-",
+    "--dataset_",
+)
+
+
+def _detect_synthetic_and_real_input_flags(argv: list[str]) -> tuple[bool, list[str]]:
+    """Detect ``--synthetic`` and real input-path CLI flags in ``argv`` (#6872)."""
+    tokens = argv[1:] if len(argv) > 1 else []
+    has_synthetic = False
+    real_flags: list[str] = []
+    for tok in tokens:
+        if tok == "--synthetic":
+            has_synthetic = True
+            continue
+        if tok.startswith("--synthetic="):
+            val = tok.split("=", 1)[1].strip().lower()
+            if val in ("1", "true", "yes", "on"):
+                has_synthetic = True
+            continue
+        flag_name = tok.split("=", 1)[0] if "=" in tok else tok
+        if not flag_name.startswith("--"):
+            continue
+        if flag_name in _REAL_INPUT_EXACT_FLAGS or flag_name.startswith(_REAL_INPUT_PREFIXES):
+            if "=" in tok and not tok.split("=", 1)[1].strip():
+                continue
+            if flag_name not in real_flags:
+                real_flags.append(flag_name)
+    return has_synthetic, real_flags
+
+
+def _check_synthetic_cli_guard(sidecar: Sidecar | None, argv: list[str]) -> None:
+    """Fail closed if ``synthetic = 'bool'`` is declared and ``--synthetic`` is passed with real
+    input-path flags (#6872).
+    """
+    if sidecar is None or sidecar.result_schema.get("synthetic") != "bool":
+        return
+    has_synthetic, real_flags = _detect_synthetic_and_real_input_flags(argv)
+    if has_synthetic and real_flags:
+        from bathos.errors import SyntheticGuardError
+
+        raise SyntheticGuardError(
+            f"--synthetic cannot be passed alongside real input-path flag(s) "
+            f"({', '.join(real_flags)}) when [result_schema] declares synthetic = 'bool'."
+        )
+
+
+def _stream_redirect_targets(stream: object, fd_num: int) -> list[str]:
+    """Return file paths that ``stream`` or OS file descriptor ``fd_num`` is redirected to, if any."""
+    targets: list[str] = []
+    fds: list[int] = [fd_num]
+    try:
+        fileno_fn = getattr(stream, "fileno", None)
+        if callable(fileno_fn):
+            stream_fd = fileno_fn()
+            if isinstance(stream_fd, int) and stream_fd >= 0 and stream_fd not in fds:
+                fds.append(stream_fd)
+    except Exception:
+        pass
+    for fd in fds:
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        proc_fd = Path(f"/proc/self/fd/{fd}")
+        try:
+            if proc_fd.is_symlink():
+                link_target = os.readlink(proc_fd)
+                if link_target.endswith(" (deleted)"):
+                    link_target = link_target[: -len(" (deleted)")]
+                if link_target and link_target not in targets:
+                    targets.append(link_target)
+        except OSError:
+            pass
+    name = getattr(stream, "name", None)
+    if (
+        isinstance(name, str)
+        and name
+        and not (name.startswith("<") and name.endswith(">"))
+        and name not in targets
+    ):
+        targets.append(name)
+    return targets
+
+
+def _check_outputs_write_isolation(
+    *,
+    declared_roots: list[str],
+    fs_root: Path,
+    cwd: Path,
+    argv: list[str],
+    catalog_dir: Path,
+    lock_dir: Path | None,
+) -> None:
+    """Refuse fail-closed if redirected stdout/stderr or runner-managed log paths resolve inside
+    a declared ``[outputs]`` root (#6870).
+    """
+    from bathos.errors import OutputWriteIsolationError
+    from bathos.output_tiers.reference import extract_log_flag_paths, path_in_declared_roots
+
+    if not declared_roots:
+        return
+
+    candidates: list[tuple[str, Path]] = []
+    for stream_name, stream_obj, fd_num in (
+        ("redirected stdout", sys.stdout, 1),
+        ("redirected stderr", sys.stderr, 2),
+    ):
+        for target in _stream_redirect_targets(stream_obj, fd_num):
+            p = Path(target)
+            candidates.append((stream_name, p if p.is_absolute() else (cwd / p)))
+
+    for flag, val in extract_log_flag_paths(argv[1:] if len(argv) > 1 else ()):
+        p = Path(val)
+        candidates.append((f"CLI flag {flag}", p if p.is_absolute() else (cwd / p)))
+
+    candidates.append(("catalog_dir", catalog_dir))
+    candidates.append(("runner temp dir", Path(tempfile.gettempdir())))
+    candidates.append(("project run log (.bth/log)", fs_root / ".bth" / "log"))
+    if lock_dir is not None:
+        candidates.append(("lock_dir", lock_dir))
+
+    for env_key in (
+        "BTH_RESULTS_PATH",
+        "BTH_PROGRESS_PATH",
+        "BTH_TELEMETRY_DIR",
+        "BTH_SHADOW_LOG_DIR",
+        "BTH_LOG_DIR",
+        "SLURM_JOB_STDOUT",
+        "SLURM_JOB_STDERR",
+    ):
+        env_val = (os.environ.get(env_key) or "").strip()
+        if env_val:
+            p = Path(env_val)
+            candidates.append((f"${env_key}", p if p.is_absolute() else (cwd / p)))
+
+    for source_label, cand_path in candidates:
+        matched_root = path_in_declared_roots(cand_path, declared_roots, fs_root)
+        if matched_root is not None:
+            raise OutputWriteIsolationError(
+                f"{source_label} ({cand_path}) resolves inside declared [outputs] root "
+                f"{matched_root!r}; redirect logs and runner-managed paths outside [outputs] roots "
+                "to preserve write isolation."
+            )
+
+
 def _is_remote_launch_context(cwd: Path) -> bool:
     """True when running under a remote launch context requiring runtime output binding."""
     if os.environ.get("BTH_REMOTE_LAUNCH") == "1" or os.environ.get("BTH_REQUIRE_OUTPUTS") == "1":
@@ -1504,11 +1708,48 @@ def _run_script_impl(
     # Spec 261026 D2: a worst-case aggregate that gates a verdict with no [breakdown] is said
     # out loud before the run, in every directory (the prereg gate that logs sidecar warnings
     # only runs for enforced ones, and its warnings never reach a terminal).
+    is_confirmatory_campaign = bool(
+        resolved_campaign_id and _campaign_is_confirmatory(catalog_dir, resolved_campaign_id)
+    )
     if sidecar is not None:
-        for uncovered in uncovered_aggregates(sidecar):
+        sidecar_cls = (
+            None if no_sidecar else _resolve_run_epistemic_class(sidecar, script_path, catalog_dir)
+        )
+        uncovered_list = uncovered_aggregates(sidecar)
+        for uncovered in uncovered_list:
             message = uncovered_aggregate_message(uncovered)
             event("run.aggregate_uncovered", column=uncovered.column, sources=uncovered.sources)
             _advise("aggregate_uncovered", message, column=uncovered.column)
+        # #6872 (rule STAT-005): enforce fail-closed before compute at confirmatory gate-readiness
+        # time (attached to a confirmation campaign), while standalone non-campaign runs warn only.
+        confirmatory_uncovered = [
+            u
+            for u in uncovered_list
+            if is_confirmatory_campaign
+            and sidecar_cls == "confirmatory"
+            and any(src.startswith("outcomes.") for src in u.sources)
+        ]
+        if confirmatory_uncovered and not no_sidecar:
+            errors = [
+                f"[breakdown.aggregates.{u.column}] {uncovered_aggregate_message(u)}"
+                for u in confirmatory_uncovered
+            ]
+            payload_dict = dataclasses.asdict(
+                _gate_failure_payload(
+                    error_code=GateErrorCode.SIDECAR_INVALID,
+                    phase="pre_execution",
+                    errors=errors,
+                    agent_mode="collaborative",
+                    taxonomy_label="aggregate_uncovered",
+                )
+            )
+            event(
+                "prereg.gate_deny",
+                reason="aggregate_uncovered",
+                columns=[u.column for u in confirmatory_uncovered],
+            )
+            print(json.dumps(payload_dict), file=sys.stderr)
+            return 1
         # Spec 261026 D3: `bth run --campaign` into a claim-bound campaign refuses before compute
         # is spent. No result exists yet, so only the aggregate half of the gate applies here
         # (the summary-column half runs at add, register and conclude). The campaign connection
@@ -1645,6 +1886,7 @@ def _run_script_impl(
             catalog_dir=catalog_dir,
             git_hash=git.hash,
             allow_stale=allow_stale,
+            enforce_stat005=is_confirmatory_campaign,
         )
         if not gate_result.ok:
             # Serialize error payload to dict for JSON output
@@ -1776,6 +2018,52 @@ def _run_script_impl(
             "Remote launch requires declared outputs ([outputs] roots in sidecar, --output-paths, "
             "or BTH_OUTPUT_DIR); pass --bth-allow-unbound-outputs to override."
         )
+
+    if declared_sidecar_roots:
+        from bathos.errors import OutputWriteIsolationError
+        from bathos.workspace import resolve_workspace
+
+        try:
+            _check_outputs_write_isolation(
+                declared_roots=declared_sidecar_roots,
+                fs_root=resolve_workspace(cwd).fs_root,
+                cwd=cwd,
+                argv=argv,
+                catalog_dir=catalog_dir,
+                lock_dir=lock_settings.lock_dir,
+            )
+        except OutputWriteIsolationError as e:
+            event(
+                "run.error",
+                phase="write_isolation",
+                exc_type=type(e).__name__,
+                exc_msg=str(e),
+            )
+            print(f"Error: output_write_isolation: {e}", file=sys.stderr)
+            collected = run_advisories_var.get(None)
+            if collected is not None:
+                collected.append({"code": "output_write_isolation", "message": str(e)})
+            return 1
+
+    # #6872: fail closed before launch if --synthetic is paired with real input-path CLI flags.
+    try:
+        _check_synthetic_cli_guard(sidecar, argv)
+    except Exception as e:
+        from bathos.errors import SyntheticGuardError
+
+        if not isinstance(e, SyntheticGuardError):
+            raise
+        event(
+            "run.error",
+            phase="synthetic_guard",
+            exc_type=type(e).__name__,
+            exc_msg=str(e),
+        )
+        print(f"Error: synthetic_guard_violated: {e}", file=sys.stderr)
+        collected = run_advisories_var.get(None)
+        if collected is not None:
+            collected.append({"code": "synthetic_guard_violated", "message": str(e)})
+        return 1
 
     # Probe only once the gates have let the run through: a refused run must not first spend
     # up to PROBE_TIMEOUT_S (or a `uv run` sync) describing an environment it will never use.
@@ -2377,6 +2665,30 @@ def _run_script_impl(
     result_emission = _read_result_emission(results_temp_path, script_path, output_paths, cwd=cwd)
     metadata = result_emission.content
 
+    # #3619: record a structured missing_field warning when an emitted payload omits one or more
+    # declared [result_schema] columns (bound as NULL during outcome evaluation).
+    if sidecar is not None and sidecar.result_schema and result_emission.source != "none":
+        parsed_for_missing = _parse_result_dict(metadata)
+        if parsed_for_missing:
+            missing_fields = missing_result_schema_fields(
+                sidecar.result_schema,
+                parsed_for_missing,
+                exclude=breakdown_summary_columns(sidecar),
+            )
+            if missing_fields:
+                mf_msg = (
+                    "Result payload omitted declared [result_schema] field(s) "
+                    f"(bound as NULL during outcome evaluation): {', '.join(missing_fields)}"
+                )
+                event("run.missing_field", run_uuid=run.id, fields=missing_fields)
+                _advise("missing_field", mf_msg, fields=missing_fields)
+                metadata = _with_metadata_key(
+                    metadata,
+                    "warnings",
+                    {"code": "missing_field", "fields": missing_fields, "message": mf_msg},
+                    append=True,
+                )
+
     outcome = ""
     outcome_error_reason = ""
     # Initialised before the exit guard so the non-zero exit path can set it for exploratory and
@@ -2554,6 +2866,38 @@ def _run_script_impl(
                     f"summary columns: {', '.join(missing)}",
                     columns=missing,
                 )
+
+    # #6872 post-run synthetic guard: fail closed if synthetic=True was emitted while real
+    # input-path CLI flags were passed to the script.
+    if sidecar is not None and sidecar.result_schema.get("synthetic") == "bool":
+        _, real_flags_post = _detect_synthetic_and_real_input_flags(argv)
+        if real_flags_post and _parse_result_dict(metadata).get("synthetic") is True:
+            synth_msg = (
+                f"Result emitted synthetic=True while real input-path flag(s) "
+                f"({', '.join(real_flags_post)}) were passed to the script."
+            )
+            event(
+                "run.error",
+                phase="synthetic_guard",
+                exc_type="SyntheticGuardError",
+                exc_msg=synth_msg,
+                flags=real_flags_post,
+            )
+            print(f"Error: synthetic_guard_violated: {synth_msg}", file=sys.stderr)
+            collected = run_advisories_var.get(None)
+            if collected is not None:
+                collected.append(
+                    {
+                        "code": "synthetic_guard_violated",
+                        "message": synth_msg,
+                        "flags": real_flags_post,
+                    }
+                )
+            outcome = "error"
+            outcome_error_reason = f"synthetic_guard_violated: {synth_msg}"
+            status = "failed"
+            if exit_code == 0:
+                exit_code = 1
 
     # Populate outcome_is_residual flag
     outcome_is_residual = False
@@ -2752,11 +3096,15 @@ def _run_script_impl(
         from bathos.workspace import resolve_workspace
 
         declared_roots = list(sidecar.outputs.roots) if sidecar and sidecar.outputs else []
+        declared_include = list(sidecar.outputs.include) if sidecar and sidecar.outputs else []
+        declared_exclude = list(sidecar.outputs.exclude) if sidecar and sidecar.outputs else []
         outputs_payload = run_end_payload(
             output_paths,
             declared_roots,
             fs_root=resolve_workspace(cwd).fs_root,
             cwd=cwd,
+            include=declared_include,
+            exclude=declared_exclude,
         )
         if outputs_payload.get("refused"):
             event(

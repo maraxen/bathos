@@ -17,6 +17,7 @@ Four things live here, and nothing else imports them from anywhere less basic th
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -135,17 +136,163 @@ def _check_plain_path(fs_root: Path, candidate: Path, relpath: str) -> None:
         )
 
 
-def expand_roots(roots: Iterable[str], fs_root: Path) -> tuple[list[ExpandedOutput], list[str]]:
+def matches_output_glob(relpath: str, pattern: str, *, roots: Iterable[str] = ()) -> bool:
+    """Return True if ``relpath`` (POSIX, relative to worktree root) matches ``pattern``.
+
+    - Full-path match via ``PurePosixPath.full_match`` (supports ``**``).
+    - Basename match via ``fnmatchcase`` when ``pattern`` contains no ``/`` (e.g. ``*.json``).
+    - Root-relative match: when ``relpath`` lies under a declared root ``r``, also match
+      ``pattern`` against the subpath relative to ``r`` (e.g. ``logs/**`` inside ``outputs/exp1``).
+    """
+    norm_rel = PurePosixPath(relpath).as_posix()
+    pp = PurePosixPath(norm_rel)
+    if pp.full_match(pattern):
+        return True
+    if "/" not in pattern and fnmatch.fnmatchcase(pp.name, pattern):
+        return True
+    for r in roots:
+        norm_r = PurePosixPath(r).as_posix().rstrip("/")
+        prefix = norm_r + "/"
+        if norm_rel.startswith(prefix):
+            sub = norm_rel[len(prefix) :]
+            if PurePosixPath(sub).full_match(pattern):
+                return True
+    return False
+
+
+def filter_output_relpath(
+    relpath: str,
+    *,
+    include: Iterable[str] = (),
+    exclude: Iterable[str] = (),
+    roots: Iterable[str] = (),
+) -> bool:
+    """Return True iff ``relpath`` should be hashed under ``include`` / ``exclude`` rules.
+
+    ``exclude`` overrides ``include``. When ``include`` is non-empty, only paths matching at
+    least one ``include`` glob and no ``exclude`` glob pass.
+    """
+    roots_tuple = tuple(roots)
+    inc = tuple(include)
+    exc = tuple(exclude)
+    if any(matches_output_glob(relpath, pat, roots=roots_tuple) for pat in exc):
+        return False
+    if inc:
+        return any(matches_output_glob(relpath, pat, roots=roots_tuple) for pat in inc)
+    return True
+
+
+def relpath_under_any_root(relpath: str, roots: Iterable[str]) -> bool:
+    """Return True if ``relpath`` equals or lies beneath any declared root in ``roots``."""
+    norm_rel = PurePosixPath(relpath).as_posix()
+    for r in roots:
+        norm_r = PurePosixPath(r).as_posix().rstrip("/")
+        if norm_rel == norm_r or norm_rel.startswith(norm_r + "/"):
+            return True
+    return False
+
+
+LOG_PATH_FLAGS: frozenset[str] = frozenset(
+    {
+        "--stdout",
+        "--stderr",
+        "--log",
+        "--log-file",
+        "--log_file",
+        "--log-path",
+        "--log_path",
+        "--log-dir",
+        "--log_dir",
+        "--logfile",
+        "--output-log",
+        "--output_log",
+        "--slurm-output",
+        "--slurm_output",
+        "--slurm-error",
+        "--slurm_error",
+    }
+)
+
+
+def extract_log_flag_paths(argv: Iterable[str]) -> list[tuple[str, str]]:
+    """Return ``(flag, value)`` pairs for log/redirect CLI flags in ``argv``."""
+    tokens = list(argv)
+    found: list[tuple[str, str]] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in LOG_PATH_FLAGS and i + 1 < len(tokens):
+            found.append((tok, tokens[i + 1]))
+            i += 2
+            continue
+        matched = False
+        for flag in LOG_PATH_FLAGS:
+            if tok.startswith(flag + "="):
+                val = tok[len(flag) + 1 :]
+                if val:
+                    found.append((flag, val))
+                matched = True
+                break
+        if matched:
+            i += 1
+            continue
+        i += 1
+    return found
+
+
+def path_in_declared_roots(
+    candidate: str | os.PathLike[str], roots: Iterable[str], fs_root: Path
+) -> str | None:
+    """Return the matching declared ``[outputs] root`` if ``candidate`` resolves inside or equals
+    one under ``fs_root``, else ``None``.
+
+    Checks both lexical (``os.path.normpath``) and symlink-resolved (``os.path.realpath``) forms
+    so non-existent targets and symlinked directories inside/outside ``fs_root`` are both caught.
+    """
+    roots_list = [r for r in roots if r]
+    if not roots_list:
+        return None
+    raw = Path(candidate)
+    abs_cand = raw if raw.is_absolute() else (fs_root / raw)
+    cand_norm = Path(os.path.normpath(abs_cand))
+    cand_real = Path(os.path.realpath(abs_cand))
+    fs_norm = Path(os.path.normpath(fs_root))
+    fs_real = Path(os.path.realpath(fs_root))
+
+    for root in roots_list:
+        if check_root_syntax(root) is not None:
+            continue
+        root_norm = Path(os.path.normpath(fs_norm / root))
+        root_real = Path(os.path.realpath(fs_real / root))
+        if cand_norm.is_relative_to(root_norm) or cand_real.is_relative_to(root_real):
+            return root
+    return None
+
+
+def expand_roots(
+    roots: Iterable[str],
+    fs_root: Path,
+    *,
+    include: Iterable[str] = (),
+    exclude: Iterable[str] = (),
+) -> tuple[list[ExpandedOutput], list[str]]:
     """Expand declared roots (files or directories, relative POSIX paths) to regular files.
 
     Returns ``(files, missing_roots)``. ``files`` is sorted by relpath and de-duplicated across overlapping roots;
     ``missing_roots`` are declared roots that do not exist (not a refusal: the script may legitimately not have
     written them, and the record will say so). Raises :class:`OutputTierError` for the first symlink, FIFO,
     socket, device, or path that is not plainly under ``fs_root``.
+
+    When ``include`` or ``exclude`` globs are provided, matched relative paths are filtered
+    deterministically (``exclude`` overrides ``include``; non-empty ``include`` requires matching
+    at least one ``include`` glob and no ``exclude`` glob).
     """
+    roots_list = list(roots)
+    inc = tuple(include)
+    exc = tuple(exclude)
     found: dict[str, ExpandedOutput] = {}
     missing: list[str] = []
-    for root in roots:
+    for root in roots_list:
         problem = check_root_syntax(root)
         if problem:
             raise OutputTierError("invalid_param", f"output root {root!r} {problem}")
@@ -160,7 +307,8 @@ def expand_roots(roots: Iterable[str], fs_root: Path) -> tuple[list[ExpandedOutp
             raise OutputTierError(SYMLINK_IN_OUTPUTS, rel_top)
         _check_plain_path(fs_root, top, rel_top)
         if stat.S_ISREG(top_stat.st_mode):
-            found.setdefault(rel_top, ExpandedOutput(top, rel_top))
+            if filter_output_relpath(rel_top, include=inc, exclude=exc, roots=roots_list):
+                found.setdefault(rel_top, ExpandedOutput(top, rel_top))
             continue
         if not stat.S_ISDIR(top_stat.st_mode):
             raise OutputTierError(_refuse_kind(top_stat.st_mode), rel_top)
@@ -173,7 +321,8 @@ def expand_roots(roots: Iterable[str], fs_root: Path) -> tuple[list[ExpandedOutp
                     continue  # walked into by os.walk; not itself an output
                 if not stat.S_ISREG(mode):
                     raise OutputTierError(_refuse_kind(mode), rel)
-                found.setdefault(rel, ExpandedOutput(full, rel))
+                if filter_output_relpath(rel, include=inc, exclude=exc, roots=roots_list):
+                    found.setdefault(rel, ExpandedOutput(full, rel))
     return [found[k] for k in sorted(found)], missing
 
 
@@ -213,6 +362,8 @@ def run_end_payload(
     *,
     fs_root: Path,
     cwd: Path,
+    include: Iterable[str] = (),
+    exclude: Iterable[str] = (),
 ) -> dict[str, Any]:
     """The ``data`` of the run-end ``run.outputs_hashed`` event (spec 3.1).
 
@@ -225,8 +376,12 @@ def run_end_payload(
     and NO entries, so the run has no reference set (the tombstone of spec 3.3).
     """
     roots = list(roots)
+    inc = tuple(include)
+    exc = tuple(exclude)
     try:
-        expanded, missing_roots = expand_roots(roots, fs_root) if roots else ([], [])
+        expanded, missing_roots = (
+            expand_roots(roots, fs_root, include=inc, exclude=exc) if roots else ([], [])
+        )
     except OutputTierError as e:
         return {
             "phase": PHASE_RUN_END,
@@ -240,6 +395,12 @@ def run_end_payload(
     for p in output_paths:
         rel = normalize_relpath(p, fs_root, base=cwd)
         if rel is not None:
+            if (
+                (inc or exc)
+                and (not roots or relpath_under_any_root(rel, roots))
+                and not filter_output_relpath(rel, include=inc, exclude=exc, roots=roots)
+            ):
+                continue
             if rel in seen:
                 continue
             seen.add(rel)

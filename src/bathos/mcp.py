@@ -2641,7 +2641,7 @@ def check_tool(
                 output_status.append(
                     {"run_id": r.run_id, "path": out_result.path, "status": out_result.status}
                 )
-            for drift in check_output_sha_drift(run):
+            for drift in check_output_sha_drift(run, worktree_root=proj_root, catalog_dir=cat_dir):
                 if drift.status == "UNRECORDED":
                     continue
                 if drift.status != "OK":
@@ -6349,6 +6349,7 @@ def validate_sidecar_tool(
     path: str,
     campaign_id: str | None = None,
     result: str | None = None,
+    gate_ready: bool = False,
 ) -> dict:
     """Validate a sidecar TOML file for structural integrity.
 
@@ -6358,6 +6359,8 @@ def validate_sidecar_tool(
             claim_discriminates/claim_isolates against the campaign's registered claim (#3719).
         result: Optional path to an emitted result JSON file (or inline JSON object string)
             to validate against `[result_schema]` and `[outcomes]` conditions (#3327).
+        gate_ready: Enforce gate-readiness checks such as STAT-005 (uncovered worst-case
+            aggregates on confirmatory sidecars fail closed instead of warning).
 
     Returns:
         {'validation_ok': True} on success or {'validation_ok': False, 'errors': [...],
@@ -6437,6 +6440,7 @@ def validate_sidecar_tool(
         stem_has_prior_runs=stem_has_runs,
         result=parsed_result,
         catalog_dir=cat_dir if needs_catalog else None,
+        enforce_stat005=gate_ready,
     )
 
     if validation.errors:
@@ -6461,6 +6465,7 @@ async def validate_sidecar(
     path: str,
     campaign_id: str | None = None,
     result: str | None = None,
+    gate_ready: bool = False,
 ) -> dict:
     """Validate a sidecar TOML file for structural integrity.
 
@@ -6470,11 +6475,15 @@ async def validate_sidecar(
             claim_discriminates/claim_isolates against the campaign's registered claim (#3719).
         result: Optional path to an emitted result JSON file (or inline JSON object string)
             to validate against `[result_schema]` and `[outcomes]` conditions (#3327).
+        gate_ready: Enforce gate-readiness checks such as STAT-005 (uncovered worst-case
+            aggregates on confirmatory sidecars fail closed instead of warning).
 
     Returns:
         {'validation_ok': True} on success or {'validation_ok': False, 'errors': [...]} on failure.
     """
-    out = validate_sidecar_tool(path=path, campaign_id=campaign_id, result=result)
+    out = validate_sidecar_tool(
+        path=path, campaign_id=campaign_id, result=result, gate_ready=gate_ready
+    )
     # validate_sidecar_tool injects an "error" key for CLI rendering purposes
     # (render_or_exit's uniform contract) -- strip it here so this MCP tool's
     # envelope is byte-identical to its pre-extraction shape: traced_tool

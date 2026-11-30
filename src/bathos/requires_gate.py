@@ -249,6 +249,19 @@ def _enforcement_active(sidecar_path: Path, today: date) -> bool:
     return cutoff is not None and today >= cutoff
 
 
+_STAT005_HINT = (
+    'Declare [breakdown.aggregates.<column>] or [breakdown] waive = "reason" (rule STAT-005)'
+)
+
+
+def _stat005_errors(sidecar: Sidecar) -> list[str]:
+    """Return formatted STAT-005 gate-readiness errors for ``sidecar``."""
+    from bathos.validate import validate_breakdown_block
+
+    bd_errors, _ = validate_breakdown_block(sidecar, enforce_stat005=True)
+    return [f"[{e.field}] {e.message}" for e in bd_errors]
+
+
 def check_requires(
     sidecar: Sidecar,
     sidecar_path: Path,
@@ -256,6 +269,7 @@ def check_requires(
     script_path: Path | None,
     project_root: Path | None,
     today: date | None = None,
+    enforce_stat005: bool = False,
 ) -> RequiresOutcome:
     """Decide the [requires]/[budget] verdict for one sidecar. See the module docstring.
 
@@ -270,7 +284,12 @@ def check_requires(
     root = project_root if project_root is not None else _project_root(sidecar_path)
     requires = sidecar.requires
     budget = sidecar.budget
+    stat005_errors = _stat005_errors(sidecar) if enforce_stat005 else []
     if requires is None and budget is None:
+        if stat005_errors:
+            return RequiresOutcome(
+                "block", GateErrorCode.SIDECAR_INVALID, stat005_errors, _STAT005_HINT, None
+            )
         return _jax_heuristic(script_path)
 
     # Validated eagerly: a malformed [gate] cutoff fails closed even when every requirement is met.
@@ -308,6 +327,22 @@ def check_requires(
                 codes.append(GateErrorCode.BUDGET_UNMET)
                 hints.append(_BUDGET_HINT)
 
+    if stat005_errors:
+        unmet.extend(stat005_errors)
+        hints.append(_STAT005_HINT)
+        error_code = (
+            GateErrorCode.REQUIRES_UNMET
+            if GateErrorCode.REQUIRES_UNMET in codes
+            else (
+                GateErrorCode.BUDGET_UNMET
+                if GateErrorCode.BUDGET_UNMET in codes
+                else GateErrorCode.SIDECAR_INVALID
+            )
+        )
+        return RequiresOutcome(
+            "block", error_code, unmet, " ; ".join(hints), waiver_reason
+        )
+
     if not unmet:
         return _pass(waiver_reason)
 
@@ -341,8 +376,9 @@ def preflight(
 ) -> RequiresOutcome:
     """Parse a sidecar (when there is one) and run :func:`check_requires`.
 
-    With no sidecar, or one that declares neither table, only the JAX heuristic applies. A sidecar
-    that declares a table and fails to parse raises ``SidecarError``; callers treat that as a block.
+    With no sidecar, or one that declares neither table, only the JAX heuristic applies (plus
+    gate-readiness STAT-005 check when an ``[experiment]`` block is present). A sidecar that
+    declares a table and fails to parse raises ``SidecarError``; callers treat that as a block.
     """
     import tomllib
 
@@ -357,9 +393,21 @@ def preflight(
     if sidecar_path is None:
         return _jax_heuristic(script_path)
     # A sidecar that declares neither table (e.g. a [cluster]-only sidecar used for submit config)
-    # has nothing to enforce, so it is not parsed as an experiment sidecar here.
+    # has nothing to enforce, so it is not parsed as an experiment sidecar here — except
+    # experiment sidecars still undergo gate-readiness STAT-005 enforcement.
     raw = tomllib.loads(sidecar_path.read_text(encoding="utf-8"))
     if "requires" not in raw and "budget" not in raw:
+        if "experiment" in raw:
+            sidecar = parse_sidecar(sidecar_path)
+            stat005_errors = _stat005_errors(sidecar)
+            if stat005_errors:
+                return RequiresOutcome(
+                    "block",
+                    GateErrorCode.SIDECAR_INVALID,
+                    stat005_errors,
+                    _STAT005_HINT,
+                    None,
+                )
         return _jax_heuristic(script_path)
     sidecar = parse_sidecar(sidecar_path)
     return check_requires(
@@ -368,4 +416,5 @@ def preflight(
         script_path=script_path,
         project_root=_project_root(sidecar_path),
         today=today,
+        enforce_stat005=True,
     )

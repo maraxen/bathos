@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -138,9 +139,25 @@ def rebaseline_run_outputs(
     before this change.
     """
     from bathos.compact import _collect_output_metadata
+    from bathos.output_tiers.reference import filter_output_relpath, relpath_under_any_root
     from bathos.runlog.emit import emit_or_legacy, unit_of_work
 
-    output_metadata = [{"path": p, **_collect_output_metadata(p)} for p in run.output_paths]
+    decl_roots, decl_include, decl_exclude = _resolve_run_outputs_filter(
+        run, worktree_root=cwd, catalog_dir=catalog_dir
+    )
+    filtered_paths = []
+    for p in run.output_paths:
+        if (
+            (decl_include or decl_exclude)
+            and (rel := _entry_relpath_for_filter({"path": p}, worktree_root=cwd)) is not None
+            and (not decl_roots or relpath_under_any_root(rel, decl_roots))
+            and not filter_output_relpath(
+                rel, include=decl_include, exclude=decl_exclude, roots=decl_roots
+            )
+        ):
+            continue
+        filtered_paths.append(p)
+    output_metadata = [{"path": p, **_collect_output_metadata(p)} for p in filtered_paths]
 
     with unit_of_work(catalog_dir):
 
@@ -261,11 +278,121 @@ def _resolve_local_output_path(
     return raw_path
 
 
+def _resolve_run_outputs_filter(
+    run: Run,
+    *,
+    worktree_root: Path | str | None = None,
+    catalog_dir: Path | None = None,
+    include: Iterable[str] | None = None,
+    exclude: Iterable[str] | None = None,
+    roots: Iterable[str] | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Resolve ``(roots, include, exclude)`` for ``run`` from explicit kwargs, run.started event, or sidecar."""
+    if include is not None or exclude is not None:
+        return (
+            tuple(roots) if roots is not None else (),
+            tuple(include) if include is not None else (),
+            tuple(exclude) if exclude is not None else (),
+        )
+    if catalog_dir is not None and getattr(run, "id", None):
+        try:
+            from bathos.index import catalog_readable, connect_read
+
+            if catalog_readable(catalog_dir):
+                con = connect_read(catalog_dir, read_only=True)
+                try:
+                    row = con.execute(
+                        "SELECT json_extract(data, '$.sidecar.outputs') FROM events "
+                        "WHERE entity_key = ? AND kind = 'run.started' LIMIT 1",
+                        [json.dumps([run.id])],
+                    ).fetchone()
+                    if row and row[0]:
+                        out = json.loads(row[0]) if isinstance(row[0], str) else row[0]
+                        if isinstance(out, dict):
+                            return (
+                                tuple(str(x) for x in (out.get("roots") or []) if isinstance(x, str)),
+                                tuple(
+                                    str(x) for x in (out.get("include") or []) if isinstance(x, str)
+                                ),
+                                tuple(
+                                    str(x) for x in (out.get("exclude") or []) if isinstance(x, str)
+                                ),
+                            )
+                finally:
+                    con.close()
+        except Exception:
+            pass
+    sc_path_raw = getattr(run, "sidecar_path", "") or ""
+    if sc_path_raw:
+        from bathos.sidecar import SidecarError, parse_sidecar
+
+        candidates: list[Path] = []
+        p = Path(sc_path_raw)
+        if p.is_absolute():
+            candidates.append(p)
+        else:
+            if worktree_root is not None:
+                candidates.append(Path(worktree_root) / p)
+            try:
+                from bathos.workspace import resolve_workspace
+
+                candidates.append(resolve_workspace(Path.cwd()).fs_root / p)
+            except Exception:
+                pass
+            candidates.append(Path.cwd() / p)
+        for cand in candidates:
+            if cand.is_file():
+                try:
+                    sc = parse_sidecar(cand)
+                    if sc.outputs is not None:
+                        return (sc.outputs.roots, sc.outputs.include, sc.outputs.exclude)
+                except SidecarError:
+                    pass
+                break
+    return (), (), ()
+
+
+def _entry_relpath_for_filter(
+    entry: dict,
+    *,
+    worktree_root: Path | str | None = None,
+) -> str | None:
+    """Best-effort POSIX relpath of an ``output_metadata`` entry for include/exclude filtering."""
+    from bathos.output_tiers.reference import normalize_relpath
+
+    rel = entry.get("relpath")
+    if isinstance(rel, str) and rel:
+        return rel
+    raw = str(entry.get("path") or "")
+    if not raw:
+        return None
+    p = Path(raw)
+    if not p.is_absolute():
+        return p.as_posix()
+    roots: list[Path] = []
+    if worktree_root is not None:
+        roots.append(Path(worktree_root))
+    try:
+        from bathos.workspace import resolve_workspace
+
+        roots.append(resolve_workspace(Path.cwd()).fs_root)
+    except Exception:
+        pass
+    for root in roots:
+        norm = normalize_relpath(p, root)
+        if norm is not None:
+            return norm
+    return None
+
+
 def check_output_sha_drift(
     run: Run,
     *,
     worktree_root: Path | str | None = None,
     catalog_dir: Path | None = None,
+    include: Iterable[str] | None = None,
+    exclude: Iterable[str] | None = None,
+    roots: Iterable[str] | None = None,
 ) -> list[OutputShaDriftResult]:
     """Compare warm-tier output_metadata SHA256 hashes to on-disk files.
 
@@ -273,11 +400,15 @@ def check_output_sha_drift(
         run: Run object with output_metadata JSON (warm tier)
         worktree_root: Optional local worktree root for imported relpath resolution
         catalog_dir: Optional catalog directory for import receipt lookup
+        include: Optional include globs overriding sidecar lookup
+        exclude: Optional exclude globs overriding sidecar lookup
+        roots: Optional declared output roots overriding sidecar lookup
 
     Returns:
         List of OutputShaDriftResult for each catalogued output with a recorded hash
     """
     from bathos.compact import _collect_output_metadata
+    from bathos.output_tiers.reference import filter_output_relpath, relpath_under_any_root
 
     if not run.output_metadata or run.output_metadata == "[]":
         return []
@@ -290,6 +421,15 @@ def check_output_sha_drift(
     if not isinstance(entries, list):
         return []
 
+    decl_roots, decl_include, decl_exclude = _resolve_run_outputs_filter(
+        run,
+        worktree_root=worktree_root,
+        catalog_dir=catalog_dir,
+        include=include,
+        exclude=exclude,
+        roots=roots,
+    )
+
     results: list[OutputShaDriftResult] = []
     for entry in entries:
         if not isinstance(entry, dict):
@@ -297,6 +437,15 @@ def check_output_sha_drift(
         path = entry.get("path", "")
         recorded = entry.get("sha256")
         if not path:
+            continue
+        if (
+            (decl_include or decl_exclude)
+            and (rel := _entry_relpath_for_filter(entry, worktree_root=worktree_root)) is not None
+            and (not decl_roots or relpath_under_any_root(rel, decl_roots))
+            and not filter_output_relpath(
+                rel, include=decl_include, exclude=decl_exclude, roots=decl_roots
+            )
+        ):
             continue
         if not recorded:
             results.append(

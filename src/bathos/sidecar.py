@@ -12,9 +12,11 @@ import re
 import tomllib
 import types
 import typing
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from typing import Any
 
 import duckdb
 
@@ -558,14 +560,19 @@ class OutputsBlock:
     (output-tiering standard, spec 261023 section 3.1).
 
     `roots` are POSIX paths relative to the run's live worktree root, expanded to regular files at run end.
+    Optional `include` and `exclude` are POSIX glob patterns filtering matched relative paths
+    (`exclude` overrides `include`; when `include` is non-empty, only files matching at least one
+    `include` glob and no `exclude` glob are hashed).
     Distinct from `[observe].outputs`, which names what an exploratory run commits to looking at.
     """
 
     roots: tuple[str, ...] = ()
+    include: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
 
 
 # Every key parse_sidecar accepts in the top-level [outputs] table; anything else refuses.
-OUTPUTS_KEYS: frozenset[str] = frozenset({"roots"})
+OUTPUTS_KEYS: frozenset[str] = frozenset({"roots", "include", "exclude"})
 
 
 @dataclass(frozen=True)
@@ -1427,9 +1434,37 @@ def _parse_result_schema_meta(raw, path: Path) -> dict[str, dict]:
     return {str(k): dict(v) for k, v in raw.items()}
 
 
+def _parse_outputs_glob_list(raw_list: object, key: str, path: Path) -> tuple[str, ...]:
+    """Validate `[outputs].include` / `[outputs].exclude` as a list of non-empty relative glob strings."""
+    if not isinstance(raw_list, list):
+        raise SidecarError(f"{path}: [outputs].{key} must be a list of glob patterns")
+    parsed: list[str] = []
+    for pat in raw_list:
+        if not isinstance(pat, str) or not pat.strip():
+            raise SidecarError(
+                f"{path}: [outputs].{key} entries must be non-empty strings, got {pat!r}"
+            )
+        if "\x00" in pat:
+            raise SidecarError(f"{path}: [outputs].{key} entry {pat!r} must not contain NUL bytes")
+        if "\\" in pat:
+            raise SidecarError(
+                f"{path}: [outputs].{key} entry {pat!r} must be a POSIX glob (no backslashes)"
+            )
+        if "//" in pat:
+            raise SidecarError(
+                f"{path}: [outputs].{key} entry {pat!r} must not contain empty path segments ('//')"
+            )
+        if pat.strip() == ".":
+            raise SidecarError(f"{path}: [outputs].{key} entry {pat!r} must name a glob pattern")
+        _check_sidecar_relative_path(path, f"[outputs].{key}", pat, noun="glob pattern")
+        parsed.append(pat)
+    return tuple(parsed)
+
+
 def _parse_outputs(raw, path: Path) -> OutputsBlock:
-    """Parse and validate the top-level `[outputs]` table. Strict: an unknown key, a non-list `roots`, or a
-    root that is absolute, has `..`, or is not a string refuses (a typo must not silently declare nothing)."""
+    """Parse and validate the top-level `[outputs]` table. Strict: an unknown key, a non-list `roots`
+    or `include`/`exclude`, an empty/non-string glob, or a root that is absolute, has `..`, or is not
+    a string refuses (a typo must not silently declare nothing)."""
     from bathos.output_tiers.reference import check_root_syntax
 
     if not isinstance(raw, dict):
@@ -1447,7 +1482,13 @@ def _parse_outputs(raw, path: Path) -> OutputsBlock:
         problem = check_root_syntax(value)
         if problem:
             raise SidecarError(f"{path}: [outputs].roots entry {value!r} {problem}")
-    return OutputsBlock(roots=tuple(roots))
+    include = (
+        _parse_outputs_glob_list(raw["include"], "include", path) if "include" in raw else ()
+    )
+    exclude = (
+        _parse_outputs_glob_list(raw["exclude"], "exclude", path) if "exclude" in raw else ()
+    )
+    return OutputsBlock(roots=tuple(roots), include=include, exclude=exclude)
 
 
 def _check_sidecar_relative_path(
@@ -2243,7 +2284,61 @@ def _quote_sql_ident(name: str) -> str:
     return f'"{escaped}"'
 
 
-def single_row_projection(row: dict) -> str:
+def schema_type_to_sql(spec_val: object) -> str | None:
+    """Map a `[result_schema]` value (scalar type string or nested table dict) to a DuckDB SQL type."""
+    mapping = {
+        "int": "INTEGER",
+        "float": "DOUBLE",
+        "str": "VARCHAR",
+        "bool": "BOOLEAN",
+    }
+    if isinstance(spec_val, str):
+        return mapping.get(spec_val, "VARCHAR")
+    if isinstance(spec_val, dict):
+        fields: list[str] = []
+        for sub_k, sub_v in spec_val.items():
+            sub_sql = schema_type_to_sql(sub_v)
+            if sub_sql is not None:
+                fields.append(f"{_quote_sql_ident(sub_k)} {sub_sql}")
+        if fields:
+            return f"STRUCT({', '.join(fields)})"
+        return "VARCHAR"
+    return None
+
+
+def missing_result_schema_fields(
+    result_schema: dict[str, Any],
+    result: dict[str, Any],
+    *,
+    exclude: Collection[str] = frozenset(),
+    _prefix: str = "",
+) -> list[str]:
+    """Return declared `[result_schema]` field names omitted from ``result``."""
+    missing: list[str] = []
+    for key, spec_val in result_schema.items():
+        if not _prefix and key in exclude:
+            continue
+        dotted = f"{_prefix}.{key}" if _prefix else str(key)
+        if key not in result:
+            missing.append(dotted)
+            continue
+        if isinstance(spec_val, dict) and isinstance(result[key], dict):
+            missing.extend(
+                missing_result_schema_fields(
+                    spec_val,
+                    result[key],
+                    exclude=frozenset(),
+                    _prefix=dotted,
+                )
+            )
+    return missing
+
+
+def single_row_projection(
+    row: dict,
+    *,
+    result_schema: dict[str, Any] | None = None,
+) -> str:
     """Render a dict as a DuckDB single-row SELECT projection.
 
     Produces the `{cols}` of `SELECT (<condition>) FROM (SELECT {cols})` — the shape used
@@ -2269,9 +2364,20 @@ def single_row_projection(row: dict) -> str:
     +inf (so `'nan'::DOUBLE > 0.9` is TRUE), which would let a broken measurement satisfy a
     `pass` condition. As NULL, every comparison on it is NULL, no condition matches, and the
     outcome is `unknown` unless a condition tests `x IS NULL` explicitly.
-    """
 
-    return ", ".join(f"{_sql_scalar_expr(v)} AS {_quote_sql_ident(k)}" for k, v in row.items())
+    When ``result_schema`` is given, any column declared in ``result_schema`` that is absent
+    from ``row`` is bound as a typed SQL ``NULL`` so partial/refusal payloads can still be
+    graded without a DuckDB ``BinderException`` (while undeclared columns still fail closed).
+    """
+    parts = [f"{_sql_scalar_expr(v)} AS {_quote_sql_ident(k)}" for k, v in row.items()]
+    if result_schema:
+        for k, spec_val in result_schema.items():
+            if k in row:
+                continue
+            sql_t = schema_type_to_sql(spec_val)
+            if sql_t is not None:
+                parts.append(f"NULL::{sql_t} AS {_quote_sql_ident(k)}")
+    return ", ".join(parts)
 
 
 def _sql_scalar_expr(v: object) -> str:
@@ -2296,27 +2402,64 @@ def _sql_scalar_expr(v: object) -> str:
     return f"'{escaped}'"
 
 
-def _sql_struct_expr(d: dict) -> str:
+def _sql_struct_expr(
+    d: dict,
+    *,
+    schema_dict: dict[str, Any] | None = None,
+) -> str:
     """Render a dict as a DuckDB STRUCT literal, recursing into nested dicts.
 
     Lists inside a struct stay inert JSON text, as they do at top level. An empty dict has no
     DuckDB STRUCT form (`{}` is rejected), so it is NULL: any `a.b` on it is NULL, not a match.
     """
-    if not d:
-        return "NULL"
     fields = []
     for key, value in d.items():
-        value_sql = _sql_struct_expr(value) if isinstance(value, dict) else _sql_scalar_expr(value)
+        sub_schema = (
+            schema_dict.get(key)
+            if isinstance(schema_dict, dict) and isinstance(schema_dict.get(key), dict)
+            else None
+        )
+        value_sql = (
+            _sql_struct_expr(value, schema_dict=sub_schema)
+            if isinstance(value, dict)
+            else _sql_scalar_expr(value)
+        )
         fields.append(f"{_sql_scalar_expr(str(key))}: {value_sql}")
+    if isinstance(schema_dict, dict):
+        for sub_k, sub_v in schema_dict.items():
+            if sub_k in d:
+                continue
+            sql_t = schema_type_to_sql(sub_v)
+            if sql_t is not None:
+                fields.append(f"{_sql_scalar_expr(str(sub_k))}: NULL::{sql_t}")
+    if not fields:
+        return "NULL"
     return "{" + ", ".join(fields) + "}"
 
 
-def _struct_row_projection(row: dict) -> str:
+def _struct_row_projection(
+    row: dict,
+    *,
+    result_schema: dict[str, Any] | None = None,
+) -> str:
     """Like single_row_projection, but each dict-valued column is a STRUCT, so `a.b` addresses it."""
-    return ", ".join(
-        f"{_sql_struct_expr(v) if isinstance(v, dict) else _sql_scalar_expr(v)} AS {_quote_sql_ident(k)}"
-        for k, v in row.items()
-    )
+    parts: list[str] = []
+    for k, v in row.items():
+        sub_schema = (
+            result_schema.get(k)
+            if isinstance(result_schema, dict) and isinstance(result_schema.get(k), dict)
+            else None
+        )
+        expr = _sql_struct_expr(v, schema_dict=sub_schema) if isinstance(v, dict) else _sql_scalar_expr(v)
+        parts.append(f"{expr} AS {_quote_sql_ident(k)}")
+    if result_schema:
+        for k, spec_val in result_schema.items():
+            if k in row:
+                continue
+            sql_t = schema_type_to_sql(spec_val)
+            if sql_t is not None:
+                parts.append(f"NULL::{sql_t} AS {_quote_sql_ident(k)}")
+    return ", ".join(parts)
 
 
 def _condition_value(
@@ -2324,6 +2467,7 @@ def _condition_value(
     result: dict,
     *,
     con: duckdb.DuckDBPyConnection | None = None,
+    result_schema: dict[str, Any] | None = None,
 ) -> object:
     """Evaluate one outcome SQL fragment against `result` and return its value (None if no row).
 
@@ -2338,13 +2482,13 @@ def _condition_value(
     try:
         try:
             rows = con.execute(
-                f"SELECT ({condition}) FROM (SELECT {single_row_projection(result)})"
+                f"SELECT ({condition}) FROM (SELECT {single_row_projection(result, result_schema=result_schema)})"
             ).fetchall()
         except Exception:
             if not any(isinstance(v, dict) for v in result.values()):
                 raise
             rows = con.execute(
-                f"SELECT ({condition}) FROM (SELECT {_struct_row_projection(result)})"
+                f"SELECT ({condition}) FROM (SELECT {_struct_row_projection(result, result_schema=result_schema)})"
             ).fetchall()
         return rows[0][0] if rows else None
     finally:
@@ -3334,7 +3478,7 @@ def evaluate_adversarial_check_detailed(
         return None, ""
 
     try:
-        value = _condition_value(check, result)
+        value = _condition_value(check, result, result_schema=sidecar.result_schema)
     except Exception as e:
         return None, str(e)
     if value is None:
@@ -3356,7 +3500,9 @@ def evaluate_outcome(sidecar: Sidecar, result: dict) -> str:
     try:
         for label, spec in sidecar.outcomes.items():
             try:
-                value = _condition_value(spec.condition, result, con=con)
+                value = _condition_value(
+                    spec.condition, result, con=con, result_schema=sidecar.result_schema
+                )
                 if value:
                     return label
             except Exception as e:
@@ -3366,7 +3512,12 @@ def evaluate_outcome(sidecar: Sidecar, result: dict) -> str:
         con.close()
 
 
-def _evaluate_assertion_map(assertions: dict[str, InvariantSpec], result: dict) -> list[str]:
+def _evaluate_assertion_map(
+    assertions: dict[str, InvariantSpec],
+    result: dict,
+    *,
+    result_schema: dict[str, Any] | None = None,
+) -> list[str]:
     """Return names of all assertions whose condition evaluated False, NULL, or raised."""
     if not assertions:
         return []
@@ -3378,7 +3529,9 @@ def _evaluate_assertion_map(assertions: dict[str, InvariantSpec], result: dict) 
     try:
         for name, spec in assertions.items():
             try:
-                value = _condition_value(spec.condition, result, con=con)
+                value = _condition_value(
+                    spec.condition, result, con=con, result_schema=result_schema
+                )
                 if not value:
                     violations.append(name)
             except Exception as e:
@@ -3394,7 +3547,7 @@ def evaluate_invariants(sidecar: Sidecar, result: dict) -> list[str]:
 
     Empty list means all declared invariants held (or none were declared).
     """
-    return _evaluate_assertion_map(sidecar.invariants, result)
+    return _evaluate_assertion_map(sidecar.invariants, result, result_schema=sidecar.result_schema)
 
 
 def evaluate_sanity_assertions(sanity: SanityBlock, result: dict) -> list[str]:
