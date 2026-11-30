@@ -1478,6 +1478,24 @@ class TestRing1Findings5And6Report:
             verify_parity_report(rep_c, parity_store=store_c, catalog_dir=cat_c)
         assert not isinstance(exc_c.value, ParityBackendVersionMismatchError)
 
+    def test_report_verify_refuses_result_recorded_under_another_grader(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from bathos.parity.grader import _package_version
+        from bathos.parity.metrics import get_backend_identity as real_get_backend_identity
+
+        real_np = str(real_get_backend_identity()["numpy_version"])
+        sub = tmp_path / "grader_mismatch"
+        sub.mkdir()
+        _decl, _res, rep, store_dir, cat_dir = self._build_report_with_backend(
+            sub, monkeypatch, recorded_numpy=real_np
+        )
+        recorded = _package_version()
+        monkeypatch.setattr("bathos.parity.grader._package_version", lambda: "9.9.9-other")
+        with pytest.raises(ParityVerifyError) as exc_info:
+            verify_parity_report(rep, parity_store=store_dir, catalog_dir=cat_dir)
+        assert str(exc_info.value).startswith(f"recorded under grader {recorded!r}, this is grader '9.9.9-other': ")
+
     def test_report_verify_under_moved_store_is_environment(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
