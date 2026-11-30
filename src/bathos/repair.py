@@ -1349,7 +1349,7 @@ def _handle_reexport_from_warm(
         manifest: Optional RepairManifest to collect warnings about NULL-metadata runs
     """
     from bathos.catalog import read_runs, write_run
-    from bathos.schema import Run
+    from bathos.schema import Run, coerce_string_list
 
     db_path = Path(action.path)
     logger.info(f"Re-exporting warm runs to cool fragments from {db_path}")
@@ -1424,7 +1424,7 @@ def _handle_reexport_from_warm(
                 id=run_uuid,
                 project_slug=row_dict.get("project_slug", ""),
                 command=row_dict.get("command", ""),
-                argv=row_dict.get("argv", []),
+                argv=coerce_string_list(row_dict.get("argv")),
                 git_hash=row_dict.get("git_hash", ""),
                 git_branch=row_dict.get("git_branch", ""),
                 git_dirty=bool(row_dict.get("git_dirty", False)),
@@ -1432,8 +1432,8 @@ def _handle_reexport_from_warm(
                 duration_s=float(row_dict.get("duration_s", 0.0)),
                 exit_code=int(row_dict.get("exit_code", -1)),
                 status=row_dict.get("status", ""),
-                output_paths=row_dict.get("output_paths", []),
-                tags=row_dict.get("tags", []),
+                output_paths=coerce_string_list(row_dict.get("output_paths")),
+                tags=coerce_string_list(row_dict.get("tags")),
                 schema_version=row_dict.get("schema_version", "6"),
                 slurm_job_id=row_dict.get("slurm_job_id", ""),
                 slurm_array_task_id=row_dict.get("slurm_array_task_id", ""),

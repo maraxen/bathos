@@ -129,7 +129,10 @@ def read_runs_report(catalog_dir: Path) -> tuple[list[Run], list[CorruptFragment
         return [], corrupt
 
     combined = concat_tables_normalized(
-        tables, timestamp_columns=("timestamp",), promote_options="permissive"
+        tables,
+        timestamp_columns=("timestamp",),
+        string_list_columns=("tags", "argv", "output_paths"),
+        promote_options="permissive",
     )
     order = getattr(pc, "sort_indices")(combined, sort_keys=[("timestamp", "descending")])
     combined = combined.take(order)

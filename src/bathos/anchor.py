@@ -79,6 +79,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from bathos.schema import concat_tables_normalized
 from bathos.telemetry import event
 
 _ANCHORS_TABLE_SCHEMA = """
@@ -406,7 +407,9 @@ def read_anchor_fragments(catalog_dir: Path | str) -> list[AnchorRecord]:
         return []
 
     tables = [pq.read_table(f) for f in parquet_files]
-    combined = pa.concat_tables(tables, promote_options="permissive")
+    combined = concat_tables_normalized(
+        tables, timestamp_columns=(), promote_options="permissive"
+    )
     pydict = combined.to_pydict()
 
     latest: dict[tuple[str, str], AnchorRecord] = {}
