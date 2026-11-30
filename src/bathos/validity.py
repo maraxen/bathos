@@ -393,9 +393,11 @@ def ensure_validity_cache(
                 con = None
 
         # Write to a sibling temporary DuckDB file and atomically replace cache_db
-        # (#2297: never truncate/overwrite an attached DuckDB file in-place).
+        # (#2297: never truncate/overwrite an attached DuckDB file in-place;
+        # keep the filename ending in `validity_cache.db` so read-only catalog
+        # connection guards can identify it by suffix).
         tmp_cache_db = cache_db.with_name(
-            f".{cache_db.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            f".tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}.{cache_db.name}"
         )
         w_con = duckdb.connect(str(tmp_cache_db))
         try:

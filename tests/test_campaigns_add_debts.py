@@ -166,7 +166,7 @@ def test_cli_campaign_add_works_in_log_mode_without_token_and_with_prefix(
 def test_cli_campaign_add_negative_controls_absent_and_cross_project(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#2841 negative controls: nonexistent campaign and cross-project mismatch give clear errors."""
+    """#2841: nonexistent campaign gives a clear error; cross-project attachment warns and succeeds."""
     ws, cat_dir = _setup_log_mode_catalog(tmp_path, monkeypatch)
     from bathos.runlog.index import connect_read
 
@@ -197,13 +197,25 @@ def test_cli_campaign_add_negative_controls_absent_and_cross_project(
     assert "Campaign not found: no-such-camp" in missing.output
     assert "bth campaign ls" in missing.output
 
-    # 2. Cross-project mismatch
+    # 2. Cross-project attachment is allowed with an advisory warning
     mismatch = cli.invoke(
         app,
         ["campaign", "add", other_run.id, "--campaign-id", camp.id, "--catalog-dir", str(cat_dir)],
     )
-    assert mismatch.exit_code == 1
-    assert "Cross-project mismatch" in mismatch.output
+    assert mismatch.exit_code == 0, mismatch.output
+    assert "Warning: cross-project attachment" in mismatch.stderr
+    assert "other_project" in mismatch.stderr
+    assert "tev_design" in mismatch.stderr
+
+    run_ingest(cat_dir)
+    rdb = connect_read(cat_dir)
+    try:
+        rows = rdb.execute(
+            "SELECT run_id FROM campaign_runs WHERE campaign_id = ?", [camp.id]
+        ).fetchall()
+        assert [r[0] for r in rows] == [other_run.id]
+    finally:
+        rdb.close()
 
 
 def test_mcp_campaign_add_keeps_write_token_and_documents_cli_alternative(

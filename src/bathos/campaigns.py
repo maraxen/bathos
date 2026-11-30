@@ -748,10 +748,11 @@ def _add_run_to_campaign_impl(
         and run_project_slug
         and campaign_project_slug != run_project_slug
     ):
-        raise CampaignError(
-            f"Cross-project mismatch: run {run_id} belongs to project "
+        print(
+            f"Warning: cross-project attachment: run {run_id} belongs to project "
             f"{run_project_slug!r}, but campaign {campaign_id} belongs to project "
-            f"{campaign_project_slug!r}."
+            f"{campaign_project_slug!r}.",
+            file=sys.stderr,
         )
 
     from pathlib import Path as _P
