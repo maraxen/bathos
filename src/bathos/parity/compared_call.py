@@ -1,0 +1,393 @@
+"""Compared-call records and the in-process runtime snapshot (WP12c; spec 261123 §3.11.1, §6.1).
+
+``compared_call(side=...)`` wraps each call a parity comparison makes. Every call appends a
+compared-call record: the entry callable with the content hash of its defining file, canonical
+input and output digests, a per-entry call count, the process id, the code key (absent until a
+``bathos.code_key`` provider exists, WP56), and a runtime snapshot of the frameworks the
+declaration names.
+
+Standard library only. This module never imports numpy, jax or torch. A framework is read from
+``sys.modules`` only when it is already loaded, and backends are never initialised to read them.
+
+Recording never fails or hangs the wrapped call. The entry's own return value or exception passes
+through unchanged. A failure while recording becomes a ``failed:<reason>`` value in the record.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import logging
+import os
+import sys
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from bathos.parity.npy_stdlib import canonical_array_digest, coerce_to_raw_array
+from bathos.parity.pathdisplay import path_for_record
+
+logger = logging.getLogger(__name__)
+
+COMPARED_CALL_SCHEMA = "bathos.compared_call/1"
+#: Frameworks whose runtime fields are read. ``other`` and ``none`` are declarable but have none.
+RUNTIME_FRAMEWORKS = ("jax", "torch", "numpy")
+DECLARABLE_FRAMEWORKS = frozenset({*RUNTIME_FRAMEWORKS, "other", "none"})
+#: A defining file larger than this is not hashed in-line (recorded as ``failed:file_too_large``).
+MAX_HASHED_FILE_BYTES = 64 * 1024 * 1024
+
+_RUNTIME_FIELDS: dict[str, tuple[str, ...]] = {
+    "jax": ("x64_enabled", "default_matmul_precision", "xla_flags", "platform", "device_kind"),
+    "torch": ("deterministic_algorithms", "tf32_matmul", "tf32_cudnn"),
+    "numpy": (),
+}
+
+
+def _scrub(text: str, field: str) -> str:
+    """Return *text*, or ``failed:secret_in_<field>`` when it matches a secret pattern.
+
+    Reuses the env-capture value scan. If that scan cannot be loaded, the string is refused
+    (fail closed) rather than stored unchecked.
+    """
+    try:
+        from bathos.env_capture import _SECRET_VALUE_RE
+    except Exception as exc:  # noqa: BLE001 - recording must not fail the run
+        logger.warning("secret scan unavailable (%s); refusing to store %s", exc, field)
+        return "failed:secret_scan_unavailable"
+    if _SECRET_VALUE_RE.search(text):
+        return f"failed:secret_in_{field}"
+    return text
+
+
+def _canonical_bytes(tag: Any) -> bytes:
+    return json.dumps(tag, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
+
+
+def digest_value(value: Any) -> str:
+    """Canonical sha256 of a call input or output.
+
+    Array-likes (NumPy, JAX, anything with ``dtype``, ``shape`` and ``tobytes``) use the cell-evidence
+    array digest of ``npy_stdlib``. Mappings and lists or tuples recurse. Scalars are tagged by type,
+    and floats by their exact hex form, so NaN and -0.0 digest deterministically.
+    """
+    if value is None:
+        tag: Any = ["none"]
+    elif isinstance(value, bool):
+        tag = ["bool", value]
+    elif isinstance(value, int):
+        tag = ["int", str(value)]
+    elif isinstance(value, float):
+        tag = ["float", value.hex()]
+    elif isinstance(value, str):
+        tag = ["str", value]
+    elif isinstance(value, bytes):
+        tag = ["bytes", value.hex()]
+    elif isinstance(value, Mapping):
+        items = sorted(((str(k), digest_value(v)) for k, v in value.items()), key=lambda kv: kv[0])
+        tag = ["map", items]
+    elif isinstance(value, (list, tuple)):
+        tag = ["seq", [digest_value(v) for v in value]]
+    else:
+        tag = ["array", _array_digest(value)]
+    return hashlib.sha256(_canonical_bytes(tag)).hexdigest()
+
+
+#: Message of the TypeError raised for an array that is not a host buffer. ``_safe`` maps it to
+#: ``failed:not_host_array``. A builtin type is used so the error-registration test has nothing to add.
+NOT_HOST = "not_host_array"
+
+
+def _array_digest(value: Any) -> str:
+    """The cell-evidence array digest, computed over the host buffer without copying it.
+
+    A device array is refused (``NOT_HOST``), never moved to the host. A big-endian array takes the
+    copying path, because the canonical bytes are little-endian. A non-contiguous host array is copied
+    once, through ``tobytes``.
+    """
+    dtype = getattr(value, "dtype", None)
+    shape = getattr(value, "shape", None)
+    if dtype is None or shape is None:
+        raise TypeError(f"unsupported type {type(value).__qualname__}")
+    dtype_str = str(getattr(dtype, "str", None) or dtype)
+    device = getattr(value, "device", None)
+    # A device that is not CPU-like is refused before the buffer is touched. A CPU-like device falls
+    # through to memoryview, which refuses an object with no host buffer.
+    if device is not None and "cpu" not in str(device).lower():
+        raise TypeError(NOT_HOST)
+    if dtype_str.startswith(">"):
+        raw = coerce_to_raw_array(value)
+        return canonical_array_digest(raw.dtype, raw.shape, raw.data)
+    try:
+        view = memoryview(value)
+    except TypeError as exc:
+        raise TypeError(NOT_HOST) from exc
+    if not view.c_contiguous:
+        view = memoryview(value.tobytes(order="C"))
+    return canonical_array_digest(dtype_str, [int(d) for d in shape], view.cast("B"))
+
+
+def _is_deferred(result: Any) -> bool:
+    """A generator or coroutine: its work happens later, so there is no output to digest yet."""
+    return inspect.isgenerator(result) or inspect.isasyncgen(result) or inspect.isawaitable(result)
+
+
+def _safe(fn: Callable[[], Any]) -> Any:
+    """Run a recording step. Any exception becomes ``failed:<ExceptionName>``."""
+    try:
+        return fn()
+    except Exception as exc:  # noqa: BLE001 - recording never fails the wrapped call
+        if isinstance(exc, TypeError) and str(exc) == NOT_HOST:
+            return f"failed:{NOT_HOST}"
+        return f"failed:{type(exc).__name__}"
+
+
+def _captured(value: Any) -> dict[str, Any]:
+    return {"status": "captured", "value": value}
+
+
+def _read_jax() -> dict[str, Any]:
+    mod = sys.modules["jax"]
+    fields: dict[str, Any] = {}
+
+    def attr_field(name: str, getter: Callable[[], Any]) -> None:
+        try:
+            value = getter()
+        except AttributeError:
+            fields[name] = {"status": "absent"}
+        except Exception as exc:  # noqa: BLE001
+            fields[name] = {"status": f"failed:{type(exc).__name__}"}
+        else:
+            if isinstance(value, str) and value.startswith("failed:"):
+                fields[name] = {"status": value}
+            else:
+                fields[name] = _captured(value)
+
+    # Attribute names verified against jax 0.9.2 (jax.config.jax_enable_x64, jax_default_matmul_precision).
+    attr_field("x64_enabled", lambda: bool(mod.config.jax_enable_x64))
+    attr_field("default_matmul_precision", lambda: mod.config.jax_default_matmul_precision)
+    attr_field("xla_flags", lambda: _scrub_or_value(os.environ.get("XLA_FLAGS"), "xla_flags"))
+
+    # Device fields only once a backend exists: reading them must not initialise one.
+    xla_bridge = sys.modules.get("jax._src.xla_bridge")
+    backends = getattr(xla_bridge, "_backends", None)
+    if not backends:
+        fields["platform"] = {"status": "absent", "reason": "backend_not_initialised"}
+        fields["device_kind"] = {"status": "absent", "reason": "backend_not_initialised"}
+    else:
+        attr_field("platform", lambda: _scrub(str(mod.default_backend()), "platform"))
+        attr_field("device_kind", lambda: _scrub(str(mod.devices()[0].device_kind), "device_kind"))
+    return fields
+
+
+def _scrub_or_value(value: str | None, field: str) -> Any:
+    if value is None:
+        raise AttributeError(field)
+    return _scrub(value, field)
+
+
+def _read_torch() -> dict[str, Any]:
+    # UNTESTED AGAINST REAL TORCH. The names below are not checked against an installed torch (none
+    # is installed in the dev environment). tests/test_parity_compared_call.py proves only that this
+    # code reads these names from a stub module. The snapshot marks the block
+    # attribute_names = "unverified_against_real_torch". Re-check against torch before a cell cites
+    # the torch fields.
+    mod = sys.modules["torch"]
+    readers: dict[str, Callable[[], Any]] = {
+        "deterministic_algorithms": lambda: bool(mod.are_deterministic_algorithms_enabled()),
+        "tf32_matmul": lambda: bool(mod.backends.cuda.matmul.allow_tf32),
+        "tf32_cudnn": lambda: bool(mod.backends.cudnn.allow_tf32),
+    }
+    fields: dict[str, Any] = {}
+    for name, reader in readers.items():
+        try:
+            fields[name] = _captured(reader())
+        except AttributeError:
+            fields[name] = {"status": "absent"}
+        except Exception as exc:  # noqa: BLE001
+            fields[name] = {"status": f"failed:{type(exc).__name__}"}
+    return fields
+
+
+_READERS: dict[str, Callable[[], dict[str, Any]]] = {"jax": _read_jax, "torch": _read_torch}
+
+
+def runtime_snapshot(declared: Sequence[str] | None) -> dict[str, Any]:
+    """Runtime pool-critical fields for each framework, read now from loaded modules.
+
+    A declared framework that is not loaded gives ``absent`` for each of its fields. An undeclared
+    framework (or ``declared is None``) gives ``not_applicable``. Only ``sys.modules`` is read.
+    """
+    out: dict[str, Any] = {}
+    for fw in RUNTIME_FRAMEWORKS:
+        if declared is None or fw not in declared:
+            out[fw] = {"status": "not_applicable"}
+        elif fw not in sys.modules:
+            out[fw] = {
+                "status": "absent",
+                "fields": {f: {"status": "absent"} for f in _RUNTIME_FIELDS[fw]},
+            }
+        else:
+            reader = _READERS.get(fw)
+            fields: dict[str, Any] = reader() if reader is not None else {}
+            out[fw] = {"status": "captured", "fields": fields}
+            if fw == "torch":
+                out[fw]["attribute_names"] = "unverified_against_real_torch"
+    return out
+
+
+def _runtime_complete(snapshot: Mapping[str, Any]) -> bool:
+    """True when no declared framework is ``absent`` and no field failed."""
+    for fw_block in snapshot.values():
+        if fw_block.get("status") == "absent":
+            return False
+        for field in (fw_block.get("fields") or {}).values():
+            if str(field.get("status", "")).startswith("failed:") or field.get("status") == "absent":
+                return False
+    return True
+
+
+def _entry_identity(entry: Any) -> dict[str, Any]:
+    """Qualified name, stored defining path and its content hash. Never raises.
+
+    The whole body is guarded, so nothing can raise before the wrapped call.
+    """
+    try:
+        try:
+            module = getattr(entry, "__module__", None) or "<unknown>"
+            qualname = getattr(entry, "__qualname__", None) or type(entry).__qualname__
+            name = _scrub(f"{module}.{qualname}", "entry_name")
+        except Exception as exc:  # noqa: BLE001
+            name = f"failed:{type(exc).__name__}"
+        try:
+            source = inspect.getsourcefile(entry) or inspect.getfile(entry)
+        except (TypeError, OSError):
+            return {"qualname": name, "file": "failed:no_source_file", "file_sha256": "failed:no_source_file"}
+        path = path_for_record(str(source))
+        return {"qualname": name, "file": path, "file_sha256": _safe(lambda: _file_sha256(Path(source)))}
+    except Exception as exc:  # noqa: BLE001 - recording never fails the wrapped call
+        return {"qualname": f"failed:{type(exc).__name__}", "file": "failed:identity", "file_sha256": "failed:identity"}
+
+
+def _hash_file(path: Path) -> str:
+    """Streamed sha256 of a defining file, with the size cap checked first."""
+    if path.stat().st_size > MAX_HASHED_FILE_BYTES:
+        return "failed:file_too_large"
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+#: Per-process cache of defining-file hashes, keyed by (resolved path, st_mtime_ns, st_size).
+_FILE_HASH_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _file_sha256(path: Path) -> str:
+    """:func:`_hash_file` through the cache. A changed file (new mtime or size) is hashed again."""
+    st = path.stat()
+    key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    cached = _FILE_HASH_CACHE.get(key)
+    if cached is None:
+        cached = _hash_file(path)
+        _FILE_HASH_CACHE[key] = cached
+    return cached
+
+
+class CompareCallSession:
+    """One side's compared calls. Use :func:`compared_call` rather than constructing this."""
+
+    def __init__(self, side: str, frameworks: tuple[str, ...] | None) -> None:
+        self.side = side
+        self.frameworks = frameworks
+        self._records: list[dict[str, Any]] = []
+        self._counts: dict[str, int] = {}
+
+    @property
+    def records(self) -> list[dict[str, Any]]:
+        """A copy of every compared-call record written so far, in call order."""
+        return [dict(r) for r in self._records]
+
+    def call(self, entry: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Call *entry* with the given inputs and append its compared-call record.
+
+        The return value, or the exception raised by *entry*, passes through unchanged.
+        """
+        identity = _entry_identity(entry)
+        key = str(identity["qualname"])
+        self._counts[key] = self._counts.get(key, 0) + 1
+        base: dict[str, Any] = {
+            "schema": COMPARED_CALL_SCHEMA,
+            "side": self.side,
+            "entry": identity,
+            "input_sha256": _safe(lambda: digest_value({"args": list(args), "kwargs": dict(kwargs)})),
+            "call_count": self._counts[key],
+            "pid": os.getpid(),
+            "code_key": {"status": "absent", "reason": "no_provider"},
+        }
+        try:
+            result = entry(*args, **kwargs)
+        except BaseException as exc:
+            self._append(base, outcome="raised", output_sha256=None, exc=exc)
+            raise
+        if _is_deferred(result):
+            # A generator or coroutine has no output yet. Documented: outcome "deferred", no digest.
+            self._append(base, outcome="deferred", output_sha256=None)
+        else:
+            self._append(base, outcome="returned", output_sha256=_safe(lambda: digest_value(result)))
+        return result
+
+    def _append(
+        self,
+        base: dict[str, Any],
+        *,
+        outcome: str,
+        output_sha256: Any,
+        exc: BaseException | None = None,
+    ) -> None:
+        try:
+            record = dict(base)
+            record["outcome"] = outcome
+            record["output_sha256"] = output_sha256
+            if exc is not None:
+                record["exception"] = _scrub(type(exc).__qualname__, "exception")
+            snapshot = runtime_snapshot(self.frameworks)
+            record["runtime"] = snapshot
+            record["runtime_complete"] = _runtime_complete(snapshot)
+            self._records.append(record)
+        except Exception as recording_error:  # noqa: BLE001 - never fail the wrapped call
+            logger.warning("compared-call record not written: %s", recording_error)
+            self._records.append(
+                {
+                    "schema": COMPARED_CALL_SCHEMA,
+                    "side": self.side,
+                    "outcome": f"failed:{type(recording_error).__name__}",
+                }
+            )
+
+
+def _validate_declaration(side: str, frameworks: Sequence[str] | None) -> tuple[str, tuple[str, ...] | None]:
+    if not isinstance(side, str) or not side.strip():
+        raise ValueError(f"compared_call side must be a non-empty string, got {side!r}")
+    if frameworks is None:
+        return side, None
+    names = tuple(frameworks)
+    unknown = sorted(set(names) - DECLARABLE_FRAMEWORKS)
+    if unknown:
+        raise ValueError(f"compared_call frameworks must be among {sorted(DECLARABLE_FRAMEWORKS)}, got {unknown}")
+    return side, names
+
+
+@contextmanager
+def compared_call(
+    *, side: str, frameworks: Sequence[str] | None = None
+) -> Iterator[CompareCallSession]:
+    """Wrap one side's compared calls.
+
+    ``frameworks`` is the side's declared list (``[environment] frameworks``). Pass ``None`` when no
+    declaration is available. Then every framework reports ``not_applicable``.
+    """
+    side_name, declared = _validate_declaration(side, frameworks)
+    yield CompareCallSession(side_name, declared)

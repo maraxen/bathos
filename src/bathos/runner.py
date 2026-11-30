@@ -2612,6 +2612,22 @@ def _run_script_impl(
     bth_output_dir = cwd / "outputs" / run.id[:8]
     bth_output_dir.mkdir(parents=True, exist_ok=True)
     env["BTH_OUTPUT_DIR"] = str(bth_output_dir)
+    # WP12c: the child's own run id under its own name. BTH_RUN_ID is the remote-launch input
+    # (runner.py: read when BTH_REMOTE_LAUNCH=1), so a nested `bth run` must not inherit it.
+    env["BTH_CHILD_RUN_ID"] = run.id
+    # WP12c exit shim (spec 261123 §6.1). It is installed only when it can be used: environment
+    # capture is on, a parity store resolves, and the child is Python. Otherwise PYTHONPATH and
+    # BTH_SHIM_DIR are left alone, and the reason is recorded.
+    from bathos.parity.exit_shim import prepare_shim, shim_gate
+
+    shim_skip = shim_gate(
+        env_capture_on=env_completeness_value != OFF, argv=argv, cwd=cwd, environ=os.environ
+    )
+    if shim_skip is None:
+        shim_dir, shim_status = prepare_shim(results_temp_dir, run.id, env)
+    else:
+        shim_dir, shim_status = None, f"skipped:{shim_skip}"
+    event("run.shim_prepare", run_uuid=run.id, status=shim_status)
     if seed is not None:
         # The recorded seed is only a claim about the run if the script can read the same
         # value. bathos does not seed anything itself; the script must honour $BTH_SEED.
@@ -2650,11 +2666,17 @@ def _run_script_impl(
         try:
             proc.terminate()
             proc.wait(timeout=5)
-        except (AttributeError, subprocess.TimeoutExpired):
+        except (AttributeError, subprocess.TimeoutExpired, KeyboardInterrupt):
+            # A second interrupt here falls through like a timeout, so the post-exit WP12c block
+            # below still runs and the shim directory is still removed.
             pass
         exit_code = 130
         status = "killed"
     except Exception as e:
+        # WP12c: a failed launch leaves no shim directory behind. Never raises.
+        from bathos.parity.exit_shim import discard_shim
+
+        discard_shim(shim_dir)
         event("run.error", phase="spawn", exc_type=type(e).__name__, exc_msg=str(e))
         # debt #2726: the run was already recorded as status=running. Finalize it as failed
         # through the same write path a normal completion uses, and say so on stderr --
@@ -2699,7 +2721,40 @@ def _run_script_impl(
         if heartbeat_stop:
             heartbeat_stop.set()
 
-    duration_ms = int((time.monotonic() - start) * 1000)
+    # The child's elapsed time, sampled once here: the post-exit shim and pin-copy steps below are
+    # not part of the run's duration.
+    child_elapsed_s = time.monotonic() - start
+
+    # WP12c, after the child has exited or was interrupted. Neither step can change the run's
+    # recorded outcome or delay the child: each is bounded, and a failure or interrupt becomes
+    # a status.
+    from bathos.parity.exit_shim import finish_shim
+    from bathos.parity.pin_copy import fields_from_pin, store_pin_copy
+
+    try:
+        shim_merge_status = finish_shim(
+            shim_dir,
+            run_id=run.id,
+            cwd=cwd,
+            environ=os.environ,
+            hash_budget_s=env_settings.shim_hash_budget_s,
+        )
+    except (Exception, KeyboardInterrupt) as merge_error:
+        shim_merge_status = f"failed:{type(merge_error).__name__}"
+    event("run.shim_merge", run_uuid=run.id, status=shim_merge_status)
+    if pin is not None:
+        try:
+            pin_copy_status = store_pin_copy(
+                run_id=run.id,
+                fields=fields_from_pin(pin, dirty=git.dirty),
+                cwd=cwd,
+                environ=os.environ,
+            )
+        except (Exception, KeyboardInterrupt) as copy_error:
+            pin_copy_status = f"failed:{type(copy_error).__name__}"
+        event("run.pin_copy", run_uuid=run.id, status=pin_copy_status)
+
+    duration_ms = int(child_elapsed_s * 1000)
     event("run.subprocess_exit", exit_code=exit_code, duration_ms=duration_ms)
 
     # Read result emission from BTH_RESULTS_PATH, script-adjacent fallback, or --out
@@ -3034,7 +3089,7 @@ def _run_script_impl(
     )
     run = dataclasses.replace(
         run,
-        duration_s=time.monotonic() - start,
+        duration_s=child_elapsed_s,
         exit_code=exit_code,
         status=status,
         metadata=metadata,

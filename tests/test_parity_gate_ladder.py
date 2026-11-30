@@ -13,6 +13,7 @@ from cisternal.shadow.mode_state import check_mode_state, resolve_enforcer_symbo
 from cisternal.telemetry.pipeline import shutdown_pipeline
 
 from bathos.catalog import init_catalog, read_runs, write_run
+from bathos.parity.compared_call import compared_call
 from bathos.parity.declare import declare_parity_record
 from bathos.parity.evidence import write_cell_evidence
 from bathos.parity.gate_ladder import (
@@ -36,6 +37,24 @@ from bathos.parity.grader import grade_parity_record
 from bathos.parity.report import build_parity_report
 from bathos.parity.schema import compute_cell_id, render_declaration_scaffold
 from bathos.schema import Run
+
+
+def _compared_call_entry(x):
+    return x
+
+
+def both_sides() -> list[dict]:
+    """Records for ours and reference, from the real API.
+
+    Defined here rather than imported from tests/: cisternal loads this file as a standalone
+    enforcer module (resolve_enforcer_symbol), where the `tests` package is not importable.
+    """
+    records: list[dict] = []
+    for side in ("ours", "reference"):
+        with compared_call(side=side, frameworks=["none"]) as cc:
+            cc.call(_compared_call_entry, 0)
+        records.extend(cc.records)
+    return records
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REPO_MODE_STATE_DIR = REPO_ROOT / ".praxia" / "mode_state"
@@ -353,7 +372,7 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
         run_id="r-wp17",
         ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
         reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
     )
 
     ms_dir = tmp_path / "mode_state"

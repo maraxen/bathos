@@ -41,6 +41,7 @@ from bathos.parity.report import (
 from bathos.parity.schema import ALL_G_CODES, compute_cell_id, render_declaration_scaffold
 from bathos.parity.store import ParityStore
 from bathos.schema import Run
+from tests._parity_compared_calls import both_sides
 
 
 def _run_bth_cli(*args: str, env_extra: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -269,7 +270,7 @@ def _build_graded_fixture(tmp_path: Path, *, run_evidence: bool = True) -> tuple
             run_id="r1",
             ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
     graded = grade_parity_record(
         decl_path, parity_store=store_dir, catalog_dir=cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False
@@ -429,7 +430,7 @@ class TestReportGenerationAndNegativeControls:
             run_id="r-ex20",
             ours_arrays={"scores": np.array([1.001], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]}, compared_calls=both_sides(),
         )
         d20.write_text(d20.read_text(encoding="utf-8").replace("atol = 1e-6", "atol = 1e-2"), encoding="utf-8")
         graded = grade_parity_record(d20, parity_store=store_dir, catalog_dir=cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False)
@@ -733,7 +734,7 @@ class TestReportCoreAndDisclosureTiers:
             run_id="r-fail",
             ours_arrays={"scores": np.array([2.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         graded = grade_parity_record(
             decl_path,
@@ -857,7 +858,7 @@ class TestReportCoreAndDisclosureTiers:
             run_id="r-sealed",
             ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
             reference_dump_sha256=dump_sha,
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         g_sealed = grade_parity_record(
             s_decl_path, parity_store=s_store_dir, catalog_dir=s_cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False
@@ -1024,7 +1025,7 @@ class TestReportCoreAndDisclosureTiers:
             run_id="r-reexec-manifest",
             ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
             evidence_level="reexecuted",
         )
         g_re = grade_parity_record(
@@ -1115,7 +1116,7 @@ class TestReportCoreAndDisclosureTiers:
             run_id="r-fail-e",
             ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         write_cell_evidence(
             store=store_dir,
@@ -1124,7 +1125,7 @@ class TestReportCoreAndDisclosureTiers:
             run_id="r-pass-e",
             ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         compact(cat_dir)
         add_supersession_edge("run", "r-fail-e", "run", "r-pass-e", "retried after transient failure", catalog_dir=cat_dir)
@@ -1299,7 +1300,7 @@ class TestReportCoreAndDisclosureTiers:
             run_id="r-dirty-1",
             ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         graded = grade_parity_record(
             decl_path, parity_store=store_dir, catalog_dir=cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False
@@ -1728,7 +1729,7 @@ class TestRing1Findings5And6Report:
                     run_id=rid,
                     ours_arrays={"scores": np.array([1.0, 2.0, 3.0], dtype=np.float32)},
                     reference_dump_sha256=dump_sha,
-                    input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+                    input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
                 )
         return repo, store_dir, cat_dir, decl_path
 
@@ -1906,7 +1907,7 @@ class TestRing1Findings5And6Report:
                 run_id=rid,
                 ours_arrays={"scores": np.array([1.0, 2.0, 3.0], dtype=np.float32)},
                 reference_dump_sha256=dsha1,
-                input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+                input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
             )
         compact(cat1)
         add_supersession_edge("run", r_fail_dirty, "run", r_clean_c0, "retried failed dirty run", catalog_dir=cat1)
@@ -1954,7 +1955,7 @@ class TestRing1Findings5And6Report:
                     run_id=rid,
                     ours_arrays={"scores": np.array([1.0, 2.0, 3.0], dtype=np.float32)},
                     reference_dump_sha256=dsha2,
-                    input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+                    input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
                 )
         compact(cat2)
         add_supersession_edge(

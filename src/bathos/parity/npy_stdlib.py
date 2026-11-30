@@ -199,7 +199,7 @@ def coerce_to_raw_array(array_like: Any) -> RawArray:
     )
 
 
-def canonical_array_digest(dtype_str: str, shape: Sequence[int], raw_le_c_bytes: bytes) -> str:
+def canonical_array_digest(dtype_str: str, shape: Sequence[int], raw_le_c_bytes: bytes | memoryview) -> str:
     """Compute canonical sha256 over ``(little-endian dtype.str, canonical JSON shape, LE C bytes)``."""
     norm_dtype = normalize_dtype_str(dtype_str)
     shape_list = [int(d) for d in shape]

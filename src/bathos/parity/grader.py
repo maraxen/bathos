@@ -43,8 +43,13 @@ from bathos.parity.declare import (
     load_parsed_declaration,
 )
 from bathos.parity.evidence import (
+    COMPARED_CALL_MALFORMED,
+    COMPARED_CALL_NOT_INVOKED,
+    PREDATES_COMPARED_CALLS,
     VALID_EVIDENCE_LEVELS,
     CellEvidenceError,
+    compared_call_findings,
+    compared_call_messages,
     load_cell_evidence_for_record,
     validate_cell_evidence,
 )
@@ -581,13 +586,26 @@ def _evaluate_single_manifest(
         ref_source = "evidence_bundle"
     else:
         ref_source = None
+    # Owner ruling (2026-11-30): evidence without compared-call records is refused, first and by name.
+    if "compared_calls" not in manifest:
+        raise CellEvidenceError(f"{PREDATES_COMPARED_CALLS} (manifest {m_sha})")
     ingest_errors = validate_cell_evidence(manifest, store=store)
     if ingest_errors:
+        # Compared-call problems go to the spec's verdict and reason (G25 row, §3.11.1); any other
+        # ingest error keeps the existing `fail` with `digest_mismatch`.
+        compared_messages = set(compared_call_messages(manifest))
+        other_errors = [e for e in ingest_errors if e not in compared_messages]
+        if other_errors:
+            verdict, flags = "fail", ["digest_mismatch"]
+        elif compared_call_findings(manifest)["not_invoked"]:
+            verdict, flags = "inconclusive", [COMPARED_CALL_NOT_INVOKED]
+        else:
+            verdict, flags = "inconclusive", [COMPARED_CALL_MALFORMED]
         return {
             "run_id": rid,
             "manifest_sha256": m_sha,
-            "verdict": "fail",
-            "flags": ["digest_mismatch"],
+            "verdict": verdict,
+            "flags": flags,
             "achieved_kinds": [],
             "max_abs_diff": None,
             "max_rel_diff": None,

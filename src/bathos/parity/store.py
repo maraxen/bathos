@@ -478,6 +478,19 @@ class ParityStore:
         atomic_write_bytes(target, data)
         return digest
 
+    def put_small_bytes(self, data: bytes) -> str:
+        """Content-addressed write for a small per-run record, with no quota walk.
+
+        ``put_bytes`` calls ``check_quota``, which walks the whole store (``usage_stats``). A run must
+        not pay that on every run, so the run's own small records (pin copies, loaded-files records)
+        use this. Bulk writers keep ``put_bytes`` and its quota check.
+        """
+        digest = hashlib.sha256(data).hexdigest()
+        target = self.blob_path(digest)
+        if not target.is_file():
+            atomic_write_bytes(target, data)
+        return digest
+
     def resolve_prefix(self, prefix: str) -> str:
         """Resolve a sha256 hex prefix (>=4 chars) to its unique 64-hex digest."""
         norm = prefix.lower()

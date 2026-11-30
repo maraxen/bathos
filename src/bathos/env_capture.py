@@ -197,6 +197,9 @@ class EnvCaptureSettings:
     #: Which layer decided: "default" or "<path> [provenance]".
     source: str
     config_error: str | None = None
+    #: Total budget for the parent's hashing of the exit shim's loaded files (WP12c). Read from
+    #: ``[provenance] shim_hash_budget_s``; the child never hashes.
+    shim_hash_budget_s: float = 10.0
 
 
 def pool_complete(env_completeness: str | None) -> bool:
@@ -223,7 +226,8 @@ def resolve_env_capture_settings(sidecar_path: Path | None, start: Path) -> EnvC
     bth_toml = _nearest(start, ".bth.toml")
     if bth_toml is not None:
         candidates.append(bth_toml)
-    seen_enabled = seen_timeout = False
+    seen_enabled = seen_timeout = seen_budget = False
+    shim_budget = 10.0
     for path in candidates:
         section = _load_toml(path).get("provenance", {})
         if not isinstance(section, dict):
@@ -244,9 +248,16 @@ def resolve_env_capture_settings(sidecar_path: Path | None, start: Path) -> EnvC
                 timeout_s, source = float(value), f"{path} [provenance]"
             else:
                 errors.append(f"{path} [provenance] probe_timeout_s must be a positive number")
+        if "shim_hash_budget_s" in section and not seen_budget:
+            seen_budget = True
+            value = section["shim_hash_budget_s"]
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                shim_budget = float(value)
+            else:
+                errors.append(f"{path} [provenance] shim_hash_budget_s must be a positive number")
     # Every malformed key is reported, not just the last one seen.
     error = "; ".join(errors) if errors else None
-    return EnvCaptureSettings(enabled, timeout_s, source, error)
+    return EnvCaptureSettings(enabled, timeout_s, source, error, shim_budget)
 
 
 def _field(status: str, value: Any = None) -> dict[str, Any]:

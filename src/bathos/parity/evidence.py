@@ -1,6 +1,16 @@
 """Cell-evidence contract (`cell_evidence.v1`) and stdlib writer `write_cell_evidence()` (WP49).
 
 CRITICAL: like ``npy_stdlib.py``, this module MUST NEVER import `numpy`, `jax`, or `torch`.
+
+Compared-call records (WP12c) are checked here for PRESENCE AND SHAPE ONLY:
+- the key ``compared_calls`` is present (absent means the evidence predates the records: refused);
+- every record has the fields and types the rules in ``_record_shape_errors`` name; a digest is 64
+  lowercase hex, or a ``failed:<reason>`` the recorder wrote;
+- each side that runs has at least one ``returned`` or ``raised`` record (a rejection is an
+  invocation, §3.11.1). A side with none gives ``inconclusive`` with ``side_not_invoked`` (G25 row).
+
+Ingest does NOT check that a record's digests equal the stored arrays (G25, ``digest_mismatch``),
+nor that a record is bound to this run or to the declared entry callable (G25, WP05c).
 """
 
 from __future__ import annotations
@@ -12,6 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from bathos.parity.compared_call import COMPARED_CALL_SCHEMA
 from bathos.parity.npy_stdlib import (
     RawArray,
     canonical_array_digest,
@@ -27,6 +38,7 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 
 
 VALID_EVIDENCE_LEVELS = frozenset({"self_reported", "reexecuted"})
+COMPARED_CALL_SIDES = ("ours", "reference")
 
 
 class CellEvidenceError(ValueError):
@@ -111,6 +123,10 @@ def write_cell_evidence(
     Runs purely on Python's standard library (no NumPy required).
     Returns ``(manifest_sha256, manifest_dict)``.
     """
+    if compared_calls is None:
+        raise CellEvidenceError(
+            "compared_calls is required: a list of compared-call records for each side that runs"
+        )
     parity_store = store if isinstance(store, ParityStore) else ParityStore(store)
     safe_record_id = validate_safe_store_segment(record_id, "record_id")
     safe_cell_id = validate_safe_store_segment(cell_id, "cell_id")
@@ -340,7 +356,128 @@ def validate_cell_evidence(
             f"invalid 'evidence_level': {ev_level!r} (expected one of {sorted(VALID_EVIDENCE_LEVELS)})"
         )
 
+    _validate_compared_calls(manifest, errors)
     return errors
+
+
+#: Reason strings for a compared-call problem (spec 261123 §3.11.1; the G25 row in §5).
+COMPARED_CALL_NOT_INVOKED = "side_not_invoked"
+COMPARED_CALL_MALFORMED = "compared_call_malformed"
+#: Stated refusal for evidence stored before compared-call records existed (owner ruling 2026-11-30).
+PREDATES_COMPARED_CALLS = "this evidence predates compared-call records; regenerate it"
+#: Outcomes that count as an invocation of the side: a return, a raise that is a rejection
+#: ("a side that rejects still has a compared-call record, which counts as an invocation for G25",
+#: §3.11.1), and a deferred generator or coroutine, whose call did happen.
+_INVOKING_OUTCOMES = ("returned", "raised", "deferred")
+_OUTCOMES = ("returned", "raised", "deferred")
+
+
+def _is_failed(value: Any) -> bool:
+    return isinstance(value, str) and value.startswith("failed:")
+
+
+def _record_shape_errors(index: int, rec: Any) -> list[str]:
+    """Shape of one compared-call record. Digest equality with the stored arrays is G25's check.
+
+    Digests are 64 lowercase hex, or a ``failed:<reason>`` the recorder wrote. A ``returned`` record
+    must carry an output digest. ``raised`` and ``deferred`` carry none.
+    """
+    where = f"compared_calls[{index}]"
+    if not isinstance(rec, Mapping):
+        return [f"{where} must be a mapping"]
+    problems: list[str] = []
+    if rec.get("schema") != COMPARED_CALL_SCHEMA:
+        problems.append(f"{where}.schema must be {COMPARED_CALL_SCHEMA!r}")
+    if rec.get("side") not in COMPARED_CALL_SIDES:
+        problems.append(f"{where}.side must be one of {list(COMPARED_CALL_SIDES)}")
+    entry = rec.get("entry")
+    if not isinstance(entry, Mapping):
+        problems.append(f"{where}.entry must be a mapping")
+    else:
+        if not isinstance(entry.get("qualname"), str) or not entry.get("qualname"):
+            problems.append(f"{where}.entry.qualname must be a non-empty string")
+        fsha = entry.get("file_sha256")
+        if not (isinstance(fsha, str) and (_HEX64_RE.match(fsha) or _is_failed(fsha))):
+            problems.append(f"{where}.entry.file_sha256 must be 64 lowercase hex or failed:<reason>")
+    inp = rec.get("input_sha256")
+    if not (isinstance(inp, str) and (_HEX64_RE.match(inp) or _is_failed(inp))):
+        problems.append(f"{where}.input_sha256 must be 64 lowercase hex or failed:<reason>")
+    outcome = rec.get("outcome")
+    if outcome not in _OUTCOMES and not _is_failed(outcome):
+        problems.append(f"{where}.outcome must be one of {list(_OUTCOMES)} or failed:<reason>")
+    out_sha = rec.get("output_sha256")
+    if outcome == "returned":
+        if not (isinstance(out_sha, str) and (_HEX64_RE.match(out_sha) or _is_failed(out_sha))):
+            problems.append(f"{where}.output_sha256 must be 64 lowercase hex or failed:<reason> when returned")
+    elif out_sha is not None and not _is_failed(out_sha):
+        problems.append(f"{where}.output_sha256 must be null unless the recorder failed")
+    count = rec.get("call_count")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        problems.append(f"{where}.call_count must be an integer >= 1")
+    pid = rec.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid < 1:
+        problems.append(f"{where}.pid must be a positive integer")
+    return problems
+
+
+def _running_sides(manifest: Mapping[str, Any]) -> list[str]:
+    running = ["ours"]
+    if manifest.get("reference_arrays") is not None:
+        running.append("reference")
+    return running
+
+
+def compared_call_findings(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """What the compared-call records say about this manifest. Presence and shape only.
+
+    - ``predates``: the manifest has no ``compared_calls`` key at all (evidence stored before the
+      records existed). The grader refuses it.
+    - ``malformed``: a record that fails the shape rules, or a non-list value.
+    - ``not_invoked``: a side that runs has no ``returned`` or ``raised`` record (G25 row, §5:
+      "a missing call record is inconclusive (side_not_invoked)"). The sealed-dump reference has
+      no record because it is not called (§3.11.1).
+    """
+    if "compared_calls" not in manifest:
+        return {"predates": True, "malformed": [], "not_invoked": []}
+    records = manifest.get("compared_calls")
+    if not isinstance(records, list):
+        return {"predates": False, "malformed": ["compared_calls must be a list of records"], "not_invoked": []}
+    malformed: list[str] = []
+    for index, rec in enumerate(records):
+        malformed.extend(_record_shape_errors(index, rec))
+    not_invoked = [
+        side
+        for side in _running_sides(manifest)
+        if not any(
+            isinstance(r, Mapping) and r.get("side") == side and r.get("outcome") in _INVOKING_OUTCOMES
+            for r in records
+        )
+    ]
+    return {"predates": False, "malformed": malformed, "not_invoked": not_invoked}
+
+
+def compared_call_messages(manifest: Mapping[str, Any]) -> list[str]:
+    """The error strings :func:`validate_cell_evidence` adds for compared-call problems."""
+    findings = compared_call_findings(manifest)
+    messages: list[str] = []
+    if findings["predates"]:
+        messages.append(PREDATES_COMPARED_CALLS)
+    messages.extend(findings["malformed"])
+    for side in findings["not_invoked"]:
+        messages.append(
+            f"compared_calls has no returned or rejected record for side {side!r}, "
+            f"which runs ({COMPARED_CALL_NOT_INVOKED})"
+        )
+    return messages
+
+
+def _validate_compared_calls(manifest: Mapping[str, Any], errors: list[str]) -> None:
+    """Required for every side that runs (spec 261123 §3.11.1, WP12c). Presence and shape only.
+
+    Ingest does not check that a record's digests equal the stored arrays, nor that a record is
+    bound to this run. Both are left to the gate (G25, WP05c).
+    """
+    errors.extend(compared_call_messages(manifest))
 
 
 def load_cell_evidence_for_record(store: ParityStore, record_id: str) -> list[dict[str, Any]]:
