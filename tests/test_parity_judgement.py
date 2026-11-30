@@ -396,3 +396,80 @@ def test_default_mirror_goes_through_bathos_telemetry(tmp_path: Path, monkeypatc
     append_judgement(_store(tmp_path), _record())
     assert calls and calls[0][0] == "judgement.recorded"
     assert calls[0][1]["judgement_id"] == "jdg_0123456789abcdef"
+
+
+# --- transcript hash (c) ------------------------------------------------------
+
+TRANSCRIPT_TEXT = b'{"event": "the full session text, which must not be copied"}\n'
+
+
+def _transcript(tmp_path: Path) -> Path:
+    path = tmp_path / "session.jsonl"
+    path.write_bytes(TRANSCRIPT_TEXT)
+    return path
+
+
+def test_with_transcript_records_the_sha_and_the_source_path(tmp_path: Path) -> None:
+    import hashlib
+
+    src = _transcript(tmp_path)
+    data = jd.with_transcript(_record(), src)
+    trace = data["trace"]
+    assert trace["transcript_archive_sha256"] == hashlib.sha256(TRANSCRIPT_TEXT).hexdigest()
+    assert trace["transcript_source_path"] == str(src.resolve())
+    rec = parse_judgement(data)
+    assert rec.trace["transcript_archive_sha256"] == trace["transcript_archive_sha256"]
+
+
+def test_with_transcript_accepts_the_wrapped_form(tmp_path: Path) -> None:
+    data = jd.with_transcript({"judgement": _record()}, _transcript(tmp_path))
+    assert parse_judgement(data).trace["transcript_archive_sha256"]
+
+
+def test_missing_transcript_path_is_an_error_naming_the_path(tmp_path: Path) -> None:
+    missing = tmp_path / "gone.jsonl"
+    with pytest.raises(jd.JudgementTranscriptError, match="gone.jsonl"):
+        jd.with_transcript(_record(), missing)
+
+
+def test_directory_as_transcript_is_an_error(tmp_path: Path) -> None:
+    with pytest.raises(jd.JudgementTranscriptError):
+        jd.with_transcript(_record(), tmp_path)
+
+
+def test_judgement_without_a_transcript_is_allowed_with_empty_trace(tmp_path: Path) -> None:
+    rec = append_judgement(_store(tmp_path), _record())
+    assert rec.trace == {}
+
+
+def test_transcript_text_is_never_copied_into_the_store(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    src = _transcript(tmp_path)
+    append_judgement(store, jd.with_transcript(_record(), src))
+    needle = b"must not be copied"
+    for path in store.rglob("*"):
+        if path.is_file():
+            assert needle not in path.read_bytes(), path
+
+
+def test_verify_transcript_checks_a_given_file_against_the_hash(tmp_path: Path) -> None:
+    src = _transcript(tmp_path)
+    rec = parse_judgement(jd.with_transcript(_record(), src))
+    assert jd.verify_transcript(rec, src) is True
+    src.write_bytes(TRANSCRIPT_TEXT + b"edited\n")
+    assert jd.verify_transcript(rec, src) is False
+    assert jd.verify_transcript(rec, tmp_path / "absent.jsonl") is False
+
+
+def test_verify_transcript_without_a_recorded_transcript_is_invalid(tmp_path: Path) -> None:
+    rec = parse_judgement(_record())
+    with pytest.raises(JudgementInvalidError, match="names no transcript"):
+        jd.verify_transcript(rec, _transcript(tmp_path))
+
+
+def test_secret_pattern_in_the_transcript_path_is_refused(tmp_path: Path) -> None:
+    token = "ghp_" + "B" * 36
+    src = tmp_path / f"{token}.jsonl"
+    src.write_bytes(TRANSCRIPT_TEXT)
+    with pytest.raises(JudgementSecretError):
+        parse_judgement(jd.with_transcript(_record(), src))

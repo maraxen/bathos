@@ -99,6 +99,10 @@ class JudgementSecretError(JudgementInvalidError):
     """A free-text field of a judgement matches a secret pattern; the record is refused, not redacted."""
 
 
+class JudgementTranscriptError(JudgementError):
+    """A transcript named for a judgement is missing or unreadable; nothing is recorded."""
+
+
 class JudgementNotFoundError(JudgementError):
     """No judgement with the requested id is in the store's judgement chain."""
 
@@ -381,6 +385,8 @@ def parse_judgement(data: Mapping[str, Any]) -> JudgementRecord:
             free_text.append((key, value))
         elif isinstance(value, list):
             free_text.extend((key, x) for x in value)
+    if "transcript_source_path" in trace:
+        free_text.append(("trace.transcript_source_path", trace["transcript_source_path"]))
     _scan_free_text(free_text)
 
     return JudgementRecord(
@@ -435,6 +441,44 @@ def judgement_root(store_root: Path | str) -> Path:
 
 def _payload_sha256(payload: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def hash_transcript(path: Path | str) -> tuple[str, str]:
+    """Return ``(sha256, absolute source path)`` of a transcript file. Nothing is copied or stored.
+
+    Raises :class:`JudgementTranscriptError` when the path is missing or cannot be read. The
+    transcript stays in the owner's session logs (spec §10.2, owner decision 2026-11-30).
+    """
+    src = Path(path)
+    try:
+        data = src.read_bytes()
+    except OSError as exc:
+        raise JudgementTranscriptError(f"transcript {src} cannot be read: {exc}") from exc
+    return hashlib.sha256(data).hexdigest(), str(src.resolve())
+
+
+def with_transcript(data: Mapping[str, Any], path: Path | str) -> dict[str, Any]:
+    """Return a copy of a judgement mapping whose ``trace`` names the transcript by hash and path."""
+    sha, source = hash_transcript(path)
+    out = dict(data)
+    body = dict(out["judgement"]) if set(out) == {"judgement"} else out
+    trace = dict(body.get("trace") or {})
+    trace["transcript_archive_sha256"] = sha
+    trace["transcript_source_path"] = source
+    body["trace"] = trace
+    return {"judgement": body} if set(out) == {"judgement"} else body
+
+
+def verify_transcript(record: JudgementRecord, path: Path | str) -> bool:
+    """True when the transcript file at *path* has the sha256 the record names. Needs the file."""
+    expected = record.trace.get("transcript_archive_sha256")
+    if not expected:
+        raise JudgementInvalidError(f"judgement {record.id} names no transcript")
+    try:
+        sha, _ = hash_transcript(path)
+    except JudgementTranscriptError:
+        return False
+    return sha == expected
 
 
 def _record_from_entry(entry: Any) -> JudgementRecord:

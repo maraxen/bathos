@@ -567,6 +567,7 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "JudgementNotFoundError": BathosErrorCode.CATALOG_ERROR,
     "JudgementConflictError": BathosErrorCode.INVALID_PARAM,
     "JudgementAppendError": BathosErrorCode.CATALOG_ERROR,
+    "JudgementTranscriptError": BathosErrorCode.INVALID_PARAM,
     # Cross-host run bundles & remote import (spec 261125)
     "RunBundleInvalidError": BathosErrorCode.RUN_BUNDLE_INVALID,
     "RunBundleTamperedError": BathosErrorCode.RUN_BUNDLE_TAMPERED,
