@@ -22,6 +22,7 @@ from bathos.parity.judgement import (
     load_judgement,
     with_transcript,
 )
+from bathos.parity.judgement_check import judgement_shadow_flags
 from bathos.parity.store import (
     ParityStoreConfigError,
     ParityStoreUnavailableError,
@@ -88,3 +89,27 @@ def judgement_show_cmd(
         _fail(exc, json_out=False)
         return
     print(json.dumps(rec.to_dict(), indent=2, sort_keys=True))
+
+
+@judgement_app.command(name="check")
+def judgement_check_cmd(
+    declaration_path: str,
+    *,
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Shadow check: list judgement-bearing blocks without a judgement_id. Never fails the run."""
+    try:
+        data = tomllib.loads(Path(declaration_path).read_text(encoding="utf-8"))
+    except (tomllib.TOMLDecodeError, OSError) as exc:
+        _fail(exc, json_out=json_out)
+        return
+    flags = judgement_shadow_flags(data)
+    if json_out:
+        print(json.dumps({"shadow": True, "flags": flags}, indent=2, sort_keys=True))
+        return
+    if not flags:
+        print(f"OK: {declaration_path}: every judgement-bearing block has a judgement_id")
+        return
+    for flag in flags:
+        print(f"SHADOW FLAG {flag['path']}: {flag['message']}")
+    print(f"{len(flags)} shadow flag(s); shadow mode does not block the commit")
