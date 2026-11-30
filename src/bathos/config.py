@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
+import posixpath
 import re
 import tomllib
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
+
+from bathos.errors import CampaignApprovalError
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +31,141 @@ class ProjectConfig:
     #: jobs, which read the same file; a shell-only env var would be honoured locally and
     #: silently skipped on the cluster. Env vars still override (see obligations.py).
     obligations: dict = field(default_factory=dict)
+    campaign: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class CampaignApprovalConfig:
+    """Configuration for `[campaign.approval]` in `.bth.toml` (#3633)."""
+
+    approvals_dir: str = "campaigns/approvals"
+    campaigns_dir: str = "campaigns"
+    tag_prefix: str = "ae-approved"
+    default_ttl_days: float = 30.0
+
+    @property
+    def gates_dir(self) -> str:
+        return f"{self.approvals_dir}/gates"
+
+    @property
+    def owner_rel(self) -> str:
+        return f"{self.approvals_dir}/gates/OWNER"
+
+
+_CAMPAIGN_APPROVAL_KEYS = frozenset(
+    {"approvals_dir", "campaigns_dir", "tag_prefix", "default_ttl_days"}
+)
+
+
+def _validate_rel_config_dir(raw: object, key: str) -> str:
+    if not isinstance(raw, str) or not raw.strip() or raw != raw.strip():
+        raise CampaignApprovalError(f"[campaign.approval].{key} must be a non-empty string")
+    if "\\" in raw or raw.startswith("/") or raw.endswith("/"):
+        raise CampaignApprovalError(
+            f"[campaign.approval].{key} ({raw!r}) must be a relative posix path without leading/trailing '/' or '\\'"
+        )
+    parts = raw.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise CampaignApprovalError(
+            f"[campaign.approval].{key} ({raw!r}) must not contain empty, '.', or '..' components"
+        )
+    return posixpath.normpath(raw)
+
+
+def parse_campaign_approval_config(section: object) -> CampaignApprovalConfig:
+    """Validate and normalize `.bth.toml [campaign.approval]` fail-closed."""
+    if section is None:
+        return CampaignApprovalConfig()
+    if not isinstance(section, dict):
+        raise CampaignApprovalError("[campaign.approval] must be a TOML table")
+    unknown = sorted(set(section) - _CAMPAIGN_APPROVAL_KEYS)
+    if unknown:
+        raise CampaignApprovalError(
+            f"[campaign.approval] has unknown key(s) {unknown}; "
+            f"supported keys are {sorted(_CAMPAIGN_APPROVAL_KEYS)}"
+        )
+
+    approvals_dir = (
+        _validate_rel_config_dir(section["approvals_dir"], "approvals_dir")
+        if "approvals_dir" in section
+        else "campaigns/approvals"
+    )
+    campaigns_dir = (
+        _validate_rel_config_dir(section["campaigns_dir"], "campaigns_dir")
+        if "campaigns_dir" in section
+        else "campaigns"
+    )
+
+    if "tag_prefix" in section:
+        raw_tag = section["tag_prefix"]
+        if (
+            not isinstance(raw_tag, str)
+            or not raw_tag.strip()
+            or raw_tag != raw_tag.strip()
+            or raw_tag.startswith("/")
+            or raw_tag.endswith("/")
+            or any(ch.isspace() for ch in raw_tag)
+            or ".." in raw_tag
+            or "@{" in raw_tag
+        ):
+            raise CampaignApprovalError(
+                f"[campaign.approval].tag_prefix ({raw_tag!r}) must be a valid non-empty git ref prefix"
+            )
+        tag_prefix = raw_tag
+    else:
+        tag_prefix = "ae-approved"
+
+    if "default_ttl_days" in section:
+        raw_ttl = section["default_ttl_days"]
+        if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, (int, float)):
+            raise CampaignApprovalError(
+                f"[campaign.approval].default_ttl_days must be a positive finite number, got {raw_ttl!r}"
+            )
+        ttl_val = float(raw_ttl)
+        if not math.isfinite(ttl_val) or ttl_val <= 0:
+            raise CampaignApprovalError(
+                f"[campaign.approval].default_ttl_days must be > 0 and finite, got {raw_ttl!r}"
+            )
+        default_ttl_days = ttl_val
+    else:
+        default_ttl_days = 30.0
+
+    return CampaignApprovalConfig(
+        approvals_dir=approvals_dir,
+        campaigns_dir=campaigns_dir,
+        tag_prefix=tag_prefix,
+        default_ttl_days=default_ttl_days,
+    )
+
+
+def load_campaign_approval_config(repo_root: Path | str | None = None) -> CampaignApprovalConfig:
+    """Load `.bth.toml [campaign.approval]` from *repo_root* (or nearest `.bth.toml`), fail-closed."""
+    if repo_root is not None:
+        cfg_path = Path(repo_root) / ".bth.toml"
+        if not cfg_path.is_file():
+            return CampaignApprovalConfig()
+    else:
+        found = find_project_config()
+        if found is None:
+            return CampaignApprovalConfig()
+        cfg_path = found
+
+    try:
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise CampaignApprovalError(f"Cannot parse {cfg_path}: {exc}") from exc
+
+    campaign_tbl = data.get("campaign")
+    if campaign_tbl is None:
+        return CampaignApprovalConfig()
+    if not isinstance(campaign_tbl, dict):
+        raise CampaignApprovalError(f"{cfg_path}: [campaign] must be a TOML table")
+    unknown_camp = sorted(set(campaign_tbl) - {"approval"})
+    if unknown_camp:
+        raise CampaignApprovalError(
+            f"{cfg_path}: [campaign] has unknown key(s) {unknown_camp}; only 'approval' is supported"
+        )
+    return parse_campaign_approval_config(campaign_tbl.get("approval"))
 
 
 def default_catalog_dir() -> Path:
@@ -314,6 +453,7 @@ def load_project_config(path: Path) -> ProjectConfig:
         sync_filter=project.get("sync_filter", "project_slug"),
         claim=data.get("claim", {}),
         obligations=data.get("obligations", {}),
+        campaign=data.get("campaign", {}),
     )
 
 

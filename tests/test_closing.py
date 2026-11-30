@@ -1164,3 +1164,134 @@ outputs = false
         )
     reset_writers_for_test()
 
+
+def test_verify_closing_with_closing_approval_checker_min_runs_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """End-to-end integration of `bathos.approval.closing_approval_checker` with `verify_closing`."""
+    import subprocess
+
+    from bathos.approval import (
+        approve_batch_request,
+        build_approval_request,
+        closing_approval_checker,
+    )
+
+    cat_dir, proj_dir, _ = _init_project_env(tmp_path, monkeypatch, log_mode=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=proj_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Owner User"], cwd=proj_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "owner@example.com"], cwd=proj_dir, check=True, capture_output=True)
+
+    (proj_dir / "scripts" / "experiments").mkdir(parents=True, exist_ok=True)
+    (proj_dir / "scripts" / "experiments" / "exp.py").write_text("print('ok')\n", encoding="utf-8")
+    sc_path = proj_dir / "scripts" / "experiments" / "exp.bth.toml"
+    sc_path.write_text(
+        '[experiment]\nhypothesis = "h"\nscript_path = "scripts/experiments/exp.py"\n'
+        '[outcomes.pass]\ncondition = "x > 0"\ndecision = "ok"\n'
+        '[result_schema]\nx = "float"\n',
+        encoding="utf-8",
+    )
+    (proj_dir / "scripts" / "opt.bth.toml").write_text(
+        '[experiment]\nhypothesis = "opt"\n'
+        '[outcomes.pass]\ncondition = "x > 0"\ndecision = "ok"\n'
+        '[result_schema]\nx = "float"\n',
+        encoding="utf-8",
+    )
+    (proj_dir / "campaigns").mkdir(parents=True, exist_ok=True)
+    camp_path = proj_dir / "campaigns" / "camp_close.toml"
+    camp_path.write_text(
+        'campaign_id = "camp_close"\n'
+        'approval_batch = "close_batch"\n'
+        'campaign_mode = "confirmation"\n'
+        'confirmatory = true\n'
+        'sidecars = ["scripts/experiments/exp.bth.toml"]\n',
+        encoding="utf-8",
+    )
+    (proj_dir / "campaigns" / "approvals" / "gates").mkdir(parents=True, exist_ok=True)
+    (proj_dir / "campaigns" / "approvals" / "gates" / "OWNER").write_text(
+        "Owner User <owner@example.com>\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "."], cwd=proj_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=proj_dir, check=True, capture_output=True)
+
+    build_approval_request([camp_path], repo_root=proj_dir)
+    approve_batch_request(
+        "close_batch",
+        repo_root=proj_dir,
+        interactive_tty=True,
+        prompt_fn=lambda _: "approve close_batch",
+        output_fn=lambda _: None,
+    )
+    head_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=proj_dir, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    now = datetime.now(UTC)
+    with unit_of_work(cat_dir):
+        emit_event(
+            kind="run.started",
+            entity=["run_approved"],
+            data={
+                "id": "run_approved",
+                "project_slug": "closing_test",
+                "command": "python scripts/experiments/exp.py",
+                "argv": ["python", "scripts/experiments/exp.py"],
+                "git_hash": head_sha,
+                "git_branch": "main",
+                "git_dirty": False,
+                "timestamp": now.isoformat().replace("+00:00", "Z"),
+                "status": "running",
+                "sidecar_path": "scripts/experiments/exp.bth.toml",
+                "sidecar_sha256": _sha256(sc_path),
+                "campaign_id": "camp_close",
+            },
+            cwd=proj_dir,
+        )
+        emit_event(
+            kind="run.finished",
+            entity=["run_approved"],
+            data={
+                "id": "run_approved",
+                "status": "completed",
+                "outcome": "pass",
+                "exit_code": 0,
+                "output_paths": [],
+                "timestamp": now.isoformat().replace("+00:00", "Z"),
+            },
+            cwd=proj_dir,
+        )
+
+    spec_path = proj_dir / "closing.toml"
+    spec_path.write_text(
+        """
+[[run]]
+sidecar = "scripts/experiments/exp.bth.toml"
+campaign = "camp_close"
+expect_outcome = ["pass"]
+min_runs = 1
+outputs = false
+
+[[run]]
+sidecar = "scripts/opt.bth.toml"
+campaign = "unapproved_opt"
+expect_outcome = ["pass"]
+min_runs = 0
+outputs = false
+""",
+        encoding="utf-8",
+    )
+
+    rep = verify_closing(
+        spec_path,
+        catalog_dir=cat_dir,
+        project_root=proj_dir,
+        now=now,
+        approval_checker=closing_approval_checker,
+        raise_on_error=True,
+    )
+    assert rep.ok is True
+    assert rep.groups[0].approval_checked is True
+    assert rep.groups[1].status == "skipped_empty_optional"
+    assert rep.groups[1].approval_checked is False
+    reset_writers_for_test()
+

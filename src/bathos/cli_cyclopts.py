@@ -69,6 +69,7 @@ wire(
         "campaign_list",
         "campaign_show",
         "campaign_review",
+        "campaign_approval_status",
         # top-level singletons, direct decoration (Milestone 2)
         "list_runs",
         "find_runs",
@@ -177,6 +178,79 @@ if "findings" in app._commands:
 if "bundle" in app._commands:
     # CLI-only top-level `bth import` alias (spec 261125 §6; no duplicate MCP tool).
     app.command(app["bundle"]["import"], name="import")
+
+
+@app["campaign"].command(name="approve")
+def campaign_approve_cmd(
+    target: str,
+    *,
+    project_root: str = "",
+    ttl_days: float | None = None,
+    renew: bool = False,
+    bootstrap_owner: bool = False,
+    tag_prefix: str = "",
+    force_tag: bool = False,
+    dry_run: bool = False,
+    push: bool = False,
+    remote: str = "origin",
+) -> None:
+    """Human-only interactive T2-32 campaign batch approval (#3633).
+
+    Parameters
+    ----------
+    target: Batch name or path to `<batch>.request.toml`.
+    project_root: Repository root (empty = auto-resolve workspace).
+    ttl_days: Optional TTL override in days.
+    renew: Replace an existing single T2-32 entry in-place and create a versioned `-r<N>` tag.
+    bootstrap_owner: Initialize `<approvals_dir>/gates/OWNER` from `git config` when missing.
+    tag_prefix: Optional annotated tag prefix override (default from `.bth.toml` or `ae-approved`).
+    force_tag: Force-update `<tag_prefix>/<batch>` instead of creating `-r<N>` on `--renew`.
+    dry_run: Verify bindings and prompt confirmation without writing files, committing, or tagging.
+    push: Push branch and created approval tag to `--remote`.
+    remote: Git remote name used when `--push` is set.
+    """
+    from bathos.approval import approve_batch_request
+    from bathos.errors import (
+        EXCEPTION_TO_CODE,
+        RESOLUTION_HINTS,
+        BathosErrorCode,
+        CampaignApprovalError,
+    )
+
+    try:
+        res = approve_batch_request(
+            target,
+            repo_root=Path(project_root) if project_root else None,
+            ttl_days=ttl_days,
+            renew=renew,
+            bootstrap_owner=bootstrap_owner,
+            tag_prefix=tag_prefix or None,
+            force_tag=force_tag,
+            dry_run=dry_run,
+            push=push,
+            remote=remote,
+        )
+    except CampaignApprovalError as exc:
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.CAMPAIGN_APPROVAL_ERROR)
+        print(f"Error [{code.value}]: {exc}", file=sys.stderr)
+        hint = RESOLUTION_HINTS.get(code)
+        if hint:
+            print(f"  hint: {hint}", file=sys.stderr)
+        raise SystemExit(1) from None
+
+    if res.dry_run:
+        print(
+            f"Dry-run OK for batch '{res.batch}' (campaigns={list(res.campaign_ids)}, "
+            f"owner={res.owner.raw}, expires_at={res.expires_at})"
+        )
+    else:
+        print(
+            f"Approved batch '{res.batch}' at {res.head_commit} | tag={res.tag_name} | "
+            f"owner={res.owner.raw} | expires_at={res.expires_at}"
+        )
+
+
+app.command(app["campaign"]["approve"], name="approve")
 
 del _bathos_mcp
 

@@ -74,3 +74,19 @@ def test_resolution_hints_nonempty():
     """Verify that every RESOLUTION_HINTS entry is a non-empty string."""
     for code, hint in RESOLUTION_HINTS.items():
         assert hint and hint.strip(), f"Empty resolution hint for {code}"
+
+
+def test_campaign_approval_error_codes_registered():
+    """Verify all 7 #3633 campaign approval error classes map 1-to-1 to BathosErrorCode."""
+    expected = {
+        "CampaignApprovalError": BathosErrorCode.CAMPAIGN_APPROVAL_ERROR,
+        "ApprovalAgentRefusedError": BathosErrorCode.CAMPAIGN_APPROVAL_AGENT_REFUSED,
+        "ApprovalMissingError": BathosErrorCode.CAMPAIGN_APPROVAL_MISSING,
+        "ApprovalDuplicateError": BathosErrorCode.CAMPAIGN_APPROVAL_DUPLICATE,
+        "ApprovalBindingMismatchError": BathosErrorCode.CAMPAIGN_APPROVAL_DRIFTED,
+        "ApprovalOwnerMismatchError": BathosErrorCode.CAMPAIGN_APPROVAL_OWNER_MISMATCH,
+        "ApprovalExpiredError": BathosErrorCode.CAMPAIGN_APPROVAL_EXPIRED,
+    }
+    for cls_name, code in expected.items():
+        assert EXCEPTION_TO_CODE[cls_name] == code
+        assert RESOLUTION_HINTS[code].strip()
