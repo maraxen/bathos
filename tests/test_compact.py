@@ -178,7 +178,7 @@ def test_compact_tracks_warm_schema_version(tmp_catalog: Path, sample_run: Run):
     con = duckdb.connect(str(tmp_catalog / "bathos.db"))
     rows = con.execute("SELECT value FROM _schema_meta WHERE key = 'warm_version'").fetchall()
     assert len(rows) == 1
-    assert rows[0][0] == "20"
+    assert rows[0][0] == "21"
 
 
 def test_fragment_count_helper(tmp_catalog: Path, sample_run: Run):

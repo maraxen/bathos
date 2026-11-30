@@ -1739,6 +1739,24 @@ def _run_script_impl(
             shadowed=shadowed,
         )
 
+    # Runtime-environment capture (WP12a, spec 261123 §6): default-on, and it never fails the
+    # run. A disabled capture is recorded as env_completeness "off", not as a silent null.
+    from bathos.env_capture import capture_env
+
+    env_capture = capture_env(
+        argv=argv,
+        cwd=cwd,
+        git=git,
+        lock_sha256=dependency_lock_sha256,
+        sidecar_path=bundle.path if bundle and bundle.found else None,
+    )
+    event(
+        "run.env_capture",
+        completeness=env_capture.completeness if env_capture else "off",
+        storage=env_capture.storage if env_capture else "off",
+        store_error=env_capture.store_error if env_capture else None,
+    )
+
     # Determine sidecar_mode string
     if no_sidecar:
         sidecar_mode_str = "bypassed"
@@ -1812,6 +1830,10 @@ def _run_script_impl(
         # land in the run's free-form metadata JSON.
         metadata=json.dumps(initial_meta) if initial_meta else "{}",
         toolchain_version_source="recorded" if dependency_provenance is not None else None,
+        # v21 (WP12a): env capture. WP19 prereg columns and input digests stay null (see schema).
+        env_blob_sha256=env_capture.blob_sha256 if env_capture else None,
+        env_completeness=env_capture.completeness if env_capture else "off",
+        env_blob_inline=env_capture.inline_json if env_capture else None,
     )
     run_uuid_var.set(run.id)
     # Spec 261104 T7 (owner 261110): a sidecar's `[charter] purpose` becomes an at-work shadow label. Inert unless a

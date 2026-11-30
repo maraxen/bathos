@@ -226,6 +226,89 @@ def test_malformed_store_config_falls_back_to_inline_and_is_recorded(tmp_path: P
     assert cap.store_error == "failed:parity_store_config"
 
 
+def _run_project(tmp_path: Path, monkeypatch, *, toml: str | None = None) -> tuple[Path, Path]:
+    """A project with one script, run through `run_script` into its own catalog."""
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "s.py").write_text('print("ok")\n', encoding="utf-8")
+    if toml is not None:
+        (proj / ".bth.toml").write_text(toml, encoding="utf-8")
+    monkeypatch.setenv("BTH_PARITY_STORE", "none")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    return proj, tmp_path / "catalog"
+
+
+def _run(run_script, proj: Path, catalog: Path) -> int:
+    return run_script(
+        [sys.executable, "s.py"], "envproj", catalog, [], [], cwd=proj, no_sidecar=True
+    )
+
+
+def test_run_row_records_the_env_blob_and_never_the_token_value(tmp_path: Path, monkeypatch):
+    from bathos.catalog import read_runs
+    from bathos.runner import run_script
+
+    secret = "tok-RUNROW-VALUE-4411aa"
+    monkeypatch.setenv("PROJ_SERVICE_TOKEN", secret)
+    proj, catalog = _run_project(tmp_path, monkeypatch)
+    assert _run(run_script, proj, catalog) == 0
+    (run,) = read_runs(catalog)
+    assert run.env_completeness in ("complete", "partial")
+    assert len(run.env_blob_sha256 or "") == 64
+    blob = json.loads(run.env_blob_inline)
+    assert hashlib.sha256(run.env_blob_inline.encode("ascii")).hexdigest() == run.env_blob_sha256
+    assert blob["env_completeness"] == run.env_completeness
+    assert run.input_digests is None and run.prereg_status is None
+    assert run.declaration_blob_sha256 is None
+    # The value appears in no file of the catalog, only the env NAME does.
+    for path in catalog.rglob("*"):
+        if path.is_file():
+            assert secret.encode() not in path.read_bytes(), path
+    assert "PROJ_SERVICE_TOKEN" in blob["env"]["names"]
+
+
+def test_env_capture_off_in_bth_toml_is_recorded_as_off(tmp_path: Path, monkeypatch):
+    from bathos.catalog import read_runs
+    from bathos.runner import run_script
+
+    proj, catalog = _run_project(tmp_path, monkeypatch, toml='[provenance]\nenv_capture = "off"\n')
+    assert _run(run_script, proj, catalog) == 0
+    (run,) = read_runs(catalog)
+    assert run.env_completeness == "off"
+    assert run.env_blob_sha256 is None and run.env_blob_inline is None
+
+
+def test_pre_v21_run_row_reads_with_the_new_columns_null():
+    """A row written before the v21 bump (no env columns) still reads, with nulls."""
+    from bathos.schema import COOL_SCHEMA, Run
+
+    run = Run(
+        project_slug="proj",
+        command="python foo.py",
+        argv=["python", "foo.py"],
+        git_hash="abc123",
+        git_branch="main",
+        git_dirty=False,
+    )
+    table = run.to_arrow()
+    v21_only = {
+        "env_blob_sha256",
+        "env_completeness",
+        "env_blob_inline",
+        "input_digests",
+        "prereg_status",
+        "declaration_blob_sha256",
+    }
+    pydict = {k: v for k, v in table.to_pydict().items() if k not in v21_only}
+    assert v21_only.isdisjoint(pydict)
+    old = Run.from_arrow_row(pydict, 0)
+    assert old.env_blob_sha256 is None
+    assert old.env_completeness is None
+    assert old.prereg_status is None
+    assert old.project_slug == "proj"
+    assert "env_blob_sha256" in COOL_SCHEMA.names
+
+
 def test_env_capture_off_returns_none(tmp_path: Path):
     settings = EnvCaptureSettings(enabled=False, timeout_s=60.0, source="sidecar")
     assert _capture(tmp_path, _script(tmp_path), settings=settings) is None

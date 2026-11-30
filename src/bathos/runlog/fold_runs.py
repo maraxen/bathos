@@ -113,6 +113,13 @@ GENERAL_FIELDS = (
     "agent_session",
     "dependency_provenance",
     "toolchain_version_source",
+    # v21 (WP12a): env capture and WP19 prereg columns.
+    "env_blob_sha256",
+    "env_completeness",
+    "env_blob_inline",
+    "input_digests",
+    "prereg_status",
+    "declaration_blob_sha256",
     "claim_discriminates",
     "claim_isolates",
     "slurm_job_id",
