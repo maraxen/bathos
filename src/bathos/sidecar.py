@@ -490,6 +490,8 @@ class Sidecar:
     # observation promotion & holdout attestation (spec 261015 §3.4, S4)
     derived_from_observation: str = ""
     holdout: HoldoutSpec | None = None
+    # parity evidence binding (spec 261123 §3.13, WP19): `[parity] record`, "" when absent
+    parity_record: str = ""
 
     def to_declaration(self) -> dict[str, typing.Any]:
         """Serialize this Sidecar to a JSON-safe declaration dict (symmetric with `from_declaration`)."""
@@ -626,6 +628,12 @@ HOLDOUT_KEYS: frozenset[str] = frozenset(
     {"kind", "unit", "split_manifest", "description", "attestation"}
 )
 PROVENANCE_KEYS: frozenset[str] = frozenset({"derived_from_observation", "track_packages"})
+
+#: Keys the sidecar `[parity]` table accepts (WP19). Only `record`; the rest of the parity
+#: declaration (mode, prior_runs, cells) lives in the `*.parity.bth.toml` file, not here.
+PARITY_SIDECAR_KEYS: frozenset[str] = frozenset({"record"})
+#: A parity record id, as in a declaration (spec 261123 §3.2).
+_PARITY_RECORD_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{2,80}")
 
 HYPOTHESIS_KEYS: frozenset[str] = frozenset(
     {
@@ -1186,6 +1194,25 @@ def parse_sidecar(path: Path) -> Sidecar:
             for key in prov_data:
                 if key not in PROVENANCE_KEYS:
                     logger.warning(f"Unknown key in [provenance]: {key!r}")
+
+    # Parse [parity] block (optional, WP19): names the parity record this run is a pilot or
+    # evidence run of. Strict, like [holdout]: a malformed record is a sidecar error, not a
+    # silently unanchored run. Same shape as a declaration's record_id (spec §3.2).
+    if "parity" in data:
+        parity_data = data.get("parity")
+        if not isinstance(parity_data, dict):
+            raise SidecarError(f"{path}: [parity] must be a table")
+        unknown_parity = sorted(set(parity_data) - PARITY_SIDECAR_KEYS)
+        if unknown_parity:
+            raise SidecarError(
+                f"{path}: unknown key(s) in [parity]: {', '.join(repr(k) for k in unknown_parity)}"
+            )
+        raw_record = parity_data.get("record")
+        if not isinstance(raw_record, str) or not _PARITY_RECORD_ID_RE.fullmatch(raw_record):
+            raise SidecarError(
+                f"{path}: [parity] record must match {_PARITY_RECORD_ID_RE.pattern} (got {raw_record!r})"
+            )
+        sidecar.parity_record = raw_record
 
     # Parse [holdout] block (optional, experiment sidecars, spec 261015 §3.4)
     if "holdout" in data:
