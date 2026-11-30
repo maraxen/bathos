@@ -4,25 +4,33 @@ on:
   push:
     branches:
       - main
-  # No `branches:` filter. It used to be `[main]`, which meant a PR based on
-  # anything else got no checks at all — #39 was stacked on another fix branch
-  # and ran zero times until it was briefly retargeted by hand. Filtering the
-  # base branch silently withholds CI from exactly the stacked PRs that most
-  # need it, so every PR now gets a run regardless of where it lands.
+  # No `branches:` filter. Filtering the base branch silently withholds CI from
+  # stacked PRs, so every PR gets a run regardless of its target branch.
   pull_request:
   # Lets publish.yml gate a release on this exact suite rather than a copy of it.
-  # A duplicated set of steps would drift, and the copy that drifts is the one
-  # nobody watches — it only runs on tags.
   workflow_call:
+  # Daily full coverage run bounds how long a skipped push can sit on top of a red main.
+  schedule:
+    - cron: '17 9 * * *'
+  workflow_dispatch:
+
+# Cancel a superseded run on the same PR only. Every other event gets a unique
+# group (its run id) so sequential pushes on main never cancel each other and
+# drop intermediate commits untested.
+concurrency:
+  group: test-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
+  preflight:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.13"]
+    timeout-minutes: 15
+    outputs:
+      already_tested: ${{ steps.dedup.outputs.already_tested }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Install uv
         uses: astral-sh/setup-uv@v2
         with:
@@ -30,22 +38,141 @@ jobs:
       - name: Set up Python
         run: uv python install 3.13
       - name: Install dependencies
-        # --all-extras, not plain --dev: tests/test_stats_gates.py imports the scipy-backed
-        # gates unguarded, so without the `stats` extra 15 tests fail outright. The viz tests
-        # do guard (importorskip), so they silently skipped instead — untested in CI since the
-        # suite was added. Installing every extra keeps new extras from repeating either.
+        # --all-extras, not plain --dev: stats and viz tests require optional extras.
         run: uv sync --all-extras --dev
       - name: Lint with ruff
         run: uv run ruff check src tests
-      # Every check below runs even when an earlier one fails. A failing step
-      # normally short-circuits the rest, and GitHub reports those as `skipped`
-      # — visually identical to a step that was never going to run. That cost
-      # this repo months: the pyright step "passed" for its whole life because
-      # an earlier step always failed first, and nobody could tell. One run
-      # should report every problem it can see, not just the first.
+      # Keep reporting subsequent preflight failures in the same run rather than
+      # masking them behind a skipped status.
       - name: Type-check with ty
         if: ${{ !cancelled() }}
         run: uv run ty check src
-      - name: Run tests with coverage
+      - name: Verify test shard partition
         if: ${{ !cancelled() }}
-        run: uv run pytest --cov=bathos --cov-report=term-missing -v
+        run: python3 scripts/ci/shard_tests.py --verify-partition --total 6
+      - name: Check post-merge tree dedup
+        id: dedup
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        env:
+          REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+        run: |
+          set -euo pipefail
+          rule="$RUNNER_TEMP/already_tested.py"
+          changed="$RUNNER_TEMP/changed.txt"
+          if git rev-parse --verify HEAD^1 >/dev/null 2>&1 \
+             && git diff --name-only --no-renames HEAD^1 HEAD > "$changed" \
+             && git show "HEAD^1:scripts/ci/already_tested.py" > "$rule" 2>/dev/null; then
+            python3 "$rule" \
+              --sha "$(git rev-parse HEAD)" \
+              --tree "$(git rev-parse 'HEAD^{tree}')" \
+              --changed "$changed" \
+              --repo "$REPO"
+          else
+            echo "already_tested=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  test-shard:
+    needs: preflight
+    if: ${{ !cancelled() && needs.preflight.outputs.already_tested != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install uv
+        uses: astral-sh/setup-uv@v2
+        with:
+          enable-cache: true
+      - name: Set up Python
+        run: uv python install 3.13
+      - name: Install dependencies
+        run: uv sync --all-extras --dev
+      - name: Run test shard ${{ matrix.shard }}/6
+        run: |
+          set -euo pipefail
+          files=$(python3 scripts/ci/shard_tests.py --shard ${{ matrix.shard }} --total 6)
+          uv run pytest -o addopts= -q $files
+
+  test:
+    name: test (3.13)
+    runs-on: ubuntu-latest
+    needs: [preflight, test-shard]
+    if: ${{ !cancelled() }}
+    steps:
+      - name: Check preflight and shard gate
+        env:
+          PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+          ALREADY_TESTED: ${{ needs.preflight.outputs.already_tested }}
+          SHARD_RESULT: ${{ needs.test-shard.result }}
+        run: |
+          echo "preflight=$PREFLIGHT_RESULT already_tested=$ALREADY_TESTED test-shard=$SHARD_RESULT"
+          if [ "$PREFLIGHT_RESULT" != "success" ]; then
+            echo "::error::preflight did not succeed (result=$PREFLIGHT_RESULT)"
+            exit 1
+          fi
+          if [ "$SHARD_RESULT" = "success" ]; then
+            exit 0
+          fi
+          if [ "$ALREADY_TESTED" = "true" ] && [ "$SHARD_RESULT" = "skipped" ]; then
+            exit 0
+          fi
+          echo "::error::test-shard did not succeed (result=$SHARD_RESULT, already_tested=$ALREADY_TESTED)"
+          exit 1
+
+  record-tested-tree:
+    name: record tested tree
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [preflight, test-shard]
+    if: ${{ github.event_name == 'pull_request' && needs.preflight.result == 'success' && needs.test-shard.result == 'success' }}
+    permissions:
+      statuses: write
+      contents: read
+    continue-on-error: true
+    steps:
+      - name: Post bathos-ci/tested-tree status on PR head
+        env:
+          REPO: ${{ github.repository }}
+          MERGE_SHA: ${{ github.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          API_URL: ${{ github.api_url }}
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # github.sha on a pull_request event is the merge ref the run tested.
+          tree=$(curl -fsS -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
+            "$API_URL/repos/$REPO/git/commits/$MERGE_SHA" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["tree"]["sha"])')
+          body=$(python3 -c 'import json,sys; print(json.dumps({"state": "success", "context": "bathos-ci/tested-tree", "description": sys.argv[1], "target_url": sys.argv[2]}))' "$tree" "$RUN_URL")
+          curl -fsS -X POST -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" -d "$body" \
+            "$API_URL/repos/$REPO/statuses/$HEAD_SHA" > /dev/null
+          echo "recorded bathos-ci/tested-tree=$tree on $HEAD_SHA"
+
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install uv
+        uses: astral-sh/setup-uv@v2
+        with:
+          enable-cache: true
+      - name: Set up Python
+        run: uv python install 3.13
+      - name: Install dependencies
+        run: uv sync --all-extras --dev
+      - name: Run full test suite with coverage
+        run: uv run pytest --cov=bathos --cov-report=term-missing -q

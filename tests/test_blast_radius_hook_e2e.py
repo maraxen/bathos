@@ -72,7 +72,7 @@ def _bth_shim_on_path(tmp_path, monkeypatch):
     shim_dir = tmp_path / "_bth_shim"
     shim_dir.mkdir()
     shim = shim_dir / "bth"
-    shim.write_text(f'#!/bin/sh\nexec uv run --project "{_WORKTREE_ROOT}" bth "$@"\n')
+    shim.write_text(f'#!/bin/sh\nexec uv run --no-sync --project "{_WORKTREE_ROOT}" bth "$@"\n')
     shim.chmod(shim.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("PATH", f"{shim_dir}:{os.environ['PATH']}")
 
