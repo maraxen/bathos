@@ -1324,7 +1324,13 @@ def compact(
                           claim_discriminates = COALESCE(?, claim_discriminates),
                           claim_isolates = COALESCE(?, claim_isolates),
                           parity_run_type = COALESCE(?, parity_run_type),
-                          dependency_provenance = COALESCE(?, dependency_provenance)
+                          dependency_provenance = COALESCE(?, dependency_provenance),
+                          env_blob_sha256 = COALESCE(?, env_blob_sha256),
+                          env_completeness = COALESCE(?, env_completeness),
+                          env_blob_inline = COALESCE(?, env_blob_inline),
+                          input_digests = COALESCE(?, input_digests),
+                          prereg_status = COALESCE(?, prereg_status),
+                          declaration_blob_sha256 = COALESCE(?, declaration_blob_sha256)
                         WHERE id = ?
                         """,
                         [
@@ -1334,6 +1340,13 @@ def compact(
                             # A row first ingested by a pre-v18 bathos has NULL here even though
                             # the fragment carries it (debt #2946 review).
                             run.dependency_provenance,
+                            # v21 (WP12a): env capture and WP19 columns, same COALESCE rule.
+                            run.env_blob_sha256,
+                            run.env_completeness,
+                            run.env_blob_inline,
+                            run.input_digests,
+                            run.prereg_status,
+                            run.declaration_blob_sha256,
                             run.id,
                         ],
                     )
@@ -1445,8 +1458,10 @@ def compact(
                         differential_status, differential_off_value, differential_on_value, differential_effect, dependency_lock_sha256,
                         adversarial_check_result, git_dirty_content_id, git_provenance_source,
                         outcome_error_reason,
-                        epistemic_class, tentative_outcome, agent_session, dependency_provenance
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        epistemic_class, tentative_outcome, agent_session, dependency_provenance,
+                        env_blob_sha256, env_completeness, env_blob_inline, input_digests,
+                        prereg_status, declaration_blob_sha256
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         run.id,
@@ -1517,6 +1532,13 @@ def compact(
                         run.tentative_outcome,
                         run.agent_session,
                         run.dependency_provenance,
+                        # v21 (WP12a): env capture and WP19 columns.
+                        run.env_blob_sha256,
+                        run.env_completeness,
+                        run.env_blob_inline,
+                        run.input_digests,
+                        run.prereg_status,
+                        run.declaration_blob_sha256,
                     ],
                 )
 
