@@ -9,8 +9,11 @@ Contract with the parent (``bathos.env_capture``):
 - ``-I`` is NOT used: the child's environment and import path are the script's own.
 - ``BTH_PROBE_PATH0`` (when set) replaces the ``''`` entry that ``-c`` puts at ``sys.path[0]``.
 - ``BTH_PROBE_OUT`` names the JSON file to write. It is rewritten atomically after every
-  step, so a probe killed at the time bound still leaves the facts gathered so far.
+  step, so a probe killed at the total time bound still leaves the facts gathered so far.
 - ``BTH_PROBE_PLUGIN_GROUP`` names the entry-point group of static capture plugins.
+- ``BTH_PROBE_PLUGIN_TIMEOUT_S`` bounds each plugin (spec §WP13: 10 s).
+- The file ends with ``"done": true`` only when every step ran. The parent treats a state
+  without it as an incomplete probe.
 
 Nothing here imports a framework (jax, torch, numpy): versions come from package metadata.
 """
@@ -19,22 +22,35 @@ import importlib.metadata
 import json
 import os
 import platform
+import signal
 import sys
+from typing import Any
 
 _out_path = os.environ["BTH_PROBE_OUT"]
 _plugin_group = os.environ.get("BTH_PROBE_PLUGIN_GROUP", "bathos.env_capture")
+_plugin_timeout_s = float(os.environ.get("BTH_PROBE_PLUGIN_TIMEOUT_S", "10"))
 _path0 = os.environ.get("BTH_PROBE_PATH0")
 if _path0 is not None and sys.path:
     sys.path[0] = _path0
 
-_state = {"python": {}, "packages": {}, "plugins": {}, "running": None}
+_state: dict[str, Any] = {"python": {}, "packages": {}, "plugins": {}, "running": None}
+_VALID_STATUS = ("captured", "absent", "not_applicable")
+
+
+class _PluginTimeout(BaseException):
+    """Raised by the per-plugin alarm. A BaseException, so a plugin's own ``except`` clauses
+    cannot swallow the bound."""
 
 
 def _write():
-    tmp = _out_path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(_state, fh, sort_keys=True, default=str)
-    os.replace(tmp, _out_path)
+    """Best effort: a write failure must not end the probe (the parent sees no ``done``)."""
+    try:
+        tmp = _out_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(_state, fh, sort_keys=True, default=str)
+        os.replace(tmp, _out_path)
+    except Exception:  # noqa: BLE001 - see docstring
+        pass
 
 
 def _normalise(name):
@@ -87,6 +103,32 @@ def _packages():
     return dict(sorted(found.items()))
 
 
+def _checked_plugin_result(value):
+    """Shape check of one plugin result: dict[str, {"status": str, "value": JSON}].
+
+    Non-string keys, non-dict entries, unknown status words and non-JSON values are rejected
+    for THIS plugin only. The secret scan happens in the parent, which owns the patterns.
+    """
+    bad = {"status": "failed:plugin_bad_shape"}
+    if not isinstance(value, dict):
+        return {"status": "failed:plugin_bad_return"}
+    fields = {}
+    for key, entry in value.items():
+        if not isinstance(key, str) or not isinstance(entry, dict) or "value" not in entry:
+            return bad
+        status = entry.get("status")
+        if not isinstance(status, str) or not (
+            status in _VALID_STATUS or status.startswith("failed:")
+        ):
+            return bad
+        try:
+            json.dumps(entry["value"])
+        except (TypeError, ValueError):
+            return bad
+        fields[key] = {"status": status, "value": entry["value"]}
+    return {"status": "captured", "fields": fields}
+
+
 def _run_plugins():
     from importlib.metadata import entry_points
 
@@ -95,31 +137,50 @@ def _run_plugins():
     except Exception as exc:  # noqa: BLE001 - discovery failure is recorded, never raised
         _state["plugins"]["<discovery>"] = {"status": f"failed:{type(exc).__name__}"}
         return
+    alarm_ok = True
+    try:
+
+        def _on_alarm(_signum: int, _frame: Any) -> None:
+            raise _PluginTimeout()
+
+        signal.signal(signal.SIGALRM, _on_alarm)
+    except (ValueError, OSError, AttributeError):  # not the main thread / no SIGALRM
+        alarm_ok = False
     for ep in eps:
         _state["running"] = ep.name
         _write()
+        if alarm_ok:
+            signal.setitimer(signal.ITIMER_REAL, _plugin_timeout_s)
         try:
-            value = ep.load()()
-            if not isinstance(value, dict):
-                _state["plugins"][ep.name] = {"status": "failed:plugin_bad_return"}
-            else:
-                _state["plugins"][ep.name] = {"status": "captured", "fields": value}
-        except Exception as exc:  # noqa: BLE001 - a plugin may raise anything
-            _state["plugins"][ep.name] = {"status": f"failed:plugin_raised:{type(exc).__name__}"}
+            result = _checked_plugin_result(ep.load()())
+        except _PluginTimeout:
+            result = {"status": "failed:timeout"}
+        except SystemExit as exc:
+            # A plugin that calls sys.exit must not end the probe and silently drop later plugins.
+            result = {"status": f"failed:plugin_exited:{exc.code!r}"}
+        except BaseException as exc:  # noqa: BLE001 - a plugin may raise anything
+            result = {"status": f"failed:plugin_raised:{type(exc).__name__}"}
+        finally:
+            if alarm_ok:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+        _state["plugins"][ep.name] = result
         _state["running"] = None
         _write()
 
 
 def main():
-    _state["python"] = _python_facts()
-    _write()
-    _state["packages"] = _packages()
-    # Set only after the whole scan: a probe killed or failing mid-scan must not look like a
-    # finished scan that found no packages.
-    _state["packages_done"] = True
-    _write()
-    _run_plugins()
-    _state["done"] = True
+    try:
+        _state["python"] = _python_facts()
+        _write()
+        _state["packages"] = _packages()
+        # Set only after the whole scan: a probe killed or failing mid-scan must not look like a
+        # finished scan that found no packages.
+        _state["packages_done"] = True
+        _write()
+        _run_plugins()
+        _state["done"] = True
+    except BaseException as exc:  # noqa: BLE001 - record, do not lose what was gathered
+        _state["error"] = f"{type(exc).__name__}"
     _write()
 
 

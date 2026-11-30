@@ -1714,7 +1714,19 @@ def _run_script_impl(
     # Probe only once the gates have let the run through: a refused run must not first spend
     # up to PROBE_TIMEOUT_S (or a `uv run` sync) describing an environment it will never use.
     # capture_dependency_provenance never raises.
-    dependency_provenance = capture_dependency_provenance(tracked_packages, argv, cwd)
+    # WP12a: the whole capture (this probe, the env probe, plugins, nvidia-smi) shares one
+    # budget, [provenance] probe_timeout_s (default 60 s). This probe gets half of what is left,
+    # and the env capture gets the rest, so the two together cannot exceed the budget.
+    from bathos.env_capture import resolve_env_capture_settings
+
+    env_settings = resolve_env_capture_settings(
+        bundle.path if bundle and bundle.found else None, cwd
+    )
+    env_deadline = time.monotonic() + env_settings.timeout_s
+    dependency_probe_s = max(0.5, (env_deadline - time.monotonic()) * 0.5)
+    dependency_provenance = capture_dependency_provenance(
+        tracked_packages, argv, cwd, timeout_s=dependency_probe_s
+    )
     if dependency_provenance is not None:
         if dependency_provenance.get("probe_status") != "ok":
             print(
@@ -1741,19 +1753,25 @@ def _run_script_impl(
 
     # Runtime-environment capture (WP12a, spec 261123 §6): default-on, and it never fails the
     # run. A disabled capture is recorded as env_completeness "off", not as a silent null.
-    from bathos.env_capture import capture_env
+    from bathos.env_capture import OFF, capture_env, pool_complete
 
+    # `env_capture = "off"` is honoured only for exploratory runs (spec 261123 §6.1); for any
+    # other run it is refused and recorded in the blob, and capture stays on.
     env_capture = capture_env(
         argv=argv,
         cwd=cwd,
         git=git,
         lock_sha256=dependency_lock_sha256,
-        sidecar_path=bundle.path if bundle and bundle.found else None,
+        settings=env_settings,
+        deadline=env_deadline,
+        allow_off=epistemic_class == "exploratory",
     )
+    env_completeness_value = env_capture.completeness if env_capture else OFF
     event(
         "run.env_capture",
-        completeness=env_capture.completeness if env_capture else "off",
-        storage=env_capture.storage if env_capture else "off",
+        completeness=env_completeness_value,
+        pool_complete=pool_complete(env_completeness_value),
+        storage=env_capture.storage if env_capture else OFF,
         store_error=env_capture.store_error if env_capture else None,
     )
 
@@ -1832,7 +1850,7 @@ def _run_script_impl(
         toolchain_version_source="recorded" if dependency_provenance is not None else None,
         # v21 (WP12a): env capture. WP19 prereg columns and input digests stay null (see schema).
         env_blob_sha256=env_capture.blob_sha256 if env_capture else None,
-        env_completeness=env_capture.completeness if env_capture else "off",
+        env_completeness=env_completeness_value,
         env_blob_inline=env_capture.inline_json if env_capture else None,
     )
     run_uuid_var.set(run.id)

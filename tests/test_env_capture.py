@@ -323,15 +323,40 @@ def test_run_row_records_the_env_blob_and_never_the_token_value(tmp_path: Path, 
     assert "PROJ_SERVICE_TOKEN" in blob["env"]["names"]
 
 
-def test_env_capture_off_in_bth_toml_is_recorded_as_off(tmp_path: Path, monkeypatch):
+def test_env_capture_off_is_refused_for_a_non_exploratory_run_end_to_end(
+    tmp_path: Path, monkeypatch
+):
+    """Spec §6.1: "off" is allowed only for exploratory runs. A run with no sidecar is not one."""
+    import json as _json
+
     from bathos.catalog import read_runs
+    from bathos.env_capture import pool_complete
     from bathos.runner import run_script
 
     proj, catalog = _run_project(tmp_path, monkeypatch, toml='[provenance]\nenv_capture = "off"\n')
     assert _run(run_script, proj, catalog) == 0
     (run,) = read_runs(catalog)
-    assert run.env_completeness == "off"
-    assert run.env_blob_sha256 is None and run.env_blob_inline is None
+    assert run.env_completeness != "off"
+    assert run.env_blob_sha256 is not None
+    blob = _json.loads(run.env_blob_inline)
+    assert "exploratory" in blob["capture_settings"]["config_error"]
+    assert pool_complete(run.env_completeness) == (run.env_completeness == "complete")
+
+
+def test_env_capture_off_is_refused_unless_allowed(tmp_path: Path):
+    settings = EnvCaptureSettings(enabled=False, timeout_s=60.0, source="sidecar")
+    cap = _capture(tmp_path, _script(tmp_path), settings=settings)
+    assert cap is not None
+    assert "exploratory" in cap.blob["capture_settings"]["config_error"]
+
+
+def test_pool_complete_is_the_only_answer_to_may_this_run_pool():
+    from bathos.env_capture import OFF, pool_complete
+
+    assert pool_complete("complete") is True
+    assert pool_complete("partial") is False
+    assert pool_complete(OFF) is False
+    assert pool_complete(None) is False
 
 
 V21_COLUMNS = (
@@ -393,9 +418,294 @@ def test_v20_fragment_on_disk_reads_and_compacts_with_null_v21_columns(tmp_path:
     assert rows == [(True, True, "21")]
 
 
-def test_env_capture_off_returns_none(tmp_path: Path):
+def test_env_capture_off_is_honoured_for_an_exploratory_run(tmp_path: Path):
     settings = EnvCaptureSettings(enabled=False, timeout_s=60.0, source="sidecar")
-    assert _capture(tmp_path, _script(tmp_path), settings=settings) is None
+    script = _script(tmp_path)
+    cap = capture_env(
+        argv=[sys.executable, str(script)],
+        cwd=script.parent,
+        git=None,
+        lock_sha256=None,
+        environ=_base_env(tmp_path),
+        settings=settings,
+        allow_off=True,
+    )
+    assert cap is None
+
+
+def _alive(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return stat.rsplit(")", 1)[-1].split()[0] != "Z"
+
+
+def _wait_gone(pid: int, seconds: float = 5.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not _alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _alive(pid)
+
+
+def test_timeout_kills_the_plugins_grandchildren_too(tmp_path: Path):
+    site = tmp_path / "site"
+    site.mkdir()
+    pidfile = tmp_path / "grandchild.pid"
+    _install_plugin_dist(
+        site,
+        "forker",
+        "import os, pathlib, subprocess, time\n"
+        "def capture():\n"
+        "    p = subprocess.Popen(['sleep', '300'])\n"
+        "    pathlib.Path(os.environ['PIDFILE']).write_text(str(p.pid))\n"
+        "    time.sleep(120)\n"
+        "    return {}\n",
+    )
+    env = {**_plugin_env(tmp_path, site), "PIDFILE": str(pidfile)}
+    cap = _capture(
+        tmp_path,
+        _script(tmp_path),
+        environ=env,
+        settings=EnvCaptureSettings(enabled=True, timeout_s=3.0, source="test"),
+    )
+    assert cap is not None
+    assert cap.blob["plugins"]["plugins"]["forker"]["status"] == "failed:timeout"
+    grandchild = int(pidfile.read_text(encoding="utf-8"))
+    assert _wait_gone(grandchild), "the plugin's grandchild outlived the probe"
+
+
+def _run_capture(tmp_path: Path, env: dict[str, str], **kwargs):
+    script = _script(tmp_path)
+    return capture_env(
+        argv=[sys.executable, str(script)],
+        cwd=script.parent,
+        git=None,
+        lock_sha256=None,
+        environ=env,
+        settings=kwargs.pop("settings", SETTINGS),
+        **kwargs,
+    )
+
+
+def test_plugin_that_exits_does_not_silently_drop_later_plugins(tmp_path: Path):
+    site = tmp_path / "site"
+    site.mkdir()
+    _install_plugin_dist(site, "a_exits", "import sys\ndef capture():\n    sys.exit(3)\n")
+    _install_plugin_dist(
+        site,
+        "b_ok",
+        "def capture():\n    return {'x': {'status': 'captured', 'value': 1}}\n",
+    )
+    cap = _run_capture(tmp_path, _plugin_env(tmp_path, site))
+    plugins = cap.blob["plugins"]
+    assert plugins["status"] == "captured", plugins
+    assert plugins["plugins"]["a_exits"]["status"].startswith("failed:plugin_exited")
+    assert plugins["plugins"]["b_ok"]["status"] == "captured"
+    assert plugins["plugins"]["b_ok"]["fields"]["x"]["value"] == 1
+
+
+def test_plugin_over_its_own_bound_is_failed_and_later_plugins_still_run(tmp_path: Path):
+    site = tmp_path / "site"
+    site.mkdir()
+    _install_plugin_dist(
+        site, "a_slow", "import time\ndef capture():\n    time.sleep(60)\n    return {}\n"
+    )
+    _install_plugin_dist(
+        site, "b_ok", "def capture():\n    return {'y': {'status': 'absent', 'value': None}}\n"
+    )
+    started = time.monotonic()
+    cap = _run_capture(tmp_path, _plugin_env(tmp_path, site), plugin_timeout_s=1.0)
+    assert time.monotonic() - started < 30
+    plugins = cap.blob["plugins"]["plugins"]
+    assert plugins["a_slow"]["status"] == "failed:timeout"
+    assert plugins["b_ok"]["status"] == "captured"
+
+
+def test_plugin_output_with_a_bad_shape_or_secret_value_fails_that_plugin_only(tmp_path: Path):
+    site = tmp_path / "site"
+    site.mkdir()
+    _install_plugin_dist(site, "a_bad", "def capture():\n    return {'k': 'not-a-dict'}\n")
+    _install_plugin_dist(
+        site,
+        "b_secret",
+        "def capture():\n"
+        "    return {'tok': {'status': 'captured', 'value': 'gh' + 'p_abcdefghijklmnop0123'}}\n",
+    )
+    _install_plugin_dist(
+        site,
+        "c_ok",
+        "def capture():\n    return {'z': {'status': 'captured', 'value': 'fine'}}\n",
+    )
+    cap = _run_capture(tmp_path, _plugin_env(tmp_path, site))
+    plugins = cap.blob["plugins"]["plugins"]
+    assert plugins["a_bad"]["status"] == "failed:plugin_bad_shape"
+    assert plugins["b_secret"]["status"] == "failed:secret_pattern"
+    assert "ghp_abcdefghijklmnop0123" not in cap.blob_bytes.decode("ascii")
+    assert plugins["c_ok"]["status"] == "captured"
+
+
+def test_secret_shaped_value_of_a_tf_cli_args_variable_is_redacted(tmp_path: Path):
+    # Synthetic fixture: the key shape is split so the source carries no literal match.
+    fake_key = "sk-" + "abcdefgh12345678"
+    env = _base_env(tmp_path, TF_CLI_ARGS=f"-var api={fake_key}")
+    cap = _run_capture(tmp_path, env)
+    assert fake_key not in cap.blob_bytes.decode("ascii")
+    assert cap.blob["env"]["redacted"] == {"TF_CLI_ARGS": "failed:secret_pattern"}
+
+
+def test_extensionless_script_with_a_python_shebang_is_probed(tmp_path: Path):
+    tool = tmp_path / "mytool"
+    tool.write_text(f"#!{sys.executable}\nprint('hi')\n", encoding="utf-8")
+    tool.chmod(0o755)
+    cap = capture_env(
+        argv=[str(tool)],
+        cwd=tmp_path,
+        git=None,
+        lock_sha256=None,
+        environ=_base_env(tmp_path),
+        settings=SETTINGS,
+    )
+    assert cap.blob["python"]["status"] == "captured"
+    assert cap.blob["launcher"]["python"] is True
+    assert cap.blob["foreign_runtime"]["status"] == "not_applicable"
+
+
+def test_non_python_launcher_records_the_foreign_runtime_state(tmp_path: Path):
+    cap = _run_capture_argv(tmp_path, ["/bin/sh", "-c", "true"])
+    assert cap.blob["launcher"]["python"] is False
+    assert cap.blob["foreign_runtime"]["status"] == "captured"
+    assert cap.blob["foreign_runtime"]["engine"] == "sh"
+
+
+def _run_capture_argv(tmp_path: Path, argv: list[str]):
+    return capture_env(
+        argv=argv,
+        cwd=tmp_path,
+        git=None,
+        lock_sha256=None,
+        environ=_base_env(tmp_path),
+        settings=SETTINGS,
+    )
+
+
+def test_plugin_failures_do_not_fail_a_run_script_run(tmp_path: Path, monkeypatch):
+    """Through run_script: a raising plugin and a plugin past its 10 s bound both complete."""
+    from bathos.catalog import read_runs
+    from bathos.runner import run_script
+
+    site = tmp_path / "site"
+    site.mkdir()
+    _install_plugin_dist(site, "boom", "def capture():\n    raise RuntimeError('no device')\n")
+    _install_plugin_dist(
+        site, "sleepy", "import time\ndef capture():\n    time.sleep(120)\n    return {}\n"
+    )
+    proj, catalog = _run_project(tmp_path, monkeypatch)
+    monkeypatch.setenv("PYTHONPATH", str(site))
+    started = time.monotonic()
+    assert _run(run_script, proj, catalog) == 0
+    assert time.monotonic() - started < 60
+    (run,) = read_runs(catalog)
+    plugins = json.loads(run.env_blob_inline)["plugins"]["plugins"]
+    assert plugins["boom"]["status"] == "failed:plugin_raised:RuntimeError"
+    assert plugins["sleepy"]["status"] == "failed:timeout"
+
+
+def test_store_resolver_oserror_does_not_fail_the_run(tmp_path: Path, monkeypatch):
+    """Through run_script: an unreadable store must leave the run completed and the failure
+    recorded in the blob and the event, not raised."""
+    import bathos.parity.store as parity_store
+    from bathos.catalog import read_runs
+    from bathos.runner import run_script
+
+    def broken(**kwargs):
+        del kwargs
+        raise OSError("store unreadable")
+
+    proj, catalog = _run_project(tmp_path, monkeypatch)
+    monkeypatch.setattr(parity_store, "resolve_parity_store", broken)
+    assert _run(run_script, proj, catalog) == 0
+    (run,) = read_runs(catalog)
+    blob = json.loads(run.env_blob_inline)
+    assert blob["storage"]["status"] == "failed:OSError"
+    assert run.env_completeness in ("complete", "partial")
+
+
+def test_capture_internal_error_is_recorded_and_never_raised(tmp_path: Path, monkeypatch):
+    from bathos import env_capture as ec
+
+    def boom(*args, **kwargs):
+        del args, kwargs
+        raise RuntimeError("probe machinery broke")
+
+    monkeypatch.setattr(ec, "_run_probe", boom)
+    cap = _run_capture(tmp_path, _base_env(tmp_path))
+    assert cap.blob["capture_error"] == "failed:RuntimeError"
+    assert cap.completeness == "partial"
+    assert cap.storage == "inline"
+
+
+def test_run_row_env_columns_survive_compact(tmp_path: Path, monkeypatch):
+    import duckdb
+    from bathos.catalog import read_runs
+    from bathos.compact import compact
+    from bathos.runner import run_script
+
+    proj, catalog = _run_project(tmp_path, monkeypatch)
+    assert _run(run_script, proj, catalog) == 0
+    (before,) = read_runs(catalog)
+    assert before.env_blob_sha256 and before.env_completeness
+    compact(catalog)
+    con = duckdb.connect(str(catalog / "bathos.db"), read_only=True)
+    try:
+        row = con.execute(
+            "SELECT env_blob_sha256, env_completeness, env_blob_inline FROM runs"
+        ).fetchone()
+    finally:
+        con.close()
+    assert row == (before.env_blob_sha256, before.env_completeness, before.env_blob_inline)
+
+
+def test_migrate_catalog_v20_to_v21_backfills_env_columns_to_null(tmp_path: Path):
+    """Modelled on test_migrate_v19_to_v20_toolchain_version_source_null_backfill."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from bathos.compact import MIGRATIONS
+    from bathos.migrate import migrate_catalog
+    from bathos.schema import COOL_SCHEMA, CURRENT_SCHEMA_VERSION, Run
+
+    v20_schema = pa.schema([f for f in COOL_SCHEMA if f.name not in V21_COLUMNS])
+    r = Run(
+        project_slug="test-project",
+        command="python test.py",
+        argv=["python", "test.py"],
+        git_hash="abc123",
+        git_branch="main",
+        git_dirty=False,
+    )
+    v20_tbl = r.to_arrow().select([f.name for f in v20_schema])
+    v20_tbl = v20_tbl.set_column(
+        v20_tbl.schema.get_field_index("schema_version"),
+        "schema_version",
+        pa.array(["20"], type=pa.string()),
+    )
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    fragment_path = runs_dir / "run_v20_test.parquet"
+    pq.write_table(v20_tbl, fragment_path)
+
+    result = migrate_catalog(tmp_path, dry_run=False)
+    assert result.migrated == 1
+    tbl_after = pq.read_table(fragment_path)
+    for name in V21_COLUMNS:
+        assert tbl_after.column(name).to_pylist() == [None], name
+    assert tbl_after.column("schema_version").to_pylist() == [CURRENT_SCHEMA_VERSION]
+
+    migrated = MIGRATIONS["20"]({"schema_version": "20"})
+    assert migrated["schema_version"] == "21"
+    assert all(migrated[name] is None for name in V21_COLUMNS)
 
 
 def test_settings_resolve_sidecar_over_bth_toml_and_record_malformed_values(tmp_path: Path):
