@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import tomllib
 from pathlib import Path
 
 import pytest
+
 from bathos.parity import ledger as pl
 from bathos.parity.ledger import (
     GENESIS_HASH,
@@ -38,6 +41,131 @@ def _decl(store: Path, record_id: str, sha: str, supersedes: str = "") -> pl.Par
 
 def _entry_file(store: Path, entry_id: str) -> Path:
     return store / "ledger" / f"entry_{entry_id}.parquet"
+
+
+def _declared(store: Path, record_id: str, repo: str, identity_version: str, *, ledgered: bool = True) -> str:
+    """Write a declaration version the way ``declare`` lays it out, optionally with its ledger entry.
+
+    Uses the real blob store and the real metadata layout, so the Ring 0 scan can read it.
+    """
+    from bathos.parity.ledger import pair_identity_key, pair_key_string
+    from bathos.parity.store import ParityStore, atomic_write_json
+
+    text = (
+        f'[parity]\nrecord_id = "{record_id}"\n'
+        f'[implementation]\nrepo = "{repo}"\n'
+        f'[[reference]]\nkind = "wheel"\nidentity = {{ package = "p", version = "{identity_version}" }}\n'
+    ).encode()
+    ps = ParityStore(store)
+    sha = ps.put_bytes(text)
+    decl_dir = store / "declarations" / record_id
+    decl_dir.mkdir(parents=True, exist_ok=True)
+    meta = {"record_id": record_id, "declaration_sha256": sha, "head_commit": "c" * 40}
+    atomic_write_json(decl_dir / f"{sha}.json", meta)
+    if not (decl_dir / "first.json").is_file():
+        atomic_write_json(decl_dir / "first.json", meta)
+    if ledgered:
+        key = pair_key_string(pair_identity_key(tomllib.loads(text.decode())))
+        append_entry(
+            store,
+            kind=KIND_DECLARATION,
+            record_id=record_id,
+            declaration_sha256=sha,
+            pair_key=key,
+            payload=meta,
+        )
+    return sha
+
+
+def _decl_data(repo: str, identity_version: str) -> dict:
+    return {
+        "implementation": {"repo": repo},
+        "reference": [{"kind": "wheel", "identity": {"package": "p", "version": identity_version}}],
+    }
+
+
+def _scan(store: Path, record_id: str, repo: str, identity_version: str) -> int:
+    from bathos.parity.grader import _count_prior_records_on_pair
+    from bathos.parity.store import ParityStore
+
+    return _count_prior_records_on_pair(ParityStore(store), _decl_data(repo, identity_version), record_id)
+
+
+def _indexed(store: Path, record_id: str, repo: str, identity_version: str) -> int | None:
+    from bathos.parity.ledger import indexed_prior_count
+
+    return indexed_prior_count(store, _decl_data(repo, identity_version), record_id)
+
+
+def _three_record_store(store: Path) -> None:
+    _declared(store, "rec-a", "git@x:impl.git", "1")
+    _declared(store, "rec-b", "git@x:impl.git", "1")
+    _declared(store, "rec-c", "git@x:impl.git", "2")  # same repo, different comparator identity
+    _declared(store, "rec-d", "git@y:other.git", "1")  # different repo, same identity
+
+
+def test_index_count_equals_scan_count_on_the_same_store(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _three_record_store(store)
+    assert _scan(store, "rec-a", "git@x:impl.git", "1") == 1  # rec-b shares the pair
+    assert _indexed(store, "rec-a", "git@x:impl.git", "1") == _scan(store, "rec-a", "git@x:impl.git", "1")
+    assert _indexed(store, "rec-c", "git@x:impl.git", "2") == _scan(store, "rec-c", "git@x:impl.git", "2") == 0
+    assert _indexed(store, "rec-d", "git@y:other.git", "1") == _scan(store, "rec-d", "git@y:other.git", "1") == 0
+
+
+def test_tampered_index_count_fails_the_comparison(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _three_record_store(store)
+    scanned = _scan(store, "rec-a", "git@x:impl.git", "1")
+    assert _indexed(store, "rec-a", "git@x:impl.git", "1") == scanned  # builds the index first
+
+    idx_path = store / "ledger_index.json"
+    idx = json.loads(idx_path.read_text(encoding="utf-8"))
+    key = next(k for k, v in idx["pairs"].items() if "rec-b" in v)
+    idx["pairs"][key] = idx["pairs"][key] + ["rec-ghost"]  # over-count, high-water left intact
+    idx_path.write_text(json.dumps(idx), encoding="utf-8")
+
+    indexed = _indexed(store, "rec-a", "git@x:impl.git", "1")
+    assert indexed != scanned  # the check must fail on this store
+    assert indexed == scanned + 1
+
+
+def test_deleted_index_is_rebuilt_with_the_same_counts_and_entries(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _three_record_store(store)
+    counts_before = [_indexed(store, r, "git@x:impl.git", "1") for r in ("rec-a", "rec-b")]
+    entries_before = sorted(e.entry_hash for e in read_entries(store))
+
+    (store / "ledger_index.json").unlink()
+    counts_after = [_indexed(store, r, "git@x:impl.git", "1") for r in ("rec-a", "rec-b")]
+
+    assert (store / "ledger_index.json").is_file()
+    assert counts_after == counts_before == [1, 1]
+    assert sorted(e.entry_hash for e in read_entries(store)) == entries_before
+    assert verify_chain(store).ok
+
+
+def test_index_extends_from_the_high_water_mark_after_new_appends(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _three_record_store(store)
+    assert _indexed(store, "rec-a", "git@x:impl.git", "1") == 1
+    _declared(store, "rec-e", "git@x:impl.git", "1")
+    assert _indexed(store, "rec-a", "git@x:impl.git", "1") == 2
+    assert _indexed(store, "rec-a", "git@x:impl.git", "1") == _scan(store, "rec-a", "git@x:impl.git", "1") == 2
+
+
+def test_undeclared_version_on_disk_makes_index_decline_and_grader_fall_back_to_scan(tmp_path: Path) -> None:
+    from bathos.parity.grader import _prior_records_count
+    from bathos.parity.store import ParityStore
+
+    store = tmp_path / "store"
+    _three_record_store(store)
+    # A version written without a ledger entry, as pre-WP02 declare did.
+    _declared(store, "rec-old", "git@x:impl.git", "1", ledgered=False)
+
+    assert _indexed(store, "rec-a", "git@x:impl.git", "1") is None
+    fallback = _prior_records_count(ParityStore(store), _decl_data("git@x:impl.git", "1"), "rec-a")
+    assert fallback == _scan(store, "rec-a", "git@x:impl.git", "1") == 2  # rec-b and rec-old
 
 
 def test_acceptance_fixture_appends_supersedes_and_survives_reread(tmp_path: Path) -> None:

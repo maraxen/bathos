@@ -23,7 +23,8 @@ named as itself, not merely caught at its successor.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable
+import json
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,6 +35,7 @@ import pyarrow.parquet as pq
 
 from bathos.ledger import AppendOnlyLedger
 from bathos.parity.schema import canonical_json
+from bathos.parity.store import atomic_write_json
 
 LEDGER_DIRNAME = "ledger"
 FRAGMENT_PREFIX = "entry"
@@ -271,3 +273,125 @@ def verify_chain(store_root: Path | str) -> ChainVerdict:
             return ChainVerdict(False, seq - 1, want, "prev_hash does not match predecessor entry_hash")
         expected_prev = entry.entry_hash
     return ChainVerdict(True, len(ids), None, None)
+
+
+# ---------------------------------------------------------------------------
+# Comparator identity key and the store index (spec 3.17.1, WP02 step 3)
+# ---------------------------------------------------------------------------
+
+INDEX_FILENAME = "ledger_index.json"
+INDEX_SCHEMA = 1
+
+
+def pair_identity_key(declaration: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Comparator identity: (implementation.repo, primary reference kind, canonical identity).
+
+    Moved unchanged from ``bathos.parity.grader._pair_identity_key`` so declare and the grader
+    share one definition. An empty repo means "no pair" and counts as zero.
+    """
+    impl_repo = str(declaration.get("implementation", {}).get("repo", "")).strip()
+    refs = declaration.get("reference", [])
+    primary_ref = refs[0] if refs and isinstance(refs[0], Mapping) else {}
+    ref_kind = str(primary_ref.get("kind", "")).strip()
+    ref_identity = primary_ref.get("identity", {})
+    ident_json = canonical_json(ref_identity) if isinstance(ref_identity, Mapping) else "{}"
+    return (impl_repo, ref_kind, ident_json)
+
+
+def pair_key_string(key: tuple[str, str, str]) -> str:
+    """Canonical string form of a pair identity, used as the ledger ``pair_key`` and index key."""
+    return canonical_json(list(key))
+
+
+def _index_path(store_root: Path | str) -> Path:
+    return Path(store_root) / INDEX_FILENAME
+
+
+def _read_index(store_root: Path | str) -> dict[str, Any] | None:
+    """Return the stored index, or ``None`` when it is missing, malformed or another schema."""
+    path = _index_path(store_root)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or data.get("schema") != INDEX_SCHEMA:
+        return None
+    if not isinstance(data.get("pairs"), dict):
+        return None
+    mark = data.get("high_water")
+    if mark is not None and not isinstance(mark, str):
+        return None
+    return data
+
+
+def _fold_into_pairs(pairs: dict[str, list[str]], entries: Iterable[ParityLedgerEntry]) -> None:
+    for e in entries:
+        bucket = pairs.setdefault(e.pair_key, [])
+        if e.record_id not in bucket:
+            bucket.append(e.record_id)
+
+
+def refresh_index(store_root: Path | str) -> dict[str, Any]:
+    """Return the store index, brought up to the ledger high-water mark.
+
+    A missing, malformed or dangling index (its mark no longer on disk) is rebuilt from the
+    declaration entries. A present index whose mark is still on disk is extended with only
+    the entries after the mark. The index is derived: deleting it loses nothing.
+    """
+    root = Path(store_root)
+    tail = high_water_mark(root)
+    idx = _read_index(root)
+    listed = set(_listed_ids(root))
+    if idx is None or (idx["high_water"] is not None and idx["high_water"] not in listed):
+        pairs: dict[str, list[str]] = {}
+        _fold_into_pairs(pairs, read_entries(root))
+        idx = {"schema": INDEX_SCHEMA, "high_water": tail, "pairs": pairs}
+        atomic_write_json(_index_path(root), idx)
+        return idx
+    if idx["high_water"] != tail:
+        mark = idx["high_water"]
+        after = [e for e in read_entries(root) if mark is None or e.entry_id > mark]
+        _fold_into_pairs(idx["pairs"], after)
+        idx["high_water"] = tail
+        atomic_write_json(_index_path(root), idx)
+    return idx
+
+
+def ledger_coverage_gap(store_root: Path | str) -> list[tuple[str, str]]:
+    """Declaration versions on disk with no ledger entry (declared before WP02 appended).
+
+    Compares file names under ``declarations/<record_id>/<sha>.json`` with the ledger; no blob is
+    read. A non-empty result means the index cannot answer from the ledger alone.
+    """
+    decl_root = Path(store_root) / "declarations"
+    on_disk: set[tuple[str, str]] = set()
+    if decl_root.is_dir():
+        for rec_dir in decl_root.iterdir():
+            if not rec_dir.is_dir():
+                continue
+            for jf in rec_dir.glob("*.json"):
+                if jf.name != "first.json":
+                    on_disk.add((rec_dir.name, jf.stem))
+    in_ledger = {(e.record_id, e.declaration_sha256) for e in read_entries(store_root)}
+    return sorted(on_disk - in_ledger)
+
+
+def indexed_prior_count(
+    store_root: Path | str, declaration: Mapping[str, Any], record_id: str
+) -> int | None:
+    """Count other records sharing this record's comparator identity, read from the index.
+
+    Returns ``None`` when a declaration version on disk has no ledger entry, because the index
+    cannot give the scan's answer then. The caller falls back to the scan. It never undercounts
+    silently.
+    """
+    key = pair_identity_key(declaration)
+    if not key[0]:
+        return 0
+    if ledger_coverage_gap(store_root):
+        return None
+    idx = refresh_index(store_root)
+    bucket = idx["pairs"].get(pair_key_string(key), [])
+    return sum(1 for rid in bucket if rid != record_id)

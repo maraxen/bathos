@@ -48,13 +48,13 @@ from bathos.parity.evidence import (
     validate_cell_evidence,
 )
 from bathos.parity.gate_ladder import load_parity_gate_stages
+from bathos.parity.ledger import indexed_prior_count, pair_identity_key
 from bathos.parity.metrics import compare_bitwise, compare_within_tolerance, get_backend_identity
 from bathos.parity.schema import (
     PARITY_KINDS_ORDER,
     STANDARD_VERSION,
     WEIGHTS_CHECKPOINT_STATUSES,
     ParityValidationError,
-    canonical_json,
     compute_cell_id,
     is_sha256_hex,
     validate_declaration,
@@ -455,14 +455,16 @@ def _finite_or_none(val: float | None) -> float | None:
     return float(val)
 
 
-def _pair_identity_key(declaration: Mapping[str, Any]) -> tuple[str, str, str]:
-    impl_repo = str(declaration.get("implementation", {}).get("repo", "")).strip()
-    refs = declaration.get("reference", [])
-    primary_ref = refs[0] if refs and isinstance(refs[0], Mapping) else {}
-    ref_kind = str(primary_ref.get("kind", "")).strip()
-    ref_identity = primary_ref.get("identity", {})
-    ident_json = canonical_json(ref_identity) if isinstance(ref_identity, Mapping) else "{}"
-    return (impl_repo, ref_kind, ident_json)
+def _prior_records_count(store: ParityStore, declaration: Mapping[str, Any], record_id: str) -> int:
+    """``prior_records_on_pair`` (§3.17.1): read from the store index, or the scan if it cannot answer.
+
+    The index answers only when every declaration version on disk has a ledger entry. Otherwise the
+    scan decides, so a store declared before WP02 is never silently undercounted.
+    """
+    indexed = indexed_prior_count(store.root, declaration, record_id)
+    if indexed is not None:
+        return indexed
+    return _count_prior_records_on_pair(store, declaration, record_id)
 
 
 def _count_prior_records_on_pair(
@@ -474,7 +476,7 @@ def _count_prior_records_on_pair(
     decl_root = store.root / "declarations"
     if not decl_root.is_dir():
         return 0
-    target_key = _pair_identity_key(declaration)
+    target_key = pair_identity_key(declaration)
     if not target_key[0]:
         return 0
     count = 0
@@ -505,7 +507,7 @@ def _count_prior_records_on_pair(
                 raise ParityDeclareError(
                     f"Failed to load prior declaration blob {decl_sha} referenced by {mf}: {exc}"
                 ) from exc
-            if _pair_identity_key(other_decl) == target_key:
+            if pair_identity_key(other_decl) == target_key:
                 matched = True
                 break
         if matched:
@@ -1468,7 +1470,7 @@ def _build_result_payload(
     # Derived results_seen (§3.17.1): true iff prior_runs non-empty OR any evidence run exists
     prior_runs = list(declaration.get("parity", {}).get("prior_runs", []))
     results_seen = bool(prior_runs or referenced_run_ids)
-    prior_records_count = _count_prior_records_on_pair(store, declaration, record_id)
+    prior_records_count = _prior_records_count(store, declaration, record_id)
 
     store_meta = {"path": str(store.root), "layer": store_res.source}
     norm_cell_runs = {
