@@ -1845,6 +1845,24 @@ def _run_script_impl(
                 )
             validated_run_id = str(parsed_uuid)
 
+    # WP19 (spec 261123 §7.3): a run whose sidecar names a parity record is anchored to the
+    # declaration version in force now, and to whether the sidecar is committed. Any other run
+    # skips this and keeps both columns null. anchor_run never raises and never writes the store.
+    anchor_prereg_status: str | None = None
+    anchor_blob_sha256: str | None = None
+    if sidecar is not None and sidecar.parity_record and bundle is not None and bundle.path:
+        from bathos.parity.anchoring import anchor_run
+
+        anchor = anchor_run(sidecar.parity_record, bundle.path)
+        anchor_prereg_status = anchor.prereg_status
+        anchor_blob_sha256 = anchor.declaration_blob_sha256
+        event(
+            "run.prereg_anchor",
+            status=anchor.prereg_status,
+            reason=anchor.reason,
+            record_id=sidecar.parity_record,
+        )
+
     run = Run(
         id=validated_run_id if validated_run_id is not None else str(uuid.uuid4()),
         project_slug=project_slug,
@@ -1905,6 +1923,9 @@ def _run_script_impl(
         env_blob_sha256=env_capture.blob_sha256 if env_capture else None,
         env_completeness=env_completeness_value,
         env_blob_inline=env_capture.inline_json if env_capture else None,
+        # v21 (WP19): prereg status and the declaration version in force at launch.
+        prereg_status=anchor_prereg_status,
+        declaration_blob_sha256=anchor_blob_sha256,
     )
     run_uuid_var.set(run.id)
     # Spec 261104 T7 (owner 261110): a sidecar's `[charter] purpose` becomes an at-work shadow label. Inert unless a

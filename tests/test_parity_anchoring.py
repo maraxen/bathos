@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import textwrap
 from pathlib import Path
 
@@ -197,3 +198,114 @@ def test_anchoring_writes_nothing_to_the_store(tmp_path: Path) -> None:
     before = _snapshot(store)
     assert anchor_run(_RECORD, sidecar, parity_store=store).prereg_status == PREREG_COMMITTED
     assert _snapshot(store) == before
+
+
+def test_version_lookup_is_bounded_by_the_mark_taken_at_launch(tmp_path: Path, monkeypatch) -> None:
+    # A declare that lands between the high-water mark and the ledger read must not be seen:
+    # the lookup is bounded by the mark taken at launch (read_entries(up_to=mark)).
+    repo, sidecar = _repo_with_committed_sidecar(tmp_path)
+    store = tmp_path / "store"
+    v1 = _declare(repo, store)
+    real_mark = anchoring.high_water_mark
+
+    def _mark_then_declare_v2(root):
+        mark = real_mark(root)
+        _declare(repo, store, text=render_declaration_scaffold(_RECORD) + _V2_SUFFIX)
+        return mark
+
+    monkeypatch.setattr(anchoring, "high_water_mark", _mark_then_declare_v2)
+    anchor = anchor_run(_RECORD, sidecar, parity_store=store)
+    assert anchor.declaration_blob_sha256 == v1
+
+
+# --- the run row (runner wiring) ------------------------------------------------------------
+
+_V2_SUFFIX = "\n# version 2, declared while the run is in progress\n"
+
+
+def _anchored_project(tmp_path: Path, monkeypatch, store: Path) -> tuple[Path, Path, str]:
+    """A git project with a committed sidecar naming the record, a committed script, and a v1
+    declaration. Returns (repo, catalog, v1 sha)."""
+    repo, _sidecar = _repo_with_committed_sidecar(tmp_path)
+    script = repo / "s.py"
+    script.write_text("print('ok')\n", encoding="utf-8")
+    _git(repo, "add", "s.py")
+    _git(repo, "commit", "-q", "-m", "script")
+    v1 = _declare(repo, store)
+    monkeypatch.setenv("BTH_PARITY_STORE", str(store))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    return repo, tmp_path / "catalog", v1
+
+
+def _run_script(run_script, repo: Path, catalog: Path) -> int:
+    return run_script([sys.executable, "s.py"], "anchored", catalog, [], [], cwd=repo)
+
+
+def test_run_row_names_the_version_in_force_even_when_declared_during_the_run(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from bathos.catalog import read_runs
+    from bathos.runner import run_script
+
+    store = tmp_path / "store"
+    repo, catalog, v1 = _anchored_project(tmp_path, monkeypatch, store)
+    # The script itself declares v2 (a new blob, a new ledger entry) before it exits.
+    (repo / "s.py").write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from bathos.parity.declare import declare_parity_record\n"
+        f"decl = Path({str(repo / f'{_RECORD}.parity.bth.toml')!r})\n"
+        "from bathos.parity.schema import render_declaration_scaffold\n"
+        f"decl.write_text(render_declaration_scaffold({_RECORD!r}) + {_V2_SUFFIX!r}, encoding='utf-8')\n"
+        f"print(declare_parity_record(decl, parity_store={str(store)!r}, repo_root=Path({str(repo)!r})).declaration_sha256)\n",
+        encoding="utf-8",
+    )
+    assert _run_script(run_script, repo, catalog) == 0
+    (run,) = read_runs(catalog)
+    assert run.prereg_status == PREREG_COMMITTED
+    assert run.declaration_blob_sha256 == v1
+    # The declare really happened during the run: the ledger now holds two versions.
+    from bathos.parity.ledger import read_entries
+
+    assert len(read_entries(store)) == 2
+
+
+def test_ordinary_run_keeps_both_columns_null_and_never_touches_anchoring(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from bathos.catalog import read_runs
+    from bathos.runner import run_script
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "s.py").write_text("print('ok')\n", encoding="utf-8")
+    (proj / "s.bth.toml").write_text(_BASE_SIDECAR, encoding="utf-8")  # no [parity] table
+    monkeypatch.setenv("BTH_PARITY_STORE", "none")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+    def _must_not_run(*_args, **_kwargs):
+        raise AssertionError("anchoring must not run for a sidecar without [parity] record")
+
+    monkeypatch.setattr(anchoring, "anchor_run", _must_not_run)
+    catalog = tmp_path / "catalog"
+    assert run_script([sys.executable, "s.py"], "plain", catalog, [], [], cwd=proj) == 0
+    (run,) = read_runs(catalog)
+    assert run.prereg_status is None and run.declaration_blob_sha256 is None
+
+
+def test_run_completes_and_records_uncommitted_when_the_store_is_unavailable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from bathos.catalog import read_runs
+    from bathos.runner import run_script
+
+    repo, catalog, _v1 = _anchored_project(tmp_path, monkeypatch, tmp_path / "store")
+
+    def _unavailable(**_kwargs):
+        raise ParityStoreConfigError("store config is malformed")
+
+    monkeypatch.setattr(anchoring, "resolve_parity_store", _unavailable)
+    assert _run_script(run_script, repo, catalog) == 0
+    (run,) = read_runs(catalog)
+    assert run.prereg_status == PREREG_UNCOMMITTED
+    assert run.declaration_blob_sha256 is None
