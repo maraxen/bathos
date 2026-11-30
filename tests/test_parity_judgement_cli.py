@@ -98,7 +98,7 @@ def test_add_with_a_transcript_records_its_hash_and_path(
     capsys.readouterr()
     rec = load_judgement(store, "jdg_0123456789abcdef")
     assert rec.trace["transcript_archive_sha256"] == hashlib.sha256(b"session text\n").hexdigest()
-    assert rec.trace["transcript_source_path"] == str(transcript.resolve())
+    assert rec.trace["transcript_source_path"] == str(transcript)
 
 
 def test_missing_transcript_is_an_error_and_records_nothing(tmp_path: Path) -> None:
@@ -120,6 +120,5 @@ def test_show_of_an_unknown_id_is_an_error(tmp_path: Path) -> None:
 def test_the_judgement_command_is_registered_on_the_bth_app() -> None:
     from bathos.cli_cyclopts import app
 
-    assert "judgement" in {str(name) for name in app.resolved_commands()} or any(
-        "judgement" in str(name) for name in app.resolved_commands()
-    )
+    names = {str(name) for name in app.resolved_commands()}
+    assert "judgement" in names

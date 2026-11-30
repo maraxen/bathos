@@ -2,7 +2,8 @@
 
 ``bth judgement add`` with no file prints the template. With a file it validates the record,
 optionally names a transcript by hash (``--transcript``), and appends it to the store's judgement
-chain. ``bth judgement show <id>`` prints a recorded judgement as JSON.
+chain. ``bth judgement show <id>`` prints a recorded judgement as JSON. ``bth judgement check`` is
+advisory: it reports blocks without a ``judgement_id`` and always exits 0, even for unreadable input.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from bathos.parity.judgement import (
     with_transcript,
 )
 from bathos.parity.judgement_check import judgement_shadow_flags
+from bathos.parity.ledger import ParityLedgerError
 from bathos.parity.store import (
     ParityStoreConfigError,
     ParityStoreUnavailableError,
@@ -33,6 +35,18 @@ from bathos.parity.store import (
 judgement_app = cyclopts.App(
     name="judgement",
     help="Judgement records: the reason behind a parity choice (spec §10.2).",
+)
+
+#: Every failure a judgement command can meet: judgement, chain, store, file and value errors.
+_RECORD_ERRORS = (
+    JudgementError,
+    ParityLedgerError,
+    ParityStoreConfigError,
+    ParityStoreUnavailableError,
+    tomllib.TOMLDecodeError,
+    OSError,
+    UnicodeDecodeError,
+    ValueError,
 )
 
 
@@ -66,7 +80,7 @@ def judgement_add_cmd(
             start_dir=resolve_start_dir(judgement_path),
         )
         rec = append_judgement(store.root, data)
-    except (JudgementError, ParityStoreConfigError, ParityStoreUnavailableError, tomllib.TOMLDecodeError, OSError) as exc:
+    except _RECORD_ERRORS as exc:
         _fail(exc, json_out=json_out)
         return
     if json_out:
@@ -85,7 +99,7 @@ def judgement_show_cmd(
     try:
         store, _res = require_parity_store(explicit=parity_store or None)
         rec = load_judgement(store.root, judgement_id)
-    except (JudgementError, ParityStoreConfigError, ParityStoreUnavailableError) as exc:
+    except _RECORD_ERRORS as exc:
         _fail(exc, json_out=False)
         return
     print(json.dumps(rec.to_dict(), indent=2, sort_keys=True))
@@ -97,15 +111,23 @@ def judgement_check_cmd(
     *,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
-    """Shadow check: list judgement-bearing blocks without a judgement_id. Never fails the run."""
+    """Advisory check: list judgement-bearing blocks without a judgement_id. Always exits 0.
+
+    Unreadable or unparseable input is reported as a problem, not a failure. Only a usage error
+    (wrong arguments) exits non-zero, and cyclopts handles that before this runs.
+    """
     try:
         data = tomllib.loads(Path(declaration_path).read_text(encoding="utf-8"))
-    except (tomllib.TOMLDecodeError, OSError) as exc:
-        _fail(exc, json_out=json_out)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError) as exc:
+        if json_out:
+            print(json.dumps({"shadow": True, "readable": False, "error": str(exc), "flags": []}, sort_keys=True))
+        else:
+            print(f"ADVISORY: {declaration_path} could not be read as TOML: {exc}")
+            print("shadow mode: this is reported, not a failure")
         return
     flags = judgement_shadow_flags(data)
     if json_out:
-        print(json.dumps({"shadow": True, "flags": flags}, indent=2, sort_keys=True))
+        print(json.dumps({"shadow": True, "readable": True, "flags": flags}, indent=2, sort_keys=True))
         return
     if not flags:
         print(f"OK: {declaration_path}: every judgement-bearing block has a judgement_id")
