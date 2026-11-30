@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import itertools
 import json
 import os
 import py_compile
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -162,15 +164,21 @@ def test_project_error_is_reported_as_site_reports_it(clean_env: Path) -> None:
     assert "Error in sitecustomize" in on.stderr
 
 
-def test_loaded_modules_are_identical_with_and_without_a_project_sitecustomize(clean_env: Path) -> None:
+def test_shim_adds_only_atexit_to_the_loaded_modules(clean_env: Path) -> None:
+    """The shim imports ``atexit`` before user code, so it is the one module the shim adds (not dropped silently)."""
     proj = clean_env / "proj"
     _project_sitecustomize(proj, "import json  # the project's own import\nMARK = 1\n")
-    script = _modules_script(clean_env / "prog.py")
+    script = clean_env / "prog.py"
+    script.write_text("import json, sys\nprint(json.dumps(sorted(sys.modules)))\n", encoding="utf-8")
     off = _run_py([str(script)], _off_env(proj), clean_env)
     env, _shim_dir = _shim_env(clean_env, prior=str(proj))
     on = _run_py([str(script)], env, clean_env)
-    _assert_identical(off, on)
-    assert json.loads(on.stdout) == json.loads(off.stdout)
+    assert on.returncode == off.returncode
+    assert on.stderr == off.stderr
+    off_mods, on_mods = set(json.loads(off.stdout)), set(json.loads(on.stdout))
+    added = on_mods - off_mods
+    assert added == {"atexit"} - off_mods
+    assert added <= {"atexit"}
 
 
 def test_absent_project_sitecustomize_leaves_no_trace(clean_env: Path) -> None:
@@ -340,13 +348,66 @@ def test_merge_hashes_each_file_once_in_the_parent(clean_env: Path) -> None:
     assert len(merged["processes"]) == 2
 
 
-def test_merge_budget_exhaustion_marks_unreached_files(clean_env: Path) -> None:
+def test_merge_budget_exhaustion_marks_unreached_files(clean_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     target = clean_env / "module_b.py"
     target.write_text("VALUE = 2\n", encoding="utf-8")
     shim_dir = clean_env / "rec"
     _record(shim_dir, 21, [["module_b", str(target)]])
-    merged = merge_records(shim_dir, hash_budget_s=0.0)
+    # Scripted clock: the deadline is set and the record read at t=0 (budget 1 s); hashing starts at t=5.
+    ticks = itertools.chain([0.0, 0.0], itertools.repeat(5.0))
+    monkeypatch.setattr(exit_shim, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    merged = merge_records(shim_dir, hash_budget_s=1.0)
     assert merged["modules"][0]["sha256"] == "failed:deadline"
+
+
+def test_zero_budget_reads_and_hashes_nothing_even_with_a_frozen_clock(
+    clean_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(exit_shim, "time", SimpleNamespace(monotonic=lambda: 100.0))
+
+    def no_hashing(*_a, **_k):
+        raise AssertionError("hashing must not run once the budget is spent")
+
+    monkeypatch.setattr(exit_shim, "_hash_path", no_hashing)
+    target = clean_env / "module_frozen.py"
+    target.write_text("VALUE = 22\n", encoding="utf-8")
+    shim_dir = clean_env / "rec"
+    _record(shim_dir, 22, [["module_frozen", str(target)]])
+    merged = merge_records(shim_dir, hash_budget_s=0.0)
+    assert merged["processes"] == []
+    assert merged["modules"] == []
+    assert merged["unreadable_records"] == 1
+
+
+def test_record_larger_than_the_cap_is_unreadable_not_parsed(clean_env: Path, monkeypatch) -> None:
+    monkeypatch.setattr(exit_shim, "MAX_RECORD_BYTES", 16)
+    shim_dir = clean_env / "rec"
+    _record(shim_dir, 23, [["big", str(clean_env)]])
+    merged = merge_records(shim_dir)
+    assert merged["processes"] == []
+    assert merged["unreadable_records"] == 1
+
+
+def test_records_after_the_read_deadline_are_counted_unreadable(clean_env: Path) -> None:
+    shim_dir = clean_env / "rec"
+    _record(shim_dir, 24, [])
+    _record(shim_dir, 25, [])
+    merged = merge_records(shim_dir, hash_budget_s=0.0)
+    assert merged["processes"] == []
+    assert merged["unreadable_records"] == 2
+
+
+def test_oversized_merged_record_is_not_stored(clean_env: Path, monkeypatch) -> None:
+    store = clean_env / "store"
+    monkeypatch.setenv("BTH_PARITY_STORE", str(store))
+    monkeypatch.setattr(exit_shim, "MAX_MERGED_BYTES", 8)
+    env, shim_dir = _shim_env(clean_env)
+    _record(shim_dir, 26, [])
+    assert finish_shim(shim_dir, run_id="run-big", cwd=clean_env, environ=env) == "failed:record_too_large"
+    index = json.loads((store / "loaded" / "run-big.json").read_text(encoding="utf-8"))
+    assert index["status"] == "failed:record_too_large"
+    assert index["record_sha256"] is None
+    assert not shim_dir.exists()
 
 
 def test_merge_size_cap_is_recorded(clean_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -423,6 +484,16 @@ def test_no_parity_store_is_a_recorded_status(clean_env: Path, monkeypatch) -> N
     monkeypatch.setenv("BTH_PARITY_STORE", "none")
     env, shim_dir = _shim_env(clean_env)
     assert finish_shim(shim_dir, run_id="run-shim", cwd=clean_env, environ=env) == STATUS_NO_STORE
+    assert not shim_dir.exists()
+
+
+def test_real_finish_shim_removes_the_directory_and_returns_the_status(clean_env: Path, monkeypatch) -> None:
+    monkeypatch.setenv("BTH_PARITY_STORE", str(clean_env / "store"))
+    env, shim_dir = _shim_env(clean_env)
+    target = clean_env / "module_e2e.py"
+    target.write_text("E = 1\n", encoding="utf-8")
+    _record(shim_dir, 81, [["module_e2e", str(target)]])
+    assert finish_shim(shim_dir, run_id="run-e2e", cwd=clean_env, environ=env) == "stored"
     assert not shim_dir.exists()
 
 

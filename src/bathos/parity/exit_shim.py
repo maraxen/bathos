@@ -7,6 +7,7 @@ What the child does, and must not be able to notice:
   exceptions and printed messages are CPython's, because nothing here catches them.
 - At exit, a handler writes one small JSON file, ``<pid>-<token>.json``, with the loaded modules and
   their file paths. It does no hashing and no size probing, and it never raises or prints.
+- The shim adds ``atexit`` to the child's loaded modules and imports ``json`` at exit.
 
 What the parent does after the child exits (``finish_shim``): it reads those records, hashes each
 listed file once under one total budget (``[provenance] shim_hash_budget_s``, default 10 s; a
@@ -55,8 +56,13 @@ SHIM_RECORD_SCHEMA = "bathos.exit_shim/2"
 MERGED_SCHEMA = "bathos.loaded_files/2"
 STATUS_NO_STORE = "failed:no_parity_store"
 STATUS_STORED = "stored"
+STATUS_RECORD_TOO_LARGE = "failed:record_too_large"
 DEFAULT_HASH_BUDGET_S = 10.0
 MAX_HASHED_FILE_BYTES = 64 * 1024 * 1024
+#: A per-process record larger than this is counted unreadable without being read.
+MAX_RECORD_BYTES = 8 * 1024 * 1024
+#: A merged record whose encoded blob exceeds this is not stored (status ``failed:record_too_large``).
+MAX_MERGED_BYTES = 32 * 1024 * 1024
 _HASH_CHUNK = 1024 * 1024
 
 #: Standard-library-only source written into each run's shim directory.
@@ -65,6 +71,7 @@ SHIM_SOURCE = r'''"""sitecustomize shim written by bathos for `bth run`. Standar
 It imports the program's own sitecustomize through the normal import machinery, with this directory
 removed from sys.path, at the point where site would import it. Exits and errors from that import
 propagate as site would propagate them. Nothing in this shim catches them.
+It adds ``atexit`` to the child's loaded modules and imports ``json`` at exit.
 """
 import atexit as _atexit
 import os as _os
@@ -202,7 +209,7 @@ def discard_shim(shim_dir: Path | None) -> None:
 
 def _hash_path(raw: str, deadline: float) -> str:
     """Streamed sha256 of one listed file, under the run's total deadline and the per-file cap."""
-    if time.monotonic() > deadline:
+    if time.monotonic() >= deadline:
         return "failed:deadline"
     try:
         if os.path.getsize(raw) > MAX_HASHED_FILE_BYTES:
@@ -210,7 +217,7 @@ def _hash_path(raw: str, deadline: float) -> str:
         digest = hashlib.sha256()
         with open(raw, "rb") as fh:
             while True:
-                if time.monotonic() > deadline:
+                if time.monotonic() >= deadline:
                     return "failed:deadline"
                 chunk = fh.read(_HASH_CHUNK)
                 if not chunk:
@@ -221,12 +228,20 @@ def _hash_path(raw: str, deadline: float) -> str:
         return f"failed:{type(exc).__name__}"
 
 
-def _read_records(shim_dir: Path) -> tuple[list[dict[str, Any]], list[tuple[str, str]], int]:
+def _read_records(
+    shim_dir: Path, deadline: float
+) -> tuple[list[dict[str, Any]], list[tuple[str, str]], int]:
+    """Read the per-process records. Oversized files and records past *deadline* count as unreadable."""
     processes: list[dict[str, Any]] = []
     rows: list[tuple[str, str]] = []
     unreadable = 0
     for path in sorted(shim_dir.glob("*.json")):
+        if time.monotonic() >= deadline:
+            unreadable += 1
+            continue
         try:
+            if path.stat().st_size > MAX_RECORD_BYTES:
+                raise ExitShimError("record exceeds MAX_RECORD_BYTES")
             body = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(body, Mapping) or body.get("schema") != SHIM_RECORD_SCHEMA:
                 raise ExitShimError("unexpected schema")
@@ -252,8 +267,8 @@ def _read_records(shim_dir: Path) -> tuple[list[dict[str, Any]], list[tuple[str,
 
 def merge_records(shim_dir: Path, *, hash_budget_s: float = DEFAULT_HASH_BUDGET_S) -> dict[str, Any]:
     """Merge the per-process records in *shim_dir*, hashing each listed file once. Never raises."""
-    processes, rows, unreadable = _read_records(shim_dir)
     deadline = time.monotonic() + max(float(hash_budget_s), 0.0)
+    processes, rows, unreadable = _read_records(shim_dir, deadline)
     hashes: dict[str, str] = {}
     for raw in sorted({path for _, path in rows}):
         hashes[raw] = _hash_path(raw, deadline)
@@ -291,7 +306,10 @@ def store_loaded_files(*, run_id: str, merged: Mapping[str, Any], cwd: Path, env
         blob = json.dumps(
             {"run_id": seg, "record": dict(merged)}, sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode("utf-8")
-        status, sha = STATUS_STORED, store.put_small_bytes(blob)
+        if len(blob) > MAX_MERGED_BYTES:
+            status, sha = STATUS_RECORD_TOO_LARGE, None
+        else:
+            status, sha = STATUS_STORED, store.put_small_bytes(blob)
     except Exception as exc:  # noqa: BLE001
         status, sha = f"failed:{type(exc).__name__}", None
     try:
