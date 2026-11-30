@@ -16,6 +16,7 @@ Contract:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import subprocess
 from dataclasses import dataclass
@@ -121,3 +122,38 @@ def _anchor(
     if state == "clean":
         return RunAnchor(PREREG_COMMITTED, sha, "sidecar matches HEAD")
     return RunAnchor(PREREG_UNCOMMITTED, sha, f"sidecar is {state}")
+
+
+#: The working declaration file hashes to the version in force (§7.3).
+DRIFT_MATCHES = "matches"
+#: The working declaration file differs from the blob the ledger holds for the version in force
+#: (an edit after declare, before or after a run).
+DRIFT_DRIFTED = "drifted"
+DRIFT_NO_LEDGER_ENTRY = "no_ledger_entry"
+DRIFT_NO_STORE = "no_store"
+DRIFT_UNREADABLE = "unreadable"
+
+
+def declaration_drift(
+    record_id: str,
+    declaration_path: Path,
+    *,
+    parity_store: str | Path | None = None,
+) -> str:
+    """Compare the working declaration with the ledgered version in force (§7.3: drift is compared
+    against the committed blob). Read-only; never raises.
+
+    The hash is the raw-bytes sha256 that ``declare`` stores, so an edit of any byte is drift.
+    """
+    try:
+        resolution = resolve_parity_store(explicit=parity_store, start_dir=declaration_path.parent)
+        if resolution.path is None:
+            return DRIFT_NO_STORE
+        entry = _version_in_force(resolution.path, record_id)
+        if entry is None:
+            return DRIFT_NO_LEDGER_ENTRY
+        digest = hashlib.sha256(declaration_path.read_bytes()).hexdigest()
+        return DRIFT_MATCHES if digest == entry.declaration_sha256 else DRIFT_DRIFTED
+    except Exception as exc:
+        logger.warning("declaration drift check failed for %s: %s", record_id, exc)
+        return DRIFT_UNREADABLE

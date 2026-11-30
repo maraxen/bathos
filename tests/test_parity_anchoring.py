@@ -218,6 +218,36 @@ def test_version_lookup_is_bounded_by_the_mark_taken_at_launch(tmp_path: Path, m
     assert anchor.declaration_blob_sha256 == v1
 
 
+# --- declaration drift ----------------------------------------------------------------------
+
+
+def test_declaration_matching_the_ledgered_version_is_not_drift(tmp_path: Path) -> None:
+    repo, _sidecar = _repo_with_committed_sidecar(tmp_path)
+    store = tmp_path / "store"
+    _declare(repo, store)
+    decl = repo / f"{_RECORD}.parity.bth.toml"
+    assert anchoring.declaration_drift(_RECORD, decl, parity_store=store) == anchoring.DRIFT_MATCHES
+
+
+def test_declaration_edited_after_declare_is_drift(tmp_path: Path) -> None:
+    # An edit before the first run, after the declaration was committed, is caught (§7.3).
+    repo, _sidecar = _repo_with_committed_sidecar(tmp_path)
+    store = tmp_path / "store"
+    _declare(repo, store)
+    decl = repo / f"{_RECORD}.parity.bth.toml"
+    decl.write_text(decl.read_text(encoding="utf-8") + _V2_SUFFIX, encoding="utf-8")
+    assert anchoring.declaration_drift(_RECORD, decl, parity_store=store) == anchoring.DRIFT_DRIFTED
+
+
+def test_drift_check_for_a_record_without_ledger_entry(tmp_path: Path) -> None:
+    repo, _sidecar = _repo_with_committed_sidecar(tmp_path)
+    store = tmp_path / "store"
+    _declare(repo, store)
+    decl = repo / f"{_RECORD}.parity.bth.toml"
+    verdict = anchoring.declaration_drift("other-record-v1", decl, parity_store=store)
+    assert verdict == anchoring.DRIFT_NO_LEDGER_ENTRY
+
+
 # --- the run row (runner wiring) ------------------------------------------------------------
 
 _V2_SUFFIX = "\n# version 2, declared while the run is in progress\n"
