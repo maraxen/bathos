@@ -623,10 +623,10 @@ def test_two_processes_appending_the_same_id_yield_exactly_one_success(tmp_path:
     payload = json.dumps(_record())
     procs = [ctx.Process(target=_append_worker, args=(str(store), payload, barrier, queue)) for _ in range(2)]
     for p in procs:
-        p.start()
+        p.start()  # both workers wait on the barrier, so both reach append_judgement together
+    outcomes = sorted(queue.get() for _ in procs)
     for p in procs:
-        p.join(timeout=120)
-    outcomes = sorted(queue.get(timeout=30) for _ in procs)
+        p.join()
     assert outcomes == ["conflict", "ok"]
     assert [r.id for r in read_judgements(store)] == ["jdg_0123456789abcdef"]
 
@@ -827,3 +827,202 @@ def test_secret_pattern_in_the_transcript_path_is_refused(tmp_path: Path) -> Non
     src.write_bytes(TRANSCRIPT_TEXT)
     with pytest.raises(JudgementSecretError):
         parse_judgement(jd.with_transcript(_record(), src))
+
+
+# --- review round 2: normalisation (A) ---------------------------------------
+
+
+def test_a_name_with_a_zero_width_space_is_the_same_person_as_its_plain_form() -> None:
+    plain = parse_actor({"kind": "person", "name": "Marielle Russo"})
+    hidden = parse_actor({"kind": "person", "name": "Marielle​ Russo"})
+    assert same_actor(plain, hidden)
+
+
+def test_a_full_width_look_alike_name_is_the_same_person_as_its_ascii_form() -> None:
+    ascii_form = parse_actor({"kind": "person", "name": "Marielle Russo"})
+    full_width = parse_actor({"kind": "person", "name": "Ｍａｒｉｅｌｌｅ Ｒｕｓｓｏ"})
+    assert same_actor(ascii_form, full_width)
+
+
+def test_a_session_id_with_a_format_character_is_refused_at_parse() -> None:
+    with pytest.raises(JudgementInvalidError, match="format character"):
+        parse_actor(dict(AGENT, session_id="sess​-1"))
+
+
+def test_scaffold_rationale_with_a_zero_width_character_inside_is_still_refused() -> None:
+    hidden = SCAFFOLD_RATIONALE.replace("say", "sa​y")
+    with pytest.raises(JudgementInvalidError, match="scaffold"):
+        parse_judgement(_record(rationale=hidden))
+
+
+def test_scaffold_wrong_if_with_a_zero_width_character_inside_is_still_refused() -> None:
+    hidden = SCAFFOLD_WRONG_IF.replace("name", "na‍me")
+    with pytest.raises(JudgementInvalidError, match="scaffold"):
+        parse_judgement(_record(wrong_if=hidden))
+
+
+def test_a_placeholder_split_by_a_newline_is_refused() -> None:
+    with pytest.raises(JudgementInvalidError, match="placeholder"):
+        parse_judgement(_record(subject="record:<record\nid>/use:use-1"))
+
+
+def test_a_secret_shaped_value_with_a_zero_width_character_inside_is_refused() -> None:
+    hidden = "ghp_​" + "A" * 36
+    with pytest.raises(JudgementSecretError):
+        parse_judgement(_record(choice=f"used {hidden}"))
+
+
+def test_a_secret_shaped_key_is_not_echoed_in_the_refusal() -> None:
+    token = "ghp_" + "K" * 36
+    data = _record()
+    data[token] = "x"
+    with pytest.raises(JudgementInvalidError) as info:
+        parse_judgement(data)
+    assert token not in str(info.value)
+    assert "<redacted key>" in str(info.value)
+
+
+def test_a_padded_dispatch_id_is_stored_stripped(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    padded = _record(actor=dict(AGENT, dispatch_id="  " + DISPATCH + "  "))
+    rec = append_judgement(store, padded, mirror=None)
+    assert rec.actor.dispatch_id == DISPATCH
+    assert load_judgement(store, rec.id).actor.dispatch_id == DISPATCH
+
+
+# --- review round 2: validate_recorded re-checks structure (B) ---------------
+
+
+def test_an_entry_appended_without_a_required_field_loads_but_validation_names_the_field(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    payload = _record()
+    payload.pop("wrong_if")  # choose_metric requires wrong_if
+    append_entry(
+        jd.judgement_root(store),
+        kind=jd.KIND_JUDGEMENT,
+        record_id=payload["id"],
+        declaration_sha256="",
+        pair_key="",
+        payload=payload,
+        supersedes="",
+    )
+    assert load_judgement(store, payload["id"]).wrong_if == ""
+    with pytest.raises(JudgementInvalidError, match="wrong_if"):
+        validate_recorded_judgement(store, payload["id"], "choose_metric", not_actor=OTHER_AGENT)
+
+
+def test_an_entry_appended_without_alternatives_for_a_choose_step_is_refused_on_validation(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    payload = _record(alternatives=[])
+    append_entry(
+        jd.judgement_root(store),
+        kind=jd.KIND_JUDGEMENT,
+        record_id=payload["id"],
+        declaration_sha256="",
+        pair_key="",
+        payload=payload,
+        supersedes="",
+    )
+    with pytest.raises(JudgementInvalidError, match="alternatives"):
+        validate_recorded_judgement(store, payload["id"], "choose_metric", not_actor=OTHER_AGENT)
+
+
+def test_content_rules_are_not_reapplied_when_a_stored_record_is_validated(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    payload = _record(rationale=SCAFFOLD_RATIONALE)  # refused on append, readable and valid on read
+    append_entry(
+        jd.judgement_root(store),
+        kind=jd.KIND_JUDGEMENT,
+        record_id=payload["id"],
+        declaration_sha256="",
+        pair_key="",
+        payload=payload,
+        supersedes="",
+    )
+    rec = validate_recorded_judgement(store, payload["id"], "choose_metric", not_actor=OTHER_AGENT)
+    assert rec.rationale == SCAFFOLD_RATIONALE
+
+
+# --- review round 2: home collapse is lexical and never expanded (C) ---------
+
+
+def _home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "userhome"
+    (home / "x").mkdir(parents=True)
+    (home / "y").mkdir()
+    (home / "y" / "t.jsonl").write_bytes(TRANSCRIPT_TEXT)
+    monkeypatch.setenv("HOME", str(home))
+    return home
+
+
+def test_a_tilde_path_with_dot_dot_is_stored_collapsed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _home(tmp_path, monkeypatch)
+    data = jd.with_transcript(_record(), "~/x/../y/t.jsonl")
+    assert data["trace"]["transcript_source_path"] == "~/y/t.jsonl"
+
+
+def test_a_doubled_separator_path_is_stored_collapsed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = _home(tmp_path, monkeypatch)
+    data = jd.with_transcript(_record(), f"{home}//y//t.jsonl")
+    assert data["trace"]["transcript_source_path"] == "~/y/t.jsonl"
+
+
+def test_a_relative_path_that_points_into_home_is_stored_collapsed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = _home(tmp_path, monkeypatch)
+    monkeypatch.chdir(home)
+    data = jd.with_transcript(_record(), "y/t.jsonl")
+    assert data["trace"]["transcript_source_path"] == "~/y/t.jsonl"
+
+
+def test_no_error_message_carries_the_expanded_home_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = _home(tmp_path, monkeypatch)
+    with pytest.raises(JudgementTranscriptError) as info:
+        jd.hash_transcript(home / "gone.jsonl")
+    assert "~/gone.jsonl" in str(info.value)
+    assert str(home) not in str(info.value)
+
+
+def test_a_record_naming_an_expanded_home_path_is_refused_even_when_it_is_not_a_plain_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _home(tmp_path, monkeypatch)
+    for path in (f"{home}/x/../y/t.jsonl", f"{home}//y/t.jsonl"):
+        with pytest.raises(JudgementInvalidError, match="collapsed form"):
+            parse_judgement(_record(trace={"transcript_source_path": path, "transcript_archive_sha256": SHA}))
+
+
+# --- review round 2: failure after the durable write (E) --------------------
+
+
+def test_an_entry_linked_before_the_ledger_raised_is_treated_as_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    real_append = jd.append_entry
+    mirrored: list[Any] = []
+
+    def write_then_raise(*args: Any, **kwargs: Any) -> Any:
+        real_append(*args, **kwargs)
+        raise RuntimeError("telemetry event failed after the entry was linked")
+
+    monkeypatch.setattr(jd, "append_entry", write_then_raise)
+    rec = append_judgement(store, _record(), mirror=mirrored.append)
+    monkeypatch.setattr(jd, "append_entry", real_append)
+    assert load_judgement(store, rec.id) == rec
+    assert [m["judgement_id"] for m in mirrored] == [rec.id]
+    with pytest.raises(JudgementConflictError):  # a retry is a conflict, not a second record
+        append_judgement(store, _record(), mirror=None)
+    assert [r.id for r in read_judgements(store)] == [rec.id]
+
+
+def test_a_raise_with_nothing_linked_is_still_an_append_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+
+    def raise_before_write(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("failed before the entry was linked")
+
+    monkeypatch.setattr(jd, "append_entry", raise_before_write)
+    with pytest.raises(JudgementAppendError, match="failed"):
+        append_judgement(store, _record(), mirror=None)

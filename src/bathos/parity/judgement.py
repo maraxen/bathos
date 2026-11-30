@@ -15,8 +15,20 @@ two ids differ, not that they are true. A tail of the chain can be rewritten and
 without an external anchor of the tail hash (see :mod:`bathos.parity.ledger`).
 
 Rules apply at two points. Content rules (scaffold text, placeholders, the secret scan, the actor and
-trace forms) run when a record is parsed for append. Reading a stored record checks only its
-structure and its entry hash, so a later tightening of the rules does not make an old chain unreadable.
+trace forms) run when a record is parsed for append. Reading a stored record checks its structure, its
+entry hash and the required fields of its step, so a later tightening of the content rules does not make
+an old chain unreadable. :func:`validate_recorded_judgement` is the check other packages call.
+
+Known limits (stated, not defects of this module):
+
+- An agent with a ``dispatch_id`` and the main session without one, in the same session, are different
+  actors. That is the owner's rule as written (2026-11-30): only two agents with neither id are one session.
+- The chain is read more than once per append and per validation. Cost grows with chain length; a
+  follow-up will index it.
+- ``declaration_sha256`` is empty on judgement entries. The integrity field is ``entry_hash``. The
+  declaration index and blob readers (:func:`bathos.parity.ledger.check_index_against_scan`) have no
+  kind filter and must not be pointed at the judgements directory.
+- The chain lock is an ``flock`` on one host. Cross-host behaviour on network filesystems is untested.
 """
 
 from __future__ import annotations
@@ -27,9 +39,10 @@ import json
 import os
 import re
 import stat
-from collections.abc import Callable, Iterator, Mapping
+import unicodedata
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -46,6 +59,7 @@ from bathos.parity.ledger import (
     read_entries,
     verify_chain,
 )
+from bathos.parity.schema import canonical_json
 from bathos.telemetry import get_logger
 
 JUDGEMENT_DIRNAME = "judgements"
@@ -203,29 +217,56 @@ class JudgementRecord:
 # ---------------------------------------------------------------------------
 
 
+def _canon(text: str) -> str:
+    """The one normalisation used for every comparison and scan: Unicode NFKC, format characters
+    (category Cf, which covers zero-width and bidi marks) removed, whitespace collapsed."""
+    kept = "".join(ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf")
+    return " ".join(kept.split())
+
+
 def _norm_text(text: str) -> str:
-    """Case-folded, whitespace-collapsed, trailing-punctuation-stripped form (scaffold comparison)."""
-    collapsed = " ".join(text.split()).casefold()
-    return collapsed.rstrip(_TRAILING_PUNCT).rstrip()
+    """Canonical, case-folded, trailing-punctuation-stripped form (scaffold comparison)."""
+    return _canon(text).casefold().rstrip(_TRAILING_PUNCT).rstrip()
 
 
 def _norm_name(text: str) -> str:
-    """Case-folded, whitespace-collapsed form of a person name."""
-    return " ".join(text.split()).casefold()
+    """Canonical, case-folded form of a person name."""
+    return _canon(text).casefold()
 
 
-def _clean(value: Any, where: str) -> str:
-    """A stripped identity or name. Refuses non-strings, blanks, control characters and placeholders."""
+def _clean(value: Any, where: str, *, allow_format: bool = False) -> str:
+    """A stripped identity or name. Refuses non-strings, blanks, control characters and placeholders.
+
+    Format characters (Cf) are refused unless *allow_format* is set (names: they are removed by
+    :func:`_canon` before any comparison, so a name with a zero-width space still matches its plain form).
+    """
     if not isinstance(value, str):
         raise JudgementInvalidError(f"{where} must be a string")
     text = value.strip()
     if not text:
         raise JudgementInvalidError(f"{where} must not be empty or whitespace")
-    if _CONTROL_RE.search(text):
+    if any(unicodedata.category(ch) in ("Cc", "Cs") for ch in text) or _CONTROL_RE.search(text):
         raise JudgementInvalidError(f"{where} contains a control character")
-    if _PLACEHOLDER_RE.search(text) or text.startswith("REQUIRED:"):
+    if not allow_format and any(unicodedata.category(ch) == "Cf" for ch in text):
+        raise JudgementInvalidError(f"{where} contains a format character (zero-width or bidi mark)")
+    canon = _canon(text)
+    if not canon:
+        raise JudgementInvalidError(f"{where} must not be empty or whitespace")
+    if _PLACEHOLDER_RE.search(canon) or canon.startswith("REQUIRED:"):
         raise JudgementInvalidError(f"{where} is an unedited placeholder")
     return text
+
+
+def _key_labels(keys: Iterable[Any]) -> str:
+    """Key names for an error message. A key that matches the secret pattern is printed as ``<redacted key>``."""
+    labels: list[str] = []
+    for key in keys:
+        text = str(key)
+        if _env._SECRET_VALUE_RE.search(text) or _env._SECRET_VALUE_RE.search(_canon(text)):
+            labels.append("<redacted key>")
+        else:
+            labels.append(text)
+    return ", ".join(sorted(labels))
 
 
 def _s(body: Mapping[str, Any], key: str) -> str:
@@ -257,8 +298,8 @@ def parse_actor(raw: Any) -> JudgementActor:
         raise JudgementInvalidError("actor.kind must be 'agent' or 'person'")
     unknown = sorted(set(raw) - allowed)
     if unknown:
-        raise JudgementInvalidError(f"actor: unknown field(s): {', '.join(unknown)}")
-    name = _clean(raw.get("name"), "actor.name")
+        raise JudgementInvalidError(f"actor: unknown field(s): {_key_labels(unknown)}")
+    name = _clean(raw.get("name"), "actor.name", allow_format=True)
     if kind == "person":
         return JudgementActor(kind="person", name=name)
     model = _clean(raw["model"], "actor.model") if "model" in raw else ""
@@ -377,7 +418,7 @@ def _structure(body: Mapping[str, Any]) -> JudgementRecord:
 def _check_trace(trace: Mapping[str, Any]) -> None:
     unknown = sorted(set(trace) - _TRACE_KEYS)
     if unknown:
-        raise JudgementInvalidError(f"trace: unknown field(s): {', '.join(unknown)}")
+        raise JudgementInvalidError(f"trace: unknown field(s): {_key_labels(unknown)}")
     if "transcript_archive_sha256" in trace:
         value = trace["transcript_archive_sha256"]
         if not isinstance(value, str) or not _SHA_RE.match(value):
@@ -403,16 +444,17 @@ def _check_trace(trace: Mapping[str, Any]) -> None:
         path = trace["transcript_source_path"]
         if not isinstance(path, str) or not path.strip():
             raise JudgementInvalidError("trace.transcript_source_path must be a non-empty string")
-        if _under_home_expanded(path):
+        if _display_path(path) != path:
             raise JudgementInvalidError(
-                "trace.transcript_source_path is under the home directory in expanded form; store it with ~"
+                "trace.transcript_source_path is not in its collapsed form: the home directory must be ~, "
+                "with no '.', '..' or doubled separators"
             )
 
 
 def _check_precedent(precedent: Mapping[str, Any]) -> None:
     unknown = sorted(set(precedent) - _PRECEDENT_KEYS)
     if unknown:
-        raise JudgementInvalidError(f"precedent: unknown field(s): {', '.join(unknown)}")
+        raise JudgementInvalidError(f"precedent: unknown field(s): {_key_labels(unknown)}")
     followed = precedent.get("followed", [])
     if not isinstance(followed, list) or not all(isinstance(x, str) for x in followed):
         raise JudgementInvalidError("precedent.followed must be a list of strings")
@@ -449,29 +491,84 @@ def _check_amend(rec: JudgementRecord) -> None:
         raise JudgementInvalidError("amend requires at least one alternative")
 
 
-def _string_leaves(obj: Any, path: str = "") -> Iterator[tuple[str, str]]:
+def _check_required_on_read(rec: JudgementRecord) -> None:
+    """The structural requirements of the record's step, re-applied to a stored record before it is used.
+
+    These are required fields and a usable actor, not the content rules: no scaffold, placeholder or
+    secret check runs here, so tightening those rules later cannot make an old record unusable. A stored
+    entry written without a field its step needs is refused, naming the field.
+    """
+    if rec.step not in JUDGEMENT_STEPS:
+        raise JudgementInvalidError(f"stored judgement {rec.id} has an unknown step")
+    for name, value in (("subject", rec.subject), ("choice", rec.choice), ("rationale", rec.rationale)):
+        if not value.strip():
+            raise JudgementInvalidError(f"stored judgement {rec.id} is missing required field {name}")
+    if not rec.created_at.strip():
+        raise JudgementInvalidError(f"stored judgement {rec.id} is missing required field created_at")
+    if rec.step in WRONG_IF_STEPS and not rec.wrong_if.strip():
+        raise JudgementInvalidError(f"stored judgement {rec.id} is missing required field wrong_if for step {rec.step}")
+    if rec.step in CHOOSE_STEPS and not rec.alternatives:
+        raise JudgementInvalidError(f"stored judgement {rec.id} is missing required field alternatives for step {rec.step}")
+    for i, alt in enumerate(rec.alternatives):
+        for key in ("option", "why_set_aside"):
+            if not alt[key].strip():
+                raise JudgementInvalidError(f"stored judgement {rec.id} is missing alternatives[{i}].{key}")
+    if rec.step == AMEND_STEP:
+        _check_amend(rec)
+    if rec.actor.kind not in ("agent", "person"):
+        raise JudgementInvalidError(f"stored judgement {rec.id} has an actor kind that is neither agent nor person")
+    if not rec.actor.name.strip():
+        raise JudgementInvalidError(f"stored judgement {rec.id} is missing required field actor.name")
+    if rec.actor.kind == "agent" and not (rec.actor.session_id.strip() or rec.actor.dispatch_id.strip()):
+        raise JudgementInvalidError(
+            f"stored judgement {rec.id} has an agent actor with neither dispatch_id nor session_id"
+        )
+
+
+def _walk_strings(obj: Any, path: str = "") -> Iterator[tuple[str, str, bool]]:
+    """Every string in the record as ``(where, text, is_key)``: values and mapping keys."""
     if isinstance(obj, str):
-        yield path, obj
+        yield path, obj, False
     elif isinstance(obj, Mapping):
         for key, value in obj.items():
-            yield from _string_leaves(value, f"{path}.{key}" if path else str(key))
+            label = f"{path}.{key}" if path else str(key)
+            yield f"{path or 'record'} key", str(key), True
+            yield from _walk_strings(value, label)
     elif isinstance(obj, list | tuple):
         for i, value in enumerate(obj):
-            yield from _string_leaves(value, f"{path}[{i}]")
+            yield from _walk_strings(value, f"{path}[{i}]")
+
+
+def _secret_in(text: str) -> bool:
+    """The shared secret pattern on the raw text and on its canonical form (format characters removed)."""
+    return bool(_env._SECRET_VALUE_RE.search(text) or _env._SECRET_VALUE_RE.search(_canon(text)))
 
 
 def _check_leaves(payload: Mapping[str, Any]) -> None:
-    """Every string leaf of the record: placeholders, scaffold markers and the shared secret scan."""
-    for where, text in _string_leaves(payload):
-        if _PLACEHOLDER_RE.search(text):
-            raise JudgementInvalidError(f"{where} still holds an unedited placeholder")
-        if text.lstrip().startswith("REQUIRED:"):
-            raise JudgementInvalidError(f"{where} still holds scaffold text")
-        if _env._SECRET_VALUE_RE.search(text):
+    """Every string of the record: placeholders, scaffold markers and the shared secret scan.
+
+    Keys are scanned as well as values. A key that matches is reported as ``<redacted key>``. The
+    canonical JSON text is scanned last, so nothing that will be stored escapes the scan.
+    """
+    for where, text, is_key in _walk_strings(payload):
+        if _secret_in(text):
+            if is_key:
+                raise JudgementSecretError("a record key matches a secret pattern (<redacted key>); the record is refused")
             raise JudgementSecretError(
                 f"judgement field {where} matches a secret pattern; the record is refused, "
                 "not redacted. Remove the credential and re-run"
             )
+        if is_key:
+            continue
+        canon = _canon(text)
+        if _PLACEHOLDER_RE.search(canon):
+            raise JudgementInvalidError(f"{where} still holds an unedited placeholder")
+        if canon.startswith("REQUIRED:"):
+            raise JudgementInvalidError(f"{where} still holds scaffold text")
+    stored = canonical_json(payload)
+    readable = json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False)
+    if _secret_in(stored) or _secret_in(readable):
+        raise JudgementSecretError("the canonical record text matches a secret pattern; the record is refused")
 
 
 def _check_record(body: Mapping[str, Any], rec: JudgementRecord) -> None:
@@ -479,7 +576,7 @@ def _check_record(body: Mapping[str, Any], rec: JudgementRecord) -> None:
     allowed = _TOP_KEYS | (_AMEND_KEYS if rec.step == AMEND_STEP else frozenset())
     unknown = sorted(set(body) - allowed)
     if unknown:
-        raise JudgementInvalidError(f"unknown field(s): {', '.join(unknown)}")
+        raise JudgementInvalidError(f"unknown field(s): {_key_labels(unknown)}")
     if rec.step not in JUDGEMENT_STEPS:
         raise JudgementInvalidError(f"step must be one of {', '.join(JUDGEMENT_STEPS)}; got {rec.step!r}")
     if not _ID_RE.match(rec.id):
@@ -497,7 +594,7 @@ def _check_record(body: Mapping[str, Any], rec: JudgementRecord) -> None:
     for i, alt in enumerate(raw_alts):
         extra = sorted(set(alt) - {"option", "why_set_aside"})
         if extra:
-            raise JudgementInvalidError(f"alternatives[{i}]: unknown field(s): {', '.join(extra)}")
+            raise JudgementInvalidError(f"alternatives[{i}]: unknown field(s): {_key_labels(extra)}")
     for i, alt in enumerate(rec.alternatives):
         for key in ("option", "why_set_aside"):
             if not alt[key].strip():
@@ -531,15 +628,8 @@ def parse_judgement(data: Mapping[str, Any]) -> JudgementRecord:
     body = _unwrap(data)
     rec = _structure(body)
     _check_record(body, rec)
-    return rec
-
-
-def _under_home_expanded(path: str) -> bool:
-    home = os.path.expanduser("~")
-    if not home or home == "~":
-        return False
-    root = home.rstrip("/")
-    return os.path.isabs(path) and (path == root or path.startswith(root + "/"))
+    # Store the validated actor (ids and names stripped), not the raw table.
+    return replace(rec, actor=parse_actor(body.get("actor")))
 
 
 def validate_judgement_for_step(
@@ -591,16 +681,45 @@ def _check_step(rec: JudgementRecord, step: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _display_path(path: str | os.PathLike[str]) -> str:
-    """The path as given, with the home directory collapsed to ``~``. Symlinks are not resolved."""
-    raw = os.fspath(path)
+_SLASHES = re.compile(r"/{2,}")
+
+
+def _lexical_abs(raw: str) -> str:
+    """Absolute, lexically normalised path (``~`` expanded, ``.``/``..`` and doubled separators folded).
+
+    Symlinks are NOT resolved: this is string arithmetic on the path the caller gave.
+    """
+    return _SLASHES.sub("/", os.path.normpath(os.path.abspath(os.path.expanduser(raw))))
+
+
+def _home_root() -> str | None:
+    """The lexically normalised home directory, or ``None`` when there is no usable home."""
     home = os.path.expanduser("~")
-    if home and home != "~" and os.path.isabs(raw):
-        root = home.rstrip("/")
-        if raw == root:
-            return "~"
-        if raw.startswith(root + "/"):
-            return "~" + raw[len(root) :]
+    if not home or home == "~":
+        return None
+    root = _SLASHES.sub("/", os.path.normpath(os.path.abspath(home))).rstrip("/")
+    return root or None
+
+
+def _under_home(raw: str) -> bool:
+    root = _home_root()
+    if root is None:
+        return False
+    absolute = _lexical_abs(raw)
+    return absolute == root or absolute.startswith(root + "/")
+
+
+def _display_path(path: str | os.PathLike[str]) -> str:
+    """The path collapsed for storage: under the home directory it becomes ``~/...``.
+
+    The test is lexical (see :func:`_lexical_abs`), so ``~/x/../y``, doubled separators and a relative
+    path that points into home all collapse. A path outside home is returned as given. Symlinks are not
+    resolved, and an expanded home path is never returned.
+    """
+    raw = os.fspath(path)
+    if _under_home(raw):
+        root = _home_root() or ""
+        return "~" + _lexical_abs(raw)[len(root) :]
     return raw
 
 
@@ -612,16 +731,18 @@ def hash_transcript(path: Path | str) -> tuple[str, str]:
     (a directory, a device or a FIFO). Nothing is copied or stored: the transcript stays in the
     owner's session logs (spec §10.2, owner decision 2026-11-30).
     """
-    display = _display_path(Path(path))
+    display = _display_path(os.fspath(path))
+    target = os.path.expanduser(os.fspath(path))
     try:
-        if not stat.S_ISREG(os.stat(path).st_mode):
+        if not stat.S_ISREG(os.stat(target).st_mode):
             raise JudgementTranscriptError(f"transcript {display} is not a regular file")
         digest = hashlib.sha256()
-        with open(path, "rb") as fh:
+        with open(target, "rb") as fh:
             for chunk in iter(lambda: fh.read(_CHUNK), b""):
                 digest.update(chunk)
     except OSError as exc:
-        raise JudgementTranscriptError(f"transcript {display} cannot be read: {exc.strerror or exc}") from exc
+        reason = exc.strerror or type(exc).__name__  # never str(exc): it can carry the expanded path
+        raise JudgementTranscriptError(f"transcript {display} cannot be read: {reason}") from exc
     return digest.hexdigest(), display
 
 
@@ -764,12 +885,17 @@ def validate_recorded_judgement(
     if not verdict.ok:
         raise JudgementInvalidError(f"judgement chain is broken at {verdict.first_broken}: {verdict.reason}")
     rec = load_judgement(store_root, judgement_id)
+    _check_required_on_read(rec)
     newer = superseded_by(store_root, judgement_id)
     if newer is not None and not allow_superseded:
         raise JudgementInvalidError(
             f"judgement {judgement_id} is superseded by {newer}; pass allow_superseded=True to read history"
         )
-    return validate_judgement_for_step(rec, step, not_actor=not_actor)
+    _check_step(rec, step)
+    other = _validated_actor(not_actor)
+    if same_actor(rec.actor, other):
+        raise JudgementInvalidError(f"judgement {rec.id} is by the same actor as the one it must differ from")
+    return rec
 
 
 MirrorFn = Callable[[Mapping[str, Any]], None]
@@ -818,6 +944,31 @@ def _check_append(rec: JudgementRecord, existing: list[JudgementRecord]) -> None
         raise JudgementConflictError(f"{rec.supersedes} is already superseded by {prior}; one record cannot be superseded twice")
 
 
+def _recorded_after_failure(root: Path, rec: JudgementRecord, exc: Exception) -> ParityLedgerEntry:
+    """``append_entry`` raised. If the entry is durably in the chain with the expected payload, the append
+    succeeded and the exception came after the link (for example a telemetry event inside the ledger).
+    Return that entry and log the failure. Otherwise raise :class:`JudgementAppendError`.
+
+    The chain is re-read under the caller's lock. The payload comparison is against the canonical JSON of
+    the record, the same bytes the ledger stores.
+    """
+    expected = canonical_json(rec.to_dict())
+    try:
+        found = [e for e in read_entries(root) if e.record_id == rec.id]
+    except Exception as read_exc:  # noqa: BLE001 - reported as an append failure below
+        raise JudgementAppendError(
+            f"durable append of judgement {rec.id} failed and the chain cannot be re-read: {read_exc}"
+        ) from exc
+    if found and found[0].payload == expected and entry_hash_of(asdict(found[0])) == found[0].entry_hash:
+        _log.warning(
+            "judgement %s is durably recorded; the ledger raised after the write (%s)",
+            rec.id,
+            type(exc).__name__,
+        )
+        return found[0]
+    raise JudgementAppendError(f"durable append of judgement {rec.id} failed: {exc}") from exc
+
+
 def append_judgement(
     store_root: Path | str,
     record: JudgementRecord | Mapping[str, Any],
@@ -852,15 +1003,18 @@ def append_judgement(
             except (JudgementError, ParityLedgerError, OSError, ValueError, pa.ArrowException) as exc:
                 raise JudgementAppendError(f"cannot read the judgement chain: {exc}") from exc
             _check_append(rec, existing)
-            entry = append_entry(
-                root,
-                kind=KIND_JUDGEMENT,
-                record_id=rec.id,
-                declaration_sha256="",
-                pair_key="",
-                payload=rec.to_dict(),
-                supersedes="",
-            )
+            try:
+                entry = append_entry(
+                    root,
+                    kind=KIND_JUDGEMENT,
+                    record_id=rec.id,
+                    declaration_sha256="",
+                    pair_key="",
+                    payload=rec.to_dict(),
+                    supersedes="",
+                )
+            except Exception as exc:  # noqa: BLE001 - the ledger may have linked the entry before raising
+                entry = _recorded_after_failure(root, rec, exc)
     except JudgementError:
         raise
     except (ParityLedgerError, OSError, ValueError, pa.ArrowException) as exc:
