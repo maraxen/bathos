@@ -19,12 +19,10 @@ from pathlib import Path
 from typing import Any
 
 from bathos.parity.ledger import (
-    KIND_DECLARATION,
-    append_entry,
-    latest_per_record,
+    append_declaration_once,
     pair_identity_key,
     pair_key_string,
-    read_entries,
+    refresh_index,
 )
 from bathos.parity.schema import ParityValidationError, validate_declaration
 from bathos.parity.store import (
@@ -97,19 +95,15 @@ def _append_declaration_entry(
     The version is superseded by the record's previous entry, if there is one. Dedupe keys on
     (record_id, declaration_sha256), so re-declaring identical bytes adds no entry.
     """
-    entries = read_entries(store_root)
-    if any(e.record_id == record_id and e.declaration_sha256 == decl_sha for e in entries):
-        return
-    prior = latest_per_record(entries).get(record_id)
-    append_entry(
+    append_declaration_once(
         store_root,
-        kind=KIND_DECLARATION,
         record_id=record_id,
         declaration_sha256=decl_sha,
         pair_key=pair_key_string(pair_identity_key(data)),
         payload=meta_payload,
-        supersedes=prior.entry_id if prior is not None else "",
     )
+    # declare is one of the two writers allowed to persist the index (the other is the audit check).
+    refresh_index(store_root, persist=True)
 
 
 def declare_parity_record(
@@ -147,8 +141,12 @@ def declare_parity_record(
         "declared_at": datetime.now(UTC).isoformat(),
         "source_path": str(path),
     }
-    if not version_meta_path.is_file():
+    if version_meta_path.is_file():
+        # The version already has metadata on disk; the ledger records that, not this run's values.
+        ledger_payload = json.loads(version_meta_path.read_text(encoding="utf-8"))
+    else:
         atomic_write_json(version_meta_path, meta_payload)
+        ledger_payload = meta_payload
 
     is_first = not first_meta_path.is_file()
     if is_first:
@@ -158,7 +156,7 @@ def declare_parity_record(
         first_data = json.loads(first_meta_path.read_text(encoding="utf-8"))
         first_sha = str(first_data["declaration_sha256"])
 
-    _append_declaration_entry(store.root, record_id, decl_sha, data, meta_payload)
+    _append_declaration_entry(store.root, record_id, decl_sha, data, ledger_payload)
 
     return DeclareResult(
         record_id=record_id,

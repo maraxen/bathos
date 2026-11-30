@@ -48,7 +48,7 @@ from bathos.parity.evidence import (
     validate_cell_evidence,
 )
 from bathos.parity.gate_ladder import load_parity_gate_stages
-from bathos.parity.ledger import indexed_prior_count, pair_identity_key
+from bathos.parity.ledger import PriorDeclarationBlobError, indexed_prior_count, pair_identity_key
 from bathos.parity.metrics import compare_bitwise, compare_within_tolerance, get_backend_identity
 from bathos.parity.schema import (
     PARITY_KINDS_ORDER,
@@ -461,7 +461,10 @@ def _prior_records_count(store: ParityStore, declaration: Mapping[str, Any], rec
     The index answers only when every declaration version on disk has a ledger entry. Otherwise the
     scan decides, so a store declared before WP02 is never silently undercounted.
     """
-    indexed = indexed_prior_count(store.root, declaration, record_id)
+    try:
+        indexed = indexed_prior_count(store.root, declaration, record_id)
+    except PriorDeclarationBlobError as exc:
+        raise ParityDeclareError(str(exc)) from exc
     if indexed is not None:
         return indexed
     return _count_prior_records_on_pair(store, declaration, record_id)

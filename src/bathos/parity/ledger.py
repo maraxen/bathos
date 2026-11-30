@@ -15,17 +15,26 @@ append order and an id doubles as the ledger high-water mark (spec §3.11).
 
 Each entry stores ``prev_hash`` (the ``entry_hash`` of its predecessor, all zeros
 for the first) and its own ``entry_hash`` (sha256 over its canonical JSON without
-``entry_hash``). :func:`verify_chain` walks the entries in order and reports the
-first entry whose own hash or predecessor link fails, so an edited middle entry is
-named as itself, not merely caught at its successor.
+``entry_hash``). :func:`verify_chain` walks the entries in order and reports the first
+failing entry and why. What it catches, and what it does not:
+
+- An edit that keeps the stored ``entry_hash`` is named at that entry (its hash no longer
+  matches its content).
+- An edit that also recomputes that entry's ``entry_hash`` passes its own check. It is caught
+  at the next entry, by ``prev_hash`` mismatch, and the verdict names that next entry.
+- A recomputed tail, or a truncated tail, is not caught without an external anchor of the
+  tail hash. The chain is tamper-evident in the middle, not against rewriting the end.
 """
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+import threading
 import tomllib
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -104,7 +113,7 @@ def _no_warm_tier(_catalog_dir: Path | str) -> Any:
     raise ParityLedgerError("parity ledger has no warm tier; it is read from fragments only")
 
 
-def _entry_from_values(values: dict[str, Any]) -> ParityLedgerEntry:
+def _entry_from_values(values: Mapping[str, Any]) -> ParityLedgerEntry:
     return ParityLedgerEntry(**{c: str(values[c]) for c in _COLUMNS})
 
 
@@ -161,7 +170,13 @@ def _listed_ids(store_root: Path | str) -> list[str]:
     for f in d.glob(f"{FRAGMENT_PREFIX}_*.parquet"):
         if f.name.endswith(".tmp.parquet"):
             continue
-        ids.append(f.name[len(FRAGMENT_PREFIX) + 1 : -len(".parquet")])
+        candidate = f.name[len(FRAGMENT_PREFIX) + 1 : -len(".parquet")]
+        if len(candidate) != ID_WIDTH or not candidate.isdigit():
+            raise ParityLedgerError(
+                f"stray file {f} in the parity ledger: expected entry_<{ID_WIDTH} digits>.parquet; "
+                "move it out of the ledger directory"
+            )
+        ids.append(candidate)
     return sorted(ids)
 
 
@@ -193,6 +208,22 @@ def latest_per_record(entries: Iterable[ParityLedgerEntry]) -> dict[str, ParityL
         if cur is None or e.entry_id > cur.entry_id:
             latest[e.record_id] = e
     return latest
+
+
+_retry_lock = threading.Lock()
+_claim_retries = 0
+
+
+def _note_claim_retry() -> None:
+    global _claim_retries
+    with _retry_lock:
+        _claim_retries += 1
+
+
+def claim_retry_count() -> int:
+    """Number of times an append lost its id claim and retried (process-wide, for tests)."""
+    with _retry_lock:
+        return _claim_retries
 
 
 def append_entry(
@@ -231,6 +262,7 @@ def append_entry(
         try:
             PARITY_LEDGER.write_fragment(entry, root, exclusive=True)
         except FileExistsError:
+            _note_claim_retry()
             continue
         return entry
     raise ParityLedgerAppendError(f"could not claim a free entry id under {root} after {MAX_APPEND_ATTEMPTS} tries")
@@ -260,6 +292,7 @@ def verify_chain(store_root: Path | str) -> ChainVerdict:
     """
     ids = _listed_ids(store_root)
     expected_prev = GENESIS_HASH
+    prev_id: str | None = None
     for seq, present in enumerate(ids, start=1):
         want = format_entry_id(seq)
         if present != want:
@@ -268,12 +301,23 @@ def verify_chain(store_root: Path | str) -> ChainVerdict:
             entry = _read_entry_file(_entry_path(store_root, want))
         except Exception as exc:  # noqa: BLE001 - any unreadable entry is a broken link
             return ChainVerdict(False, seq - 1, want, f"unreadable entry: {exc}")
-        fields = asdict(entry)
-        if entry_hash_of(fields) != entry.entry_hash:
-            return ChainVerdict(False, seq - 1, want, "entry_hash does not match entry content")
+        if entry.entry_id != want:
+            return ChainVerdict(
+                False, seq - 1, want, f"file entry_{want} holds entry_id {entry.entry_id}"
+            )
+        if entry_hash_of(asdict(entry)) != entry.entry_hash:
+            return ChainVerdict(False, seq - 1, want, "entry_hash does not match this entry's content")
         if entry.prev_hash != expected_prev:
-            return ChainVerdict(False, seq - 1, want, "prev_hash does not match predecessor entry_hash")
+            where = f"predecessor {prev_id}" if prev_id is not None else "the genesis hash"
+            return ChainVerdict(
+                False,
+                seq - 1,
+                want,
+                f"prev_hash does not match the entry_hash of {where}; an earlier entry was edited, "
+                "reordered or removed",
+            )
         expected_prev = entry.entry_hash
+        prev_id = want
     return ChainVerdict(True, len(ids), None, None)
 
 
@@ -335,33 +379,73 @@ def _fold_into_pairs(pairs: dict[str, list[str]], entries: Iterable[ParityLedger
             bucket.append(e.record_id)
 
 
-def refresh_index(store_root: Path | str) -> dict[str, Any]:
+def refresh_index(
+    store_root: Path | str,
+    *,
+    persist: bool,
+    entries: list[ParityLedgerEntry] | None = None,
+) -> dict[str, Any]:
     """Return the store index, brought up to the ledger high-water mark.
 
-    A missing, malformed or dangling index (its mark no longer on disk) is rebuilt from the
-    declaration entries. A present index whose mark is still on disk is extended with only
-    the entries after the mark. The index is derived: deleting it loses nothing.
+    The mark is an entry id together with that entry's ``entry_hash``. The index is current only
+    if the mark's id is on disk with the same hash, so a lost-and-reused tail id cannot leave a
+    stale index. A missing, malformed or stale index is rebuilt from the declaration entries; a
+    current index whose mark is behind the tail is extended with only the later entries.
+
+    ``persist=False`` computes in memory and writes nothing. Only ``declare`` and the audit check
+    pass ``persist=True``; grading must not write to the store.
     """
     root = Path(store_root)
-    tail = high_water_mark(root)
-    idx = _read_index(root)
-    listed = set(_listed_ids(root))
-    if idx is None or (idx["high_water"] is not None and idx["high_water"] not in listed):
-        pairs: dict[str, list[str]] = {}
-        _fold_into_pairs(pairs, read_entries(root))
-        idx = {"schema": INDEX_SCHEMA, "high_water": tail, "pairs": pairs}
-        atomic_write_json(_index_path(root), idx)
-        return idx
-    if idx["high_water"] != tail:
+    if entries is None:
+        entries = read_entries(root)
+    tail_entry = entries[-1] if entries else None
+    tail = tail_entry.entry_id if tail_entry else None
+    tail_hash = tail_entry.entry_hash if tail_entry else None
+    stored = _read_index(root)
+    if stored is not None and stored["high_water"] is not None:
+        mark_entry = next((e for e in entries if e.entry_id == stored["high_water"]), None)
+        if mark_entry is None or mark_entry.entry_hash != stored.get("high_water_hash"):
+            stored = None  # dangling or replaced mark: the index is stale
+    if stored is None:
+        idx: dict[str, Any] = {
+            "schema": INDEX_SCHEMA,
+            "high_water": tail,
+            "high_water_hash": tail_hash,
+            "pairs": {},
+        }
+        _fold_into_pairs(idx["pairs"], entries)
+    elif stored["high_water"] != tail:
+        idx = stored
         mark = idx["high_water"]
-        after = [e for e in read_entries(root) if mark is None or e.entry_id > mark]
-        _fold_into_pairs(idx["pairs"], after)
+        _fold_into_pairs(idx["pairs"], [e for e in entries if mark is None or e.entry_id > mark])
         idx["high_water"] = tail
+        idx["high_water_hash"] = tail_hash
+    else:
+        return stored
+    if persist:
         atomic_write_json(_index_path(root), idx)
     return idx
 
 
-def ledger_coverage_gap(store_root: Path | str) -> list[tuple[str, str]]:
+class PriorDeclarationBlobError(ParityLedgerError):
+    """A ledgered declaration version's blob is missing, corrupt or unparsable."""
+
+
+def _verify_ledgered_blob(store: ParityStore, entry: ParityLedgerEntry) -> None:
+    """Raise as the Ring 0 scan does when a counted version's blob cannot be loaded and parsed."""
+    try:
+        raw = store.get_bytes(entry.declaration_sha256)
+        tomllib.loads(raw.decode("utf-8"))
+    except (FileNotFoundError, ValueError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise PriorDeclarationBlobError(
+            f"Failed to load prior declaration blob {entry.declaration_sha256} "
+            f"referenced by ledger entry {entry.entry_id}: {exc}"
+        ) from exc
+
+
+def ledger_coverage_gap(
+    store_root: Path | str, entries: list[ParityLedgerEntry] | None = None
+) -> list[tuple[str, str]]:
     """Declaration versions on disk that the ledger does not hold.
 
     Every ``declarations/<record_id>/<sha>.json`` and the sha named by ``first.json`` count as
@@ -386,7 +470,9 @@ def ledger_coverage_gap(store_root: Path | str) -> list[tuple[str, str]]:
                     gaps.add((rec_dir.name, "<unreadable first.json>"))
                 else:
                     on_disk.add((rec_dir.name, str(sha)))
-    in_ledger = {(e.record_id, e.declaration_sha256) for e in read_entries(store_root)}
+    if entries is None:
+        entries = read_entries(store_root)
+    in_ledger = {(e.record_id, e.declaration_sha256) for e in entries}
     return sorted((on_disk - in_ledger) | gaps)
 
 
@@ -412,15 +498,16 @@ def check_index_against_scan(
     here, so this is the audit-side check; grading does not read them.
     """
     root = Path(store_root)
-    gaps = ledger_coverage_gap(root)
+    entries = read_entries(root)
+    gaps = ledger_coverage_gap(root, entries)
     if gaps:
         rid, sha = gaps[0]
         return IndexVerdict(
             False, 0, rid, f"{len(gaps)} declaration version(s) with no ledger entry; first is {rid} {sha}"
         )
-    idx = refresh_index(root)
+    idx = refresh_index(root, persist=True, entries=entries)
     store = ParityStore(root)
-    latest = latest_per_record(read_entries(root))
+    latest = latest_per_record(entries)
     checked = 0
     for rid in sorted(latest):
         decl = tomllib.loads(store.get_bytes(latest[rid].declaration_sha256).decode("utf-8"))
@@ -447,8 +534,64 @@ def indexed_prior_count(
     key = pair_identity_key(declaration)
     if not key[0]:
         return 0
-    if ledger_coverage_gap(store_root):
+    entries = read_entries(store_root)
+    if ledger_coverage_gap(store_root, entries):
         return None
-    idx = refresh_index(store_root)
-    bucket = idx["pairs"].get(pair_key_string(key), [])
-    return sum(1 for rid in bucket if rid != record_id)
+    # Read-only: a stale index is recomputed in memory and never written by grading.
+    idx = refresh_index(store_root, persist=False, entries=entries)
+    pk = pair_key_string(key)
+    counted = sorted({rid for rid in idx["pairs"].get(pk, []) if rid != record_id})
+    # The scan opens every counted record's blob; so does this path, so a corrupt blob
+    # raises here too instead of being silently counted.
+    store = ParityStore(store_root)
+    for entry in entries:
+        if entry.record_id in counted and entry.pair_key == pk:
+            _verify_ledgered_blob(store, entry)
+    return len(counted)
+
+
+@contextmanager
+def ledger_lock(store_root: Path | str) -> Iterator[None]:
+    """Exclusive advisory lock on ``<store>/ledger/.lock`` for read-then-append sequences.
+
+    Held across processes with ``flock``. The lock file's name starts with a dot, so the entry
+    glob never sees it.
+    """
+    d = _ledger_dir(store_root)
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / ".lock", "a", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def append_declaration_once(
+    store_root: Path | str,
+    *,
+    record_id: str,
+    declaration_sha256: str,
+    pair_key: str,
+    payload: dict[str, Any],
+) -> ParityLedgerEntry | None:
+    """Append a declaration version unless ``(record_id, declaration_sha256)`` is already held.
+
+    The dedupe check and the append are one step under :func:`ledger_lock`, so two concurrent
+    declares of the same bytes yield one entry, and two versions yield a linear supersedes chain.
+    Returns the new entry, or ``None`` when the version was already present.
+    """
+    with ledger_lock(store_root):
+        entries = read_entries(store_root)
+        if any(e.record_id == record_id and e.declaration_sha256 == declaration_sha256 for e in entries):
+            return None
+        prior = latest_per_record(entries).get(record_id)
+        return append_entry(
+            store_root,
+            kind=KIND_DECLARATION,
+            record_id=record_id,
+            declaration_sha256=declaration_sha256,
+            pair_key=pair_key,
+            payload=payload,
+            supersedes=prior.entry_id if prior is not None else "",
+        )

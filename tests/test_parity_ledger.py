@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import tomllib
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -20,9 +21,11 @@ from bathos.parity.ledger import (
     high_water_mark,
     latest_per_record,
     read_entries,
+    refresh_index,
     update_entry,
     verify_chain,
 )
+from bathos.parity.store import ParityStore
 
 SHA_A = "a" * 64
 SHA_B = "b" * 64
@@ -190,7 +193,8 @@ def test_tampered_index_count_fails_the_comparison(tmp_path: Path) -> None:
     store = tmp_path / "store"
     _three_record_store(store)
     scanned = _scan(store, "rec-a", "git@x:impl.git", "1")
-    assert _indexed(store, "rec-a", "git@x:impl.git", "1") == scanned  # builds the index first
+    refresh_index(store, persist=True)  # the index exists on disk before it is tampered with
+    assert _indexed(store, "rec-a", "git@x:impl.git", "1") == scanned
 
     idx_path = store / "ledger_index.json"
     idx = json.loads(idx_path.read_text(encoding="utf-8"))
@@ -209,8 +213,10 @@ def test_deleted_index_is_rebuilt_with_the_same_counts_and_entries(tmp_path: Pat
     counts_before = [_indexed(store, r, "git@x:impl.git", "1") for r in ("rec-a", "rec-b")]
     entries_before = sorted(e.entry_hash for e in read_entries(store))
 
+    refresh_index(store, persist=True)
     (store / "ledger_index.json").unlink()
     counts_after = [_indexed(store, r, "git@x:impl.git", "1") for r in ("rec-a", "rec-b")]
+    refresh_index(store, persist=True)  # the rebuild is persisted by declare or audit, never by grading
 
     assert (store / "ledger_index.json").is_file()
     assert counts_after == counts_before == [1, 1]
@@ -424,4 +430,269 @@ def test_index_check_refuses_when_a_version_has_no_ledger_entry(tmp_path: Path) 
     verdict = check_index_against_scan(store, _count_prior_records_on_pair)
     assert not verdict.ok
     assert "no ledger entry" in (verdict.reason or "")
+
+
+# ---------------------------------------------------------------------------
+# Review round 2 (coordinator, 261123): read-only grading, real concurrency,
+# edit detection, blob agreement, mark identity, declare payload, stray files.
+# ---------------------------------------------------------------------------
+
+
+def _set_tree_mode(root: Path, dir_mode: int, file_mode: int) -> None:
+    for dirpath, dirnames, filenames in os.walk(root):
+        os.chmod(dirpath, dir_mode)
+        for name in filenames:
+            os.chmod(Path(dirpath) / name, file_mode)
+        del dirnames
+
+
+def test_grading_path_is_read_only_and_returns_the_same_count(tmp_path: Path) -> None:
+    from bathos.parity.grader import _prior_records_count
+
+    if os.geteuid() == 0:
+        pytest.skip("root ignores directory permissions, so the read-only check would not bite")
+    store = tmp_path / "store"
+    _three_record_store(store)
+    refresh_index(store, persist=True)
+    _declared(store, "rec-e", "git@x:impl.git", "1")  # now the persisted index is stale
+    index_before = (store / "ledger_index.json").read_bytes()
+    expected = _scan(store, "rec-a", "git@x:impl.git", "1")  # 2: rec-b and rec-e
+    try:
+        _set_tree_mode(store, 0o555, 0o444)
+        count = _prior_records_count(ParityStore(store), _decl_data("git@x:impl.git", "1"), "rec-a")
+    finally:
+        _set_tree_mode(store, 0o755, 0o644)
+    assert count == expected == 2
+    assert (store / "ledger_index.json").read_bytes() == index_before  # grading wrote nothing
+
+
+def _declare_worker(decl_path: str, store: str, barrier: object) -> None:
+    from bathos.parity.declare import declare_parity_record
+
+    barrier.wait(timeout=60)  # type: ignore[attr-defined]
+    declare_parity_record(Path(decl_path), parity_store=Path(store))
+
+
+def _run_declares_concurrently(decls: list[Path], store: Path) -> list[int]:
+    import multiprocessing as mp
+
+    # spawn, not fork: the parent holds pyarrow threads, and forking a threaded process can deadlock.
+    ctx = mp.get_context("spawn")
+    barrier = ctx.Barrier(len(decls))
+    procs = [
+        ctx.Process(target=_declare_worker, args=(str(d), str(store), barrier)) for d in decls
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=300)
+    return [p.exitcode if p.exitcode is not None else -1 for p in procs]
+
+
+def test_two_processes_declaring_the_same_bytes_append_one_entry(tmp_path: Path) -> None:
+    from bathos.parity.schema import render_declaration_scaffold
+
+    repo = tmp_path / "repo"
+    _git_repo(repo)
+    decl = repo / "demo.parity.bth.toml"
+    decl.write_text(render_declaration_scaffold("demo-record-v1"), encoding="utf-8")
+    store = tmp_path / "store"
+
+    codes = _run_declares_concurrently([decl, decl], store)
+
+    assert codes == [0, 0]
+    entries = read_entries(store)
+    assert len(entries) == 1
+    assert verify_chain(store).ok
+
+
+def test_two_processes_declaring_two_versions_make_a_linear_supersedes_chain(tmp_path: Path) -> None:
+    from bathos.parity.schema import render_declaration_scaffold
+
+    repo = tmp_path / "repo"
+    _git_repo(repo)
+    raw_v1 = render_declaration_scaffold("demo-record-v1")
+    raw_v2 = raw_v1.replace("atol = 1e-4", "atol = 1e-2")
+    assert raw_v1 != raw_v2
+    a = repo / "a.parity.bth.toml"
+    b = repo / "b.parity.bth.toml"
+    a.write_text(raw_v1, encoding="utf-8")
+    b.write_text(raw_v2, encoding="utf-8")
+    store = tmp_path / "store"
+
+    codes = _run_declares_concurrently([a, b], store)
+
+    assert codes == [0, 0]
+    entries = read_entries(store)
+    assert len(entries) == 2
+    first, second = entries
+    assert first.supersedes == ""
+    assert second.supersedes == first.entry_id  # the lock made the second read the first
+    assert {first.declaration_sha256, second.declaration_sha256} == {
+        ParityStore(store).put_bytes(raw_v1.encode()),
+        ParityStore(store).put_bytes(raw_v2.encode()),
+    }
+    assert verify_chain(store).ok
+
+
+def test_edit_with_recomputed_hash_is_caught_at_the_successor_and_named(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _decl(store, "rec-1", SHA_A)
+    e2 = _decl(store, "rec-2", SHA_A)
+    e3 = _decl(store, "rec-3", SHA_A)
+
+    fields = {k: v for k, v in asdict(e2).items() if k != "entry_hash"}
+    fields["declaration_sha256"] = SHA_B  # the editor changes content and recomputes its own hash
+    edited = pl.ParityLedgerEntry(**fields, entry_hash=pl.entry_hash_of(fields))
+    pl.PARITY_LEDGER.write_fragment(edited, store)
+
+    verdict = verify_chain(store)
+    assert not verdict.ok
+    assert verdict.first_broken == e3.entry_id  # its own hash is fine; the link to e2 is not
+    assert "prev_hash" in (verdict.reason or "")
+    assert e2.entry_id in (verdict.reason or "")  # the verdict names the predecessor it expected
+
+
+def test_reordered_entry_fails_the_previous_hash_branch_directly(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    e1 = _decl(store, "rec-1", SHA_A)
+    _decl(store, "rec-2", SHA_A)
+    e3 = _decl(store, "rec-3", SHA_A)
+
+    # e3 is moved to sit directly after e1: its content and its own hash are internally consistent,
+    # but its prev_hash names the entry it was moved away from.
+    fields = {k: v for k, v in asdict(e3).items() if k != "entry_hash"}
+    fields["prev_hash"] = e1.entry_hash
+    moved = pl.ParityLedgerEntry(**fields, entry_hash=pl.entry_hash_of(fields))
+    pl.PARITY_LEDGER.write_fragment(moved, store)
+
+    verdict = verify_chain(store)
+    assert not verdict.ok
+    assert verdict.first_broken == e3.entry_id
+    assert "prev_hash" in (verdict.reason or "")
+
+
+def test_file_holding_another_entry_id_is_named_by_the_chain_check(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _decl(store, "rec-1", SHA_A)
+    e2 = _decl(store, "rec-2", SHA_A)
+    e3 = _decl(store, "rec-3", SHA_A)
+    f2 = _entry_file(store, e2.entry_id)
+    f3 = _entry_file(store, e3.entry_id)
+    b2, b3 = f2.read_bytes(), f3.read_bytes()
+    f2.write_bytes(b3)  # entry_000000000002.parquet now holds entry 3's bytes
+    f3.write_bytes(b2)
+
+    verdict = verify_chain(store)
+    assert not verdict.ok
+    assert verdict.first_broken == e2.entry_id
+    assert e3.entry_id in (verdict.reason or "")
+
+
+def test_corrupt_blob_of_a_ledgered_record_raises_in_index_and_scan_alike(tmp_path: Path) -> None:
+    from bathos.parity.declare import ParityDeclareError
+    from bathos.parity.grader import _count_prior_records_on_pair, _prior_records_count
+
+    store = tmp_path / "store"
+    _three_record_store(store)
+    rec_b_entry = next(e for e in read_entries(store) if e.record_id == "rec-b")
+    ParityStore(store).blob_path(rec_b_entry.declaration_sha256).write_bytes(b"not a declaration")
+
+    decl = _decl_data("git@x:impl.git", "1")
+    with pytest.raises(ParityDeclareError, match="Failed to load prior declaration blob"):
+        _prior_records_count(ParityStore(store), decl, "rec-a")
+    with pytest.raises(ParityDeclareError, match="Failed to load prior declaration blob"):
+        _count_prior_records_on_pair(ParityStore(store), decl, "rec-a")
+
+
+def test_index_with_a_reused_tail_id_is_not_trusted(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _three_record_store(store)
+    refresh_index(store, persist=True)  # mark is entry 4 (rec-d)
+    # The tail is lost as if the process died before the append: entry and metadata both gone.
+    _entry_file(store, "000000000004").unlink()
+    import shutil
+
+    shutil.rmtree(store / "declarations" / "rec-d")
+    _declared(store, "rec-e", "git@x:impl.git", "1")  # reuses id 4 with a different hash
+    assert high_water_mark(store) == "000000000004"
+
+    assert _indexed(store, "rec-a", "git@x:impl.git", "1") == 2  # rec-b and rec-e, not the stale 1
+    assert _indexed(store, "rec-a", "git@x:impl.git", "1") == _scan(store, "rec-a", "git@x:impl.git", "1")
+
+
+def test_declare_records_the_on_disk_metadata_when_the_version_is_already_known(tmp_path: Path) -> None:
+    import time
+
+    from bathos.parity.declare import declare_parity_record
+    from bathos.parity.schema import render_declaration_scaffold
+
+    repo = tmp_path / "repo"
+    _git_repo(repo)
+    store = tmp_path / "store"
+    decl = repo / "demo.parity.bth.toml"
+    decl.write_text(render_declaration_scaffold("demo-record-v1"), encoding="utf-8")
+    first = declare_parity_record(decl, parity_store=store)
+    on_disk = json.loads((store / "declarations" / "demo-record-v1" / f"{first.declaration_sha256}.json").read_text())
+
+    # Pre-WP02 state: metadata exists, no ledger entry. A later declare must record what is on disk.
+    for entry_file in (store / "ledger").glob("entry_*.parquet"):
+        entry_file.unlink()
+    time.sleep(0.01)
+    declare_parity_record(decl, parity_store=store)
+
+    (entry,) = read_entries(store)
+    assert json.loads(entry.payload)["declared_at"] == on_disk["declared_at"]
+
+
+def test_stray_file_in_the_ledger_directory_gives_a_clear_error(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _decl(store, "rec-1", SHA_A)
+    (store / "ledger" / "entry_oops.parquet").write_bytes(b"x")
+
+    with pytest.raises(pl.ParityLedgerError, match="stray file"):
+        read_entries(store)
+
+
+def test_concurrent_appends_collide_on_one_id_and_retry_without_forking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    store = tmp_path / "store"
+    n = 8
+    barrier = threading.Barrier(n)
+    gate = threading.local()
+    real_tail = pl.high_water_mark
+
+    def gated_tail(root: Path | str) -> str | None:
+        tail = real_tail(root)
+        if not getattr(gate, "passed", False):
+            gate.passed = True
+            barrier.wait(timeout=30)  # every thread reads the same stale tail before any write
+        return tail
+
+    monkeypatch.setattr(pl, "high_water_mark", gated_tail)
+    retries_before = pl.claim_retry_count()
+    errors: list[BaseException] = []
+
+    def _worker(i: int) -> None:
+        try:
+            _decl(store, f"rec-{i}", SHA_A)
+        except BaseException as exc:  # noqa: BLE001 - surfaced below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    monkeypatch.setattr(pl, "high_water_mark", real_tail)
+
+    assert not errors, errors
+    assert pl.claim_retry_count() - retries_before >= n - 1, "the id-claim retry branch never ran"
+    entries = read_entries(store)
+    assert len(entries) == n
+    assert len({e.entry_id for e in entries}) == n
+    assert verify_chain(store).ok
 
