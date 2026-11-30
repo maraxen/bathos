@@ -112,7 +112,9 @@ def _array_digest(value: Any) -> str:
         raise TypeError(f"unsupported type {type(value).__qualname__}")
     dtype_str = str(getattr(dtype, "str", None) or dtype)
     device = getattr(value, "device", None)
-    if device is not None and str(device) != "cpu":
+    # A device that is not CPU-like is refused before the buffer is touched. A CPU-like device falls
+    # through to memoryview, which refuses an object with no host buffer.
+    if device is not None and "cpu" not in str(device).lower():
         raise TypeError(NOT_HOST)
     if dtype_str.startswith(">"):
         raw = coerce_to_raw_array(value)
@@ -263,7 +265,7 @@ def _entry_identity(entry: Any) -> dict[str, Any]:
         except (TypeError, OSError):
             return {"qualname": name, "file": "failed:no_source_file", "file_sha256": "failed:no_source_file"}
         path = path_for_record(str(source))
-        return {"qualname": name, "file": path, "file_sha256": _safe(lambda: _hash_file(Path(source)))}
+        return {"qualname": name, "file": path, "file_sha256": _safe(lambda: _file_sha256(Path(source)))}
     except Exception as exc:  # noqa: BLE001 - recording never fails the wrapped call
         return {"qualname": f"failed:{type(exc).__name__}", "file": "failed:identity", "file_sha256": "failed:identity"}
 
@@ -277,6 +279,21 @@ def _hash_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+#: Per-process cache of defining-file hashes, keyed by (resolved path, st_mtime_ns, st_size).
+_FILE_HASH_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _file_sha256(path: Path) -> str:
+    """:func:`_hash_file` through the cache. A changed file (new mtime or size) is hashed again."""
+    st = path.stat()
+    key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    cached = _FILE_HASH_CACHE.get(key)
+    if cached is None:
+        cached = _hash_file(path)
+        _FILE_HASH_CACHE[key] = cached
+    return cached
 
 
 class CompareCallSession:
