@@ -869,3 +869,298 @@ ttl_hours = 24
     assert mcp_fail["error_code"] == BathosErrorCode.CLOSING_OUTPUTS_INVALID.value
     assert mcp_fail["resolution_hint"]
     reset_writers_for_test()
+
+
+# ---------------------------------------------------------------------------
+# Review-remediation regression & negative-control tests
+# ---------------------------------------------------------------------------
+
+
+def test_manifest_campaign_inherited_by_groups_and_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cat_dir, proj_dir, _ = _init_project_env(tmp_path, monkeypatch, log_mode=True)
+    monkeypatch.chdir(proj_dir)
+
+    exp_dir = proj_dir / "scripts" / "experiments"
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    script = exp_dir / "camp_smoke.py"
+    script.write_text(
+        """
+import json, os
+from pathlib import Path
+
+res_path = os.environ.get("BTH_RESULTS_PATH")
+if res_path:
+    Path(res_path).write_text(json.dumps({"ok": True}), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    sc_path = exp_dir / "camp_smoke.bth.toml"
+    sc_path.write_text(
+        """
+[experiment]
+hypothesis = "manifest campaign is inherited"
+
+[outcomes.pass]
+condition = "ok == true"
+decision = "accept"
+reasoning = "Passed smoke check"
+
+[outcomes.fail]
+condition = "ok != true"
+decision = "reject"
+reasoning = "Failed smoke check"
+is_residual = true
+
+[result_schema]
+ok = "bool"
+""",
+        encoding="utf-8",
+    )
+    sc_sha = _sha256(sc_path)
+
+    from bathos.campaigns import create_campaign
+
+    with unit_of_work(cat_dir):
+        camp = create_campaign(
+            None,
+            name="shared_camp",
+            project_slug="closing_test",
+            mode="exploration",
+            catalog_dir=cat_dir,
+            cwd=proj_dir,
+        )
+
+    camp_toml = proj_dir / "campaigns" / "shared.toml"
+    camp_toml.parent.mkdir(parents=True, exist_ok=True)
+    camp_toml.write_text(f'campaign_id = "{camp.id}"\n', encoding="utf-8")
+
+    # Seed a run under a different campaign -> MUST NOT satisfy [manifest].campaign
+    _seed_log_run(
+        cat_dir,
+        proj_dir,
+        run_id="run_wrong_camp",
+        sidecar_rel="scripts/experiments/camp_smoke.bth.toml",
+        sidecar_sha=sc_sha,
+        campaign_id="camp_other",
+    )
+
+    spec_path = proj_dir / "closing.toml"
+    spec_path.write_text(
+        """
+[manifest]
+item = "AE-CAMP-INHERIT"
+campaign = "campaigns/shared.toml"
+
+[[run]]
+sidecar = "scripts/experiments/camp_smoke.bth.toml"
+expect_outcome = ["pass"]
+min_runs = 1
+outputs = false
+""",
+        encoding="utf-8",
+    )
+
+    # Wrong-campaign run cannot satisfy inherited [manifest].campaign
+    with pytest.raises(ClosingMinRunsError):
+        verify_closing(spec_path, catalog_dir=cat_dir, project_root=proj_dir, raise_on_error=True)
+
+    # Now execute 1-unit closing dry-run -> inherits [manifest].campaign and passes
+    dry_res = run_closing_dry_run(
+        spec_path,
+        script_path=script,
+        catalog_dir=cat_dir,
+        project_root=proj_dir,
+        project_slug="closing_test",
+        raise_on_error=True,
+    )
+    assert dry_res.ok is True
+    assert dry_res.report is not None
+    assert dry_res.report.groups[0].campaign == "campaigns/shared.toml"
+
+    seen_campaigns: list[str | None] = []
+
+    def check_ctx(ctx: ClosingApprovalContext) -> bool:
+        seen_campaigns.append(ctx.group.campaign)
+        return True
+
+    ok_rep = verify_closing(
+        spec_path,
+        catalog_dir=cat_dir,
+        project_root=proj_dir,
+        approval_checker=check_ctx,
+        raise_on_error=True,
+    )
+    assert ok_rep.ok is True
+    assert ok_rep.groups[0].campaign == "campaigns/shared.toml"
+    assert ok_rep.groups[0].matched_run_ids == [dry_res.run_id]
+    assert seen_campaigns == ["campaigns/shared.toml"]
+    reset_writers_for_test()
+
+
+def test_missing_campaign_toml_path_fails_closed_even_when_min_runs_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cat_dir, proj_dir, _ = _init_project_env(tmp_path, monkeypatch, log_mode=True)
+    _write_sidecar(proj_dir, "scripts/opt.bth.toml")
+
+    # Even with an empty catalog and min_runs = 0, a missing .toml campaign path MUST fail closed.
+    spec_group_missing = proj_dir / "closing_missing_grp.toml"
+    spec_group_missing.write_text(
+        """
+[[run]]
+sidecar = "scripts/opt.bth.toml"
+campaign = "campaigns/does_not_exist.toml"
+min_runs = 0
+outputs = false
+""",
+        encoding="utf-8",
+    )
+
+    rep = verify_closing(spec_group_missing, catalog_dir=cat_dir, project_root=proj_dir)
+    assert rep.ok is False
+    assert rep.error_code == BathosErrorCode.CLOSING_VERIFICATION_FAILED.value
+    assert "does_not_exist.toml" in "; ".join(rep.errors)
+    with pytest.raises(ClosingVerificationError, match="does_not_exist.toml"):
+        verify_closing(
+            spec_group_missing, catalog_dir=cat_dir, project_root=proj_dir, raise_on_error=True
+        )
+
+    # Same fail-closed behavior when missing campaign path is declared on [manifest]
+    spec_manifest_missing = proj_dir / "closing_missing_manifest.toml"
+    spec_manifest_missing.write_text(
+        """
+[manifest]
+campaign = "campaigns/missing_manifest.toml"
+
+[[run]]
+sidecar = "scripts/opt.bth.toml"
+min_runs = 0
+outputs = false
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ClosingVerificationError, match="missing_manifest.toml"):
+        verify_closing(
+            spec_manifest_missing, catalog_dir=cat_dir, project_root=proj_dir, raise_on_error=True
+        )
+    reset_writers_for_test()
+
+
+def test_project_slug_filter_symmetric_across_catalog_and_explicit_run_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cat_dir, proj_dir, _ = _init_project_env(tmp_path, monkeypatch, log_mode=True)
+    _, sc_a_sha = _write_sidecar(proj_dir, "scripts/a.bth.toml")
+    _, sc_b_sha = _write_sidecar(proj_dir, "scripts/b.bth.toml")
+
+    def seed_proj_run(run_id: str, slug: str, sc_rel: str, sc_sha: str) -> None:
+        with unit_of_work(cat_dir):
+            emit_event(
+                kind="run.started",
+                entity=[run_id],
+                data={
+                    "id": run_id,
+                    "project_slug": slug,
+                    "command": "python scripts/exp.py",
+                    "argv": ["python", "scripts/exp.py"],
+                    "git_hash": "a" * 40,
+                    "git_branch": "main",
+                    "git_dirty": False,
+                    "timestamp": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                    "status": "running",
+                    "sidecar_path": sc_rel,
+                    "sidecar_sha256": sc_sha,
+                },
+                cwd=proj_dir,
+            )
+            emit_event(
+                kind="run.finished",
+                entity=[run_id],
+                data={
+                    "id": run_id,
+                    "status": "completed",
+                    "outcome": "pass",
+                    "exit_code": 0,
+                    "output_paths": [],
+                },
+                cwd=proj_dir,
+            )
+
+    seed_proj_run("run_alpha", "proj_alpha", "scripts/a.bth.toml", sc_a_sha)
+    seed_proj_run("run_beta", "proj_beta", "scripts/b.bth.toml", sc_b_sha)
+
+    # 1. [manifest].project_slug = "proj_alpha" must filter BOTH catalog queries and explicit run_ids
+    spec_single = proj_dir / "closing_proj.toml"
+    spec_single.write_text(
+        """
+[manifest]
+project_slug = "proj_alpha"
+
+[[run]]
+sidecar = "scripts/b.bth.toml"
+min_runs = 1
+outputs = false
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ClosingMinRunsError):
+        verify_closing(spec_single, catalog_dir=cat_dir, project_root=proj_dir, raise_on_error=True)
+    with pytest.raises(ClosingVerificationError):
+        verify_closing(
+            spec_single,
+            catalog_dir=cat_dir,
+            project_root=proj_dir,
+            run_ids=["run_beta"],
+            raise_on_error=True,
+        )
+
+    # 2. Group-level project_slug overrides [manifest].project_slug cleanly in catalog query mode,
+    #    while caller project_slug override still filters both modes symmetrically.
+    spec_mixed = proj_dir / "closing_mixed_proj.toml"
+    spec_mixed.write_text(
+        """
+[manifest]
+project_slug = "proj_alpha"
+
+[[run]]
+sidecar = "scripts/a.bth.toml"
+min_runs = 1
+outputs = false
+
+[[run]]
+sidecar = "scripts/b.bth.toml"
+project_slug = "proj_beta"
+min_runs = 1
+outputs = false
+""",
+        encoding="utf-8",
+    )
+    mixed_ok = verify_closing(
+        spec_mixed, catalog_dir=cat_dir, project_root=proj_dir, raise_on_error=True
+    )
+    assert mixed_ok.ok is True
+    assert mixed_ok.groups[0].matched_run_ids == ["run_alpha"]
+    assert mixed_ok.groups[1].matched_run_ids == ["run_beta"]
+
+    # Caller override project_slug="proj_alpha" refuses run_beta in BOTH run_ids=None and run_ids=[...]
+    with pytest.raises(ClosingMinRunsError):
+        verify_closing(
+            spec_mixed,
+            catalog_dir=cat_dir,
+            project_root=proj_dir,
+            project_slug="proj_alpha",
+            raise_on_error=True,
+        )
+    with pytest.raises(ClosingVerificationError):
+        verify_closing(
+            spec_mixed,
+            catalog_dir=cat_dir,
+            project_root=proj_dir,
+            project_slug="proj_alpha",
+            run_ids=["run_alpha", "run_beta"],
+            raise_on_error=True,
+        )
+    reset_writers_for_test()
+

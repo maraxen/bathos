@@ -473,12 +473,28 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _is_campaign_path_ref(campaign_spec: str) -> bool:
+    """Return True if ``campaign_spec`` looks like a file path rather than a campaign ID/name."""
+    return (
+        campaign_spec.endswith(".toml")
+        or "/" in campaign_spec
+        or "\\" in campaign_spec
+        or Path(campaign_spec).is_absolute()
+    )
+
+
 def _resolve_campaign_ids(
     campaign_spec: str,
     project_root: Path | None,
     catalog_dir: Path,
+    *,
+    spec: ClosingSpec | None = None,
 ) -> set[str]:
-    """Resolve a group's ``campaign`` field (campaign ID, name, or TOML path) to matching IDs."""
+    """Resolve a group's ``campaign`` field (campaign ID, name, or TOML path) to matching IDs.
+
+    Fails closed with ``ClosingVerificationError`` when ``campaign_spec`` looks like a
+    path/TOML reference and does not exist on disk or cannot be parsed.
+    """
     ids: set[str] = {campaign_spec}
     p = Path(campaign_spec)
     candidates: list[Path] = []
@@ -487,25 +503,34 @@ def _resolve_campaign_ids(
     else:
         if project_root is not None:
             candidates.append(project_root / p)
+        if spec is not None and spec.source_path is not None:
+            candidates.append(spec.source_path.resolve().parent / p)
         candidates.append(p)
 
+    found_file: Path | None = None
     for cand in candidates:
-        if cand.is_file() and cand.suffix == ".toml":
-            try:
-                cdata = tomllib.loads(cand.read_text(encoding="utf-8"))
-            except (OSError, tomllib.TOMLDecodeError) as exc:
-                raise ClosingVerificationError(f"Cannot parse campaign TOML {cand}: {exc}") from exc
+        if cand.is_file():
+            found_file = cand
+            break
+
+    if _is_campaign_path_ref(campaign_spec) and found_file is None:
+        raise ClosingVerificationError(f"Campaign file not found: '{campaign_spec}'")
+
+    if found_file is not None and found_file.suffix == ".toml":
+        try:
+            cdata = tomllib.loads(found_file.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise ClosingVerificationError(f"Cannot parse campaign TOML {found_file}: {exc}") from exc
+        for key in ("campaign_id", "id"):
+            val = cdata.get(key)
+            if isinstance(val, str) and val.strip():
+                ids.add(val.strip())
+        nested = cdata.get("campaign")
+        if isinstance(nested, dict):
             for key in ("campaign_id", "id"):
-                val = cdata.get(key)
+                val = nested.get(key)
                 if isinstance(val, str) and val.strip():
                     ids.add(val.strip())
-            nested = cdata.get("campaign")
-            if isinstance(nested, dict):
-                for key in ("campaign_id", "id"):
-                    val = nested.get(key)
-                    if isinstance(val, str) and val.strip():
-                        ids.add(val.strip())
-            break
 
     try:
         from bathos.campaigns import connect_catalog_db, get_campaign
@@ -536,17 +561,27 @@ def _run_matches_group(
     project_root: Path | None,
     catalog_dir: Path,
     spec: ClosingSpec,
+    caller_project_slug: str | None = None,
+    allowed_campaign_ids: set[str] | None = None,
 ) -> bool:
     if run.status == "running":
         return False
     if group.run_ids and run.id not in group.run_ids:
         return False
-    if group.project_slug and run.project_slug != group.project_slug:
+    if caller_project_slug and run.project_slug != caller_project_slug:
+        return False
+    eff_group_project = group.project_slug or spec.project_slug
+    if eff_group_project and run.project_slug != eff_group_project:
         return False
     if group.tags and not all(t in run.tags for t in group.tags):
         return False
-    if group.campaign:
-        allowed_campaigns = _resolve_campaign_ids(group.campaign, project_root, catalog_dir)
+    eff_campaign = group.campaign or spec.campaign
+    if eff_campaign:
+        allowed_campaigns = (
+            allowed_campaign_ids
+            if allowed_campaign_ids is not None
+            else _resolve_campaign_ids(eff_campaign, project_root, catalog_dir, spec=spec)
+        )
         if not run.campaign_id or run.campaign_id not in allowed_campaigns:
             return False
     if run.outcome not in group.outcomes:
@@ -748,6 +783,21 @@ def verify_closing(
     top_errors: list[str] = []
     top_codes: list[str] = []
     group_matched: list[list[Run]] = [[] for _ in spec.groups]
+    caller_proj = project_slug or None
+
+    # Pre-resolve each group's effective campaign (group.campaign or spec.campaign) up front
+    # so missing/malformed campaign TOML paths fail closed even on empty min_runs=0 groups.
+    group_campaign_ids: list[set[str] | None] = [None] * len(spec.groups)
+    group_campaign_errors: list[str | None] = [None] * len(spec.groups)
+    for idx, grp in enumerate(spec.groups):
+        eff_campaign = grp.campaign or spec.campaign
+        if eff_campaign:
+            try:
+                group_campaign_ids[idx] = _resolve_campaign_ids(
+                    eff_campaign, eff_project_root, eff_catalog_dir, spec=spec
+                )
+            except ClosingVerificationError as exc:
+                group_campaign_errors[idx] = str(exc)
 
     if run_ids is not None:
         seen_ids: set[str] = set()
@@ -779,12 +829,16 @@ def verify_closing(
         for run in loaded_runs:
             matched_idx: int | None = None
             for idx, grp in enumerate(spec.groups):
+                if group_campaign_errors[idx] is not None:
+                    continue
                 if _run_matches_group(
                     run,
                     grp,
                     project_root=eff_project_root,
                     catalog_dir=eff_catalog_dir,
                     spec=spec,
+                    caller_project_slug=caller_proj,
+                    allowed_campaign_ids=group_campaign_ids[idx],
                 ):
                     matched_idx = idx
                     break
@@ -797,21 +851,26 @@ def verify_closing(
             else:
                 group_matched[matched_idx].append(run)
     else:
-        eff_project = project_slug or spec.project_slug or None
+        has_group_project_override = any(grp.project_slug is not None for grp in spec.groups)
+        list_project = caller_proj or (None if has_group_project_override else spec.project_slug)
         catalog_runs = list_runs(
             eff_catalog_dir,
-            project=eff_project,
+            project=list_project,
             limit=100_000,
             include_superseded=False,
         )
         for run in catalog_runs:
             for idx, grp in enumerate(spec.groups):
+                if group_campaign_errors[idx] is not None:
+                    continue
                 if _run_matches_group(
                     run,
                     grp,
                     project_root=eff_project_root,
                     catalog_dir=eff_catalog_dir,
                     spec=spec,
+                    caller_project_slug=caller_proj,
+                    allowed_campaign_ids=group_campaign_ids[idx],
                 ):
                     group_matched[idx].append(run)
                     break
@@ -824,6 +883,7 @@ def verify_closing(
         runs_in_group = group_matched[idx]
         count = len(runs_in_group)
         total_matched += count
+        eff_campaign = grp.campaign or spec.campaign
         eff_ttl = (
             grp.max_age_seconds
             if grp.max_age_seconds is not None
@@ -835,6 +895,29 @@ def verify_closing(
             else (spec.require_clean_git or require_clean_git)
         )
 
+        camp_err = group_campaign_errors[idx]
+        if camp_err is not None:
+            top_errors.append(camp_err)
+            top_codes.append(BathosErrorCode.CLOSING_VERIFICATION_FAILED.value)
+            group_results.append(
+                ClosingGroupResult(
+                    index=idx,
+                    name=grp.name,
+                    sidecar=grp.sidecar,
+                    campaign=eff_campaign,
+                    outcomes=list(grp.outcomes),
+                    min_runs=grp.min_runs,
+                    outputs_required=grp.outputs,
+                    max_age_seconds=eff_ttl,
+                    matched_count=0,
+                    matched_run_ids=[],
+                    status="failed",
+                    errors=[camp_err],
+                    error_codes=[BathosErrorCode.CLOSING_VERIFICATION_FAILED.value],
+                )
+            )
+            continue
+
         # #6871: Empty optional min_runs=0 group -> skip per-run timestamp TTL and per-run checks.
         if grp.min_runs == 0 and count == 0:
             skipped_empty_optional += 1
@@ -843,7 +926,7 @@ def verify_closing(
                     index=idx,
                     name=grp.name,
                     sidecar=grp.sidecar,
-                    campaign=grp.campaign,
+                    campaign=eff_campaign,
                     outcomes=list(grp.outcomes),
                     min_runs=grp.min_runs,
                     outputs_required=grp.outputs,
@@ -912,9 +995,10 @@ def verify_closing(
 
         if count > 0 and approval_checker is not None:
             approval_checked = True
+            eff_grp = grp if grp.campaign == eff_campaign else replace(grp, campaign=eff_campaign)
             ctx = ClosingApprovalContext(
                 group_index=idx,
-                group=grp,
+                group=eff_grp,
                 matched_runs=tuple(runs_in_group),
                 spec=spec,
                 project_root=eff_project_root,
@@ -932,7 +1016,7 @@ def verify_closing(
                 index=idx,
                 name=grp.name,
                 sidecar=grp.sidecar,
-                campaign=grp.campaign,
+                campaign=eff_campaign,
                 outcomes=list(grp.outcomes),
                 min_runs=grp.min_runs,
                 outputs_required=grp.outputs,
@@ -1106,11 +1190,28 @@ def run_closing_dry_run(
             eff_sidecar = sc_file if sc_file is not None else target_group.sidecar
 
         eff_campaign: str | None = campaign_id
-        if eff_campaign is None and target_group.campaign:
-            resolved_ids = _resolve_campaign_ids(target_group.campaign, eff_project_root, eff_catalog_dir)
+        spec_or_grp_campaign = target_group.campaign or spec.campaign
+        if eff_campaign is None and spec_or_grp_campaign:
+            try:
+                resolved_ids = _resolve_campaign_ids(
+                    spec_or_grp_campaign, eff_project_root, eff_catalog_dir, spec=spec
+                )
+            except ClosingVerificationError as exc:
+                if raise_on_error:
+                    raise ClosingDryRunError(str(exc)) from exc
+                return ClosingDryRunResult(
+                    ok=False,
+                    executed=False,
+                    run_id=None,
+                    exit_code=None,
+                    group_index=target_idx,
+                    report=None,
+                    errors=[str(exc)],
+                    error_code=BathosErrorCode.CLOSING_VERIFICATION_FAILED.value,
+                )
             # Prefer a resolved non-path campaign id when campaign TOML was supplied
             non_path = [cid for cid in resolved_ids if not cid.endswith(".toml")]
-            eff_campaign = sorted(non_path)[0] if non_path else target_group.campaign
+            eff_campaign = sorted(non_path)[0] if non_path else spec_or_grp_campaign
 
         eff_slug = project_slug or target_group.project_slug or spec.project_slug
         if not eff_slug:
