@@ -1,30 +1,48 @@
-"""Exit shim: per-process loaded-files records and the seed counter, merged by `bth run` (WP12c; spec 261123 §6.1).
+"""Exit shim: per-process loaded-files records, merged by `bth run` (WP12c; spec 261123 §6.1).
 
-`bth run` writes a ``sitecustomize.py`` (``SHIM_SOURCE``) into a directory it creates for the run,
-and puts that directory first on the child's ``PYTHONPATH``. It also exports ``BTH_SHIM_DIR``. At
-exit, each process writes ``<pid>.json`` there: the loaded modules with content hashes, and how many
-times ``BTH_SEED`` was read. When the child has exited, the parent merges those records, scans every
-stored string for secrets, and stores the merge in the parity store under the run id.
+What the child does, and must not be able to notice:
 
-Limits, stated in the record: a process started with ``-I`` or ``-S``, or one that leaves through
-``os._exit``, writes no record. The merge tolerates that, and the merged record says the coverage is
-exit-hook only. Such a run can never be independent evidence (§3.17.5).
+- At start, the shim imports the program's own ``sitecustomize`` through the normal import machinery,
+  with its own directory removed from ``sys.path``, exactly where ``site`` would import it. Exits,
+  exceptions and printed messages are CPython's, because nothing here catches them.
+- At exit, a handler writes one small JSON file, ``<pid>-<token>.json``, with the loaded modules and
+  their file paths. It does no hashing and no size probing, and it never raises or prints.
 
-The shim is standard library only. It never raises into the user's program. Everything in this
-module that runs in the parent is also failure-tolerant: a failure becomes a ``failed:<reason>``
-status.
+What the parent does after the child exits (``finish_shim``): it reads those records, hashes each
+listed file once under one total budget (``[provenance] shim_hash_budget_s``, default 10 s; a
+per-file size cap; ``failed:deadline`` for files not reached), normalises the paths (home to ``~``,
+package files relative to their package root), and stores the merge under the run id.
+
+Limits, recorded in the merged record:
+
+- ``-I`` and ``-S`` never load the shim, and a process that leaves through ``os._exit`` runs no exit
+  handler. Such a process writes no record. A run whose records cover only some processes is marked
+  ``coverage: "exit_hook_only"``, and a run with no records at all is ``coverage: "none"``. Neither
+  can be independent evidence (§3.17.5).
+- The loaded-module list is the set when the handler runs. Hashes are of the files as they are
+  when the parent reads them, after the child exits.
+- The shim does not count ``BTH_SEED`` reads. Counting an explicit lookup without also counting
+  bulk reads (``environ.copy()``, ``dict(environ)``) needs a patch on ``os.environ`` that changes
+  the program's behaviour, so the counter is dropped and the record says ``seed_reads: "not_counted"``.
+
+The shim is installed only when it can be used: environment capture is on, a parity store resolves,
+and the child is Python (``shim_gate``). Otherwise nothing is added to the child's environment.
 """
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 import shutil
 import tempfile
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from bathos.parity.pathdisplay import path_for_record
 from bathos.parity.store import (
     ParityStore,
     atomic_write_json,
@@ -33,156 +51,134 @@ from bathos.parity.store import (
 )
 
 SHIM_FILENAME = "sitecustomize.py"
-SHIM_RECORD_SCHEMA = "bathos.exit_shim/1"
-MERGED_SCHEMA = "bathos.loaded_files/1"
+SHIM_RECORD_SCHEMA = "bathos.exit_shim/2"
+MERGED_SCHEMA = "bathos.loaded_files/2"
 STATUS_NO_STORE = "failed:no_parity_store"
+STATUS_STORED = "stored"
+DEFAULT_HASH_BUDGET_S = 10.0
+MAX_HASHED_FILE_BYTES = 64 * 1024 * 1024
+_HASH_CHUNK = 1024 * 1024
 
 #: Standard-library-only source written into each run's shim directory.
-SHIM_SOURCE = r'''"""sitecustomize shim written by bathos for `bth run`. Standard library only."""
+SHIM_SOURCE = r'''"""sitecustomize shim written by bathos for `bth run`. Standard library only.
+
+It imports the program's own sitecustomize through the normal import machinery, with this directory
+removed from sys.path, at the point where site would import it. Exits and errors from that import
+propagate as site would propagate them. Nothing in this shim catches them.
+"""
 import atexit as _atexit
-import hashlib as _hashlib
-import importlib.util as _ilu
-import json as _json
 import os as _os
 import sys as _sys
-import time as _time
-import traceback as _traceback
 
+_SHIM_FILE = __file__
 _SHIM_DIR = _os.path.dirname(_os.path.abspath(__file__))
-_HASH_BUDGET_S = 10.0
-_MAX_HASHED_BYTES = 64 * 1024 * 1024
-_seed_reads = [0]
-_state = {"chain": "absent", "counter": "absent"}
+_STATE = {"chain": "not_run"}
+_TOKEN = _os.urandom(6).hex()
+
+
+def _is_shim_dir(entry):
+    try:
+        return bool(entry) and _os.path.abspath(entry) == _SHIM_DIR
+    except Exception:
+        return False
 
 
 def _chain():
-    # Run the next sitecustomize on sys.path (a project's own), as Python would have.
+    removed = []
     try:
-        for entry in list(_sys.path):
-            if not entry:
-                continue
-            try:
-                if _os.path.abspath(entry) == _SHIM_DIR:
-                    continue
-            except Exception:
-                continue
-            cand = _os.path.join(entry, "sitecustomize.py")
-            if _os.path.isfile(cand):
-                spec = _ilu.spec_from_file_location("sitecustomize", cand)
-                if spec is None or spec.loader is None:
-                    _state["chain"] = "failed:no_loader"
-                    return
-                mod = _ilu.module_from_spec(spec)
-                _state["chain"] = "chained"
-                try:
-                    spec.loader.exec_module(mod)
-                except BaseException as exc:
-                    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                        raise
-                    _traceback.print_exc()
-                    _state["chain"] = "failed:" + type(exc).__name__
-                return
-    except (KeyboardInterrupt, SystemExit):
+        for index in range(len(_sys.path) - 1, -1, -1):
+            if _is_shim_dir(_sys.path[index]):
+                removed.append((index, _sys.path.pop(index)))
+    except Exception:
+        pass
+    _sys.modules.pop("sitecustomize", None)
+    try:
+        import sitecustomize  # noqa: F401
+    except BaseException as exc:
+        absent = isinstance(exc, ImportError) and getattr(exc, "name", None) == "sitecustomize"
+        _STATE["chain"] = "absent" if absent else "raised"
         raise
-    except BaseException as exc:
-        _state["chain"] = "failed:" + type(exc).__name__
+    finally:
+        for index, entry in sorted(removed):
+            _sys.path.insert(index, entry)
+    _STATE["chain"] = "imported"
 
 
-def _install_counter():
-    # Every read of os.environ (os.getenv, os.environ.get, os.environ[...]) goes through __getitem__.
-    try:
-        cls = type(_os.environ)
-        original = cls.__getitem__
-
-        def __getitem__(self, key, _original=original):
-            if key == "BTH_SEED":
-                _seed_reads[0] += 1
-            return _original(self, key)
-
-        cls.__getitem__ = __getitem__
-        _state["counter"] = "captured"
-    except BaseException as exc:
-        _state["counter"] = "failed:" + type(exc).__name__
-
-
-def _hash_file(path, deadline):
-    if _time.monotonic() > deadline:
-        return "failed:deadline"
-    try:
-        if _os.path.getsize(path) > _MAX_HASHED_BYTES:
-            return "failed:file_too_large"
-        digest = _hashlib.sha256()
-        with open(path, "rb") as fh:
-            while True:
-                if _time.monotonic() > deadline:
-                    return "failed:deadline"
-                chunk = fh.read(1 << 20)
-                if not chunk:
-                    break
-                digest.update(chunk)
-        return digest.hexdigest()
-    except BaseException as exc:
-        return "failed:" + type(exc).__name__
-
-
-def _write_record():
+def _write_exit_record():
     try:
         out_dir = _os.environ.get("BTH_SHIM_DIR")
         if not out_dir:
             return
-        deadline = _time.monotonic() + _HASH_BUDGET_S
+        names = list(_sys.modules)
+        import json as _json
         modules = []
-        for name in sorted(list(_sys.modules)):
+        for name in sorted(names):
             try:
                 path = getattr(_sys.modules.get(name), "__file__", None)
-                if isinstance(path, str) and path:
-                    modules.append({"module": name, "path": path, "sha256": _hash_file(path, deadline)})
-            except BaseException:
+                if isinstance(path, str) and path and path != _SHIM_FILE:
+                    modules.append([name, path])
+            except Exception:
                 continue
         pid = _os.getpid()
-        record = {
-            "schema": "bathos.exit_shim/1",
+        body = {
+            "schema": "bathos.exit_shim/2",
             "pid": pid,
+            "token": _TOKEN,
             "ppid": _os.getppid(),
-            "seed_reads": _seed_reads[0],
-            "chain": _state["chain"],
-            "counter": _state["counter"],
+            "chain": _STATE["chain"],
             "modules": modules,
         }
-        tmp = _os.path.join(out_dir, "." + str(pid) + ".json.tmp")
-        final = _os.path.join(out_dir, str(pid) + ".json")
+        name = str(pid) + "-" + _TOKEN + ".json"
+        tmp = _os.path.join(out_dir, "." + name + ".tmp")
         with open(tmp, "w", encoding="utf-8") as fh:
-            _json.dump(record, fh, sort_keys=True)
-        _os.replace(tmp, final)
+            fh.write(_json.dumps(body, sort_keys=True))
+        _os.replace(tmp, _os.path.join(out_dir, name))
     except BaseException:
         pass
 
 
 try:
-    _chain()
-except BaseException:
+    _atexit.register(_write_exit_record)
+except Exception:
     pass
-try:
-    _install_counter()
-except BaseException:
-    pass
-try:
-    _atexit.register(_write_record)
-except BaseException:
-    pass
+_chain()
 '''
 
 
 class ExitShimError(ValueError):
-    """Raised for a malformed merged record. The parent turns it into a status."""
+    """Raised for a malformed or unreadable stored loaded-files record."""
+
+
+def shim_gate(*, env_capture_on: bool, argv: list[str], cwd: Path, environ: Mapping[str, str]) -> str | None:
+    """Why the shim must not be installed for this run, or None when it may be.
+
+    Checks, in order: environment capture is on (``[provenance] env_capture``); the child is Python
+    (the probe's own launcher detection); a parity store resolves. Never raises.
+    """
+    if not env_capture_on:
+        return "env_capture_off"
+    try:
+        from bathos.env_capture import _launch_command
+
+        if _launch_command(list(argv), cwd) is None:
+            return "child_not_python"
+    except Exception:  # noqa: BLE001 - an undetectable launcher is treated as not Python
+        return "child_not_python"
+    try:
+        resolution = resolve_parity_store(start_dir=cwd, env=dict(environ))
+    except Exception as exc:  # noqa: BLE001
+        return f"no_parity_store:{type(exc).__name__}"
+    if resolution.path is None:
+        return "no_parity_store"
+    return None
 
 
 def prepare_shim(results_temp_dir: Path, run_id: str, env: dict[str, str]) -> tuple[Path | None, str]:
     """Create the run's shim directory and extend the child's environment. Never raises.
 
-    Returns ``(directory or None, status)``. On failure the child runs without a shim and the
-    status says why.
+    Returns ``(directory or None, status)``. On failure the environment is left unchanged.
     """
+    shim_dir: Path | None = None
     try:
         seg = validate_safe_store_segment(run_id, "run_id")
         shim_dir = Path(tempfile.mkdtemp(prefix=f"exitshim-{seg}-", dir=str(results_temp_dir)))
@@ -192,122 +188,159 @@ def prepare_shim(results_temp_dir: Path, run_id: str, env: dict[str, str]) -> tu
         env["BTH_SHIM_DIR"] = str(shim_dir)
         return shim_dir, "prepared"
     except Exception as exc:  # noqa: BLE001 - the shim must never fail the run
+        discard_shim(shim_dir)
         return None, f"failed:{type(exc).__name__}"
 
 
-def _scrub(text: str) -> str | None:
-    """A stored string, or None when it matches a secret pattern (the scan is refused if unavailable)."""
+def discard_shim(shim_dir: Path | None) -> None:
+    """Remove a run's shim directory. Never raises; a None directory is a no-op."""
+    if shim_dir is None:
+        return
+    with contextlib.suppress(Exception):
+        shutil.rmtree(shim_dir, ignore_errors=True)
+
+
+def _hash_path(raw: str, deadline: float) -> str:
+    """Streamed sha256 of one listed file, under the run's total deadline and the per-file cap."""
+    if time.monotonic() > deadline:
+        return "failed:deadline"
     try:
-        from bathos.env_capture import _SECRET_VALUE_RE
-    except Exception:  # noqa: BLE001
-        return None
-    return None if _SECRET_VALUE_RE.search(text) else text
+        if os.path.getsize(raw) > MAX_HASHED_FILE_BYTES:
+            return "failed:file_too_large"
+        digest = hashlib.sha256()
+        with open(raw, "rb") as fh:
+            while True:
+                if time.monotonic() > deadline:
+                    return "failed:deadline"
+                chunk = fh.read(_HASH_CHUNK)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError as exc:
+        return f"failed:{type(exc).__name__}"
 
 
-def merge_records(shim_dir: Path) -> dict[str, Any]:
-    """Merge the per-process records in *shim_dir*. Tolerant of missing or unreadable records."""
+def _read_records(shim_dir: Path) -> tuple[list[dict[str, Any]], list[tuple[str, str]], int]:
     processes: list[dict[str, Any]] = []
+    rows: list[tuple[str, str]] = []
     unreadable = 0
-    modules: dict[tuple[str, str], dict[str, Any]] = {}
-    seed_total = 0
     for path in sorted(shim_dir.glob("*.json")):
-        if path.name.startswith("."):
-            continue
         try:
-            rec = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(rec, Mapping) or rec.get("schema") != SHIM_RECORD_SCHEMA:
+            body = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(body, Mapping) or body.get("schema") != SHIM_RECORD_SCHEMA:
                 raise ExitShimError("unexpected schema")
+            modules = body.get("modules")
+            if not isinstance(modules, list):
+                raise ExitShimError("modules is not a list")
         except (OSError, ValueError, ExitShimError):
             unreadable += 1
             continue
-        seed_reads = rec.get("seed_reads", 0)
-        seed_total += seed_reads if isinstance(seed_reads, int) and not isinstance(seed_reads, bool) else 0
         processes.append(
             {
-                "pid": rec.get("pid"),
-                "ppid": rec.get("ppid"),
-                "seed_reads": seed_reads,
-                "chain": rec.get("chain"),
-                "counter": rec.get("counter"),
-                "module_count": len(rec.get("modules") or []),
+                "pid": body.get("pid"),
+                "token": body.get("token"),
+                "chain": body.get("chain"),
+                "module_count": len(modules),
             }
         )
-        for mod in rec.get("modules") or []:
-            if not isinstance(mod, Mapping):
-                continue
-            raw_path = str(mod.get("path", ""))
-            module = str(mod.get("module", ""))
-            clean = _scrub(raw_path)
-            key = (module, clean if clean is not None else f"<refused:{module}>")
-            entry = modules.setdefault(
-                key,
-                {
-                    "module": module,
-                    "path": clean if clean is not None else "failed:secret_in_path",
-                    "sha256": set(),
-                },
-            )
-            entry["sha256"].add(str(mod.get("sha256", "")))
-    module_list = []
-    for entry in modules.values():
-        hashes = sorted(entry["sha256"])
-        module_list.append(
-            {
-                "module": entry["module"],
-                "path": entry["path"],
-                "sha256": hashes[0] if len(hashes) == 1 else "failed:conflicting_hashes",
-            }
-        )
-    module_list.sort(key=lambda m: (m["module"], m["path"]))
+        for item in modules:
+            if isinstance(item, list) and len(item) == 2 and all(isinstance(x, str) for x in item):
+                rows.append((item[0], item[1]))
+    return processes, rows, unreadable
+
+
+def merge_records(shim_dir: Path, *, hash_budget_s: float = DEFAULT_HASH_BUDGET_S) -> dict[str, Any]:
+    """Merge the per-process records in *shim_dir*, hashing each listed file once. Never raises."""
+    processes, rows, unreadable = _read_records(shim_dir)
+    deadline = time.monotonic() + max(float(hash_budget_s), 0.0)
+    hashes: dict[str, str] = {}
+    for raw in sorted({path for _, path in rows}):
+        hashes[raw] = _hash_path(raw, deadline)
+    seen: set[tuple[str, str, str]] = set()
+    modules: list[dict[str, str]] = []
+    for module, raw in rows:
+        shown = path_for_record(raw)
+        key = (module, shown, hashes[raw])
+        if key not in seen:
+            seen.add(key)
+            modules.append({"module": module, "path": shown, "sha256": hashes[raw]})
+    modules.sort(key=lambda m: (m["module"], m["path"], m["sha256"]))
+    processes.sort(key=lambda p: (not isinstance(p["pid"], int), p["pid"] if isinstance(p["pid"], int) else 0))
     return {
         "schema": MERGED_SCHEMA,
-        "coverage": "exit_hook_only",
-        "processes": sorted(processes, key=lambda p: (p["pid"] is None, p["pid"] or 0)),
+        "coverage": "exit_hook_only" if processes else "none",
+        "seed_reads": "not_counted",
+        "processes": processes,
         "unreadable_records": unreadable,
-        "seed_reads": seed_total,
-        "modules": module_list,
+        "modules": modules,
     }
 
 
 def store_loaded_files(*, run_id: str, merged: Mapping[str, Any], cwd: Path, environ: Mapping[str, str]) -> str:
-    """Store the merged record in the parity store, keyed by run id. Never raises."""
+    """Store the merged record under the run id. Never raises; the index carries the status."""
     try:
         seg = validate_safe_store_segment(run_id, "run_id")
         resolution = resolve_parity_store(start_dir=cwd, env=dict(environ))
         if resolution.path is None:
             return STATUS_NO_STORE
-        store = ParityStore(resolution.path, max_files=resolution.max_files, max_bytes=resolution.max_bytes)
-        blob = json.dumps(
-            {"run_id": seg, "record": merged}, sort_keys=True, separators=(",", ":"), allow_nan=False
-        ).encode("utf-8")
-        sha = store.put_bytes(blob)
-        atomic_write_json(store.root / "loaded" / f"{seg}.json", {"run_id": seg, "record_sha256": sha})
-        return "stored"
+        store = ParityStore(resolution.path)
     except Exception as exc:  # noqa: BLE001
         return f"failed:{type(exc).__name__}"
-
-
-def load_loaded_files(store_root: Path | str, run_id: str) -> dict[str, Any]:
-    """The stored merged record for *run_id*, verified against its digest."""
-    seg = validate_safe_store_segment(run_id, "run_id")
-    store = ParityStore(store_root)
-    index = json.loads((store.root / "loaded" / f"{seg}.json").read_text(encoding="utf-8"))
-    body = json.loads(store.get_bytes(index["record_sha256"]).decode("utf-8"))
-    if body.get("run_id") != seg:
-        raise ExitShimError(f"stored loaded-files record does not name run {seg!r}")
-    return dict(body["record"])
+    try:
+        blob = json.dumps(
+            {"run_id": seg, "record": dict(merged)}, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+        status, sha = STATUS_STORED, store.put_small_bytes(blob)
+    except Exception as exc:  # noqa: BLE001
+        status, sha = f"failed:{type(exc).__name__}", None
+    try:
+        atomic_write_json(
+            store.root / "loaded" / f"{seg}.json",
+            {"schema": MERGED_SCHEMA, "run_id": seg, "status": status, "record_sha256": sha},
+        )
+    except Exception as exc:  # noqa: BLE001
+        return f"failed:{type(exc).__name__}"
+    return status
 
 
 def finish_shim(
-    shim_dir: Path | None, *, run_id: str, cwd: Path, environ: Mapping[str, str]
+    shim_dir: Path | None,
+    *,
+    run_id: str,
+    cwd: Path,
+    environ: Mapping[str, str],
+    hash_budget_s: float = DEFAULT_HASH_BUDGET_S,
 ) -> str:
-    """Merge and store the run's records, then remove the run's shim directory. Never raises."""
+    """Merge and store the run's records, then remove its shim directory on every path. Never raises."""
     if shim_dir is None:
-        return "failed:shim_not_prepared"
+        return "skipped"
     try:
-        merged = merge_records(shim_dir)
+        merged = merge_records(shim_dir, hash_budget_s=hash_budget_s)
         return store_loaded_files(run_id=run_id, merged=merged, cwd=cwd, environ=environ)
     except Exception as exc:  # noqa: BLE001
         return f"failed:{type(exc).__name__}"
     finally:
-        shutil.rmtree(shim_dir, ignore_errors=True)
+        discard_shim(shim_dir)
+
+
+def load_loaded_files(store_root: Path | str, run_id: str) -> dict[str, Any]:
+    """The stored merged record for *run_id*. Malformed content raises :class:`ExitShimError`."""
+    seg = validate_safe_store_segment(run_id, "run_id")
+    store = ParityStore(store_root)
+    index_path = store.root / "loaded" / f"{seg}.json"
+    try:
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ExitShimError(f"loaded-files index for run {seg!r} is unreadable: {exc}") from exc
+    if not isinstance(index, Mapping):
+        raise ExitShimError(f"loaded-files index for run {seg!r} is not a mapping")
+    if index.get("status") != STATUS_STORED:
+        raise ExitShimError(f"loaded-files record for run {seg!r} was not stored: {index.get('status')!r}")
+    try:
+        body = json.loads(store.get_bytes(str(index["record_sha256"])).decode("utf-8"))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ExitShimError(f"loaded-files record for run {seg!r} does not verify: {exc}") from exc
+    if not isinstance(body, Mapping) or body.get("run_id") != seg or not isinstance(body.get("record"), Mapping):
+        raise ExitShimError(f"loaded-files record for run {seg!r} does not name this run")
+    return dict(body["record"])
