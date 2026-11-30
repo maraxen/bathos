@@ -443,6 +443,36 @@ def _payload_sha256(payload: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def judgement_template_text() -> str:
+    """The template ``bth judgement add`` prints. Filling every placeholder yields a valid record.
+
+    The scaffold ``rationale`` and ``wrong_if`` lines are refused until replaced; the placeholder id
+    fails the id pattern on purpose, so an unedited template cannot be recorded.
+    """
+    return f'''# Judgement record (spec 261123 §10.2). Replace every placeholder; the scaffold text is refused.
+[judgement]
+id = "jdg_<16 hex digits>"
+step = "choose_metric"   # {", ".join(JUDGEMENT_STEPS)}
+subject = "record:<record id>/use:<use id>"
+choice = "<the choice made>"
+rationale = "{SCAFFOLD_RATIONALE}"
+wrong_if = "{SCAFFOLD_WRONG_IF}"
+created_at = "<ISO-8601 timestamp>"
+
+# choose_metric and choose_rng need at least one alternative set aside.
+[[judgement.alternatives]]
+option = "<option not taken>"
+why_set_aside = "<why it was not taken>"
+
+[judgement.actor]
+kind = "agent"            # or "person" (then only name)
+name = "<actor name>"
+model = "<model id>"
+session_id = "<session id>"
+dispatch_id = "<dispatch id>"   # an agent needs dispatch_id or session_id
+'''
+
+
 def hash_transcript(path: Path | str) -> tuple[str, str]:
     """Return ``(sha256, absolute source path)`` of a transcript file. Nothing is copied or stored.
 
