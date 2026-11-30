@@ -10,7 +10,10 @@ Rules this module keeps (spec §6.3, §6.4):
 
 - Capture never raises into the run. Every failure becomes a ``failed:<reason>`` status, and
   the failure is recorded in the blob (``storage.status``, ``capture_error``).
-- The whole capture shares one time budget (``[provenance] probe_timeout_s``, default 60 s).
+- The NEW capture (child probe, plugins, nvidia-smi) shares one time budget
+  (``[provenance] probe_timeout_s``, default 60 s). The #2946 dependency probe is outside it and
+  keeps its own 300 s bound, so total capture time can exceed 60 s by up to that until #2946 is
+  folded in (owner decision 2026-11-30).
   The child probe, the plugins (each bounded at 10 s) and ``nvidia-smi`` all draw from it.
 - A field that cannot be read is recorded by name, never as a silent "unknown".
 - ``env_completeness`` is ``complete`` when every static pool-critical field is ``captured``

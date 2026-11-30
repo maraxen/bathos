@@ -614,6 +614,34 @@ def test_plugin_failures_do_not_fail_a_run_script_run(tmp_path: Path, monkeypatc
     assert plugins["sleepy"]["status"] == "failed:timeout"
 
 
+def test_runner_calls_the_dependency_probe_with_its_default_bound(tmp_path: Path, monkeypatch):
+    """Owner decision 2026-11-30: the #2946 dependency probe keeps its own 300 s bound and is not
+    handed a slice of the env-capture budget, even when probe_timeout_s is 60. Spy, no sleep."""
+    import bathos.dependency_provenance as dep
+    from bathos.dependency_provenance import PROBE_TIMEOUT_S
+    from bathos.runner import run_script
+
+    calls: list[tuple[tuple, dict]] = []
+    original = dep.capture_dependency_provenance
+
+    def spy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(dep, "capture_dependency_provenance", spy)
+    proj, catalog = _run_project(
+        tmp_path,
+        monkeypatch,
+        toml='[provenance]\nprobe_timeout_s = 60\ntrack_packages = ["not-a-real-pkg"]\n',
+    )
+    assert _run(run_script, proj, catalog) == 0
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert kwargs == {}, "the dependency probe must not get a reduced timeout"
+    assert len(args) == 3
+    assert PROBE_TIMEOUT_S == 300.0
+
+
 def test_store_resolver_oserror_does_not_fail_the_run(tmp_path: Path, monkeypatch):
     """Through run_script: an unreadable store must leave the run completed and the failure
     recorded in the blob and the event, not raised."""

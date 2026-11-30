@@ -410,13 +410,8 @@ def probe_command(argv: list[str], cwd: Path) -> tuple[list[str], str | None] | 
 
 
 def _run_probe(
-    command: list[str],
-    path0: str | None,
-    entries: list[str],
-    cwd: Path,
-    timeout_s: float | None = None,
+    command: list[str], path0: str | None, entries: list[str], cwd: Path
 ) -> tuple[dict | None, str]:
-    bound = PROBE_TIMEOUT_S if timeout_s is None else timeout_s
     with tempfile.TemporaryDirectory(prefix="bth-depprobe-") as tmp:
         out_path = Path(tmp) / "probe.json"
         env = os.environ.copy()
@@ -432,11 +427,11 @@ def _run_probe(
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                timeout=bound,
+                timeout=PROBE_TIMEOUT_S,
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            return None, f"timeout after {bound:.0f}s"
+            return None, f"timeout after {PROBE_TIMEOUT_S:.0f}s"
         except OSError as e:
             return None, f"failed to launch: {type(e).__name__}: {e}"
         if proc.returncode != 0:
@@ -698,7 +693,7 @@ def _apply_facts(result: dict[str, object], facts: dict, lock: dict | None) -> N
 
 
 def capture_dependency_provenance(
-    entries: list[str], argv: list[str], cwd: Path, timeout_s: float | None = None
+    entries: list[str], argv: list[str], cwd: Path
 ) -> dict[str, object] | None:
     """Flat provenance dict for ``entries`` (see module docstring), or None if none tracked.
 
@@ -718,7 +713,7 @@ def capture_dependency_provenance(
             result["probe_status"] = "no_python_interpreter_in_command"
             return result
         command, path0 = cmd
-        probed, status = _run_probe(command, path0, entries, cwd, timeout_s)
+        probed, status = _run_probe(command, path0, entries, cwd)
         result["probe_status"] = status
         if probed is None:
             result["probe_python"] = UNKNOWN

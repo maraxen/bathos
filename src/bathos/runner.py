@@ -1714,19 +1714,11 @@ def _run_script_impl(
     # Probe only once the gates have let the run through: a refused run must not first spend
     # up to PROBE_TIMEOUT_S (or a `uv run` sync) describing an environment it will never use.
     # capture_dependency_provenance never raises.
-    # WP12a: the whole capture (this probe, the env probe, plugins, nvidia-smi) shares one
-    # budget, [provenance] probe_timeout_s (default 60 s). This probe gets half of what is left,
-    # and the env capture gets the rest, so the two together cannot exceed the budget.
-    from bathos.env_capture import resolve_env_capture_settings
-
-    env_settings = resolve_env_capture_settings(
-        bundle.path if bundle and bundle.found else None, cwd
-    )
-    env_deadline = time.monotonic() + env_settings.timeout_s
-    dependency_probe_s = max(0.5, (env_deadline - time.monotonic()) * 0.5)
-    dependency_provenance = capture_dependency_provenance(
-        tracked_packages, argv, cwd, timeout_s=dependency_probe_s
-    )
+    # Dependency probe (#2946): keeps its own default bound (PROBE_TIMEOUT_S, 300 s), exactly as
+    # on main. It is NOT part of the WP12a env-capture budget below. Owner decision 2026-11-30:
+    # until #2946 is folded into the env probe, total capture time can exceed the spec's 60 s by
+    # up to this probe's 300 s.
+    dependency_provenance = capture_dependency_provenance(tracked_packages, argv, cwd)
     if dependency_provenance is not None:
         if dependency_provenance.get("probe_status") != "ok":
             print(
@@ -1753,7 +1745,14 @@ def _run_script_impl(
 
     # Runtime-environment capture (WP12a, spec 261123 §6): default-on, and it never fails the
     # run. A disabled capture is recorded as env_completeness "off", not as a silent null.
-    from bathos.env_capture import OFF, capture_env, pool_complete
+    # Its budget, [provenance] probe_timeout_s (default 60 s), is a total for the NEW capture
+    # only (child probe, plugins, nvidia-smi). It starts here, after the dependency probe above.
+    from bathos.env_capture import OFF, capture_env, pool_complete, resolve_env_capture_settings
+
+    env_settings = resolve_env_capture_settings(
+        bundle.path if bundle and bundle.found else None, cwd
+    )
+    env_deadline = time.monotonic() + env_settings.timeout_s
 
     # `env_capture = "off"` is honoured only for exploratory runs (spec 261123 §6.1); for any
     # other run it is refused and recorded in the blob, and capture stays on.
