@@ -49,7 +49,12 @@ from bathos.parity.evidence import (
     validate_cell_evidence,
 )
 from bathos.parity.gate_ladder import load_parity_gate_stages
-from bathos.parity.ledger import PriorDeclarationBlobError, indexed_prior_count, pair_identity_key
+from bathos.parity.ledger import (
+    PriorDeclarationBlobError,
+    indexed_prior_count,
+    pair_identity_key,
+    prior_blob_error_message,
+)
 from bathos.parity.metrics import compare_bitwise, compare_within_tolerance, get_backend_identity
 from bathos.parity.schema import (
     DATA_TIER_RANK,
@@ -516,9 +521,7 @@ def _count_prior_records_on_pair(
             try:
                 other_decl = tomllib.loads(store.get_bytes(decl_sha).decode("utf-8"))
             except (FileNotFoundError, ValueError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-                raise ParityDeclareError(
-                    f"Failed to load prior declaration blob {decl_sha} referenced by {mf}: {exc}"
-                ) from exc
+                raise ParityDeclareError(prior_blob_error_message(decl_sha, mf, exc)) from exc
             if pair_identity_key(other_decl) == target_key:
                 matched = True
                 break
