@@ -6,9 +6,17 @@ written through the WP02 append API (:func:`bathos.parity.ledger.append_entry`).
 declaration chain: a judgement entry there has no declaration sha256 and would be read as a declaration
 version by the declaration index (spec §10.2, revision 11).
 
-A record is append-only. Re-recording an id is refused, and an edit to a stored entry breaks the chain
-(see :func:`bathos.parity.ledger.verify_chain`). A superseding judgement names the one it replaces in
-``supersedes``.
+What a record proves. A stored record proves that its payload was appended at that position of the
+judgement chain, and that an edit to any earlier entry (or a removed middle entry) is detectable by
+:func:`verify_judgement_chain`. It does NOT prove who the actor was. The ids and names in ``actor``
+are whatever the writer supplied. Independence between two actors is only as strong as a later
+audit's resolution of ``dispatch_id`` against the real dispatch records; this module checks that the
+two ids differ, not that they are true. A tail of the chain can be rewritten and is not caught
+without an external anchor of the tail hash (see :mod:`bathos.parity.ledger`).
+
+Rules apply at two points. Content rules (scaffold text, placeholders, the secret scan, the actor and
+trace forms) run when a record is parsed for append. Reading a stored record checks only its
+structure and its entry hash, so a later tightening of the rules does not make an old chain unreadable.
 """
 
 from __future__ import annotations
@@ -16,23 +24,28 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import os
 import re
-from collections.abc import Callable, Iterable, Iterator, Mapping
+import stat
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from bathos.env_capture import _SECRET_VALUE_RE
+import pyarrow as pa
+
+from bathos import env_capture as _env
 from bathos.parity.ledger import (
     ChainVerdict,
+    ParityLedgerEntry,
     ParityLedgerError,
     append_entry,
+    entry_hash_of,
     read_entries,
     verify_chain,
 )
-from bathos.parity.schema import canonical_json
 from bathos.telemetry import get_logger
 
 JUDGEMENT_DIRNAME = "judgements"
@@ -58,12 +71,21 @@ WRONG_IF_STEPS = frozenset({"choose_metric", "set_tolerance"})
 AMEND_STEP = "amend"
 
 #: Scaffold text that ``rationale`` and ``wrong_if`` may not equal (spec §10.2, revision 11).
-#: ``bth judgement add`` prints these as the template. Compared after stripping whitespace.
+#: ``bth judgement add`` prints these as the template. Compared after case folding, whitespace
+#: collapsing and trailing-punctuation stripping.
 SCAFFOLD_RATIONALE = "REQUIRED: say why this choice was made, in your own words."
 SCAFFOLD_WRONG_IF = "REQUIRED: name an observation that would show this choice wrong."
 
 _ID_RE = re.compile(r"^jdg_[0-9a-f]{16}$")
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+#: Dispatch ids minted by the praxia dispatch header rule: ``dsp_`` plus 16 hex characters
+#: (the user's agent-dispatch-header rule; spec §10.2 shows the form only as ``dsp_…``).
+_DISPATCH_RE = re.compile(r"^dsp_[0-9a-f]{16}$")
+_PLACEHOLDER_RE = re.compile(r"<[^>]*>")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_TRAILING_PUNCT = ".,;:!?"
+_CHUNK = 1 << 20
+
 _TOP_KEYS = frozenset(
     {
         "id",
@@ -80,7 +102,9 @@ _TOP_KEYS = frozenset(
         "created_at",
     }
 )
-_AMEND_KEYS = frozenset({"derived_from_observation", "why_original_wrong", "observed", "evidence"})
+#: Fields an amend judgement carries (spec §3.17.4): observed and evidence[] as observation ids,
+#: why_original_wrong; alternatives is already a top-level field.
+_AMEND_KEYS = frozenset({"observed", "evidence", "why_original_wrong"})
 _AGENT_KEYS = frozenset({"kind", "name", "model", "session_id", "dispatch_id", "agent_id"})
 _PERSON_KEYS = frozenset({"kind", "name"})
 _TRACE_KEYS = frozenset({"transcript_archive_sha256", "transcript_source_path", "event_range", "excerpt_sha256"})
@@ -96,11 +120,11 @@ class JudgementInvalidError(JudgementError):
 
 
 class JudgementSecretError(JudgementInvalidError):
-    """A free-text field of a judgement matches a secret pattern; the record is refused, not redacted."""
+    """A string field of a judgement matches a secret pattern; the record is refused, not redacted."""
 
 
 class JudgementTranscriptError(JudgementError):
-    """A transcript named for a judgement is missing or unreadable; nothing is recorded."""
+    """A transcript named for a judgement is missing, unreadable or not a regular file; nothing is recorded."""
 
 
 class JudgementNotFoundError(JudgementError):
@@ -108,11 +132,11 @@ class JudgementNotFoundError(JudgementError):
 
 
 class JudgementConflictError(JudgementError):
-    """A judgement id is already recorded; judgements are append-only."""
+    """A judgement id is already recorded, or a record is superseded twice; judgements are append-only."""
 
 
 class JudgementAppendError(JudgementError):
-    """The durable append to the judgement chain failed; nothing was recorded."""
+    """The durable append to the judgement chain failed, or the chain could not be read; nothing was recorded."""
 
 
 @dataclass(frozen=True)
@@ -139,7 +163,7 @@ class JudgementActor:
 
 @dataclass(frozen=True)
 class JudgementRecord:
-    """A validated judgement (spec §10.2). Construct through :func:`parse_judgement`."""
+    """A judgement as stored. Build one with :func:`parse_judgement` (checked) or :func:`load_judgement` (read)."""
 
     id: str
     step: str
@@ -175,63 +199,80 @@ class JudgementRecord:
 
 
 # ---------------------------------------------------------------------------
-# Validation
+# Text and identity helpers
 # ---------------------------------------------------------------------------
 
 
-_invalid = JudgementInvalidError  # local alias; the error-registry test reads a bound name as a local
+def _norm_text(text: str) -> str:
+    """Case-folded, whitespace-collapsed, trailing-punctuation-stripped form (scaffold comparison)."""
+    collapsed = " ".join(text.split()).casefold()
+    return collapsed.rstrip(_TRAILING_PUNCT).rstrip()
 
 
-def _nonempty_str(body: Mapping[str, Any], key: str, where: str) -> str:
-    value = body.get(key)
-    if not isinstance(value, str) or not value.strip():
-        raise _invalid(f"{where}{key} is required and must be a non-empty string")
-    return value
+def _norm_name(text: str) -> str:
+    """Case-folded, whitespace-collapsed form of a person name."""
+    return " ".join(text.split()).casefold()
 
 
-def _optional_str(body: Mapping[str, Any], key: str, where: str) -> str:
+def _clean(value: Any, where: str) -> str:
+    """A stripped identity or name. Refuses non-strings, blanks, control characters and placeholders."""
+    if not isinstance(value, str):
+        raise JudgementInvalidError(f"{where} must be a string")
+    text = value.strip()
+    if not text:
+        raise JudgementInvalidError(f"{where} must not be empty or whitespace")
+    if _CONTROL_RE.search(text):
+        raise JudgementInvalidError(f"{where} contains a control character")
+    if _PLACEHOLDER_RE.search(text) or text.startswith("REQUIRED:"):
+        raise JudgementInvalidError(f"{where} is an unedited placeholder")
+    return text
+
+
+def _s(body: Mapping[str, Any], key: str) -> str:
+    """Structural read of an optional string field (type only, no content rules)."""
     value = body.get(key, "")
     if not isinstance(value, str):
-        raise _invalid(f"{where}{key} must be a string")
+        raise JudgementInvalidError(f"{key} must be a string")
     return value
 
 
-def _check_keys(body: Mapping[str, Any], allowed: frozenset[str], where: str) -> None:
-    unknown = sorted(set(body) - allowed)
-    if unknown:
-        raise _invalid(f"{where}unknown field(s): {', '.join(unknown)}")
-
-
-def _scan_free_text(fields: Iterable[tuple[str, str]]) -> None:
-    """Refuse a record whose free text matches a secret pattern. Names the field, never the value."""
-    for name, text in fields:
-        if _SECRET_VALUE_RE.search(text):
-            raise JudgementSecretError(
-                f"judgement field {name} matches a secret pattern; the record is refused, "
-                "not redacted. Remove the credential and re-run"
-            )
+# ---------------------------------------------------------------------------
+# Actors
+# ---------------------------------------------------------------------------
 
 
 def parse_actor(raw: Any) -> JudgementActor:
-    """Validate an actor table. An agent must carry ``dispatch_id`` or ``session_id``."""
+    """Validate an actor table (content rules). An agent must carry ``dispatch_id`` or ``session_id``.
+
+    Ids and names are stored stripped. A ``dispatch_id`` must match ``dsp_`` plus 16 hex characters.
+    """
     if not isinstance(raw, Mapping):
-        raise _invalid("actor must be a table with kind and name")
+        raise JudgementInvalidError("actor must be a table with kind and name")
     kind = raw.get("kind")
     if kind == "agent":
-        _check_keys(raw, _AGENT_KEYS, "actor: ")
+        allowed = _AGENT_KEYS
     elif kind == "person":
-        _check_keys(raw, _PERSON_KEYS, "actor: ")
+        allowed = _PERSON_KEYS
     else:
-        raise _invalid("actor.kind must be 'agent' or 'person'")
-    name = _nonempty_str(raw, "name", "actor.")
+        raise JudgementInvalidError("actor.kind must be 'agent' or 'person'")
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        raise JudgementInvalidError(f"actor: unknown field(s): {', '.join(unknown)}")
+    name = _clean(raw.get("name"), "actor.name")
     if kind == "person":
         return JudgementActor(kind="person", name=name)
-    model = _optional_str(raw, "model", "actor.")
-    session_id = _optional_str(raw, "session_id", "actor.")
-    dispatch_id = _optional_str(raw, "dispatch_id", "actor.")
-    agent_id = _optional_str(raw, "agent_id", "actor.")
-    if not (session_id.strip() or dispatch_id.strip()):
-        raise _invalid("an agent actor needs dispatch_id or session_id; without either it cannot be told apart")
+    model = _clean(raw["model"], "actor.model") if "model" in raw else ""
+    session_id = _clean(raw["session_id"], "actor.session_id") if "session_id" in raw else ""
+    agent_id = _clean(raw["agent_id"], "actor.agent_id") if "agent_id" in raw else ""
+    dispatch_id = ""
+    if "dispatch_id" in raw:
+        dispatch_id = _clean(raw["dispatch_id"], "actor.dispatch_id")
+        if not _DISPATCH_RE.match(dispatch_id):
+            raise JudgementInvalidError("actor.dispatch_id must be 'dsp_' followed by 16 lowercase hex digits")
+    if not (session_id or dispatch_id):
+        raise JudgementInvalidError(
+            "an agent actor needs dispatch_id or session_id; without either it cannot be told apart"
+        )
     return JudgementActor(
         kind="agent",
         name=name,
@@ -242,212 +283,377 @@ def parse_actor(raw: Any) -> JudgementActor:
     )
 
 
+def _validated_actor(actor: Any) -> JudgementActor:
+    """Re-validate an actor given as a :class:`JudgementActor` or a mapping. Raises if it cannot be identified."""
+    if isinstance(actor, JudgementActor):
+        return parse_actor(actor.to_dict())
+    if isinstance(actor, Mapping):
+        return parse_actor(actor)
+    raise JudgementInvalidError("the actor to compare with is required (not_actor)")
+
+
 def same_actor(a: JudgementActor, b: JudgementActor) -> bool:
     """Actor identity for every "an actor other than" rule (spec §10.2, owner decision 2026-11-30).
 
-    Two agents are the same when they share a non-empty ``dispatch_id``, or when neither has a
-    ``dispatch_id`` and they share a ``session_id``. Two persons are the same when their names are
-    equal. An agent and a person are never the same.
+    Two agents are the same when they share a non-empty ``dispatch_id`` (compared exactly, after
+    stripping), or when neither has a ``dispatch_id`` and they share a ``session_id``. Two persons
+    are the same when their names match after case folding and whitespace collapsing. An agent and
+    a person are never the same. Call :func:`parse_actor` first when the actors come from outside.
     """
     if a.kind != b.kind:
         return False
     if a.kind == "person":
-        return a.name == b.name
-    if a.dispatch_id and b.dispatch_id:
-        return a.dispatch_id == b.dispatch_id
-    if not a.dispatch_id and not b.dispatch_id:
-        return bool(a.session_id) and a.session_id == b.session_id
+        return _norm_name(a.name) == _norm_name(b.name)
+    a_dispatch, b_dispatch = a.dispatch_id.strip(), b.dispatch_id.strip()
+    if a_dispatch and b_dispatch:
+        return a_dispatch == b_dispatch
+    if not a_dispatch and not b_dispatch:
+        a_session, b_session = a.session_id.strip(), b.session_id.strip()
+        return bool(a_session) and a_session == b_session
     return False
 
 
-def _parse_alternatives(raw: Any, step: str) -> tuple[dict[str, str], ...]:
-    if not isinstance(raw, list):
-        raise _invalid("alternatives must be a list of {option, why_set_aside} tables")
-    out: list[dict[str, str]] = []
-    for i, item in enumerate(raw):
-        if not isinstance(item, Mapping):
-            raise _invalid(f"alternatives[{i}] must be a table")
-        _check_keys(item, frozenset({"option", "why_set_aside"}), f"alternatives[{i}]: ")
-        option = _nonempty_str(item, "option", f"alternatives[{i}].")
-        why = _nonempty_str(item, "why_set_aside", f"alternatives[{i}].")
-        out.append({"option": option, "why_set_aside": why})
-    if step in CHOOSE_STEPS and not out:
-        raise _invalid(f"step {step} needs at least one alternative in alternatives")
-    return tuple(out)
+# ---------------------------------------------------------------------------
+# Structure (read path) and content (append path)
+# ---------------------------------------------------------------------------
 
 
-def _parse_trace(raw: Any) -> dict[str, Any]:
-    if raw is None:
-        return {}
-    if not isinstance(raw, Mapping):
-        raise _invalid("trace must be a table")
-    _check_keys(raw, _TRACE_KEYS, "trace: ")
-    out: dict[str, Any] = {}
-    for key in ("transcript_archive_sha256", "excerpt_sha256"):
-        if key in raw:
-            value = raw[key]
-            if not isinstance(value, str) or not _SHA_RE.match(value):
-                raise _invalid(f"trace.{key} must be a lowercase sha256 hex digest")
-            out[key] = value
-    if "transcript_source_path" in raw:
-        out["transcript_source_path"] = _nonempty_str(raw, "transcript_source_path", "trace.")
-    if "event_range" in raw:
-        rng = raw["event_range"]
+def _unwrap(data: Mapping[str, Any]) -> Mapping[str, Any]:
+    if set(data) == {"judgement"} and isinstance(data["judgement"], Mapping):
+        return data["judgement"]
+    return data
+
+
+def _structure(body: Mapping[str, Any]) -> JudgementRecord:
+    """Build a record from a mapping, checking types only. No content rule runs here."""
+    step = _s(body, "step")
+    alts_raw = body.get("alternatives", [])
+    if not isinstance(alts_raw, list) or not all(isinstance(a, Mapping) for a in alts_raw):
+        raise JudgementInvalidError("alternatives must be a list of {option, why_set_aside} tables")
+    alternatives = tuple(
+        {"option": _s(a, "option"), "why_set_aside": _s(a, "why_set_aside")} for a in alts_raw
+    )
+    actor_raw = body.get("actor")
+    if not isinstance(actor_raw, Mapping):
+        raise JudgementInvalidError("actor must be a table with kind and name")
+    actor = JudgementActor(
+        kind=_s(actor_raw, "kind"),
+        name=_s(actor_raw, "name"),
+        model=_s(actor_raw, "model"),
+        session_id=_s(actor_raw, "session_id"),
+        dispatch_id=_s(actor_raw, "dispatch_id"),
+        agent_id=_s(actor_raw, "agent_id"),
+    )
+    trace_raw = body.get("trace", {})
+    if trace_raw is None:
+        trace_raw = {}
+    if not isinstance(trace_raw, Mapping):
+        raise JudgementInvalidError("trace must be a table")
+    pre_raw = body.get("precedent")
+    if pre_raw is None:
+        precedent: dict[str, Any] = {"followed": [], "departure_reason": ""}
+    elif isinstance(pre_raw, Mapping):
+        precedent = dict(pre_raw)
+    else:
+        raise JudgementInvalidError("precedent must be a table")
+    amend = {k: body[k] for k in _AMEND_KEYS if k in body} if step == AMEND_STEP else {}
+    return JudgementRecord(
+        id=_s(body, "id"),
+        step=step,
+        subject=_s(body, "subject"),
+        choice=_s(body, "choice"),
+        rationale=_s(body, "rationale"),
+        alternatives=alternatives,
+        wrong_if=_s(body, "wrong_if"),
+        actor=actor,
+        trace=dict(trace_raw),
+        precedent=precedent,
+        supersedes=_s(body, "supersedes"),
+        created_at=_s(body, "created_at"),
+        amend=amend,
+    )
+
+
+def _check_trace(trace: Mapping[str, Any]) -> None:
+    unknown = sorted(set(trace) - _TRACE_KEYS)
+    if unknown:
+        raise JudgementInvalidError(f"trace: unknown field(s): {', '.join(unknown)}")
+    if "transcript_archive_sha256" in trace:
+        value = trace["transcript_archive_sha256"]
+        if not isinstance(value, str) or not _SHA_RE.match(value):
+            raise JudgementInvalidError("trace.transcript_archive_sha256 must be a lowercase sha256 hex digest")
+        if not trace.get("transcript_source_path"):
+            raise JudgementInvalidError(
+                "trace.transcript_archive_sha256 names a transcript, but no transcript file was given; "
+                "a transcript hash can only come from hashing its file (use --transcript or with_transcript)"
+            )
+    if "excerpt_sha256" in trace:
+        value = trace["excerpt_sha256"]
+        if not isinstance(value, str) or not _SHA_RE.match(value):
+            raise JudgementInvalidError("trace.excerpt_sha256 must be a lowercase sha256 hex digest")
+    if "event_range" in trace:
+        rng = trace["event_range"]
         if (
             not isinstance(rng, list)
             or len(rng) != 2
             or not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in rng)
         ):
-            raise _invalid("trace.event_range must be [start, end] non-negative integers")
-        out["event_range"] = [rng[0], rng[1]]
-    return out
+            raise JudgementInvalidError("trace.event_range must be [start, end] non-negative integers")
+    if "transcript_source_path" in trace:
+        path = trace["transcript_source_path"]
+        if not isinstance(path, str) or not path.strip():
+            raise JudgementInvalidError("trace.transcript_source_path must be a non-empty string")
+        if _under_home_expanded(path):
+            raise JudgementInvalidError(
+                "trace.transcript_source_path is under the home directory in expanded form; store it with ~"
+            )
 
 
-def _parse_precedent(raw: Any) -> dict[str, Any]:
-    if raw is None:
-        return {"followed": [], "departure_reason": ""}
-    if not isinstance(raw, Mapping):
-        raise _invalid("precedent must be a table")
-    _check_keys(raw, _PRECEDENT_KEYS, "precedent: ")
-    followed = raw.get("followed", [])
+def _check_precedent(precedent: Mapping[str, Any]) -> None:
+    unknown = sorted(set(precedent) - _PRECEDENT_KEYS)
+    if unknown:
+        raise JudgementInvalidError(f"precedent: unknown field(s): {', '.join(unknown)}")
+    followed = precedent.get("followed", [])
     if not isinstance(followed, list) or not all(isinstance(x, str) for x in followed):
-        raise _invalid("precedent.followed must be a list of strings")
-    departure = _optional_str(raw, "departure_reason", "precedent.")
-    return {"followed": list(followed), "departure_reason": departure}
+        raise JudgementInvalidError("precedent.followed must be a list of strings")
+    if not isinstance(precedent.get("departure_reason", ""), str):
+        raise JudgementInvalidError("precedent.departure_reason must be a string")
+
+
+def _check_amend(rec: JudgementRecord) -> None:
+    """Spec §3.17.4: observed and evidence[] are observation ids; evidence items name bears_on; why_original_wrong.
+
+    The passage makes these confirmatory-mode requirements. §10.2 carries no mode field, so every
+    amend record must carry them here; an exploratory amend is stricter than the spec requires.
+    """
+    a = rec.amend
+    observed = a.get("observed")
+    if not isinstance(observed, list) or not observed or not all(isinstance(x, str) and x.strip() for x in observed):
+        raise JudgementInvalidError("amend requires observed: a non-empty list of bathos observation ids")
+    evidence = a.get("evidence")
+    if not isinstance(evidence, list) or not evidence:
+        raise JudgementInvalidError("amend requires evidence: a non-empty list of {observation_id, bears_on} items")
+    for i, item in enumerate(evidence):
+        if not isinstance(item, Mapping) or set(item) != {"observation_id", "bears_on"}:
+            raise JudgementInvalidError(f"evidence[{i}] must be a table with exactly observation_id and bears_on")
+        oid = item["observation_id"]
+        if not isinstance(oid, str) or not oid.strip():
+            raise JudgementInvalidError(f"evidence[{i}].observation_id must be a non-empty string")
+        bears = item["bears_on"]
+        if not isinstance(bears, list) or not bears or not all(isinstance(x, str) and x.strip() for x in bears):
+            raise JudgementInvalidError(f"evidence[{i}].bears_on must name at least one entry it justifies")
+    why = a.get("why_original_wrong")
+    if not isinstance(why, str) or not why.strip():
+        raise JudgementInvalidError("amend requires why_original_wrong")
+    if not rec.alternatives:
+        raise JudgementInvalidError("amend requires at least one alternative")
+
+
+def _string_leaves(obj: Any, path: str = "") -> Iterator[tuple[str, str]]:
+    if isinstance(obj, str):
+        yield path, obj
+    elif isinstance(obj, Mapping):
+        for key, value in obj.items():
+            yield from _string_leaves(value, f"{path}.{key}" if path else str(key))
+    elif isinstance(obj, list | tuple):
+        for i, value in enumerate(obj):
+            yield from _string_leaves(value, f"{path}[{i}]")
+
+
+def _check_leaves(payload: Mapping[str, Any]) -> None:
+    """Every string leaf of the record: placeholders, scaffold markers and the shared secret scan."""
+    for where, text in _string_leaves(payload):
+        if _PLACEHOLDER_RE.search(text):
+            raise JudgementInvalidError(f"{where} still holds an unedited placeholder")
+        if text.lstrip().startswith("REQUIRED:"):
+            raise JudgementInvalidError(f"{where} still holds scaffold text")
+        if _env._SECRET_VALUE_RE.search(text):
+            raise JudgementSecretError(
+                f"judgement field {where} matches a secret pattern; the record is refused, "
+                "not redacted. Remove the credential and re-run"
+            )
+
+
+def _check_record(body: Mapping[str, Any], rec: JudgementRecord) -> None:
+    """All content rules for an append. Never called on the read path."""
+    allowed = _TOP_KEYS | (_AMEND_KEYS if rec.step == AMEND_STEP else frozenset())
+    unknown = sorted(set(body) - allowed)
+    if unknown:
+        raise JudgementInvalidError(f"unknown field(s): {', '.join(unknown)}")
+    if rec.step not in JUDGEMENT_STEPS:
+        raise JudgementInvalidError(f"step must be one of {', '.join(JUDGEMENT_STEPS)}; got {rec.step!r}")
+    if not _ID_RE.match(rec.id):
+        raise JudgementInvalidError("id must be 'jdg_' followed by 16 lowercase hex digits")
+    for name, value in (("subject", rec.subject), ("choice", rec.choice), ("rationale", rec.rationale)):
+        if not value.strip():
+            raise JudgementInvalidError(f"{name} is required and must be a non-empty string")
+    if _norm_text(rec.rationale) == _norm_text(SCAFFOLD_RATIONALE):
+        raise JudgementInvalidError("rationale is still the scaffold text; state the reason for this choice")
+    if rec.step in WRONG_IF_STEPS and not rec.wrong_if.strip():
+        raise JudgementInvalidError(f"step {rec.step} requires wrong_if (an observation that would show the choice wrong)")
+    if rec.wrong_if.strip() and _norm_text(rec.wrong_if) == _norm_text(SCAFFOLD_WRONG_IF):
+        raise JudgementInvalidError("wrong_if is still the scaffold text; name an observation that would show this wrong")
+    raw_alts = body.get("alternatives", [])
+    for i, alt in enumerate(raw_alts):
+        extra = sorted(set(alt) - {"option", "why_set_aside"})
+        if extra:
+            raise JudgementInvalidError(f"alternatives[{i}]: unknown field(s): {', '.join(extra)}")
+    for i, alt in enumerate(rec.alternatives):
+        for key in ("option", "why_set_aside"):
+            if not alt[key].strip():
+                raise JudgementInvalidError(f"alternatives[{i}].{key} is required")
+    if rec.step in CHOOSE_STEPS and not rec.alternatives:
+        raise JudgementInvalidError(f"step {rec.step} needs at least one alternative in alternatives")
+    if not rec.created_at.strip():
+        raise JudgementInvalidError("created_at is required and must be an ISO-8601 timestamp")
+    try:
+        datetime.fromisoformat(rec.created_at)
+    except ValueError as exc:
+        raise JudgementInvalidError("created_at must be an ISO-8601 timestamp") from exc
+    if rec.supersedes and not _ID_RE.match(rec.supersedes):
+        raise JudgementInvalidError("supersedes must be empty or a judgement id")
+    parse_actor(body.get("actor"))
+    _check_trace(rec.trace)
+    _check_precedent(rec.precedent)
+    if rec.step == AMEND_STEP:
+        _check_amend(rec)
+    _check_leaves(rec.to_dict())
 
 
 def parse_judgement(data: Mapping[str, Any]) -> JudgementRecord:
-    """Validate a judgement mapping (flat, or wrapped in a ``[judgement]`` table) and return it.
+    """Validate a judgement mapping (flat, or wrapped in a ``[judgement]`` table) with every content rule.
 
     Raises :class:`JudgementInvalidError` naming the first failing field, or
-    :class:`JudgementSecretError` when a free-text field matches a secret pattern.
+    :class:`JudgementSecretError` when a string field matches a secret pattern. Use this for input
+    that is about to be recorded. Stored records are read with :func:`load_judgement`, which does not
+    re-apply content rules.
     """
-    body: Mapping[str, Any] = data
-    if set(data) == {"judgement"} and isinstance(data["judgement"], Mapping):
-        body = data["judgement"]
-    step = body.get("step")
-    if not isinstance(step, str) or step not in JUDGEMENT_STEPS:
-        raise _invalid(f"step must be one of {', '.join(JUDGEMENT_STEPS)}; got {step!r}")
-    allowed = _TOP_KEYS | (_AMEND_KEYS if step == AMEND_STEP else frozenset())
-    _check_keys(body, allowed, "")
-    jid = _nonempty_str(body, "id", "")
-    if not _ID_RE.match(jid):
-        raise _invalid("id must be 'jdg_' followed by 16 lowercase hex digits")
-    subject = _nonempty_str(body, "subject", "")
-    choice = _nonempty_str(body, "choice", "")
-    rationale = _nonempty_str(body, "rationale", "")
-    if rationale.strip() == SCAFFOLD_RATIONALE:
-        raise _invalid("rationale is still the scaffold text; state the reason for this choice")
-    alternatives = _parse_alternatives(body.get("alternatives", []), step)
-    wrong_if = _optional_str(body, "wrong_if", "")
-    if step in WRONG_IF_STEPS and not wrong_if.strip():
-        raise _invalid(f"step {step} requires wrong_if (an observation that would show the choice wrong)")
-    if wrong_if.strip() == SCAFFOLD_WRONG_IF:
-        raise _invalid("wrong_if is still the scaffold text; name an observation that would show this wrong")
-    actor = parse_actor(body.get("actor"))
-    trace = _parse_trace(body.get("trace"))
-    precedent = _parse_precedent(body.get("precedent"))
-    supersedes = _optional_str(body, "supersedes", "")
-    if supersedes and not _ID_RE.match(supersedes):
-        raise _invalid("supersedes must be empty or a judgement id")
-    created_at = _nonempty_str(body, "created_at", "")
-    try:
-        datetime.fromisoformat(created_at)
-    except ValueError as exc:
-        raise _invalid("created_at must be an ISO-8601 timestamp") from exc
+    body = _unwrap(data)
+    rec = _structure(body)
+    _check_record(body, rec)
+    return rec
 
-    amend: dict[str, Any] = {}
-    if step == AMEND_STEP:
-        obs = body.get("derived_from_observation")
-        if not isinstance(obs, list) or not obs or not all(isinstance(x, str) and x.strip() for x in obs):
-            raise _invalid("amend requires derived_from_observation: a non-empty list of observation ids")
-        amend["derived_from_observation"] = list(obs)
-        amend["why_original_wrong"] = _nonempty_str(body, "why_original_wrong", "")
-        if "observed" in body:
-            amend["observed"] = _optional_str(body, "observed", "")
-        if "evidence" in body:
-            ev = body["evidence"]
-            if not isinstance(ev, list) or not all(isinstance(x, str) for x in ev):
-                raise _invalid("evidence must be a list of strings")
-            amend["evidence"] = list(ev)
 
-    free_text: list[tuple[str, str]] = [
-        ("subject", subject),
-        ("choice", choice),
-        ("rationale", rationale),
-        ("wrong_if", wrong_if),
-    ]
-    for i, alt in enumerate(alternatives):
-        free_text.append((f"alternatives[{i}].option", alt["option"]))
-        free_text.append((f"alternatives[{i}].why_set_aside", alt["why_set_aside"]))
-    for key, value in amend.items():
-        if isinstance(value, str):
-            free_text.append((key, value))
-        elif isinstance(value, list):
-            free_text.extend((key, x) for x in value)
-    if "transcript_source_path" in trace:
-        free_text.append(("trace.transcript_source_path", trace["transcript_source_path"]))
-    _scan_free_text(free_text)
-
-    return JudgementRecord(
-        id=jid,
-        step=step,
-        subject=subject,
-        choice=choice,
-        rationale=rationale,
-        alternatives=alternatives,
-        wrong_if=wrong_if,
-        actor=actor,
-        trace=trace,
-        precedent=precedent,
-        supersedes=supersedes,
-        created_at=created_at,
-        amend=amend,
-    )
+def _under_home_expanded(path: str) -> bool:
+    home = os.path.expanduser("~")
+    if not home or home == "~":
+        return False
+    root = home.rstrip("/")
+    return os.path.isabs(path) and (path == root or path.startswith(root + "/"))
 
 
 def validate_judgement_for_step(
     record: JudgementRecord | Mapping[str, Any],
     step: str,
     *,
-    not_actor: JudgementActor | Mapping[str, Any] | None = None,
+    not_actor: JudgementActor | Mapping[str, Any],
 ) -> JudgementRecord:
-    """Return *record* if it is a valid judgement for *step*, and by an actor other than *not_actor*.
+    """Return *record* if it is a judgement for *step* by an actor other than *not_actor*.
 
-    This is the check the amend consumer and G16/G23 use. Raises :class:`JudgementInvalidError` when
-    the step differs or when the record's actor is the same actor as *not_actor* (see :func:`same_actor`).
+    *not_actor* is required. Both actors are re-validated, so an actor that cannot be identified
+    (no dispatch_id and no session_id, a placeholder, a blank) raises :class:`JudgementInvalidError`
+    rather than comparing as "different". Raises when the step differs or the actors are the same
+    (:func:`same_actor`). This does not check whether the record was superseded or is in the chain;
+    use :func:`validate_recorded_judgement` for that.
     """
     rec = record if isinstance(record, JudgementRecord) else parse_judgement(record)
-    if step not in JUDGEMENT_STEPS:
-        raise _invalid(f"unknown step {step!r}")
-    if rec.step != step:
-        raise _invalid(f"judgement {rec.id} is for step {rec.step}, not {step}")
-    if not_actor is not None:
-        other = not_actor if isinstance(not_actor, JudgementActor) else parse_actor(not_actor)
-        if same_actor(rec.actor, other):
-            raise _invalid(f"judgement {rec.id} is by the same actor as the one it must differ from")
+    _check_step(rec, step)
+    mine = _validated_actor(rec.actor)
+    other = _validated_actor(not_actor)
+    if same_actor(mine, other):
+        raise JudgementInvalidError(f"judgement {rec.id} is by the same actor as the one it must differ from")
     return rec
 
 
+def validate_judgement_without_actor_check(
+    record: JudgementRecord | Mapping[str, Any],
+    step: str,
+) -> JudgementRecord:
+    """Return *record* if it is a judgement for *step*, with no independence check.
+
+    Only for callers that have no other actor to compare with (for example listing records).
+    Independence rules must use :func:`validate_judgement_for_step`.
+    """
+    rec = record if isinstance(record, JudgementRecord) else parse_judgement(record)
+    _check_step(rec, step)
+    return rec
+
+
+def _check_step(rec: JudgementRecord, step: str) -> None:
+    if step not in JUDGEMENT_STEPS:
+        raise JudgementInvalidError(f"unknown step {step!r}")
+    if rec.step != step:
+        raise JudgementInvalidError(f"judgement {rec.id} is for step {rec.step}, not {step}")
+
+
 # ---------------------------------------------------------------------------
-# The judgement chain
+# Transcripts: hash and source path only; nothing is copied
 # ---------------------------------------------------------------------------
 
 
-def judgement_root(store_root: Path | str) -> Path:
-    """The judgement chain's root: ``<store>/judgements``. Its ledger is ``<root>/ledger``."""
-    return Path(store_root) / JUDGEMENT_DIRNAME
+def _display_path(path: str | os.PathLike[str]) -> str:
+    """The path as given, with the home directory collapsed to ``~``. Symlinks are not resolved."""
+    raw = os.fspath(path)
+    home = os.path.expanduser("~")
+    if home and home != "~" and os.path.isabs(raw):
+        root = home.rstrip("/")
+        if raw == root:
+            return "~"
+        if raw.startswith(root + "/"):
+            return "~" + raw[len(root) :]
+    return raw
 
 
-def _payload_sha256(payload: str) -> str:
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+def hash_transcript(path: Path | str) -> tuple[str, str]:
+    """Return ``(sha256, display path)`` of a transcript file, streaming it in chunks.
+
+    The display path is the path as given, with the home directory as ``~``; it is never resolved.
+    Raises :class:`JudgementTranscriptError` when the path is missing, unreadable or not a regular file
+    (a directory, a device or a FIFO). Nothing is copied or stored: the transcript stays in the
+    owner's session logs (spec §10.2, owner decision 2026-11-30).
+    """
+    display = _display_path(Path(path))
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            raise JudgementTranscriptError(f"transcript {display} is not a regular file")
+        digest = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(_CHUNK), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        raise JudgementTranscriptError(f"transcript {display} cannot be read: {exc.strerror or exc}") from exc
+    return digest.hexdigest(), display
+
+
+def with_transcript(data: Mapping[str, Any], path: Path | str) -> dict[str, Any]:
+    """Return a copy of a judgement mapping whose ``trace`` names the transcript by hash and path."""
+    sha, display = hash_transcript(path)
+    out = dict(data)
+    body = dict(out["judgement"]) if set(out) == {"judgement"} else out
+    trace = dict(body.get("trace") or {})
+    trace["transcript_archive_sha256"] = sha
+    trace["transcript_source_path"] = display
+    body["trace"] = trace
+    return {"judgement": body} if set(out) == {"judgement"} else body
+
+
+def verify_transcript(record: JudgementRecord, path: Path | str) -> bool:
+    """True when the transcript file at *path* has the sha256 the record names. Needs the file."""
+    expected = record.trace.get("transcript_archive_sha256")
+    if not expected:
+        raise JudgementInvalidError(f"judgement {record.id} names no transcript")
+    try:
+        sha, _ = hash_transcript(path)
+    except JudgementTranscriptError:
+        return False
+    return sha == expected
 
 
 def judgement_template_text() -> str:
     """The template ``bth judgement add`` prints. Filling every placeholder yields a valid record.
 
-    The scaffold ``rationale`` and ``wrong_if`` lines are refused until replaced; the placeholder id
-    fails the id pattern on purpose, so an unedited template cannot be recorded.
+    The scaffold ``rationale`` and ``wrong_if`` lines are refused until replaced, and the placeholders
+    (``<...>``) are refused by the content rules, so an unedited template cannot be recorded.
     """
     return f'''# Judgement record (spec 261123 §10.2). Replace every placeholder; the scaffold text is refused.
 [judgement]
@@ -473,74 +679,14 @@ dispatch_id = "<dispatch id>"   # an agent needs dispatch_id or session_id
 '''
 
 
-def hash_transcript(path: Path | str) -> tuple[str, str]:
-    """Return ``(sha256, absolute source path)`` of a transcript file. Nothing is copied or stored.
-
-    Raises :class:`JudgementTranscriptError` when the path is missing or cannot be read. The
-    transcript stays in the owner's session logs (spec §10.2, owner decision 2026-11-30).
-    """
-    src = Path(path)
-    try:
-        data = src.read_bytes()
-    except OSError as exc:
-        raise JudgementTranscriptError(f"transcript {src} cannot be read: {exc}") from exc
-    return hashlib.sha256(data).hexdigest(), str(src.resolve())
+# ---------------------------------------------------------------------------
+# The judgement chain
+# ---------------------------------------------------------------------------
 
 
-def with_transcript(data: Mapping[str, Any], path: Path | str) -> dict[str, Any]:
-    """Return a copy of a judgement mapping whose ``trace`` names the transcript by hash and path."""
-    sha, source = hash_transcript(path)
-    out = dict(data)
-    body = dict(out["judgement"]) if set(out) == {"judgement"} else out
-    trace = dict(body.get("trace") or {})
-    trace["transcript_archive_sha256"] = sha
-    trace["transcript_source_path"] = source
-    body["trace"] = trace
-    return {"judgement": body} if set(out) == {"judgement"} else body
-
-
-def verify_transcript(record: JudgementRecord, path: Path | str) -> bool:
-    """True when the transcript file at *path* has the sha256 the record names. Needs the file."""
-    expected = record.trace.get("transcript_archive_sha256")
-    if not expected:
-        raise JudgementInvalidError(f"judgement {record.id} names no transcript")
-    try:
-        sha, _ = hash_transcript(path)
-    except JudgementTranscriptError:
-        return False
-    return sha == expected
-
-
-def _record_from_entry(entry: Any) -> JudgementRecord:
-    """Parse one stored entry and check it against its own digest and id. Validates on read."""
-    if entry.kind != KIND_JUDGEMENT:
-        raise JudgementInvalidError(f"judgement chain entry {entry.entry_id} has kind {entry.kind!r}")
-    if _payload_sha256(entry.payload) != entry.declaration_sha256:
-        raise JudgementInvalidError(f"judgement entry {entry.entry_id} payload does not match its digest")
-    rec = parse_judgement(json.loads(entry.payload))
-    if rec.id != entry.record_id:
-        raise JudgementInvalidError(f"judgement entry {entry.entry_id} holds id {rec.id}, not {entry.record_id}")
-    return rec
-
-
-def read_judgements(store_root: Path | str) -> list[JudgementRecord]:
-    """Every judgement in the chain, in append order. Raises on any entry that fails validation."""
-    return [_record_from_entry(e) for e in read_entries(judgement_root(store_root))]
-
-
-def load_judgement(store_root: Path | str, judgement_id: str) -> JudgementRecord:
-    """Return the judgement *judgement_id* from the store's judgement chain."""
-    if not _ID_RE.match(judgement_id):
-        raise JudgementNotFoundError(f"{judgement_id!r} is not a judgement id")
-    for entry in read_entries(judgement_root(store_root)):
-        if entry.record_id == judgement_id:
-            return _record_from_entry(entry)
-    raise JudgementNotFoundError(f"no judgement {judgement_id} in {judgement_root(store_root)}")
-
-
-def verify_judgement_chain(store_root: Path | str) -> ChainVerdict:
-    """Hash-chain check of the judgement chain (the same check as the parity ledger)."""
-    return verify_chain(judgement_root(store_root))
+def judgement_root(store_root: Path | str) -> Path:
+    """The judgement chain's root: ``<store>/judgements``. Its ledger is ``<root>/ledger``."""
+    return Path(store_root) / JUDGEMENT_DIRNAME
 
 
 @contextmanager
@@ -554,14 +700,87 @@ def _judgement_lock(root: Path) -> Iterator[None]:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
+def _record_from_entry(entry: ParityLedgerEntry) -> JudgementRecord:
+    """Read one stored entry: its kind, its entry hash and its structure. No content rule runs here."""
+    if entry.kind != KIND_JUDGEMENT:
+        raise JudgementInvalidError(f"judgement chain entry {entry.entry_id} has kind {entry.kind!r}")
+    if entry_hash_of(asdict(entry)) != entry.entry_hash:
+        raise JudgementInvalidError(f"judgement entry {entry.entry_id} does not match its entry hash")
+    try:
+        body = json.loads(entry.payload)
+    except ValueError as exc:
+        raise JudgementInvalidError(f"judgement entry {entry.entry_id} payload is not JSON") from exc
+    if not isinstance(body, Mapping):
+        raise JudgementInvalidError(f"judgement entry {entry.entry_id} payload is not an object")
+    rec = _structure(body)
+    if rec.id != entry.record_id:
+        raise JudgementInvalidError(f"judgement entry {entry.entry_id} holds id {rec.id}, not {entry.record_id}")
+    return rec
+
+
+def read_judgements(store_root: Path | str) -> list[JudgementRecord]:
+    """Every judgement in the chain, in append order. Checks structure and entry hashes only."""
+    return [_record_from_entry(e) for e in read_entries(judgement_root(store_root))]
+
+
+def load_judgement(store_root: Path | str, judgement_id: str) -> JudgementRecord:
+    """Return the judgement *judgement_id* from the store's judgement chain (structure and entry hash checked)."""
+    if not _ID_RE.match(judgement_id):
+        raise JudgementNotFoundError(f"{judgement_id!r} is not a judgement id")
+    for entry in read_entries(judgement_root(store_root)):
+        if entry.record_id == judgement_id:
+            return _record_from_entry(entry)
+    raise JudgementNotFoundError(f"no judgement {judgement_id} in {judgement_root(store_root)}")
+
+
+def verify_judgement_chain(store_root: Path | str) -> ChainVerdict:
+    """Hash-chain check of the judgement chain (the same check as the parity ledger)."""
+    return verify_chain(judgement_root(store_root))
+
+
+def superseded_by(store_root: Path | str, judgement_id: str) -> str | None:
+    """The id of the judgement that supersedes *judgement_id*, or ``None``."""
+    for rec in read_judgements(store_root):
+        if rec.supersedes == judgement_id:
+            return rec.id
+    return None
+
+
+def validate_recorded_judgement(
+    store_root: Path | str,
+    judgement_id: str,
+    step: str,
+    *,
+    not_actor: JudgementActor | Mapping[str, Any],
+    allow_superseded: bool = False,
+) -> JudgementRecord:
+    """Load a recorded judgement and check it for *step* by an actor other than *not_actor*.
+
+    Verifies the whole judgement chain first and refuses a broken one. Refuses a judgement that a later
+    record supersedes unless *allow_superseded* is true (for reading history). This is the entry point
+    other packages and the amend consumer should use; :func:`validate_judgement_for_step` is the pure check.
+    """
+    verdict = verify_judgement_chain(store_root)
+    if not verdict.ok:
+        raise JudgementInvalidError(f"judgement chain is broken at {verdict.first_broken}: {verdict.reason}")
+    rec = load_judgement(store_root, judgement_id)
+    newer = superseded_by(store_root, judgement_id)
+    if newer is not None and not allow_superseded:
+        raise JudgementInvalidError(
+            f"judgement {judgement_id} is superseded by {newer}; pass allow_superseded=True to read history"
+        )
+    return validate_judgement_for_step(rec, step, not_actor=not_actor)
+
+
 MirrorFn = Callable[[Mapping[str, Any]], None]
 _log = get_logger("parity.judgement")
 
 
-def mirror_fields(rec: JudgementRecord, record_sha256: str) -> dict[str, Any]:
-    """What the telemetry mirror carries: ids, actor kind, model, session and the record digest.
+def mirror_fields(rec: JudgementRecord, entry_hash: str) -> dict[str, Any]:
+    """What the telemetry mirror carries: ids, actor kind, model, session and the entry hash.
 
-    Free text (rationale, choice, wrong_if, alternatives) is never mirrored.
+    Every value here already passed the content checks (the scan covers all string leaves). Free text
+    (rationale, choice, wrong_if, alternatives) is never mirrored.
     """
     actor = rec.actor
     return {
@@ -570,7 +789,7 @@ def mirror_fields(rec: JudgementRecord, record_sha256: str) -> dict[str, Any]:
         "actor_kind": actor.kind,
         "model": actor.model,
         "session_id": actor.session_id,
-        "record_sha256": record_sha256,
+        "record_sha256": entry_hash,
     }
 
 
@@ -581,6 +800,24 @@ def telemetry_mirror(fields: Mapping[str, Any]) -> None:
     event("judgement.recorded", **fields)
 
 
+def _check_append(rec: JudgementRecord, existing: list[JudgementRecord]) -> None:
+    if any(r.id == rec.id for r in existing):
+        raise JudgementConflictError(f"judgement {rec.id} is already recorded; judgements are append-only")
+    if not rec.supersedes:
+        return
+    target = next((r for r in existing if r.id == rec.supersedes), None)
+    if target is None:
+        raise JudgementInvalidError(f"supersedes names {rec.supersedes}, which is not recorded")
+    if (target.step, target.subject) != (rec.step, rec.subject):
+        raise JudgementInvalidError(
+            f"supersedes must name a record with the same step and subject; {rec.supersedes} has "
+            f"step {target.step} and subject {target.subject!r}"
+        )
+    prior = next((r.id for r in existing if r.supersedes == rec.supersedes), None)
+    if prior is not None:
+        raise JudgementConflictError(f"{rec.supersedes} is already superseded by {prior}; one record cannot be superseded twice")
+
+
 def append_judgement(
     store_root: Path | str,
     record: JudgementRecord | Mapping[str, Any],
@@ -589,39 +826,47 @@ def append_judgement(
 ) -> JudgementRecord:
     """Durably record a judgement in the store's judgement chain and return it.
 
-    The record is validated first. Its id must be new (judgements are append-only), and a
-    ``supersedes`` id must already be recorded. The append goes through the WP02 API
-    (:func:`bathos.parity.ledger.append_entry`); a failure there raises :class:`JudgementAppendError`
-    and nothing is mirrored.
+    The record passes every content rule first (:func:`parse_judgement`). Under the chain lock the
+    chain is verified (a broken chain is refused, nothing is written), the id must be new, a
+    ``supersedes`` id must name a recorded judgement with the same step and subject, and no record may
+    be superseded twice. The append goes through the WP02 API (:func:`bathos.parity.ledger.append_entry`)
+    with ``declaration_sha256`` set to ``""``: the entry's ``entry_hash`` is the integrity field here.
 
-    The durable append comes first and is the record. *mirror* (telemetry by default; ``None``
-    disables it) runs only after a successful append. A mirror that raises is logged and never
-    fails the call, and never stands in for the ledger.
+    Any failure to read the chain, take the lock or append (ledger, OS, value or Arrow errors) raises
+    :class:`JudgementAppendError`; a judgement error (conflict, invalid record) raises as itself. The
+    durable append is the record. *mirror* (telemetry by default; ``None`` disables it) runs only after
+    a successful append, and a mirror that raises is logged without failing the call.
     """
     rec = record if isinstance(record, JudgementRecord) else parse_judgement(record)
     root = judgement_root(store_root)
-    payload = canonical_json(rec.to_dict())
-    digest = _payload_sha256(payload)
-    with _judgement_lock(root):
-        existing = read_entries(root)
-        if any(e.record_id == rec.id for e in existing):
-            raise JudgementConflictError(f"judgement {rec.id} is already recorded; judgements are append-only")
-        if rec.supersedes and not any(e.record_id == rec.supersedes for e in existing):
-            raise JudgementInvalidError(f"supersedes names {rec.supersedes}, which is not recorded")
-        try:
-            append_entry(
+    try:
+        with _judgement_lock(root):
+            verdict = verify_chain(root)
+            if not verdict.ok:
+                raise JudgementAppendError(
+                    f"refusing to append to a broken judgement chain at {verdict.first_broken}: {verdict.reason}"
+                )
+            try:
+                existing = read_judgements(store_root)
+            except (JudgementError, ParityLedgerError, OSError, ValueError, pa.ArrowException) as exc:
+                raise JudgementAppendError(f"cannot read the judgement chain: {exc}") from exc
+            _check_append(rec, existing)
+            entry = append_entry(
                 root,
                 kind=KIND_JUDGEMENT,
                 record_id=rec.id,
-                declaration_sha256=digest,
+                declaration_sha256="",
                 pair_key="",
                 payload=rec.to_dict(),
+                supersedes="",
             )
-        except (ParityLedgerError, OSError) as exc:
-            raise JudgementAppendError(f"durable append of judgement {rec.id} failed: {exc}") from exc
+    except JudgementError:
+        raise
+    except (ParityLedgerError, OSError, ValueError, pa.ArrowException) as exc:
+        raise JudgementAppendError(f"durable append of judgement {rec.id} failed: {exc}") from exc
     if mirror is not None:
         try:
-            mirror(mirror_fields(rec, digest))
+            mirror(mirror_fields(rec, entry.entry_hash))
         except Exception:  # noqa: BLE001 - a mirror failure must never fail a durable record
             _log.warning("judgement %s is recorded; the telemetry mirror failed", rec.id, exc_info=True)
     return rec
