@@ -1,159 +1,137 @@
-"""Run-start declaration anchoring (WP19, spec 261123 §7.3 and §3.17).
+"""Declaration lookup for parity-bound runs, and drift (WP19, spec 261123 §7.3 and §3.17).
 
-When a sidecar names a parity record (`[parity] record`), the run records WHICH declaration
-version was in force at launch (its ledger entry's `declaration_sha256`, the same content hash
-`bth parity declare` wrote for the blob) and whether the sidecar was committed. A later declare
-cannot change the recorded version, because the lookup is bounded by the ledger high-water mark
-taken at launch.
+A sidecar that names a parity record (`[parity] record`, `[parity] declaration`) is anchored by
+the sha256 of its declaration file's raw bytes. That pair `(record_id, sha)` must be in the ledger
+at or below the high-water mark taken at launch. Matching by sha, not by "newest entry", means a
+run names the version whose bytes it was launched with, even after later declares or a revert.
 
 Contract:
 
-- Read only. Never writes the parity store or the ledger, and never takes the ledger lock, so a
-  concurrent declare cannot stall a run.
-- Never raises. Any failure becomes the recorded status `uncommitted`, and the run proceeds.
-- Ordinary runs (no `[parity] record`) never call this module; their columns stay null.
+- Read only. Never writes the parity store or the ledger, and never takes the ledger lock.
+- Never raises. Each failure maps to a reason code (see ``prereg_status``).
+- The store is resolved from one input, ``start_dir``, which callers pass the same way for the run
+  anchor and for drift.
 """
 
 from __future__ import annotations
 
 import hashlib
 import logging
-import subprocess
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from bathos.parity.ledger import ParityLedgerEntry, high_water_mark, latest_per_record, read_entries
+from bathos.parity.ledger import (
+    ParityLedgerEntry,
+    ParityLedgerError,
+    find_declaration_entry,
+    has_record_entry,
+    high_water_mark,
+)
 from bathos.parity.store import resolve_parity_store
+from bathos.prereg_status import (
+    REASON_ANCHOR_FAILED,
+    REASON_DECLARATION_LEDGERED,
+    REASON_DECLARATION_MISSING,
+    REASON_DECLARATION_NOT_LEDGERED,
+    REASON_DECLARATION_RECORD_MISMATCH,
+    REASON_DECLARATION_UNREADABLE,
+    REASON_LEDGER_UNREADABLE,
+    REASON_NO_LEDGER_ENTRY,
+    REASON_NO_PARITY_STORE,
+)
 
 logger = logging.getLogger(__name__)
 
-#: The sidecar matches HEAD and the record has a ledger entry (§7.3). The only status that can
-#: back a confirmatory cell.
-PREREG_COMMITTED = "committed"
-#: Sidecar modified, untracked or staged-but-unlike-HEAD, or no ledger entry for the record (§7.3).
-PREREG_UNCOMMITTED = "uncommitted"
-#: No git repository and no verified manifest (§7.3). The manifest half waits on WP12b.
-PREREG_UNVERIFIABLE = "unverifiable"
-
-_GIT_TIMEOUT_S = 10.0
-
-
-@dataclass(frozen=True)
-class RunAnchor:
-    """What the run row records at launch. ``declaration_blob_sha256`` is None when no version
-    of the record was in force (no ledger entry, or no store)."""
-
-    prereg_status: str
-    declaration_blob_sha256: str | None
-    reason: str
-
-
-def _version_in_force(store_root: Path, record_id: str) -> ParityLedgerEntry | None:
-    """The newest ledger entry for ``record_id`` at the high-water mark read now.
-
-    Bounding the read by the mark taken here means a declare that lands afterwards is not
-    visible to this run, which is the point of anchoring.
-    """
-    mark = high_water_mark(store_root)
-    if mark is None:
-        return None
-    return latest_per_record(read_entries(store_root, up_to=mark)).get(record_id)
-
-
-def _git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[bytes] | None:
-    try:
-        return subprocess.run(
-            ["git", *args],
-            cwd=str(cwd),
-            capture_output=True,
-            timeout=_GIT_TIMEOUT_S,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-
-
-def _sidecar_git_state(sidecar_path: Path) -> str:
-    """``no_repo``, ``untracked`` (no blob at HEAD), ``modified`` (differs from HEAD) or ``clean``."""
-    path = sidecar_path.resolve()
-    top = _git(["rev-parse", "--show-toplevel"], path.parent)
-    if top is None or top.returncode != 0:
-        return "no_repo"
-    root = Path(top.stdout.decode("utf-8").strip())
-    rel = path.relative_to(root).as_posix()
-    head = _git(["show", f"HEAD:{rel}"], root)
-    if head is None or head.returncode != 0:
-        return "untracked"
-    if head.stdout != path.read_bytes():
-        return "modified"
-    return "clean"
-
-
-def anchor_run(
-    record_id: str,
-    sidecar_path: Path,
-    *,
-    parity_store: str | Path | None = None,
-) -> RunAnchor:
-    """Anchor one run of ``sidecar_path`` to the declaration version of ``record_id`` in force now."""
-    try:
-        return _anchor(record_id, sidecar_path, parity_store=parity_store)
-    except Exception as exc:  # anchoring must never fail or hang the run; the failure is recorded
-        logger.warning("parity anchoring failed for %s: %s", record_id, exc)
-        return RunAnchor(PREREG_UNCOMMITTED, None, f"anchoring failed: {type(exc).__name__}")
-
-
-def _anchor(
-    record_id: str,
-    sidecar_path: Path,
-    *,
-    parity_store: str | Path | None,
-) -> RunAnchor:
-    resolution = resolve_parity_store(explicit=parity_store, start_dir=sidecar_path.parent)
-    if resolution.path is None:
-        return RunAnchor(PREREG_UNCOMMITTED, None, f"no parity store ({resolution.source})")
-    entry = _version_in_force(resolution.path, record_id)
-    if entry is None:
-        return RunAnchor(PREREG_UNCOMMITTED, None, "no ledger entry for this record")
-    sha = entry.declaration_sha256
-    state = _sidecar_git_state(sidecar_path)
-    if state == "no_repo":
-        return RunAnchor(PREREG_UNVERIFIABLE, sha, "no git repository and no verified manifest")
-    if state == "clean":
-        return RunAnchor(PREREG_COMMITTED, sha, "sidecar matches HEAD")
-    return RunAnchor(PREREG_UNCOMMITTED, sha, f"sidecar is {state}")
-
-
-#: The working declaration file hashes to the version in force (§7.3).
+#: Drift verdicts (`declaration_drift`).
 DRIFT_MATCHES = "matches"
-#: The working declaration file differs from the blob the ledger holds for the version in force
-#: (an edit after declare, before or after a run).
+#: The record has ledger entries, but this file's bytes are not one of them (an edit, unrecorded).
 DRIFT_DRIFTED = "drifted"
 DRIFT_NO_LEDGER_ENTRY = "no_ledger_entry"
 DRIFT_NO_STORE = "no_store"
+#: Missing, unparseable, for another record, or the ledger could not be read.
 DRIFT_UNREADABLE = "unreadable"
+
+
+@dataclass(frozen=True)
+class DeclarationLookup:
+    """Outcome of looking up a declaration file. ``entry`` is set only on a ledgered match.
+    ``sha`` and ``mark`` are kept whenever they are known, even on a failure."""
+
+    reason: str
+    sha: str | None
+    entry: ParityLedgerEntry | None
+    mark: str | None
+
+
+def anchor_declaration(
+    record_id: str,
+    declaration_path: Path,
+    *,
+    start_dir: Path,
+    parity_store: str | Path | None = None,
+) -> DeclarationLookup:
+    """Look up the declaration file's bytes among the record's ledger entries. Never raises."""
+    sha: str | None = None
+    mark: str | None = None
+    try:
+        if not declaration_path.is_file():
+            return DeclarationLookup(REASON_DECLARATION_MISSING, None, None, None)
+        raw = declaration_path.read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        try:
+            file_record = tomllib.loads(raw.decode("utf-8"))["parity"]["record_id"]
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError, KeyError, TypeError):
+            return DeclarationLookup(REASON_DECLARATION_UNREADABLE, sha, None, None)
+        if file_record != record_id:
+            return DeclarationLookup(REASON_DECLARATION_RECORD_MISMATCH, sha, None, None)
+        try:
+            resolution = resolve_parity_store(explicit=parity_store, start_dir=start_dir)
+        except Exception as exc:  # a malformed store config is a recorded status, not a crash
+            logger.warning("parity store resolution failed: %s", exc)
+            return DeclarationLookup(REASON_NO_PARITY_STORE, sha, None, None)
+        if resolution.path is None:
+            return DeclarationLookup(REASON_NO_PARITY_STORE, sha, None, None)
+        root = resolution.path
+        mark = high_water_mark(root)
+        if mark is None:
+            return DeclarationLookup(REASON_NO_LEDGER_ENTRY, sha, None, None)
+        entry = find_declaration_entry(root, record_id, sha, up_to=mark)
+        if entry is not None:
+            return DeclarationLookup(REASON_DECLARATION_LEDGERED, sha, entry, mark)
+        if has_record_entry(root, record_id, up_to=mark):
+            return DeclarationLookup(REASON_DECLARATION_NOT_LEDGERED, sha, None, mark)
+        return DeclarationLookup(REASON_NO_LEDGER_ENTRY, sha, None, mark)
+    except ParityLedgerError as exc:
+        logger.warning("parity ledger unreadable for %s: %s", record_id, exc)
+        return DeclarationLookup(REASON_LEDGER_UNREADABLE, sha, None, mark)
+    except Exception as exc:
+        logger.warning("declaration lookup failed for %s: %s", record_id, exc)
+        return DeclarationLookup(REASON_ANCHOR_FAILED, sha, None, mark)
 
 
 def declaration_drift(
     record_id: str,
     declaration_path: Path,
     *,
+    start_dir: Path,
     parity_store: str | Path | None = None,
 ) -> str:
-    """Compare the working declaration with the ledgered version in force (§7.3: drift is compared
-    against the committed blob). Read-only; never raises.
+    """Drift verdict for the working declaration, from the same lookup the run anchor uses.
 
-    The hash is the raw-bytes sha256 that ``declare`` stores, so an edit of any byte is drift.
+    ``matches`` when the file's bytes are a ledgered version of the record (any version, not only
+    the newest: a revert is not drift). ``drifted`` when the record is ledgered but these bytes are
+    not. Read only; never raises.
     """
-    try:
-        resolution = resolve_parity_store(explicit=parity_store, start_dir=declaration_path.parent)
-        if resolution.path is None:
-            return DRIFT_NO_STORE
-        entry = _version_in_force(resolution.path, record_id)
-        if entry is None:
-            return DRIFT_NO_LEDGER_ENTRY
-        digest = hashlib.sha256(declaration_path.read_bytes()).hexdigest()
-        return DRIFT_MATCHES if digest == entry.declaration_sha256 else DRIFT_DRIFTED
-    except Exception as exc:
-        logger.warning("declaration drift check failed for %s: %s", record_id, exc)
-        return DRIFT_UNREADABLE
+    lookup = anchor_declaration(
+        record_id, declaration_path, start_dir=start_dir, parity_store=parity_store
+    )
+    if lookup.reason == REASON_DECLARATION_LEDGERED:
+        return DRIFT_MATCHES
+    if lookup.reason == REASON_DECLARATION_NOT_LEDGERED:
+        return DRIFT_DRIFTED
+    if lookup.reason == REASON_NO_LEDGER_ENTRY:
+        return DRIFT_NO_LEDGER_ENTRY
+    if lookup.reason == REASON_NO_PARITY_STORE:
+        return DRIFT_NO_STORE
+    return DRIFT_UNREADABLE

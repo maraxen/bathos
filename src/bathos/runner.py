@@ -1845,23 +1845,23 @@ def _run_script_impl(
                 )
             validated_run_id = str(parsed_uuid)
 
-    # WP19 (spec 261123 §7.3): a run whose sidecar names a parity record is anchored to the
-    # declaration version in force now, and to whether the sidecar is committed. Any other run
-    # skips this and keeps both columns null. anchor_run never raises and never writes the store.
-    anchor_prereg_status: str | None = None
-    anchor_blob_sha256: str | None = None
-    if sidecar is not None and sidecar.parity_record and bundle is not None and bundle.path:
-        from bathos.parity.anchoring import anchor_run
+    # WP19 (spec 261123 §7.3): every run records its prereg status. --no-sidecar is `bypassed`;
+    # otherwise the sidecar is checked against HEAD, and a parity-bound sidecar is also anchored to
+    # its declaration version. The whole evaluation is bounded by [provenance] anchor_timeout_s
+    # and never fails the run. Reasons go to the event and, for parity-bound runs, to metadata.
+    from bathos.prereg_status import DEFAULT_ANCHOR_TIMEOUT_S, evaluate_prereg
 
-        anchor = anchor_run(sidecar.parity_record, bundle.path)
-        anchor_prereg_status = anchor.prereg_status
-        anchor_blob_sha256 = anchor.declaration_blob_sha256
-        event(
-            "run.prereg_anchor",
-            status=anchor.prereg_status,
-            reason=anchor.reason,
-            record_id=sidecar.parity_record,
-        )
+    prereg = evaluate_prereg(
+        no_sidecar=no_sidecar,
+        sidecar_path=bundle.path if sidecar is not None and bundle is not None else None,
+        sidecar_sha256=bundle.sha256 if sidecar is not None and bundle is not None else None,
+        parity_record=sidecar.parity_record if sidecar is not None else "",
+        parity_declaration=sidecar.parity_declaration if sidecar is not None else "",
+        budget_s=sidecar.anchor_timeout_s if sidecar is not None else DEFAULT_ANCHOR_TIMEOUT_S,
+    )
+    event("run.prereg_status", status=prereg.status, reason=prereg.reason)
+    if sidecar is not None and sidecar.parity_record:
+        initial_meta["prereg_anchor"] = prereg.as_metadata()
 
     run = Run(
         id=validated_run_id if validated_run_id is not None else str(uuid.uuid4()),
@@ -1923,9 +1923,10 @@ def _run_script_impl(
         env_blob_sha256=env_capture.blob_sha256 if env_capture else None,
         env_completeness=env_completeness_value,
         env_blob_inline=env_capture.inline_json if env_capture else None,
-        # v21 (WP19): prereg status and the declaration version in force at launch.
-        prereg_status=anchor_prereg_status,
-        declaration_blob_sha256=anchor_blob_sha256,
+        # v21 (WP19): prereg status for every run; the declaration blob sha only for a parity-bound
+        # sidecar whose declaration is ledgered.
+        prereg_status=prereg.status,
+        declaration_blob_sha256=prereg.declaration_blob_sha256,
     )
     run_uuid_var.set(run.id)
     # Spec 261104 T7 (owner 261110): a sidecar's `[charter] purpose` becomes an at-work shadow label. Inert unless a
@@ -2610,6 +2611,9 @@ def _run_script_impl(
         metadata = _with_metadata_key(metadata, "holdout_verified", False)
     if sanity_check_record is not None:
         metadata = _with_metadata_key(metadata, "sanity_check", sanity_check_record)
+    if sidecar is not None and sidecar.parity_record:
+        # WP19: the script's result JSON replaces the Run's metadata; merge the anchor back in.
+        metadata = _with_metadata_key(metadata, "prereg_anchor", prereg.as_metadata())
 
     explicit_run_label = _resolve_explicit_run_label(tags)
     parsed_result_dict = _parse_result_dict(metadata)

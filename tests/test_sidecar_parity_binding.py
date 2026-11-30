@@ -22,7 +22,9 @@ _BASE_SIDECAR = textwrap.dedent(
     """
 )
 
-_GOOD_PARITY = '\n[parity]\nrecord = "aminx-ligandmpnn-score-v1"\ndeclaration = "decl/aminx.parity.bth.toml"\n'
+_GOOD_PARITY = (
+    '\n[parity]\nrecord = "aminx-ligandmpnn-score-v1"\ndeclaration = "decl/aminx.parity.bth.toml"\n'
+)
 
 
 def _write_sidecar(tmp_path: Path, extra: str = "") -> Path:
@@ -73,7 +75,9 @@ def test_unknown_parity_key_error_names_the_allowed_keys(tmp_path: Path) -> None
 
 
 def test_anchor_budget_defaults_to_ten_seconds(tmp_path: Path) -> None:
-    assert parse_sidecar(_write_sidecar(tmp_path)).anchor_timeout_s == DEFAULT_ANCHOR_TIMEOUT_S == 10.0
+    assert (
+        parse_sidecar(_write_sidecar(tmp_path)).anchor_timeout_s == DEFAULT_ANCHOR_TIMEOUT_S == 10.0
+    )
 
 
 def test_anchor_budget_is_read_from_provenance(tmp_path: Path) -> None:

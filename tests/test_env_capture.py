@@ -314,7 +314,9 @@ def test_run_row_records_the_env_blob_and_never_the_token_value(tmp_path: Path, 
     blob = json.loads(run.env_blob_inline)
     assert hashlib.sha256(run.env_blob_inline.encode("ascii")).hexdigest() == run.env_blob_sha256
     assert blob["env_completeness"] == run.env_completeness
-    assert run.input_digests is None and run.prereg_status is None
+    # WP19 ruling (spec §7.3): prereg_status is recorded for every run. A --no-sidecar run is
+    # `bypassed`; its declaration blob sha stays null (no [parity] record).
+    assert run.input_digests is None and run.prereg_status == "bypassed"
     assert run.declaration_blob_sha256 is None
     # The value appears in no file of the catalog, only the env NAME does.
     for path in catalog.rglob("*"):
