@@ -2984,7 +2984,8 @@ def parity_grade_cmd(
 
     if verify and json_out:
         # The stored result, not the replayed one: the replay carries the verifier's numpy and store.
-        stored = json.loads(Path(res.result_path).read_text(encoding="utf-8"))
+        # Print the object parsed from the bytes that were verified; the file is not read again.
+        stored = res.stored_result
         verify_payload = {
             "verified": True,
             "result_verified": True,

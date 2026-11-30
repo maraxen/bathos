@@ -1198,6 +1198,24 @@ def validate_declaration(data: Mapping[str, Any]) -> list[ValidationIssue]:
 _FULL_GIT_SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 
 
+#: The environment fields of a result and of a report (spec §3.11 and §9.3.3, revision 11): where the
+#: grader ran (the parity store's path and layer) and which library did the comparing (numpy). Grade verify
+#: and report verify both take these from this one definition. Every other field is content.
+ENVIRONMENT_STORE_KEYS: tuple[str, ...] = ("path", "layer")
+ENVIRONMENT_BACKEND_KEYS: tuple[str, ...] = ("numpy_version",)
+
+
+def split_store_environment(store: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Split a ``parity_store`` object into ``(environment fields, content fields)``.
+
+    Environment is the keys in ``ENVIRONMENT_STORE_KEYS``; every other key is content and is returned in the
+    second mapping, so a caller that compares content fails on an extra key.
+    """
+    env = {key: store[key] for key in ENVIRONMENT_STORE_KEYS if key in store}
+    content = {key: value for key, value in store.items() if key not in ENVIRONMENT_STORE_KEYS}
+    return env, content
+
+
 #: Keys an ``evidence_runs[]`` entry must carry to be counted (revision 11). An entry without them was
 #: written by a grader that predates them; the spec gives no migration rule, so it is refused, not guessed.
 EVIDENCE_RUN_COUNT_KEYS = ("git_hash", "git_provenance_source", "cited_by_counted_cell")
@@ -1327,7 +1345,14 @@ def validate_result_structure(result: Mapping[str, Any]) -> list[ValidationIssue
             if not isinstance(er, Mapping):
                 issues.append(ValidationIssue(f"result.evidence_runs[{idx}]", "RESULT_TYPE", "must be an object"))
                 continue
-            for k in ("run_id", "outcome", "validity_state", "env_blob_sha256", "declaration_blob_sha256"):
+            for k in (
+                "run_id",
+                "outcome",
+                "validity_state",
+                "env_blob_sha256",
+                "declaration_blob_sha256",
+                *EVIDENCE_RUN_COUNT_KEYS,
+            ):
                 if k not in er:
                     issues.append(
                         ValidationIssue(f"result.evidence_runs[{idx}].{k}", "RESULT_MISSING_FIELD", f"missing {k}")
@@ -1416,6 +1441,7 @@ def validate_result_structure(result: Mapping[str, Any]) -> list[ValidationIssue
             "registry_knobs_non_excluded",
             "registry_knobs_covered",
             "unplanned_knobs",
+            "dirty_runs",
         ):
             if ck not in counts:
                 issues.append(ValidationIssue(f"result.cell_counts.{ck}", "RESULT_MISSING_FIELD", f"missing {ck}"))
