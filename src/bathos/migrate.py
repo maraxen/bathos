@@ -10,7 +10,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from bathos.catalog import iter_run_fragments
-from bathos.schema import COOL_SCHEMA, CURRENT_SCHEMA_VERSION
+from bathos.schema import (
+    COOL_SCHEMA,
+    CURRENT_SCHEMA_VERSION,
+    UTC_TIMESTAMP_TYPE,
+    normalize_timestamp_column,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -84,11 +89,17 @@ def migrate_catalog(
             continue
         existing = set(tbl.schema.names)
         missing = current_names - existing
-        if not missing:
+        ts_needs_norm = (
+            "timestamp" in existing
+            and tbl.schema.field("timestamp").type != UTC_TIMESTAMP_TYPE
+        )
+        if not missing and not ts_needs_norm:
             continue
         migrated += 1
         if dry_run:
             continue
+        if ts_needs_norm:
+            tbl = normalize_timestamp_column(tbl, "timestamp")
         for col_field in COOL_SCHEMA:
             if col_field.name not in existing:
                 tbl = tbl.append_column(

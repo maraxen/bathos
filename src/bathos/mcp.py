@@ -1936,9 +1936,9 @@ def attestation_validate_tool(
     try:
         attestation = parse_attestation(attestation_path)
     except FileNotFoundError as e:
-        return {"ok": False, "error": str(e), "error_code": "file_not_found"}
+        return {"ok": False, "error": str(e) or type(e).__name__, "error_code": "file_not_found"}
     except ValueError as e:
-        return {"ok": False, "error": str(e), "error_code": "parse_error"}
+        return {"ok": False, "error": str(e) or type(e).__name__, "error_code": "parse_error"}
 
     result = validate_attestation(attestation)
     if result.ok:
@@ -3556,6 +3556,8 @@ def campaign_create_tool(
                     f"{len(existing)} open campaign(s) named {name!r} already exist: {ids}"
                 )
             return result
+        except CampaignError as e:
+            return {"error": str(e) or type(e).__name__}
         finally:
             db.close()
 
@@ -3718,7 +3720,7 @@ def campaign_conclude_tool(
             )
             return {"error": str(e), "error_code": err_code}
         except CampaignError as e:
-            return {"error": str(e)}
+            return {"error": str(e) or type(e).__name__}
         finally:
             db.close()
 
@@ -3766,8 +3768,9 @@ def campaign_attest_parity_tool(
 
         ws = resolve_workspace().fs_root
 
-    from bathos.campaigns import connect_catalog_db
+    from bathos.campaigns import CampaignError, connect_catalog_db
     from bathos.claim import attest_parity
+    from bathos.errors import BathosError
     from bathos.runlog.emit import unit_of_work
 
     # After cut-over this is the index, not the frozen `bathos.db`; attest_parity
@@ -3783,8 +3786,8 @@ def campaign_attest_parity_tool(
                 "parity_run_id": parity_run_id,
                 "message": f"Attested parity run {parity_run_id} on campaign {campaign_id}",
             }
-        except (ValueError, RuntimeError, FileNotFoundError) as e:
-            return {"error": str(e)}
+        except (ValueError, RuntimeError, FileNotFoundError, CampaignError, BathosError) as e:
+            return {"error": str(e) or type(e).__name__}
         finally:
             db.close()
 
@@ -5478,10 +5481,9 @@ def claim_scaffold_tool(
 
         ws = resolve_workspace().fs_root
 
+    db = connect_read(cat_dir)
     try:
-        db = connect_read(cat_dir)
         claim_path = scaffold_claim(campaign_id, db, ws)
-        db.close()
         return {
             "ok": True,
             "path": str(claim_path),
@@ -5489,7 +5491,9 @@ def claim_scaffold_tool(
             "message": f"Claim template created at {claim_path}",
         }
     except Exception as e:
-        return {"ok": False, "error": str(e), "error_code": "scaffold_failed"}
+        return {"ok": False, "error": str(e) or type(e).__name__, "error_code": "scaffold_failed"}
+    finally:
+        db.close()
 
 
 @cisternal.tool(registry="bathos-cli", name="claim_validate", cli_group="claim", cli_name="validate")
@@ -5510,9 +5514,9 @@ def claim_validate_tool(
     try:
         claim = parse_claim(claim_path)
     except FileNotFoundError as e:
-        return {"ok": False, "error": str(e), "error_code": "file_not_found"}
+        return {"ok": False, "error": str(e) or type(e).__name__, "error_code": "file_not_found"}
     except ValueError as e:
-        return {"ok": False, "error": str(e), "error_code": "parse_error"}
+        return {"ok": False, "error": str(e) or type(e).__name__, "error_code": "parse_error"}
 
     # Optionally query catalog for regime coverage (Phase 2)
     db = None
@@ -5542,9 +5546,11 @@ def claim_validate_tool(
             "warnings": result.warnings,
             "infos": result.infos,
         }
+    errors = [e.message for e in result.errors]
     return {
         "ok": False,
-        "errors": [e.message for e in result.errors],
+        "errors": errors,
+        "error": "; ".join(errors) if errors else "Claim validation failed",
         "warnings": result.warnings,
         "infos": result.infos,
         "error_code": "validation_failed",
@@ -5581,7 +5587,12 @@ async def claim_validate(
 
     Returns {'ok': True} on success or {'ok': False, 'errors': [...]} on failure.
     """
-    return claim_validate_tool(path, catalog_dir=catalog_dir)
+    result = claim_validate_tool(path, catalog_dir=catalog_dir)
+    # Only strip the CLI-injected "error" when validation errors are already in "errors"
+    # (mirrors mcp_lint_tool/mcp_verify_tool); preserve file-not-found / parse errors.
+    if result.get("error_code") == "validation_failed":
+        result.pop("error", None)
+    return result
 
 
 def _missing_catalog_message(db_path: Path, cat_dir: Path) -> str:
@@ -5660,14 +5671,14 @@ def _claim_register_sync(
         except CampaignError as e:
             return {
                 "ok": False,
-                "error": str(e),
+                "error": str(e) or type(e).__name__,
                 "error_code": BathosErrorCode.CAMPAIGN_ERROR.value,
             }
         except BathosError as e:
             raw_code = getattr(e, "code", None)
             return {
                 "ok": False,
-                "error": str(e),
+                "error": str(e) or type(e).__name__,
                 "error_code": (
                     str(raw_code.value)
                     if isinstance(raw_code, Enum)
@@ -5675,7 +5686,24 @@ def _claim_register_sync(
                 ),
             }
         except (RuntimeError, FileNotFoundError) as e:
-            return {"ok": False, "error": str(e), "error_code": "register_failed"}
+            return {
+                "ok": False,
+                "error": str(e) or type(e).__name__,
+                "error_code": "register_failed",
+            }
+        except Exception as e:  # noqa: BLE001 — surface Arrow/catalog/validation failures cleanly
+            import pyarrow as pa
+
+            err_code = (
+                BathosErrorCode.CATALOG_ERROR.value
+                if isinstance(e, pa.ArrowException)
+                else "register_failed"
+            )
+            return {
+                "ok": False,
+                "error": f"{type(e).__name__}: {e}",
+                "error_code": err_code,
+            }
         finally:
             db.close()
 

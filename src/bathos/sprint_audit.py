@@ -213,8 +213,9 @@ def _load_submitted_job_ids_from_index(conn: Any, project_slug: str) -> set[str]
 
 def _load_submitted_job_ids_from_parquet(catalog_dir: Path, project_slug: str) -> set[str]:
     """Legacy fallback: read submit-provenance Parquet fragments from `submits/<slug>/`."""
-    import pyarrow as pa
     import pyarrow.parquet as pq_lib
+
+    from bathos.schema import concat_tables_normalized
 
     provenance_dir = catalog_dir / "submits" / project_slug
     if not provenance_dir.exists():
@@ -232,7 +233,9 @@ def _load_submitted_job_ids_from_parquet(catalog_dir: Path, project_slug: str) -
     try:
         tables = [pq_lib.read_table(str(f)) for f in provenance_files]
         if tables:
-            combined = pa.concat_tables(tables, promote_options="permissive")
+            combined = concat_tables_normalized(
+                tables, timestamp_columns=("submitted_at",), promote_options="permissive"
+            )
             for col in ("myxcel_job_id", "slurm_job_id"):
                 if col in combined.column_names:
                     for jid in combined.column(col).to_pylist():

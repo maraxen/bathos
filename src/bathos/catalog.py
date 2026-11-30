@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import concurrent.futures
 import importlib.metadata
 import logging
 import time
@@ -12,7 +13,11 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from bathos.schema import Run
+from bathos.schema import (
+    Run,
+    concat_tables_normalized,
+    normalize_timestamp_column,
+)
 from bathos.telemetry import event
 
 logger = logging.getLogger(__name__)
@@ -93,12 +98,25 @@ def read_runs_report(catalog_dir: Path) -> tuple[list[Run], list[CorruptFragment
 
     tables: list[pa.Table] = []
     corrupt: list[CorruptFragment] = []
-    for f in parquet_files:
+
+    def _read_fragment(frag: Path) -> tuple[Path, pa.Table | None, str | None]:
         try:
-            tables.append(pq.read_table(f))
+            return frag, pq.read_table(frag), None
         except Exception as exc:
-            logger.warning("Skipping corrupt cool-tier fragment %s: %s", f, exc)
-            corrupt.append(CorruptFragment(path=f, error=str(exc)))
+            return frag, None, str(exc)
+
+    if len(parquet_files) > 32:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(_read_fragment, parquet_files))
+    else:
+        results = [_read_fragment(f) for f in parquet_files]
+
+    for f, tbl, err in results:
+        if tbl is not None:
+            tables.append(tbl)
+        else:
+            logger.warning("Skipping corrupt cool-tier fragment %s: %s", f, err)
+            corrupt.append(CorruptFragment(path=f, error=err or ""))
 
     if corrupt:
         event(
@@ -110,12 +128,40 @@ def read_runs_report(catalog_dir: Path) -> tuple[list[Run], list[CorruptFragment
     if not tables:
         return [], corrupt
 
-    combined = pa.concat_tables(tables, promote_options="permissive")
+    combined = concat_tables_normalized(
+        tables, timestamp_columns=("timestamp",), promote_options="permissive"
+    )
     order = getattr(pc, "sort_indices")(combined, sort_keys=[("timestamp", "descending")])
     combined = combined.take(order)
     pydict = combined.to_pydict()
     runs = [Run.from_arrow_row(pydict, i) for i in range(combined.num_rows)]
     return runs, corrupt
+
+
+def read_run_fragment(catalog_dir: Path, run_id: str) -> Run | None:
+    """Read a single run's cool-tier fragment by canonical filename without a full scan."""
+    runs_dir = catalog_dir / "runs"
+    if not runs_dir.is_dir():
+        return None
+    matches = [
+        p
+        for p in (
+            *runs_dir.glob(f"*/run_{run_id}.parquet"),
+            runs_dir / f"run_{run_id}.parquet",
+        )
+        if p.is_file() and not p.name.endswith(".tmp.parquet")
+    ]
+    if not matches:
+        return None
+    try:
+        tbl = pq.read_table(matches[0])
+    except (OSError, pa.ArrowException, ValueError) as exc:
+        logger.warning("Skipping corrupt cool-tier fragment %s: %s", matches[0], exc)
+        return None
+    if tbl.num_rows == 0:
+        return None
+    tbl = normalize_timestamp_column(tbl, "timestamp")
+    return Run.from_arrow_row(tbl.to_pydict(), 0)
 
 
 SUBMIT_SCHEMA = pa.schema(
@@ -292,7 +338,9 @@ def compact_submit_provenance(
             result.files_after += len(files)
             continue
 
-        combined = pa.concat_tables(tables, promote_options="permissive")
+        combined = concat_tables_normalized(
+            tables, timestamp_columns=("submitted_at",), promote_options="permissive"
+        )
         kept = combined
         pruned_here = 0
         if cutoff is not None and "submitted_at" in combined.column_names and combined.num_rows > 0:
