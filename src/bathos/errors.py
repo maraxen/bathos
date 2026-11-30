@@ -558,7 +558,7 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     # Parity WP02 ledger (spec 261123), same codes as the parity store and declare errors
     "ParityLedgerError": BathosErrorCode.CATALOG_ERROR,
     "ParityLedgerAppendError": BathosErrorCode.CATALOG_ERROR,
-    "ParityLedgerTamperedError": BathosErrorCode.INVALID_PARAM,
+    "ParityLedgerTamperedError": BathosErrorCode.CATALOG_ERROR,
     "PriorDeclarationBlobError": BathosErrorCode.CATALOG_ERROR,
     # Cross-host run bundles & remote import (spec 261125)
     "RunBundleInvalidError": BathosErrorCode.RUN_BUNDLE_INVALID,

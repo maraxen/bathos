@@ -2874,6 +2874,7 @@ def parity_declare_cmd(
 ) -> None:
     """Validate a declaration and store its content-addressed blob + HEAD commit."""
     from bathos.parity.declare import ParityDeclareError, declare_parity_record
+    from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.schema import ParityValidationError
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
 
@@ -2884,10 +2885,12 @@ def parity_declare_cmd(
         )
     except (
         ParityDeclareError,
+        ParityLedgerError,
         ParityValidationError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
         ValueError,
+        OSError,  # flock or os.link failing on the store's filesystem
     ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
 

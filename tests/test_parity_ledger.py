@@ -696,3 +696,32 @@ def test_concurrent_appends_collide_on_one_id_and_retry_without_forking(
     assert len({e.entry_id for e in entries}) == n
     assert verify_chain(store).ok
 
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(lambda: pl.ParityLedgerError("stray file in the ledger"), id="ledger-error"),
+        pytest.param(lambda: OSError(38, "flock not supported on this filesystem"), id="oserror"),
+    ],
+)
+def test_declare_cli_turns_ledger_and_os_failures_into_an_error_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: object
+) -> None:
+    from bathos.cli_cyclopts import app
+    from bathos.parity import declare as declare_mod
+    from bathos.parity.schema import render_declaration_scaffold
+
+    repo = tmp_path / "repo"
+    _git_repo(repo)
+    decl = repo / "demo.parity.bth.toml"
+    decl.write_text(render_declaration_scaffold("demo-record-v1"), encoding="utf-8")
+    monkeypatch.setenv("BTH_PARITY_STORE", str(tmp_path / "store"))
+
+    def _fail(*_args: object, **_kwargs: object) -> None:
+        raise failure()  # type: ignore[operator]
+
+    monkeypatch.setattr(declare_mod, "append_declaration_once", _fail)
+    with pytest.raises(SystemExit) as info:
+        app(["parity", "declare", str(decl), "--json"], exit_on_error=False)
+    assert info.value.code == 1  # the same error path as the other parity declare errors
+
