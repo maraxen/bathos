@@ -46,6 +46,17 @@ def normalize_timestamp_column(table: pa.Table, col_name: str = "timestamp") -> 
         return table.set_column(idx, target_field, pa.array([], type=UTC_TIMESTAMP_TYPE))
 
     col = table.column(idx)
+    if pa.types.is_dictionary(field_obj.type):
+        val_type = field_obj.type.value_type
+        decoded = pc.cast(col, val_type)
+        table = table.set_column(
+            idx, pa.field(col_name, val_type, nullable=field_obj.nullable), decoded
+        )
+        field_obj = table.schema.field(idx)
+        col = table.column(idx)
+        if field_obj.type == UTC_TIMESTAMP_TYPE:
+            return table
+
     if pa.types.is_null(field_obj.type):
         return table.set_column(
             idx,
@@ -58,11 +69,11 @@ def normalize_timestamp_column(table: pa.Table, col_name: str = "timestamp") -> 
             col_us = (
                 col
                 if field_obj.type.unit == "us"
-                else pc.cast(col, pa.timestamp("us"))
+                else pc.cast(col, pa.timestamp("us"), safe=False)
             )
             converted = getattr(pc, "assume_timezone")(col_us, "UTC")
         else:
-            converted = pc.cast(col, UTC_TIMESTAMP_TYPE)
+            converted = pc.cast(col, UTC_TIMESTAMP_TYPE, safe=False)
         return table.set_column(idx, target_field, converted)
 
     if pa.types.is_string(field_obj.type) or pa.types.is_large_string(field_obj.type):
@@ -85,13 +96,18 @@ def concat_tables_normalized(
 
     PyArrow's ``promote_options="permissive"`` does not coerce ``string`` <->
     ``timestamp[us, tz=UTC]``. Any column listed in *timestamp_columns* (plus any
-    column typed as ``pa.timestamp`` in at least one table) is normalized to
-    ``pa.timestamp("us", tz="UTC")`` before concatenation.
+    column typed as ``pa.timestamp`` in at least one table, including dictionary-encoded
+    timestamps) is normalized to ``pa.timestamp("us", tz="UTC")`` before concatenation.
     """
     ts_cols = set(timestamp_columns)
     for tbl in tables:
         for field_obj in tbl.schema:
-            if pa.types.is_timestamp(field_obj.type):
+            ftype = (
+                field_obj.type.value_type
+                if pa.types.is_dictionary(field_obj.type)
+                else field_obj.type
+            )
+            if pa.types.is_timestamp(ftype):
                 ts_cols.add(field_obj.name)
 
     normalized: list[pa.Table] = []

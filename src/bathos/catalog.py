@@ -153,7 +153,11 @@ def read_run_fragment(catalog_dir: Path, run_id: str) -> Run | None:
     ]
     if not matches:
         return None
-    tbl = pq.read_table(matches[0])
+    try:
+        tbl = pq.read_table(matches[0])
+    except (OSError, pa.ArrowException, ValueError) as exc:
+        logger.warning("Skipping corrupt cool-tier fragment %s: %s", matches[0], exc)
+        return None
     if tbl.num_rows == 0:
         return None
     tbl = normalize_timestamp_column(tbl, "timestamp")

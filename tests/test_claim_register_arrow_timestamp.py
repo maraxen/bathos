@@ -136,16 +136,62 @@ def test_normalize_timestamp_column_variants() -> None:
     null_tbl = pa.table({"timestamp": pa.nulls(2)})
     assert normalize_timestamp_column(null_tbl).schema.field("timestamp").type == UTC_TIMESTAMP_TYPE
 
-    # Concatenation succeeds across mixed string + timestamp + empty tables
-    combined = concat_tables_normalized([str_tbl, naive_tbl, empty_tbl, null_tbl])
-    assert combined.schema.field("timestamp").type == UTC_TIMESTAMP_TYPE
-    assert combined.num_rows == 8
+    # Dictionary-encoded string & nanosecond timestamp columns (non-empty)
+    dict_str_tbl = pa.table(
+        {
+            "timestamp": pa.DictionaryArray.from_arrays(
+                pa.array([0, 1, None], type=pa.int32()),
+                pa.array(["2026-10-13T17:34:39+00:00", "2026-10-13T18:00:00Z"]),
+            )
+        }
+    )
+    norm_dict = normalize_timestamp_column(dict_str_tbl, "timestamp")
+    assert norm_dict.schema.field("timestamp").type == UTC_TIMESTAMP_TYPE
+    assert norm_dict.column("timestamp").to_pylist()[0] == datetime(
+        2026, 10, 13, 17, 34, 39, tzinfo=UTC
+    )
 
-    # Negative controls: malformed strings fail loudly
+    ns_utc_tbl = pa.table(
+        {"timestamp": pa.array([1_700_000_000_000_000_123], type=pa.timestamp("ns", tz="UTC"))}
+    )
+    ns_naive_tbl = pa.table(
+        {"timestamp": pa.array([1_700_000_000_000_000_456], type=pa.timestamp("ns"))}
+    )
+    assert normalize_timestamp_column(ns_utc_tbl).schema.field("timestamp").type == UTC_TIMESTAMP_TYPE
+    assert normalize_timestamp_column(ns_naive_tbl).schema.field("timestamp").type == UTC_TIMESTAMP_TYPE
+
+    dict_ns_tbl = pa.table(
+        {
+            "ts_dict": pa.DictionaryArray.from_arrays(
+                pa.array([0], type=pa.int32()),
+                pa.array([1_700_000_000_000_000_789], type=pa.timestamp("ns", tz="UTC")),
+            )
+        }
+    )
+
+    # Concatenation succeeds across mixed string + dict + ns + timestamp + empty tables
+    combined = concat_tables_normalized(
+        [str_tbl, naive_tbl, empty_tbl, null_tbl, dict_str_tbl, ns_utc_tbl, ns_naive_tbl, dict_ns_tbl]
+    )
+    assert combined.schema.field("timestamp").type == UTC_TIMESTAMP_TYPE
+    assert combined.schema.field("ts_dict").type == UTC_TIMESTAMP_TYPE
+    assert combined.num_rows == 14
+
+    # Negative controls: malformed strings fail loudly (plain and dictionary-encoded)
     for bad in ("not-a-timestamp", ""):
         bad_tbl = pa.table({"timestamp": pa.array([bad], type=pa.string())})
         with pytest.raises(ValueError):
             normalize_timestamp_column(bad_tbl, "timestamp")
+    bad_dict_tbl = pa.table(
+        {
+            "timestamp": pa.DictionaryArray.from_arrays(
+                pa.array([0], type=pa.int32()),
+                pa.array(["not-a-timestamp"]),
+            )
+        }
+    )
+    with pytest.raises(ValueError):
+        normalize_timestamp_column(bad_dict_tbl, "timestamp")
 
 
 def test_run_to_arrow_emits_utc_timestamp_from_iso_string() -> None:
@@ -156,7 +202,7 @@ def test_run_to_arrow_emits_utc_timestamp_from_iso_string() -> None:
         git_hash="abc",
         git_branch="main",
         git_dirty=False,
-        timestamp="2026-10-13T17:34:39.200911+00:00",  # type: ignore[arg-type]
+        timestamp="2026-10-13T17:34:39.200911+00:00",  # ty: ignore[invalid-argument-type]
     )
     tbl = run.to_arrow()
     assert tbl.schema.field("timestamp").type == UTC_TIMESTAMP_TYPE
@@ -197,21 +243,53 @@ def test_read_runs_and_compact_handle_mixed_string_and_empty_fragments(tmp_path:
             status="completed",
             exit_code=0,
         )
-        _make_string_ts_fragment(r, cat / "runs" / "aminx" / f"run_{rid}.parquet", ts_vals)
+        _make_string_ts_fragment(
+            r, cat / "runs" / "aminx" / f"run_{rid}.parquet", list(ts_vals)
+        )
+
+    # Also write a dictionary<int32, string>-encoded timestamp fragment
+    r_dict = Run(
+        id="run-dict-str",
+        project_slug="aminx",
+        command="python d.py",
+        argv=["python", "d.py"],
+        git_hash="def",
+        git_branch="main",
+        git_dirty=False,
+        status="completed",
+        exit_code=0,
+    )
+    dict_tbl = r_dict.to_arrow()
+    ts_idx = dict_tbl.schema.get_field_index("timestamp")
+    dict_tbl = dict_tbl.set_column(
+        ts_idx,
+        pa.field("timestamp", pa.dictionary(pa.int32(), pa.string())),
+        pa.DictionaryArray.from_arrays(
+            pa.array([0], type=pa.int32()),
+            pa.array(["2026-10-13T20:00:00+00:00"]),
+        ),
+    )
+    pq.write_table(dict_tbl, cat / "runs" / "aminx" / f"run_{r_dict.id}.parquet")
 
     runs, corrupt = read_runs_report(cat)
     assert corrupt == []
-    assert {r.id for r in runs} == {"run-utc-1", "run-str-offset", "run-str-z", "run-str-naive"}
+    assert {r.id for r in runs} == {
+        "run-utc-1",
+        "run-str-offset",
+        "run-str-z",
+        "run-str-naive",
+        "run-dict-str",
+    }
     assert all(r.timestamp.tzinfo == UTC for r in runs)
 
     res = compact(cat)
-    assert res.ingested == 4
+    assert res.ingested == 5
     assert res.corrupt_fragments == []
 
     con = duckdb.connect(str(cat / "bathos.db"), read_only=True)
     try:
-        count = con.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
-        assert count == 4
+        row = con.execute("SELECT COUNT(*) FROM runs").fetchone()
+        assert row is not None and row[0] == 5
     finally:
         con.close()
 
@@ -588,3 +666,47 @@ def test_log_mode_claim_register_skips_cool_fragment_scan(tmp_path: Path) -> Non
         ],
     )
     assert res.exit_code == 0, res.output
+
+
+def test_read_run_fragment_skips_corrupt_and_empty_exception_message_exits_nonzero(
+    tmp_path: Path,
+) -> None:
+    from bathos.campaigns import CampaignError
+    from bathos.catalog import read_run_fragment
+    from bathos.mcp import _claim_register_sync
+
+    cat = tmp_path / "catalog"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    init_catalog(cat)
+    compact(cat)
+    _seed_campaign(cat, campaign_id="camp-empty-exc", slug="prolix")
+
+    corrupt_path = cat / "runs" / "prolix" / "run_corrupt_frag.parquet"
+    corrupt_path.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_path.write_bytes(b"PAR1")  # 4-byte truncated parquet
+    assert read_run_fragment(cat, "corrupt_frag") is None
+
+    valid_claim = ws / "valid.claim.toml"
+    valid_claim.write_text(VALID_CLAIM_TOML)
+
+    with patch("bathos.claim.register_claim", side_effect=CampaignError("")):
+        sync_out = _claim_register_sync(str(valid_claim), "camp-empty-exc", cat, ws)
+        assert sync_out["ok"] is False
+        assert sync_out["error"] == "CampaignError"
+
+        res = runner.invoke(
+            app,
+            [
+                "claim",
+                "register",
+                str(valid_claim),
+                "camp-empty-exc",
+                "--catalog-dir",
+                str(cat),
+                "--workspace-root",
+                str(ws),
+            ],
+        )
+        assert res.exit_code != 0
+        assert "CampaignError" in res.stderr

@@ -1936,9 +1936,9 @@ def attestation_validate_tool(
     try:
         attestation = parse_attestation(attestation_path)
     except FileNotFoundError as e:
-        return {"ok": False, "error": str(e), "error_code": "file_not_found"}
+        return {"ok": False, "error": str(e) or type(e).__name__, "error_code": "file_not_found"}
     except ValueError as e:
-        return {"ok": False, "error": str(e), "error_code": "parse_error"}
+        return {"ok": False, "error": str(e) or type(e).__name__, "error_code": "parse_error"}
 
     result = validate_attestation(attestation)
     if result.ok:
@@ -3557,7 +3557,7 @@ def campaign_create_tool(
                 )
             return result
         except CampaignError as e:
-            return {"error": str(e)}
+            return {"error": str(e) or type(e).__name__}
         finally:
             db.close()
 
@@ -3720,7 +3720,7 @@ def campaign_conclude_tool(
             )
             return {"error": str(e), "error_code": err_code}
         except CampaignError as e:
-            return {"error": str(e)}
+            return {"error": str(e) or type(e).__name__}
         finally:
             db.close()
 
@@ -3787,7 +3787,7 @@ def campaign_attest_parity_tool(
                 "message": f"Attested parity run {parity_run_id} on campaign {campaign_id}",
             }
         except (ValueError, RuntimeError, FileNotFoundError, CampaignError, BathosError) as e:
-            return {"error": str(e)}
+            return {"error": str(e) or type(e).__name__}
         finally:
             db.close()
 
@@ -5491,7 +5491,7 @@ def claim_scaffold_tool(
             "message": f"Claim template created at {claim_path}",
         }
     except Exception as e:
-        return {"ok": False, "error": str(e), "error_code": "scaffold_failed"}
+        return {"ok": False, "error": str(e) or type(e).__name__, "error_code": "scaffold_failed"}
     finally:
         db.close()
 
@@ -5514,9 +5514,9 @@ def claim_validate_tool(
     try:
         claim = parse_claim(claim_path)
     except FileNotFoundError as e:
-        return {"ok": False, "error": str(e), "error_code": "file_not_found"}
+        return {"ok": False, "error": str(e) or type(e).__name__, "error_code": "file_not_found"}
     except ValueError as e:
-        return {"ok": False, "error": str(e), "error_code": "parse_error"}
+        return {"ok": False, "error": str(e) or type(e).__name__, "error_code": "parse_error"}
 
     # Optionally query catalog for regime coverage (Phase 2)
     db = None
@@ -5671,14 +5671,14 @@ def _claim_register_sync(
         except CampaignError as e:
             return {
                 "ok": False,
-                "error": str(e),
+                "error": str(e) or type(e).__name__,
                 "error_code": BathosErrorCode.CAMPAIGN_ERROR.value,
             }
         except BathosError as e:
             raw_code = getattr(e, "code", None)
             return {
                 "ok": False,
-                "error": str(e),
+                "error": str(e) or type(e).__name__,
                 "error_code": (
                     str(raw_code.value)
                     if isinstance(raw_code, Enum)
@@ -5686,7 +5686,11 @@ def _claim_register_sync(
                 ),
             }
         except (RuntimeError, FileNotFoundError) as e:
-            return {"ok": False, "error": str(e), "error_code": "register_failed"}
+            return {
+                "ok": False,
+                "error": str(e) or type(e).__name__,
+                "error_code": "register_failed",
+            }
         except Exception as e:  # noqa: BLE001 — surface Arrow/catalog/validation failures cleanly
             import pyarrow as pa
 
