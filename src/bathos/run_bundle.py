@@ -109,7 +109,7 @@ def _bth_version() -> str:
     try:
         return importlib.metadata.version("bathos")
     except Exception:
-        return "0.18.0"
+        return "0.19.0a1"
 
 
 def _now_utc_iso() -> str:
