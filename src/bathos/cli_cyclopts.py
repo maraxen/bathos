@@ -16,6 +16,7 @@ caught immediately rather than silently absent from the app.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 from pathlib import Path
@@ -46,8 +47,9 @@ init_telemetry()
 # Ensure the local MCP write-seam token (~/.bth/mcp_token, mode 0600) exists on
 # first `bth` CLI use, so it's ready before any MCP client spawns bth-mcp
 # (debt #619). CLI commands call core functions directly and never check this
-# token themselves -- see bathos.mcp_auth.
-get_or_create_token()
+# token themselves -- see bathos.mcp_auth. A read-only ~/.bth must never fail CLI startup (#2841).
+with contextlib.suppress(OSError):
+    get_or_create_token()
 
 # Importing bathos.mcp executes its module-level @cisternal.tool decorations,
 # populating the "bathos-cli" registry partition this wire() call snapshots.
@@ -2299,6 +2301,60 @@ def stepback_show_cmd(
         raise SystemExit(1) from None
 
     print(json.dumps(res, indent=2, default=str))
+
+
+@stepback_app.command(name="list")
+def stepback_list_cmd(
+    *,
+    status: str = "",
+    campaign_id: str = "",
+    catalog_dir: str = "",
+    json_output: Annotated[
+        bool, cyclopts.Parameter(name=("--json", "--json-output"))
+    ] = False,
+) -> None:
+    """List step-back reviews and escalations across all campaigns in the catalog."""
+    from bathos.stepback.engine import list_stepback
+
+    cat_p = Path(catalog_dir) if catalog_dir else None
+    try:
+        res = list_stepback(
+            campaign_id=campaign_id or None,
+            status=status or None,
+            catalog_dir=cat_p,
+        )
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        raise SystemExit(1) from None
+
+    if json_output:
+        print(json.dumps(res, indent=2, default=str))
+        return
+
+    escalations = res["escalations"]
+    reviews = res["reviews"]
+    if not escalations and not reviews:
+        print("No step-back reviews or escalations found.")
+        return
+
+    if escalations:
+        print(f"Step-Back Escalations ({len(escalations)}):")
+        for esc in escalations:
+            cid = str(esc.get("campaign_id", ""))[:8]
+            print(
+                f"  {esc['escalation_id']}  campaign={cid}  level={esc['level']}  "
+                f"status={esc['status']}  opened_at={esc.get('opened_at', '')}  "
+                f"reason={esc.get('trigger_reason', '')}"
+            )
+    if reviews:
+        print(f"Step-Back Reviews ({len(reviews)}):")
+        for rev in reviews:
+            cid = str(rev.get("campaign_id", ""))[:8]
+            print(
+                f"  {rev['review_id']}  campaign={cid}  level={rev['escalation_level']}  "
+                f"rec={rev['recommendation']}  reviewer={rev.get('reviewer_id', '')}  "
+                f"created_at={rev.get('created_at', '')}"
+            )
 
 
 @stepback_app.command(name="brief")

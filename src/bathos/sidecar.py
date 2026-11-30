@@ -2319,7 +2319,12 @@ def _struct_row_projection(row: dict) -> str:
     )
 
 
-def _condition_value(condition: str, result: dict) -> object:
+def _condition_value(
+    condition: str,
+    result: dict,
+    *,
+    con: duckdb.DuckDBPyConnection | None = None,
+) -> object:
     """Evaluate one outcome SQL fragment against `result` and return its value (None if no row).
 
     Top-level values bind exactly as they always have (single_row_projection). Only when that
@@ -2327,17 +2332,24 @@ def _condition_value(condition: str, result: dict) -> object:
     so `a.b` addresses a nested field. A fragment that evaluates the legacy way is never re-bound,
     so every case that already worked keeps its meaning. A failure raises; callers must report it.
     """
+    owns_con = con is None
+    if con is None:
+        con = duckdb.connect(":memory:")
     try:
-        rows = duckdb.execute(
-            f"SELECT ({condition}) FROM (SELECT {single_row_projection(result)})"
-        ).fetchall()
-    except Exception:
-        if not any(isinstance(v, dict) for v in result.values()):
-            raise
-        rows = duckdb.execute(
-            f"SELECT ({condition}) FROM (SELECT {_struct_row_projection(result)})"
-        ).fetchall()
-    return rows[0][0] if rows else None
+        try:
+            rows = con.execute(
+                f"SELECT ({condition}) FROM (SELECT {single_row_projection(result)})"
+            ).fetchall()
+        except Exception:
+            if not any(isinstance(v, dict) for v in result.values()):
+                raise
+            rows = con.execute(
+                f"SELECT ({condition}) FROM (SELECT {_struct_row_projection(result)})"
+            ).fetchall()
+        return rows[0][0] if rows else None
+    finally:
+        if owns_con:
+            con.close()
 
 
 def derive_pass_labels(sidecar: Sidecar) -> set[str]:
@@ -3340,14 +3352,18 @@ def evaluate_outcome(sidecar: Sidecar, result: dict) -> str:
     if not sidecar.outcomes or not result:
         return "unknown"
 
-    for label, spec in sidecar.outcomes.items():
-        try:
-            value = _condition_value(spec.condition, result)
-            if value:
-                return label
-        except Exception as e:
-            raise SidecarError(f"Failed to evaluate outcome '{label}': {e}") from e
-    return "unknown"
+    con = duckdb.connect(":memory:")
+    try:
+        for label, spec in sidecar.outcomes.items():
+            try:
+                value = _condition_value(spec.condition, result, con=con)
+                if value:
+                    return label
+            except Exception as e:
+                raise SidecarError(f"Failed to evaluate outcome '{label}': {e}") from e
+        return "unknown"
+    finally:
+        con.close()
 
 
 def _evaluate_assertion_map(assertions: dict[str, InvariantSpec], result: dict) -> list[str]:
@@ -3358,14 +3374,18 @@ def _evaluate_assertion_map(assertions: dict[str, InvariantSpec], result: dict) 
         return list(assertions.keys())
 
     violations: list[str] = []
-    for name, spec in assertions.items():
-        try:
-            value = _condition_value(spec.condition, result)
-            if not value:
+    con = duckdb.connect(":memory:")
+    try:
+        for name, spec in assertions.items():
+            try:
+                value = _condition_value(spec.condition, result, con=con)
+                if not value:
+                    violations.append(name)
+            except Exception as e:
+                logger.debug(f"Assertion {name!r} ({spec.condition!r}) failed to evaluate: {e}")
                 violations.append(name)
-        except Exception as e:
-            logger.debug(f"Assertion {name!r} ({spec.condition!r}) failed to evaluate: {e}")
-            violations.append(name)
+    finally:
+        con.close()
     return violations
 
 

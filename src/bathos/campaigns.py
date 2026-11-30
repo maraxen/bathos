@@ -130,8 +130,34 @@ def read_cool_campaigns(catalog_dir: Path) -> list[Campaign]:
 
 def ingest_cool_campaigns(db, catalog_dir: Path) -> int:
     """Upsert cool-tier campaign JSON into the warm `campaigns` table."""
+    cool_campaigns = read_cool_campaigns(catalog_dir)
+    if not cool_campaigns:
+        return 0
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS campaigns (
+            id TEXT PRIMARY KEY,
+            project_slug TEXT NOT NULL,
+            name TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            question TEXT,
+            hypothesis TEXT,
+            status TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            concluded_at TEXT,
+            conclusion TEXT,
+            outcome_label TEXT,
+            parent_campaign_id TEXT,
+            stopping_threshold REAL,
+            negative_check TEXT,
+            claim_path TEXT,
+            claim_sha256 TEXT,
+            claim_mode TEXT
+        )
+        """
+    )
     n = 0
-    for campaign in read_cool_campaigns(catalog_dir):
+    for campaign in cool_campaigns:
         db.execute(
             """
             INSERT INTO campaigns (
@@ -495,6 +521,20 @@ def add_run_to_campaign(
                     )
                 finally:
                     read_db.close()
+        if db is None and catalog_dir is not None:
+            prepare_catalog_for_conclude(catalog_dir)
+            owned_db = connect_catalog_db(catalog_dir, read_only=False)
+            if owned_db is None:
+                raise CampaignError(
+                    f"Catalog database not found at {Path(catalog_dir) / 'bathos.db'}; "
+                    "run `bth compact` first"
+                )
+            try:
+                return _add_run_to_campaign_impl(
+                    owned_db, campaign_id, run_id, catalog_dir, cwd=cwd
+                )
+            finally:
+                owned_db.close()
         return _add_run_to_campaign_impl(db, campaign_id, run_id, catalog_dir, cwd=cwd)
 
 
@@ -514,13 +554,36 @@ def _unimported_legacy_run(catalog_dir: Path | None, run_id: str) -> bool:
 
 
 def _unimported_legacy_campaign(catalog_dir: Path | None, campaign_id: str) -> bool:
-    """True if `campaign_id` exists only as a cool campaign JSON (debt #2841)."""
-    if catalog_dir is None:
+    """True if `campaign_id` exists only as a legacy cool campaign JSON or frozen DB row (debt #2841)."""
+    if catalog_dir is None or not campaign_id:
         return False
-    return any(
+    cat_path = Path(catalog_dir)
+    if any(
         c.id == campaign_id or c.id.startswith(campaign_id)
-        for c in read_cool_campaigns(catalog_dir)
-    )
+        for c in read_cool_campaigns(cat_path)
+    ):
+        return True
+    from bathos.index import connect_legacy
+
+    for db_name in ("bathos.db.frozen", "bathos.db"):
+        legacy_db = cat_path / db_name
+        if not legacy_db.is_file():
+            continue
+        opened = connect_legacy(legacy_db)
+        if isinstance(opened, dict):
+            continue
+        try:
+            rows = opened.execute("SELECT id FROM campaigns").fetchall()
+            if any(
+                r[0] and (r[0] == campaign_id or r[0].startswith(campaign_id))
+                for r in rows
+            ):
+                return True
+        except duckdb.Error:
+            pass
+        finally:
+            opened.close()
+    return False
 
 
 def _parse_run_metadata_dict(raw_meta: object) -> dict[str, object]:
@@ -582,6 +645,8 @@ def _add_run_to_campaign_impl(
     from bathos.runlog.emit import current_mode, emit_or_legacy
 
     log_mode = current_mode()
+    if db is None:
+        raise CampaignError("No catalog database connection available")
     # Flag on: the cool campaign JSONs were imported at cut-over and new
     # campaigns are events only, so the index is the sole source of ids.
     try:
@@ -594,8 +659,15 @@ def _add_run_to_campaign_impl(
         ):
             raise CampaignError(
                 f"Campaign not found in the log index: {campaign_id}. It exists only as a "
-                "legacy cool campaign JSON (synced from a host that is not cut over, or "
-                "written by an older bathos); run `bth migrate --import-legacy`, then retry."
+                "legacy campaign record (synced from a host that is not cut over, or "
+                "predating cut-over); run `bth migrate --import-legacy`, then retry."
+            ) from e
+        if "Campaign not found:" in str(e) and catalog_dir is not None:
+            mode_label = "log" if log_mode else "legacy"
+            raise CampaignError(
+                f"Campaign not found: {campaign_id} "
+                f"(catalog={catalog_dir}, mode={mode_label}; "
+                "run `bth campaign ls` to list existing campaigns)"
             ) from e
         raise
     # Flag on: events only -- the cool->warm ingest is a legacy write (spec "Mode").
@@ -607,6 +679,15 @@ def _add_run_to_campaign_impl(
     if not campaign_rows:
         raise CampaignError(f"Campaign not found: {campaign_id}")
     campaign_mode, campaign_started_at, campaign_threshold = campaign_rows[0]
+    campaign_project_slug = ""
+    try:
+        proj_row = db.execute(
+            "SELECT project_slug FROM campaigns WHERE id = ?", [campaign_id]
+        ).fetchone()
+        if proj_row and proj_row[0]:
+            campaign_project_slug = str(proj_row[0])
+    except (duckdb.BinderException, duckdb.CatalogException):
+        pass
     # A catalog from before claim registration has no claim_path column: nothing is claim-bound.
     try:
         claim_row = db.execute(
@@ -652,6 +733,26 @@ def _add_run_to_campaign_impl(
                 "older bathos); run `bth migrate --import-legacy`, then retry."
             )
         raise CampaignError(f"Run not found: {run_id}")
+
+    run_project_slug = ""
+    try:
+        rproj_row = db.execute(
+            "SELECT project_slug FROM runs WHERE id = ?", [run_id]
+        ).fetchone()
+        if rproj_row and rproj_row[0]:
+            run_project_slug = str(rproj_row[0])
+    except (duckdb.BinderException, duckdb.CatalogException):
+        pass
+    if (
+        campaign_project_slug
+        and run_project_slug
+        and campaign_project_slug != run_project_slug
+    ):
+        raise CampaignError(
+            f"Cross-project mismatch: run {run_id} belongs to project "
+            f"{run_project_slug!r}, but campaign {campaign_id} belongs to project "
+            f"{campaign_project_slug!r}."
+        )
 
     from pathlib import Path as _P
 
@@ -1159,6 +1260,9 @@ def _resolve_campaign_id(db, campaign_id: str, catalog_dir: Path | None = None) 
     Unions cool-tier JSON ids with warm `campaigns.id` before exact/prefix match
     so a partial sync cannot uniquely resolve a prefix that is ambiguous in DuckDB.
     """
+    campaign_id = campaign_id.strip()
+    if not campaign_id:
+        raise CampaignError("Campaign not found: <empty>")
     ids: list[str] = []
     if catalog_dir is not None:
         ids.extend(c.id for c in read_cool_campaigns(catalog_dir))

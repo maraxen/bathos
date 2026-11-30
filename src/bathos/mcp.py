@@ -309,7 +309,9 @@ def require_write_token(fn):
             raise McpAuthError(
                 "Missing or invalid MCP write token. Outside the stdio server (or with "
                 "BTH_MCP_REQUIRE_TOKEN=1), write-verb MCP tools require token= to match "
-                "the local ~/.bth/mcp_token file (debt #619, #2841)."
+                "the local ~/.bth/mcp_token file (debt #619, #2841). If you do not have "
+                "access to ~/.bth/mcp_token, use the equivalent `bth` CLI command instead "
+                "(CLI commands do not require the MCP token)."
             )
         return await fn(*args, **kwargs)
 
@@ -3386,6 +3388,13 @@ def run_tool(
             response["outcome_error_reason"] = outcome_reason
     if interpreter_warning:
         response["warning"] = interpreter_warning
+    if run_id and os.environ.get("SLURM_JOB_ID", "").strip():
+        response["ingest_skipped"] = True
+        response["ingest_skip_reason"] = "SLURM_JOB_ID"
+        response["ingest_notice"] = (
+            f"Run {run_id[:8]} recorded to segment/cool tier only (not ingested under SLURM); "
+            "run `bth compact` off-cluster to index this run."
+        )
     return response
 
 
@@ -6931,6 +6940,42 @@ def outputs_where_tool(
         return _output_tier_error_result(e)
 
 
+def _campaign_add_swapped_probe(
+    db, cat_dir: Path, log_mode: bool, candidate_campaign: str, candidate_run: str
+) -> tuple[bool, bool]:
+    """Return (candidate_campaign_is_campaign, candidate_run_is_run) for swapped positional args."""
+    from bathos.campaigns import _resolve_campaign_id
+    from bathos.index import connect_read
+
+    check_db = db
+    close_check = False
+    if check_db is None and log_mode:
+        check_db = connect_read(cat_dir, read_only=True, wire_validity=False)
+        close_check = True
+    try:
+        camp_ok = False
+        run_ok = False
+        try:
+            _resolve_campaign_id(
+                check_db, candidate_campaign, catalog_dir=None if log_mode else cat_dir
+            )
+            camp_ok = True
+        except CampaignError:
+            camp_ok = False
+        if check_db is not None:
+            try:
+                rows = check_db.execute(
+                    "SELECT 1 FROM runs WHERE id = ? LIMIT 1", [candidate_run]
+                ).fetchall()
+                run_ok = bool(rows)
+            except Exception:
+                run_ok = False
+        return camp_ok, run_ok
+    finally:
+        if close_check and check_db is not None:
+            check_db.close()
+
+
 @cisternal.tool(registry="bathos-cli", name="campaign_add", cli_group="campaign", cli_name="add")
 def campaign_add_tool(
     run_id: str = "",
@@ -6973,7 +7018,34 @@ def campaign_add_tool(
         except BreakdownRefused as e:
             return _breakdown_refusal_result(e)
         except CampaignError as e:
-            return {"ok": False, "error": str(e)}
+            err_msg = str(e)
+            if "Campaign not found" in err_msg and run_id != campaign_id:
+                camp_swapped, run_swapped = _campaign_add_swapped_probe(
+                    db, cat_dir, log_mode, run_id, campaign_id
+                )
+                if camp_swapped and run_swapped:
+                    try:
+                        add_run_to_campaign(db, run_id, campaign_id, catalog_dir=cat_dir)
+                        return {
+                            "ok": True,
+                            "run_id": campaign_id,
+                            "campaign_id": run_id,
+                            "message": f"Added run {campaign_id} to campaign {run_id}",
+                        }
+                    except BreakdownRefused as e2:
+                        return _breakdown_refusal_result(e2)
+                    except CampaignError as e2:
+                        return {"ok": False, "error": str(e2)}
+                if camp_swapped and not run_swapped:
+                    return {
+                        "ok": False,
+                        "error": (
+                            f"{err_msg}. Note: {run_id!r} matches an existing campaign while "
+                            f"{campaign_id!r} was not found as a run; expected argument order is "
+                            "`bth campaign add <run_id> --campaign-id <campaign_id>`."
+                        ),
+                    }
+            return {"ok": False, "error": err_msg}
         finally:
             if db is not None:
                 db.close()
@@ -7254,7 +7326,8 @@ async def mcp_campaign_add_tool(
 ) -> dict:
     """Add a run to a campaign.
 
-    Requires token= (~/.bth/mcp_token) except over stdio (debt #619, #2841)."""
+    Requires token= (~/.bth/mcp_token) except over stdio (debt #619, #2841).
+    CLI alternative (no MCP token required): ``bth campaign add <run_id> --campaign-id <campaign_id>``."""
     return campaign_add_tool(run_id=run_id, campaign_id=campaign_id, catalog_dir=catalog_dir)
 
 
@@ -7878,6 +7951,23 @@ async def stepback_show(
     from bathos.stepback.engine import show_stepback
 
     return show_stepback(campaign_id=campaign_id, review_id=review_id)
+
+
+@cisternal.tool(registry="bathos")
+@traced_tool
+async def stepback_list(
+    campaign_id: str | None = None,
+    status: str | None = None,
+    catalog_dir: str | None = None,
+) -> dict:
+    """List step-back reviews and escalations across the catalog with optional filters."""
+    from bathos.stepback.engine import list_stepback
+
+    return list_stepback(
+        campaign_id=campaign_id or None,
+        status=status or None,
+        catalog_dir=catalog_dir or None,
+    )
 
 
 @cisternal.tool(registry="bathos")
@@ -8978,6 +9068,7 @@ _WIRED = wire(
         "stepback_review",
         "stepback_escalate",
         "stepback_show",
+        "stepback_list",
         "stepback_resolve",
         "stepback_brief",
         "stepback_snooze",
