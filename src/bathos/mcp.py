@@ -9165,11 +9165,27 @@ if __name__ == "__main__":
     app.run()
 
 
+@cisternal.tool(registry="bathos", name="judgement_record")
+@traced_tool
+@require_write_token
+async def mcp_judgement_record_tool(
+    judgement: dict,
+    transcript_path: str = "",
+    parity_store: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Record one judgement (spec 261123 §10.2) in the parity store's judgement chain."""
+    from bathos.parity.judgement_mcp import record_judgement
+
+    return record_judgement(judgement, transcript_path=transcript_path, parity_store=parity_store)
+
+
 _WIRED = wire(
     app,
     registry="bathos",
     expected=[
         "list_runs",
+        "judgement_record",
         "find_runs",
         "get_run",
         "cite_run",
