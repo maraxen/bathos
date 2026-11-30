@@ -41,6 +41,15 @@ def now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _fsync_path(path: Path) -> None:
+    """fsync a file, or a directory so a new name in it is durable (POSIX)."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _default_row_to_values(record: Any, columns: tuple[str, ...]) -> list[Any]:
     return [getattr(record, col) for col in columns]
 
@@ -111,10 +120,12 @@ class AppendOnlyLedger[RecordT]:
         table = pa.table(row_dict, schema=self.fragment_schema)
         pq.write_table(table, tmp)
         if exclusive:
+            _fsync_path(tmp)  # the entry bytes are durable before the id is claimed
             try:
                 os.link(tmp, target)  # fails if target exists; never overwrites
             finally:
                 tmp.unlink(missing_ok=True)
+            _fsync_path(frag_dir)  # the new name is durable too
         else:
             tmp.rename(target)  # atomic on POSIX
         duration_ms = (time.monotonic() - t_start) * 1000
