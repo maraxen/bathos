@@ -837,7 +837,8 @@ def append_judgement(
     durable append is the record. *mirror* (telemetry by default; ``None`` disables it) runs only after
     a successful append, and a mirror that raises is logged without failing the call.
     """
-    rec = record if isinstance(record, JudgementRecord) else parse_judgement(record)
+    # A JudgementRecord built directly skips parsing, so it is re-checked here like any other input.
+    rec = parse_judgement(record.to_dict() if isinstance(record, JudgementRecord) else record)
     root = judgement_root(store_root)
     try:
         with _judgement_lock(root):

@@ -631,6 +631,31 @@ def test_two_processes_appending_the_same_id_yield_exactly_one_success(tmp_path:
     assert [r.id for r in read_judgements(store)] == ["jdg_0123456789abcdef"]
 
 
+def test_a_record_object_built_directly_is_still_scanned_before_append_and_mirror(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = "ghp_" + "F" * 36
+    built = jd.JudgementRecord(
+        id="jdg_4444444444444444",
+        step="choose_metric",
+        subject="record:rec-1/use:use-1",
+        choice="spearman_rho >= 0.98",
+        rationale=f"smuggled {token}",
+        alternatives=({"option": "o", "why_set_aside": "w"},),
+        wrong_if="an observation",
+        actor=JudgementActor(kind="agent", name="x", dispatch_id=DISPATCH),
+        trace={},
+        precedent={"followed": [], "departure_reason": ""},
+        supersedes="",
+        created_at="2026-11-30T10:00:00+00:00",
+        amend={},
+    )
+    mirrored: list[Any] = []
+    with pytest.raises(JudgementSecretError):
+        append_judgement(store, built, mirror=mirrored.append)
+    assert mirrored == []
+    assert read_judgements(store) == []
+
+
 def test_telemetry_down_leaves_the_judgement_durably_recorded(tmp_path: Path) -> None:
     store = _store(tmp_path)
 
