@@ -35,7 +35,7 @@ def test_manifest_without_compared_calls_is_an_ingest_error(tmp_path: Path) -> N
 
 def test_side_that_runs_without_a_record_is_refused(tmp_path: Path) -> None:
     ours_only = [r for r in both_sides() if r["side"] == "ours"]
-    with pytest.raises(CellEvidenceError, match="no record for side 'reference'"):
+    with pytest.raises(CellEvidenceError, match="no returned or rejected record for side 'reference'"):
         _write(tmp_path, compared_calls=ours_only)
 
 
@@ -83,4 +83,52 @@ def test_stripped_records_fail_validation_on_a_stored_manifest(tmp_path: Path) -
     broken = copy.deepcopy(manifest)
     del broken["compared_calls"]
     errors = validate_cell_evidence(broken)
-    assert any("compared_calls is required" in e for e in errors)
+    assert any("predates compared-call records" in e for e in errors)
+
+
+def test_uppercase_or_short_digest_is_malformed() -> None:
+    from bathos.parity.evidence import compared_call_findings
+
+    records = both_sides()
+    records[0]["input_sha256"] = "A" * 64  # uppercase is not canonical
+    records[1]["output_sha256"] = "abc"
+    findings = compared_call_findings({"compared_calls": records})
+    assert len(findings["malformed"]) == 2, findings
+
+
+def test_returned_record_needs_an_output_digest() -> None:
+    from bathos.parity.evidence import compared_call_findings
+
+    manifest = {"compared_calls": both_sides(), "ours_arrays": {"x": {}}}
+    manifest["compared_calls"][0]["output_sha256"] = None
+    assert any("output_sha256" in m for m in compared_call_findings(manifest)["malformed"])
+
+
+def test_raised_and_deferred_records_need_no_output_digest() -> None:
+    from bathos.parity.evidence import compared_call_findings
+
+    records = both_sides()
+    for rec in records:
+        rec["outcome"] = "raised" if rec["side"] == "ours" else "deferred"
+        rec["output_sha256"] = None
+    findings = compared_call_findings({"compared_calls": records})
+    assert findings == {"predates": False, "malformed": [], "not_invoked": []}
+
+
+def test_a_side_with_only_failed_records_is_not_invoked() -> None:
+    from bathos.parity.evidence import compared_call_findings
+
+    records = both_sides()
+    for rec in records:
+        if rec["side"] == "reference":
+            rec["outcome"] = "failed:RuntimeError"
+            rec["output_sha256"] = None
+    findings = compared_call_findings({"compared_calls": records, "reference_arrays": {"x": {}}})
+    assert findings["not_invoked"] == ["reference"]
+
+
+def test_missing_key_is_predates_not_malformed() -> None:
+    from bathos.parity.evidence import compared_call_findings
+
+    findings = compared_call_findings({"ours_arrays": {}})
+    assert findings["predates"] is True

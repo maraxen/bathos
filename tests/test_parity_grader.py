@@ -255,6 +255,56 @@ class TestMinimalGraderAndNCs:
         with pytest.raises(ParityVerifyError, match="bytes differ"):
             grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
 
+    def _rewrite_stored_manifest(self, store: Path, cid: str, mutate) -> None:
+        """Re-store one cell's manifest with `mutate(manifest)` applied, keeping the index consistent."""
+        index_path = Path(store) / "evidence" / "demo-record-v1" / "run-cc" / f"{cid}.json"
+        body = json.loads(index_path.read_text(encoding="utf-8"))
+        body.pop("manifest_sha256")
+        # Same as the raw-manifest test above: the grader's default as_of excludes later evidence.
+        body["created_at"] = "2026-11-24T10:00:00Z"
+        mutate(body)
+        blob = (json.dumps(body, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        m_sha = ParityStore(store).put_bytes(blob)
+        atomic_write_json(index_path, {"manifest_sha256": m_sha, **body})
+
+    def _write_cc_cell(self, tmp_path: Path):
+        _repo, store, cat, decl_path, decl = self._setup_workspace(tmp_path)
+        declare_parity_record(decl_path, parity_store=store)
+        cid = _cell_id_from_decl(decl)
+        write_run(
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="run-cc", exit_code=0, status="completed", outcome="pass"),
+            cat,
+        )
+        write_cell_evidence(
+            store=store,
+            record_id="demo-record-v1",
+            cell_id=cid,
+            run_id="run-cc",
+            ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
+            reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            compared_calls=both_sides(),
+        )
+        return store, cat, decl_path, cid
+
+    def test_cc1_evidence_without_compared_call_records_is_refused_by_name(self, tmp_path: Path) -> None:
+        store, cat, decl_path, cid = self._write_cc_cell(tmp_path)
+        self._rewrite_stored_manifest(store, cid, lambda body: body.pop("compared_calls"))
+        with pytest.raises(CellEvidenceError, match="this evidence predates compared-call records; regenerate it"):
+            grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    def test_cc2_a_side_with_no_invocation_is_inconclusive_side_not_invoked(self, tmp_path: Path) -> None:
+        store, cat, decl_path, cid = self._write_cc_cell(tmp_path)
+        self._rewrite_stored_manifest(
+            store,
+            cid,
+            lambda body: body.__setitem__("compared_calls", [r for r in body["compared_calls"] if r["side"] == "ours"]),
+        )
+        g = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+        cell = g.result["cells"][0]
+        assert cell["verdict"] == "inconclusive"
+        assert cell["flags"] == ["side_not_invoked"]
+
     def test_b1_unknown_run_and_missing_catalog_give_not_run(self, tmp_path: Path) -> None:
         _repo, store, cat, decl_path, decl = self._setup_workspace(tmp_path)
         declare_parity_record(decl_path, parity_store=store)
