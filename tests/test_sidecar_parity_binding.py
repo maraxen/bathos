@@ -45,11 +45,13 @@ def test_sidecar_without_parity_table_has_no_binding(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("bad", ['"../escape"', '"A-UPPER"', '"x"', '""', "7"])
-def test_malformed_parity_record_is_rejected(tmp_path: Path, bad: str) -> None:
-    # Same shape as the declaration's record_id (§3.2): ^[a-z0-9][a-z0-9._-]{2,80}$.
+def test_malformed_parity_record_parses_for_display_and_is_an_invalid_binding(
+    tmp_path: Path, bad: str
+) -> None:
+    # Same shape as the declaration's record_id (§3.2). Reading never raises on it (review item 5).
     path = _write_sidecar(tmp_path, f'\n[parity]\nrecord = {bad}\ndeclaration = "d.toml"\n')
-    with pytest.raises(SidecarError):
-        parse_sidecar(path)
+    sc = parse_sidecar(path)
+    assert sc.parity_record == "" and sc.parity_binding_error == "record_invalid"
 
 
 def test_existing_parity_run_type_table_still_parses(tmp_path: Path) -> None:
@@ -65,15 +67,33 @@ def test_parity_table_without_record_is_not_a_binding(tmp_path: Path) -> None:
     assert sc.parity_record == ""
 
 
-def test_record_without_declaration_is_rejected(tmp_path: Path) -> None:
-    with pytest.raises(SidecarError, match="declaration is required"):
-        parse_sidecar(_write_sidecar(tmp_path, '\n[parity]\nrecord = "demo-record-v1"\n'))
+def test_record_without_declaration_parses_for_display_with_a_binding_error(tmp_path: Path) -> None:
+    # A stored sidecar with `record` and no `declaration` must still read back (review item 5).
+    sc = parse_sidecar(_write_sidecar(tmp_path, '\n[parity]\nrecord = "demo-record-v1"\n'))
+    assert sc.parity_record == "demo-record-v1"
+    assert (sc.parity_declaration, sc.parity_binding_error) == ("", "declaration_missing")
 
 
-def test_absolute_declaration_path_is_rejected(tmp_path: Path) -> None:
+def test_absolute_declaration_path_is_a_binding_error_not_a_read_error(tmp_path: Path) -> None:
     text = '\n[parity]\nrecord = "demo-record-v1"\ndeclaration = "/etc/passwd"\n'
-    with pytest.raises(SidecarError, match="relative to the sidecar"):
-        parse_sidecar(_write_sidecar(tmp_path, text))
+    sc = parse_sidecar(_write_sidecar(tmp_path, text))
+    assert sc.parity_binding_error == "declaration_absolute"
+
+
+def test_absolute_path_is_detected_after_stripping_whitespace(tmp_path: Path) -> None:
+    # Review item 2: strip first. " /etc/passwd" must not slip past the absolute check.
+    text = '\n[parity]\nrecord = "demo-record-v1"\ndeclaration = " /etc/passwd "\n'
+    sc = parse_sidecar(_write_sidecar(tmp_path, text))
+    assert sc.parity_binding_error == "declaration_absolute"
+    assert sc.parity_declaration == "/etc/passwd"
+
+
+def test_parse_records_the_sha_of_the_bytes_it_parsed(tmp_path: Path) -> None:
+    # Review item 7: one read, and the status is computed from these same bytes.
+    import hashlib
+
+    path = _write_sidecar(tmp_path, _GOOD_PARITY)
+    assert parse_sidecar(path).source_sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def test_unknown_parity_key_warns_and_names_the_allowed_keys(tmp_path: Path, caplog) -> None:
@@ -96,7 +116,15 @@ def test_anchor_budget_is_read_from_provenance(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("bad", ["0", "-1", "601", '"ten"', "true"])
-def test_invalid_anchor_budget_is_rejected(tmp_path: Path, bad: str) -> None:
+def test_invalid_anchor_budget_warns_and_uses_the_default(tmp_path: Path, bad: str, caplog) -> None:
+    # Reading must not fail on a budget (review item 5): the default applies, with a warning.
     path = _write_sidecar(tmp_path, f"\n[provenance]\nanchor_timeout_s = {bad}\n")
-    with pytest.raises(SidecarError, match="anchor_timeout_s"):
-        parse_sidecar(path)
+    with caplog.at_level("WARNING"):
+        sc = parse_sidecar(path)
+    assert sc.anchor_timeout_s == DEFAULT_ANCHOR_TIMEOUT_S
+    assert "anchor_timeout_s" in caplog.text
+
+
+def test_malformed_toml_still_raises(tmp_path: Path) -> None:
+    with pytest.raises(SidecarError):
+        parse_sidecar(_write_sidecar(tmp_path, "\n[parity\nrecord = \n"))

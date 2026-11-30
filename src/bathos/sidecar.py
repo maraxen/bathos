@@ -498,6 +498,11 @@ class Sidecar:
     # path (relative to the sidecar), "" when absent
     parity_record: str = ""
     parity_declaration: str = ""
+    # why the record binding is unusable (record_invalid, declaration_missing, declaration_absolute);
+    # set on read, reported as the status reason at launch, never raised while reading
+    parity_binding_error: str = ""
+    # sha256 of the exact bytes this object was parsed from (WP19: the status must describe them)
+    source_sha256: str = ""
     # total run-start anchoring budget in seconds, `[provenance] anchor_timeout_s`
     anchor_timeout_s: float = DEFAULT_ANCHOR_TIMEOUT_S
 
@@ -900,7 +905,9 @@ EXPERIMENT_KEYS: frozenset[str] = frozenset(
 
 def parse_sidecar(path: Path) -> Sidecar:
     try:
-        data = tomllib.loads(path.read_text())
+        # One read: the parse and the recorded source_sha256 come from the same bytes (WP19).
+        sidecar_bytes = path.read_bytes()
+        data = tomllib.loads(sidecar_bytes.decode("utf-8"))
     except Exception as e:
         event("sidecar.parse_error", path=str(path), exc_type=type(e).__name__, exc_msg=str(e))
         raise SidecarError(f"Failed to parse {path}: {e}") from e
@@ -1209,20 +1216,23 @@ def parse_sidecar(path: Path) -> Sidecar:
                     or not isinstance(raw_budget, int | float)
                     or not 0 < raw_budget <= 600
                 ):
-                    raise SidecarError(
+                    # Reading must not fail on a budget; the default applies and the warning says so.
+                    logger.warning(
                         f"{path}: [provenance] anchor_timeout_s must be a number in (0, 600] "
-                        f"(got {raw_budget!r})"
+                        f"(got {raw_budget!r}); using {DEFAULT_ANCHOR_TIMEOUT_S} s"
                     )
-                sidecar.anchor_timeout_s = float(raw_budget)
+                else:
+                    sidecar.anchor_timeout_s = float(raw_budget)
             for key in prov_data:
                 if key not in PROVENANCE_KEYS:
                     logger.warning(f"Unknown key in [provenance]: {key!r}")
 
     # Parse [parity] block (optional, WP19): names the parity record this run is a pilot or
-    # evidence run of. Stored sidecars predate this key: an existing `[parity] run_type = ...`
-    # table (tests/test_outputs_remote_binding.py) must keep parsing, so only the `record` binding
-    # is validated, and only when it is present. Unknown keys warn, as [provenance] does. A
-    # malformed record or declaration is an error, because `record` did not exist before WP19.
+    # evidence run of. Reading never fails on it: a stored sidecar must still display, lint and
+    # snapshot. A problem with the `record` binding is kept in parity_binding_error, and the
+    # launch path turns it into an `uncommitted` status with that reason (prereg_status).
+    # Unknown keys and an old `[parity] run_type = ...` table (tests/test_outputs_remote_binding.py)
+    # only warn. Only genuinely malformed TOML raises.
     if "parity" in data:
         parity_data = data.get("parity")
         allowed = ", ".join(sorted(PARITY_SIDECAR_KEYS))
@@ -1237,23 +1247,20 @@ def parse_sidecar(path: Path) -> Sidecar:
         if "record" in parity_data:
             raw_record = parity_data.get("record")
             if not isinstance(raw_record, str) or not _PARITY_RECORD_ID_RE.fullmatch(raw_record):
-                raise SidecarError(
+                logger.warning(
                     f"{path}: [parity] record must match {_PARITY_RECORD_ID_RE.pattern} "
                     f"(got {raw_record!r}; allowed keys: {allowed})"
                 )
-            raw_decl = parity_data.get("declaration")
-            if not isinstance(raw_decl, str) or not raw_decl.strip():
-                raise SidecarError(
-                    f"{path}: [parity] declaration is required with record: a path, relative to "
-                    f"this sidecar, to the record's *.parity.bth.toml (allowed keys: {allowed})"
-                )
-            if Path(raw_decl).is_absolute():
-                raise SidecarError(
-                    f"{path}: [parity] declaration must be relative to the sidecar "
-                    f"(got {raw_decl!r})"
-                )
-            sidecar.parity_record = raw_record
-            sidecar.parity_declaration = raw_decl.strip()
+                sidecar.parity_binding_error = "record_invalid"
+            else:
+                sidecar.parity_record = raw_record
+                raw_decl = parity_data.get("declaration")
+                decl = raw_decl.strip() if isinstance(raw_decl, str) else ""
+                sidecar.parity_declaration = decl
+                if not decl:
+                    sidecar.parity_binding_error = "declaration_missing"
+                elif Path(decl).is_absolute():
+                    sidecar.parity_binding_error = "declaration_absolute"
 
     # Parse [holdout] block (optional, experiment sidecars, spec 261015 §3.4)
     if "holdout" in data:
@@ -1275,6 +1282,7 @@ def parse_sidecar(path: Path) -> Sidecar:
     if "hypothesis" in data:
         sidecar.hypothesis_spec = _parse_hypothesis(data["hypothesis"], path)
 
+    sidecar.source_sha256 = hashlib.sha256(sidecar_bytes).hexdigest()
     return sidecar
 
 
