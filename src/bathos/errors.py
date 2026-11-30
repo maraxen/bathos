@@ -331,6 +331,11 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
 EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     # Gate errors
     "GateError": BathosErrorCode.INTERNAL,
+    # Env-capture probe's per-plugin bound (envcap_probe.py, WP12a). A private control-flow
+    # signal, a BaseException by design so a plugin cannot swallow it. It is caught inside the
+    # probe and becomes failed:timeout, so it never reaches the MCP envelope; registered only
+    # so the registration test sees every raised class as accounted for.
+    "_PluginTimeout": BathosErrorCode.INTERNAL,
     # Project config: an invalid `.bth.toml [enforcement]` block (protamer #1960 / bathos #2210).
     # Raised, never swallowed, so a typo cannot silently leave the sidecar gate off.
     "EnforcementConfigError": BathosErrorCode.INVALID_PARAM,
