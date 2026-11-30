@@ -344,3 +344,55 @@ def test_payload_digest_matches_the_stored_column(tmp_path: Path) -> None:
     (entry,) = pl.read_entries(store / "judgements")
     assert jd._payload_sha256(entry.payload) == entry.declaration_sha256
     assert json.loads(entry.payload)["id"] == "jdg_0123456789abcdef"
+
+
+# --- telemetry mirror (b) -----------------------------------------------------
+
+
+def test_telemetry_down_leaves_the_judgement_durably_recorded(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+
+    def down(_fields: Any) -> None:
+        raise ConnectionError("telemetry pipeline down")
+
+    rec = append_judgement(store, _record(), mirror=down)
+    assert load_judgement(store, rec.id) == rec
+    assert verify_judgement_chain(store).ok
+
+
+def test_failed_durable_append_raises_even_with_the_mirror_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _store(tmp_path)
+    mirrored: list[Any] = []
+
+    def boom(*_args: Any, **_kw: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(jd, "append_entry", boom)
+    with pytest.raises(JudgementAppendError):
+        append_judgement(store, _record(), mirror=mirrored.append)
+    assert mirrored == []
+
+
+def test_mirror_success_is_called_once_with_ids_and_no_free_text(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    seen: list[dict[str, Any]] = []
+    rec = append_judgement(store, _record(), mirror=lambda f: seen.append(dict(f)))
+    assert len(seen) == 1
+    fields = seen[0]
+    assert fields["judgement_id"] == rec.id
+    assert fields["actor_kind"] == "agent"
+    assert fields["session_id"] == "sess-1"
+    assert len(fields["record_sha256"]) == 64
+    flat = json.dumps(fields)
+    assert "Rank agreement" not in flat
+    assert "top-10 overlap" not in flat
+
+
+def test_default_mirror_goes_through_bathos_telemetry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import bathos.telemetry as telemetry
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(telemetry, "event", lambda name, **kw: calls.append((name, kw)))
+    append_judgement(_store(tmp_path), _record())
+    assert calls and calls[0][0] == "judgement.recorded"
+    assert calls[0][1]["judgement_id"] == "jdg_0123456789abcdef"

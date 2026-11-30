@@ -17,7 +17,7 @@ import fcntl
 import hashlib
 import json
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -33,6 +33,7 @@ from bathos.parity.ledger import (
     verify_chain,
 )
 from bathos.parity.schema import canonical_json
+from bathos.telemetry import get_logger
 
 JUDGEMENT_DIRNAME = "judgements"
 KIND_JUDGEMENT = "judgement"
@@ -479,12 +480,49 @@ def _judgement_lock(root: Path) -> Iterator[None]:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
-def append_judgement(store_root: Path | str, record: JudgementRecord | Mapping[str, Any]) -> JudgementRecord:
+MirrorFn = Callable[[Mapping[str, Any]], None]
+_log = get_logger("parity.judgement")
+
+
+def mirror_fields(rec: JudgementRecord, record_sha256: str) -> dict[str, Any]:
+    """What the telemetry mirror carries: ids, actor kind, model, session and the record digest.
+
+    Free text (rationale, choice, wrong_if, alternatives) is never mirrored.
+    """
+    actor = rec.actor
+    return {
+        "judgement_id": rec.id,
+        "step": rec.step,
+        "actor_kind": actor.kind,
+        "model": actor.model,
+        "session_id": actor.session_id,
+        "record_sha256": record_sha256,
+    }
+
+
+def telemetry_mirror(fields: Mapping[str, Any]) -> None:
+    """Default mirror: bathos telemetry, which forwards to cisternal when the bridge is installed."""
+    from bathos.telemetry import event
+
+    event("judgement.recorded", **fields)
+
+
+def append_judgement(
+    store_root: Path | str,
+    record: JudgementRecord | Mapping[str, Any],
+    *,
+    mirror: MirrorFn | None = telemetry_mirror,
+) -> JudgementRecord:
     """Durably record a judgement in the store's judgement chain and return it.
 
     The record is validated first. Its id must be new (judgements are append-only), and a
     ``supersedes`` id must already be recorded. The append goes through the WP02 API
-    (:func:`bathos.parity.ledger.append_entry`); a failure there raises :class:`JudgementAppendError`.
+    (:func:`bathos.parity.ledger.append_entry`); a failure there raises :class:`JudgementAppendError`
+    and nothing is mirrored.
+
+    The durable append comes first and is the record. *mirror* (telemetry by default; ``None``
+    disables it) runs only after a successful append. A mirror that raises is logged and never
+    fails the call, and never stands in for the ledger.
     """
     rec = record if isinstance(record, JudgementRecord) else parse_judgement(record)
     root = judgement_root(store_root)
@@ -507,4 +545,9 @@ def append_judgement(store_root: Path | str, record: JudgementRecord | Mapping[s
             )
         except (ParityLedgerError, OSError) as exc:
             raise JudgementAppendError(f"durable append of judgement {rec.id} failed: {exc}") from exc
+    if mirror is not None:
+        try:
+            mirror(mirror_fields(rec, digest))
+        except Exception:  # noqa: BLE001 - a mirror failure must never fail a durable record
+            _log.warning("judgement %s is recorded; the telemetry mirror failed", rec.id, exc_info=True)
     return rec
