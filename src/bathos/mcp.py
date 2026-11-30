@@ -3162,6 +3162,10 @@ def run_tool(
     seed: int | None = None,
     from_observation: str = "",
     allow_unbound_outputs: bool = False,
+    on_remote: str = "",
+    remote_worktree: str = "",
+    push_bundle: bool = False,
+    remote_bth: str = "",
 ) -> dict:
     """Run a script and record provenance.
 
@@ -3185,6 +3189,12 @@ def run_tool(
             see it. bathos does not seed anything itself: the value is exported to the script as
             $BTH_SEED and the script must honour it. A `--seed` placed AFTER the script path
             belongs to the script and is not read here.
+        from_observation: Exploratory observation ID linked to this run
+        allow_unbound_outputs: Allow remote runs without declared outputs (Option E override)
+        on_remote: Remote name from .bth.toml [remotes.<name>] to execute on via SSH (Option D)
+        remote_worktree: Remote checkout/worktree directory override (default: remote_root)
+        push_bundle: Push local HEAD commit via git bundle to remote worktree before running
+        remote_bth: Explicit remote `bth` executable/command override
 
     Returns:
         Dict with run result or structured gate error
@@ -3197,6 +3207,68 @@ def run_tool(
         args = []
     output_paths = normalise_output_paths(output_paths)
     tags = normalise_tags(tags)
+
+    if on_remote:
+        from bathos.errors import RemoteLaunchError, RemoteOutputsUndeclaredError
+        from bathos.remote_run import launch_remote_run
+
+        cat_dir = _get_catalog_dir(catalog_dir or None)
+        slug = project_slug or require_project_slug()
+        try:
+            remote_res = launch_remote_run(
+                script_path=script_path,
+                args=args,
+                remote_name=on_remote,
+                project_slug=slug,
+                catalog_dir=cat_dir,
+                output_paths=output_paths,
+                tags=tags,
+                agent_mode=agent_mode or None,
+                no_sidecar=no_sidecar,
+                sidecar_path=sidecar or None,
+                allow_stale=allow_stale,
+                derived_from=derived_from or None,
+                campaign_id=campaign_id or None,
+                component_id=component_id or None,
+                component_sidecar_sha256=component_sidecar_sha256 or None,
+                seed=seed,
+                from_observation=from_observation or None,
+                allow_unbound_outputs=allow_unbound_outputs,
+                remote_worktree=remote_worktree or None,
+                push_bundle=push_bundle,
+                remote_bth=remote_bth or None,
+            )
+        except RemoteOutputsUndeclaredError as exc:
+            return {
+                "ok": False,
+                "error": str(exc),
+                "error_code": BathosErrorCode.REMOTE_OUTPUTS_UNDECLARED.value,
+                "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.REMOTE_OUTPUTS_UNDECLARED],
+            }
+        except RemoteLaunchError as exc:
+            return {
+                "ok": False,
+                "error": str(exc),
+                "error_code": BathosErrorCode.REMOTE_LAUNCH_FAILED.value,
+                "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.REMOTE_LAUNCH_FAILED],
+            }
+        response: dict[str, Any] = {
+            "script_path": script_path,
+            "run_id": remote_res["run_id"],
+            "exit_code": remote_res["exit_code"],
+            "success": remote_res["exit_code"] == 0,
+            "remote": remote_res["remote"],
+            "host": remote_res["host"],
+            "remote_worktree": remote_res["remote_worktree"],
+            "remote_log_mode": remote_res["remote_log_mode"],
+            "import_method": remote_res["import_method"],
+            "import_status": remote_res.get("import_status"),
+            "bundle_sha256": remote_res.get("bundle_sha256"),
+            "warnings": [],
+        }
+        if remote_res.get("outcome"):
+            response["outcome"] = remote_res["outcome"]
+        return response
 
     # Construct argv. Two shapes reach this function under the one `script_path`
     # + `*args` signature, and they need DIFFERENT treatment (debt: `bth run`
@@ -3242,7 +3314,7 @@ def run_tool(
     # run_script (invalid sidecar, gate-check failure) bail before a Run is ever
     # constructed/persisted, and thus never touch run_uuid_var themselves — without
     # this reset a failed call in the same context could report a prior call's ID.
-    from bathos.errors import RemoteOutputsUndeclaredError
+    from bathos.errors import RemoteLaunchError, RemoteOutputsUndeclaredError
     from bathos.runner import run_outcome_var
 
     run_uuid_var.set(None)
@@ -3280,6 +3352,13 @@ def run_tool(
             "error": str(exc),
             "error_code": BathosErrorCode.REMOTE_OUTPUTS_UNDECLARED.value,
             "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.REMOTE_OUTPUTS_UNDECLARED],
+        }
+    except RemoteLaunchError as exc:
+        return {
+            "ok": False,
+            "error": str(exc),
+            "error_code": BathosErrorCode.REMOTE_LAUNCH_FAILED.value,
+            "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.REMOTE_LAUNCH_FAILED],
         }
     finally:
         run_advisories_var.reset(advisories_token)
@@ -3329,6 +3408,10 @@ def run_cli_tool(
     bth_seed: int | None = None,
     from_observation: str = "",
     bth_allow_unbound_outputs: bool = False,
+    bth_on_remote: str = "",
+    bth_remote_worktree: str = "",
+    bth_push_bundle: bool = False,
+    bth_remote_bth: str = "",
 ) -> dict:
     """CLI-facing wrapper over run_tool: propagates the run script's own exit
     code as the `bth run` process's exit code (matching the shipped Typer
@@ -3366,6 +3449,10 @@ def run_cli_tool(
         seed=bth_seed,
         from_observation=from_observation,
         allow_unbound_outputs=bth_allow_unbound_outputs,
+        on_remote=bth_on_remote,
+        remote_worktree=bth_remote_worktree,
+        push_bundle=bth_push_bundle,
+        remote_bth=bth_remote_bth,
     )
     print(json.dumps(result, indent=2, default=str))
     raise SystemExit(1 if result.get("error") else result.get("exit_code", 0))
@@ -4857,6 +4944,10 @@ async def mcp_run_tool(
     sidecar: str = "",
     from_observation: str = "",
     allow_unbound_outputs: bool = False,
+    on_remote: str = "",
+    remote_worktree: str = "",
+    push_bundle: bool = False,
+    remote_bth: str = "",
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Run a script and record provenance.
@@ -4876,6 +4967,10 @@ async def mcp_run_tool(
         sidecar=sidecar,
         from_observation=from_observation,
         allow_unbound_outputs=allow_unbound_outputs,
+        on_remote=on_remote,
+        remote_worktree=remote_worktree,
+        push_bundle=push_bundle,
+        remote_bth=remote_bth,
     )
 
 
