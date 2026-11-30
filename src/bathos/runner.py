@@ -2039,6 +2039,12 @@ def _run_script_impl(
             declared_paths=declared,
         )
         event("run.pinned", run_uuid=run.id, **pin_result_as_dict(pin))
+        # WP12c (spec 261123 §3.11.2): copy the pin fields into the parity store, keyed by run id,
+        # so the grader never reads the gitignored manifest. Never fails or delays the run.
+        from bathos.parity.pin_copy import store_pin_copy
+
+        pin_copy_status = store_pin_copy(run_id=run.id, cwd=cwd, environ=os.environ)
+        event("run.pin_copy", run_uuid=run.id, status=pin_copy_status)
 
         if pin.ignored_provenance_paths:
             # Loud, because the failure is silent otherwise: a claim written to an ignored path is
@@ -2249,6 +2255,8 @@ def _run_script_impl(
     bth_output_dir = cwd / "outputs" / run.id[:8]
     bth_output_dir.mkdir(parents=True, exist_ok=True)
     env["BTH_OUTPUT_DIR"] = str(bth_output_dir)
+    # WP12c: the child learns its own run id, so it can find its pin entry (A106, spec §3.11.2).
+    env["BTH_RUN_ID"] = run.id
     if seed is not None:
         # The recorded seed is only a claim about the run if the script can read the same
         # value. bathos does not seed anything itself; the script must honour $BTH_SEED.
