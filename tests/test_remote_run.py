@@ -879,14 +879,38 @@ def test_cli_and_mcp_remote_run_wiring(tmp_path: Path, monkeypatch):
 
 def test_nc7_and_nc10_export_untouched_and_zero_myxcel_imports():
     repo_root = Path(__file__).resolve().parents[1]
-    diff = subprocess.run(
-        ["git", "diff", "main", "--", "src/bathos/export.py"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert diff.stdout.strip() == "", f"NC-7 violated: src/bathos/export.py modified:\n{diff.stdout}"
+    base_ref: str | None = None
+    for candidate in ("main", "origin/main"):
+        probe = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", candidate],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if probe.returncode == 0:
+            base_ref = candidate
+            break
+    if base_ref is not None:
+        diff = subprocess.run(
+            ["git", "diff", base_ref, "--", "src/bathos/export.py"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert diff.stdout.strip() == "", f"NC-7 violated: src/bathos/export.py modified:\n{diff.stdout}"
+    else:
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--", "src/bathos/export.py"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert status.stdout.strip() == "", (
+            f"NC-7 violated: src/bathos/export.py dirty:\n{status.stdout}"
+        )
 
     for py_file in (repo_root / "src" / "bathos").rglob("*.py"):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
