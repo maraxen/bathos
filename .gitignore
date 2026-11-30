@@ -68,5 +68,9 @@ tmp/
 # daily per-session hook fire and search telemetry logs (ephemeral, high volume)
 .praxia/hook_fires-*.jsonl
 .praxia/search_calls-*.jsonl
+# appended by praxia's session and tool hooks on every session: a per-machine event
+# stream, not project history; tracked copies show as modified in every clone
+.praxia/session_log.jsonl
+.praxia/telemetry.jsonl
 /.bth/refs/manifest.jsonl
 /.bth/refs/.manifest.lock
