@@ -232,14 +232,18 @@ def find_declaration_entry(
     declaration_sha256: str,
     *,
     up_to: str,
+    check: Callable[[], None] | None = None,
 ) -> ParityLedgerEntry | None:
     """The declaration entry for ``(record_id, declaration_sha256)`` at or below ``up_to``.
 
     Newest first, stopping at the first match: a lookup reads only the entries newer than its
     match, not the whole ledger. Matching by sha rather than by latest is what makes a revert to
-    an older version (v1, v2, back to v1) resolve to v1.
+    an older version (v1, v2, back to v1) resolve to v1. ``check`` is called before each entry
+    read; it may raise to stop the lookup (the run's deadline).
     """
     for entry_id in _ids_up_to_newest_first(store_root, up_to):
+        if check is not None:
+            check()
         entry = _read_entry_for_lookup(store_root, entry_id)
         if (
             entry.kind == KIND_DECLARATION
@@ -250,9 +254,17 @@ def find_declaration_entry(
     return None
 
 
-def has_record_entry(store_root: Path | str, record_id: str, *, up_to: str) -> bool:
+def has_record_entry(
+    store_root: Path | str,
+    record_id: str,
+    *,
+    up_to: str,
+    check: Callable[[], None] | None = None,
+) -> bool:
     """True when any declaration entry for ``record_id`` exists at or below ``up_to``."""
     for entry_id in _ids_up_to_newest_first(store_root, up_to):
+        if check is not None:
+            check()
         entry = _read_entry_for_lookup(store_root, entry_id)
         if entry.kind == KIND_DECLARATION and entry.record_id == record_id:
             return True

@@ -9,8 +9,11 @@ Contract:
 
 - Read only. Never writes the parity store or the ledger, and never takes the ledger lock.
 - Never raises. Each failure maps to a reason code (see ``prereg_status``).
-- The store is resolved from one input, ``start_dir``, which callers pass the same way for the run
-  anchor and for drift.
+- The store is resolved from the declaration file's directory, exactly as ``declare`` resolves it
+  (``resolve_start_dir`` of the resolved path). The sidecar's own store is compared and reported as
+  ``store_mismatch``; the declaration's store is the one used.
+- The high-water mark is taken before the declaration file is read, so a declare that lands while
+  the file is hashed is after the mark and is not treated as ledgered before launch.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,9 +32,10 @@ from bathos.parity.ledger import (
     has_record_entry,
     high_water_mark,
 )
-from bathos.parity.store import resolve_parity_store
+from bathos.parity.store import resolve_parity_store, resolve_start_dir
 from bathos.prereg_status import (
     REASON_ANCHOR_FAILED,
+    REASON_ANCHOR_TIMEOUT,
     REASON_DECLARATION_LEDGERED,
     REASON_DECLARATION_MISSING,
     REASON_DECLARATION_NOT_LEDGERED,
@@ -39,6 +44,7 @@ from bathos.prereg_status import (
     REASON_LEDGER_UNREADABLE,
     REASON_NO_LEDGER_ENTRY,
     REASON_NO_PARITY_STORE,
+    AnchorDeadlineExceeded,
 )
 
 logger = logging.getLogger(__name__)
@@ -56,76 +62,94 @@ DRIFT_UNREADABLE = "unreadable"
 @dataclass(frozen=True)
 class DeclarationLookup:
     """Outcome of looking up a declaration file. ``entry`` is set only on a ledgered match.
-    ``sha`` and ``mark`` are kept whenever they are known, even on a failure."""
+    ``sha`` and ``mark`` are kept whenever they are known, even on a failure. ``store_mismatch``
+    is True when the sidecar's directory resolves to a different store than the declaration's."""
 
     reason: str
     sha: str | None
     entry: ParityLedgerEntry | None
     mark: str | None
+    store_mismatch: bool = False
 
 
 def anchor_declaration(
     record_id: str,
     declaration_path: Path,
     *,
-    start_dir: Path,
     parity_store: str | Path | None = None,
+    sidecar_dir: Path | None = None,
+    check: Callable[[], None] | None = None,
 ) -> DeclarationLookup:
-    """Look up the declaration file's bytes among the record's ledger entries. Never raises."""
+    """Look up the declaration file's bytes among the record's ledger entries. Never raises.
+
+    ``check`` is called before each ledger read and may raise :class:`AnchorDeadlineExceeded`.
+    """
     sha: str | None = None
     mark: str | None = None
+    store_mismatch = False
     try:
-        if not declaration_path.is_file():
-            return DeclarationLookup(REASON_DECLARATION_MISSING, None, None, None)
-        raw = declaration_path.read_bytes()
+        decl = declaration_path.resolve()
+        try:
+            resolution = resolve_parity_store(
+                explicit=parity_store, start_dir=resolve_start_dir(decl)
+            )
+        except Exception as exc:  # a malformed store config is a recorded status, not a crash
+            logger.warning("parity store resolution failed: %s", exc)
+            return DeclarationLookup(REASON_NO_PARITY_STORE, None, None, None)
+        if resolution.path is None:
+            return DeclarationLookup(REASON_NO_PARITY_STORE, None, None, None)
+        root = resolution.path
+        if sidecar_dir is not None:
+            sidecar_res = resolve_parity_store(explicit=parity_store, start_dir=sidecar_dir)
+            store_mismatch = sidecar_res.path != root
+        # Review item 8: the mark comes first, so a declare that lands while the file is read is
+        # after it.
+        mark = high_water_mark(root)
+        if not decl.is_file():
+            return DeclarationLookup(REASON_DECLARATION_MISSING, None, None, mark, store_mismatch)
+        raw = decl.read_bytes()
         sha = hashlib.sha256(raw).hexdigest()
         try:
             file_record = tomllib.loads(raw.decode("utf-8"))["parity"]["record_id"]
         except (UnicodeDecodeError, tomllib.TOMLDecodeError, KeyError, TypeError):
-            return DeclarationLookup(REASON_DECLARATION_UNREADABLE, sha, None, None)
+            return DeclarationLookup(REASON_DECLARATION_UNREADABLE, sha, None, mark, store_mismatch)
         if file_record != record_id:
-            return DeclarationLookup(REASON_DECLARATION_RECORD_MISMATCH, sha, None, None)
-        try:
-            resolution = resolve_parity_store(explicit=parity_store, start_dir=start_dir)
-        except Exception as exc:  # a malformed store config is a recorded status, not a crash
-            logger.warning("parity store resolution failed: %s", exc)
-            return DeclarationLookup(REASON_NO_PARITY_STORE, sha, None, None)
-        if resolution.path is None:
-            return DeclarationLookup(REASON_NO_PARITY_STORE, sha, None, None)
-        root = resolution.path
-        mark = high_water_mark(root)
+            return DeclarationLookup(
+                REASON_DECLARATION_RECORD_MISMATCH, sha, None, mark, store_mismatch
+            )
         if mark is None:
-            return DeclarationLookup(REASON_NO_LEDGER_ENTRY, sha, None, None)
-        entry = find_declaration_entry(root, record_id, sha, up_to=mark)
+            return DeclarationLookup(REASON_NO_LEDGER_ENTRY, sha, None, None, store_mismatch)
+        entry = find_declaration_entry(root, record_id, sha, up_to=mark, check=check)
         if entry is not None:
-            return DeclarationLookup(REASON_DECLARATION_LEDGERED, sha, entry, mark)
-        if has_record_entry(root, record_id, up_to=mark):
-            return DeclarationLookup(REASON_DECLARATION_NOT_LEDGERED, sha, None, mark)
-        return DeclarationLookup(REASON_NO_LEDGER_ENTRY, sha, None, mark)
+            return DeclarationLookup(REASON_DECLARATION_LEDGERED, sha, entry, mark, store_mismatch)
+        if has_record_entry(root, record_id, up_to=mark, check=check):
+            return DeclarationLookup(
+                REASON_DECLARATION_NOT_LEDGERED, sha, None, mark, store_mismatch
+            )
+        return DeclarationLookup(REASON_NO_LEDGER_ENTRY, sha, None, mark, store_mismatch)
+    except AnchorDeadlineExceeded:
+        return DeclarationLookup(REASON_ANCHOR_TIMEOUT, sha, None, mark, store_mismatch)
     except ParityLedgerError as exc:
         logger.warning("parity ledger unreadable for %s: %s", record_id, exc)
-        return DeclarationLookup(REASON_LEDGER_UNREADABLE, sha, None, mark)
+        return DeclarationLookup(REASON_LEDGER_UNREADABLE, sha, None, mark, store_mismatch)
     except Exception as exc:
         logger.warning("declaration lookup failed for %s: %s", record_id, exc)
-        return DeclarationLookup(REASON_ANCHOR_FAILED, sha, None, mark)
+        return DeclarationLookup(REASON_ANCHOR_FAILED, sha, None, mark, store_mismatch)
 
 
 def declaration_drift(
     record_id: str,
     declaration_path: Path,
     *,
-    start_dir: Path,
     parity_store: str | Path | None = None,
 ) -> str:
     """Drift verdict for the working declaration, from the same lookup the run anchor uses.
 
     ``matches`` when the file's bytes are a ledgered version of the record (any version, not only
     the newest: a revert is not drift). ``drifted`` when the record is ledgered but these bytes are
-    not. Read only; never raises.
+    not. The store is the declaration's, as in :func:`anchor_declaration`. Read only; never raises.
     """
-    lookup = anchor_declaration(
-        record_id, declaration_path, start_dir=start_dir, parity_store=parity_store
-    )
+    lookup = anchor_declaration(record_id, declaration_path, parity_store=parity_store)
     if lookup.reason == REASON_DECLARATION_LEDGERED:
         return DRIFT_MATCHES
     if lookup.reason == REASON_DECLARATION_NOT_LEDGERED:

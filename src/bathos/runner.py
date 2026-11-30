@@ -529,6 +529,23 @@ def _parse_result_dict(metadata: str) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _merge_prereg_anchor(metadata: str, anchor: dict[str, object]) -> str:
+    """Put the run's prereg anchor into the metadata, whatever the script's result is (WP19).
+
+    An object gets ``prereg_anchor`` set, overwriting any key of that name the script wrote. A
+    non-object result (a list, a string, invalid JSON) is kept under ``script_result`` beside the
+    anchor, so the anchor is never dropped and the script cannot remove or replace it.
+    """
+    try:
+        parsed: object = json.loads(metadata) if metadata else {}
+    except (json.JSONDecodeError, TypeError):
+        parsed = metadata
+    if isinstance(parsed, dict):
+        parsed["prereg_anchor"] = anchor
+        return json.dumps(parsed)
+    return json.dumps({"prereg_anchor": anchor, "script_result": parsed})
+
+
 def _with_metadata_key(metadata: str, key: str, value: object, *, append: bool = False) -> str:
     """Return `metadata` with `key` set (or `value` appended to a list at `key`).
 
@@ -1854,13 +1871,15 @@ def _run_script_impl(
     prereg = evaluate_prereg(
         no_sidecar=no_sidecar,
         sidecar_path=bundle.path if sidecar is not None and bundle is not None else None,
-        sidecar_sha256=bundle.sha256 if sidecar is not None and bundle is not None else None,
+        # The sha of the bytes the sidecar was parsed from, not a separate earlier read (WP19 review 7).
+        sidecar_sha256=sidecar.source_sha256 if sidecar is not None else None,
         parity_record=sidecar.parity_record if sidecar is not None else "",
         parity_declaration=sidecar.parity_declaration if sidecar is not None else "",
+        parity_binding_error=sidecar.parity_binding_error if sidecar is not None else "",
         budget_s=sidecar.anchor_timeout_s if sidecar is not None else DEFAULT_ANCHOR_TIMEOUT_S,
     )
     event("run.prereg_status", status=prereg.status, reason=prereg.reason)
-    if sidecar is not None and sidecar.parity_record:
+    if sidecar is not None and (sidecar.parity_record or sidecar.parity_binding_error):
         initial_meta["prereg_anchor"] = prereg.as_metadata()
 
     run = Run(
@@ -2611,9 +2630,9 @@ def _run_script_impl(
         metadata = _with_metadata_key(metadata, "holdout_verified", False)
     if sanity_check_record is not None:
         metadata = _with_metadata_key(metadata, "sanity_check", sanity_check_record)
-    if sidecar is not None and sidecar.parity_record:
+    if sidecar is not None and (sidecar.parity_record or sidecar.parity_binding_error):
         # WP19: the script's result JSON replaces the Run's metadata; merge the anchor back in.
-        metadata = _with_metadata_key(metadata, "prereg_anchor", prereg.as_metadata())
+        metadata = _merge_prereg_anchor(metadata, prereg.as_metadata())
 
     explicit_run_label = _resolve_explicit_run_label(tags)
     parsed_result_dict = _parse_result_dict(metadata)

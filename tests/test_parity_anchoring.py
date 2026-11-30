@@ -1,8 +1,8 @@
 """WP19: per-run prereg status and declaration anchoring (spec 261123 §7.3, §3.17).
 
-Every test that asserts a status uses a fresh git repository with isolated HOME and XDG config,
-so the result does not depend on the machine's git configuration or on whether the temp dir lies
-inside another repository.
+Every test that asserts a status uses a fresh git repository with isolated HOME and XDG config.
+Where a test needs "no repository above the sidecar", it monkeypatches the repository lookup for
+that test only, so the result does not depend on where the temp directory lies.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from bathos.parity import anchoring
+from bathos.parity import ledger as ledger_mod
 from bathos.parity.declare import declare_parity_record
 from bathos.parity.ledger import read_entries
 from bathos.parity.schema import render_declaration_scaffold
@@ -29,9 +30,11 @@ from bathos.prereg_status import (
     PREREG_UNCOMMITTED,
     PREREG_UNVERIFIABLE,
     REASON_ANCHOR_TIMEOUT,
+    REASON_DECLARATION_ABSOLUTE,
     REASON_DECLARATION_LEDGERED,
     REASON_DECLARATION_MISSING,
     REASON_DECLARATION_NOT_LEDGERED,
+    REASON_DECLARATION_OUTSIDE_REPO,
     REASON_DECLARATION_RECORD_MISMATCH,
     REASON_LEDGER_UNREADABLE,
     REASON_NO_LEDGER_ENTRY,
@@ -41,9 +44,9 @@ from bathos.prereg_status import (
     REASON_SIDECAR_MATCHES_HEAD,
     REASON_SIDECAR_MODIFIED,
     REASON_SIDECAR_UNTRACKED,
-    _has_git_ancestor,
     evaluate_prereg,
 )
+from bathos.sidecar import parse_sidecar
 
 _RECORD = "demo-record-v1"
 _OTHER = "other-record-v1"
@@ -138,10 +141,12 @@ def _evaluate(
     decl: str = _DECL,
     budget: float = 10.0,
 ):
+    """Evaluate as the runner does: the sha is the one of the bytes the sidecar parses from."""
+    sc = parse_sidecar(sidecar)
     return evaluate_prereg(
         no_sidecar=False,
         sidecar_path=sidecar,
-        sidecar_sha256=_sha_of(sidecar),
+        sidecar_sha256=sc.source_sha256,
         parity_record=record,
         parity_declaration=decl,
         budget_s=budget,
@@ -168,6 +173,7 @@ def test_committed_sidecar_and_ledgered_declaration_are_committed(tmp_path: Path
     assert (r.status, r.reason) == (PREREG_COMMITTED, REASON_SIDECAR_MATCHES_HEAD)
     assert r.declaration_blob_sha256 == sha
     assert r.ledger_entry_id is not None and r.high_water_mark is not None
+    assert r.store_mismatch is False
 
 
 def test_sidecar_edited_after_commit_is_uncommitted_and_still_names_the_version(
@@ -177,30 +183,23 @@ def test_sidecar_edited_after_commit_is_uncommitted_and_still_names_the_version(
     store = tmp_path / "store"
     sha = _declare(repo, store)
     sidecar.write_text(sidecar.read_text(encoding="utf-8") + "\n# edited\n", encoding="utf-8")
-    r = evaluate_prereg(
-        no_sidecar=False,
-        sidecar_path=sidecar,
-        sidecar_sha256=_sha_of(sidecar),  # the sha of the edited file, as the runner would read it
-        parity_record=_RECORD,
-        parity_declaration=_DECL,
-        parity_store=store,
-    )
+    r = _evaluate(sidecar, store)  # the sha is of the edited bytes, as the runner would parse them
     assert (r.status, r.reason) == (PREREG_UNCOMMITTED, REASON_SIDECAR_MODIFIED)
     assert r.declaration_blob_sha256 == sha
 
 
-def test_check_uses_the_sha_the_runner_read_not_a_second_read(tmp_path: Path) -> None:
-    # The runner hashed the sidecar when it parsed it. If the file changes on disk afterwards, the
-    # check still compares HEAD with the parse-time sha, so it does not re-read the file.
+def test_check_uses_the_sha_of_the_parsed_bytes_not_a_later_read(tmp_path: Path) -> None:
+    # The runner parses the sidecar once. If the file changes on disk afterwards, the check still
+    # compares HEAD with the parsed bytes' sha, so it cannot describe different bytes.
     repo, sidecar = _project(tmp_path)
     store = tmp_path / "store"
     _declare(repo, store)
-    parse_time_sha = _sha_of(sidecar)
+    parsed_sha = parse_sidecar(sidecar).source_sha256
     sidecar.write_text("# changed on disk after parse\n", encoding="utf-8")
     r = evaluate_prereg(
         no_sidecar=False,
         sidecar_path=sidecar,
-        sidecar_sha256=parse_time_sha,
+        sidecar_sha256=parsed_sha,
         parity_record=_RECORD,
         parity_declaration=_DECL,
         parity_store=store,
@@ -218,28 +217,24 @@ def test_untracked_sidecar_is_uncommitted(tmp_path: Path) -> None:
     assert (r.status, r.reason) == (PREREG_UNCOMMITTED, REASON_SIDECAR_UNTRACKED)
 
 
-def test_sidecar_outside_any_repo_is_unverifiable_not_committed(tmp_path: Path) -> None:
+def test_sidecar_with_no_repository_above_it_is_unverifiable_not_committed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The repository lookup is monkeypatched for this test only, so the result does not depend on
+    # where the temp directory lies.
+    from bathos import prereg_status
+
     store = tmp_path / "store"
-    repo = tmp_path / "declared"
-    repo.mkdir()
-    _git(repo, "init", "-q")
-    (repo / "x").write_text("x", encoding="utf-8")
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", "x")
-    sha = _declare(repo, store)
+    # `declare` needs a git HEAD, so the declaring checkout is a real repository.
+    declaring, _sidecar = _project(tmp_path)
+    sha = _declare(declaring, store)
+    monkeypatch.setattr(prereg_status, "_has_git_ancestor", lambda _directory: False)
     loose = tmp_path / "loose"
     loose.mkdir()
     sidecar = loose / "s.bth.toml"
     sidecar.write_text(_sidecar_text(), encoding="utf-8")
-    decl = loose / _DECL
-    decl.write_text(render_declaration_scaffold(_RECORD), encoding="utf-8")
-    # The declaration in the ledger is the one declared from `repo`; the loose sidecar has its own
-    # copy. Same bytes, so the ledger lookup succeeds and only the git step is unverifiable.
-    assert _sha_of(decl) == sha
-    if _has_git_ancestor(loose):
-        pytest.skip(
-            "temp dir is inside a git repository; the no-repo branch cannot be reached here"
-        )
+    (loose / _DECL).write_text(render_declaration_scaffold(_RECORD), encoding="utf-8")
+    assert _sha_of(loose / _DECL) == sha
     r = _evaluate(sidecar, store)
     assert (r.status, r.reason) == (PREREG_UNVERIFIABLE, REASON_NO_REPO)
     assert r.declaration_blob_sha256 == sha
@@ -275,13 +270,185 @@ def test_git_dir_in_the_environment_cannot_redirect_the_check(
     assert _evaluate(sidecar, store).status == PREREG_COMMITTED
 
 
+# --- review item 1: the budget bounds the work ------------------------------------------------
+
+
+def test_a_git_child_that_hangs_is_killed_at_the_deadline_and_leaves_no_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, sidecar = _project(tmp_path)
+    bin_dir = tmp_path / "stubbin"
+    bin_dir.mkdir()
+    pidfile = tmp_path / "git.pid"
+    stub = bin_dir / "git"
+    stub.write_text(f'#!/bin/sh\necho $$ > "{pidfile}"\nexec sleep 60\n', encoding="utf-8")
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    sha = parse_sidecar(sidecar).source_sha256
+    started = time.monotonic()
+    r = evaluate_prereg(no_sidecar=False, sidecar_path=sidecar, sidecar_sha256=sha, budget_s=0.5)
+    elapsed = time.monotonic() - started
+    assert (r.status, r.reason) == (PREREG_UNCOMMITTED, REASON_ANCHOR_TIMEOUT)
+    assert elapsed < 5.0
+    pid = int(pidfile.read_text().strip())
+    deadline = time.monotonic() + 3.0
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break  # gone: killed and reaped
+        assert time.monotonic() < deadline, "the git child is still running after the deadline"
+        time.sleep(0.05)
+
+
+def test_ledger_reads_stop_at_the_deadline_and_do_not_continue_afterwards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, sidecar = _project(tmp_path)
+    store = tmp_path / "store"
+    v1_text = render_declaration_scaffold(_RECORD)
+    _declare(repo, store, text=v1_text)
+    for i in range(2, 5):
+        _declare(repo, store, text=v1_text + f"\n# version {i}\n")
+    (repo / _DECL).write_text(v1_text, encoding="utf-8")  # the file is v1 again, not the newest
+    reads: list[str] = []
+    real_read = ledger_mod._read_entry_for_lookup
+
+    def _slow_read(store_root, entry_id):
+        reads.append(entry_id)
+        time.sleep(0.3)
+        return real_read(store_root, entry_id)
+
+    monkeypatch.setattr(ledger_mod, "_read_entry_for_lookup", _slow_read)
+    r = _evaluate(sidecar, store, budget=0.5)
+    assert (r.status, r.reason) == (PREREG_UNCOMMITTED, REASON_ANCHOR_TIMEOUT)
+    time.sleep(1.2)  # long enough for a worker that ignored the deadline to finish the scan
+    settled = len(reads)
+    assert settled <= 2, reads
+    time.sleep(0.6)
+    assert len(reads) == settled, "ledger reads continued after the deadline"
+
+
+# --- review item 2: the declaration path ------------------------------------------------------
+
+
+def test_declaration_path_leaving_the_repository_with_dotdot_is_refused(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "x.parity.bth.toml").write_text(
+        render_declaration_scaffold(_RECORD), encoding="utf-8"
+    )
+    repo, sidecar = _project(
+        tmp_path, sidecar_text=_sidecar_text(declaration="../outside/x.parity.bth.toml")
+    )
+    r = _evaluate(sidecar, store, decl="../outside/x.parity.bth.toml")
+    assert (r.status, r.reason) == (PREREG_UNCOMMITTED, REASON_DECLARATION_OUTSIDE_REPO)
+    assert r.declaration_blob_sha256 is None
+
+
+def test_symlink_inside_the_repository_pointing_outside_is_refused(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "x.parity.bth.toml"
+    target.write_text(render_declaration_scaffold(_RECORD), encoding="utf-8")
+    repo, sidecar = _project(
+        tmp_path, sidecar_text=_sidecar_text(declaration="link.parity.bth.toml")
+    )
+    (repo / "link.parity.bth.toml").symlink_to(target)
+    r = _evaluate(sidecar, store, decl="link.parity.bth.toml")
+    assert (r.status, r.reason) == (PREREG_UNCOMMITTED, REASON_DECLARATION_OUTSIDE_REPO)
+    assert r.declaration_blob_sha256 is None
+
+
+def test_dotdot_that_stays_inside_the_repository_is_allowed(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    repo, sidecar = _project(
+        tmp_path, sub="sub", sidecar_text=_sidecar_text(declaration=f"../{_DECL}")
+    )
+    sha = _declare(repo, store)
+    r = _evaluate(sidecar, store, decl=f"../{_DECL}")
+    assert (r.status, r.declaration_blob_sha256) == (PREREG_COMMITTED, sha)
+
+
+def test_declaration_path_leaving_the_sidecar_directory_is_refused_without_a_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bathos import prereg_status
+
+    monkeypatch.setattr(prereg_status, "_has_git_ancestor", lambda _directory: False)
+    store = tmp_path / "store"
+    (tmp_path / "x.parity.bth.toml").write_text(render_declaration_scaffold(_RECORD), encoding="utf-8")
+    loose = tmp_path / "loose"
+    loose.mkdir()
+    sidecar = loose / "s.bth.toml"
+    sidecar.write_text(_sidecar_text(declaration="../x.parity.bth.toml"), encoding="utf-8")
+    r = _evaluate(sidecar, store, decl="../x.parity.bth.toml")
+    assert (r.status, r.reason) == (PREREG_UNCOMMITTED, REASON_DECLARATION_OUTSIDE_REPO)
+
+
+def test_absolute_declaration_after_stripping_is_a_launch_refusal(tmp_path: Path) -> None:
+    # Read back, the binding is recorded as an error (display still works); at launch the run is
+    # uncommitted with that reason and nothing is read from the path.
+    repo, sidecar = _project(tmp_path, sidecar_text=_sidecar_text(declaration=" /etc/passwd "))
+    sc = parse_sidecar(sidecar)
+    assert sc.parity_binding_error == REASON_DECLARATION_ABSOLUTE
+    r = evaluate_prereg(
+        no_sidecar=False,
+        sidecar_path=sidecar,
+        sidecar_sha256=sc.source_sha256,
+        parity_binding_error=sc.parity_binding_error,
+    )
+    assert (r.status, r.reason) == (PREREG_UNCOMMITTED, REASON_DECLARATION_ABSOLUTE)
+
+
+# --- review item 3: the store is the declaration's, and a disagreement is recorded -----------
+
+
+def test_anchor_uses_the_declarations_store_and_records_a_store_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BTH_PARITY_STORE", raising=False)
+    store_a = tmp_path / "store_a"
+    store_b = tmp_path / "store_b"
+    repo, sidecar = _project(
+        tmp_path, sub="sub", sidecar_text=_sidecar_text(declaration=f"../{_DECL}")
+    )
+    # Two stores, one per directory level: the repository root and the sidecar's directory.
+    (repo / "pyproject.toml").write_text(
+        f'[tool.bathos.parity]\nstore = "{store_a}"\n', encoding="utf-8"
+    )
+    (repo / "sub" / "pyproject.toml").write_text(
+        f'[tool.bathos.parity]\nstore = "{store_b}"\n', encoding="utf-8"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "store config")
+    decl = repo / _DECL
+    decl.write_text(render_declaration_scaffold(_RECORD), encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "decl")
+    # `declare` resolves from the declaration's directory: store_a.
+    sha = declare_parity_record(decl, repo_root=repo).declaration_sha256
+    assert any(e.declaration_sha256 == sha for e in read_entries(store_a))
+    r = evaluate_prereg(
+        no_sidecar=False,
+        sidecar_path=sidecar,
+        sidecar_sha256=parse_sidecar(sidecar).source_sha256,
+        parity_record=_RECORD,
+        parity_declaration=f"../{_DECL}",
+    )
+    assert (r.status, r.reason) == (PREREG_COMMITTED, REASON_SIDECAR_MATCHES_HEAD)
+    assert r.declaration_blob_sha256 == sha
+    assert r.store_mismatch is True
+
+
 # --- the declaration: matched by sha, not by latest --------------------------------------------
 
 
 def test_declaration_edited_before_launch_is_not_ledgered_even_when_the_sidecar_is_committed(
     tmp_path: Path,
 ) -> None:
-    # The reviewer's scenario: declare v1, edit the declaration file, commit the sidecar, run.
     repo, sidecar = _project(tmp_path)
     store = tmp_path / "store"
     _declare(repo, store)
@@ -296,8 +463,6 @@ def test_declaration_edited_before_launch_is_not_ledgered_even_when_the_sidecar_
 
 
 def test_revert_to_an_older_version_resolves_to_that_version(tmp_path: Path) -> None:
-    # v1, v2, then the file is reverted to v1 bytes and declared again. declare appends nothing
-    # for a known (record, sha), so "latest" would still be v2. Matching by sha gives v1.
     repo, sidecar = _project(tmp_path)
     store = tmp_path / "store"
     v1_text = render_declaration_scaffold(_RECORD)
@@ -321,7 +486,6 @@ def test_run_with_the_v2_file_names_v2_when_v1_and_v2_precede_launch(tmp_path: P
     r = _evaluate(sidecar, store)
     assert r.status == PREREG_COMMITTED
     assert r.declaration_blob_sha256 == v2
-    # The matched ledger entry itself must carry v2's sha, not merely the file's sha.
     matched = {e.entry_id: e for e in read_entries(store)}[r.ledger_entry_id]
     assert matched.declaration_sha256 == v2
 
@@ -330,8 +494,7 @@ def test_declaration_for_another_record_is_a_mismatch(tmp_path: Path) -> None:
     repo, sidecar = _project(tmp_path)
     store = tmp_path / "store"
     _declare(repo, store)
-    _declare(repo, store, record=_OTHER)  # ledgers the other record too
-    # Point the sidecar's declaration at the other record's file.
+    _declare(repo, store, record=_OTHER)
     sidecar.write_text(_sidecar_text(declaration=f"{_OTHER}.parity.bth.toml"), encoding="utf-8")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "point at other declaration")
@@ -365,8 +528,6 @@ def test_two_records_in_one_ledger_resolve_independently(tmp_path: Path) -> None
 
 
 def test_record_without_ledger_entry_is_uncommitted_and_keeps_the_file_sha(tmp_path: Path) -> None:
-    # The ledger holds another record only. The file's own sha is still recorded (it is what was
-    # launched), but it is not a ledgered version.
     repo, sidecar = _project(tmp_path)
     store = tmp_path / "store"
     _declare(repo, store, record=_OTHER)
@@ -387,18 +548,47 @@ def test_empty_ledger_is_no_ledger_entry(tmp_path: Path) -> None:
     assert r.declaration_blob_sha256 == _sha_of(repo / _DECL)
 
 
+# --- review item 8: the mark is taken before the declaration is read -------------------------
+
+
+def test_a_declare_landing_while_the_file_is_read_is_not_treated_as_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, sidecar = _project(tmp_path)
+    store = tmp_path / "store"
+    v1_text = render_declaration_scaffold(_RECORD)
+    _declare(repo, store, text=v1_text)
+    v2_text = v1_text + _V2_SUFFIX
+    real_mark = anchoring.high_water_mark
+
+    def _mark_then_declare_v2(root):
+        mark = real_mark(root)  # the launch mark
+        _declare(repo, store, text=v2_text)  # lands after the mark, before the file is hashed
+        return mark
+
+    monkeypatch.setattr(anchoring, "high_water_mark", _mark_then_declare_v2)
+    r = _evaluate(sidecar, store)
+    v2_sha = hashlib.sha256(v2_text.encode("utf-8")).hexdigest()
+    assert (r.status, r.reason) == (PREREG_UNCOMMITTED, REASON_DECLARATION_NOT_LEDGERED)
+    assert r.declaration_blob_sha256 == v2_sha
+
+
 # --- failure modes: recorded, never raised ----------------------------------------------------
 
 
-def test_no_parity_store_is_uncommitted_and_keeps_the_file_sha(tmp_path: Path) -> None:
+def test_no_parity_store_is_uncommitted_with_no_declaration_sha(tmp_path: Path) -> None:
+    # Without a store there is no ledger to compare with, and the lookup stops before reading the
+    # file, so no sha is recorded (review item 8 orders the mark before the read).
     repo, sidecar = _project(tmp_path)
     (repo / _DECL).write_text(render_declaration_scaffold(_RECORD), encoding="utf-8")
     r = _evaluate(sidecar, None)
     assert (r.status, r.reason) == (PREREG_UNCOMMITTED, REASON_NO_PARITY_STORE)
-    assert r.declaration_blob_sha256 == _sha_of(repo / _DECL)
+    assert r.declaration_blob_sha256 is None
 
 
-def test_store_config_error_is_recorded_and_never_raised(tmp_path: Path, monkeypatch) -> None:
+def test_store_config_error_is_recorded_and_never_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     repo, sidecar = _project(tmp_path)
     store = tmp_path / "store"
     _declare(repo, store)
@@ -424,14 +614,13 @@ def test_corrupt_entry_older_than_the_match_does_not_affect_the_lookup(tmp_path:
     repo, sidecar = _project(tmp_path)
     store = tmp_path / "store"
     sha = _declare(repo, store)
-    # Newest-first search stops at the match, so an unreadable entry below it is never opened.
     (store / "ledger" / "entry_000000000000.parquet").write_bytes(b"old junk")
     r = _evaluate(sidecar, store)
     assert (r.status, r.declaration_blob_sha256) == (PREREG_COMMITTED, sha)
 
 
 def test_anchor_past_the_budget_is_recorded_as_timeout_and_returns_promptly(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo, sidecar = _project(tmp_path)
     store = tmp_path / "store"
@@ -469,34 +658,46 @@ def test_no_sidecar_flag_is_bypassed_without_any_io() -> None:
 
 
 def test_ordinary_sidecar_is_committed_with_no_declaration(tmp_path: Path) -> None:
-    repo, _ = _project(tmp_path, sidecar_text=_SIDECAR_BODY)
+    repo, sidecar = _project(tmp_path, sidecar_text=_SIDECAR_BODY)
     r = evaluate_prereg(
         no_sidecar=False,
-        sidecar_path=repo / "s.bth.toml",
-        sidecar_sha256=_sha_of(repo / "s.bth.toml"),
+        sidecar_path=sidecar,
+        sidecar_sha256=parse_sidecar(sidecar).source_sha256,
     )
     assert (r.status, r.reason) == (PREREG_COMMITTED, REASON_SIDECAR_MATCHES_HEAD)
     assert r.declaration_blob_sha256 is None
 
 
-_IMPORT_PROBE = textwrap.dedent(
+_PROBE = textwrap.dedent(
     """\
     import sys
     from pathlib import Path
     from bathos.runner import run_script
+    from bathos.catalog import read_runs
     rc = run_script([sys.executable, "s.py"], "plain", Path({catalog!r}), [], [], cwd=Path({proj!r}))
-    print(rc, "bathos.parity.anchoring" in sys.modules, "bathos.parity.ledger" in sys.modules)
+    (run,) = read_runs(Path({catalog!r}))
+    print(
+        rc,
+        run.prereg_status,
+        run.declaration_blob_sha256,
+        "prereg_anchor" in (run.metadata or ""),
+        "bathos.parity.anchoring" in sys.modules,
+        "bathos.parity.ledger" in sys.modules,
+    )
     """
 )
 
 
-def test_ordinary_run_never_loads_the_parity_modules(tmp_path: Path) -> None:
-    # Checked in a fresh interpreter: the parity modules must not be imported for an ordinary run.
+def test_ordinary_run_records_its_status_and_no_anchor_and_loads_no_parity_module(
+    tmp_path: Path,
+) -> None:
+    # A fresh interpreter. The assertion is on the run row's status value and on the absence of
+    # anchor metadata: deleting the feature changes the status column, so this fails then.
     repo, _ = _project(tmp_path, sidecar_text=_SIDECAR_BODY)
     (repo / "s.py").write_text("print('ok')\n", encoding="utf-8")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "script")
-    code = _IMPORT_PROBE.format(catalog=str(tmp_path / "catalog"), proj=str(repo))
+    code = _PROBE.format(catalog=str(tmp_path / "catalog"), proj=str(repo))
     proc = subprocess.run(
         [sys.executable, "-c", code],
         cwd=str(repo),
@@ -506,7 +707,68 @@ def test_ordinary_run_never_loads_the_parity_modules(tmp_path: Path) -> None:
         timeout=300,
     )
     assert proc.returncode == 0, proc.stderr[-2000:]
-    assert proc.stdout.split()[-2:] == ["False", "False"], proc.stdout
+    assert proc.stdout.strip().splitlines()[-1] == "0 committed None False False False"
+
+
+# --- record bound at launch, not at read-back (review item 5) ---------------------------------
+
+
+def test_stored_record_without_declaration_reads_back_and_launches_uncommitted(
+    tmp_path: Path,
+) -> None:
+    sidecar_text = _SIDECAR_BODY + '\n[parity]\nrecord = "demo-record-v1"\n'
+    repo, sidecar = _project(tmp_path, sidecar_text=sidecar_text)
+    sc = parse_sidecar(sidecar)  # reading for display must not raise
+    assert sc.parity_record == _RECORD and sc.parity_binding_error == REASON_DECLARATION_MISSING
+    r = evaluate_prereg(
+        no_sidecar=False,
+        sidecar_path=sidecar,
+        sidecar_sha256=sc.source_sha256,
+        parity_binding_error=sc.parity_binding_error,
+    )
+    assert (r.status, r.reason) == (PREREG_UNCOMMITTED, REASON_DECLARATION_MISSING)
+
+
+def test_run_with_a_record_and_no_declaration_records_uncommitted_on_the_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bathos.catalog import read_runs
+    from bathos.runner import run_script
+
+    sidecar_text = _SIDECAR_BODY + '\n[parity]\nrecord = "demo-record-v1"\n'
+    repo, _ = _project(tmp_path, sidecar_text=sidecar_text)
+    (repo / "s.py").write_text("print('ok')\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "script")
+    monkeypatch.setenv("BTH_PARITY_STORE", str(tmp_path / "store"))
+    catalog = tmp_path / "catalog"
+    assert run_script([sys.executable, "s.py"], "bad-binding", catalog, [], [], cwd=repo) == 0
+    (run,) = read_runs(catalog)
+    assert run.prereg_status == PREREG_UNCOMMITTED
+    assert run.declaration_blob_sha256 is None
+    assert json.loads(run.metadata)["prereg_anchor"]["reason"] == REASON_DECLARATION_MISSING
+
+
+# --- review item 4: the anchor survives any script result -------------------------------------
+
+
+def test_the_anchor_is_kept_when_the_script_result_is_a_list_or_forges_the_key() -> None:
+    from bathos.runner import _merge_prereg_anchor
+
+    anchor = {"status": "committed", "reason": "sidecar_matches_head"}
+    as_list = json.loads(_merge_prereg_anchor("[1, 2]", anchor))
+    assert as_list == {"prereg_anchor": anchor, "script_result": [1, 2]}
+
+    forged = json.loads(
+        _merge_prereg_anchor(
+            '{"prereg_anchor": {"status": "committed", "reason": "forged"}, "x": 1}', anchor
+        )
+    )
+    assert forged["prereg_anchor"] == anchor  # ours wins
+    assert forged["x"] == 1
+
+    empty = json.loads(_merge_prereg_anchor("", anchor))
+    assert empty == {"prereg_anchor": anchor}
 
 
 # --- drift, from the same lookup as the run anchor --------------------------------------------
@@ -516,8 +778,7 @@ def test_declaration_matching_the_ledgered_version_is_not_drift(tmp_path: Path) 
     repo, _sidecar = _project(tmp_path)
     store = tmp_path / "store"
     _declare(repo, store)
-    decl = repo / _DECL
-    assert anchoring.declaration_drift(_RECORD, decl, start_dir=repo, parity_store=store) == (
+    assert anchoring.declaration_drift(_RECORD, repo / _DECL, parity_store=store) == (
         anchoring.DRIFT_MATCHES
     )
 
@@ -528,7 +789,7 @@ def test_declaration_edited_after_declare_is_drift(tmp_path: Path) -> None:
     _declare(repo, store)
     decl = repo / _DECL
     decl.write_text(decl.read_text(encoding="utf-8") + _V2_SUFFIX, encoding="utf-8")
-    assert anchoring.declaration_drift(_RECORD, decl, start_dir=repo, parity_store=store) == (
+    assert anchoring.declaration_drift(_RECORD, decl, parity_store=store) == (
         anchoring.DRIFT_DRIFTED
     )
 
@@ -539,7 +800,7 @@ def test_drift_check_for_a_record_without_ledger_entry(tmp_path: Path) -> None:
     _declare(repo, store)  # the ledger holds _RECORD only
     other_decl = repo / f"{_OTHER}.parity.bth.toml"
     other_decl.write_text(render_declaration_scaffold(_OTHER), encoding="utf-8")
-    verdict = anchoring.declaration_drift(_OTHER, other_decl, start_dir=repo, parity_store=store)
+    verdict = anchoring.declaration_drift(_OTHER, other_decl, parity_store=store)
     assert verdict == anchoring.DRIFT_NO_LEDGER_ENTRY
 
 
@@ -547,18 +808,18 @@ def test_drift_check_for_a_file_that_declares_another_record_is_unreadable(tmp_p
     repo, _sidecar = _project(tmp_path)
     store = tmp_path / "store"
     _declare(repo, store)
-    verdict = anchoring.declaration_drift(_OTHER, repo / _DECL, start_dir=repo, parity_store=store)
+    verdict = anchoring.declaration_drift(_OTHER, repo / _DECL, parity_store=store)
     assert verdict == anchoring.DRIFT_UNREADABLE
 
 
 def test_drift_and_anchor_agree_on_the_same_file(tmp_path: Path) -> None:
-    repo, sidecar = _project(tmp_path)
+    repo, _sidecar = _project(tmp_path)
     store = tmp_path / "store"
     _declare(repo, store)
     decl = repo / _DECL
-    lookup = anchoring.anchor_declaration(_RECORD, decl, start_dir=repo, parity_store=store)
+    lookup = anchoring.anchor_declaration(_RECORD, decl, parity_store=store)
     assert lookup.reason == REASON_DECLARATION_LEDGERED
-    assert anchoring.declaration_drift(_RECORD, decl, start_dir=repo, parity_store=store) == (
+    assert anchoring.declaration_drift(_RECORD, decl, parity_store=store) == (
         anchoring.DRIFT_MATCHES
     )
 
@@ -588,7 +849,6 @@ def test_run_row_names_the_version_in_force_even_when_declared_during_the_run(
 
     store = tmp_path / "store"
     repo, catalog, v1 = _anchored_project(tmp_path, monkeypatch, store)
-    # The script itself declares v2 (a new blob, a new ledger entry) before it exits.
     (repo / "s.py").write_text(
         "from pathlib import Path\n"
         "from bathos.parity.declare import declare_parity_record\n"
@@ -634,7 +894,6 @@ def test_run_completes_and_records_no_parity_store_when_the_store_is_unavailable
     monkeypatch.setattr(anchoring, "resolve_parity_store", _unavailable)
     assert run_script([sys.executable, "s.py"], "anchored", catalog, [], [], cwd=repo) == 0
     (run,) = read_runs(catalog)
-    # Not ledgered, so uncommitted; the file's own sha is kept (item 6).
     assert run.prereg_status == PREREG_UNCOMMITTED
-    assert run.declaration_blob_sha256 == _sha_of(repo / _DECL)
+    assert run.declaration_blob_sha256 is None
     assert _meta(run)["prereg_anchor"]["reason"] == REASON_NO_PARITY_STORE

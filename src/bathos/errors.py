@@ -338,6 +338,10 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     # probe and becomes failed:timeout, so it never reaches the MCP envelope; registered only
     # so the registration test sees every raised class as accounted for.
     "_PluginTimeout": BathosErrorCode.INTERNAL,
+    # Run-start anchoring budget (prereg_status.py, WP19 review). A private control-flow signal
+    # raised inside the bounded evaluation and turned into the status reason `anchor_timeout`;
+    # it never reaches the MCP envelope. Registered so the registration test sees it accounted for.
+    "AnchorDeadlineExceeded": BathosErrorCode.INTERNAL,
     # Project config: an invalid `.bth.toml [enforcement]` block (protamer #1960 / bathos #2210).
     # Raised, never swallowed, so a typo cannot silently leave the sidecar gate off.
     "EnforcementConfigError": BathosErrorCode.INVALID_PARAM,
