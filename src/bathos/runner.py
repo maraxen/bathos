@@ -90,11 +90,8 @@ run_outcome_var: ContextVar[tuple[str, str] | None] = ContextVar(
 )
 
 
-def _campaign_is_claim_bound(catalog_dir: Path, campaign_id: str) -> bool:
-    """Is the campaign claim-bound (`claim_path IS NOT NULL`)? A READ failure (unreadable catalog,
-    unknown campaign) answers False and is reported loudly (log, stderr and the advisory
-    channel): the gate then stays advisory, per spec D3, rather than refusing on a catalog it
-    could not read. Anything else is a bug and propagates."""
+def _lookup_campaign(catalog_dir: Path, campaign_id: str):
+    """Best-effort read-only campaign lookup returning ``(campaign, error)``."""
     import duckdb
 
     from bathos.campaigns import CampaignError, connect_catalog_db, get_campaign
@@ -103,19 +100,37 @@ def _campaign_is_claim_bound(catalog_dir: Path, campaign_id: str) -> bool:
     try:
         # The flag-aware connection: the folded index after cut-over, else `bathos.db`.
         db = connect_catalog_db(catalog_dir, read_only=True)
-        campaign = get_campaign(db, campaign_id, catalog_dir=catalog_dir)
-        return bool(campaign and campaign.claim_path)
+        return get_campaign(db, campaign_id, catalog_dir=catalog_dir), None
     except (duckdb.Error, OSError, CampaignError) as e:
+        return None, e
+    finally:
+        if db is not None:
+            db.close()
+
+
+def _campaign_is_claim_bound(catalog_dir: Path, campaign_id: str) -> bool:
+    """Is the campaign claim-bound (`claim_path IS NOT NULL`)? A READ failure (unreadable catalog,
+    unknown campaign) answers False and is reported loudly (log, stderr and the advisory
+    channel): the gate then stays advisory, per spec D3, rather than refusing on a catalog it
+    could not read. Anything else is a bug and propagates."""
+    campaign, err = _lookup_campaign(catalog_dir, campaign_id)
+    if err is not None:
         message = (
-            f"could not read the claim binding of campaign {campaign_id[:8]} ({e}); the "
+            f"could not read the claim binding of campaign {campaign_id[:8]} ({err}); the "
             "breakdown gate for a claim-bound campaign is NOT applied to this run"
         )
         logger.warning(message)
         _advise("claim_binding_unreadable", message, campaign_id=campaign_id)
         return False
-    finally:
-        if db is not None:
-            db.close()
+    return bool(campaign and campaign.claim_path)
+
+
+def _campaign_is_confirmatory(catalog_dir: Path, campaign_id: str) -> bool:
+    """Return True when ``campaign_id`` is a confirmatory (``mode == 'confirmation'``) campaign."""
+    campaign, err = _lookup_campaign(catalog_dir, campaign_id)
+    if err is not None:
+        return False
+    return bool(campaign and campaign.mode == "confirmation")
 
 
 def _advise(code: str, message: str, **fields: object) -> None:
@@ -1693,6 +1708,9 @@ def _run_script_impl(
     # Spec 261026 D2: a worst-case aggregate that gates a verdict with no [breakdown] is said
     # out loud before the run, in every directory (the prereg gate that logs sidecar warnings
     # only runs for enforced ones, and its warnings never reach a terminal).
+    is_confirmatory_campaign = bool(
+        resolved_campaign_id and _campaign_is_confirmatory(catalog_dir, resolved_campaign_id)
+    )
     if sidecar is not None:
         sidecar_cls = (
             None if no_sidecar else _resolve_run_epistemic_class(sidecar, script_path, catalog_dir)
@@ -1702,12 +1720,13 @@ def _run_script_impl(
             message = uncovered_aggregate_message(uncovered)
             event("run.aggregate_uncovered", column=uncovered.column, sources=uncovered.sources)
             _advise("aggregate_uncovered", message, column=uncovered.column)
-        # #6872 (rule STAT-005): confirmatory sidecars with an uncovered worst-case aggregate in
-        # [outcomes] fail closed before compute, even outside enforced dirs.
+        # #6872 (rule STAT-005): enforce fail-closed before compute at confirmatory gate-readiness
+        # time (attached to a confirmation campaign), while standalone non-campaign runs warn only.
         confirmatory_uncovered = [
             u
             for u in uncovered_list
-            if sidecar_cls == "confirmatory"
+            if is_confirmatory_campaign
+            and sidecar_cls == "confirmatory"
             and any(src.startswith("outcomes.") for src in u.sources)
         ]
         if confirmatory_uncovered and not no_sidecar:
@@ -1867,6 +1886,7 @@ def _run_script_impl(
             catalog_dir=catalog_dir,
             git_hash=git.hash,
             allow_stale=allow_stale,
+            enforce_stat005=is_confirmatory_campaign,
         )
         if not gate_result.ok:
             # Serialize error payload to dict for JSON output

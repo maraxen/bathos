@@ -358,12 +358,16 @@ def test_validate_and_lint_reject_undeclared_outcome_columns(tmp_path: Path):
     res = validate_sidecar(parse_sidecar(sc_path), sc_path)
     assert not res.ok
     assert any(e.field == "outcomes.pass.condition" for e in res.errors)
-    assert any(e.field == "outcomes.pass.adversarial_check" for e in res.errors)
+    assert not any(e.field == "outcomes.pass.adversarial_check" for e in res.errors)
+    assert any("outcomes.pass.adversarial_check" in w for w in res.warnings)
 
     issues = lint_project(wt)
     col_issues = [i for i in issues if i.issue == "OUTCOME_UNDECLARED_COLUMN"]
     assert len(col_issues) == 2
-    assert all(i.severity == IssueSeverity.ERROR for i in col_issues)
+    cond_issues = [i for i in col_issues if "outcomes.pass.condition" in i.detail]
+    adv_issues = [i for i in col_issues if "outcomes.pass.adversarial_check" in i.detail]
+    assert len(cond_issues) == 1 and cond_issues[0].severity == IssueSeverity.ERROR
+    assert len(adv_issues) == 1 and adv_issues[0].severity == IssueSeverity.WARNING
 
 
 def test_null_binding_on_refusal_payload_and_missing_field_warning(
@@ -609,15 +613,53 @@ def test_synthetic_guard_blocks_mixed_flags_and_post_run_synthetic_true(
 
 
 def test_stat_005_confirmatory_fails_closed_while_exploratory_and_waived_preserve_behavior(
-    tmp_path: Path, tmp_catalog: Path
+    tmp_path: Path, tmp_catalog: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ):
+    import duckdb
+
+    from bathos.campaigns import create_campaign
+    from bathos.cli_cyclopts import app
+    from bathos.compact import compact
+    from tests._cyclopts_runner import CyclopticRunner
+
+    cli = CyclopticRunner()
     init_catalog(tmp_catalog)
+    compact(tmp_catalog)
+    db = duckdb.connect(str(tmp_catalog / "bathos.db"))
+    try:
+        conf_camp = create_campaign(
+            db, name="ConfGate", project_slug="testproj", mode="confirmation"
+        )
+    finally:
+        db.close()
+
     wt = tmp_path / "wt"
     _init_project_repo(wt)
+    monkeypatch.chdir(wt)
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(tmp_catalog))
     exp = wt / "scripts" / "experiments"
     exp.mkdir(parents=True)
+    marker = wt / "ran.marker"
     script = exp / "check_agg.py"
-    script.write_text("print('should not run')\n")
+    script.write_text(
+        textwrap.dedent(f"""
+        import json, os
+        from pathlib import Path
+        Path({str(marker)!r}).write_text("ran")
+        p = os.environ.get("BTH_RESULTS_PATH")
+        if p:
+            json.dump(
+                {{
+                    "e_max_err": 0.2,
+                    "e_max_err__worst_unit": "u1",
+                    "e_max_err__second": 0.1,
+                    "e_max_err__median": 0.05,
+                    "e_max_err__n_units": 3,
+                }},
+                open(p, "w"),
+            )
+    """)
+    )
 
     uncovered_conf = exp / "check_agg.bth.toml"
     uncovered_conf.write_text(
@@ -639,25 +681,58 @@ def test_stat_005_confirmatory_fails_closed_while_exploratory_and_waived_preserv
     """)
     )
 
-    # 1. validate_sidecar fails closed for confirmatory uncovered aggregate
-    val = validate_sidecar(parse_sidecar(uncovered_conf), uncovered_conf)
-    assert not val.ok
-    assert any("STAT-005" in e.message and "e_max_err" in e.message for e in val.errors)
+    # 1a. Default validate_sidecar warns on STAT-005 without failing closed
+    default_val = validate_sidecar(parse_sidecar(uncovered_conf), uncovered_conf)
+    assert default_val.ok
+    assert any("STAT-005" in w and "e_max_err" in w for w in default_val.warnings)
 
-    # 2. gate_check fails closed (SIDECAR_INVALID)
-    gate = gate_check(script, resolve_sidecar(script), mode="collaborative", catalog_dir=tmp_catalog)
+    default_cli = cli.invoke(app, ["validate-sidecar", str(uncovered_conf)])
+    assert default_cli.exit_code == 0, default_cli.output
+    assert "STAT-005" in default_cli.output
+
+    # 1b. Gate-readiness validate_sidecar / --gate-ready fails closed for confirmatory STAT-005
+    strict_val = validate_sidecar(
+        parse_sidecar(uncovered_conf), uncovered_conf, enforce_stat005=True
+    )
+    assert not strict_val.ok
+    assert any("STAT-005" in e.message and "e_max_err" in e.message for e in strict_val.errors)
+
+    strict_cli = cli.invoke(app, ["validate-sidecar", str(uncovered_conf), "--gate-ready"])
+    assert strict_cli.exit_code == 1, strict_cli.output
+    assert "STAT-005" in strict_cli.output
+
+    # 2. gate_check warns by default and fails closed (SIDECAR_INVALID) when enforce_stat005=True
+    assert gate_check(
+        script, resolve_sidecar(script), mode="collaborative", catalog_dir=tmp_catalog
+    ).ok
+    gate = gate_check(
+        script,
+        resolve_sidecar(script),
+        mode="collaborative",
+        catalog_dir=tmp_catalog,
+        enforce_stat005=True,
+    )
     assert not gate.ok
     assert gate.error_payload is not None
     assert gate.error_payload.error_code == GateErrorCode.SIDECAR_INVALID
 
-    # 3. lint_project emits ERROR for confirmatory STAT-005
+    # 3. bth preflight fails closed on confirmatory STAT-005
+    pf = cli.invoke(app, ["preflight", str(script), "--json"])
+    assert pf.exit_code == 1, pf.output
+    pf_payload = json.loads(pf.stdout)
+    assert pf_payload["status"] == "block"
+    assert pf_payload["error_code"] == "sidecar_invalid"
+    assert any("STAT-005" in e and "e_max_err" in e for e in pf_payload["errors"])
+
+    # 4. lint_project emits ERROR for confirmatory STAT-005
     issues = lint_project(wt)
     agg_issues = [i for i in issues if i.issue == "AGGREGATE_WITHOUT_BREAKDOWN"]
     assert len(agg_issues) == 1
     assert agg_issues[0].severity == IssueSeverity.ERROR
 
-    # 4. runner refuses confirmatory STAT-005 before compute
-    rc = run_script(
+    # 5a. Standalone non-campaign run_script warns only and runs
+    marker.unlink(missing_ok=True)
+    rc_standalone = run_script(
         argv=[sys.executable, str(script)],
         project_slug="testproj",
         catalog_dir=tmp_catalog,
@@ -665,18 +740,53 @@ def test_stat_005_confirmatory_fails_closed_while_exploratory_and_waived_preserv
         tags=[],
         cwd=wt,
     )
-    assert rc == 1
+    assert rc_standalone == 0
+    assert marker.exists()
+    assert "STAT-005" in capsys.readouterr().err
 
-    # Positive control A: waived confirmatory sidecar passes validation, gate, and lint
+    # 5b. Confirmatory-campaign run_script refuses before compute
+    marker.unlink(missing_ok=True)
+    rc_conf = run_script(
+        argv=[sys.executable, str(script)],
+        project_slug="testproj",
+        catalog_dir=tmp_catalog,
+        output_paths=[],
+        tags=[],
+        cwd=wt,
+        campaign_id=conf_camp.id,
+    )
+    assert rc_conf == 1
+    assert not marker.exists()
+    assert "aggregate_uncovered" in capsys.readouterr().err
+
+    # Positive control A: waived confirmatory sidecar passes validation, gate, preflight, lint, and campaign run
     waived_conf = uncovered_conf.read_text() + '\n[breakdown]\nwaive = "single-system check"\n'
     uncovered_conf.write_text(waived_conf)
-    assert validate_sidecar(parse_sidecar(uncovered_conf), uncovered_conf).ok
+    assert validate_sidecar(parse_sidecar(uncovered_conf), uncovered_conf, enforce_stat005=True).ok
+    assert cli.invoke(app, ["validate-sidecar", str(uncovered_conf), "--gate-ready"]).exit_code == 0
     assert gate_check(
-        script, resolve_sidecar(script), mode="collaborative", catalog_dir=tmp_catalog
+        script,
+        resolve_sidecar(script),
+        mode="collaborative",
+        catalog_dir=tmp_catalog,
+        enforce_stat005=True,
     ).ok
+    assert cli.invoke(app, ["preflight", str(script), "--json"]).exit_code == 0
     assert not [i for i in lint_project(wt) if i.issue == "AGGREGATE_WITHOUT_BREAKDOWN"]
+    assert (
+        run_script(
+            argv=[sys.executable, str(script)],
+            project_slug="testproj",
+            catalog_dir=tmp_catalog,
+            output_paths=[],
+            tags=[],
+            cwd=wt,
+            campaign_id=conf_camp.id,
+        )
+        == 0
+    )
 
-    # Positive control B: covered confirmatory sidecar passes validation, gate, and lint
+    # Positive control B: covered confirmatory sidecar passes validation, gate, preflight, lint, and campaign run
     uncovered_conf.write_text(
         textwrap.dedent("""
         [experiment]
@@ -703,13 +813,31 @@ def test_stat_005_confirmatory_fails_closed_while_exploratory_and_waived_preserv
         direction = "max"
     """)
     )
-    assert validate_sidecar(parse_sidecar(uncovered_conf), uncovered_conf).ok
+    assert validate_sidecar(parse_sidecar(uncovered_conf), uncovered_conf, enforce_stat005=True).ok
+    assert cli.invoke(app, ["validate-sidecar", str(uncovered_conf), "--gate-ready"]).exit_code == 0
     assert gate_check(
-        script, resolve_sidecar(script), mode="collaborative", catalog_dir=tmp_catalog
+        script,
+        resolve_sidecar(script),
+        mode="collaborative",
+        catalog_dir=tmp_catalog,
+        enforce_stat005=True,
     ).ok
+    assert cli.invoke(app, ["preflight", str(script), "--json"]).exit_code == 0
     assert not [i for i in lint_project(wt) if i.issue == "AGGREGATE_WITHOUT_BREAKDOWN"]
+    assert (
+        run_script(
+            argv=[sys.executable, str(script)],
+            project_slug="testproj",
+            catalog_dir=tmp_catalog,
+            output_paths=[],
+            tags=[],
+            cwd=wt,
+            campaign_id=conf_camp.id,
+        )
+        == 0
+    )
 
-    # Positive control C: exploratory sidecar with uncovered aggregate stays warning-only
+    # Positive control C: exploratory sidecar with uncovered aggregate stays warning-only even with gate-readiness checks
     uncovered_conf.write_text(
         textwrap.dedent("""
         [experiment]
@@ -723,9 +851,11 @@ def test_stat_005_confirmatory_fails_closed_while_exploratory_and_waived_preserv
         e_max_err = "float"
     """)
     )
-    exp_val = validate_sidecar(parse_sidecar(uncovered_conf), uncovered_conf)
+    exp_val = validate_sidecar(parse_sidecar(uncovered_conf), uncovered_conf, enforce_stat005=True)
     assert exp_val.ok
     assert any("e_max_err" in w and "STAT-005" in w for w in exp_val.warnings)
+    assert cli.invoke(app, ["validate-sidecar", str(uncovered_conf), "--gate-ready"]).exit_code == 0
+    assert cli.invoke(app, ["preflight", str(script), "--json"]).exit_code == 0
     exp_lint = [i for i in lint_project(wt) if i.issue == "AGGREGATE_WITHOUT_BREAKDOWN"]
     assert len(exp_lint) == 1
     assert exp_lint[0].severity == IssueSeverity.WARNING

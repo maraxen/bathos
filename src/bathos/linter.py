@@ -646,8 +646,9 @@ def check_aggregate_without_breakdown(project_root: Path) -> list[LintIssue]:
 def check_outcome_schema_columns(project_root: Path) -> list[LintIssue]:
     """Parse every sidecar `[outcomes]` condition via DuckDB against `[result_schema]` (#3619).
 
-    Emits an ERROR LintIssue when an outcome condition or `adversarial_check` references a column
-    not declared in `[result_schema]` or has a DuckDB SQL syntax/binder error.
+    Emits an ERROR LintIssue when an outcome `condition` references a column not declared in
+    `[result_schema]` or has a DuckDB SQL syntax/binder error, and a WARNING LintIssue when an
+    `adversarial_check` references an undeclared column or fails DuckDB parsing.
     """
     from bathos.sidecar import parse_sidecar
     from bathos.validate import _validate_sql_condition
@@ -674,12 +675,17 @@ def check_outcome_schema_columns(project_root: Path) -> list[LintIssue]:
                     continue
                 sql_err = _validate_sql_condition(expr, sidecar.result_schema)
                 if sql_err is not None:
+                    sev = (
+                        IssueSeverity.ERROR
+                        if sql_field == "condition"
+                        else IssueSeverity.WARNING
+                    )
                     issues.append(
                         LintIssue(
                             path=sidecar_path,
                             directory=dir_name,
                             issue="OUTCOME_UNDECLARED_COLUMN",
-                            severity=IssueSeverity.ERROR,
+                            severity=sev,
                             detail=f"outcomes.{label}.{sql_field}: {sql_err}",
                         )
                     )

@@ -2259,13 +2259,14 @@ def validate_breakdown_block(
     sidecar: Sidecar,
     *,
     epistemic_class: str | None = None,
+    enforce_stat005: bool = False,
 ) -> tuple[list[ValidationError], list[str]]:
     """Validate `[breakdown]` and `[result_schema_meta]` (spec 261026 D1/D2).
 
-    Returns (errors, warnings). For exploratory/calibrating/legacy sidecars, uncovered
-    aggregates remain warnings; for confirmatory sidecars (`#6872`, rule STAT-005), an
-    uncovered worst-case aggregate in `[outcomes]` without `[breakdown]` or `[breakdown] waive`
-    fails closed with a ``ValidationError``.
+    Returns (errors, warnings). Uncovered worst-case aggregates warn by default; when
+    ``enforce_stat005=True`` (gate-readiness validation, `#6872`, rule STAT-005), confirmatory
+    sidecars with an uncovered worst-case aggregate in `[outcomes]` without `[breakdown]` or
+    `[breakdown] waive` fail closed with a ``ValidationError``.
     """
     errors: list[ValidationError] = []
     warnings: list[str] = []
@@ -2368,8 +2369,10 @@ def validate_breakdown_block(
 
     for u in uncovered_aggregates(sidecar):
         msg = uncovered_aggregate_message(u)
-        if effective_cls == "confirmatory" and any(
-            src.startswith("outcomes.") for src in u.sources
+        if (
+            enforce_stat005
+            and effective_cls == "confirmatory"
+            and any(src.startswith("outcomes.") for src in u.sources)
         ):
             errors.append(ValidationError(f"breakdown.aggregates.{u.column}", msg))
         else:
@@ -2857,6 +2860,7 @@ def validate_sidecar(
     stem_has_prior_runs: bool = False,
     result: dict[str, Any] | Path | str | None = None,
     catalog_dir: Path | None = None,
+    enforce_stat005: bool = False,
 ) -> ValidationResult:
     """Validate a parsed Sidecar for structural integrity and logical consistency.
 
@@ -3160,17 +3164,22 @@ def validate_sidecar(
             if expr and "${" not in expr:
                 sql_err = _validate_sql_condition(expr, sidecar.result_schema)
                 if sql_err is not None:
-                    err = ValidationError(
-                        f"outcomes.{label}.{sql_field}",
-                        f"DuckDB parse error: {sql_err}",
-                    )
-                    errors.append(err)
-                    if sidecar_path:
-                        event(
-                            "sidecar.validate_error",
-                            path=str(sidecar_path),
-                            field=f"outcomes.{label}.{sql_field}",
-                            reason=f"DuckDB parse error: {sql_err}",
+                    if sql_field == "condition":
+                        err = ValidationError(
+                            f"outcomes.{label}.{sql_field}",
+                            f"DuckDB parse error: {sql_err}",
+                        )
+                        errors.append(err)
+                        if sidecar_path:
+                            event(
+                                "sidecar.validate_error",
+                                path=str(sidecar_path),
+                                field=f"outcomes.{label}.{sql_field}",
+                                reason=f"DuckDB parse error: {sql_err}",
+                            )
+                    else:
+                        warnings.append(
+                            f"outcomes.{label}.{sql_field}: DuckDB parse error: {sql_err}"
                         )
 
     # Catch shadowed / duplicate / unsatisfiable outcome branches
@@ -3260,8 +3269,10 @@ def validate_sidecar(
     if claim is not None:
         errors.extend(validate_claim_discriminability(sidecar, claim, sidecar_path))
 
-    # Validate [breakdown] / [result_schema_meta] and enforce STAT-005 for confirmatory sidecars (spec 261026, #6872)
-    breakdown_errors, breakdown_warnings = validate_breakdown_block(sidecar, epistemic_class=cls)
+    # Validate [breakdown] / [result_schema_meta]; enforce STAT-005 when requested (spec 261026, #6872)
+    breakdown_errors, breakdown_warnings = validate_breakdown_block(
+        sidecar, epistemic_class=cls, enforce_stat005=enforce_stat005
+    )
     errors.extend(breakdown_errors)
     warnings.extend(breakdown_warnings)
 

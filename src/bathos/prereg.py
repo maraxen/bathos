@@ -837,6 +837,7 @@ def gate_check(
     catalog_dir: Path | None = None,
     git_hash: str = "",
     allow_stale: bool = False,
+    enforce_stat005: bool = False,
 ) -> GateResult:
     """Run the pre-registration gate. Returns GateResult with ok=True or structured error."""
     from bathos.config import EnforcementConfigError
@@ -886,6 +887,7 @@ def gate_check(
         sidecar,
         sidecar_path=bundle.path,
         stem_has_prior_runs=needs_lookup and _stem_has_prior_runs(script_path, catalog_dir),
+        enforce_stat005=enforce_stat005,
     )
     # Warnings (e.g. migration-window missing sources) are surfaced but never deny the gate.
     for w in validation.warnings:
@@ -1004,6 +1006,7 @@ def gate_check(
             bundle.path,
             script_path=script_path,
             project_root=_project_root(bundle.path),
+            enforce_stat005=enforce_stat005,
         )
     except EnforcementConfigError as e:
         # An invalid [gate] requires_enforce_after fails CLOSED, as an invalid [enforcement] does.
