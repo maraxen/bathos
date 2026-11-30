@@ -87,9 +87,12 @@ def test_second_interrupt_during_terminate_still_reaches_the_shim_step(
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     monkeypatch.setattr(exit_shim, "finish_shim", record_finish)
     try:
-        run_script(
-            [sys.executable, str(script)], "testproj", tmp_path / "catalog", [], [], cwd=repo, no_sidecar=True
-        )
+        try:
+            run_script(
+                [sys.executable, str(script)], "testproj", tmp_path / "catalog", [], [], cwd=repo, no_sidecar=True
+            )
+        except KeyboardInterrupt:
+            pytest.fail("second interrupt escaped run_script")
     finally:
         for child in children:
             child.kill()
