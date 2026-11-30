@@ -147,8 +147,11 @@ def _scrub_or_value(value: str | None, field: str) -> Any:
 
 
 def _read_torch() -> dict[str, Any]:
-    # Names NOT verified against an installed torch (none is installed in the dev environment).
-    # Stub-module tests pin the shape; re-check against torch before any cell cites these fields.
+    # UNTESTED AGAINST REAL TORCH. The names below are not checked against an installed torch (none
+    # is installed in the dev environment). tests/test_parity_compared_call.py proves only that this
+    # code reads these names from a stub module. The snapshot marks the block
+    # attribute_names = "unverified_against_real_torch". Re-check against torch before a cell cites
+    # the torch fields.
     mod = sys.modules["torch"]
     readers: dict[str, Callable[[], Any]] = {
         "deterministic_algorithms": lambda: bool(mod.are_deterministic_algorithms_enabled()),
@@ -188,6 +191,8 @@ def runtime_snapshot(declared: Sequence[str] | None) -> dict[str, Any]:
             reader = _READERS.get(fw)
             fields: dict[str, Any] = reader() if reader is not None else {}
             out[fw] = {"status": "captured", "fields": fields}
+            if fw == "torch":
+                out[fw]["attribute_names"] = "unverified_against_real_torch"
     return out
 
 
