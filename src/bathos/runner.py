@@ -2303,7 +2303,9 @@ def _run_script_impl(
         try:
             proc.terminate()
             proc.wait(timeout=5)
-        except (AttributeError, subprocess.TimeoutExpired):
+        except (AttributeError, subprocess.TimeoutExpired, KeyboardInterrupt):
+            # A second interrupt here falls through like a timeout, so the post-exit WP12c block
+            # below still runs and the shim directory is still removed.
             pass
         exit_code = 130
         status = "killed"
@@ -2354,6 +2356,10 @@ def _run_script_impl(
         if heartbeat_stop:
             heartbeat_stop.set()
 
+    # The child's elapsed time, sampled once here: the post-exit shim and pin-copy steps below are
+    # not part of the run's duration.
+    child_elapsed_s = time.monotonic() - start
+
     # WP12c, after the child has exited or was interrupted. Neither step can change the run's
     # recorded outcome or delay the child: each is bounded, and a failure or interrupt becomes
     # a status.
@@ -2383,7 +2389,7 @@ def _run_script_impl(
             pin_copy_status = f"failed:{type(copy_error).__name__}"
         event("run.pin_copy", run_uuid=run.id, status=pin_copy_status)
 
-    duration_ms = int((time.monotonic() - start) * 1000)
+    duration_ms = int(child_elapsed_s * 1000)
     event("run.subprocess_exit", exit_code=exit_code, duration_ms=duration_ms)
 
     # Read result emission from BTH_RESULTS_PATH, script-adjacent fallback, or --out
@@ -2659,7 +2665,7 @@ def _run_script_impl(
     )
     run = dataclasses.replace(
         run,
-        duration_s=time.monotonic() - start,
+        duration_s=child_elapsed_s,
         exit_code=exit_code,
         status=status,
         metadata=metadata,
