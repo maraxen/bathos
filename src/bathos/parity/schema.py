@@ -1198,14 +1198,35 @@ def validate_declaration(data: Mapping[str, Any]) -> list[ValidationIssue]:
 _FULL_GIT_SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 
 
+#: Keys an ``evidence_runs[]`` entry must carry to be counted (revision 11). An entry without them was
+#: written by a grader that predates them; the spec gives no migration rule, so it is refused, not guessed.
+EVIDENCE_RUN_COUNT_KEYS = ("git_hash", "git_provenance_source", "cited_by_counted_cell")
+
+
+def missing_evidence_run_fields(entry: Mapping[str, Any]) -> list[str]:
+    """Return the revision 11 fields an ``evidence_runs[]`` entry lacks (empty when complete)."""
+    return [key for key in EVIDENCE_RUN_COUNT_KEYS if key not in entry]
+
+
 def evidence_run_counts_as_dirty(entry: Mapping[str, Any]) -> bool:
     """Return True when an ``evidence_runs[]`` entry counts toward ``dirty runs (k)`` (spec §3.11.2).
 
-    A run counts when it is not hidden (superseded) and either its tree was dirty (``git_dirty``),
-    or it has no usable git state: ``git_hash`` is not a 40-hex sha, or ``git_provenance_source``
-    is ``"none"``. The grader, the report and the badge validator all use this one predicate.
+    A run counts when it is cited by a counted cell of the graded declaration, is not hidden
+    (superseded), and either its tree was dirty (``git_dirty``) or it has no usable git state:
+    ``git_hash`` is not a 40-hex sha, or ``git_provenance_source`` is ``"none"``. A run cited by a
+    counted cell whose catalog row is missing has ``git_hash = None`` here and counts: the badge cannot
+    say the tree was clean when nothing recorded it. The grader, the report and the badge validator all
+    use this one predicate.
+
+    Raises ValueError when the entry predates the revision 11 fields.
     """
-    if entry.get("is_hidden"):
+    missing = missing_evidence_run_fields(entry)
+    if missing:
+        raise ValueError(
+            f"evidence_runs entry {entry.get('run_id')!r} has no {missing}: it was recorded before "
+            "the revision 11 fields existed; regenerate the result with `bth parity grade`"
+        )
+    if entry.get("is_hidden") or not entry.get("cited_by_counted_cell"):
         return False
     if bool(entry.get("git_dirty")):
         return True

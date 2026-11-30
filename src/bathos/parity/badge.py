@@ -578,16 +578,32 @@ def validate_badge(t0: str, t1: str, report_body: Mapping[str, Any]) -> list[str
     if not is_attested_only and "weights attested-only" in t1_segs:
         errors.append("T1 must not contain 'weights attested-only' when weights are not attested-only")
 
-    dirty_k = _dirty_runs_count(report_body)
-    expected_dirty_tok = f"dirty runs ({dirty_k})"
-    counted_cell_k = report_body.get("cell_counts", {}).get("dirty_runs")
-    if counted_cell_k is not None and int(counted_cell_k) != dirty_k:
-        errors.append(f"cell_counts.dirty_runs {counted_cell_k!r} disagrees with evidence_runs[] (k = {dirty_k})")
-    for label, segs in (("T0", t0_segs), ("T1", t1_segs)):
-        if dirty_k > 0 and expected_dirty_tok not in segs:
-            errors.append(f"{label} missing {expected_dirty_tok!r} qualifier")
-        if dirty_k == 0 and any(s.startswith("dirty runs (") for s in segs):
-            errors.append(f"{label} must not contain 'dirty runs (k)' when k = 0")
+    try:
+        dirty_k: int | None = _dirty_runs_count(report_body)
+    except ValueError as exc:
+        errors.append(str(exc))
+        dirty_k = None
+    if dirty_k is not None:
+        expected_dirty_tok = f"dirty runs ({dirty_k})"
+        counted_cell_k = report_body.get("cell_counts", {}).get("dirty_runs")
+        if counted_cell_k is not None:
+            try:
+                counted_value: int | None = int(counted_cell_k)
+            except (TypeError, ValueError):
+                counted_value = None
+                errors.append(f"cell_counts.dirty_runs {counted_cell_k!r} is not an integer")
+            if counted_value is not None and counted_value != dirty_k:
+                errors.append(
+                    f"cell_counts.dirty_runs {counted_cell_k!r} disagrees with evidence_runs[] (k = {dirty_k})"
+                )
+        for label, segs in (("T0", t0_segs), ("T1", t1_segs)):
+            dirty_tokens = [s for s in segs if s.startswith("dirty runs (")]
+            if len(dirty_tokens) > 1:
+                errors.append(f"{label} has {len(dirty_tokens)} 'dirty runs (k)' tokens; expected one")
+            if dirty_k > 0 and expected_dirty_tok not in segs:
+                errors.append(f"{label} missing {expected_dirty_tok!r} qualifier")
+            if dirty_k == 0 and dirty_tokens:
+                errors.append(f"{label} must not contain 'dirty runs (k)' when k = 0")
     sup_cnt = int(parity_meta.get("superseded_runs_count") or 0)
     if sup_cnt > 0:
         expected_sup_tok = f"superseded runs ({sup_cnt})"
