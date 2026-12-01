@@ -44,7 +44,13 @@ from bathos.parity.store import ParityStore
 from bathos.schema import Run
 from tests._parity_clock import freeze_ledger_clock
 from tests._parity_compared_calls import both_sides
-from tests._parity_env_seed import install_code_key_seed, keyed_both_sides, write_pin_copy
+from tests._parity_env_seed import (
+    complete_reference_env_blob,
+    install_code_key_seed,
+    keyed_both_sides,
+    without_declared_frameworks,
+    write_pin_copy,
+)
 from tests._parity_judgements import install_declare_seed
 
 
@@ -280,11 +286,13 @@ def _build_graded_fixture(tmp_path: Path, *, run_evidence: bool = True) -> tuple
     cat_dir = tmp_path / "catalog"
     init_catalog(cat_dir)
     decl_path = repo / "demo.parity.bth.toml"
-    raw_toml = render_declaration_scaffold("demo-report-v1", impl_name="aminx").replace(
-        'kind = "sealed_dump"\n'
-        'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
-        'kind = "upstream_live"\n'
-        f'identity = {{ repo = "https://github.com/example/upstream", commit = "{"a" * 40}" }}',
+    raw_toml = without_declared_frameworks(
+        render_declaration_scaffold("demo-report-v1", impl_name="aminx").replace(
+            'kind = "sealed_dump"\n'
+            'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
+            'kind = "upstream_live"\n'
+            f'identity = {{ repo = "https://github.com/example/upstream", commit = "{"a" * 40}" }}',
+        )
     )
     decl_path.write_text(raw_toml, encoding="utf-8")
     decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
@@ -304,6 +312,7 @@ def _build_graded_fixture(tmp_path: Path, *, run_evidence: bool = True) -> tuple
             reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
             # A real stored code key: the CLI verify below runs in a subprocess, where the seed is absent.
             input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=keyed_both_sides(store_dir, "r1"),
+            ref_env_blob_sha256=complete_reference_env_blob(store_dir),  # G07: a live reference needs its env
         )
     graded = grade_parity_record(
         decl_path, parity_store=store_dir, catalog_dir=cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False
@@ -1769,6 +1778,8 @@ class TestRing1Findings5And6Report:
                 ),
                 cat_dir,
             )
+            if is_dirty:
+                write_pin_copy(store_dir, rid)  # G07: a dirty tree needs a pin snapshot
             for cid in cids:
                 write_cell_evidence(
                     store=store,
@@ -1794,6 +1805,8 @@ class TestRing1Findings5And6Report:
         ga = grade_parity_record(
             decl_a, parity_store=store_a, catalog_dir=cat_a, as_of="2026-11-25T11:00:00Z", track_run=False
         )
+        # The dirty run carries a full pin snapshot (G07), so the fixture depicts a passing dirty run.
+        assert all(c["verdict"] == "pass" for c in ga.result["cells"])
         rep_path_a, rep_a = build_parity_report(
             ga.result_path, decl_path=decl_a, parity_store=store_a, catalog_dir=cat_a
         )
@@ -1951,6 +1964,8 @@ class TestRing1Findings5And6Report:
                 ),
                 cat1,
             )
+            if is_dirty:
+                write_pin_copy(store_dir1, rid)  # G07: a dirty tree needs a pin snapshot
             write_cell_evidence(
                 store=store1,
                 record_id="aminx-frustrampnn-score-v1",
@@ -1965,6 +1980,8 @@ class TestRing1Findings5And6Report:
         g1 = grade_parity_record(
             decl1, parity_store=store_dir1, catalog_dir=cat1, as_of="2026-11-25T11:00:00Z", track_run=False
         )
+        # The active dirty run in cell 1 has a pin snapshot (G07): its cell passes.
+        assert {c["cell_id"]: c["verdict"] for c in g1.result["cells"]}[cid1_1] == "pass"
         rep_p1, rep1 = build_parity_report(
             g1.result_path, decl_path=decl1, parity_store=store_dir1, catalog_dir=cat1
         )
@@ -2001,6 +2018,8 @@ class TestRing1Findings5And6Report:
                 ),
                 cat2,
             )
+            if is_dirty:
+                write_pin_copy(store_dir2, rid)  # G07: a dirty tree needs a pin snapshot
             for cid in cids:
                 write_cell_evidence(
                     store=store2,
@@ -2018,6 +2037,8 @@ class TestRing1Findings5And6Report:
         g2 = grade_parity_record(
             decl2, parity_store=store_dir2, catalog_dir=cat2, as_of="2026-11-25T11:00:00Z", track_run=False
         )
+        # Cell 1 still grades the dirty run, whose pin snapshot (G07) lets it pass.
+        assert {c["cell_id"]: c["verdict"] for c in g2.result["cells"]}[cid2_1] == "pass"
         rep_p2, rep2 = build_parity_report(
             g2.result_path, decl_path=decl2, parity_store=store_dir2, catalog_dir=cat2
         )

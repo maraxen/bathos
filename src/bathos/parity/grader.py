@@ -70,6 +70,7 @@ from bathos.parity.grader_core import (
     registered_declaration_sha,
     unprobed_assumption_ids,
 )
+from bathos.parity.grader_env import PARTIALLY_APPLIED
 from bathos.parity.grader_env import check_cell as check_cell_env
 from bathos.parity.judgement import judgement_root
 from bathos.parity.ledger import (
@@ -78,6 +79,7 @@ from bathos.parity.ledger import (
     indexed_prior_count,
     pair_identity_key,
     prior_blob_error_message,
+    read_entries,
 )
 from bathos.parity.metrics import compare_bitwise, compare_within_tolerance, get_backend_identity
 from bathos.parity.schema import (
@@ -1006,6 +1008,7 @@ def _evaluate_cell(
     version_sha: str | None = None,
     run_orderings: Mapping[str, RunOrdering] | None = None,
     missing_judgement_keys: frozenset[tuple[str, str]] = frozenset(),
+    env_cache: dict[Any, Any] | None = None,
 ) -> dict[str, Any]:
     comp_id = str(plan_cell["component_id"])
     use_id = str(plan_cell["use_id"])
@@ -1290,8 +1293,14 @@ def _evaluate_cell(
         and usable_manifests
     ):
         env_findings = check_cell_env(
-            usable_manifests=usable_manifests, runs_by_id=runs_by_id, store_root=store.root
+            usable_manifests=usable_manifests,
+            runs_by_id=runs_by_id,
+            store_root=store.root,
+            declaration=declaration,
+            ref_kind=ref_kind,
+            cache=env_cache,
         )
+        base_row["env_evidence"] = env_findings.evidence
         for fl in env_findings.flags:
             if fl not in base_row["flags"]:
                 base_row["flags"].append(fl)
@@ -1357,6 +1366,7 @@ def _build_result_payload(
     judgement_mark: str | None = None,
     replay: bool = False,
     recorded_mark_hash: str | None = None,
+    recorded_judgement_hash: str | None = None,
 ) -> dict[str, Any]:
     record_id = str(declaration["parity"]["record_id"])
     uses_by_id = {str(u["id"]): u for u in declaration.get("use", [])}
@@ -1477,6 +1487,26 @@ def _build_result_payload(
                 f"ledger entry {ledger_mark!r} has hash {ledger_mark_hash!r}, but the result recorded "
                 f"{recorded_mark_hash!r}; the ledger entry was replaced"
             )
+    # The judgement mark gets the same treatment: it must name a held entry, with its hash recorded.
+    judgement_mark_hash: str | None = None
+    if judgement_mark is not None:
+        held_j = {
+            e.entry_id: e for e in read_entries(judgement_root(store.root), up_to=judgement_mark)
+        }.get(judgement_mark)
+        if held_j is None:
+            raise ParityVerifyError(
+                f"grade_inputs.judgement_high_water_mark {judgement_mark!r} is not an entry of the judgement "
+                f"chain in {store.root}; the chain was truncated or this is another store"
+            )
+        judgement_mark_hash = held_j.entry_hash
+        if replay and recorded_judgement_hash != judgement_mark_hash:
+            raise ParityVerifyError(
+                f"judgement entry {judgement_mark!r} has hash {judgement_mark_hash!r}, but the result "
+                f"recorded {recorded_judgement_hash!r}; the judgement entry was replaced"
+            )
+    # One cache for this grade: stored code keys and pin copies are read once per run, the dual-display
+    # pass included.
+    env_cache: dict[Any, Any] = {}
     # G20 (spec §3.16): a load-bearing unprobed assumption is carried by every citing cell.
     g20_cell_overlays = g20_overlays(declaration)
     # G03 and G05 apply to confirmatory records only (§3.17.2). An exploratory record amends freely.
@@ -1522,6 +1552,7 @@ def _build_result_payload(
                 version_sha=decl_sha,
                 run_orderings=ordering_by_run,
                 missing_judgement_keys=missing_keys,
+                env_cache=env_cache,
             )
         )
     evaluated_cells.sort(key=lambda c: str(c["cell_id"]))
@@ -1667,6 +1698,7 @@ def _build_result_payload(
                     version_sha=baseline_sha,
                     run_orderings=ordering_by_run,
                     missing_judgement_keys=first_missing_keys,
+                    env_cache=env_cache,
                 )
             )
         first_cells.sort(key=lambda c: str(c["cell_id"]))
@@ -1730,6 +1762,10 @@ def _build_result_payload(
         # Written only when the ledger had entries, so a record with none keeps its bytes.
         grade_inputs["ledger_high_water_hash"] = ledger_mark_hash
         grade_inputs["registration_basis"] = REGISTRATION_BASIS
+    if judgement_mark is not None:
+        grade_inputs["judgement_high_water_hash"] = judgement_mark_hash
+    # Sub-rules of codes that are still pending (not in the active set) that this grader applied.
+    grade_inputs["partially_applied"] = {code: list(rules) for code, rules in PARTIALLY_APPLIED.items()}
 
     payload: dict[str, Any] = {
         "schema_version": "parity_result.v1",
@@ -1862,6 +1898,28 @@ def environment_note(environment_differs: Sequence[Mapping[str, Any]]) -> str:
     """Return the statement verify prints for a same-content, different-environment replay (spec §9.3.3)."""
     listed = "; ".join(f"{d['field']} {d['replay']} vs {d['recorded']}" for d in environment_differs)
     return f"VERIFIED (environment differs: {listed})"
+
+
+def _env_evidence_differences(replayed: Mapping[str, Any], recorded: Mapping[str, Any]) -> list[str]:
+    """``cell <id>: run <id> field <name> was <recorded>, now <replayed>`` for each differing G06/G07 fact."""
+    out: list[str] = []
+    old_cells = {str(c.get("cell_id")): c for c in recorded.get("cells", []) if isinstance(c, Mapping)}
+    for cell in replayed.get("cells", []):
+        old = old_cells.get(str(cell.get("cell_id")))
+        if old is None:
+            continue
+        old_by_run = {
+            str(e.get("run_id")): e for e in old.get("env_evidence", []) or [] if isinstance(e, Mapping)
+        }
+        for entry in cell.get("env_evidence", []) or []:
+            before = old_by_run.get(str(entry.get("run_id")), {})
+            for name in sorted(set(entry) | set(before)):
+                if entry.get(name) != before.get(name):
+                    out.append(
+                        f"cell {cell.get('cell_id')}: run {entry.get('run_id')} field {name} "
+                        f"was {before.get(name)!r}, now {entry.get(name)!r}"
+                    )
+    return out
 
 
 def _default_result_path(decl_path: Path) -> Path:
@@ -2001,6 +2059,9 @@ def grade_parity_record(
         replay_mark_hash: str | None = None
         if replay_ledger_mark is not None:
             replay_mark_hash = _recorded_mark(recorded_inputs, "ledger_high_water_hash", out_p)
+        replay_judgement_hash: str | None = None
+        if replay_judgement_mark is not None:
+            replay_judgement_hash = _recorded_mark(recorded_inputs, "judgement_high_water_hash", out_p)
         replayed = _build_result_payload(
             declaration=declaration,
             decl_path=dpath,
@@ -2023,9 +2084,16 @@ def grade_parity_record(
             judgement_mark=replay_judgement_mark,
             replay=True,
             recorded_mark_hash=replay_mark_hash,
+            recorded_judgement_hash=replay_judgement_hash,
         )
         replayed_bytes = serialize_result(replayed)
         if replayed_bytes != existing_bytes:
+            # What decided G06/G07 is re-read from the store; name the run and field that changed.
+            changed = _env_evidence_differences(replayed, existing_obj)
+            if changed:
+                raise ParityVerifyError(
+                    f"Result verification failed: {changed[0]}; regenerated bytes differ from {out_p}"
+                )
             # Same content, different environment: verify passes and reports the environment
             # difference. The stored file is not rewritten.
             env_diffs = _environment_differences(replayed, existing_obj)

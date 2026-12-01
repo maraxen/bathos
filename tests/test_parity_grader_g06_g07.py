@@ -11,6 +11,7 @@ snapshot. See ``bathos.parity.grader_env``.
 from __future__ import annotations
 
 import copy
+import json
 import sys
 import tomllib
 from pathlib import Path
@@ -20,6 +21,7 @@ import numpy as np
 import pytest
 
 from bathos.catalog import write_run
+from bathos.errors import ParityVerifyError
 from bathos.parity.declare import declare_parity_record
 from bathos.parity.evidence import write_cell_evidence
 from bathos.parity.exit_shim import MERGED_SCHEMA, file_hash_code_keys, store_loaded_files
@@ -27,7 +29,11 @@ from bathos.parity.grader import grade_parity_record
 from bathos.schema import Run
 from tests._parity_clock import freeze_ledger_clock
 from tests._parity_compared_calls import both_sides
-from tests._parity_env_seed import write_pin_copy
+from tests._parity_env_seed import (
+    complete_reference_env_blob,
+    without_declared_frameworks,
+    write_pin_copy,
+)
 from tests._parity_judgements import install_declare_seed
 from tests.test_parity_grader_core import _anchored, _cell, _cell_id, _workspace
 
@@ -76,8 +82,12 @@ def _add_run(
     *,
     calls: list[dict[str, Any]],
     ours: float = 2.0,
+    ref_env: str | None | bool = True,
+    cell_index: int = 0,
     **run_fields: Any,
 ) -> Run:
+    """Write one run and its evidence. ``ref_env`` True stores a complete reference env blob (the workspace's
+    reference is a live upstream, which runs code); None or a sha leaves it absent or names that blob."""
     run = _anchored(decl_path, run_id)
     for name, value in run_fields.items():
         setattr(run, name, value)
@@ -85,21 +95,35 @@ def _add_run(
     write_cell_evidence(
         store=store,
         record_id="demo-record-v1",
-        cell_id=_cell_id(decl),
+        cell_id=_cell_id(decl, cell_index),
         run_id=run_id,
         ours_arrays={"scores": np.array([1.0, ours], dtype=np.float32)},
         reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
         input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
         compared_calls=calls,
+        ref_env_blob_sha256=complete_reference_env_blob(store) if ref_env is True else (ref_env or None),
     )
     return run
 
 
 @pytest.fixture
 def ws(tmp_path: Path) -> tuple[Path, Path, Path, dict[str, Any]]:
+    """A declared workspace whose declaration names no runtime framework for either side."""
     _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    decl_path.write_text(without_declared_frameworks(decl_path.read_text(encoding="utf-8")), encoding="utf-8")
     declare_parity_record(decl_path, parity_store=store)
     return store, cat, decl_path, decl
+
+
+def _redeclare_frameworks(ws: tuple[Path, Path, Path, dict[str, Any]], ours: str, reference: str) -> None:
+    """Amend the declaration to name *ours* / *reference* frameworks (before any run cites it)."""
+    store, _cat, decl_path, _decl = ws
+    text = decl_path.read_text(encoding="utf-8").replace(
+        'frameworks = { ours = ["none"], reference = ["none"] }',
+        f'frameworks = {{ ours = ["{ours}"], reference = ["{reference}"] }}',
+    )
+    decl_path.write_text(text, encoding="utf-8")
+    declare_parity_record(decl_path, parity_store=store)
 
 
 def _grade(ws: tuple[Path, Path, Path, dict[str, Any]]) -> dict[str, Any]:
@@ -218,6 +242,7 @@ def test_g07_declared_framework_never_loaded_is_env_partial(ws) -> None:
     from bathos.parity.compared_call import compared_call
 
     assert "torch" not in sys.modules
+    _redeclare_frameworks(ws, "torch", "torch")
     store, cat, decl_path, decl = ws
     records: list[dict[str, Any]] = []
     for side in ("ours", "reference"):
@@ -307,6 +332,272 @@ def test_g07_each_pin_condition_failing_alone_is_env_partial(ws, field: str, ove
     assert "env_partial" in cell["flags"]
     assert f"pin_snapshot_{field}" in cell["flags"]
     assert "snapshot_commits" not in cell
+
+
+def test_g07_declaration_names_torch_but_the_script_declared_nothing_is_env_partial(ws) -> None:
+    """The frameworks come from the DECLARATION: a script that passes frameworks=["none"] cannot hide torch."""
+    _redeclare_frameworks(ws, "torch", "none")
+    _good_run(ws)  # compared calls were made with frameworks=["none"]
+    cell = _grade(ws)
+    assert cell["verdict"] == "inconclusive"
+    assert "env_partial" in cell["flags"] and "runtime_partial" in cell["flags"]
+    assert "framework_declaration_mismatch" in cell["flags"]
+
+
+def test_g07_script_declaring_more_than_the_declaration_is_flagged_without_a_verdict_change(ws) -> None:
+    """The declaration names none; the script declared numpy (loaded): informational flag only."""
+    from bathos.parity.compared_call import compared_call
+
+    store, cat, decl_path, decl = ws
+    records: list[dict[str, Any]] = []
+    for side in ("ours", "reference"):
+        with compared_call(side=side, frameworks=["numpy"]) as cc:
+            cc.call(lambda x: x, 0)
+        records.extend(cc.records)
+    for rec in records:
+        if rec["side"] == "ours":
+            rec["code_key"] = dict(_POINTER)
+    _add_run(store, cat, decl, decl_path, "run-extra", calls=records)
+    _store_key(store, "run-extra", modules=_MODULES)
+    cell = _grade(ws)
+    assert cell["verdict"] == "pass"
+    assert "framework_declaration_mismatch" in cell["flags"] and "env_partial" not in cell["flags"]
+
+
+def test_g07_declaration_naming_none_is_not_applicable(ws) -> None:
+    _good_run(ws)
+    cell = _grade(ws)
+    assert cell["verdict"] == "pass" and "runtime_partial" not in cell["flags"]
+
+
+def test_g07_live_reference_without_a_reference_env_is_env_partial(ws) -> None:
+    store, cat, decl_path, decl = ws
+    _add_run(store, cat, decl, decl_path, "run-noref", calls=_calls(), ref_env=None)
+    _store_key(store, "run-noref", modules=_MODULES)
+    cell = _grade(ws)
+    assert cell["verdict"] == "inconclusive"
+    assert "env_partial" in cell["flags"] and "reference_env_incomplete" in cell["flags"]
+
+
+def test_g07_live_reference_with_a_partial_reference_env_is_env_partial(ws) -> None:
+    from bathos.parity.store import ParityStore
+
+    store, cat, decl_path, decl = ws
+    sha = ParityStore(store).put_bytes(b'{"env_completeness":"partial"}')
+    _add_run(store, cat, decl, decl_path, "run-partialref", calls=_calls(), ref_env=sha)
+    _store_key(store, "run-partialref", modules=_MODULES)
+    cell = _grade(ws)
+    assert cell["verdict"] == "inconclusive" and "reference_env_incomplete" in cell["flags"]
+
+
+@pytest.mark.parametrize(("kind", "applies"), [("sealed_dump", False), ("published_values", False), ("upstream_live", True)])
+def test_g07_reference_side_applies_only_to_a_reference_that_runs_code(tmp_path: Path, kind: str, applies: bool) -> None:
+    """Spec §3.3: only the ``pairing = live`` kinds run code in the evidence run; the others have no reference side."""
+    from bathos.parity.grader_env import check_cell
+
+    store = tmp_path / "store"
+    record = {"side": "ours", "runtime": {"numpy": {"status": "not_applicable"}}, "runtime_complete": True}
+    manifest = {"run_id": "r", "compared_calls": [record]}  # no reference records, no reference env
+    run = Run(project_slug="d", command="c", argv=[], git_hash="0" * 40, git_branch="m", git_dirty=False, id="r")
+    run.env_completeness = "complete"
+    findings = check_cell(
+        usable_manifests=[manifest], runs_by_id={"r": run}, store_root=store, declaration={}, ref_kind=kind
+    )
+    assert ("reference_env_incomplete" in findings.g07_flags) is applies
+    # A reference record with no runtime block is partial only where the reference runs code.
+    bad = {"run_id": "r", "compared_calls": [record, {"side": "reference", "runtime_complete": True}]}
+    flags = check_cell(
+        usable_manifests=[bad], runs_by_id={"r": run}, store_root=store, declaration={}, ref_kind=kind
+    ).g07_flags
+    assert ("runtime_partial" in flags) is applies
+
+
+@pytest.mark.parametrize("runtime", [None, {}])
+def test_g07_record_with_no_or_empty_runtime_block_is_env_partial(ws, runtime) -> None:
+    store, cat, decl_path, decl = ws
+    calls = _calls()
+    for rec in calls:
+        rec["runtime_complete"] = True
+        if runtime is None:
+            rec.pop("runtime", None)
+        else:
+            rec["runtime"] = runtime
+    _add_run(store, cat, decl, decl_path, "run-noruntime", calls=calls)
+    _store_key(store, "run-noruntime", modules=_MODULES)
+    cell = _grade(ws)
+    assert cell["verdict"] == "inconclusive"
+    assert "env_partial" in cell["flags"] and "runtime_partial" in cell["flags"]
+
+
+def _store_rows(store: Path, run_id: str, rows: list[dict[str, Any]]) -> None:
+    assert (
+        store_loaded_files(
+            run_id=run_id,
+            merged={"schema": MERGED_SCHEMA, "code_keys": rows},
+            cwd=store,
+            environ={"BTH_PARITY_STORE": str(store)},
+        )
+        == "stored"
+    )
+
+
+_OK_ROW = {"package": "aminx", "status": "ok", "key": "e" * 64, "scope": "package", "coverage": "exit_hook_only"}
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {**_OK_ROW, "coverage": "something_new"},
+        {k: v for k, v in _OK_ROW.items() if k != "coverage"},
+        {k: v for k, v in _OK_ROW.items() if k != "key"},
+        {**_OK_ROW, "key": "not-hex"},
+    ],
+    ids=["unknown_coverage", "missing_coverage", "missing_key", "non_hex_key"],
+)
+def test_g06_row_shape_is_checked_so_an_unknown_value_cannot_pass(ws, row: dict[str, Any]) -> None:
+    store, cat, decl_path, decl = ws
+    _add_run(store, cat, decl, decl_path, "run-shape", calls=_calls())
+    _store_rows(store, "run-shape", [row])
+    cell = _grade(ws)
+    assert cell["verdict"] == "inconclusive"
+    assert "revision_mismatch" in cell["flags"] and "code_key_absent" in cell["flags"]
+
+
+def test_g06_well_formed_row_passes(ws) -> None:
+    store, cat, decl_path, decl = ws
+    _add_run(store, cat, decl, decl_path, "run-wellformed", calls=_calls())
+    _store_rows(store, "run-wellformed", [_OK_ROW])
+    assert _grade(ws)["verdict"] == "pass"
+
+
+def test_the_result_records_what_decided_and_verify_names_a_swapped_loaded_record(ws) -> None:
+    """Swap the stored loaded-files record for another valid one: verify fails, naming the run and the field."""
+    store, cat, decl_path, decl = ws
+    _add_run(store, cat, decl, decl_path, "run-evid", calls=_calls())
+    _store_key(store, "run-evid", modules=_MODULES)
+    graded = grade_parity_record(
+        decl_path, parity_store=store, catalog_dir=cat, as_of="2026-11-30T12:00:00Z", track_run=False
+    )
+    cell = _cell(graded.result, decl)
+    (evidence,) = cell["env_evidence"]
+    assert evidence["run_id"] == "run-evid"
+    assert evidence["code_keys"][0]["package"] == "aminx" and len(evidence["code_keys"][0]["key"]) == 64
+    assert evidence["code_keys"][0]["coverage"] == "exit_hook_only"
+    assert len(evidence["loaded_record_sha256"]) == 64
+    assert graded.result["grade_inputs"]["partially_applied"]["G06"] == ["code_key"]
+    assert grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True).verified is True
+
+    _store_key(store, "run-evid", modules=[("aminx", "a" * 64), ("aminx.model", "9" * 64)])  # another valid key
+
+    with pytest.raises(ParityVerifyError, match=r"run run-evid field (code_keys|loaded_record_sha256)"):
+        grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+
+
+def test_a_dirty_run_records_its_pin_copy_and_a_swapped_copy_fails_verify(ws) -> None:
+    store, cat, decl_path, decl = ws
+    _good_run(ws, git_dirty=True)
+    write_pin_copy(store, "run-g07")
+    graded = grade_parity_record(
+        decl_path, parity_store=store, catalog_dir=cat, as_of="2026-11-30T12:00:00Z", track_run=False
+    )
+    (evidence,) = _cell(graded.result, decl)["env_evidence"]
+    assert len(evidence["pin_copy_sha256"]) == 64 and evidence["pin_copy"]["snapshot_mode"] == "full"
+
+    write_pin_copy(store, "run-g07", wip_commit="f" * 40)  # still a valid full snapshot, another commit
+
+    with pytest.raises(ParityVerifyError, match=r"run run-g07 field pin_copy"):
+        grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+
+
+def test_stored_code_keys_and_pin_copies_are_read_once_per_run_for_the_whole_grade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One run feeds two cells (and the dual-display pass): each stored read happens once."""
+    import bathos.parity.grader_env as grader_env
+
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    c0 = decl["cell_plan"][0]
+    text = without_declared_frameworks(decl_path.read_text(encoding="utf-8")) + (
+        "\n[[cell_plan]]\n"
+        f'use_id = "{c0["use_id"]}"\n'
+        f'component_id = "{c0["component_id"]}"\n'
+        "knob_setting = { k = 2 }\n"
+        'axis_value = { target = "2ptl" }\n'
+        'data_tier = "toy"\n'
+        'pairing = "fixture"\n'
+        'pooling_rule = "all_runs"\n'
+        f'tolerance_id = "{c0["tolerance_id"]}"\n'
+    )
+    decl_path.write_text(text, encoding="utf-8")
+    decl = tomllib.loads(text)
+    declare_parity_record(decl_path, parity_store=store)
+    _add_run(store, cat, decl, decl_path, "run-many", calls=_calls(), git_dirty=True, cell_index=0)
+    _add_run(store, cat, decl, decl_path, "run-many", calls=_calls(), git_dirty=True, cell_index=1)
+    _store_key(store, "run-many", modules=_MODULES)
+    write_pin_copy(store, "run-many")
+    calls = {"key": 0, "pin": 0}
+    real_key, real_pin = grader_env.code_key_for, grader_env.load_pin_copy
+
+    def _key(*a: Any, **k: Any) -> Any:
+        calls["key"] += 1
+        return real_key(*a, **k)
+
+    def _pin(*a: Any, **k: Any) -> Any:
+        calls["pin"] += 1
+        return real_pin(*a, **k)
+
+    monkeypatch.setattr(grader_env, "code_key_for", _key)
+    monkeypatch.setattr(grader_env, "load_pin_copy", _pin)
+    result = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False).result
+    assert sum(1 for c in result["cells"] if c.get("env_evidence")) == 2
+    assert calls == {"key": 1, "pin": 1}
+
+
+def test_grade_level_a_confirmation_sidecar_run_is_not_evidence(ws, tmp_path: Path) -> None:
+    """G05 through grade_parity_record: class confirmatory, stored stage exploration -> cell not_run."""
+    from bathos.sidecar import parse_sidecar, resolve_epistemic_class
+
+    store, cat, decl_path, decl = ws
+    sidecar = tmp_path / "s.bth.toml"
+    sidecar.write_text(
+        '[experiment]\nstage_name = "confirmation"\nhypothesis = "g05"\n\n'
+        '[outcomes.ok]\ncondition = "score > 0"\ndecision = "keep"\n',
+        encoding="utf-8",
+    )
+    parsed = parse_sidecar(sidecar)
+    assert resolve_epistemic_class(parsed, stem_has_prior_runs=False) == "confirmatory"
+    _add_run(
+        store, cat, decl, decl_path, "run-confirmation", calls=_calls(),
+        epistemic_class="confirmatory", stage_name=parsed.stage_name,
+    )
+    _store_key(store, "run-confirmation", modules=_MODULES)
+    cell = _grade(ws)
+    assert cell["verdict"] == "not_run"
+    assert "stage_not_confirmatory" in cell["flags"]
+
+
+def test_judgement_mark_must_exist_and_its_hash_is_checked_on_verify(ws) -> None:
+    from bathos.parity.judgement import judgement_root
+    from bathos.parity.ledger import _entry_path
+
+    store, cat, decl_path, decl = ws
+    _good_run(ws)
+    graded = grade_parity_record(
+        decl_path, parity_store=store, catalog_dir=cat, as_of="2026-11-30T12:00:00Z", track_run=False
+    )
+    mark = graded.result["grade_inputs"]["judgement_high_water_mark"]
+    assert mark is not None and len(graded.result["grade_inputs"]["judgement_high_water_hash"]) == 64
+    out = graded.result_path
+    stored = json.loads(out.read_text(encoding="utf-8"))
+
+    stored["grade_inputs"]["judgement_high_water_hash"] = "0" * 64
+    out.write_text(json.dumps(stored), encoding="utf-8")
+    with pytest.raises(ParityVerifyError, match="judgement entry"):
+        grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+
+    _entry_path(judgement_root(store), mark).unlink()
+    with pytest.raises(ParityVerifyError, match=mark):
+        grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
 
 
 def test_declaration_is_parsed_confirmatory(ws) -> None:

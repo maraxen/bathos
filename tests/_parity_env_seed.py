@@ -18,14 +18,52 @@ from bathos.parity.pin_copy import fields_from_pin, store_pin_copy
 
 SEED_KEY = "c" * 64
 
+#: The real lookup, captured before any test seeds it.
+_REAL_OUR_CODE_KEYS = grader_env.our_code_keys
+
 
 def install_code_key_seed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every run reads as carrying the same complete package-scope key."""
+    """A run with a real, complete stored key keeps it; every other run reads as carrying one seeded key.
 
-    def _seeded(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
-        return [{"package": "seeded", "status": "ok", "key": SEED_KEY, "scope": "package"}]
+    The pass-through keeps a fixture that stores a real key (``keyed_both_sides``) identical in this
+    process and in a subprocess that verifies its result, where the seed is absent.
+    """
+
+    def _seeded(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        real = _REAL_OUR_CODE_KEYS(*args, **kwargs)
+        if real and all(row.get("status") == "ok" for row in real):
+            return real
+        return [
+            {
+                "package": "seeded",
+                "status": "ok",
+                "key": SEED_KEY,
+                "scope": "package",
+                "coverage": "exit_hook_only",
+            }
+        ]
 
     monkeypatch.setattr(grader_env, "our_code_keys", _seeded)
+    # The scaffold declares jax and torch, which these fixtures never load, and their references carry no
+    # reference env blob. Fixtures that are not about G07 declare no framework and a complete reference env.
+    monkeypatch.setattr(grader_env, "declared_frameworks", lambda _decl: {"ours": [], "reference": []})
+    monkeypatch.setattr(grader_env, "reference_env_complete", lambda *_a, **_k: True)
+
+
+_FRAMEWORKS_SCAFFOLD = 'frameworks = { ours = ["jax"], reference = ["torch"] }'
+
+
+def without_declared_frameworks(raw_toml: str) -> str:
+    """The declaration text with no runtime framework named for either side (compared calls pass ["none"])."""
+    assert _FRAMEWORKS_SCAFFOLD in raw_toml
+    return raw_toml.replace(_FRAMEWORKS_SCAFFOLD, 'frameworks = { ours = ["none"], reference = ["none"] }')
+
+
+def complete_reference_env_blob(store: Path) -> str:
+    """Store a minimal reference env blob that reads complete. Returns its sha256."""
+    from bathos.parity.store import ParityStore
+
+    return ParityStore(store).put_bytes(b'{"env_completeness":"complete"}')
 
 
 def keyed_both_sides(store: Path, run_id: str, package: str = "aminx") -> list[dict[str, Any]]:
