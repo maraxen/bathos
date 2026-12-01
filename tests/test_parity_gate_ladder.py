@@ -38,7 +38,6 @@ from bathos.parity.grader import grade_parity_record
 from bathos.parity.report import build_parity_report
 from bathos.parity.schema import compute_cell_id, render_declaration_scaffold
 from bathos.schema import Run
-from tests._parity_judgements import seed_scaffold_judgements
 
 
 def _compared_call_entry(x):
@@ -352,7 +351,11 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
     c = decl["cell_plan"][0]
     cid = compute_cell_id(c["component_id"], c["use_id"], c["knob_setting"], c["axis_value"], c["data_tier"], c["pairing"])
     declare_parity_record(decl_path, parity_store=store)
-    seed_scaffold_judgements(store)  # G16: the scaffold's judgement ids need records
+    # G16: the scaffold's judgement ids need records. Imported here, not at module top: cisternal loads
+    # this file by path as the enforcer, where the `tests` package is not importable.
+    from tests._parity_judgements import seed_scaffold_judgements
+
+    seed_scaffold_judgements(store)
     write_run(
         Run(
             project_slug="demo",
