@@ -308,7 +308,7 @@ def _resolve_decl_revision(
     )
 
 
-def _hook_identity(hook: CellOverlayHook) -> str:
+def _hook_identity(hook: CellOverlayHook | ContextCellHook) -> str:
     mod = getattr(hook, "__module__", "") or ""
     qual = getattr(hook, "__qualname__", None) or getattr(hook, "__name__", None) or repr(hook)
     return f"{mod}:{qual}" if mod else str(qual)
