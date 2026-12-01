@@ -2,9 +2,10 @@
 
 ``compared_call(side=...)`` wraps each call a parity comparison makes. Every call appends a
 compared-call record: the entry callable with the content hash of its defining file, canonical
-input and output digests, a per-entry call count, the process id, the code key (absent until a
-``bathos.code_key`` provider exists, WP56), and a runtime snapshot of the frameworks the
-declaration names.
+input and output digests, a per-entry call count, the process id, the code key, and a runtime
+snapshot of the frameworks the declaration names. The code key is ``deferred`` with a pointer to
+the run's loaded-files record when the exit shim is active (WP56, file-hash provider); the key
+itself is computed after the child exits. Otherwise it is ``absent``.
 
 Standard library only. This module never imports numpy, jax or torch. A framework is read from
 ``sys.modules`` only when it is already loaded, and backends are never initialised to read them.
@@ -37,6 +38,10 @@ RUNTIME_FRAMEWORKS = ("jax", "torch", "numpy")
 DECLARABLE_FRAMEWORKS = frozenset({*RUNTIME_FRAMEWORKS, "other", "none"})
 #: A defining file larger than this is not hashed in-line (recorded as ``failed:file_too_large``).
 MAX_HASHED_FILE_BYTES = 64 * 1024 * 1024
+#: Top-level packages of the entries this process has called (WP56). The exit shim reads it at exit.
+ENTRY_PACKAGES: set[str] = set()
+#: Env var the exit shim sets in the child (``exit_shim.prepare_shim``) and reads in its exit handler.
+_SHIM_DIR_ENV = "BTH_SHIM_DIR"
 
 _RUNTIME_FIELDS: dict[str, tuple[str, ...]] = {
     "jax": ("x64_enabled", "default_matmul_precision", "xla_flags", "platform", "device_kind"),
@@ -270,6 +275,59 @@ def _entry_identity(entry: Any) -> dict[str, Any]:
         return {"qualname": f"failed:{type(exc).__name__}", "file": "failed:identity", "file_sha256": "failed:identity"}
 
 
+def _entry_package(entry: Any) -> str | None:
+    """The top-level package of *entry*'s module (``aminx.models.x`` gives ``aminx``), or None.
+
+    ``__main__`` stays ``__main__``. A module that is not loaded in this process is None, and so is
+    a missing or non-string module name. Never raises.
+    """
+    try:
+        module = getattr(entry, "__module__", None)
+        if not isinstance(module, str) or not module:
+            return None
+        top = module.partition(".")[0]
+        return top if top in sys.modules else None
+    except Exception:  # noqa: BLE001 - recording never fails the wrapped call
+        return None
+
+
+def _register_entry_package(entry: Any) -> str | None:
+    """Add *entry*'s package to :data:`ENTRY_PACKAGES`. Returns the package or None. Never raises."""
+    try:
+        package = _entry_package(entry)
+        if package is not None:
+            ENTRY_PACKAGES.add(package)
+        return package
+    except Exception:  # noqa: BLE001 - registering never fails the wrapped call
+        return None
+
+
+def _shim_active() -> bool:
+    """True when this process was started with the exit shim's directory (``prepare_shim`` sets it).
+
+    The env var is necessary, not sufficient: ``-I`` or ``-S`` keep it without loading the shim.
+    Then the code key stays a deferred pointer whose record is never stored, and reads as absent.
+    """
+    return bool(os.environ.get(_SHIM_DIR_ENV))
+
+
+def _code_key_pointer(package: str | None) -> dict[str, Any]:
+    """The ``code_key`` value written into a compared-call record. Never raises.
+
+    With the shim active it points at the run's loaded-files record (WP56, ``exit_shim.code_key_for``).
+    The key is computed after the child exits, so the record can only point at it. With the shim
+    inactive the value is the ``absent`` marker it always had.
+    """
+    try:
+        if not _shim_active():
+            return {"status": "absent", "reason": "no_provider"}
+        if package is None:
+            return {"status": "absent", "reason": "no_entry_package"}
+        return {"status": "deferred", "provider": "file_hash", "source": "loaded_files", "package": package}
+    except Exception:  # noqa: BLE001 - recording never fails the wrapped call
+        return {"status": "absent", "reason": "no_provider"}
+
+
 def _hash_file(path: Path) -> str:
     """Streamed sha256 of a defining file, with the size cap checked first."""
     if path.stat().st_size > MAX_HASHED_FILE_BYTES:
@@ -318,6 +376,7 @@ class CompareCallSession:
         identity = _entry_identity(entry)
         key = str(identity["qualname"])
         self._counts[key] = self._counts.get(key, 0) + 1
+        package = _register_entry_package(entry)
         base: dict[str, Any] = {
             "schema": COMPARED_CALL_SCHEMA,
             "side": self.side,
@@ -325,7 +384,7 @@ class CompareCallSession:
             "input_sha256": _safe(lambda: digest_value({"args": list(args), "kwargs": dict(kwargs)})),
             "call_count": self._counts[key],
             "pid": os.getpid(),
-            "code_key": {"status": "absent", "reason": "no_provider"},
+            "code_key": _code_key_pointer(package),
         }
         try:
             result = entry(*args, **kwargs)

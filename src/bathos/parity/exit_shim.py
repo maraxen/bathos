@@ -36,10 +36,11 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -52,8 +53,14 @@ from bathos.parity.store import (
 )
 
 SHIM_FILENAME = "sitecustomize.py"
-SHIM_RECORD_SCHEMA = "bathos.exit_shim/2"
-MERGED_SCHEMA = "bathos.loaded_files/2"
+SHIM_RECORD_SCHEMA = "bathos.exit_shim/3"
+#: Per-process record schemas the parent still reads. ``/2`` has no ``entry_packages`` field.
+SHIM_RECORD_SCHEMAS_READ = ("bathos.exit_shim/2", "bathos.exit_shim/3")
+MERGED_SCHEMA = "bathos.loaded_files/3"
+#: The merged schema before code keys existed. A stored ``/2`` record has no ``code_keys`` key.
+MERGED_SCHEMA_V2 = "bathos.loaded_files/2"
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
+CODE_KEY_PROVIDER = "file_hash"
 STATUS_NO_STORE = "failed:no_parity_store"
 STATUS_STORED = "stored"
 STATUS_RECORD_TOO_LARGE = "failed:record_too_large"
@@ -111,6 +118,20 @@ def _chain():
     _STATE["chain"] = "imported"
 
 
+def _entry_packages():
+    """Entry packages the program's compared calls registered, read without importing bathos.
+
+    Empty when bathos.parity.compared_call was never loaded. Never raises.
+    """
+    try:
+        registry = getattr(_sys.modules.get("bathos.parity.compared_call"), "ENTRY_PACKAGES", None)
+        if registry is None:
+            return []
+        return sorted({name for name in list(registry) if isinstance(name, str) and name})
+    except Exception:
+        return []
+
+
 def _write_exit_record():
     try:
         out_dir = _os.environ.get("BTH_SHIM_DIR")
@@ -128,12 +149,13 @@ def _write_exit_record():
                 continue
         pid = _os.getpid()
         body = {
-            "schema": "bathos.exit_shim/2",
+            "schema": "bathos.exit_shim/3",
             "pid": pid,
             "token": _TOKEN,
             "ppid": _os.getppid(),
             "chain": _STATE["chain"],
             "modules": modules,
+            "entry_packages": _entry_packages(),
         }
         name = str(pid) + "-" + _TOKEN + ".json"
         tmp = _os.path.join(out_dir, "." + name + ".tmp")
@@ -230,10 +252,15 @@ def _hash_path(raw: str, deadline: float) -> str:
 
 def _read_records(
     shim_dir: Path, deadline: float
-) -> tuple[list[dict[str, Any]], list[tuple[str, str]], int]:
-    """Read the per-process records. Oversized files and records past *deadline* count as unreadable."""
+) -> tuple[list[dict[str, Any]], list[tuple[str, str]], list[str], int]:
+    """Read the per-process records. Oversized files and records past *deadline* count as unreadable.
+
+    Returns ``(processes, module rows, entry packages, unreadable count)``. A ``/2`` record has no
+    entry packages. A malformed ``entry_packages`` field is ignored, not treated as an unreadable record.
+    """
     processes: list[dict[str, Any]] = []
     rows: list[tuple[str, str]] = []
+    packages: set[str] = set()
     unreadable = 0
     for path in sorted(shim_dir.glob("*.json")):
         if time.monotonic() >= deadline:
@@ -243,7 +270,7 @@ def _read_records(
             if path.stat().st_size > MAX_RECORD_BYTES:
                 raise ExitShimError("record exceeds MAX_RECORD_BYTES")
             body = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(body, Mapping) or body.get("schema") != SHIM_RECORD_SCHEMA:
+            if not isinstance(body, Mapping) or body.get("schema") not in SHIM_RECORD_SCHEMAS_READ:
                 raise ExitShimError("unexpected schema")
             modules = body.get("modules")
             if not isinstance(modules, list):
@@ -262,13 +289,67 @@ def _read_records(
         for item in modules:
             if isinstance(item, list) and len(item) == 2 and all(isinstance(x, str) for x in item):
                 rows.append((item[0], item[1]))
-    return processes, rows, unreadable
+        listed = body.get("entry_packages")
+        if isinstance(listed, list):
+            packages.update(x for x in listed if isinstance(x, str) and x)
+    return processes, rows, sorted(packages), unreadable
+
+
+def file_hash_code_keys(
+    modules: Iterable[Mapping[str, Any]], packages: Iterable[str], *, complete: bool = True
+) -> list[dict[str, Any]]:
+    """The file-hash code key of each entry package, from merged module rows. Pure; never raises.
+
+    Statuses: ``ok`` (with ``key``), ``failed:no_loaded_files`` (no member rows),
+    ``failed:unhashed_file`` (a member hash is not 64 lowercase hex), ``failed:inconsistent_hashes``
+    (one module name with two hashes), and ``failed:unreadable_records`` for every package when
+    *complete* is False (a per-process record was unreadable, so the module list may be partial).
+    Only ``ok`` rows carry a ``key``.
+
+    The members of a package are the rows whose module is the package or starts with ``package + "."``
+    (so ``aminxtra`` is not a member of ``aminx``). The key is the sha256 of the canonical JSON of the
+    sorted ``[module, sha256]`` pairs, so it depends on module names and content hashes only, never on
+    paths. Rows are deduplicated on the pair before the inconsistency check. Output is sorted by package.
+    """
+    packages_sorted = sorted({p for p in packages if isinstance(p, str) and p})
+    if not complete:
+        return [{"package": p, "status": "failed:unreadable_records"} for p in packages_sorted]
+    rows = [m for m in modules if isinstance(m, Mapping)]
+    out: list[dict[str, Any]] = []
+    for package in packages_sorted:
+        prefix = package + "."
+        members = [m for m in rows if isinstance(m.get("module"), str) and (m["module"] == package or m["module"].startswith(prefix))]
+        if not members:
+            out.append({"package": package, "status": "failed:no_loaded_files"})
+            continue
+        if any(not (isinstance(m.get("sha256"), str) and _HEX64_RE.match(m["sha256"])) for m in members):
+            out.append({"package": package, "status": "failed:unhashed_file"})
+            continue
+        pairs = sorted({(m["module"], m["sha256"]) for m in members})
+        hashes_by_module: dict[str, set[str]] = {}
+        for name, digest in pairs:
+            hashes_by_module.setdefault(name, set()).add(digest)
+        if any(len(found) > 1 for found in hashes_by_module.values()):
+            out.append({"package": package, "status": "failed:inconsistent_hashes"})
+            continue
+        blob = json.dumps([[name, digest] for name, digest in pairs], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        key = hashlib.sha256(blob.encode("utf-8")).hexdigest()
+        out.append(
+            {
+                "package": package,
+                "status": "ok",
+                "provider": CODE_KEY_PROVIDER,
+                "key": key,
+                "files": len(hashes_by_module),
+            }
+        )
+    return out
 
 
 def merge_records(shim_dir: Path, *, hash_budget_s: float = DEFAULT_HASH_BUDGET_S) -> dict[str, Any]:
     """Merge the per-process records in *shim_dir*, hashing each listed file once. Never raises."""
     deadline = time.monotonic() + max(float(hash_budget_s), 0.0)
-    processes, rows, unreadable = _read_records(shim_dir, deadline)
+    processes, rows, packages, unreadable = _read_records(shim_dir, deadline)
     hashes: dict[str, str] = {}
     for raw in sorted({path for _, path in rows}):
         hashes[raw] = _hash_path(raw, deadline)
@@ -282,7 +363,7 @@ def merge_records(shim_dir: Path, *, hash_budget_s: float = DEFAULT_HASH_BUDGET_
             modules.append({"module": module, "path": shown, "sha256": hashes[raw]})
     modules.sort(key=lambda m: (m["module"], m["path"], m["sha256"]))
     processes.sort(key=lambda p: (not isinstance(p["pid"], int), p["pid"] if isinstance(p["pid"], int) else 0))
-    return {
+    merged: dict[str, Any] = {
         "schema": MERGED_SCHEMA,
         "coverage": "exit_hook_only" if processes else "none",
         "seed_reads": "not_counted",
@@ -290,6 +371,10 @@ def merge_records(shim_dir: Path, *, hash_budget_s: float = DEFAULT_HASH_BUDGET_
         "unreadable_records": unreadable,
         "modules": modules,
     }
+    # No shim record at all means no loaded-files list, so no code key is written (no ``code_keys``).
+    if processes:
+        merged["code_keys"] = file_hash_code_keys(modules, packages, complete=(unreadable == 0))
+    return merged
 
 
 def store_loaded_files(*, run_id: str, merged: Mapping[str, Any], cwd: Path, environ: Mapping[str, str]) -> str:
@@ -362,3 +447,36 @@ def load_loaded_files(store_root: Path | str, run_id: str) -> dict[str, Any]:
     if not isinstance(body, Mapping) or body.get("run_id") != seg or not isinstance(body.get("record"), Mapping):
         raise ExitShimError(f"loaded-files record for run {seg!r} does not name this run")
     return dict(body["record"])
+
+
+def code_key_for(store_root: Path | str, run_id: str, package: str) -> dict[str, Any]:
+    """The stored file-hash code key row for *package* in *run_id*'s loaded-files record.
+
+    Absent cases return ``{"status": "absent", "reason": ...}`` and never raise: no stored index, an
+    index whose status is not ``stored`` (the status is the reason), a ``/2`` record, a record with no
+    code keys, or a package the record does not list. Otherwise the stored row is returned, whose status
+    is one of ``ok``, ``failed:no_loaded_files``, ``failed:unhashed_file``, ``failed:inconsistent_hashes``
+    or ``failed:unreadable_records``; only ``ok`` carries a ``key``. A stored record that fails
+    verification raises :class:`ExitShimError`.
+    """
+    seg = validate_safe_store_segment(run_id, "run_id")
+    index_path = ParityStore(store_root).root / "loaded" / f"{seg}.json"
+    if not index_path.exists():
+        return {"status": "absent", "reason": "no_loaded_files_record"}
+    try:
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ExitShimError(f"loaded-files index for run {seg!r} is unreadable: {exc}") from exc
+    if not isinstance(index, Mapping):
+        raise ExitShimError(f"loaded-files index for run {seg!r} is not a mapping")
+    if index.get("status") != STATUS_STORED:
+        return {"status": "absent", "reason": str(index.get("status"))}
+    record = load_loaded_files(store_root, run_id)
+    if record.get("schema") == MERGED_SCHEMA_V2:
+        return {"status": "absent", "reason": "record_predates_code_keys"}
+    if "code_keys" not in record:
+        return {"status": "absent", "reason": "no_loaded_files_list"}
+    for row in record["code_keys"]:
+        if isinstance(row, Mapping) and row.get("package") == package:
+            return dict(row)
+    return {"status": "absent", "reason": "package_not_listed"}
