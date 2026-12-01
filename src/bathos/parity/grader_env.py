@@ -11,8 +11,10 @@ G06, implemented
   in the run's ``ours`` compared-call records (``exit_shim.code_key_for``). No pointer, no stored row, a
   ``failed:*`` row, a row with a missing or non-64-hex ``key``, or a ``coverage`` other than
   ``exit_hook_only`` (the only value WP56 writes): ``code_key_absent``.
-- a row with ``scope: main_script_only`` (or the package ``__main__``) does NOT satisfy G06
-  (``code_key_script_scope``). PROVISIONAL: the owner has not ruled on a key that covers only the run script.
+- a row with ``scope: main_script_only`` (or the package ``__main__``) does NOT satisfy G06 on its own
+  (``code_key_script_scope``). It counts only beside a valid package-scope row of the same run, and then its
+  (package, key) pair joins the run's pooled key set (owner ruling D-S). With no valid package row beside it,
+  it is flagged as before.
 - pooled runs share one key (``code_key_mismatch``). Our git revision is never compared with a declared commit.
 - The key's package is NOT tied to the declaration. The declaration names the implementation
   (``implementation.name``, schema.py:730) but no Python package or entry callable, and none is invented here.
@@ -289,13 +291,15 @@ def _g06(
     for run_id, manifests in runs:
         rows = our_code_keys(manifests, store_root, run_id, cache=cache)
         rows_by_run[run_id] = rows
+        judged = [(row, _row_flag(row)) for row in rows]
+        # D-S: a script-scope row counts only beside a valid package-scope row of the same run.
+        has_package_row = any(flag is None for _row, flag in judged)
         pairs: list[tuple[str, str]] = []
-        for row in rows:
-            flag = _row_flag(row)
-            if flag is not None:
-                flags.append(flag)
-            else:
+        for row, flag in judged:
+            if flag is None or (flag == FLAG_CODE_KEY_SCRIPT_SCOPE and has_package_row):
                 pairs.append((str(row.get("package", "")), str(row["key"])))
+            else:
+                flags.append(flag)  # absent and invalid rows, or a script row with no package row beside it
         if pairs:
             signatures.add(tuple(sorted(pairs)))
     if len(signatures) > 1:

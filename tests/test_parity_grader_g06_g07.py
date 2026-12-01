@@ -201,8 +201,8 @@ def test_g06_later_commit_with_an_unchanged_key_has_no_effect(ws) -> None:
     assert "revision_mismatch" not in cell["flags"]
 
 
-def test_g06_main_script_only_key_does_not_satisfy_it_provisional(ws) -> None:
-    """PROVISIONAL (owner has not ruled): a key that covers only the run script fails closed."""
+def test_g06_main_script_only_key_alone_fails_closed(ws) -> None:
+    """D-S: a key that covers only the run script, with no package row beside it, fails closed."""
     store, cat, decl_path, decl = ws
     pointer = {**_POINTER, "package": "__main__"}
     _add_run(store, cat, decl, decl_path, "run-main", calls=_calls(pointer=pointer))
@@ -858,6 +858,63 @@ def test_g06_well_formed_row_passes(ws) -> None:
     _add_run(store, cat, decl, decl_path, "run-wellformed", calls=_calls())
     _store_rows(store, "run-wellformed", [_OK_ROW])
     assert _grade(ws)["verdict"] == "pass"
+
+
+# --- G06, D-S: a script-scope key counts beside a valid package key of the same run -------------
+
+_SCRIPT_KEY = "f" * 64
+_SCRIPT_ROW = {**_OK_ROW, "package": "__main__", "key": _SCRIPT_KEY, "scope": "main_script_only"}
+
+
+def _calls_with_script_pointer() -> list[dict[str, Any]]:
+    """Both sides as ``_calls()``, plus a second ours record whose pointer names the run script. ``our_code_keys``
+    reads one row per distinct pointer package, so a run carrying both rows needs two ours pointers."""
+    records = _calls()
+    ours = next(r for r in records if r["side"] == "ours")
+    script = copy.deepcopy(ours)
+    script["code_key"] = {**_POINTER, "package": "__main__"}
+    return [*records, script]
+
+
+def test_g06_script_row_beside_a_valid_package_row_counts(ws) -> None:
+    store, cat, decl_path, decl = ws
+    _add_run(store, cat, decl, decl_path, "run-pair", calls=_calls_with_script_pointer())
+    _store_rows(store, "run-pair", [_OK_ROW, _SCRIPT_ROW])
+    cell = _grade(ws)
+    assert cell["verdict"] == "pass"
+    assert "revision_mismatch" not in cell["flags"] and "code_key_script_scope" not in cell["flags"]
+
+
+def test_g06_script_row_never_rescues_an_invalid_package_row(ws) -> None:
+    store, cat, decl_path, decl = ws
+    _add_run(store, cat, decl, decl_path, "run-badpkg", calls=_calls_with_script_pointer())
+    _store_rows(store, "run-badpkg", [{**_OK_ROW, "key": "not-hex"}, _SCRIPT_ROW])
+    cell = _grade(ws)
+    assert cell["verdict"] == "inconclusive"
+    assert "revision_mismatch" in cell["flags"] and "code_key_absent" in cell["flags"]
+    assert "code_key_script_scope" in cell["flags"]
+
+
+def test_g06_pooled_runs_with_different_script_keys_are_inconclusive(ws) -> None:
+    store, cat, decl_path, decl = ws
+    _add_run(store, cat, decl, decl_path, "run-sk1", calls=_calls_with_script_pointer())
+    _add_run(store, cat, decl, decl_path, "run-sk2", calls=_calls_with_script_pointer())
+    _store_rows(store, "run-sk1", [_OK_ROW, _SCRIPT_ROW])
+    _store_rows(store, "run-sk2", [_OK_ROW, {**_SCRIPT_ROW, "key": "a" * 64}])
+    cell = _grade(ws)
+    assert cell["verdict"] == "inconclusive"
+    assert "code_key_mismatch" in cell["flags"] and "code_key_script_scope" not in cell["flags"]
+
+
+def test_g06_pooled_runs_with_identical_package_and_script_keys_pass(ws) -> None:
+    store, cat, decl_path, decl = ws
+    _add_run(store, cat, decl, decl_path, "run-same1", calls=_calls_with_script_pointer())
+    _add_run(store, cat, decl, decl_path, "run-same2", calls=_calls_with_script_pointer())
+    _store_rows(store, "run-same1", [_OK_ROW, _SCRIPT_ROW])
+    _store_rows(store, "run-same2", [_OK_ROW, _SCRIPT_ROW])
+    cell = _grade(ws)
+    assert cell["verdict"] == "pass"
+    assert "code_key_mismatch" not in cell["flags"] and "revision_mismatch" not in cell["flags"]
 
 
 def test_the_result_records_what_decided_and_verify_names_a_swapped_loaded_record(ws) -> None:
