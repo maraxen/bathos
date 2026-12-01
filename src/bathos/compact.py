@@ -95,6 +95,7 @@ _REFRESH_FINISH_COLS = (
     "adversarial_check_result",
     "output_paths",
     "parity_run_type",
+    "coverage_run_type",
     "differential_status",
     "differential_off_value",
     "differential_on_value",
@@ -440,6 +441,13 @@ def _migrate_v20(run_dict: dict) -> dict:
     return run_dict
 
 
+def _migrate_v21(run_dict: dict) -> dict:
+    """Migrate v21 fragment to v22 by adding nullable coverage_run_type (#2677)."""
+    run_dict.setdefault("coverage_run_type", None)
+    run_dict["schema_version"] = "22"
+    return run_dict
+
+
 _V21_NULLABLE_COLUMNS = (
     "env_blob_sha256",
     "env_completeness",
@@ -471,6 +479,7 @@ MIGRATIONS["17"] = _migrate_v17
 MIGRATIONS["18"] = _migrate_v18
 MIGRATIONS["19"] = _migrate_v19
 MIGRATIONS["20"] = _migrate_v20
+MIGRATIONS["21"] = _migrate_v21
 
 
 _RUNS_TABLE_SCHEMA = """
@@ -543,7 +552,8 @@ CREATE TABLE IF NOT EXISTS runs (
     env_blob_inline TEXT,
     input_digests TEXT,
     prereg_status TEXT,
-    declaration_blob_sha256 TEXT
+    declaration_blob_sha256 TEXT,
+    coverage_run_type TEXT
 )
 """
 
@@ -1154,6 +1164,7 @@ def compact(
                 "ALTER TABLE runs ADD COLUMN IF NOT EXISTS input_digests TEXT",
                 "ALTER TABLE runs ADD COLUMN IF NOT EXISTS prereg_status TEXT",
                 "ALTER TABLE runs ADD COLUMN IF NOT EXISTS declaration_blob_sha256 TEXT",
+                "ALTER TABLE runs ADD COLUMN IF NOT EXISTS coverage_run_type TEXT",
                 "ALTER TABLE runs ADD COLUMN IF NOT EXISTS dependency_lock_sha256 TEXT",
                 "ALTER TABLE runs ADD COLUMN IF NOT EXISTS adversarial_check_result TEXT",
                 "ALTER TABLE runs ADD COLUMN IF NOT EXISTS git_dirty_content_id TEXT",
@@ -1361,7 +1372,8 @@ def compact(
                           env_blob_inline = COALESCE(?, env_blob_inline),
                           input_digests = COALESCE(?, input_digests),
                           prereg_status = COALESCE(?, prereg_status),
-                          declaration_blob_sha256 = COALESCE(?, declaration_blob_sha256)
+                          declaration_blob_sha256 = COALESCE(?, declaration_blob_sha256),
+                          coverage_run_type = COALESCE(?, coverage_run_type)
                         WHERE id = ?
                         """,
                         [
@@ -1378,6 +1390,7 @@ def compact(
                             run.input_digests,
                             run.prereg_status,
                             run.declaration_blob_sha256,
+                            run.coverage_run_type,
                             run.id,
                         ],
                     )
@@ -1491,8 +1504,8 @@ def compact(
                         outcome_error_reason,
                         epistemic_class, tentative_outcome, agent_session, dependency_provenance,
                         env_blob_sha256, env_completeness, env_blob_inline, input_digests,
-                        prereg_status, declaration_blob_sha256
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        prereg_status, declaration_blob_sha256, coverage_run_type
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         run.id,
@@ -1570,6 +1583,7 @@ def compact(
                         run.input_digests,
                         run.prereg_status,
                         run.declaration_blob_sha256,
+                        run.coverage_run_type,
                     ],
                 )
 

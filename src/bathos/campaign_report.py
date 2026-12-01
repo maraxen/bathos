@@ -142,6 +142,15 @@ class CampaignReport(BaseModel):
     verdict_metadata: list[dict[str, Any]] = Field(default_factory=list)
     """Structured verdict records linked to this campaign or its member runs (#3352, #3354)."""
 
+    calibration_probes: list[dict[str, Any]] | None = None
+    """Optional list of calibration probe summaries across member/referenced calibration runs (idea-004)."""
+
+    assumption_waivers: list[dict[str, Any]] | None = None
+    """Optional list of declared [[assumptions]] waivers across member runs (#2677)."""
+
+    unverified_assumptions: list[dict[str, Any]] | None = None
+    """Optional list of unverified [[assumptions]] across member runs (#2677)."""
+
     @field_validator("residual_rate", "bypass_rate", "unknown_rate")
     @classmethod
     def validate_rates(cls, v: float) -> float:

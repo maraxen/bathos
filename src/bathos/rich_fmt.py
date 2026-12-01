@@ -272,6 +272,86 @@ def render_run_detail(
             Panel("\n".join(premise_lines), title="Scope Premises (Effective)", expand=False)
         )
 
+    if getattr(run, "epistemic_class", None) == "calibrating":
+        try:
+            import os
+
+            from bathos.calibration_probe import summarize_calibration_probe
+
+            resolved_cat = catalog_dir
+            if resolved_cat is None and os.environ.get("BTH_CATALOG_DIR"):
+                resolved_cat = Path(os.environ["BTH_CATALOG_DIR"])
+            cal_sum = summarize_calibration_probe(
+                run,
+                catalog_dir=resolved_cat,
+                workspace_root=workspace_root,
+            )
+            render_calibration_probe_summary(cal_sum, console=console)
+        except Exception:
+            pass
+
+
+def render_calibration_probe_summary(
+    summary: Any,
+    console: Console | None = None,
+) -> None:
+    """Render a `CalibrationProbeSummary` (or dict) as a Rich Panel + SNR curve Table (idea-004)."""
+    if console is None:
+        console = Console()
+    data = summary.to_dict() if hasattr(summary, "to_dict") else dict(summary)
+    established = bool(data.get("established", False))
+    status_tag = "[green]ESTABLISHED[/green]" if established else "[yellow]UNCERTAIN[/yellow]"
+
+    def _fmt_num(val: Any) -> str:
+        return f"{val:.4g}" if isinstance(val, (int, float)) and not isinstance(val, bool) else "—"
+
+    wmin = data.get("working_range_min")
+    wmax = data.get("working_range_max")
+    range_str = f"[{_fmt_num(wmin)}, {_fmt_num(wmax)}]" if (wmin is not None and wmax is not None) else "—"
+    prov = data.get("provenance") or {}
+    expires_at = prov.get("expires_at") or "—"
+    if prov.get("expired"):
+        expires_at = f"[red]{expires_at} (EXPIRED)[/red]"
+
+    lines = [
+        f"[bold]Run:[/bold] {str(data.get('run_id', ''))[:8] or '—'} | "
+        f"[bold]Status:[/bold] {status_tag}",
+        f"[bold]Quantity:[/bold] {_escape_markup(str(data.get('quantity', '') or '—'))}",
+        f"[bold]Metric:[/bold] {_escape_markup(str(data.get('metric', '') or '—'))} "
+        f"({data.get('polarity') or '—'})",
+        f"[bold]Floor vs Ceiling:[/bold] {_fmt_num(data.get('baseline_floor'))} -> "
+        f"{_fmt_num(data.get('positive_ceiling'))} (span={_fmt_num(data.get('dynamic_range_span'))}, "
+        f"ratio={_fmt_num(data.get('dynamic_range_ratio'))})",
+        f"[bold]Working Range:[/bold] {range_str} | "
+        f"[bold]Saturation Onset:[/bold] {_fmt_num(data.get('saturation_onset'))} | "
+        f"[bold]MDE:[/bold] {_fmt_num(data.get('mde'))}",
+        f"[bold]Expires:[/bold] {expires_at}",
+    ]
+    reasons = data.get("uncertain_reasons") or []
+    if reasons:
+        lines.append(
+            f"[bold]Uncertain Reasons:[/bold] [yellow]{_escape_markup(', '.join(str(r) for r in reasons))}[/yellow]"
+        )
+    console.print(Panel("\n".join(lines), title="Calibration Probe Summary", expand=False))
+
+    rungs = data.get("snr_across_range") or []
+    if rungs:
+        curve = Table(title="SNR / Separation Curve Across Range")
+        curve.add_column("Level", style="cyan")
+        curve.add_column("Signal")
+        curve.add_column("Noise")
+        curve.add_column("SNR", style="green")
+        curve.add_column("Separation")
+        for r in rungs:
+            curve.add_row(
+                _fmt_num(r.get("level")),
+                _fmt_num(r.get("signal")),
+                _fmt_num(r.get("noise")),
+                _fmt_num(r.get("snr")),
+                _fmt_num(r.get("separation")),
+            )
+        console.print(curve)
+
 
 def render_campaign_table(campaigns: list[Campaign], console: Console | None = None) -> None:
     """Render a table of campaigns.
@@ -433,6 +513,54 @@ def render_campaign_review(
                 Text(str(pr.get("consequence", ""))),
             )
         console.print(prem_table)
+
+    cal_probes = review.get("calibration_probes") or []
+    if cal_probes:
+        cal_table = Table(title="Calibration & Dynamic Range")
+        cal_table.add_column("Run", style="cyan")
+        cal_table.add_column("Metric")
+        cal_table.add_column("Polarity")
+        cal_table.add_column("Floor")
+        cal_table.add_column("Ceiling")
+        cal_table.add_column("Span")
+        cal_table.add_column("Status")
+        for cp in cal_probes:
+            est = bool(cp.get("established", False))
+            status_txt = "established" if est else f"uncertain ({', '.join(cp.get('uncertain_reasons') or [])})"
+            cal_table.add_row(
+                Text(str(cp.get("run_id", ""))[:8]),
+                Text(str(cp.get("metric", "") or "—")),
+                Text(str(cp.get("polarity", "") or "—")),
+                Text(str(cp.get("baseline_floor") if cp.get("baseline_floor") is not None else "—")),
+                Text(str(cp.get("positive_ceiling") if cp.get("positive_ceiling") is not None else "—")),
+                Text(str(cp.get("dynamic_range_span") if cp.get("dynamic_range_span") is not None else "—")),
+                Text(status_txt, style="green" if est else "yellow"),
+            )
+        console.print(cal_table)
+
+    waiver_rows = review.get("assumption_waivers") or []
+    unverified_rows = review.get("unverified_assumptions") or []
+    if waiver_rows or unverified_rows:
+        assump_table = Table(title="Assumption Waivers & Unverified Assumptions")
+        assump_table.add_column("Run", style="cyan")
+        assump_table.add_column("ID")
+        assump_table.add_column("Status", style="yellow")
+        assump_table.add_column("Claim")
+        assump_table.add_column("Waiver / Note")
+        seen_keys: set[tuple[str, str]] = set()
+        for row in [*waiver_rows, *unverified_rows]:
+            key = (str(row.get("run_id", "")), str(row.get("id", "")))
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            assump_table.add_row(
+                Text(str(row.get("run_id", ""))[:8]),
+                Text(str(row.get("id", ""))),
+                Text(str(row.get("status", "unverified"))),
+                Text(str(row.get("claim", ""))),
+                Text(str(row.get("waiver", "") or "—")),
+            )
+        console.print(assump_table)
 
     # AC-12 slice (Phase 2a, #4552): informational, non-gating blast-radius status.
     # campaigns.review_campaign() always populates these keys when catalog_dir was

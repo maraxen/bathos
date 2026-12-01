@@ -120,6 +120,7 @@ GENERAL_FIELDS = (
     "input_digests",
     "prereg_status",
     "declaration_blob_sha256",
+    "coverage_run_type",
     "claim_discriminates",
     "claim_isolates",
     "slurm_job_id",
@@ -365,17 +366,25 @@ def _running_claim(claims: list[_Claim]) -> _Claim | None:
     )
 
 
-def _parity_run_type(claims: list[_Claim]) -> Any:
-    """BC-4: the first non-null `parity_run_type` over ALL status claims (not
-    just the winning one), taken in rank-desc then tie-desc order -- "a
-    winning claim with null never blanks it"."""
+def _claim_first_non_null(claims: list[_Claim], field: str) -> Any:
+    """BC-4: the first non-null `field` over ALL status claims (not just the
+    winning one), taken in rank-desc then tie-desc order -- "a winning claim
+    with null never blanks it"."""
     by_tie = sorted(claims, key=lambda c: c.tie_key, reverse=True)
     ordered = sorted(by_tie, key=lambda c: c.rank, reverse=True)  # stable: preserves tie order
     for c in ordered:
-        val = (c.ev.get("data") or {}).get("parity_run_type")
+        val = (c.ev.get("data") or {}).get(field)
         if val is not None:
             return val
     return None
+
+
+def _parity_run_type(claims: list[_Claim]) -> Any:
+    return _claim_first_non_null(claims, "parity_run_type")
+
+
+def _coverage_run_type(claims: list[_Claim]) -> Any:
+    return _claim_first_non_null(claims, "coverage_run_type")
 
 
 def _entity_id(events: list[dict]) -> str | None:
@@ -509,6 +518,7 @@ def fold_run(events: list[dict]) -> dict[str, Any]:
                 break
 
     row["parity_run_type"] = _parity_run_type(claims)
+    row["coverage_run_type"] = _coverage_run_type(claims)
 
     # output_metadata: latest run.outputs_hashed (clock-skew-sensitive field)
     # always wins when present; otherwise the stage-1 import merge above

@@ -1472,6 +1472,7 @@ def _handle_reexport_from_warm(
                 input_digests=row_dict.get("input_digests"),
                 prereg_status=row_dict.get("prereg_status"),
                 declaration_blob_sha256=row_dict.get("declaration_blob_sha256"),
+                coverage_run_type=row_dict.get("coverage_run_type"),
             )
 
             # Check if cool fragment already exists (safety check)

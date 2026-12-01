@@ -50,6 +50,8 @@ class OutcomeSpec:
     # this outcome's underlying test battery, to suppress the static OR-chain heuristic.
     multiple_comparisons_correction: str = ""
     premises: tuple[str, ...] = ()
+    threshold_convention: str = ""
+    threshold_convention_version: str = ""
 
 
 @dataclass
@@ -478,6 +480,7 @@ class Sidecar:
     metric: str = ""
     regression_threshold: float = 0.0
     regression_threshold_basis: str = ""
+    regression_threshold_convention: str = ""
     target: str = ""
     # validation fields
     property: str = ""
@@ -536,6 +539,11 @@ class Sidecar:
     excluded_levels: dict[str, str] = field(default_factory=dict)
     # Scope premises & decision provenance (spec 261130, #3711)
     premises: tuple[PremiseSpec, ...] = ()
+    # Calibration dynamic-range gate, estimand, null roles, & assumptions (spec 261130, idea-004/#3096/#2677)
+    calibration_gate: CalibrationGateSpec | None = None
+    estimand: EstimandSpec | None = None
+    nulls: tuple[NullSpec, ...] = ()
+    assumptions: tuple[AssumptionSpec, ...] = ()
     # observation promotion & holdout attestation (spec 261015 §3.4, S4)
     derived_from_observation: str = ""
     holdout: HoldoutSpec | None = None
@@ -666,11 +674,210 @@ BREAKDOWN_AGGREGATE_KEYS: frozenset[str] = frozenset({"direction", "bound", "mar
 BREAKDOWN_DIRECTIONS: frozenset[str] = frozenset({"max", "min"})
 
 
+RESULT_SCHEMA_META_KEYS: frozenset[str] = frozenset(
+    {
+        "aggregate",
+        "defining_source",
+        "convention",
+        "convention_version",
+        "measures",
+        "question_needs",
+        "blind_spots",
+        "calibration_uncertain",
+        "calibration_probe_run",
+        "uncertainty_kind",
+    }
+)
+UNCERTAINTY_KINDS: frozenset[str] = frozenset(
+    {"", "ci", "error_bar", "se", "credible_interval", "quantile_band"}
+)
+
+CALIBRATE_KEYS: frozenset[str] = frozenset(
+    {
+        "quantity",
+        "metric",
+        "polarity",
+        "baseline_floor_field",
+        "positive_ceiling_field",
+        "saturation_onset_field",
+        "snr_field",
+        "sweep_points_field",
+        "dynamic_range_mode",
+        "expires_after_days",
+        "probe_kind",
+        "guarded_paths",
+    }
+)
+CALIBRATE_POLARITIES: frozenset[str] = frozenset({"", "higher_is_better", "lower_is_better"})
+DYNAMIC_RANGE_MODES: frozenset[str] = frozenset({"", "probe", "established", "uncertain"})
+CALIBRATE_PROBE_KINDS: frozenset[str] = frozenset(
+    {"", "dynamic_range", "coverage_validation", "power_validation"}
+)
+
+
 @dataclass(frozen=True)
 class CalibrateBlock:
-    """Top-level `[calibrate]` block: the quantity a calibration run measures (spec §3.5)."""
+    """Top-level `[calibrate]` block: the quantity and dynamic-range probe metadata (spec §3.5, idea-004)."""
 
     quantity: str
+    metric: str = ""
+    polarity: str = ""
+    baseline_floor_field: str = ""
+    positive_ceiling_field: str = ""
+    saturation_onset_field: str = ""
+    snr_field: str = ""
+    sweep_points_field: str = ""
+    dynamic_range_mode: str = ""
+    expires_after_days: float | None = None
+    probe_kind: str = ""
+    guarded_paths: tuple[str, ...] = ()
+
+
+CALIBRATION_GATE_KEYS: frozenset[str] = frozenset(
+    {
+        "status",
+        "probe_run",
+        "probe_runs",
+        "metrics",
+        "max_age_days",
+        "min_snr",
+        "min_dynamic_range_ratio",
+        "exempt_reason",
+        "coverage_run",
+        "coverage_tolerance",
+    }
+)
+CALIBRATION_GATE_STATUSES: frozenset[str] = frozenset(
+    {"established", "uncertain", "unestablished", "exempt"}
+)
+
+
+@dataclass(frozen=True)
+class CalibrationGateSpec:
+    """Top-level `[calibration_gate]` block for confirmatory/harder stages (idea-004)."""
+
+    status: str = ""
+    probe_run: str = ""
+    probe_runs: tuple[str, ...] = ()
+    metrics: tuple[str, ...] = ()
+    max_age_days: float | None = None
+    min_snr: float | None = None
+    min_dynamic_range_ratio: float | None = None
+    exempt_reason: str = ""
+    coverage_run: str = ""
+    coverage_tolerance: float = 0.05
+
+
+ESTIMAND_KEYS: frozenset[str] = frozenset(
+    {
+        "quantity",
+        "form",
+        "reported_with",
+        "metric",
+        "unit_of_analysis",
+        "coverage_run",
+        "coverage_tolerance",
+        "coverage_waiver",
+    }
+)
+ESTIMAND_FORMS: frozenset[str] = frozenset({"scalar", "interval", "ranking", "functional"})
+
+
+@dataclass(frozen=True)
+class EstimandSpec:
+    """Top-level `[estimand]` block (#2677, Principle P1)."""
+
+    quantity: str = ""
+    form: str = ""
+    reported_with: tuple[str, ...] = ()
+    metric: str = ""
+    unit_of_analysis: str = ""
+    coverage_run: str = ""
+    coverage_tolerance: float = 0.05
+    coverage_waiver: str = ""
+
+
+NULL_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "role",
+        "tests_quantity",
+        "matches_estimand",
+        "propagation_argument",
+        "prior_on_h0",
+        "decision_table",
+        "power_run",
+        "power_basis",
+        "power_target",
+    }
+)
+NULL_ROLES: frozenset[str] = frozenset(
+    {"significance", "calibration", "bias_estimate", "mechanism_probe"}
+)
+DECISION_ROW_KEYS: frozenset[str] = frozenset({"outcome", "action"})
+_NULL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:-]*$")
+
+
+@dataclass(frozen=True)
+class DecisionRow:
+    """One `{outcome, action}` row in `[[nulls]].decision_table` (#2677, P3)."""
+
+    outcome: str = ""
+    action: str = ""
+
+
+@dataclass(frozen=True)
+class NullSpec:
+    """One `[[nulls]]` entry (#2677, Principles P2-P5)."""
+
+    name: str = ""
+    role: str = ""
+    tests_quantity: str = ""
+    matches_estimand: bool = False
+    propagation_argument: str = ""
+    prior_on_h0: float | None = None
+    decision_table: tuple[DecisionRow, ...] = ()
+    power_run: str = ""
+    power_basis: str = ""
+    power_target: float | None = None
+
+
+ASSUMPTION_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "claim",
+        "source",
+        "status",
+        "probe",
+        "waiver",
+        "applies_to",
+    }
+)
+ASSUMPTION_STATUSES: frozenset[str] = frozenset({"verified", "unverified"})
+
+
+@dataclass(frozen=True)
+class AssumptionSpec:
+    """One sidecar `[[assumptions]]` entry (#2677, Principle P6)."""
+
+    id: str = ""
+    claim: str = ""
+    source: str = ""
+    status: str = ""
+    probe: str = ""
+    waiver: str = ""
+    applies_to: str = ""
+
+
+FORBIDDEN_SIDECAR_ONLY_TABLES: frozenset[str] = frozenset(
+    {
+        "estimand",
+        "nulls",
+        "assumptions",
+        "calibration_gate",
+        "result_schema_meta",
+    }
+)
 
 
 HOLDOUT_KINDS: tuple[str, ...] = (
@@ -979,6 +1186,35 @@ def parse_sidecar(path: Path) -> Sidecar:
             "not in project .bth.toml or non-sidecar artifact files"
         )
 
+    is_non_sidecar_file = (
+        "project" in data
+        or "claim" in data
+        or "attestation" in data
+        or (
+            "parity" in data
+            and not any(k in data for k in ("experiment", "benchmark", "validation", "debug"))
+        )
+        or is_parity_or_discrepancy_toml(path)
+        or path.name in {"claim.bth.toml", "parity.bth.toml"}
+        or path.name.endswith((".attestation.bth.toml", ".bth.lock.toml"))
+    )
+    if is_non_sidecar_file:
+        forbidden_present = sorted(
+            k
+            for k in FORBIDDEN_SIDECAR_ONLY_TABLES
+            if k in data
+            and not (
+                k == "assumptions"
+                and ("claim" in data or path.name == "claim.bth.toml" or path.name.endswith(".claim.toml"))
+                and "project" not in data
+            )
+        )
+        if forbidden_present:
+            raise SidecarError(
+                f"{path}: {', '.join(forbidden_present)} are only allowed in script sidecars, "
+                "not in project .bth.toml or non-sidecar artifact files"
+            )
+
     sidecar = None
     if "experiment" in data:
         kind = SidecarKind.EXPERIMENT
@@ -1090,13 +1326,9 @@ def parse_sidecar(path: Path) -> Sidecar:
                 if key not in {"outputs", "looking_for", "sanity", "planned_tests"}:
                     logger.warning(f"Unknown key in [observe]: {key!r}")
 
-        # Parse [calibrate] block (optional, calibrating class, spec §3.5)
+        # Parse [calibrate] block (optional, calibrating class, spec §3.5, idea-004)
         if "calibrate" in data:
-            cal = data.get("calibrate", {})
-            sidecar.calibrate = CalibrateBlock(quantity=str(cal.get("quantity", "")))
-            for key in cal:
-                if key != "quantity":
-                    logger.warning(f"Unknown key in [calibrate]: {key!r}")
+            sidecar.calibrate = _parse_calibrate(data["calibrate"], path)
 
         # Parse [differential] block (optional, debt #1071)
         if "differential" in data:
@@ -1117,12 +1349,19 @@ def parse_sidecar(path: Path) -> Sidecar:
         kind = SidecarKind.BENCHMARK
         section = data["benchmark"]
         outcomes = _parse_outcomes(data, path)
+        raw_rtc = section.get("regression_threshold_convention", "")
+        if raw_rtc is not None and not isinstance(raw_rtc, str):
+            raise SidecarError(
+                f"{path}: [benchmark].regression_threshold_convention must be a string, "
+                f"got {type(raw_rtc).__name__}"
+            )
         sidecar = Sidecar(
             kind=kind,
             baseline_ref=section.get("baseline_ref", ""),
             metric=section.get("metric", ""),
             regression_threshold=section.get("regression_threshold", 0.0),
             regression_threshold_basis=section.get("regression_threshold_basis", ""),
+            regression_threshold_convention=(raw_rtc or "").strip(),
             target=section.get("target", ""),
             outcomes=outcomes,
             result_schema=data.get("result_schema", {}),
@@ -1352,6 +1591,16 @@ def parse_sidecar(path: Path) -> Sidecar:
     # Parse [[premises]] or [premises.<id>] (optional, all sidecar kinds, #3711)
     if "premises" in data:
         sidecar.premises = _parse_premises(data["premises"], path)
+
+    # Parse [calibration_gate], [estimand], [[nulls]], [[assumptions]] (spec 261130)
+    if "calibration_gate" in data:
+        sidecar.calibration_gate = _parse_calibration_gate(data["calibration_gate"], path)
+    if "estimand" in data:
+        sidecar.estimand = _parse_estimand(data["estimand"], path)
+    if "nulls" in data:
+        sidecar.nulls = _parse_nulls(data["nulls"], path)
+    if "assumptions" in data:
+        sidecar.assumptions = _parse_assumptions(data["assumptions"], path)
 
     sidecar.source_sha256 = hashlib.sha256(sidecar_bytes).hexdigest()
     return sidecar
@@ -2600,8 +2849,23 @@ def _parse_premises(raw: object, path: Path) -> tuple[PremiseSpec, ...]:
 
 def _parse_outcomes(data: dict, path: Path | None = None) -> dict[str, OutcomeSpec]:
     outcomes_data = data.get("outcomes", {})
-    return {
-        label: OutcomeSpec(
+    parsed: dict[str, OutcomeSpec] = {}
+    for label, spec in outcomes_data.items():
+        if not isinstance(spec, dict):
+            raise SidecarError(f"{path}: [outcomes.{label}] must be a table")
+        raw_tc = spec.get("threshold_convention", "")
+        if raw_tc is not None and not isinstance(raw_tc, str):
+            raise SidecarError(
+                f"{path}: [outcomes.{label}].threshold_convention must be a string, "
+                f"got {type(raw_tc).__name__}"
+            )
+        raw_tcv = spec.get("threshold_convention_version", "")
+        if raw_tcv is not None and not isinstance(raw_tcv, str):
+            raise SidecarError(
+                f"{path}: [outcomes.{label}].threshold_convention_version must be a string, "
+                f"got {type(raw_tcv).__name__}"
+            )
+        parsed[label] = OutcomeSpec(
             condition=spec.get("condition", ""),
             decision=spec.get("decision", ""),
             reasoning=spec.get("reasoning", ""),
@@ -2612,9 +2876,349 @@ def _parse_outcomes(data: dict, path: Path | None = None) -> dict[str, OutcomeSp
             premises=_parse_premise_id_tuple(
                 spec.get("premises"), f"outcomes.{label}.premises", path
             ),
+            threshold_convention=(raw_tc or "").strip(),
+            threshold_convention_version=(raw_tcv or "").strip(),
         )
-        for label, spec in outcomes_data.items()
-    }
+    return parsed
+
+
+def _opt_strict_str(raw: dict, key: str, path: Path, section: str) -> str:
+    if key not in raw or raw[key] is None:
+        return ""
+    val = raw[key]
+    if not isinstance(val, str):
+        raise SidecarError(
+            f"{path}: {section}.{key} must be a string, got {type(val).__name__}"
+        )
+    return val.strip()
+
+
+def _parse_strict_str_tuple(
+    raw: object,
+    where: str,
+    path: Path,
+    *,
+    allow_single_str: bool = False,
+) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if allow_single_str and isinstance(raw, str):
+        s = raw.strip()
+        return (s,) if s else ()
+    if not isinstance(raw, list):
+        raise SidecarError(
+            f"{path}: {where} must be a list of strings, got {type(raw).__name__}"
+        )
+    out: list[str] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, str) or not item.strip():
+            raise SidecarError(
+                f"{path}: {where}[{idx}] must be a non-empty string, got {item!r}"
+            )
+        out.append(item.strip())
+    return tuple(out)
+
+
+def _parse_calibrate(raw: object, path: Path) -> CalibrateBlock:
+    if not isinstance(raw, dict):
+        raise SidecarError(f"{path}: [calibrate] must be a table")
+    for key in raw:
+        if key not in CALIBRATE_KEYS:
+            logger.warning(f"Unknown key in [calibrate]: {key!r}")
+    quantity = _opt_strict_str(raw, "quantity", path, "[calibrate]")
+    metric = _opt_strict_str(raw, "metric", path, "[calibrate]")
+    polarity = _opt_strict_str(raw, "polarity", path, "[calibrate]")
+    if polarity not in CALIBRATE_POLARITIES:
+        raise SidecarError(
+            f"{path}: [calibrate].polarity must be one of {sorted(CALIBRATE_POLARITIES - {''})}, "
+            f"got {polarity!r}"
+        )
+    baseline_floor_field = _opt_strict_str(raw, "baseline_floor_field", path, "[calibrate]")
+    positive_ceiling_field = _opt_strict_str(raw, "positive_ceiling_field", path, "[calibrate]")
+    saturation_onset_field = _opt_strict_str(raw, "saturation_onset_field", path, "[calibrate]")
+    snr_field = _opt_strict_str(raw, "snr_field", path, "[calibrate]")
+    sweep_points_field = _opt_strict_str(raw, "sweep_points_field", path, "[calibrate]")
+    dynamic_range_mode = _opt_strict_str(raw, "dynamic_range_mode", path, "[calibrate]")
+    if dynamic_range_mode not in DYNAMIC_RANGE_MODES:
+        raise SidecarError(
+            f"{path}: [calibrate].dynamic_range_mode must be one of "
+            f"{sorted(DYNAMIC_RANGE_MODES - {''})}, got {dynamic_range_mode!r}"
+        )
+    expires_after_days: float | None = None
+    if "expires_after_days" in raw and raw["expires_after_days"] is not None:
+        expires_after_days = _strict_float(
+            path, "[calibrate].expires_after_days", raw["expires_after_days"], gt=0.0
+        )
+    probe_kind = _opt_strict_str(raw, "probe_kind", path, "[calibrate]")
+    if probe_kind not in CALIBRATE_PROBE_KINDS:
+        raise SidecarError(
+            f"{path}: [calibrate].probe_kind must be one of "
+            f"{sorted(CALIBRATE_PROBE_KINDS - {''})}, got {probe_kind!r}"
+        )
+    guarded_paths = _parse_strict_str_tuple(
+        raw.get("guarded_paths"), "[calibrate].guarded_paths", path
+    )
+    for gp in guarded_paths:
+        if "\x00" in gp or "\\" in gp:
+            raise SidecarError(
+                f"{path}: [calibrate].guarded_paths entry {gp!r} must be a POSIX relative path"
+            )
+        _check_sidecar_relative_path(path, "[calibrate].guarded_paths", gp)
+    return CalibrateBlock(
+        quantity=quantity,
+        metric=metric,
+        polarity=polarity,
+        baseline_floor_field=baseline_floor_field,
+        positive_ceiling_field=positive_ceiling_field,
+        saturation_onset_field=saturation_onset_field,
+        snr_field=snr_field,
+        sweep_points_field=sweep_points_field,
+        dynamic_range_mode=dynamic_range_mode,
+        expires_after_days=expires_after_days,
+        probe_kind=probe_kind,
+        guarded_paths=guarded_paths,
+    )
+
+
+def _parse_calibration_gate(raw: object, path: Path) -> CalibrationGateSpec:
+    if not isinstance(raw, dict):
+        raise SidecarError(f"{path}: [calibration_gate] must be a table")
+    _reject_unknown_keys(raw, CALIBRATION_GATE_KEYS, path, "[calibration_gate]")
+    status = ""
+    if "status" in raw and raw["status"] is not None:
+        status = _opt_strict_str(raw, "status", path, "[calibration_gate]")
+        if status not in CALIBRATION_GATE_STATUSES:
+            raise SidecarError(
+                f"{path}: [calibration_gate].status must be one of "
+                f"{sorted(CALIBRATION_GATE_STATUSES)}, got {status!r}"
+            )
+    probe_run = _opt_strict_str(raw, "probe_run", path, "[calibration_gate]")
+    probe_runs = _parse_strict_str_tuple(
+        raw.get("probe_runs"), "[calibration_gate].probe_runs", path
+    )
+    metrics = _parse_strict_str_tuple(raw.get("metrics"), "[calibration_gate].metrics", path)
+    max_age_days = (
+        _strict_float(path, "[calibration_gate].max_age_days", raw["max_age_days"], gt=0.0)
+        if "max_age_days" in raw and raw["max_age_days"] is not None
+        else None
+    )
+    min_snr = (
+        _strict_float(path, "[calibration_gate].min_snr", raw["min_snr"], gt=0.0)
+        if "min_snr" in raw and raw["min_snr"] is not None
+        else None
+    )
+    min_dynamic_range_ratio = (
+        _strict_float(
+            path,
+            "[calibration_gate].min_dynamic_range_ratio",
+            raw["min_dynamic_range_ratio"],
+            gt=1.0,
+        )
+        if "min_dynamic_range_ratio" in raw and raw["min_dynamic_range_ratio"] is not None
+        else None
+    )
+    exempt_reason = _opt_strict_str(raw, "exempt_reason", path, "[calibration_gate]")
+    coverage_run = _opt_strict_str(raw, "coverage_run", path, "[calibration_gate]")
+    coverage_tolerance = (
+        _strict_float(
+            path,
+            "[calibration_gate].coverage_tolerance",
+            raw["coverage_tolerance"],
+            gt=0.0,
+            le=0.5,
+        )
+        if "coverage_tolerance" in raw and raw["coverage_tolerance"] is not None
+        else 0.05
+    )
+    return CalibrationGateSpec(
+        status=status,
+        probe_run=probe_run,
+        probe_runs=probe_runs,
+        metrics=metrics,
+        max_age_days=max_age_days,
+        min_snr=min_snr,
+        min_dynamic_range_ratio=min_dynamic_range_ratio,
+        exempt_reason=exempt_reason,
+        coverage_run=coverage_run,
+        coverage_tolerance=coverage_tolerance,
+    )
+
+
+def _parse_estimand(raw: object, path: Path) -> EstimandSpec:
+    if not isinstance(raw, dict):
+        raise SidecarError(f"{path}: [estimand] must be a table")
+    _reject_unknown_keys(raw, ESTIMAND_KEYS, path, "[estimand]")
+    quantity = _opt_strict_str(raw, "quantity", path, "[estimand]")
+    form = ""
+    if "form" in raw and raw["form"] is not None:
+        form = _opt_strict_str(raw, "form", path, "[estimand]")
+        if form not in ESTIMAND_FORMS:
+            raise SidecarError(
+                f"{path}: [estimand].form must be one of {sorted(ESTIMAND_FORMS)}, got {form!r}"
+            )
+    reported_with = _parse_strict_str_tuple(
+        raw.get("reported_with"), "[estimand].reported_with", path, allow_single_str=True
+    )
+    metric = _opt_strict_str(raw, "metric", path, "[estimand]")
+    unit_of_analysis = _opt_strict_str(raw, "unit_of_analysis", path, "[estimand]")
+    coverage_run = _opt_strict_str(raw, "coverage_run", path, "[estimand]")
+    coverage_tolerance = (
+        _strict_float(
+            path,
+            "[estimand].coverage_tolerance",
+            raw["coverage_tolerance"],
+            gt=0.0,
+            le=0.5,
+        )
+        if "coverage_tolerance" in raw and raw["coverage_tolerance"] is not None
+        else 0.05
+    )
+    coverage_waiver = _opt_strict_str(raw, "coverage_waiver", path, "[estimand]")
+    return EstimandSpec(
+        quantity=quantity,
+        form=form,
+        reported_with=reported_with,
+        metric=metric,
+        unit_of_analysis=unit_of_analysis,
+        coverage_run=coverage_run,
+        coverage_tolerance=coverage_tolerance,
+        coverage_waiver=coverage_waiver,
+    )
+
+
+def _parse_nulls(raw: object, path: Path) -> tuple[NullSpec, ...]:
+    if not isinstance(raw, list):
+        raise SidecarError(
+            f"{path}: nulls must be an array of tables ([[nulls]]), got {type(raw).__name__}"
+        )
+    if not raw:
+        raise SidecarError(f"{path}: [[nulls]] cannot be empty")
+    parsed: list[NullSpec] = []
+    seen_names: set[str] = set()
+    for idx, entry in enumerate(raw):
+        where = f"nulls[{idx}]"
+        if not isinstance(entry, dict):
+            raise SidecarError(f"{path}: {where} must be a table")
+        _reject_unknown_keys(entry, NULL_KEYS, path, where)
+        name = _opt_strict_str(entry, "name", path, where)
+        if name:
+            if not _NULL_NAME_RE.fullmatch(name):
+                raise SidecarError(
+                    f"{path}: {where}.name {name!r} must match {_NULL_NAME_RE.pattern}"
+                )
+            if name in seen_names:
+                raise SidecarError(f"{path}: duplicate null name {name!r}")
+            seen_names.add(name)
+        role = ""
+        if "role" in entry and entry["role"] is not None:
+            role = _opt_strict_str(entry, "role", path, where)
+            if role not in NULL_ROLES:
+                raise SidecarError(
+                    f"{path}: {where}.role must be one of {sorted(NULL_ROLES)}, got {role!r}"
+                )
+        tests_quantity = _opt_strict_str(entry, "tests_quantity", path, where)
+        matches_estimand = False
+        if "matches_estimand" in entry and entry["matches_estimand"] is not None:
+            raw_me = entry["matches_estimand"]
+            if not isinstance(raw_me, bool):
+                raise SidecarError(
+                    f"{path}: {where}.matches_estimand must be a boolean, got {type(raw_me).__name__}"
+                )
+            matches_estimand = raw_me
+        propagation_argument = _opt_strict_str(entry, "propagation_argument", path, where)
+        prior_on_h0 = (
+            _strict_float(path, f"{where}.prior_on_h0", entry["prior_on_h0"], ge=0.0, le=1.0)
+            if "prior_on_h0" in entry and entry["prior_on_h0"] is not None
+            else None
+        )
+        decision_rows: list[DecisionRow] = []
+        if "decision_table" in entry and entry["decision_table"] is not None:
+            raw_dt = entry["decision_table"]
+            if not isinstance(raw_dt, list):
+                raise SidecarError(
+                    f"{path}: {where}.decision_table must be a list of tables, "
+                    f"got {type(raw_dt).__name__}"
+                )
+            for j, row in enumerate(raw_dt):
+                row_where = f"{where}.decision_table[{j}]"
+                if not isinstance(row, dict):
+                    raise SidecarError(f"{path}: {row_where} must be a table")
+                _reject_unknown_keys(row, DECISION_ROW_KEYS, path, row_where)
+                decision_rows.append(
+                    DecisionRow(
+                        outcome=_opt_strict_str(row, "outcome", path, row_where),
+                        action=_opt_strict_str(row, "action", path, row_where),
+                    )
+                )
+        power_run = _opt_strict_str(entry, "power_run", path, where)
+        power_basis = _opt_strict_str(entry, "power_basis", path, where)
+        power_target = (
+            _strict_float(path, f"{where}.power_target", entry["power_target"], gt=0.0, le=1.0)
+            if "power_target" in entry and entry["power_target"] is not None
+            else None
+        )
+        parsed.append(
+            NullSpec(
+                name=name,
+                role=role,
+                tests_quantity=tests_quantity,
+                matches_estimand=matches_estimand,
+                propagation_argument=propagation_argument,
+                prior_on_h0=prior_on_h0,
+                decision_table=tuple(decision_rows),
+                power_run=power_run,
+                power_basis=power_basis,
+                power_target=power_target,
+            )
+        )
+    return tuple(parsed)
+
+
+def _parse_assumptions(raw: object, path: Path) -> tuple[AssumptionSpec, ...]:
+    if not isinstance(raw, list):
+        raise SidecarError(
+            f"{path}: assumptions must be an array of tables ([[assumptions]]), "
+            f"got {type(raw).__name__}"
+        )
+    if not raw:
+        raise SidecarError(f"{path}: [[assumptions]] cannot be empty")
+    parsed: list[AssumptionSpec] = []
+    seen_ids: set[str] = set()
+    for idx, entry in enumerate(raw):
+        where = f"assumptions[{idx}]"
+        if not isinstance(entry, dict):
+            raise SidecarError(f"{path}: {where} must be a table")
+        _reject_unknown_keys(entry, ASSUMPTION_KEYS, path, where)
+        aid = _opt_strict_str(entry, "id", path, where)
+        if aid:
+            if aid in seen_ids:
+                raise SidecarError(f"{path}: duplicate assumption id {aid!r}")
+            seen_ids.add(aid)
+        claim = _opt_strict_str(entry, "claim", path, where)
+        source = _opt_strict_str(entry, "source", path, where)
+        status = ""
+        if "status" in entry and entry["status"] is not None:
+            status = _opt_strict_str(entry, "status", path, where)
+            if status not in ASSUMPTION_STATUSES:
+                raise SidecarError(
+                    f"{path}: {where}.status must be one of {sorted(ASSUMPTION_STATUSES)}, "
+                    f"got {status!r}"
+                )
+        probe = _opt_strict_str(entry, "probe", path, where)
+        waiver = _opt_strict_str(entry, "waiver", path, where)
+        applies_to = _opt_strict_str(entry, "applies_to", path, where)
+        parsed.append(
+            AssumptionSpec(
+                id=aid,
+                claim=claim,
+                source=source,
+                status=status,
+                probe=probe,
+                waiver=waiver,
+                applies_to=applies_to,
+            )
+        )
+    return tuple(parsed)
 
 
 def _parse_assertion_table(

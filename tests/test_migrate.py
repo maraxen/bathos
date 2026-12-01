@@ -437,7 +437,7 @@ def test_migrate_v16_to_v17_exploratory_fields_null_backfill(tmp_path):
         values = tbl_after.column(field_name).to_pylist()
         assert all(v is None for v in values), f"{field_name}: expected all None, got {values}"
     assert set(tbl_after.column("schema_version").to_pylist()) == {CURRENT_SCHEMA_VERSION}
-    assert CURRENT_SCHEMA_VERSION == "21"
+    assert CURRENT_SCHEMA_VERSION == "22"
 
 
 def test_migrate_v17_to_v18_dependency_provenance_null_backfill(tmp_path):

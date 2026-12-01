@@ -2047,6 +2047,33 @@ def _conclude_campaign_impl(
                     "(exploration mode, no downgrade)"
                 )
 
+        from bathos.coverage_gate import check_campaign_measure_and_estimand_gates
+
+        me_audit = check_campaign_measure_and_estimand_gates(
+            db,
+            full_id,
+            claim=claim,
+            catalog_dir=catalog_dir,
+            workspace_root=workspace_root,
+        )
+        if not me_audit.ok:
+            me_details = "; ".join(me_audit.errors[:5])
+            if campaign_mode in ("confirmation", "sequential"):
+                if force_verdict:
+                    print(f"Measure/calibration/estimand gate bypassed — {me_details}")
+                    _record_claim_bypass()
+                else:
+                    print(
+                        "Measure/calibration/estimand gate: verdict downgraded to 'confounded' — "
+                        f"{me_details}"
+                    )
+                    outcome_label = "confounded"
+            elif campaign_mode == "exploration":
+                print(
+                    f"WARNING: Measure/calibration/estimand check unresolved — {me_details} "
+                    "(exploration mode, no downgrade)"
+                )
+
         # Run Union Gate (which may also downgrade if clauses are uncovered)
         from bathos.claim import format_clause_list
 
@@ -2166,6 +2193,43 @@ def _conclude_campaign_impl(
             elif campaign_mode == "exploration":
                 print(
                     f"WARNING: Scope premise sensitivity check unresolved — {prem_details} "
+                    "(exploration mode, no downgrade)"
+                )
+
+        from bathos.coverage_gate import check_campaign_measure_and_estimand_gates
+
+        me_audit = check_campaign_measure_and_estimand_gates(
+            db,
+            full_id,
+            claim=None,
+            catalog_dir=catalog_dir,
+            workspace_root=workspace_root,
+        )
+        if not me_audit.ok:
+            me_details = "; ".join(me_audit.errors[:5])
+            if campaign_mode in ("confirmation", "sequential"):
+                if force_verdict:
+                    print(f"Measure/calibration/estimand gate bypassed — {me_details}")
+
+                    def _no_claim_me_bypass_legacy_write() -> None:
+                        db.execute("UPDATE campaigns SET claim_mode='bypassed' WHERE id=?", [full_id])
+
+                    emit_or_legacy(
+                        kind="campaign.claim_bypassed",
+                        entity=[full_id],
+                        data={"claim_mode": "bypassed"},
+                        legacy_write=_no_claim_me_bypass_legacy_write,
+                        cwd=workspace_root,
+                    )
+                else:
+                    print(
+                        "Measure/calibration/estimand gate: verdict downgraded to 'confounded' — "
+                        f"{me_details}"
+                    )
+                    outcome_label = "confounded"
+            elif campaign_mode == "exploration":
+                print(
+                    f"WARNING: Measure/calibration/estimand check unresolved — {me_details} "
                     "(exploration mode, no downgrade)"
                 )
 
@@ -2728,10 +2792,17 @@ def review_campaign(
         except Exception:
             pass
 
+    from bathos.coverage_gate import check_campaign_measure_and_estimand_gates
     from bathos.premises import summarize_campaign_premises
 
     scope_premises = summarize_campaign_premises(
         member_run_ids, db=db, catalog_dir=catalog_dir, workspace_root=workspace_root
+    )
+    me_audit = check_campaign_measure_and_estimand_gates(
+        db,
+        campaign_id,
+        catalog_dir=catalog_dir,
+        workspace_root=workspace_root,
     )
 
     verdict_workspace_root = workspace_root or _default_workspace_root()
@@ -2804,6 +2875,9 @@ def review_campaign(
         "superseded_claims": superseded_claims,
         "is_superseded": bool(supersession_banners),
         "verdict_summary": verdict_summary,
+        "calibration_probes": me_audit.calibration_probes,
+        "assumption_waivers": me_audit.assumption_waivers,
+        "unverified_assumptions": me_audit.unverified_assumptions,
     }
 
 
@@ -2950,6 +3024,9 @@ def emit_campaign_report(
         scope_premises=scope_premises_model,
         supersession_banners=list(review_data.get("supersession_banners") or []),
         verdict_metadata=list(verdict_summary.get("verdicts") or []),
+        calibration_probes=review_data.get("calibration_probes") or None,
+        assumption_waivers=review_data.get("assumption_waivers") or None,
+        unverified_assumptions=review_data.get("unverified_assumptions") or None,
     )
 
     # Write the report to the sidecar path

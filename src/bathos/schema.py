@@ -10,7 +10,7 @@ from uuid import uuid4
 import pyarrow as pa
 import pyarrow.compute as pc
 
-CURRENT_SCHEMA_VERSION = "21"
+CURRENT_SCHEMA_VERSION = "22"
 UTC_TIMESTAMP_TYPE = pa.timestamp("us", tz="UTC")
 STRING_LIST_TYPE = pa.list_(pa.string())
 
@@ -334,6 +334,8 @@ COOL_SCHEMA = pa.schema(
         pa.field("input_digests", pa.string(), nullable=True),
         pa.field("prereg_status", pa.string(), nullable=True),
         pa.field("declaration_blob_sha256", pa.string(), nullable=True),
+        # v22 (#2677): catalog-backed coverage/power validation run marker.
+        pa.field("coverage_run_type", pa.string(), nullable=True),
     ]
 )
 
@@ -414,6 +416,8 @@ WARM_SCHEMA = pa.schema(
         pa.field("input_digests", pa.string(), nullable=True),
         pa.field("prereg_status", pa.string(), nullable=True),
         pa.field("declaration_blob_sha256", pa.string(), nullable=True),
+        # v22 (#2677): catalog-backed coverage/power validation run marker.
+        pa.field("coverage_run_type", pa.string(), nullable=True),
     ]
 )
 
@@ -516,6 +520,8 @@ class Run:
     prereg_status: str | None = None
     #: v21 (WP19). Declaration blob sha256 at launch; null until WP19 populates it.
     declaration_blob_sha256: str | None = None
+    #: v22 (#2677). 'coverage_validation' | 'power_validation' | None.
+    coverage_run_type: str | None = None
     #: Cross-host bundle import provenance (spec 261125, index-folded from import_receipts).
     imported_from_host: str | None = None
     imported_at: str | None = None
@@ -595,6 +601,7 @@ class Run:
                 "input_digests": [self.input_digests],
                 "prereg_status": [self.prereg_status],
                 "declaration_blob_sha256": [self.declaration_blob_sha256],
+                "coverage_run_type": [self.coverage_run_type],
                 "metadata": [self.metadata],
                 "output_metadata": [self.output_metadata],
             },
@@ -762,6 +769,9 @@ class Run:
             else None,
             declaration_blob_sha256=pydict.get("declaration_blob_sha256", [None])[i]
             if "declaration_blob_sha256" in pydict
+            else None,
+            coverage_run_type=pydict.get("coverage_run_type", [None])[i]
+            if "coverage_run_type" in pydict
             else None,
             metadata=(pydict.get("metadata", ["{}"])[i] or "{}") if "metadata" in pydict else "{}",
             output_metadata=(pydict.get("output_metadata", ["[]"])[i] or "[]")

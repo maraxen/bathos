@@ -235,6 +235,12 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     VERDICT_CONTROL_REQUIRED = "verdict_control_required"
     VERDICT_ADDENDUM_INVALID = "verdict_addendum_invalid"
 
+    # Measure provenance, calibration probes, & estimand/coverage gates (idea-004, #3096, #2677).
+    CALIBRATION_GATE_UNMET = "calibration_gate_unmet"
+    ESTIMAND_CONTRACT_INVALID = "estimand_contract_invalid"
+    COVERAGE_VALIDATION_UNMET = "coverage_validation_unmet"
+    MEASURE_PROVENANCE_MISMATCH = "measure_provenance_mismatch"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -402,6 +408,11 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.VERDICT_FAILURE_CLASS_INVALID: "Set failure_class to one of: objective_limited, support_or_constraint_limited, gradient_absent, landscape_limited, instrument_or_fitter, undetermined.",
     BathosErrorCode.VERDICT_CONTROL_REQUIRED: "Provide a non-empty, non-placeholder establishing_control reference for determined failure_class values, or set failure_class = 'undetermined' if not yet isolated.",
     BathosErrorCode.VERDICT_ADDENDUM_INVALID: "Fix the [addendum] fields: amends (non-empty target), reason (non-empty when retracting), and supersedes_claim (string or list of non-empty strings).",
+    # Measure provenance, calibration probes, & estimand/coverage gates (idea-004, #3096, #2677).
+    BathosErrorCode.CALIBRATION_GATE_UNMET: "Run an explicit calibration probe (stage_name='calibration' with [calibrate] floor/ceiling or >=2-rung sweep) and link its valid, non-expired run ID in [calibration_gate].probe_run (or clear calibration_uncertain after establishing dynamic range).",
+    BathosErrorCode.ESTIMAND_CONTRACT_INVALID: "Fix [estimand], [[nulls]], or [[assumptions]] in the sidecar: ensure [estimand].quantity/form/reported_with are valid, significance nulls have prior_on_h0 >= 0.05 and distinct decision_table outcomes/actions, and confirmatory assumptions are verified or explicitly waived.",
+    BathosErrorCode.COVERAGE_VALIDATION_UNMET: "Run a catalog-backed coverage or power validation script (coverage_run_type='coverage_validation' or 'power_validation', n_replicates >= 20, empirical within tolerance of nominal) and reference its run ID in [estimand].coverage_run / [[nulls]].power_run.",
+    BathosErrorCode.MEASURE_PROVENANCE_MISMATCH: "Align [outcomes.<label>].threshold_convention (or [benchmark].regression_threshold_convention) with [result_schema_meta.<col>].convention and declare defining_source, convention, measures, question_needs, and blind_spots.",
 }
 
 
@@ -697,6 +708,11 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "VerdictFailureClassInvalidError": BathosErrorCode.VERDICT_FAILURE_CLASS_INVALID,
     "VerdictControlRequiredError": BathosErrorCode.VERDICT_CONTROL_REQUIRED,
     "VerdictAddendumInvalidError": BathosErrorCode.VERDICT_ADDENDUM_INVALID,
+    # Measure provenance, calibration probes, & estimand/coverage gates (idea-004, #3096, #2677)
+    "CalibrationGateUnmetError": BathosErrorCode.CALIBRATION_GATE_UNMET,
+    "EstimandContractInvalidError": BathosErrorCode.ESTIMAND_CONTRACT_INVALID,
+    "CoverageValidationUnmetError": BathosErrorCode.COVERAGE_VALIDATION_UNMET,
+    "MeasureProvenanceMismatchError": BathosErrorCode.MEASURE_PROVENANCE_MISMATCH,
 }
 
 
@@ -1202,6 +1218,30 @@ class PremiseSensitivityUnrunError(BathosError):
     """Raised at confirmatory gates when an active scope premise lacks a valid sensitivity check."""
 
     code = BathosErrorCode.PREMISE_SENSITIVITY_UNRUN
+
+
+class CalibrationGateUnmetError(BathosError):
+    """Raised when a confirmatory or annotated run lacks a valid dynamic-range calibration probe."""
+
+    code = BathosErrorCode.CALIBRATION_GATE_UNMET
+
+
+class EstimandContractInvalidError(BathosError):
+    """Raised when [estimand], [[nulls]], or [[assumptions]] violates confirmatory rigor rules."""
+
+    code = BathosErrorCode.ESTIMAND_CONTRACT_INVALID
+
+
+class CoverageValidationUnmetError(BathosError):
+    """Raised when interval coverage or significance-null power validation is missing or failing."""
+
+    code = BathosErrorCode.COVERAGE_VALIDATION_UNMET
+
+
+class MeasureProvenanceMismatchError(BathosError):
+    """Raised when a borrowed threshold convention conflicts with or lacks measure provenance."""
+
+    code = BathosErrorCode.MEASURE_PROVENANCE_MISMATCH
 
 
 # ── Closure Register Domain Exceptions (#3350) ───────────────────────────────

@@ -144,6 +144,7 @@ CREATE TABLE IF NOT EXISTS runs (
     input_digests VARCHAR,
     prereg_status VARCHAR,
     declaration_blob_sha256 VARCHAR,
+    coverage_run_type VARCHAR,
     dependency_lock_sha256 VARCHAR,
     component_id VARCHAR,
     component_sidecar_sha256 VARCHAR,

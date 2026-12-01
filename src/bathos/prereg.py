@@ -883,23 +883,89 @@ def gate_check(
         snapshot_sidecar_file(bundle.path, catalog_dir, sha256=bundle.sha256)
     # The prior-run lookup only decides exploration/calibration stages (see resolve_epistemic_class).
     needs_lookup = sidecar.stage_name_raw in ("exploration", "calibration")
+    has_prior = needs_lookup and _stem_has_prior_runs(script_path, catalog_dir)
+    from bathos.calibration_probe import _legacy_is_calibration_or_provenance_annotated
+    from bathos.sidecar import SidecarKind, resolve_epistemic_class
+
+    epistemic_cls = (
+        resolve_epistemic_class(sidecar, stem_has_prior_runs=has_prior)
+        if sidecar.kind == SidecarKind.EXPERIMENT
+        else None
+    )
+    gate_ready = (
+        epistemic_cls == "confirmatory"
+        or sidecar.kind in (SidecarKind.BENCHMARK, SidecarKind.VALIDATION)
+        or (
+            epistemic_cls == "legacy"
+            and _legacy_is_calibration_or_provenance_annotated(sidecar)
+        )
+    )
+    try:
+        from bathos.workspace import resolve_workspace
+
+        ws_root = resolve_workspace(script_path.parent).fs_root
+    except Exception:
+        ws_root = script_path.parent
+
     validation = validate_sidecar(
         sidecar,
         sidecar_path=bundle.path,
-        stem_has_prior_runs=needs_lookup and _stem_has_prior_runs(script_path, catalog_dir),
+        stem_has_prior_runs=has_prior,
+        catalog_dir=catalog_dir,
         enforce_stat005=enforce_stat005,
+        workspace_root=ws_root,
+        gate_ready=gate_ready,
     )
     # Warnings (e.g. migration-window missing sources) are surfaced but never deny the gate.
     for w in validation.warnings:
         logger.warning(f"sidecar warning for {script_path.name}: {w}")
 
     if not validation.ok:
+        from bathos.errors import RESOLUTION_HINTS, BathosErrorCode
+
+        tax_label = ""
+        res_hint: str | None = None
+        for err in validation.errors:
+            ef = err.field or ""
+            em = err.message or ""
+            if (
+                "calibration_gate" in ef
+                or "calibration_uncertain" in ef
+                or "calibration_probe_run" in ef
+                or "calibration_" in em
+            ):
+                mapped = BathosErrorCode.CALIBRATION_GATE_UNMET
+            elif (
+                "coverage" in ef
+                or "power" in ef
+                or "coverage" in em.lower()
+                or "power" in em.lower()
+            ):
+                mapped = BathosErrorCode.COVERAGE_VALIDATION_UNMET
+            elif (
+                "threshold_convention" in ef
+                or "threshold_convention" in em
+                or ef.startswith("result_schema_meta")
+            ):
+                mapped = BathosErrorCode.MEASURE_PROVENANCE_MISMATCH
+            elif ef.startswith(("estimand", "nulls", "assumptions")):
+                mapped = BathosErrorCode.ESTIMAND_CONTRACT_INVALID
+            else:
+                mapped = None
+            if mapped is not None:
+                tax_label = mapped.value
+                res_hint = RESOLUTION_HINTS[mapped]
+                break
+
         payload = _gate_failure_payload(
             error_code=GateErrorCode.SIDECAR_INVALID,
             phase="pre_execution",
             errors=[f"[{e.field}] {e.message}" for e in validation.errors],
             agent_mode=mode,
+            taxonomy_label=tax_label,
         )
+        if res_hint is not None:
+            payload.resolution_hint = res_hint
         event(
             "prereg.gate_deny",
             script_path=str(script_path),

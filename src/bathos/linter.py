@@ -319,7 +319,9 @@ def _is_naming_exempt(
     return False
 
 
-def lint_project(project_root: Path, *, strict: bool = False) -> list[LintIssue]:
+def lint_project(
+    project_root: Path, *, strict: bool = False, strict_measures: bool = False
+) -> list[LintIssue]:
     scripts_dir = project_root / "scripts"
     effective_rules, global_exempt, dir_exempt, exempt_dirs, config_issues = (
         _resolve_naming_config(project_root)
@@ -437,6 +439,12 @@ def lint_project(project_root: Path, *, strict: bool = False) -> list[LintIssue]
 
     # Scope premises & decision provenance (#3711)
     issues.extend(check_scope_premises(project_root))
+
+    # Measure provenance & threshold-convention alignment (#3096, PREREG-010)
+    issues.extend(check_measure_provenance(project_root, strict_measures=strict_measures))
+
+    # Estimand, null-role, coverage/power, & assumption discipline (#2677, PREREG-011, STAT-009)
+    issues.extend(check_estimand_nulls_assumptions(project_root))
 
     # AC-06 (#2199): wire check_single_cell_gate into lint_project when a project catalog exists
     issues.extend(_lint_single_cell_campaigns(project_root))
@@ -1950,13 +1958,12 @@ def check_calibration_sources(
     - WARNING (`underpowered_vs_sesoi`): if a sidecar declares both a `sesoi:<value>:<why>`
       source and a calibration run whose MDE/noise_floor exceeds the SESOI value (C21).
     """
+    from bathos.calibration_probe import evaluate_calibration_gate
     from bathos.observations import get_observation
     from bathos.sidecar import SidecarKind, parse_sidecar, parse_source, resolve_sidecar_for_run
     from bathos.validate import check_calibration_source_ref
 
     cd = catalog_dir or _resolve_project_catalog_dir(project_root)
-    if cd is None:
-        return []
 
     issues: list[LintIssue] = []
     for sidecar_path in iter_project_sidecars(project_root):
@@ -1964,7 +1971,35 @@ def check_calibration_sources(
             sidecar = parse_sidecar(sidecar_path)
         except Exception:
             continue
-        if sidecar.kind != SidecarKind.EXPERIMENT:
+
+        cg_errors, cg_warnings = evaluate_calibration_gate(
+            sidecar,
+            catalog_dir=cd,
+            workspace_root=project_root,
+            gate_ready=False,
+        )
+        for cg_field, cg_msg in cg_errors:
+            issues.append(
+                LintIssue(
+                    path=sidecar_path,
+                    directory=sidecar_path.parent.name,
+                    issue="calibration_gate_unmet",
+                    severity=IssueSeverity.ERROR,
+                    detail=f"{cg_field}: {cg_msg}",
+                )
+            )
+        for cg_warn in cg_warnings:
+            issues.append(
+                LintIssue(
+                    path=sidecar_path,
+                    directory=sidecar_path.parent.name,
+                    issue="calibration_uncertain",
+                    severity=IssueSeverity.WARNING,
+                    detail=cg_warn,
+                )
+            )
+
+        if cd is None or sidecar.kind != SidecarKind.EXPERIMENT:
             continue
 
         obs_run_id = ""
@@ -3274,6 +3309,254 @@ def check_scope_premises(project_root: Path) -> list[LintIssue]:
                     issue=f["kind"],
                     severity=IssueSeverity.WARNING,
                     detail=f["message"],
+                )
+            )
+
+    return issues
+
+
+def check_measure_provenance(
+    project_root: Path,
+    *,
+    strict_measures: bool = False,
+) -> list[LintIssue]:
+    """Lint sidecars and config files for `[result_schema_meta]` provenance & `PREREG-010` (#3096)."""
+    import tomllib
+
+    from bathos.sidecar import SidecarError, parse_sidecar
+    from bathos.stoichiometry import NON_SIDECAR_ARTIFACT_TABLES, SIDECAR_KIND_TABLES
+    from bathos.validate import validate_measure_provenance_alignment, validate_result_schema_meta
+    from bathos.walk import iter_project_files
+
+    issues: list[LintIssue] = []
+    seen: set[Path] = set()
+    candidates: list[Path] = []
+    for p in iter_project_sidecars(project_root):
+        rp = p.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            candidates.append(p)
+    for p in iter_project_files(project_root, ".bth.toml", event_name="lint.boundary_pruned"):
+        rp = p.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            candidates.append(p)
+
+    for toml_path in candidates:
+        try:
+            data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        top_keys = set(data)
+        has_kind = bool(top_keys & set(SIDECAR_KIND_TABLES))
+        is_artifact = bool(top_keys & NON_SIDECAR_ARTIFACT_TABLES) and not has_kind
+        is_project_cfg = toml_path.name == ".bth.toml" and "project" in data and not has_kind
+        if is_project_cfg or is_artifact:
+            if "result_schema_meta" in data:
+                issues.append(
+                    LintIssue(
+                        path=toml_path,
+                        directory=toml_path.parent.name,
+                        issue="measure_provenance",
+                        severity=IssueSeverity.ERROR,
+                        detail=(
+                            f"{toml_path.name} cannot declare [result_schema_meta]; "
+                            "declare measure provenance only in script sidecars"
+                        ),
+                    )
+                )
+            continue
+
+        if not has_kind:
+            continue
+
+        try:
+            sidecar = parse_sidecar(toml_path)
+        except SidecarError:
+            continue
+
+        rsm_errs, rsm_warns = validate_result_schema_meta(sidecar, toml_path)
+        for err in rsm_errs:
+            issues.append(
+                LintIssue(
+                    path=toml_path,
+                    directory=toml_path.parent.name,
+                    issue="measure_provenance",
+                    severity=IssueSeverity.ERROR,
+                    detail=f"{err.field}: {err.message}",
+                )
+            )
+        for w in rsm_warns:
+            issues.append(
+                LintIssue(
+                    path=toml_path,
+                    directory=toml_path.parent.name,
+                    issue="measure_provenance",
+                    severity=IssueSeverity.WARNING,
+                    detail=w,
+                )
+            )
+
+        mp_errs, mp_warns = validate_measure_provenance_alignment(
+            sidecar,
+            toml_path,
+            gate_ready=False,
+            strict_measures=strict_measures,
+        )
+        for err in mp_errs:
+            issues.append(
+                LintIssue(
+                    path=toml_path,
+                    directory=toml_path.parent.name,
+                    issue="measure_provenance",
+                    severity=IssueSeverity.ERROR,
+                    detail=f"{err.field}: {err.message}",
+                )
+            )
+        for w in mp_warns:
+            issues.append(
+                LintIssue(
+                    path=toml_path,
+                    directory=toml_path.parent.name,
+                    issue="measure_provenance",
+                    severity=IssueSeverity.WARNING,
+                    detail=w,
+                )
+            )
+
+    return issues
+
+
+def check_estimand_nulls_assumptions(
+    project_root: Path,
+    catalog_dir: Path | None = None,
+) -> list[LintIssue]:
+    """Lint sidecars & configs for `[estimand]`, `[[nulls]]`, `[[assumptions]]`, `[calibration_gate]` (#2677)."""
+    import tomllib
+
+    from bathos.sidecar import SidecarError, parse_sidecar
+    from bathos.stoichiometry import NON_SIDECAR_ARTIFACT_TABLES, SIDECAR_KIND_TABLES
+    from bathos.validate import validate_assumptions_block, validate_estimand_and_nulls
+    from bathos.walk import iter_project_files
+
+    cat_dir = catalog_dir or _resolve_project_catalog_dir(project_root)
+    issues: list[LintIssue] = []
+    seen: set[Path] = set()
+    candidates: list[Path] = []
+    for p in iter_project_sidecars(project_root):
+        rp = p.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            candidates.append(p)
+    for p in iter_project_files(project_root, ".bth.toml", event_name="lint.boundary_pruned"):
+        rp = p.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            candidates.append(p)
+
+    for toml_path in candidates:
+        try:
+            data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        top_keys = set(data)
+        has_kind = bool(top_keys & set(SIDECAR_KIND_TABLES))
+        is_artifact = bool(top_keys & NON_SIDECAR_ARTIFACT_TABLES) and not has_kind
+        is_project_cfg = toml_path.name == ".bth.toml" and "project" in data and not has_kind
+        if is_project_cfg or is_artifact:
+            bad = [
+                t
+                for t in ("estimand", "nulls", "assumptions", "calibration_gate")
+                if t in data
+                and not (
+                    t == "assumptions"
+                    and not is_project_cfg
+                    and ("claim" in data or toml_path.name == "claim.bth.toml")
+                )
+            ]
+            if bad:
+                issues.append(
+                    LintIssue(
+                        path=toml_path,
+                        directory=toml_path.parent.name,
+                        issue="estimand_contract",
+                        severity=IssueSeverity.ERROR,
+                        detail=(
+                            f"{toml_path.name} cannot declare {', '.join(bad)}; "
+                            "declare them only in script sidecars"
+                        ),
+                    )
+                )
+            continue
+
+        if not has_kind:
+            continue
+
+        try:
+            sidecar = parse_sidecar(toml_path)
+        except SidecarError as exc:
+            if any(k in data for k in ("estimand", "nulls", "assumptions", "calibration_gate")):
+                issues.append(
+                    LintIssue(
+                        path=toml_path,
+                        directory=toml_path.parent.name,
+                        issue="estimand_contract",
+                        severity=IssueSeverity.ERROR,
+                        detail=str(exc),
+                    )
+                )
+            continue
+
+        en_errs, en_warns = validate_estimand_and_nulls(
+            sidecar,
+            gate_ready=False,
+            catalog_dir=cat_dir,
+            workspace_root=project_root,
+        )
+        for err in en_errs:
+            issues.append(
+                LintIssue(
+                    path=toml_path,
+                    directory=toml_path.parent.name,
+                    issue="estimand_contract",
+                    severity=IssueSeverity.ERROR,
+                    detail=f"{err.field}: {err.message}",
+                )
+            )
+        for w in en_warns:
+            issues.append(
+                LintIssue(
+                    path=toml_path,
+                    directory=toml_path.parent.name,
+                    issue="estimand_contract",
+                    severity=IssueSeverity.WARNING,
+                    detail=w,
+                )
+            )
+
+        a_errs, a_warns = validate_assumptions_block(
+            sidecar,
+            gate_ready=False,
+            catalog_dir=cat_dir,
+        )
+        for err in a_errs:
+            issues.append(
+                LintIssue(
+                    path=toml_path,
+                    directory=toml_path.parent.name,
+                    issue="unverified_assumption",
+                    severity=IssueSeverity.ERROR,
+                    detail=f"{err.field}: {err.message}",
+                )
+            )
+        for w in a_warns:
+            issues.append(
+                LintIssue(
+                    path=toml_path,
+                    directory=toml_path.parent.name,
+                    issue="unverified_assumption",
+                    severity=IssueSeverity.WARNING,
+                    detail=w,
                 )
             )
 
