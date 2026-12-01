@@ -1097,6 +1097,8 @@ def record_avenue(
     reopen_reason: str = "",
     declared_by: str | None = None,
     check_links: bool = False,
+    ack_unresolved: str = "",
+    strict_direction: bool | None = None,
     workspace_root: Path | str | None = None,
     catalog_dir: Path | str | None = None,
 ) -> AvenueRecord:
@@ -1210,6 +1212,21 @@ def record_avenue(
             if link_errs:
                 raise AvenueValidationError("; ".join(link_errs), avenue_id=aid, errors=link_errs)
 
+        if rec.status in ("CLOSED-MECHANISM", "CLOSED-SCOPED") and (
+            (ws_root / "scripts").is_dir()
+            or (catalog_dir is not None and _has_readable_catalog(cd))
+        ):
+            from bathos.direction import check_avenue_closure_readiness
+
+            check_avenue_closure_readiness(
+                ws_root,
+                cd if _has_readable_catalog(cd) else None,
+                aid,
+                rec.status,
+                ack_unresolved=ack_unresolved,
+                strict=strict_direction,
+            )
+
         _write_closures_atomic(closures_path, updated)
 
     _apply_read_time_validity([rec], ws_root, cd)
@@ -1246,6 +1263,8 @@ def update_avenue(
     reopen_reason: str = "",
     declared_by: str | None = None,
     check_links: bool = False,
+    ack_unresolved: str = "",
+    strict_direction: bool | None = None,
     workspace_root: Path | str | None = None,
     catalog_dir: Path | str | None = None,
 ) -> AvenueRecord:
@@ -1411,6 +1430,25 @@ def update_avenue(
             )
             if link_errs:
                 raise AvenueValidationError("; ".join(link_errs), avenue_id=aid, errors=link_errs)
+
+        if (
+            status is not None
+            and updated_rec.status in ("CLOSED-MECHANISM", "CLOSED-SCOPED")
+            and (
+                (ws_root / "scripts").is_dir()
+                or (catalog_dir is not None and _has_readable_catalog(cd))
+            )
+        ):
+            from bathos.direction import check_avenue_closure_readiness
+
+            check_avenue_closure_readiness(
+                ws_root,
+                cd if _has_readable_catalog(cd) else None,
+                aid,
+                updated_rec.status,
+                ack_unresolved=ack_unresolved,
+                strict=strict_direction,
+            )
 
         _write_closures_atomic(closures_path, new_records)
 

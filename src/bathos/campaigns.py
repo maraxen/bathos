@@ -447,15 +447,81 @@ def create_campaign(
     catalog_dir: Path | None = None,
     *,
     cwd: Path | None = None,
+    avenue_id: str = "",
+    target_metric: str = "",
+    metric_role: str = "",
+    end_metric: str = "",
+    headroom_run_id: str = "",
+    headroom_waiver: str = "",
+    headroom_waiver_owner: str = "",
+    scope_n: int | str | None = None,
+    scope_model: str = "",
+    scope_regime: str = "",
+    scope_change: str = "",
+    is_headroom_campaign: bool = False,
+    workspace_root: Path | str | None = None,
 ) -> Campaign:
     """AC-25: behind the runlog flag, emits `campaign.created` instead of the
     warm INSERT + cool-JSON write; flag off performs only the legacy writes,
     unchanged. `cwd` resolves the runlog project/root when the flag is on
     (defaults to `Path.cwd()` via `resolve_log_root`)."""
+    from bathos.direction import (
+        AVENUE_ID_RE,
+        DirectionCampaignRecord,
+        check_avenue_circling_before_create,
+        check_headroom_before_screen,
+        save_direction_record,
+    )
     from bathos.runlog.emit import current_mode, emit_or_legacy, unit_of_work
 
     if mode not in CAMPAIGN_MODES:
         raise CampaignError(f"mode must be {_modes_phrase()}, got {mode!r}")
+
+    clean_avenue = (avenue_id or "").strip()
+    if clean_avenue and not AVENUE_ID_RE.fullmatch(clean_avenue):
+        raise CampaignError(
+            f"avenue_id {clean_avenue!r} must match {AVENUE_ID_RE.pattern}"
+        )
+    clean_role = (metric_role or "").strip()
+    if clean_role not in ("", "intermediate", "end"):
+        raise CampaignError(
+            f"metric_role must be '', 'intermediate', or 'end', got {metric_role!r}"
+        )
+
+    ws_root = (
+        Path(workspace_root).expanduser().resolve()
+        if workspace_root is not None and str(workspace_root).strip()
+        else (Path(cwd).resolve() if cwd is not None else None)
+    )
+
+    headroom_res = check_headroom_before_screen(
+        project_slug=project_slug,
+        target_metric=target_metric,
+        metric_role=clean_role,
+        end_metric=end_metric,
+        headroom_run_id=headroom_run_id,
+        headroom_waiver=headroom_waiver,
+        headroom_waiver_owner=headroom_waiver_owner,
+        catalog_dir=catalog_dir,
+        workspace_root=ws_root,
+        db=db,
+    )
+    for w in headroom_res.get("warnings", []):
+        print(f"WARNING: {w}")
+
+    check_avenue_circling_before_create(
+        avenue_id=clean_avenue,
+        mode=mode,
+        target_metric=target_metric,
+        scope_n=scope_n,
+        scope_model=scope_model,
+        scope_regime=scope_regime,
+        scope_change=scope_change,
+        project_root=ws_root,
+        catalog_dir=catalog_dir,
+        db=db,
+    )
+
     if parent_campaign_id:
         resolved_parent = _resolve_existing_campaign_id(
             _known_campaign_ids(db, catalog_dir), parent_campaign_id
@@ -506,6 +572,48 @@ def create_campaign(
         )
         if current_mode():
             event("campaign.create", campaign_id=campaign_id, campaign_name=name)
+
+    has_dir_fields = any(
+        [
+            clean_avenue,
+            (target_metric or "").strip(),
+            clean_role,
+            (end_metric or "").strip(),
+            (headroom_run_id or "").strip(),
+            (headroom_waiver or "").strip(),
+            (headroom_waiver_owner or "").strip(),
+            scope_n is not None and str(scope_n).strip() != "",
+            (scope_model or "").strip(),
+            (scope_regime or "").strip(),
+            (scope_change or "").strip(),
+            is_headroom_campaign,
+        ]
+    )
+    if has_dir_fields and catalog_dir is not None:
+        scope_dict: dict[str, Any] = {}
+        if scope_n is not None and str(scope_n).strip() != "":
+            scope_dict["n"] = scope_n
+        if (scope_model or "").strip():
+            scope_dict["model"] = scope_model.strip()
+        if (scope_regime or "").strip():
+            scope_dict["regime"] = scope_regime.strip()
+        dir_rec = DirectionCampaignRecord(
+            campaign_id=campaign_id,
+            project_slug=project_slug,
+            avenue_id=clean_avenue,
+            target_metric=(target_metric or "").strip(),
+            metric_role=clean_role,
+            end_metric=(end_metric or "").strip(),
+            headroom_run_id=(headroom_run_id or "").strip(),
+            headroom_waiver=(headroom_waiver or "").strip(),
+            headroom_waiver_owner=(headroom_waiver_owner or "").strip(),
+            scope=scope_dict,
+            scope_change=(scope_change or "").strip(),
+            is_headroom_campaign=is_headroom_campaign,
+            created_at=started_at,
+            updated_at=started_at,
+        )
+        save_direction_record(dir_rec, catalog_dir)
     return campaign
 
 
@@ -1514,6 +1622,8 @@ def conclude_campaign(
     ack_suspect: str = "",
     ack_unverifiable: str = "",
     allow_mixed_estimand: str = "",
+    ack_unresolved_arms: str = "",
+    strict_direction: bool | None = None,
 ) -> None:
     """Mark campaign as concluded. Thin wrapper: fixes the runlog mode for this
     unit of work (AC-25), then delegates to `_conclude_campaign_impl` for the
@@ -1534,6 +1644,8 @@ def conclude_campaign(
             ack_suspect=ack_suspect,
             ack_unverifiable=ack_unverifiable,
             allow_mixed_estimand=allow_mixed_estimand,
+            ack_unresolved_arms=ack_unresolved_arms,
+            strict_direction=strict_direction,
         )
 
 
@@ -1550,6 +1662,8 @@ def _conclude_campaign_impl(
     ack_suspect: str = "",
     ack_unverifiable: str = "",
     allow_mixed_estimand: str = "",
+    ack_unresolved_arms: str = "",
+    strict_direction: bool | None = None,
 ) -> None:
     """Mark campaign as concluded.
 
@@ -1758,6 +1872,103 @@ def _conclude_campaign_impl(
                     run_ids=member_ids,
                     surface="campaign_conclude",
                     reason=allow_mixed_estimand.strip(),
+                )
+
+    # ── DIRECTION GATE ON NEGATIVE CONCLUSION (#3353) ──────────────────────
+    if is_negative_outcome(outcome_label, negative_outcome_pattern):
+        import contextlib
+
+        from bathos.config import load_direction_config
+        from bathos.direction import (
+            _format_unresolved_warnings,
+            is_placeholder_ack,
+            scan_unrun_arms_and_stale_campaigns,
+        )
+        from bathos.errors import DirectionUnresolvedWorkError
+
+        dir_ws_root = (
+            Path(workspace_root).expanduser().resolve()
+            if workspace_root is not None
+            else resolve_workspace(Path.cwd()).fs_root
+        )
+        eff_dir_mode = campaign_mode
+        if eff_dir_mode is None and catalog_dir is not None:
+            cool_c = next((c for c in read_cool_campaigns(catalog_dir) if c.id == full_id), None)
+            if cool_c is not None:
+                eff_dir_mode = cool_c.mode
+
+        scan = scan_unrun_arms_and_stale_campaigns(
+            workspace_root,
+            catalog_dir,
+            campaign_id=full_id,
+            db=db,
+        )
+        unrun_arms = scan["avenue_scoped"]["unrun_arms"]
+        stale_siblings = scan["avenue_scoped"]["stale_open_campaigns"]
+        if unrun_arms or stale_siblings:
+            dir_warnings = _format_unresolved_warnings(unrun_arms, stale_siblings)
+            for dw in dir_warnings:
+                print(f"WARNING: Direction check ({full_id[:8]}): {dw}")
+            event(
+                "direction.negative_gate_triggered",
+                campaign_id=full_id,
+                outcome_label=outcome_label,
+                unrun_count=len(unrun_arms),
+                stale_count=len(stale_siblings),
+            )
+            d_cfg = load_direction_config(dir_ws_root)
+            is_strict_dir = (
+                (eff_dir_mode in ("confirmation", "sequential") or d_cfg.strict_negative_conclude)
+                if strict_direction is None
+                else strict_direction
+            )
+            ack_clean = (ack_unresolved_arms or "").strip()
+            if ack_clean:
+                if is_placeholder_ack(ack_clean):
+                    raise DirectionUnresolvedWorkError(
+                        f"Placeholder --ack-unresolved-arms rationale {ack_clean!r} rejected while concluding "
+                        f"campaign {full_id[:8]} negative ({outcome_label!r}): {'; '.join(dir_warnings)}",
+                        unrun_arms=unrun_arms,
+                        stale_open_campaigns=stale_siblings,
+                        avenue_id=scan.get("avenue_id", ""),
+                    )
+                event(
+                    "direction.unresolved_acknowledged",
+                    campaign_id=full_id,
+                    rationale=ack_clean,
+                    unrun_count=len(unrun_arms),
+                    stale_count=len(stale_siblings),
+                )
+                with contextlib.suppress(Exception):
+                    from bathos.index import record_acknowledgment as _rec_dir_ack
+
+                    _rec_dir_ack(
+                        catalog_dir,
+                        kind="direction.unresolved_acknowledged",
+                        entity_type="campaign",
+                        entity_id=full_id,
+                        run_ids=member_ids,
+                        surface="campaign_conclude",
+                        reason=ack_clean,
+                    )
+            elif force_verdict:
+                event(
+                    "direction.unresolved_acknowledged",
+                    campaign_id=full_id,
+                    rationale="force_verdict=True",
+                    unrun_count=len(unrun_arms),
+                    stale_count=len(stale_siblings),
+                )
+                print(
+                    f"WARNING: Direction unresolved work bypassed via force_verdict on campaign {full_id[:8]}"
+                )
+            elif is_strict_dir:
+                raise DirectionUnresolvedWorkError(
+                    f"Cannot conclude campaign {full_id[:8]} as negative ({outcome_label!r}) while unresolved "
+                    f"work remains: {'; '.join(dir_warnings)}. Run or archive them, or pass --ack-unresolved-arms '<rationale>'.",
+                    unrun_arms=unrun_arms,
+                    stale_open_campaigns=stale_siblings,
+                    avenue_id=scan.get("avenue_id", ""),
                 )
 
     # AC-08: Union Gate short-circuits if claim_path IS NULL (opt-in adoption ladder)
@@ -2478,17 +2689,25 @@ def get_campaign(db, campaign_id: str, catalog_dir: Path | None = None) -> Campa
                 "SELECT id, project_slug, name, mode, question, hypothesis, status, started_at, concluded_at, conclusion, outcome_label, parent_campaign_id, stopping_threshold, negative_check, claim_path, claim_sha256, claim_mode FROM campaigns WHERE id = ?",
                 [full_id],
             ).fetchall()
+        except duckdb.CatalogException:
+            # Fresh catalog DB before any campaign has been created/ingested has no `campaigns` table yet.
+            rows = []
         except duckdb.Error:
             try:
                 rows = db.execute(
                     "SELECT id, project_slug, name, mode, question, hypothesis, status, started_at, concluded_at, conclusion, outcome_label, parent_campaign_id, stopping_threshold, negative_check FROM campaigns WHERE id = ?",
                     [full_id],
                 ).fetchall()
+            except duckdb.CatalogException:
+                rows = []
             except duckdb.Error:
-                rows = db.execute(
-                    "SELECT id, project_slug, name, mode, question, hypothesis, status, started_at, concluded_at, conclusion, outcome_label, parent_campaign_id, stopping_threshold FROM campaigns WHERE id = ?",
-                    [full_id],
-                ).fetchall()
+                try:
+                    rows = db.execute(
+                        "SELECT id, project_slug, name, mode, question, hypothesis, status, started_at, concluded_at, conclusion, outcome_label, parent_campaign_id, stopping_threshold FROM campaigns WHERE id = ?",
+                        [full_id],
+                    ).fetchall()
+                except duckdb.CatalogException:
+                    rows = []
                 if rows:
                     r = rows[0]
                     warm = Campaign(
@@ -2571,11 +2790,17 @@ def list_campaigns(
             params.append(project_slug)
         try:
             rows = db.execute(query, params).fetchall()
+        except duckdb.CatalogException:
+            # Fresh catalog DB before any campaign has been created/ingested has no `campaigns` table yet.
+            rows = []
         except duckdb.Error:
             query = "SELECT id, project_slug, name, mode, question, hypothesis, status, started_at, concluded_at, conclusion, outcome_label, parent_campaign_id, stopping_threshold, negative_check FROM campaigns WHERE 1=1"
             if project_slug:
                 query += " AND project_slug = ?"
-            rows = db.execute(query, params).fetchall()
+            try:
+                rows = db.execute(query, params).fetchall()
+            except duckdb.CatalogException:
+                rows = []
         for r in rows:
             extra = r[14:] if len(r) > 14 else (None, None, None)
             by_id[r[0]] = Campaign(
@@ -2857,6 +3082,29 @@ def review_campaign(
                 "verdicts": [v.to_dict() for v in linked_verdicts],
             }
 
+    direction_data: dict[str, Any] = {}
+    try:
+        from bathos.direction import build_direction_context_for_campaign
+
+        camp_obj = get_campaign(db, campaign_id, catalog_dir=catalog_dir)
+        if camp_obj is not None:
+            dir_ctx = build_direction_context_for_campaign(
+                camp_obj,
+                None,
+                catalog_dir=catalog_dir,
+                workspace_root=workspace_root,
+                db=db,
+            )
+            direction_data = {
+                "record": dir_ctx["record"],
+                "headroom_status": dir_ctx["headroom"],
+                "unrun_arms": dir_ctx["unrun_arms"],
+                "stale_open_siblings": dir_ctx["stale_open_siblings"],
+                "avenue_rollup": dir_ctx["avenue_rollup"],
+            }
+    except Exception:
+        direction_data = {}
+
     return {
         "total_runs": total,
         "residual_rate": residual_rate,
@@ -2878,6 +3126,7 @@ def review_campaign(
         "calibration_probes": me_audit.calibration_probes,
         "assumption_waivers": me_audit.assumption_waivers,
         "unverified_assumptions": me_audit.unverified_assumptions,
+        "direction": direction_data,
     }
 
 

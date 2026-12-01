@@ -77,6 +77,8 @@ CONTEXT_COLUMNS: dict[str, str] = {
     "n_measure_provenance_cols": "int  — count of [result_schema_meta.<col>] tables declaring defining_source or convention",
     "has_estimand": "bool — an [estimand] block is declared",
     "n_unverified_assumptions": "int  — count of sidecar [[assumptions]] entries with status='unverified'",
+    "has_intermediate_metric": "bool — [direction].metric_role is 'intermediate'",
+    "has_headroom_anchor": "bool — [direction].headroom_run_id is non-empty",
     "run_count": "int  — runs of this script in the catalog (0 when unavailable)",
     "campaign_run_count": "int  — runs in the script's campaign (0 when unavailable)",
 }
@@ -318,6 +320,8 @@ def build_context(script: Path, catalog_dir: Path | None = None) -> dict:
         "n_measure_provenance_cols": 0,
         "has_estimand": False,
         "n_unverified_assumptions": 0,
+        "has_intermediate_metric": False,
+        "has_headroom_anchor": False,
         "run_count": 0,
         "campaign_run_count": 0,
     }
@@ -368,6 +372,10 @@ def build_context(script: Path, catalog_dir: Path | None = None) -> dict:
         ctx["has_differential"] = getattr(sc, "differential", None) is not None
         ctx["declares_novel"] = bool(getattr(sc, "novel", False))
         ctx["has_uncovered_aggregate"] = bool(uncovered_aggregates(sc))
+        dir_blk = getattr(sc, "direction", None)
+        if dir_blk is not None:
+            ctx["has_intermediate_metric"] = getattr(dir_blk, "metric_role", "") == "intermediate"
+            ctx["has_headroom_anchor"] = bool(getattr(dir_blk, "headroom_run_id", ""))
 
         # A "null-capable" outcome could legitimately fire when the effect is genuinely
         # absent — a `fail` label or any residual catch-all. check_positive_control_missing

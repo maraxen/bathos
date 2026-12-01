@@ -377,9 +377,18 @@ def get_stepback_status(
     catalog_dir: Path | str | None = None,
     db: Any | None = None,
     verbose: bool = False,
+    workspace_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Query current step-back review and escalation status for a campaign."""
+    from bathos.direction import build_direction_context_for_campaign
+    from bathos.stepback.rubrics import evaluate_direction_rubric_checks
+
     cat_dir, con, owns_db = resolve_catalog_and_db(catalog_dir, db, read_only=True)
+    ws_root = (
+        Path(workspace_root).expanduser().resolve()
+        if workspace_root is not None and str(workspace_root).strip()
+        else None
+    )
     try:
         camp = get_campaign(con, campaign_id, catalog_dir=cat_dir)
         if camp is None:
@@ -403,11 +412,21 @@ def get_stepback_status(
         # and mark the metric-dependent triggers unavailable, instead of failing the campaign.
         unverifiable_reason: str | None = None
         try:
-            sidecar = member_sidecar(member_runs, db=con, log_mode=is_log_mode(cat_dir))
+            sidecar = member_sidecar(
+                member_runs, workspace_root=ws_root, db=con, log_mode=is_log_mode(cat_dir)
+            )
         except StepBackInvalidSchemaError as exc:
             sidecar, unverifiable_reason = None, str(exc)
+        direction_ctx = build_direction_context_for_campaign(
+            camp, member_runs, catalog_dir=cat_dir, workspace_root=ws_root, db=con
+        )
         triggers_res = evaluate_all_triggers(
-            camp, member_runs, state=state, sidecar=sidecar, snoozed_triggers=snoozed_map
+            camp,
+            member_runs,
+            state=state,
+            sidecar=sidecar,
+            snoozed_triggers=snoozed_map,
+            direction_context=direction_ctx,
         )
 
         latest_rec = reviews[-1].recommendation if reviews else None
@@ -425,6 +444,8 @@ def get_stepback_status(
             "unverifiable_reason": unverifiable_reason,
             # Triggers that read the declared metric cannot run without a verified sidecar.
             "triggers_unavailable": ["near_bound", "metric_plateau"] if unverifiable_reason else [],
+            "direction": direction_ctx,
+            "direction_rubric": evaluate_direction_rubric_checks(direction_ctx),
         }
         if verbose:
             res["state"] = dataclasses.asdict(state)
@@ -441,9 +462,17 @@ def run_stepback_triggers(
     db: Any | None = None,
     window: int = 5,
     dry_run: bool = False,
+    workspace_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Evaluate event triggers for a campaign and report active triggers."""
+    from bathos.direction import build_direction_context_for_campaign
+
     cat_dir, con, owns_db = resolve_catalog_and_db(catalog_dir, db, read_only=True)
+    ws_root = (
+        Path(workspace_root).expanduser().resolve()
+        if workspace_root is not None and str(workspace_root).strip()
+        else None
+    )
     try:
         camp = get_campaign(con, campaign_id, catalog_dir=cat_dir)
         if camp is None:
@@ -461,13 +490,19 @@ def run_stepback_triggers(
                 snoozed_map[esc.trigger_name] = dict(esc.metadata)
         setattr(state, "snoozed_triggers", snoozed_map)
 
+        direction_ctx = build_direction_context_for_campaign(
+            camp, member_runs, catalog_dir=cat_dir, workspace_root=ws_root, db=con
+        )
         eval_res = evaluate_all_triggers(
             camp,
             member_runs,
             state=state,
-            sidecar=member_sidecar(member_runs, db=con, log_mode=is_log_mode(cat_dir)),
+            sidecar=member_sidecar(
+                member_runs, workspace_root=ws_root, db=con, log_mode=is_log_mode(cat_dir)
+            ),
             window_size=window,
             snoozed_triggers=snoozed_map,
+            direction_context=direction_ctx,
         )
         active = eval_res.get("active_triggers", [])
         fired = len(active) > 0

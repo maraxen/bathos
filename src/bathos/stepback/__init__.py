@@ -63,6 +63,7 @@ from bathos.stepback.escalation import (
 from bathos.stepback.rubrics import (
     CANONICAL_DIMENSIONS,
     DEFAULT_WEIGHTS,
+    evaluate_direction_rubric_checks,
     evaluate_rubric,
     find_default_rubric_path,
     load_rubric,
@@ -87,13 +88,16 @@ from bathos.stepback.schema import (
 )
 from bathos.stepback.triggers import (
     evaluate_all_triggers,
+    evaluate_avenue_circling_trigger,
     evaluate_campaign_staleness,
     evaluate_entropy_collapse,
+    evaluate_intermediate_headroom_gate,
     evaluate_metric_plateau,
     evaluate_near_bound_hits,
     evaluate_repeated_marginal,
     evaluate_scale_up,
     evaluate_threshold_edit,
+    evaluate_unrun_arms_trigger,
 )
 
 __all__ = [
@@ -136,10 +140,14 @@ __all__ = [
     "evaluate_campaign_staleness",
     "evaluate_threshold_edit",
     "evaluate_scale_up",
+    "evaluate_intermediate_headroom_gate",
+    "evaluate_unrun_arms_trigger",
+    "evaluate_avenue_circling_trigger",
     "evaluate_all_triggers",
     # Rubrics
     "CANONICAL_DIMENSIONS",
     "DEFAULT_WEIGHTS",
+    "evaluate_direction_rubric_checks",
     "load_rubric",
     "evaluate_rubric",
     "resolve_rubric_recommendation",

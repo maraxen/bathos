@@ -453,6 +453,49 @@ class ReagentSpec:
 #: Default total budget for run-start anchoring (git plus store), `[provenance] anchor_timeout_s`.
 DEFAULT_ANCHOR_TIMEOUT_S: float = 10.0
 
+DIRECTION_KEYS: frozenset[str] = frozenset(
+    {
+        "avenue_id",
+        "arm_id",
+        "target_metric",
+        "metric_role",
+        "end_metric",
+        "headroom_run_id",
+        "headroom_waiver",
+        "headroom_waiver_owner",
+        "is_headroom_run",
+        "headroom_baseline_arm",
+        "headroom_oracle_arm",
+        "scope_n",
+        "scope_model",
+        "scope_regime",
+        "scope_change",
+    }
+)
+_DIRECTION_AVENUE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,79}$")
+_DIRECTION_METRIC_ROLES: frozenset[str] = frozenset({"", "intermediate", "end"})
+
+
+@dataclass(frozen=True)
+class DirectionBlock:
+    """Direction-check declarations inside `[direction]` (#3353)."""
+
+    avenue_id: str = ""
+    arm_id: str = ""
+    target_metric: str = ""
+    metric_role: str = ""
+    end_metric: str = ""
+    headroom_run_id: str = ""
+    headroom_waiver: str = ""
+    headroom_waiver_owner: str = ""
+    is_headroom_run: bool = False
+    headroom_baseline_arm: str = ""
+    headroom_oracle_arm: str = ""
+    scope_n: int | str | None = None
+    scope_model: str = ""
+    scope_regime: str = ""
+    scope_change: str = ""
+
 
 @dataclass
 class Sidecar:
@@ -544,6 +587,8 @@ class Sidecar:
     estimand: EstimandSpec | None = None
     nulls: tuple[NullSpec, ...] = ()
     assumptions: tuple[AssumptionSpec, ...] = ()
+    # Direction checks: headroom-gate-before-screen & avenue binding (#3353)
+    direction: DirectionBlock | None = None
     # observation promotion & holdout attestation (spec 261015 §3.4, S4)
     derived_from_observation: str = ""
     holdout: HoldoutSpec | None = None
@@ -1601,6 +1646,18 @@ def parse_sidecar(path: Path) -> Sidecar:
         sidecar.nulls = _parse_nulls(data["nulls"], path)
     if "assumptions" in data:
         sidecar.assumptions = _parse_assumptions(data["assumptions"], path)
+    # Parse [direction] block (experiment, benchmark, validation only; #3353)
+    if "direction" in data:
+        if sidecar.kind not in (
+            SidecarKind.EXPERIMENT,
+            SidecarKind.BENCHMARK,
+            SidecarKind.VALIDATION,
+        ):
+            raise SidecarError(
+                f"{path}: [direction] is only allowed on [experiment], [benchmark], or "
+                f"[validation] sidecars, not [{sidecar.kind.value}]"
+            )
+        sidecar.direction = _parse_direction(data["direction"], path)
 
     sidecar.source_sha256 = hashlib.sha256(sidecar_bytes).hexdigest()
     return sidecar
@@ -2655,6 +2712,93 @@ def _parse_premise_id_tuple(
         seen.add(item)
         out.append(item)
     return tuple(out)
+
+
+def _parse_direction_str(raw: dict[str, Any], key: str, path: Path) -> str:
+    if key not in raw:
+        return ""
+    val = raw[key]
+    if not isinstance(val, str):
+        raise SidecarError(f"{path}: [direction].{key} must be a string, got {type(val).__name__}")
+    return val.strip()
+
+
+def _parse_direction(raw: object, path: Path) -> DirectionBlock:
+    """Parse and type-validate a `[direction]` table (#3353)."""
+    if not isinstance(raw, dict):
+        raise SidecarError(f"{path}: [direction] must be a TOML table")
+    _reject_unknown_keys(raw, DIRECTION_KEYS, path, "[direction]")
+
+    avenue_id = _parse_direction_str(raw, "avenue_id", path)
+    if avenue_id and not _DIRECTION_AVENUE_ID_RE.fullmatch(avenue_id):
+        raise SidecarError(
+            f"{path}: [direction].avenue_id {avenue_id!r} must match {_DIRECTION_AVENUE_ID_RE.pattern}"
+        )
+
+    if "arm_id" in raw:
+        raw_arm = raw["arm_id"]
+        if not isinstance(raw_arm, str):
+            raise SidecarError(
+                f"{path}: [direction].arm_id must be a string, got {type(raw_arm).__name__}"
+            )
+        if raw_arm != "" and (not raw_arm.strip() or any(ch.isspace() for ch in raw_arm)):
+            raise SidecarError(
+                f"{path}: [direction].arm_id {raw_arm!r} must be a non-whitespace slug when set"
+            )
+        arm_id = raw_arm
+    else:
+        arm_id = ""
+
+    metric_role = _parse_direction_str(raw, "metric_role", path)
+    if metric_role not in _DIRECTION_METRIC_ROLES:
+        raise SidecarError(
+            f"{path}: [direction].metric_role must be one of {sorted(_DIRECTION_METRIC_ROLES)}, "
+            f"got {metric_role!r}"
+        )
+
+    raw_is_hr = raw.get("is_headroom_run", False)
+    if not isinstance(raw_is_hr, bool):
+        raise SidecarError(
+            f"{path}: [direction].is_headroom_run must be a boolean, got {type(raw_is_hr).__name__}"
+        )
+
+    scope_n: int | str | None = None
+    if "scope_n" in raw and raw["scope_n"] is not None:
+        raw_n = raw["scope_n"]
+        if isinstance(raw_n, bool):
+            raise SidecarError(f"{path}: [direction].scope_n cannot be a boolean")
+        if isinstance(raw_n, int):
+            if raw_n < 0:
+                raise SidecarError(f"{path}: [direction].scope_n must be >= 0, got {raw_n}")
+            scope_n = raw_n
+        elif isinstance(raw_n, str):
+            stripped_n = raw_n.strip()
+            if not stripped_n:
+                raise SidecarError(f"{path}: [direction].scope_n string cannot be empty")
+            scope_n = stripped_n
+        else:
+            raise SidecarError(
+                f"{path}: [direction].scope_n must be a non-negative int or non-empty str, "
+                f"got {type(raw_n).__name__}"
+            )
+
+    return DirectionBlock(
+        avenue_id=avenue_id,
+        arm_id=arm_id,
+        target_metric=_parse_direction_str(raw, "target_metric", path),
+        metric_role=metric_role,
+        end_metric=_parse_direction_str(raw, "end_metric", path),
+        headroom_run_id=_parse_direction_str(raw, "headroom_run_id", path),
+        headroom_waiver=_parse_direction_str(raw, "headroom_waiver", path),
+        headroom_waiver_owner=_parse_direction_str(raw, "headroom_waiver_owner", path),
+        is_headroom_run=raw_is_hr,
+        headroom_baseline_arm=_parse_direction_str(raw, "headroom_baseline_arm", path),
+        headroom_oracle_arm=_parse_direction_str(raw, "headroom_oracle_arm", path),
+        scope_n=scope_n,
+        scope_model=_parse_direction_str(raw, "scope_model", path),
+        scope_regime=_parse_direction_str(raw, "scope_regime", path),
+        scope_change=_parse_direction_str(raw, "scope_change", path),
+    )
 
 
 def _parse_premises(raw: object, path: Path) -> tuple[PremiseSpec, ...]:

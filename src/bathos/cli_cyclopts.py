@@ -182,6 +182,11 @@ wire(
         "verdict_list",
         "verdict_validate",
         "doc_inspect",
+        # direction checks (#3353)
+        "direction_check",
+        "direction_unrun_arms",
+        "direction_rollup",
+        "direction_bind",
     ],
 )
 
@@ -2163,6 +2168,7 @@ def stepback_status_cmd(
     campaign_id: str,
     *,
     catalog_dir: str = "",
+    workspace_root: str = "",
     verbose: bool = False,
     json_output: bool = False,
 ) -> None:
@@ -2170,8 +2176,11 @@ def stepback_status_cmd(
     from bathos.stepback.engine import get_stepback_status
 
     cat_p = Path(catalog_dir) if catalog_dir else None
+    ws_p = Path(workspace_root) if workspace_root else None
     try:
-        res = get_stepback_status(campaign_id, catalog_dir=cat_p, verbose=verbose)
+        res = get_stepback_status(
+            campaign_id, catalog_dir=cat_p, verbose=verbose, workspace_root=ws_p
+        )
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         raise SystemExit(1) from None
@@ -2197,6 +2206,7 @@ def stepback_run_cmd(
     campaign_id: str,
     *,
     catalog_dir: str = "",
+    workspace_root: str = "",
     window: int = 5,
     dry_run: bool = False,
     json_output: bool = False,
@@ -2205,9 +2215,14 @@ def stepback_run_cmd(
     from bathos.stepback.engine import run_stepback_triggers
 
     cat_p = Path(catalog_dir) if catalog_dir else None
+    ws_p = Path(workspace_root) if workspace_root else None
     try:
         res = run_stepback_triggers(
-            campaign_id, catalog_dir=cat_p, window=window, dry_run=dry_run
+            campaign_id,
+            catalog_dir=cat_p,
+            window=window,
+            dry_run=dry_run,
+            workspace_root=ws_p,
         )
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -2227,6 +2242,7 @@ def stepback_trigger_cmd(
     campaign_id: str,
     *,
     catalog_dir: str = "",
+    workspace_root: str = "",
     window: int = 5,
     dry_run: bool = False,
     json_output: bool = False,
@@ -2235,6 +2251,7 @@ def stepback_trigger_cmd(
     stepback_run_cmd(
         campaign_id,
         catalog_dir=catalog_dir,
+        workspace_root=workspace_root,
         window=window,
         dry_run=dry_run,
         json_output=json_output,
@@ -2498,14 +2515,18 @@ def stepback_brief_cmd(
     campaign_id: str,
     *,
     catalog_dir: str = "",
+    workspace_root: str = "",
     json_output: bool = False,
 ) -> None:
     """Render an 8-section Markdown brief for advisor/committee review."""
     from bathos.stepback.brief import format_project_status_entry, render_advisor_brief
 
     cat_p = Path(catalog_dir) if catalog_dir else None
+    ws_p = Path(workspace_root) if workspace_root else None
     try:
-        brief_md = render_advisor_brief(campaign_id, catalog_dir=cat_p)
+        brief_md = render_advisor_brief(
+            campaign_id, catalog_dir=cat_p, workspace_root=ws_p
+        )
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         raise SystemExit(1) from None

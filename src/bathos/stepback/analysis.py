@@ -74,7 +74,8 @@ MODE_PROMPTS: dict[OpenAnalysisMode, dict[str, str]] = {
             "2. Simplest Decisive Test: What observation would make this check FAIL? Has this condition ever evaluated "
             "to False on negative controls or shuffled baseline data? Does the evaluation metric share any data, weights, "
             "or formulas with the generation/optimization objective? What is the simplest experiment that distinguishes competing explanations?\n"
-            "3. Strategic Advice: What concrete pivot, termination, or confirmatory action should be executed now?"
+            "3. Strategic Advice: What concrete pivot, termination, or confirmatory action should be executed now?\n"
+            "4. Direction & Headroom Hygiene: If optimizing an intermediate metric, has oracle-vs-baseline headroom on the downstream end metric been measured? Are there built-but-unrun arms, stale open sibling campaigns, or repeated avenue reopens without a structured scope change?"
         ),
     },
     OpenAnalysisMode.PRE_MORTEM: {
@@ -96,7 +97,8 @@ MODE_PROMPTS: dict[OpenAnalysisMode, dict[str, str]] = {
             "1. Best-Case Scenario: Assume every hypothesis is confirmed with p < 0.001.\n"
             "2. Practical Utility: Does anyone care? Does this advance biophysical understanding or protein design?\n"
             "3. Decision Impact: Does this change an engineering decision or downstream pipeline step?\n"
-            "4. Opportunity Cost: What higher-value experiments or binder screens are being blocked by expending compute here?"
+            "4. Opportunity Cost: What higher-value experiments or binder screens are being blocked by expending compute here?\n"
+            "5. End-Metric Headroom & Avenue Progress: Does improving this target metric actually move the downstream end metric given oracle headroom, and are existing built arms/open campaigns on this avenue finished rather than circling?"
         ),
     },
     OpenAnalysisMode.OUTSIDER: {
