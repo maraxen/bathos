@@ -2224,5 +2224,309 @@ predicted_outcome = "pass"
         assert res["contradicted"][0]["run_id"] == "r1"
 
 
+# ── Scope premises & sensitivity gating (#3711) ───────────────────────────────
+
+
+def _setup_premise_campaign_fixture(
+    tmp_path: Path,
+    *,
+    mode: str = "confirmation",
+    parent_premises_toml: str = "",
+    member_premises_toml: str = "",
+    member_excluded_levels_toml: str = "",
+    sens_runs: list[dict] | None = None,
+):
+    import hashlib
+
+    from bathos.campaigns import add_run_to_campaign, create_campaign
+    from bathos.catalog import init_catalog, write_run
+    from bathos.compact import compact
+    from bathos.schema import Run
+
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    compact(cat)
+    (tmp_path / ".bth.toml").write_text(
+        f'[project]\nslug = "premproj"\nroot = "."\ncatalog_dir = "{cat}"\n',
+        encoding="utf-8",
+    )
+    claim_path = tmp_path / "claim.bth.toml"
+    claim_path.write_text(
+        """
+[claim]
+headline = "Premise gated claim"
+kill_condition = "H1 fails"
+kill_condition_satisfiable_by_null = false
+
+[[hypotheses]]
+id = "H1"
+label = "Primary hypothesis"
+
+[[hypotheses]]
+id = "H2"
+label = "Rival hypothesis"
+
+[claim.union_gate]
+[[claim.union_gate.clauses]]
+id = "c1"
+hypothesis_ids = ["H1"]
+""",
+        encoding="utf-8",
+    )
+
+    exp_dir = tmp_path / "scripts" / "experiments"
+    exp_dir.mkdir(parents=True, exist_ok=True)
+
+    runs_to_write: list[Run] = []
+    parent_id = ""
+    if parent_premises_toml:
+        p_sc = exp_dir / "parent.bth.toml"
+        p_sc.write_text(
+            '[experiment]\nhypothesis = "h"\nstage_name = "exploration"\n'
+            '[outcomes.pass]\ncondition = "x > 0"\ndecision = "go"\nreasoning = "r"\n'
+            '[outcomes.fail]\ncondition = "x <= 0"\ndecision = "stop"\nreasoning = "r"\nis_residual = true\n'
+            '[result_schema]\nx = "float"\n'
+            + parent_premises_toml,
+            encoding="utf-8",
+        )
+        p_sha = hashlib.sha256(p_sc.read_bytes()).hexdigest()
+        parent_id = "run-parent-prem-1"
+        runs_to_write.append(
+            Run(
+                id=parent_id,
+                project_slug="premproj",
+                command="python parent.py",
+                argv=["python", "parent.py"],
+                git_hash="abc",
+                git_branch="main",
+                git_dirty=False,
+                status="completed",
+                exit_code=0,
+                outcome="pass",
+                sidecar_path=str(p_sc),
+                sidecar_sha256=p_sha,
+            )
+        )
+
+    for sr in sens_runs or []:
+        s_sc = exp_dir / f"{sr['id']}.bth.toml"
+        s_sc.write_text(
+            '[experiment]\nhypothesis = "h"\nstage_name = "validation"\n'
+            '[outcomes.pass]\ncondition = "x > 0"\ndecision = "go"\nreasoning = "r"\n'
+            '[outcomes.fail]\ncondition = "x <= 0"\ndecision = "stop"\nreasoning = "r"\nis_residual = true\n'
+            '[result_schema]\nx = "float"\n'
+            + sr.get("premises_toml", ""),
+            encoding="utf-8",
+        )
+        s_sha = hashlib.sha256(s_sc.read_bytes()).hexdigest()
+        runs_to_write.append(
+            Run(
+                id=sr["id"],
+                project_slug=sr.get("project_slug", "premproj"),
+                command=f"python {sr['id']}.py",
+                argv=["python", f"{sr['id']}.py"],
+                git_hash="abc",
+                git_branch="main",
+                git_dirty=False,
+                status=sr.get("status", "completed"),
+                exit_code=0 if sr.get("status", "completed") == "completed" else 1,
+                outcome=sr.get("outcome", "pass"),
+                sidecar_path=str(s_sc),
+                sidecar_sha256=s_sha,
+            )
+        )
+
+    m_sc = exp_dir / "member.bth.toml"
+    m_sc.write_text(
+        '[experiment]\nhypothesis = "h"\nstage_name = "validation"\n'
+        'claim_discriminates = ["H1"]\n'
+        + member_excluded_levels_toml
+        + '[outcomes.pass]\ncondition = "x > 0"\ndecision = "go"\nreasoning = "r"\n'
+        '[outcomes.fail]\ncondition = "x <= 0"\ndecision = "stop"\nreasoning = "r"\nis_residual = true\n'
+        '[result_schema]\nx = "float"\n'
+        + member_premises_toml,
+        encoding="utf-8",
+    )
+    from datetime import datetime, timedelta
+
+    db = duckdb.connect(str(cat / "bathos.db"))
+    camp = create_campaign(db, name="PremCamp", project_slug="premproj", mode=mode, catalog_dir=cat)
+    run_ts = datetime.fromisoformat(camp.started_at) + timedelta(minutes=1)
+    db.close()
+
+    m_sha = hashlib.sha256(m_sc.read_bytes()).hexdigest()
+    member_run = Run(
+        id="run-member-prem-1",
+        project_slug="premproj",
+        command="python member.py",
+        argv=["python", "member.py"],
+        git_hash="abc",
+        git_branch="main",
+        git_dirty=False,
+        timestamp=run_ts,
+        status="completed",
+        exit_code=0,
+        outcome="pass",
+        sidecar_path=str(m_sc),
+        sidecar_sha256=m_sha,
+        parent_run_id=parent_id,
+        claim_discriminates=json.dumps(["H1"]),
+    )
+    runs_to_write.append(member_run)
+
+    for r in runs_to_write:
+        write_run(r, cat)
+    compact(cat)
+
+    db = duckdb.connect(str(cat / "bathos.db"))
+    add_run_to_campaign(db, camp.id, member_run.id, catalog_dir=cat)
+    return cat, db, camp, claim_path, member_run
+
+
+def test_claim_register_and_union_gate_fail_closed_on_unrun_or_invalid_sensitivity(
+    tmp_path: Path,
+):
+    """FR-2 / Negative Control #3: register_claim, _claim_register_sync, and run_union_gate fail closed."""
+    from bathos.errors import PremiseSensitivityUnrunError
+    from bathos.mcp import _claim_register_sync
+
+    # 1. sensitivity_check = "not run" -> PremiseSensitivityUnrunError + error_code == "premise_sensitivity_unrun"
+    cat, db, camp, claim_path, _m = _setup_premise_campaign_fixture(
+        tmp_path / "not_run",
+        member_premises_toml=(
+            '\n[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\n'
+            'decided_by = "agent_default"\nsensitivity_check = "not run"\n'
+        ),
+    )
+    try:
+        with pytest.raises(PremiseSensitivityUnrunError) as exc_info:
+            register_claim(claim_path, camp.id, db, tmp_path / "not_run", catalog_dir=cat)
+        assert exc_info.value.code == "premise_sensitivity_unrun"
+
+        claim_obj = parse_claim(claim_path)
+        verdict, uncovered = run_union_gate(
+            db, camp.id, claim_obj, workspace_root=tmp_path / "not_run", catalog_dir=cat
+        )
+        assert verdict == "confounded"
+        assert uncovered == ["c1"]
+    finally:
+        db.close()
+
+    sync_res = _claim_register_sync(
+        "claim.bth.toml", camp.id, cat, tmp_path / "not_run"
+    )
+    assert sync_res["ok"] is False
+    assert sync_res["error_code"] == "premise_sensitivity_unrun"
+
+    # 2. Omitted sensitivity_check (None) on agent_default AND conditional_owner_ruling fails closed
+    cat2, db2, camp2, claim2, _m2 = _setup_premise_campaign_fixture(
+        tmp_path / "omitted",
+        member_premises_toml=(
+            '\n[[premises]]\nid = "p_agent"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\n'
+            'decided_by = "agent_default"\n'
+            '[[premises]]\nid = "p_cond"\nscope_restriction = "s"\nreason = "r"\nconsequence = "c"\n'
+            'decided_by = "owner_ruling"\nquote = "If p_agent."\ndate = "2026-11-30"\n'
+            'assumes_premises = ["p_agent"]\n'
+        ),
+    )
+    try:
+        with pytest.raises(PremiseSensitivityUnrunError):
+            register_claim(claim2, camp2.id, db2, tmp_path / "omitted", catalog_dir=cat2)
+    finally:
+        db2.close()
+
+    # 3. Inherited "not run" from parent_run_id fails closed
+    cat3, db3, camp3, claim3, _m3 = _setup_premise_campaign_fixture(
+        tmp_path / "inherited_not_run",
+        parent_premises_toml=(
+            '\n[[premises]]\nid = "p_up"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\n'
+            'decided_by = "agent_default"\nsensitivity_check = "not run"\n'
+        ),
+    )
+    try:
+        with pytest.raises(PremiseSensitivityUnrunError):
+            register_claim(claim3, camp3.id, db3, tmp_path / "inherited_not_run", catalog_dir=cat3)
+    finally:
+        db3.close()
+
+    # 4. Unbacked [excluded_levels] without [[premises]] fails closed
+    cat4, db4, camp4, claim4, _m4 = _setup_premise_campaign_fixture(
+        tmp_path / "unbacked_excl",
+        member_excluded_levels_toml='[factors.excluded_levels]\n"temp.400K" = "unstable"\n',
+    )
+    try:
+        with pytest.raises(PremiseSensitivityUnrunError):
+            register_claim(claim4, camp4.id, db4, tmp_path / "unbacked_excl", catalog_dir=cat4)
+    finally:
+        db4.close()
+
+
+@pytest.mark.parametrize(
+    ("case_name", "sens_ref", "sens_runs"),
+    [
+        ("self_ref", "run-member-prem-1", []),
+        ("missing_run", "run-does-not-exist", []),
+        ("foreign_project", "run-foreign-1", [{"id": "run-foreign-1", "project_slug": "other"}]),
+        ("running_status", "run-running-1", [{"id": "run-running-1", "status": "running", "outcome": ""}]),
+        ("failed_outcome", "run-fail-1", [{"id": "run-fail-1", "status": "completed", "outcome": "fail"}]),
+        (
+            "nested_unrun_sens",
+            "run-nested-1",
+            [
+                {
+                    "id": "run-nested-1",
+                    "premises_toml": (
+                        '\n[[premises]]\nid = "inner"\nexclusion = "e"\nreason = "r"\n'
+                        'consequence = "c"\ndecided_by = "agent_default"\nsensitivity_check = "not run"\n'
+                    ),
+                }
+            ],
+        ),
+    ],
+)
+def test_claim_register_rejects_invalid_sensitivity_run_targets(
+    tmp_path: Path, case_name: str, sens_ref: str, sens_runs: list[dict]
+):
+    """FR-2/D4: self, missing, foreign-project, non-terminal, failed, and nested-unrun sensitivity runs fail closed."""
+    from bathos.errors import PremiseSensitivityUnrunError
+
+    ws = tmp_path / case_name
+    cat, db, camp, claim_path, _m = _setup_premise_campaign_fixture(
+        ws,
+        member_premises_toml=(
+            f'\n[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\n'
+            f'decided_by = "agent_default"\nsensitivity_check = "{sens_ref}"\n'
+        ),
+        sens_runs=sens_runs,
+    )
+    try:
+        with pytest.raises(PremiseSensitivityUnrunError):
+            register_claim(claim_path, camp.id, db, ws, catalog_dir=cat)
+    finally:
+        db.close()
+
+
+def test_claim_register_and_union_gate_pass_when_sensitivity_run_passes(tmp_path: Path):
+    """Positive control: valid same-project completed outcome='pass' sensitivity run passes claim register & Union Gate."""
+    ws = tmp_path / "passing"
+    cat, db, camp, claim_path, _m = _setup_premise_campaign_fixture(
+        ws,
+        member_premises_toml=(
+            '\n[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\n'
+            'decided_by = "agent_default"\nsensitivity_check = "run-sens-pass-1"\n'
+        ),
+        sens_runs=[{"id": "run-sens-pass-1", "status": "completed", "outcome": "pass"}],
+    )
+    try:
+        register_claim(claim_path, camp.id, db, ws, catalog_dir=cat)
+        verdict, uncovered = run_union_gate(
+            db, camp.id, parse_claim(claim_path), workspace_root=ws, catalog_dir=cat
+        )
+        assert verdict == "covered"
+        assert uncovered == []
+    finally:
+        db.close()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

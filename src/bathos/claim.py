@@ -159,6 +159,12 @@ def parse_claim(path: Path) -> ClaimFile:
     except Exception as e:
         raise ValueError(f"Failed to parse claim TOML at {path}: {e}") from e
 
+    if "premises" in data:
+        raise ValueError(
+            f"{path}: [premises]/[[premises]] are forbidden in claim.bth.toml; "
+            "declare them in per-script <stem>.bth.toml sidecars"
+        )
+
     claim_section = data.get("claim", {})
 
     headline = claim_section.get("headline", "")
@@ -926,6 +932,27 @@ def register_claim(
             f"Cannot register a claim for campaign {full_id[:8]}",
         )
 
+        # #3711: Fail closed if any active member run has an unrun/invalid scope premise sensitivity check.
+        if member_ids:
+            from bathos.errors import PremiseSensitivityUnrunError
+            from bathos.premises import check_campaign_premise_sensitivity
+
+            prem_res = check_campaign_premise_sensitivity(
+                db, full_id, catalog_dir=catalog_dir, workspace_root=workspace_root
+            )
+            if not prem_res.ok:
+                details = "; ".join(
+                    f"run {f.run_id[:8]} premise {f.premise_id}: {f.reason}"
+                    for f in prem_res.failures[:5]
+                )
+                if len(prem_res.failures) > 5:
+                    details += f" (+{len(prem_res.failures) - 5} more)"
+                raise PremiseSensitivityUnrunError(
+                    f"Cannot register claim for campaign {full_id[:8]}: unresolved scope premise "
+                    f"sensitivity check(s): {details}. Run the missing sensitivity check(s) or obtain "
+                    "an unconditional owner_ruling before registering a confirmatory claim."
+                )
+
         # Compute SHA256
         claim_content = abs_path.read_bytes()
         claim_sha256 = hashlib.sha256(claim_content).hexdigest()
@@ -1067,6 +1094,8 @@ def differential_confound_check(
     campaign_id: str,
     claim: ClaimFile,
     workspace_root: Path | None = None,
+    *,
+    exclude_run_ids: frozenset[str] = frozenset(),
 ) -> dict:
     """Check positive_control union_gate clauses for live instrument-sensitivity proof (debt #1071).
 
@@ -1132,6 +1161,8 @@ def differential_confound_check(
 
         status = "uncontrolled"
         for (run_id,) in covered_runs:
+            if run_id in exclude_run_ids:
+                continue
             rows = db.execute(
                 f"SELECT claim_discriminates, differential_status, dependency_lock_sha256 "
                 f"FROM {runs_tbl} WHERE id = ?",
@@ -1163,6 +1194,8 @@ def run_union_gate(
     campaign_id: str,
     claim: ClaimFile,
     workspace_root: Path | None = None,
+    *,
+    catalog_dir: Path | None = None,
 ) -> tuple[str, list[str]]:
     """Run the union gate check for a campaign.
 
@@ -1173,13 +1206,100 @@ def run_union_gate(
         workspace_root: Project workspace root, threaded to `differential_confound_check`
             for clauses tagged `positive_control` (debt #1071); defaults to cwd-resolved
             workspace when omitted.
+        catalog_dir: Optional catalog directory for cool/log-mode membership and
+            scope premise sensitivity checks (#3711).
 
     Returns:
         Tuple of (verdict, uncovered_clause_ids) where verdict is 'covered' or 'confounded'
         and uncovered_clause_ids is a list of clause IDs that have no covering runs
     """
+    from bathos.campaigns import union_campaign_member_ids
+    from bathos.premises import check_campaign_premise_sensitivity
+
+    cat_dir = _infer_catalog_dir(db, catalog_dir, workspace_root)
+    prem_res = check_campaign_premise_sensitivity(
+        db, campaign_id, catalog_dir=cat_dir, workspace_root=workspace_root
+    )
+    disqualified_ids = prem_res.disqualified_run_ids
+
     uncovered_clauses = []
     positive_control_status: dict[str, str] | None = None
+
+    # Pre-collect claim_discriminates lists across warm/index + cool/log-mode member runs
+    runs_tbl = (
+        "runs_current"
+        if "runs_current"
+        in [
+            r[0]
+            for r in db.execute(
+                "SELECT table_name FROM duckdb_tables() WHERE table_name='runs_current'"
+            ).fetchall()
+        ]
+        else "runs"
+    )
+    disc_by_run: dict[str, list[str]] = {}
+    seen_in_raw_runs: set[str] = set()
+    try:
+        for (rid,) in db.execute(
+            "SELECT r.id FROM campaign_runs cr JOIN runs r ON cr.run_id = r.id WHERE cr.campaign_id = ?",
+            [campaign_id],
+        ).fetchall():
+            seen_in_raw_runs.add(rid)
+    except Exception:
+        pass
+    try:
+        for rid, disc_raw in db.execute(
+            f"""
+            SELECT r.id, r.claim_discriminates FROM campaign_runs cr
+            JOIN {runs_tbl} r ON cr.run_id = r.id
+            WHERE cr.campaign_id = ?
+              AND r.claim_discriminates IS NOT NULL
+            """,
+            [campaign_id],
+        ).fetchall():
+            try:
+                disc_list = json.loads(disc_raw) if isinstance(disc_raw, str) else disc_raw
+                if isinstance(disc_list, list):
+                    disc_by_run[rid] = [str(x) for x in disc_list]
+            except (json.JSONDecodeError, TypeError):
+                pass
+    except Exception:
+        pass
+
+    # Also include log-mode / cool-tier member runs not yet joined via campaign_runs
+    member_ids = union_campaign_member_ids(db, campaign_id, cat_dir)
+    missing_from_warm = [mid for mid in member_ids if mid not in disc_by_run]
+    if missing_from_warm:
+        for mid in missing_from_warm:
+            if mid in seen_in_raw_runs:
+                continue  # hidden from runs_current or had NULL claim_discriminates
+            try:
+                rows = db.execute(
+                    f"SELECT claim_discriminates FROM {runs_tbl} WHERE id = ?", [mid]
+                ).fetchall()
+                if rows and rows[0][0]:
+                    disc_list = json.loads(rows[0][0]) if isinstance(rows[0][0], str) else rows[0][0]
+                    if isinstance(disc_list, list):
+                        disc_by_run[mid] = [str(x) for x in disc_list]
+                        continue
+            except Exception:
+                pass
+            if cat_dir is not None:
+                try:
+                    from bathos.catalog import read_runs
+
+                    for r in read_runs(cat_dir):
+                        if r.id == mid:
+                            cd = getattr(r, "claim_discriminates", None)
+                            if isinstance(cd, list):
+                                disc_by_run[mid] = [str(x) for x in cd]
+                            elif isinstance(cd, str) and cd:
+                                parsed_cd = json.loads(cd)
+                                if isinstance(parsed_cd, list):
+                                    disc_by_run[mid] = [str(x) for x in parsed_cd]
+                            break
+                except Exception:
+                    pass
 
     for clause in claim.union_gate_clauses:
         clause_id = clause.get("id", "?")
@@ -1192,52 +1312,25 @@ def run_union_gate(
             if positive_control_status is None:
                 positive_control_status = {
                     c["id"]: c["status"]
-                    for c in differential_confound_check(db, campaign_id, claim, workspace_root)[
-                        "clauses"
-                    ]
+                    for c in differential_confound_check(
+                        db,
+                        campaign_id,
+                        claim,
+                        workspace_root,
+                        exclude_run_ids=disqualified_ids,
+                    )["clauses"]
                 }
             if positive_control_status.get(clause_id) != "controlled":
                 uncovered_clauses.append(clause_id)
             continue
 
-        # Find a run that covers ALL hypothesis_ids in this clause
-        runs_tbl = (
-            "runs_current"
-            if "runs_current"
-            in [
-                r[0]
-                for r in db.execute(
-                    "SELECT table_name FROM duckdb_tables() WHERE table_name='runs_current'"
-                ).fetchall()
-            ]
-            else "runs"
-        )
-        covered_runs = db.execute(
-            f"""
-            SELECT cr.run_id FROM campaign_runs cr
-            JOIN {runs_tbl} r ON cr.run_id = r.id
-            WHERE cr.campaign_id = ?
-              AND r.claim_discriminates IS NOT NULL
-            """,
-            [campaign_id],
-        ).fetchall()
-
         covered = False
-        for (run_id,) in covered_runs:
-            # Get claim_discriminates JSON array
-            rows = db.execute(
-                f"SELECT claim_discriminates FROM {runs_tbl} WHERE id = ?", [run_id]
-            ).fetchall()
-            if rows and rows[0][0]:
-                try:
-                    disc_list = json.loads(rows[0][0])
-                    if isinstance(disc_list, list) and all(
-                        h_id in disc_list for h_id in hypothesis_ids
-                    ):
-                        covered = True
-                        break
-                except (json.JSONDecodeError, TypeError):
-                    pass
+        for run_id, disc_list in disc_by_run.items():
+            if run_id in disqualified_ids:
+                continue
+            if all(h_id in disc_list for h_id in hypothesis_ids):
+                covered = True
+                break
 
         if not covered:
             uncovered_clauses.append(clause_id)

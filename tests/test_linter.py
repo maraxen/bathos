@@ -1444,3 +1444,62 @@ def test_check_multiple_comparisons_90_or_terms_regression(tmp_path):
     assert len(mc_issues) == 1
     assert "90" in mc_issues[0].detail
     assert "Holm" in mc_issues[0].detail
+
+
+# ── Scope premises (#3711) ────────────────────────────────────────────────────
+
+
+def test_check_scope_premises_clean_project_emits_zero_issues(tmp_path):
+    """FR-2: project with no premises or excluded_levels emits zero premise issues."""
+    from bathos.linter import check_scope_premises, lint_project
+
+    (tmp_path / ".bth.toml").write_text('[project]\nslug = "clean"\nroot = "."\n[campaign]\nmode = "exploration"\n')
+    exp_dir = tmp_path / "scripts" / "experiments"
+    exp_dir.mkdir(parents=True)
+    (exp_dir / "run_clean.py").write_text("print(1)\n")
+    (exp_dir / "run_clean.bth.toml").write_text(
+        '[experiment]\nhypothesis = "h"\n'
+        '[outcomes.pass]\ncondition = "x > 0"\ndecision = "go"\nreasoning = "r"\nis_residual = true\n'
+        '[result_schema]\nx = "float"\n'
+    )
+    assert check_scope_premises(tmp_path) == []
+    assert [i for i in lint_project(tmp_path) if "premise" in i.issue] == []
+
+
+def test_check_scope_premises_surfaces_warnings_and_errors(tmp_path):
+    """FR-2: check_scope_premises surfaces non-owner warnings, conditional rulings, unbacked excluded_levels, and cycles."""
+    from bathos.linter import IssueSeverity, check_scope_premises, lint_project
+
+    (tmp_path / ".bth.toml").write_text('[project]\nslug = "prem"\nroot = "."\n')
+    exp_dir = tmp_path / "scripts" / "experiments"
+    exp_dir.mkdir(parents=True)
+    (exp_dir / "run_prem.py").write_text("print(1)\n")
+    (exp_dir / "run_prem.bth.toml").write_text(
+        '[experiment]\nhypothesis = "h"\nstage_name = "validation"\n'
+        '[factors.excluded_levels]\n"temp.high" = "unstable"\n'
+        '[outcomes.pass]\ncondition = "x > 0"\ndecision = "go"\nreasoning = "r"\n'
+        '[outcomes.fail]\ncondition = "x <= 0"\ndecision = "stop"\nreasoning = "r"\nis_residual = true\n'
+        '[result_schema]\nx = "float"\n'
+        '[[premises]]\nid = "P"\nscope_restriction = "N=10"\nreason = "budget"\nconsequence = "low power"\ndecided_by = "agent_default"\nsensitivity_check = "not run"\n'
+        '[[premises]]\nid = "X"\nexclusion = "Excluded x <= 0"\nreason = "phys"\nconsequence = "pos only"\ndecided_by = "owner_ruling"\nquote = "OK under P."\ndate = "2026-11-30"\nassumes_premises = ["P"]\n',
+        encoding="utf-8",
+    )
+    issues = check_scope_premises(tmp_path)
+    issue_names = {i.issue for i in issues}
+    assert "scope_premise_non_owner" in issue_names
+    assert "scope_premise_conditional_ruling" in issue_names
+    assert "scope_premise_sensitivity_not_run" in issue_names
+    assert "excluded_levels_without_premise" in issue_names
+    assert all(i.severity == IssueSeverity.WARNING for i in issues)
+
+    # Illegal [premises] in [project] .bth.toml -> ERROR
+    (tmp_path / ".bth.toml").write_text(
+        '[project]\nslug = "prem"\nroot = "."\n'
+        '[[premises]]\nid = "bad"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "agent_default"\n',
+        encoding="utf-8",
+    )
+    err_issues = lint_project(tmp_path)
+    assert any(
+        i.issue == "scope_premise_invalid" and i.severity == IssueSeverity.ERROR
+        for i in err_issues
+    )

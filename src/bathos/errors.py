@@ -218,6 +218,9 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     CAMPAIGN_APPROVAL_OWNER_MISMATCH = "campaign_approval_owner_mismatch"
     CAMPAIGN_APPROVAL_EXPIRED = "campaign_approval_expired"
 
+    # Scope premises & sensitivity gating (#3711).
+    PREMISE_SENSITIVITY_UNRUN = "premise_sensitivity_unrun"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -371,6 +374,8 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.CAMPAIGN_APPROVAL_DRIFTED: "Committed/working-tree campaign, sidecar, script, target, input, or C..R diff paths drifted from the approved commit; regenerate the request at HEAD and re-approve with `--renew`.",
     BathosErrorCode.CAMPAIGN_APPROVAL_OWNER_MISMATCH: "Verify <approvals_dir>/gates/OWNER is a single committed line `Name <email>`, git config user.name/user.email match OWNER, and OWNER/gates commits were authored and committed by OWNER (or pass --bootstrap-owner).",
     BathosErrorCode.CAMPAIGN_APPROVAL_EXPIRED: "The T2-32 approval TTL has expired or attested_at is invalid/future-dated; re-approve the batch interactively with `bth campaign approve <batch> --renew`.",
+    # Scope premises & sensitivity gating (#3711).
+    BathosErrorCode.PREMISE_SENSITIVITY_UNRUN: "Run the missing sensitivity check(s) and link a passing same-project completed run ID in sensitivity_check, or obtain an unconditional owner_ruling (with quote and YYYY-MM-DD date) before confirmatory claim registration.",
 }
 
 
@@ -650,6 +655,8 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "ApprovalBindingMismatchError": BathosErrorCode.CAMPAIGN_APPROVAL_DRIFTED,
     "ApprovalOwnerMismatchError": BathosErrorCode.CAMPAIGN_APPROVAL_OWNER_MISMATCH,
     "ApprovalExpiredError": BathosErrorCode.CAMPAIGN_APPROVAL_EXPIRED,
+    # Scope premises & sensitivity gating (#3711)
+    "PremiseSensitivityUnrunError": BathosErrorCode.PREMISE_SENSITIVITY_UNRUN,
 }
 
 
@@ -1149,3 +1156,9 @@ class ApprovalOwnerMismatchError(CampaignApprovalError):
 
 class ApprovalExpiredError(CampaignApprovalError):
     """T2-32 approval attestation is expired or invalidly future-dated."""
+
+
+class PremiseSensitivityUnrunError(BathosError):
+    """Raised at confirmatory gates when an active scope premise lacks a valid sensitivity check."""
+
+    code = BathosErrorCode.PREMISE_SENSITIVITY_UNRUN

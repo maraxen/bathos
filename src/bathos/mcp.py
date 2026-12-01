@@ -703,7 +703,56 @@ def get_run_tool(
         progress = read_progress(progress_path_for(run.id))
         if progress is not None:
             run_dict["progress"] = progress
+    from bathos.premises import effective_premises, summarize_run_premises
+
+    ws_root = Path(project_root) if project_root else _review_workspace()
+    eff_premises = effective_premises(run.id, catalog_dir=cat_dir, workspace_root=ws_root)
+    run_dict["effective_premises"] = [p.to_dict() for p in eff_premises]
+    run_dict["scope_premise_summary"] = summarize_run_premises(eff_premises)
     return run_dict
+
+
+@cisternal.tool(registry="bathos-cli", name="run_premises", cli_name="run-premises")
+def run_premises_tool(
+    run_id: str = "",
+    catalog_dir: str = "",
+    project_root: str = "",
+    include_superseded: bool = False,
+) -> dict:
+    """Inspect effective scope premises (including inherited upstream exclusions) for a run."""
+    if not run_id:
+        return {"error": "run_id is required"}
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    from bathos.errors import ResultHiddenError
+    from bathos.premises import effective_premises, summarize_run_premises
+
+    try:
+        run = get_run(
+            run_id,
+            cat_dir,
+            allow_cool_fallback=True,
+            include_superseded=include_superseded,
+        )
+    except ResultHiddenError as e:
+        return {
+            "error": str(e),
+            "error_code": "result_hidden",
+            "state": getattr(e, "state", "hidden"),
+            "validity_state": getattr(e, "state", "hidden"),
+            "defect_id": getattr(e, "defect_id", None),
+            "reason": getattr(e, "reason", None),
+            "replacement_id": getattr(e, "replacement_id", None),
+        }
+    if run is None:
+        return {"error": f"Run {run_id} not found"}
+    ws_root = Path(project_root) if project_root else _review_workspace()
+    premises = effective_premises(run.id, catalog_dir=cat_dir, workspace_root=ws_root)
+    return {
+        "ok": True,
+        "run_id": run.id,
+        "premises": [p.to_dict() for p in premises],
+        "summary": summarize_run_premises(premises),
+    }
 
 
 @cisternal.tool(registry="bathos-cli", name="run_sql", cli_name="sql")
@@ -2471,19 +2520,31 @@ def _eval_stoichiometry_sidecar(
     )
 
 
-def _classify_and_validate_discovered_sidecar(discovered_path: Path) -> tuple[dict, bool, bool]:
+def _classify_discovered_toml(
+    discovered_path: Path,
+    *,
+    check_stoich: bool = False,
+    check_premises: bool = False,
+    workspace_root: Path | None = None,
+    catalog_dir: Path | None = None,
+) -> tuple[dict, bool, bool, list[dict]]:
+    """Classify and validate a discovered `.bth.toml` / `.bth.lock.toml` file.
+
+    Returns ``(entry_dict, was_checked, passed, premise_findings)``.
+    """
     import tomllib
 
     from bathos.artifact_archive import parse_stub
-    from bathos.sidecar import SidecarError, parse_sidecar
+    from bathos.sidecar import SidecarError, is_parity_or_discrepancy_toml, parse_sidecar
     from bathos.stoichiometry import (
         NON_SIDECAR_ARTIFACT_TABLES,
         PROJECT_CONFIG_TABLES,
         SIDECAR_KIND_TABLES,
         SUBMIT_CONFIG_SIDECAR_TABLES,
     )
+    from bathos.validate import _evaluate_static_premises
 
-    def _fail(message: str) -> tuple[dict, bool, bool]:
+    def _fail(message: str) -> tuple[dict, bool, bool, list[dict]]:
         return (
             {
                 "path": str(discovered_path),
@@ -2494,9 +2555,10 @@ def _classify_and_validate_discovered_sidecar(discovered_path: Path) -> tuple[di
             },
             False,
             False,
+            [],
         )
 
-    def _skipped() -> tuple[dict, bool, bool]:
+    def _skipped() -> tuple[dict, bool, bool, list[dict]]:
         return (
             {
                 "path": str(discovered_path),
@@ -2507,6 +2569,7 @@ def _classify_and_validate_discovered_sidecar(discovered_path: Path) -> tuple[di
             },
             False,
             True,
+            [],
         )
 
     try:
@@ -2519,37 +2582,97 @@ def _classify_and_validate_discovered_sidecar(discovered_path: Path) -> tuple[di
             return _fail(str(parse_exc))
         return _fail(str(exc))
 
-    if discovered_path.name == ".bth.toml" and "project" in data and (
-        "stoichiometry" in data or "reagents" in data
-    ):
-        return _fail(
-            f"{discovered_path}: [stoichiometry] and [reagents] are forbidden in project .bth.toml; "
-            "declare them in per-script <stem>.bth.toml [experiment] sidecars"
-        )
+    if discovered_path.name == ".bth.toml" and "project" in data:
+        if "stoichiometry" in data or "reagents" in data:
+            return _fail(
+                f"{discovered_path}: [stoichiometry] and [reagents] are forbidden in project .bth.toml; "
+                "declare them in per-script <stem>.bth.toml [experiment] sidecars"
+            )
+        if "premises" in data:
+            return _fail(
+                f"{discovered_path}: [premises]/[[premises]] are forbidden in project .bth.toml; "
+                "declare them in per-script <stem>.bth.toml sidecars"
+            )
 
-    if any(key in data for key in SIDECAR_KIND_TABLES):
+    is_named_non_sidecar = (
+        is_parity_or_discrepancy_toml(discovered_path)
+        or discovered_path.name in {"claim.bth.toml", "parity.bth.toml"}
+        or discovered_path.name.endswith((".attestation.bth.toml", ".bth.lock.toml"))
+    )
+
+    if any(key in data for key in SIDECAR_KIND_TABLES) and not is_named_non_sidecar:
         try:
             sidecar = parse_sidecar(discovered_path)
         except SidecarError as exc:
             return _fail(str(exc))
-        if sidecar.stoichiometry is None and not sidecar.reagents:
-            return _skipped()
-        entry, passed = _eval_stoichiometry_sidecar(
-            sidecar, discovered_path, require_stoich=False
-        )
-        return entry, True, passed
+
+        prem_findings: list[dict] = []
+        prem_errors: list[str] = []
+        if check_premises:
+            p_errs, p_finds, _ = _evaluate_static_premises(
+                sidecar,
+                sidecar_path=discovered_path,
+                workspace_root=workspace_root,
+                catalog_dir=catalog_dir,
+            )
+            prem_errors = [f"{e.field}: {e.message}" for e in p_errs]
+            for f in p_finds:
+                prem_findings.append(
+                    {
+                        "source": "sidecar",
+                        "path": str(discovered_path),
+                        "kind": f["kind"],
+                        "premise_id": f["premise_id"],
+                        "effective_status": f.get("effective_status", ""),
+                        "message": f["message"],
+                    }
+                )
+
+        if check_stoich and (sidecar.stoichiometry is not None or sidecar.reagents):
+            entry, passed = _eval_stoichiometry_sidecar(
+                sidecar, discovered_path, require_stoich=False
+            )
+            if prem_errors:
+                entry["errors"].extend(prem_errors)
+                entry["ok"] = False
+                entry["status"] = "error"
+                passed = False
+            return entry, True, passed, prem_findings
+
+        if check_premises:
+            if prem_errors:
+                return _fail("; ".join(prem_errors))
+            return (
+                {
+                    "path": str(discovered_path),
+                    "ok": True,
+                    "status": "ok" if (sidecar.premises or sidecar.excluded_levels) else "skipped",
+                    "errors": [],
+                    "warnings": [f["message"] for f in prem_findings],
+                },
+                bool(sidecar.premises or sidecar.excluded_levels),
+                True,
+                prem_findings,
+            )
+
+        return _skipped()
 
     if "stoichiometry" in data or "reagents" in data:
         return _fail(
             f"{discovered_path}: [stoichiometry] and [reagents] are restricted to [experiment] "
             "sidecars and forbidden in config, artifact, stub, or submit-config TOML files"
         )
+    if "premises" in data:
+        return _fail(
+            f"{discovered_path}: [premises]/[[premises]] are restricted to script sidecars and "
+            "forbidden in config, artifact, stub, or submit-config TOML files"
+        )
 
     top_keys = set(data)
     is_project_cfg = discovered_path.name == ".bth.toml" and bool(
         top_keys & PROJECT_CONFIG_TABLES
     )
-    is_artifact = bool(top_keys & NON_SIDECAR_ARTIFACT_TABLES)
+    is_artifact = is_named_non_sidecar or bool(top_keys & NON_SIDECAR_ARTIFACT_TABLES)
     is_archive_stub = (
         discovered_path.name != ".bth.toml"
         and not data
@@ -2570,6 +2693,13 @@ def _classify_and_validate_discovered_sidecar(discovered_path: Path) -> tuple[di
     return _fail(f"{discovered_path}: missing recognized sidecar kind table")
 
 
+def _classify_and_validate_discovered_sidecar(discovered_path: Path) -> tuple[dict, bool, bool]:
+    entry, was_checked, passed, _prem = _classify_discovered_toml(
+        discovered_path, check_stoich=True
+    )
+    return entry, was_checked, passed
+
+
 @cisternal.tool(registry="bathos-cli", name="check", cli_name="check")
 def check_tool(
     catalog_dir: str = "",
@@ -2581,6 +2711,8 @@ def check_tool(
     rebaseline: bool = False,
     check_docs: bool = False,
     doc_store: str = "",
+    check_premises: bool = False,
+    strict_premises: bool = False,
 ) -> dict:
     """Check run freshness vs git HEAD.
 
@@ -2602,6 +2734,9 @@ def check_tool(
         check_docs: Also check decision docs for citations to postmortem-overridden runs/campaigns
             (runs automatically when doc_store has docs; pass True to enforce explicitly)
         doc_store: Optional explicit decision doc store path for override detection
+        check_premises: Validate `[premises]`/`[[premises]]` across sidecars and inspect
+            catalog runs via `effective_premises`
+        strict_premises: Treat any scope premise finding as a blocking check error (exit 1)
 
     Returns:
         Dict with check results
@@ -2609,8 +2744,15 @@ def check_tool(
     from bathos.checker import check_output_files, check_output_sha_drift, rebaseline_run_outputs
     from bathos.doc_store import find_overridden_decision_docs
     from bathos.linter import iter_project_sidecars
+    from bathos.premises import (
+        OWNER_AUTHORIZED_STATUSES,
+        check_run_premise_sensitivity,
+        effective_premises,
+    )
     from bathos.query import get_run
     from bathos.sidecar import SidecarError, parse_sidecar
+    from bathos.validate import _evaluate_static_premises
+    from bathos.walk import iter_project_files
 
     cat_dir = _get_catalog_dir(catalog_dir or None)
     proj_root = Path(project_root) if project_root else Path.cwd()
@@ -2667,6 +2809,9 @@ def check_tool(
     stoichiometry_failure_count = 0
     stoichiometry_checked_count = 0
     stoich_zero_error = ""
+    premise_findings: list[dict] = []
+    premise_structural_errors: list[str] = []
+    effective_check_premises = check_premises or strict_premises
 
     if sidecar_path:
         target_path = Path(sidecar_path)
@@ -2697,6 +2842,7 @@ def check_tool(
                     }
                 )
                 stoichiometry_failure_count = 1
+                premise_structural_errors.append(str(exc))
             else:
                 entry, passed = _eval_stoichiometry_sidecar(
                     sidecar, target_path, require_stoich=check_stoichiometry
@@ -2705,20 +2851,135 @@ def check_tool(
                 stoichiometry_checked_count = 1
                 if not passed:
                     stoichiometry_failure_count = 1
-    elif check_stoichiometry:
-        for discovered_path in iter_project_sidecars(proj_root):
-            entry, was_checked, passed = _classify_and_validate_discovered_sidecar(discovered_path)
-            stoichiometry_results.append(entry)
-            if was_checked:
-                stoichiometry_checked_count += 1
-            if not passed:
-                stoichiometry_failure_count += 1
 
-        if stoichiometry_checked_count == 0 and stoichiometry_failure_count == 0:
+                p_errs, p_finds, _ = _evaluate_static_premises(
+                    sidecar,
+                    sidecar_path=target_path,
+                    workspace_root=proj_root,
+                    catalog_dir=cat_dir,
+                )
+                for err in p_errs:
+                    premise_structural_errors.append(
+                        f"{target_path}: {err.field}: {err.message}"
+                    )
+                for f in p_finds:
+                    premise_findings.append(
+                        {
+                            "source": "sidecar",
+                            "path": str(target_path),
+                            "kind": f["kind"],
+                            "premise_id": f["premise_id"],
+                            "effective_status": f.get("effective_status", ""),
+                            "message": f["message"],
+                        }
+                    )
+    elif check_stoichiometry or effective_check_premises:
+        discovered_files: list[Path] = []
+        seen_discovered: set[Path] = set()
+        for p in iter_project_sidecars(proj_root):
+            rp = p.resolve()
+            if rp not in seen_discovered:
+                seen_discovered.add(rp)
+                discovered_files.append(p)
+        if effective_check_premises:
+            for suffix in (".bth.toml", ".bth.lock.toml"):
+                for p in iter_project_files(proj_root, suffix, event_name="lint.boundary_pruned"):
+                    rp = p.resolve()
+                    if rp not in seen_discovered:
+                        seen_discovered.add(rp)
+                        discovered_files.append(p)
+
+        for discovered_path in discovered_files:
+            entry, was_checked, passed, p_finds = _classify_discovered_toml(
+                discovered_path,
+                check_stoich=check_stoichiometry,
+                check_premises=effective_check_premises,
+                workspace_root=proj_root,
+                catalog_dir=cat_dir,
+            )
+            if check_stoichiometry:
+                stoichiometry_results.append(entry)
+                if was_checked:
+                    stoichiometry_checked_count += 1
+                if not passed:
+                    stoichiometry_failure_count += 1
+            elif not passed:
+                premise_structural_errors.extend(entry.get("errors", []))
+            premise_findings.extend(p_finds)
+
+        if check_stoichiometry and stoichiometry_checked_count == 0 and stoichiometry_failure_count == 0:
             stoichiometry_failure_count = 1
             stoich_zero_error = (
                 f"No sidecar files declaring [stoichiometry] or [reagents] found under {proj_root}"
             )
+
+    if effective_check_premises:
+        for r in results:
+            eff_list = effective_premises(r.run_id, catalog_dir=cat_dir, workspace_root=proj_root)
+            sens_failures = check_run_premise_sensitivity(
+                r.run_id, catalog_dir=cat_dir, workspace_root=proj_root
+            )
+            sens_fail_by_pid = {f.premise_id: f.reason for f in sens_failures}
+            seen_keys: set[tuple[str, str]] = set()
+            for p in eff_list:
+                is_error_code = p.error_code in {
+                    "unresolvable_ancestor_sidecar",
+                    "sidecar_sha_mismatch",
+                    "premise_assumes_cycle",
+                    "lineage_cycle_detected",
+                    "premise_lineage_conflict",
+                }
+                is_non_owner = p.effective_status not in OWNER_AUTHORIZED_STATUSES
+                has_sens_fail = p.id in sens_fail_by_pid
+                if is_error_code or is_non_owner or has_sens_fail:
+                    kind = (
+                        p.error_code
+                        if is_error_code
+                        else (
+                            "scope_premise_conditional_ruling"
+                            if p.effective_status == "conditional_owner_ruling"
+                            else (
+                                "scope_premise_sensitivity_unrun"
+                                if has_sens_fail
+                                else "scope_premise_non_owner"
+                            )
+                        )
+                    )
+                    seen_keys.add((p.id, kind))
+                    premise_findings.append(
+                        {
+                            "source": "run",
+                            "run_id": r.run_id,
+                            "kind": kind,
+                            "premise_id": p.id,
+                            "effective_status": p.effective_status,
+                            "sensitivity_check": p.sensitivity_check,
+                            "inherited": p.inherited,
+                            "origin_run_id": p.origin_run_id,
+                            "message": (
+                                sens_fail_by_pid.get(p.id)
+                                or "; ".join(p.warnings)
+                                or f"run {r.run_id[:8]} premise {p.id!r} ({p.effective_status})"
+                            ),
+                        }
+                    )
+            for f in sens_failures:
+                if (f.premise_id, "scope_premise_sensitivity_unrun") not in seen_keys and (
+                    f.premise_id.startswith("excluded_levels.")
+                    or not any(p.id == f.premise_id for p in eff_list)
+                ):
+                    premise_findings.append(
+                        {
+                            "source": "run",
+                            "run_id": r.run_id,
+                            "kind": "excluded_levels_without_premise"
+                            if f.premise_id.startswith("excluded_levels.")
+                            else "scope_premise_sensitivity_unrun",
+                            "premise_id": f.premise_id,
+                            "effective_status": "unverified",
+                            "message": f.reason,
+                        }
+                    )
 
     flagged_docs_raw = find_overridden_decision_docs(
         proj_root,
@@ -2738,6 +2999,8 @@ def check_tool(
         "stoichiometry_failure_count": stoichiometry_failure_count,
         "flagged_docs": flagged_docs,
         "flagged_doc_count": len(flagged_docs),
+        "premise_findings": premise_findings,
+        "premise_warning_count": len(premise_findings),
     }
     error_parts: list[str] = []
     if stale_count > 0 or drift_count > 0:
@@ -2750,6 +3013,12 @@ def check_tool(
         error_parts.append(stoich_zero_error)
     elif stoichiometry_failure_count > 0:
         error_parts.append(f"{stoichiometry_failure_count} stoichiometry check failure(s) detected")
+    if premise_structural_errors:
+        error_parts.append("; ".join(premise_structural_errors))
+    elif strict_premises and premise_findings:
+        error_parts.append(
+            f"{len(premise_findings)} scope premise warning(s) detected (--strict-premises)"
+        )
     if flagged_docs and (check_docs or len(flagged_docs) > 0):
         error_parts.append(
             f"{len(flagged_docs)} decision doc(s) cite postmortem-overridden run/verdict(s)"
@@ -3940,6 +4209,23 @@ async def mcp_get_run_tool(
     )
 
 
+@cisternal.tool(registry="bathos", name="run_premises")
+@traced_tool
+async def mcp_run_premises_tool(
+    run_id: str = "",
+    catalog_dir: str = "",
+    project_root: str = "",
+    include_superseded: bool = False,
+) -> dict:
+    """Inspect effective scope premises (including inherited upstream exclusions) for a run."""
+    return run_premises_tool(
+        run_id=run_id,
+        catalog_dir=catalog_dir,
+        project_root=project_root,
+        include_superseded=include_superseded,
+    )
+
+
 @cisternal.tool(registry="bathos-cli", name="cite_run", cli_name="cite")
 def cite_run_tool(
     run_id: str,
@@ -4875,6 +5161,8 @@ async def mcp_check_tool(
     rebaseline: bool = False,
     check_docs: bool = False,
     doc_store: str = "",
+    check_premises: bool = False,
+    strict_premises: bool = False,
 ) -> dict:
     """Check run freshness vs git HEAD."""
     return check_tool(
@@ -4887,6 +5175,8 @@ async def mcp_check_tool(
         rebaseline=rebaseline,
         check_docs=check_docs,
         doc_store=doc_store,
+        check_premises=check_premises,
+        strict_premises=strict_premises,
     )
 
 
@@ -5788,15 +6078,21 @@ def _claim_register_sync(
                 "error_code": BathosErrorCode.CAMPAIGN_ERROR.value,
             }
         except BathosError as e:
+            from bathos.errors import EXCEPTION_TO_CODE
+
             raw_code = getattr(e, "code", None)
+            mapped = (
+                str(raw_code.value)
+                if isinstance(raw_code, Enum)
+                else (raw_code if isinstance(raw_code, str) and raw_code else None)
+            )
+            if not mapped:
+                fallback = EXCEPTION_TO_CODE.get(type(e).__name__)
+                mapped = fallback.value if isinstance(fallback, Enum) else "register_failed"
             return {
                 "ok": False,
                 "error": str(e) or type(e).__name__,
-                "error_code": (
-                    str(raw_code.value)
-                    if isinstance(raw_code, Enum)
-                    else (raw_code if isinstance(raw_code, str) and raw_code else "register_failed")
-                ),
+                "error_code": mapped,
             }
         except (RuntimeError, FileNotFoundError) as e:
             return {
@@ -6508,7 +6804,8 @@ def validate_sidecar_tool(
     # Same prior-run answer `bth run` gets (prereg.gate_check): looked up only for a stage that
     # needs it, so legacy exploration/calibration sidecars validate as they do at run time.
     from bathos.prereg import _stem_has_prior_runs
-    from bathos.sidecar import parse_source
+    from bathos.sidecar import parse_premise_source, parse_source
+    from bathos.validate import summarize_static_premises
 
     cat_dir = _get_catalog_dir(None)
     needs_catalog = bool(
@@ -6518,23 +6815,43 @@ def validate_sidecar_tool(
             for s in sidecar.outcomes.values()
             if s.source
         )
+        or any(
+            p.decided_by == "inherited"
+            and (psrc := parse_premise_source(p.source)) is not None
+            and psrc[0] == "run"
+            for p in sidecar.premises
+        )
     )
     stem_has_runs = sidecar.stage_name_raw in ("exploration", "calibration") and (
         _stem_has_prior_runs(sidecar_path, cat_dir)
     )
+    effective_cat_dir = cat_dir if needs_catalog else None
     validation = validate_sidecar_impl(
         sidecar,
         sidecar_path=sidecar_path,
         claim=claim,
         stem_has_prior_runs=stem_has_runs,
         result=parsed_result,
-        catalog_dir=cat_dir if needs_catalog else None,
+        catalog_dir=effective_cat_dir,
         enforce_stat005=gate_ready,
+    )
+
+    scope_premises_summary = (
+        summarize_static_premises(
+            sidecar,
+            sidecar_path=sidecar_path,
+            catalog_dir=effective_cat_dir,
+        )
+        if sidecar.premises
+        else None
     )
 
     if validation.errors:
         error_msgs = [f"{e.field}: {e.message}" for e in validation.errors]
-        return _fail(error_msgs, validation.warnings)
+        fail_res = _fail(error_msgs, validation.warnings)
+        if scope_premises_summary is not None:
+            fail_res["scope_premises"] = scope_premises_summary
+        return fail_res
 
     ok_result: dict = {"validation_ok": True, "path": path}
     if parsed_result is not None:
@@ -6545,6 +6862,8 @@ def validate_sidecar_tool(
             ok_result["matched_outcome"] = matched
     if validation.warnings:
         ok_result["warnings"] = validation.warnings
+    if scope_premises_summary is not None:
+        ok_result["scope_premises"] = scope_premises_summary
     return ok_result
 
 
@@ -9397,6 +9716,7 @@ _WIRED = wire(
         "judgement_record",
         "find_runs",
         "get_run",
+        "run_premises",
         "cite_run",
         "verify_citations",
         "lineage_prov",
