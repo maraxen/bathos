@@ -720,3 +720,84 @@ def find_overridden_decision_docs(
                     )
 
     return flagged
+
+
+def inspect_doc(
+    path_or_slug: str,
+    *,
+    workspace_root: Path | str | None = None,
+    doc_store: str = "",
+) -> dict[str, Any]:
+    """Read-only inspection of a markdown doc with citation extraction and addendum supersession banners."""
+    from bathos.errors import VerdictNotFoundError
+    from bathos.verdicts import _collect_claims_from_banners, resolve_supersession_banners
+    from bathos.workspace import resolve_workspace
+
+    root = Path(workspace_root).expanduser().resolve() if workspace_root else resolve_workspace().fs_root
+    query = path_or_slug.strip()
+    if not query:
+        raise VerdictNotFoundError("Document path or slug is required")
+
+    target: Path | None = None
+    direct = Path(query)
+    if not direct.is_absolute():
+        direct = root / direct
+    if direct.is_file():
+        target = direct.resolve()
+    else:
+        for ds in _scan_doc_directories(root, doc_store=doc_store):
+            for md_path in sorted(ds.rglob("*.md")):
+                if md_path.name == query or md_path.stem == query:
+                    target = md_path.resolve()
+                    break
+            if target is not None:
+                break
+
+    if target is None or not target.is_file():
+        raise VerdictNotFoundError(f"Document '{path_or_slug}' not found under {root}", path=query)
+
+    content = target.read_text(encoding="utf-8")
+    meta, body, _ = parse_doc_frontmatter(content)
+    citations = extract_doc_citations(content)
+
+    try:
+        rel_doc = target.relative_to(root).as_posix()
+    except ValueError:
+        rel_doc = str(target)
+
+    doc_id = str(meta.get("id") or meta.get("verdict_id") or target.stem).strip()
+    banners = resolve_supersession_banners(
+        root,
+        parent_id=doc_id,
+        parent_path=rel_doc,
+        doc_path=rel_doc,
+        run_ids=citations.run_ids,
+        campaign_ids=citations.campaign_ids,
+        finding_id=citations.finding_ids[0] if citations.finding_ids else "",
+    )
+    claims = _collect_claims_from_banners(banners)
+    banner_prefix = "\n".join(b["banner_text"] for b in banners)
+    base_msg = f"{rel_doc} (status={citations.doc_status or 'unspecified'})"
+    message = f"{banner_prefix}\n{base_msg}" if banner_prefix else base_msg
+
+    return {
+        "ok": True,
+        "id": doc_id,
+        "path": str(target),
+        "rel_path": rel_doc,
+        "status": citations.doc_status,
+        "stated_verdict": citations.stated_verdict,
+        "frontmatter": meta,
+        "body": body,
+        "citations": {
+            "run_ids": list(citations.run_ids),
+            "campaign_ids": list(citations.campaign_ids),
+            "finding_ids": list(citations.finding_ids),
+            "avenue_ids": list(citations.avenue_ids),
+            "acknowledged_overrides": list(citations.acknowledged_overrides),
+        },
+        "supersession_banners": banners,
+        "superseded_claims": claims,
+        "is_superseded": bool(banners),
+        "message": message,
+    }

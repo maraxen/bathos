@@ -133,13 +133,17 @@ def _format_avenues(
 
     counts: dict[str, int] = {}
     recheck_count = 0
+    weak_count = 0
     for av in avenues:
         counts[av.status] = counts.get(av.status, 0) + 1
         if av.effective_validity == "needs_recheck":
             recheck_count += 1
+        if getattr(av, "weak_closure", False):
+            weak_count += 1
     summary = {
         "total": len(avenues),
         "needs_recheck_count": recheck_count,
+        "weak_closure_count": weak_count,
         "counts_by_status": counts,
     }
 
@@ -161,14 +165,22 @@ def _format_avenues(
 
     lines: list[str] = []
     for av in candidates[:3]:
+        weak_suffix = ""
+        if getattr(av, "weak_closure", False):
+            fcs = getattr(av, "failure_classes", []) or []
+            wreasons = getattr(av, "weak_closure_reasons", []) or []
+            if "undetermined" in fcs or any("undetermined" in r for r in wreasons):
+                weak_suffix = " (weak/undetermined)"
+            else:
+                weak_suffix = " (weak)"
         if av.effective_validity == "needs_recheck":
-            lines.append(f"? AVENUE RECHECK: '{av.id}' (supporting evidence invalid/hidden)")
+            lines.append(f"? AVENUE RECHECK: '{av.id}' (supporting evidence invalid/hidden){weak_suffix}")
         elif av.status == "CLOSED-MECHANISM":
             mech = _truncate_text(av.limiting_mechanism, 60)
-            lines.append(f"x CLOSED-MECHANISM: '{av.id}' ({mech})")
+            lines.append(f"x CLOSED-MECHANISM: '{av.id}' ({mech}){weak_suffix}")
         elif av.status == "VOID":
             mech = _truncate_text(av.limiting_mechanism, 60)
-            lines.append(f"x VOID: '{av.id}' ({mech})")
+            lines.append(f"x VOID: '{av.id}' ({mech}){weak_suffix}")
         elif av.status == "CLOSED-SCOPED":
             parts: list[str] = []
             if av.scope.n is not None:
@@ -178,16 +190,16 @@ def _format_avenues(
             if av.scope.regime:
                 parts.append(f"regime={_truncate_text(av.scope.regime, 24)}")
             scope_str = ", ".join(parts) if parts else "scoped"
-            lines.append(f"~ CLOSED-SCOPED: '{av.id}' [{scope_str}]")
+            lines.append(f"~ CLOSED-SCOPED: '{av.id}' [{scope_str}]{weak_suffix}")
         elif av.status == "COMPARATOR-ONLY":
             mech = _truncate_text(av.limiting_mechanism, 60)
-            lines.append(f"~ COMPARATOR-ONLY: '{av.id}' ({mech})")
+            lines.append(f"~ COMPARATOR-ONLY: '{av.id}' ({mech}){weak_suffix}")
         elif av.status == "POSITIVE":
             title_short = _truncate_text(av.title, 60)
-            lines.append(f"+ POSITIVE: '{av.id}' ({title_short})")
+            lines.append(f"+ POSITIVE: '{av.id}' ({title_short}){weak_suffix}")
         elif av.status == "PARKED":
             rc_short = _truncate_text(av.reopen_condition, 60)
-            lines.append(f"~ PARKED: '{av.id}' ({rc_short})")
+            lines.append(f"~ PARKED: '{av.id}' ({rc_short}){weak_suffix}")
 
     return lines, summary
 

@@ -227,6 +227,14 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     AVENUE_VALIDATION_ERROR = "avenue_validation_error"
     AVENUE_REOPEN_REASON_REQUIRED = "avenue_reopen_reason_required"
 
+    # Verdict scope, closure strength, addendum supersession & failure taxonomy (#3352, #3354).
+    VERDICT_INVALID = "verdict_invalid"
+    VERDICT_NOT_FOUND = "verdict_not_found"
+    VERDICT_NEGATIVE_UNBACKED = "verdict_negative_unbacked"
+    VERDICT_FAILURE_CLASS_INVALID = "verdict_failure_class_invalid"
+    VERDICT_CONTROL_REQUIRED = "verdict_control_required"
+    VERDICT_ADDENDUM_INVALID = "verdict_addendum_invalid"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -387,6 +395,13 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.AVENUE_ALREADY_EXISTS: "An avenue with that ID already exists in .bth/closures.toml. Use 'bth avenue update' or 'bth avenue reopen' instead.",
     BathosErrorCode.AVENUE_VALIDATION_ERROR: "Fix the invalid field, status/strength combination, scope, supersedes target, or link reference in .bth/closures.toml and run 'bth avenue validate'.",
     BathosErrorCode.AVENUE_REOPEN_REASON_REQUIRED: "This avenue is closed or void. Provide a non-empty --reason / --reopen-reason addressing its stored limiting_mechanism and reopen_condition.",
+    # Verdict scope, closure strength, addendum supersession & failure taxonomy (#3352, #3354).
+    BathosErrorCode.VERDICT_INVALID: "Fix the verdict schema, scope types (scope.n/L cannot be bool), or missing required outcome/fields and re-run 'bth verdict validate'.",
+    BathosErrorCode.VERDICT_NOT_FOUND: "No verdict or document matched that ID or path. Run 'bth verdict ls' to list discovered verdicts.",
+    BathosErrorCode.VERDICT_NEGATIVE_UNBACKED: "Negative verdicts require closure_strength ('mechanism'|'testbed'|'instrument-caveated'), non-empty non-placeholder reopen_condition, variables_never_varied when scoped, and mechanistic+control backing for 'mechanism' closures.",
+    BathosErrorCode.VERDICT_FAILURE_CLASS_INVALID: "Set failure_class to one of: objective_limited, support_or_constraint_limited, gradient_absent, landscape_limited, instrument_or_fitter, undetermined.",
+    BathosErrorCode.VERDICT_CONTROL_REQUIRED: "Provide a non-empty, non-placeholder establishing_control reference for determined failure_class values, or set failure_class = 'undetermined' if not yet isolated.",
+    BathosErrorCode.VERDICT_ADDENDUM_INVALID: "Fix the [addendum] fields: amends (non-empty target), reason (non-empty when retracting), and supersedes_claim (string or list of non-empty strings).",
 }
 
 
@@ -674,6 +689,14 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "AvenueAlreadyExistsError": BathosErrorCode.AVENUE_ALREADY_EXISTS,
     "AvenueValidationError": BathosErrorCode.AVENUE_VALIDATION_ERROR,
     "AvenueReopenReasonRequiredError": BathosErrorCode.AVENUE_REOPEN_REASON_REQUIRED,
+    # Verdict scope, closure strength, addendum supersession & failure taxonomy (#3352, #3354)
+    "VerdictError": BathosErrorCode.VERDICT_INVALID,
+    "VerdictInvalidError": BathosErrorCode.VERDICT_INVALID,
+    "VerdictNotFoundError": BathosErrorCode.VERDICT_NOT_FOUND,
+    "VerdictNegativeUnbackedError": BathosErrorCode.VERDICT_NEGATIVE_UNBACKED,
+    "VerdictFailureClassInvalidError": BathosErrorCode.VERDICT_FAILURE_CLASS_INVALID,
+    "VerdictControlRequiredError": BathosErrorCode.VERDICT_CONTROL_REQUIRED,
+    "VerdictAddendumInvalidError": BathosErrorCode.VERDICT_ADDENDUM_INVALID,
 }
 
 
@@ -1238,3 +1261,61 @@ class AvenueReopenReasonRequiredError(AvenueError):
         self.status = status
         self.limiting_mechanism = limiting_mechanism
         self.reopen_condition = reopen_condition
+
+
+# ── Verdict Scope, Closure Strength & Failure Taxonomy Exceptions (#3352, #3354)
+
+
+class VerdictError(BathosError):
+    """Base error for structured verdict, addendum, and failure-taxonomy operations."""
+
+    error_code: BathosErrorCode = BathosErrorCode.VERDICT_INVALID
+
+    def __init__(
+        self,
+        message: str = "Verdict operation failed",
+        *,
+        verdict_id: str | None = None,
+        path: str | None = None,
+        errors: list[str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.verdict_id = verdict_id
+        self.path = path
+        self.errors = errors or []
+
+
+class VerdictInvalidError(VerdictError):
+    """Verdict schema, scope field types, or required outcome/fields are invalid."""
+
+    error_code = BathosErrorCode.VERDICT_INVALID
+
+
+class VerdictNotFoundError(VerdictError):
+    """Requested verdict or document ID/path could not be found."""
+
+    error_code = BathosErrorCode.VERDICT_NOT_FOUND
+
+
+class VerdictNegativeUnbackedError(VerdictError):
+    """Negative verdict lacks required closure_strength, scope, reopen_condition, variables_never_varied, or mechanism backing."""
+
+    error_code = BathosErrorCode.VERDICT_NEGATIVE_UNBACKED
+
+
+class VerdictFailureClassInvalidError(VerdictError):
+    """failure_class is outside the closed 6-value taxonomy enum."""
+
+    error_code = BathosErrorCode.VERDICT_FAILURE_CLASS_INVALID
+
+
+class VerdictControlRequiredError(VerdictError):
+    """A determined failure_class requires a non-empty, non-placeholder establishing_control."""
+
+    error_code = BathosErrorCode.VERDICT_CONTROL_REQUIRED
+
+
+class VerdictAddendumInvalidError(VerdictError):
+    """Addendum record has invalid amends, reason, or supersedes_claim fields."""
+
+    error_code = BathosErrorCode.VERDICT_ADDENDUM_INVALID

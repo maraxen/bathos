@@ -159,6 +159,10 @@ class AvenueRecord:
     effective_validity: str = "valid"
     validity_warnings: list[str] = field(default_factory=list)
     advisories: list[str] = field(default_factory=list)
+    weak_closure: bool = False
+    weak_closure_reasons: list[str] = field(default_factory=list)
+    failure_classes: list[str] = field(default_factory=list)
+    supersession_banners: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -181,6 +185,10 @@ class AvenueRecord:
             "effective_validity": self.effective_validity,
             "validity_warnings": list(self.validity_warnings),
             "advisories": list(self.advisories),
+            "weak_closure": self.weak_closure,
+            "weak_closure_reasons": list(self.weak_closure_reasons),
+            "failure_classes": list(self.failure_classes),
+            "supersession_banners": list(self.supersession_banners),
         }
 
 
@@ -195,6 +203,7 @@ class ClosureValidityReport:
     avenues: list[AvenueRecord] = field(default_factory=list)
     unlinked_findings: list[str] = field(default_factory=list)
     recheck_avenues: list[str] = field(default_factory=list)
+    weak_closure_avenues: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -202,6 +211,8 @@ class ClosureValidityReport:
             "errors": list(self.errors),
             "warnings": list(self.warnings),
             "count": self.count,
+            "weak_closure_count": len(self.weak_closure_avenues),
+            "weak_closure_avenues": list(self.weak_closure_avenues),
         }
         if not self.ok:
             out["error"] = "; ".join(self.errors) if self.errors else "Closure register validation failed"
@@ -746,6 +757,22 @@ def _verdict_target_exists(vid: str, ws_root: Path, catalog_dir: Path) -> bool:
             if p.name == vid or p.stem.split(".")[0] == vid:
                 return True
 
+    # Verdict files under .bth/verdicts/ and .praxia/verdicts/
+    with contextlib.suppress(Exception):
+        from bathos.verdicts import _id_or_path_matches, discover_verdicts
+
+        for v in discover_verdicts(
+            ws_root, include_findings=False, include_docs=False, attach_banners=False
+        ):
+            for candidate_ref in (
+                v.id,
+                v.rel_path,
+                v.file_path.name if v.file_path else "",
+                v.file_path.stem if v.file_path else "",
+            ):
+                if candidate_ref and _id_or_path_matches(vid, candidate_ref):
+                    return True
+
     # Decision docs under .bth/docs or .praxia/docs/decisions
     for doc_dir in (ws_root / ".bth" / "docs", ws_root / ".praxia" / "docs" / "decisions"):
         if doc_dir.is_dir():
@@ -820,6 +847,10 @@ def _apply_read_time_validity(
     for rec in records:
         rec.effective_validity = "valid"
         rec.validity_warnings = []
+        rec.weak_closure = False
+        rec.weak_closure_reasons = []
+        rec.failure_classes = []
+        rec.supersession_banners = []
         if rec.status == "POSITIVE" and rec.evidence_strength == "spike":
             msg = (
                 f"Avenue '{rec.id}' is POSITIVE with 'spike' evidence_strength; "
@@ -905,6 +936,145 @@ def _apply_read_time_validity(
                     rec.validity_warnings.append(
                         f"Linked finding '{fid}' has status '{f_status}'"
                     )
+
+    _apply_taxonomy_and_banners(records, resolved_by_avenue, ws_root)
+
+
+def _apply_taxonomy_and_banners(
+    records: list[AvenueRecord],
+    resolved_by_avenue: dict[str, list[str]],
+    ws_root: Path,
+) -> None:
+    """Populate `weak_closure`, `weak_closure_reasons`, `failure_classes`, and `supersession_banners`."""
+    from bathos.postmortem import parse_postmortem
+    from bathos.verdicts import (
+        _id_or_path_matches,
+        discover_verdicts,
+        resolve_supersession_banners,
+    )
+    from bathos.walk import iter_project_files
+
+    verdicts = discover_verdicts(
+        ws_root, include_findings=True, include_docs=True, attach_banners=True
+    )
+    postmortems: list[tuple[str, Any]] = []
+    if ws_root.exists():
+        for pm_file in iter_project_files(
+            ws_root, ".bth.postmortem.toml", event_name="closures.boundary_pruned"
+        ):
+            with contextlib.suppress(Exception):
+                rel_pm = pm_file.resolve().relative_to(ws_root.resolve()).as_posix()
+                postmortems.append((rel_pm, parse_postmortem(pm_file)))
+
+    def _ref_matches(query: str, target: str) -> bool:
+        return bool(query and target and _id_or_path_matches(query, target))
+
+    for rec in records:
+        run_refs = list(dict.fromkeys([*rec.run_ids, *resolved_by_avenue.get(rec.id, [])]))
+        failure_classes: list[str] = []
+        weak_reasons: list[str] = []
+        matched_verdicts = []
+        banners: list[dict[str, Any]] = []
+        seen_banner_keys: set[tuple[str, str, tuple[str, ...]]] = set()
+
+        def _add_banners(items: list[dict[str, Any]]) -> None:
+            for b in items:
+                key = (
+                    str(b.get("parent_id", "")),
+                    str(b.get("addendum_id", "")),
+                    tuple(b.get("supersedes_claim", []) or ()),
+                )
+                if key not in seen_banner_keys:
+                    seen_banner_keys.add(key)
+                    banners.append(b)
+
+        def _record_fc(fc: str, source_ref: str) -> None:
+            cleaned = fc.strip()
+            if not cleaned:
+                return
+            if cleaned not in failure_classes:
+                failure_classes.append(cleaned)
+            if cleaned == "undetermined":
+                reason = f"undetermined (from {source_ref})"
+                if reason not in weak_reasons:
+                    weak_reasons.append(reason)
+
+        # 1. Linked verdicts (via verdict_ids, finding_ids, or run_ids)
+        for v in verdicts:
+            v_refs = [
+                v.id,
+                v.rel_path,
+                v.file_path.name if v.file_path else "",
+                v.file_path.stem if v.file_path else "",
+            ]
+            hit = False
+            if any(_ref_matches(vid, vr) for vid in rec.verdict_ids for vr in v_refs if vr):
+                hit = True
+            if not hit and any(
+                _ref_matches(fid, vr) for fid in rec.finding_ids for vr in v_refs if vr
+            ):
+                hit = True
+            if not hit and any(
+                _ref_matches(rr, vr_id) for rr in run_refs for vr_id in v.run_ids
+            ):
+                hit = True
+            if hit:
+                matched_verdicts.append(v)
+                _record_fc(v.failure_class, v.rel_path or v.id)
+                _add_banners(v.supersession_banners)
+
+        # 2. Linked postmortems (via BOTH run_ids AND verdict_ids)
+        for rel_pm, pm in postmortems:
+            pm_hit = False
+            if pm.run_id and any(_ref_matches(rr, pm.run_id) for rr in run_refs):
+                pm_hit = True
+            if not pm_hit and pm.amendments:
+                for am in pm.amendments:
+                    if am.amends_run_id and any(
+                        _ref_matches(rr, am.amends_run_id) for rr in run_refs
+                    ):
+                        pm_hit = True
+                        break
+            if not pm_hit and rec.verdict_ids:
+                pm_refs = [rel_pm, Path(rel_pm).name, Path(rel_pm).stem.split(".")[0]]
+                if pm.campaign_id:
+                    pm_refs.append(pm.campaign_id)
+                if pm.run_id:
+                    pm_refs.append(pm.run_id)
+                if any(_ref_matches(vid, pr) for vid in rec.verdict_ids for pr in pm_refs if pr):
+                    pm_hit = True
+            if pm_hit:
+                _record_fc(pm.failure_class, rel_pm)
+
+        # 3. Closure strength check across matched verdicts
+        if rec.status in ("CLOSED-MECHANISM", "CLOSED-SCOPED", "COMPARATOR-ONLY") and matched_verdicts:
+            strengths = [v.closure_strength for v in matched_verdicts if v.closure_strength]
+            if strengths and "mechanism" not in strengths:
+                for st in strengths:
+                    if st in ("testbed", "instrument-caveated"):
+                        r = f"closure_strength={st}"
+                        if r not in weak_reasons:
+                            weak_reasons.append(r)
+
+        # 4. Direct/transitive supersession banners for avenue's verdict_ids/finding_ids/run_ids
+        for vid in rec.verdict_ids:
+            _add_banners(resolve_supersession_banners(ws_root, parent_id=vid, parent_path=vid))
+        for fid in rec.finding_ids:
+            _add_banners(resolve_supersession_banners(ws_root, finding_id=fid))
+        if run_refs:
+            _add_banners(resolve_supersession_banners(ws_root, run_ids=run_refs))
+
+        rec.failure_classes = failure_classes
+        rec.weak_closure_reasons = weak_reasons
+        rec.weak_closure = bool(weak_reasons)
+        rec.supersession_banners = banners
+
+        if banners and (rec.status in CLOSED_OR_VOID_STATUSES or rec.status == "POSITIVE"):
+            rec.effective_validity = "needs_recheck"
+            for b in banners:
+                warn_msg = f"Superseded claim in linked evidence: {b.get('banner_text', '')}"
+                if warn_msg not in rec.validity_warnings:
+                    rec.validity_warnings.append(warn_msg)
 
 
 def record_avenue(
@@ -1351,6 +1521,7 @@ def list_avenues(
     status: str = "",
     strength: str = "",
     needs_recheck_only: bool = False,
+    weak_only: bool = False,
     include_untested: bool = True,
     check_validity: bool = True,
     workspace_root: Path | str | None = None,
@@ -1374,6 +1545,8 @@ def list_avenues(
         if strength and rec.evidence_strength != strength:
             continue
         if needs_recheck_only and rec.effective_validity != "needs_recheck":
+            continue
+        if weak_only and not rec.weak_closure:
             continue
         filtered.append(rec)
 
@@ -1419,6 +1592,7 @@ def validate_closures(
             errors.extend(link_errs)
 
     _apply_read_time_validity(records, ws_root, cd)
+    weak_closure_avenues: list[str] = []
     for rec in records:
         for adv in rec.advisories:
             warnings.append(adv)
@@ -1428,6 +1602,13 @@ def validate_closures(
                 unlinked_findings.append(rec.id)
         if rec.effective_validity == "needs_recheck":
             recheck_avenues.append(rec.id)
+        if rec.weak_closure:
+            weak_closure_avenues.append(rec.id)
+        if rec.status == "CLOSED-MECHANISM" and "undetermined" in rec.failure_classes:
+            warnings.append(
+                f"closure_weak_undetermined: Avenue '{rec.id}' is CLOSED-MECHANISM but linked to "
+                f"undetermined failure_class ({', '.join(rec.weak_closure_reasons)})"
+            )
 
     return ClosureValidityReport(
         ok=len(errors) == 0,
@@ -1437,4 +1618,5 @@ def validate_closures(
         avenues=records,
         unlinked_findings=sorted(set(unlinked_findings)),
         recheck_avenues=sorted(set(recheck_avenues)),
+        weak_closure_avenues=sorted(set(weak_closure_avenues)),
     )

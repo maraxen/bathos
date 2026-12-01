@@ -206,3 +206,96 @@ class ClaimPayload(_Payload):
     confounds: list[ConfoundPayload] = Field(default_factory=list)
     discriminability: list[DiscriminabilityPayload] = Field(default_factory=list)
     union_gate_clauses: list[UnionGateClausePayload] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Verdict & Addendum payloads (#3352, #3354)
+# ---------------------------------------------------------------------------
+
+ClosureStrength = Literal["mechanism", "testbed", "instrument-caveated"]
+SyntheticOrReal = Literal["synthetic", "real", "both"]
+VerdictKind = Literal["positive", "negative", "neutral", "inconclusive"]
+FailureClass = Literal[
+    "objective_limited",
+    "support_or_constraint_limited",
+    "gradient_absent",
+    "landscape_limited",
+    "instrument_or_fitter",
+    "undetermined",
+]
+
+
+class VerdictPayload(_Payload):
+    """A structured verdict document (`# Schema: bathos-verdict-v1.0`).
+
+    ``[scope]`` axes are flattened with ``scope_`` prefixes to keep JSON schema depth <= 2.
+    """
+
+    schema_version: str = Field(default="1.0", description="Structured verdict schema version ('1.0')")
+    id: str | None = Field(default=None, description="Stable verdict id")
+    title: str | None = Field(default=None, description="One-line summary of the verdict")
+    outcome: Annotated[str, Field(min_length=1, description="Explicit verdict outcome label")]
+    verdict_kind: VerdictKind | None = Field(
+        default=None, description="Optional explicit polarity ('positive'|'negative'|'neutral'|'inconclusive')"
+    )
+    locked: bool = Field(default=False, description="True once verdict is locked as a citable record")
+
+    scope_n: int | str | list[int | str] | None = Field(
+        default=None, description="[scope] sample size / entity count (int, str, or list; never bool)"
+    )
+    scope_L: int | str | list[int | str] | None = Field(
+        default=None, description="[scope] sequence/horizon length (int, str, or list; never bool)"
+    )
+    scope_model: str | None = Field(default=None, description="[scope] model or family covered")
+    scope_regime: str | None = Field(default=None, description="[scope] parameter or data regime")
+    scope_synthetic_or_real: SyntheticOrReal | None = Field(
+        default=None, description="[scope] data origin: 'synthetic', 'real', or 'both'"
+    )
+
+    mechanism: str | None = Field(
+        default=None, description="Mechanistic/bottleneck explanation (required for closure_strength='mechanism')"
+    )
+    closure_strength: ClosureStrength | None = Field(
+        default=None, description="Closure scope tier ('mechanism'|'testbed'|'instrument-caveated')"
+    )
+    reopen_condition: str | None = Field(
+        default=None, description="Falsifiable condition under which this verdict should be reopened"
+    )
+    variables_never_varied: list[str] = Field(
+        default_factory=list,
+        description="Axes held constant across the verdict scope (use 'none — <reason>' if none)",
+    )
+    failure_class: FailureClass | None = Field(
+        default=None,
+        description="6-value negative-outcome failure taxonomy (#3354)",
+    )
+    establishing_control: str | None = Field(
+        default=None,
+        description="Control arm / diagnostic run ref establishing failure_class (optional if undetermined)",
+    )
+    run_ids: list[str] = Field(default_factory=list, description="Linked catalog run IDs")
+    campaign_ids: list[str] = Field(default_factory=list, description="Linked campaign IDs")
+    avenue_ids: list[str] = Field(default_factory=list, description="Linked closure-register avenue IDs")
+
+
+class AddendumPayload(_Payload):
+    """An addendum document (`[addendum]`) amending or retracting claims in a parent verdict/doc."""
+
+    amends: Annotated[
+        str, Field(min_length=1, description="Target parent verdict path, verdict_id, finding_id, or slug")
+    ]
+    supersedes: bool = Field(
+        default=False, description="True if the addendum retracts the parent verdict as a whole"
+    )
+    supersedes_claim: str | list[str] = Field(
+        default_factory=list,
+        description="Specific claim(s) in the parent verdict retracted by this addendum",
+    )
+    reason: Annotated[
+        str, Field(min_length=1, description="Evidence-backed reason for the amendment or retraction")
+    ]
+    addendum_date: str | None = Field(default=None, description="ISO date YYYY-MM-DD")
+    sprint_id: str | None = Field(default=None, description="Sprint or campaign identifier")
+    evidence_runs: list[str] = Field(
+        default_factory=list, description="Run IDs supporting this addendum"
+    )

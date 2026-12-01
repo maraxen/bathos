@@ -2734,6 +2734,58 @@ def review_campaign(
         member_run_ids, db=db, catalog_dir=catalog_dir, workspace_root=workspace_root
     )
 
+    verdict_workspace_root = workspace_root or _default_workspace_root()
+    supersession_banners: list[dict[str, Any]] = []
+    superseded_claims: list[str] = []
+    verdict_summary: dict[str, Any] = {
+        "verdict_count": 0,
+        "superseded_count": 0,
+        "superseded_claims": [],
+        "closure_strengths": [],
+        "failure_classes": [],
+        "verdicts": [],
+    }
+    if verdict_workspace_root is not None:
+        with suppress(Exception):
+            from bathos.verdicts import (
+                _collect_claims_from_banners,
+                _id_or_path_matches,
+                discover_verdicts,
+                resolve_supersession_banners,
+            )
+
+            supersession_banners = resolve_supersession_banners(
+                verdict_workspace_root,
+                campaign_ids=[campaign_id],
+                run_ids=member_run_ids,
+            )
+            superseded_claims = _collect_claims_from_banners(supersession_banners)
+            all_verdicts = discover_verdicts(
+                verdict_workspace_root, include_findings=True, include_docs=True, attach_banners=True
+            )
+            linked_verdicts = [
+                v
+                for v in all_verdicts
+                if any(_id_or_path_matches(campaign_id, cid) for cid in v.campaign_ids)
+                or any(
+                    _id_or_path_matches(rid, v_rid)
+                    for rid in member_run_ids
+                    for v_rid in v.run_ids
+                )
+            ]
+            verdict_summary = {
+                "verdict_count": len(linked_verdicts),
+                "superseded_count": sum(1 for v in linked_verdicts if v.is_superseded),
+                "superseded_claims": list(superseded_claims),
+                "closure_strengths": sorted(
+                    {v.closure_strength for v in linked_verdicts if v.closure_strength}
+                ),
+                "failure_classes": sorted(
+                    {v.failure_class for v in linked_verdicts if v.failure_class}
+                ),
+                "verdicts": [v.to_dict() for v in linked_verdicts],
+            }
+
     return {
         "total_runs": total,
         "residual_rate": residual_rate,
@@ -2748,7 +2800,20 @@ def review_campaign(
         "amendments": _member_amendments(workspace_root, [r[0] for r in rows]),
         "waivers": _member_waivers(db, workspace_root, [r[0] for r in rows], catalog_dir),
         "scope_premises": scope_premises,
+        "supersession_banners": supersession_banners,
+        "superseded_claims": superseded_claims,
+        "is_superseded": bool(supersession_banners),
+        "verdict_summary": verdict_summary,
     }
+
+
+def _default_workspace_root() -> Path | None:
+    """Resolve the active workspace root, returning None outside a workspace."""
+    with suppress(Exception):
+        from bathos.workspace import resolve_workspace
+
+        return resolve_workspace().fs_root
+    return None
 
 
 def _member_waivers(db, workspace_root, run_ids: list[str], catalog_dir) -> list[dict]:
@@ -2766,7 +2831,11 @@ def _member_amendments(workspace_root: Path | None, run_ids: list[str]) -> list[
 
 
 def emit_campaign_report(
-    db, catalog_dir: str, campaign_id: str, figure_manifest_ref: str | None = None
+    db,
+    catalog_dir: str,
+    campaign_id: str,
+    figure_manifest_ref: str | None = None,
+    workspace_root: Path | None = None,
 ) -> None:
     """Emit a campaign report JSON sidecar at <catalog>/sidecars/<campaign_id>/campaign_report.json.
 
@@ -2779,6 +2848,8 @@ def emit_campaign_report(
         campaign_id: Campaign ID to generate the report for.
         figure_manifest_ref: Optional path reference to the figure manifest
             (e.g., "sidecars/<campaign_id>/figure_manifest.json").
+        workspace_root: Optional workspace root for verdict/banner resolution
+            (defaults to `resolve_workspace().fs_root`).
 
     Raises:
         CampaignError: If campaign not found or has no runs.
@@ -2788,6 +2859,7 @@ def emit_campaign_report(
     from bathos.campaign_report import CampaignReport, ScopePremisesReport
 
     cat = Path(catalog_dir)
+
     campaign_id = _resolve_campaign_id(db, campaign_id, catalog_dir=cat)
     campaign = get_campaign(db, campaign_id, catalog_dir=cat)
     if campaign is None:
@@ -2797,6 +2869,30 @@ def emit_campaign_report(
     member_ids = union_campaign_member_ids(db, campaign_id, cat)
     review_data: dict[str, Any]
     if not member_ids:
+        empty_banners: list[dict[str, Any]] = []
+        empty_verdicts: list[dict[str, Any]] = []
+        verdict_workspace_root = workspace_root or _default_workspace_root()
+        if verdict_workspace_root is not None:
+            with suppress(Exception):
+                from bathos.verdicts import (
+                    _id_or_path_matches,
+                    discover_verdicts,
+                    resolve_supersession_banners,
+                )
+
+                empty_banners = resolve_supersession_banners(
+                    verdict_workspace_root, campaign_ids=[campaign_id]
+                )
+                empty_verdicts = [
+                    v.to_dict()
+                    for v in discover_verdicts(
+                        verdict_workspace_root,
+                        include_findings=True,
+                        include_docs=True,
+                        attach_banners=True,
+                    )
+                    if any(_id_or_path_matches(campaign_id, cid) for cid in v.campaign_ids)
+                ]
         review_data = {
             "total_runs": 0,
             "residual_rate": 0.0,
@@ -2805,10 +2901,14 @@ def emit_campaign_report(
             "outcome_distribution": {},
             "anomalies": [],
             "popper": None,
+            "supersession_banners": empty_banners,
+            "verdict_summary": {"verdicts": empty_verdicts},
         }
         stage_breakdown = {}
     else:
-        review_data = review_campaign(db, campaign_id, catalog_dir=cat)
+        review_data = review_campaign(
+            db, campaign_id, catalog_dir=cat, workspace_root=workspace_root
+        )
         if "error" in review_data:
             raise CampaignError(review_data["error"])
         stage_breakdown = {}
@@ -2833,6 +2933,7 @@ def emit_campaign_report(
         if isinstance(raw_scope_premises, dict) and raw_scope_premises.get("total_premises", 0) > 0
         else None
     )
+    verdict_summary = review_data.get("verdict_summary") or {}
     report = CampaignReport(
         report_version="1.0",
         campaign_id=campaign_id,
@@ -2847,6 +2948,8 @@ def emit_campaign_report(
         figure_manifest_ref=figure_manifest_ref,
         stage_breakdown=stage_breakdown,
         scope_premises=scope_premises_model,
+        supersession_banners=list(review_data.get("supersession_banners") or []),
+        verdict_metadata=list(verdict_summary.get("verdicts") or []),
     )
 
     # Write the report to the sidecar path

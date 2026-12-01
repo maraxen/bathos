@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import webbrowser
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
@@ -17,6 +18,7 @@ def create_app(
     runs: list[Run],
     campaigns: list[Campaign] | None = None,
     total_run_count: int | None = None,
+    workspace_root: Path | None = None,
 ) -> FastAPI:
     """Create a FastAPI app that serves a pre-rendered HTML report.
 
@@ -24,13 +26,17 @@ def create_app(
         runs: List of Run objects to display
         campaigns: Optional list of Campaign objects to display
         total_run_count: Optional total run count (defaults to len(runs))
+        workspace_root: Optional workspace root for verdict/banner resolution
 
     Returns:
         FastAPI app with a GET / endpoint returning the HTML report
     """
     # Pre-render the HTML report
     html_content = render_html_report(
-        runs, campaigns=campaigns or [], total_run_count=total_run_count
+        runs,
+        campaigns=campaigns or [],
+        total_run_count=total_run_count,
+        workspace_root=workspace_root,
     )
 
     # Create FastAPI app
@@ -51,6 +57,7 @@ def run_server(
     host: str = "127.0.0.1",
     port: int = 8080,
     open_browser: bool = True,
+    workspace_root: Path | None = None,
 ) -> None:
     """Run the visualization server with optional browser auto-open.
 
@@ -61,12 +68,18 @@ def run_server(
         host: Host to bind to (default: 127.0.0.1)
         port: Port to bind to (default: 8080)
         open_browser: Whether to automatically open the browser (default: True)
+        workspace_root: Optional workspace root for verdict/banner resolution
 
     Raises:
         OSError: If the port is already in use
     """
     # Create the app
-    app = create_app(runs, campaigns=campaigns, total_run_count=total_run_count)
+    app = create_app(
+        runs,
+        campaigns=campaigns,
+        total_run_count=total_run_count,
+        workspace_root=workspace_root,
+    )
 
     # Start browser in daemon thread if requested
     if open_browser:

@@ -136,6 +136,12 @@ class CampaignReport(BaseModel):
     scope_premises: ScopePremisesReport | None = None
     """Optional deduplicated scope premises rollup across member runs (#3711)."""
 
+    supersession_banners: list[dict[str, Any]] = Field(default_factory=list)
+    """Active addendum supersession banners retracting claims linked to this campaign (#3352)."""
+
+    verdict_metadata: list[dict[str, Any]] = Field(default_factory=list)
+    """Structured verdict records linked to this campaign or its member runs (#3352, #3354)."""
+
     @field_validator("residual_rate", "bypass_rate", "unknown_rate")
     @classmethod
     def validate_rates(cls, v: float) -> float:

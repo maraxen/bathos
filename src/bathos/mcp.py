@@ -29,7 +29,7 @@ from bathos.anchor import find_anchors, get_anchor, register_anchor
 
 # Import core modules
 from bathos.archive import archive as archive_runs
-from bathos.authoring.models import ClaimPayload
+from bathos.authoring.models import AddendumPayload, ClaimPayload, VerdictPayload
 from bathos.blast_radius import _UNBOUNDED_SCAN_LIMIT
 from bathos.campaigns import (
     CAMPAIGN_MODES,
@@ -705,10 +705,27 @@ def get_run_tool(
             run_dict["progress"] = progress
     from bathos.premises import effective_premises, summarize_run_premises
 
-    ws_root = Path(project_root) if project_root else _review_workspace()
+    ws_root = Path(project_root).expanduser().resolve() if project_root else _review_workspace()
     eff_premises = effective_premises(run.id, catalog_dir=cat_dir, workspace_root=ws_root)
     run_dict["effective_premises"] = [p.to_dict() for p in eff_premises]
     run_dict["scope_premise_summary"] = summarize_run_premises(eff_premises)
+
+    supersession_banners: list[dict] = []
+    superseded_claims: list[str] = []
+    if ws_root is not None:
+        with contextlib.suppress(Exception):
+            from bathos.verdicts import _collect_claims_from_banners, resolve_supersession_banners
+
+            supersession_banners = resolve_supersession_banners(
+                ws_root,
+                run_ids=[run.id],
+                campaign_ids=[run.campaign_id] if run.campaign_id else (),
+                postmortem_path=run.postmortem_path or "",
+            )
+            superseded_claims = _collect_claims_from_banners(supersession_banners)
+    run_dict["supersession_banners"] = supersession_banners
+    run_dict["superseded_claims"] = superseded_claims
+    run_dict["is_superseded"] = bool(supersession_banners)
     return run_dict
 
 
@@ -1136,15 +1153,28 @@ async def mcp_finding_update_tool(
 def finding_get_tool(
     slug_or_id: str,
     catalog_dir: str = "",
+    workspace_root: str = "",
 ) -> dict:
     from bathos.findings import get_finding
 
-    finding = get_finding(slug_or_id, catalog_dir=catalog_dir or None)
+    finding = get_finding(
+        slug_or_id,
+        catalog_dir=catalog_dir or None,
+        workspace_root=workspace_root or None,
+    )
     d = finding.to_dict()
+    banners = list(d.get("supersession_banners") or [])
+    claims = list(d.get("superseded_claims") or [])
+    banner_prefix = "\n".join(b["banner_text"] for b in banners if b.get("banner_text"))
+    base_msg = f"{d['question_slug']}: {d['status']} -> {d['answer']}"
+    msg = f"{banner_prefix}\n{base_msg}" if banner_prefix else base_msg
     return {
         "ok": True,
         "finding": d,
-        "message": f"{d['question_slug']}: {d['status']} -> {d['answer']}",
+        "supersession_banners": banners,
+        "superseded_claims": claims,
+        "is_superseded": bool(banners),
+        "message": msg,
     }
 
 
@@ -1153,8 +1183,13 @@ def finding_get_tool(
 async def mcp_finding_get_tool(
     slug_or_id: str,
     catalog_dir: str = "",
+    workspace_root: str = "",
 ) -> dict:
-    return finding_get_tool(slug_or_id=slug_or_id, catalog_dir=catalog_dir)
+    return finding_get_tool(
+        slug_or_id=slug_or_id,
+        catalog_dir=catalog_dir,
+        workspace_root=workspace_root,
+    )
 
 
 @cisternal.tool(registry="bathos-cli", name="finding_list", cli_group="findings", cli_name="list")
@@ -1162,6 +1197,7 @@ def finding_list_tool(
     status: str = "",
     include_superseded: bool = False,
     catalog_dir: str = "",
+    workspace_root: str = "",
 ) -> dict:
     from bathos.findings import list_findings
 
@@ -1169,13 +1205,40 @@ def finding_list_tool(
         status=status,
         include_superseded=include_superseded,
         catalog_dir=catalog_dir or None,
+        workspace_root=workspace_root or None,
     )
     rows = [f.to_dict() for f in findings]
+    all_banners: list[dict] = []
+    seen_banners: set[tuple[str, str, tuple[str, ...]]] = set()
+    all_claims: list[str] = []
+    for row in rows:
+        for b in row.get("supersession_banners") or []:
+            key = (
+                str(b.get("parent_id", "")),
+                str(b.get("addendum_id", "")),
+                tuple(b.get("supersedes_claim", []) or ()),
+            )
+            if key not in seen_banners:
+                seen_banners.add(key)
+                all_banners.append(b)
+        for c in row.get("superseded_claims") or []:
+            if c not in all_claims:
+                all_claims.append(c)
+
+    msg = f"Found {len(rows)} findings"
+    if all_banners:
+        banner_lines = "\n".join(b["banner_text"] for b in all_banners if b.get("banner_text"))
+        if banner_lines:
+            msg = f"{msg}\n{banner_lines}"
+
     return {
         "ok": True,
         "findings": rows,
         "count": len(rows),
-        "message": f"Found {len(rows)} findings",
+        "supersession_banners": all_banners,
+        "superseded_claims": all_claims,
+        "is_superseded": bool(all_banners),
+        "message": msg,
     }
 
 
@@ -1185,11 +1248,13 @@ async def mcp_finding_list_tool(
     status: str = "",
     include_superseded: bool = False,
     catalog_dir: str = "",
+    workspace_root: str = "",
 ) -> dict:
     return finding_list_tool(
         status=status,
         include_superseded=include_superseded,
         catalog_dir=catalog_dir,
+        workspace_root=workspace_root,
     )
 
 
@@ -1620,6 +1685,7 @@ def avenue_list_tool(
     status: str = "",
     strength: str = "",
     needs_recheck_only: bool = False,
+    weak_only: bool = False,
     include_untested: bool = True,
     project_root: str = "",
     catalog_dir: str = "",
@@ -1634,8 +1700,11 @@ def avenue_list_tool(
         catalog_dir=_get_catalog_dir(catalog_dir or None, project_root=project_root or None),
     )
     counts_by_status: dict[str, int] = {}
+    weak_closure_count = 0
     for av in all_records:
         counts_by_status[av.status] = counts_by_status.get(av.status, 0) + 1
+        if av.weak_closure:
+            weak_closure_count += 1
 
     filtered = [
         av
@@ -1644,12 +1713,14 @@ def avenue_list_tool(
         and (not status or av.status == status)
         and (not strength or av.evidence_strength == strength)
         and (not needs_recheck_only or av.effective_validity == "needs_recheck")
+        and (not weak_only or av.weak_closure)
     ]
     rows = [av.to_dict() for av in filtered]
     return {
         "ok": True,
         "avenues": rows,
         "count": len(rows),
+        "weak_closure_count": weak_closure_count,
         "counts_by_status": counts_by_status,
         "message": f"Found {len(rows)} avenue(s)",
     }
@@ -1661,6 +1732,7 @@ async def mcp_avenue_list_tool(
     status: str = "",
     strength: str = "",
     needs_recheck_only: bool = False,
+    weak_only: bool = False,
     include_untested: bool = True,
     project_root: str = "",
     catalog_dir: str = "",
@@ -1670,6 +1742,7 @@ async def mcp_avenue_list_tool(
         status=status,
         strength=strength,
         needs_recheck_only=needs_recheck_only,
+        weak_only=weak_only,
         include_untested=include_untested,
         project_root=project_root,
         catalog_dir=catalog_dir,
@@ -4394,12 +4467,14 @@ def campaign_list_tool(
 def campaign_review_tool(
     campaign_id: str = "",
     catalog_dir: str = "",
+    workspace_root: str = "",
 ) -> dict:
     """Review campaign statistics and anomalies.
 
     Args:
         campaign_id: Campaign ID to review
         catalog_dir: Catalog directory (empty = use default)
+        workspace_root: Optional workspace root for verdict/amendment/banner resolution
 
     Returns:
         Dict with campaign review (residual rate, outcome distribution, anomalies)
@@ -4408,13 +4483,14 @@ def campaign_review_tool(
         return {"error": "campaign_id parameter is required"}
 
     cat_dir = _get_catalog_dir(catalog_dir or None)
+    ws_root = Path(workspace_root).expanduser().resolve() if workspace_root else _review_workspace()
 
     from bathos.campaigns import connect_catalog_db
 
     db = connect_catalog_db(cat_dir, read_only=True)
     try:
         review = review_campaign(
-            db, campaign_id, catalog_dir=cat_dir, workspace_root=_review_workspace()
+            db, campaign_id, catalog_dir=cat_dir, workspace_root=ws_root
         )
         return review
     finally:
@@ -4728,6 +4804,7 @@ def cite_run_tool(
     format: str = "markdown",
     ack_suspect: str = "",
     ack_unverifiable: str = "",
+    workspace_root: str = "",
 ) -> dict:
     """Return a structured citation for a run linking output to hypothesis and manifest.
 
@@ -4737,6 +4814,7 @@ def cite_run_tool(
         format: Output format ('markdown' or 'json').
         ack_suspect: Non-empty rationale if run is suspect.
         ack_unverifiable: Non-empty rationale if run is unverifiable.
+        workspace_root: Optional workspace root for verdict/addendum banner resolution.
 
     Returns:
         Formatted citation string.
@@ -4806,9 +4884,34 @@ def cite_run_tool(
             )
             banner = f"[UNVERIFIABLE — ACKNOWLEDGED: {ack_unverifiable.strip()}]"
 
-    raw_citation = format_citation(run, fmt=format)
+    ws_root = Path(workspace_root).expanduser().resolve() if workspace_root else _review_workspace()
+    supersession_banners: list[dict] = []
+    superseded_claims: list[str] = []
+    if ws_root is not None:
+        with contextlib.suppress(Exception):
+            from bathos.verdicts import _collect_claims_from_banners, resolve_supersession_banners
+
+            supersession_banners = resolve_supersession_banners(
+                ws_root,
+                run_ids=[run.id],
+                campaign_ids=[run.campaign_id] if run.campaign_id else (),
+                postmortem_path=run.postmortem_path or "",
+            )
+            superseded_claims = _collect_claims_from_banners(supersession_banners)
+
+    raw_citation = format_citation(run, fmt=format, supersession_banners=supersession_banners)
     citation = f"{banner}\n{raw_citation}" if banner and format == "markdown" else raw_citation
-    return {"citation": citation}
+    out: dict = {
+        "citation": citation,
+        "supersession_banners": supersession_banners,
+        "superseded_claims": superseded_claims,
+        "is_superseded": bool(supersession_banners),
+    }
+    if supersession_banners:
+        out["supersession_banner"] = "; ".join(
+            str(b.get("banner_text", "")) for b in supersession_banners if b.get("banner_text")
+        )
+    return out
 
 
 @cisternal.tool(registry="bathos", name="cite_run")
@@ -4819,6 +4922,7 @@ async def mcp_cite_run_tool(
     format: str = "markdown",
     ack_suspect: str = "",
     ack_unverifiable: str = "",
+    workspace_root: str = "",
 ) -> dict:
     """Return a structured citation for a run linking output to hypothesis and manifest.
 
@@ -4828,6 +4932,7 @@ async def mcp_cite_run_tool(
         format: Output format ('markdown' or 'json').
         ack_suspect: Non-empty rationale if run is suspect.
         ack_unverifiable: Non-empty rationale if run is unverifiable.
+        workspace_root: Optional workspace root for verdict/addendum banner resolution.
 
     Returns:
         Formatted citation string.
@@ -4838,6 +4943,7 @@ async def mcp_cite_run_tool(
         format=format,
         ack_suspect=ack_suspect,
         ack_unverifiable=ack_unverifiable,
+        workspace_root=workspace_root,
     )
 
 
@@ -5913,11 +6019,13 @@ async def mcp_campaign_list_tool(
 async def mcp_campaign_review_tool(
     campaign_id: str = "",
     catalog_dir: str = "",
+    workspace_root: str = "",
 ) -> dict:
     """Review campaign statistics and anomalies."""
     return campaign_review_tool(
         campaign_id=campaign_id,
         catalog_dir=catalog_dir,
+        workspace_root=workspace_root,
     )
 
 
@@ -6268,11 +6376,29 @@ def postmortem_get_tool(
     # banner saying they never change the recorded outcome (spec 261026 D5).
     from bathos.postmortem import AMENDMENTS_BANNER, amendments_as_dicts
 
+    supersession_banners: list[dict] = []
+    superseded_claims: list[str] = []
+    with contextlib.suppress(Exception):
+        from bathos.verdicts import _collect_claims_from_banners, resolve_supersession_banners
+
+        supersession_banners = resolve_supersession_banners(
+            ws,
+            postmortem_path=str(pm_file),
+            run_ids=[pm.run_id] if pm.run_id else (),
+            campaign_ids=[pm.campaign_id] if pm.campaign_id else (),
+        )
+        superseded_claims = _collect_claims_from_banners(supersession_banners)
+
     amendment_fields = {
         "format": pm.format,
         "amendments": amendments_as_dicts(pm),
         "amendments_banner": AMENDMENTS_BANNER if pm.amendments else None,
         "warnings": list(validation.warnings),
+        "failure_class": pm.failure_class,
+        "establishing_control": pm.establishing_control,
+        "supersession_banners": supersession_banners,
+        "superseded_claims": superseded_claims,
+        "is_superseded": bool(supersession_banners),
     }
     if not validation.ok:
         return {
@@ -6817,7 +6943,11 @@ async def doc_schema(kind: str = "claim") -> dict:
     Progressive disclosure -- the schema is fetched on demand instead of being carried
     in every tool definition.
     """
-    schemas = {"claim": ClaimPayload}
+    schemas = {
+        "claim": ClaimPayload,
+        "verdict": VerdictPayload,
+        "addendum": AddendumPayload,
+    }
     model = schemas.get(kind)
     if model is None:
         return {
@@ -6832,6 +6962,14 @@ async def doc_schema(kind: str = "claim") -> dict:
         from bathos.authoring.scaffolds import scaffold_claim_payload
 
         example = scaffold_claim_payload().model_dump(exclude_none=True)
+    elif kind == "verdict":
+        from bathos.authoring.scaffolds import scaffold_verdict_payload
+
+        example = scaffold_verdict_payload().model_dump(exclude_none=True)
+    elif kind == "addendum":
+        from bathos.authoring.scaffolds import scaffold_addendum_payload
+
+        example = scaffold_addendum_payload().model_dump(exclude_none=True)
 
     return {
         "ok": True,
@@ -8018,19 +8156,66 @@ def campaign_add_tool(
 def campaign_show_tool(
     campaign_id: str = "",
     catalog_dir: str = "",
+    workspace_root: str = "",
 ) -> dict:
     """Show campaign details."""
     if not campaign_id:
         return {"error": "campaign_id parameter is required"}
 
     cat_dir = _get_catalog_dir(catalog_dir or None)
-    from bathos.campaigns import connect_catalog_db
+    ws_root = Path(workspace_root).expanduser().resolve() if workspace_root else _review_workspace()
+    from bathos.campaigns import connect_catalog_db, union_campaign_member_ids
 
     db = connect_catalog_db(cat_dir, read_only=True)
     try:
         campaign = get_campaign(db, campaign_id, catalog_dir=cat_dir)
         if campaign is None:
             return {"ok": False, "error": f"Campaign not found: {campaign_id}"}
+        supersession_banners: list[dict] = []
+        superseded_claims: list[str] = []
+        verdict_summary: dict = {
+            "verdict_count": 0,
+            "superseded_count": 0,
+            "superseded_claims": [],
+            "closure_strengths": [],
+            "failure_classes": [],
+            "verdicts": [],
+        }
+        if ws_root is not None:
+            with contextlib.suppress(Exception):
+                from bathos.verdicts import (
+                    _collect_claims_from_banners,
+                    _id_or_path_matches,
+                    discover_verdicts,
+                    resolve_supersession_banners,
+                )
+
+                member_ids = union_campaign_member_ids(db, campaign.id, cat_dir)
+                supersession_banners = resolve_supersession_banners(
+                    ws_root,
+                    campaign_ids=[campaign.id],
+                    run_ids=member_ids,
+                )
+                superseded_claims = _collect_claims_from_banners(supersession_banners)
+                all_verdicts = discover_verdicts(
+                    ws_root, include_findings=True, include_docs=True, attach_banners=True
+                )
+                linked = [
+                    v
+                    for v in all_verdicts
+                    if any(_id_or_path_matches(campaign.id, cid) for cid in v.campaign_ids)
+                    or any(_id_or_path_matches(rid, vr) for rid in member_ids for vr in v.run_ids)
+                ]
+                verdict_summary = {
+                    "verdict_count": len(linked),
+                    "superseded_count": sum(1 for v in linked if v.is_superseded),
+                    "superseded_claims": list(superseded_claims),
+                    "closure_strengths": sorted(
+                        {v.closure_strength for v in linked if v.closure_strength}
+                    ),
+                    "failure_classes": sorted({v.failure_class for v in linked if v.failure_class}),
+                    "verdicts": [v.to_dict() for v in linked],
+                }
         return {
             "ok": True,
             "campaign_id": campaign.id,
@@ -8043,6 +8228,10 @@ def campaign_show_tool(
             "concluded_at": campaign.concluded_at,
             "outcome_label": campaign.outcome_label,
             "conclusion": campaign.conclusion,
+            "supersession_banners": supersession_banners,
+            "superseded_claims": superseded_claims,
+            "is_superseded": bool(supersession_banners),
+            "verdict_summary": verdict_summary,
         }
     finally:
         if db is not None:
@@ -8183,7 +8372,11 @@ def verify_tool(
 
 
 @cisternal.tool(registry="bathos-cli", name="lint", cli_name="lint")
-def lint_tool(project_root: str = "", concentration_threshold: int = 20) -> dict:
+def lint_tool(
+    project_root: str = "",
+    concentration_threshold: int = 20,
+    strict: bool = False,
+) -> dict:
     """Lint scripts/ and claim files for naming and structural issues."""
     from bathos.cli_common import soft_project_slug
     from bathos.linter import (
@@ -8207,7 +8400,7 @@ def lint_tool(project_root: str = "", concentration_threshold: int = 20) -> dict
     )
 
     root = Path(project_root) if project_root else Path.cwd()
-    issues = lint_project(root.resolve())
+    issues = lint_project(root.resolve(), strict=strict)
     issues.extend(check_claim_opaque_labels(root.resolve()))
     issues.extend(check_adversarial_checks(root.resolve()))
     issues.extend(check_popper_adversarial(root.resolve()))
@@ -8299,9 +8492,14 @@ async def mcp_campaign_add_tool(
 async def mcp_campaign_show_tool(
     campaign_id: str = "",
     catalog_dir: str = "",
+    workspace_root: str = "",
 ) -> dict:
     """Show campaign details."""
-    return campaign_show_tool(campaign_id=campaign_id, catalog_dir=catalog_dir)
+    return campaign_show_tool(
+        campaign_id=campaign_id,
+        catalog_dir=catalog_dir,
+        workspace_root=workspace_root,
+    )
 
 
 @cisternal.tool(registry="bathos", name="verify")
@@ -8335,9 +8533,10 @@ async def mcp_verify_tool(
 @traced_tool
 async def mcp_lint_tool(
     project_root: str = "",
+    strict: bool = False,
 ) -> dict:
     """Lint project scripts and claim files."""
-    result = lint_tool(project_root=project_root)
+    result = lint_tool(project_root=project_root, strict=strict)
     # lint_tool injects an "error" key for CLI rendering purposes
     # (render_or_exit's uniform contract) -- strip it here like
     # validate_sidecar's wrapper does, since "ok"/"issues" already carry
@@ -10211,6 +10410,235 @@ async def mcp_judgement_record_tool(
     return record_judgement(judgement, transcript_path=transcript_path, parity_store=parity_store)
 
 
+# ── Structured Verdicts, Addenda & Doc Inspection (#3352, #3354) ──────────────
+
+
+@cisternal.tool(registry="bathos-cli", name="verdict_get", cli_group="verdict", cli_name="show")
+def verdict_get_tool(
+    verdict_id_or_path: str = "",
+    workspace_root: str = "",
+) -> dict:
+    """Inspect a verdict record with read-time addendum supersession banners."""
+    from bathos.errors import VerdictError
+    from bathos.verdicts import get_verdict
+
+    if not verdict_id_or_path.strip():
+        return {
+            "ok": False,
+            "error": "verdict_id_or_path is required",
+            "error_code": BathosErrorCode.INVALID_PARAM.value,
+            "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+        }
+    try:
+        v = get_verdict(verdict_id_or_path, workspace_root=workspace_root or None)
+    except VerdictError as exc:
+        return {
+            "ok": False,
+            "error": str(exc),
+            "error_code": exc.error_code.value,
+            "resolution_hint": RESOLUTION_HINTS[exc.error_code],
+        }
+    d = v.to_dict()
+    banners = list(d.get("supersession_banners") or [])
+    claims = list(d.get("superseded_claims") or [])
+    banner_prefix = "\n".join(b["banner_text"] for b in banners if b.get("banner_text"))
+    base_msg = f"{d['id']}: outcome={d['outcome'] or '—'} closure_strength={d['closure_strength'] or '—'}"
+    msg = f"{banner_prefix}\n{base_msg}" if banner_prefix else base_msg
+    return {
+        "ok": True,
+        "verdict": d,
+        "supersession_banners": banners,
+        "superseded_claims": claims,
+        "is_superseded": bool(banners),
+        "message": msg,
+    }
+
+
+@cisternal.tool(registry="bathos", name="verdict_get")
+@traced_tool
+async def mcp_verdict_get_tool(
+    verdict_id_or_path: str = "",
+    workspace_root: str = "",
+) -> dict:
+    """Inspect a verdict record with read-time addendum supersession banners."""
+    return verdict_get_tool(
+        verdict_id_or_path=verdict_id_or_path,
+        workspace_root=workspace_root,
+    )
+
+
+@cisternal.tool(registry="bathos-cli", name="verdict_list", cli_group="verdict", cli_name="ls")
+def verdict_list_tool(
+    workspace_root: str = "",
+    closure_strength: str = "",
+    failure_class: str = "",
+    superseded_only: bool = False,
+) -> dict:
+    """List discovered verdicts with active addendum supersession banners."""
+    from bathos.verdicts import list_verdicts
+
+    verdicts = list_verdicts(
+        workspace_root=workspace_root or None,
+        closure_strength=closure_strength,
+        failure_class=failure_class,
+        superseded_only=superseded_only,
+    )
+    rows = [v.to_dict() for v in verdicts]
+    all_banners: list[dict] = []
+    seen_banners: set[tuple[str, str, tuple[str, ...]]] = set()
+    all_claims: list[str] = []
+    for row in rows:
+        for b in row.get("supersession_banners") or []:
+            key = (
+                str(b.get("parent_id", "")),
+                str(b.get("addendum_id", "")),
+                tuple(b.get("supersedes_claim", []) or ()),
+            )
+            if key not in seen_banners:
+                seen_banners.add(key)
+                all_banners.append(b)
+        for c in row.get("superseded_claims") or []:
+            if c not in all_claims:
+                all_claims.append(c)
+
+    msg = f"Found {len(rows)} verdict(s)"
+    if all_banners:
+        banner_lines = "\n".join(b["banner_text"] for b in all_banners if b.get("banner_text"))
+        if banner_lines:
+            msg = f"{msg}\n{banner_lines}"
+
+    return {
+        "ok": True,
+        "verdicts": rows,
+        "count": len(rows),
+        "supersession_banners": all_banners,
+        "superseded_claims": all_claims,
+        "is_superseded": bool(all_banners),
+        "message": msg,
+    }
+
+
+@cisternal.tool(registry="bathos", name="verdict_list")
+@traced_tool
+async def mcp_verdict_list_tool(
+    workspace_root: str = "",
+    closure_strength: str = "",
+    failure_class: str = "",
+    superseded_only: bool = False,
+) -> dict:
+    """List discovered verdicts with active addendum supersession banners."""
+    return verdict_list_tool(
+        workspace_root=workspace_root,
+        closure_strength=closure_strength,
+        failure_class=failure_class,
+        superseded_only=superseded_only,
+    )
+
+
+@cisternal.tool(
+    registry="bathos-cli", name="verdict_validate", cli_group="verdict", cli_name="validate"
+)
+def verdict_validate_tool(
+    path: str = "",
+    workspace_root: str = "",
+    legacy: bool = False,
+) -> dict:
+    """Validate a verdict or addendum file against structured scope/closure/taxonomy rules."""
+    from bathos.errors import VerdictError
+    from bathos.verdicts import validate_verdict_file
+
+    if not path.strip():
+        return {
+            "ok": False,
+            "error": "path is required",
+            "error_code": BathosErrorCode.INVALID_PARAM.value,
+            "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+        }
+    try:
+        out = validate_verdict_file(
+            path,
+            workspace_root=workspace_root or None,
+            legacy=legacy,
+        )
+    except VerdictError as exc:
+        return {
+            "ok": False,
+            "error": str(exc),
+            "errors": exc.errors or [str(exc)],
+            "error_code": exc.error_code.value,
+            "resolution_hint": RESOLUTION_HINTS[exc.error_code],
+        }
+    if not out.get("ok"):
+        code_val = out.get("error_code") or BathosErrorCode.VERDICT_INVALID.value
+        with contextlib.suppress(ValueError):
+            out["resolution_hint"] = RESOLUTION_HINTS[BathosErrorCode(code_val)]
+    else:
+        out["message"] = f"Validated {out.get('kind', 'verdict')} '{out.get('id', path)}'"
+    return out
+
+
+@cisternal.tool(registry="bathos", name="verdict_validate")
+@traced_tool
+async def mcp_verdict_validate_tool(
+    path: str = "",
+    workspace_root: str = "",
+    legacy: bool = False,
+) -> dict:
+    """Validate a verdict or addendum file against structured scope/closure/taxonomy rules."""
+    return verdict_validate_tool(
+        path=path,
+        workspace_root=workspace_root,
+        legacy=legacy,
+    )
+
+
+@cisternal.tool(registry="bathos-cli", name="doc_inspect", cli_group="doc", cli_name="inspect")
+def doc_inspect_tool(
+    path_or_slug: str = "",
+    workspace_root: str = "",
+    doc_store: str = "",
+) -> dict:
+    """Inspect a decision/verdict markdown doc with citations and addendum supersession banners."""
+    from bathos.doc_store import inspect_doc
+    from bathos.errors import VerdictError
+
+    if not path_or_slug.strip():
+        return {
+            "ok": False,
+            "error": "path_or_slug is required",
+            "error_code": BathosErrorCode.INVALID_PARAM.value,
+            "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+        }
+    try:
+        return inspect_doc(
+            path_or_slug,
+            workspace_root=workspace_root or None,
+            doc_store=doc_store,
+        )
+    except VerdictError as exc:
+        return {
+            "ok": False,
+            "error": str(exc),
+            "error_code": exc.error_code.value,
+            "resolution_hint": RESOLUTION_HINTS[exc.error_code],
+        }
+
+
+@cisternal.tool(registry="bathos", name="doc_inspect")
+@traced_tool
+async def mcp_doc_inspect_tool(
+    path_or_slug: str = "",
+    workspace_root: str = "",
+    doc_store: str = "",
+) -> dict:
+    """Inspect a decision/verdict markdown doc with citations and addendum supersession banners."""
+    return doc_inspect_tool(
+        path_or_slug=path_or_slug,
+        workspace_root=workspace_root,
+        doc_store=doc_store,
+    )
+
+
 _WIRED = wire(
     app,
     registry="bathos",
@@ -10341,6 +10769,11 @@ _WIRED = wire(
         "avenue_show",
         "avenue_list",
         "avenue_validate",
+        # structured verdicts, addenda, & doc inspect (#3352, #3354)
+        "verdict_get",
+        "verdict_list",
+        "verdict_validate",
+        "doc_inspect",
     ],
 )
 
