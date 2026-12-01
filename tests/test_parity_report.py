@@ -43,6 +43,13 @@ from bathos.parity.schema import ALL_G_CODES, compute_cell_id, render_declaratio
 from bathos.parity.store import ParityStore
 from bathos.schema import Run
 from tests._parity_compared_calls import both_sides
+from tests._parity_judgements import install_declare_seed
+
+
+@pytest.fixture(autouse=True)
+def _scaffold_judgements_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every declare in this module records the scaffold's judgements (G16, WP05a). See _parity_judgements."""
+    install_declare_seed(monkeypatch, sys.modules[__name__])
 
 
 def _run_bth_cli(*args: str, env_extra: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:

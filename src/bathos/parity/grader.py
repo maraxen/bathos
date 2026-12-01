@@ -55,6 +55,7 @@ from bathos.parity.evidence import (
 )
 from bathos.parity.gate_ladder import load_parity_gate_stages
 from bathos.parity.grader_core import (
+    FLAG_JUDGEMENT_MISSING,
     GradeContext,
     RunOrdering,
     build_grade_context,
@@ -62,6 +63,8 @@ from bathos.parity.grader_core import (
     declaration_entries_by_sha,
     first_result_start,
     g20_overlays,
+    judgement_ids_upto,
+    missing_judgements,
     registered_declaration_sha,
     unprobed_assumption_ids,
 )
@@ -985,6 +988,7 @@ def _evaluate_cell(
     static_overlays: Sequence[str] = (),
     version_sha: str | None = None,
     run_orderings: Mapping[str, RunOrdering] | None = None,
+    missing_judgement_keys: frozenset[tuple[str, str]] = frozenset(),
 ) -> dict[str, Any]:
     comp_id = str(plan_cell["component_id"])
     use_id = str(plan_cell["use_id"])
@@ -1256,6 +1260,17 @@ def _evaluate_cell(
         base_row["verdict"] = verdict
         base_row["flags"] = flags
 
+    # G16 (§3.11.2): a cell that rests on a judgement-bearing block with no judgement record is
+    # inconclusive, reason judgement_missing. A failing cell stays failing, with the flag added.
+    tolerance_key = plan_cell.get("tolerance_id")
+    if ("use", use_id) in missing_judgement_keys or (
+        tolerance_key is not None and ("tolerance", str(tolerance_key)) in missing_judgement_keys
+    ):
+        if base_row["verdict"] in ("pass", "not_run"):
+            base_row["verdict"] = "inconclusive"
+        if FLAG_JUDGEMENT_MISSING not in base_row["flags"]:
+            base_row["flags"].append(FLAG_JUDGEMENT_MISSING)
+
     for hook in hooks:
         extra_overlays = hook(base_row, declaration)
         for ov in extra_overlays:
@@ -1397,6 +1412,9 @@ def _build_result_payload(
     if str(declaration.get("parity", {}).get("mode", "")) == "confirmatory":
         entries_by_sha = declaration_entries_by_sha(grade_context)
         ordering_by_run = {rid: classify_run(run, entries_by_sha) for rid, run in runs_by_id.items()}
+    # G16: judgement records are read up to the recorded judgement mark, so a judgement appended after
+    # the grade does not change what --verify reproduces.
+    missing_keys = missing_judgements(declaration, judgement_ids_upto(store.root, judgement_mark))
     # Registered declaration (§3.17.3): the latest version anchored before the first result. Results
     # start with the earliest run a cell cites (evidence runs; pilot runs are not yet enumerated).
     registered_sha = registered_declaration_sha(
@@ -1428,6 +1446,7 @@ def _build_result_payload(
                 static_overlays=g20_cell_overlays,
                 version_sha=decl_sha,
                 run_orderings=ordering_by_run,
+                missing_judgement_keys=missing_keys,
             )
         )
     evaluated_cells.sort(key=lambda c: str(c["cell_id"]))
@@ -1544,6 +1563,7 @@ def _build_result_payload(
     # Dual display: whenever graded declaration differs from first declaration (§3.17.3, WP05d)
     dual_display_result: dict[str, Any] | None = None
     if baseline_sha and first_decl is not None and decl_sha != baseline_sha:
+        first_missing_keys = missing_judgements(first_decl, judgement_ids_upto(store.root, judgement_mark))
         first_uses = {str(u["id"]): u for u in first_decl.get("use", [])}
         first_cells: list[dict[str, Any]] = []
         for plan_cell in first_decl.get("cell_plan", []):
@@ -1569,6 +1589,7 @@ def _build_result_payload(
                     static_overlays=g20_cell_overlays,
                     version_sha=baseline_sha,
                     run_orderings=ordering_by_run,
+                    missing_judgement_keys=first_missing_keys,
                 )
             )
         first_cells.sort(key=lambda c: str(c["cell_id"]))

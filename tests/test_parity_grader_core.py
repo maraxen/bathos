@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import sys
 import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,12 +22,20 @@ import pytest
 from bathos.catalog import init_catalog, read_runs, write_run
 from bathos.errors import ParityVerifyError
 from bathos.parity.declare import declare_parity_record
+from bathos.parity.declare import declare_parity_record as declare_without_seeded_judgements
 from bathos.parity.evidence import write_cell_evidence
 from bathos.parity.grader import grade_parity_record
 from bathos.parity.grader_core import GradeContext
 from bathos.parity.schema import compute_cell_id, render_declaration_scaffold
 from bathos.schema import Run
 from tests._parity_compared_calls import both_sides
+from tests._parity_judgements import install_declare_seed, seed_scaffold_judgements
+
+
+@pytest.fixture(autouse=True)
+def _scaffold_judgements_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every declare in this module records the scaffold's judgements, except the G16 controls below."""
+    install_declare_seed(monkeypatch, sys.modules[__name__])
 
 #: A timestamp before any declaration this test can make (the ledger's entries are stamped "now").
 _LONG_AGO = datetime(2001, 1, 1, tzinfo=UTC)
@@ -214,6 +223,53 @@ def test_registration_is_retrospective_when_first_declaration_carries_prior_runs
     axes = grade.result["clauses"][0]["axes"]
     assert axes["registration"]["value"] == "retrospective"
     assert axes["registration"]["has_registered_declaration"] is False
+
+
+# --- G16: judgement records ----------------------------------------------------------------
+
+
+def test_g16_missing_judgement_makes_a_passing_cell_inconclusive(tmp_path: Path) -> None:
+    """NC G16: a judgement-bearing block with no judgement record gives the cell inconclusive, judgement_missing."""
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_without_seeded_judgements(decl_path, parity_store=store)
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-no-judgement"))
+
+    grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    cell = _cell(grade.result, decl)
+    assert cell["verdict"] == "inconclusive"
+    assert "judgement_missing" in cell["flags"]
+
+
+def test_g16_recording_the_judgements_clears_the_flag(tmp_path: Path) -> None:
+    """Recording the judgement records for the same blocks lets the same evidence pass."""
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_without_seeded_judgements(decl_path, parity_store=store)
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-with-judgement"))
+    before = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+    assert _cell(before.result, decl)["verdict"] == "inconclusive"
+
+    seed_scaffold_judgements(store)
+    after = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    cell = _cell(after.result, decl)
+    assert cell["verdict"] == "pass"
+    assert "judgement_missing" not in cell["flags"]
+
+
+def test_g16_judgement_recorded_after_the_grade_does_not_change_verify(tmp_path: Path) -> None:
+    """The judgement high-water mark bounds G16 on replay: a judgement appended later is not read."""
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_without_seeded_judgements(decl_path, parity_store=store)
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-verify-judgement"))
+    graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+    assert _cell(graded.result, decl)["verdict"] == "inconclusive"
+
+    seed_scaffold_judgements(store)  # appended after the grade, past its judgement mark
+
+    verified = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+    assert verified.verified is True
+    assert _cell(verified.result, decl)["verdict"] == "inconclusive"
 
 
 def test_g20_unprobed_load_bearing_assumption_marks_cells_and_counts_on_badge(tmp_path: Path) -> None:

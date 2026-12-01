@@ -17,6 +17,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from bathos.parity.judgement import judgement_root
 from bathos.parity.ledger import KIND_DECLARATION, ParityLedgerEntry, read_entries
 from bathos.schema import Run
 
@@ -156,6 +157,53 @@ def g20_overlays(declaration: Mapping[str, Any]) -> list[str]:
     planned cell of the record.
     """
     return [f"rests_on_unprobed:{aid}" for aid in unprobed_assumption_ids(declaration)]
+
+
+#: The verdict-altering flag G16 sets on a cell whose judgement is missing (spec §3.11.2).
+FLAG_JUDGEMENT_MISSING = "judgement_missing"
+
+
+def judgement_bearing_blocks(declaration: Mapping[str, Any]) -> dict[tuple[str, str], str | None]:
+    """The judgement-bearing blocks of a declaration, keyed by ``(kind, id)``.
+
+    Kinds are ``use`` (every ``[[use]]``) and ``tolerance`` (an ``owner_stated`` ``[[tolerance]]``, §3.9).
+    The value is the block's ``judgement_id``, or ``None`` when it is absent or empty.
+    """
+    out: dict[tuple[str, str], str | None] = {}
+    for kind, name in (("use", "use"), ("tolerance", "tolerance")):
+        raw = declaration.get(name, [])
+        if not isinstance(raw, list):
+            continue
+        for block in raw:
+            if not isinstance(block, Mapping) or "id" not in block:
+                continue
+            if kind == "tolerance" and block.get("basis") != "owner_stated":
+                continue
+            jid = block.get("judgement_id")
+            out[(kind, str(block["id"]))] = jid.strip() if isinstance(jid, str) and jid.strip() else None
+    return out
+
+
+def judgement_ids_upto(store_root: Path | str, mark: str | None) -> frozenset[str]:
+    """The ids of the judgement records at or below the recorded judgement mark.
+
+    A judgement is one entry in the judgement chain; its ``record_id`` is the judgement id. ``None``
+    means the chain was empty at grade time.
+    """
+    if mark is None:
+        return frozenset()
+    return frozenset(e.record_id for e in read_entries(judgement_root(store_root), up_to=mark))
+
+
+def missing_judgements(
+    declaration: Mapping[str, Any], judgement_ids: frozenset[str]
+) -> frozenset[tuple[str, str]]:
+    """The judgement-bearing blocks with no judgement record (G16). A missing ``judgement_id`` counts too."""
+    return frozenset(
+        key
+        for key, jid in judgement_bearing_blocks(declaration).items()
+        if jid is None or jid not in judgement_ids
+    )
 
 
 def ledger_entries_upto(store_root: Path | str, mark: str | None) -> tuple[ParityLedgerEntry, ...]:

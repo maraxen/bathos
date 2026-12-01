@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import tomllib
@@ -37,6 +38,7 @@ from bathos.parity.grader import grade_parity_record
 from bathos.parity.report import build_parity_report
 from bathos.parity.schema import compute_cell_id, render_declaration_scaffold
 from bathos.schema import Run
+from tests._parity_judgements import seed_scaffold_judgements
 
 
 def _compared_call_entry(x):
@@ -350,6 +352,7 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
     c = decl["cell_plan"][0]
     cid = compute_cell_id(c["component_id"], c["use_id"], c["knob_setting"], c["axis_value"], c["data_tier"], c["pairing"])
     declare_parity_record(decl_path, parity_store=store)
+    seed_scaffold_judgements(store)  # G16: the scaffold's judgement ids need records
     write_run(
         Run(
             project_slug="demo",
@@ -358,6 +361,8 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
             git_hash="0" * 40,
             git_branch="main",
             git_dirty=False,
+            declaration_blob_sha256=hashlib.sha256(decl_path.read_bytes()).hexdigest(),  # G03: cite the version
+            epistemic_class="confirmatory",  # G05
             id="r-wp17",
             exit_code=0,
             status="completed",
@@ -398,4 +403,5 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
     assert len(g_adv.result["grade_inputs"]["gate_stages"]) == 26
 
     _, rep = build_parity_report(g_adv.result_path, decl_path=decl_path, parity_store=store, catalog_dir=cat, mode_state_dir=ms_dir)
-    assert "gates: 0 enforce, 1 advisory, 2 shadow, 23 not active" in rep["badge"]["t1"]
+    # WP05a part A activates G03, G05, G16 and G20 as shadow (default stage): 1 advisory + 6 shadow.
+    assert "gates: 0 enforce, 1 advisory, 6 shadow, 19 not active" in rep["badge"]["t1"]
