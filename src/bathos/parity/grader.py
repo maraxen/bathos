@@ -1298,6 +1298,7 @@ def _evaluate_cell(
             store_root=store.root,
             declaration=declaration,
             ref_kind=ref_kind,
+            pairing=str(plan_cell.get("pairing") or ""),
             cache=env_cache,
         )
         base_row["env_evidence"] = env_findings.evidence

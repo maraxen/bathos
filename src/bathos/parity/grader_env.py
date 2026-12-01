@@ -23,9 +23,10 @@ G06, pending (no input is recorded by a run today)
 
 G07, implemented
 - ``env_completeness == complete`` on the run row (``env_capture.pool_complete``), for our side;
-- for a reference that runs code (spec §3.3, ``pairing = live`` kinds; §6.4 "per side"), the manifest's
-  ``ref_env_blob_sha256`` blob must exist and read ``env_completeness == complete``. A sealed dump, published
-  values or experimental data do not run code, so the reference side is not applicable;
+- for a cell whose pairing is ``live`` (the reference ran in the evidence run; spec §3.3, §6.4 "per side"),
+  the manifest's ``ref_env_blob_sha256`` blob must exist, read ``env_completeness == complete`` and differ
+  from our side's blob. A fixture-paired cell has no reference side here (the producer key covers it,
+  §3.15.3). A cell with no pairing falls back to the reference kind (the kinds that can be live);
 - runtime fields come only from compared-call records, and the frameworks that must be loaded come from the
   DECLARATION (``[environment].frameworks.<side>``, schema.py:1153-1160), not from what the script passed to
   ``compared_call``. A declared framework that the side's process never loaded (``absent``, or not declared by
@@ -55,9 +56,10 @@ from pathlib import Path
 from typing import Any
 
 from bathos.env_capture import pool_complete
-from bathos.parity.compared_call import RUNTIME_FRAMEWORKS, _runtime_complete
+from bathos.parity.compared_call import DECLARABLE_FRAMEWORKS, RUNTIME_FRAMEWORKS
 from bathos.parity.exit_shim import ExitShimError, code_key_for
 from bathos.parity.pin_copy import PinCopyError, load_pin_copy
+from bathos.parity.schema import LIVE_PAIRING_ALLOWED_REFS
 from bathos.parity.store import ParityStore
 from bathos.schema import Run
 
@@ -73,6 +75,8 @@ FLAG_REF_ENV_INCOMPLETE = "reference_env_incomplete"
 FLAG_RUNTIME_PARTIAL = "runtime_partial"
 FLAG_RUNTIME_NOT_UNANIMOUS = "runtime_not_unanimous"
 FLAG_FRAMEWORK_MISMATCH = "framework_declaration_mismatch"
+FLAG_UNKNOWN_FRAMEWORK = "unknown_declared_framework"
+FLAG_REF_ENV_IS_OURS = "reference_env_is_ours"
 FLAG_GIT_STATE_UNUSABLE = "git_state_unusable"
 FLAG_DIRTY_NO_PIN_COPY = "dirty_no_pin_copy"
 #: One flag per failing pin condition: ``pin_snapshot_<field>``.
@@ -81,10 +85,10 @@ PIN_FLAG_PREFIX = "pin_snapshot_"
 #: Informational only: set no verdict by themselves.
 INFORMATIONAL_FLAGS = frozenset({FLAG_FRAMEWORK_MISMATCH})
 
-#: Reference kinds that run code in the evidence run (spec §3.3: ``pairing = live`` is valid for these).
-REFERENCE_KINDS_THAT_RUN = frozenset(
-    {"upstream_live", "own_prior_version", "reference_implementation", "chained_record"}
-)
+#: Reference kinds that run code in the evidence run: the kinds for which ``pairing = live`` is valid
+#: (schema.LIVE_PAIRING_ALLOWED_REFS, spec §3.3). Used only when a cell carries no pairing; see
+#: :func:`check_cell`.
+REFERENCE_KINDS_THAT_RUN = LIVE_PAIRING_ALLOWED_REFS
 #: The only coverage WP56 writes for a code key row.
 ACCEPTED_KEY_COVERAGE = "exit_hook_only"
 
@@ -95,6 +99,7 @@ PARTIALLY_APPLIED: dict[str, list[str]] = {
         "declared_framework_loaded",
         "dirty_pin_snapshot",
         "env_complete",
+        "git_state",
         "reference_env_complete",
         "runtime_unanimity",
     ],
@@ -131,9 +136,10 @@ class CellEnvFindings:
 
 
 def declared_frameworks(declaration: Mapping[str, Any]) -> dict[str, list[str]]:
-    """The frameworks the declaration names per side (``[environment].frameworks``), runtime ones only.
+    """The frameworks the declaration names per side (``[environment].frameworks``), every name as written.
 
-    This is a seam: tests that are not about G07 replace it (see ``tests/_parity_env_seed.py``).
+    A name outside ``compared_call.DECLARABLE_FRAMEWORKS`` is kept so :func:`_g07` can fail on it. This is a
+    seam: tests that are not about G07 replace it (see ``tests/_parity_env_seed.py``).
     """
     env = declaration.get("environment")
     fws = env.get("frameworks") if isinstance(env, Mapping) else None
@@ -142,23 +148,35 @@ def declared_frameworks(declaration: Mapping[str, Any]) -> dict[str, list[str]]:
         for side in out:
             raw = fws.get(side)
             if isinstance(raw, list):
-                out[side] = [str(f) for f in raw if f in RUNTIME_FRAMEWORKS]
+                out[side] = [str(f) for f in raw]
     return out
 
 
-def reference_env_complete(manifest: Mapping[str, Any], store_root: Path | str) -> bool:
-    """True when the manifest's ``ref_env_blob_sha256`` names a stored blob whose completeness is complete.
+def reference_env_complete(
+    manifest: Mapping[str, Any], store_root: Path | str, ours_env_sha: str | None = None
+) -> list[str]:
+    """The reference-env flags for one manifest; empty when the reference side's env is complete.
+
+    ``ref_env_blob_sha256`` must name a stored blob that reads ``env_completeness == complete``
+    (``reference_env_incomplete`` otherwise). It must not be our side's own blob: the env blob schema
+    (``env_capture._build``) has no field naming the side or the reference revision, so the only way to tell
+    the sides apart is the digest, and a reference that runs code gets its own capture. Equal digests give
+    ``reference_env_is_ours`` (strict: a same-process reference that shares our blob also fails here).
 
     A seam, like :func:`declared_frameworks`. Never raises.
     """
     sha = manifest.get("ref_env_blob_sha256")
     if not isinstance(sha, str):
-        return False
+        return [FLAG_REF_ENV_INCOMPLETE]
+    if ours_env_sha is not None and sha == ours_env_sha:
+        return [FLAG_REF_ENV_INCOMPLETE, FLAG_REF_ENV_IS_OURS]
     try:
         blob = json.loads(ParityStore(store_root).get_bytes(sha).decode("utf-8"))
     except (OSError, ValueError, UnicodeDecodeError):
-        return False
-    return isinstance(blob, Mapping) and pool_complete(blob.get("env_completeness"))
+        return [FLAG_REF_ENV_INCOMPLETE]
+    if isinstance(blob, Mapping) and pool_complete(blob.get("env_completeness")):
+        return []
+    return [FLAG_REF_ENV_INCOMPLETE]
 
 
 def _records(manifests: Iterable[Mapping[str, Any]], side: str) -> list[Mapping[str, Any]]:
@@ -233,6 +251,8 @@ def _row_flag(row: Mapping[str, Any]) -> str | None:
         return FLAG_CODE_KEY_ABSENT
     if row.get("scope") == "main_script_only" or row.get("package") == "__main__":
         return FLAG_CODE_KEY_SCRIPT_SCOPE
+    if row.get("scope") != "package":
+        return FLAG_CODE_KEY_ABSENT  # a missing or unknown scope cannot pass silently
     return None
 
 
@@ -263,14 +283,43 @@ def _g06(
 
 def _runtime_signature(records: Sequence[Mapping[str, Any]]) -> frozenset[str]:
     return frozenset(
-        json.dumps(r["runtime"], sort_keys=True, separators=(",", ":"))
+        json.dumps(r["runtime"], sort_keys=True, separators=(",", ":"), default=str)
         for r in records
         if isinstance(r.get("runtime"), Mapping)
     )
 
 
+def _runtime_block_complete(runtime: Mapping[str, Any]) -> bool:
+    """Recompute completeness from the block, strictly: any malformed part reads as incomplete.
+
+    Complete means every framework entry is a mapping, none is ``absent``, and every field is a mapping that
+    is neither ``absent`` nor ``failed:*``. (``compared_call._runtime_complete`` assumes well-formed input
+    and raises on a malformed one; a grade must not abort on a record.)
+    """
+    for block in runtime.values():
+        if not isinstance(block, Mapping) or block.get("status") == "absent":
+            return False
+        fields = block.get("fields")
+        if fields is None:
+            continue
+        if not isinstance(fields, Mapping):
+            return False
+        for fld in fields.values():
+            if not isinstance(fld, Mapping):
+                return False
+            status = fld.get("status")
+            if status == "absent" or (isinstance(status, str) and status.startswith("failed:")):
+                return False
+    return True
+
+
 def _side_runtime_flags(records: Sequence[Mapping[str, Any]], declared: Sequence[str]) -> set[str]:
-    """Runtime findings for one side of one run, against the frameworks the DECLARATION names."""
+    """Runtime findings for one side of one run, against the frameworks the DECLARATION names.
+
+    A framework the declaration names must read ``status == "captured"`` in the record's runtime block
+    (``compared_call.runtime_snapshot``); anything else is partial: missing, ``absent``, ``not_applicable``,
+    an unknown status, or a non-mapping entry.
+    """
     flags: set[str] = set()
     # A side with no record at all is not judged here: ``side_not_invoked`` (evidence.compared_call_findings)
     # already makes that cell inconclusive.
@@ -279,17 +328,17 @@ def _side_runtime_flags(records: Sequence[Mapping[str, Any]], declared: Sequence
         if not isinstance(runtime, Mapping) or not runtime:
             flags.add(FLAG_RUNTIME_PARTIAL)
             continue
-        if rec.get("runtime_complete") is not True or not _runtime_complete(runtime):
+        if rec.get("runtime_complete") is not True or not _runtime_block_complete(runtime):
             flags.add(FLAG_RUNTIME_PARTIAL)
         for fw in RUNTIME_FRAMEWORKS:
             block = runtime.get(fw)
             status = block.get("status") if isinstance(block, Mapping) else None
             if fw in declared:
-                if status in (None, "not_applicable"):
-                    # The declaration names it, the script did not declare it: never loaded as far as we can see.
-                    flags.update({FLAG_RUNTIME_PARTIAL, FLAG_FRAMEWORK_MISMATCH})
-                elif status == "absent":
+                if status != "captured":
                     flags.add(FLAG_RUNTIME_PARTIAL)
+                    if status in (None, "not_applicable"):
+                        # The declaration names it, the script did not declare it.
+                        flags.add(FLAG_FRAMEWORK_MISMATCH)
             elif status not in (None, "not_applicable"):
                 flags.add(FLAG_FRAMEWORK_MISMATCH)
     return flags
@@ -339,6 +388,9 @@ def _g07(
     flags: set[str] = set()
     snapshots: list[dict[str, str]] = []
     sides = ("ours", "reference") if reference_runs_code else ("ours",)
+    for names in declared.values():
+        if any(name not in DECLARABLE_FRAMEWORKS for name in names):
+            flags.update({FLAG_UNKNOWN_FRAMEWORK, FLAG_RUNTIME_PARTIAL})
     runtime_by_side: dict[str, set[frozenset[str]]] = {side: set() for side in sides}
     for run_id, manifests in runs:
         run = runs_by_id.get(run_id)
@@ -348,8 +400,9 @@ def _g07(
         # getattr: a test double or an older row may lack a field; a missing field reads as not recorded.
         if not pool_complete(getattr(run, "env_completeness", None)):
             flags.add(FLAG_ENV_INCOMPLETE)
-        if reference_runs_code and not all(reference_env_complete(m, store_root) for m in manifests):
-            flags.add(FLAG_REF_ENV_INCOMPLETE)
+        if reference_runs_code:
+            for m in manifests:
+                flags.update(reference_env_complete(m, store_root, getattr(run, "env_blob_sha256", None)))
         for side in sides:
             records = _records(manifests, side)
             flags.update(_side_runtime_flags(records, declared.get(side, ())))
@@ -379,10 +432,12 @@ def _evidence(
     runs_by_id: Mapping[str, Run],
     store_root: Path | str,
     cache: dict[Any, Any],
+    reference_runs_code: bool = False,
 ) -> list[dict[str, Any]]:
-    """What decided, per pooled run: the code key rows, the loaded-record digest, the pin-copy digest."""
+    """What decided, per pooled run: the code key rows, the loaded-record digest, the pin-copy digest and,
+    where the reference side is checked, the reference env blob digests the run's manifests name."""
     out: list[dict[str, Any]] = []
-    for run_id, _manifests in runs:
+    for run_id, manifests in runs:
         keys = [
             {
                 "package": row.get("package"),
@@ -401,7 +456,12 @@ def _evidence(
         run = runs_by_id.get(run_id)
         if getattr(run, "git_dirty", False):
             entry["pin_copy_sha256"] = _index_digest(store_root, "pins", run_id, "pin_sha256", cache)
-            entry["pin_copy"] = _pin_copy(store_root, run_id, cache)
+            pin = _pin_copy(store_root, run_id, cache)
+            entry["pin_copy"] = dict(pin) if pin is not None else None  # a copy: the cache is shared
+        if reference_runs_code:
+            entry["ref_env_blob_sha256"] = sorted(
+                {str(m.get("ref_env_blob_sha256")) for m in manifests}
+            )
         out.append(entry)
     return out
 
@@ -413,9 +473,14 @@ def check_cell(
     store_root: Path | str,
     declaration: Mapping[str, Any] | None = None,
     ref_kind: str = "",
+    pairing: str | None = None,
     cache: dict[Any, Any] | None = None,
 ) -> CellEnvFindings:
     """G06 and G07 over the runs that survived G03/G05 and G04 for this cell (dropped runs are not pooled).
+
+    The reference side is checked when the cell's pairing is ``live`` (the reference ran in the evidence
+    run); a fixture-paired cell has no reference side here, its producer key covers it (spec §3.15.3). A
+    cell that carries no pairing falls back to the reference kind: the kinds that can be live.
 
     *cache* holds the stored reads for one grade (code key rows, pin copies, index digests), so a run that
     feeds many cells is read once.
@@ -428,14 +493,15 @@ def check_cell(
     findings = CellEnvFindings()
     if not runs:
         return findings
+    reference_runs_code = pairing == "live" if pairing else ref_kind in REFERENCE_KINDS_THAT_RUN
     findings.g06_flags, rows_by_run = _g06(runs, store_root, cache)
     findings.g07_flags, findings.snapshot_commits = _g07(
         runs,
         runs_by_id,
         store_root,
         declared_frameworks(declaration or {}),
-        ref_kind in REFERENCE_KINDS_THAT_RUN,
+        reference_runs_code,
         cache,
     )
-    findings.evidence = _evidence(runs, rows_by_run, runs_by_id, store_root, cache)
+    findings.evidence = _evidence(runs, rows_by_run, runs_by_id, store_root, cache, reference_runs_code)
     return findings

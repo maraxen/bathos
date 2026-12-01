@@ -47,7 +47,7 @@ def install_code_key_seed(monkeypatch: pytest.MonkeyPatch) -> None:
     # The scaffold declares jax and torch, which these fixtures never load, and their references carry no
     # reference env blob. Fixtures that are not about G07 declare no framework and a complete reference env.
     monkeypatch.setattr(grader_env, "declared_frameworks", lambda _decl: {"ours": [], "reference": []})
-    monkeypatch.setattr(grader_env, "reference_env_complete", lambda *_a, **_k: True)
+    monkeypatch.setattr(grader_env, "reference_env_complete", lambda *_a, **_k: [])
 
 
 _FRAMEWORKS_SCAFFOLD = 'frameworks = { ours = ["jax"], reference = ["torch"] }'
