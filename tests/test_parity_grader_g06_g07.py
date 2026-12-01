@@ -917,6 +917,29 @@ def test_g06_pooled_runs_with_identical_package_and_script_keys_pass(ws) -> None
     assert "code_key_mismatch" not in cell["flags"] and "revision_mismatch" not in cell["flags"]
 
 
+def test_g06_rescue_does_not_cross_runs(ws) -> None:
+    """Run A's script row must not rescue run B's missing package key: the rule is per run."""
+    store, cat, decl_path, decl = ws
+    _add_run(store, cat, decl, decl_path, "run-xa", calls=_calls(pointer={**_POINTER, "package": "__main__"}))
+    _store_rows(store, "run-xa", [_SCRIPT_ROW])
+    _add_run(store, cat, decl, decl_path, "run-xb", calls=_calls())
+    _store_rows(store, "run-xb", [_OK_ROW])
+    cell = _grade(ws)
+    assert cell["verdict"] == "inconclusive"
+    assert "code_key_script_scope" in cell["flags"] and "revision_mismatch" in cell["flags"]
+
+
+def test_g06_package_plus_script_run_pooled_with_package_only_run_mismatches(ws) -> None:
+    store, cat, decl_path, decl = ws
+    _add_run(store, cat, decl, decl_path, "run-pa", calls=_calls_with_script_pointer())
+    _store_rows(store, "run-pa", [_OK_ROW, _SCRIPT_ROW])
+    _add_run(store, cat, decl, decl_path, "run-pb", calls=_calls())
+    _store_rows(store, "run-pb", [_OK_ROW])
+    cell = _grade(ws)
+    assert cell["verdict"] == "inconclusive"
+    assert "code_key_mismatch" in cell["flags"] and "code_key_script_scope" not in cell["flags"]
+
+
 def test_the_result_records_what_decided_and_verify_names_a_swapped_loaded_record(ws) -> None:
     """Swap the stored loaded-files record for another valid one: verify fails, naming the run and the field."""
     store, cat, decl_path, decl = ws

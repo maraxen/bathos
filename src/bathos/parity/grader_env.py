@@ -13,7 +13,8 @@ G06, implemented
   ``exit_hook_only`` (the only value WP56 writes): ``code_key_absent``.
 - a row with ``scope: main_script_only`` (or the package ``__main__``) does NOT satisfy G06 on its own
   (``code_key_script_scope``). It counts only beside a valid package-scope row of the same run, and then its
-  (package, key) pair joins the run's pooled key set (owner ruling D-S). With no valid package row beside it,
+  (package, key) pair joins the run's pooled key set (owner ruling D-S). A run with both rows pooled with a run
+  that has only the package row gives ``code_key_mismatch``. With no valid package row beside it,
   it is flagged as before.
 - pooled runs share one key (``code_key_mismatch``). Our git revision is never compared with a declared commit.
 - The key's package is NOT tied to the declaration. The declaration names the implementation
