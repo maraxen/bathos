@@ -897,3 +897,53 @@ def test_run_completes_and_records_no_parity_store_when_the_store_is_unavailable
     assert run.prereg_status == PREREG_UNCOMMITTED
     assert run.declaration_blob_sha256 is None
     assert _meta(run)["prereg_anchor"]["reason"] == REASON_NO_PARITY_STORE
+
+
+def test_run_started_by_the_runner_is_evidence_under_g03_with_the_real_clock(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Production order (WP05a, G03): the runner anchors the declaration, then stamps the run row.
+
+    No frozen clock. The stored run's timestamp is at or after its anchor entry's ``appended_at``, and
+    ``classify_run`` accepts it as evidence (G03 and G05: the stage is confirmatory).
+    """
+    from datetime import UTC, datetime
+
+    from bathos.catalog import read_runs
+    from bathos.parity.grader_core import (
+        build_grade_context,
+        classify_run,
+        declaration_entries_by_sha,
+    )
+    from bathos.parity.ledger import high_water_mark
+    from bathos.runner import run_script
+
+    store = tmp_path / "store"
+    repo, _sidecar = _project(
+        tmp_path,
+        sidecar_text=_sidecar_text().replace('stage_name = "exploration"', 'stage_name = "validation"'),
+    )
+    (repo / "s.py").write_text("print('ok')\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "script")
+    v1 = _declare(repo, store)
+    monkeypatch.setenv("BTH_PARITY_STORE", str(store))
+    catalog = tmp_path / "catalog"
+
+    assert run_script([sys.executable, "s.py"], "anchored", catalog, [], [], cwd=repo) == 0
+
+    (run,) = read_runs(catalog)
+    assert run.declaration_blob_sha256 == v1
+    assert run.epistemic_class == "confirmatory"
+    (anchor,) = [e for e in read_entries(store) if e.declaration_sha256 == v1]
+    started = run.timestamp if run.timestamp.tzinfo is not None else run.timestamp.replace(tzinfo=UTC)
+    assert started >= datetime.fromisoformat(anchor.appended_at)
+
+    context = build_grade_context(
+        record_id=_RECORD,
+        store_root=store,
+        ledger_high_water_mark=high_water_mark(store),
+        runs_by_id={run.id: run},
+    )
+    ordering = classify_run(run, declaration_entries_by_sha(context))
+    assert ordering.is_evidence, ordering.flags

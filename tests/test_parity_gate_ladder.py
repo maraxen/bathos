@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import tomllib
@@ -350,6 +351,11 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
     c = decl["cell_plan"][0]
     cid = compute_cell_id(c["component_id"], c["use_id"], c["knob_setting"], c["axis_value"], c["data_tier"], c["pairing"])
     declare_parity_record(decl_path, parity_store=store)
+    # G16: the scaffold's judgement ids need records. Imported here, not at module top: cisternal loads
+    # this file by path as the enforcer, where the `tests` package is not importable.
+    from tests._parity_judgements import seed_scaffold_judgements
+
+    seed_scaffold_judgements(store)
     write_run(
         Run(
             project_slug="demo",
@@ -358,6 +364,10 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
             git_hash="0" * 40,
             git_branch="main",
             git_dirty=False,
+            declaration_blob_sha256=hashlib.sha256(decl_path.read_bytes()).hexdigest(),  # G03: cite the version
+            epistemic_class="confirmatory",
+            stage_name="validation",  # G05
+            env_completeness="complete",  # G07
             id="r-wp17",
             exit_code=0,
             status="completed",
@@ -398,4 +408,5 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
     assert len(g_adv.result["grade_inputs"]["gate_stages"]) == 26
 
     _, rep = build_parity_report(g_adv.result_path, decl_path=decl_path, parity_store=store, catalog_dir=cat, mode_state_dir=ms_dir)
-    assert "gates: 0 enforce, 1 advisory, 2 shadow, 23 not active" in rep["badge"]["t1"]
+    # WP05a part A activates G03, G05, G16 and G20 as shadow (default stage): 1 advisory + 6 shadow.
+    assert "gates: 0 enforce, 1 advisory, 6 shadow, 19 not active" in rep["badge"]["t1"]

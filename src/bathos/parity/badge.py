@@ -9,7 +9,9 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from bathos.parity.axes import RING1_PART_A_ACTIVE_G_CODES
 from bathos.parity.schema import (
+    APPLICABLE_G_CODES,
     DATA_TIERS,
     PARITY_KINDS_ORDER,
     STANDARD_VERSION,
@@ -356,6 +358,10 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
     if sup_cnt > 0:
         quals.append(f"superseded runs ({sup_cnt})")
 
+    unprobed_k = int(counts.get("unprobed_assumptions") or 0)
+    if unprobed_k > 0:
+        quals.append(f"unprobed assumptions ({unprobed_k})")
+
     if tool.get("third_party"):
         quals.append("kinds declared by us")
     if parity_meta.get("control"):
@@ -386,7 +392,14 @@ def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
     if parity_meta.get("mode") == "exploratory":
         parts.append("EXPLORATORY")
 
-    assur = clauses[0]["axes"]["assurance"] if clauses else {"value": "PROVISIONAL", "pending_count": 21}
+    # With no clauses there is no computed assurance: the pending count is every applicable check the
+    # grader has not activated, derived from the same constants the grader uses (not a literal).
+    no_clause_pending = len([c for c in APPLICABLE_G_CODES if c not in RING1_PART_A_ACTIVE_G_CODES])
+    assur = (
+        clauses[0]["axes"]["assurance"]
+        if clauses
+        else {"value": "PROVISIONAL", "pending_count": no_clause_pending}
+    )
     if assur.get("value") == "PROVISIONAL":
         k_pend = int(assur.get("pending_count") or 0)
         parts.append(f"PROVISIONAL ({k_pend} checks pending)")

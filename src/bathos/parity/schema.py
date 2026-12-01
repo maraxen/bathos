@@ -1526,7 +1526,7 @@ quantity = "Per-residue model score tensor"
 parity_kind = "within_tolerance"
 metric = {{ id = "max_abs_diff", impl = "bathos.parity.metrics:within_tolerance@builtin" }}
 negative_control = {{ kind = "mutant", impl = "tests/parity/mutants.py::example_mutant@deadbeef", expect = "fail" }}
-judgement_id = "jdg_example_use"
+judgement_id = "jdg_0000000000000001"
 
 [[tolerance]]
 id = "f32-owner"
@@ -1535,7 +1535,7 @@ applies_to = ["model"]
 atol = 1e-4
 rtol = 1e-4
 basis = "owner_stated"
-judgement_id = "jdg_example_tol"
+judgement_id = "jdg_0000000000000002"
 
 [[cell_plan]]
 use_id = "score-main"

@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import tomllib
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import jsonschema
@@ -41,7 +42,34 @@ from bathos.parity.report import (
 from bathos.parity.schema import ALL_G_CODES, compute_cell_id, render_declaration_scaffold
 from bathos.parity.store import ParityStore
 from bathos.schema import Run
+from tests._parity_clock import freeze_ledger_clock
 from tests._parity_compared_calls import both_sides
+from tests._parity_env_seed import (
+    complete_reference_env_blob,
+    install_code_key_seed,
+    keyed_both_sides,
+    without_declared_frameworks,
+    write_pin_copy,
+)
+from tests._parity_judgements import install_declare_seed
+
+
+@pytest.fixture(autouse=True)
+def _scaffold_judgements_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every declare in this module records the scaffold's judgements (G16, WP05a). See _parity_judgements."""
+    install_declare_seed(monkeypatch, sys.modules[__name__])
+
+
+@pytest.fixture(autouse=True)
+def _our_code_key_seeded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every run carries a complete code key, so G06 is not what these tests are about (WP05a part B)."""
+    install_code_key_seed(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def _ledger_clock_frozen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ledger entries carry a fixed stamp, so G03 never depends on wall-clock order (WP05a). See _parity_clock."""
+    freeze_ledger_clock(monkeypatch)
 
 
 def _run_bth_cli(*args: str, env_extra: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -239,6 +267,16 @@ def _recompute_badge(rep: dict) -> dict:
     return out
 
 
+def _sha_file(path: Path) -> str:
+    """The sha256 a run row carries when it is launched with this declaration file (G03, §3.17)."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _after_declare(fixed: datetime) -> datetime:
+    """A run timestamp after this test's declaration that keeps *fixed*'s relative order (G03)."""
+    return datetime.now(UTC) + timedelta(hours=1) + (fixed - datetime(2026, 11, 24, tzinfo=UTC))
+
+
 def _build_graded_fixture(tmp_path: Path, *, run_evidence: bool = True) -> tuple[Path, Path, Path, Path]:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -248,11 +286,13 @@ def _build_graded_fixture(tmp_path: Path, *, run_evidence: bool = True) -> tuple
     cat_dir = tmp_path / "catalog"
     init_catalog(cat_dir)
     decl_path = repo / "demo.parity.bth.toml"
-    raw_toml = render_declaration_scaffold("demo-report-v1", impl_name="aminx").replace(
-        'kind = "sealed_dump"\n'
-        'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
-        'kind = "upstream_live"\n'
-        f'identity = {{ repo = "https://github.com/example/upstream", commit = "{"a" * 40}" }}',
+    raw_toml = without_declared_frameworks(
+        render_declaration_scaffold("demo-report-v1", impl_name="aminx").replace(
+            'kind = "sealed_dump"\n'
+            'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
+            'kind = "upstream_live"\n'
+            f'identity = {{ repo = "https://github.com/example/upstream", commit = "{"a" * 40}" }}',
+        )
     )
     decl_path.write_text(raw_toml, encoding="utf-8")
     decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
@@ -260,7 +300,7 @@ def _build_graded_fixture(tmp_path: Path, *, run_evidence: bool = True) -> tuple
     if run_evidence:
         cid = _cell_id(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r1", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r1", exit_code=0, status="completed", outcome="pass"),
             cat_dir,
         )
         write_cell_evidence(
@@ -270,7 +310,9 @@ def _build_graded_fixture(tmp_path: Path, *, run_evidence: bool = True) -> tuple
             run_id="r1",
             ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
+            # A real stored code key: the CLI verify below runs in a subprocess, where the seed is absent.
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=keyed_both_sides(store_dir, "r1"),
+            ref_env_blob_sha256=complete_reference_env_blob(store_dir),  # G07: a live reference needs its env
         )
     graded = grade_parity_record(
         decl_path, parity_store=store_dir, catalog_dir=cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False
@@ -420,7 +462,7 @@ class TestReportGenerationAndNegativeControls:
         d20.write_text(strict_toml.replace("demo-report-v1", "aminx-parity-v1"), encoding="utf-8")
         first_decl_res = declare_parity_record(d20, parity_store=store_dir, repo_root=decl_path.parent)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-ex20", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(d20), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-ex20", exit_code=0, status="completed", outcome="pass"),
             cat_dir,
         )
         write_cell_evidence(
@@ -720,6 +762,8 @@ class TestReportCoreAndDisclosureTiers:
                 git_hash="0" * 40,
                 git_branch="main",
                 git_dirty=False,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 id="r-fail",
                 exit_code=0,
                 status="completed",
@@ -848,7 +892,7 @@ class TestReportCoreAndDisclosureTiers:
         declare_parity_record(s_decl_path, parity_store=s_store_dir)
         s_cid = _cell_id(s_decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-sealed", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(s_decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-sealed", exit_code=0, status="completed", outcome="pass"),
             s_cat_dir,
         )
         write_cell_evidence(
@@ -1011,6 +1055,8 @@ class TestReportCoreAndDisclosureTiers:
                 git_hash="0" * 40,
                 git_branch="main",
                 git_dirty=False,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 id="r-reexec-manifest",
                 exit_code=0,
                 status="completed",
@@ -1085,8 +1131,10 @@ class TestReportCoreAndDisclosureTiers:
                 git_hash="0" * 40,
                 git_branch="main",
                 git_dirty=False,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 id="r-fail-e",
-                timestamp=datetime(2026, 11, 25, 9, 0, tzinfo=UTC),
+                timestamp=_after_declare(datetime(2026, 11, 25, 9, 0, tzinfo=UTC)),
                 exit_code=1,
                 status="failed",
                 outcome="fail",
@@ -1101,8 +1149,10 @@ class TestReportCoreAndDisclosureTiers:
                 git_hash="0" * 40,
                 git_branch="main",
                 git_dirty=False,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 id="r-pass-e",
-                timestamp=datetime(2026, 11, 25, 10, 0, tzinfo=UTC),
+                timestamp=_after_declare(datetime(2026, 11, 25, 10, 0, tzinfo=UTC)),
                 exit_code=0,
                 status="completed",
                 outcome="pass",
@@ -1286,6 +1336,8 @@ class TestReportCoreAndDisclosureTiers:
                 git_hash=head_sha,
                 git_branch="main",
                 git_dirty=True,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 id="r-dirty-1",
                 exit_code=0,
                 status="completed",
@@ -1302,6 +1354,8 @@ class TestReportCoreAndDisclosureTiers:
             reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
             input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
+        # G07: a dirty implementation tree needs a pin snapshot (the pin-record copy, WP12c).
+        write_pin_copy(store_dir, "r-dirty-1")
         graded = grade_parity_record(
             decl_path, parity_store=store_dir, catalog_dir=cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False
         )
@@ -1718,9 +1772,14 @@ class TestRing1Findings5And6Report:
                     exit_code=0,
                     status="completed",
                     outcome="pass",
+                    # G03/G05: a run is evidence only if it cites the declared version and is confirmatory.
+                    declaration_blob_sha256=_sha_file(decl_path),
+                    epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 ),
                 cat_dir,
             )
+            if is_dirty:
+                write_pin_copy(store_dir, rid)  # G07: a dirty tree needs a pin snapshot
             for cid in cids:
                 write_cell_evidence(
                     store=store,
@@ -1746,6 +1805,8 @@ class TestRing1Findings5And6Report:
         ga = grade_parity_record(
             decl_a, parity_store=store_a, catalog_dir=cat_a, as_of="2026-11-25T11:00:00Z", track_run=False
         )
+        # The dirty run carries a full pin snapshot (G07), so the fixture depicts a passing dirty run.
+        assert all(c["verdict"] == "pass" for c in ga.result["cells"])
         rep_path_a, rep_a = build_parity_report(
             ga.result_path, decl_path=decl_a, parity_store=store_a, catalog_dir=cat_a
         )
@@ -1897,9 +1958,14 @@ class TestRing1Findings5And6Report:
                     exit_code=0 if status == "completed" else 1,
                     status=status,
                     outcome=outcome,
+                    # G03/G05: a run is evidence only if it cites the declared version and is confirmatory.
+                    declaration_blob_sha256=_sha_file(decl1),
+                    epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 ),
                 cat1,
             )
+            if is_dirty:
+                write_pin_copy(store_dir1, rid)  # G07: a dirty tree needs a pin snapshot
             write_cell_evidence(
                 store=store1,
                 record_id="aminx-frustrampnn-score-v1",
@@ -1914,6 +1980,8 @@ class TestRing1Findings5And6Report:
         g1 = grade_parity_record(
             decl1, parity_store=store_dir1, catalog_dir=cat1, as_of="2026-11-25T11:00:00Z", track_run=False
         )
+        # The active dirty run in cell 1 has a pin snapshot (G07): its cell passes.
+        assert {c["cell_id"]: c["verdict"] for c in g1.result["cells"]}[cid1_1] == "pass"
         rep_p1, rep1 = build_parity_report(
             g1.result_path, decl_path=decl1, parity_store=store_dir1, catalog_dir=cat1
         )
@@ -1944,9 +2012,14 @@ class TestRing1Findings5And6Report:
                     exit_code=0,
                     status="completed",
                     outcome="pass",
+                    # G03/G05: a run is evidence only if it cites the declared version and is confirmatory.
+                    declaration_blob_sha256=_sha_file(decl2),
+                    epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 ),
                 cat2,
             )
+            if is_dirty:
+                write_pin_copy(store_dir2, rid)  # G07: a dirty tree needs a pin snapshot
             for cid in cids:
                 write_cell_evidence(
                     store=store2,
@@ -1964,6 +2037,8 @@ class TestRing1Findings5And6Report:
         g2 = grade_parity_record(
             decl2, parity_store=store_dir2, catalog_dir=cat2, as_of="2026-11-25T11:00:00Z", track_run=False
         )
+        # Cell 1 still grades the dirty run, whose pin snapshot (G07) lets it pass.
+        assert {c["cell_id"]: c["verdict"] for c in g2.result["cells"]}[cid2_1] == "pass"
         rep_p2, rep2 = build_parity_report(
             g2.result_path, decl_path=decl2, parity_store=store_dir2, catalog_dir=cat2
         )

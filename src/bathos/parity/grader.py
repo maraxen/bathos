@@ -35,7 +35,7 @@ from bathos.config import default_catalog_dir
 from bathos.errors import ParityVerifyError
 from bathos.git import capture_git_state
 from bathos.index import connect_read
-from bathos.parity.axes import RING0_ACTIVE_G_CODES, compute_axes_and_clauses
+from bathos.parity.axes import RING1_PART_A_ACTIVE_G_CODES, compute_axes_and_clauses
 from bathos.parity.declare import (
     ParityDeclareError,
     load_declaration_baseline,
@@ -54,11 +54,32 @@ from bathos.parity.evidence import (
     validate_cell_evidence,
 )
 from bathos.parity.gate_ladder import load_parity_gate_stages
+from bathos.parity.grader_core import (
+    FLAG_JUDGEMENT_MISSING,
+    FLAG_OTHER_VERSION,
+    GradeContext,
+    RunOrdering,
+    build_grade_context,
+    classify_run,
+    declaration_entries_by_sha,
+    first_result_start,
+    g20_overlays,
+    judgement_ids_upto,
+    missing_judgements,
+    prior_records_from_ledger,
+    registered_declaration_sha,
+    unprobed_assumption_ids,
+)
+from bathos.parity.grader_env import PARTIALLY_APPLIED
+from bathos.parity.grader_env import check_cell as check_cell_env
+from bathos.parity.judgement import judgement_root
 from bathos.parity.ledger import (
     PriorDeclarationBlobError,
+    high_water_mark,
     indexed_prior_count,
     pair_identity_key,
     prior_blob_error_message,
+    read_entries,
 )
 from bathos.parity.metrics import compare_bitwise, compare_within_tolerance, get_backend_identity
 from bathos.parity.schema import (
@@ -89,14 +110,25 @@ from bathos.validity import ValidityResult, resolve_validity
 from bathos.workspace import resolve_workspace
 
 CellOverlayHook = Callable[[dict[str, Any], Mapping[str, Any]], Sequence[str]]
+#: A hook that also receives the read-only :class:`GradeContext` (WP05a). Old hooks keep the
+#: two-argument signature; a context hook is registered separately and never called with the context
+#: positionally in place of an old hook.
+ContextCellHook = Callable[[dict[str, Any], Mapping[str, Any], GradeContext], Sequence[str]]
 
 _REGISTERED_OVERLAY_HOOKS: list[CellOverlayHook] = []
+_REGISTERED_CONTEXT_HOOKS: list[ContextCellHook] = []
 
 
 def register_overlay_hook(hook: CellOverlayHook) -> None:
     """Register a module-level per-cell overlay hook for downstream WPs."""
     if hook not in _REGISTERED_OVERLAY_HOOKS:
         _REGISTERED_OVERLAY_HOOKS.append(hook)
+
+
+def register_context_hook(hook: ContextCellHook) -> None:
+    """Register a module-level per-cell hook that receives the read-only grade context (WP05a)."""
+    if hook not in _REGISTERED_CONTEXT_HOOKS:
+        _REGISTERED_CONTEXT_HOOKS.append(hook)
 
 
 class ParityGradeError(RuntimeError):
@@ -280,7 +312,7 @@ def _resolve_decl_revision(
     )
 
 
-def _hook_identity(hook: CellOverlayHook) -> str:
+def _hook_identity(hook: CellOverlayHook | ContextCellHook) -> str:
     mod = getattr(hook, "__module__", "") or ""
     qual = getattr(hook, "__qualname__", None) or getattr(hook, "__name__", None) or repr(hook)
     return f"{mod}:{qual}" if mod else str(qual)
@@ -478,14 +510,28 @@ def _finite_or_none(val: float | None) -> float | None:
     return float(val)
 
 
-def _prior_records_count(store: ParityStore, declaration: Mapping[str, Any], record_id: str) -> int:
+#: What the registered declaration's "results exist" clock reads (§3.17.1, §3.17.3). Evidence runs (a
+#: manifest or a declared cell run names them) only: pilot runs are not enumerated, because the catalogue
+#: has no keyed query for the runs that name a record. A run row carries ``declaration_blob_sha256``, but
+#: finding pilots by version sha would need a full scan of the runs table (``run_sql``, index backend only,
+#: not the cool tier) and would still miss a pilot whose anchoring failed. That scan is not done here. A
+#: prospective reading is therefore only as strong as the evidence runs enumerated.
+REGISTRATION_BASIS = "evidence_runs_only"
+
+
+def _prior_records_count(
+    store: ParityStore, declaration: Mapping[str, Any], record_id: str, *, up_to: str | None = None
+) -> int:
     """``prior_records_on_pair`` (§3.17.1): read from the store index, or the scan if it cannot answer.
 
     The index answers only when every declaration version on disk has a ledger entry. Otherwise the
     scan decides, so a store declared before WP02 is never silently undercounted.
+
+    ``up_to`` is the mark of a replay: the integrity check then reads the ledger only to that entry, and
+    never falls back to the unbounded scan, so an entry appended after the grade cannot fail the replay.
     """
     try:
-        indexed = indexed_prior_count(store.root, declaration, record_id)
+        indexed = indexed_prior_count(store.root, declaration, record_id, up_to=up_to)
     except PriorDeclarationBlobError as exc:
         raise ParityDeclareError(str(exc)) from exc
     if indexed is not None:
@@ -956,6 +1002,13 @@ def _evaluate_cell(
     expected_project_slug: str,
     sealed_dump_cache: dict[str, dict[str, np.ndarray]],
     hooks: Sequence[CellOverlayHook],
+    context: GradeContext | None = None,
+    context_hooks: Sequence[ContextCellHook] = (),
+    static_overlays: Sequence[str] = (),
+    version_sha: str | None = None,
+    run_orderings: Mapping[str, RunOrdering] | None = None,
+    missing_judgement_keys: frozenset[tuple[str, str]] = frozenset(),
+    env_cache: dict[Any, Any] | None = None,
 ) -> dict[str, Any]:
     comp_id = str(plan_cell["component_id"])
     use_id = str(plan_cell["use_id"])
@@ -1002,6 +1055,24 @@ def _evaluate_cell(
     expected_slug_norm = expected_project_slug.strip().lower()
     if not expected_slug_norm:
         raise ValueError("expected_project_slug must be non-empty")
+
+    # G03 and G05 (confirmatory mode): a run that is not evidence for this version is dropped before
+    # pooling. A run that failed a check names it in the cell's flags.
+    ordering_flags: set[str] = set()
+
+    def _excluded_by_ordering(rid: str) -> bool:
+        ordering = run_orderings.get(rid) if run_orderings else None
+        if ordering is None or version_sha is None:
+            return False
+        if ordering.flags:
+            ordering_flags.update(ordering.flags)
+            return True
+        if ordering.cited_sha != version_sha:
+            # Evidence for the version it cites, not this one: dropped here, and named (diagnostic only).
+            ordering_flags.add(FLAG_OTHER_VERSION)
+            return True
+        return False
+
     manifest_run_ids = [str(m["run_id"]) for m in cell_manifests]
     cell_all_run_ids = set(manifest_run_ids) | {str(r) for r in explicit_runs}
     qualifying_superseded = _qualifying_superseded_runs_for_cell(
@@ -1025,6 +1096,8 @@ def _evaluate_cell(
             continue
         if run.project_slug.strip().lower() != expected_slug_norm:
             saw_wrong_project = True
+            continue
+        if _excluded_by_ordering(rid):
             continue
         if run.outcome == "invariant_fail":
             saw_invariant_fail = True
@@ -1053,6 +1126,8 @@ def _evaluate_cell(
         if run.project_slug.strip().lower() != expected_slug_norm:
             saw_wrong_project = True
             continue
+        if _excluded_by_ordering(rid):
+            continue
         if run.outcome == "invariant_fail":
             saw_invariant_fail = True
             continue
@@ -1070,6 +1145,7 @@ def _evaluate_cell(
         extra_flags.append("unknown_evidence_run")
     if saw_wrong_project:
         extra_flags.append("wrong_project_run")
+    extra_flags.extend(sorted(ordering_flags))
 
     base_row: dict[str, Any] = {
         "cell_id": cell_id,
@@ -1097,7 +1173,7 @@ def _evaluate_cell(
         "nondegeneracy": {"status": "not_checked_ring0"},
         "evidence_level": _derive_cell_evidence_level(()),
         "reference_source": "sealed_dump" if ref_kind == "sealed_dump" else None,
-        "overlays": [],
+        "overlays": list(static_overlays),
         "flags": [],
         "verdict": "not_run",
     }
@@ -1208,11 +1284,57 @@ def _evaluate_cell(
         base_row["verdict"] = verdict
         base_row["flags"] = flags
 
+    # G06 and G07 (§3.11.2, §6.4): our code key, environment, runtime and git state of the runs that
+    # survived G03/G05. Confirmatory records only. Only a pass becomes inconclusive; any other verdict
+    # keeps itself and gains the flags.
+    if (
+        str(declaration.get("parity", {}).get("mode", "")) == "confirmatory"
+        and not plan_cell.get("exploratory", False)
+        and usable_manifests
+    ):
+        env_findings = check_cell_env(
+            usable_manifests=usable_manifests,
+            runs_by_id=runs_by_id,
+            store_root=store.root,
+            declaration=declaration,
+            ref_kind=ref_kind,
+            pairing=str(plan_cell.get("pairing") or ""),
+            cache=env_cache,
+        )
+        base_row["env_evidence"] = env_findings.evidence
+        for fl in env_findings.flags:
+            if fl not in base_row["flags"]:
+                base_row["flags"].append(fl)
+        if env_findings.reasons and base_row["verdict"] == "pass":
+            base_row["verdict"] = "inconclusive"
+        if env_findings.snapshot_commits:
+            base_row["snapshot_commits"] = env_findings.snapshot_commits
+
+    # G16 (§3.11.2): a cell that rests on a judgement-bearing block with no judgement record is
+    # inconclusive, reason judgement_missing (a passing cell only; see the rule below).
+    tolerance_key = plan_cell.get("tolerance_id")
+    if ("use", use_id) in missing_judgement_keys or (
+        tolerance_key is not None and ("tolerance", str(tolerance_key)) in missing_judgement_keys
+    ):
+        # Rule: only a pass becomes inconclusive. A not_run cell has no evidence to be inconclusive about
+        # (it stays not_run and still carries the flag). A fail stays a fail, and an inconclusive stays so.
+        if base_row["verdict"] == "pass":
+            base_row["verdict"] = "inconclusive"
+        if FLAG_JUDGEMENT_MISSING not in base_row["flags"]:
+            base_row["flags"].append(FLAG_JUDGEMENT_MISSING)
+
     for hook in hooks:
         extra_overlays = hook(base_row, declaration)
         for ov in extra_overlays:
             if ov not in base_row["overlays"]:
                 base_row["overlays"].append(ov)
+    if context_hooks:
+        if context is None:
+            raise ValueError("context_hooks require a GradeContext")
+        for ctx_hook in context_hooks:
+            for ov in ctx_hook(base_row, declaration, context):
+                if ov not in base_row["overlays"]:
+                    base_row["overlays"].append(ov)
 
     base_row["evidence_level"] = _derive_cell_evidence_level(
         per_run_evals,
@@ -1240,6 +1362,12 @@ def _build_result_payload(
     gate_stages: Mapping[str, str],
     comparison_backend: Mapping[str, Any],
     overlay_hooks: Sequence[CellOverlayHook],
+    context_hooks: Sequence[ContextCellHook] = (),
+    ledger_mark: str | None = None,
+    judgement_mark: str | None = None,
+    replay: bool = False,
+    recorded_mark_hash: str | None = None,
+    recorded_judgement_hash: str | None = None,
 ) -> dict[str, Any]:
     record_id = str(declaration["parity"]["record_id"])
     uses_by_id = {str(u["id"]): u for u in declaration.get("use", [])}
@@ -1276,6 +1404,13 @@ def _build_result_payload(
             raise CellEvidenceError(
                 f"Evidence manifest cell_id {m.get('cell_id')!r} is not in declared cell_plan for {record_id!r}"
             )
+    # The results clock (§3.17.1) reads every run the record's manifests and declared cell runs name, before
+    # any evidence_run_ids filter: naming only later runs must not hide an earlier result.
+    results_clock_run_ids: list[str] = []
+    for m in manifests:
+        rid = str(m["run_id"])
+        if rid not in results_clock_run_ids:
+            results_clock_run_ids.append(rid)
     if evidence_run_ids is not None:
         allowed_runs = set(evidence_run_ids)
         manifests = [m for m in manifests if m.get("run_id") in allowed_runs]
@@ -1293,7 +1428,12 @@ def _build_result_payload(
             if rid not in referenced_run_ids:
                 referenced_run_ids.append(rid)
 
-    runs_by_id = _load_runs_by_id(catalog_dir, referenced_run_ids)
+    for rids in declared_cell_runs.values():
+        for rid in rids:
+            if str(rid) not in results_clock_run_ids:
+                results_clock_run_ids.append(str(rid))
+    clock_runs_by_id = _load_runs_by_id(catalog_dir, [*referenced_run_ids, *results_clock_run_ids])
+    runs_by_id = {rid: clock_runs_by_id[rid] for rid in referenced_run_ids if rid in clock_runs_by_id}
     known_run_ids = [rid for rid in referenced_run_ids if rid in runs_by_id]
     validity_by_id: dict[str, ValidityResult] = {}
     if known_run_ids and catalog_dir is not None:
@@ -1324,13 +1464,70 @@ def _build_result_payload(
 
     run_supersession_edges = _load_run_supersession_edges(catalog_dir)
 
-    manifest_decl_sha_by_run: dict[str, str] = {}
-    for m in manifests:
-        rid = str(m.get("run_id", ""))
-        if rid and isinstance(m.get("declaration_blob_sha256"), str) and m["declaration_blob_sha256"]:
-            manifest_decl_sha_by_run[rid] = str(m["declaration_blob_sha256"])
-
     all_hooks = [*_REGISTERED_OVERLAY_HOOKS, *overlay_hooks]
+    all_context_hooks = [*_REGISTERED_CONTEXT_HOOKS, *context_hooks]
+    grade_context = build_grade_context(
+        record_id=record_id,
+        store_root=store.root,
+        ledger_high_water_mark=ledger_mark,
+        runs_by_id=runs_by_id,
+    )
+    # The mark must name an entry the ledger still holds, and (on a replay) with the hash recorded beside
+    # it. A string compare in read_entries would otherwise accept a truncated ledger or another store.
+    ledger_mark_hash: str | None = None
+    if ledger_mark is not None:
+        held = {e.entry_id: e for e in grade_context.ledger_entries}.get(ledger_mark)
+        if held is None:
+            raise ParityVerifyError(
+                f"grade_inputs.ledger_high_water_mark {ledger_mark!r} is not an entry of the parity ledger "
+                f"in {store.root}; the ledger was truncated or this is another store"
+            )
+        ledger_mark_hash = held.entry_hash
+        if replay and recorded_mark_hash != ledger_mark_hash:
+            raise ParityVerifyError(
+                f"ledger entry {ledger_mark!r} has hash {ledger_mark_hash!r}, but the result recorded "
+                f"{recorded_mark_hash!r}; the ledger entry was replaced"
+            )
+    # The judgement mark gets the same treatment: it must name a held entry, with its hash recorded.
+    judgement_mark_hash: str | None = None
+    if judgement_mark is not None:
+        held_j = {
+            e.entry_id: e for e in read_entries(judgement_root(store.root), up_to=judgement_mark)
+        }.get(judgement_mark)
+        if held_j is None:
+            raise ParityVerifyError(
+                f"grade_inputs.judgement_high_water_mark {judgement_mark!r} is not an entry of the judgement "
+                f"chain in {store.root}; the chain was truncated or this is another store"
+            )
+        judgement_mark_hash = held_j.entry_hash
+        if replay and recorded_judgement_hash != judgement_mark_hash:
+            raise ParityVerifyError(
+                f"judgement entry {judgement_mark!r} has hash {judgement_mark_hash!r}, but the result "
+                f"recorded {recorded_judgement_hash!r}; the judgement entry was replaced"
+            )
+    # One cache for this grade: stored code keys and pin copies are read once per run, the dual-display
+    # pass included.
+    env_cache: dict[Any, Any] = {}
+    # G20 (spec §3.16): a load-bearing unprobed assumption is carried by every citing cell.
+    g20_cell_overlays = g20_overlays(declaration)
+    # G03 and G05 apply to confirmatory records only (§3.17.2). An exploratory record amends freely.
+    ordering_by_run: dict[str, RunOrdering] = {}
+    if str(declaration.get("parity", {}).get("mode", "")) == "confirmatory":
+        entries_by_sha = declaration_entries_by_sha(grade_context)
+        ordering_by_run = {rid: classify_run(run, entries_by_sha) for rid, run in runs_by_id.items()}
+    # G16: judgement records are read up to the recorded judgement mark, so a judgement appended after
+    # the grade does not change what --verify reproduces.
+    missing_keys = missing_judgements(declaration, judgement_ids_upto(store.root, judgement_mark))
+    # Registered declaration (§3.17.3): the latest version anchored before the first result. Results
+    # start with the earliest run any manifest or declared cell run of the record names, before the
+    # evidence_run_ids filter. Pilot runs are NOT enumerated (see REGISTRATION_BASIS).
+    registered_sha = registered_declaration_sha(
+        grade_context,
+        results_start=first_result_start(
+            [clock_runs_by_id[rid] for rid in results_clock_run_ids if rid in clock_runs_by_id]
+        ),
+        first_has_prior_runs=bool((first_decl or {}).get("parity", {}).get("prior_runs")),
+    )
     sealed_dump_cache: dict[str, dict[str, np.ndarray]] = {}
     evaluated_cells: list[dict[str, Any]] = []
     for plan_cell in declaration.get("cell_plan", []):
@@ -1350,6 +1547,13 @@ def _build_result_payload(
                 expected_project_slug=expected_project_slug,
                 sealed_dump_cache=sealed_dump_cache,
                 hooks=all_hooks,
+                context=grade_context,
+                context_hooks=all_context_hooks,
+                static_overlays=g20_cell_overlays,
+                version_sha=decl_sha,
+                run_orderings=ordering_by_run,
+                missing_judgement_keys=missing_keys,
+                env_cache=env_cache,
             )
         )
     evaluated_cells.sort(key=lambda c: str(c["cell_id"]))
@@ -1404,7 +1608,9 @@ def _build_result_payload(
     )
 
     evidence_runs_summary: list[dict[str, Any]] = []
-    cited_by_counted = _runs_cited_by_counted_cells(evaluated_cells, declaration)
+    # A run that G03 or G05 dropped is not evidence for this version, so it is not counted as cited (k).
+    not_evidence = {rid for rid, o in ordering_by_run.items() if o.flags or o.cited_sha != decl_sha}
+    cited_by_counted = _runs_cited_by_counted_cells(evaluated_cells, declaration) - not_evidence
     for rid in referenced_run_ids:
         run = runs_by_id.get(rid)
         val = validity_by_id.get(rid)
@@ -1430,7 +1636,9 @@ def _build_result_payload(
                 "git_dirty": git_fields["git_dirty"],
                 "git_provenance_source": git_fields["git_provenance_source"],
                 "env_blob_sha256": None,
-                "declaration_blob_sha256": manifest_decl_sha_by_run.get(rid, decl_sha),
+                # The run row's sha is the version the run cites (G03). Not the manifest's, and not
+                # the graded sha when the row carries none.
+                "declaration_blob_sha256": run.declaration_blob_sha256 if run is not None else None,
             }
         )
     dirty_evidence_run_ids = sorted(
@@ -1445,11 +1653,11 @@ def _build_result_payload(
     clauses, gates, cell_counts = compute_axes_and_clauses(
         declaration=declaration,
         cells=evaluated_cells,
-        active_g_codes=RING0_ACTIVE_G_CODES,
+        active_g_codes=RING1_PART_A_ACTIVE_G_CODES,
         gate_stages=gate_stages,
-        baseline_sha=baseline_sha,
+        baseline_sha=registered_sha if registered_sha is not None else baseline_sha,
         graded_sha=decl_sha,
-        has_registered_declaration=False,  # No ledger anchoring in Ring 0 (§3.17.3)
+        has_registered_declaration=registered_sha is not None,
         knobs_uncovered=None,  # G09 WP05e not active in Ring 0
         knobs_non_excluded=None,
         knobs_covered=None,
@@ -1457,10 +1665,14 @@ def _build_result_payload(
     )
     if all_superseded_runs:
         cell_counts["superseded_runs"] = len(all_superseded_runs)
+    unprobed_k = len(unprobed_assumption_ids(declaration))
+    if unprobed_k:
+        cell_counts["unprobed_assumptions"] = unprobed_k
 
     # Dual display: whenever graded declaration differs from first declaration (§3.17.3, WP05d)
     dual_display_result: dict[str, Any] | None = None
     if baseline_sha and first_decl is not None and decl_sha != baseline_sha:
+        first_missing_keys = missing_judgements(first_decl, judgement_ids_upto(store.root, judgement_mark))
         first_uses = {str(u["id"]): u for u in first_decl.get("use", [])}
         first_cells: list[dict[str, Any]] = []
         for plan_cell in first_decl.get("cell_plan", []):
@@ -1481,13 +1693,20 @@ def _build_result_payload(
                     expected_project_slug=expected_project_slug,
                     sealed_dump_cache=sealed_dump_cache,
                     hooks=all_hooks,
+                    context=grade_context,
+                    context_hooks=all_context_hooks,
+                    static_overlays=g20_cell_overlays,
+                    version_sha=baseline_sha,
+                    run_orderings=ordering_by_run,
+                    missing_judgement_keys=first_missing_keys,
+                    env_cache=env_cache,
                 )
             )
         first_cells.sort(key=lambda c: str(c["cell_id"]))
         first_clauses, _first_gates, first_counts = compute_axes_and_clauses(
             declaration=first_decl,
             cells=first_cells,
-            active_g_codes=RING0_ACTIVE_G_CODES,
+            active_g_codes=RING1_PART_A_ACTIVE_G_CODES,
             gate_stages=gate_stages,
             baseline_sha=baseline_sha,
             graded_sha=baseline_sha,
@@ -1508,7 +1727,16 @@ def _build_result_payload(
     # Derived results_seen (§3.17.1): true iff prior_runs non-empty OR any evidence run exists
     prior_runs = list(declaration.get("parity", {}).get("prior_runs", []))
     results_seen = bool(prior_runs or referenced_run_ids)
-    prior_records_count = _prior_records_count(store, declaration, record_id)
+    # The index or scan still runs: it refuses a corrupt prior declaration on disk (§3.17.1, loud). Its
+    # value is used only when the grade recorded no mark. Otherwise the count is bounded at the mark, so a
+    # later declaration on the same pair does not change a replay (§3.11).
+    store_prior_count = _prior_records_count(
+        store, declaration, record_id, up_to=ledger_mark if replay and ledger_mark is not None else None
+    )
+    if ledger_mark is not None:
+        prior_records_count = prior_records_from_ledger(grade_context, declaration)
+    else:
+        prior_records_count = store_prior_count
 
     store_meta = {"path": str(store.root), "layer": store_res.source}
     norm_cell_runs = {
@@ -1520,7 +1748,8 @@ def _build_result_payload(
         "as_of": as_of,
         "target_revisions": _target_revisions_from_decl(declaration, impl_rev),
         "drift_run_id": None,
-        "ledger_high_water_mark": None,
+        "ledger_high_water_mark": ledger_mark,
+        "judgement_high_water_mark": judgement_mark,
         "gate_stages": {g["code"]: g["stage"] for g in gates},
         "comparison_backend": dict(comparison_backend),
         "cell_runs": norm_cell_runs,
@@ -1528,8 +1757,16 @@ def _build_result_payload(
         "evidence_run_ids_filter": (
             sorted(str(r) for r in evidence_run_ids) if evidence_run_ids is not None else None
         ),
-        "overlay_hooks": [_hook_identity(h) for h in all_hooks],
+        "overlay_hooks": [_hook_identity(h) for h in [*all_hooks, *all_context_hooks]],
     }
+    if ledger_mark is not None:
+        # Written only when the ledger had entries, so a record with none keeps its bytes.
+        grade_inputs["ledger_high_water_hash"] = ledger_mark_hash
+        grade_inputs["registration_basis"] = REGISTRATION_BASIS
+    if judgement_mark is not None:
+        grade_inputs["judgement_high_water_hash"] = judgement_mark_hash
+    # Sub-rules of codes that are still pending (not in the active set) that this grader applied.
+    grade_inputs["partially_applied"] = {code: list(rules) for code, rules in PARTIALLY_APPLIED.items()}
 
     payload: dict[str, Any] = {
         "schema_version": "parity_result.v1",
@@ -1664,10 +1901,48 @@ def environment_note(environment_differs: Sequence[Mapping[str, Any]]) -> str:
     return f"VERIFIED (environment differs: {listed})"
 
 
+def _env_evidence_differences(replayed: Mapping[str, Any], recorded: Mapping[str, Any]) -> list[str]:
+    """``cell <id>: run <id> field <name> was <recorded>, now <replayed>`` for each differing G06/G07 fact."""
+    out: list[str] = []
+    old_cells = {str(c.get("cell_id")): c for c in recorded.get("cells", []) if isinstance(c, Mapping)}
+    for cell in replayed.get("cells", []):
+        old = old_cells.get(str(cell.get("cell_id")))
+        if old is None:
+            continue
+        old_by_run = {
+            str(e.get("run_id")): e for e in old.get("env_evidence", []) or [] if isinstance(e, Mapping)
+        }
+        for entry in cell.get("env_evidence", []) or []:
+            before = old_by_run.get(str(entry.get("run_id")), {})
+            for name in sorted(set(entry) | set(before)):
+                if entry.get(name) != before.get(name):
+                    out.append(
+                        f"cell {cell.get('cell_id')}: run {entry.get('run_id')} field {name} "
+                        f"was {before.get(name)!r}, now {entry.get(name)!r}"
+                    )
+    return out
+
+
 def _default_result_path(decl_path: Path) -> Path:
     name = decl_path.name
     stem = name[: -len(".parity.bth.toml")] if name.endswith(".parity.bth.toml") else decl_path.stem
     return decl_path.parent / f"{stem}.parity.result.json"
+
+
+def _recorded_mark(recorded_inputs: Mapping[str, Any], key: str, out_p: Path) -> str | None:
+    """A ledger high-water mark from a stored result. ``None`` means the ledger was empty at grade time.
+
+    A result that does not record the key predates the mark: it is refused, so the caller regrades
+    instead of replaying an unbounded read.
+    """
+    if key not in recorded_inputs:
+        raise ParityVerifyError(
+            f"Result JSON at {out_p} predates grade_inputs.{key}; regrade it before verifying"
+        )
+    value = recorded_inputs[key]
+    if value is not None and not isinstance(value, str):
+        raise ParityVerifyError(f"Result JSON at {out_p} has invalid grade_inputs.{key}")
+    return value
 
 
 def grade_parity_record(
@@ -1683,6 +1958,7 @@ def grade_parity_record(
     verify: bool = False,
     track_run: bool = True,
     overlay_hooks: Sequence[CellOverlayHook] = (),
+    context_hooks: Sequence[ContextCellHook] = (),
 ) -> GradeResult:
     """Grade a parity declaration against stored ``cell_evidence.v1`` (WP05d)."""
     dpath = Path(decl_path).resolve()
@@ -1696,6 +1972,10 @@ def grade_parity_record(
     out_p = Path(output_path).resolve() if output_path is not None else _default_result_path(dpath)
 
     store, store_res = require_parity_store(explicit=parity_store, start_dir=resolve_start_dir(dpath))
+    # The grade reads each ledger only up to these marks, and records them (spec §3.11). A verify
+    # replays with the recorded marks, so appends made after the grade do not change its bytes.
+    ledger_mark = high_water_mark(store.root)
+    judgement_mark = high_water_mark(judgement_root(store.root))
     cat_dir: Path | None = None
     if catalog_dir is not None:
         cat_dir = Path(catalog_dir).resolve()
@@ -1718,7 +1998,7 @@ def grade_parity_record(
     )
     effective_gate_stages = {
         code: discovered_stages.get(code, "shadow")
-        for code in RING0_ACTIVE_G_CODES
+        for code in RING1_PART_A_ACTIVE_G_CODES
     }
 
     if verify:
@@ -1775,6 +2055,14 @@ def grade_parity_record(
             else:
                 raise ParityVerifyError(f"Result JSON at {out_p} has invalid grade_inputs.cell_runs")
 
+        replay_ledger_mark = _recorded_mark(recorded_inputs, "ledger_high_water_mark", out_p)
+        replay_judgement_mark = _recorded_mark(recorded_inputs, "judgement_high_water_mark", out_p)
+        replay_mark_hash: str | None = None
+        if replay_ledger_mark is not None:
+            replay_mark_hash = _recorded_mark(recorded_inputs, "ledger_high_water_hash", out_p)
+        replay_judgement_hash: str | None = None
+        if replay_judgement_mark is not None:
+            replay_judgement_hash = _recorded_mark(recorded_inputs, "judgement_high_water_hash", out_p)
         replayed = _build_result_payload(
             declaration=declaration,
             decl_path=dpath,
@@ -1792,9 +2080,21 @@ def grade_parity_record(
             gate_stages=replay_gate_stages,
             comparison_backend=replay_backend,
             overlay_hooks=overlay_hooks,
+            context_hooks=context_hooks,
+            ledger_mark=replay_ledger_mark,
+            judgement_mark=replay_judgement_mark,
+            replay=True,
+            recorded_mark_hash=replay_mark_hash,
+            recorded_judgement_hash=replay_judgement_hash,
         )
         replayed_bytes = serialize_result(replayed)
         if replayed_bytes != existing_bytes:
+            # What decided G06/G07 is re-read from the store; name the run and field that changed.
+            changed = _env_evidence_differences(replayed, existing_obj)
+            if changed:
+                raise ParityVerifyError(
+                    f"Result verification failed: {changed[0]}; regenerated bytes differ from {out_p}"
+                )
             # Same content, different environment: verify passes and reports the environment
             # difference. The stored file is not rewritten.
             env_diffs = _environment_differences(replayed, existing_obj)
@@ -1848,6 +2148,9 @@ def grade_parity_record(
         gate_stages=effective_gate_stages,
         comparison_backend=get_backend_identity(),
         overlay_hooks=overlay_hooks,
+        context_hooks=context_hooks,
+        ledger_mark=ledger_mark,
+        judgement_mark=judgement_mark,
     )
     out_bytes = serialize_result(payload)
     atomic_write_bytes(out_p, out_bytes)

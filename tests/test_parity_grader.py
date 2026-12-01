@@ -43,7 +43,28 @@ from bathos.parity.schema import (
 from bathos.parity.sealed_dump import ingest_sealed_dump
 from bathos.parity.store import ParityStore, atomic_write_json
 from bathos.schema import Run
+from tests._parity_clock import LEDGER_CLOCK, freeze_ledger_clock, set_ledger_clock
 from tests._parity_compared_calls import both_sides
+from tests._parity_env_seed import install_code_key_seed, write_pin_copy
+from tests._parity_judgements import install_declare_seed
+
+
+@pytest.fixture(autouse=True)
+def _scaffold_judgements_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every declare in this module records the scaffold's judgements (G16, WP05a). See _parity_judgements."""
+    install_declare_seed(monkeypatch, sys.modules[__name__])
+
+
+@pytest.fixture(autouse=True)
+def _our_code_key_seeded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every run carries a complete code key, so G06 is not what these tests are about (WP05a part B)."""
+    install_code_key_seed(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def _ledger_clock_frozen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ledger entries carry a fixed stamp, so G03 never depends on wall-clock order (WP05a). See _parity_clock."""
+    freeze_ledger_clock(monkeypatch)
 
 
 def _run_bth_cli(*args: str, env_extra: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -72,6 +93,27 @@ def _init_git_repo(repo_dir: Path) -> str:
     return subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=str(repo_dir), check=True, capture_output=True, text=True
     ).stdout.strip()
+
+
+def _sha_file(path: Path) -> str:
+    """The sha256 a run row carries when it is launched with this declaration file (G03, §3.17)."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _after_declare(fixed: datetime) -> datetime:
+    """A run timestamp that keeps *fixed*'s offset within its day but lands after this test's declaration.
+
+    G03 orders each run against the ledger entry the test has just written. This module freezes the
+    ledger clock (``_ledger_clock_frozen``, LEDGER_CLOCK in the past), so any later timestamp is after it;
+    the helper still keeps the relative order between the fixed timestamps and is not redundant for
+    that. Still used by the tests below.
+    """
+    return datetime.now(UTC) + timedelta(hours=1) + (fixed - datetime(2026, 11, 24, tzinfo=UTC))
+
+
+def _after_declare_iso() -> str:
+    """An ISO-8601 UTC timestamp after this test's declaration, for a test double's ``timestamp``."""
+    return (datetime.now(UTC) + timedelta(hours=1)).isoformat()
 
 
 def _cell_id_from_decl(decl: dict, idx: int = 0) -> str:
@@ -222,7 +264,7 @@ class TestMinimalGraderAndNCs:
         res_decl = declare_parity_record(decl_path, parity_store=store)
         cid = _cell_id_from_decl(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="run-good", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="run-good", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         ours = np.array([1.0, 2.0, 3.0], dtype=np.float32)
@@ -241,8 +283,11 @@ class TestMinimalGraderAndNCs:
             decl_path, parity_store=store, catalog_dir=cat, as_of="2026-11-24T12:00:00Z"
         )
         assert graded.result["clauses"][0]["axes"]["result"]["value"] == "PASSES"
-        assert graded.result["clauses"][0]["axes"]["registration"]["value"] == "retrospective"
-        assert graded.result["clauses"][0]["axes"]["assurance"]["pending_count"] == 21
+        # WP05a: the record was declared before its run, with empty prior_runs, so the ledger holds a
+        # registered declaration and registration reads prospective (spec §3.17.3). Was retrospective.
+        assert graded.result["clauses"][0]["axes"]["registration"]["value"] == "prospective"
+        # WP05a part A: G03, G05, G16 and G20 are active, so 21 pending falls to 17 (spec §3.11.2).
+        assert graded.result["clauses"][0]["axes"]["assurance"]["pending_count"] == 17
         assert graded.result["grade_inputs"]["target_revisions"]["implementation"] == res_decl.head_commit
 
         # Verify passes verbatim
@@ -272,7 +317,7 @@ class TestMinimalGraderAndNCs:
         declare_parity_record(decl_path, parity_store=store)
         cid = _cell_id_from_decl(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="run-cc", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="run-cc", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -341,7 +386,7 @@ class TestMinimalGraderAndNCs:
             ("r-all-nan", np.array([np.nan, np.inf], dtype=np.float32)),
         ):
             write_run(
-                Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id=rid, exit_code=0, status="completed", outcome="pass"),
+                Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id=rid, exit_code=0, status="completed", outcome="pass"),
                 cat,
             )
             write_cell_evidence(
@@ -394,7 +439,7 @@ class TestMinimalGraderAndNCs:
 
         # 1. Dump has logits + hidden; port supplies only hidden -> fail + fixture_mismatch
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-subset", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-subset", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -433,7 +478,7 @@ class TestMinimalGraderAndNCs:
         declare_parity_record(rm_path, parity_store=store_dir)
         rm_cid = _cell_id_from_decl(rm_decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-map-mismatch", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(rm_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-map-mismatch", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -463,7 +508,7 @@ class TestMinimalGraderAndNCs:
         declare_parity_record(miss_path, parity_store=store_dir)
         miss_cid = _cell_id_from_decl(miss_decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-miss-member", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(miss_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-miss-member", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -500,7 +545,7 @@ class TestMinimalGraderAndNCs:
 
         # 1. Terminal run with no cell evidence -> inconclusive (run_failed)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-term-empty", exit_code=0, status="completed"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-term-empty", exit_code=0, status="completed"),
             cat,
         )
         g1 = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, cell_runs={cid: ["r-term-empty"]}, track_run=False)
@@ -509,7 +554,7 @@ class TestMinimalGraderAndNCs:
 
         # 2. Non-terminal run -> not_run
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-running", status="running"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-running", status="running"),
             cat,
         )
         g2 = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, cell_runs={cid: ["r-running"]}, track_run=False)
@@ -517,7 +562,7 @@ class TestMinimalGraderAndNCs:
 
         # 3. outcome='invariant_fail' -> fail (invariant_fail) even if array values would match
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-inv", exit_code=0, status="completed", outcome="invariant_fail"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-inv", exit_code=0, status="completed", outcome="invariant_fail"),
             cat,
         )
         write_cell_evidence(
@@ -535,7 +580,7 @@ class TestMinimalGraderAndNCs:
 
         # 4. Archived run -> excluded via resolve_validity -> not_run
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-arch", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-arch", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -570,7 +615,7 @@ class TestMinimalGraderAndNCs:
 
         cid = _cell_id_from_decl(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r1", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r1", timestamp=LEDGER_CLOCK + timedelta(hours=1), exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -589,6 +634,23 @@ class TestMinimalGraderAndNCs:
         # Loosen tolerance after first declaration -> passes now, amended, dual_display FAILS
         loose_toml = strict_toml.replace("atol = 1e-6", "atol = 1e-2")
         decl_path.write_text(loose_toml, encoding="utf-8")
+        # The loosened file is an amendment after the first result (r1 at +1h): declare it at +2h, then
+        # re-run against it at +3h (G03, §3.17.2, §3.17.3). The ledger clock is explicit, not wall-clock order.
+        set_ledger_clock(LEDGER_CLOCK + timedelta(hours=2))
+        declare_parity_record(decl_path, parity_store=store)
+        write_run(
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-loose-v2", timestamp=LEDGER_CLOCK + timedelta(hours=3), exit_code=0, status="completed", outcome="pass"),
+            cat,
+        )
+        write_cell_evidence(
+            store=store,
+            record_id="demo-record-v1",
+            cell_id=cid,
+            run_id="r-loose-v2",
+            ours_arrays={"scores": np.array([1.001], dtype=np.float32)},
+            reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
+        )
         second_grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
         assert second_grade.result["clauses"][0]["axes"]["result"]["value"] == "PASSES"
         assert second_grade.result["clauses"][0]["axes"]["registration"]["value"] == "amended"
@@ -713,7 +775,7 @@ class TestMinimalGraderAndNCs:
         # Spoof attempt 1: self-reported reference_arrays=[1.0] matching ours=[1.0] MUST NOT override sealed_dump
         for rid_s in ("r-spoof-bundle", "r-spoof-dump", "r-ok"):
             write_run(
-                Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id=rid_s, exit_code=0, status="completed", outcome="pass"),
+                Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id=rid_s, exit_code=0, status="completed", outcome="pass"),
                 cat,
             )
         write_cell_evidence(
@@ -767,11 +829,11 @@ class TestMinimalGraderAndNCs:
         declare_parity_record(decl_path, parity_store=store)
         cid = _cell_id_from_decl(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r1", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r1", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r2-added", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r2-added", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -829,7 +891,7 @@ class TestMinimalGraderAndNCs:
 
         # 1. Non-invariant fail run (status="completed", outcome="fail") with good arrays -> PASSES
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-fail-ok", exit_code=1, status="completed", outcome="fail"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-fail-ok", exit_code=1, status="completed", outcome="fail"),
             cat,
         )
         write_cell_evidence(
@@ -846,7 +908,7 @@ class TestMinimalGraderAndNCs:
 
         # 2. explicit cell_runs with invariant_fail (no manifest) -> fail (invariant_fail)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-exp-inv", exit_code=1, status="failed", outcome="invariant_fail"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-exp-inv", exit_code=1, status="failed", outcome="invariant_fail"),
             cat,
         )
         g_inv = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat, cell_runs={cid: ["r-exp-inv"]}, evidence_run_ids=[], track_run=False)
@@ -857,7 +919,7 @@ class TestMinimalGraderAndNCs:
         cool_cat = tmp_path / "cool_only_cat"
         cool_cat.mkdir()
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-cool-arch", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-cool-arch", exit_code=0, status="completed", outcome="pass"),
             cool_cat,
         )
         write_archived_item_fragment(
@@ -880,7 +942,7 @@ class TestMinimalGraderAndNCs:
         # 4. Non-finite / shape mismatch -> max_abs_diff is None (not 0.0)
         for rid_e in ("r-shape", "r-f64", "r-missing-ours", "r-bw-zero"):
             write_run(
-                Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id=rid_e, exit_code=0, status="completed", outcome="pass"),
+                Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id=rid_e, exit_code=0, status="completed", outcome="pass"),
                 cat,
             )
         write_cell_evidence(
@@ -930,16 +992,22 @@ class TestMinimalGraderAndNCs:
         bw_path.write_text(bw_toml, encoding="utf-8")
         bw_decl = tomllib.loads(bw_toml)
         bw_cid = _cell_id_from_decl(bw_decl)
+        # The bitwise variant is a new version: declare it, and cut a run that cites it (G03).
+        declare_parity_record(bw_path, parity_store=store_dir)
+        write_run(
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(bw_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-bw-zero-v2", exit_code=0, status="completed", outcome="pass"),
+            cat,
+        )
         write_cell_evidence(
             store=store_dir,
             record_id="demo-record-v1",
             cell_id=bw_cid,
-            run_id="r-bw-zero",
+            run_id="r-bw-zero-v2",
             ours_arrays={"scores": np.array([0.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([-0.0], dtype=np.float32)},
             input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
-        g_bw = grade_parity_record(bw_path, parity_store=store_dir, catalog_dir=cat, evidence_run_ids=["r-bw-zero"], track_run=False)
+        g_bw = grade_parity_record(bw_path, parity_store=store_dir, catalog_dir=cat, evidence_run_ids=["r-bw-zero-v2"], track_run=False)
         assert g_bw.result["cells"][0]["verdict"] == "fail"
         assert g_bw.result["cells"][0]["flags"] == ["kind_shortfall"]
 
@@ -1002,7 +1070,7 @@ class TestMinimalGraderAndNCs:
         store = ParityStore(store_dir)
 
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-raw", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-raw", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
 
@@ -1095,10 +1163,10 @@ class TestMinimalGraderAndNCs:
         # 1. Tightening: first declaration loose (passes), then tightened (fails + dual display PASSES)
         loose_toml = decl_path.read_text(encoding="utf-8").replace("atol = 1e-4", "atol = 1e-2")
         decl_path.write_text(loose_toml, encoding="utf-8")
-        declare_parity_record(decl_path, parity_store=store_dir)
+        declare_parity_record(decl_path, parity_store=store_dir)  # loose, at the ledger clock (LEDGER_CLOCK)
         cid = _cell_id_from_decl(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-tight", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-tight", timestamp=LEDGER_CLOCK + timedelta(hours=1), exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -1112,6 +1180,24 @@ class TestMinimalGraderAndNCs:
         )
         tight_toml = loose_toml.replace("atol = 1e-2", "atol = 1e-6").replace("rtol = 1e-4", "rtol = 0.0")
         decl_path.write_text(tight_toml, encoding="utf-8")
+        # The tightened file is an amendment: it must be declared (a ledger version), and only a run
+        # started after that version cites it (G03, §3.17.2). Re-run the same arrays against it. The tight
+        # version is declared at +2h, after r-tight (+1h), and r-tight-v3 starts at +3h.
+        set_ledger_clock(LEDGER_CLOCK + timedelta(hours=2))
+        declare_parity_record(decl_path, parity_store=store_dir)
+        write_run(
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-tight-v3", timestamp=LEDGER_CLOCK + timedelta(hours=3), exit_code=0, status="completed", outcome="pass"),
+            cat,
+        )
+        write_cell_evidence(
+            store=store_dir,
+            record_id="demo-record-v1",
+            cell_id=cid,
+            run_id="r-tight-v3",
+            ours_arrays={"scores": np.array([1.001], dtype=np.float32)},
+            reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
+        )
         g_tight = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat, track_run=False)
         assert g_tight.result["clauses"][0]["axes"]["result"]["value"] == "FAILS"
         assert g_tight.result["clauses"][0]["axes"]["registration"]["value"] == "amended"
@@ -1119,7 +1205,7 @@ class TestMinimalGraderAndNCs:
 
         # 2. S3 dtype mismatch: ours=float64, ref=float32 (tol selected from ref dtype!) -> fail + kind_shortfall
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-dtype-mm", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-dtype-mm", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -1157,14 +1243,14 @@ class TestMinimalGraderAndNCs:
         cid = _cell_id_from_decl(decl)
         store = ParityStore(store_dir)
 
-        t0 = datetime(2026, 11, 24, 10, 0, 0, tzinfo=UTC)
+        t0 = _after_declare(datetime(2026, 11, 24, 10, 0, 0, tzinfo=UTC))
         # Run 1 fails, Run 2 passes later in catalog timestamp (even if created_at in manifest is earlier!)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-pool-1", timestamp=t0, exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-pool-1", timestamp=t0, exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-pool-2", timestamp=t0 + timedelta(minutes=5), exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-pool-2", timestamp=t0 + timedelta(minutes=5), exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         _s1, _ = write_cell_evidence(
@@ -1212,16 +1298,22 @@ class TestMinimalGraderAndNCs:
         declare_parity_record(pi_path, parity_store=store_dir)
         pi_cid = _cell_id_from_decl(pi_decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-pool-3", timestamp=t0 + timedelta(minutes=10), exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(pi_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-pool-3", timestamp=t0 + timedelta(minutes=10), exit_code=0, status="completed", outcome="pass"),
             cat,
         )
+        # The per-input variant has its own run rows: a run cites the version it was launched with (G03).
+        for pi_run_id in ("r-pi-1", "r-pi-2"):
+            write_run(
+                Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(pi_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id=pi_run_id, exit_code=0, status="completed", outcome="pass"),
+                cat,
+            )
         write_cell_evidence(
-            store=store, record_id="demo-per-input-v1", cell_id=pi_cid, run_id="r-pool-1",
+            store=store, record_id="demo-per-input-v1", cell_id=pi_cid, run_id="r-pi-1",
             ours_arrays={"scores": np.array([1.5], dtype=np.float32)}, reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
             input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
         write_cell_evidence(
-            store=store, record_id="demo-per-input-v1", cell_id=pi_cid, run_id="r-pool-2",
+            store=store, record_id="demo-per-input-v1", cell_id=pi_cid, run_id="r-pi-2",
             ours_arrays={"scores": np.array([1.0], dtype=np.float32)}, reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
             input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
@@ -1257,7 +1349,7 @@ class TestMinimalGraderAndNCs:
         declare_parity_record(decl_path, parity_store=store_dir)
         cid = _cell_id_from_decl(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-s4", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-s4", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -1291,7 +1383,7 @@ class TestMinimalGraderAndNCs:
         declare_parity_record(decl_path, parity_store=store_dir)
         cid = _cell_id_from_decl(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-s6", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-s6", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -1347,7 +1439,7 @@ class TestMinimalGraderAndNCs:
         cool_cat = tmp_path / "corrupt_cool_cat"
         cool_cat.mkdir()
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-s5", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-s5", exit_code=0, status="completed", outcome="pass"),
             cool_cat,
         )
         write_cell_evidence(
@@ -1379,7 +1471,7 @@ class TestMinimalGraderAndNCs:
 
         full_rid = "run-exact-1234567890"
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id=full_rid, exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id=full_rid, exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         compact(cat)
@@ -1442,6 +1534,8 @@ class TestMinimalGraderAndNCs:
                 git_hash="0" * 40,
                 git_branch="main",
                 git_dirty=False,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 id="r-other-proj",
                 exit_code=0,
                 status="completed",
@@ -1474,6 +1568,8 @@ class TestMinimalGraderAndNCs:
                 git_hash="0" * 40,
                 git_branch="main",
                 git_dirty=False,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 id="r-status-failed",
                 exit_code=1,
                 status="failed",
@@ -1504,6 +1600,8 @@ class TestMinimalGraderAndNCs:
                 git_hash="0" * 40,
                 git_branch="main",
                 git_dirty=False,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 id="r-completed-outcome-fail",
                 exit_code=1,
                 status="completed",
@@ -1538,6 +1636,8 @@ class TestMinimalGraderAndNCs:
                 git_hash="0" * 40,
                 git_branch="main",
                 git_dirty=False,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 id="r-known-pass",
                 exit_code=0,
                 status="completed",
@@ -1597,6 +1697,8 @@ class TestMinimalGraderAndNCs:
                 git_hash="0" * 40,
                 git_branch="main",
                 git_dirty=False,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 id="r-unplanned",
                 exit_code=0,
                 status="completed",
@@ -1693,10 +1795,13 @@ class TestMinimalGraderAndNCs:
     def test_item_e_failed_and_nonterminal_supersession_rules(self, tmp_path: Path) -> None:
         from bathos.supersession import add_supersession_edge
 
+        decl_for_cat: dict[Path, Path] = {}  # the declaration file whose runs _add_run writes, per catalog
+
         def _make_env(name: str):
             sub = tmp_path / name
             sub.mkdir()
             repo, store_dir, cat_dir, decl_path, base_decl = self._setup_workspace(sub)
+            decl_for_cat[cat_dir] = decl_path
             base_cell = base_decl["cell_plan"][0]
             # Two cells so we can also test cross-cell supersession rejection
             two_toml = decl_path.read_text(encoding="utf-8") + (
@@ -1726,7 +1831,7 @@ class TestMinimalGraderAndNCs:
                     git_branch="main",
                     git_dirty=False,
                     id=f"r-c1-{name}",
-                    timestamp=datetime(2026, 11, 25, 10, 30, tzinfo=UTC),
+                    timestamp=_after_declare(datetime(2026, 11, 25, 10, 30, tzinfo=UTC)),
                     exit_code=0,
                     status="completed",
                     outcome="pass",
@@ -1754,7 +1859,9 @@ class TestMinimalGraderAndNCs:
                     git_branch="main",
                     git_dirty=False,
                     id=run_id,
-                    timestamp=datetime(2026, 11, 25, hour, 0, tzinfo=UTC),
+                    declaration_blob_sha256=_sha_file(decl_for_cat[cat_dir]),
+                    epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
+                    timestamp=_after_declare(datetime(2026, 11, 25, hour, 0, tzinfo=UTC)),
                     exit_code=exit_code,
                     status=status,
                     outcome=outcome,
@@ -1891,7 +1998,11 @@ class TestRing1FindingsWeightsAndDirtyRuns:
                 git_hash="0" * 40,
                 git_branch="main",
                 git_dirty=git_dirty,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 id="r-ev-1",
+                # This helper writes the run before the test declares the record: start it after.
+                timestamp=datetime.now(UTC) + timedelta(hours=1),
                 exit_code=0,
                 status="completed",
                 outcome="pass",
@@ -1907,6 +2018,8 @@ class TestRing1FindingsWeightsAndDirtyRuns:
             reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
             input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
+        if git_dirty:
+            write_pin_copy(store, "r-ev-1")  # G07: a dirty tree needs a pin snapshot
         return repo, store, cat, decl_path, decl
 
     def test_finding1_weights_artifact_hash_verified_and_tamper_refused(self, tmp_path: Path) -> None:
@@ -2054,7 +2167,7 @@ class TestRing1FindingsWeightsAndDirtyRuns:
         assert gd.result["evidence_runs"][0]["git_dirty"] is True
         assert gd.result["has_dirty_evidence_run"] is True
         assert gd.result["dirty_evidence_run_ids"] == ["r-ev-1"]
-        # Does NOT block cell verdict yet
+        # A dirty tree with a full pin snapshot (written by the fixture) does not block the cell (G07)
         assert gd.result["cells"][0]["verdict"] == "pass"
 
         # Mock run without git_dirty attribute defaults cleanly to False; mock with git_dirty=True preserves True.
@@ -2069,8 +2182,10 @@ class TestRing1FindingsWeightsAndDirtyRuns:
                     project_slug="demo",
                     status="completed",
                     outcome="pass",
-                    timestamp="2026-11-24T00:00:00Z",
+                    timestamp=_after_declare_iso(),
                     git_hash="0" * 40,
+                    declaration_blob_sha256=_sha_file(decl_c),
+                    epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 )
             },
         )
@@ -2087,8 +2202,10 @@ class TestRing1FindingsWeightsAndDirtyRuns:
                     project_slug="demo",
                     status="completed",
                     outcome="pass",
-                    timestamp="2026-11-24T00:00:00Z",
+                    timestamp=_after_declare_iso(),
                     git_dirty=True,
+                    declaration_blob_sha256=_sha_file(decl_c),
+                    epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 )
             },
         )
@@ -2134,6 +2251,8 @@ class TestRing1Finding5BackendVersionMismatch:
                 git_hash="0" * 40,
                 git_branch="main",
                 git_dirty=False,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 id="r-f5-1",
                 exit_code=0,
                 status="completed",
@@ -2366,9 +2485,9 @@ class TestRing1Finding6AminxMultiRunSingleStore:
         declare_parity_record(decl_path, parity_store=store_dir)
 
         runs_spec = [
-            (self.RUN_EARLY_CLEAN, False, datetime(2026, 11, 25, 8, 0, tzinfo=UTC)),
-            (self.RUN_MID_DIRTY, True, datetime(2026, 11, 25, 9, 0, tzinfo=UTC)),
-            (self.RUN_LATEST_CLEAN, False, datetime(2026, 11, 25, 10, 0, tzinfo=UTC)),
+            (self.RUN_EARLY_CLEAN, False, _after_declare(datetime(2026, 11, 25, 8, 0, tzinfo=UTC))),
+            (self.RUN_MID_DIRTY, True, _after_declare(datetime(2026, 11, 25, 9, 0, tzinfo=UTC))),
+            (self.RUN_LATEST_CLEAN, False, _after_declare(datetime(2026, 11, 25, 10, 0, tzinfo=UTC))),
         ]
         for rid, is_dirty, ts in runs_spec:
             write_run(
@@ -2379,6 +2498,8 @@ class TestRing1Finding6AminxMultiRunSingleStore:
                     git_hash=self.COMMIT_F530,
                     git_branch="main",
                     git_dirty=is_dirty,
+                    declaration_blob_sha256=_sha_file(decl_path),
+                    epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                     id=rid,
                     timestamp=ts,
                     exit_code=0,
@@ -2387,6 +2508,8 @@ class TestRing1Finding6AminxMultiRunSingleStore:
                 ),
                 cat_dir,
             )
+            if is_dirty:
+                write_pin_copy(store_dir, rid)  # G07: a dirty tree needs a pin snapshot
             for cid in cids:
                 write_cell_evidence(
                     store=store,
@@ -2554,9 +2677,9 @@ class TestRing1Finding6AminxMultiRunSingleStore:
         r_clean_c0 = "211bdde3000000000000000000000012"
         r_active_dirty_c1 = "1559f25c000000000000000000000013"
         for rid, is_dirty, status, outcome, ts, cid in (
-            (r_hidden_dirty, True, "failed", "fail", datetime(2026, 11, 25, 8, 0, tzinfo=UTC), cid0),
-            (r_clean_c0, False, "completed", "pass", datetime(2026, 11, 25, 9, 0, tzinfo=UTC), cid0),
-            (r_active_dirty_c1, True, "completed", "pass", datetime(2026, 11, 25, 10, 0, tzinfo=UTC), cid1),
+            (r_hidden_dirty, True, "failed", "fail", _after_declare(datetime(2026, 11, 25, 8, 0, tzinfo=UTC)), cid0),
+            (r_clean_c0, False, "completed", "pass", _after_declare(datetime(2026, 11, 25, 9, 0, tzinfo=UTC)), cid0),
+            (r_active_dirty_c1, True, "completed", "pass", _after_declare(datetime(2026, 11, 25, 10, 0, tzinfo=UTC)), cid1),
         ):
             write_run(
                 Run(
@@ -2566,6 +2689,8 @@ class TestRing1Finding6AminxMultiRunSingleStore:
                     git_hash=self.COMMIT_F530,
                     git_branch="main",
                     git_dirty=is_dirty,
+                    declaration_blob_sha256=_sha_file(decl_path),
+                    epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                     id=rid,
                     timestamp=ts,
                     exit_code=0 if status == "completed" else 1,
@@ -2574,6 +2699,8 @@ class TestRing1Finding6AminxMultiRunSingleStore:
                 ),
                 cat_dir,
             )
+            if is_dirty:
+                write_pin_copy(store_dir, rid)  # G07: a dirty tree needs a pin snapshot
             write_cell_evidence(
                 store=store,
                 record_id="aminx-frustrampnn-score-v1",
@@ -2646,8 +2773,8 @@ class TestRing1Finding6AminxMultiRunSingleStore:
 
         # R_dirty runs both cid0 and cid1; R_clean only reruns cid0 and supersedes R_dirty
         for rid, is_dirty, ts, cell_ids in (
-            (self.RUN_MID_DIRTY, True, datetime(2026, 11, 25, 9, 0, tzinfo=UTC), (cid0, cid1)),
-            (self.RUN_LATEST_CLEAN, False, datetime(2026, 11, 25, 10, 0, tzinfo=UTC), (cid0,)),
+            (self.RUN_MID_DIRTY, True, _after_declare(datetime(2026, 11, 25, 9, 0, tzinfo=UTC)), (cid0, cid1)),
+            (self.RUN_LATEST_CLEAN, False, _after_declare(datetime(2026, 11, 25, 10, 0, tzinfo=UTC)), (cid0,)),
         ):
             write_run(
                 Run(
@@ -2657,6 +2784,8 @@ class TestRing1Finding6AminxMultiRunSingleStore:
                     git_hash=self.COMMIT_F530,
                     git_branch="main",
                     git_dirty=is_dirty,
+                    declaration_blob_sha256=_sha_file(decl_path),
+                    epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                     id=rid,
                     timestamp=ts,
                     exit_code=0,
@@ -2665,6 +2794,8 @@ class TestRing1Finding6AminxMultiRunSingleStore:
                 ),
                 cat_dir,
             )
+            if is_dirty:
+                write_pin_copy(store_dir, rid)  # G07: a dirty tree needs a pin snapshot
             for cid in cell_ids:
                 write_cell_evidence(
                     store=store,
@@ -3184,7 +3315,9 @@ class TestRevision11CitedAndUnknownRuns:
                         project_slug="demo",
                         status="completed",
                         outcome="pass",
-                        timestamp="2026-11-24T00:00:00Z",
+                        timestamp=_after_declare_iso(),
+                        declaration_blob_sha256=_sha_file(decl),
+                        epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                         **attrs,
                     )
                     for rid, attrs in rows.items()

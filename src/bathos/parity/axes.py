@@ -16,6 +16,9 @@ from bathos.parity.schema import (
 )
 
 RING0_ACTIVE_G_CODES: frozenset[str] = frozenset({"G01", "G02", "G04"})
+#: Ring 0 plus the WP05a part A checks (spec §3.11.2). Each code joins here in the commit that
+#: implements it, so the pending count on the badge falls only as checks really run.
+RING1_PART_A_ACTIVE_G_CODES: frozenset[str] = RING0_ACTIVE_G_CODES | frozenset({"G03", "G05", "G16", "G20"})
 
 _STAGE_ORDER = {"shadow": 0, "advisory": 1, "enforce": 2}
 _RESULT_ORDER = {
