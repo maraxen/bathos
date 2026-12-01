@@ -58,6 +58,9 @@ def render_or_exit(result: dict, success_template: str | None = None) -> None:
     if _is_blast_radius_report(result) and result.get("warnings"):
         _print_warning_block(result["warnings"])
 
+    if result.get("supersession_banners"):
+        _print_supersession_banner_block(result["supersession_banners"])
+
     if success_template is not None:
         print(success_template)
     elif "message" in result:
@@ -96,6 +99,14 @@ def _print_warning_block(warnings: list[str]) -> None:
     for w in warnings:
         print(f"  WARNING: {w}", file=sys.stderr)
     print(file=sys.stderr)
+
+
+def _print_supersession_banner_block(banners: list[Any]) -> None:
+    """Emit active addendum supersession banners to stderr so stdout JSON stays parseable."""
+    for b in banners:
+        text = b.get("banner_text", "") if isinstance(b, dict) else str(b)
+        if text:
+            print(text, file=sys.stderr)
 
 
 def cyclopts_result_action(result: Any) -> None:

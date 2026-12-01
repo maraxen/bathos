@@ -93,6 +93,10 @@ class Postmortem:
     #: the raw `[fork]` table (format 2); checked by the near_bound discharge, not parsed here
     fork: dict = field(default_factory=dict)
     amendments: list[Amendment] = field(default_factory=list)
+    #: #3354 negative-outcome failure taxonomy & establishing control
+    failure_class: str = ""
+    establishing_control: str = ""
+    shape_errors: list[str] = field(default_factory=list)
 
 
 def amendments_as_dicts(postmortem: Postmortem) -> list[dict]:
@@ -228,6 +232,37 @@ def parse_postmortem(path: Path) -> Postmortem:
     if not isinstance(fork, dict):
         raise ValueError("fork must be a table ([fork])")
 
+    shape_errors: list[str] = []
+    raw_fc = (
+        postmortem_section["failure_class"]
+        if "failure_class" in postmortem_section
+        else data.get("failure_class")
+    )
+    if raw_fc is None:
+        failure_class = ""
+    elif not isinstance(raw_fc, str):
+        shape_errors.append(
+            f"failure_class must be a string, got {type(raw_fc).__name__}"
+        )
+        failure_class = ""
+    else:
+        failure_class = raw_fc.strip()
+
+    raw_ec = (
+        postmortem_section["establishing_control"]
+        if "establishing_control" in postmortem_section
+        else data.get("establishing_control")
+    )
+    if raw_ec is None:
+        establishing_control = ""
+    elif not isinstance(raw_ec, str):
+        shape_errors.append(
+            f"establishing_control must be a string, got {type(raw_ec).__name__}"
+        )
+        establishing_control = ""
+    else:
+        establishing_control = raw_ec.strip()
+
     return Postmortem(
         run_id=run_id or "",
         campaign_id=campaign_id,
@@ -251,6 +286,9 @@ def parse_postmortem(path: Path) -> Postmortem:
         format=_parse_format(data),
         fork=fork,
         amendments=_parse_amendments(data),
+        failure_class=failure_class,
+        establishing_control=establishing_control,
+        shape_errors=shape_errors,
     )
 
 
@@ -273,6 +311,8 @@ def postmortem_applied_event_data(postmortem: Postmortem, path: Path) -> dict:
         "summary": postmortem.summary,
         "asset_links": postmortem.asset_links,
         "amendments": amendments_as_dicts(postmortem),
+        "failure_class": postmortem.failure_class,
+        "establishing_control": postmortem.establishing_control,
     }
 
 
@@ -283,6 +323,7 @@ def validate_postmortem(
     strict_files: bool = False,
     postmortem_path: Path | None = None,
     run_lookup: Callable[[str], object | None] | None = None,
+    strict_taxonomy: bool = False,
 ) -> ValidationResult:
     """Validate a postmortem. `run_lookup(run_id) -> Run | None` (unique-prefix resolution) feeds
     only the format-2 checks; format-1 files validate exactly as they always did."""
@@ -426,6 +467,9 @@ def validate_postmortem(
     if postmortem.format == 2:
         _validate_amendments(postmortem, run_lookup, errors, warnings, postmortem_path)
     _validate_fork(postmortem, errors, postmortem_path)
+    _validate_failure_taxonomy(
+        postmortem, run_lookup, errors, warnings, postmortem_path, strict_taxonomy=strict_taxonomy
+    )
 
     ok = len(errors) == 0
     if ok and postmortem_path:
@@ -541,6 +585,88 @@ def _validate_amendments(
         )
 
 
+def _is_negative_postmortem(postmortem: Postmortem) -> bool:
+    from bathos.claim import is_negative_outcome
+
+    if str(postmortem.hypothesis_status or "").strip().lower() == "refuted":
+        return True
+    vo = str(postmortem.verdict_override or "").strip()
+    return bool(vo and vo.lower() != "none" and is_negative_outcome(vo))
+
+
+def _validate_failure_taxonomy(
+    postmortem: Postmortem,
+    run_lookup: Callable[[str], object | None] | None,
+    errors: list[ValidationError],
+    warnings: list[str],
+    postmortem_path: Path | None,
+    *,
+    strict_taxonomy: bool = False,
+) -> None:
+    """Validate #3354 `failure_class` and `establishing_control` taxonomy on postmortems."""
+    from bathos.verdicts import FAILURE_CLASSES, is_placeholder_value
+
+    def err(message: str) -> None:
+        errors.append(ValidationError(message))
+        if postmortem_path:
+            event("postmortem.validate_error", path=str(postmortem_path), reason=message)
+
+    for shape_err in postmortem.shape_errors:
+        err(shape_err)
+
+    fc = postmortem.failure_class.strip() if isinstance(postmortem.failure_class, str) else ""
+    ec = (
+        postmortem.establishing_control.strip()
+        if isinstance(postmortem.establishing_control, str)
+        else ""
+    )
+
+    if fc:
+        if fc not in FAILURE_CLASSES:
+            err(f"Invalid failure_class {fc!r}: expected one of {list(FAILURE_CLASSES)}")
+        elif fc == "undetermined":
+            warnings.append(
+                "weak_closure: failure_class='undetermined' marks linked closures as weak_closure=True"
+            )
+        else:
+            if not ec or is_placeholder_value(ec):
+                err(
+                    f"failure_class={fc!r} requires a non-empty, non-placeholder establishing_control"
+                )
+            elif ec.lower().startswith("run:"):
+                ref_id = ec[4:].strip()
+                if not ref_id:
+                    err("establishing_control 'run:' prefix must name a run id")
+                elif run_lookup is None:
+                    warnings.append(
+                        "establishing_control: run-id check skipped: no catalog to resolve "
+                        f"{ec!r} against"
+                    )
+                else:
+                    try:
+                        found = run_lookup(ref_id)
+                    except Exception as exc:  # noqa: BLE001
+                        err(f"establishing_control {ec!r} cannot be resolved: {exc}")
+                    else:
+                        if found is None:
+                            err(f"establishing_control {ec!r} not found in catalog")
+    elif ec:
+        err("establishing_control requires failure_class")
+    elif (
+        postmortem.format == 2
+        and _is_negative_postmortem(postmortem)
+        and not any("failure_class" in se for se in postmortem.shape_errors)
+    ):
+        msg = (
+            "Negative format = 2 postmortem omits failure_class; set failure_class "
+            "(or 'undetermined') to classify the failure mode"
+        )
+        if strict_taxonomy:
+            err(msg)
+        else:
+            warnings.append(msg)
+
+
 def find_postmortem(
     workspace_root: Path | str,
     run_id: str = "",
@@ -617,6 +743,10 @@ summary = ""
 unexpected_observations = ""
 root_cause = ""
 verdict_override = "none"
+# failure_class: objective_limited | support_or_constraint_limited | gradient_absent | landscape_limited | instrument_or_fitter | undetermined
+failure_class = ""
+# establishing_control: run:<id>, control arm ID, or diagnostic ref (optional when failure_class = "undetermined")
+establishing_control = ""
 next_steps = ""
 author = ""
 status = "draft"
@@ -980,6 +1110,10 @@ summary = ""
 unexpected_observations = ""
 root_cause = ""
 verdict_override = "none"
+# failure_class: objective_limited | support_or_constraint_limited | gradient_absent | landscape_limited | instrument_or_fitter | undetermined
+failure_class = ""
+# establishing_control: run:<id>, control arm ID, or diagnostic ref (optional when failure_class = "undetermined")
+establishing_control = ""
 next_steps = ""
 author = ""
 status = "draft"

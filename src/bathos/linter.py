@@ -319,7 +319,7 @@ def _is_naming_exempt(
     return False
 
 
-def lint_project(project_root: Path) -> list[LintIssue]:
+def lint_project(project_root: Path, *, strict: bool = False) -> list[LintIssue]:
     scripts_dir = project_root / "scripts"
     effective_rules, global_exempt, dir_exempt, exempt_dirs, config_issues = (
         _resolve_naming_config(project_root)
@@ -443,6 +443,338 @@ def lint_project(project_root: Path) -> list[LintIssue]:
 
     # Closure Register (#3350): validate .bth/closures.toml if present
     issues.extend(check_closures(project_root))
+
+    # Structured verdict negative-claim gate (#3352, HYG-011) and failure taxonomy (#3354, HYG-012)
+    issues.extend(check_negative_verdicts(project_root, strict=strict))
+    issues.extend(check_failure_taxonomy(project_root, strict=strict))
+
+    return issues
+
+
+_VERDICT_LINT_KEYS = frozenset({"strict_legacy", "strict_postmortem_taxonomy"})
+
+
+def _resolve_verdicts_config(
+    project_root: Path,
+) -> tuple[bool, bool, re.Pattern[str] | None, list[LintIssue]]:
+    """Read `.bth.toml` `[lint.verdicts]` and `[claim].negative_outcome_pattern`."""
+    strict_legacy = False
+    strict_postmortem_taxonomy = False
+    neg_pattern: re.Pattern[str] | None = None
+    issues: list[LintIssue] = []
+
+    bth_toml = project_root / ".bth.toml"
+    if not bth_toml.is_file():
+        return strict_legacy, strict_postmortem_taxonomy, neg_pattern, issues
+
+    def _err(detail: str) -> None:
+        issues.append(
+            LintIssue(
+                path=bth_toml,
+                directory="config",
+                issue="invalid_lint_config",
+                severity=IssueSeverity.ERROR,
+                detail=detail,
+            )
+        )
+
+    try:
+        data = tomllib.loads(bth_toml.read_text(encoding="utf-8"))
+    except Exception:
+        return strict_legacy, strict_postmortem_taxonomy, neg_pattern, issues
+
+    claim_tbl = data.get("claim")
+    if isinstance(claim_tbl, dict) and isinstance(claim_tbl.get("negative_outcome_pattern"), str):
+        pat_str = claim_tbl["negative_outcome_pattern"].strip()
+        if pat_str:
+            with suppress(re.error):
+                neg_pattern = re.compile(pat_str, re.IGNORECASE)
+
+    lint_tbl = data.get("lint")
+    if not isinstance(lint_tbl, dict):
+        return strict_legacy, strict_postmortem_taxonomy, neg_pattern, issues
+
+    verdicts_tbl = lint_tbl.get("verdicts")
+    if verdicts_tbl is None:
+        return strict_legacy, strict_postmortem_taxonomy, neg_pattern, issues
+    if not isinstance(verdicts_tbl, dict):
+        _err("[lint.verdicts] must be a table")
+        return strict_legacy, strict_postmortem_taxonomy, neg_pattern, issues
+
+    unknown = sorted(set(verdicts_tbl) - _VERDICT_LINT_KEYS)
+    if unknown:
+        _err(f"[lint.verdicts] has unknown key(s): {unknown}")
+
+    for key in ("strict_legacy", "strict_postmortem_taxonomy"):
+        if key in verdicts_tbl:
+            val = verdicts_tbl[key]
+            if not isinstance(val, bool):
+                _err(f"[lint.verdicts].{key} must be a boolean")
+            elif key == "strict_legacy":
+                strict_legacy = val
+            else:
+                strict_postmortem_taxonomy = val
+
+    return strict_legacy, strict_postmortem_taxonomy, neg_pattern, issues
+
+
+def _ack_matches_banner(acks: Sequence[str], banner: dict[str, Any]) -> bool:
+    from bathos.verdicts import _id_or_path_matches
+
+    candidates = [
+        str(banner.get("addendum_id", "")),
+        str(banner.get("addendum_path", "")),
+        str(banner.get("parent_id", "")),
+    ]
+    return any(
+        _id_or_path_matches(ack, cand)
+        for ack in acks
+        if ack and ack.strip()
+        for cand in candidates
+        if cand
+    )
+
+
+def check_negative_verdicts(project_root: Path, *, strict: bool = False) -> list[LintIssue]:
+    """Fail-closed negative-claim lint gate (`HYG-011`, port of `asr just c5-negatives`)."""
+    from bathos.doc_store import _scan_doc_directories, extract_doc_citations
+    from bathos.errors import VerdictAddendumInvalidError
+    from bathos.findings import list_findings
+    from bathos.verdicts import (
+        _is_addendum_mapping,
+        _parse_addendum_mapping,
+        _rel_path_str,
+        _scan_verdict_sources,
+        discover_verdicts,
+        resolve_supersession_banners,
+        validate_verdict,
+    )
+
+    strict_legacy, _, neg_pattern, cfg_issues = _resolve_verdicts_config(project_root)
+    issues: list[LintIssue] = list(cfg_issues)
+    effective_strict = strict or strict_legacy
+
+    # Validate addenda syntax/required reason first
+    for p, source_kind, data in _scan_verdict_sources(
+        project_root, include_findings=True, include_docs=True
+    ):
+        if not _is_addendum_mapping(data):
+            continue
+        try:
+            _parse_addendum_mapping(
+                data,
+                default_id=p.stem,
+                source_kind=source_kind,
+                file_path=p,
+                rel_path=_rel_path_str(p, project_root),
+            )
+        except VerdictAddendumInvalidError as exc:
+            issues.append(
+                LintIssue(
+                    path=p,
+                    directory=p.parent.name,
+                    issue="verdict_addendum_invalid",
+                    severity=IssueSeverity.ERROR,
+                    detail=str(exc),
+                )
+            )
+
+    # Validate discovered verdicts (Rules N1-N5)
+    verdicts = discover_verdicts(
+        project_root,
+        include_findings=True,
+        include_docs=True,
+        attach_banners=True,
+        raise_on_shape_error=False,
+    )
+    sev_map = {
+        "error": IssueSeverity.ERROR,
+        "warning": IssueSeverity.WARNING,
+        "info": IssueSeverity.INFO,
+    }
+    for v in verdicts:
+        res = validate_verdict(
+            v,
+            strict_legacy=effective_strict,
+            force_structured=False,
+            legacy=not effective_strict,
+            negative_pattern=neg_pattern,
+        )
+        v_path = v.file_path or project_root
+        v_dir = v_path.parent.name if v.file_path else "verdicts"
+        for iss in res.issues:
+            issues.append(
+                LintIssue(
+                    path=v_path,
+                    directory=v_dir,
+                    issue=iss.issue,
+                    severity=sev_map.get(iss.severity, IssueSeverity.ERROR),
+                    detail=iss.message,
+                )
+            )
+
+    # Rule N6: active decision docs, findings, or closures citing superseded claims without acknowledgment
+    seen_docs: set[Path] = set()
+    for ds in _scan_doc_directories(project_root):
+        for md_path in sorted(ds.rglob("*.md")):
+            resolved_md = md_path.resolve()
+            if resolved_md in seen_docs or "archive" in md_path.parts:
+                continue
+            seen_docs.add(resolved_md)
+            try:
+                content = md_path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            citations = extract_doc_citations(content)
+            if citations.doc_status in ("superseded", "archived"):
+                continue
+            rel_doc = _rel_path_str(resolved_md, project_root)
+            banners = resolve_supersession_banners(
+                project_root,
+                doc_path=rel_doc,
+                parent_path=rel_doc,
+                run_ids=citations.run_ids,
+                campaign_ids=citations.campaign_ids,
+                finding_id=citations.finding_ids[0] if citations.finding_ids else "",
+            )
+            for b in banners:
+                if not _ack_matches_banner(citations.acknowledged_overrides, b):
+                    issues.append(
+                        LintIssue(
+                            path=md_path,
+                            directory="docs",
+                            issue="superseded_claim_unacknowledged",
+                            severity=IssueSeverity.WARNING,
+                            detail=b.get("banner_text", ""),
+                        )
+                    )
+
+    with suppress(Exception):
+        for f in list_findings(workspace_root=project_root, include_superseded=False):
+            if f.active_status in ("superseded", "void") or not f.supersession_banners:
+                continue
+            acks: list[str] = []
+            if f.file_path and f.file_path.is_file():
+                with suppress(Exception):
+                    fdata = tomllib.loads(f.file_path.read_text(encoding="utf-8"))
+                    for k in ("acknowledged_addenda", "acknowledged_overrides"):
+                        raw_ack = fdata.get(k)
+                        if isinstance(raw_ack, list):
+                            acks.extend(str(x) for x in raw_ack if isinstance(x, str))
+            for b in f.supersession_banners:
+                if not _ack_matches_banner(acks, b):
+                    issues.append(
+                        LintIssue(
+                            path=f.file_path or (project_root / ".bth" / "findings"),
+                            directory="findings",
+                            issue="superseded_claim_unacknowledged",
+                            severity=IssueSeverity.WARNING,
+                            detail=b.get("banner_text", ""),
+                        )
+                    )
+
+    closures_path = project_root / ".bth" / "closures.toml"
+    if closures_path.is_file():
+        with suppress(Exception):
+            from bathos.closures import list_avenues
+
+            for av in list_avenues(workspace_root=project_root, check_validity=True):
+                if av.status in ("VOID", "UNTESTED", "PARKED") or not av.supersession_banners:
+                    continue
+                for b in av.supersession_banners:
+                    issues.append(
+                        LintIssue(
+                            path=closures_path,
+                            directory="closures",
+                            issue="superseded_claim_unacknowledged",
+                            severity=IssueSeverity.WARNING,
+                            detail=f"Avenue '{av.id}': {b.get('banner_text', '')}",
+                        )
+                    )
+
+    return issues
+
+
+def check_failure_taxonomy(project_root: Path, *, strict: bool = False) -> list[LintIssue]:
+    """Validate `failure_class` & `establishing_control` taxonomy and closure consistency (`HYG-012`)."""
+    from bathos.postmortem import ValidationError as PMValidationError
+    from bathos.postmortem import _validate_failure_taxonomy, parse_postmortem
+
+    _, strict_postmortem_taxonomy, _, cfg_issues = _resolve_verdicts_config(project_root)
+    issues: list[LintIssue] = list(cfg_issues)
+    effective_strict = strict or strict_postmortem_taxonomy
+
+    for pm_file in iter_project_files(
+        project_root, ".bth.postmortem.toml", event_name="lint.boundary_pruned"
+    ):
+        try:
+            pm = parse_postmortem(pm_file)
+        except ValueError:
+            continue
+        pm_errors: list[PMValidationError] = []
+        pm_warnings: list[str] = []
+        _validate_failure_taxonomy(
+            pm,
+            None,
+            pm_errors,
+            pm_warnings,
+            pm_file,
+            strict_taxonomy=effective_strict,
+        )
+        for err in pm_errors:
+            msg = err.message
+            if "establishing_control" in msg:
+                issue_name = "postmortem_control_required"
+            elif "Invalid failure_class" in msg:
+                issue_name = "postmortem_failure_class_invalid"
+            else:
+                issue_name = "postmortem_taxonomy_invalid"
+            issues.append(
+                LintIssue(
+                    path=pm_file,
+                    directory=pm_file.parent.name,
+                    issue=issue_name,
+                    severity=IssueSeverity.ERROR,
+                    detail=msg,
+                )
+            )
+        for warn in pm_warnings:
+            if "run-id check skipped" in warn:
+                continue
+            issue_name = (
+                "weak_closure_undetermined"
+                if "weak_closure" in warn
+                else "postmortem_missing_failure_class"
+            )
+            issues.append(
+                LintIssue(
+                    path=pm_file,
+                    directory=pm_file.parent.name,
+                    issue=issue_name,
+                    severity=IssueSeverity.WARNING,
+                    detail=warn,
+                )
+            )
+
+    closures_path = project_root / ".bth" / "closures.toml"
+    if closures_path.is_file():
+        with suppress(Exception):
+            from bathos.closures import list_avenues
+
+            for av in list_avenues(workspace_root=project_root, check_validity=True):
+                if av.status == "CLOSED-MECHANISM" and "undetermined" in av.failure_classes:
+                    issues.append(
+                        LintIssue(
+                            path=closures_path,
+                            directory="closures",
+                            issue="closure_weak_undetermined",
+                            severity=IssueSeverity.WARNING,
+                            detail=(
+                                f"Avenue '{av.id}' is CLOSED-MECHANISM but linked to "
+                                f"undetermined failure_class ({', '.join(av.weak_closure_reasons)})"
+                            ),
+                        )
+                    )
 
     return issues
 

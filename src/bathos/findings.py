@@ -63,9 +63,19 @@ class Finding:
     # Dynamic fields
     active_status: str = ""
     superseded_by: str | None = None
+    # Structured verdict / failure taxonomy / supersession banner overlays (#3352, #3354)
+    scope: dict[str, Any] = field(default_factory=dict)
+    mechanism: str = ""
+    closure_strength: str = ""
+    reopen_condition: str = ""
+    variables_never_varied: list[str] = field(default_factory=list)
+    failure_class: str = ""
+    establishing_control: str = ""
+    supersession_banners: list[dict[str, Any]] = field(default_factory=list)
+    superseded_claims: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "id": self.id,
             "question_slug": self.question_slug,
             "question": self.question,
@@ -82,7 +92,25 @@ class Finding:
             "declared_by": self.declared_by,
             "last_reviewed": self.last_reviewed,
             "path": str(self.file_path) if self.file_path else "",
+            "supersession_banners": list(self.supersession_banners),
+            "superseded_claims": list(self.superseded_claims),
+            "is_superseded": bool(self.supersession_banners),
         }
+        if self.scope:
+            out["scope"] = dict(self.scope)
+        if self.mechanism:
+            out["mechanism"] = self.mechanism
+        if self.closure_strength:
+            out["closure_strength"] = self.closure_strength
+        if self.reopen_condition:
+            out["reopen_condition"] = self.reopen_condition
+        if self.variables_never_varied:
+            out["variables_never_varied"] = list(self.variables_never_varied)
+        if self.failure_class:
+            out["failure_class"] = self.failure_class
+        if self.establishing_control:
+            out["establishing_control"] = self.establishing_control
+        return out
 
     def render_toml(self) -> str:
         lines = [
@@ -115,6 +143,22 @@ def get_findings_dir(workspace_root: Path | str | None = None) -> Path:
 def parse_finding_file(path: Path) -> Finding:
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     st = str(data.get("status", "tentative"))
+    raw_verdict_tbl = data.get("verdict")
+    verdict_tbl: dict[str, Any] = raw_verdict_tbl if isinstance(raw_verdict_tbl, dict) else {}
+
+    def _vget(key: str, default: Any = "") -> Any:
+        if key in data:
+            return data[key]
+        return verdict_tbl.get(key, default)
+
+    raw_scope = _vget("scope", {})
+    scope_dict = dict(raw_scope) if isinstance(raw_scope, dict) else {}
+    raw_vnv = _vget("variables_never_varied", [])
+    vnv_list = (
+        [str(x) for x in raw_vnv if isinstance(x, str) and x.strip()]
+        if isinstance(raw_vnv, list)
+        else []
+    )
     return Finding(
         id=str(data.get("id", "")),
         question_slug=str(data.get("question_slug", "")),
@@ -131,6 +175,13 @@ def parse_finding_file(path: Path) -> Finding:
         last_reviewed=str(data.get("last_reviewed", "")),
         file_path=path,
         active_status=st,
+        scope=scope_dict,
+        mechanism=str(_vget("mechanism", "") or ""),
+        closure_strength=str(_vget("closure_strength", "") or ""),
+        reopen_condition=str(_vget("reopen_condition", "") or ""),
+        variables_never_varied=vnv_list,
+        failure_class=str(_vget("failure_class", "") or ""),
+        establishing_control=str(_vget("establishing_control", "") or ""),
     )
 
 
@@ -522,6 +573,28 @@ def update_finding(
     return finding
 
 
+def _attach_finding_banners(
+    finding: Finding,
+    workspace_root: Path | str | None = None,
+) -> None:
+    """Attach read-time addendum supersession banners without mutating disk."""
+    with contextlib.suppress(Exception):
+        from bathos.verdicts import _collect_claims_from_banners, resolve_supersession_banners
+
+        ws_root: Path | str | None = workspace_root
+        if ws_root is None and finding.file_path is not None:
+            ws_root = finding.file_path.parent.parent.parent
+        banners = resolve_supersession_banners(
+            ws_root,
+            finding_id=finding.id,
+            question_slug=finding.question_slug,
+            parent_path=str(finding.file_path) if finding.file_path else "",
+            run_ids=finding.supporting_runs,
+        )
+        finding.supersession_banners = banners
+        finding.superseded_claims = _collect_claims_from_banners(banners)
+
+
 def get_finding(
     slug_or_id: str,
     catalog_dir: Path | str | None = None,
@@ -552,6 +625,7 @@ def get_finding(
     finding.active_status = resolve_finding_status(
         finding, catalog_dir=catalog_dir, workspace_root=workspace_root
     )
+    _attach_finding_banners(finding, workspace_root=workspace_root)
     return finding
 
 
@@ -649,6 +723,7 @@ def list_findings(
             continue
         if status and f.active_status != status:
             continue
+        _attach_finding_banners(f, workspace_root=workspace_root)
         results.append(f)
 
     return results

@@ -9,6 +9,7 @@ import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from bathos.errors import CitationVerificationError
 from bathos.schema import Run
@@ -132,12 +133,18 @@ class _LoadedSource:
     manifest_two_column: bool = False
 
 
-def format_citation(run: Run, fmt: str = "markdown") -> str:
+def format_citation(
+    run: Run,
+    fmt: str = "markdown",
+    supersession_banners: list[dict[str, Any]] | None = None,
+) -> str:
     """Format a structured citation for a run.
 
     Args:
         run: The Run object to cite.
         fmt: Output format. Options: "markdown" (default), "json".
+        supersession_banners: Optional list of active SupersessionBanner dicts
+            retracting claims on parent verdicts linked to this run.
 
     Returns:
         Formatted citation string.
@@ -152,8 +159,15 @@ def format_citation(run: Run, fmt: str = "markdown") -> str:
     bundle_sha = getattr(run, "bundle_sha256", None) or ""
     sha_disp = bundle_sha[:12] if bundle_sha else "—"
 
+    banners = list(supersession_banners or [])
+    superseded_claims: list[str] = []
+    for b in banners:
+        for claim in b.get("supersedes_claim", []) or []:
+            if claim not in superseded_claims:
+                superseded_claims.append(claim)
+
     if fmt == "json":
-        payload = {
+        payload: dict[str, Any] = {
             "run_id": run.id,
             "project_slug": run.project_slug,
             "command": run.command,
@@ -169,19 +183,36 @@ def format_citation(run: Run, fmt: str = "markdown") -> str:
             payload["import_method"] = imp_method
             payload["imported_at"] = getattr(run, "imported_at", None)
             payload["bundle_sha256"] = bundle_sha or None
+        if banners:
+            payload["supersession_banners"] = banners
+            payload["superseded_claims"] = superseded_claims
+            payload["supersession_banner"] = "; ".join(
+                str(b.get("banner_text", "")) for b in banners if b.get("banner_text")
+            )
         return json.dumps(payload, indent=2)
 
     # markdown (default)
-    lines = [
-        f"Run {run.id[:8]}",
-        f"  Project:          {run.project_slug}",
-        f"  Hypothesis hash:  {sidecar_hash[:16] + '...' if sidecar_hash != 'not recorded — pre-v0.6' else sidecar_hash}",
-        f"  Manifest hash:    {manifest_hash[:16] + '...' if manifest_hash != 'not recorded — pre-v0.6' else manifest_hash}",
-        f"  Manifest path:    {manifest_path_display}",
-        f"  Git SHA:          {run.git_hash[:8] if run.git_hash else 'unknown'}",
-        f"  Outcome:          {run.outcome or 'unknown'}",
-        f"  Timestamp:        {run.timestamp}",
-    ]
+    lines: list[str] = []
+    for b in banners:
+        claims_disp = ", ".join(b.get("supersedes_claim", []) or []) or "full verdict"
+        add_id = b.get("addendum_id", "")
+        add_path = b.get("addendum_path", "")
+        reason = b.get("reason", "")
+        lines.append(
+            f"[SUPERSEDED CLAIM — {claims_disp} RETRACTED by addendum {add_id} ({add_path}): {reason}]"
+        )
+    lines.extend(
+        [
+            f"Run {run.id[:8]}",
+            f"  Project:          {run.project_slug}",
+            f"  Hypothesis hash:  {sidecar_hash[:16] + '...' if sidecar_hash != 'not recorded — pre-v0.6' else sidecar_hash}",
+            f"  Manifest hash:    {manifest_hash[:16] + '...' if manifest_hash != 'not recorded — pre-v0.6' else manifest_hash}",
+            f"  Manifest path:    {manifest_path_display}",
+            f"  Git SHA:          {run.git_hash[:8] if run.git_hash else 'unknown'}",
+            f"  Outcome:          {run.outcome or 'unknown'}",
+            f"  Timestamp:        {run.timestamp}",
+        ]
+    )
     if imported_host:
         lines.append(f"  Imported from:    {imported_host} ({imp_method}, bundle {sha_disp})")
     return "\n".join(lines)

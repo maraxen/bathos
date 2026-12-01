@@ -176,6 +176,11 @@ wire(
         "avenue_show",
         "avenue_list",
         "avenue_validate",
+        # structured verdicts, addenda, & doc inspect (#3352, #3354)
+        "verdict_get",
+        "verdict_list",
+        "verdict_validate",
+        "doc_inspect",
     ],
 )
 
@@ -1982,6 +1987,7 @@ def export_cmd(
             )
             raise SystemExit(1)
 
+        from bathos.campaigns import connect_catalog_db, list_campaigns
         from bathos.query import list_runs
 
         catalog = catalog_dir()
@@ -1989,10 +1995,32 @@ def export_cmd(
         if campaign:
             runs = [r for r in runs if r.campaign_id == campaign]
 
+        campaigns_list = []
+        db = connect_catalog_db(catalog, read_only=True)
+        try:
+            campaigns_list = list_campaigns(db, project_slug=project, catalog_dir=catalog)
+            if campaign:
+                campaigns_list = [c for c in campaigns_list if c.id == campaign]
+        finally:
+            if db is not None:
+                db.close()
+
+        ws_root = None
+        with contextlib.suppress(Exception):
+            from bathos.workspace import resolve_workspace
+
+            ws_root = resolve_workspace().fs_root
+
         if not runs:
             print(f"No matching runs. Writing empty report to {out}.", file=sys.stderr)
 
-        path, size_warned = do_export(runs, output_path=out, catalog_dir=catalog)
+        path, size_warned = do_export(
+            runs,
+            campaigns=campaigns_list,
+            output_path=out,
+            catalog_dir=catalog,
+            workspace_root=ws_root,
+        )
         print(f"Exported to {path}")
         if size_warned:
             print("(Use --project or --campaign to reduce file size)", file=sys.stderr)
@@ -2042,6 +2070,7 @@ def view(
         )
         raise SystemExit(1)
 
+    from bathos.campaigns import connect_catalog_db, list_campaigns
     from bathos.cli_common import catalog_dir
     from bathos.query import list_runs
 
@@ -2050,9 +2079,29 @@ def view(
     total_run_count = len(runs)
     runs = runs[:1000]
 
+    campaigns_list = []
+    db = connect_catalog_db(catalog, read_only=True)
+    try:
+        campaigns_list = list_campaigns(db, project_slug=project, catalog_dir=catalog)
+    finally:
+        if db is not None:
+            db.close()
+
+    ws_root = None
+    with contextlib.suppress(Exception):
+        from bathos.workspace import resolve_workspace
+
+        ws_root = resolve_workspace().fs_root
+
     try:
         run_server(
-            runs, total_run_count=total_run_count, host=host, port=port, open_browser=not no_open
+            runs,
+            campaigns=campaigns_list,
+            total_run_count=total_run_count,
+            host=host,
+            port=port,
+            open_browser=not no_open,
+            workspace_root=ws_root,
         )
     except OSError as e:
         print(f"Error: {e}", file=sys.stderr)

@@ -84,6 +84,7 @@ def render_run_detail(
     catalog_dir: Path | None = None,
     workspace_root: Path | None = None,
     premises: list[Any] | None = None,
+    supersession_banners: list[dict[str, Any]] | None = None,
 ) -> None:
     """Render detailed information about a single run.
 
@@ -93,9 +94,40 @@ def render_run_detail(
         catalog_dir: Optional catalog directory for resolving effective scope premises.
         workspace_root: Optional workspace root for resolving effective scope premises.
         premises: Optional pre-computed effective premises list.
+        supersession_banners: Optional list of active SupersessionBanner dicts.
     """
     if console is None:
         console = Console()
+
+    banners = list(supersession_banners) if supersession_banners is not None else []
+    if supersession_banners is None:
+        try:
+            from bathos.verdicts import resolve_supersession_banners
+
+            banners = resolve_supersession_banners(
+                workspace_root,
+                run_ids=[run.id],
+                campaign_ids=[run.campaign_id] if run.campaign_id else (),
+                postmortem_path=run.postmortem_path or "",
+            )
+        except Exception:
+            banners = []
+
+    if banners:
+        banner_lines = [
+            _escape_markup(str(b.get("banner_text", "") or ""))
+            for b in banners
+            if b.get("banner_text")
+        ]
+        if banner_lines:
+            console.print(
+                Panel(
+                    "\n".join(banner_lines),
+                    title="SUPERSEDED CLAIM BANNER",
+                    border_style="red",
+                    expand=False,
+                )
+            )
 
     # Execution Panel
     execution_info = (
@@ -292,6 +324,24 @@ def render_campaign_review(
     """
     if console is None:
         console = Console()
+
+    # Supersession banners (top of panel when active addenda retract claims, #3352)
+    banners = review.get("supersession_banners") or []
+    if banners:
+        banner_lines = [
+            _escape_markup(str(b.get("banner_text", "") or ""))
+            for b in banners
+            if isinstance(b, dict) and b.get("banner_text")
+        ]
+        if banner_lines:
+            console.print(
+                Panel(
+                    "\n".join(banner_lines),
+                    title="SUPERSEDED CLAIM BANNER",
+                    border_style="red",
+                    expand=False,
+                )
+            )
 
     # Campaign header
     header = f"{campaign.name} ({campaign.mode})"

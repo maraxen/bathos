@@ -12,12 +12,14 @@ label, and the scaffold round-trip test treats them as the expected validation g
 from __future__ import annotations
 
 from bathos.authoring.models import (
+    AddendumPayload,
     AssumptionPayload,
     ClaimPayload,
     ConfoundPayload,
     DiscriminabilityPayload,
     HypothesisPayload,
     UnionGateClausePayload,
+    VerdictPayload,
 )
 
 PRIMARY_HYPOTHESIS_ID = "H_information_symmetry"
@@ -96,4 +98,42 @@ def scaffold_claim_payload() -> ClaimPayload:
                 hypothesis_ids=[PRIMARY_HYPOTHESIS_ID, NULL_HYPOTHESIS_ID],
             )
         ],
+    )
+
+
+def scaffold_verdict_payload() -> VerdictPayload:
+    """Placeholder payload for a structured v1.0 verdict (`# Schema: bathos-verdict-v1.0`)."""
+    return VerdictPayload(
+        schema_version="1.0",
+        id="REQUIRED: verdict_id_slug",
+        title="REQUIRED: One-sentence verdict summary",
+        outcome="REQUIRED: outcome label (e.g. pass, fail, objective_misspecified)",
+        verdict_kind="negative",
+        locked=False,
+        scope_n="REQUIRED: sample size / n",
+        scope_model="REQUIRED: model or baseline family",
+        scope_regime="REQUIRED: regime bounds",
+        scope_synthetic_or_real="synthetic",
+        mechanism="Optional (required if closure_strength='mechanism'): causal bottleneck",
+        closure_strength="testbed",
+        reopen_condition="REQUIRED: Falsifiable condition to revisit this verdict",
+        variables_never_varied=["REQUIRED: axis held fixed (or 'none — <reason>')"],
+        failure_class="undetermined",
+        establishing_control="Optional if failure_class='undetermined'; required otherwise (e.g. run:<id>)",
+        run_ids=[],
+        campaign_ids=[],
+        avenue_ids=[],
+    )
+
+
+def scaffold_addendum_payload() -> AddendumPayload:
+    """Placeholder payload for a verdict addendum (`[addendum]`)."""
+    return AddendumPayload(
+        amends="REQUIRED: path or ID of parent verdict/finding/doc",
+        supersedes=False,
+        supersedes_claim=["REQUIRED: retracted claim string"],
+        reason="REQUIRED: Diagnostic evidence explaining what is retracted and why",
+        addendum_date="YYYY-MM-DD",
+        sprint_id="Optional: sprint or campaign ID",
+        evidence_runs=[],
     )

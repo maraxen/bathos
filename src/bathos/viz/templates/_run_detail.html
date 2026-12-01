@@ -1,4 +1,14 @@
 <div class="detail-panel">
+  {% if run.supersession_banners %}
+  <div class="detail-section" style="border-color: #dc2626; background: #fef2f2; margin-bottom: 0.75rem;">
+    <h4 style="color: #991b1b;">SUPERSEDED CLAIM BANNER</h4>
+    <ul style="margin: 0; padding-left: 1.25rem; font-size: 0.875rem;">
+      {% for banner in run.supersession_banners %}
+      <li style="color: #991b1b; margin-bottom: 0.25rem;">{{ banner.banner_text }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
   <div class="detail-grid">
 
     {# Execution section #}

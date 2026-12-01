@@ -528,3 +528,160 @@ def test_optional_premises_integration_and_not_found(tmp_path: Path, monkeypatch
 
     fetched = get_avenue("prem-av", workspace_root=ws, catalog_dir=cat)
     assert any("premise" in a.lower() for a in fetched.advisories)
+
+
+def test_weak_closure_undetermined_and_bth_verdicts_resolution(tmp_path: Path) -> None:
+    """#3354: undetermined postmortem/verdict flags weak_closure=True without disk mutation,
+    _verdict_target_exists resolves .bth/verdicts/*.toml, and session_start marks (weak/undetermined)."""
+    from bathos.mcp import avenue_list_tool, avenue_validate_tool
+    from bathos.session_start import generate_session_start_cache
+
+    ws = _init_git_project(tmp_path / "repo")
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+
+    r_und = _make_run(cat, "66666666-1111-1111-1111-111111111111")
+    r_det = _make_run(cat, "77777777-2222-2222-2222-222222222222")
+
+    vdir = ws / ".bth" / "verdicts"
+    vdir.mkdir(parents=True, exist_ok=True)
+    (vdir / "v_undetermined.toml").write_text(
+        f"""schema_version = "1.0"
+id = "v-undetermined"
+outcome = "failed"
+closure_strength = "testbed"
+reopen_condition = "Run enumeration diagnostic on n=8"
+variables_never_varied = ["optimizer_restarts"]
+failure_class = "undetermined"
+run_ids = ["{r_und.id}"]
+
+[scope]
+n = 8
+model = "spectral_nj"
+synthetic_or_real = "synthetic"
+""",
+        encoding="utf-8",
+    )
+
+    # Campaign-scoped postmortem linked via verdict_ids (not just run_ids)
+    pm_dir = ws / ".bth" / "postmortems"
+    pm_dir.mkdir(parents=True, exist_ok=True)
+    (pm_dir / "campaign_camp-und.bth.postmortem.toml").write_text(
+        """campaign_id = "camp-und"
+format = 2
+
+[postmortem]
+hypothesis_status = "refuted"
+verdict_override = "fail"
+failure_class = "undetermined"
+summary = "Not yet isolated"
+status = "submitted"
+""",
+        encoding="utf-8",
+    )
+
+    # 1. CLOSED-MECHANISM avenue linked to undetermined verdict -> weak_closure + closure_weak_undetermined warning
+    record_avenue(
+        id="mech-contradiction",
+        title="Mechanism avenue linked to undetermined verdict",
+        status="CLOSED-MECHANISM",
+        limiting_mechanism="Claimed mechanistic bottleneck",
+        evidence_strength="confirmatory",
+        reopen_condition="If diagnostic disagrees",
+        verdict_ids=["v-undetermined"],
+        check_links=True,
+        workspace_root=ws,
+        catalog_dir=cat,
+    )
+
+    # 2. CLOSED-SCOPED avenue linked to campaign postmortem via verdict_ids
+    record_avenue(
+        id="scoped-und",
+        title="Scoped avenue linked to campaign postmortem",
+        status="CLOSED-SCOPED",
+        scope={"n": 8, "model": "JC", "regime": "L=300"},
+        limiting_mechanism="Observed failure at L=300",
+        evidence_strength="exploratory",
+        reopen_condition="Run diagnostic at L=1000",
+        verdict_ids=[".bth/postmortems/campaign_camp-und.bth.postmortem.toml"],
+        check_links=True,
+        workspace_root=ws,
+        catalog_dir=cat,
+    )
+
+    # 3. Strong non-weak comparator avenue
+    (vdir / "v_det.toml").write_text(
+        f"""schema_version = "1.0"
+id = "v-determined"
+outcome = "objective_misspecified"
+closure_strength = "mechanism"
+mechanism = "Exact optimum loses on held-out metric"
+reopen_condition = "If objective adds equilibrium pseudocount"
+variables_never_varied = ["Potts off"]
+failure_class = "objective_limited"
+establishing_control = "run:{r_det.id}"
+run_ids = ["{r_det.id}"]
+
+[scope]
+n = 20
+synthetic_or_real = "real"
+""",
+        encoding="utf-8",
+    )
+    record_avenue(
+        id="strong-mech",
+        title="Strong mechanistic closure",
+        status="CLOSED-MECHANISM",
+        limiting_mechanism="Exact optimum loses",
+        evidence_strength="confirmatory",
+        reopen_condition="If objective changes",
+        verdict_ids=["v-determined"],
+        check_links=True,
+        workspace_root=ws,
+        catalog_dir=cat,
+    )
+
+    closures_path = get_closures_path(ws)
+    before_bytes = closures_path.read_bytes()
+
+    av_mech = get_avenue("mech-contradiction", workspace_root=ws, catalog_dir=cat)
+    assert av_mech.weak_closure is True
+    assert "undetermined" in av_mech.failure_classes
+    assert any("undetermined" in r for r in av_mech.weak_closure_reasons)
+
+    av_scoped = get_avenue("scoped-und", workspace_root=ws, catalog_dir=cat)
+    assert av_scoped.weak_closure is True
+    assert "undetermined" in av_scoped.failure_classes
+
+    av_strong = get_avenue("strong-mech", workspace_root=ws, catalog_dir=cat)
+    assert av_strong.weak_closure is False
+    assert av_strong.failure_classes == ["objective_limited"]
+
+    # Disk file MUST NOT be mutated on read
+    assert closures_path.read_bytes() == before_bytes
+
+    # weak_only filter + weak_closure_count
+    weak_list = list_avenues(weak_only=True, workspace_root=ws, catalog_dir=cat)
+    assert {a.id for a in weak_list} == {"mech-contradiction", "scoped-und"}
+    mcp_list = avenue_list_tool(weak_only=True, project_root=str(ws), catalog_dir=str(cat))
+    assert mcp_list["weak_closure_count"] == 2
+    assert {a["id"] for a in mcp_list["avenues"]} == {"mech-contradiction", "scoped-und"}
+
+    # avenue_validate --check-links passes and emits closure_weak_undetermined warning
+    val_res = avenue_validate_tool(check_links=True, project_root=str(ws), catalog_dir=str(cat))
+    assert val_res["ok"] is True
+    assert val_res["weak_closure_count"] == 2
+    assert any("closure_weak_undetermined" in w for w in val_res["warnings"])
+
+    # bth lint surfaces closure_weak_undetermined
+    issues = lint_project(ws)
+    assert any(
+        iss.issue == "closure_weak_undetermined" and iss.severity == IssueSeverity.WARNING
+        for iss in issues
+    )
+
+    # session_start summary shows (weak/undetermined)
+    cache = generate_session_start_cache(catalog_dir=cat, workspace_root=ws)
+    assert "(weak/undetermined)" in cache["message"]
+    assert cache["avenue_summary"]["weak_closure_count"] == 2
+

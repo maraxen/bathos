@@ -47,6 +47,8 @@ class RunDisplay(TypedDict):
     postmortem_path: str
     postmortem_has_anomalies: bool
     postmortem_asset_links: dict[str, Any]
+    supersession_banners: list[dict[str, Any]]
+    verdict_metadata: list[dict[str, Any]]
 
 
 class EValuePoint(TypedDict):
@@ -85,9 +87,17 @@ class CampaignDisplay(TypedDict):
     evalue_trajectory: list[EValuePoint]
     final_en: float | None
     en_chart_svg: str
+    supersession_banners: list[dict[str, Any]]
+    verdict_metadata: list[dict[str, Any]]
 
 
-def project_run(run: Run, campaign_name: str = "") -> RunDisplay:
+def project_run(
+    run: Run,
+    campaign_name: str = "",
+    *,
+    supersession_banners: list[dict[str, Any]] | None = None,
+    verdict_metadata: list[dict[str, Any]] | None = None,
+) -> RunDisplay:
     """Project a Run to a RunDisplay TypedDict for web rendering.
 
     Args:
@@ -152,6 +162,8 @@ def project_run(run: Run, campaign_name: str = "") -> RunDisplay:
         postmortem_path=run.postmortem_path or "",
         postmortem_has_anomalies=run.postmortem_has_anomalies,
         postmortem_asset_links=postmortem_asset_links,
+        supersession_banners=list(supersession_banners or []),
+        verdict_metadata=list(verdict_metadata or []),
     )
 
 
@@ -382,7 +394,13 @@ def render_en_chart_svg(
     return "\n".join(parts)
 
 
-def project_campaign(campaign: Campaign, aggregates: dict) -> CampaignDisplay:
+def project_campaign(
+    campaign: Campaign,
+    aggregates: dict,
+    *,
+    supersession_banners: list[dict[str, Any]] | None = None,
+    verdict_metadata: list[dict[str, Any]] | None = None,
+) -> CampaignDisplay:
     """Project a Campaign to a CampaignDisplay TypedDict for web rendering.
 
     Args:
@@ -451,4 +469,14 @@ def project_campaign(campaign: Campaign, aggregates: dict) -> CampaignDisplay:
         evalue_trajectory=trajectory,
         final_en=final_en,
         en_chart_svg=en_chart_svg,
+        supersession_banners=list(
+            supersession_banners
+            if supersession_banners is not None
+            else (aggregates.get("supersession_banners") or [])
+        ),
+        verdict_metadata=list(
+            verdict_metadata
+            if verdict_metadata is not None
+            else (aggregates.get("verdict_metadata") or [])
+        ),
     )

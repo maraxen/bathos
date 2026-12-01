@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.resources
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 from jinja2 import Environment, PackageLoader, select_autoescape
 from markupsafe import Markup
@@ -39,6 +41,7 @@ def _load_static_asset(filename: str) -> str:
 def _project_campaigns(
     campaigns: list[Campaign],
     catalog_dir: Path | None = None,
+    workspace_root: Path | None = None,
 ) -> list[CampaignDisplay]:
     """Project campaigns to CampaignDisplay TypedDicts with aggregates.
 
@@ -152,9 +155,49 @@ def _project_campaigns(
                 # If DuckDB query fails, use zeroed aggregates
                 pass
 
-        results.append(project_campaign(campaign, aggregates))
+        c_banners: list[dict[str, Any]] = []
+        c_verdicts: list[dict[str, Any]] = []
+        if workspace_root is not None:
+            with contextlib.suppress(Exception):
+                from bathos.verdicts import (
+                    _id_or_path_matches,
+                    discover_verdicts,
+                    resolve_supersession_banners,
+                )
+
+                c_banners = resolve_supersession_banners(
+                    workspace_root, campaign_ids=[campaign.id]
+                )
+                c_verdicts = [
+                    v.to_dict()
+                    for v in discover_verdicts(
+                        workspace_root,
+                        include_findings=True,
+                        include_docs=True,
+                        attach_banners=True,
+                    )
+                    if any(_id_or_path_matches(campaign.id, cid) for cid in v.campaign_ids)
+                ]
+        results.append(
+            project_campaign(
+                campaign,
+                aggregates,
+                supersession_banners=c_banners,
+                verdict_metadata=c_verdicts,
+            )
+        )
 
     return results
+
+
+def _resolve_viz_workspace_root(workspace_root: Path | None) -> Path | None:
+    if workspace_root is not None:
+        return Path(workspace_root).resolve()
+    with contextlib.suppress(Exception):
+        from bathos.workspace import resolve_workspace
+
+        return resolve_workspace().fs_root
+    return None
 
 
 def render_html_report(
@@ -163,6 +206,7 @@ def render_html_report(
     catalog_state: str = "warm",
     catalog_dir: Path | None = None,
     total_run_count: int | None = None,
+    workspace_root: Path | None = None,
 ) -> str:
     """Render runs and campaigns to a static HTML report.
 
@@ -188,9 +232,67 @@ def render_html_report(
     alpine_js = _load_static_asset("alpine.min.js")
     pico_css = _load_static_asset("pico.min.css")
 
+    ws_root = _resolve_viz_workspace_root(workspace_root)
+    all_verdicts = []
+    if ws_root is not None:
+        with contextlib.suppress(Exception):
+            from bathos.verdicts import discover_verdicts
+
+            all_verdicts = discover_verdicts(
+                ws_root, include_findings=True, include_docs=True, attach_banners=True
+            )
+
     # Project runs and campaigns
-    run_displays: list[RunDisplay] = [project_run(run) for run in runs]
-    campaign_displays: list[CampaignDisplay] = _project_campaigns(campaigns or [], catalog_dir)
+    run_displays: list[RunDisplay] = []
+    for run in runs:
+        r_banners: list[dict[str, Any]] = []
+        r_verdicts: list[dict[str, Any]] = []
+        if ws_root is not None:
+            with contextlib.suppress(Exception):
+                from bathos.verdicts import _id_or_path_matches, resolve_supersession_banners
+
+                r_banners = resolve_supersession_banners(
+                    ws_root,
+                    run_ids=[run.id],
+                    campaign_ids=[run.campaign_id] if run.campaign_id else (),
+                    postmortem_path=run.postmortem_path or "",
+                )
+                r_verdicts = [
+                    v.to_dict()
+                    for v in all_verdicts
+                    if any(_id_or_path_matches(run.id, vr) for vr in v.run_ids)
+                    or (
+                        run.campaign_id
+                        and any(_id_or_path_matches(run.campaign_id, vc) for vc in v.campaign_ids)
+                    )
+                ]
+        run_displays.append(
+            project_run(run, supersession_banners=r_banners, verdict_metadata=r_verdicts)
+        )
+
+    campaign_displays: list[CampaignDisplay] = _project_campaigns(
+        campaigns or [], catalog_dir, workspace_root=ws_root
+    )
+    if ws_root is not None and runs and campaign_displays:
+        # Also propagate run-linked banners onto campaigns whose member runs appear in `runs`
+        with contextlib.suppress(Exception):
+            from bathos.verdicts import resolve_supersession_banners
+
+            runs_by_campaign: dict[str, list[str]] = {}
+            for run in runs:
+                if run.campaign_id:
+                    runs_by_campaign.setdefault(run.campaign_id, []).append(run.id)
+            for cd in campaign_displays:
+                c_run_ids = runs_by_campaign.get(cd["id"], [])
+                if c_run_ids:
+                    extra_banners = resolve_supersession_banners(
+                        ws_root, campaign_ids=[cd["id"]], run_ids=c_run_ids
+                    )
+                    seen_bt = {b.get("banner_text") for b in cd["supersession_banners"]}
+                    for eb in extra_banners:
+                        if eb.get("banner_text") not in seen_bt:
+                            cd["supersession_banners"].append(eb)
+                            seen_bt.add(eb.get("banner_text"))
 
     # Build data blob for embedding
     data_blob = {
@@ -250,6 +352,7 @@ def export_html(
     campaigns: list[Campaign] | None = None,
     output_path: str | None = None,
     catalog_dir: Path | None = None,
+    workspace_root: Path | None = None,
 ) -> tuple[str, bool]:
     """Export runs and campaigns to a static HTML file.
 
@@ -258,6 +361,7 @@ def export_html(
         campaigns: Optional list of Campaign objects to export
         output_path: Path to write HTML to (defaults to "report.html")
         catalog_dir: Optional path to catalog directory for campaign aggregates
+        workspace_root: Optional workspace root for verdict/banner resolution
 
     Returns:
         Tuple of (output_path, size_warning_issued)
@@ -272,6 +376,7 @@ def export_html(
         runs,
         campaigns=campaigns,
         catalog_dir=catalog_dir,
+        workspace_root=workspace_root,
     )
 
     # Check size and warn if too large
