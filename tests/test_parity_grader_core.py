@@ -6,14 +6,17 @@ and one anchored run per cell).
 
 from __future__ import annotations
 
+import json
 import subprocess
 import tomllib
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pytest
 
 from bathos.catalog import init_catalog, read_runs, write_run
+from bathos.errors import ParityVerifyError
 from bathos.parity.declare import declare_parity_record
 from bathos.parity.evidence import write_cell_evidence
 from bathos.parity.grader import grade_parity_record
@@ -131,3 +134,50 @@ def test_pre_existing_overlay_hook_with_old_signature_still_runs(tmp_path: Path)
     ids = grade.result["grade_inputs"]["overlay_hooks"]
     assert ids[0].endswith("old_hook") and ids[1].endswith("ctx_hook")
     assert read_runs(cat)  # the catalog is still readable after the grade
+
+
+def _declare_other_record(repo: Path, store: Path, name: str) -> None:
+    """Append a ledger entry for a second record. Its file is not the graded declaration."""
+    raw = render_declaration_scaffold(name).replace(
+        'kind = "sealed_dump"\n'
+        'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
+        'kind = "upstream_live"\n'
+        f'identity = {{ repo = "https://github.com/example/upstream", commit = "{"b" * 40}" }}',
+    )
+    path = repo / f"{name}.parity.bth.toml"
+    path.write_text(raw, encoding="utf-8")
+    declare_parity_record(path, parity_store=store)
+
+
+def test_verify_reproduces_bytes_after_a_later_ledger_append(tmp_path: Path) -> None:
+    """A ledger append past the recorded high-water mark does not change what --verify reproduces."""
+    repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_parity_record(decl_path, parity_store=store)
+    _write_good_evidence(store, cat, decl, "run-verify")
+
+    graded = grade_parity_record(
+        decl_path, parity_store=store, catalog_dir=cat, as_of="2026-11-30T12:00:00Z", track_run=False
+    )
+    recorded_mark = graded.result["grade_inputs"]["ledger_high_water_mark"]
+    assert recorded_mark is not None
+
+    _declare_other_record(repo, store, "other-record-v1")  # a later ledger entry, past the mark
+
+    verified = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+    assert verified.verified is True
+    assert verified.result["grade_inputs"]["ledger_high_water_mark"] == recorded_mark
+
+
+def test_result_without_recorded_mark_is_refused_for_verify(tmp_path: Path) -> None:
+    """A result that predates the recorded mark is refused, not replayed against the whole ledger."""
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_parity_record(decl_path, parity_store=store)
+    _write_good_evidence(store, cat, decl, "run-old")
+    graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    stored = json.loads(graded.result_path.read_text(encoding="utf-8"))
+    del stored["grade_inputs"]["ledger_high_water_mark"]
+    graded.result_path.write_text(json.dumps(stored), encoding="utf-8")
+
+    with pytest.raises(ParityVerifyError, match="predates grade_inputs.ledger_high_water_mark"):
+        grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)

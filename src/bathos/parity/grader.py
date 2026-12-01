@@ -55,8 +55,10 @@ from bathos.parity.evidence import (
 )
 from bathos.parity.gate_ladder import load_parity_gate_stages
 from bathos.parity.grader_core import GradeContext, build_grade_context
+from bathos.parity.judgement import judgement_root
 from bathos.parity.ledger import (
     PriorDeclarationBlobError,
+    high_water_mark,
     indexed_prior_count,
     pair_identity_key,
     prior_blob_error_message,
@@ -1262,6 +1264,8 @@ def _build_result_payload(
     comparison_backend: Mapping[str, Any],
     overlay_hooks: Sequence[CellOverlayHook],
     context_hooks: Sequence[ContextCellHook] = (),
+    ledger_mark: str | None = None,
+    judgement_mark: str | None = None,
 ) -> dict[str, Any]:
     record_id = str(declaration["parity"]["record_id"])
     uses_by_id = {str(u["id"]): u for u in declaration.get("use", [])}
@@ -1357,7 +1361,7 @@ def _build_result_payload(
     grade_context = build_grade_context(
         record_id=record_id,
         store_root=store.root,
-        ledger_high_water_mark=None,
+        ledger_high_water_mark=ledger_mark,
         runs_by_id=runs_by_id,
     )
     sealed_dump_cache: dict[str, dict[str, np.ndarray]] = {}
@@ -1553,7 +1557,8 @@ def _build_result_payload(
         "as_of": as_of,
         "target_revisions": _target_revisions_from_decl(declaration, impl_rev),
         "drift_run_id": None,
-        "ledger_high_water_mark": None,
+        "ledger_high_water_mark": ledger_mark,
+        "judgement_high_water_mark": judgement_mark,
         "gate_stages": {g["code"]: g["stage"] for g in gates},
         "comparison_backend": dict(comparison_backend),
         "cell_runs": norm_cell_runs,
@@ -1703,6 +1708,22 @@ def _default_result_path(decl_path: Path) -> Path:
     return decl_path.parent / f"{stem}.parity.result.json"
 
 
+def _recorded_mark(recorded_inputs: Mapping[str, Any], key: str, out_p: Path) -> str | None:
+    """A ledger high-water mark from a stored result. ``None`` means the ledger was empty at grade time.
+
+    A result that does not record the key predates the mark: it is refused, so the caller regrades
+    instead of replaying an unbounded read.
+    """
+    if key not in recorded_inputs:
+        raise ParityVerifyError(
+            f"Result JSON at {out_p} predates grade_inputs.{key}; regrade it before verifying"
+        )
+    value = recorded_inputs[key]
+    if value is not None and not isinstance(value, str):
+        raise ParityVerifyError(f"Result JSON at {out_p} has invalid grade_inputs.{key}")
+    return value
+
+
 def grade_parity_record(
     decl_path: Path | str,
     *,
@@ -1730,6 +1751,10 @@ def grade_parity_record(
     out_p = Path(output_path).resolve() if output_path is not None else _default_result_path(dpath)
 
     store, store_res = require_parity_store(explicit=parity_store, start_dir=resolve_start_dir(dpath))
+    # The grade reads each ledger only up to these marks, and records them (spec §3.11). A verify
+    # replays with the recorded marks, so appends made after the grade do not change its bytes.
+    ledger_mark = high_water_mark(store.root)
+    judgement_mark = high_water_mark(judgement_root(store.root))
     cat_dir: Path | None = None
     if catalog_dir is not None:
         cat_dir = Path(catalog_dir).resolve()
@@ -1809,6 +1834,8 @@ def grade_parity_record(
             else:
                 raise ParityVerifyError(f"Result JSON at {out_p} has invalid grade_inputs.cell_runs")
 
+        replay_ledger_mark = _recorded_mark(recorded_inputs, "ledger_high_water_mark", out_p)
+        replay_judgement_mark = _recorded_mark(recorded_inputs, "judgement_high_water_mark", out_p)
         replayed = _build_result_payload(
             declaration=declaration,
             decl_path=dpath,
@@ -1827,6 +1854,8 @@ def grade_parity_record(
             comparison_backend=replay_backend,
             overlay_hooks=overlay_hooks,
             context_hooks=context_hooks,
+            ledger_mark=replay_ledger_mark,
+            judgement_mark=replay_judgement_mark,
         )
         replayed_bytes = serialize_result(replayed)
         if replayed_bytes != existing_bytes:
@@ -1884,6 +1913,8 @@ def grade_parity_record(
         comparison_backend=get_backend_identity(),
         overlay_hooks=overlay_hooks,
         context_hooks=context_hooks,
+        ledger_mark=ledger_mark,
+        judgement_mark=judgement_mark,
     )
     out_bytes = serialize_result(payload)
     atomic_write_bytes(out_p, out_bytes)
