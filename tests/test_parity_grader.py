@@ -257,7 +257,7 @@ class TestMinimalGraderAndNCs:
         res_decl = declare_parity_record(decl_path, parity_store=store)
         cid = _cell_id_from_decl(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="run-good", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="run-good", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         ours = np.array([1.0, 2.0, 3.0], dtype=np.float32)
@@ -310,7 +310,7 @@ class TestMinimalGraderAndNCs:
         declare_parity_record(decl_path, parity_store=store)
         cid = _cell_id_from_decl(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="run-cc", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="run-cc", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -379,7 +379,7 @@ class TestMinimalGraderAndNCs:
             ("r-all-nan", np.array([np.nan, np.inf], dtype=np.float32)),
         ):
             write_run(
-                Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id=rid, exit_code=0, status="completed", outcome="pass"),
+                Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id=rid, exit_code=0, status="completed", outcome="pass"),
                 cat,
             )
             write_cell_evidence(
@@ -432,7 +432,7 @@ class TestMinimalGraderAndNCs:
 
         # 1. Dump has logits + hidden; port supplies only hidden -> fail + fixture_mismatch
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-subset", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r-subset", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -471,7 +471,7 @@ class TestMinimalGraderAndNCs:
         declare_parity_record(rm_path, parity_store=store_dir)
         rm_cid = _cell_id_from_decl(rm_decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(rm_path), epistemic_class="confirmatory", id="r-map-mismatch", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(rm_path), epistemic_class="confirmatory", stage_name="validation", id="r-map-mismatch", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -501,7 +501,7 @@ class TestMinimalGraderAndNCs:
         declare_parity_record(miss_path, parity_store=store_dir)
         miss_cid = _cell_id_from_decl(miss_decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(miss_path), epistemic_class="confirmatory", id="r-miss-member", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(miss_path), epistemic_class="confirmatory", stage_name="validation", id="r-miss-member", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -538,7 +538,7 @@ class TestMinimalGraderAndNCs:
 
         # 1. Terminal run with no cell evidence -> inconclusive (run_failed)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-term-empty", exit_code=0, status="completed"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r-term-empty", exit_code=0, status="completed"),
             cat,
         )
         g1 = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, cell_runs={cid: ["r-term-empty"]}, track_run=False)
@@ -547,7 +547,7 @@ class TestMinimalGraderAndNCs:
 
         # 2. Non-terminal run -> not_run
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-running", status="running"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r-running", status="running"),
             cat,
         )
         g2 = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, cell_runs={cid: ["r-running"]}, track_run=False)
@@ -555,7 +555,7 @@ class TestMinimalGraderAndNCs:
 
         # 3. outcome='invariant_fail' -> fail (invariant_fail) even if array values would match
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-inv", exit_code=0, status="completed", outcome="invariant_fail"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r-inv", exit_code=0, status="completed", outcome="invariant_fail"),
             cat,
         )
         write_cell_evidence(
@@ -573,7 +573,7 @@ class TestMinimalGraderAndNCs:
 
         # 4. Archived run -> excluded via resolve_validity -> not_run
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-arch", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r-arch", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -608,7 +608,7 @@ class TestMinimalGraderAndNCs:
 
         cid = _cell_id_from_decl(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r1", timestamp=LEDGER_CLOCK + timedelta(hours=1), exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r1", timestamp=LEDGER_CLOCK + timedelta(hours=1), exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -632,7 +632,7 @@ class TestMinimalGraderAndNCs:
         set_ledger_clock(LEDGER_CLOCK + timedelta(hours=2))
         declare_parity_record(decl_path, parity_store=store)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-loose-v2", timestamp=LEDGER_CLOCK + timedelta(hours=3), exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r-loose-v2", timestamp=LEDGER_CLOCK + timedelta(hours=3), exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -768,7 +768,7 @@ class TestMinimalGraderAndNCs:
         # Spoof attempt 1: self-reported reference_arrays=[1.0] matching ours=[1.0] MUST NOT override sealed_dump
         for rid_s in ("r-spoof-bundle", "r-spoof-dump", "r-ok"):
             write_run(
-                Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id=rid_s, exit_code=0, status="completed", outcome="pass"),
+                Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id=rid_s, exit_code=0, status="completed", outcome="pass"),
                 cat,
             )
         write_cell_evidence(
@@ -822,11 +822,11 @@ class TestMinimalGraderAndNCs:
         declare_parity_record(decl_path, parity_store=store)
         cid = _cell_id_from_decl(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r1", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r1", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r2-added", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r2-added", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -884,7 +884,7 @@ class TestMinimalGraderAndNCs:
 
         # 1. Non-invariant fail run (status="completed", outcome="fail") with good arrays -> PASSES
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-fail-ok", exit_code=1, status="completed", outcome="fail"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r-fail-ok", exit_code=1, status="completed", outcome="fail"),
             cat,
         )
         write_cell_evidence(
@@ -901,7 +901,7 @@ class TestMinimalGraderAndNCs:
 
         # 2. explicit cell_runs with invariant_fail (no manifest) -> fail (invariant_fail)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-exp-inv", exit_code=1, status="failed", outcome="invariant_fail"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r-exp-inv", exit_code=1, status="failed", outcome="invariant_fail"),
             cat,
         )
         g_inv = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat, cell_runs={cid: ["r-exp-inv"]}, evidence_run_ids=[], track_run=False)
@@ -912,7 +912,7 @@ class TestMinimalGraderAndNCs:
         cool_cat = tmp_path / "cool_only_cat"
         cool_cat.mkdir()
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-cool-arch", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r-cool-arch", exit_code=0, status="completed", outcome="pass"),
             cool_cat,
         )
         write_archived_item_fragment(
@@ -935,7 +935,7 @@ class TestMinimalGraderAndNCs:
         # 4. Non-finite / shape mismatch -> max_abs_diff is None (not 0.0)
         for rid_e in ("r-shape", "r-f64", "r-missing-ours", "r-bw-zero"):
             write_run(
-                Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id=rid_e, exit_code=0, status="completed", outcome="pass"),
+                Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id=rid_e, exit_code=0, status="completed", outcome="pass"),
                 cat,
             )
         write_cell_evidence(
@@ -988,7 +988,7 @@ class TestMinimalGraderAndNCs:
         # The bitwise variant is a new version: declare it, and cut a run that cites it (G03).
         declare_parity_record(bw_path, parity_store=store_dir)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(bw_path), epistemic_class="confirmatory", id="r-bw-zero-v2", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(bw_path), epistemic_class="confirmatory", stage_name="validation", id="r-bw-zero-v2", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -1063,7 +1063,7 @@ class TestMinimalGraderAndNCs:
         store = ParityStore(store_dir)
 
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-raw", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r-raw", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
 
@@ -1159,7 +1159,7 @@ class TestMinimalGraderAndNCs:
         declare_parity_record(decl_path, parity_store=store_dir)  # loose, at the ledger clock (LEDGER_CLOCK)
         cid = _cell_id_from_decl(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-tight", timestamp=LEDGER_CLOCK + timedelta(hours=1), exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r-tight", timestamp=LEDGER_CLOCK + timedelta(hours=1), exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -1179,7 +1179,7 @@ class TestMinimalGraderAndNCs:
         set_ledger_clock(LEDGER_CLOCK + timedelta(hours=2))
         declare_parity_record(decl_path, parity_store=store_dir)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-tight-v3", timestamp=LEDGER_CLOCK + timedelta(hours=3), exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r-tight-v3", timestamp=LEDGER_CLOCK + timedelta(hours=3), exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -1198,7 +1198,7 @@ class TestMinimalGraderAndNCs:
 
         # 2. S3 dtype mismatch: ours=float64, ref=float32 (tol selected from ref dtype!) -> fail + kind_shortfall
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-dtype-mm", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r-dtype-mm", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -1239,11 +1239,11 @@ class TestMinimalGraderAndNCs:
         t0 = _after_declare(datetime(2026, 11, 24, 10, 0, 0, tzinfo=UTC))
         # Run 1 fails, Run 2 passes later in catalog timestamp (even if created_at in manifest is earlier!)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-pool-1", timestamp=t0, exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r-pool-1", timestamp=t0, exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-pool-2", timestamp=t0 + timedelta(minutes=5), exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r-pool-2", timestamp=t0 + timedelta(minutes=5), exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         _s1, _ = write_cell_evidence(
@@ -1291,13 +1291,13 @@ class TestMinimalGraderAndNCs:
         declare_parity_record(pi_path, parity_store=store_dir)
         pi_cid = _cell_id_from_decl(pi_decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(pi_path), epistemic_class="confirmatory", id="r-pool-3", timestamp=t0 + timedelta(minutes=10), exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(pi_path), epistemic_class="confirmatory", stage_name="validation", id="r-pool-3", timestamp=t0 + timedelta(minutes=10), exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         # The per-input variant has its own run rows: a run cites the version it was launched with (G03).
         for pi_run_id in ("r-pi-1", "r-pi-2"):
             write_run(
-                Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(pi_path), epistemic_class="confirmatory", id=pi_run_id, exit_code=0, status="completed", outcome="pass"),
+                Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(pi_path), epistemic_class="confirmatory", stage_name="validation", id=pi_run_id, exit_code=0, status="completed", outcome="pass"),
                 cat,
             )
         write_cell_evidence(
@@ -1342,7 +1342,7 @@ class TestMinimalGraderAndNCs:
         declare_parity_record(decl_path, parity_store=store_dir)
         cid = _cell_id_from_decl(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-s4", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r-s4", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -1376,7 +1376,7 @@ class TestMinimalGraderAndNCs:
         declare_parity_record(decl_path, parity_store=store_dir)
         cid = _cell_id_from_decl(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-s6", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r-s6", exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -1432,7 +1432,7 @@ class TestMinimalGraderAndNCs:
         cool_cat = tmp_path / "corrupt_cool_cat"
         cool_cat.mkdir()
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-s5", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r-s5", exit_code=0, status="completed", outcome="pass"),
             cool_cat,
         )
         write_cell_evidence(
@@ -1464,7 +1464,7 @@ class TestMinimalGraderAndNCs:
 
         full_rid = "run-exact-1234567890"
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id=full_rid, exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id=full_rid, exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         compact(cat)
@@ -1528,7 +1528,7 @@ class TestMinimalGraderAndNCs:
                 git_branch="main",
                 git_dirty=False,
                 declaration_blob_sha256=_sha_file(decl_path),
-                epistemic_class="confirmatory",
+                epistemic_class="confirmatory", stage_name="validation",
                 id="r-other-proj",
                 exit_code=0,
                 status="completed",
@@ -1562,7 +1562,7 @@ class TestMinimalGraderAndNCs:
                 git_branch="main",
                 git_dirty=False,
                 declaration_blob_sha256=_sha_file(decl_path),
-                epistemic_class="confirmatory",
+                epistemic_class="confirmatory", stage_name="validation",
                 id="r-status-failed",
                 exit_code=1,
                 status="failed",
@@ -1594,7 +1594,7 @@ class TestMinimalGraderAndNCs:
                 git_branch="main",
                 git_dirty=False,
                 declaration_blob_sha256=_sha_file(decl_path),
-                epistemic_class="confirmatory",
+                epistemic_class="confirmatory", stage_name="validation",
                 id="r-completed-outcome-fail",
                 exit_code=1,
                 status="completed",
@@ -1630,7 +1630,7 @@ class TestMinimalGraderAndNCs:
                 git_branch="main",
                 git_dirty=False,
                 declaration_blob_sha256=_sha_file(decl_path),
-                epistemic_class="confirmatory",
+                epistemic_class="confirmatory", stage_name="validation",
                 id="r-known-pass",
                 exit_code=0,
                 status="completed",
@@ -1691,7 +1691,7 @@ class TestMinimalGraderAndNCs:
                 git_branch="main",
                 git_dirty=False,
                 declaration_blob_sha256=_sha_file(decl_path),
-                epistemic_class="confirmatory",
+                epistemic_class="confirmatory", stage_name="validation",
                 id="r-unplanned",
                 exit_code=0,
                 status="completed",
@@ -1853,7 +1853,7 @@ class TestMinimalGraderAndNCs:
                     git_dirty=False,
                     id=run_id,
                     declaration_blob_sha256=_sha_file(decl_for_cat[cat_dir]),
-                    epistemic_class="confirmatory",
+                    epistemic_class="confirmatory", stage_name="validation",
                     timestamp=_after_declare(datetime(2026, 11, 25, hour, 0, tzinfo=UTC)),
                     exit_code=exit_code,
                     status=status,
@@ -1992,7 +1992,7 @@ class TestRing1FindingsWeightsAndDirtyRuns:
                 git_branch="main",
                 git_dirty=git_dirty,
                 declaration_blob_sha256=_sha_file(decl_path),
-                epistemic_class="confirmatory",
+                epistemic_class="confirmatory", stage_name="validation",
                 id="r-ev-1",
                 # This helper writes the run before the test declares the record: start it after.
                 timestamp=datetime.now(UTC) + timedelta(hours=1),
@@ -2176,7 +2176,7 @@ class TestRing1FindingsWeightsAndDirtyRuns:
                     timestamp=_after_declare_iso(),
                     git_hash="0" * 40,
                     declaration_blob_sha256=_sha_file(decl_c),
-                    epistemic_class="confirmatory",
+                    epistemic_class="confirmatory", stage_name="validation",
                 )
             },
         )
@@ -2196,7 +2196,7 @@ class TestRing1FindingsWeightsAndDirtyRuns:
                     timestamp=_after_declare_iso(),
                     git_dirty=True,
                     declaration_blob_sha256=_sha_file(decl_c),
-                    epistemic_class="confirmatory",
+                    epistemic_class="confirmatory", stage_name="validation",
                 )
             },
         )
@@ -2243,7 +2243,7 @@ class TestRing1Finding5BackendVersionMismatch:
                 git_branch="main",
                 git_dirty=False,
                 declaration_blob_sha256=_sha_file(decl_path),
-                epistemic_class="confirmatory",
+                epistemic_class="confirmatory", stage_name="validation",
                 id="r-f5-1",
                 exit_code=0,
                 status="completed",
@@ -2490,7 +2490,7 @@ class TestRing1Finding6AminxMultiRunSingleStore:
                     git_branch="main",
                     git_dirty=is_dirty,
                     declaration_blob_sha256=_sha_file(decl_path),
-                    epistemic_class="confirmatory",
+                    epistemic_class="confirmatory", stage_name="validation",
                     id=rid,
                     timestamp=ts,
                     exit_code=0,
@@ -2679,7 +2679,7 @@ class TestRing1Finding6AminxMultiRunSingleStore:
                     git_branch="main",
                     git_dirty=is_dirty,
                     declaration_blob_sha256=_sha_file(decl_path),
-                    epistemic_class="confirmatory",
+                    epistemic_class="confirmatory", stage_name="validation",
                     id=rid,
                     timestamp=ts,
                     exit_code=0 if status == "completed" else 1,
@@ -2772,7 +2772,7 @@ class TestRing1Finding6AminxMultiRunSingleStore:
                     git_branch="main",
                     git_dirty=is_dirty,
                     declaration_blob_sha256=_sha_file(decl_path),
-                    epistemic_class="confirmatory",
+                    epistemic_class="confirmatory", stage_name="validation",
                     id=rid,
                     timestamp=ts,
                     exit_code=0,
@@ -3302,7 +3302,7 @@ class TestRevision11CitedAndUnknownRuns:
                         outcome="pass",
                         timestamp=_after_declare_iso(),
                         declaration_blob_sha256=_sha_file(decl),
-                        epistemic_class="confirmatory",
+                        epistemic_class="confirmatory", stage_name="validation",
                         **attrs,
                     )
                     for rid, attrs in rows.items()

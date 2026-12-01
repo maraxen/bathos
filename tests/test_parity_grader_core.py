@@ -96,6 +96,7 @@ def _anchored(
     cited_sha: str | None = None,
     timestamp: datetime | None = None,
     epistemic_class: str | None = "confirmatory",
+    stage_name: str | None = "validation",
 ) -> Run:
     """A passing run row that cites the declaration file's current sha (or *cited_sha*)."""
     kwargs: dict[str, Any] = {}
@@ -113,6 +114,7 @@ def _anchored(
         status="completed",
         outcome="pass",
         epistemic_class=epistemic_class,
+        stage_name=stage_name,
         declaration_blob_sha256=cited_sha if cited_sha is not None else _sha_of(decl_path),
         **kwargs,
     )

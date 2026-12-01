@@ -46,15 +46,18 @@ class GradeContext:
     runs_by_id: Mapping[str, Run] = field(default_factory=lambda: MappingProxyType({}))
 
 
-#: Epistemic classes that count as confirmatory evidence (§3.17.2). ``legacy`` is the class the
-#: linter treats as confirmatory for runs recorded before the class existed.
-# NOTE: "legacy" is wider than the spec's wording for G05 ("confirmatory"); it awaits an owner ruling.
-CONFIRMATORY_CLASSES: frozenset[str] = frozenset({"confirmatory", "legacy"})
+#: G05 (owner ruling 2026-12-01): a run is evidence only if its epistemic class is confirmatory AND its
+#: stored stage is one of CONFIRMATORY_STAGES. ``legacy`` does not count.
+CONFIRMATORY_CLASSES: frozenset[str] = frozenset({"confirmatory"})
+#: The stored ``Run.stage_name`` (coerced by the sidecar parser) must be one of these. An unrecognised
+#: stage name (``pilot``, a typo) resolves to the confirmatory class but is stored as ``exploration``.
+CONFIRMATORY_STAGES: frozenset[str] = frozenset({"validation", "ablation", "production"})
 
 #: Flags a run carries when it is not evidence. Each names the failed check.
 FLAG_UNANCHORED = "ordering_unanchored"
 FLAG_BEFORE_ANCHOR = "ordering_before_anchor"
 FLAG_NON_CONFIRMATORY = "non_confirmatory_run"
+FLAG_STAGE_NOT_CONFIRMATORY = "stage_not_confirmatory"
 #: Diagnostic only, never a verdict change: the run cites a declaration version other than the one graded.
 #: It is evidence for that other version, so it is left out of this version's pooling.
 FLAG_OTHER_VERSION = "ordering_other_version"
@@ -100,7 +103,8 @@ def classify_run(run: Run, entries_by_sha: Mapping[str, ParityLedgerEntry]) -> R
 
     G03: the run cites a declaration version whose ledger entry is visible at the grade's mark, and
     the run started (its row timestamp) at or after that entry was appended. Otherwise it is not
-    evidence. No committer time is compared. G05: the run's epistemic class is confirmatory.
+    evidence. No committer time is compared. G05: the run's epistemic class is confirmatory and its stored
+    stage is validation, ablation or production (two distinct flags).
 
     Tie rule: ``<`` flags only a run strictly earlier than the entry, so a run at the entry's exact
     instant is evidence. :func:`registered_declaration_sha` uses ``>=`` (the opposite tie) on purpose.
@@ -114,6 +118,8 @@ def classify_run(run: Run, entries_by_sha: Mapping[str, ParityLedgerEntry]) -> R
         flags.append(FLAG_BEFORE_ANCHOR)
     if run.epistemic_class not in CONFIRMATORY_CLASSES:
         flags.append(FLAG_NON_CONFIRMATORY)
+    if run.stage_name not in CONFIRMATORY_STAGES:
+        flags.append(FLAG_STAGE_NOT_CONFIRMATORY)
     return RunOrdering(run_id=run.id, cited_sha=cited, flags=tuple(flags))
 
 
