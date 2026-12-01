@@ -2019,10 +2019,40 @@ def _conclude_campaign_impl(
                         "(exploration mode, no downgrade)"
                     )
 
+        # Scope premise sensitivity gate (#3711): check ALL non-hidden campaign members
+        # (including members not mapped to a specific claim_discriminates clause).
+        from bathos.premises import check_campaign_premise_sensitivity
+
+        prem_res = check_campaign_premise_sensitivity(
+            db, full_id, catalog_dir=catalog_dir, workspace_root=workspace_root
+        )
+        if not prem_res.ok:
+            prem_details = "; ".join(
+                f"run {f.run_id[:8]} premise {f.premise_id}: {f.reason}"
+                for f in prem_res.failures[:5]
+            )
+            if campaign_mode in ("confirmation", "sequential"):
+                if force_verdict:
+                    print(f"Scope premise sensitivity gate bypassed — {prem_details}")
+                    _record_claim_bypass()
+                else:
+                    print(
+                        "Scope premise sensitivity gate: verdict downgraded to 'confounded' — "
+                        f"{prem_details}"
+                    )
+                    outcome_label = "confounded"
+            elif campaign_mode == "exploration":
+                print(
+                    f"WARNING: Scope premise sensitivity check unresolved — {prem_details} "
+                    "(exploration mode, no downgrade)"
+                )
+
         # Run Union Gate (which may also downgrade if clauses are uncovered)
         from bathos.claim import format_clause_list
 
-        verdict, uncovered = run_union_gate(db, full_id, claim, workspace_root=workspace_root)
+        verdict, uncovered = run_union_gate(
+            db, full_id, claim, workspace_root=workspace_root, catalog_dir=catalog_dir
+        )
         uncovered_display = format_clause_list(claim, uncovered)
 
         # AC-08: Gate behavior by campaign mode
@@ -2103,6 +2133,41 @@ def _conclude_campaign_impl(
             claim,
             bypass_reason=bypass_reason,
         )
+    else:
+        from bathos.premises import check_campaign_premise_sensitivity
+
+        prem_res = check_campaign_premise_sensitivity(
+            db, full_id, catalog_dir=catalog_dir, workspace_root=workspace_root
+        )
+        if not prem_res.ok:
+            prem_details = "; ".join(
+                f"run {f.run_id[:8]} premise {f.premise_id}: {f.reason}"
+                for f in prem_res.failures[:5]
+            )
+            if campaign_mode in ("confirmation", "sequential"):
+                if force_verdict:
+                    print(f"Scope premise sensitivity gate bypassed — {prem_details}")
+                    def _no_claim_bypass_legacy_write() -> None:
+                        db.execute("UPDATE campaigns SET claim_mode='bypassed' WHERE id=?", [full_id])
+
+                    emit_or_legacy(
+                        kind="campaign.claim_bypassed",
+                        entity=[full_id],
+                        data={"claim_mode": "bypassed"},
+                        legacy_write=_no_claim_bypass_legacy_write,
+                        cwd=workspace_root,
+                    )
+                else:
+                    print(
+                        "Scope premise sensitivity gate: verdict downgraded to 'confounded' — "
+                        f"{prem_details}"
+                    )
+                    outcome_label = "confounded"
+            elif campaign_mode == "exploration":
+                print(
+                    f"WARNING: Scope premise sensitivity check unresolved — {prem_details} "
+                    "(exploration mode, no downgrade)"
+                )
 
     # ── OBLIGATION GATE (D1: conclude is the only binding site) ──────────────────────────
     # Runs outside a campaign never reach here, which is the accepted cost §5 names: an
@@ -2663,6 +2728,12 @@ def review_campaign(
         except Exception:
             pass
 
+    from bathos.premises import summarize_campaign_premises
+
+    scope_premises = summarize_campaign_premises(
+        member_run_ids, db=db, catalog_dir=catalog_dir, workspace_root=workspace_root
+    )
+
     return {
         "total_runs": total,
         "residual_rate": residual_rate,
@@ -2676,6 +2747,7 @@ def review_campaign(
         "validity_summary": validity_summary,
         "amendments": _member_amendments(workspace_root, [r[0] for r in rows]),
         "waivers": _member_waivers(db, workspace_root, [r[0] for r in rows], catalog_dir),
+        "scope_premises": scope_premises,
     }
 
 
@@ -2713,7 +2785,7 @@ def emit_campaign_report(
     """
     from pathlib import Path
 
-    from bathos.campaign_report import CampaignReport
+    from bathos.campaign_report import CampaignReport, ScopePremisesReport
 
     cat = Path(catalog_dir)
     campaign_id = _resolve_campaign_id(db, campaign_id, catalog_dir=cat)
@@ -2755,6 +2827,12 @@ def emit_campaign_report(
                 stage_breakdown[stage_key] = count
 
     # Create the campaign report
+    raw_scope_premises = review_data.get("scope_premises")
+    scope_premises_model = (
+        ScopePremisesReport.model_validate(raw_scope_premises)
+        if isinstance(raw_scope_premises, dict) and raw_scope_premises.get("total_premises", 0) > 0
+        else None
+    )
     report = CampaignReport(
         report_version="1.0",
         campaign_id=campaign_id,
@@ -2768,6 +2846,7 @@ def emit_campaign_report(
         conclude=campaign_conclusion,
         figure_manifest_ref=figure_manifest_ref,
         stage_breakdown=stage_breakdown,
+        scope_premises=scope_premises_model,
     )
 
     # Write the report to the sidecar path

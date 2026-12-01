@@ -297,3 +297,60 @@ class TestCampaignReportFileHandling:
             assert restored.conclude == original.conclude
             assert restored.figure_manifest_ref == original.figure_manifest_ref
             assert restored.stage_breakdown == original.stage_breakdown
+
+    def test_report_scope_premises_backward_compat_and_roundtrip(self):
+        """FR-4: pre-change campaign_report.json loads with scope_premises=None and new reports round-trip ScopePremisesReport."""
+        from bathos.campaign_report import ScopePremiseReportEntry, ScopePremisesReport
+
+        legacy_json = json.dumps(
+            {
+                "report_version": "1.0",
+                "campaign_id": "camp_legacy",
+                "total_runs": 2,
+                "residual_rate": 0.0,
+                "bypass_rate": 0.0,
+                "unknown_rate": 0.0,
+                "outcome_distribution": {"pass": 2},
+                "anomalies": [],
+                "stage_breakdown": {"exploration": 2},
+            }
+        )
+        legacy = CampaignReport.model_validate_json(legacy_json)
+        assert legacy.scope_premises is None
+
+        sp_report = ScopePremisesReport(
+            premises=[
+                ScopePremiseReportEntry(
+                    id="p1",
+                    exclusion="Excluded T > 400K",
+                    reason="Diverges",
+                    consequence="T <= 400K only",
+                    decided_by="agent_default",
+                    effective_status="agent_default",
+                    sensitivity_check="not run",
+                    origin_run_id="run-1",
+                    origin_run_ids=["run-1"],
+                    affected_run_ids=["run-1", "run-2"],
+                )
+            ],
+            total_premises=1,
+            non_owner_ruling_count=1,
+            unrun_sensitivity_count=1,
+        )
+        report = CampaignReport(
+            report_version="1.0",
+            campaign_id="camp_sp",
+            total_runs=2,
+            residual_rate=0.0,
+            bypass_rate=0.0,
+            unknown_rate=0.0,
+            outcome_distribution={"pass": 2},
+            anomalies=[],
+            stage_breakdown={"validation": 2},
+            scope_premises=sp_report,
+        )
+        reloaded = CampaignReport.model_validate_json(report.model_dump_json())
+        assert reloaded.scope_premises is not None
+        assert reloaded.scope_premises.total_premises == 1
+        assert reloaded.scope_premises.premises[0].id == "p1"
+        assert reloaded.scope_premises.premises[0].affected_run_ids == ["run-1", "run-2"]

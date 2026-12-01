@@ -1348,3 +1348,110 @@ def test_verify_citations_cli_pass_and_failure_modes(tmp_path: Path) -> None:
         ).exit_code
         == 1
     )
+
+
+def test_check_premises_and_strict_premises_cli(tmp_path: Path, monkeypatch) -> None:
+    """FR-2: bth check --check-premises surfaces advisory findings (exit 0) and --strict-premises fails (exit 1)."""
+    import hashlib
+    import subprocess
+
+    from bathos.catalog import init_catalog, write_run
+    from bathos.compact import compact
+    from bathos.schema import Run
+
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(cat))
+
+    # Project .bth.toml with [campaign] & [branch_awareness] classifies cleanly
+    (tmp_path / ".bth.toml").write_text(
+        '[project]\nslug = "p"\nroot = "."\n[campaign]\nmode = "exploration"\n[branch_awareness]\nenabled = true\n',
+        encoding="utf-8",
+    )
+    # Directory-level scripts/experiments/.bth.toml sidecar parses cleanly
+    exp_dir = tmp_path / "scripts" / "experiments"
+    exp_dir.mkdir(parents=True)
+    sc_path = exp_dir / "run_p.bth.toml"
+    sc_path.write_text(
+        '[experiment]\nhypothesis = "h"\nstage_name = "validation"\n'
+        '[outcomes.pass]\ncondition = "x > 0"\ndecision = "go"\nreasoning = "r"\n'
+        '[outcomes.fail]\ncondition = "x <= 0"\ndecision = "stop"\nreasoning = "r"\nis_residual = true\n'
+        '[result_schema]\nx = "float"\n'
+        '[[premises]]\nid = "p_agent"\nexclusion = "Excluded tail"\nreason = "r"\nconsequence = "c"\ndecided_by = "agent_default"\nsensitivity_check = "not run"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True)
+    head_hash = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    sha = hashlib.sha256(sc_path.read_bytes()).hexdigest()
+    write_run(
+        Run(
+            id="run-check-prem-1",
+            project_slug="p",
+            command="python run_p.py",
+            argv=["python", "run_p.py"],
+            git_hash=head_hash,
+            git_branch="main",
+            git_dirty=False,
+            status="completed",
+            exit_code=0,
+            outcome="pass",
+            sidecar_path=str(sc_path),
+            sidecar_sha256=sha,
+        ),
+        cat,
+    )
+    compact(cat)
+
+    # Bare bth check without --check-premises leaves premise_findings empty and exit 0
+    bare = runner.invoke(app, ["check", "--catalog-dir", str(cat), "--project-root", str(tmp_path)])
+    assert bare.exit_code == 0, bare.output
+    bare_json = json.loads(bare.output)
+    assert bare_json["premise_findings"] == []
+    assert bare_json["premise_warning_count"] == 0
+
+    # --check-premises surfaces findings on sidecar & catalog run with exit 0
+    adv = runner.invoke(
+        app,
+        ["check", "--catalog-dir", str(cat), "--project-root", str(tmp_path), "--check-premises"],
+    )
+    assert adv.exit_code == 0, adv.output
+    adv_json = json.loads(adv.output)
+    assert adv_json["premise_warning_count"] >= 2
+    assert any(f["premise_id"] == "p_agent" for f in adv_json["premise_findings"])
+
+    # --strict-premises fails closed with exit 1
+    strict = runner.invoke(
+        app,
+        ["check", "--catalog-dir", str(cat), "--project-root", str(tmp_path), "--strict-premises"],
+    )
+    assert strict.exit_code == 1
+
+    # Illegal [premises] in [project] .bth.toml fails structurally even without --strict-premises
+    (tmp_path / ".bth.toml").write_text(
+        '[project]\nslug = "p"\nroot = "."\n'
+        '[[premises]]\nid = "bad"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "agent_default"\n',
+        encoding="utf-8",
+    )
+    bad_proj = runner.invoke(
+        app,
+        ["check", "--catalog-dir", str(cat), "--project-root", str(tmp_path), "--check-premises"],
+    )
+    assert bad_proj.exit_code == 1

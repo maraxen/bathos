@@ -2852,6 +2852,337 @@ def validate_holdout_and_observation(
     return effective_rank
 
 
+def _resolve_static_workspace_root(
+    sidecar_path: Path | None,
+    workspace_root: Path | None,
+) -> Path | None:
+    if workspace_root is not None:
+        return Path(workspace_root)
+    if sidecar_path is None:
+        return None
+    start = Path(sidecar_path).resolve().parent
+    for candidate in (start, *start.parents):
+        if (candidate / ".git").exists():
+            return candidate
+        cfg = candidate / ".bth.toml"
+        if cfg.is_file():
+            try:
+                data = tomllib.loads(cfg.read_text(encoding="utf-8"))
+                if "project" in data:
+                    return candidate
+            except Exception:
+                pass
+    return start
+
+
+def _evaluate_static_premises(
+    sidecar: Sidecar,
+    sidecar_path: Path | None = None,
+    *,
+    workspace_root: Path | None = None,
+    catalog_dir: Path | None = None,
+) -> tuple[list[ValidationError], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Core static premise evaluation shared by `validate_premises_block` and `summarize_static_premises`."""
+    from bathos.premises import (
+        OWNER_AUTHORIZED_STATUSES,
+        _find_assumes_cycle_nodes,
+        _resolve_inherited_provenance_from_source,
+    )
+    from bathos.sidecar import unbacked_excluded_levels
+
+    errors: list[ValidationError] = []
+    findings: list[dict[str, Any]] = []
+    evaluated: list[dict[str, Any]] = []
+    ws_root = _resolve_static_workspace_root(sidecar_path, workspace_root)
+
+    for key, _reason in unbacked_excluded_levels(sidecar):
+        findings.append(
+            {
+                "kind": "excluded_levels_without_premise",
+                "field": f"excluded_levels.{key}",
+                "premise_id": key,
+                "message": (
+                    f"excluded_levels.{key}: excluded_levels_without_premise — declare a backing "
+                    "[[premises]] entry so decision provenance and sensitivity_check gating are tracked (#3711)"
+                ),
+            }
+        )
+
+    by_id = {p.id: p for p in sidecar.premises}
+
+    for p in sidecar.premises:
+        for dep_id in p.assumes_premises:
+            if dep_id == p.id:
+                errors.append(
+                    ValidationError(
+                        f"premises.{p.id}.assumes_premises",
+                        f"premise {p.id!r} cannot assume itself",
+                    )
+                )
+            elif dep_id not in by_id:
+                errors.append(
+                    ValidationError(
+                        f"premises.{p.id}.assumes_premises",
+                        f"unknown premise ID {dep_id!r} (not declared in sidecar.premises)",
+                    )
+                )
+
+    for label, out_spec in sidecar.outcomes.items():
+        for pid in getattr(out_spec, "premises", ()) or ():
+            if pid not in by_id:
+                errors.append(
+                    ValidationError(
+                        f"outcomes.{label}.premises",
+                        f"unknown premise ID {pid!r} (not declared in sidecar.premises)",
+                    )
+                )
+
+    for inv_name, inv_spec in sidecar.invariants.items():
+        for pid in getattr(inv_spec, "premises", ()) or ():
+            if pid not in by_id:
+                errors.append(
+                    ValidationError(
+                        f"invariants.{inv_name}.premises",
+                        f"unknown premise ID {pid!r} (not declared in sidecar.premises)",
+                    )
+                )
+
+    if sidecar.sanity is not None:
+        for inv_name, inv_spec in sidecar.sanity.assertions.items():
+            for pid in getattr(inv_spec, "premises", ()) or ():
+                if pid not in by_id:
+                    errors.append(
+                        ValidationError(
+                            f"sanity.assertions.{inv_name}.premises",
+                            f"unknown premise ID {pid!r} (not declared in sidecar.premises)",
+                        )
+                    )
+
+    if not sidecar.premises:
+        return errors, findings, evaluated
+
+    adj = {p.id: {d for d in p.assumes_premises if d in by_id} for p in sidecar.premises}
+    cyclic_ids = _find_assumes_cycle_nodes(adj)
+    if cyclic_ids:
+        errors.append(
+            ValidationError(
+                "premises",
+                f"cycle detected in assumes_premises dependency graph involving: "
+                f"{', '.join(sorted(cyclic_ids))}",
+            )
+        )
+
+    base_auth: dict[str, bool] = {}
+    for p in sidecar.premises:
+        if p.id in cyclic_ids:
+            base_auth[p.id] = False
+        elif p.decided_by == "owner_ruling":
+            base_auth[p.id] = True
+        elif p.decided_by == "inherited":
+            if ws_root is not None or catalog_dir is not None:
+                found, inh_auth, detail = _resolve_inherited_provenance_from_source(
+                    p.source,
+                    catalog_dir=catalog_dir,
+                    workspace_root=ws_root,
+                    sidecar_path=sidecar_path,
+                )
+                if not found:
+                    errors.append(
+                        ValidationError(
+                            f"premises.{p.id}.source",
+                            f"inherited premise {p.id!r} source verification failed: {detail}",
+                        )
+                    )
+                    base_auth[p.id] = False
+                else:
+                    base_auth[p.id] = inh_auth
+            else:
+                base_auth[p.id] = False
+        else:
+            base_auth[p.id] = False
+
+    relies_on_restricted_scope = bool(
+        sidecar.outcomes
+        or sidecar.gate_stage in {"validation", "ablation", "production"}
+        or sidecar.invariants
+        or sidecar.controls is not None
+        or sidecar.reproduction is not None
+        or sidecar.differential is not None
+        or sidecar.claim_discriminates
+        or sidecar.claim_isolates
+    )
+
+    for p in sidecar.premises:
+        # Transitive closure assumes_premises*(p)
+        queue = list(p.assumes_premises)
+        visited: set[str] = set()
+        non_owner_deps: list[str] = []
+        while queue:
+            dep_id = queue.pop(0)
+            if dep_id == p.id or dep_id in visited:
+                continue
+            visited.add(dep_id)
+            dep = by_id.get(dep_id)
+            if dep is None or dep_id in cyclic_ids or not base_auth.get(dep_id, False):
+                non_owner_deps.append(dep_id)
+            if dep is not None:
+                for nxt in dep.assumes_premises:
+                    if nxt not in visited and nxt != p.id:
+                        queue.append(nxt)
+
+        non_owner_sorted = sorted(set(non_owner_deps))
+        if p.id in cyclic_ids:
+            eff_status = "unverified"
+        elif p.decided_by == "owner_ruling":
+            eff_status = "conditional_owner_ruling" if non_owner_sorted else "owner_ruling"
+        elif p.decided_by == "inherited":
+            if base_auth[p.id]:
+                eff_status = (
+                    "conditional_owner_ruling" if non_owner_sorted else "inherited_owner_ruling"
+                )
+            else:
+                eff_status = "inherited_non_owner"
+        else:
+            eff_status = p.decided_by
+
+        evaluated.append(
+            {
+                "id": p.id,
+                "decided_by": p.decided_by,
+                "effective_status": eff_status,
+                "exclusion": p.exclusion,
+                "scope_restriction": p.scope_restriction,
+                "reason": p.reason,
+                "consequence": p.consequence,
+                "quote": p.quote,
+                "date": p.date,
+                "source": p.source,
+                "sensitivity_check": p.sensitivity_check,
+                "assumes_premises": list(p.assumes_premises),
+                "transitive_non_owner_deps": non_owner_sorted,
+            }
+        )
+
+        if relies_on_restricted_scope and eff_status not in OWNER_AUTHORIZED_STATUSES:
+            scope_desc = p.scope_restriction or p.exclusion
+            deps_note = (
+                f"; assumes non-owner premise(s): {', '.join(non_owner_sorted)}"
+                if non_owner_sorted
+                else ""
+            )
+            kind = (
+                "scope_premise_conditional_ruling"
+                if eff_status == "conditional_owner_ruling"
+                else "scope_premise_non_owner"
+            )
+            findings.append(
+                {
+                    "kind": kind,
+                    "field": f"premises.{p.id}",
+                    "premise_id": p.id,
+                    "effective_status": eff_status,
+                    "message": (
+                        f"premises.{p.id}: premise {p.id!r} has effective_status={eff_status!r} "
+                        f"({scope_desc}; consequence: {p.consequence}{deps_note})"
+                    ),
+                }
+            )
+
+        if p.sensitivity_check == "not run" or (
+            p.sensitivity_check is None and eff_status not in OWNER_AUTHORIZED_STATUSES
+        ):
+            sens_label = p.sensitivity_check or "omitted"
+            findings.append(
+                {
+                    "kind": "scope_premise_sensitivity_not_run",
+                    "field": f"premises.{p.id}.sensitivity_check",
+                    "premise_id": p.id,
+                    "effective_status": eff_status,
+                    "message": (
+                        f"premises.{p.id}: sensitivity_check is {sens_label!r} for "
+                        f"effective_status={eff_status!r}; bth claim register, run_union_gate, "
+                        "and confirmatory conclude_campaign will fail closed until a valid "
+                        "sensitivity run completes"
+                    ),
+                }
+            )
+
+    return errors, findings, evaluated
+
+
+def validate_premises_block(
+    sidecar: Sidecar,
+    sidecar_path: Path | None = None,
+    warnings: list[str] | None = None,
+    *,
+    workspace_root: Path | None = None,
+    catalog_dir: Path | None = None,
+) -> list[ValidationError]:
+    """Validate `[premises]`/`[[premises]]` provenance, `assumes_premises`, and `[excluded_levels]` (#3711)."""
+    errors, findings, _evaluated = _evaluate_static_premises(
+        sidecar,
+        sidecar_path=sidecar_path,
+        workspace_root=workspace_root,
+        catalog_dir=catalog_dir,
+    )
+    if warnings is not None:
+        for f in findings:
+            warnings.append(f["message"])
+    if sidecar_path is not None:
+        for err in errors:
+            event(
+                "sidecar.validate_error",
+                path=str(sidecar_path),
+                field=err.field,
+                reason=err.message,
+            )
+    return errors
+
+
+def summarize_static_premises(
+    sidecar: Sidecar,
+    sidecar_path: Path | None = None,
+    *,
+    workspace_root: Path | None = None,
+    catalog_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Build structured `scope_premises` summary for `validate_sidecar_tool`."""
+    from bathos.premises import OWNER_AUTHORIZED_STATUSES
+
+    _errors, findings, evaluated = _evaluate_static_premises(
+        sidecar,
+        sidecar_path=sidecar_path,
+        workspace_root=workspace_root,
+        catalog_dir=catalog_dir,
+    )
+    owner_count = sum(1 for e in evaluated if e["effective_status"] in OWNER_AUTHORIZED_STATUSES)
+    cond_count = sum(1 for e in evaluated if e["effective_status"] == "conditional_owner_ruling")
+    non_owner_count = sum(
+        1
+        for e in evaluated
+        if e["effective_status"] not in OWNER_AUTHORIZED_STATUSES
+        and e["effective_status"] != "conditional_owner_ruling"
+    )
+    unrun_count = sum(
+        1
+        for e in evaluated
+        if e["sensitivity_check"] == "not run"
+        or (
+            e["sensitivity_check"] is None
+            and e["effective_status"] not in OWNER_AUTHORIZED_STATUSES
+        )
+    )
+    return {
+        "premises": evaluated,
+        "total_premises": len(evaluated),
+        "owner_ruling_count": owner_count,
+        "conditional_owner_ruling_count": cond_count,
+        "non_owner_ruling_count": non_owner_count,
+        "unrun_sensitivity_count": unrun_count,
+        "warnings": [f["message"] for f in findings],
+    }
+
+
 def validate_sidecar(
     sidecar: Sidecar,
     sidecar_path: Path | None = None,
@@ -2861,6 +3192,7 @@ def validate_sidecar(
     result: dict[str, Any] | Path | str | None = None,
     catalog_dir: Path | None = None,
     enforce_stat005: bool = False,
+    workspace_root: Path | None = None,
 ) -> ValidationResult:
     """Validate a parsed Sidecar for structural integrity and logical consistency.
 
@@ -3264,6 +3596,17 @@ def validate_sidecar(
 
     # Validate factor/exclusion declarations & n_units_informative convention (debt #2200)
     errors.extend(validate_factor_declarations(sidecar, sidecar_path, warnings=warnings))
+
+    # Validate [premises] / [[premises]] provenance, assumes_premises, and [excluded_levels] (#3711)
+    errors.extend(
+        validate_premises_block(
+            sidecar,
+            sidecar_path=sidecar_path,
+            warnings=warnings,
+            workspace_root=workspace_root,
+            catalog_dir=catalog_dir,
+        )
+    )
 
     # Cross-check claim_discriminates/claim_isolates if a registered claim was supplied (#3719)
     if claim is not None:

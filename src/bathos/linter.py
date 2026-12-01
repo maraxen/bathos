@@ -435,6 +435,9 @@ def lint_project(project_root: Path) -> list[LintIssue]:
     # Landed method-correction sweep (#3099)
     issues.extend(check_correction_sweep(project_root))
 
+    # Scope premises & decision provenance (#3711)
+    issues.extend(check_scope_premises(project_root))
+
     # AC-06 (#2199): wire check_single_cell_gate into lint_project when a project catalog exists
     issues.extend(_lint_single_cell_campaigns(project_root))
 
@@ -2741,6 +2744,148 @@ def check_factor_coverage_lint(project_root: Path) -> list[LintIssue]:
                             ),
                         )
                     )
+    return issues
+
+
+def _resolve_lint_catalog_dir(project_root: Path) -> Path | None:
+    import os
+
+    env_cat = os.environ.get("BTH_CATALOG_DIR")
+    if env_cat:
+        return Path(env_cat)
+    cfg = project_root / ".bth.toml"
+    if cfg.is_file():
+        try:
+            raw = tomllib.loads(cfg.read_text(encoding="utf-8"))
+            proj = raw.get("project")
+            if isinstance(proj, dict) and proj.get("catalog_dir"):
+                return Path(str(proj["catalog_dir"])).expanduser()
+        except Exception:
+            pass
+    local_cat = project_root / ".bth" / "catalog"
+    if local_cat.is_dir():
+        return local_cat
+    return None
+
+
+def check_scope_premises(project_root: Path) -> list[LintIssue]:
+    """Lint sidecars and config files for `[premises]`/`[[premises]]` provenance and gating (#3711)."""
+    from bathos.artifact_archive import parse_stub
+    from bathos.sidecar import SidecarError, parse_sidecar
+    from bathos.stoichiometry import (
+        NON_SIDECAR_ARTIFACT_TABLES,
+        PROJECT_CONFIG_TABLES,
+        SIDECAR_KIND_TABLES,
+        SUBMIT_CONFIG_SIDECAR_TABLES,
+    )
+    from bathos.validate import _evaluate_static_premises
+
+    issues: list[LintIssue] = []
+    cat_dir = _resolve_lint_catalog_dir(project_root)
+
+    seen_paths: set[Path] = set()
+    candidates: list[Path] = list(iter_project_sidecars(project_root))
+    root_cfg = project_root / ".bth.toml"
+    if root_cfg.is_file() and root_cfg not in candidates:
+        candidates.insert(0, root_cfg)
+
+    for toml_path in candidates:
+        resolved = toml_path.resolve()
+        if resolved in seen_paths:
+            continue
+        seen_paths.add(resolved)
+
+        try:
+            data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+
+        top_keys = set(data)
+        has_kind = any(k in data for k in SIDECAR_KIND_TABLES)
+        is_project_cfg = toml_path.name == ".bth.toml" and (
+            "project" in data or (not has_kind and bool(top_keys & PROJECT_CONFIG_TABLES))
+        )
+        is_artifact = bool(top_keys & NON_SIDECAR_ARTIFACT_TABLES) and not has_kind
+        is_archive_stub = (
+            toml_path.name != ".bth.toml" and not data and parse_stub(toml_path) is not None
+        )
+        is_submit_config = (
+            toml_path.name != ".bth.toml"
+            and bool(data)
+            and top_keys <= SUBMIT_CONFIG_SIDECAR_TABLES
+        )
+
+        if is_project_cfg or is_artifact or is_archive_stub or is_submit_config:
+            if "premises" in data:
+                issues.append(
+                    LintIssue(
+                        path=toml_path,
+                        directory=toml_path.parent.name,
+                        issue="scope_premise_invalid",
+                        severity=IssueSeverity.ERROR,
+                        detail=(
+                            f"{toml_path.name} cannot declare [premises]/[[premises]]; "
+                            "declare scope premises only in script sidecars"
+                        ),
+                    )
+                )
+            continue
+
+        if not has_kind:
+            continue
+
+        try:
+            sidecar = parse_sidecar(toml_path)
+        except SidecarError as exc:
+            if "premises" in data:
+                issues.append(
+                    LintIssue(
+                        path=toml_path,
+                        directory=toml_path.parent.name,
+                        issue="scope_premise_invalid",
+                        severity=IssueSeverity.ERROR,
+                        detail=str(exc),
+                    )
+                )
+            continue
+
+        if not sidecar.premises and not sidecar.excluded_levels:
+            # Still check if outcome/invariant references unknown premise IDs
+            has_outcome_inv_refs = any(
+                getattr(s, "premises", ()) for s in sidecar.outcomes.values()
+            ) or any(
+                getattr(i, "premises", ()) for i in sidecar.invariants.values()
+            )
+            if not has_outcome_inv_refs:
+                continue
+
+        errors, findings, _evaluated = _evaluate_static_premises(
+            sidecar,
+            sidecar_path=toml_path,
+            workspace_root=project_root,
+            catalog_dir=cat_dir,
+        )
+        for err in errors:
+            issues.append(
+                LintIssue(
+                    path=toml_path,
+                    directory=toml_path.parent.name,
+                    issue="scope_premise_invalid",
+                    severity=IssueSeverity.ERROR,
+                    detail=f"{err.field}: {err.message}",
+                )
+            )
+        for f in findings:
+            issues.append(
+                LintIssue(
+                    path=toml_path,
+                    directory=toml_path.parent.name,
+                    issue=f["kind"],
+                    severity=IssueSeverity.WARNING,
+                    detail=f["message"],
+                )
+            )
+
     return issues
 
 

@@ -441,6 +441,11 @@ def load_enforcement(
 def load_project_config(path: Path) -> ProjectConfig:
     with open(path, "rb") as f:
         data = tomllib.load(f)
+    if "premises" in data:
+        raise ValueError(
+            f"{path}: [premises]/[[premises]] are forbidden in project .bth.toml; "
+            "declare them in per-script <stem>.bth.toml sidecars"
+        )
     project = data["project"]
     return ProjectConfig(
         slug=project["slug"],

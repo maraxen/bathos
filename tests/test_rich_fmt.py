@@ -211,3 +211,35 @@ def test_render_run_detail_and_table_surface_postmortem_verdict_override(sample_
     clean_out = io.StringIO()
     render_run_detail(sample_run, console=Console(file=clean_out, force_terminal=True, width=200))
     assert "Verdict Override" not in clean_out.getvalue()
+
+
+def test_render_campaign_review_renders_scope_premises_table(sample_campaign):
+    """FR-4: render_campaign_review displays Scope Premises table when present."""
+    review = {
+        "outcome_distribution": {"pass": 4},
+        "scope_premises": {
+            "premises": [
+                {
+                    "id": "p_temp",
+                    "effective_status": "conditional_owner_ruling",
+                    "exclusion": "Excluded T > 400K",
+                    "scope_restriction": "",
+                    "origin_run_id": "run12345678",
+                    "inherited": True,
+                    "conflict": False,
+                    "sensitivity_check": "not run",
+                    "affected_run_ids": ["run12345678", "run87654321"],
+                    "consequence": "Applies to T <= 400K only",
+                }
+            ],
+            "total_premises": 1,
+        },
+    }
+    output = io.StringIO()
+    render_campaign_review(sample_campaign, review, console=Console(file=output, force_terminal=False, width=200))
+    text = output.getvalue()
+    assert "Scope Premises" in text
+    assert "p_temp" in text
+    assert "conditional_owner_ruling" in text
+    assert "inherited:run12345" in text
+    assert "not run" in text

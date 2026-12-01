@@ -187,6 +187,12 @@ def parse_attestation(path: Path, *, content: bytes | None = None) -> Attestatio
     except Exception as e:
         raise ValueError(f"Failed to parse attestation TOML at {path}: {e}") from e
 
+    if "premises" in data:
+        raise ValueError(
+            f"{path}: [premises]/[[premises]] are forbidden in attestation files; "
+            "declare them in per-script <stem>.bth.toml sidecars"
+        )
+
     section = data.get("attestation", {})
     sha256_hex = hashlib.sha256(content).hexdigest()
 

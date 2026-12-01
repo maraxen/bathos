@@ -42,7 +42,8 @@ def test_import_is_standard_library_only_in_a_fresh_interpreter() -> None:
     assert out.stdout.strip() == "[]", out.stdout
 
 
-def test_returned_value_passes_through_and_record_is_written() -> None:
+def test_returned_value_passes_through_and_record_is_written(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BTH_SHIM_DIR", raising=False)  # the absent marker is the shim-inactive case
     with compared_call(side="ours", frameworks=["none"]) as cc:
         out = cc.call(_double, 3)
     assert out == 6

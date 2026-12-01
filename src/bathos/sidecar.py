@@ -14,6 +14,7 @@ import types
 import typing
 from collections.abc import Collection
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -48,6 +49,7 @@ class OutcomeSpec:
     # a real correction (bathos.stats_gates.holm_correction) has been applied upstream to
     # this outcome's underlying test battery, to suppress the static OR-chain heuristic.
     multiple_comparisons_correction: str = ""
+    premises: tuple[str, ...] = ()
 
 
 @dataclass
@@ -56,6 +58,45 @@ class InvariantSpec:
 
     condition: str
     reasoning: str = ""
+    premises: tuple[str, ...] = ()
+
+
+PremiseDecidedBy: frozenset[str] = frozenset(
+    {"owner_ruling", "agent_default", "inherited", "unverified"}
+)
+PREMISE_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "exclusion",
+        "scope_restriction",
+        "reason",
+        "consequence",
+        "decided_by",
+        "quote",
+        "date",
+        "source",
+        "sensitivity_check",
+        "assumes_premises",
+    }
+)
+_PREMISE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:-]*$")
+
+
+@dataclass(frozen=True)
+class PremiseSpec:
+    """One scope premise declared in `[[premises]]` or `[premises.<id>]` (#3711)."""
+
+    id: str
+    exclusion: str = ""
+    scope_restriction: str = ""
+    reason: str = ""
+    consequence: str = ""
+    decided_by: str = "unverified"
+    quote: str = ""
+    date: str = ""
+    source: str = ""
+    sensitivity_check: str | None = None
+    assumes_premises: tuple[str, ...] = ()
 
 
 @dataclass
@@ -493,6 +534,8 @@ class Sidecar:
     sanity: SanityBlock | None = None
     declared_levels: dict[str, list[str]] = field(default_factory=dict)
     excluded_levels: dict[str, str] = field(default_factory=dict)
+    # Scope premises & decision provenance (spec 261130, #3711)
+    premises: tuple[PremiseSpec, ...] = ()
     # observation promotion & holdout attestation (spec 261015 §3.4, S4)
     derived_from_observation: str = ""
     holdout: HoldoutSpec | None = None
@@ -919,11 +962,28 @@ def parse_sidecar(path: Path) -> Sidecar:
         event("sidecar.parse_error", path=str(path), exc_type=type(e).__name__, exc_msg=str(e))
         raise SidecarError(f"Failed to parse {path}: {e}") from e
 
+    if "premises" in data and (
+        "project" in data
+        or "claim" in data
+        or "attestation" in data
+        or (
+            "parity" in data
+            and not any(k in data for k in ("experiment", "benchmark", "validation", "debug"))
+        )
+        or is_parity_or_discrepancy_toml(path)
+        or path.name in {"claim.bth.toml", "parity.bth.toml"}
+        or path.name.endswith((".attestation.bth.toml", ".bth.lock.toml"))
+    ):
+        raise SidecarError(
+            f"{path}: [premises]/[[premises]] are only allowed in script sidecars, "
+            "not in project .bth.toml or non-sidecar artifact files"
+        )
+
     sidecar = None
     if "experiment" in data:
         kind = SidecarKind.EXPERIMENT
         section = data["experiment"]
-        outcomes = _parse_outcomes(data)
+        outcomes = _parse_outcomes(data, path)
 
         # Parse stage_name with validation and coercion. The literal is kept in stage_name_raw
         # so epistemic-class resolution can fail closed on a typo (spec §3.1).
@@ -1056,7 +1116,7 @@ def parse_sidecar(path: Path) -> Sidecar:
     elif "benchmark" in data:
         kind = SidecarKind.BENCHMARK
         section = data["benchmark"]
-        outcomes = _parse_outcomes(data)
+        outcomes = _parse_outcomes(data, path)
         sidecar = Sidecar(
             kind=kind,
             baseline_ref=section.get("baseline_ref", ""),
@@ -1071,7 +1131,7 @@ def parse_sidecar(path: Path) -> Sidecar:
     elif "validation" in data:
         kind = SidecarKind.VALIDATION
         section = data["validation"]
-        outcomes = _parse_outcomes(data)
+        outcomes = _parse_outcomes(data, path)
         sidecar = Sidecar(
             kind=kind,
             property=section.get("property", ""),
@@ -1084,7 +1144,7 @@ def parse_sidecar(path: Path) -> Sidecar:
     elif "debug" in data:
         kind = SidecarKind.DEBUG
         section = data["debug"]
-        outcomes = _parse_outcomes(data)
+        outcomes = _parse_outcomes(data, path)
         sidecar = Sidecar(
             kind=kind,
             symptom=section.get("symptom", ""),
@@ -1288,6 +1348,10 @@ def parse_sidecar(path: Path) -> Sidecar:
     # Parse [hypothesis] block (optional, #3098)
     if "hypothesis" in data:
         sidecar.hypothesis_spec = _parse_hypothesis(data["hypothesis"], path)
+
+    # Parse [[premises]] or [premises.<id>] (optional, all sidecar kinds, #3711)
+    if "premises" in data:
+        sidecar.premises = _parse_premises(data["premises"], path)
 
     sidecar.source_sha256 = hashlib.sha256(sidecar_bytes).hexdigest()
     return sidecar
@@ -2226,7 +2290,315 @@ def _parse_reagents(raw, path: Path) -> dict[str, ReagentSpec]:
     return reagents
 
 
-def _parse_outcomes(data: dict) -> dict[str, OutcomeSpec]:
+def normalize_premise_text(text: str) -> str:
+    """Canonical normalization for comparing premise exclusion/scope_restriction across runs."""
+    return " ".join(text.strip().split()).lower()
+
+
+def parse_premise_source(source: str) -> tuple[str, str, str] | None:
+    """Parse a premise `source` ref (`run:<id>[:<pid>]`, `sidecar:<path>:<pid>`, `doc:<ref>`, `avenue:<id>`).
+
+    Returns ``(kind, target, sub_id)`` or ``None`` if invalid.
+    """
+    s = source.strip()
+    if not s:
+        return None
+    if s.startswith("run:"):
+        rest = s[4:].strip()
+        if not rest:
+            return None
+        if ":" in rest:
+            rid, pid = rest.split(":", 1)
+            rid, pid = rid.strip(), pid.strip()
+            if not rid or not pid:
+                return None
+            return ("run", rid, pid)
+        return ("run", rest, "")
+    if s.startswith("sidecar:"):
+        rest = s[8:].strip()
+        sc_path, sep, pid = rest.rpartition(":")
+        if not sep or not sc_path.strip() or not pid.strip():
+            return None
+        return ("sidecar", sc_path.strip(), pid.strip())
+    if s.startswith("doc:"):
+        ref = s[4:].strip()
+        if not ref:
+            return None
+        return ("doc", ref, "")
+    if s.startswith("avenue:"):
+        aid = s[7:].strip()
+        if not aid:
+            return None
+        return ("avenue", aid, "")
+    return None
+
+
+def premise_backs_excluded_level(premise: PremiseSpec, key: str, _reason: str = "") -> bool:
+    """Return True if *premise* explicitly backs an `[excluded_levels]` entry `(key, reason)`."""
+    norm_key = normalize_premise_text(key)
+    if not norm_key:
+        return False
+    norm_pid = normalize_premise_text(premise.id)
+    if norm_pid == norm_key or norm_pid in {
+        f"excluded_{norm_key}",
+        norm_key.replace(".", "_"),
+        norm_key.replace(".", ":"),
+        f"excluded_{norm_key.replace('.', '_')}",
+    }:
+        return True
+    haystack = normalize_premise_text(
+        f"{premise.exclusion} {premise.scope_restriction} {premise.reason}"
+    )
+    if norm_key in haystack:
+        return True
+    if "." in norm_key:
+        parts = [p.strip() for p in norm_key.split(".") if p.strip()]
+        if len(parts) >= 2 and all(
+            re.search(rf"(?<![a-z0-9_]){re.escape(part)}(?![a-z0-9_])", haystack)
+            for part in parts
+        ):
+            return True
+    else:
+        if re.search(rf"(?<![a-z0-9_]){re.escape(norm_key)}(?![a-z0-9_])", haystack):
+            return True
+    return False
+
+
+def unbacked_excluded_levels(sidecar: Sidecar) -> list[tuple[str, str]]:
+    """Return `[excluded_levels]` `(key, reason)` pairs lacking a backing `[[premises]]` entry."""
+    if not sidecar.excluded_levels:
+        return []
+    unbacked: list[tuple[str, str]] = []
+    for key, reason in sorted(sidecar.excluded_levels.items()):
+        if not any(premise_backs_excluded_level(p, key, reason) for p in sidecar.premises):
+            unbacked.append((key, reason))
+    return unbacked
+
+
+def _parse_premise_id_tuple(
+    raw: object,
+    where: str,
+    path: Path | None,
+    *,
+    forbid_id: str | None = None,
+) -> tuple[str, ...]:
+    """Parse an optional list/tuple of distinct valid premise IDs."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        raise SidecarError(f"{path}: {where} must be a list of premise ID strings")
+    seen: set[str] = set()
+    out: list[str] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, str) or not _PREMISE_ID_RE.fullmatch(item):
+            raise SidecarError(
+                f"{path}: {where}[{idx}] must be a valid premise ID string "
+                f"(matching {_PREMISE_ID_RE.pattern}), got {item!r}"
+            )
+        if forbid_id is not None and item == forbid_id:
+            raise SidecarError(
+                f"{path}: {where} cannot reference itself ({forbid_id!r})"
+            )
+        if item in seen:
+            raise SidecarError(
+                f"{path}: {where} contains duplicate premise ID {item!r}"
+            )
+        seen.add(item)
+        out.append(item)
+    return tuple(out)
+
+
+def _parse_premises(raw: object, path: Path) -> tuple[PremiseSpec, ...]:
+    """Parse `[[premises]]` or `[premises.<id>]` into a tuple of `PremiseSpec`."""
+    entries: list[tuple[str | None, dict[str, Any], str]] = []
+    if isinstance(raw, list):
+        if not raw:
+            raise SidecarError(f"{path}: [[premises]] cannot be empty")
+        for idx, item in enumerate(raw):
+            if not isinstance(item, dict):
+                raise SidecarError(f"{path}: premises[{idx}] must be a table")
+            entries.append((None, item, f"premises[{idx}]"))
+    elif isinstance(raw, dict):
+        if not raw:
+            raise SidecarError(f"{path}: [premises] cannot be empty")
+        for key, val in raw.items():
+            if not isinstance(val, dict):
+                raise SidecarError(
+                    f"{path}: [premises].{key} must be a subtable (found {type(val).__name__}); "
+                    "use [[premises]] or [premises.<id>]"
+                )
+            entries.append((str(key), val, f"premises.{key}"))
+    else:
+        raise SidecarError(
+            f"{path}: premises must be an array of tables ([[premises]]) or keyed subtables "
+            f"([premises.<id>]), got {type(raw).__name__}"
+        )
+
+    parsed: list[PremiseSpec] = []
+    seen_ids: set[str] = set()
+    for keyed_id, entry, where in entries:
+        _reject_unknown_keys(entry, PREMISE_KEYS, path, where)
+
+        if keyed_id is not None:
+            if "id" in entry:
+                raw_inner_id = entry["id"]
+                if not isinstance(raw_inner_id, str) or raw_inner_id != keyed_id:
+                    raise SidecarError(
+                        f"{path}: {where}.id={raw_inner_id!r} conflicts with subtable key {keyed_id!r}"
+                    )
+            pid = keyed_id
+        else:
+            raw_id = entry.get("id")
+            if not isinstance(raw_id, str):
+                raise SidecarError(f"{path}: {where} requires string field 'id'")
+            pid = raw_id
+
+        if not _PREMISE_ID_RE.fullmatch(pid):
+            raise SidecarError(
+                f"{path}: {where}.id {pid!r} must match {_PREMISE_ID_RE.pattern}"
+            )
+        if pid in seen_ids:
+            raise SidecarError(f"{path}: duplicate premise id {pid!r}")
+        seen_ids.add(pid)
+
+        exclusion = ""
+        if "exclusion" in entry:
+            raw_excl = entry["exclusion"]
+            if not isinstance(raw_excl, str) or not raw_excl.strip():
+                raise SidecarError(f"{path}: {where}.exclusion must be a non-whitespace string")
+            exclusion = raw_excl.strip()
+
+        scope_restriction = ""
+        if "scope_restriction" in entry:
+            raw_scope = entry["scope_restriction"]
+            if not isinstance(raw_scope, str) or not raw_scope.strip():
+                raise SidecarError(
+                    f"{path}: {where}.scope_restriction must be a non-whitespace string"
+                )
+            scope_restriction = raw_scope.strip()
+
+        if not exclusion and not scope_restriction:
+            raise SidecarError(
+                f"{path}: {where} ({pid!r}) must set at least one of 'exclusion' or 'scope_restriction'"
+            )
+
+        raw_reason = entry.get("reason")
+        if not isinstance(raw_reason, str) or not raw_reason.strip():
+            raise SidecarError(f"{path}: {where}.reason must be a non-empty string")
+        reason = raw_reason.strip()
+
+        raw_consequence = entry.get("consequence")
+        if not isinstance(raw_consequence, str) or not raw_consequence.strip():
+            raise SidecarError(f"{path}: {where}.consequence must be a non-empty string")
+        consequence = raw_consequence.strip()
+
+        raw_decided_by = entry.get("decided_by")
+        if not isinstance(raw_decided_by, str) or raw_decided_by not in PremiseDecidedBy:
+            raise SidecarError(
+                f"{path}: {where}.decided_by must be one of {sorted(PremiseDecidedBy)}, "
+                f"got {raw_decided_by!r}"
+            )
+        decided_by = raw_decided_by
+
+        has_quote = "quote" in entry and entry["quote"] is not None
+        has_date = "date" in entry and entry["date"] is not None
+        quote = ""
+        parsed_date = ""
+
+        if decided_by == "owner_ruling":
+            if not has_quote or not isinstance(entry["quote"], str) or not entry["quote"].strip():
+                raise SidecarError(
+                    f"{path}: {where}.quote must be a non-empty string when decided_by='owner_ruling'"
+                )
+            quote = entry["quote"].strip()
+            if not has_date:
+                raise SidecarError(
+                    f"{path}: {where}.date is required (YYYY-MM-DD) when decided_by='owner_ruling'"
+                )
+            raw_date = entry["date"]
+            if isinstance(raw_date, datetime):
+                raise SidecarError(
+                    f"{path}: {where}.date must be YYYY-MM-DD date, not datetime"
+                )
+            if isinstance(raw_date, date):
+                parsed_date = raw_date.isoformat()
+            elif isinstance(raw_date, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_date.strip()):
+                try:
+                    date.fromisoformat(raw_date.strip())
+                except ValueError as e:
+                    raise SidecarError(
+                        f"{path}: {where}.date {raw_date!r} is not a valid calendar date: {e}"
+                    ) from e
+                parsed_date = raw_date.strip()
+            else:
+                raise SidecarError(
+                    f"{path}: {where}.date must be an ISO-8601 YYYY-MM-DD date string, got {raw_date!r}"
+                )
+        else:
+            if has_quote:
+                raise SidecarError(
+                    f"{path}: {where}.quote is disallowed when decided_by={decided_by!r}"
+                )
+            if has_date:
+                raise SidecarError(
+                    f"{path}: {where}.date is disallowed when decided_by={decided_by!r}"
+                )
+
+        source = ""
+        if "source" in entry and entry["source"] is not None:
+            raw_source = entry["source"]
+            if not isinstance(raw_source, str):
+                raise SidecarError(f"{path}: {where}.source must be a string")
+            if not raw_source.strip():
+                if decided_by == "inherited" or raw_source != "":
+                    raise SidecarError(f"{path}: {where}.source cannot be empty/whitespace")
+            else:
+                if parse_premise_source(raw_source) is None:
+                    raise SidecarError(
+                        f"{path}: {where}.source {raw_source!r} must match one of "
+                        "run:<id>[:<pid>], sidecar:<path>:<pid>, doc:<ref>, or avenue:<id>"
+                    )
+                source = raw_source.strip()
+        if decided_by == "inherited" and not source:
+            raise SidecarError(
+                f"{path}: {where}.source is required when decided_by='inherited'"
+            )
+
+        sensitivity_check: str | None = None
+        if "sensitivity_check" in entry and entry["sensitivity_check"] is not None:
+            raw_sc = entry["sensitivity_check"]
+            if not isinstance(raw_sc, str) or not raw_sc.strip():
+                raise SidecarError(
+                    f"{path}: {where}.sensitivity_check must be 'not run' or a non-empty run ID"
+                )
+            sensitivity_check = raw_sc.strip()
+
+        assumes_premises = _parse_premise_id_tuple(
+            entry.get("assumes_premises"),
+            f"{where}.assumes_premises",
+            path,
+            forbid_id=pid,
+        )
+
+        parsed.append(
+            PremiseSpec(
+                id=pid,
+                exclusion=exclusion,
+                scope_restriction=scope_restriction,
+                reason=reason,
+                consequence=consequence,
+                decided_by=decided_by,
+                quote=quote,
+                date=parsed_date,
+                source=source,
+                sensitivity_check=sensitivity_check,
+                assumes_premises=assumes_premises,
+            )
+        )
+    return tuple(parsed)
+
+
+def _parse_outcomes(data: dict, path: Path | None = None) -> dict[str, OutcomeSpec]:
     outcomes_data = data.get("outcomes", {})
     return {
         label: OutcomeSpec(
@@ -2237,6 +2609,9 @@ def _parse_outcomes(data: dict) -> dict[str, OutcomeSpec]:
             adversarial_check=spec.get("adversarial_check"),
             source=spec.get("source", ""),
             multiple_comparisons_correction=spec.get("multiple_comparisons_correction", ""),
+            premises=_parse_premise_id_tuple(
+                spec.get("premises"), f"outcomes.{label}.premises", path
+            ),
         )
         for label, spec in outcomes_data.items()
     }
@@ -2253,13 +2628,16 @@ def _parse_assertion_table(
         if not isinstance(spec, dict):
             raise SidecarError(f"{path}: [{section_name}.{name}] must be a table")
         for key in spec:
-            if key not in {"condition", "reasoning"}:
+            if key not in {"condition", "reasoning", "premises"}:
                 logger.warning(f"Unknown key in [{section_name}.{name}]: {key!r}")
         cond = spec.get("condition", "")
         reason = spec.get("reasoning", "")
         parsed[str(name)] = InvariantSpec(
             condition="" if cond is None else str(cond),
             reasoning="" if reason is None else str(reason),
+            premises=_parse_premise_id_tuple(
+                spec.get("premises"), f"{section_name}.{name}.premises", path
+            ),
         )
     return parsed
 

@@ -1389,3 +1389,253 @@ def test_sql_reserved_keywords_quoted_in_projections_and_evaluate_outcome(tmp_pa
     )
     with pytest.raises(SidecarError):
         evaluate_outcome(parse_sidecar(bad_path), {"case": "edge", "temp_std": 1.0})
+
+
+# ── Scope premises (#3711) ────────────────────────────────────────────────────
+
+
+def test_parse_premises_array_and_keyed_tables_across_all_kinds(tmp_path):
+    """D1/FR-1: both [[premises]] and [premises.<id>] parse across all 4 SidecarKinds."""
+    from bathos.sidecar import PremiseDecidedBy, PremiseSpec, SidecarKind, parse_sidecar
+
+    assert PremiseDecidedBy == frozenset({"owner_ruling", "agent_default", "inherited", "unverified"})
+
+    # 1. EXPERIMENT with [[premises]], [outcomes.<label>].premises, [invariants.<name>].premises
+    exp_path = _write_toml(
+        tmp_path,
+        """
+        [experiment]
+        hypothesis = "h"
+        [outcomes.pass]
+        condition = "x > 0"
+        decision = "go"
+        reasoning = "ok"
+        premises = ["owner_cap"]
+        [outcomes.fail]
+        condition = "TRUE"
+        decision = "stop"
+        reasoning = "fallback"
+        is_residual = true
+        [invariants.bounded]
+        condition = "x < 100"
+        reasoning = "physical"
+        premises = ["agent_cap"]
+        [result_schema]
+        x = "float"
+
+        [[premises]]
+        id = "owner_cap"
+        exclusion = "Excluded x <= 0"
+        scope_restriction = "Positive regime only"
+        reason = "Physically meaningless below zero"
+        consequence = "Claim covers x > 0 only"
+        decided_by = "owner_ruling"
+        quote = "Restrict analysis to x > 0."
+        date = "2026-11-30"
+        assumes_premises = ["agent_cap"]
+
+        [[premises]]
+        id = "agent_cap"
+        scope_restriction = "Sampled first 100 steps"
+        reason = "Compute budget"
+        consequence = "Long-horizon drift untested"
+        decided_by = "agent_default"
+        sensitivity_check = "not run"
+        """,
+    )
+    sc_exp = parse_sidecar(exp_path)
+    assert sc_exp.kind == SidecarKind.EXPERIMENT
+    assert len(sc_exp.premises) == 2
+    assert isinstance(sc_exp.premises[0], PremiseSpec)
+    assert sc_exp.premises[0].id == "owner_cap"
+    assert sc_exp.premises[0].assumes_premises == ("agent_cap",)
+    assert sc_exp.outcomes["pass"].premises == ("owner_cap",)
+    assert sc_exp.invariants["bounded"].premises == ("agent_cap",)
+
+    # 2. BENCHMARK, VALIDATION, DEBUG with [premises.<id>] keyed syntax
+    for idx, (fname, header, schema_blk) in enumerate(
+        [
+            (
+                "bench.bth.toml",
+                '[benchmark]\nbaseline_ref = "r1"\nmetric = "ns_per_day"\nregression_threshold = 0.05\n',
+                '[result_schema]\nns_per_day = "float"\n',
+            ),
+            (
+                "val.bth.toml",
+                '[validation]\nproperty = "energy"\nreference = "amber"\ntolerance = "1e-4"\n',
+                '[result_schema]\nerr = "float"\n',
+            ),
+            (
+                "dbg.bth.toml",
+                '[debug]\nsymptom = "nan"\nsuspected_cause = "overflow"\nverification = "clamp"\n',
+                '[verdict_schema]\nreproduced = "bool"\n',
+            ),
+        ]
+    ):
+        p = tmp_path / fname
+        p.write_text(
+            f"{header}"
+            '[outcomes.pass]\ncondition = "1 = 1"\ndecision = "go"\nreasoning = "r"\nis_residual = true\n'
+            f"{schema_blk}"
+            f"[premises.p_{idx}]\n"
+            'scope_restriction = "Single GPU"\n'
+            'reason = "Hardware availability"\n'
+            'consequence = "Multi-GPU scaling untested"\n'
+            'decided_by = "unverified"\n',
+            encoding="utf-8",
+        )
+        sc = parse_sidecar(p)
+        assert len(sc.premises) == 1
+        assert sc.premises[0].id == f"p_{idx}"
+        assert sc.premises[0].decided_by == "unverified"
+
+
+@pytest.mark.parametrize(
+    "premises_toml",
+    [
+        # Empty [[premises]] / [premises]
+        "premises = []\n",
+        "[premises]\n",
+        # Mixed scalar under [premises]
+        '[premises]\nid = "bad"\n',
+        # Non-table entry
+        'premises = ["not_a_table"]\n',
+        # Unknown key
+        '[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "unverified"\nunknown_k = 1\n',
+        # Missing id in [[premises]]
+        '[[premises]]\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "unverified"\n',
+        # Mismatched id inside [premises.<id>]
+        '[premises.a]\nid = "b"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "unverified"\n',
+        # Duplicate id
+        '[[premises]]\nid = "dup"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "unverified"\n'
+        '[[premises]]\nid = "dup"\nexclusion = "e2"\nreason = "r"\nconsequence = "c"\ndecided_by = "unverified"\n',
+        # Invalid id format
+        '[[premises]]\nid = "-bad"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "unverified"\n',
+        # Missing both exclusion and scope_restriction
+        '[[premises]]\nid = "p1"\nreason = "r"\nconsequence = "c"\ndecided_by = "unverified"\n',
+        # Blank exclusion
+        '[[premises]]\nid = "p1"\nexclusion = "   "\nreason = "r"\nconsequence = "c"\ndecided_by = "unverified"\n',
+        # Missing reason / consequence
+        '[[premises]]\nid = "p1"\nexclusion = "e"\nconsequence = "c"\ndecided_by = "unverified"\n',
+        '[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\ndecided_by = "unverified"\n',
+        # Invalid decided_by
+        '[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "guessed"\n',
+        # owner_ruling missing quote or date or invalid calendar date
+        '[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "owner_ruling"\ndate = "2026-11-30"\n',
+        '[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "owner_ruling"\nquote = "q"\n',
+        '[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "owner_ruling"\nquote = "q"\ndate = "2026-02-30"\n',
+        # Anti-laundering: quote or date disallowed on agent_default, unverified, inherited
+        '[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "agent_default"\nquote = "fake"\n',
+        '[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "unverified"\ndate = "2026-11-30"\n',
+        '[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "inherited"\nsource = "run:r1:p1"\nquote = "laundered"\n',
+        # inherited missing source or bad source syntax
+        '[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "inherited"\n',
+        '[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "inherited"\nsource = "bad:ref"\n',
+        # Blank sensitivity_check
+        '[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "agent_default"\nsensitivity_check = "   "\n',
+        # Self-reference / duplicate in assumes_premises
+        '[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "agent_default"\nassumes_premises = ["p1"]\n',
+        '[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "agent_default"\nassumes_premises = ["p2", "p2"]\n',
+    ],
+)
+def test_parse_premises_rejects_invalid_schema_and_provenance(tmp_path, premises_toml):
+    from bathos.sidecar import SidecarError, parse_sidecar
+
+    path = _write_toml(
+        tmp_path,
+        premises_toml
+        + '\n[experiment]\nhypothesis = "h"\n'
+        '[outcomes.pass]\ncondition = "x > 0"\ndecision = "go"\nreasoning = "r"\nis_residual = true\n'
+        '[result_schema]\nx = "float"\n',
+    )
+    with pytest.raises(SidecarError):
+        parse_sidecar(path)
+
+
+def test_premises_rejected_in_project_config_and_non_sidecar_artifacts_allowed_in_dir_sidecar(
+    tmp_path,
+):
+    from bathos.attestation import parse_attestation
+    from bathos.claim import parse_claim
+    from bathos.config import load_project_config
+    from bathos.sidecar import SidecarError, parse_sidecar
+    from bathos.stoichiometry import PROJECT_CONFIG_TABLES
+
+    assert "campaign" in PROJECT_CONFIG_TABLES
+    assert "branch_awareness" in PROJECT_CONFIG_TABLES
+
+    proj_cfg = tmp_path / ".bth.toml"
+    proj_cfg.write_text(
+        '[project]\nslug = "p"\nroot = "."\n'
+        '[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "agent_default"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="forbidden in project .bth.toml"):
+        load_project_config(proj_cfg)
+    with pytest.raises(SidecarError):
+        parse_sidecar(proj_cfg)
+
+    claim_toml = tmp_path / "claim.bth.toml"
+    claim_toml.write_text(
+        '[claim]\nheadline = "H"\nkill_condition = "K"\n'
+        '[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "agent_default"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="forbidden in claim.bth.toml"):
+        parse_claim(claim_toml)
+
+    att_toml = tmp_path / "x.attestation.bth.toml"
+    att_toml.write_text(
+        '[attestation]\nkind = "oracle_match"\nverdict = "PASS"\n'
+        '[[premises]]\nid = "p1"\nexclusion = "e"\nreason = "r"\nconsequence = "c"\ndecided_by = "agent_default"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="forbidden in attestation"):
+        parse_attestation(att_toml)
+
+    # Directory-level scripts/experiments/.bth.toml sidecar without [project] parses cleanly
+    dir_sc = tmp_path / "scripts" / "experiments" / ".bth.toml"
+    dir_sc.parent.mkdir(parents=True, exist_ok=True)
+    dir_sc.write_text(
+        '[experiment]\nhypothesis = "h"\n'
+        '[outcomes.pass]\ncondition = "x > 0"\ndecision = "go"\nreasoning = "r"\nis_residual = true\n'
+        '[result_schema]\nx = "float"\n'
+        '[[premises]]\nid = "dir_p"\nscope_restriction = "Dir scope"\nreason = "r"\nconsequence = "c"\ndecided_by = "agent_default"\n',
+        encoding="utf-8",
+    )
+    parsed_dir = parse_sidecar(dir_sc)
+    assert len(parsed_dir.premises) == 1
+    assert parsed_dir.premises[0].id == "dir_p"
+
+
+def test_excluded_levels_composition_helper(tmp_path):
+    from bathos.sidecar import parse_sidecar, unbacked_excluded_levels
+
+    unbacked_path = _write_toml(
+        tmp_path,
+        """
+        [experiment]
+        hypothesis = "h"
+        [factors.declared_levels]
+        temp = ["300K", "400K"]
+        [factors.excluded_levels]
+        "temp.400K" = "unstable"
+        [outcomes.pass]
+        condition = "x > 0"
+        decision = "go"
+        reasoning = "r"
+        is_residual = true
+        [result_schema]
+        x = "float"
+        """,
+    )
+    assert unbacked_excluded_levels(parse_sidecar(unbacked_path)) == [("temp.400K", "unstable")]
+
+    backed_path = tmp_path / "backed.bth.toml"
+    backed_path.write_text(
+        unbacked_path.read_text()
+        + '\n[[premises]]\nid = "temp.400K"\nexclusion = "Excluded temp 400K"\n'
+        'reason = "unstable"\nconsequence = "restricted to 300K"\ndecided_by = "agent_default"\n',
+        encoding="utf-8",
+    )
+    assert unbacked_excluded_levels(parse_sidecar(backed_path)) == []
