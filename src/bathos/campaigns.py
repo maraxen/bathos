@@ -2689,17 +2689,25 @@ def get_campaign(db, campaign_id: str, catalog_dir: Path | None = None) -> Campa
                 "SELECT id, project_slug, name, mode, question, hypothesis, status, started_at, concluded_at, conclusion, outcome_label, parent_campaign_id, stopping_threshold, negative_check, claim_path, claim_sha256, claim_mode FROM campaigns WHERE id = ?",
                 [full_id],
             ).fetchall()
+        except duckdb.CatalogException:
+            # Fresh catalog DB before any campaign has been created/ingested has no `campaigns` table yet.
+            rows = []
         except duckdb.Error:
             try:
                 rows = db.execute(
                     "SELECT id, project_slug, name, mode, question, hypothesis, status, started_at, concluded_at, conclusion, outcome_label, parent_campaign_id, stopping_threshold, negative_check FROM campaigns WHERE id = ?",
                     [full_id],
                 ).fetchall()
+            except duckdb.CatalogException:
+                rows = []
             except duckdb.Error:
-                rows = db.execute(
-                    "SELECT id, project_slug, name, mode, question, hypothesis, status, started_at, concluded_at, conclusion, outcome_label, parent_campaign_id, stopping_threshold FROM campaigns WHERE id = ?",
-                    [full_id],
-                ).fetchall()
+                try:
+                    rows = db.execute(
+                        "SELECT id, project_slug, name, mode, question, hypothesis, status, started_at, concluded_at, conclusion, outcome_label, parent_campaign_id, stopping_threshold FROM campaigns WHERE id = ?",
+                        [full_id],
+                    ).fetchall()
+                except duckdb.CatalogException:
+                    rows = []
                 if rows:
                     r = rows[0]
                     warm = Campaign(
@@ -2782,11 +2790,17 @@ def list_campaigns(
             params.append(project_slug)
         try:
             rows = db.execute(query, params).fetchall()
+        except duckdb.CatalogException:
+            # Fresh catalog DB before any campaign has been created/ingested has no `campaigns` table yet.
+            rows = []
         except duckdb.Error:
             query = "SELECT id, project_slug, name, mode, question, hypothesis, status, started_at, concluded_at, conclusion, outcome_label, parent_campaign_id, stopping_threshold, negative_check FROM campaigns WHERE 1=1"
             if project_slug:
                 query += " AND project_slug = ?"
-            rows = db.execute(query, params).fetchall()
+            try:
+                rows = db.execute(query, params).fetchall()
+            except duckdb.CatalogException:
+                rows = []
         for r in rows:
             extra = r[14:] if len(r) > 14 else (None, None, None)
             by_id[r[0]] = Campaign(

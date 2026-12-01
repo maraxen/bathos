@@ -563,11 +563,14 @@ def _load_all_project_campaigns(
             owns_db = con is not None
     try:
         if con is not None:
-            return list_campaigns(
-                con,
-                project_slug=project_slug or None,
-                catalog_dir=Path(catalog_dir) if catalog_dir is not None else None,
-            )
+            try:
+                return list_campaigns(
+                    con,
+                    project_slug=project_slug or None,
+                    catalog_dir=Path(catalog_dir) if catalog_dir is not None else None,
+                )
+            except Exception:
+                pass
         if catalog_dir is not None:
             cool = read_cool_campaigns(Path(catalog_dir))
             if project_slug:

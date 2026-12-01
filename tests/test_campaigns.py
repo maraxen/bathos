@@ -1747,3 +1747,32 @@ def test_conclude_campaign_scope_premises_downgrade_bypass_and_exploration(tmp_p
             assert loaded.scope_premises.premises[0].id == "p_unrun"
         finally:
             db.close()
+
+
+def test_list_and_get_campaigns_on_fresh_db_without_campaigns_table(tmp_path: Path):
+    """list_campaigns and get_campaign treat a missing warm `campaigns` table as empty and still union cool JSON."""
+    from bathos.campaigns import Campaign, write_campaign_cool
+
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    db = duckdb.connect(str(cat / "bathos.db"))
+    try:
+        assert list_campaigns(db, project_slug="proj", catalog_dir=cat) == []
+        assert get_campaign(db, "nonexistent", catalog_dir=cat) is None
+
+        cool_camp = Campaign(
+            id="11111111-2222-3333-4444-555555555555",
+            project_slug="proj",
+            name="Cool Only",
+            mode="exploration",
+            status="open",
+        )
+        write_campaign_cool(cool_camp, cat)
+
+        listed = list_campaigns(db, project_slug="proj", catalog_dir=cat)
+        assert [c.id for c in listed] == [cool_camp.id]
+        fetched = get_campaign(db, cool_camp.id, catalog_dir=cat)
+        assert fetched is not None
+        assert fetched.name == "Cool Only"
+    finally:
+        db.close()
