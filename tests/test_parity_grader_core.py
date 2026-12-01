@@ -336,6 +336,30 @@ def test_verify_reproduces_bytes_after_a_later_ledger_append(tmp_path: Path) -> 
     assert verified.result["grade_inputs"]["ledger_high_water_mark"] == recorded_mark
 
 
+def test_verify_stable_when_a_later_declaration_shares_the_pair_identity(tmp_path: Path) -> None:
+    """prior_records_on_pair is bounded by the recorded mark: a later record on the same pair does not change verify."""
+    repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_parity_record(decl_path, parity_store=store)
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-pair"))
+    graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+    assert graded.result["prior_records_on_pair"] == 0
+
+    # Another record with the same implementation repository and comparator (same reference commit).
+    raw = render_declaration_scaffold("sibling-record-v1").replace(
+        'kind = "sealed_dump"\n'
+        'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
+        'kind = "upstream_live"\n'
+        f'identity = {{ repo = "https://github.com/example/upstream", commit = "{"a" * 40}" }}',
+    )
+    sibling = repo / "sibling.parity.bth.toml"
+    sibling.write_text(raw, encoding="utf-8")
+    declare_parity_record(sibling, parity_store=store)
+
+    verified = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+    assert verified.verified is True
+    assert verified.result["prior_records_on_pair"] == 0
+
+
 def test_result_without_recorded_mark_is_refused_for_verify(tmp_path: Path) -> None:
     """A result that predates the recorded mark is refused, not replayed against the whole ledger."""
     _repo, store, cat, decl_path, decl = _workspace(tmp_path)

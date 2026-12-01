@@ -65,6 +65,7 @@ from bathos.parity.grader_core import (
     g20_overlays,
     judgement_ids_upto,
     missing_judgements,
+    prior_records_from_ledger,
     registered_declaration_sha,
     unprobed_assumption_ids,
 )
@@ -1617,7 +1618,14 @@ def _build_result_payload(
     # Derived results_seen (§3.17.1): true iff prior_runs non-empty OR any evidence run exists
     prior_runs = list(declaration.get("parity", {}).get("prior_runs", []))
     results_seen = bool(prior_runs or referenced_run_ids)
-    prior_records_count = _prior_records_count(store, declaration, record_id)
+    # The index or scan still runs: it refuses a corrupt prior declaration on disk (§3.17.1, loud). Its
+    # value is used only when the grade recorded no mark. Otherwise the count is bounded at the mark, so a
+    # later declaration on the same pair does not change a replay (§3.11).
+    store_prior_count = _prior_records_count(store, declaration, record_id)
+    if ledger_mark is not None:
+        prior_records_count = prior_records_from_ledger(grade_context, declaration)
+    else:
+        prior_records_count = store_prior_count
 
     store_meta = {"path": str(store.root), "layer": store_res.source}
     norm_cell_runs = {

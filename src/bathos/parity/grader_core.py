@@ -18,7 +18,13 @@ from types import MappingProxyType
 from typing import Any
 
 from bathos.parity.judgement import judgement_root
-from bathos.parity.ledger import KIND_DECLARATION, ParityLedgerEntry, read_entries
+from bathos.parity.ledger import (
+    KIND_DECLARATION,
+    ParityLedgerEntry,
+    pair_identity_key,
+    pair_key_string,
+    read_entries,
+)
 from bathos.schema import Run
 
 #: Check codes owned by this module (activated in grader.py through ``RING1_PART_A_ACTIVE_G_CODES``).
@@ -131,6 +137,26 @@ def registered_declaration_sha(
             continue
         chosen = entry.declaration_sha256
     return chosen
+
+
+def prior_records_from_ledger(context: GradeContext, declaration: Mapping[str, Any]) -> int:
+    """``prior_records_on_pair`` (§3.17.1) counted from the ledger view bounded at the grade's mark.
+
+    The count is the other records whose declaration entries share this declaration's pair identity.
+    An empty implementation repository means no pair, and counts as zero. Reading only the bounded view
+    keeps ``--verify`` stable when a later declaration lands on the same pair.
+    """
+    key = pair_identity_key(declaration)
+    if not key[0]:
+        return 0
+    pair = pair_key_string(key)
+    return len(
+        {
+            e.record_id
+            for e in context.ledger_entries
+            if e.kind == KIND_DECLARATION and e.pair_key == pair and e.record_id != context.record_id
+        }
+    )
 
 
 def unprobed_assumption_ids(declaration: Mapping[str, Any]) -> list[str]:
