@@ -344,14 +344,19 @@ def delete_entry(store_root: Path | str, entry_id: str) -> None:
     )
 
 
-def verify_chain(store_root: Path | str) -> ChainVerdict:
+def verify_chain(store_root: Path | str, *, up_to: str | None = None) -> ChainVerdict:
     """Walk the ledger in id order and name the first entry that breaks the chain.
 
     Checks, per entry: the file parses, its id is the expected sequence number
     (a gap is a break at the missing id), its ``entry_hash`` matches its content,
     and its ``prev_hash`` equals the predecessor's ``entry_hash``.
+
+    With ``up_to`` the walk stops at that id (inclusive), so an entry appended after a grade's
+    high-water mark cannot break a replay of that grade.
     """
     ids = _listed_ids(store_root)
+    if up_to is not None:
+        ids = [i for i in ids if i <= up_to]
     expected_prev = GENESIS_HASH
     prev_id: str | None = None
     for seq, present in enumerate(ids, start=1):
@@ -620,25 +625,33 @@ def check_index_against_scan(
 
 
 def indexed_prior_count(
-    store_root: Path | str, declaration: Mapping[str, Any], record_id: str
+    store_root: Path | str,
+    declaration: Mapping[str, Any],
+    record_id: str,
+    *,
+    up_to: str | None = None,
 ) -> int | None:
     """Count other records sharing this record's comparator identity, read from the index.
 
     Returns ``None`` when a declaration version on disk has no ledger entry, because the index
     cannot give the scan's answer then. The caller falls back to the scan. It never undercounts
     silently.
+
+    With ``up_to`` (a replay at a recorded mark) the chain check, the entries and the blob checks stop
+    at that entry, and the coverage gap is not consulted: a declaration on disk whose entry lies after
+    the mark is outside the replayed view, not a gap.
     """
     key = pair_identity_key(declaration)
     if not key[0]:
         return 0
-    chain = verify_chain(store_root)
+    chain = verify_chain(store_root, up_to=up_to)
     if not chain.ok:
         raise ParityLedgerError(
             f"parity ledger chain is broken at {chain.first_broken}: {chain.reason}; "
             "refusing to count prior records from it"
         )
-    entries = read_entries(store_root)
-    if ledger_coverage_gap(store_root, entries):
+    entries = read_entries(store_root, up_to=up_to)
+    if up_to is None and ledger_coverage_gap(store_root, entries):
         return None
     # Grading folds the pairs from the ledger entries it has just verified. The persisted
     # ledger_index.json is never read here: it is a cache, checked by check_index_against_scan.

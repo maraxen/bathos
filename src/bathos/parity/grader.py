@@ -56,6 +56,7 @@ from bathos.parity.evidence import (
 from bathos.parity.gate_ladder import load_parity_gate_stages
 from bathos.parity.grader_core import (
     FLAG_JUDGEMENT_MISSING,
+    FLAG_OTHER_VERSION,
     GradeContext,
     RunOrdering,
     build_grade_context,
@@ -506,14 +507,28 @@ def _finite_or_none(val: float | None) -> float | None:
     return float(val)
 
 
-def _prior_records_count(store: ParityStore, declaration: Mapping[str, Any], record_id: str) -> int:
+#: What the registered declaration's "results exist" clock reads (§3.17.1, §3.17.3). Evidence runs (a
+#: manifest or a declared cell run names them) only: pilot runs are not enumerated, because the catalogue
+#: has no keyed query for the runs that name a record. A run row carries ``declaration_blob_sha256``, but
+#: finding pilots by version sha would need a full scan of the runs table (``run_sql``, index backend only,
+#: not the cool tier) and would still miss a pilot whose anchoring failed. That scan is not done here. A
+#: prospective reading is therefore only as strong as the evidence runs enumerated.
+REGISTRATION_BASIS = "evidence_runs_only"
+
+
+def _prior_records_count(
+    store: ParityStore, declaration: Mapping[str, Any], record_id: str, *, up_to: str | None = None
+) -> int:
     """``prior_records_on_pair`` (§3.17.1): read from the store index, or the scan if it cannot answer.
 
     The index answers only when every declaration version on disk has a ledger entry. Otherwise the
     scan decides, so a store declared before WP02 is never silently undercounted.
+
+    ``up_to`` is the mark of a replay: the integrity check then reads the ledger only to that entry, and
+    never falls back to the unbounded scan, so an entry appended after the grade cannot fail the replay.
     """
     try:
-        indexed = indexed_prior_count(store.root, declaration, record_id)
+        indexed = indexed_prior_count(store.root, declaration, record_id, up_to=up_to)
     except PriorDeclarationBlobError as exc:
         raise ParityDeclareError(str(exc)) from exc
     if indexed is not None:
@@ -1048,7 +1063,11 @@ def _evaluate_cell(
         if ordering.flags:
             ordering_flags.update(ordering.flags)
             return True
-        return ordering.cited_sha != version_sha
+        if ordering.cited_sha != version_sha:
+            # Evidence for the version it cites, not this one: dropped here, and named (diagnostic only).
+            ordering_flags.add(FLAG_OTHER_VERSION)
+            return True
+        return False
 
     manifest_run_ids = [str(m["run_id"]) for m in cell_manifests]
     cell_all_run_ids = set(manifest_run_ids) | {str(r) for r in explicit_runs}
@@ -1262,12 +1281,14 @@ def _evaluate_cell(
         base_row["flags"] = flags
 
     # G16 (§3.11.2): a cell that rests on a judgement-bearing block with no judgement record is
-    # inconclusive, reason judgement_missing. A failing cell stays failing, with the flag added.
+    # inconclusive, reason judgement_missing (a passing cell only; see the rule below).
     tolerance_key = plan_cell.get("tolerance_id")
     if ("use", use_id) in missing_judgement_keys or (
         tolerance_key is not None and ("tolerance", str(tolerance_key)) in missing_judgement_keys
     ):
-        if base_row["verdict"] in ("pass", "not_run"):
+        # Rule: only a pass becomes inconclusive. A not_run cell has no evidence to be inconclusive about
+        # (it stays not_run and still carries the flag). A fail stays a fail, and an inconclusive stays so.
+        if base_row["verdict"] == "pass":
             base_row["verdict"] = "inconclusive"
         if FLAG_JUDGEMENT_MISSING not in base_row["flags"]:
             base_row["flags"].append(FLAG_JUDGEMENT_MISSING)
@@ -1314,6 +1335,8 @@ def _build_result_payload(
     context_hooks: Sequence[ContextCellHook] = (),
     ledger_mark: str | None = None,
     judgement_mark: str | None = None,
+    replay: bool = False,
+    recorded_mark_hash: str | None = None,
 ) -> dict[str, Any]:
     record_id = str(declaration["parity"]["record_id"])
     uses_by_id = {str(u["id"]): u for u in declaration.get("use", [])}
@@ -1350,6 +1373,13 @@ def _build_result_payload(
             raise CellEvidenceError(
                 f"Evidence manifest cell_id {m.get('cell_id')!r} is not in declared cell_plan for {record_id!r}"
             )
+    # The results clock (§3.17.1) reads every run the record's manifests and declared cell runs name, before
+    # any evidence_run_ids filter: naming only later runs must not hide an earlier result.
+    results_clock_run_ids: list[str] = []
+    for m in manifests:
+        rid = str(m["run_id"])
+        if rid not in results_clock_run_ids:
+            results_clock_run_ids.append(rid)
     if evidence_run_ids is not None:
         allowed_runs = set(evidence_run_ids)
         manifests = [m for m in manifests if m.get("run_id") in allowed_runs]
@@ -1367,7 +1397,12 @@ def _build_result_payload(
             if rid not in referenced_run_ids:
                 referenced_run_ids.append(rid)
 
-    runs_by_id = _load_runs_by_id(catalog_dir, referenced_run_ids)
+    for rids in declared_cell_runs.values():
+        for rid in rids:
+            if str(rid) not in results_clock_run_ids:
+                results_clock_run_ids.append(str(rid))
+    clock_runs_by_id = _load_runs_by_id(catalog_dir, [*referenced_run_ids, *results_clock_run_ids])
+    runs_by_id = {rid: clock_runs_by_id[rid] for rid in referenced_run_ids if rid in clock_runs_by_id}
     known_run_ids = [rid for rid in referenced_run_ids if rid in runs_by_id]
     validity_by_id: dict[str, ValidityResult] = {}
     if known_run_ids and catalog_dir is not None:
@@ -1406,6 +1441,22 @@ def _build_result_payload(
         ledger_high_water_mark=ledger_mark,
         runs_by_id=runs_by_id,
     )
+    # The mark must name an entry the ledger still holds, and (on a replay) with the hash recorded beside
+    # it. A string compare in read_entries would otherwise accept a truncated ledger or another store.
+    ledger_mark_hash: str | None = None
+    if ledger_mark is not None:
+        held = {e.entry_id: e for e in grade_context.ledger_entries}.get(ledger_mark)
+        if held is None:
+            raise ParityVerifyError(
+                f"grade_inputs.ledger_high_water_mark {ledger_mark!r} is not an entry of the parity ledger "
+                f"in {store.root}; the ledger was truncated or this is another store"
+            )
+        ledger_mark_hash = held.entry_hash
+        if replay and recorded_mark_hash != ledger_mark_hash:
+            raise ParityVerifyError(
+                f"ledger entry {ledger_mark!r} has hash {ledger_mark_hash!r}, but the result recorded "
+                f"{recorded_mark_hash!r}; the ledger entry was replaced"
+            )
     # G20 (spec §3.16): a load-bearing unprobed assumption is carried by every citing cell.
     g20_cell_overlays = g20_overlays(declaration)
     # G03 and G05 apply to confirmatory records only (§3.17.2). An exploratory record amends freely.
@@ -1417,10 +1468,13 @@ def _build_result_payload(
     # the grade does not change what --verify reproduces.
     missing_keys = missing_judgements(declaration, judgement_ids_upto(store.root, judgement_mark))
     # Registered declaration (§3.17.3): the latest version anchored before the first result. Results
-    # start with the earliest run a cell cites (evidence runs; pilot runs are not yet enumerated).
+    # start with the earliest run any manifest or declared cell run of the record names, before the
+    # evidence_run_ids filter. Pilot runs are NOT enumerated (see REGISTRATION_BASIS).
     registered_sha = registered_declaration_sha(
         grade_context,
-        results_start=first_result_start([runs_by_id[rid] for rid in referenced_run_ids if rid in runs_by_id]),
+        results_start=first_result_start(
+            [clock_runs_by_id[rid] for rid in results_clock_run_ids if rid in clock_runs_by_id]
+        ),
         first_has_prior_runs=bool((first_decl or {}).get("parity", {}).get("prior_runs")),
     )
     sealed_dump_cache: dict[str, dict[str, np.ndarray]] = {}
@@ -1502,7 +1556,9 @@ def _build_result_payload(
     )
 
     evidence_runs_summary: list[dict[str, Any]] = []
-    cited_by_counted = _runs_cited_by_counted_cells(evaluated_cells, declaration)
+    # A run that G03 or G05 dropped is not evidence for this version, so it is not counted as cited (k).
+    not_evidence = {rid for rid, o in ordering_by_run.items() if o.flags or o.cited_sha != decl_sha}
+    cited_by_counted = _runs_cited_by_counted_cells(evaluated_cells, declaration) - not_evidence
     for rid in referenced_run_ids:
         run = runs_by_id.get(rid)
         val = validity_by_id.get(rid)
@@ -1621,7 +1677,9 @@ def _build_result_payload(
     # The index or scan still runs: it refuses a corrupt prior declaration on disk (§3.17.1, loud). Its
     # value is used only when the grade recorded no mark. Otherwise the count is bounded at the mark, so a
     # later declaration on the same pair does not change a replay (§3.11).
-    store_prior_count = _prior_records_count(store, declaration, record_id)
+    store_prior_count = _prior_records_count(
+        store, declaration, record_id, up_to=ledger_mark if replay and ledger_mark is not None else None
+    )
     if ledger_mark is not None:
         prior_records_count = prior_records_from_ledger(grade_context, declaration)
     else:
@@ -1648,6 +1706,10 @@ def _build_result_payload(
         ),
         "overlay_hooks": [_hook_identity(h) for h in [*all_hooks, *all_context_hooks]],
     }
+    if ledger_mark is not None:
+        # Written only when the ledger had entries, so a record with none keeps its bytes.
+        grade_inputs["ledger_high_water_hash"] = ledger_mark_hash
+        grade_inputs["registration_basis"] = REGISTRATION_BASIS
 
     payload: dict[str, Any] = {
         "schema_version": "parity_result.v1",
@@ -1916,6 +1978,9 @@ def grade_parity_record(
 
         replay_ledger_mark = _recorded_mark(recorded_inputs, "ledger_high_water_mark", out_p)
         replay_judgement_mark = _recorded_mark(recorded_inputs, "judgement_high_water_mark", out_p)
+        replay_mark_hash: str | None = None
+        if replay_ledger_mark is not None:
+            replay_mark_hash = _recorded_mark(recorded_inputs, "ledger_high_water_hash", out_p)
         replayed = _build_result_payload(
             declaration=declaration,
             decl_path=dpath,
@@ -1936,6 +2001,8 @@ def grade_parity_record(
             context_hooks=context_hooks,
             ledger_mark=replay_ledger_mark,
             judgement_mark=replay_judgement_mark,
+            replay=True,
+            recorded_mark_hash=replay_mark_hash,
         )
         replayed_bytes = serialize_result(replayed)
         if replayed_bytes != existing_bytes:

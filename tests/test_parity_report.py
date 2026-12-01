@@ -42,8 +42,8 @@ from bathos.parity.report import (
 from bathos.parity.schema import ALL_G_CODES, compute_cell_id, render_declaration_scaffold
 from bathos.parity.store import ParityStore
 from bathos.schema import Run
-from tests._parity_compared_calls import both_sides
 from tests._parity_clock import freeze_ledger_clock
+from tests._parity_compared_calls import both_sides
 from tests._parity_judgements import install_declare_seed
 
 
@@ -1753,6 +1753,9 @@ class TestRing1Findings5And6Report:
                     exit_code=0,
                     status="completed",
                     outcome="pass",
+                    # G03/G05: a run is evidence only if it cites the declared version and is confirmatory.
+                    declaration_blob_sha256=_sha_file(decl_path),
+                    epistemic_class="confirmatory",
                 ),
                 cat_dir,
             )
@@ -1932,6 +1935,9 @@ class TestRing1Findings5And6Report:
                     exit_code=0 if status == "completed" else 1,
                     status=status,
                     outcome=outcome,
+                    # G03/G05: a run is evidence only if it cites the declared version and is confirmatory.
+                    declaration_blob_sha256=_sha_file(decl1),
+                    epistemic_class="confirmatory",
                 ),
                 cat1,
             )
@@ -1979,6 +1985,9 @@ class TestRing1Findings5And6Report:
                     exit_code=0,
                     status="completed",
                     outcome="pass",
+                    # G03/G05: a run is evidence only if it cites the declared version and is confirmatory.
+                    declaration_blob_sha256=_sha_file(decl2),
+                    epistemic_class="confirmatory",
                 ),
                 cat2,
             )

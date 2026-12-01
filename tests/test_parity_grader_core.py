@@ -12,7 +12,7 @@ import json
 import subprocess
 import sys
 import tomllib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +28,7 @@ from bathos.parity.grader import grade_parity_record
 from bathos.parity.grader_core import GradeContext
 from bathos.parity.schema import compute_cell_id, render_declaration_scaffold
 from bathos.schema import Run
-from tests._parity_clock import LEDGER_CLOCK, freeze_ledger_clock
+from tests._parity_clock import LEDGER_CLOCK, freeze_ledger_clock, set_ledger_clock
 from tests._parity_compared_calls import both_sides
 from tests._parity_judgements import install_declare_seed, seed_scaffold_judgements
 
@@ -528,3 +528,248 @@ def test_g03_unanchored_run_beside_an_anchored_run_does_not_decide_the_cell(tmp_
     assert cell["verdict"] == "pass"
     assert [rv["run_id"] for rv in cell["run_verdicts"]] == ["run-anchored"]
     assert "ordering_unanchored" in cell["flags"]
+
+
+# --- Fix round after review ------------------------------------------------------------------
+
+
+def _at(hours: int) -> datetime:
+    """A run start or ledger stamp *hours* after the frozen ledger clock."""
+    return LEDGER_CLOCK + timedelta(hours=hours)
+
+
+def test_registration_reads_runs_before_the_evidence_run_filter(tmp_path: Path) -> None:
+    """Naming only the later run must not hide the earlier result: v2 is not registered (§3.17.3)."""
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_parity_record(decl_path, parity_store=store)  # v1 at the frozen clock
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-r1", timestamp=_at(1)))  # cites v1
+
+    set_ledger_clock(_at(2))
+    decl_path.write_text(decl_path.read_text(encoding="utf-8") + "\n# revision 2\n", encoding="utf-8")
+    declare_parity_record(decl_path, parity_store=store)  # v2, after r1
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-r2", timestamp=_at(3)))  # cites v2
+
+    unfiltered = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+    filtered = grade_parity_record(
+        decl_path, parity_store=store, catalog_dir=cat, evidence_run_ids=["run-r2"], track_run=False
+    )
+
+    for grade in (unfiltered, filtered):
+        axes = grade.result["clauses"][0]["axes"]
+        assert axes["registration"]["value"] != "prospective"
+        assert axes["registration"]["has_registered_declaration"] is True
+    assert (
+        filtered.result["clauses"][0]["axes"]["registration"]
+        == unfiltered.result["clauses"][0]["axes"]["registration"]
+    )
+
+
+def test_grade_records_that_registration_reads_evidence_runs_only(tmp_path: Path) -> None:
+    """Pilot runs are not enumerated, so the result says what the registered declaration was read from."""
+    from bathos.parity.ledger import read_entries
+
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_parity_record(decl_path, parity_store=store)
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-basis"))
+
+    grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    inputs = grade.result["grade_inputs"]
+    assert inputs["registration_basis"] == "evidence_runs_only"
+    assert inputs["ledger_high_water_hash"] == read_entries(store)[-1].entry_hash
+
+
+def _graded_then_a_later_entry(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path, str]:
+    """A graded record with a stored result, plus the id of the next ledger entry (not yet written)."""
+    from bathos.parity.ledger import format_entry_id
+
+    repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_parity_record(decl_path, parity_store=store)
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-bound"))
+    graded = grade_parity_record(
+        decl_path, parity_store=store, catalog_dir=cat, as_of="2026-11-30T12:00:00Z", track_run=False
+    )
+    mark = graded.result["grade_inputs"]["ledger_high_water_mark"]
+    return repo, store, cat, decl_path, graded.result_path, format_entry_id(int(mark) + 1)
+
+
+def test_verify_ignores_a_corrupt_entry_appended_after_the_mark(tmp_path: Path) -> None:
+    """The integrity check reads the ledger only to the mark: a bad later entry cannot fail the replay."""
+    from bathos.parity.ledger import _entry_path
+
+    repo, store, cat, decl_path, _out, next_id = _graded_then_a_later_entry(tmp_path)
+    _declare_other_record(repo, store, "other-record-v1")
+    _entry_path(store, next_id).write_bytes(b"not a parquet file")
+
+    verified = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+
+    assert verified.verified is True
+
+
+def test_verify_ignores_a_later_pair_sibling_with_a_bad_blob(tmp_path: Path) -> None:
+    """A later declaration on the same pair whose blob is unreadable does not fail the replay."""
+    repo, store, cat, decl_path, _out, _next_id = _graded_then_a_later_entry(tmp_path)
+    raw = render_declaration_scaffold("sibling-record-v1").replace(
+        'kind = "sealed_dump"\n'
+        'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
+        'kind = "upstream_live"\n'
+        f'identity = {{ repo = "https://github.com/example/upstream", commit = "{"a" * 40}" }}',
+    )
+    sibling = repo / "sibling.parity.bth.toml"
+    sibling.write_text(raw, encoding="utf-8")
+    sibling_sha = declare_parity_record(sibling, parity_store=store).declaration_sha256
+    blob = store / sibling_sha[:2] / sibling_sha  # the content-addressed declaration blob
+    assert blob.is_file()
+    blob.write_text("{ corrupt", encoding="utf-8")
+
+    verified = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+
+    assert verified.verified is True
+
+
+def test_verify_refuses_a_mark_that_is_missing_from_the_ledger(tmp_path: Path) -> None:
+    """A recorded mark the ledger no longer holds is an error naming the mark, not a silent shorter read."""
+    from bathos.parity.ledger import _entry_path
+
+    _repo, store, cat, decl_path, _out, next_id = _graded_then_a_later_entry(tmp_path)
+    mark_id = f"{int(next_id) - 1:0{len(next_id)}d}"
+    _entry_path(store, mark_id).unlink()
+
+    with pytest.raises(ParityVerifyError, match=mark_id):
+        grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+
+
+def test_verify_refuses_a_mark_whose_recorded_hash_differs(tmp_path: Path) -> None:
+    """The mark's entry hash is recorded beside its id and checked on verify."""
+    _repo, store, cat, decl_path, out, _next_id = _graded_then_a_later_entry(tmp_path)
+    stored = json.loads(out.read_text(encoding="utf-8"))
+    stored["grade_inputs"]["ledger_high_water_hash"] = "0" * 64
+    out.write_text(json.dumps(stored), encoding="utf-8")
+
+    with pytest.raises(ParityVerifyError, match="recorded"):
+        grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+
+
+def test_g03_run_citing_another_version_is_flagged_not_silent(tmp_path: Path) -> None:
+    """A run that cites v1 while v2 is graded is left out of v2's pooling, and the cell says why."""
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_parity_record(decl_path, parity_store=store)  # v1
+    v1_sha = _sha_of(decl_path)
+    decl_path.write_text(decl_path.read_text(encoding="utf-8") + "\n# revision 2\n", encoding="utf-8")
+    declare_parity_record(decl_path, parity_store=store)  # v2, graded
+    decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-only-v1", cited_sha=v1_sha))
+    only_v1 = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+    cell = _cell(only_v1.result, decl)
+    assert cell["verdict"] == "not_run"
+    assert "ordering_other_version" in cell["flags"]
+
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-v2"))
+    both = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+    cell = _cell(both.result, decl)
+    assert cell["verdict"] == "pass"  # a diagnostic flag: the verdict is unchanged
+    assert "ordering_other_version" in cell["flags"]
+    assert [rv["run_id"] for rv in cell["run_verdicts"]] == ["run-v2"]
+
+
+def test_dirty_run_dropped_by_g03_does_not_count_toward_dirty_runs(tmp_path: Path) -> None:
+    """dirty runs (k) counts evidence runs only: a dirty run that G03 dropped is not one."""
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_parity_record(decl_path, parity_store=store)
+    clean = _anchored(decl_path, "run-clean")
+    dirty_early = _anchored(decl_path, "run-dirty-early", timestamp=_LONG_AGO)  # dropped by G03
+    dirty_early.git_dirty = True
+    _write_evidence(store, cat, decl, clean)
+    _write_evidence(store, cat, decl, dirty_early)
+
+    grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    assert grade.result["cell_counts"]["dirty_runs"] == 0
+    assert grade.result["dirty_evidence_run_ids"] == []
+    by_id = {e["run_id"]: e for e in grade.result["evidence_runs"]}
+    assert by_id["run-dirty-early"]["cited_by_counted_cell"] is False
+
+
+def test_dirty_run_that_passes_g03_still_counts_toward_dirty_runs(tmp_path: Path) -> None:
+    """Control for the test above: the same dirty run, anchored in time, is counted."""
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_parity_record(decl_path, parity_store=store)
+    dirty = _anchored(decl_path, "run-dirty-ok")
+    dirty.git_dirty = True
+    _write_evidence(store, cat, decl, dirty)
+
+    grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    assert grade.result["cell_counts"]["dirty_runs"] == 1
+
+
+def test_g16_not_run_cell_stays_not_run_and_carries_the_flag(tmp_path: Path) -> None:
+    """Only a pass becomes inconclusive. A cell with no evidence stays not_run (G03 or no run at all)."""
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_without_seeded_judgements(decl_path, parity_store=store)
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-unanchored", cited_sha="f" * 64))
+
+    grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    cell = _cell(grade.result, decl)
+    assert cell["verdict"] == "not_run"
+    assert "judgement_missing" in cell["flags"]
+    assert "ordering_unanchored" in cell["flags"]
+
+
+def test_g16_cell_with_no_run_at_all_stays_not_run_and_carries_the_flag(tmp_path: Path) -> None:
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_without_seeded_judgements(decl_path, parity_store=store)
+
+    grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    cell = _cell(grade.result, decl)
+    assert cell["verdict"] == "not_run"
+    assert "judgement_missing" in cell["flags"]
+
+
+def test_g16_failing_cell_stays_failing_with_the_flag(tmp_path: Path) -> None:
+    """A fail is a measured outcome; a missing judgement does not soften it. The flag is still added."""
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_without_seeded_judgements(decl_path, parity_store=store)
+    run = _anchored(decl_path, "run-fail")
+    write_run(run, cat)
+    write_cell_evidence(
+        store=store,
+        record_id="demo-record-v1",
+        cell_id=_cell_id(decl),
+        run_id=run.id,
+        ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
+        reference_arrays={"scores": np.array([1.0, 9.0], dtype=np.float32)},
+        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+        compared_calls=both_sides(),
+    )
+
+    grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    cell = _cell(grade.result, decl)
+    assert cell["verdict"] == "fail"
+    assert "judgement_missing" in cell["flags"]
+
+
+def test_g16_judgement_bearing_set_includes_waivers_with_a_judgement_id() -> None:
+    """[[waiver]] carries judgement_id (schema.py waiver block, spec §3.10): a missing record is reported."""
+    from bathos.parity.grader_core import judgement_bearing_blocks, missing_judgements
+
+    declaration = {
+        "waiver": [
+            {"cell_selector": {"component_id": "x"}, "judgement_id": "jdg_present"},
+            {"cell_selector": {"component_id": "y"}, "judgement_id": "jdg_absent"},
+            {"cell_selector": {"component_id": "z"}},
+        ]
+    }
+
+    assert judgement_bearing_blocks(declaration) == {
+        ("waiver", "0"): "jdg_present",
+        ("waiver", "1"): "jdg_absent",
+        ("waiver", "2"): None,
+    }
+    assert missing_judgements(declaration, frozenset({"jdg_present"})) == frozenset(
+        {("waiver", "1"), ("waiver", "2")}
+    )

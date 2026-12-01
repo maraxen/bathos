@@ -48,12 +48,16 @@ class GradeContext:
 
 #: Epistemic classes that count as confirmatory evidence (§3.17.2). ``legacy`` is the class the
 #: linter treats as confirmatory for runs recorded before the class existed.
+# NOTE: "legacy" is wider than the spec's wording for G05 ("confirmatory"); it awaits an owner ruling.
 CONFIRMATORY_CLASSES: frozenset[str] = frozenset({"confirmatory", "legacy"})
 
 #: Flags a run carries when it is not evidence. Each names the failed check.
 FLAG_UNANCHORED = "ordering_unanchored"
 FLAG_BEFORE_ANCHOR = "ordering_before_anchor"
 FLAG_NON_CONFIRMATORY = "non_confirmatory_run"
+#: Diagnostic only, never a verdict change: the run cites a declaration version other than the one graded.
+#: It is evidence for that other version, so it is left out of this version's pooling.
+FLAG_OTHER_VERSION = "ordering_other_version"
 
 
 @dataclass(frozen=True)
@@ -97,6 +101,9 @@ def classify_run(run: Run, entries_by_sha: Mapping[str, ParityLedgerEntry]) -> R
     G03: the run cites a declaration version whose ledger entry is visible at the grade's mark, and
     the run started (its row timestamp) at or after that entry was appended. Otherwise it is not
     evidence. No committer time is compared. G05: the run's epistemic class is confirmatory.
+
+    Tie rule: ``<`` flags only a run strictly earlier than the entry, so a run at the entry's exact
+    instant is evidence. :func:`registered_declaration_sha` uses ``>=`` (the opposite tie) on purpose.
     """
     flags: list[str] = []
     cited = run.declaration_blob_sha256 or None
@@ -111,7 +118,14 @@ def classify_run(run: Run, entries_by_sha: Mapping[str, ParityLedgerEntry]) -> R
 
 
 def first_result_start(runs: Sequence[Run]) -> datetime | None:
-    """The earliest start among the runs that a record's cells cite (§3.17.1 clock, evidence runs only)."""
+    """The earliest start among the runs that a record's cells cite (§3.17.1 clock, evidence runs only).
+
+    The caller passes every run the record's manifests and declared cell runs name, before any
+    ``evidence_run_ids`` filter. Pilot runs (§3.17.1: results exist once an evidence OR pilot run has
+    started) are not enumerated: the catalogue has no keyed query for the runs that name a record (a
+    sha-keyed scan would be a full runs-table scan, index backend only), so the clock reads from evidence
+    runs only (the grade records ``registration_basis``).
+    """
     starts = [_aware(r.timestamp) for r in runs]
     return min(starts) if starts else None
 
@@ -126,6 +140,11 @@ def registered_declaration_sha(
 
     ``None`` when the first declaration carries non-empty ``prior_runs`` (results existed at its
     first declaration), or when no version was anchored before the first result.
+
+    Tie rule: a version stamped at exactly ``results_start`` is NOT registered (``>=`` skips it), so a
+    result that begins at the instant of an amendment is not credited to it. G03 (:func:`classify_run`)
+    uses the opposite tie: a run starting at exactly its entry's instant IS evidence (``<`` flags
+    only a strictly earlier run). The two differ on purpose and are conservative in each direction.
     """
     if first_has_prior_runs:
         return None
@@ -192,7 +211,8 @@ FLAG_JUDGEMENT_MISSING = "judgement_missing"
 def judgement_bearing_blocks(declaration: Mapping[str, Any]) -> dict[tuple[str, str], str | None]:
     """The judgement-bearing blocks of a declaration, keyed by ``(kind, id)``.
 
-    Kinds are ``use`` (every ``[[use]]``) and ``tolerance`` (an ``owner_stated`` ``[[tolerance]]``, §3.9).
+    Kinds are ``use`` (every ``[[use]]``), ``tolerance`` (an ``owner_stated`` ``[[tolerance]]``, §3.9) and
+    ``waiver`` (every ``[[waiver]]``, §3.10, keyed by position).
     The value is the block's ``judgement_id``, or ``None`` when it is absent or empty.
     """
     out: dict[tuple[str, str], str | None] = {}
@@ -207,6 +227,17 @@ def judgement_bearing_blocks(declaration: Mapping[str, Any]) -> dict[tuple[str, 
                 continue
             jid = block.get("judgement_id")
             out[(kind, str(block["id"]))] = jid.strip() if isinstance(jid, str) and jid.strip() else None
+    # [[waiver]] carries a required judgement_id (schema.py:1110-1111; spec §3.10). A waiver has no id, so
+    # it is keyed by its position. No cell takes the flag from a waiver: the grader does not yet match a
+    # waiver's ``cell_selector`` to cells (no code defines its semantics), so a waiver with no record is
+    # reported in this set and is not applied to a cell verdict.
+    waivers = declaration.get("waiver", [])
+    if isinstance(waivers, list):
+        for idx, block in enumerate(waivers):
+            if not isinstance(block, Mapping):
+                continue
+            jid = block.get("judgement_id")
+            out[("waiver", str(idx))] = jid.strip() if isinstance(jid, str) and jid.strip() else None
     return out
 
 

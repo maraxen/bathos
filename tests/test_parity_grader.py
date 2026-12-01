@@ -43,8 +43,8 @@ from bathos.parity.schema import (
 from bathos.parity.sealed_dump import ingest_sealed_dump
 from bathos.parity.store import ParityStore, atomic_write_json
 from bathos.schema import Run
-from tests._parity_compared_calls import both_sides
 from tests._parity_clock import LEDGER_CLOCK, freeze_ledger_clock, set_ledger_clock
+from tests._parity_compared_calls import both_sides
 from tests._parity_judgements import install_declare_seed
 
 
@@ -96,9 +96,10 @@ def _sha_file(path: Path) -> str:
 def _after_declare(fixed: datetime) -> datetime:
     """A run timestamp that keeps *fixed*'s offset within its day but lands after this test's declaration.
 
-    G03 orders each run against the ledger entry the test has just written, which carries the current
-    time. A fixed past timestamp would therefore read as "started before its declaration". Relative order
-    between the fixed timestamps is kept.
+    G03 orders each run against the ledger entry the test has just written. This module freezes the
+    ledger clock (``_ledger_clock_frozen``, LEDGER_CLOCK in the past), so any later timestamp is after it;
+    the helper still keeps the relative order between the fixed timestamps and is not redundant for
+    that. Still used by the tests below.
     """
     return datetime.now(UTC) + timedelta(hours=1) + (fixed - datetime(2026, 11, 24, tzinfo=UTC))
 
