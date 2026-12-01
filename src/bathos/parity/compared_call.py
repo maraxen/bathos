@@ -2,9 +2,10 @@
 
 ``compared_call(side=...)`` wraps each call a parity comparison makes. Every call appends a
 compared-call record: the entry callable with the content hash of its defining file, canonical
-input and output digests, a per-entry call count, the process id, the code key (absent until a
-``bathos.code_key`` provider exists, WP56), and a runtime snapshot of the frameworks the
-declaration names.
+input and output digests, a per-entry call count, the process id, the code key, and a runtime
+snapshot of the frameworks the declaration names. The code key is ``deferred`` with a pointer to
+the run's loaded-files record when the exit shim is active (WP56, file-hash provider); the key
+itself is computed after the child exits. Otherwise it is ``absent``.
 
 Standard library only. This module never imports numpy, jax or torch. A framework is read from
 ``sys.modules`` only when it is already loaded, and backends are never initialised to read them.
@@ -15,12 +16,14 @@ through unchanged. A failure while recording becomes a ``failed:<reason>`` value
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import inspect
 import json
 import logging
 import os
 import sys
+import sysconfig
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -37,6 +40,10 @@ RUNTIME_FRAMEWORKS = ("jax", "torch", "numpy")
 DECLARABLE_FRAMEWORKS = frozenset({*RUNTIME_FRAMEWORKS, "other", "none"})
 #: A defining file larger than this is not hashed in-line (recorded as ``failed:file_too_large``).
 MAX_HASHED_FILE_BYTES = 64 * 1024 * 1024
+#: Top-level packages of the entries this process has called (WP56). The exit shim reads it at exit.
+ENTRY_PACKAGES: set[str] = set()
+#: Env var the exit shim sets in the child (``exit_shim.prepare_shim``) and reads in its exit handler.
+_SHIM_DIR_ENV = "BTH_SHIM_DIR"
 
 _RUNTIME_FIELDS: dict[str, tuple[str, ...]] = {
     "jax": ("x64_enabled", "default_matmul_precision", "xla_flags", "platform", "device_kind"),
@@ -270,6 +277,128 @@ def _entry_identity(entry: Any) -> dict[str, Any]:
         return {"qualname": f"failed:{type(exc).__name__}", "file": "failed:identity", "file_sha256": "failed:identity"}
 
 
+#: Bound on the unwrapping loop, so a pathological wrapper chain cannot spin.
+_MAX_UNWRAP_STEPS = 64
+
+
+def resolve_callable(entry: Any) -> Any:
+    """The callable that *entry* really runs: partial ``.func``, bound method ``__func__``, wrapped
+    ``__wrapped__`` (``inspect.unwrap``), repeated. Returns *entry* itself if resolution fails. Never raises.
+    """
+    obj = entry
+    try:
+        # One step at a time, so a wrapper of a partial (functools.wraps(partial_obj)) keeps going.
+        # The step bound stops a self-referential __wrapped__ cycle.
+        for _ in range(_MAX_UNWRAP_STEPS):
+            if isinstance(obj, functools.partial):
+                obj = obj.func
+            elif inspect.ismethod(obj):
+                obj = obj.__func__
+            elif isinstance(partial_method := getattr(obj, "__partialmethod__", None), functools.partialmethod):
+                obj = partial_method.func
+            elif hasattr(obj, "__wrapped__"):
+                obj = obj.__wrapped__
+            else:
+                break
+        return obj
+    except Exception:  # noqa: BLE001 - a raising __wrapped__ or getattr resolves to the furthest object
+        return obj
+
+
+@functools.lru_cache(maxsize=1)
+def _stdlib_dir() -> str | None:
+    """The real path of the standard-library directory, or None when sysconfig cannot say."""
+    try:
+        return os.path.realpath(sysconfig.get_paths()["stdlib"])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _is_stdlib_top(top: str) -> bool:
+    """True when the loaded top-level module *top* is the standard library, judged by where it lives.
+
+    ``builtins`` and built-in or frozen modules (``spec.origin``) are stdlib. A module with a file is
+    stdlib only when that file is under the stdlib directory and not under ``site-packages`` or
+    ``dist-packages``. So a user's ``profile`` or ``test`` package is not mistaken for the stdlib one
+    by name. A loaded module with no file and no built-in origin (a user namespace package) is not
+    stdlib. Never raises; a failure is "not stdlib".
+    """
+    try:
+        if top == "builtins":
+            return True
+        mod = sys.modules.get(top)
+        origin = getattr(getattr(mod, "__spec__", None), "origin", None)
+        if origin in ("built-in", "frozen"):
+            return True
+        file = getattr(mod, "__file__", None)
+        stdlib = _stdlib_dir()
+        if not isinstance(file, str) or not file or stdlib is None:
+            return False
+        path = os.path.realpath(file)
+        if any(part in ("site-packages", "dist-packages") for part in Path(path).parts):
+            return False
+        return path == stdlib or path.startswith(stdlib + os.sep)
+    except Exception:  # noqa: BLE001 - classification failure is "not stdlib"
+        return False
+
+
+def _entry_package(entry: Any) -> str | None:
+    """The top-level package of the callable *entry* runs (``aminx.models.x`` gives ``aminx``), or None.
+
+    The callable is resolved first (:func:`resolve_callable`), so a ``functools.partial`` or a wrapped
+    function is attributed to its real package, not to ``functools``. ``__main__`` stays ``__main__``.
+    Standard-library and builtin callables give None, as does a module that is not loaded in this
+    process, or a missing or non-string module name. Never raises.
+    """
+    try:
+        module = getattr(resolve_callable(entry), "__module__", None)
+        if not isinstance(module, str) or not module:
+            return None
+        top = module.partition(".")[0]
+        if top not in sys.modules or _is_stdlib_top(top):
+            return None
+        return top
+    except Exception:  # noqa: BLE001 - recording never fails the wrapped call
+        return None
+
+
+def _register_entry_package(entry: Any) -> str | None:
+    """Add *entry*'s package to :data:`ENTRY_PACKAGES`. Returns the package or None. Never raises."""
+    try:
+        package = _entry_package(entry)
+        if package is not None:
+            ENTRY_PACKAGES.add(package)
+        return package
+    except Exception:  # noqa: BLE001 - registering never fails the wrapped call
+        return None
+
+
+def _shim_active() -> bool:
+    """True when this process was started with the exit shim's directory (``prepare_shim`` sets it).
+
+    The env var is necessary, not sufficient: ``-I`` or ``-S`` keep it without loading the shim.
+    Then the code key stays a deferred pointer whose record is never stored, and reads as absent.
+    """
+    return bool(os.environ.get(_SHIM_DIR_ENV))
+
+
+def _code_key_pointer(package: str | None) -> dict[str, Any]:
+    """The ``code_key`` value written into a compared-call record. Never raises.
+
+    With the shim active it points at the run's loaded-files record (WP56, ``exit_shim.code_key_for``).
+    The key is computed after the child exits, so the record can only point at it. With the shim
+    inactive the value is the ``absent`` marker it always had.
+    """
+    try:
+        if not _shim_active():
+            return {"status": "absent", "reason": "no_provider"}
+        if package is None:
+            return {"status": "absent", "reason": "no_entry_package"}
+        return {"status": "deferred", "provider": "file_hash", "source": "loaded_files", "package": package}
+    except Exception:  # noqa: BLE001 - recording never fails the wrapped call
+        return {"status": "absent", "reason": "no_provider"}
+
+
 def _hash_file(path: Path) -> str:
     """Streamed sha256 of a defining file, with the size cap checked first."""
     if path.stat().st_size > MAX_HASHED_FILE_BYTES:
@@ -315,9 +444,10 @@ class CompareCallSession:
 
         The return value, or the exception raised by *entry*, passes through unchanged.
         """
-        identity = _entry_identity(entry)
+        identity = _entry_identity(resolve_callable(entry))
         key = str(identity["qualname"])
         self._counts[key] = self._counts.get(key, 0) + 1
+        package = _register_entry_package(entry)
         base: dict[str, Any] = {
             "schema": COMPARED_CALL_SCHEMA,
             "side": self.side,
@@ -325,7 +455,7 @@ class CompareCallSession:
             "input_sha256": _safe(lambda: digest_value({"args": list(args), "kwargs": dict(kwargs)})),
             "call_count": self._counts[key],
             "pid": os.getpid(),
-            "code_key": {"status": "absent", "reason": "no_provider"},
+            "code_key": _code_key_pointer(package),
         }
         try:
             result = entry(*args, **kwargs)
