@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import tomllib
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import jsonschema
@@ -239,6 +240,16 @@ def _recompute_badge(rep: dict) -> dict:
     return out
 
 
+def _sha_file(path: Path) -> str:
+    """The sha256 a run row carries when it is launched with this declaration file (G03, §3.17)."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _after_declare(fixed: datetime) -> datetime:
+    """A run timestamp after this test's declaration that keeps *fixed*'s relative order (G03)."""
+    return datetime.now(UTC) + timedelta(hours=1) + (fixed - datetime(2026, 11, 24, tzinfo=UTC))
+
+
 def _build_graded_fixture(tmp_path: Path, *, run_evidence: bool = True) -> tuple[Path, Path, Path, Path]:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -260,7 +271,7 @@ def _build_graded_fixture(tmp_path: Path, *, run_evidence: bool = True) -> tuple
     if run_evidence:
         cid = _cell_id(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r1", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r1", exit_code=0, status="completed", outcome="pass"),
             cat_dir,
         )
         write_cell_evidence(
@@ -420,7 +431,7 @@ class TestReportGenerationAndNegativeControls:
         d20.write_text(strict_toml.replace("demo-report-v1", "aminx-parity-v1"), encoding="utf-8")
         first_decl_res = declare_parity_record(d20, parity_store=store_dir, repo_root=decl_path.parent)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-ex20", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(d20), epistemic_class="confirmatory", id="r-ex20", exit_code=0, status="completed", outcome="pass"),
             cat_dir,
         )
         write_cell_evidence(
@@ -720,6 +731,8 @@ class TestReportCoreAndDisclosureTiers:
                 git_hash="0" * 40,
                 git_branch="main",
                 git_dirty=False,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory",
                 id="r-fail",
                 exit_code=0,
                 status="completed",
@@ -848,7 +861,7 @@ class TestReportCoreAndDisclosureTiers:
         declare_parity_record(s_decl_path, parity_store=s_store_dir)
         s_cid = _cell_id(s_decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, id="r-sealed", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(s_decl_path), epistemic_class="confirmatory", id="r-sealed", exit_code=0, status="completed", outcome="pass"),
             s_cat_dir,
         )
         write_cell_evidence(
@@ -1011,6 +1024,8 @@ class TestReportCoreAndDisclosureTiers:
                 git_hash="0" * 40,
                 git_branch="main",
                 git_dirty=False,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory",
                 id="r-reexec-manifest",
                 exit_code=0,
                 status="completed",
@@ -1085,8 +1100,10 @@ class TestReportCoreAndDisclosureTiers:
                 git_hash="0" * 40,
                 git_branch="main",
                 git_dirty=False,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory",
                 id="r-fail-e",
-                timestamp=datetime(2026, 11, 25, 9, 0, tzinfo=UTC),
+                timestamp=_after_declare(datetime(2026, 11, 25, 9, 0, tzinfo=UTC)),
                 exit_code=1,
                 status="failed",
                 outcome="fail",
@@ -1101,8 +1118,10 @@ class TestReportCoreAndDisclosureTiers:
                 git_hash="0" * 40,
                 git_branch="main",
                 git_dirty=False,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory",
                 id="r-pass-e",
-                timestamp=datetime(2026, 11, 25, 10, 0, tzinfo=UTC),
+                timestamp=_after_declare(datetime(2026, 11, 25, 10, 0, tzinfo=UTC)),
                 exit_code=0,
                 status="completed",
                 outcome="pass",
@@ -1286,6 +1305,8 @@ class TestReportCoreAndDisclosureTiers:
                 git_hash=head_sha,
                 git_branch="main",
                 git_dirty=True,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory",
                 id="r-dirty-1",
                 exit_code=0,
                 status="completed",

@@ -56,8 +56,13 @@ from bathos.parity.evidence import (
 from bathos.parity.gate_ladder import load_parity_gate_stages
 from bathos.parity.grader_core import (
     GradeContext,
+    RunOrdering,
     build_grade_context,
+    classify_run,
+    declaration_entries_by_sha,
+    first_result_start,
     g20_overlays,
+    registered_declaration_sha,
     unprobed_assumption_ids,
 )
 from bathos.parity.judgement import judgement_root
@@ -978,6 +983,8 @@ def _evaluate_cell(
     context: GradeContext | None = None,
     context_hooks: Sequence[ContextCellHook] = (),
     static_overlays: Sequence[str] = (),
+    version_sha: str | None = None,
+    run_orderings: Mapping[str, RunOrdering] | None = None,
 ) -> dict[str, Any]:
     comp_id = str(plan_cell["component_id"])
     use_id = str(plan_cell["use_id"])
@@ -1024,6 +1031,20 @@ def _evaluate_cell(
     expected_slug_norm = expected_project_slug.strip().lower()
     if not expected_slug_norm:
         raise ValueError("expected_project_slug must be non-empty")
+
+    # G03 and G05 (confirmatory mode): a run that is not evidence for this version is dropped before
+    # pooling. A run that failed a check names it in the cell's flags.
+    ordering_flags: set[str] = set()
+
+    def _excluded_by_ordering(rid: str) -> bool:
+        ordering = run_orderings.get(rid) if run_orderings else None
+        if ordering is None or version_sha is None:
+            return False
+        if ordering.flags:
+            ordering_flags.update(ordering.flags)
+            return True
+        return ordering.cited_sha != version_sha
+
     manifest_run_ids = [str(m["run_id"]) for m in cell_manifests]
     cell_all_run_ids = set(manifest_run_ids) | {str(r) for r in explicit_runs}
     qualifying_superseded = _qualifying_superseded_runs_for_cell(
@@ -1047,6 +1068,8 @@ def _evaluate_cell(
             continue
         if run.project_slug.strip().lower() != expected_slug_norm:
             saw_wrong_project = True
+            continue
+        if _excluded_by_ordering(rid):
             continue
         if run.outcome == "invariant_fail":
             saw_invariant_fail = True
@@ -1075,6 +1098,8 @@ def _evaluate_cell(
         if run.project_slug.strip().lower() != expected_slug_norm:
             saw_wrong_project = True
             continue
+        if _excluded_by_ordering(rid):
+            continue
         if run.outcome == "invariant_fail":
             saw_invariant_fail = True
             continue
@@ -1092,6 +1117,7 @@ def _evaluate_cell(
         extra_flags.append("unknown_evidence_run")
     if saw_wrong_project:
         extra_flags.append("wrong_project_run")
+    extra_flags.extend(sorted(ordering_flags))
 
     base_row: dict[str, Any] = {
         "cell_id": cell_id,
@@ -1356,12 +1382,6 @@ def _build_result_payload(
 
     run_supersession_edges = _load_run_supersession_edges(catalog_dir)
 
-    manifest_decl_sha_by_run: dict[str, str] = {}
-    for m in manifests:
-        rid = str(m.get("run_id", ""))
-        if rid and isinstance(m.get("declaration_blob_sha256"), str) and m["declaration_blob_sha256"]:
-            manifest_decl_sha_by_run[rid] = str(m["declaration_blob_sha256"])
-
     all_hooks = [*_REGISTERED_OVERLAY_HOOKS, *overlay_hooks]
     all_context_hooks = [*_REGISTERED_CONTEXT_HOOKS, *context_hooks]
     grade_context = build_grade_context(
@@ -1372,6 +1392,18 @@ def _build_result_payload(
     )
     # G20 (spec §3.16): a load-bearing unprobed assumption is carried by every citing cell.
     g20_cell_overlays = g20_overlays(declaration)
+    # G03 and G05 apply to confirmatory records only (§3.17.2). An exploratory record amends freely.
+    ordering_by_run: dict[str, RunOrdering] = {}
+    if str(declaration.get("parity", {}).get("mode", "")) == "confirmatory":
+        entries_by_sha = declaration_entries_by_sha(grade_context)
+        ordering_by_run = {rid: classify_run(run, entries_by_sha) for rid, run in runs_by_id.items()}
+    # Registered declaration (§3.17.3): the latest version anchored before the first result. Results
+    # start with the earliest run a cell cites (evidence runs; pilot runs are not yet enumerated).
+    registered_sha = registered_declaration_sha(
+        grade_context,
+        results_start=first_result_start([runs_by_id[rid] for rid in referenced_run_ids if rid in runs_by_id]),
+        first_has_prior_runs=bool((first_decl or {}).get("parity", {}).get("prior_runs")),
+    )
     sealed_dump_cache: dict[str, dict[str, np.ndarray]] = {}
     evaluated_cells: list[dict[str, Any]] = []
     for plan_cell in declaration.get("cell_plan", []):
@@ -1394,6 +1426,8 @@ def _build_result_payload(
                 context=grade_context,
                 context_hooks=all_context_hooks,
                 static_overlays=g20_cell_overlays,
+                version_sha=decl_sha,
+                run_orderings=ordering_by_run,
             )
         )
     evaluated_cells.sort(key=lambda c: str(c["cell_id"]))
@@ -1474,7 +1508,9 @@ def _build_result_payload(
                 "git_dirty": git_fields["git_dirty"],
                 "git_provenance_source": git_fields["git_provenance_source"],
                 "env_blob_sha256": None,
-                "declaration_blob_sha256": manifest_decl_sha_by_run.get(rid, decl_sha),
+                # The run row's sha is the version the run cites (G03). Not the manifest's, and not
+                # the graded sha when the row carries none.
+                "declaration_blob_sha256": run.declaration_blob_sha256 if run is not None else None,
             }
         )
     dirty_evidence_run_ids = sorted(
@@ -1491,9 +1527,9 @@ def _build_result_payload(
         cells=evaluated_cells,
         active_g_codes=RING1_PART_A_ACTIVE_G_CODES,
         gate_stages=gate_stages,
-        baseline_sha=baseline_sha,
+        baseline_sha=registered_sha if registered_sha is not None else baseline_sha,
         graded_sha=decl_sha,
-        has_registered_declaration=False,  # No ledger anchoring in Ring 0 (§3.17.3)
+        has_registered_declaration=registered_sha is not None,
         knobs_uncovered=None,  # G09 WP05e not active in Ring 0
         knobs_non_excluded=None,
         knobs_covered=None,
@@ -1531,6 +1567,8 @@ def _build_result_payload(
                     context=grade_context,
                     context_hooks=all_context_hooks,
                     static_overlays=g20_cell_overlays,
+                    version_sha=baseline_sha,
+                    run_orderings=ordering_by_run,
                 )
             )
         first_cells.sort(key=lambda c: str(c["cell_id"]))

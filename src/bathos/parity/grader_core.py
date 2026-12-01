@@ -10,13 +10,14 @@ Everything here reads; nothing writes the parity store or the ledger.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from bathos.parity.ledger import ParityLedgerEntry, read_entries
+from bathos.parity.ledger import KIND_DECLARATION, ParityLedgerEntry, read_entries
 from bathos.schema import Run
 
 #: Check codes owned by this module (activated in grader.py through ``RING1_PART_A_ACTIVE_G_CODES``).
@@ -36,6 +37,99 @@ class GradeContext:
     ledger_high_water_mark: str | None
     ledger_entries: tuple[ParityLedgerEntry, ...]
     runs_by_id: Mapping[str, Run] = field(default_factory=lambda: MappingProxyType({}))
+
+
+#: Epistemic classes that count as confirmatory evidence (§3.17.2). ``legacy`` is the class the
+#: linter treats as confirmatory for runs recorded before the class existed.
+CONFIRMATORY_CLASSES: frozenset[str] = frozenset({"confirmatory", "legacy"})
+
+#: Flags a run carries when it is not evidence. Each names the failed check.
+FLAG_UNANCHORED = "ordering_unanchored"
+FLAG_BEFORE_ANCHOR = "ordering_before_anchor"
+FLAG_NON_CONFIRMATORY = "non_confirmatory_run"
+
+
+@dataclass(frozen=True)
+class RunOrdering:
+    """G03 and G05 for one run. ``flags`` is empty when the run is evidence.
+
+    ``cited_sha`` is the run row's ``declaration_blob_sha256`` (the version the run cites), or ``None``.
+    """
+
+    run_id: str
+    cited_sha: str | None
+    flags: tuple[str, ...] = ()
+
+    @property
+    def is_evidence(self) -> bool:
+        return not self.flags
+
+
+def _aware(value: datetime | str) -> datetime:
+    """A UTC-aware datetime from a run timestamp (datetime) or a ledger ``appended_at`` (ISO text)."""
+    dt = datetime.fromisoformat(value) if isinstance(value, str) else value
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def declaration_entries_by_sha(context: GradeContext) -> dict[str, ParityLedgerEntry]:
+    """The record's declaration entries visible at the grade's mark, keyed by declaration sha.
+
+    A sha appears once in practice (``declare`` does not append a version it already holds). If a
+    sha were repeated, the first entry is the one that anchors it.
+    """
+    out: dict[str, ParityLedgerEntry] = {}
+    for entry in context.ledger_entries:
+        if entry.kind == KIND_DECLARATION and entry.record_id == context.record_id:
+            out.setdefault(entry.declaration_sha256, entry)
+    return out
+
+
+def classify_run(run: Run, entries_by_sha: Mapping[str, ParityLedgerEntry]) -> RunOrdering:
+    """G03 (ordering on the ledger) and G05 (confirmatory class) for one run, confirmatory mode only.
+
+    G03: the run cites a declaration version whose ledger entry is visible at the grade's mark, and
+    the run started (its row timestamp) at or after that entry was appended. Otherwise it is not
+    evidence. No committer time is compared. G05: the run's epistemic class is confirmatory.
+    """
+    flags: list[str] = []
+    cited = run.declaration_blob_sha256 or None
+    entry = entries_by_sha.get(cited) if cited else None
+    if entry is None:
+        flags.append(FLAG_UNANCHORED)
+    elif _aware(run.timestamp) < _aware(entry.appended_at):
+        flags.append(FLAG_BEFORE_ANCHOR)
+    if run.epistemic_class not in CONFIRMATORY_CLASSES:
+        flags.append(FLAG_NON_CONFIRMATORY)
+    return RunOrdering(run_id=run.id, cited_sha=cited, flags=tuple(flags))
+
+
+def first_result_start(runs: Sequence[Run]) -> datetime | None:
+    """The earliest start among the runs that a record's cells cite (§3.17.1 clock, evidence runs only)."""
+    starts = [_aware(r.timestamp) for r in runs]
+    return min(starts) if starts else None
+
+
+def registered_declaration_sha(
+    context: GradeContext,
+    *,
+    results_start: datetime | None,
+    first_has_prior_runs: bool,
+) -> str | None:
+    """The registered declaration's sha (§3.17.3): the latest version anchored before results exist.
+
+    ``None`` when the first declaration carries non-empty ``prior_runs`` (results existed at its
+    first declaration), or when no version was anchored before the first result.
+    """
+    if first_has_prior_runs:
+        return None
+    chosen: str | None = None
+    for entry in context.ledger_entries:
+        if entry.kind != KIND_DECLARATION or entry.record_id != context.record_id:
+            continue
+        if results_start is not None and _aware(entry.appended_at) >= results_start:
+            continue
+        chosen = entry.declaration_sha256
+    return chosen
 
 
 def unprobed_assumption_ids(declaration: Mapping[str, Any]) -> list[str]:

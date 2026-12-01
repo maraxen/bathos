@@ -1,14 +1,17 @@
-"""Tests for WP05a grader core: context hooks, ordering (G03), code G05, judgement G16, assumptions G20.
+"""Tests for WP05a grader core: context hooks, ordering (G03), confirmatory class (G05), G20 and verify.
 
-Narrow tests only. Fixtures mirror ``tests/test_parity_grader.py`` (a store, a declaration, a ledger
-and one anchored run per cell).
+Narrow tests only. Fixtures mirror ``tests/test_parity_grader.py``: a store, a declaration, a ledger
+and one run per cell. A run is anchored by the sha256 of the declaration file it names, so a run
+that should be evidence is built with :func:`_anchored` after the declaration is declared.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import tomllib
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +28,9 @@ from bathos.parity.schema import compute_cell_id, render_declaration_scaffold
 from bathos.schema import Run
 from tests._parity_compared_calls import both_sides
 
+#: A timestamp before any declaration this test can make (the ledger's entries are stamped "now").
+_LONG_AGO = datetime(2001, 1, 1, tzinfo=UTC)
+
 
 def _cell_id(decl: dict[str, Any], idx: int = 0) -> str:
     c = decl["cell_plan"][idx]
@@ -38,8 +44,12 @@ def _cell_id(decl: dict[str, Any], idx: int = 0) -> str:
     )
 
 
+def _sha_of(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def _workspace(tmp_path: Path) -> tuple[Path, Path, Path, Path, dict[str, Any]]:
-    """Declare-ready workspace: a project slug, a store, a catalog and an upstream_live declaration."""
+    """Declare-ready workspace: a git repo, a project slug, a store, a catalog and an upstream_live declaration."""
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
@@ -63,30 +73,43 @@ def _workspace(tmp_path: Path) -> tuple[Path, Path, Path, Path, dict[str, Any]]:
     return repo, store, cat, decl_path, tomllib.loads(raw)
 
 
-def _write_good_evidence(store: Path, cat: Path, decl: dict[str, Any], run_id: str, *, run: Run | None = None) -> None:
-    """One passing cell-evidence manifest for the declaration's first cell, from a run row."""
-    write_run(
-        run
-        or Run(
-            project_slug="demo",
-            command="bth run ev.py",
-            argv=[],
-            git_hash="0" * 40,
-            git_branch="main",
-            git_dirty=False,
-            id=run_id,
-            exit_code=0,
-            status="completed",
-            outcome="pass",
-            epistemic_class="confirmatory",
-        ),
-        cat,
+def _anchored(
+    decl_path: Path,
+    run_id: str,
+    *,
+    cited_sha: str | None = None,
+    timestamp: datetime | None = None,
+    epistemic_class: str | None = "confirmatory",
+) -> Run:
+    """A passing run row that cites the declaration file's current sha (or *cited_sha*)."""
+    kwargs: dict[str, Any] = {}
+    if timestamp is not None:
+        kwargs["timestamp"] = timestamp
+    return Run(
+        project_slug="demo",
+        command="bth run ev.py",
+        argv=[],
+        git_hash="0" * 40,
+        git_branch="main",
+        git_dirty=False,
+        id=run_id,
+        exit_code=0,
+        status="completed",
+        outcome="pass",
+        epistemic_class=epistemic_class,
+        declaration_blob_sha256=cited_sha if cited_sha is not None else _sha_of(decl_path),
+        **kwargs,
     )
+
+
+def _write_evidence(store: Path, cat: Path, decl: dict[str, Any], run: Run) -> None:
+    """Store the run row and one passing cell-evidence manifest for the declaration's first cell."""
+    write_run(run, cat)
     write_cell_evidence(
         store=store,
         record_id="demo-record-v1",
         cell_id=_cell_id(decl),
-        run_id=run_id,
+        run_id=run.id,
         ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
         reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
         input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
@@ -94,11 +117,31 @@ def _write_good_evidence(store: Path, cat: Path, decl: dict[str, Any], run_id: s
     )
 
 
+def _cell(result: dict[str, Any], decl: dict[str, Any]) -> dict[str, Any]:
+    return next(c for c in result["cells"] if c["cell_id"] == _cell_id(decl))
+
+
+def _append_assumption(decl_path: Path, status: str) -> None:
+    extra = (
+        "\n[[assumption]]\n"
+        'id = "AS-1"\n'
+        'text = "Residues are presented in the same order on both sides"\n'
+        "load_bearing = true\n"
+        f'status = "{status}"\n'
+    )
+    extra += (
+        'probe = "Compare residue identifiers of both sides parsed inputs"\n'
+        if status == "unprobed"
+        else 'evidence = "run:run-probe"\n'
+    )
+    decl_path.write_text(decl_path.read_text(encoding="utf-8") + extra, encoding="utf-8")
+
+
 def test_pre_existing_overlay_hook_with_old_signature_still_runs(tmp_path: Path) -> None:
     """An overlay hook with the two-argument signature runs unchanged next to a context hook."""
     _repo, store, cat, decl_path, decl = _workspace(tmp_path)
     declare_parity_record(decl_path, parity_store=store)
-    _write_good_evidence(store, cat, decl, "run-old-hook")
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-old-hook"))
 
     seen: list[tuple[str, str]] = []
 
@@ -123,8 +166,7 @@ def test_pre_existing_overlay_hook_with_old_signature_still_runs(tmp_path: Path)
     )
 
     assert seen == [(_cell_id(decl), "demo-record-v1")]
-    cell = next(c for c in grade.result["cells"] if c["cell_id"] == _cell_id(decl))
-    assert "stale(old-hook)" in cell["overlays"]
+    assert "stale(old-hook)" in _cell(grade.result, decl)["overlays"]
     assert contexts, "the context hook must run"
     ctx = contexts[0]
     assert ctx.record_id == "demo-record-v1"
@@ -136,30 +178,57 @@ def test_pre_existing_overlay_hook_with_old_signature_still_runs(tmp_path: Path)
     assert read_runs(cat)  # the catalog is still readable after the grade
 
 
+# --- Registration from the ledger (§3.17.3) ---------------------------------------------------
+
+
+def test_registration_is_prospective_when_declared_before_runs_with_empty_prior_runs(tmp_path: Path) -> None:
+    """A declaration anchored before any run, with empty prior_runs, grades prospective and the badge omits it."""
+    from bathos.parity.badge import _axis_tokens_for_clause
+
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_parity_record(decl_path, parity_store=store)
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-prospective"))
+
+    grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    axes = grade.result["clauses"][0]["axes"]
+    assert axes["registration"]["value"] == "prospective"
+    assert axes["registration"]["has_registered_declaration"] is True
+    # The badge shows only retrospective and amended; prospective is not a token (§9.3.4).
+    tokens = _axis_tokens_for_clause(grade.result["clauses"][0], include_knobs_not_computed=False)
+    assert not any(t in ("prospective", "retrospective", "amended") for t in tokens)
+
+
+def test_registration_is_retrospective_when_first_declaration_carries_prior_runs(tmp_path: Path) -> None:
+    """A first declaration with non-empty prior_runs has no registered declaration: RETROSPECTIVE."""
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    raw = decl_path.read_text(encoding="utf-8")
+    assert "prior_runs = []" in raw
+    decl_path.write_text(raw.replace("prior_runs = []", 'prior_runs = ["run-before-declare"]'), encoding="utf-8")
+    decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+    declare_parity_record(decl_path, parity_store=store)
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-after-declare"))
+
+    grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    axes = grade.result["clauses"][0]["axes"]
+    assert axes["registration"]["value"] == "retrospective"
+    assert axes["registration"]["has_registered_declaration"] is False
+
+
 def test_g20_unprobed_load_bearing_assumption_marks_cells_and_counts_on_badge(tmp_path: Path) -> None:
     """NC G20: an unprobed load-bearing assumption gives citing cells rests_on_unprobed and the count."""
     from bathos.parity.badge import _qualifiers
 
     _repo, store, cat, decl_path, decl = _workspace(tmp_path)
-    raw = decl_path.read_text(encoding="utf-8")
-    decl_path.write_text(
-        raw
-        + "\n[[assumption]]\n"
-        + 'id = "AS-1"\n'
-        + 'text = "Residues are presented in the same order on both sides"\n'
-        + "load_bearing = true\n"
-        + 'status = "unprobed"\n'
-        + 'probe = "Compare residue identifiers of both sides parsed inputs"\n',
-        encoding="utf-8",
-    )
+    _append_assumption(decl_path, "unprobed")
     decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
     declare_parity_record(decl_path, parity_store=store)
-    _write_good_evidence(store, cat, decl, "run-g20")
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-g20"))
 
     grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
 
-    cell = next(c for c in grade.result["cells"] if c["cell_id"] == _cell_id(decl))
-    assert "rests_on_unprobed:AS-1" in cell["overlays"]
+    assert "rests_on_unprobed:AS-1" in _cell(grade.result, decl)["overlays"]
     assert grade.result["cell_counts"]["unprobed_assumptions"] == 1
     quals = _qualifiers({"cells": grade.result["cells"], "cell_counts": grade.result["cell_counts"]})
     assert "unprobed assumptions (1)" in quals
@@ -168,25 +237,14 @@ def test_g20_unprobed_load_bearing_assumption_marks_cells_and_counts_on_badge(tm
 def test_g20_probed_assumptions_add_no_overlay_and_no_count(tmp_path: Path) -> None:
     """A probed assumption carries no overlay and leaves the count out of the result."""
     _repo, store, cat, decl_path, decl = _workspace(tmp_path)
-    raw = decl_path.read_text(encoding="utf-8")
-    decl_path.write_text(
-        raw
-        + "\n[[assumption]]\n"
-        + 'id = "AS-1"\n'
-        + 'text = "Residues are presented in the same order on both sides"\n'
-        + "load_bearing = true\n"
-        + 'status = "probed"\n'
-        + 'evidence = "run:run-probe"\n',
-        encoding="utf-8",
-    )
+    _append_assumption(decl_path, "probed")
     decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
     declare_parity_record(decl_path, parity_store=store)
-    _write_good_evidence(store, cat, decl, "run-probed")
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-probed"))
 
     grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
 
-    cell = next(c for c in grade.result["cells"] if c["cell_id"] == _cell_id(decl))
-    assert not any(o.startswith("rests_on_unprobed") for o in cell["overlays"])
+    assert not any(o.startswith("rests_on_unprobed") for o in _cell(grade.result, decl)["overlays"])
     assert "unprobed_assumptions" not in grade.result["cell_counts"]
 
 
@@ -207,7 +265,7 @@ def test_verify_reproduces_bytes_after_a_later_ledger_append(tmp_path: Path) -> 
     """A ledger append past the recorded high-water mark does not change what --verify reproduces."""
     repo, store, cat, decl_path, decl = _workspace(tmp_path)
     declare_parity_record(decl_path, parity_store=store)
-    _write_good_evidence(store, cat, decl, "run-verify")
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-verify"))
 
     graded = grade_parity_record(
         decl_path, parity_store=store, catalog_dir=cat, as_of="2026-11-30T12:00:00Z", track_run=False
@@ -226,7 +284,7 @@ def test_result_without_recorded_mark_is_refused_for_verify(tmp_path: Path) -> N
     """A result that predates the recorded mark is refused, not replayed against the whole ledger."""
     _repo, store, cat, decl_path, decl = _workspace(tmp_path)
     declare_parity_record(decl_path, parity_store=store)
-    _write_good_evidence(store, cat, decl, "run-old")
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-old"))
     graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
 
     stored = json.loads(graded.result_path.read_text(encoding="utf-8"))
@@ -235,3 +293,78 @@ def test_result_without_recorded_mark_is_refused_for_verify(tmp_path: Path) -> N
 
     with pytest.raises(ParityVerifyError, match="predates grade_inputs.ledger_high_water_mark"):
         grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+
+
+# --- G03: ordering on the ledger -------------------------------------------------------------
+
+
+def test_g03_run_citing_no_ledgered_version_is_not_evidence(tmp_path: Path) -> None:
+    """NC G03: a run whose declaration sha matches no ledger entry is not evidence; the cell is not_run."""
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_parity_record(decl_path, parity_store=store)
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-unanchored", cited_sha="f" * 64))
+
+    grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    cell = _cell(grade.result, decl)
+    assert cell["verdict"] == "not_run"
+    assert "ordering_unanchored" in cell["flags"]
+
+
+def test_g03_run_started_before_the_version_it_cites_is_not_evidence(tmp_path: Path) -> None:
+    """NC G03: a run started before the entry of the version it cites is not evidence; the cell is not_run."""
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_parity_record(decl_path, parity_store=store)
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-early", timestamp=_LONG_AGO))
+
+    grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    cell = _cell(grade.result, decl)
+    assert cell["verdict"] == "not_run"
+    assert "ordering_before_anchor" in cell["flags"]
+
+
+def test_g03_later_version_run_is_evidence_for_that_version_not_the_registered_one(tmp_path: Path) -> None:
+    """NC G03: a run citing v2 and started after v2 is evidence for v2, and not for the first declaration."""
+    _repo, store, cat, decl_path, _decl = _workspace(tmp_path)
+    declare_parity_record(decl_path, parity_store=store)  # v1
+    decl_path.write_text(decl_path.read_text(encoding="utf-8") + "\n# revision 2\n", encoding="utf-8")
+    declare_parity_record(decl_path, parity_store=store)  # v2, graded below
+    decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-v2"))  # cites v2, started now
+
+    grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    assert _cell(grade.result, decl)["verdict"] == "pass"
+    # The first declaration (v1) is graded on the runs that cite it: this run is not evidence for it.
+    first = grade.result["dual_display_result"]
+    assert first is not None and first["basis"] == "first_declared"
+    assert first["clauses"][0]["axes"]["result"]["value"] == "NO RESULT"
+
+
+def test_g05_non_confirmatory_run_is_not_evidence(tmp_path: Path) -> None:
+    """NC G05: an evidence run that is not of confirmatory class is not evidence; the cell is not_run."""
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_parity_record(decl_path, parity_store=store)
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-explore", epistemic_class="exploratory"))
+
+    grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    cell = _cell(grade.result, decl)
+    assert cell["verdict"] == "not_run"
+    assert "non_confirmatory_run" in cell["flags"]
+
+
+def test_g03_unanchored_run_beside_an_anchored_run_does_not_decide_the_cell(tmp_path: Path) -> None:
+    """The cell grades from the anchored run; the unanchored run is dropped and flagged."""
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_parity_record(decl_path, parity_store=store)
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-anchored"))
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-stray", cited_sha="e" * 64))
+
+    grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    cell = _cell(grade.result, decl)
+    assert cell["verdict"] == "pass"
+    assert [rv["run_id"] for rv in cell["run_verdicts"]] == ["run-anchored"]
+    assert "ordering_unanchored" in cell["flags"]
