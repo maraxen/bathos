@@ -3931,6 +3931,150 @@ def summarize_static_premises(
     }
 
 
+def validate_direction_block(
+    sidecar: Sidecar,
+    sidecar_path: Path | None = None,
+    warnings: list[str] | None = None,
+    *,
+    catalog_dir: Path | None = None,
+    workspace_root: Path | None = None,
+    gate_ready: bool = False,
+) -> list[ValidationError]:
+    """Validate optional `[direction]` block on a sidecar (#3353)."""
+    direction = getattr(sidecar, "direction", None)
+    if direction is None:
+        return []
+
+    from bathos.direction import (
+        _resolve_project_slug,
+        _resolve_root,
+        check_headroom_before_screen,
+        is_placeholder_owner,
+        is_placeholder_scope_change,
+        is_placeholder_waiver,
+        normalize_metric,
+        verify_headroom_run,
+    )
+    from bathos.errors import DirectionHeadroomGateError
+
+    errors: list[ValidationError] = []
+    ws_root = workspace_root
+    if ws_root is None and sidecar_path is not None:
+        # Walk up to find .bth.toml
+        cur = Path(sidecar_path).resolve().parent
+        for parent in (cur, *cur.parents):
+            if (parent / ".bth.toml").is_file():
+                ws_root = parent
+                break
+    if ws_root is None:
+        ws_root = _resolve_root(None)
+
+    if direction.scope_change and is_placeholder_scope_change(direction.scope_change):
+        errors.append(
+            ValidationError(
+                "direction.scope_change",
+                f"Placeholder scope_change {direction.scope_change!r} is not allowed; "
+                "describe an actual scope delta or omit scope_change",
+            )
+        )
+
+    if (
+        direction.headroom_waiver
+        and is_placeholder_owner(direction.headroom_waiver_owner)
+        and direction.metric_role != "intermediate"
+    ):
+        errors.append(
+            ValidationError(
+                "direction.headroom_waiver_owner",
+                "headroom_waiver requires a non-placeholder human/PI headroom_waiver_owner",
+            )
+        )
+
+    if direction.metric_role == "intermediate":
+        t_metric = (direction.target_metric or "").strip()
+        e_metric = (direction.end_metric or "").strip()
+        if not t_metric:
+            errors.append(
+                ValidationError(
+                    "direction.target_metric",
+                    "metric_role='intermediate' requires a non-empty target_metric",
+                )
+            )
+        if not e_metric:
+            errors.append(
+                ValidationError(
+                    "direction.end_metric",
+                    "metric_role='intermediate' requires a non-empty downstream end_metric",
+                )
+            )
+        elif t_metric and normalize_metric(e_metric) == normalize_metric(t_metric):
+            errors.append(
+                ValidationError(
+                    "direction.end_metric",
+                    f"end_metric ({e_metric!r}) must differ from target_metric ({t_metric!r})",
+                )
+            )
+
+        hr_id = (direction.headroom_run_id or "").strip()
+        if hr_id:
+            if len(hr_id) < 8:
+                errors.append(
+                    ValidationError(
+                        "direction.headroom_run_id",
+                        f"headroom_run_id {hr_id!r} must be at least 8 characters",
+                    )
+                )
+            elif catalog_dir is not None and e_metric:
+                ok, reason, _info = verify_headroom_run(
+                    hr_id,
+                    e_metric,
+                    catalog_dir,
+                    workspace_root=ws_root,
+                )
+                if not ok:
+                    errors.append(ValidationError("direction.headroom_run_id", reason))
+        else:
+            if is_placeholder_waiver(direction.headroom_waiver):
+                errors.append(
+                    ValidationError(
+                        "direction.headroom_waiver",
+                        "metric_role='intermediate' without headroom_run_id requires a non-placeholder headroom_waiver",
+                    )
+                )
+            if is_placeholder_owner(direction.headroom_waiver_owner):
+                errors.append(
+                    ValidationError(
+                        "direction.headroom_waiver_owner",
+                        "metric_role='intermediate' without headroom_run_id requires a non-placeholder human/PI headroom_waiver_owner",
+                    )
+                )
+            if not errors:
+                if warnings is not None:
+                    warnings.append(
+                        f"Intermediate-metric screen on {t_metric!r} (end_metric={e_metric!r}) relies on "
+                        f"waived headroom (owner={direction.headroom_waiver_owner!r}) and still counts toward "
+                        "the N-campaign step-back headroom threshold"
+                    )
+                if gate_ready and catalog_dir is not None:
+                    slug = _resolve_project_slug(ws_root)
+                    try:
+                        check_headroom_before_screen(
+                            project_slug=slug,
+                            target_metric=t_metric,
+                            metric_role=direction.metric_role,
+                            end_metric=e_metric,
+                            headroom_run_id="",
+                            headroom_waiver=direction.headroom_waiver,
+                            headroom_waiver_owner=direction.headroom_waiver_owner,
+                            catalog_dir=catalog_dir,
+                            workspace_root=ws_root,
+                        )
+                    except DirectionHeadroomGateError as exc:
+                        errors.append(ValidationError("direction.headroom_waiver", str(exc)))
+
+    return errors
+
+
 def validate_sidecar(
     sidecar: Sidecar,
     sidecar_path: Path | None = None,
@@ -3943,6 +4087,7 @@ def validate_sidecar(
     workspace_root: Path | None = None,
     gate_ready: bool = False,
     strict_measures: bool = False,
+    direction_gate_ready: bool = False,
 ) -> ValidationResult:
     """Validate a parsed Sidecar for structural integrity and logical consistency.
 
@@ -4066,6 +4211,16 @@ def validate_sidecar(
                 )
             )
             _apply_stoichiometry_and_reagents(sidecar, sidecar_path, errors, warnings)
+            errors.extend(
+                validate_direction_block(
+                    sidecar,
+                    sidecar_path=sidecar_path,
+                    warnings=warnings,
+                    catalog_dir=catalog_dir,
+                    workspace_root=workspace_root,
+                    gate_ready=gate_ready or direction_gate_ready,
+                )
+            )
             return ValidationResult(ok=False, errors=errors, warnings=warnings)
 
     # Source placeholder guard applies to every class: an unfilled template is never a source.
@@ -4149,6 +4304,16 @@ def validate_sidecar(
                 reason="No [outcomes] section found",
             )
         _apply_stoichiometry_and_reagents(sidecar, sidecar_path, errors, warnings)
+        errors.extend(
+            validate_direction_block(
+                sidecar,
+                sidecar_path=sidecar_path,
+                warnings=warnings,
+                catalog_dir=catalog_dir,
+                workspace_root=workspace_root,
+                gate_ready=gate_ready or direction_gate_ready,
+            )
+        )
         return ValidationResult(ok=False, errors=errors, warnings=warnings)
 
     # Each branch must have condition, decision, reasoning
@@ -4437,6 +4602,18 @@ def validate_sidecar(
                 errors.append(ValidationError(f"outcomes.{label}.source", issue_msg))
 
     _apply_stoichiometry_and_reagents(sidecar, sidecar_path, errors, warnings)
+
+    # Validate [direction] headroom / scope declarations (#3353)
+    errors.extend(
+        validate_direction_block(
+            sidecar,
+            sidecar_path=sidecar_path,
+            warnings=warnings,
+            catalog_dir=catalog_dir,
+            workspace_root=workspace_root,
+            gate_ready=gate_ready or direction_gate_ready,
+        )
+    )
 
     if result is not None:
         loaded_result: Any = result

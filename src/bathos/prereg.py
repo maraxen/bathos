@@ -900,6 +900,7 @@ def gate_check(
             and _legacy_is_calibration_or_provenance_annotated(sidecar)
         )
     )
+    has_direction = getattr(sidecar, "direction", None) is not None
     try:
         from bathos.workspace import resolve_workspace
 
@@ -915,6 +916,7 @@ def gate_check(
         enforce_stat005=enforce_stat005,
         workspace_root=ws_root,
         gate_ready=gate_ready,
+        direction_gate_ready=has_direction,
     )
     # Warnings (e.g. migration-window missing sources) are surfaced but never deny the gate.
     for w in validation.warnings:
@@ -923,39 +925,47 @@ def gate_check(
     if not validation.ok:
         from bathos.errors import RESOLUTION_HINTS, BathosErrorCode
 
+        is_direction_gate = any(
+            e.field == "direction.headroom_waiver" and "Headroom gate blocked" in e.message
+            for e in validation.errors
+        )
         tax_label = ""
         res_hint: str | None = None
-        for err in validation.errors:
-            ef = err.field or ""
-            em = err.message or ""
-            if (
-                "calibration_gate" in ef
-                or "calibration_uncertain" in ef
-                or "calibration_probe_run" in ef
-                or "calibration_" in em
-            ):
-                mapped = BathosErrorCode.CALIBRATION_GATE_UNMET
-            elif (
-                "coverage" in ef
-                or "power" in ef
-                or "coverage" in em.lower()
-                or "power" in em.lower()
-            ):
-                mapped = BathosErrorCode.COVERAGE_VALIDATION_UNMET
-            elif (
-                "threshold_convention" in ef
-                or "threshold_convention" in em
-                or ef.startswith("result_schema_meta")
-            ):
-                mapped = BathosErrorCode.MEASURE_PROVENANCE_MISMATCH
-            elif ef.startswith(("estimand", "nulls", "assumptions")):
-                mapped = BathosErrorCode.ESTIMAND_CONTRACT_INVALID
-            else:
-                mapped = None
-            if mapped is not None:
-                tax_label = mapped.value
-                res_hint = RESOLUTION_HINTS[mapped]
-                break
+        if is_direction_gate:
+            tax_label = BathosErrorCode.DIRECTION_HEADROOM_GATE.value
+            res_hint = RESOLUTION_HINTS[BathosErrorCode.DIRECTION_HEADROOM_GATE]
+        else:
+            for err in validation.errors:
+                ef = err.field or ""
+                em = err.message or ""
+                if (
+                    "calibration_gate" in ef
+                    or "calibration_uncertain" in ef
+                    or "calibration_probe_run" in ef
+                    or "calibration_" in em
+                ):
+                    mapped = BathosErrorCode.CALIBRATION_GATE_UNMET
+                elif (
+                    "coverage" in ef
+                    or "power" in ef
+                    or "coverage" in em.lower()
+                    or "power" in em.lower()
+                ):
+                    mapped = BathosErrorCode.COVERAGE_VALIDATION_UNMET
+                elif (
+                    "threshold_convention" in ef
+                    or "threshold_convention" in em
+                    or ef.startswith("result_schema_meta")
+                ):
+                    mapped = BathosErrorCode.MEASURE_PROVENANCE_MISMATCH
+                elif ef.startswith(("estimand", "nulls", "assumptions")):
+                    mapped = BathosErrorCode.ESTIMAND_CONTRACT_INVALID
+                else:
+                    mapped = None
+                if mapped is not None:
+                    tax_label = mapped.value
+                    res_hint = RESOLUTION_HINTS[mapped]
+                    break
 
         payload = _gate_failure_payload(
             error_code=GateErrorCode.SIDECAR_INVALID,
@@ -969,7 +979,7 @@ def gate_check(
         event(
             "prereg.gate_deny",
             script_path=str(script_path),
-            reason="sidecar_invalid",
+            reason="direction_headroom_gate" if is_direction_gate else "sidecar_invalid",
             agent_mode=mode,
         )
         return GateResult(

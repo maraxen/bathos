@@ -108,6 +108,7 @@ def render_advisor_brief(
     campaign_id: str,
     catalog_dir: Path | str | None = None,
     db: Any | None = None,
+    workspace_root: Path | str | None = None,
 ) -> str:
     """Render an 8-section Markdown brief for an advisor or committee review.
 
@@ -121,7 +122,15 @@ def render_advisor_brief(
     7. Escalation Status & Chair Disposition
     8. Project Status Matrix Entry ("End / reconsider")
     """
+    from bathos.direction import build_direction_context_for_campaign
+    from bathos.stepback.rubrics import evaluate_direction_rubric_checks
+
     cat_dir, con, owns_db = resolve_catalog_and_db(catalog_dir, db, read_only=True)
+    ws_root = (
+        Path(workspace_root).expanduser().resolve()
+        if workspace_root is not None and str(workspace_root).strip()
+        else None
+    )
     try:
         camp = get_campaign(con, campaign_id, catalog_dir=cat_dir)
         if camp is None:
@@ -140,11 +149,22 @@ def render_advisor_brief(
         # An unverifiable sidecar is shown in the brief, not hidden by a refusal (see status).
         unverifiable_reason: str | None = None
         try:
-            sidecar = member_sidecar(member_runs, db=con, log_mode=is_log_mode(cat_dir))
+            sidecar = member_sidecar(
+                member_runs, workspace_root=ws_root, db=con, log_mode=is_log_mode(cat_dir)
+            )
         except StepBackInvalidSchemaError as exc:
             sidecar, unverifiable_reason = None, str(exc)
+        direction_ctx = build_direction_context_for_campaign(
+            camp, member_runs, catalog_dir=cat_dir, workspace_root=ws_root, db=con
+        )
+        dir_rubric = evaluate_direction_rubric_checks(direction_ctx)
         triggers_res = evaluate_all_triggers(
-            camp, member_runs, state=state, sidecar=sidecar, snoozed_triggers=snoozed_map
+            camp,
+            member_runs,
+            state=state,
+            sidecar=sidecar,
+            snoozed_triggers=snoozed_map,
+            direction_context=direction_ctx,
         )
         active_triggers = triggers_res.get("active_triggers", [])
         snoozed_triggers = triggers_res.get("snoozed_triggers", [])
@@ -310,6 +330,12 @@ def render_advisor_brief(
             lines.append(f"- **Recent Escalation History ({len(recent_escs)})**:")
             for e in recent_escs:
                 lines.append(f"  - `{e.opened_at}`: Level {e.level} ({e.status}) by {e.opened_by_kind}: {e.trigger_reason}")
+        if dir_rubric["checks"] or dir_rubric["inquiries"]:
+            lines.append("- **Direction & Avenue Diagnostics**:")
+            for chk in dir_rubric["checks"]:
+                lines.append(f"  - [{chk['status'].upper()}] `{chk['id']}`: {chk['message']}")
+            for inq in dir_rubric["inquiries"]:
+                lines.append(f"  - *Advisor Prompt*: {inq}")
         lines.append("")
 
         # Section 7: Project Status Matrix Entry

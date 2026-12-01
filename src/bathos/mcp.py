@@ -1837,6 +1837,357 @@ async def mcp_avenue_validate_tool(
     )
 
 
+@cisternal.tool(
+    registry="bathos-cli", name="direction_check", cli_group="direction", cli_name="check"
+)
+def direction_check_tool(
+    project_root: str = "",
+    catalog_dir: str = "",
+    project_slug: str = "",
+    target_metric: str = "",
+    metric_role: str = "",
+    end_metric: str = "",
+    headroom_run_id: str = "",
+    headroom_waiver: str = "",
+    headroom_waiver_owner: str = "",
+    strict: bool = False,
+) -> dict:
+    """Check headroom-gate-before-screen and project direction health read-only."""
+    from bathos.direction import _resolve_project_slug, _resolve_root, check_headroom_before_screen
+    from bathos.errors import EXCEPTION_TO_CODE, BathosError
+
+    ws_root = _resolve_root(project_root or None)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    slug = project_slug or _resolve_project_slug(ws_root) or _get_project_slug()
+    try:
+        res = check_headroom_before_screen(
+            project_slug=slug,
+            target_metric=target_metric,
+            metric_role=metric_role,
+            end_metric=end_metric,
+            headroom_run_id=headroom_run_id,
+            headroom_waiver=headroom_waiver,
+            headroom_waiver_owner=headroom_waiver_owner,
+            catalog_dir=cat_dir,
+            workspace_root=ws_root,
+            strict=True if strict else None,
+        )
+        return {"ok": True, "project_slug": slug, **res}
+    except BathosError as exc:
+        code = getattr(exc, "code", None) or EXCEPTION_TO_CODE.get(
+            type(exc).__name__, BathosErrorCode.INTERNAL
+        )
+        return {
+            "ok": False,
+            "error": str(exc) or type(exc).__name__,
+            "error_code": code.value if isinstance(code, Enum) else str(code),
+            "resolution_hint": RESOLUTION_HINTS.get(code, "") if isinstance(code, BathosErrorCode) else "",
+        }
+
+
+@cisternal.tool(registry="bathos", name="direction_check")
+@traced_tool
+async def mcp_direction_check_tool(
+    project_root: str = "",
+    catalog_dir: str = "",
+    project_slug: str = "",
+    target_metric: str = "",
+    metric_role: str = "",
+    end_metric: str = "",
+    headroom_run_id: str = "",
+    headroom_waiver: str = "",
+    headroom_waiver_owner: str = "",
+    strict: bool = False,
+) -> dict:
+    """Check headroom-gate-before-screen and project direction health read-only."""
+    return direction_check_tool(
+        project_root=project_root,
+        catalog_dir=catalog_dir,
+        project_slug=project_slug,
+        target_metric=target_metric,
+        metric_role=metric_role,
+        end_metric=end_metric,
+        headroom_run_id=headroom_run_id,
+        headroom_waiver=headroom_waiver,
+        headroom_waiver_owner=headroom_waiver_owner,
+        strict=strict,
+    )
+
+
+@cisternal.tool(
+    registry="bathos-cli", name="direction_unrun_arms", cli_group="direction", cli_name="unrun-arms"
+)
+def direction_unrun_arms_tool(
+    project_root: str = "",
+    catalog_dir: str = "",
+    project_slug: str = "",
+    avenue_id: str = "",
+    campaign_id: str = "",
+) -> dict:
+    """Scan built-but-unrun arms and stale open sibling campaigns read-only."""
+    from bathos.direction import scan_unrun_arms_and_stale_campaigns
+
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    res = scan_unrun_arms_and_stale_campaigns(
+        project_root=project_root or None,
+        catalog_dir=cat_dir,
+        project_slug=project_slug or None,
+        avenue_id=avenue_id or None,
+        campaign_id=campaign_id or None,
+    )
+    return {"ok": True, **res}
+
+
+@cisternal.tool(registry="bathos", name="direction_unrun_arms")
+@traced_tool
+async def mcp_direction_unrun_arms_tool(
+    project_root: str = "",
+    catalog_dir: str = "",
+    project_slug: str = "",
+    avenue_id: str = "",
+    campaign_id: str = "",
+) -> dict:
+    """Scan built-but-unrun arms and stale open sibling campaigns read-only."""
+    return direction_unrun_arms_tool(
+        project_root=project_root,
+        catalog_dir=catalog_dir,
+        project_slug=project_slug,
+        avenue_id=avenue_id,
+        campaign_id=campaign_id,
+    )
+
+
+@cisternal.tool(
+    registry="bathos-cli", name="direction_rollup", cli_group="direction", cli_name="rollup"
+)
+def direction_rollup_tool(
+    avenue_id: str = "",
+    project_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
+    """Roll up campaigns, runs, unrun arms, stale siblings, and circling per avenue read-only."""
+    from bathos.direction import build_avenue_rollup, list_avenue_rollups
+
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    ws_root = project_root or None
+    if avenue_id.strip():
+        rollup = build_avenue_rollup(
+            avenue_id.strip(), project_root=ws_root, catalog_dir=cat_dir
+        )
+        return {"ok": True, "avenue": rollup}
+    rollups = list_avenue_rollups(project_root=ws_root, catalog_dir=cat_dir)
+    return {"ok": True, "avenues": rollups, "count": len(rollups)}
+
+
+@cisternal.tool(registry="bathos", name="direction_rollup")
+@traced_tool
+async def mcp_direction_rollup_tool(
+    avenue_id: str = "",
+    project_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
+    """Roll up campaigns, runs, unrun arms, stale siblings, and circling per avenue read-only."""
+    return direction_rollup_tool(
+        avenue_id=avenue_id,
+        project_root=project_root,
+        catalog_dir=catalog_dir,
+    )
+
+
+@cisternal.tool(
+    registry="bathos-cli", name="direction_bind", cli_group="direction", cli_name="bind"
+)
+def direction_bind_tool(
+    campaign_id: str,
+    avenue_id: str = "",
+    target_metric: str = "",
+    metric_role: str = "",
+    end_metric: str = "",
+    headroom_run_id: str = "",
+    headroom_waiver: str = "",
+    headroom_waiver_owner: str = "",
+    scope_n: str = "",
+    scope_model: str = "",
+    scope_regime: str = "",
+    scope_change: str = "",
+    is_headroom_campaign: bool = False,
+    project_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
+    """Bind or update direction metadata for an existing campaign after headroom/circling checks."""
+    from bathos.campaigns import connect_catalog_db, get_campaign
+    from bathos.direction import (
+        AVENUE_ID_RE,
+        DirectionCampaignRecord,
+        _resolve_project_slug,
+        _resolve_root,
+        check_avenue_circling_before_create,
+        check_headroom_before_screen,
+        load_direction_record,
+        save_direction_record,
+    )
+    from bathos.errors import EXCEPTION_TO_CODE, BathosError
+
+    if not campaign_id.strip():
+        return {
+            "ok": False,
+            "error": "campaign_id parameter is required",
+            "error_code": BathosErrorCode.INVALID_PARAM.value,
+            "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+        }
+
+    ws_root = _resolve_root(project_root or None)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    db = connect_catalog_db(cat_dir, read_only=True)
+    try:
+        camp = get_campaign(db, campaign_id.strip(), catalog_dir=cat_dir)
+        if camp is None:
+            return {
+                "ok": False,
+                "error": f"Campaign '{campaign_id}' not found",
+                "error_code": BathosErrorCode.CAMPAIGN_ERROR.value,
+                "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.CAMPAIGN_ERROR],
+            }
+        existing = load_direction_record(camp.id, cat_dir) or DirectionCampaignRecord(
+            campaign_id=camp.id,
+            project_slug=camp.project_slug or _resolve_project_slug(ws_root),
+            created_at=camp.started_at,
+        )
+        eff_avenue = avenue_id.strip() or existing.avenue_id
+        if eff_avenue and not AVENUE_ID_RE.fullmatch(eff_avenue):
+            return {
+                "ok": False,
+                "error": f"avenue_id {eff_avenue!r} must match {AVENUE_ID_RE.pattern}",
+                "error_code": BathosErrorCode.INVALID_PARAM.value,
+                "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+            }
+        eff_target = target_metric.strip() or existing.target_metric
+        eff_role = metric_role.strip() or existing.metric_role
+        if eff_role not in ("", "intermediate", "end"):
+            return {
+                "ok": False,
+                "error": f"metric_role must be '', 'intermediate', or 'end', got {eff_role!r}",
+                "error_code": BathosErrorCode.INVALID_PARAM.value,
+                "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+            }
+        eff_end = end_metric.strip() or existing.end_metric
+        eff_hr = headroom_run_id.strip() or existing.headroom_run_id
+        eff_waiver = headroom_waiver.strip() or existing.headroom_waiver
+        eff_owner = headroom_waiver_owner.strip() or existing.headroom_waiver_owner
+        eff_scope = dict(existing.scope)
+        if scope_n.strip():
+            eff_scope["n"] = int(scope_n.strip()) if scope_n.strip().isdigit() else scope_n.strip()
+        if scope_model.strip():
+            eff_scope["model"] = scope_model.strip()
+        if scope_regime.strip():
+            eff_scope["regime"] = scope_regime.strip()
+        eff_change = scope_change.strip() or existing.scope_change
+
+        try:
+            hr_res = check_headroom_before_screen(
+                project_slug=existing.project_slug or camp.project_slug or "",
+                target_metric=eff_target,
+                metric_role=eff_role,
+                end_metric=eff_end,
+                headroom_run_id=eff_hr,
+                headroom_waiver=eff_waiver,
+                headroom_waiver_owner=eff_owner,
+                catalog_dir=cat_dir,
+                workspace_root=ws_root,
+                db=db,
+                exclude_campaign_id=camp.id,
+            )
+            check_avenue_circling_before_create(
+                avenue_id=eff_avenue,
+                mode=camp.mode,
+                target_metric=eff_target,
+                scope_n=eff_scope.get("n"),
+                scope_model=str(eff_scope.get("model", "") or ""),
+                scope_regime=str(eff_scope.get("regime", "") or ""),
+                scope_change=eff_change,
+                project_root=ws_root,
+                catalog_dir=cat_dir,
+                db=db,
+            )
+        except BathosError as exc:
+            code = getattr(exc, "code", None) or EXCEPTION_TO_CODE.get(
+                type(exc).__name__, BathosErrorCode.INTERNAL
+            )
+            return {
+                "ok": False,
+                "error": str(exc) or type(exc).__name__,
+                "error_code": code.value if isinstance(code, Enum) else str(code),
+                "resolution_hint": RESOLUTION_HINTS.get(code, "") if isinstance(code, BathosErrorCode) else "",
+            }
+
+        rec = DirectionCampaignRecord(
+            campaign_id=camp.id,
+            project_slug=existing.project_slug or camp.project_slug or "",
+            avenue_id=eff_avenue,
+            target_metric=eff_target,
+            metric_role=eff_role,
+            end_metric=eff_end,
+            headroom_run_id=eff_hr,
+            headroom_waiver=eff_waiver,
+            headroom_waiver_owner=eff_owner,
+            scope=eff_scope,
+            scope_change=eff_change,
+            is_headroom_campaign=is_headroom_campaign or existing.is_headroom_campaign,
+            created_at=existing.created_at or camp.started_at,
+        )
+        saved_path = save_direction_record(rec, cat_dir)
+        return {
+            "ok": True,
+            "record": rec.to_dict(),
+            "path": str(saved_path),
+            "warnings": hr_res.get("warnings", []),
+        }
+    finally:
+        if db is not None:
+            db.close()
+
+
+@cisternal.tool(registry="bathos", name="direction_bind")
+@traced_tool
+@require_write_token
+async def mcp_direction_bind_tool(
+    campaign_id: str,
+    avenue_id: str = "",
+    target_metric: str = "",
+    metric_role: str = "",
+    end_metric: str = "",
+    headroom_run_id: str = "",
+    headroom_waiver: str = "",
+    headroom_waiver_owner: str = "",
+    scope_n: str = "",
+    scope_model: str = "",
+    scope_regime: str = "",
+    scope_change: str = "",
+    is_headroom_campaign: bool = False,
+    project_root: str = "",
+    catalog_dir: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Bind or update direction metadata for an existing campaign after headroom/circling checks."""
+    return direction_bind_tool(
+        campaign_id=campaign_id,
+        avenue_id=avenue_id,
+        target_metric=target_metric,
+        metric_role=metric_role,
+        end_metric=end_metric,
+        headroom_run_id=headroom_run_id,
+        headroom_waiver=headroom_waiver,
+        headroom_waiver_owner=headroom_waiver_owner,
+        scope_n=scope_n,
+        scope_model=scope_model,
+        scope_regime=scope_regime,
+        scope_change=scope_change,
+        is_headroom_campaign=is_headroom_campaign,
+        project_root=project_root,
+        catalog_dir=catalog_dir,
+    )
+
+
 @cisternal.tool(registry="bathos-cli", name="archive_sweep", cli_name="archive-sweep")
 def archive_sweep_tool(
     dry_run: bool = True,
@@ -3180,6 +3531,14 @@ def _classify_discovered_toml(
                 f"{discovered_path}: {', '.join(bad_tables)} are forbidden in project .bth.toml; "
                 "declare them in per-script <stem>.bth.toml sidecars"
             )
+        if "direction" in data:
+            from bathos.config import parse_direction_config
+            from bathos.errors import DirectionConfigError
+
+            try:
+                parse_direction_config(data["direction"])
+            except DirectionConfigError as exc:
+                return _fail(f"{discovered_path}: {exc}")
 
     is_named_non_sidecar = (
         is_parity_or_discrepancy_toml(discovered_path)
@@ -3272,6 +3631,23 @@ def _classify_discovered_toml(
             f"{discovered_path}: {', '.join(bad_non_sidecar)} are restricted to script sidecars "
             "and forbidden in config, artifact, stub, or submit-config TOML files"
         )
+    if "direction" in data:
+        is_cfg = discovered_path.name == ".bth.toml" and bool(
+            set(data) & PROJECT_CONFIG_TABLES
+        )
+        if is_cfg:
+            from bathos.config import parse_direction_config
+            from bathos.errors import DirectionConfigError
+
+            try:
+                parse_direction_config(data["direction"])
+            except DirectionConfigError as exc:
+                return _fail(f"{discovered_path}: {exc}")
+        else:
+            return _fail(
+                f"{discovered_path}: [direction] is restricted to experiment/benchmark/validation "
+                "sidecars and forbidden in artifact, stub, or submit-config TOML files"
+            )
 
     top_keys = set(data)
     is_project_cfg = discovered_path.name == ".bth.toml" and bool(
@@ -4457,6 +4833,18 @@ def campaign_create_tool(
     question: str = "",
     hypothesis: str = "",
     parent_campaign_id: str = "",
+    avenue_id: str = "",
+    target_metric: str = "",
+    metric_role: str = "",
+    end_metric: str = "",
+    headroom_run_id: str = "",
+    headroom_waiver: str = "",
+    headroom_waiver_owner: str = "",
+    scope_n: str = "",
+    scope_model: str = "",
+    scope_regime: str = "",
+    scope_change: str = "",
+    workspace_root: str = "",
 ) -> dict:
     """Create a new experiment campaign.
 
@@ -4468,6 +4856,18 @@ def campaign_create_tool(
         question: Research question (optional)
         hypothesis: Research hypothesis (optional)
         parent_campaign_id: Parent campaign ID, for lineage (optional)
+        avenue_id: Optional research avenue ID linking to .bth/closures.toml
+        target_metric: Primary target metric name
+        metric_role: Role of target_metric ('', 'intermediate', or 'end')
+        end_metric: Downstream end metric name (required when metric_role='intermediate')
+        headroom_run_id: Completed oracle-vs-baseline headroom run ID on end_metric
+        headroom_waiver: Explicit non-placeholder waiver rationale when headroom_run_id is omitted
+        headroom_waiver_owner: Non-placeholder human/PI owner name for waived headroom
+        scope_n: Optional structured sample/system size bound
+        scope_model: Optional structured model family bound
+        scope_regime: Optional structured regime descriptor
+        scope_change: Non-placeholder description of scope delta when re-entering an avenue
+        workspace_root: Project workspace root directory (optional)
 
     Returns:
         Dict with campaign details or error
@@ -4483,7 +4883,14 @@ def campaign_create_tool(
     from bathos.campaigns import connect_catalog_db, list_campaigns
     from bathos.catalog import init_catalog
     from bathos.compact import compact
+    from bathos.errors import EXCEPTION_TO_CODE, BathosError
     from bathos.runlog.emit import unit_of_work
+
+    parsed_scope_n: int | str | None = (
+        int(scope_n.strip())
+        if scope_n.strip().isdigit()
+        else (scope_n.strip() or None)
+    )
 
     # One unit of work: connecting and creating see the same mode (#2843).
     with unit_of_work(cat_dir):
@@ -4509,6 +4916,18 @@ def campaign_create_tool(
                 hypothesis=hypothesis or None,
                 parent_campaign_id=parent_campaign_id or None,
                 catalog_dir=cat_dir,
+                avenue_id=avenue_id,
+                target_metric=target_metric,
+                metric_role=metric_role,
+                end_metric=end_metric,
+                headroom_run_id=headroom_run_id,
+                headroom_waiver=headroom_waiver,
+                headroom_waiver_owner=headroom_waiver_owner,
+                scope_n=parsed_scope_n,
+                scope_model=scope_model,
+                scope_regime=scope_regime,
+                scope_change=scope_change,
+                workspace_root=workspace_root or None,
             )
             result = {
                 "campaign_id": campaign.id,
@@ -4525,6 +4944,21 @@ def campaign_create_tool(
             return result
         except CampaignError as e:
             return {"error": str(e) or type(e).__name__}
+        except BathosError as e:
+            mapped_code = getattr(e, "code", None) or EXCEPTION_TO_CODE.get(
+                type(e).__name__, BathosErrorCode.INTERNAL
+            )
+            code_val = mapped_code.value if isinstance(mapped_code, Enum) else str(mapped_code)
+            hint = (
+                RESOLUTION_HINTS.get(mapped_code, "")
+                if isinstance(mapped_code, BathosErrorCode)
+                else ""
+            )
+            return {
+                "error": str(e) or type(e).__name__,
+                "error_code": code_val,
+                "resolution_hint": hint,
+            }
         finally:
             db.close()
 
@@ -4586,7 +5020,7 @@ def campaign_review_tool(
     Args:
         campaign_id: Campaign ID to review
         catalog_dir: Catalog directory (empty = use default)
-        workspace_root: Optional workspace root for verdict/amendment/banner resolution
+        workspace_root: Optional workspace root for verdict/amendment/banner/direction resolution
 
     Returns:
         Dict with campaign review (residual rate, outcome distribution, anomalies)
@@ -4695,6 +5129,8 @@ def campaign_conclude_tool(
     ack_suspect: str = "",
     ack_unverifiable: str = "",
     allow_mixed_estimand: str = "",
+    ack_unresolved_arms: str = "",
+    strict_direction: bool = False,
 ) -> dict:
     """Conclude a campaign with an outcome label.
 
@@ -4745,6 +5181,8 @@ def campaign_conclude_tool(
                 ack_suspect=ack_suspect,
                 ack_unverifiable=ack_unverifiable,
                 allow_mixed_estimand=allow_mixed_estimand,
+                ack_unresolved_arms=ack_unresolved_arms,
+                strict_direction=True if strict_direction else None,
             )
             return {
                 "status": "concluded",
@@ -4760,7 +5198,10 @@ def campaign_conclude_tool(
                 if isinstance(raw_code, Enum)
                 else (raw_code if isinstance(raw_code, str) and raw_code else "conclude_failed")
             )
-            return {"error": str(e), "error_code": err_code}
+            out: dict[str, Any] = {"error": str(e), "error_code": err_code}
+            if isinstance(raw_code, BathosErrorCode):
+                out["resolution_hint"] = RESOLUTION_HINTS.get(raw_code, "")
+            return out
         except CampaignError as e:
             return {"error": str(e) or type(e).__name__}
         finally:
@@ -6118,6 +6559,18 @@ async def mcp_campaign_create_tool(
     question: str = "",
     hypothesis: str = "",
     parent_campaign_id: str = "",
+    avenue_id: str = "",
+    target_metric: str = "",
+    metric_role: str = "",
+    end_metric: str = "",
+    headroom_run_id: str = "",
+    headroom_waiver: str = "",
+    headroom_waiver_owner: str = "",
+    scope_n: str = "",
+    scope_model: str = "",
+    scope_regime: str = "",
+    scope_change: str = "",
+    workspace_root: str = "",
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Create a new experiment campaign.
@@ -6131,6 +6584,18 @@ async def mcp_campaign_create_tool(
         question=question,
         hypothesis=hypothesis,
         parent_campaign_id=parent_campaign_id,
+        avenue_id=avenue_id,
+        target_metric=target_metric,
+        metric_role=metric_role,
+        end_metric=end_metric,
+        headroom_run_id=headroom_run_id,
+        headroom_waiver=headroom_waiver,
+        headroom_waiver_owner=headroom_waiver_owner,
+        scope_n=scope_n,
+        scope_model=scope_model,
+        scope_regime=scope_regime,
+        scope_change=scope_change,
+        workspace_root=workspace_root,
     )
 
 
@@ -6194,6 +6659,8 @@ async def mcp_campaign_conclude_tool(
     ack_suspect: str = "",
     ack_unverifiable: str = "",
     allow_mixed_estimand: str = "",
+    ack_unresolved_arms: str = "",
+    strict_direction: bool = False,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Conclude a campaign with an outcome label.
@@ -6209,6 +6676,8 @@ async def mcp_campaign_conclude_tool(
         ack_suspect=ack_suspect,
         ack_unverifiable=ack_unverifiable,
         allow_mixed_estimand=allow_mixed_estimand,
+        ack_unresolved_arms=ack_unresolved_arms,
+        strict_direction=strict_direction,
     )
 
 
@@ -9123,20 +9592,42 @@ async def reference_applicable(script: str, catalog_dir: str | None = None) -> d
 
 @cisternal.tool(registry="bathos")
 @traced_tool
-async def stepback_status(campaign_id: str, verbose: bool = False) -> dict:
+async def stepback_status(
+    campaign_id: str,
+    verbose: bool = False,
+    workspace_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
     """Query current step-back review and escalation status for a campaign."""
     from bathos.stepback.engine import get_stepback_status
 
-    return get_stepback_status(campaign_id=campaign_id, verbose=verbose)
+    return get_stepback_status(
+        campaign_id=campaign_id,
+        catalog_dir=catalog_dir or None,
+        verbose=verbose,
+        workspace_root=workspace_root or None,
+    )
 
 
 @cisternal.tool(registry="bathos")
 @traced_tool
-async def stepback_trigger(campaign_id: str, window: int = 5, dry_run: bool = False) -> dict:
+async def stepback_trigger(
+    campaign_id: str,
+    window: int = 5,
+    dry_run: bool = False,
+    workspace_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
     """Evaluate event triggers for a campaign and report active triggers."""
     from bathos.stepback.engine import run_stepback_triggers
 
-    return run_stepback_triggers(campaign_id=campaign_id, window=window, dry_run=dry_run)
+    return run_stepback_triggers(
+        campaign_id=campaign_id,
+        catalog_dir=catalog_dir or None,
+        window=window,
+        dry_run=dry_run,
+        workspace_root=workspace_root or None,
+    )
 
 
 @cisternal.tool(registry="bathos")
@@ -9146,11 +9637,19 @@ async def stepback_run(
     window: int = 5,
     dry_run: bool = False,
     reviewer_id: str | None = None,  # noqa: ARG001 -- Spec Section 7.1 signature parity
+    workspace_root: str = "",
+    catalog_dir: str = "",
 ) -> dict:
     """Run step-back evaluation triggers for a campaign (alias for stepback_trigger)."""
     from bathos.stepback.engine import run_stepback_triggers
 
-    return run_stepback_triggers(campaign_id=campaign_id, window=window, dry_run=dry_run)
+    return run_stepback_triggers(
+        campaign_id=campaign_id,
+        catalog_dir=catalog_dir or None,
+        window=window,
+        dry_run=dry_run,
+        workspace_root=workspace_root or None,
+    )
 
 
 @cisternal.tool(registry="bathos")
@@ -9317,13 +9816,25 @@ async def stepback_resolve(
 
 @cisternal.tool(registry="bathos")
 @traced_tool
-async def stepback_brief(campaign_id: str) -> dict:
+async def stepback_brief(
+    campaign_id: str,
+    workspace_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
     """Render an advisor-ready 8-section Markdown brief and project status entry."""
     from bathos.stepback.brief import format_project_status_entry, render_advisor_brief
 
-    brief_md = render_advisor_brief(campaign_id=campaign_id)
-    status_entry = format_project_status_entry(campaign_id=campaign_id, include_nominal=True)
-    advisor_status_entry = format_project_status_entry(campaign_id=campaign_id, include_nominal=False)
+    cat_arg = catalog_dir or None
+    ws_arg = workspace_root or None
+    brief_md = render_advisor_brief(
+        campaign_id=campaign_id, catalog_dir=cat_arg, workspace_root=ws_arg
+    )
+    status_entry = format_project_status_entry(
+        campaign_id=campaign_id, catalog_dir=cat_arg, include_nominal=True
+    )
+    advisor_status_entry = format_project_status_entry(
+        campaign_id=campaign_id, catalog_dir=cat_arg, include_nominal=False
+    )
     return {
         "ok": True,
         "campaign_id": campaign_id,
@@ -10923,6 +11434,11 @@ _WIRED = wire(
         "verdict_list",
         "verdict_validate",
         "doc_inspect",
+        # direction checks (#3353)
+        "direction_check",
+        "direction_unrun_arms",
+        "direction_rollup",
+        "direction_bind",
     ],
 )
 

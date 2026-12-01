@@ -872,6 +872,146 @@ def evaluate_scale_up(
     }
 
 
+def evaluate_intermediate_headroom_gate(
+    direction_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate intermediate-metric headroom anchor & N-campaign gate (`intermediate_headroom_missing`)."""
+    if not direction_context:
+        return {
+            "trigger": "intermediate_headroom_missing",
+            "fired": False,
+            "advisory": False,
+            "reason": "no_direction_context",
+        }
+    headroom = direction_context.get("headroom") or {}
+    role = str(headroom.get("metric_role", "") or "")
+    target_metric = str(headroom.get("target_metric", "") or "")
+    end_metric = str(headroom.get("end_metric", "") or "")
+    hr_id = str(headroom.get("headroom_run_id", "") or "")
+    waiver = str(headroom.get("headroom_waiver", "") or "")
+    waiver_owner = str(headroom.get("headroom_waiver_owner", "") or "")
+    limit_n = int(headroom.get("limit_n", 2) or 2)
+    unanchored_count = int(headroom.get("unanchored_count", 0) or 0)
+
+    if role != "intermediate":
+        return {
+            "trigger": "intermediate_headroom_missing",
+            "fired": False,
+            "advisory": False,
+            "metric_role": role,
+            "target_metric": target_metric,
+        }
+
+    if hr_id:
+        valid = bool(headroom.get("headroom_valid", True))
+        if not valid:
+            return {
+                "trigger": "intermediate_headroom_missing",
+                "fired": True,
+                "advisory": False,
+                "reason": "headroom_run_invalid_or_hidden",
+                "detail": str(headroom.get("headroom_invalid_reason", "") or ""),
+                "target_metric": target_metric,
+                "end_metric": end_metric,
+                "headroom_run_id": hr_id,
+            }
+        return {
+            "trigger": "intermediate_headroom_missing",
+            "fired": False,
+            "advisory": False,
+            "target_metric": target_metric,
+            "end_metric": end_metric,
+            "headroom_run_id": hr_id,
+        }
+
+    cleared = bool(headroom.get("cleared", False))
+    if unanchored_count >= limit_n and not cleared:
+        return {
+            "trigger": "intermediate_headroom_missing",
+            "fired": True,
+            "advisory": False,
+            "reason": "unanchored_intermediate_limit_reached",
+            "unanchored_count": unanchored_count,
+            "limit_n": limit_n,
+            "target_metric": target_metric,
+            "end_metric": end_metric,
+            "waiver": waiver,
+            "waiver_owner": waiver_owner,
+            "prior_campaign_ids": list(headroom.get("prior_campaign_ids") or []),
+        }
+
+    return {
+        "trigger": "intermediate_headroom_missing",
+        "fired": False,
+        "advisory": True,
+        "reason": "waived_intermediate_below_limit",
+        "unanchored_count": unanchored_count,
+        "limit_n": limit_n,
+        "target_metric": target_metric,
+        "end_metric": end_metric,
+        "waiver": waiver,
+        "waiver_owner": waiver_owner,
+    }
+
+
+def evaluate_unrun_arms_trigger(
+    direction_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate avenue-scoped built-but-unrun arms and stale open siblings (`unrun_arms_or_stale_siblings`)."""
+    if not direction_context:
+        return {
+            "trigger": "unrun_arms_or_stale_siblings",
+            "fired": False,
+            "unrun_count": 0,
+            "stale_count": 0,
+        }
+    unrun = list(direction_context.get("unrun_arms") or [])
+    stale = list(direction_context.get("stale_open_siblings") or [])
+    reasons: list[str] = []
+    if unrun:
+        reasons.append("built_but_unrun_arms")
+    if stale:
+        reasons.append("stale_open_sibling_campaigns")
+    return {
+        "trigger": "unrun_arms_or_stale_siblings",
+        "fired": bool(unrun or stale),
+        "reasons": reasons,
+        "unrun_count": len(unrun),
+        "stale_count": len(stale),
+        "unrun_arms": unrun,
+        "stale_open_siblings": stale,
+    }
+
+
+def evaluate_avenue_circling_trigger(
+    direction_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate per-avenue circling diagnostic (`avenue_circling`)."""
+    if not direction_context:
+        return {
+            "trigger": "avenue_circling",
+            "fired": False,
+            "reopen_count": 0,
+        }
+    rollup = direction_context.get("avenue_rollup") or {}
+    if not rollup:
+        return {
+            "trigger": "avenue_circling",
+            "fired": False,
+            "reopen_count": 0,
+        }
+    fired = bool(rollup.get("circling_detected", False))
+    return {
+        "trigger": "avenue_circling",
+        "fired": fired,
+        "avenue_id": str(rollup.get("avenue_id", "") or ""),
+        "reopen_count": int(rollup.get("reopen_without_scope_change_count", 0) or 0),
+        "limit_k": int(rollup.get("circling_reopen_limit_k", 2) or 2),
+        "diagnostic": str(rollup.get("circling_diagnostic", "") or ""),
+        "episodes": list(rollup.get("episodes") or []),
+    }
+
+
 def evaluate_all_triggers(
     campaign: Any,
     member_runs: list[Any],
@@ -881,6 +1021,7 @@ def evaluate_all_triggers(
     window_size: int = 5,
     proposed_tasks: int | list[Any] | str | None = None,
     snoozed_triggers: dict[str, Any] | None = None,
+    direction_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate all event triggers for a campaign and member runs.
 
@@ -930,6 +1071,16 @@ def evaluate_all_triggers(
         "threshold_edit": res_threshold,
         "scale_up": res_scale_up,
     }
+    if direction_context is not None:
+        evaluated["intermediate_headroom_missing"] = evaluate_intermediate_headroom_gate(
+            direction_context
+        )
+        evaluated["unrun_arms_or_stale_siblings"] = evaluate_unrun_arms_trigger(
+            direction_context
+        )
+        evaluated["avenue_circling"] = evaluate_avenue_circling_trigger(
+            direction_context
+        )
 
     # Resolve snooze configuration
     snooze_dict = snoozed_triggers

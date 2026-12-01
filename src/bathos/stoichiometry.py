@@ -61,6 +61,7 @@ PROJECT_CONFIG_TABLES: frozenset[str] = frozenset(
         "campaign",
         "branch_awareness",
         "lint",
+        "direction",
     }
 )
 NON_SIDECAR_ARTIFACT_TABLES: frozenset[str] = frozenset({"claim", "attestation", "parity"})

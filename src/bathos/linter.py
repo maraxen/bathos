@@ -456,6 +456,9 @@ def lint_project(
     issues.extend(check_negative_verdicts(project_root, strict=strict))
     issues.extend(check_failure_taxonomy(project_root, strict=strict))
 
+    # Direction Checks (#3353): [direction] validation, non-sidecar rejection, and catalog health
+    issues.extend(check_direction_checks(project_root))
+
     return issues
 
 
@@ -3192,6 +3195,211 @@ def _resolve_lint_catalog_dir(project_root: Path) -> Path | None:
     if local_cat.is_dir():
         return local_cat
     return None
+
+
+def check_direction_checks(
+    project_root: Path, catalog_dir: Path | None = None
+) -> list[LintIssue]:
+    """Lint `.bth.toml [direction]`, sidecar `[direction]` blocks, and catalog direction health (#3353)."""
+    from bathos.artifact_archive import parse_stub
+    from bathos.config import parse_direction_config
+    from bathos.direction import (
+        _has_catalog_content,
+        list_avenue_rollups,
+        scan_unrun_arms_and_stale_campaigns,
+    )
+    from bathos.errors import DirectionConfigError
+    from bathos.sidecar import SidecarError, is_parity_or_discrepancy_toml, parse_sidecar
+    from bathos.stoichiometry import (
+        NON_SIDECAR_ARTIFACT_TABLES,
+        PROJECT_CONFIG_TABLES,
+        SIDECAR_KIND_TABLES,
+        SUBMIT_CONFIG_SIDECAR_TABLES,
+    )
+    from bathos.validate import validate_direction_block
+    from bathos.walk import iter_project_files
+
+    issues: list[LintIssue] = []
+    cat_dir = catalog_dir if catalog_dir is not None else _resolve_lint_catalog_dir(project_root)
+    readable_cat = cat_dir if _has_catalog_content(cat_dir) else None
+
+    seen_paths: set[Path] = set()
+    candidates: list[Path] = list(iter_project_sidecars(project_root))
+    for extra in iter_project_files(
+        project_root, _SIDECAR_SUFFIX, event_name="lint.boundary_pruned"
+    ):
+        if extra not in candidates:
+            candidates.append(extra)
+    root_cfg = project_root / ".bth.toml"
+    if root_cfg.is_file() and root_cfg not in candidates:
+        candidates.insert(0, root_cfg)
+
+    for toml_path in candidates:
+        resolved = toml_path.resolve()
+        if resolved in seen_paths:
+            continue
+        seen_paths.add(resolved)
+
+        try:
+            data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+
+        top_keys = set(data)
+        has_kind = any(k in data for k in SIDECAR_KIND_TABLES)
+        is_named_non_sidecar = (
+            is_parity_or_discrepancy_toml(toml_path)
+            or toml_path.name in {"claim.bth.toml", "parity.bth.toml"}
+            or toml_path.name.endswith((".attestation.bth.toml", ".bth.lock.toml"))
+        )
+        is_project_cfg = toml_path.name == ".bth.toml" and (
+            "project" in data or (not has_kind and bool(top_keys & PROJECT_CONFIG_TABLES))
+        )
+        is_artifact = is_named_non_sidecar or (
+            bool(top_keys & NON_SIDECAR_ARTIFACT_TABLES) and not has_kind
+        )
+        is_archive_stub = (
+            toml_path.name != ".bth.toml" and not data and parse_stub(toml_path) is not None
+        )
+        is_submit_config = (
+            toml_path.name != ".bth.toml"
+            and bool(data)
+            and top_keys <= SUBMIT_CONFIG_SIDECAR_TABLES
+        )
+
+        if is_project_cfg:
+            if "direction" in data:
+                try:
+                    parse_direction_config(data["direction"])
+                except DirectionConfigError as exc:
+                    issues.append(
+                        LintIssue(
+                            path=toml_path,
+                            directory=toml_path.parent.name,
+                            issue="direction_config_invalid",
+                            severity=IssueSeverity.ERROR,
+                            detail=str(exc),
+                        )
+                    )
+            continue
+
+        if is_artifact or is_archive_stub or is_submit_config:
+            if "direction" in data:
+                issues.append(
+                    LintIssue(
+                        path=toml_path,
+                        directory=toml_path.parent.name,
+                        issue="direction_invalid_location",
+                        severity=IssueSeverity.ERROR,
+                        detail=(
+                            f"{toml_path.name} cannot declare [direction]; "
+                            "declare [direction] only in experiment/benchmark/validation sidecars"
+                        ),
+                    )
+                )
+            continue
+
+        if not has_kind:
+            continue
+
+        try:
+            sidecar = parse_sidecar(toml_path)
+        except SidecarError as exc:
+            if "direction" in data:
+                issues.append(
+                    LintIssue(
+                        path=toml_path,
+                        directory=toml_path.parent.name,
+                        issue="direction_invalid",
+                        severity=IssueSeverity.ERROR,
+                        detail=str(exc),
+                    )
+                )
+            continue
+
+        if sidecar.direction is None:
+            continue
+
+        dir_warnings: list[str] = []
+        dir_errors = validate_direction_block(
+            sidecar,
+            sidecar_path=toml_path,
+            warnings=dir_warnings,
+            catalog_dir=readable_cat,
+            workspace_root=project_root,
+        )
+        for err in dir_errors:
+            issues.append(
+                LintIssue(
+                    path=toml_path,
+                    directory=toml_path.parent.name,
+                    issue="direction_invalid",
+                    severity=IssueSeverity.ERROR,
+                    detail=f"{err.field}: {err.message}",
+                )
+            )
+        for warn in dir_warnings:
+            issues.append(
+                LintIssue(
+                    path=toml_path,
+                    directory=toml_path.parent.name,
+                    issue="direction_headroom_waived",
+                    severity=IssueSeverity.WARNING,
+                    detail=warn,
+                )
+            )
+
+    if readable_cat is not None:
+        try:
+            scan = scan_unrun_arms_and_stale_campaigns(project_root, readable_cat)
+            for arm in scan["project_wide"]["unrun_arms"]:
+                arm_path = (
+                    project_root / arm["sidecar_path"]
+                    if arm.get("sidecar_path")
+                    else project_root / (arm.get("claim_path") or ".bth.toml")
+                )
+                issues.append(
+                    LintIssue(
+                        path=arm_path,
+                        directory=arm_path.parent.name,
+                        issue="direction_unrun_arm",
+                        severity=IssueSeverity.WARNING,
+                        detail=(
+                            f"Built arm {arm['arm_id']!r} has 0 outcome-bearing runs "
+                            f"(total_runs={arm['total_runs']})"
+                        ),
+                    )
+                )
+            for sib in scan["project_wide"]["stale_open_campaigns"]:
+                issues.append(
+                    LintIssue(
+                        path=project_root / ".bth.toml",
+                        directory=project_root.name,
+                        issue="direction_stale_campaign",
+                        severity=IssueSeverity.WARNING,
+                        detail=(
+                            f"Open campaign {sib['campaign_id'][:8]} ({sib['name']}) is stale "
+                            f"(open_age={sib['open_age_days']}d, idle={sib['idle_days']}d)"
+                        ),
+                    )
+                )
+            for rollup in list_avenue_rollups(project_root, readable_cat):
+                if rollup.get("circling_detected"):
+                    issues.append(
+                        LintIssue(
+                            path=project_root / ".bth" / "closures.toml",
+                            directory=".bth",
+                            issue="direction_circling",
+                            severity=IssueSeverity.WARNING,
+                            detail=rollup.get("circling_diagnostic") or "Avenue circling detected",
+                        )
+                    )
+        except Exception:
+            pass
+
+    return issues
 
 
 def check_scope_premises(project_root: Path) -> list[LintIssue]:

@@ -241,6 +241,13 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     COVERAGE_VALIDATION_UNMET = "coverage_validation_unmet"
     MEASURE_PROVENANCE_MISMATCH = "measure_provenance_mismatch"
 
+    # Direction Checks (#3353).
+    DIRECTION_HEADROOM_MISSING = "direction_headroom_missing"
+    DIRECTION_HEADROOM_INVALID = "direction_headroom_invalid"
+    DIRECTION_HEADROOM_GATE = "direction_headroom_gate"
+    DIRECTION_UNRESOLVED_WORK = "direction_unresolved_work"
+    DIRECTION_CIRCLING = "direction_circling"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -413,6 +420,12 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.ESTIMAND_CONTRACT_INVALID: "Fix [estimand], [[nulls]], or [[assumptions]] in the sidecar: ensure [estimand].quantity/form/reported_with are valid, significance nulls have prior_on_h0 >= 0.05 and distinct decision_table outcomes/actions, and confirmatory assumptions are verified or explicitly waived.",
     BathosErrorCode.COVERAGE_VALIDATION_UNMET: "Run a catalog-backed coverage or power validation script (coverage_run_type='coverage_validation' or 'power_validation', n_replicates >= 20, empirical within tolerance of nominal) and reference its run ID in [estimand].coverage_run / [[nulls]].power_run.",
     BathosErrorCode.MEASURE_PROVENANCE_MISMATCH: "Align [outcomes.<label>].threshold_convention (or [benchmark].regression_threshold_convention) with [result_schema_meta.<col>].convention and declare defining_source, convention, measures, question_needs, and blind_spots.",
+    # Direction Checks (#3353).
+    BathosErrorCode.DIRECTION_HEADROOM_MISSING: "Intermediate-metric campaigns/sidecars must declare a distinct end_metric and either a headroom_run_id or both non-placeholder headroom_waiver and headroom_waiver_owner.",
+    BathosErrorCode.DIRECTION_HEADROOM_INVALID: "Link a completed (exit_code=0, non-error/non-hidden) headroom run that records end_metric in results/metadata and carries oracle-vs-baseline headroom provenance.",
+    BathosErrorCode.DIRECTION_HEADROOM_GATE: "Intermediate-metric headroom limit N reached without a valid headroom run. Run and link an end-metric oracle-vs-baseline headroom check, target the end metric directly, or complete an independent step-back review.",
+    BathosErrorCode.DIRECTION_UNRESOLVED_WORK: "Avenue-scoped unrun built arms or stale open sibling campaigns remain. Run or archive the unresolved arms/siblings before closing negative, or supply a non-placeholder --ack-unresolved-arms rationale.",
+    BathosErrorCode.DIRECTION_CIRCLING: "This avenue has been reopened K times without a structured scope change or independent step-back clearance. Change structured scope (scope_n, scope_model, scope_regime, or target_metric) or complete an independent step-back review.",
 }
 
 
@@ -713,6 +726,14 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "EstimandContractInvalidError": BathosErrorCode.ESTIMAND_CONTRACT_INVALID,
     "CoverageValidationUnmetError": BathosErrorCode.COVERAGE_VALIDATION_UNMET,
     "MeasureProvenanceMismatchError": BathosErrorCode.MEASURE_PROVENANCE_MISMATCH,
+    # Direction Checks (#3353)
+    "DirectionError": BathosErrorCode.DIRECTION_HEADROOM_GATE,
+    "DirectionConfigError": BathosErrorCode.INVALID_PARAM,
+    "DirectionHeadroomMissingError": BathosErrorCode.DIRECTION_HEADROOM_MISSING,
+    "DirectionHeadroomInvalidError": BathosErrorCode.DIRECTION_HEADROOM_INVALID,
+    "DirectionHeadroomGateError": BathosErrorCode.DIRECTION_HEADROOM_GATE,
+    "DirectionUnresolvedWorkError": BathosErrorCode.DIRECTION_UNRESOLVED_WORK,
+    "DirectionCirclingError": BathosErrorCode.DIRECTION_CIRCLING,
 }
 
 
@@ -1359,3 +1380,113 @@ class VerdictAddendumInvalidError(VerdictError):
     """Addendum record has invalid amends, reason, or supersedes_claim fields."""
 
     error_code = BathosErrorCode.VERDICT_ADDENDUM_INVALID
+
+
+# ── Direction Checks Domain Exceptions (#3353) ───────────────────────────────
+
+
+class DirectionError(BathosError):
+    """Base error for direction checks (headroom gate, unrun arms, circling)."""
+
+    code: BathosErrorCode = BathosErrorCode.DIRECTION_HEADROOM_GATE
+
+
+class DirectionConfigError(DirectionError):
+    """Invalid [direction] project configuration in .bth.toml."""
+
+    code: BathosErrorCode = BathosErrorCode.INVALID_PARAM
+
+
+class DirectionHeadroomMissingError(DirectionError):
+    """Intermediate-metric campaign or sidecar lacks required end_metric or headroom anchor/waiver."""
+
+    code: BathosErrorCode = BathosErrorCode.DIRECTION_HEADROOM_MISSING
+
+    def __init__(
+        self,
+        message: str = "Intermediate-metric screen requires end_metric and headroom run or waiver",
+        *,
+        target_metric: str = "",
+        end_metric: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.target_metric = target_metric
+        self.end_metric = end_metric
+
+
+class DirectionHeadroomInvalidError(DirectionError):
+    """Linked headroom_run_id does not resolve to a valid completed oracle-vs-baseline run."""
+
+    code: BathosErrorCode = BathosErrorCode.DIRECTION_HEADROOM_INVALID
+
+    def __init__(
+        self,
+        message: str = "Linked headroom_run_id is invalid or lacks end_metric headroom provenance",
+        *,
+        headroom_run_id: str = "",
+        end_metric: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.headroom_run_id = headroom_run_id
+        self.end_metric = end_metric
+
+
+class DirectionHeadroomGateError(DirectionError):
+    """Intermediate-metric screen blocked after N unanchored campaigns without a headroom run."""
+
+    code: BathosErrorCode = BathosErrorCode.DIRECTION_HEADROOM_GATE
+
+    def __init__(
+        self,
+        message: str = "Intermediate-metric headroom gate triggered",
+        *,
+        target_metric: str = "",
+        end_metric: str = "",
+        unanchored_count: int = 0,
+        limit_n: int = 2,
+        prior_campaign_ids: list[str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.target_metric = target_metric
+        self.end_metric = end_metric
+        self.unanchored_count = unanchored_count
+        self.limit_n = limit_n
+        self.prior_campaign_ids = prior_campaign_ids or []
+
+
+class DirectionUnresolvedWorkError(DirectionError):
+    """Negative conclusion or avenue closure blocked while unrun arms or stale open siblings remain."""
+
+    code: BathosErrorCode = BathosErrorCode.DIRECTION_UNRESOLVED_WORK
+
+    def __init__(
+        self,
+        message: str = "Unresolved built arms or stale open sibling campaigns remain",
+        *,
+        unrun_arms: list[dict[str, Any]] | None = None,
+        stale_open_campaigns: list[dict[str, Any]] | None = None,
+        avenue_id: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.unrun_arms = unrun_arms or []
+        self.stale_open_campaigns = stale_open_campaigns or []
+        self.avenue_id = avenue_id
+
+
+class DirectionCirclingError(DirectionError):
+    """Avenue reopened >= K times without a structured scope change or independent step-back clearance."""
+
+    code: BathosErrorCode = BathosErrorCode.DIRECTION_CIRCLING
+
+    def __init__(
+        self,
+        message: str = "Avenue circling gate triggered",
+        *,
+        avenue_id: str = "",
+        reopen_count: int = 0,
+        limit_k: int = 2,
+    ) -> None:
+        super().__init__(message)
+        self.avenue_id = avenue_id
+        self.reopen_count = reopen_count
+        self.limit_k = limit_k

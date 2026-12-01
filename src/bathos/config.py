@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
-from bathos.errors import CampaignApprovalError
+from bathos.errors import CampaignApprovalError, DirectionConfigError
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,180 @@ class ProjectConfig:
     #: silently skipped on the cluster. Env vars still override (see obligations.py).
     obligations: dict = field(default_factory=dict)
     campaign: dict = field(default_factory=dict)
+    direction: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DirectionConfig:
+    """Project-level `[direction]` thresholds and gate toggles in `.bth.toml` (#3353)."""
+
+    headroom_intermediate_limit_n: int = 2
+    max_open_days: float = 30.0
+    stale_idle_days: float = 14.0
+    circling_reopen_limit_k: int = 2
+    strict_headroom_gate: bool = True
+    strict_negative_conclude: bool = False
+    strict_circling_gate: bool = False
+    ignore_arm_globs: tuple[str, ...] = ()
+
+
+_DIRECTION_PROJECT_KEYS: frozenset[str] = frozenset(
+    {
+        "headroom_intermediate_limit_n",
+        "max_open_days",
+        "stale_idle_days",
+        "circling_reopen_limit_k",
+        "strict_headroom_gate",
+        "strict_negative_conclude",
+        "strict_circling_gate",
+        "ignore_arm_globs",
+    }
+)
+_DIRECTION_SIDECAR_ONLY_KEYS: frozenset[str] = frozenset(
+    {
+        "avenue_id",
+        "arm_id",
+        "target_metric",
+        "metric_role",
+        "end_metric",
+        "headroom_run_id",
+        "headroom_waiver",
+        "headroom_waiver_owner",
+        "is_headroom_run",
+        "headroom_baseline_arm",
+        "headroom_oracle_arm",
+        "scope_n",
+        "scope_model",
+        "scope_regime",
+        "scope_change",
+    }
+)
+
+
+def _pos_int_config(raw: object, key: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        raise DirectionConfigError(
+            f"[direction].{key} must be a positive integer (not bool), got {raw!r}"
+        )
+    return int(raw)
+
+
+def _pos_float_config(raw: object, key: str) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise DirectionConfigError(
+            f"[direction].{key} must be a positive finite number (not bool), got {raw!r}"
+        )
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0.0:
+        raise DirectionConfigError(
+            f"[direction].{key} must be > 0 and finite, got {raw!r}"
+        )
+    return val
+
+
+def _bool_config(raw: object, key: str) -> bool:
+    if not isinstance(raw, bool):
+        raise DirectionConfigError(f"[direction].{key} must be a boolean, got {raw!r}")
+    return raw
+
+
+def parse_direction_config(section: object) -> DirectionConfig:
+    """Validate and normalize `.bth.toml [direction]` project configuration."""
+    if section is None:
+        return DirectionConfig()
+    if not isinstance(section, dict):
+        raise DirectionConfigError("[direction] in .bth.toml must be a TOML table")
+    sidecar_keys = sorted(set(section) & _DIRECTION_SIDECAR_ONLY_KEYS)
+    if sidecar_keys:
+        raise DirectionConfigError(
+            f"[direction] in .bth.toml cannot contain sidecar-only key(s) {sidecar_keys}; "
+            "declare those in per-script <stem>.bth.toml sidecars"
+        )
+    unknown = sorted(set(section) - _DIRECTION_PROJECT_KEYS)
+    if unknown:
+        raise DirectionConfigError(
+            f"[direction] in .bth.toml has unknown key(s) {unknown}; "
+            f"allowed: {sorted(_DIRECTION_PROJECT_KEYS)}"
+        )
+
+    limit_n = (
+        _pos_int_config(section["headroom_intermediate_limit_n"], "headroom_intermediate_limit_n")
+        if "headroom_intermediate_limit_n" in section
+        else 2
+    )
+    max_open = (
+        _pos_float_config(section["max_open_days"], "max_open_days")
+        if "max_open_days" in section
+        else 30.0
+    )
+    stale_idle = (
+        _pos_float_config(section["stale_idle_days"], "stale_idle_days")
+        if "stale_idle_days" in section
+        else 14.0
+    )
+    limit_k = (
+        _pos_int_config(section["circling_reopen_limit_k"], "circling_reopen_limit_k")
+        if "circling_reopen_limit_k" in section
+        else 2
+    )
+    strict_headroom = (
+        _bool_config(section["strict_headroom_gate"], "strict_headroom_gate")
+        if "strict_headroom_gate" in section
+        else True
+    )
+    strict_neg = (
+        _bool_config(section["strict_negative_conclude"], "strict_negative_conclude")
+        if "strict_negative_conclude" in section
+        else False
+    )
+    strict_circling = (
+        _bool_config(section["strict_circling_gate"], "strict_circling_gate")
+        if "strict_circling_gate" in section
+        else False
+    )
+    globs: tuple[str, ...] = ()
+    if "ignore_arm_globs" in section:
+        raw_globs = section["ignore_arm_globs"]
+        if not isinstance(raw_globs, list) or not all(
+            isinstance(g, str) and g.strip() for g in raw_globs
+        ):
+            raise DirectionConfigError(
+                "[direction].ignore_arm_globs must be a list of non-empty strings"
+            )
+        globs = tuple(g.strip() for g in raw_globs)
+
+    return DirectionConfig(
+        headroom_intermediate_limit_n=limit_n,
+        max_open_days=max_open,
+        stale_idle_days=stale_idle,
+        circling_reopen_limit_k=limit_k,
+        strict_headroom_gate=strict_headroom,
+        strict_negative_conclude=strict_neg,
+        strict_circling_gate=strict_circling,
+        ignore_arm_globs=globs,
+    )
+
+
+def load_direction_config(repo_root: Path | str | None = None) -> DirectionConfig:
+    """Load `.bth.toml [direction]` from *repo_root* (or nearest `.bth.toml`)."""
+    cfg_path: Path | None
+    if repo_root is not None:
+        candidate = Path(repo_root) / ".bth.toml"
+        cfg_path = candidate if candidate.is_file() else find_project_config(Path(repo_root))
+    else:
+        cfg_path = find_project_config()
+    if cfg_path is None or not cfg_path.is_file():
+        return DirectionConfig()
+    try:
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise DirectionConfigError(f"cannot parse {cfg_path}: {exc}") from exc
+    if "direction" not in data:
+        return DirectionConfig()
+    try:
+        return parse_direction_config(data.get("direction"))
+    except DirectionConfigError as exc:
+        raise DirectionConfigError(f"{cfg_path}: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -456,6 +630,8 @@ def load_project_config(path: Path) -> ProjectConfig:
             f"{path}: {', '.join(forbidden_tables)} are forbidden in project .bth.toml; "
             "declare them in per-script <stem>.bth.toml sidecars"
         )
+    if "direction" in data:
+        parse_direction_config(data["direction"])
     project = data["project"]
     return ProjectConfig(
         slug=project["slug"],
@@ -469,6 +645,7 @@ def load_project_config(path: Path) -> ProjectConfig:
         claim=data.get("claim", {}),
         obligations=data.get("obligations", {}),
         campaign=data.get("campaign", {}),
+        direction=data.get("direction", {}),
     )
 
 

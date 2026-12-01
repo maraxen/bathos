@@ -179,3 +179,111 @@ def evaluate_rubric(
     rec, level = resolve_rubric_recommendation(int_scores, composite)
 
     return composite, rec, level, rubric_sha256
+
+
+def evaluate_direction_rubric_checks(
+    direction_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run deterministic direction pre-checks and generate advisor inquiries alongside the 5-dimension rubric (#3353)."""
+    if not direction_context:
+        return {"checks": [], "inquiries": [], "has_blocking_gap": False}
+
+    checks: list[dict[str, str]] = []
+    inquiries: list[str] = []
+    has_blocking_gap = False
+
+    headroom = direction_context.get("headroom") or {}
+    if headroom.get("metric_role") == "intermediate":
+        t_m = headroom.get("target_metric") or "intermediate"
+        e_m = headroom.get("end_metric") or "unset"
+        hr_id = headroom.get("headroom_run_id") or ""
+        if hr_id and headroom.get("headroom_valid", True):
+            checks.append(
+                {
+                    "id": "end_metric_headroom",
+                    "status": "pass",
+                    "message": f"Intermediate {t_m!r} anchored by headroom run {hr_id[:8]} on {e_m!r}.",
+                }
+            )
+        elif hr_id and not headroom.get("headroom_valid", True):
+            has_blocking_gap = True
+            checks.append(
+                {
+                    "id": "end_metric_headroom",
+                    "status": "fail",
+                    "message": f"Headroom run {hr_id[:8]} invalid/hidden: {headroom.get('headroom_invalid_reason', '')}",
+                }
+            )
+            inquiries.append(
+                f"Why is linked headroom_run_id {hr_id[:8]} invalid/hidden, and how much oracle-vs-baseline headroom actually exists on {e_m!r}?"
+            )
+        else:
+            unanchored = int(headroom.get("unanchored_count", 0) or 0)
+            limit_n = int(headroom.get("limit_n", 2) or 2)
+            status = "fail" if (unanchored >= limit_n and not headroom.get("cleared")) else "warn"
+            if status == "fail":
+                has_blocking_gap = True
+            checks.append(
+                {
+                    "id": "end_metric_headroom",
+                    "status": status,
+                    "message": (
+                        f"Intermediate {t_m!r} -> {e_m!r} relies on waiver "
+                        f"(unanchored={unanchored}/{limit_n}, owner={headroom.get('headroom_waiver_owner') or '?'})."
+                    ),
+                }
+            )
+            inquiries.append(
+                f"Before running more screens on intermediate metric {t_m!r}, what is the measured oracle-vs-baseline headroom on end metric {e_m!r}?"
+            )
+
+    unrun = direction_context.get("unrun_arms") or []
+    if unrun:
+        has_blocking_gap = True
+        arm_names = ", ".join(str(a.get("arm_id") or a.get("sidecar_path", "?")) for a in unrun[:5])
+        checks.append(
+            {
+                "id": "unrun_built_arms",
+                "status": "fail",
+                "message": f"{len(unrun)} built arm(s) have 0 outcome-bearing runs: {arm_names}",
+            }
+        )
+        inquiries.append(
+            f"Why have built arm(s) [{arm_names}] not produced outcome-bearing runs yet, and should they run before concluding or pivoting?"
+        )
+
+    stale = direction_context.get("stale_open_siblings") or []
+    if stale:
+        has_blocking_gap = True
+        sib_names = ", ".join(str(s.get("name") or s.get("campaign_id", "")[:8]) for s in stale[:5])
+        checks.append(
+            {
+                "id": "stale_open_siblings",
+                "status": "fail",
+                "message": f"{len(stale)} stale open sibling campaign(s): {sib_names}",
+            }
+        )
+        inquiries.append(
+            f"Should stale open sibling campaign(s) [{sib_names}] be concluded, archived, or resumed before opening new work?"
+        )
+
+    rollup = direction_context.get("avenue_rollup") or {}
+    if rollup.get("circling_detected"):
+        has_blocking_gap = True
+        checks.append(
+            {
+                "id": "avenue_circling",
+                "status": "fail",
+                "message": str(rollup.get("circling_diagnostic") or "Avenue circling detected"),
+            }
+        )
+        inquiries.append(
+            f"Avenue {rollup.get('avenue_id')!r} has reopened {rollup.get('reopen_without_scope_change_count')} time(s) "
+            "without a structured scope delta — what new mechanism or scope bound justifies continuing instead of closing?"
+        )
+
+    return {
+        "checks": checks,
+        "inquiries": inquiries,
+        "has_blocking_gap": has_blocking_gap,
+    }

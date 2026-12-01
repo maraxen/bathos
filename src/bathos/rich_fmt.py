@@ -580,6 +580,61 @@ def render_campaign_review(
     else:
         console.print(Text("Blast radius: clean", style="dim"))
 
+    # Direction & Avenue Health (#3353)
+    direction = review.get("direction") or {}
+    if isinstance(direction, dict) and direction:
+        rec = direction.get("record") or {}
+        headroom = direction.get("headroom_status") or {}
+        unrun_arms = direction.get("unrun_arms") or []
+        stale_siblings = direction.get("stale_open_siblings") or []
+        rollup = direction.get("avenue_rollup") or {}
+        has_dir_content = bool(
+            rec.get("avenue_id")
+            or headroom.get("metric_role")
+            or headroom.get("target_metric")
+            or unrun_arms
+            or stale_siblings
+            or rollup.get("circling_detected")
+        )
+        if has_dir_content:
+            dir_table = Table(title="Direction & Avenue Health")
+            dir_table.add_column("Check", style="cyan")
+            dir_table.add_column("Status")
+            if rec.get("avenue_id"):
+                dir_table.add_row("Avenue", str(rec["avenue_id"]))
+            if headroom.get("metric_role") or headroom.get("target_metric"):
+                hr_detail = (
+                    f"role={headroom.get('metric_role') or 'unset'}, "
+                    f"target={headroom.get('target_metric') or '—'}, "
+                    f"end={headroom.get('end_metric') or '—'}, "
+                    f"headroom_run={headroom.get('headroom_run_id') or 'none'}"
+                )
+                if headroom.get("headroom_waiver"):
+                    hr_detail += f" (waived by {headroom.get('headroom_waiver_owner') or '?'})"
+                dir_table.add_row("Headroom", hr_detail)
+            if unrun_arms:
+                dir_table.add_row(
+                    "Unrun Arms",
+                    ", ".join(str(a.get("arm_id") or a.get("sidecar_path", "?")) for a in unrun_arms),
+                )
+            if stale_siblings:
+                dir_table.add_row(
+                    "Stale Open Siblings",
+                    ", ".join(
+                        f"{s.get('campaign_id', '')[:8]}({s.get('name', '?')})"
+                        for s in stale_siblings
+                    ),
+                )
+            if rollup:
+                c_txt = (
+                    f"CIRCLING DETECTED ({rollup.get('reopen_without_scope_change_count', 0)}/"
+                    f"{rollup.get('circling_reopen_limit_k', 2)})"
+                    if rollup.get("circling_detected")
+                    else f"ok (reopens={rollup.get('reopen_without_scope_change_count', 0)})"
+                )
+                dir_table.add_row("Avenue Circling", c_txt)
+            console.print(dir_table)
+
 
 def _get_status_color(status: str) -> str:
     """Return Rich color style for status."""
