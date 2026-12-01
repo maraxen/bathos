@@ -242,7 +242,8 @@ class TestMinimalGraderAndNCs:
         )
         assert graded.result["clauses"][0]["axes"]["result"]["value"] == "PASSES"
         assert graded.result["clauses"][0]["axes"]["registration"]["value"] == "retrospective"
-        assert graded.result["clauses"][0]["axes"]["assurance"]["pending_count"] == 21
+        # WP05a part A: G20 is active, so 21 pending falls to 20 (spec §3.11.2).
+        assert graded.result["clauses"][0]["axes"]["assurance"]["pending_count"] == 20
         assert graded.result["grade_inputs"]["target_revisions"]["implementation"] == res_decl.head_commit
 
         # Verify passes verbatim

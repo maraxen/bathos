@@ -136,6 +136,60 @@ def test_pre_existing_overlay_hook_with_old_signature_still_runs(tmp_path: Path)
     assert read_runs(cat)  # the catalog is still readable after the grade
 
 
+def test_g20_unprobed_load_bearing_assumption_marks_cells_and_counts_on_badge(tmp_path: Path) -> None:
+    """NC G20: an unprobed load-bearing assumption gives citing cells rests_on_unprobed and the count."""
+    from bathos.parity.badge import _qualifiers
+
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    raw = decl_path.read_text(encoding="utf-8")
+    decl_path.write_text(
+        raw
+        + "\n[[assumption]]\n"
+        + 'id = "AS-1"\n'
+        + 'text = "Residues are presented in the same order on both sides"\n'
+        + "load_bearing = true\n"
+        + 'status = "unprobed"\n'
+        + 'probe = "Compare residue identifiers of both sides parsed inputs"\n',
+        encoding="utf-8",
+    )
+    decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+    declare_parity_record(decl_path, parity_store=store)
+    _write_good_evidence(store, cat, decl, "run-g20")
+
+    grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    cell = next(c for c in grade.result["cells"] if c["cell_id"] == _cell_id(decl))
+    assert "rests_on_unprobed:AS-1" in cell["overlays"]
+    assert grade.result["cell_counts"]["unprobed_assumptions"] == 1
+    quals = _qualifiers({"cells": grade.result["cells"], "cell_counts": grade.result["cell_counts"]})
+    assert "unprobed assumptions (1)" in quals
+
+
+def test_g20_probed_assumptions_add_no_overlay_and_no_count(tmp_path: Path) -> None:
+    """A probed assumption carries no overlay and leaves the count out of the result."""
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    raw = decl_path.read_text(encoding="utf-8")
+    decl_path.write_text(
+        raw
+        + "\n[[assumption]]\n"
+        + 'id = "AS-1"\n'
+        + 'text = "Residues are presented in the same order on both sides"\n'
+        + "load_bearing = true\n"
+        + 'status = "probed"\n'
+        + 'evidence = "run:run-probe"\n',
+        encoding="utf-8",
+    )
+    decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+    declare_parity_record(decl_path, parity_store=store)
+    _write_good_evidence(store, cat, decl, "run-probed")
+
+    grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    cell = next(c for c in grade.result["cells"] if c["cell_id"] == _cell_id(decl))
+    assert not any(o.startswith("rests_on_unprobed") for o in cell["overlays"])
+    assert "unprobed_assumptions" not in grade.result["cell_counts"]
+
+
 def _declare_other_record(repo: Path, store: Path, name: str) -> None:
     """Append a ledger entry for a second record. Its file is not the graded declaration."""
     raw = render_declaration_scaffold(name).replace(

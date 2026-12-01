@@ -356,6 +356,10 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
     if sup_cnt > 0:
         quals.append(f"superseded runs ({sup_cnt})")
 
+    unprobed_k = int(counts.get("unprobed_assumptions") or 0)
+    if unprobed_k > 0:
+        quals.append(f"unprobed assumptions ({unprobed_k})")
+
     if tool.get("third_party"):
         quals.append("kinds declared by us")
     if parity_meta.get("control"):

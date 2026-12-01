@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any
 
 from bathos.parity.ledger import ParityLedgerEntry, read_entries
 from bathos.schema import Run
@@ -35,6 +36,32 @@ class GradeContext:
     ledger_high_water_mark: str | None
     ledger_entries: tuple[ParityLedgerEntry, ...]
     runs_by_id: Mapping[str, Run] = field(default_factory=lambda: MappingProxyType({}))
+
+
+def unprobed_assumption_ids(declaration: Mapping[str, Any]) -> list[str]:
+    """Ids of the load-bearing ``[[assumption]]`` entries whose status is ``unprobed`` (spec §3.16).
+
+    Read in declaration order. A non-table entry is skipped here: G01 refuses it at validation.
+    """
+    out: list[str] = []
+    raw = declaration.get("assumption", [])
+    if not isinstance(raw, list):
+        return out
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("load_bearing") is True and entry.get("status") == "unprobed":
+            out.append(str(entry.get("id", "")))
+    return out
+
+
+def g20_overlays(declaration: Mapping[str, Any]) -> list[str]:
+    """The ``rests_on_unprobed:<id>`` overlays that every citing cell carries (G20, spec §3.16).
+
+    The assumption block names no cells, so a load-bearing record-level assumption is cited by every
+    planned cell of the record.
+    """
+    return [f"rests_on_unprobed:{aid}" for aid in unprobed_assumption_ids(declaration)]
 
 
 def ledger_entries_upto(store_root: Path | str, mark: str | None) -> tuple[ParityLedgerEntry, ...]:

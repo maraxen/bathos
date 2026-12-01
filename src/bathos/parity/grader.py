@@ -35,7 +35,7 @@ from bathos.config import default_catalog_dir
 from bathos.errors import ParityVerifyError
 from bathos.git import capture_git_state
 from bathos.index import connect_read
-from bathos.parity.axes import RING0_ACTIVE_G_CODES, compute_axes_and_clauses
+from bathos.parity.axes import RING1_PART_A_ACTIVE_G_CODES, compute_axes_and_clauses
 from bathos.parity.declare import (
     ParityDeclareError,
     load_declaration_baseline,
@@ -54,7 +54,12 @@ from bathos.parity.evidence import (
     validate_cell_evidence,
 )
 from bathos.parity.gate_ladder import load_parity_gate_stages
-from bathos.parity.grader_core import GradeContext, build_grade_context
+from bathos.parity.grader_core import (
+    GradeContext,
+    build_grade_context,
+    g20_overlays,
+    unprobed_assumption_ids,
+)
 from bathos.parity.judgement import judgement_root
 from bathos.parity.ledger import (
     PriorDeclarationBlobError,
@@ -972,6 +977,7 @@ def _evaluate_cell(
     hooks: Sequence[CellOverlayHook],
     context: GradeContext | None = None,
     context_hooks: Sequence[ContextCellHook] = (),
+    static_overlays: Sequence[str] = (),
 ) -> dict[str, Any]:
     comp_id = str(plan_cell["component_id"])
     use_id = str(plan_cell["use_id"])
@@ -1113,7 +1119,7 @@ def _evaluate_cell(
         "nondegeneracy": {"status": "not_checked_ring0"},
         "evidence_level": _derive_cell_evidence_level(()),
         "reference_source": "sealed_dump" if ref_kind == "sealed_dump" else None,
-        "overlays": [],
+        "overlays": list(static_overlays),
         "flags": [],
         "verdict": "not_run",
     }
@@ -1364,6 +1370,8 @@ def _build_result_payload(
         ledger_high_water_mark=ledger_mark,
         runs_by_id=runs_by_id,
     )
+    # G20 (spec §3.16): a load-bearing unprobed assumption is carried by every citing cell.
+    g20_cell_overlays = g20_overlays(declaration)
     sealed_dump_cache: dict[str, dict[str, np.ndarray]] = {}
     evaluated_cells: list[dict[str, Any]] = []
     for plan_cell in declaration.get("cell_plan", []):
@@ -1385,6 +1393,7 @@ def _build_result_payload(
                 hooks=all_hooks,
                 context=grade_context,
                 context_hooks=all_context_hooks,
+                static_overlays=g20_cell_overlays,
             )
         )
     evaluated_cells.sort(key=lambda c: str(c["cell_id"]))
@@ -1480,7 +1489,7 @@ def _build_result_payload(
     clauses, gates, cell_counts = compute_axes_and_clauses(
         declaration=declaration,
         cells=evaluated_cells,
-        active_g_codes=RING0_ACTIVE_G_CODES,
+        active_g_codes=RING1_PART_A_ACTIVE_G_CODES,
         gate_stages=gate_stages,
         baseline_sha=baseline_sha,
         graded_sha=decl_sha,
@@ -1492,6 +1501,9 @@ def _build_result_payload(
     )
     if all_superseded_runs:
         cell_counts["superseded_runs"] = len(all_superseded_runs)
+    unprobed_k = len(unprobed_assumption_ids(declaration))
+    if unprobed_k:
+        cell_counts["unprobed_assumptions"] = unprobed_k
 
     # Dual display: whenever graded declaration differs from first declaration (§3.17.3, WP05d)
     dual_display_result: dict[str, Any] | None = None
@@ -1518,13 +1530,14 @@ def _build_result_payload(
                     hooks=all_hooks,
                     context=grade_context,
                     context_hooks=all_context_hooks,
+                    static_overlays=g20_cell_overlays,
                 )
             )
         first_cells.sort(key=lambda c: str(c["cell_id"]))
         first_clauses, _first_gates, first_counts = compute_axes_and_clauses(
             declaration=first_decl,
             cells=first_cells,
-            active_g_codes=RING0_ACTIVE_G_CODES,
+            active_g_codes=RING1_PART_A_ACTIVE_G_CODES,
             gate_stages=gate_stages,
             baseline_sha=baseline_sha,
             graded_sha=baseline_sha,
@@ -1777,7 +1790,7 @@ def grade_parity_record(
     )
     effective_gate_stages = {
         code: discovered_stages.get(code, "shadow")
-        for code in RING0_ACTIVE_G_CODES
+        for code in RING1_PART_A_ACTIVE_G_CODES
     }
 
     if verify:
