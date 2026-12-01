@@ -54,6 +54,7 @@ from bathos.parity.evidence import (
     validate_cell_evidence,
 )
 from bathos.parity.gate_ladder import load_parity_gate_stages
+from bathos.parity.grader_core import GradeContext, build_grade_context
 from bathos.parity.ledger import (
     PriorDeclarationBlobError,
     indexed_prior_count,
@@ -89,14 +90,25 @@ from bathos.validity import ValidityResult, resolve_validity
 from bathos.workspace import resolve_workspace
 
 CellOverlayHook = Callable[[dict[str, Any], Mapping[str, Any]], Sequence[str]]
+#: A hook that also receives the read-only :class:`GradeContext` (WP05a). Old hooks keep the
+#: two-argument signature; a context hook is registered separately and never called with the context
+#: positionally in place of an old hook.
+ContextCellHook = Callable[[dict[str, Any], Mapping[str, Any], GradeContext], Sequence[str]]
 
 _REGISTERED_OVERLAY_HOOKS: list[CellOverlayHook] = []
+_REGISTERED_CONTEXT_HOOKS: list[ContextCellHook] = []
 
 
 def register_overlay_hook(hook: CellOverlayHook) -> None:
     """Register a module-level per-cell overlay hook for downstream WPs."""
     if hook not in _REGISTERED_OVERLAY_HOOKS:
         _REGISTERED_OVERLAY_HOOKS.append(hook)
+
+
+def register_context_hook(hook: ContextCellHook) -> None:
+    """Register a module-level per-cell hook that receives the read-only grade context (WP05a)."""
+    if hook not in _REGISTERED_CONTEXT_HOOKS:
+        _REGISTERED_CONTEXT_HOOKS.append(hook)
 
 
 class ParityGradeError(RuntimeError):
@@ -956,6 +968,8 @@ def _evaluate_cell(
     expected_project_slug: str,
     sealed_dump_cache: dict[str, dict[str, np.ndarray]],
     hooks: Sequence[CellOverlayHook],
+    context: GradeContext | None = None,
+    context_hooks: Sequence[ContextCellHook] = (),
 ) -> dict[str, Any]:
     comp_id = str(plan_cell["component_id"])
     use_id = str(plan_cell["use_id"])
@@ -1213,6 +1227,13 @@ def _evaluate_cell(
         for ov in extra_overlays:
             if ov not in base_row["overlays"]:
                 base_row["overlays"].append(ov)
+    if context_hooks:
+        if context is None:
+            raise ValueError("context_hooks require a GradeContext")
+        for ctx_hook in context_hooks:
+            for ov in ctx_hook(base_row, declaration, context):
+                if ov not in base_row["overlays"]:
+                    base_row["overlays"].append(ov)
 
     base_row["evidence_level"] = _derive_cell_evidence_level(
         per_run_evals,
@@ -1240,6 +1261,7 @@ def _build_result_payload(
     gate_stages: Mapping[str, str],
     comparison_backend: Mapping[str, Any],
     overlay_hooks: Sequence[CellOverlayHook],
+    context_hooks: Sequence[ContextCellHook] = (),
 ) -> dict[str, Any]:
     record_id = str(declaration["parity"]["record_id"])
     uses_by_id = {str(u["id"]): u for u in declaration.get("use", [])}
@@ -1331,6 +1353,13 @@ def _build_result_payload(
             manifest_decl_sha_by_run[rid] = str(m["declaration_blob_sha256"])
 
     all_hooks = [*_REGISTERED_OVERLAY_HOOKS, *overlay_hooks]
+    all_context_hooks = [*_REGISTERED_CONTEXT_HOOKS, *context_hooks]
+    grade_context = build_grade_context(
+        record_id=record_id,
+        store_root=store.root,
+        ledger_high_water_mark=None,
+        runs_by_id=runs_by_id,
+    )
     sealed_dump_cache: dict[str, dict[str, np.ndarray]] = {}
     evaluated_cells: list[dict[str, Any]] = []
     for plan_cell in declaration.get("cell_plan", []):
@@ -1350,6 +1379,8 @@ def _build_result_payload(
                 expected_project_slug=expected_project_slug,
                 sealed_dump_cache=sealed_dump_cache,
                 hooks=all_hooks,
+                context=grade_context,
+                context_hooks=all_context_hooks,
             )
         )
     evaluated_cells.sort(key=lambda c: str(c["cell_id"]))
@@ -1481,6 +1512,8 @@ def _build_result_payload(
                     expected_project_slug=expected_project_slug,
                     sealed_dump_cache=sealed_dump_cache,
                     hooks=all_hooks,
+                    context=grade_context,
+                    context_hooks=all_context_hooks,
                 )
             )
         first_cells.sort(key=lambda c: str(c["cell_id"]))
@@ -1528,7 +1561,7 @@ def _build_result_payload(
         "evidence_run_ids_filter": (
             sorted(str(r) for r in evidence_run_ids) if evidence_run_ids is not None else None
         ),
-        "overlay_hooks": [_hook_identity(h) for h in all_hooks],
+        "overlay_hooks": [_hook_identity(h) for h in [*all_hooks, *all_context_hooks]],
     }
 
     payload: dict[str, Any] = {
@@ -1683,6 +1716,7 @@ def grade_parity_record(
     verify: bool = False,
     track_run: bool = True,
     overlay_hooks: Sequence[CellOverlayHook] = (),
+    context_hooks: Sequence[ContextCellHook] = (),
 ) -> GradeResult:
     """Grade a parity declaration against stored ``cell_evidence.v1`` (WP05d)."""
     dpath = Path(decl_path).resolve()
@@ -1792,6 +1826,7 @@ def grade_parity_record(
             gate_stages=replay_gate_stages,
             comparison_backend=replay_backend,
             overlay_hooks=overlay_hooks,
+            context_hooks=context_hooks,
         )
         replayed_bytes = serialize_result(replayed)
         if replayed_bytes != existing_bytes:
@@ -1848,6 +1883,7 @@ def grade_parity_record(
         gate_stages=effective_gate_stages,
         comparison_backend=get_backend_identity(),
         overlay_hooks=overlay_hooks,
+        context_hooks=context_hooks,
     )
     out_bytes = serialize_result(payload)
     atomic_write_bytes(out_p, out_bytes)
