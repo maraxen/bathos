@@ -42,7 +42,7 @@ import tempfile
 import time
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from bathos.parity.pathdisplay import path_for_record
 from bathos.parity.store import (
@@ -143,13 +143,17 @@ def _write_exit_record():
         no_file = []
         for name in sorted(names):
             try:
-                path = getattr(_sys.modules.get(name), "__file__", None)
+                mod = _sys.modules.get(name)
+                if mod is None:
+                    continue
+                path = getattr(mod, "__file__", None)
                 if isinstance(path, str) and path and path != _SHIM_FILE:
                     modules.append([name, path])
                 elif not isinstance(path, str) or not path:
                     no_file.append(name)
             except Exception:
                 continue
+        no_file_truncated = len(no_file) > 5000
         no_file = no_file[:5000]
         pid = _os.getpid()
         body = {
@@ -160,6 +164,7 @@ def _write_exit_record():
             "chain": _STATE["chain"],
             "modules": modules,
             "no_file": no_file,
+            "no_file_truncated": no_file_truncated,
             "entry_packages": _entry_packages(),
         }
         name = str(pid) + "-" + _TOKEN + ".json"
@@ -255,19 +260,26 @@ def _hash_path(raw: str, deadline: float) -> str:
         return f"failed:{type(exc).__name__}"
 
 
-def _read_records(
-    shim_dir: Path, deadline: float
-) -> tuple[list[dict[str, Any]], list[tuple[str, str]], list[str], list[str], int]:
-    """Read the per-process records. Oversized files and records past *deadline* count as unreadable.
+class _Records(NamedTuple):
+    processes: list[dict[str, Any]]
+    rows: list[tuple[str, str]]
+    packages: list[str]
+    no_file: list[str]
+    no_file_truncated: bool
+    unreadable: int
 
-    Returns ``(processes, module rows, entry packages, no-file module names, unreadable count)``. A
-    ``/2`` record has neither list. A malformed ``entry_packages`` or ``no_file`` field is ignored, not
-    treated as an unreadable record.
+
+def _read_records(shim_dir: Path, deadline: float) -> _Records:
+    """Read the per-process records. Oversized files, records past *deadline*, and records with a
+    malformed module row count as unreadable; a malformed row also means none of that record's rows
+    are added. A ``/2`` record has no ``entry_packages`` or ``no_file``. A malformed ``entry_packages``
+    or ``no_file`` field is ignored, not treated as an unreadable record.
     """
     processes: list[dict[str, Any]] = []
     rows: list[tuple[str, str]] = []
     packages: set[str] = set()
     no_file: set[str] = set()
+    no_file_truncated = False
     unreadable = 0
     for path in sorted(shim_dir.glob("*.json")):
         if time.monotonic() >= deadline:
@@ -282,6 +294,9 @@ def _read_records(
             modules = body.get("modules")
             if not isinstance(modules, list):
                 raise ExitShimError("modules is not a list")
+            for item in modules:
+                if not (isinstance(item, list) and len(item) == 2 and all(isinstance(x, str) for x in item)):
+                    raise ExitShimError("malformed module row")
         except (OSError, ValueError, ExitShimError):
             unreadable += 1
             continue
@@ -293,16 +308,16 @@ def _read_records(
                 "module_count": len(modules),
             }
         )
-        for item in modules:
-            if isinstance(item, list) and len(item) == 2 and all(isinstance(x, str) for x in item):
-                rows.append((item[0], item[1]))
+        rows.extend((item[0], item[1]) for item in modules)
         listed = body.get("entry_packages")
         if isinstance(listed, list):
             packages.update(x for x in listed if isinstance(x, str) and x)
         missing = body.get("no_file")
         if isinstance(missing, list):
             no_file.update(x for x in missing if isinstance(x, str) and x)
-    return processes, rows, sorted(packages), sorted(no_file), unreadable
+        if body.get("no_file_truncated") is True:
+            no_file_truncated = True
+    return _Records(processes, rows, sorted(packages), sorted(no_file), no_file_truncated, unreadable)
 
 
 #: Coverage of every ``ok`` key: only the processes that wrote a record are covered (see below).
@@ -315,6 +330,7 @@ def file_hash_code_keys(
     *,
     complete: bool = True,
     no_file: Iterable[str] = (),
+    no_file_truncated: bool = False,
 ) -> list[dict[str, Any]]:
     """The file-hash code key of each entry package, from merged module rows. Pure; never raises.
 
@@ -326,8 +342,10 @@ def file_hash_code_keys(
 
     An ``ok`` row also carries ``coverage: "exit_hook_only"``, ``scope`` (``main_script_only`` for the
     package ``__main__``, else ``package``), and ``members_without_file``: the count of *no_file* names
-    (loaded modules with no string ``__file__``) that are the package or start with ``package + "."``.
-    Those names do not fail the key, because namespace packages are legitimate.
+    (loaded modules with no string ``__file__``) that are the package or start with ``package + "."``,
+    excluding any name that has a file row in *modules*. Those names do not fail the key, because
+    namespace packages are legitimate. ``members_without_file_truncated`` is true when a process hit the
+    shim's name cap, so the count may be low.
 
     Coverage limits: the key covers the modules loaded in the processes that wrote a record. A process
     that died before ``atexit`` writes none and cannot be detected. Lazy imports mean two runs of the
@@ -342,7 +360,9 @@ def file_hash_code_keys(
     if not complete:
         return [{"package": p, "status": "failed:unreadable_records"} for p in packages_sorted]
     rows = [m for m in modules if isinstance(m, Mapping)]
-    missing = {n for n in no_file if isinstance(n, str)}
+    # A name with a file in one process and none in another is not a member without a file.
+    with_file = {m["module"] for m in rows if isinstance(m.get("module"), str)}
+    missing = {n for n in no_file if isinstance(n, str)} - with_file
     out: list[dict[str, Any]] = []
     for package in packages_sorted:
         prefix = package + "."
@@ -373,6 +393,8 @@ def file_hash_code_keys(
                 "coverage": KEY_COVERAGE,
                 "scope": "main_script_only" if package == "__main__" else "package",
                 "members_without_file": sum(1 for n in missing if n == package or n.startswith(prefix)),
+                # Always present, true only when a process hit the shim's name cap, so the count may be low.
+                "members_without_file_truncated": bool(no_file_truncated),
             }
         )
     return out
@@ -381,7 +403,8 @@ def file_hash_code_keys(
 def merge_records(shim_dir: Path, *, hash_budget_s: float = DEFAULT_HASH_BUDGET_S) -> dict[str, Any]:
     """Merge the per-process records in *shim_dir*, hashing each listed file once. Never raises."""
     deadline = time.monotonic() + max(float(hash_budget_s), 0.0)
-    processes, rows, packages, no_file, unreadable = _read_records(shim_dir, deadline)
+    read = _read_records(shim_dir, deadline)
+    processes, rows, packages, no_file, unreadable = read.processes, read.rows, read.packages, read.no_file, read.unreadable
     hashes: dict[str, str] = {}
     # Files of entry-package modules are hashed first, so a tight budget spends itself on them; the
     # output order below is unchanged (it is sorted after hashing).
@@ -413,7 +436,11 @@ def merge_records(shim_dir: Path, *, hash_budget_s: float = DEFAULT_HASH_BUDGET_
     # No shim record at all means no loaded-files list, so no code key is written (no ``code_keys``).
     if processes:
         merged["code_keys"] = file_hash_code_keys(
-            modules, packages, complete=(unreadable == 0), no_file=no_file
+            modules,
+            packages,
+            complete=(unreadable == 0),
+            no_file=no_file,
+            no_file_truncated=read.no_file_truncated,
         )
     return merged
 

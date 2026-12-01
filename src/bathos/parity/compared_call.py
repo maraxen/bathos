@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import sys
+import sysconfig
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -286,19 +287,59 @@ def resolve_callable(entry: Any) -> Any:
     """
     obj = entry
     try:
+        # One step at a time, so a wrapper of a partial (functools.wraps(partial_obj)) keeps going.
+        # The step bound stops a self-referential __wrapped__ cycle.
         for _ in range(_MAX_UNWRAP_STEPS):
             if isinstance(obj, functools.partial):
                 obj = obj.func
             elif inspect.ismethod(obj):
                 obj = obj.__func__
+            elif isinstance(partial_method := getattr(obj, "__partialmethod__", None), functools.partialmethod):
+                obj = partial_method.func
             elif hasattr(obj, "__wrapped__"):
-                obj = inspect.unwrap(obj)
-                break
+                obj = obj.__wrapped__
             else:
                 break
         return obj
-    except Exception:  # noqa: BLE001 - a cycle or a broken wrapper resolves to what we have
-        return entry
+    except Exception:  # noqa: BLE001 - a raising __wrapped__ or getattr resolves to the furthest object
+        return obj
+
+
+@functools.lru_cache(maxsize=1)
+def _stdlib_dir() -> str | None:
+    """The real path of the standard-library directory, or None when sysconfig cannot say."""
+    try:
+        return os.path.realpath(sysconfig.get_paths()["stdlib"])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _is_stdlib_top(top: str) -> bool:
+    """True when the loaded top-level module *top* is the standard library, judged by where it lives.
+
+    ``builtins`` and built-in or frozen modules (``spec.origin``) are stdlib. A module with a file is
+    stdlib only when that file is under the stdlib directory and not under ``site-packages`` or
+    ``dist-packages``. So a user's ``profile`` or ``test`` package is not mistaken for the stdlib one
+    by name. A loaded module with no file and no built-in origin (a user namespace package) is not
+    stdlib. Never raises; a failure is "not stdlib".
+    """
+    try:
+        if top == "builtins":
+            return True
+        mod = sys.modules.get(top)
+        origin = getattr(getattr(mod, "__spec__", None), "origin", None)
+        if origin in ("built-in", "frozen"):
+            return True
+        file = getattr(mod, "__file__", None)
+        stdlib = _stdlib_dir()
+        if not isinstance(file, str) or not file or stdlib is None:
+            return False
+        path = os.path.realpath(file)
+        if any(part in ("site-packages", "dist-packages") for part in Path(path).parts):
+            return False
+        return path == stdlib or path.startswith(stdlib + os.sep)
+    except Exception:  # noqa: BLE001 - classification failure is "not stdlib"
+        return False
 
 
 def _entry_package(entry: Any) -> str | None:
@@ -314,9 +355,9 @@ def _entry_package(entry: Any) -> str | None:
         if not isinstance(module, str) or not module:
             return None
         top = module.partition(".")[0]
-        if top == "builtins" or top in sys.stdlib_module_names:
+        if top not in sys.modules or _is_stdlib_top(top):
             return None
-        return top if top in sys.modules else None
+        return top
     except Exception:  # noqa: BLE001 - recording never fails the wrapped call
         return None
 

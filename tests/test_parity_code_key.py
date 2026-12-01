@@ -75,6 +75,7 @@ def test_key_is_the_documented_canonical_digest() -> None:
         "coverage": "exit_hook_only",
         "scope": "package",
         "members_without_file": 0,
+        "members_without_file_truncated": False,
     }
 
 
@@ -625,3 +626,178 @@ def test_entry_package_files_are_hashed_before_the_rest(base_env: Path, monkeypa
     merged = merge_records(shim_dir)
     assert calls == [member, other]
     assert [m["module"] for m in merged["modules"]] == ["aminx", "zzother"]
+
+
+# --- review round 2: stdlib by location, resolver, truncation, malformed rows, identity -----
+
+
+def test_a_user_module_named_like_a_stdlib_one_gets_its_package(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    user = types.ModuleType("profile")  # the stdlib module's name, loaded from a user directory
+    user.__file__ = str(tmp_path / "profile.py")
+    monkeypatch.setitem(sys.modules, "profile", user)
+    assert compared_call._entry_package(_entry_in("profile.sub")) == "profile"
+
+
+def test_builtin_and_stdlib_callables_get_no_package() -> None:
+    import json
+    import math
+
+    assert compared_call._entry_package(math.sqrt) is None
+    assert compared_call._entry_package(json.dumps) is None
+
+
+def test_wraps_of_a_partial_resolves_to_the_real_function(fake_package: str) -> None:
+    target = _entry_in(fake_package + ".sub")
+    part = functools.partial(target, 3)
+
+    def wrapper(*args, **kwargs):  # type: ignore[no-untyped-def]
+        return part(*args, **kwargs)
+
+    functools.update_wrapper(wrapper, part)
+    wrapper.__module__ = __name__  # the wrapper lives in this test module
+    assert compared_call.resolve_callable(wrapper) is target
+    assert compared_call._entry_package(wrapper) == fake_package
+
+
+def test_a_bound_method_resolves_to_its_function(fake_package: str) -> None:
+    class Holder:
+        def method(self) -> int:
+            return 1
+
+    Holder.method.__module__ = fake_package + ".sub"
+    bound = Holder().method
+    assert compared_call.resolve_callable(bound) is Holder.method
+    assert compared_call._entry_package(bound) == fake_package
+
+
+def test_a_raising_wrapped_attribute_returns_without_raising() -> None:
+    class Raising:
+        @property
+        def __wrapped__(self):  # type: ignore[no-untyped-def]
+            raise RuntimeError("planted")
+
+        def __call__(self) -> int:
+            return 1
+
+    obj = Raising()
+    assert compared_call.resolve_callable(obj) is obj
+
+
+def test_a_self_referential_wrapped_attribute_returns_without_raising() -> None:
+    class Cycle:
+        def __call__(self) -> int:
+            return 1
+
+    cycle = Cycle()
+    cycle.__wrapped__ = cycle
+    assert compared_call.resolve_callable(cycle) is cycle
+
+
+def _two(x: int) -> int:
+    return x * 10
+
+
+def _other(x: int) -> int:
+    return x + 1
+
+
+def test_identity_of_a_partial_is_the_underlying_function(monkeypatch: pytest.MonkeyPatch) -> None:
+    import re
+
+    monkeypatch.delenv("BTH_SHIM_DIR", raising=False)
+    p1 = functools.partial(_two, 1)
+    p2 = functools.partial(_two, 2)
+    q = functools.partial(_other, 1)
+    with compared_call.compared_call(side="ours") as s:
+        r1, r2, r3 = s.call(p1), s.call(p2), s.call(q)
+    assert (r1, r2, r3) == (10, 20, 2)  # the partial's result is what the call returns
+    recs = s.records
+    assert recs[0]["entry"]["qualname"] == f"{_two.__module__}.{_two.__qualname__}"
+    assert "functools" not in recs[0]["entry"]["qualname"]
+    assert re.fullmatch(r"[0-9a-f]{64}", recs[0]["entry"]["file_sha256"])
+    assert [r["call_count"] for r in recs] == [1, 2, 1]  # counts are per underlying function
+
+
+# --- review round 2: no-file names, truncation, malformed rows -----------------------------
+
+
+def test_a_name_with_a_file_in_another_process_is_not_a_member_without_file(base_env: Path) -> None:
+    lib = _module_file(base_env, "aminx_ns_here", "X = 1\n")
+    ns_file = _module_file(base_env, "aminx_ns_file", "N = 1\n")
+    shim_dir = base_env / "ns_split"
+    _write_process(shim_dir, 151, [["aminx", lib]], ["aminx"], SHIM_RECORD_SCHEMA)
+    body = json.loads((shim_dir / "151-t151.json").read_text(encoding="utf-8"))
+    body["no_file"] = ["aminx.ns"]
+    (shim_dir / "151-t151.json").write_text(json.dumps(body), encoding="utf-8")
+    _write_process(shim_dir, 152, [["aminx.ns", ns_file]], None, SHIM_RECORD_SCHEMA)
+    (row,) = merge_records(shim_dir)["code_keys"]
+    assert row["status"] == "ok"
+    assert row["members_without_file"] == 0
+
+
+@pytest.mark.parametrize("truncated", [True, False])
+def test_truncation_flag_is_on_every_ok_row(base_env: Path, truncated: bool) -> None:
+    lib = _module_file(base_env, f"aminx_trunc_{truncated}", "X = 1\n")
+    shim_dir = base_env / f"trunc_{truncated}"
+    _write_process(shim_dir, 161, [["aminx", lib]], ["aminx"], SHIM_RECORD_SCHEMA)
+    body = json.loads((shim_dir / "161-t161.json").read_text(encoding="utf-8"))
+    body["no_file_truncated"] = truncated
+    (shim_dir / "161-t161.json").write_text(json.dumps(body), encoding="utf-8")
+    (row,) = merge_records(shim_dir)["code_keys"]
+    assert row["status"] == "ok"
+    assert row["members_without_file_truncated"] is truncated
+
+
+def test_a_malformed_module_row_makes_its_record_unreadable_and_adds_no_rows(base_env: Path) -> None:
+    lib = _module_file(base_env, "aminx_good_row", "X = 1\n")
+    shim_dir = base_env / "bad_row"
+    _write_process(shim_dir, 171, [["aminx", lib], ["aminx.x"]], ["aminx"], SHIM_RECORD_SCHEMA)  # one-element row
+    _write_process(shim_dir, 172, [["aminx", lib]], ["aminx"], SHIM_RECORD_SCHEMA)
+    merged = merge_records(shim_dir)
+    assert merged["unreadable_records"] == 1
+    assert [p["pid"] for p in merged["processes"]] == [172]
+    assert [m["module"] for m in merged["modules"]] == ["aminx"]
+    assert merged["code_keys"] == [{"package": "aminx", "status": "failed:unreadable_records"}]
+
+
+def test_a_blocked_import_is_not_listed_and_the_name_cap_sets_the_flag(tmp_path: Path) -> None:
+    proj = tmp_path / "blk"
+    proj.mkdir()
+    (proj / "child.py").write_text(
+        "import sys, types\n"
+        "sys.modules['wp56blocked'] = None\n"
+        "for i in range(5001):\n"
+        "    m = types.ModuleType(f'wp56nofile{i}')\n"
+        "    m.__file__ = None\n"
+        "    sys.modules[m.__name__] = m\n",
+        encoding="utf-8",
+    )
+    src = Path(bathos.__file__).resolve().parents[1]
+    env = dict(os.environ)
+    for key in ("PYTHONPATH", "BTH_SHIM_DIR", "BTH_SEED", "BTH_PARITY_STORE"):
+        env.pop(key, None)
+    env["PYTHONPATH"] = str(src)
+    shim_dir, status = prepare_shim(tmp_path, "run-blk", env)
+    assert status == "prepared" and shim_dir is not None
+    proc = subprocess.run([sys.executable, str(proj / "child.py")], env=env, cwd=proj, capture_output=True, text=True, timeout=120, check=False)
+    assert proc.returncode == 0, proc.stderr
+    body = json.loads(next(shim_dir.glob("*.json")).read_text(encoding="utf-8"))
+    assert "wp56blocked" not in body["no_file"]
+    assert "wp56blocked" not in {row[0] for row in body["modules"]}
+    assert len(body["no_file"]) == 5000
+    assert body["no_file_truncated"] is True
+
+
+# --- review round 2: the zero-budget and unhashed paths, named exactly --------------------
+
+
+def test_unreadable_status_is_reached_only_with_another_readable_record(base_env: Path) -> None:
+    lib = _module_file(base_env, "aminx_unr", "X = 1\n")
+    shim_dir = base_env / "unr"
+    _write_process(shim_dir, 181, [["aminx", lib]], ["aminx"], SHIM_RECORD_SCHEMA)
+    (shim_dir / "99-bad.json").write_text("{not json", encoding="utf-8")
+    merged = merge_records(shim_dir)
+    assert merged["unreadable_records"] == 1
+    assert merged["code_keys"] == [{"package": "aminx", "status": "failed:unreadable_records"}]
