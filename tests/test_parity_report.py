@@ -44,6 +44,7 @@ from bathos.parity.store import ParityStore
 from bathos.schema import Run
 from tests._parity_clock import freeze_ledger_clock
 from tests._parity_compared_calls import both_sides
+from tests._parity_env_seed import install_code_key_seed, keyed_both_sides, write_pin_copy
 from tests._parity_judgements import install_declare_seed
 
 
@@ -51,6 +52,12 @@ from tests._parity_judgements import install_declare_seed
 def _scaffold_judgements_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every declare in this module records the scaffold's judgements (G16, WP05a). See _parity_judgements."""
     install_declare_seed(monkeypatch, sys.modules[__name__])
+
+
+@pytest.fixture(autouse=True)
+def _our_code_key_seeded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every run carries a complete code key, so G06 is not what these tests are about (WP05a part B)."""
+    install_code_key_seed(monkeypatch)
 
 
 @pytest.fixture(autouse=True)
@@ -285,7 +292,7 @@ def _build_graded_fixture(tmp_path: Path, *, run_evidence: bool = True) -> tuple
     if run_evidence:
         cid = _cell_id(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", id="r1", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r1", exit_code=0, status="completed", outcome="pass"),
             cat_dir,
         )
         write_cell_evidence(
@@ -295,7 +302,8 @@ def _build_graded_fixture(tmp_path: Path, *, run_evidence: bool = True) -> tuple
             run_id="r1",
             ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
             reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
+            # A real stored code key: the CLI verify below runs in a subprocess, where the seed is absent.
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=keyed_both_sides(store_dir, "r1"),
         )
     graded = grade_parity_record(
         decl_path, parity_store=store_dir, catalog_dir=cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False
@@ -445,7 +453,7 @@ class TestReportGenerationAndNegativeControls:
         d20.write_text(strict_toml.replace("demo-report-v1", "aminx-parity-v1"), encoding="utf-8")
         first_decl_res = declare_parity_record(d20, parity_store=store_dir, repo_root=decl_path.parent)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(d20), epistemic_class="confirmatory", stage_name="validation", id="r-ex20", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(d20), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-ex20", exit_code=0, status="completed", outcome="pass"),
             cat_dir,
         )
         write_cell_evidence(
@@ -746,7 +754,7 @@ class TestReportCoreAndDisclosureTiers:
                 git_branch="main",
                 git_dirty=False,
                 declaration_blob_sha256=_sha_file(decl_path),
-                epistemic_class="confirmatory", stage_name="validation",
+                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 id="r-fail",
                 exit_code=0,
                 status="completed",
@@ -875,7 +883,7 @@ class TestReportCoreAndDisclosureTiers:
         declare_parity_record(s_decl_path, parity_store=s_store_dir)
         s_cid = _cell_id(s_decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(s_decl_path), epistemic_class="confirmatory", stage_name="validation", id="r-sealed", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(s_decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-sealed", exit_code=0, status="completed", outcome="pass"),
             s_cat_dir,
         )
         write_cell_evidence(
@@ -1039,7 +1047,7 @@ class TestReportCoreAndDisclosureTiers:
                 git_branch="main",
                 git_dirty=False,
                 declaration_blob_sha256=_sha_file(decl_path),
-                epistemic_class="confirmatory", stage_name="validation",
+                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 id="r-reexec-manifest",
                 exit_code=0,
                 status="completed",
@@ -1115,7 +1123,7 @@ class TestReportCoreAndDisclosureTiers:
                 git_branch="main",
                 git_dirty=False,
                 declaration_blob_sha256=_sha_file(decl_path),
-                epistemic_class="confirmatory", stage_name="validation",
+                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 id="r-fail-e",
                 timestamp=_after_declare(datetime(2026, 11, 25, 9, 0, tzinfo=UTC)),
                 exit_code=1,
@@ -1133,7 +1141,7 @@ class TestReportCoreAndDisclosureTiers:
                 git_branch="main",
                 git_dirty=False,
                 declaration_blob_sha256=_sha_file(decl_path),
-                epistemic_class="confirmatory", stage_name="validation",
+                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 id="r-pass-e",
                 timestamp=_after_declare(datetime(2026, 11, 25, 10, 0, tzinfo=UTC)),
                 exit_code=0,
@@ -1320,7 +1328,7 @@ class TestReportCoreAndDisclosureTiers:
                 git_branch="main",
                 git_dirty=True,
                 declaration_blob_sha256=_sha_file(decl_path),
-                epistemic_class="confirmatory", stage_name="validation",
+                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 id="r-dirty-1",
                 exit_code=0,
                 status="completed",
@@ -1337,6 +1345,8 @@ class TestReportCoreAndDisclosureTiers:
             reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
             input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
         )
+        # G07: a dirty implementation tree needs a pin snapshot (the pin-record copy, WP12c).
+        write_pin_copy(store_dir, "r-dirty-1")
         graded = grade_parity_record(
             decl_path, parity_store=store_dir, catalog_dir=cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False
         )
@@ -1755,7 +1765,7 @@ class TestRing1Findings5And6Report:
                     outcome="pass",
                     # G03/G05: a run is evidence only if it cites the declared version and is confirmatory.
                     declaration_blob_sha256=_sha_file(decl_path),
-                    epistemic_class="confirmatory", stage_name="validation",
+                    epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 ),
                 cat_dir,
             )
@@ -1937,7 +1947,7 @@ class TestRing1Findings5And6Report:
                     outcome=outcome,
                     # G03/G05: a run is evidence only if it cites the declared version and is confirmatory.
                     declaration_blob_sha256=_sha_file(decl1),
-                    epistemic_class="confirmatory", stage_name="validation",
+                    epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 ),
                 cat1,
             )
@@ -1987,7 +1997,7 @@ class TestRing1Findings5And6Report:
                     outcome="pass",
                     # G03/G05: a run is evidence only if it cites the declared version and is confirmatory.
                     declaration_blob_sha256=_sha_file(decl2),
-                    epistemic_class="confirmatory", stage_name="validation",
+                    epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
                 ),
                 cat2,
             )

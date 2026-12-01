@@ -367,6 +367,7 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
             declaration_blob_sha256=hashlib.sha256(decl_path.read_bytes()).hexdigest(),  # G03: cite the version
             epistemic_class="confirmatory",
             stage_name="validation",  # G05
+            env_completeness="complete",  # G07
             id="r-wp17",
             exit_code=0,
             status="completed",

@@ -30,6 +30,7 @@ from bathos.parity.schema import compute_cell_id, render_declaration_scaffold
 from bathos.schema import Run
 from tests._parity_clock import LEDGER_CLOCK, freeze_ledger_clock, set_ledger_clock
 from tests._parity_compared_calls import both_sides
+from tests._parity_env_seed import install_code_key_seed
 from tests._parity_judgements import install_declare_seed, seed_scaffold_judgements
 
 
@@ -37,6 +38,12 @@ from tests._parity_judgements import install_declare_seed, seed_scaffold_judgeme
 def _scaffold_judgements_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every declare in this module records the scaffold's judgements, except the G16 controls below."""
     install_declare_seed(monkeypatch, sys.modules[__name__])
+
+
+@pytest.fixture(autouse=True)
+def _our_code_key_seeded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every run carries a complete code key, so G06 is not what these tests are about (WP05a part B)."""
+    install_code_key_seed(monkeypatch)
 
 
 @pytest.fixture(autouse=True)
@@ -97,6 +104,7 @@ def _anchored(
     timestamp: datetime | None = None,
     epistemic_class: str | None = "confirmatory",
     stage_name: str | None = "validation",
+    env_completeness: str | None = "complete",
 ) -> Run:
     """A passing run row that cites the declaration file's current sha (or *cited_sha*)."""
     kwargs: dict[str, Any] = {}
@@ -115,6 +123,7 @@ def _anchored(
         outcome="pass",
         epistemic_class=epistemic_class,
         stage_name=stage_name,
+        env_completeness=env_completeness,
         declaration_blob_sha256=cited_sha if cited_sha is not None else _sha_of(decl_path),
         **kwargs,
     )

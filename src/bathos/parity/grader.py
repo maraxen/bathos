@@ -70,6 +70,7 @@ from bathos.parity.grader_core import (
     registered_declaration_sha,
     unprobed_assumption_ids,
 )
+from bathos.parity.grader_env import check_cell as check_cell_env
 from bathos.parity.judgement import judgement_root
 from bathos.parity.ledger import (
     PriorDeclarationBlobError,
@@ -1279,6 +1280,25 @@ def _evaluate_cell(
         }
         base_row["verdict"] = verdict
         base_row["flags"] = flags
+
+    # G06 and G07 (§3.11.2, §6.4): our code key, environment, runtime and git state of the runs that
+    # survived G03/G05. Confirmatory records only. Only a pass becomes inconclusive; any other verdict
+    # keeps itself and gains the flags.
+    if (
+        str(declaration.get("parity", {}).get("mode", "")) == "confirmatory"
+        and not plan_cell.get("exploratory", False)
+        and usable_manifests
+    ):
+        env_findings = check_cell_env(
+            usable_manifests=usable_manifests, runs_by_id=runs_by_id, store_root=store.root
+        )
+        for fl in env_findings.flags:
+            if fl not in base_row["flags"]:
+                base_row["flags"].append(fl)
+        if env_findings.reasons and base_row["verdict"] == "pass":
+            base_row["verdict"] = "inconclusive"
+        if env_findings.snapshot_commits:
+            base_row["snapshot_commits"] = env_findings.snapshot_commits
 
     # G16 (§3.11.2): a cell that rests on a judgement-bearing block with no judgement record is
     # inconclusive, reason judgement_missing (a passing cell only; see the rule below).
