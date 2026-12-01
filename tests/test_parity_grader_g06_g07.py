@@ -590,14 +590,76 @@ def test_g07_a_pooled_ours_runtime_difference_is_flagged_without_the_reference_s
     assert "runtime_not_unanimous" in findings.g07_flags
 
 
-def test_g07_the_reference_env_must_not_be_our_own_blob(ws) -> None:
+def _pids(ours: int | None, reference: int | None) -> list[dict[str, Any]]:
+    """The default records with the given pid on each side; None removes the pid."""
+    calls = _calls()
+    for rec in calls:
+        pid = ours if rec["side"] == "ours" else reference
+        if pid is None:
+            rec.pop("pid", None)
+        else:
+            rec["pid"] = pid
+    return calls
+
+
+def _pid_run(ws, run_id: str, ours: int | None, reference: int | None, *, same_blob: bool, ref_env: Any = True):
     store, cat, decl_path, decl = ws
-    shared = complete_reference_env_blob(store)
-    _add_run(store, cat, decl, decl_path, "run-shared", calls=_calls(), ref_env=shared, env_blob_sha256=shared)
-    _store_key(store, "run-shared", modules=_MODULES)
-    cell = _grade(ws)
+    blob = complete_reference_env_blob(store)
+    own = {"env_blob_sha256": blob} if same_blob else {"env_blob_sha256": "5" * 64}
+    _add_run(
+        store, cat, decl, decl_path, run_id, calls=_pids(ours, reference),
+        ref_env=blob if ref_env is True else ref_env, **own,
+    )
+    _store_key(store, run_id, modules=_MODULES)
+    return _grade(ws)
+
+
+def test_g07_same_process_may_share_one_env_blob(ws) -> None:
+    cell = _pid_run(ws, "run-same", 7, 7, same_blob=True)
+    assert cell["verdict"] == "pass"
+    assert "reference_env_is_ours" not in cell["flags"] and "reference_env_incomplete" not in cell["flags"]
+    assert cell["env_evidence"][0]["reference_env"] == "same_process"
+
+
+def test_g07_same_process_still_needs_the_reference_blob(ws) -> None:
+    cell = _pid_run(ws, "run-same-missing", 7, 7, same_blob=True, ref_env=None)
+    assert cell["verdict"] == "inconclusive" and "reference_env_incomplete" in cell["flags"]
+    assert "reference_env_is_ours" not in cell["flags"]
+
+
+def test_g07_a_separate_process_must_not_share_our_env_blob(ws) -> None:
+    cell = _pid_run(ws, "run-sep-same", 7, 8, same_blob=True)
     assert cell["verdict"] == "inconclusive"
     assert "reference_env_incomplete" in cell["flags"] and "reference_env_is_ours" in cell["flags"]
+    assert cell["env_evidence"][0]["reference_env"] == "separate_process"
+
+
+def test_g07_a_separate_process_with_its_own_complete_blob_passes(ws) -> None:
+    cell = _pid_run(ws, "run-sep-own", 7, 8, same_blob=False)
+    assert cell["verdict"] == "pass" and "reference_env_is_ours" not in cell["flags"]
+    assert cell["env_evidence"][0]["reference_env"] == "separate_process"
+
+
+@pytest.mark.parametrize(("ours", "reference"), [(7, None), (None, 7), (None, None)], ids=["ref_no_pid", "ours_no_pid", "no_pids"])
+def test_g07_a_missing_pid_reads_as_a_separate_process(tmp_path: Path, ours: int | None, reference: int | None) -> None:
+    """The evidence writer refuses a record with no pid, so this is a hand-built (malformed) manifest."""
+    shared = complete_reference_env_blob(tmp_path / "store")
+    records = []
+    for side, pid in (("ours", ours), ("reference", reference)):
+        rec: dict[str, Any] = {"side": side, "runtime": _NA, "runtime_complete": True}
+        if pid is not None:
+            rec["pid"] = pid
+        records.append(rec)
+    manifest = {"run_id": "r", "compared_calls": records, "ref_env_blob_sha256": shared}
+    findings = _unit(
+        [manifest],
+        pairing="live",
+        ref_kind="upstream_live",
+        store=tmp_path / "store",
+        runs={"r": _unit_run(env_blob_sha256=shared)},
+    )
+    assert "reference_env_is_ours" in findings.g07_flags and "env_partial" in findings.reasons
+    assert findings.evidence[0]["reference_env"] == "separate_process"
 
 
 def test_g07_the_result_records_the_reference_env_blob_each_run_named(ws) -> None:

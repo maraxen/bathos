@@ -24,8 +24,9 @@ G06, pending (no input is recorded by a run today)
 G07, implemented
 - ``env_completeness == complete`` on the run row (``env_capture.pool_complete``), for our side;
 - for a cell whose pairing is ``live`` (the reference ran in the evidence run; spec §3.3, §6.4 "per side"),
-  the manifest's ``ref_env_blob_sha256`` blob must exist, read ``env_completeness == complete`` and differ
-  from our side's blob. A fixture-paired cell has no reference side here (the producer key covers it,
+  the manifest's ``ref_env_blob_sha256`` blob must exist and read ``env_completeness == complete``. If every
+  reference-side compared-call ``pid`` also appears among the ours-side pids (one process), it may equal our
+  own blob; otherwise (or with a missing pid) it must differ from it (``reference_env_is_ours``). A fixture-paired cell has no reference side here (the producer key covers it,
   §3.15.3). A cell with no pairing falls back to the reference kind (the kinds that can be live);
 - runtime fields come only from compared-call records, and the frameworks that must be loaded come from the
   DECLARATION (``[environment].frameworks.<side>``, schema.py:1153-1160), not from what the script passed to
@@ -158,10 +159,12 @@ def reference_env_complete(
     """The reference-env flags for one manifest; empty when the reference side's env is complete.
 
     ``ref_env_blob_sha256`` must name a stored blob that reads ``env_completeness == complete``
-    (``reference_env_incomplete`` otherwise). It must not be our side's own blob: the env blob schema
-    (``env_capture._build``) has no field naming the side or the reference revision, so the only way to tell
-    the sides apart is the digest, and a reference that runs code gets its own capture. Equal digests give
-    ``reference_env_is_ours`` (strict: a same-process reference that shares our blob also fails here).
+    (``reference_env_incomplete`` otherwise). *ours_env_sha* is our own blob digest when the reference ran in
+    a separate process: then the reference blob must differ from it, and equal digests give
+    ``reference_env_is_ours``. It is None for a same-process run (see :func:`_process_mode`), where one
+    environment legitimately serves both sides and the digests may be equal. The env blob schema
+    (``env_capture._build``) has no field naming the side, so the process decision comes from the compared-call
+    pids, not from the blob.
 
     A seam, like :func:`declared_frameworks`. Never raises.
     """
@@ -177,6 +180,25 @@ def reference_env_complete(
     if isinstance(blob, Mapping) and pool_complete(blob.get("env_completeness")):
         return []
     return [FLAG_REF_ENV_INCOMPLETE]
+
+
+def _process_mode(manifests: Sequence[Mapping[str, Any]]) -> str:
+    """``same_process`` when every reference-side compared-call record's pid also appears among the run's
+    ours-side pids; otherwise ``separate_process``. A missing or non-integer pid on either side, or no
+    reference record at all, reads as a separate process (strict).
+    """
+    ours = _records(manifests, "ours")
+    reference = _records(manifests, "reference")
+
+    def _pid(rec: Mapping[str, Any]) -> int | None:
+        pid = rec.get("pid")
+        return pid if isinstance(pid, int) and not isinstance(pid, bool) else None
+
+    ours_pids = {_pid(r) for r in ours}
+    ref_pids = {_pid(r) for r in reference}
+    if not reference or None in ours_pids or None in ref_pids:
+        return "separate_process"
+    return "same_process" if ref_pids <= ours_pids else "separate_process"
 
 
 def _records(manifests: Iterable[Mapping[str, Any]], side: str) -> list[Mapping[str, Any]]:
@@ -401,8 +423,9 @@ def _g07(
         if not pool_complete(getattr(run, "env_completeness", None)):
             flags.add(FLAG_ENV_INCOMPLETE)
         if reference_runs_code:
+            own = None if _process_mode(manifests) == "same_process" else getattr(run, "env_blob_sha256", None)
             for m in manifests:
-                flags.update(reference_env_complete(m, store_root, getattr(run, "env_blob_sha256", None)))
+                flags.update(reference_env_complete(m, store_root, own))
         for side in sides:
             records = _records(manifests, side)
             flags.update(_side_runtime_flags(records, declared.get(side, ())))
@@ -462,6 +485,7 @@ def _evidence(
             entry["ref_env_blob_sha256"] = sorted(
                 {str(m.get("ref_env_blob_sha256")) for m in manifests}
             )
+            entry["reference_env"] = _process_mode(manifests)
         out.append(entry)
     return out
 
