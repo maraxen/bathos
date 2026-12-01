@@ -7,6 +7,7 @@ in the style of ``test_exit_shim.py``, then the compared-call pointer.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -20,6 +21,7 @@ import pytest
 
 import bathos
 import bathos.parity.compared_call as compared_call
+import bathos.parity.exit_shim as exit_shim
 from bathos.parity.exit_shim import (
     SHIM_RECORD_SCHEMA,
     SHIM_SOURCE,
@@ -70,6 +72,9 @@ def test_key_is_the_documented_canonical_digest() -> None:
         "provider": "file_hash",
         "key": expected,
         "files": 2,
+        "coverage": "exit_hook_only",
+        "scope": "package",
+        "members_without_file": 0,
     }
 
 
@@ -320,8 +325,8 @@ def _make_project(proj: Path) -> None:
     )
 
 
-def _run_child(proj: Path, tmp: Path, flags: tuple[str, ...] = ()) -> tuple[dict[str, Any], str]:
-    """Run the child under the shim, merge its records, and return (the package's row, child stdout)."""
+def _run_child(proj: Path, tmp: Path, flags: tuple[str, ...] = ()) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    """Run the child under the shim, merge its records, and return (the package's row, child stdout, merged)."""
     src = Path(bathos.__file__).resolve().parents[1]
     env = dict(os.environ)
     for key in ("PYTHONPATH", "BTH_SHIM_DIR", "BTH_SEED", "BTH_PARITY_STORE"):
@@ -346,15 +351,21 @@ def _run_child(proj: Path, tmp: Path, flags: tuple[str, ...] = ()) -> tuple[dict
     assert json.loads(records[0].read_text(encoding="utf-8"))["schema"] == SHIM_RECORD_SCHEMA
     merged = merge_records(shim_dir)
     (row,) = [r for r in merged["code_keys"] if r["package"] == PKG]
-    return row, proc.stdout
+    return row, proc.stdout, merged
+
+
+def _module_names(merged: dict[str, Any]) -> set[str]:
+    return {m["module"] for m in merged["modules"]}
 
 
 def test_real_child_gives_an_ok_key_that_tracks_package_files_only(tmp_path: Path) -> None:
     proj = tmp_path / "proj"
     _make_project(proj)
-    first, stdout = _run_child(proj, tmp_path / "t1")
+    first, stdout, _ = _run_child(proj, tmp_path / "t1")
     assert first["status"] == "ok"
     assert first["files"] == 2
+    assert first["coverage"] == "exit_hook_only"
+    assert first["scope"] == "package"
     assert json.loads(stdout.strip().splitlines()[-1]) == {
         "status": "deferred",
         "provider": "file_hash",
@@ -362,19 +373,34 @@ def test_real_child_gives_an_ok_key_that_tracks_package_files_only(tmp_path: Pat
         "package": PKG,
     }
 
-    again, _ = _run_child(proj, tmp_path / "t2")
+    again, _, _ = _run_child(proj, tmp_path / "t2")
     assert again["key"] == first["key"]
 
     (proj / PKG / "core.py").write_text("def entry(x):\n    return x + 2\n", encoding="utf-8")
-    edited, _ = _run_child(proj, tmp_path / "t3")
+    edited, _, _ = _run_child(proj, tmp_path / "t3")
     assert edited["status"] == "ok"
     assert edited["key"] != first["key"]
 
+
+def test_real_child_key_ignores_a_loaded_module_outside_the_package(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    _make_project(proj)
+    first, _, _ = _run_child(proj, tmp_path / "t1")
     (proj / PKG / "core.py").write_text("def entry(x):\n    return x + 1\n", encoding="utf-8")
     (proj / f"{HELPER}.py").write_text("VALUE = 4\n", encoding="utf-8")
+    edited, _, merged = _run_child(proj, tmp_path / "t2")
+    assert HELPER in _module_names(merged)  # loaded by the child, so the edit is really in the record
+    assert edited["key"] == first["key"]
+
+
+def test_real_child_key_ignores_a_file_that_was_never_loaded(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    _make_project(proj)
+    first, _, _ = _run_child(proj, tmp_path / "t1")
     (proj / f"{UNLOADED}.py").write_text("NEVER = 1\n", encoding="utf-8")
-    outside, _ = _run_child(proj, tmp_path / "t4")
-    assert outside["key"] == first["key"]
+    edited, _, merged = _run_child(proj, tmp_path / "t2")
+    assert UNLOADED not in _module_names(merged)
+    assert edited["key"] == first["key"]
 
 
 # --- the compared-call pointer -------------------------------------------------------------
@@ -448,3 +474,154 @@ def test_registering_never_raises_or_fails_the_call() -> None:
     with compared_call.compared_call(side="ours") as s:
         assert s.call(Hostile(), 4) == 8
     assert set() == compared_call.ENTRY_PACKAGES
+
+
+# --- review round 1: wrapped entries, scope, coverage, no-file members, ordering -----------
+
+
+def test_ok_rows_carry_scope_coverage_and_members_without_file() -> None:
+    rows = [_row("aminx", H1), _row("aminx.models", H2), _row("aminxtra", H3), _row("__main__", H1)]
+    no_file = ["aminx.ns", "aminxtra.ns", "unrelated"]
+    out = {r["package"]: r for r in file_hash_code_keys(rows, ["aminx", "aminxtra", "__main__"], no_file=no_file)}
+    assert out["aminx"]["status"] == "ok"  # a no-file member does not fail the key
+    assert out["aminx"]["scope"] == "package"
+    assert out["aminx"]["coverage"] == "exit_hook_only"
+    assert out["aminx"]["members_without_file"] == 1  # aminx.ns counts; aminxtra.ns does not
+    assert out["aminxtra"]["members_without_file"] == 1  # only aminxtra.ns
+    assert out["__main__"]["scope"] == "main_script_only"
+    assert out["__main__"]["coverage"] == "exit_hook_only"
+    assert out["__main__"]["members_without_file"] == 0
+
+
+def test_a_lone_surrogate_module_name_gives_a_row_without_raising() -> None:
+    out = _key([_row("aminx", H1), _row("aminx.\udc80", H2)])
+    assert out["status"] == "ok"
+    assert len(out["key"]) == 64
+
+
+def test_members_without_file_is_read_through_merge(base_env: Path) -> None:
+    lib = _module_file(base_env, "aminx_nf", "X = 1\n")
+    shim_dir = base_env / "nf"
+    shim_dir.mkdir()
+    body = {
+        "schema": SHIM_RECORD_SCHEMA,
+        "pid": 81,
+        "token": "t81",
+        "ppid": 1,
+        "chain": "absent",
+        "modules": [["aminx", lib]],
+        "no_file": ["aminx.ns", "aminxtra.ns"],
+        "entry_packages": ["aminx"],
+    }
+    (shim_dir / "81-t81.json").write_text(json.dumps(body), encoding="utf-8")
+    (row,) = merge_records(shim_dir)["code_keys"]
+    assert row["status"] == "ok"
+    assert row["members_without_file"] == 1
+
+
+def test_partial_of_a_package_function_is_attributed_to_the_package(
+    monkeypatch: pytest.MonkeyPatch, fake_package: str, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("BTH_SHIM_DIR", str(tmp_path))
+    wrapped = functools.partial(_entry_in(fake_package + ".sub"), 5)
+    with compared_call.compared_call(side="ours") as s:
+        s.call(wrapped)
+    assert fake_package in compared_call.ENTRY_PACKAGES
+    assert "functools" not in compared_call.ENTRY_PACKAGES
+    assert s.records[0]["code_key"] == {
+        "status": "deferred",
+        "provider": "file_hash",
+        "source": "loaded_files",
+        "package": fake_package,
+    }
+
+
+@pytest.mark.usefixtures("fake_package")
+def test_partial_of_a_builtin_is_no_entry_package(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("BTH_SHIM_DIR", str(tmp_path))
+    with compared_call.compared_call(side="ours") as s:
+        assert s.call(functools.partial(len), [1, 2]) == 2
+    assert s.records[0]["code_key"] == {"status": "absent", "reason": "no_entry_package"}
+    assert "functools" not in compared_call.ENTRY_PACKAGES
+    assert "builtins" not in compared_call.ENTRY_PACKAGES
+
+
+def test_a_wraps_decorated_function_resolves_to_the_wrapped_package(
+    monkeypatch: pytest.MonkeyPatch, fake_package: str, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("BTH_SHIM_DIR", str(tmp_path))
+    target = _entry_in(fake_package + ".sub")
+
+    def wrapper(*args, **kwargs):  # type: ignore[no-untyped-def]
+        return target(*args, **kwargs)
+
+    functools.update_wrapper(wrapper, target)
+    wrapper.__module__ = __name__  # the wrapper itself lives in this test module, not the package
+    assert compared_call._entry_package(wrapper) == fake_package
+    with compared_call.compared_call(side="ours") as s:
+        s.call(wrapper, 7)
+    assert s.records[0]["code_key"]["package"] == fake_package
+
+
+def test_code_key_for_reports_no_loaded_files_list_for_a_v3_record_with_coverage_none(
+    base_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env, store = _store_env(base_env, monkeypatch)
+    empty = base_env / "none_cov"
+    empty.mkdir()
+    merged = merge_records(empty)
+    assert merged["coverage"] == "none" and merged["schema"] == "bathos.loaded_files/3"
+    assert store_loaded_files(run_id="run-none-cov", merged=merged, cwd=base_env, environ=env) == "stored"
+    assert code_key_for(store, "run-none-cov", "aminx") == {"status": "absent", "reason": "no_loaded_files_list"}
+
+
+def test_code_key_for_reports_malformed_code_keys_for_a_non_list(base_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env, store = _store_env(base_env, monkeypatch)
+    lib = _module_file(base_env, "aminx_mal", "X = 1\n")
+    shim_dir = base_env / "mal"
+    _write_process(shim_dir, 101, [["aminx", lib]], ["aminx"], SHIM_RECORD_SCHEMA)
+    merged = dict(merge_records(shim_dir))
+    merged["code_keys"] = "not-a-list"
+    assert store_loaded_files(run_id="run-mal", merged=merged, cwd=base_env, environ=env) == "stored"
+    assert code_key_for(store, "run-mal", "aminx") == {"status": "absent", "reason": "malformed_code_keys"}
+
+
+def test_zero_budget_on_a_good_record_is_unreadable_through_merge(base_env: Path) -> None:
+    lib = _module_file(base_env, "aminx_zb", "X = 1\n")
+    shim_dir = base_env / "zb"
+    _write_process(shim_dir, 111, [["aminx", lib]], ["aminx"], SHIM_RECORD_SCHEMA)
+    merged = merge_records(shim_dir, hash_budget_s=0.0)
+    # Actual outcome: the zero deadline makes the record unreadable before it is parsed. No process
+    # survives, so coverage is "none" and no code_keys is written at all. The failed:unreadable_records
+    # status is NOT what a zero budget produces; see the report.
+    assert merged["unreadable_records"] == 1
+    assert merged["processes"] == []
+    assert merged["coverage"] == "none"
+    assert "code_keys" not in merged
+
+
+def test_a_listed_missing_file_reaches_unhashed_through_merge(base_env: Path) -> None:
+    shim_dir = base_env / "unh"
+    _write_process(shim_dir, 121, [["aminx", str(base_env / "gone.py")]], ["aminx"], SHIM_RECORD_SCHEMA)
+    merged = merge_records(shim_dir)
+    assert merged["unreadable_records"] == 0
+    assert merged["code_keys"] == [{"package": "aminx", "status": "failed:unhashed_file"}]
+
+
+def test_entry_package_files_are_hashed_before_the_rest(base_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The other file sorts first by path, so only the entry-package priority puts aminx's file first.
+    other = _module_file(base_env, "a_other", "Z = 1\n")
+    member = _module_file(base_env, "b_aminx", "A = 1\n")
+    shim_dir = base_env / "order"
+    _write_process(shim_dir, 131, [["zzother", other], ["aminx", member]], ["aminx"], SHIM_RECORD_SCHEMA)
+    calls: list[str] = []
+    real = exit_shim._hash_path
+
+    def recording(raw: str, deadline: float) -> str:
+        calls.append(raw)
+        return real(raw, deadline)
+
+    monkeypatch.setattr(exit_shim, "_hash_path", recording)
+    merged = merge_records(shim_dir)
+    assert calls == [member, other]
+    assert [m["module"] for m in merged["modules"]] == ["aminx", "zzother"]

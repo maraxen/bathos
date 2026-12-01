@@ -16,6 +16,7 @@ through unchanged. A failure while recording becomes a ``failed:<reason>`` value
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import inspect
 import json
@@ -275,17 +276,46 @@ def _entry_identity(entry: Any) -> dict[str, Any]:
         return {"qualname": f"failed:{type(exc).__name__}", "file": "failed:identity", "file_sha256": "failed:identity"}
 
 
-def _entry_package(entry: Any) -> str | None:
-    """The top-level package of *entry*'s module (``aminx.models.x`` gives ``aminx``), or None.
+#: Bound on the unwrapping loop, so a pathological wrapper chain cannot spin.
+_MAX_UNWRAP_STEPS = 64
 
-    ``__main__`` stays ``__main__``. A module that is not loaded in this process is None, and so is
-    a missing or non-string module name. Never raises.
+
+def resolve_callable(entry: Any) -> Any:
+    """The callable that *entry* really runs: partial ``.func``, bound method ``__func__``, wrapped
+    ``__wrapped__`` (``inspect.unwrap``), repeated. Returns *entry* itself if resolution fails. Never raises.
+    """
+    obj = entry
+    try:
+        for _ in range(_MAX_UNWRAP_STEPS):
+            if isinstance(obj, functools.partial):
+                obj = obj.func
+            elif inspect.ismethod(obj):
+                obj = obj.__func__
+            elif hasattr(obj, "__wrapped__"):
+                obj = inspect.unwrap(obj)
+                break
+            else:
+                break
+        return obj
+    except Exception:  # noqa: BLE001 - a cycle or a broken wrapper resolves to what we have
+        return entry
+
+
+def _entry_package(entry: Any) -> str | None:
+    """The top-level package of the callable *entry* runs (``aminx.models.x`` gives ``aminx``), or None.
+
+    The callable is resolved first (:func:`resolve_callable`), so a ``functools.partial`` or a wrapped
+    function is attributed to its real package, not to ``functools``. ``__main__`` stays ``__main__``.
+    Standard-library and builtin callables give None, as does a module that is not loaded in this
+    process, or a missing or non-string module name. Never raises.
     """
     try:
-        module = getattr(entry, "__module__", None)
+        module = getattr(resolve_callable(entry), "__module__", None)
         if not isinstance(module, str) or not module:
             return None
         top = module.partition(".")[0]
+        if top == "builtins" or top in sys.stdlib_module_names:
+            return None
         return top if top in sys.modules else None
     except Exception:  # noqa: BLE001 - recording never fails the wrapped call
         return None
@@ -373,7 +403,7 @@ class CompareCallSession:
 
         The return value, or the exception raised by *entry*, passes through unchanged.
         """
-        identity = _entry_identity(entry)
+        identity = _entry_identity(resolve_callable(entry))
         key = str(identity["qualname"])
         self._counts[key] = self._counts.get(key, 0) + 1
         package = _register_entry_package(entry)
