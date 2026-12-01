@@ -169,6 +169,13 @@ wire(
         # closing verification & 1-unit dry-run (#6871)
         "closing_verify",
         "closing_dry_run",
+        # closure register (#3350)
+        "avenue_record",
+        "avenue_update",
+        "avenue_reopen",
+        "avenue_show",
+        "avenue_list",
+        "avenue_validate",
     ],
 )
 

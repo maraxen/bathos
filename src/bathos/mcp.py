@@ -1245,10 +1245,19 @@ async def mcp_supersede_edge_add_tool(
 def session_start_tool(
     byte_cap: int = 2048,
     catalog_dir: str = "",
+    project_root: str = "",
+    include_branches: bool = True,
+    include_avenues: bool = True,
 ) -> dict:
     from bathos.session_start import generate_session_start_cache
 
-    res = generate_session_start_cache(catalog_dir=catalog_dir or None, byte_cap=byte_cap)
+    res = generate_session_start_cache(
+        catalog_dir=_get_catalog_dir(catalog_dir or None, project_root=project_root or None),
+        workspace_root=Path(project_root) if project_root else None,
+        byte_cap=byte_cap,
+        include_branches=include_branches,
+        include_avenues=include_avenues,
+    )
     return {"ok": True, **res}
 
 
@@ -1257,8 +1266,451 @@ def session_start_tool(
 async def mcp_session_start_tool(
     byte_cap: int = 2048,
     catalog_dir: str = "",
+    project_root: str = "",
+    include_branches: bool = True,
+    include_avenues: bool = True,
 ) -> dict:
-    return session_start_tool(byte_cap=byte_cap, catalog_dir=catalog_dir)
+    return session_start_tool(
+        byte_cap=byte_cap,
+        catalog_dir=catalog_dir,
+        project_root=project_root,
+        include_branches=include_branches,
+        include_avenues=include_avenues,
+    )
+
+
+# ── Closure Register (#3350) ──────────────────────────────────────────────────
+
+
+def _parse_avenue_scope_param(scope: str | dict[str, Any] | None) -> dict[str, Any] | None:
+    if scope is None or scope == "":
+        return None
+    if isinstance(scope, dict):
+        return scope
+    from bathos.errors import AvenueValidationError
+
+    try:
+        parsed = json.loads(scope)
+    except json.JSONDecodeError as exc:
+        raise AvenueValidationError(f"Invalid JSON for --scope: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise AvenueValidationError("--scope JSON must decode to an object/table")
+    return parsed
+
+
+@cisternal.tool(registry="bathos-cli", name="avenue_record", cli_group="avenue", cli_name="record")
+def avenue_record_tool(
+    id: str,
+    title: str,
+    status: str,
+    scope: str = "",
+    scope_n: str = "",
+    scope_model: str = "",
+    scope_regime: str = "",
+    scope_notes: str = "",
+    limiting_mechanism: str = "",
+    evidence_strength: str = "none",
+    reopen_condition: str = "",
+    run_ids: list[str] | None = None,
+    finding_ids: list[str] | None = None,
+    verdict_ids: list[str] | None = None,
+    supersedes: str = "",
+    reopen_reason: str = "",
+    declared_by: str = "",
+    check_links: bool = False,
+    project_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
+    """Record a new research avenue in .bth/closures.toml."""
+    from bathos.closures import record_avenue
+
+    rec = record_avenue(
+        id=id,
+        title=title,
+        status=status,
+        scope=_parse_avenue_scope_param(scope),
+        scope_n=scope_n,
+        scope_model=scope_model,
+        scope_regime=scope_regime,
+        scope_notes=scope_notes,
+        limiting_mechanism=limiting_mechanism,
+        evidence_strength=evidence_strength,
+        reopen_condition=reopen_condition,
+        run_ids=run_ids,
+        finding_ids=finding_ids,
+        verdict_ids=verdict_ids,
+        supersedes=supersedes,
+        reopen_reason=reopen_reason,
+        declared_by=declared_by or None,
+        check_links=check_links,
+        workspace_root=project_root or None,
+        catalog_dir=_get_catalog_dir(catalog_dir or None, project_root=project_root or None),
+    )
+    return {
+        "ok": True,
+        "avenue": rec.to_dict(),
+        "message": f"Recorded avenue '{rec.id}' ({rec.status})",
+    }
+
+
+@cisternal.tool(registry="bathos", name="avenue_record")
+@traced_tool
+@require_write_token
+async def mcp_avenue_record_tool(
+    id: str,
+    title: str,
+    status: str,
+    scope: dict[str, Any] | str | None = None,
+    scope_n: str = "",
+    scope_model: str = "",
+    scope_regime: str = "",
+    scope_notes: str = "",
+    limiting_mechanism: str = "",
+    evidence_strength: str = "none",
+    reopen_condition: str = "",
+    run_ids: list[str] | None = None,
+    finding_ids: list[str] | None = None,
+    verdict_ids: list[str] | None = None,
+    supersedes: str = "",
+    reopen_reason: str = "",
+    declared_by: str = "",
+    check_links: bool = False,
+    project_root: str = "",
+    catalog_dir: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Record a new research avenue in .bth/closures.toml."""
+    scope_str = json.dumps(scope) if isinstance(scope, dict) else (scope or "")
+    return avenue_record_tool(
+        id=id,
+        title=title,
+        status=status,
+        scope=scope_str,
+        scope_n=scope_n,
+        scope_model=scope_model,
+        scope_regime=scope_regime,
+        scope_notes=scope_notes,
+        limiting_mechanism=limiting_mechanism,
+        evidence_strength=evidence_strength,
+        reopen_condition=reopen_condition,
+        run_ids=run_ids,
+        finding_ids=finding_ids,
+        verdict_ids=verdict_ids,
+        supersedes=supersedes,
+        reopen_reason=reopen_reason,
+        declared_by=declared_by,
+        check_links=check_links,
+        project_root=project_root,
+        catalog_dir=catalog_dir,
+    )
+
+
+@cisternal.tool(registry="bathos-cli", name="avenue_update", cli_group="avenue", cli_name="update")
+def avenue_update_tool(
+    id: str,
+    title: str = "",
+    status: str = "",
+    scope: str = "",
+    scope_n: str = "",
+    scope_model: str = "",
+    scope_regime: str = "",
+    scope_notes: str = "",
+    limiting_mechanism: str | None = None,
+    evidence_strength: str = "",
+    reopen_condition: str | None = None,
+    run_ids: list[str] | None = None,
+    finding_ids: list[str] | None = None,
+    verdict_ids: list[str] | None = None,
+    add_run_ids: list[str] | None = None,
+    add_finding_ids: list[str] | None = None,
+    add_verdict_ids: list[str] | None = None,
+    supersedes: str | None = None,
+    reopen_reason: str = "",
+    declared_by: str = "",
+    check_links: bool = False,
+    project_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
+    """Update an existing research avenue in .bth/closures.toml."""
+    from bathos.closures import update_avenue
+
+    rec = update_avenue(
+        id,
+        title=title or None,
+        status=status or None,
+        scope=_parse_avenue_scope_param(scope),
+        scope_n=scope_n,
+        scope_model=scope_model,
+        scope_regime=scope_regime,
+        scope_notes=scope_notes,
+        limiting_mechanism=limiting_mechanism,
+        evidence_strength=evidence_strength or None,
+        reopen_condition=reopen_condition,
+        run_ids=run_ids,
+        finding_ids=finding_ids,
+        verdict_ids=verdict_ids,
+        add_run_ids=add_run_ids,
+        add_finding_ids=add_finding_ids,
+        add_verdict_ids=add_verdict_ids,
+        supersedes=supersedes,
+        reopen_reason=reopen_reason,
+        declared_by=declared_by or None,
+        check_links=check_links,
+        workspace_root=project_root or None,
+        catalog_dir=_get_catalog_dir(catalog_dir or None, project_root=project_root or None),
+    )
+    return {
+        "ok": True,
+        "avenue": rec.to_dict(),
+        "message": f"Updated avenue '{rec.id}' ({rec.status})",
+    }
+
+
+@cisternal.tool(registry="bathos", name="avenue_update")
+@traced_tool
+@require_write_token
+async def mcp_avenue_update_tool(
+    id: str,
+    title: str = "",
+    status: str = "",
+    scope: dict[str, Any] | str | None = None,
+    scope_n: str = "",
+    scope_model: str = "",
+    scope_regime: str = "",
+    scope_notes: str = "",
+    limiting_mechanism: str | None = None,
+    evidence_strength: str = "",
+    reopen_condition: str | None = None,
+    run_ids: list[str] | None = None,
+    finding_ids: list[str] | None = None,
+    verdict_ids: list[str] | None = None,
+    add_run_ids: list[str] | None = None,
+    add_finding_ids: list[str] | None = None,
+    add_verdict_ids: list[str] | None = None,
+    supersedes: str | None = None,
+    reopen_reason: str = "",
+    declared_by: str = "",
+    check_links: bool = False,
+    project_root: str = "",
+    catalog_dir: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Update an existing research avenue in .bth/closures.toml."""
+    scope_str = json.dumps(scope) if isinstance(scope, dict) else (scope or "")
+    return avenue_update_tool(
+        id=id,
+        title=title,
+        status=status,
+        scope=scope_str,
+        scope_n=scope_n,
+        scope_model=scope_model,
+        scope_regime=scope_regime,
+        scope_notes=scope_notes,
+        limiting_mechanism=limiting_mechanism,
+        evidence_strength=evidence_strength,
+        reopen_condition=reopen_condition,
+        run_ids=run_ids,
+        finding_ids=finding_ids,
+        verdict_ids=verdict_ids,
+        add_run_ids=add_run_ids,
+        add_finding_ids=add_finding_ids,
+        add_verdict_ids=add_verdict_ids,
+        supersedes=supersedes,
+        reopen_reason=reopen_reason,
+        declared_by=declared_by,
+        check_links=check_links,
+        project_root=project_root,
+        catalog_dir=catalog_dir,
+    )
+
+
+@cisternal.tool(registry="bathos-cli", name="avenue_reopen", cli_group="avenue", cli_name="reopen")
+def avenue_reopen_tool(
+    id: str,
+    reason: str = "",
+    status: str = "UNTESTED",
+    scope_note: str = "",
+    new_run_ids: list[str] | None = None,
+    declared_by: str = "",
+    project_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
+    """Explicitly reopen a closed or void avenue with a required falsification reason."""
+    from bathos.closures import reopen_avenue
+
+    rec = reopen_avenue(
+        id,
+        reason=reason,
+        status=status,
+        scope_note=scope_note,
+        new_run_ids=new_run_ids,
+        declared_by=declared_by or None,
+        workspace_root=project_root or None,
+        catalog_dir=_get_catalog_dir(catalog_dir or None, project_root=project_root or None),
+    )
+    return {
+        "ok": True,
+        "avenue": rec.to_dict(),
+        "message": f"Reopened avenue '{rec.id}' -> {rec.status}",
+    }
+
+
+@cisternal.tool(registry="bathos", name="avenue_reopen")
+@traced_tool
+@require_write_token
+async def mcp_avenue_reopen_tool(
+    id: str,
+    reason: str = "",
+    status: str = "UNTESTED",
+    scope_note: str = "",
+    new_run_ids: list[str] | None = None,
+    declared_by: str = "",
+    project_root: str = "",
+    catalog_dir: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Explicitly reopen a closed or void avenue with a required falsification reason."""
+    return avenue_reopen_tool(
+        id=id,
+        reason=reason,
+        status=status,
+        scope_note=scope_note,
+        new_run_ids=new_run_ids,
+        declared_by=declared_by,
+        project_root=project_root,
+        catalog_dir=catalog_dir,
+    )
+
+
+@cisternal.tool(registry="bathos-cli", name="avenue_show", cli_group="avenue", cli_name="show")
+def avenue_show_tool(
+    id: str,
+    project_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
+    """Show a single avenue record with history and read-time effective_validity."""
+    from bathos.closures import get_avenue
+
+    rec = get_avenue(
+        id,
+        workspace_root=project_root or None,
+        catalog_dir=_get_catalog_dir(catalog_dir or None, project_root=project_root or None),
+    )
+    d = rec.to_dict()
+    return {
+        "ok": True,
+        "avenue": d,
+        "message": f"{d['id']}: {d['status']} [validity={d['effective_validity']}] — {d['title']}",
+    }
+
+
+@cisternal.tool(registry="bathos", name="avenue_show")
+@traced_tool
+async def mcp_avenue_show_tool(
+    id: str,
+    project_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
+    """Show a single avenue record with history and read-time effective_validity."""
+    return avenue_show_tool(id=id, project_root=project_root, catalog_dir=catalog_dir)
+
+
+@cisternal.tool(registry="bathos-cli", name="avenue_list", cli_group="avenue", cli_name="list")
+def avenue_list_tool(
+    status: str = "",
+    strength: str = "",
+    needs_recheck_only: bool = False,
+    include_untested: bool = True,
+    project_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
+    """List registered avenues with dynamic validity status and counts by status."""
+    from bathos.closures import list_avenues
+
+    all_records = list_avenues(
+        check_validity=True,
+        include_untested=True,
+        workspace_root=project_root or None,
+        catalog_dir=_get_catalog_dir(catalog_dir or None, project_root=project_root or None),
+    )
+    counts_by_status: dict[str, int] = {}
+    for av in all_records:
+        counts_by_status[av.status] = counts_by_status.get(av.status, 0) + 1
+
+    filtered = [
+        av
+        for av in all_records
+        if (include_untested or av.status != "UNTESTED")
+        and (not status or av.status == status)
+        and (not strength or av.evidence_strength == strength)
+        and (not needs_recheck_only or av.effective_validity == "needs_recheck")
+    ]
+    rows = [av.to_dict() for av in filtered]
+    return {
+        "ok": True,
+        "avenues": rows,
+        "count": len(rows),
+        "counts_by_status": counts_by_status,
+        "message": f"Found {len(rows)} avenue(s)",
+    }
+
+
+@cisternal.tool(registry="bathos", name="avenue_list")
+@traced_tool
+async def mcp_avenue_list_tool(
+    status: str = "",
+    strength: str = "",
+    needs_recheck_only: bool = False,
+    include_untested: bool = True,
+    project_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
+    """List registered avenues with dynamic validity status and counts by status."""
+    return avenue_list_tool(
+        status=status,
+        strength=strength,
+        needs_recheck_only=needs_recheck_only,
+        include_untested=include_untested,
+        project_root=project_root,
+        catalog_dir=catalog_dir,
+    )
+
+
+@cisternal.tool(registry="bathos-cli", name="avenue_validate", cli_group="avenue", cli_name="validate")
+def avenue_validate_tool(
+    check_links: bool = False,
+    project_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
+    """Validate .bth/closures.toml schema, supersedes acyclicity, and optional links."""
+    from bathos.closures import validate_closures
+
+    report = validate_closures(
+        workspace_root=project_root or None,
+        check_links=check_links,
+        catalog_dir=_get_catalog_dir(catalog_dir or None, project_root=project_root or None),
+    )
+    out = report.to_dict()
+    if not report.ok:
+        out["error_code"] = BathosErrorCode.AVENUE_VALIDATION_ERROR.value
+    else:
+        out["message"] = f"Closures valid ({report.count} avenue(s), {len(report.warnings)} warning(s))"
+    return out
+
+
+@cisternal.tool(registry="bathos", name="avenue_validate")
+@traced_tool
+async def mcp_avenue_validate_tool(
+    check_links: bool = False,
+    project_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
+    """Validate .bth/closures.toml schema, supersedes acyclicity, and optional links."""
+    return avenue_validate_tool(
+        check_links=check_links,
+        project_root=project_root,
+        catalog_dir=catalog_dir,
+    )
 
 
 @cisternal.tool(registry="bathos-cli", name="archive_sweep", cli_name="archive-sweep")
@@ -2713,6 +3165,10 @@ def check_tool(
     doc_store: str = "",
     check_premises: bool = False,
     strict_premises: bool = False,
+    check_branches: bool = True,
+    strict_branches: bool = False,
+    all_branch_history: bool = False,
+    include_hidden_runs: bool = False,
 ) -> dict:
     """Check run freshness vs git HEAD.
 
@@ -2737,6 +3193,10 @@ def check_tool(
         check_premises: Validate `[premises]`/`[[premises]]` across sidecars and inspect
             catalog runs via `effective_premises`
         strict_premises: Treat any scope premise finding as a blocking check error (exit 1)
+        check_branches: Scan off-HEAD branches and catalog ancestry for unmerged records (default True)
+        strict_branches: Exit 1 / fail if branch_warning_count > 0 (default False)
+        all_branch_history: Also scan bounded git log on unmerged branches for deleted records
+        include_hidden_runs: Include hidden (void/superseded/archived/affected) runs in ancestry check
 
     Returns:
         Dict with check results
@@ -2988,6 +3448,34 @@ def check_tool(
     )
     flagged_docs = [d.to_dict() for d in flagged_docs_raw]
 
+    if check_branches:
+        from bathos.branch_records import scan_branch_records
+
+        branch_report = scan_branch_records(
+            proj_root,
+            cat_dir,
+            include_history=all_branch_history,
+            exclude_hidden=not include_hidden_runs,
+            doc_store=doc_store,
+        )
+        branch_records_dict = branch_report.to_dict()
+        branch_warnings = branch_report.branch_warnings
+    else:
+        branch_records_dict = {
+            "git_available": False,
+            "head_sha": "",
+            "head_branch": "",
+            "is_shallow": False,
+            "off_head_files": [],
+            "closure_divergences": [],
+            "non_ancestor_runs": [],
+            "non_ancestor_campaigns": [],
+            "off_head_citations": [],
+            "unresolvable_commits": [],
+            "notices": ["branch_check_disabled"],
+        }
+        branch_warnings = []
+
     result_dict: dict = {
         "results": results_json,
         "count": len(results_json),
@@ -3001,6 +3489,9 @@ def check_tool(
         "flagged_doc_count": len(flagged_docs),
         "premise_findings": premise_findings,
         "premise_warning_count": len(premise_findings),
+        "branch_records": branch_records_dict,
+        "branch_warnings": branch_warnings,
+        "branch_warning_count": len(branch_warnings),
     }
     error_parts: list[str] = []
     if stale_count > 0 or drift_count > 0:
@@ -3022,6 +3513,10 @@ def check_tool(
     if flagged_docs and (check_docs or len(flagged_docs) > 0):
         error_parts.append(
             f"{len(flagged_docs)} decision doc(s) cite postmortem-overridden run/verdict(s)"
+        )
+    if strict_branches and branch_warnings:
+        error_parts.append(
+            f"{len(branch_warnings)} branch-aware record warning(s) detected (--strict-branches)"
         )
     if error_parts:
         result_dict["error"] = "; ".join(error_parts)
@@ -5163,6 +5658,10 @@ async def mcp_check_tool(
     doc_store: str = "",
     check_premises: bool = False,
     strict_premises: bool = False,
+    check_branches: bool = True,
+    strict_branches: bool = False,
+    all_branch_history: bool = False,
+    include_hidden_runs: bool = False,
 ) -> dict:
     """Check run freshness vs git HEAD."""
     return check_tool(
@@ -5177,6 +5676,10 @@ async def mcp_check_tool(
         doc_store=doc_store,
         check_premises=check_premises,
         strict_premises=strict_premises,
+        check_branches=check_branches,
+        strict_branches=strict_branches,
+        all_branch_history=all_branch_history,
+        include_hidden_runs=include_hidden_runs,
     )
 
 
@@ -9831,6 +10334,13 @@ _WIRED = wire(
         "appraise",
         "closing_verify",
         "closing_dry_run",
+        # closure register (#3350)
+        "avenue_record",
+        "avenue_update",
+        "avenue_reopen",
+        "avenue_show",
+        "avenue_list",
+        "avenue_validate",
     ],
 )
 

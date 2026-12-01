@@ -221,6 +221,12 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     # Scope premises & sensitivity gating (#3711).
     PREMISE_SENSITIVITY_UNRUN = "premise_sensitivity_unrun"
 
+    # Closure Register (#3350).
+    AVENUE_NOT_FOUND = "avenue_not_found"
+    AVENUE_ALREADY_EXISTS = "avenue_already_exists"
+    AVENUE_VALIDATION_ERROR = "avenue_validation_error"
+    AVENUE_REOPEN_REASON_REQUIRED = "avenue_reopen_reason_required"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -376,6 +382,11 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.CAMPAIGN_APPROVAL_EXPIRED: "The T2-32 approval TTL has expired or attested_at is invalid/future-dated; re-approve the batch interactively with `bth campaign approve <batch> --renew`.",
     # Scope premises & sensitivity gating (#3711).
     BathosErrorCode.PREMISE_SENSITIVITY_UNRUN: "Run the missing sensitivity check(s) and link a passing same-project completed run ID in sensitivity_check, or obtain an unconditional owner_ruling (with quote and YYYY-MM-DD date) before confirmatory claim registration.",
+    # Closure Register (#3350).
+    BathosErrorCode.AVENUE_NOT_FOUND: "The specified avenue ID does not exist in .bth/closures.toml. Run 'bth avenue list' to inspect registered avenues.",
+    BathosErrorCode.AVENUE_ALREADY_EXISTS: "An avenue with that ID already exists in .bth/closures.toml. Use 'bth avenue update' or 'bth avenue reopen' instead.",
+    BathosErrorCode.AVENUE_VALIDATION_ERROR: "Fix the invalid field, status/strength combination, scope, supersedes target, or link reference in .bth/closures.toml and run 'bth avenue validate'.",
+    BathosErrorCode.AVENUE_REOPEN_REASON_REQUIRED: "This avenue is closed or void. Provide a non-empty --reason / --reopen-reason addressing its stored limiting_mechanism and reopen_condition.",
 }
 
 
@@ -657,6 +668,12 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "ApprovalExpiredError": BathosErrorCode.CAMPAIGN_APPROVAL_EXPIRED,
     # Scope premises & sensitivity gating (#3711)
     "PremiseSensitivityUnrunError": BathosErrorCode.PREMISE_SENSITIVITY_UNRUN,
+    # Closure Register (#3350)
+    "AvenueError": BathosErrorCode.AVENUE_VALIDATION_ERROR,
+    "AvenueNotFoundError": BathosErrorCode.AVENUE_NOT_FOUND,
+    "AvenueAlreadyExistsError": BathosErrorCode.AVENUE_ALREADY_EXISTS,
+    "AvenueValidationError": BathosErrorCode.AVENUE_VALIDATION_ERROR,
+    "AvenueReopenReasonRequiredError": BathosErrorCode.AVENUE_REOPEN_REASON_REQUIRED,
 }
 
 
@@ -1162,3 +1179,62 @@ class PremiseSensitivityUnrunError(BathosError):
     """Raised at confirmatory gates when an active scope premise lacks a valid sensitivity check."""
 
     code = BathosErrorCode.PREMISE_SENSITIVITY_UNRUN
+
+
+# ── Closure Register Domain Exceptions (#3350) ───────────────────────────────
+
+
+class AvenueError(BathosError):
+    """Base error for closure register (.bth/closures.toml) operations."""
+
+
+class AvenueNotFoundError(AvenueError):
+    """Requested avenue ID was not found in .bth/closures.toml."""
+
+    def __init__(self, message: str = "Avenue not found", *, avenue_id: str | None = None) -> None:
+        super().__init__(message)
+        self.avenue_id = avenue_id
+
+
+class AvenueAlreadyExistsError(AvenueError):
+    """Attempted to record an avenue ID that already exists in .bth/closures.toml."""
+
+    def __init__(
+        self, message: str = "Avenue already exists", *, avenue_id: str | None = None
+    ) -> None:
+        super().__init__(message)
+        self.avenue_id = avenue_id
+
+
+class AvenueValidationError(AvenueError):
+    """Avenue schema, status/strength invariant, supersedes, or link check failed."""
+
+    def __init__(
+        self,
+        message: str = "Avenue validation failed",
+        *,
+        avenue_id: str | None = None,
+        errors: list[str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.avenue_id = avenue_id
+        self.errors = errors or []
+
+
+class AvenueReopenReasonRequiredError(AvenueError):
+    """Attempted to reopen, loosen, or supersede a closed/void avenue without a reason."""
+
+    def __init__(
+        self,
+        message: str = "Closed or void avenue requires reopen_reason",
+        *,
+        avenue_id: str | None = None,
+        status: str | None = None,
+        limiting_mechanism: str | None = None,
+        reopen_condition: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.avenue_id = avenue_id
+        self.status = status
+        self.limiting_mechanism = limiting_mechanism
+        self.reopen_condition = reopen_condition
