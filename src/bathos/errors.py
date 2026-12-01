@@ -209,6 +209,15 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     OUTPUT_WRITE_ISOLATION = "output_write_isolation"
     SYNTHETIC_GUARD_VIOLATED = "synthetic_guard_violated"
 
+    # Human-only campaign approval CLI & T2-32 attestation (#3633).
+    CAMPAIGN_APPROVAL_ERROR = "campaign_approval_error"
+    CAMPAIGN_APPROVAL_AGENT_REFUSED = "campaign_approval_agent_refused"
+    CAMPAIGN_APPROVAL_MISSING = "campaign_approval_missing"
+    CAMPAIGN_APPROVAL_DUPLICATE = "campaign_approval_duplicate"
+    CAMPAIGN_APPROVAL_DRIFTED = "campaign_approval_drifted"
+    CAMPAIGN_APPROVAL_OWNER_MISMATCH = "campaign_approval_owner_mismatch"
+    CAMPAIGN_APPROVAL_EXPIRED = "campaign_approval_expired"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -354,6 +363,14 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.INDEX_REBUILD_SCOPE_REFUSED: "Run index.db rebuild on the local catalog host outside SLURM (with BTH_NO_INGEST unset) where all registered project roots are discoverable.",
     BathosErrorCode.OUTPUT_WRITE_ISOLATION: "Redirect stdout/stderr logs and runner-managed log/state paths outside declared [outputs] roots (e.g. under logs/ or /tmp) so output hashing and write isolation are not violated.",
     BathosErrorCode.SYNTHETIC_GUARD_VIOLATED: "Do not mix --synthetic (or synthetic=True payloads) with real input-path CLI flags (--real-dir, --input-dir, --data-dir, --inputs); run synthetic sanity checks separately from real-data runs.",
+    # Human-only campaign approval CLI & T2-32 attestation (#3633).
+    BathosErrorCode.CAMPAIGN_APPROVAL_ERROR: "Inspect `bth campaign approval-status` and re-run `bth campaign approve <target>` interactively as the human OWNER.",
+    BathosErrorCode.CAMPAIGN_APPROVAL_AGENT_REFUSED: "Campaign approvals are human-only: exit any agent session, unset agent/XTRAX_FRESHNESS_SKIP_* environment variables, and run `bth campaign approve` in an interactive TTY.",
+    BathosErrorCode.CAMPAIGN_APPROVAL_MISSING: "No T2-32 approval entry exists for this campaign; generate a request TOML and run `bth campaign approve <batch>` interactively.",
+    BathosErrorCode.CAMPAIGN_APPROVAL_DUPLICATE: "Remove duplicate T2-32 [[gates]] entries for this campaign_id in <approvals_dir>/gates/<batch>.gates.toml (or pass --renew when a single entry already exists).",
+    BathosErrorCode.CAMPAIGN_APPROVAL_DRIFTED: "Committed/working-tree campaign, sidecar, script, target, input, or C..R diff paths drifted from the approved commit; regenerate the request at HEAD and re-approve with `--renew`.",
+    BathosErrorCode.CAMPAIGN_APPROVAL_OWNER_MISMATCH: "Verify <approvals_dir>/gates/OWNER is a single committed line `Name <email>`, git config user.name/user.email match OWNER, and OWNER/gates commits were authored and committed by OWNER (or pass --bootstrap-owner).",
+    BathosErrorCode.CAMPAIGN_APPROVAL_EXPIRED: "The T2-32 approval TTL has expired or attested_at is invalid/future-dated; re-approve the batch interactively with `bth campaign approve <batch> --renew`.",
 }
 
 
@@ -625,6 +642,14 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     # Sidecar / runner hardening (#6870, #6872)
     "OutputWriteIsolationError": BathosErrorCode.OUTPUT_WRITE_ISOLATION,
     "SyntheticGuardError": BathosErrorCode.SYNTHETIC_GUARD_VIOLATED,
+    # Human-only campaign approval CLI & T2-32 attestation (#3633)
+    "CampaignApprovalError": BathosErrorCode.CAMPAIGN_APPROVAL_ERROR,
+    "ApprovalAgentRefusedError": BathosErrorCode.CAMPAIGN_APPROVAL_AGENT_REFUSED,
+    "ApprovalMissingError": BathosErrorCode.CAMPAIGN_APPROVAL_MISSING,
+    "ApprovalDuplicateError": BathosErrorCode.CAMPAIGN_APPROVAL_DUPLICATE,
+    "ApprovalBindingMismatchError": BathosErrorCode.CAMPAIGN_APPROVAL_DRIFTED,
+    "ApprovalOwnerMismatchError": BathosErrorCode.CAMPAIGN_APPROVAL_OWNER_MISMATCH,
+    "ApprovalExpiredError": BathosErrorCode.CAMPAIGN_APPROVAL_EXPIRED,
 }
 
 
@@ -1093,3 +1118,34 @@ class OutputWriteIsolationError(BathosError):
 
 class SyntheticGuardError(BathosError):
     """--synthetic flag or synthetic=True emission conflicted with real input-path CLI flags."""
+
+
+# ── Human-Only Campaign Approval Domain Exceptions (#3633) ───────────────────
+
+
+class CampaignApprovalError(BathosError):
+    """Base error for T2-32 campaign approval verification and human-only CLI guards."""
+
+
+class ApprovalAgentRefusedError(CampaignApprovalError):
+    """Autonomous agent environment or non-TTY caller attempted a human-only approval."""
+
+
+class ApprovalMissingError(CampaignApprovalError):
+    """No matching T2-32 approval entry or gates file was found for the campaign."""
+
+
+class ApprovalDuplicateError(CampaignApprovalError):
+    """More than one T2-32 entry matched the campaign_id (R10-05 violation)."""
+
+
+class ApprovalBindingMismatchError(CampaignApprovalError):
+    """Approved commit, C..R diff allowlist, or bound SHA-256 digests do not match."""
+
+
+class ApprovalOwnerMismatchError(CampaignApprovalError):
+    """OWNER file, git config identity, attested_by, or commit %ae/%ce failed verification."""
+
+
+class ApprovalExpiredError(CampaignApprovalError):
+    """T2-32 approval attestation is expired or invalidly future-dated."""

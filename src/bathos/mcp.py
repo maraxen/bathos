@@ -3659,6 +3659,78 @@ def campaign_review_tool(
 
 
 @cisternal.tool(
+    registry="bathos-cli",
+    name="campaign_approval_status",
+    cli_group="campaign",
+    cli_name="approval-status",
+)
+def campaign_approval_status_tool(
+    project_root: str = "",
+    batch: str = "",
+    campaign_id: str = "",
+    json_output: bool = False,
+) -> dict:
+    """Inspect T2-32 campaign approval status read-only (#3633).
+
+    Args:
+        project_root: Repository root (empty = auto-resolve workspace)
+        batch: Optional batch name filter
+        campaign_id: Optional campaign ID filter
+        json_output: Emit pure JSON without human summary message
+
+    Returns:
+        Dict with approval status items, counts, owner, tags, and scope premises
+    """
+    from bathos.approval import inspect_approval_status
+    from bathos.errors import EXCEPTION_TO_CODE, CampaignApprovalError
+
+    try:
+        out = inspect_approval_status(
+            repo_root=project_root or None,
+            batch=batch,
+            campaign_id=campaign_id,
+        )
+    except CampaignApprovalError as exc:
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.CAMPAIGN_APPROVAL_ERROR)
+        return {
+            "ok": False,
+            "error_code": code.value,
+            "error": str(exc),
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+        }
+
+    if not json_output:
+        items = out.get("items", [])
+        if not items:
+            out["message"] = (
+                f"No approval requests, gates, or approval-bound campaigns found in {out['repo_root']}."
+            )
+        else:
+            lines = [
+                f"Campaign Approval Status ({out['repo_root']}) | OWNER: {out.get('owner') or 'none'}"
+            ]
+            for it in items:
+                cid = it.get("campaign_id") or "<invalid>"
+                st = it.get("status", "unknown")
+                b = it.get("batch", "")
+                exp = it.get("expires_at")
+                exp_str = f" expires={exp}" if exp else ""
+                tag_str = f" tags={','.join(it.get('tags', []))}" if it.get("tags") else ""
+                prem_cnt = len(it.get("scope_premises", []))
+                unrun_cnt = it.get("unrun_sensitivity_count", 0)
+                prem_str = f" premises={prem_cnt}(unrun_sens={unrun_cnt})" if prem_cnt else ""
+                reason_str = f" :: {'; '.join(it['reasons'])}" if it.get("reasons") else ""
+                lines.append(f"  - [{st}] {cid} (batch={b}{exp_str}{tag_str}{prem_str}){reason_str}")
+            out["message"] = "\n".join(lines)
+    return out
+
+
+campaign_approval_status_tool.__annotations__["json_output"] = Annotated[
+    bool, cyclopts.Parameter(name="--json")
+]
+
+
+@cisternal.tool(
     registry="bathos-cli", name="campaign_conclude", cli_group="campaign", cli_name="conclude"
 )
 def campaign_conclude_tool(
@@ -5053,6 +5125,23 @@ async def mcp_campaign_review_tool(
     return campaign_review_tool(
         campaign_id=campaign_id,
         catalog_dir=catalog_dir,
+    )
+
+
+@cisternal.tool(registry="bathos", name="campaign_approval_status")
+@traced_tool
+async def mcp_campaign_approval_status_tool(
+    project_root: str = "",
+    batch: str = "",
+    campaign_id: str = "",
+    json_output: bool = False,
+) -> dict:
+    """Inspect T2-32 campaign approval status read-only (zero mutations)."""
+    return campaign_approval_status_tool(
+        project_root=project_root,
+        batch=batch,
+        campaign_id=campaign_id,
+        json_output=json_output,
     )
 
 
@@ -9340,6 +9429,7 @@ _WIRED = wire(
         "campaign_create",
         "campaign_list",
         "campaign_review",
+        "campaign_approval_status",
         "campaign_conclude",
         "postmortem_scaffold",
         "postmortem_validate",
