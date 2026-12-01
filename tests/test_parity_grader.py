@@ -44,6 +44,7 @@ from bathos.parity.sealed_dump import ingest_sealed_dump
 from bathos.parity.store import ParityStore, atomic_write_json
 from bathos.schema import Run
 from tests._parity_compared_calls import both_sides
+from tests._parity_clock import LEDGER_CLOCK, freeze_ledger_clock, set_ledger_clock
 from tests._parity_judgements import install_declare_seed
 
 
@@ -51,6 +52,12 @@ from tests._parity_judgements import install_declare_seed
 def _scaffold_judgements_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every declare in this module records the scaffold's judgements (G16, WP05a). See _parity_judgements."""
     install_declare_seed(monkeypatch, sys.modules[__name__])
+
+
+@pytest.fixture(autouse=True)
+def _ledger_clock_frozen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ledger entries carry a fixed stamp, so G03 never depends on wall-clock order (WP05a). See _parity_clock."""
+    freeze_ledger_clock(monkeypatch)
 
 
 def _run_bth_cli(*args: str, env_extra: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -600,7 +607,7 @@ class TestMinimalGraderAndNCs:
 
         cid = _cell_id_from_decl(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r1", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r1", timestamp=LEDGER_CLOCK + timedelta(hours=1), exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -619,10 +626,12 @@ class TestMinimalGraderAndNCs:
         # Loosen tolerance after first declaration -> passes now, amended, dual_display FAILS
         loose_toml = strict_toml.replace("atol = 1e-6", "atol = 1e-2")
         decl_path.write_text(loose_toml, encoding="utf-8")
-        # The loosened file is an amendment: declare it, then re-run against it (G03, §3.17.2).
+        # The loosened file is an amendment after the first result (r1 at +1h): declare it at +2h, then
+        # re-run against it at +3h (G03, §3.17.2, §3.17.3). The ledger clock is explicit, not wall-clock order.
+        set_ledger_clock(LEDGER_CLOCK + timedelta(hours=2))
         declare_parity_record(decl_path, parity_store=store)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-loose-v2", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-loose-v2", timestamp=LEDGER_CLOCK + timedelta(hours=3), exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -1146,10 +1155,10 @@ class TestMinimalGraderAndNCs:
         # 1. Tightening: first declaration loose (passes), then tightened (fails + dual display PASSES)
         loose_toml = decl_path.read_text(encoding="utf-8").replace("atol = 1e-4", "atol = 1e-2")
         decl_path.write_text(loose_toml, encoding="utf-8")
-        declare_parity_record(decl_path, parity_store=store_dir)
+        declare_parity_record(decl_path, parity_store=store_dir)  # loose, at the ledger clock (LEDGER_CLOCK)
         cid = _cell_id_from_decl(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-tight", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-tight", timestamp=LEDGER_CLOCK + timedelta(hours=1), exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(
@@ -1164,10 +1173,12 @@ class TestMinimalGraderAndNCs:
         tight_toml = loose_toml.replace("atol = 1e-2", "atol = 1e-6").replace("rtol = 1e-4", "rtol = 0.0")
         decl_path.write_text(tight_toml, encoding="utf-8")
         # The tightened file is an amendment: it must be declared (a ledger version), and only a run
-        # started after that version cites it (G03, §3.17.2). Re-run the same arrays against it.
+        # started after that version cites it (G03, §3.17.2). Re-run the same arrays against it. The tight
+        # version is declared at +2h, after r-tight (+1h), and r-tight-v3 starts at +3h.
+        set_ledger_clock(LEDGER_CLOCK + timedelta(hours=2))
         declare_parity_record(decl_path, parity_store=store_dir)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-tight-v3", exit_code=0, status="completed", outcome="pass"),
+            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", id="r-tight-v3", timestamp=LEDGER_CLOCK + timedelta(hours=3), exit_code=0, status="completed", outcome="pass"),
             cat,
         )
         write_cell_evidence(

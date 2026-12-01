@@ -28,6 +28,7 @@ from bathos.parity.grader import grade_parity_record
 from bathos.parity.grader_core import GradeContext
 from bathos.parity.schema import compute_cell_id, render_declaration_scaffold
 from bathos.schema import Run
+from tests._parity_clock import LEDGER_CLOCK, freeze_ledger_clock
 from tests._parity_compared_calls import both_sides
 from tests._parity_judgements import install_declare_seed, seed_scaffold_judgements
 
@@ -36,6 +37,12 @@ from tests._parity_judgements import install_declare_seed, seed_scaffold_judgeme
 def _scaffold_judgements_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every declare in this module records the scaffold's judgements, except the G16 controls below."""
     install_declare_seed(monkeypatch, sys.modules[__name__])
+
+
+@pytest.fixture(autouse=True)
+def _ledger_clock_frozen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ledger entries carry LEDGER_CLOCK, so the G03 tie rule is tested on explicit timestamps."""
+    freeze_ledger_clock(monkeypatch)
 
 #: A timestamp before any declaration this test can make (the ledger's entries are stamped "now").
 _LONG_AGO = datetime(2001, 1, 1, tzinfo=UTC)
@@ -257,6 +264,45 @@ def test_g16_recording_the_judgements_clears_the_flag(tmp_path: Path) -> None:
     assert "judgement_missing" not in cell["flags"]
 
 
+def test_g16_is_presence_only_a_record_of_another_step_still_satisfies_it(tmp_path: Path) -> None:
+    """Documents the current G16 check: a judgement record of the wrong step still counts as present.
+
+    G16 requires that a record exists (§3.11.2). step and actor checks belong to validate_recorded_judgement,
+    which G16 does not call (see grader_core.judgement_ids_upto). A stricter check would change this test.
+    """
+    from bathos.parity.judgement import append_judgement
+
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_without_seeded_judgements(decl_path, parity_store=store)
+    # The use's judgement id, recorded under a set_tolerance step; the tolerance's record is correct.
+    wrong_step = {
+        "id": "jdg_0000000000000001",
+        "step": "set_tolerance",
+        "subject": "use:score-main",
+        "choice": "atol = 1e-4",
+        "rationale": "A record of another step, under the use's id.",
+        "wrong_if": "the record is read as a metric judgement",
+        "actor": {
+            "kind": "agent",
+            "name": "specification-specialist",
+            "model": "claude-model-x",
+            "session_id": "sess-1",
+            "dispatch_id": "dsp_0000000000000001",
+            "agent_id": "agt-1",
+        },
+        "created_at": "2026-11-30T10:00:00+00:00",
+    }
+    append_judgement(store, wrong_step, mirror=None)
+    seed_scaffold_judgements(store)  # records the tolerance judgement; the use's id already exists
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-presence"))
+
+    grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    cell = _cell(grade.result, decl)
+    assert "judgement_missing" not in cell["flags"]
+    assert cell["verdict"] == "pass"
+
+
 def test_g16_judgement_recorded_after_the_grade_does_not_change_verify(tmp_path: Path) -> None:
     """The judgement high-water mark bounds G16 on replay: a judgement appended later is not read."""
     _repo, store, cat, decl_path, decl = _workspace(tmp_path)
@@ -420,6 +466,40 @@ def test_g03_later_version_run_is_evidence_for_that_version_not_the_registered_o
     first = grade.result["dual_display_result"]
     assert first is not None and first["basis"] == "first_declared"
     assert first["clauses"][0]["axes"]["result"]["value"] == "NO RESULT"
+
+
+def test_g03_tie_rule_run_starting_at_the_entry_instant_is_evidence(tmp_path: Path) -> None:
+    """Tie rule (pinned): a run whose start equals its version's ledger entry time is 'at or after', so evidence."""
+    from bathos.parity.ledger import read_entries
+
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_parity_record(decl_path, parity_store=store)
+    entry = read_entries(store)[-1]
+    assert entry.appended_at == LEDGER_CLOCK.isoformat()  # the ledger stamp is the frozen clock
+
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-tie", timestamp=LEDGER_CLOCK))
+
+    grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    cell = _cell(grade.result, decl)
+    assert cell["verdict"] == "pass"
+    assert "ordering_before_anchor" not in cell["flags"]
+
+
+def test_g03_run_one_microsecond_before_the_entry_is_not_evidence(tmp_path: Path) -> None:
+    """Tie rule (pinned): a run started one microsecond before its version's entry is not evidence."""
+    from datetime import timedelta
+
+    _repo, store, cat, decl_path, decl = _workspace(tmp_path)
+    declare_parity_record(decl_path, parity_store=store)
+    just_before = LEDGER_CLOCK - timedelta(microseconds=1)
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-just-before", timestamp=just_before))
+
+    grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    cell = _cell(grade.result, decl)
+    assert cell["verdict"] == "not_run"
+    assert "ordering_before_anchor" in cell["flags"]
 
 
 def test_g05_non_confirmatory_run_is_not_evidence(tmp_path: Path) -> None:

@@ -215,6 +215,12 @@ def judgement_ids_upto(store_root: Path | str, mark: str | None) -> frozenset[st
 
     A judgement is one entry in the judgement chain; its ``record_id`` is the judgement id. ``None``
     means the chain was empty at grade time.
+
+    PRESENCE ONLY. G16 (§3.11.2) requires that a judgement record *exists* for each judgement-bearing
+    block. This lookup checks nothing else: not the record's step, not its actor, not supersession, not
+    chain integrity. ``bathos.parity.judgement.validate_recorded_judgement`` does those checks, but it
+    needs a ``step`` (from the block kind) and a ``not_actor`` (the actor whose judgement must differ, which
+    G21 derives from the run that wrote our side's test). G16 has no ``not_actor``, so it does not call it.
     """
     if mark is None:
         return frozenset()
