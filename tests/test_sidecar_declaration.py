@@ -294,3 +294,62 @@ def test_round_trip_with_premises_and_pre_premises_hydration(tmp_path: Path):
     legacy_restored = Sidecar.from_declaration(legacy_decl)
     assert legacy_restored.premises == ()
     assert legacy_restored.invariants["finite"].premises == ()
+
+
+def test_round_trip_with_calibration_estimand_nulls_and_assumptions(tmp_path: Path):
+    """FR-1: Sidecar.from_declaration round-trips calibration_gate, estimand, nulls, assumptions,
+    and threshold_convention, while legacy snapshots without them default cleanly."""
+    rich_new = _RICH + textwrap.dedent(
+        """
+        [calibration_gate]
+        status = "exempt"
+        exempt_reason = "Direct exact count"
+
+        [estimand]
+        quantity = "mean e_max_placement [95% CI]"
+        form = "interval"
+        reported_with = ["ci_low", "ci_high"]
+        coverage_run = "run_cov_1"
+        coverage_tolerance = 0.04
+
+        [[nulls]]
+        name = "null_zero"
+        role = "significance"
+        matches_estimand = true
+        prior_on_h0 = 0.25
+        power_basis = "analytic n=100"
+        decision_table = [
+          { outcome = "reject", action = "accept effect" },
+          { outcome = "fail_to_reject", action = "keep null" },
+        ]
+
+        [[assumptions]]
+        id = "A_iid"
+        claim = "independent replicates"
+        source = "sim.py:42"
+        status = "verified"
+        probe = "run:probe_1"
+        """
+    )
+    path = tmp_path / "s_new.bth.toml"
+    path.write_text(rich_new, encoding="utf-8")
+    original = parse_sidecar(path)
+    decl = _wire(sidecar_declaration_for_event(original))
+    restored = Sidecar.from_declaration(decl)
+    assert restored == original
+    assert restored.calibration_gate is not None
+    assert restored.estimand is not None
+    assert restored.estimand.reported_with == ("ci_low", "ci_high")
+    assert len(restored.nulls) == 1
+    assert len(restored.nulls[0].decision_table) == 2
+    assert len(restored.assumptions) == 1
+
+    # Legacy declaration without the new fields hydrates with None / ()
+    legacy_decl = _wire(sidecar_declaration_for_event(original))
+    for k in ("calibration_gate", "estimand", "nulls", "assumptions", "regression_threshold_convention"):
+        legacy_decl.pop(k, None)
+    legacy_restored = Sidecar.from_declaration(legacy_decl)
+    assert legacy_restored.calibration_gate is None
+    assert legacy_restored.estimand is None
+    assert legacy_restored.nulls == ()
+    assert legacy_restored.assumptions == ()

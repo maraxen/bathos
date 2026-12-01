@@ -473,3 +473,75 @@ def test_mcp_reference_tools_are_actually_exposed_on_the_server():
     exposed = {t.name for t in asyncio.run(m.app.list_tools())}
     for name in ("reference_list", "reference_get", "reference_search", "reference_applicable"):
         assert name in exposed, f"{name} is registered but not wired onto the server"
+
+
+def test_measure_calibration_estimand_corpus_cards_and_context():
+    """FR-6: PREREG-009..011 & STAT-009 load cleanly and fire on expected context conditions."""
+    import tempfile
+
+    load = load_corpus()
+    assert load.errors == []
+    by_id = load.by_id()
+    for cid in ("PREREG-009", "PREREG-010", "PREREG-011", "STAT-009"):
+        assert cid in by_id, f"Missing corpus card {cid}"
+
+    # Per-column provenance: provenance on an unrelated column `other` must NOT mask
+    # an unprovenanced `lit:` threshold on `ipsae`.
+    with tempfile.TemporaryDirectory() as d:
+        script = _sidecar_with(
+            Path(d),
+            """
+            [calibration_gate]
+            status = "uncertain"
+            [result_schema_meta.other]
+            defining_source = "other.py:1"
+            convention = "conv_other"
+            [[assumptions]]
+            claim = "iid"
+            source = "a.py:1"
+            status = "unverified"
+            """,
+        )
+        # Overwrite with a sidecar having two columns (`x` and `other`) where `x` uses lit: without convention
+        script.with_suffix(".bth.toml").write_text(
+            """
+[experiment]
+stage_name = "validation"
+hypothesis = "h"
+[calibration_gate]
+status = "uncertain"
+[outcomes.pass]
+condition = "x >= 0.6"
+decision = "go"
+reasoning = "r"
+source = "lit:paper_2025"
+[outcomes.fail]
+condition = "x < 0.6"
+decision = "stop"
+reasoning = "r"
+is_residual = true
+[result_schema]
+x = "float"
+other = "float"
+[result_schema_meta.other]
+defining_source = "other.py:1"
+convention = "conv_other"
+[[assumptions]]
+claim = "iid"
+source = "a.py:1"
+status = "unverified"
+""",
+            encoding="utf-8",
+        )
+        ctx = build_context(script)
+        assert ctx["has_calibration_gate"] is True
+        assert ctx["has_uncertain_calibration"] is True
+        assert ctx["has_borrowed_lit_threshold"] is True
+        assert ctx["has_unprovenanced_lit_threshold"] is True
+        assert ctx["n_measure_provenance_cols"] == 1
+        assert ctx["has_estimand"] is False
+        assert ctx["n_unverified_assumptions"] == 1
+
+        fired_ids = {c.id for c in applicable_cards(ctx)[0]}
+        for cid in ("PREREG-009", "PREREG-010", "PREREG-011", "STAT-009"):
+            assert cid in fired_ids, f"{cid} did not fire on {ctx}"

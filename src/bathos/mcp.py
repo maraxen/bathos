@@ -709,7 +709,6 @@ def get_run_tool(
     eff_premises = effective_premises(run.id, catalog_dir=cat_dir, workspace_root=ws_root)
     run_dict["effective_premises"] = [p.to_dict() for p in eff_premises]
     run_dict["scope_premise_summary"] = summarize_run_premises(eff_premises)
-
     supersession_banners: list[dict] = []
     superseded_claims: list[str] = []
     if ws_root is not None:
@@ -726,7 +725,59 @@ def get_run_tool(
     run_dict["supersession_banners"] = supersession_banners
     run_dict["superseded_claims"] = superseded_claims
     run_dict["is_superseded"] = bool(supersession_banners)
+    if getattr(run, "epistemic_class", None) == "calibrating":
+        try:
+            from bathos.calibration_probe import summarize_calibration_probe
+
+            run_dict["calibration_probe"] = summarize_calibration_probe(
+                run, cat_dir, workspace_root=ws_root
+            ).to_dict()
+        except Exception:
+            pass
     return run_dict
+
+
+@cisternal.tool(registry="bathos-cli", name="calibration_summary", cli_name="calibration-summary")
+def calibration_summary_tool(
+    run_id: str = "",
+    catalog_dir: str = "",
+    project_root: str = "",
+    include_superseded: bool = False,
+) -> dict:
+    """Summarize dynamic range, polarity, SNR curve, and expiry for a calibration probe run (idea-004)."""
+    if not run_id:
+        return {"error": "run_id is required"}
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    from bathos.calibration_probe import summarize_calibration_probe
+    from bathos.errors import ResultHiddenError
+
+    try:
+        run = get_run(
+            run_id,
+            cat_dir,
+            include_superseded=include_superseded,
+            allow_cool_fallback=True,
+        )
+    except ResultHiddenError as e:
+        from bathos.errors import EXCEPTION_TO_CODE
+
+        err_code = EXCEPTION_TO_CODE.get(type(e).__name__, BathosErrorCode.RESULT_HIDDEN)
+        return {
+            "error": str(e),
+            "error_code": err_code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(err_code, ""),
+        }
+    except Exception as e:
+        return {"error": f"Failed to look up run {run_id!r}: {e}"}
+    if run is None:
+        return {
+            "error": f"Run not found: {run_id}",
+            "error_code": BathosErrorCode.RUN_NOT_FOUND.value,
+            "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.RUN_NOT_FOUND],
+        }
+    ws_root = Path(project_root) if project_root else _review_workspace()
+    summary = summarize_calibration_probe(run, cat_dir, workspace_root=ws_root)
+    return summary.to_dict()
 
 
 @cisternal.tool(registry="bathos-cli", name="run_premises", cli_name="run-premises")
@@ -3060,7 +3111,12 @@ def _classify_discovered_toml(
     import tomllib
 
     from bathos.artifact_archive import parse_stub
-    from bathos.sidecar import SidecarError, is_parity_or_discrepancy_toml, parse_sidecar
+    from bathos.sidecar import (
+        FORBIDDEN_SIDECAR_ONLY_TABLES,
+        SidecarError,
+        is_parity_or_discrepancy_toml,
+        parse_sidecar,
+    )
     from bathos.stoichiometry import (
         NON_SIDECAR_ARTIFACT_TABLES,
         PROJECT_CONFIG_TABLES,
@@ -3116,6 +3172,12 @@ def _classify_discovered_toml(
         if "premises" in data:
             return _fail(
                 f"{discovered_path}: [premises]/[[premises]] are forbidden in project .bth.toml; "
+                "declare them in per-script <stem>.bth.toml sidecars"
+            )
+        bad_tables = sorted(k for k in FORBIDDEN_SIDECAR_ONLY_TABLES if k in data)
+        if bad_tables:
+            return _fail(
+                f"{discovered_path}: {', '.join(bad_tables)} are forbidden in project .bth.toml; "
                 "declare them in per-script <stem>.bth.toml sidecars"
             )
 
@@ -3192,6 +3254,24 @@ def _classify_discovered_toml(
             f"{discovered_path}: [premises]/[[premises]] are restricted to script sidecars and "
             "forbidden in config, artifact, stub, or submit-config TOML files"
         )
+    bad_non_sidecar = sorted(
+        k
+        for k in FORBIDDEN_SIDECAR_ONLY_TABLES
+        if k in data
+        and not (
+            k == "assumptions"
+            and (
+                "claim" in data
+                or discovered_path.name == "claim.bth.toml"
+                or discovered_path.name.endswith(".claim.toml")
+            )
+        )
+    )
+    if bad_non_sidecar:
+        return _fail(
+            f"{discovered_path}: {', '.join(bad_non_sidecar)} are restricted to script sidecars "
+            "and forbidden in config, artifact, stub, or submit-config TOML files"
+        )
 
     top_keys = set(data)
     is_project_cfg = discovered_path.name == ".bth.toml" and bool(
@@ -3242,6 +3322,8 @@ def check_tool(
     strict_branches: bool = False,
     all_branch_history: bool = False,
     include_hidden_runs: bool = False,
+    check_measures: bool = False,
+    strict_measures: bool = False,
 ) -> dict:
     """Check run freshness vs git HEAD.
 
@@ -3549,6 +3631,24 @@ def check_tool(
         }
         branch_warnings = []
 
+    measure_findings: list[dict] = []
+    measure_errors: list[str] = []
+    effective_check_measures = check_measures or strict_measures
+    if effective_check_measures:
+        from bathos.linter import IssueSeverity, check_measure_provenance
+
+        m_issues = check_measure_provenance(proj_root, strict_measures=strict_measures)
+        for iss in m_issues:
+            entry = {
+                "severity": iss.severity.value,
+                "path": str(iss.path),
+                "issue": iss.issue,
+                "detail": iss.detail,
+            }
+            measure_findings.append(entry)
+            if iss.severity == IssueSeverity.ERROR:
+                measure_errors.append(f"{iss.path}: {iss.detail}")
+
     result_dict: dict = {
         "results": results_json,
         "count": len(results_json),
@@ -3565,6 +3665,8 @@ def check_tool(
         "branch_records": branch_records_dict,
         "branch_warnings": branch_warnings,
         "branch_warning_count": len(branch_warnings),
+        "measure_findings": measure_findings,
+        "measure_warning_count": len(measure_findings),
     }
     error_parts: list[str] = []
     if stale_count > 0 or drift_count > 0:
@@ -3590,6 +3692,12 @@ def check_tool(
     if strict_branches and branch_warnings:
         error_parts.append(
             f"{len(branch_warnings)} branch-aware record warning(s) detected (--strict-branches)"
+        )
+    if measure_errors:
+        error_parts.append("; ".join(measure_errors))
+    elif strict_measures and measure_findings:
+        error_parts.append(
+            f"{len(measure_findings)} measure provenance finding(s) detected (--strict-measures)"
         )
     if error_parts:
         result_dict["error"] = "; ".join(error_parts)
@@ -4014,6 +4122,7 @@ def run_tool(
     remote_worktree: str = "",
     push_bundle: bool = False,
     remote_bth: str = "",
+    coverage_validation: bool = False,
 ) -> dict:
     """Run a script and record provenance.
 
@@ -4192,6 +4301,7 @@ def run_tool(
             seed=seed,
             from_observation=from_observation or None,
             allow_unbound_outputs=allow_unbound_outputs,
+            coverage_validation=coverage_validation,
         )
         outcome_pair = run_outcome_var.get(None)
     except RemoteOutputsUndeclaredError as exc:
@@ -4267,6 +4377,7 @@ def run_cli_tool(
     bth_remote_worktree: str = "",
     bth_push_bundle: bool = False,
     bth_remote_bth: str = "",
+    coverage_validation: bool = False,
 ) -> dict:
     """CLI-facing wrapper over run_tool: propagates the run script's own exit
     code as the `bth run` process's exit code (matching the shipped Typer
@@ -4308,6 +4419,7 @@ def run_cli_tool(
         remote_worktree=bth_remote_worktree,
         push_bundle=bth_push_bundle,
         remote_bth=bth_remote_bth,
+        coverage_validation=coverage_validation,
     )
     print(json.dumps(result, indent=2, default=str))
     raise SystemExit(1 if result.get("error") else result.get("exit_code", 0))
@@ -4790,6 +4902,23 @@ async def mcp_run_premises_tool(
 ) -> dict:
     """Inspect effective scope premises (including inherited upstream exclusions) for a run."""
     return run_premises_tool(
+        run_id=run_id,
+        catalog_dir=catalog_dir,
+        project_root=project_root,
+        include_superseded=include_superseded,
+    )
+
+
+@cisternal.tool(registry="bathos", name="calibration_summary")
+@traced_tool
+async def mcp_calibration_summary_tool(
+    run_id: str = "",
+    catalog_dir: str = "",
+    project_root: str = "",
+    include_superseded: bool = False,
+) -> dict:
+    """Summarize dynamic range, polarity, SNR curve, and expiry for a calibration probe run (idea-004)."""
+    return calibration_summary_tool(
         run_id=run_id,
         catalog_dir=catalog_dir,
         project_root=project_root,
@@ -5768,6 +5897,8 @@ async def mcp_check_tool(
     strict_branches: bool = False,
     all_branch_history: bool = False,
     include_hidden_runs: bool = False,
+    check_measures: bool = False,
+    strict_measures: bool = False,
 ) -> dict:
     """Check run freshness vs git HEAD."""
     return check_tool(
@@ -5786,6 +5917,8 @@ async def mcp_check_tool(
         strict_branches=strict_branches,
         all_branch_history=all_branch_history,
         include_hidden_runs=include_hidden_runs,
+        check_measures=check_measures,
+        strict_measures=strict_measures,
     )
 
 
@@ -5946,6 +6079,7 @@ async def mcp_run_tool(
     remote_worktree: str = "",
     push_bundle: bool = False,
     remote_bth: str = "",
+    coverage_validation: bool = False,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Run a script and record provenance.
@@ -5969,6 +6103,7 @@ async def mcp_run_tool(
         remote_worktree=remote_worktree,
         push_bundle=push_bundle,
         remote_bth=remote_bth,
+        coverage_validation=coverage_validation,
     )
 
 
@@ -6707,7 +6842,7 @@ def _claim_register_sync(
                 "error_code": BathosErrorCode.CAMPAIGN_ERROR.value,
             }
         except BathosError as e:
-            from bathos.errors import EXCEPTION_TO_CODE
+            from bathos.errors import EXCEPTION_TO_CODE, RESOLUTION_HINTS
 
             raw_code = getattr(e, "code", None)
             mapped = (
@@ -6718,11 +6853,22 @@ def _claim_register_sync(
             if not mapped:
                 fallback = EXCEPTION_TO_CODE.get(type(e).__name__)
                 mapped = fallback.value if isinstance(fallback, Enum) else "register_failed"
-            return {
+            hint = ""
+            if isinstance(raw_code, BathosErrorCode):
+                hint = RESOLUTION_HINTS.get(raw_code, "")
+            else:
+                try:
+                    hint = RESOLUTION_HINTS.get(BathosErrorCode(mapped), "")
+                except ValueError:
+                    hint = ""
+            err_payload = {
                 "ok": False,
                 "error": str(e) or type(e).__name__,
                 "error_code": mapped,
             }
+            if hint:
+                err_payload["resolution_hint"] = hint
+            return err_payload
         except (RuntimeError, FileNotFoundError) as e:
             return {
                 "ok": False,
@@ -8376,6 +8522,7 @@ def lint_tool(
     project_root: str = "",
     concentration_threshold: int = 20,
     strict: bool = False,
+    strict_measures: bool = False,
 ) -> dict:
     """Lint scripts/ and claim files for naming and structural issues."""
     from bathos.cli_common import soft_project_slug
@@ -8400,7 +8547,7 @@ def lint_tool(
     )
 
     root = Path(project_root) if project_root else Path.cwd()
-    issues = lint_project(root.resolve(), strict=strict)
+    issues = lint_project(root.resolve(), strict=strict, strict_measures=strict_measures)
     issues.extend(check_claim_opaque_labels(root.resolve()))
     issues.extend(check_adversarial_checks(root.resolve()))
     issues.extend(check_popper_adversarial(root.resolve()))
@@ -8534,9 +8681,10 @@ async def mcp_verify_tool(
 async def mcp_lint_tool(
     project_root: str = "",
     strict: bool = False,
+    strict_measures: bool = False,
 ) -> dict:
     """Lint project scripts and claim files."""
-    result = lint_tool(project_root=project_root, strict=strict)
+    result = lint_tool(project_root=project_root, strict=strict, strict_measures=strict_measures)
     # lint_tool injects an "error" key for CLI rendering purposes
     # (render_or_exit's uniform contract) -- strip it here like
     # validate_sidecar's wrapper does, since "ok"/"issues" already carry
@@ -10648,6 +10796,7 @@ _WIRED = wire(
         "find_runs",
         "get_run",
         "run_premises",
+        "calibration_summary",
         "cite_run",
         "verify_citations",
         "lineage_prov",

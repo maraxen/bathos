@@ -446,6 +446,16 @@ def load_project_config(path: Path) -> ProjectConfig:
             f"{path}: [premises]/[[premises]] are forbidden in project .bth.toml; "
             "declare them in per-script <stem>.bth.toml sidecars"
         )
+    forbidden_tables = [
+        t
+        for t in ("estimand", "nulls", "assumptions", "calibration_gate", "result_schema_meta")
+        if t in data
+    ]
+    if forbidden_tables:
+        raise ValueError(
+            f"{path}: {', '.join(forbidden_tables)} are forbidden in project .bth.toml; "
+            "declare them in per-script <stem>.bth.toml sidecars"
+        )
     project = data["project"]
     return ProjectConfig(
         slug=project["slug"],

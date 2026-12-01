@@ -953,6 +953,17 @@ def register_claim(
                     "an unconditional owner_ruling before registering a confirmatory claim."
                 )
 
+            from bathos.coverage_gate import check_campaign_measure_and_estimand_gates
+
+            me_audit = check_campaign_measure_and_estimand_gates(
+                db,
+                full_id,
+                claim=parsed_claim,
+                catalog_dir=catalog_dir,
+                workspace_root=workspace_root,
+            )
+            me_audit.raise_for_failure()
+
         # Compute SHA256
         claim_content = abs_path.read_bytes()
         claim_sha256 = hashlib.sha256(claim_content).hexdigest()
@@ -1214,13 +1225,23 @@ def run_union_gate(
         and uncovered_clause_ids is a list of clause IDs that have no covering runs
     """
     from bathos.campaigns import union_campaign_member_ids
+    from bathos.coverage_gate import check_campaign_measure_and_estimand_gates
     from bathos.premises import check_campaign_premise_sensitivity
 
     cat_dir = _infer_catalog_dir(db, catalog_dir, workspace_root)
     prem_res = check_campaign_premise_sensitivity(
         db, campaign_id, catalog_dir=cat_dir, workspace_root=workspace_root
     )
-    disqualified_ids = prem_res.disqualified_run_ids
+    me_audit = check_campaign_measure_and_estimand_gates(
+        db,
+        campaign_id,
+        claim=claim,
+        catalog_dir=cat_dir,
+        workspace_root=workspace_root,
+    )
+    disqualified_ids = frozenset(prem_res.disqualified_run_ids) | frozenset(
+        me_audit.disqualified_run_ids
+    )
 
     uncovered_clauses = []
     positive_control_status: dict[str, str] | None = None

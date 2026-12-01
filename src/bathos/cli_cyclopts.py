@@ -75,6 +75,7 @@ wire(
         "find_runs",
         "get_run",
         "run_premises",
+        "calibration_summary",
         "run_sql",
         "compact",
         "archive",

@@ -464,7 +464,7 @@ def test_v20_fragment_on_disk_reads_and_compacts_with_null_v21_columns(tmp_path:
         ).fetchall()
     finally:
         con.close()
-    assert rows == [(True, True, "21")]
+    assert rows == [(True, True, "22")]
 
 
 def test_env_capture_off_is_honoured_for_an_exploratory_run(tmp_path: Path):

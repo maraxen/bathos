@@ -1495,6 +1495,7 @@ def run_script(
     remote_worktree: str | None = None,
     push_bundle: bool = False,
     remote_bth: str | None = None,
+    coverage_validation: bool = False,
 ) -> int:
     """Public entry point: one call is one `bth run` unit of work (runlog
     Mode section). `unit_of_work()` fixes the log-mode flag for the whole
@@ -1554,6 +1555,7 @@ def run_script(
             seed=seed,
             from_observation=from_observation,
             allow_unbound_outputs=allow_unbound_outputs,
+            coverage_validation=coverage_validation,
         )
     return exit_code
 
@@ -1576,6 +1578,7 @@ def _run_script_impl(
     seed: int | None = None,
     from_observation: str | None = None,
     allow_unbound_outputs: bool = False,
+    coverage_validation: bool = False,
 ) -> int:
     cwd = Path.cwd() if cwd is None else cwd
     # Resolve the lock/ignore settings FIRST, before any run record or event is written: a malformed config or an
@@ -2202,6 +2205,16 @@ def _run_script_impl(
     if sidecar is not None and (sidecar.parity_record or sidecar.parity_binding_error):
         initial_meta["prereg_anchor"] = prereg.as_metadata()
 
+    initial_coverage_run_type: str | None = None
+    if coverage_validation:
+        initial_coverage_run_type = "coverage_validation"
+    elif (
+        sidecar is not None
+        and sidecar.calibrate is not None
+        and sidecar.calibrate.probe_kind in ("coverage_validation", "power_validation")
+    ):
+        initial_coverage_run_type = sidecar.calibrate.probe_kind
+
     run = Run(
         id=validated_run_id if validated_run_id is not None else str(uuid.uuid4()),
         project_slug=project_slug,
@@ -2266,6 +2279,7 @@ def _run_script_impl(
         # sidecar whose declaration is ledgered.
         prereg_status=prereg.status,
         declaration_blob_sha256=prereg.declaration_blob_sha256,
+        coverage_run_type=initial_coverage_run_type,
     )
     run_uuid_var.set(run.id)
     # Spec 261104 T7 (owner 261110): a sidecar's `[charter] purpose` becomes an at-work shadow label. Inert unless a
@@ -2995,6 +3009,54 @@ def _run_script_impl(
             if exit_code == 0:
                 exit_code = 1
 
+    # Emit calibration_probe_summary.json after observation precedence, [invariants], and synthetic
+    # guard ONLY when final outcome == "observed" and exit_code == 0 (idea-004).
+    if (
+        sidecar is not None
+        and epistemic_class == "calibrating"
+        and exit_code == 0
+        and outcome == "observed"
+    ):
+        try:
+            from bathos.calibration_probe import summarize_calibration_probe
+
+            cal_run_snapshot = dataclasses.replace(
+                run,
+                exit_code=exit_code,
+                status=status,
+                metadata=metadata,
+                outcome=outcome,
+                outcome_error_reason=outcome_error_reason,
+                tentative_outcome=tentative_outcome,
+            )
+            cal_summary = summarize_calibration_probe(
+                cal_run_snapshot,
+                catalog_dir,
+                sidecar=sidecar,
+                result_dict=_parse_result_dict(metadata),
+                workspace_root=cwd,
+            )
+            cal_summary_path = bth_output_dir / "calibration_probe_summary.json"
+            cal_summary_path.write_text(
+                json.dumps(cal_summary.to_dict(), indent=2), encoding="utf-8"
+            )
+            cal_summary_str = str(cal_summary_path)
+            if cal_summary_str not in output_paths:
+                output_paths = list(output_paths) + [cal_summary_str]
+            event(
+                "run.calibration_probe_summary_written",
+                run_uuid=run.id,
+                established=cal_summary.established,
+                path=cal_summary_str,
+            )
+        except Exception as exc:
+            event(
+                "run.error",
+                phase="calibration_probe_summary",
+                exc_type=type(exc).__name__,
+                exc_msg=str(exc),
+            )
+
     # Populate outcome_is_residual flag
     outcome_is_residual = False
     if sidecar and outcome and outcome not in (
@@ -3046,9 +3108,16 @@ def _run_script_impl(
     # parity_validate.py emits result["metadata"]["parity_run_type"] = "literature_parity"
     # We extract it to the Run column for gates (F2, F3) to query
     parity_run_type = None
+    coverage_run_type = initial_coverage_run_type
     try:
         meta = json.loads(metadata) if metadata else {}
         parity_run_type = (meta or {}).get("metadata", {}).get("parity_run_type")
+        if coverage_run_type is None and isinstance(meta, dict):
+            nested_cov = (meta.get("metadata") or {}).get("coverage_run_type")
+            top_cov = meta.get("coverage_run_type")
+            cand_cov = nested_cov if isinstance(nested_cov, str) else top_cov
+            if cand_cov in ("coverage_validation", "power_validation"):
+                coverage_run_type = cand_cov
     except (json.JSONDecodeError, TypeError, AttributeError):
         # If metadata is invalid/empty JSON, parity_run_type stays None
         pass
@@ -3101,6 +3170,7 @@ def _run_script_impl(
         adversarial_check_result=adversarial_check_result,
         output_paths=output_paths,
         parity_run_type=parity_run_type,
+        coverage_run_type=coverage_run_type,
         # (debt #1071) The differential pre-flight already ran and passed by this point --
         # its short-circuit (outcome="invalid_measurement") returns before this code is ever
         # reached. Recording "passed" (not just leaving it None) is what lets a later Union

@@ -70,6 +70,13 @@ CONTEXT_COLUMNS: dict[str, str] = {
     "has_uncovered_aggregate": "bool — a worst-case aggregate gates a verdict with no [breakdown]/waive",
     "has_unit_of_independence_risk": "bool — sidecar mixes replica/seed pooling anti-patterns or omits independence unit",
     "has_source_batch_confound_risk": "bool — projection/classifier sidecar has unstratified or ungated source/batch/coverage confounds",
+    "has_calibration_gate": "bool — a [calibration_gate] block is declared",
+    "has_uncertain_calibration": "bool — dynamic range is marked uncertain or [calibration_gate].status is uncertain/unestablished",
+    "has_borrowed_lit_threshold": "bool — an outcome or benchmark threshold cites source/basis starting with 'lit:'",
+    "has_unprovenanced_lit_threshold": "bool — a numeric lit: threshold lacks threshold_convention or [result_schema_meta.<col>].convention on its referenced column(s)",
+    "n_measure_provenance_cols": "int  — count of [result_schema_meta.<col>] tables declaring defining_source or convention",
+    "has_estimand": "bool — an [estimand] block is declared",
+    "n_unverified_assumptions": "int  — count of sidecar [[assumptions]] entries with status='unverified'",
     "run_count": "int  — runs of this script in the catalog (0 when unavailable)",
     "campaign_run_count": "int  — runs in the script's campaign (0 when unavailable)",
 }
@@ -304,6 +311,13 @@ def build_context(script: Path, catalog_dir: Path | None = None) -> dict:
         "has_uncovered_aggregate": False,
         "has_unit_of_independence_risk": False,
         "has_source_batch_confound_risk": False,
+        "has_calibration_gate": False,
+        "has_uncertain_calibration": False,
+        "has_borrowed_lit_threshold": False,
+        "has_unprovenanced_lit_threshold": False,
+        "n_measure_provenance_cols": 0,
+        "has_estimand": False,
+        "n_unverified_assumptions": 0,
         "run_count": 0,
         "campaign_run_count": 0,
     }
@@ -364,6 +378,71 @@ def build_context(script: Path, catalog_dir: Path | None = None) -> dict:
         )
         # check_adversarial_checks only inspects the `pass` branch.
         ctx["has_pass_branch"] = "pass" in outcomes
+
+        # idea-004, #3096, #2677 context columns
+        from bathos.sidecar import columns_referenced
+
+        cg = getattr(sc, "calibration_gate", None)
+        cal = getattr(sc, "calibrate", None)
+        rsm = getattr(sc, "result_schema_meta", {}) or {}
+        ctx["has_calibration_gate"] = cg is not None
+        ctx["has_uncertain_calibration"] = bool(
+            (cal is not None and getattr(cal, "dynamic_range_mode", "") == "uncertain")
+            or (cg is not None and getattr(cg, "status", "") in ("uncertain", "unestablished"))
+            or any(
+                isinstance(m, dict) and m.get("calibration_uncertain") is True
+                for m in rsm.values()
+            )
+        )
+        ctx["n_measure_provenance_cols"] = sum(
+            1
+            for m in rsm.values()
+            if isinstance(m, dict)
+            and (str(m.get("defining_source", "") or "").strip() or str(m.get("convention", "") or "").strip())
+        )
+        ctx["has_estimand"] = getattr(sc, "estimand", None) is not None
+        ctx["n_unverified_assumptions"] = sum(
+            1 for a in (getattr(sc, "assumptions", ()) or ()) if getattr(a, "status", "") == "unverified"
+        )
+
+        num_lit_re = re.compile(
+            r"(?<![A-Za-z0-9_])[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+        )
+        schema_keys = set((getattr(sc, "result_schema", {}) or {}).keys())
+        has_lit = False
+        has_unprov_lit = False
+        for spec in outcomes.values():
+            src = (getattr(spec, "source", "") or "").strip()
+            if src.lower().startswith("lit:"):
+                has_lit = True
+                cond = getattr(spec, "condition", "") or ""
+                if num_lit_re.search(cond):
+                    t_conv = (getattr(spec, "threshold_convention", "") or "").strip()
+                    ref_cols = columns_referenced(cond, schema_keys)
+                    has_col_conv = any(
+                        isinstance(rsm.get(c), dict)
+                        and bool(str(rsm[c].get("convention", "") or "").strip())
+                        for c in ref_cols
+                    )
+                    if not t_conv and not has_col_conv:
+                        has_unprov_lit = True
+        if getattr(getattr(sc, "kind", None), "value", "") == "benchmark" and (
+            getattr(sc, "regression_threshold", 0.0) or 0.0
+        ) > 0:
+            basis = (getattr(sc, "regression_threshold_basis", "") or "").strip()
+            if basis.lower().startswith("lit:"):
+                has_lit = True
+                metric = getattr(sc, "metric", "") or ""
+                m_conv = (
+                    str(rsm.get(metric, {}).get("convention", "") or "").strip()
+                    if metric and isinstance(rsm.get(metric), dict)
+                    else ""
+                )
+                r_conv = (getattr(sc, "regression_threshold_convention", "") or "").strip()
+                if not r_conv and not m_conv:
+                    has_unprov_lit = True
+        ctx["has_borrowed_lit_threshold"] = has_lit
+        ctx["has_unprovenanced_lit_threshold"] = has_unprov_lit
 
         # Pure TOML reads for STAT-007 (#3094) and STAT-008 (#3095)
         try:

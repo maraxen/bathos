@@ -19,6 +19,8 @@ from bathos.sidecar import (
     HOLDOUT_KINDS,
     HOLDOUT_SPLIT_UNIT_RANKS,
     RESERVED_OUTCOME_LABELS,
+    RESULT_SCHEMA_META_KEYS,
+    UNCERTAINTY_KINDS,
     InvariantSpec,
     Sidecar,
     SidecarError,
@@ -2255,6 +2257,715 @@ def _bound_in_condition_literals(bound: float, condition: str) -> bool:
     return False
 
 
+_PROVENANCE_META_KEYS = frozenset(
+    {"defining_source", "convention", "measures", "question_needs", "blind_spots"}
+)
+_NUMERIC_LITERAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+)
+
+
+def validate_result_schema_meta(
+    sidecar: Sidecar,
+    sidecar_path: Path | None = None,  # noqa: ARG001 — signature parity with block validators
+    *,
+    warnings: list[str] | None = None,
+) -> tuple[list[ValidationError], list[str]]:
+    """Validate `[result_schema_meta.<col>]` keys, types, and measure provenance (#3096, #6872)."""
+    from bathos.calibration_probe import is_placeholder_text
+
+    errors: list[ValidationError] = []
+    local_warnings: list[str] = []
+    warn_sink = warnings if warnings is not None else local_warnings
+    schema = {k: v for k, v in sidecar.result_schema.items() if isinstance(v, str)}
+
+    for col, meta in sidecar.result_schema_meta.items():
+        where = f"result_schema_meta.{col}"
+        if col not in schema:
+            errors.append(ValidationError(where, f"{col!r} is not a [result_schema] column"))
+        if not isinstance(meta, dict):
+            errors.append(ValidationError(where, "must be a table"))
+            continue
+
+        type_ok = True
+        for key, value in meta.items():
+            if key not in RESULT_SCHEMA_META_KEYS:
+                errors.append(
+                    ValidationError(
+                        where,
+                        f"unknown key {key!r}; allowed: {', '.join(sorted(RESULT_SCHEMA_META_KEYS))}",
+                    )
+                )
+                type_ok = False
+                continue
+            if key in ("aggregate", "calibration_uncertain"):
+                if not isinstance(value, bool):
+                    errors.append(ValidationError(f"{where}.{key}", "must be a boolean"))
+                    type_ok = False
+            elif key == "blind_spots":
+                if not isinstance(value, (list, tuple)) or any(
+                    not isinstance(item, str) or not item.strip() for item in value
+                ):
+                    errors.append(
+                        ValidationError(
+                            f"{where}.blind_spots",
+                            "must be a list of non-empty strings",
+                        )
+                    )
+                    type_ok = False
+            elif key == "uncertainty_kind":
+                if not isinstance(value, str) or value.strip() not in UNCERTAINTY_KINDS:
+                    errors.append(
+                        ValidationError(
+                            f"{where}.uncertainty_kind",
+                            f"must be one of {sorted(UNCERTAINTY_KINDS - {''})}",
+                        )
+                    )
+                    type_ok = False
+            else:
+                if not isinstance(value, str):
+                    errors.append(ValidationError(f"{where}.{key}", "must be a string"))
+                    type_ok = False
+
+        if not type_ok:
+            continue
+
+        has_prov = any(k in meta for k in _PROVENANCE_META_KEYS)
+        if has_prov:
+            def_src = str(meta.get("defining_source", "") or "").strip()
+            conv = str(meta.get("convention", "") or "").strip()
+            measures = str(meta.get("measures", "") or "").strip()
+            q_needs = str(meta.get("question_needs", "") or "").strip()
+            blind_spots = meta.get("blind_spots") or ()
+
+            if is_placeholder_text(def_src):
+                errors.append(
+                    ValidationError(
+                        f"{where}.defining_source",
+                        "non-empty non-placeholder defining_source is required when measure provenance keys are declared",
+                    )
+                )
+            if is_placeholder_text(conv):
+                errors.append(
+                    ValidationError(
+                        f"{where}.convention",
+                        "non-empty non-placeholder convention is required when measure provenance keys are declared",
+                    )
+                )
+            if bool(measures) != bool(q_needs):
+                errors.append(
+                    ValidationError(
+                        where,
+                        "measures and question_needs must both be non-empty when either is declared",
+                    )
+                )
+            elif (
+                measures
+                and q_needs
+                and " ".join(measures.lower().split()) != " ".join(q_needs.lower().split())
+                and not blind_spots
+            ):
+                warn_sink.append(
+                    f"{where}.blind_spots: measures differs from question_needs; document blind_spots"
+                )
+
+    return errors, local_warnings
+
+
+def validate_measure_provenance_alignment(
+    sidecar: Sidecar,
+    sidecar_path: Path | None = None,  # noqa: ARG001 — signature parity with block validators
+    *,
+    gate_ready: bool = False,
+    strict_measures: bool = False,
+) -> tuple[list[ValidationError], list[str]]:
+    """Validate threshold-vs-measure convention alignment (`PREREG-010`, #3096)."""
+    errors: list[ValidationError] = []
+    warnings: list[str] = []
+    escalate = gate_ready or strict_measures
+    schema_keys = _collect_schema_field_names(sidecar.result_schema)
+
+    def _norm(val: str) -> str:
+        return " ".join(val.strip().lower().split())
+
+    for label, spec in sidecar.outcomes.items():
+        ref_cols = sorted(columns_referenced(spec.condition or "", schema_keys))
+        t_conv = _norm(spec.threshold_convention)
+        t_ver = _norm(spec.threshold_convention_version)
+        has_num = bool(_NUMERIC_LITERAL_RE.search(spec.condition or ""))
+        is_lit = (spec.source or "").strip().lower().startswith("lit:")
+
+        col_convs: list[tuple[str, str, str, str, str]] = []
+        for col in ref_cols:
+            meta = sidecar.result_schema_meta.get(col)
+            if isinstance(meta, dict):
+                raw_conv = str(meta.get("convention", "") or "")
+                raw_ver = str(meta.get("convention_version", "") or "")
+                c_conv = _norm(raw_conv)
+                c_ver = _norm(raw_ver)
+                if c_conv:
+                    col_convs.append((col, c_conv, c_ver, raw_conv, raw_ver))
+
+        if t_conv:
+            if col_convs:
+                for col, c_conv, c_ver, raw_conv, raw_ver in col_convs:
+                    if t_conv != c_conv or (t_ver and c_ver and t_ver != c_ver):
+                        errors.append(
+                            ValidationError(
+                                f"outcomes.{label}.threshold_convention",
+                                f"threshold_convention_mismatch: outcomes.{label}.threshold_convention="
+                                f"{spec.threshold_convention!r} (version={spec.threshold_convention_version!r}) "
+                                f"mismatches result_schema_meta.{col}.convention={raw_conv!r} "
+                                f"(version={raw_ver!r})",
+                            )
+                        )
+            else:
+                msg = (
+                    f"threshold_convention_unpaired: outcomes.{label}.threshold_convention="
+                    f"{spec.threshold_convention!r} has no matching [result_schema_meta.<col>].convention "
+                    f"on referenced column(s) {ref_cols}"
+                )
+                if escalate:
+                    errors.append(ValidationError(f"outcomes.{label}.threshold_convention", msg))
+                else:
+                    warnings.append(f"outcomes.{label}.threshold_convention: {msg}")
+        elif col_convs and has_num and not spec.is_residual:
+            cols_desc = ", ".join(f"{c}({cv})" for c, cv, _, _, _ in col_convs)
+            msg = (
+                f"threshold_convention_unpaired: outcomes.{label} uses a numeric threshold on "
+                f"convention-annotated column(s) [{cols_desc}] without threshold_convention"
+            )
+            if escalate:
+                errors.append(ValidationError(f"outcomes.{label}.threshold_convention", msg))
+            else:
+                warnings.append(f"outcomes.{label}.threshold_convention: {msg}")
+        elif is_lit and has_num and not col_convs:
+            warnings.append(
+                f"outcomes.{label}: borrowed_threshold_missing_convention: source {spec.source!r} "
+                "borrows a numeric threshold without threshold_convention or [result_schema_meta.<col>].convention"
+            )
+
+    if sidecar.kind == SidecarKind.BENCHMARK and sidecar.regression_threshold > 0:
+        metric = sidecar.metric
+        m_meta = sidecar.result_schema_meta.get(metric, {}) if metric else {}
+        m_conv = _norm(str(m_meta.get("convention", "") or "")) if isinstance(m_meta, dict) else ""
+        r_conv = _norm(sidecar.regression_threshold_convention)
+        is_lit = (sidecar.regression_threshold_basis or "").strip().lower().startswith("lit:")
+
+        if r_conv and m_conv:
+            if r_conv != m_conv:
+                errors.append(
+                    ValidationError(
+                        "benchmark.regression_threshold_convention",
+                        f"threshold_convention_mismatch: benchmark.regression_threshold_convention="
+                        f"{sidecar.regression_threshold_convention!r} mismatches "
+                        f"result_schema_meta.{metric}.convention={m_meta.get('convention')!r}",
+                    )
+                )
+        elif r_conv and not m_conv:
+            msg = (
+                f"threshold_convention_unpaired: benchmark.regression_threshold_convention="
+                f"{sidecar.regression_threshold_convention!r} has no [result_schema_meta.{metric or '<metric>'}].convention"
+            )
+            if escalate:
+                errors.append(ValidationError("benchmark.regression_threshold_convention", msg))
+            else:
+                warnings.append(f"benchmark.regression_threshold_convention: {msg}")
+        elif m_conv and not r_conv:
+            msg = (
+                f"threshold_convention_unpaired: [result_schema_meta.{metric}].convention="
+                f"{m_meta.get('convention')!r} has no [benchmark].regression_threshold_convention"
+            )
+            if escalate:
+                errors.append(ValidationError("benchmark.regression_threshold_convention", msg))
+            else:
+                warnings.append(f"benchmark.regression_threshold_convention: {msg}")
+        elif is_lit:
+            warnings.append(
+                f"benchmark.regression_threshold_basis: borrowed_threshold_missing_convention: "
+                f"source {sidecar.regression_threshold_basis!r} borrows a numeric threshold without "
+                "regression_threshold_convention"
+            )
+
+    return errors, warnings
+
+
+def validate_estimand_and_nulls(
+    sidecar: Sidecar,
+    *,
+    epistemic_class: str | None = None,
+    gate_ready: bool = False,
+    catalog_dir: Path | None = None,
+    workspace_root: Path | None = None,
+    db: Any = None,
+) -> tuple[list[ValidationError], list[str]]:
+    """Validate `[estimand]` and `[[nulls]]` (Principles P1-P5, #2677)."""
+    from bathos.calibration_probe import is_placeholder_text
+    from bathos.coverage_gate import verify_coverage_validation_run, verify_power_validation_run
+
+    errors: list[ValidationError] = []
+    warnings: list[str] = []
+
+    cls = epistemic_class
+    if cls is None and sidecar.kind == SidecarKind.EXPERIMENT:
+        cls = resolve_epistemic_class(sidecar, stem_has_prior_runs=False)
+    is_confirmatory = (
+        gate_ready
+        or cls == "confirmatory"
+        or sidecar.kind in (SidecarKind.BENCHMARK, SidecarKind.VALIDATION)
+    )
+
+    has_uncertainty_meta = any(
+        isinstance(m, dict) and bool(str(m.get("uncertainty_kind", "") or "").strip())
+        for m in sidecar.result_schema_meta.values()
+    )
+
+    est = sidecar.estimand
+    if est is not None:
+        if is_placeholder_text(est.quantity):
+            errors.append(
+                ValidationError(
+                    "estimand.quantity",
+                    "estimand.quantity must be a non-empty non-placeholder final reported quantity",
+                )
+            )
+        if not est.form:
+            errors.append(
+                ValidationError(
+                    "estimand.form",
+                    "estimand.form is required (scalar | interval | ranking | functional)",
+                )
+            )
+        if est.metric and est.metric not in sidecar.result_schema:
+            errors.append(
+                ValidationError(
+                    "estimand.metric",
+                    f"{est.metric!r} is not a [result_schema] column",
+                )
+            )
+        if est.form == "interval":
+            if not est.reported_with:
+                errors.append(
+                    ValidationError(
+                        "estimand.reported_with",
+                        "[estimand] form='interval' requires non-empty reported_with",
+                    )
+                )
+            else:
+                for rw in est.reported_with:
+                    if is_placeholder_text(rw):
+                        errors.append(
+                            ValidationError(
+                                "estimand.reported_with",
+                                f"unfilled placeholder {rw!r} in reported_with",
+                            )
+                        )
+                    elif (
+                        sidecar.result_schema
+                        and re.fullmatch(r"[a-z][a-z0-9_]*_[a-z0-9_]+", rw)
+                        and rw not in sidecar.result_schema
+                    ):
+                        msg = f"estimand.reported_with column {rw!r} is not in [result_schema]"
+                        if gate_ready:
+                            errors.append(ValidationError("estimand.reported_with", msg))
+                        else:
+                            warnings.append(msg)
+
+        if est.coverage_waiver:
+            if is_placeholder_text(est.coverage_waiver):
+                errors.append(
+                    ValidationError(
+                        "estimand.coverage_waiver",
+                        f"placeholder coverage_waiver {est.coverage_waiver!r} is not allowed",
+                    )
+                )
+            elif is_confirmatory:
+                errors.append(
+                    ValidationError(
+                        "estimand.coverage_waiver",
+                        "coverage_waiver_forbidden_confirmatory: [estimand].coverage_waiver is "
+                        "forbidden on confirmatory, benchmark, or validation sidecars",
+                    )
+                )
+
+        needs_coverage = est.form == "interval" or has_uncertainty_meta
+        cov_ref = est.coverage_run or (
+            sidecar.calibration_gate.coverage_run if sidecar.calibration_gate else ""
+        )
+        cov_tol = (
+            est.coverage_tolerance
+            if est.coverage_run
+            else (
+                sidecar.calibration_gate.coverage_tolerance
+                if sidecar.calibration_gate and sidecar.calibration_gate.coverage_run
+                else est.coverage_tolerance
+            )
+        )
+        if needs_coverage and is_confirmatory:
+            if not cov_ref:
+                errors.append(
+                    ValidationError(
+                        "estimand.coverage_run",
+                        "confirmatory interval/uncertainty_kind estimands require a catalog-backed "
+                        "[estimand].coverage_run (or [calibration_gate].coverage_run)",
+                    )
+                )
+            elif catalog_dir is not None or db is not None:
+                cov_res = verify_coverage_validation_run(
+                    cov_ref,
+                    catalog_dir,
+                    tolerance=cov_tol,
+                    workspace_root=workspace_root,
+                    db=db,
+                )
+                if not cov_res.ok:
+                    errors.append(
+                        ValidationError("estimand.coverage_run", "; ".join(cov_res.errors))
+                    )
+            elif gate_ready:
+                errors.append(
+                    ValidationError(
+                        "estimand.coverage_run",
+                        f"coverage_run {cov_ref!r} cannot be verified without catalog_dir",
+                    )
+                )
+            else:
+                warnings.append(
+                    f"estimand.coverage_run: {cov_ref!r} not verified statically without catalog_dir"
+                )
+        elif cov_ref and (catalog_dir is not None or db is not None):
+            cov_res = verify_coverage_validation_run(
+                cov_ref,
+                catalog_dir,
+                tolerance=cov_tol,
+                workspace_root=workspace_root,
+                db=db,
+            )
+            if not cov_res.ok:
+                errors.append(ValidationError("estimand.coverage_run", "; ".join(cov_res.errors)))
+    elif has_uncertainty_meta and is_confirmatory:
+        cg = sidecar.calibration_gate
+        cov_ref = cg.coverage_run if cg is not None else ""
+        if not cov_ref:
+            errors.append(
+                ValidationError(
+                    "result_schema_meta",
+                    "confirmatory [result_schema_meta.<col>].uncertainty_kind requires "
+                    "[estimand].coverage_run or [calibration_gate].coverage_run",
+                )
+            )
+        elif catalog_dir is not None or db is not None:
+            assert cg is not None
+            cov_res = verify_coverage_validation_run(
+                cov_ref,
+                catalog_dir,
+                tolerance=cg.coverage_tolerance,
+                workspace_root=workspace_root,
+                db=db,
+            )
+            if not cov_res.ok:
+                errors.append(
+                    ValidationError("calibration_gate.coverage_run", "; ".join(cov_res.errors))
+                )
+        elif gate_ready:
+            errors.append(
+                ValidationError(
+                    "calibration_gate.coverage_run",
+                    f"coverage_run {cov_ref!r} cannot be verified without catalog_dir",
+                )
+            )
+
+    if sidecar.nulls:
+        has_sig_null = any(n.role == "significance" for n in sidecar.nulls)
+        if has_sig_null and sidecar.estimand is None:
+            errors.append(
+                ValidationError(
+                    "nulls",
+                    "significance_null_without_estimand: [[nulls]] with role='significance' requires [estimand]",
+                )
+            )
+
+        for idx, null in enumerate(sidecar.nulls):
+            where = f"nulls[{idx}]"
+            if not null.name:
+                errors.append(ValidationError(f"{where}.name", "null entry requires 'name'"))
+            if not null.role:
+                errors.append(ValidationError(f"{where}.role", "null entry requires 'role'"))
+            if not null.matches_estimand and is_placeholder_text(null.tests_quantity):
+                errors.append(
+                    ValidationError(
+                        f"{where}.tests_quantity",
+                        "tests_quantity is required unless matches_estimand=true",
+                    )
+                )
+
+            if null.role == "significance":
+                if null.prior_on_h0 is None:
+                    errors.append(
+                        ValidationError(
+                            f"{where}.prior_on_h0",
+                            "role='significance' requires prior_on_h0 in [0.0, 1.0]",
+                        )
+                    )
+                elif null.prior_on_h0 < 0.05:
+                    errors.append(
+                        ValidationError(
+                            f"{where}.prior_on_h0",
+                            f"low_prior_significance_null: prior_on_h0={null.prior_on_h0:g} < 0.05; "
+                            "low-prior nulls must use role='calibration', 'bias_estimate', or 'mechanism_probe'",
+                        )
+                    )
+
+                if len(null.decision_table) < 2:
+                    errors.append(
+                        ValidationError(
+                            f"{where}.decision_table",
+                            "decorative_decision_table: role='significance' requires >= 2 decision_table rows",
+                        )
+                    )
+                else:
+                    norm_outcomes = [" ".join(r.outcome.strip().split()).lower() for r in null.decision_table]
+                    norm_actions = [" ".join(r.action.strip().split()).lower() for r in null.decision_table]
+                    if any(not o or not a for o, a in zip(norm_outcomes, norm_actions, strict=True)):
+                        errors.append(
+                            ValidationError(
+                                f"{where}.decision_table",
+                                "decorative_decision_table: every row requires non-empty outcome and action",
+                            )
+                        )
+                    elif len(set(norm_outcomes)) != len(norm_outcomes):
+                        errors.append(
+                            ValidationError(
+                                f"{where}.decision_table",
+                                "decorative_decision_table: decision_table has duplicate outcome keys",
+                            )
+                        )
+                    elif len(set(norm_actions)) != len(norm_actions):
+                        errors.append(
+                            ValidationError(
+                                f"{where}.decision_table",
+                                "decorative_decision_table: decision_table maps distinct outcomes to identical actions",
+                            )
+                        )
+
+                if (
+                    sidecar.estimand is not None
+                    and not null.matches_estimand
+                    and is_placeholder_text(null.propagation_argument)
+                ):
+                    errors.append(
+                        ValidationError(
+                            f"{where}.propagation_argument",
+                            "null_estimand_mismatch: role='significance' with matches_estimand=false "
+                            "requires a non-empty propagation_argument",
+                        )
+                    )
+
+                has_power_basis = bool(null.power_basis and not is_placeholder_text(null.power_basis))
+                if null.power_basis and is_placeholder_text(null.power_basis):
+                    errors.append(
+                        ValidationError(
+                            f"{where}.power_basis",
+                            f"placeholder power_basis {null.power_basis!r} is not allowed",
+                        )
+                    )
+                if null.power_run:
+                    if catalog_dir is not None or db is not None:
+                        p_res = verify_power_validation_run(
+                            null.power_run,
+                            catalog_dir,
+                            power_target=null.power_target,
+                            workspace_root=workspace_root,
+                            db=db,
+                        )
+                        if not p_res.ok:
+                            errors.append(
+                                ValidationError(f"{where}.power_run", "; ".join(p_res.errors))
+                            )
+                    elif is_confirmatory:
+                        if gate_ready:
+                            errors.append(
+                                ValidationError(
+                                    f"{where}.power_run",
+                                    f"power_run {null.power_run!r} cannot be verified without catalog_dir",
+                                )
+                            )
+                        elif not has_power_basis:
+                            warnings.append(
+                                f"{where}.power_run: {null.power_run!r} not verified statically without catalog_dir"
+                            )
+                elif is_confirmatory and not has_power_basis:
+                    errors.append(
+                        ValidationError(
+                            f"{where}.power_basis",
+                            "confirmatory [[nulls]] with role='significance' requires either a verified "
+                            "power_run or a non-placeholder power_basis",
+                        )
+                    )
+
+        if has_sig_null and sidecar.outcomes:
+            non_res_decisions = [
+                " ".join(s.decision.strip().split()).lower()
+                for s in sidecar.outcomes.values()
+                if not s.is_residual and (s.decision or "").strip()
+            ]
+            if len(non_res_decisions) >= 2 and len(set(non_res_decisions)) == 1:
+                msg = (
+                    "outcomes: non-residual [outcomes] branches share an identical decision "
+                    "alongside [[nulls]] role='significance'"
+                )
+                if is_confirmatory and gate_ready:
+                    errors.append(ValidationError("outcomes", msg))
+                else:
+                    warnings.append(msg)
+
+    return errors, warnings
+
+
+def validate_assumptions_block(
+    sidecar: Sidecar,
+    *,
+    epistemic_class: str | None = None,
+    gate_ready: bool = False,
+    catalog_dir: Path | None = None,
+    db: Any = None,
+) -> tuple[list[ValidationError], list[str]]:
+    """Validate sidecar `[[assumptions]]` ledger (Principle P6 / STAT-009, #2677)."""
+    from bathos.calibration_probe import is_placeholder_text
+
+    errors: list[ValidationError] = []
+    warnings: list[str] = []
+    if not sidecar.assumptions:
+        return errors, warnings
+
+    cls = epistemic_class
+    if cls is None and sidecar.kind == SidecarKind.EXPERIMENT:
+        cls = resolve_epistemic_class(sidecar, stem_has_prior_runs=False)
+    is_confirmatory = (
+        gate_ready
+        or cls == "confirmatory"
+        or sidecar.kind in (SidecarKind.BENCHMARK, SidecarKind.VALIDATION)
+    )
+
+    for idx, assump in enumerate(sidecar.assumptions):
+        aid = assump.id or f"A_{idx}"
+        where = f"assumptions[{idx}] ({aid})"
+        if is_placeholder_text(assump.claim):
+            errors.append(
+                ValidationError(
+                    f"{where}.claim",
+                    "assumption claim must be non-empty and non-placeholder",
+                )
+            )
+        if is_placeholder_text(assump.source):
+            errors.append(
+                ValidationError(
+                    f"{where}.source",
+                    "assumption source (file:line or doc ref) must be non-empty and non-placeholder",
+                )
+            )
+        if not assump.status:
+            errors.append(
+                ValidationError(
+                    f"{where}.status",
+                    "assumption status is required ('verified' | 'unverified')",
+                )
+            )
+            continue
+
+        if assump.waiver and is_placeholder_text(assump.waiver):
+            errors.append(
+                ValidationError(
+                    f"{where}.waiver",
+                    f"placeholder waiver {assump.waiver!r} is not allowed",
+                )
+            )
+
+        if assump.status == "verified":
+            if is_placeholder_text(assump.probe):
+                errors.append(
+                    ValidationError(
+                        f"{where}.probe",
+                        "assumption with status='verified' requires a non-empty non-placeholder probe",
+                    )
+                )
+            elif assump.probe.startswith("run:") and (catalog_dir is not None or db is not None):
+                from bathos.calibration_probe import lookup_run_with_db
+
+                parts = assump.probe.split(":")
+                run_ref = parts[1].strip() if len(parts) >= 2 else ""
+                if not run_ref:
+                    errors.append(
+                        ValidationError(
+                            f"{where}.probe",
+                            f"malformed run reference in probe {assump.probe!r}",
+                        )
+                    )
+                else:
+                    p_run, p_err = lookup_run_with_db(run_ref, catalog_dir, db=db)
+                    if p_err == "calibration_run_ambiguous":
+                        errors.append(
+                            ValidationError(f"{where}.probe", f"ambiguous probe run {run_ref!r}")
+                        )
+                    elif p_run is None:
+                        errors.append(
+                            ValidationError(
+                                f"{where}.probe",
+                                f"assumption probe run {run_ref!r} not found in catalog",
+                            )
+                        )
+                    else:
+                        if p_run.exit_code != 0 or p_run.outcome in (
+                            "error",
+                            "invalid_measurement",
+                            "invariant_fail",
+                        ):
+                            errors.append(
+                                ValidationError(
+                                    f"{where}.probe",
+                                    f"assumption probe run {p_run.id[:8]} failed or is invalid "
+                                    f"(exit_code={p_run.exit_code}, outcome={p_run.outcome!r})",
+                                )
+                            )
+                        try:
+                            from bathos.validity import resolve_validity
+
+                            vres = resolve_validity(
+                                [p_run.id], catalog_dir=catalog_dir, con=db
+                            ).get(p_run.id)
+                            if vres is not None and vres.is_hidden:
+                                errors.append(
+                                    ValidationError(
+                                        f"{where}.probe",
+                                        f"assumption probe run {p_run.id[:8]} is hidden "
+                                        f"(validity={vres.state!r})",
+                                    )
+                                )
+                        except Exception:
+                            pass
+        elif assump.status == "unverified":
+            if assump.probe:
+                errors.append(
+                    ValidationError(
+                        f"{where}.probe",
+                        "assumption with status='unverified' must not declare a probe",
+                    )
+                )
+            has_waiver = bool(assump.waiver and not is_placeholder_text(assump.waiver))
+            if is_confirmatory and gate_ready and not has_waiver:
+                errors.append(
+                    ValidationError(
+                        f"{where}.status",
+                        f"unverified assumption {aid!r} without explicit waiver cannot pass confirmatory gate",
+                    )
+                )
+            else:
+                waiver_note = f" [waived: {assump.waiver}]" if has_waiver else ""
+                warnings.append(f"{where}: unverified assumption {aid!r} ({assump.claim}){waiver_note}")
+
+    return errors, warnings
+
+
 def validate_breakdown_block(
     sidecar: Sidecar,
     *,
@@ -2272,17 +2983,8 @@ def validate_breakdown_block(
     warnings: list[str] = []
     schema = {k: v for k, v in sidecar.result_schema.items() if isinstance(v, str)}
 
-    for col, meta in sidecar.result_schema_meta.items():
-        where = f"result_schema_meta.{col}"
-        if col not in schema:
-            errors.append(ValidationError(where, f"{col!r} is not a [result_schema] column"))
-        for key, value in meta.items():
-            if key != "aggregate":
-                errors.append(
-                    ValidationError(where, f"unknown key {key!r}; only 'aggregate' is allowed")
-                )
-            elif not isinstance(value, bool):
-                errors.append(ValidationError(f"{where}.aggregate", "must be a boolean"))
+    meta_errors, _ = validate_result_schema_meta(sidecar, warnings=warnings)
+    errors.extend(meta_errors)
 
     block = sidecar.breakdown
     if block is not None:
@@ -2534,7 +3236,9 @@ def _extract_result_field(data: dict[str, Any], field_path: str) -> tuple[bool, 
     return False, None
 
 
-def read_run_result_metadata(run: Any, catalog_dir: Path) -> dict[str, Any]:
+def read_run_result_metadata(
+    run: Any, catalog_dir: Path | None, *, db: Any = None
+) -> dict[str, Any]:
     """Read a run's emitted result JSON dict from ``run.metadata`` or log-mode ``run.finished``."""
     raw_meta = getattr(run, "metadata", None)
     if isinstance(raw_meta, dict) and raw_meta:
@@ -2550,12 +3254,16 @@ def read_run_result_metadata(run: Any, catalog_dir: Path) -> dict[str, Any]:
     # In log mode (BTH_LOG_MODE=1), fold_run does not copy run.finished.data.metadata
     # into idx.runs.metadata; read it from the run.finished event when available.
     run_id = getattr(run, "id", "")
-    if run_id and catalog_dir is not None:
+    if run_id and (db is not None or catalog_dir is not None):
         try:
             from bathos.index import catalog_readable, connect_read
 
-            if catalog_readable(catalog_dir):
+            con = db
+            owns_con = False
+            if con is None and catalog_dir is not None and catalog_readable(catalog_dir):
                 con = connect_read(catalog_dir, read_only=True)
+                owns_con = True
+            if con is not None:
                 try:
                     rows = con.execute(
                         "SELECT data FROM events WHERE kind = 'run.finished' AND entity_key = ? "
@@ -2563,7 +3271,9 @@ def read_run_result_metadata(run: Any, catalog_dir: Path) -> dict[str, Any]:
                         [json.dumps([run_id])],
                     ).fetchall()
                     if rows:
-                        ev_data = json.loads(rows[0][0]) if isinstance(rows[0][0], str) else rows[0][0]
+                        ev_data = (
+                            json.loads(rows[0][0]) if isinstance(rows[0][0], str) else rows[0][0]
+                        )
                         if isinstance(ev_data, dict):
                             m = ev_data.get("metadata")
                             if isinstance(m, str) and m.strip():
@@ -2573,7 +3283,8 @@ def read_run_result_metadata(run: Any, catalog_dir: Path) -> dict[str, Any]:
                             elif isinstance(m, dict):
                                 return m
                 finally:
-                    con.close()
+                    if owns_con:
+                        con.close()
         except Exception:
             pass
     return {}
@@ -2581,7 +3292,9 @@ def read_run_result_metadata(run: Any, catalog_dir: Path) -> dict[str, Any]:
 
 def check_calibration_source_ref(
     source_str: str,
-    catalog_dir: Path,
+    catalog_dir: Path | None,
+    *,
+    db: Any = None,
 ) -> tuple[str | None, str | None, Any | None, dict[str, Any]]:
     """Validate a ``run:<id>:<field>`` source against ``catalog_dir`` (spec §3.5, S5).
 
@@ -2591,24 +3304,13 @@ def check_calibration_source_ref(
     if src is None or src.kind != "run":
         return None, None, None, {}
 
-    from bathos.query import AmbiguousRunId, get_run
+    from bathos.calibration_probe import lookup_run_with_db
 
-    try:
-        run_obj = get_run(src.ref, catalog_dir, allow_cool_fallback=True, include_superseded=True)
-    except AmbiguousRunId as exc:
-        return "calibration_run_not_found", f"source {source_str!r}: {exc}", None, {}
-    except Exception as exc:
-        return (
-            "calibration_run_not_found",
-            f"source {source_str!r}: failed to look up run {src.ref!r} ({exc})",
-            None,
-            {},
-        )
-
+    run_obj, lookup_err = lookup_run_with_db(src.ref, catalog_dir, db=db)
     if run_obj is None:
         return (
             "calibration_run_not_found",
-            f"source {source_str!r}: calibration run {src.ref!r} not found in catalog",
+            f"source {source_str!r}: calibration run {src.ref!r} ({lookup_err or 'not found'})",
             None,
             {},
         )
@@ -2631,7 +3333,53 @@ def check_calibration_source_ref(
             {},
         )
 
-    result_dict = read_run_result_metadata(run_obj, catalog_dir)
+    try:
+        from bathos.validity import resolve_validity
+
+        vres = resolve_validity([run_obj.id], catalog_dir=catalog_dir, con=db).get(run_obj.id)
+        if vres is not None and vres.is_hidden:
+            return (
+                "calibration_run_hidden",
+                f"source {source_str!r}: calibration run {run_obj.id[:8]} is hidden "
+                f"(validity={vres.state!r})",
+                run_obj,
+                {},
+            )
+    except Exception:
+        pass
+
+    try:
+        from bathos.calibration_probe import _parse_ts, _resolve_run_and_sidecar
+
+        _ro, cal_sidecar, _err = _resolve_run_and_sidecar(run_obj, catalog_dir, db=db)
+        if cal_sidecar is not None and cal_sidecar.calibrate is not None:
+            cal = cal_sidecar.calibrate
+            if cal.dynamic_range_mode == "uncertain":
+                return (
+                    "calibration_uncertain",
+                    f"source {source_str!r}: calibration run {run_obj.id[:8]} has "
+                    "dynamic_range_mode='uncertain'",
+                    run_obj,
+                    {},
+                )
+            if cal.expires_after_days is not None:
+                from datetime import UTC, datetime
+
+                run_ts = _parse_ts(getattr(run_obj, "timestamp", None))
+                if run_ts is not None:
+                    age_days = (datetime.now(UTC) - run_ts).total_seconds() / 86400.0
+                    if age_days > cal.expires_after_days:
+                        return (
+                            "calibration_expired",
+                            f"source {source_str!r}: calibration run {run_obj.id[:8]} expired "
+                            f"(age={age_days:.2f}d > expires_after_days={cal.expires_after_days})",
+                            run_obj,
+                            {},
+                        )
+    except Exception:
+        pass
+
+    result_dict = read_run_result_metadata(run_obj, catalog_dir, db=db)
     found, val = _extract_result_field(result_dict, src.field)
     if not found or val is None:
         detail = "is null" if found else "not found in result JSON"
@@ -3193,6 +3941,8 @@ def validate_sidecar(
     catalog_dir: Path | None = None,
     enforce_stat005: bool = False,
     workspace_root: Path | None = None,
+    gate_ready: bool = False,
+    strict_measures: bool = False,
 ) -> ValidationResult:
     """Validate a parsed Sidecar for structural integrity and logical consistency.
 
@@ -3618,6 +4368,50 @@ def validate_sidecar(
     )
     errors.extend(breakdown_errors)
     warnings.extend(breakdown_warnings)
+
+    # Validate measure provenance & threshold-convention alignment (PREREG-010, #3096)
+    mp_errors, mp_warnings = validate_measure_provenance_alignment(
+        sidecar,
+        sidecar_path,
+        gate_ready=gate_ready,
+        strict_measures=strict_measures,
+    )
+    errors.extend(mp_errors)
+    warnings.extend(mp_warnings)
+
+    # Validate [estimand], [[nulls]], and [[assumptions]] (#2677, Principles P1-P6)
+    en_errors, en_warnings = validate_estimand_and_nulls(
+        sidecar,
+        epistemic_class=cls,
+        gate_ready=gate_ready,
+        catalog_dir=catalog_dir,
+        workspace_root=workspace_root,
+    )
+    errors.extend(en_errors)
+    warnings.extend(en_warnings)
+
+    assump_errors, assump_warnings = validate_assumptions_block(
+        sidecar,
+        epistemic_class=cls,
+        gate_ready=gate_ready,
+        catalog_dir=catalog_dir,
+    )
+    errors.extend(assump_errors)
+    warnings.extend(assump_warnings)
+
+    # Evaluate [calibration_gate] & calibration uncertainty provenance (idea-004)
+    from bathos.calibration_probe import evaluate_calibration_gate
+
+    cg_errors, cg_warnings = evaluate_calibration_gate(
+        sidecar,
+        epistemic_class=cls,
+        catalog_dir=catalog_dir,
+        workspace_root=workspace_root,
+        gate_ready=gate_ready,
+    )
+    for cg_field, cg_msg in cg_errors:
+        errors.append(ValidationError(cg_field, cg_msg))
+    warnings.extend(cg_warnings)
 
     # Static write-isolation guard for [outputs] roots (#6870)
     errors.extend(validate_outputs_write_isolation(sidecar, sidecar_path))
