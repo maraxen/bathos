@@ -30,9 +30,11 @@ import json
 import os
 import pwd
 import re
+import socket
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 import traceback
 from pathlib import Path
@@ -77,12 +79,13 @@ _installed = False
 _popen_wrapped = False
 
 _state_lock = threading.Lock()
+_SESSION_START_NS: int = time.time_ns()
 _session_pids: set[int] = {os.getpid()}
 _session_roots: set[str] = set()
 _exposed_subprocesses: list[tuple[int, str, str]] = []
 
 _SEGMENT_PID_RE = re.compile(
-    r"^.+\.(?P<pid>\d+)\.(?P<start_ns>\d+)(?:\.slurm-[^/]+)?\.jsonl$"
+    r"^(?P<host>.+)\.(?P<pid>\d+)\.(?P<start_ns>\d+)(?:\.slurm-[^/]+)?\.jsonl$"
 )
 
 
@@ -135,12 +138,9 @@ def session_roots() -> frozenset[str]:
 
 
 def _is_under_roots(path: object, roots: frozenset[str] | tuple[str, ...]) -> bool:
-    if isinstance(path, int) or path is None:
+    if isinstance(path, int) or not isinstance(path, (str, bytes, os.PathLike)):
         return False
-    try:
-        raw = os.fsdecode(path)  # type: ignore[arg-type]
-    except TypeError:
-        return False
+    raw = os.fsdecode(path)
     if not raw:
         return False
     p = os.path.abspath(raw)
@@ -191,10 +191,9 @@ def _is_write_open(mode: object, flags: object) -> bool:
 
 
 def _maybe_record_test_home_root(path: object) -> None:
-    try:
-        s = os.fsdecode(path)  # type: ignore[arg-type]
-    except TypeError:
+    if not isinstance(path, (str, bytes, os.PathLike)):
         return
+    s = os.fsdecode(path)
     if s.endswith(os.sep + "home"):
         parent = os.path.dirname(s)
         if parent and not _is_real_home(parent):
@@ -218,9 +217,10 @@ def _hook(event: str, args: tuple) -> None:
 
 def _refuse(event: str, path: object) -> None:
     where = "".join(traceback.format_stack(limit=12)[:-2])
-    violations.append(f"{event} {os.fsdecode(path)}\n{where}")  # type: ignore[arg-type]
+    decoded = os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else repr(path)
+    violations.append(f"{event} {decoded}\n{where}")
     raise RealHomeWriteError(
-        f"test tried to write the REAL {REAL_BTH} ({event} {os.fsdecode(path)}); "  # type: ignore[arg-type]
+        f"test tried to write the REAL {REAL_BTH} ({event} {decoded}); "
         "resolve HOME-derived paths per call and run under the bathos_test_home fixture"
     )
 
@@ -302,12 +302,17 @@ def install() -> None:
     _wrap_popen()
 
 
-def _segment_pid(rel_or_name: str) -> int | None:
+def _parse_segment_identity(rel_or_name: str) -> tuple[str, int, int] | None:
     name = os.path.basename(rel_or_name)
     m = _SEGMENT_PID_RE.match(name)
     if m is None:
         return None
-    return int(m.group("pid"))
+    return m.group("host"), int(m.group("pid")), int(m.group("start_ns"))
+
+
+def _segment_pid(rel_or_name: str) -> int | None:
+    parsed = _parse_segment_identity(rel_or_name)
+    return None if parsed is None else parsed[1]
 
 
 def _snapshot_projects_toml(path: Path) -> dict[str, Any]:
@@ -334,6 +339,51 @@ def _snapshot_projects_toml(path: Path) -> dict[str, Any]:
     }
 
 
+def _snapshot_index_db(path: Path) -> dict[str, Any]:
+    st = path.stat()
+    captured_ns = time.time_ns()
+    events: dict[tuple[str | None, str | None, str | None], int] = {}
+    watermarks: set[str] = set()
+    parse_error: str | None = None
+    try:
+        import duckdb
+
+        con = None
+        try:
+            con = duckdb.connect(str(path), read_only=True)
+            with contextlib.suppress(Exception):
+                rows = con.execute(
+                    "SELECT writer, main_root, worktree_root, COUNT(*) "
+                    "FROM events GROUP BY 1, 2, 3"
+                ).fetchall()
+                for writer, main_root, worktree_root, cnt in rows:
+                    key = (
+                        writer if isinstance(writer, str) else None,
+                        main_root if isinstance(main_root, str) else None,
+                        worktree_root if isinstance(worktree_root, str) else None,
+                    )
+                    events[key] = int(cnt)
+            with contextlib.suppress(Exception):
+                wm_rows = con.execute("SELECT DISTINCT path FROM ingest_watermarks").fetchall()
+                for (wm_path,) in wm_rows:
+                    if isinstance(wm_path, str):
+                        watermarks.add(wm_path)
+        finally:
+            if con is not None:
+                with contextlib.suppress(Exception):
+                    con.close()
+    except Exception as exc:
+        parse_error = str(exc)
+    return {
+        "kind": "index_db",
+        "stat": (st.st_size, st.st_mtime_ns),
+        "captured_ns": captured_ns,
+        "events": events,
+        "watermarks": sorted(watermarks),
+        "parse_error": parse_error,
+    }
+
+
 def fingerprint() -> dict[str, Any]:
     out: dict[str, Any] = {}
     for rel in FINGERPRINTED:
@@ -342,6 +392,9 @@ def fingerprint() -> dict[str, Any]:
             if rel == "projects.toml":
                 if p.exists():
                     out[rel] = _snapshot_projects_toml(p)
+            elif rel == "catalog/index.db":
+                if p.exists():
+                    out[rel] = _snapshot_index_db(p)
             elif p.is_dir():
                 entries: list[tuple[str, int, int]] = []
                 for f in p.rglob("*"):
@@ -490,10 +543,46 @@ def _diff_projects_toml(before_val: Any, after_val: Any) -> list[str]:
     return []
 
 
-def _inspect_index_db_ownership(db_path: Path) -> list[str]:
+def _is_index_db_snapshot(val: object) -> bool:
+    return isinstance(val, dict) and val.get("kind") == "index_db"
+
+
+def _writer_matches_session(
+    writer: str,
+    *,
+    pids: frozenset[int],
+    session_start_ns: int,
+    current_host: str,
+) -> int | None:
+    parsed = _parse_segment_identity(f"{writer}.jsonl")
+    if parsed is None:
+        return None
+    w_host, w_pid, w_start_ns = parsed
+    if w_pid not in pids:
+        return None
+    if w_host != current_host:
+        return None
+    if w_start_ns < session_start_ns:
+        return None
+    return w_pid
+
+
+def _inspect_index_db_ownership(db_path: Path, before_val: Any = None) -> list[str]:
     reasons: list[str] = []
     pids = session_pids()
     roots = session_roots()
+    current_host = socket.gethostname()
+    if _is_index_db_snapshot(before_val):
+        session_start_ns = int(before_val.get("captured_ns") or _SESSION_START_NS)
+        before_events: dict[tuple[str | None, str | None, str | None], int] = (
+            before_val.get("events") or {}
+        )
+        before_watermarks: set[str] = set(before_val.get("watermarks") or ())
+    else:
+        session_start_ns = _SESSION_START_NS
+        before_events = {}
+        before_watermarks = set()
+
     if db_path.exists():
         import duckdb
 
@@ -502,24 +591,41 @@ def _inspect_index_db_ownership(db_path: Path) -> list[str]:
             con = duckdb.connect(str(db_path), read_only=True)
             with contextlib.suppress(Exception):
                 rows = con.execute(
-                    "SELECT DISTINCT writer, main_root, worktree_root FROM events"
+                    "SELECT writer, main_root, worktree_root, COUNT(*) "
+                    "FROM events GROUP BY 1, 2, 3"
                 ).fetchall()
-                for writer, main_root, worktree_root in rows:
-                    if isinstance(writer, str):
-                        w_pid = _segment_pid(f"{writer}.jsonl")
-                        if w_pid is not None and w_pid in pids:
-                            reasons.append(f"test writer PID {w_pid}")
-                            break
+                for writer, main_root, worktree_root, cnt in rows:
+                    key = (
+                        writer if isinstance(writer, str) else None,
+                        main_root if isinstance(main_root, str) else None,
+                        worktree_root if isinstance(worktree_root, str) else None,
+                    )
+                    if int(cnt) <= before_events.get(key, 0):
+                        continue
                     for candidate in (main_root, worktree_root):
                         if isinstance(candidate, str) and _is_under_roots(candidate, roots):
                             reasons.append(f"test event root {candidate}")
                             break
                     if reasons:
                         break
+                    if isinstance(writer, str):
+                        w_pid = _writer_matches_session(
+                            writer,
+                            pids=pids,
+                            session_start_ns=session_start_ns,
+                            current_host=current_host,
+                        )
+                        if w_pid is not None:
+                            reasons.append(f"test writer PID {w_pid}")
+                            break
             with contextlib.suppress(Exception):
                 wm_rows = con.execute("SELECT DISTINCT path FROM ingest_watermarks").fetchall()
                 for (wm_path,) in wm_rows:
-                    if isinstance(wm_path, str) and _is_under_roots(wm_path, roots):
+                    if (
+                        isinstance(wm_path, str)
+                        and wm_path not in before_watermarks
+                        and _is_under_roots(wm_path, roots)
+                    ):
                         reasons.append(f"test watermark {wm_path}")
                         break
         except Exception:
@@ -537,6 +643,22 @@ def _inspect_index_db_ownership(db_path: Path) -> list[str]:
 
 
 def _diff_index_db(before_val: Any, after_val: Any) -> list[str]:
+    if not (
+        (before_val is None or _is_index_db_snapshot(before_val))
+        and (after_val is None or _is_index_db_snapshot(after_val))
+    ):
+        state = "created" if before_val is None else "removed" if after_val is None else "modified"
+        return [f"{REAL_BTH / 'catalog/index.db'}: {state}"]
+
+    if (
+        _is_index_db_snapshot(before_val)
+        and _is_index_db_snapshot(after_val)
+        and before_val.get("stat") == after_val.get("stat")
+        and before_val.get("events") == after_val.get("events")
+        and before_val.get("watermarks") == after_val.get("watermarks")
+    ):
+        return []
+
     state = "created" if before_val is None else "removed" if after_val is None else "modified"
     target = REAL_BTH / "catalog/index.db"
     if after_val is None:
@@ -545,7 +667,7 @@ def _diff_index_db(before_val: Any, after_val: Any) -> list[str]:
             pid, cmd, why = exposed[-1]
             return [f"{target}: removed (exposed subprocess PID {pid}: {cmd} [{why}])"]
         return []
-    reasons = _inspect_index_db_ownership(target)
+    reasons = _inspect_index_db_ownership(target, before_val)
     if reasons:
         return [f"{target}: {state} ({'; '.join(reasons)})"]
     return []

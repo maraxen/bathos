@@ -19,6 +19,7 @@ from contextlib import suppress
 from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import duckdb
 
@@ -2655,6 +2656,7 @@ def _run_script_impl(
     # non-zero-exit fallback-file check below (debt #1977 CRITICAL). No slack in the
     # permissive direction: a fallback file's mtime must be >= this to be trusted.
     spawn_wall_time = time.time()
+    proc: subprocess.Popen[Any] | None = None
     try:
         proc = subprocess.Popen(argv, cwd=cwd, env=env)
         event("run.subprocess_spawn", pid=proc.pid, cmd=argv)
@@ -2677,13 +2679,14 @@ def _run_script_impl(
         exit_code = proc.wait()
         status = "completed" if exit_code == 0 else "failed"
     except KeyboardInterrupt:
-        try:
-            proc.terminate()
-            proc.wait(timeout=5)
-        except (AttributeError, subprocess.TimeoutExpired, KeyboardInterrupt):
-            # A second interrupt here falls through like a timeout, so the post-exit WP12c block
-            # below still runs and the shim directory is still removed.
-            pass
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except (AttributeError, subprocess.TimeoutExpired, KeyboardInterrupt):
+                # A second interrupt here falls through like a timeout, so the post-exit WP12c block
+                # below still runs and the shim directory is still removed.
+                pass
         exit_code = 130
         status = "killed"
     except Exception as e:

@@ -2948,3 +2948,65 @@ def test_structured_numeric_outcome_values_and_run_label_emission(
     assert rc2 == 0
     silent_run = [r for r in read_runs(tmp_catalog) if r.id != runs[0].id][0]
     assert silent_run.metadata == "{}"
+
+
+def test_keyboard_interrupt_during_popen_finalizes_killed_and_cleans_shim(
+    tmp_catalog: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """#3789: KeyboardInterrupt raised inside subprocess.Popen must not UnboundLocalError on proc,
+    must finalize the run as killed (exit_code=130), and must still run exit-shim cleanup."""
+    import subprocess as _sp
+
+    import bathos.parity.exit_shim as exit_shim
+
+    init_catalog(tmp_catalog)
+    parity_store = tmp_path / "parity"
+    parity_store.mkdir()
+    monkeypatch.setenv("BTH_PARITY_STORE", str(parity_store))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+    script = tmp_path / "target.py"
+    script.write_text("print('hi')\n", encoding="utf-8")
+
+    prepared_dirs: list[Path | None] = []
+    finished_dirs: list[Path | None] = []
+    real_prepare = exit_shim.prepare_shim
+    real_finish = exit_shim.finish_shim
+    real_popen = _sp.Popen
+
+    def spy_prepare(results_temp_dir: Path, run_id: str, env: dict[str, str]):
+        shim_dir, status = real_prepare(results_temp_dir, run_id, env)
+        prepared_dirs.append(shim_dir)
+        return shim_dir, status
+
+    def spy_finish(shim_dir: Path | None, **kwargs):
+        finished_dirs.append(shim_dir)
+        return real_finish(shim_dir, **kwargs)
+
+    def interrupt_popen(argv, *args, **kwargs):
+        if argv and any(str(script) in str(arg) for arg in argv):
+            raise KeyboardInterrupt
+        return real_popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(exit_shim, "prepare_shim", spy_prepare)
+    monkeypatch.setattr(exit_shim, "finish_shim", spy_finish)
+    monkeypatch.setattr(_sp, "Popen", interrupt_popen)
+
+    exit_code = run_script(
+        argv=[sys.executable, str(script)],
+        project_slug="testproj",
+        catalog_dir=tmp_catalog,
+        output_paths=[],
+        tags=[],
+        cwd=tmp_path,
+        no_sidecar=True,
+    )
+
+    assert exit_code == 130
+    runs = read_runs(tmp_catalog)
+    assert len(runs) == 1
+    assert runs[0].status == "killed"
+    assert runs[0].exit_code == 130
+    assert len(prepared_dirs) == 1 and prepared_dirs[0] is not None
+    assert finished_dirs == prepared_dirs
+    assert not prepared_dirs[0].exists()
