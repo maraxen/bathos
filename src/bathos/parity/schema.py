@@ -1248,8 +1248,9 @@ def evidence_run_counts_as_dirty(entry: Mapping[str, Any]) -> bool:
 
     A run counts when it is cited by a counted cell of the graded declaration, is not hidden
     (superseded), and either its tree was dirty (``git_dirty``) or it has no usable git state:
-    ``git_hash`` is not a 40-hex sha, or ``git_provenance_source`` is ``"none"``. A run cited by a
-    counted cell whose catalog row is missing has ``git_hash = None`` here and counts: the badge cannot
+    ``git_hash`` is not a 40-hex sha, ``git_provenance_source`` is ``"none"``, or the env blob's
+    git group status (``git_group_status``) starts with ``"failed:"``. A run cited by a counted
+    cell whose catalog row is missing has ``git_hash = None`` here and counts: the badge cannot
     say the tree was clean when nothing recorded it. The grader, the report and the badge validator all
     use this one predicate.
 
@@ -1264,6 +1265,9 @@ def evidence_run_counts_as_dirty(entry: Mapping[str, Any]) -> bool:
     if entry.get("is_hidden") or not entry.get("cited_by_counted_cell"):
         return False
     if bool(entry.get("git_dirty")):
+        return True
+    git_group_status = entry.get("git_group_status")
+    if isinstance(git_group_status, str) and git_group_status.startswith("failed:"):
         return True
     git_hash = entry.get("git_hash")
     if not isinstance(git_hash, str) or not _FULL_GIT_SHA_RE.fullmatch(git_hash):
@@ -1361,6 +1365,27 @@ def validate_result_structure(result: Mapping[str, Any]) -> list[ValidationIssue
                 issues.append(
                     ValidationIssue(f"result.evidence_runs[{idx}].git_dirty", "RESULT_TYPE", "git_dirty must be boolean")
                 )
+            for str_or_null_key in ("git_hash", "git_provenance_source", "git_group_status", "env_blob_sha256"):
+                if (
+                    str_or_null_key in er
+                    and er[str_or_null_key] is not None
+                    and not isinstance(er[str_or_null_key], str)
+                ):
+                    issues.append(
+                        ValidationIssue(
+                            f"result.evidence_runs[{idx}].{str_or_null_key}",
+                            "RESULT_TYPE",
+                            f"{str_or_null_key} must be a string or null",
+                        )
+                    )
+            if "cited_by_counted_cell" in er and not isinstance(er["cited_by_counted_cell"], bool):
+                issues.append(
+                    ValidationIssue(
+                        f"result.evidence_runs[{idx}].cited_by_counted_cell",
+                        "RESULT_TYPE",
+                        "cited_by_counted_cell must be boolean",
+                    )
+                )
 
     if "has_dirty_evidence_run" in result and not isinstance(result["has_dirty_evidence_run"], bool):
         issues.append(
@@ -1445,6 +1470,12 @@ def validate_result_structure(result: Mapping[str, Any]) -> list[ValidationIssue
         ):
             if ck not in counts:
                 issues.append(ValidationIssue(f"result.cell_counts.{ck}", "RESULT_MISSING_FIELD", f"missing {ck}"))
+        if "dirty_runs" in counts:
+            dr = counts["dirty_runs"]
+            if isinstance(dr, bool) or not isinstance(dr, int) or dr < 0:
+                issues.append(
+                    ValidationIssue("result.cell_counts.dirty_runs", "RESULT_TYPE", "dirty_runs must be non-negative int")
+                )
 
     clauses = result.get("clauses")
     if isinstance(clauses, list):

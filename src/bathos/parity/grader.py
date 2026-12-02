@@ -1625,6 +1625,7 @@ def _build_result_payload(
             eff_state = val.state
             eff_hidden = bool(val.is_hidden)
         git_fields = _run_git_fields(run)
+        env_fields = _run_env_fields(run, store)
         evidence_runs_summary.append(
             {
                 "run_id": rid,
@@ -1636,7 +1637,8 @@ def _build_result_payload(
                 "git_hash": git_fields["git_hash"],
                 "git_dirty": git_fields["git_dirty"],
                 "git_provenance_source": git_fields["git_provenance_source"],
-                "env_blob_sha256": None,
+                "git_group_status": env_fields["git_group_status"],
+                "env_blob_sha256": env_fields["env_blob_sha256"],
                 # The run row's sha is the version the run cites (G03). Not the manifest's, and not
                 # the graded sha when the row carries none.
                 "declaration_blob_sha256": run.declaration_blob_sha256 if run is not None else None,
@@ -1819,7 +1821,11 @@ def _runs_cited_by_counted_cells(cells: Sequence[Mapping[str, Any]], declaration
     for cell in cells:
         if DATA_TIER_RANK.get(str(cell.get("data_tier", "toy")), 0) < min_rank:
             continue
-        cited.update(str(rid) for rid in cell.get("evidence_run_ids", []) or [])
+        superseded = {str(rid) for rid in cell.get("superseded_run_ids", []) or []}
+        for rid in cell.get("evidence_run_ids", []) or []:
+            s_rid = str(rid)
+            if s_rid not in superseded:
+                cited.add(s_rid)
     return cited
 
 
@@ -1838,6 +1844,56 @@ def _run_git_fields(run: Any) -> dict[str, Any]:
         "git_dirty": bool(_get("git_dirty", False)),
         "git_provenance_source": _get("git_provenance_source", None),
     }
+
+
+def _run_env_fields(run: Any, store: ParityStore) -> dict[str, Any]:
+    """Read ``env_blob_sha256`` and the env blob's ``git.status`` from ``Run`` (WP12a, spec §3.2/§3.11.2)."""
+    if run is None:
+        return {"env_blob_sha256": None, "git_group_status": None}
+    if isinstance(run, Mapping):
+        sha = run.get("env_blob_sha256")
+        inline = run.get("env_blob_inline")
+    else:
+        sha = getattr(run, "env_blob_sha256", None)
+        inline = getattr(run, "env_blob_inline", None)
+    norm_sha = sha if isinstance(sha, str) and sha else None
+
+    blob: Mapping[str, Any] | None = None
+    if isinstance(inline, str) and inline.strip():
+        try:
+            parsed = json.loads(inline)
+            if isinstance(parsed, Mapping):
+                blob = parsed
+            else:
+                return {"env_blob_sha256": norm_sha, "git_group_status": "failed:corrupt_env_blob"}
+        except (ValueError, TypeError):
+            return {"env_blob_sha256": norm_sha, "git_group_status": "failed:corrupt_env_blob"}
+    elif norm_sha is not None and is_sha256_hex(norm_sha):
+        try:
+            raw = store.get_bytes(norm_sha)
+            parsed = json.loads(raw.decode("utf-8"))
+            if isinstance(parsed, Mapping):
+                blob = parsed
+            else:
+                return {"env_blob_sha256": norm_sha, "git_group_status": "failed:corrupt_env_blob"}
+        except FileNotFoundError:
+            blob = None
+        except (ValueError, OSError, UnicodeDecodeError):
+            return {"env_blob_sha256": norm_sha, "git_group_status": "failed:corrupt_env_blob"}
+
+    if blob is None:
+        return {"env_blob_sha256": norm_sha, "git_group_status": None}
+    git_grp = blob.get("git")
+    if isinstance(git_grp, Mapping):
+        status = git_grp.get("status")
+        return {
+            "env_blob_sha256": norm_sha,
+            "git_group_status": str(status) if isinstance(status, str) else None,
+        }
+    cap_err = blob.get("capture_error")
+    if isinstance(cap_err, str) and cap_err.startswith("failed:"):
+        return {"env_blob_sha256": norm_sha, "git_group_status": cap_err}
+    return {"env_blob_sha256": norm_sha, "git_group_status": None}
 
 
 def _strip_environment(result: Mapping[str, Any]) -> dict[str, Any]:

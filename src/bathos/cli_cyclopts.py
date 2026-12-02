@@ -3426,6 +3426,10 @@ def parity_report_build_cmd(
     from bathos.parity.schema import ParityValidationError
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
 
+    def _on_verified(note: str | None, _differs: object) -> None:
+        if note:
+            print(note, file=sys.stderr if json_out else sys.stdout)
+
     try:
         out_p, report = build_parity_report(
             result_path,
@@ -3433,6 +3437,7 @@ def parity_report_build_cmd(
             parity_store=parity_store or None,
             catalog_dir=catalog_dir or None,
             output_path=out or None,
+            on_verified=_on_verified,
         )
     except (
         FileNotFoundError,

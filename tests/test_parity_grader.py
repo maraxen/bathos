@@ -3298,9 +3298,15 @@ class TestDirtyRunPredicate:
         assert evidence_run_counts_as_dirty(e(git_hash=None)) is True
         assert evidence_run_counts_as_dirty(e(git_provenance_source="none")) is True
         assert evidence_run_counts_as_dirty(e(git_hash="A" * 40)) is True
+        assert evidence_run_counts_as_dirty(e(git_group_status="captured")) is False
+        assert evidence_run_counts_as_dirty(e(git_group_status="failed:not_a_repo")) is True
+        assert evidence_run_counts_as_dirty(e(git_group_status="failed:no_verified_sha")) is True
+        assert evidence_run_counts_as_dirty(e(git_group_status="failed:not_computed")) is True
         # hidden (superseded) and not cited by a counted cell: never counted, even when dirty
         assert evidence_run_counts_as_dirty(e(git_hash="unknown", git_dirty=True, is_hidden=True)) is False
         assert evidence_run_counts_as_dirty(e(git_dirty=True, cited_by_counted_cell=False)) is False
+        assert evidence_run_counts_as_dirty(e(git_group_status="failed:not_a_repo", is_hidden=True)) is False
+        assert evidence_run_counts_as_dirty(e(git_group_status="failed:not_a_repo", cited_by_counted_cell=False)) is False
 
     def test_entry_without_revision11_fields_raises_naming_them(self) -> None:
         from bathos.parity.schema import evidence_run_counts_as_dirty
@@ -3321,6 +3327,13 @@ class TestDirtyRunPredicate:
         # A run cited only by a cell below badge_min_tier is not cited by a counted cell.
         assert _runs_cited_by_counted_cells(cells, declaration) == {"r-prod"}
         assert _runs_cited_by_counted_cells(cells, {"parity": {"badge_min_tier": "smoke"}}) == {"r-smoke", "r-prod"}
+
+        # A run superseded on a counted cell is not cited by that counted cell, even if active on smoke.
+        sup_cells = [
+            {"data_tier": "smoke", "evidence_run_ids": ["r-dirty"], "superseded_run_ids": []},
+            {"data_tier": "production_shape", "evidence_run_ids": ["r-dirty", "r-clean"], "superseded_run_ids": ["r-dirty"]},
+        ]
+        assert _runs_cited_by_counted_cells(sup_cells, declaration) == {"r-clean"}
 
 
 class TestRevision11CitedAndUnknownRuns:
@@ -3394,5 +3407,204 @@ class TestRevision11CitedAndUnknownRuns:
         assert entry["git_dirty"] is False
         assert result["cell_counts"]["dirty_runs"] == 0
         assert result["dirty_evidence_run_ids"] == []
+
+    def test_env_blob_sha256_and_git_group_status_from_store_and_inline(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from bathos.env_capture import canonical_json
+        from bathos.parity.store import ParityStore
+
+        # 1. Clean env blob stored in ParityStore -> real env_blob_sha256 populated, git_group_status="captured", dirty_runs=0
+        sub_clean = tmp_path / "clean_blob"
+        sub_clean.mkdir()
+        clean_blob = {
+            "schema": "bathos.env_blob/1",
+            "git": {"status": "captured", "commit": {"status": "captured", "value": "0" * 40}},
+        }
+        clean_bytes = canonical_json(clean_blob)
+        clean_sha = hashlib.sha256(clean_bytes).hexdigest()
+
+        helper = TestRing1FindingsWeightsAndDirtyRuns()
+        _rc, store_c, cat_c, decl_c, _dc = helper._setup_repo_with_run(sub_clean, git_dirty=False)
+        ParityStore(store_c).put_bytes(clean_bytes)
+        declare_parity_record(decl_c, parity_store=store_c)
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(
+            "bathos.parity.grader._load_runs_by_id",
+            lambda _cat, _rids: {
+                "r-ev-1": SimpleNamespace(
+                    id="r-ev-1",
+                    project_slug="demo",
+                    status="completed",
+                    outcome="pass",
+                    timestamp=_after_declare_iso(),
+                    declaration_blob_sha256=_sha_file(decl_c),
+                    epistemic_class="confirmatory",
+                    stage_name="validation",
+                    env_completeness="complete",
+                    git_hash="0" * 40,
+                    git_dirty=False,
+                    git_provenance_source="git",
+                    env_blob_sha256=clean_sha,
+                    env_blob_inline=None,
+                )
+            },
+        )
+        res_clean = grade_parity_record(decl_c, parity_store=store_c, catalog_dir=cat_c, track_run=False).result
+        entry_clean = res_clean["evidence_runs"][0]
+        assert entry_clean["env_blob_sha256"] == clean_sha
+        assert entry_clean["git_group_status"] == "captured"
+        assert res_clean["cell_counts"]["dirty_runs"] == 0
+        assert res_clean["dirty_evidence_run_ids"] == []
+
+        # 2. Negative control: failed:<reason> git group in env_blob_inline counts as dirty even when git_dirty=False & 40-hex sha
+        sub_fail = tmp_path / "failed_git_blob"
+        sub_fail.mkdir()
+        failed_blob = {
+            "schema": "bathos.env_blob/1",
+            "git": {"status": "failed:not_a_repo", "commit": {"status": "failed:not_a_repo", "value": None}},
+        }
+        failed_bytes = canonical_json(failed_blob)
+        failed_sha = hashlib.sha256(failed_bytes).hexdigest()
+        _rf, store_f, cat_f, decl_f, _df = helper._setup_repo_with_run(sub_fail, git_dirty=False)
+        declare_parity_record(decl_f, parity_store=store_f)
+        monkeypatch.setattr(
+            "bathos.parity.grader._load_runs_by_id",
+            lambda _cat, _rids: {
+                "r-ev-1": SimpleNamespace(
+                    id="r-ev-1",
+                    project_slug="demo",
+                    status="completed",
+                    outcome="pass",
+                    timestamp=_after_declare_iso(),
+                    declaration_blob_sha256=_sha_file(decl_f),
+                    epistemic_class="confirmatory",
+                    stage_name="validation",
+                    env_completeness="complete",
+                    git_hash="0" * 40,
+                    git_dirty=False,
+                    git_provenance_source="git",
+                    env_blob_sha256=failed_sha,
+                    env_blob_inline=failed_bytes.decode("ascii"),
+                )
+            },
+        )
+        res_fail = grade_parity_record(decl_f, parity_store=store_f, catalog_dir=cat_f, track_run=False).result
+        entry_fail = res_fail["evidence_runs"][0]
+        assert entry_fail["env_blob_sha256"] == failed_sha
+        assert entry_fail["git_group_status"] == "failed:not_a_repo"
+        assert res_fail["cell_counts"]["dirty_runs"] == 1
+        assert res_fail["dirty_evidence_run_ids"] == ["r-ev-1"]
+
+    def test_superseded_dirty_run_on_counted_cell_active_on_smoke_cell_not_counted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from bathos.compact import compact
+        from bathos.supersession import add_supersession_edge
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _init_git_repo(repo)
+        (repo / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
+        store = tmp_path / "store"
+        cat = tmp_path / "catalog"
+        init_catalog(cat)
+
+        raw = (
+            render_declaration_scaffold("sup-smoke-v1", impl_name="demo")
+            .replace(
+                'kind = "sealed_dump"\n'
+                'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
+                'kind = "upstream_live"\n'
+                f'identity = {{ repo = "https://github.com/example/upstream", commit = "{"a" * 40}" }}',
+            )
+            .replace('axis_value = { input = "example" }', 'axis_value = { input = "counted" }')
+        )
+        base_decl = tomllib.loads(raw)
+        c0 = base_decl["cell_plan"][0]
+        raw_split = raw + (
+            "\n[[cell_plan]]\n"
+            f'use_id = "{c0["use_id"]}"\n'
+            f'component_id = "{c0["component_id"]}"\n'
+            "knob_setting = {}\n"
+            'axis_value = { input = "smoke" }\n'
+            'data_tier = "smoke"\n'
+            'pairing = "fixture"\n'
+            'pooling_rule = "all_runs"\n'
+            f'tolerance_id = "{c0["tolerance_id"]}"\n'
+        )
+        decl_path = repo / "sup-smoke-v1.parity.bth.toml"
+        decl_path.write_text(raw_split, encoding="utf-8")
+        decl = tomllib.loads(raw_split)
+        monkeypatch.setattr("bathos.parity.declare._capture_git_head", lambda _d: "0" * 40)
+        declare_parity_record(decl_path, parity_store=store)
+
+        cid_prod = _cell_id_from_decl(decl, 0)
+        cid_smoke = _cell_id_from_decl(decl, 1)
+        decl_sha = _sha_file(decl_path)
+
+        write_run(
+            Run(
+                project_slug="demo",
+                command="bth run ev.py",
+                argv=[],
+                git_hash="0" * 40,
+                git_branch="main",
+                git_dirty=True,
+                declaration_blob_sha256=decl_sha,
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                env_completeness="complete",
+                id="r-dirty-smoke",
+                timestamp=_after_declare(datetime(2026, 11, 24, 1, 0, tzinfo=UTC)),
+                exit_code=0,
+                status="completed",
+                outcome="pass",
+            ),
+            cat,
+        )
+        write_pin_copy(store, "r-dirty-smoke")
+        write_run(
+            Run(
+                project_slug="demo",
+                command="bth run ev.py",
+                argv=[],
+                git_hash="0" * 40,
+                git_branch="main",
+                git_dirty=False,
+                declaration_blob_sha256=decl_sha,
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                env_completeness="complete",
+                id="r-clean-prod",
+                timestamp=_after_declare(datetime(2026, 11, 24, 2, 0, tzinfo=UTC)),
+                exit_code=0,
+                status="completed",
+                outcome="pass",
+            ),
+            cat,
+        )
+        for cid, rid in ((cid_prod, "r-dirty-smoke"), (cid_smoke, "r-dirty-smoke"), (cid_prod, "r-clean-prod")):
+            write_cell_evidence(
+                store=store,
+                record_id="sup-smoke-v1",
+                cell_id=cid,
+                run_id=rid,
+                ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
+                reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
+                input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+                compared_calls=both_sides(),
+            )
+        compact(cat)
+        add_supersession_edge(
+            "run", "r-dirty-smoke", "run", "r-clean-prod", "superseded on counted cell", catalog_dir=cat
+        )
+        res = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False).result
+        dirty_entry = next(e for e in res["evidence_runs"] if e["run_id"] == "r-dirty-smoke")
+        assert dirty_entry["is_hidden"] is False
+        assert dirty_entry["cited_by_counted_cell"] is False
+        assert res["cell_counts"]["dirty_runs"] == 0
+        assert res["dirty_evidence_run_ids"] == []
 
 
