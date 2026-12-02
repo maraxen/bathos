@@ -15,6 +15,7 @@ from typing import Any
 
 import duckdb
 
+from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS
 from bathos.telemetry import event
 
 
@@ -650,6 +651,40 @@ def validate_claim(
         errors.extend(form_res.errors)
         warnings.extend(form_res.warnings)
 
+    # #3097: fail closed if linked campaign runs or claim/hypotheses fall under an active epistemic blocker
+    if workspace_root is not None or db is not None or catalog_dir is not None:
+        from bathos.epistemic import check_epistemic_blockers_for_claim
+        from bathos.errors import EpistemicError
+
+        linked_cids: list[str] = []
+        linked_mids: list[str] = []
+        if db is not None and getattr(claim, "path", None):
+            with suppress(Exception):
+                cp_name = Path(str(claim.path)).name
+                for (cid,) in db.execute(
+                    "SELECT id FROM campaigns WHERE claim_path = ? OR claim_path LIKE ?",
+                    [str(claim.path), f"%{cp_name}"],
+                ).fetchall():
+                    if cid:
+                        linked_cids.append(str(cid))
+                if linked_cids:
+                    from bathos.campaigns import union_campaign_member_ids
+
+                    for cid in linked_cids:
+                        linked_mids.extend(union_campaign_member_ids(db, cid, catalog_dir))
+        try:
+            check_epistemic_blockers_for_claim(
+                claim_path=getattr(claim, "path", None),
+                claim_obj=claim,
+                campaign_id=linked_cids[0] if linked_cids else "",
+                member_run_ids=linked_mids,
+                workspace_root=workspace_root,
+                catalog_dir=catalog_dir,
+                db=db,
+            )
+        except EpistemicError as exc:
+            errors.append(ValidationError(str(exc)))
+
     return ValidationResult(ok=len(errors) == 0, errors=errors, warnings=warnings, infos=infos)
 
 
@@ -964,6 +999,20 @@ def register_claim(
             )
             me_audit.raise_for_failure()
 
+        # #3097 downstream non-building gate: fail closed on open escalation packets,
+        # unresolved undecidable_with_this_data runs, or active stopped_no_decision_change lines.
+        from bathos.epistemic import check_epistemic_blockers_for_claim
+
+        check_epistemic_blockers_for_claim(
+            claim_path=abs_path,
+            claim_obj=parsed_claim,
+            campaign_id=full_id,
+            member_run_ids=member_ids,
+            workspace_root=workspace_root,
+            catalog_dir=catalog_dir,
+            db=db,
+        )
+
         # Compute SHA256
         claim_content = abs_path.read_bytes()
         claim_sha256 = hashlib.sha256(claim_content).hexdigest()
@@ -1174,14 +1223,27 @@ def differential_confound_check(
         for (run_id,) in covered_runs:
             if run_id in exclude_run_ids:
                 continue
-            rows = db.execute(
-                f"SELECT claim_discriminates, differential_status, dependency_lock_sha256 "
-                f"FROM {runs_tbl} WHERE id = ?",
-                [run_id],
-            ).fetchall()
-            if not rows or not rows[0][0]:
+            run_outcome = ""
+            try:
+                rows = db.execute(
+                    f"SELECT claim_discriminates, differential_status, dependency_lock_sha256, outcome "
+                    f"FROM {runs_tbl} WHERE id = ?",
+                    [run_id],
+                ).fetchall()
+                if not rows or not rows[0][0]:
+                    continue
+                disc_json, differential_status, dependency_lock_sha256, run_outcome = rows[0]
+            except duckdb.Error:
+                rows = db.execute(
+                    f"SELECT claim_discriminates, differential_status, dependency_lock_sha256 "
+                    f"FROM {runs_tbl} WHERE id = ?",
+                    [run_id],
+                ).fetchall()
+                if not rows or not rows[0][0]:
+                    continue
+                disc_json, differential_status, dependency_lock_sha256 = rows[0]
+            if run_outcome and str(run_outcome).strip() in (_NON_VERDICT_OUTCOMES - {"", "unknown"}):
                 continue
-            disc_json, differential_status, dependency_lock_sha256 = rows[0]
             try:
                 disc_list = json.loads(disc_json)
             except (json.JSONDecodeError, TypeError):
@@ -1268,16 +1330,34 @@ def run_union_gate(
             seen_in_raw_runs.add(rid)
     except Exception:
         pass
+    non_verdict_explicit = _NON_VERDICT_OUTCOMES - {"", "unknown"}
     try:
-        for rid, disc_raw in db.execute(
-            f"""
-            SELECT r.id, r.claim_discriminates FROM campaign_runs cr
-            JOIN {runs_tbl} r ON cr.run_id = r.id
-            WHERE cr.campaign_id = ?
-              AND r.claim_discriminates IS NOT NULL
-            """,
-            [campaign_id],
-        ).fetchall():
+        try:
+            warm_rows = db.execute(
+                f"""
+                SELECT r.id, r.claim_discriminates, r.outcome FROM campaign_runs cr
+                JOIN {runs_tbl} r ON cr.run_id = r.id
+                WHERE cr.campaign_id = ?
+                  AND r.claim_discriminates IS NOT NULL
+                """,
+                [campaign_id],
+            ).fetchall()
+        except Exception:
+            warm_rows = [
+                (rid, disc_raw, "")
+                for rid, disc_raw in db.execute(
+                    f"""
+                    SELECT r.id, r.claim_discriminates FROM campaign_runs cr
+                    JOIN {runs_tbl} r ON cr.run_id = r.id
+                    WHERE cr.campaign_id = ?
+                      AND r.claim_discriminates IS NOT NULL
+                    """,
+                    [campaign_id],
+                ).fetchall()
+            ]
+        for rid, disc_raw, run_outcome in warm_rows:
+            if run_outcome and str(run_outcome).strip() in non_verdict_explicit:
+                continue
             try:
                 disc_list = json.loads(disc_raw) if isinstance(disc_raw, str) else disc_raw
                 if isinstance(disc_list, list):
@@ -1293,13 +1373,22 @@ def run_union_gate(
     if missing_from_warm:
         for mid in missing_from_warm:
             if mid in seen_in_raw_runs:
-                continue  # hidden from runs_current or had NULL claim_discriminates
+                continue  # hidden from runs_current or had NULL/non-verdict outcome
             try:
-                rows = db.execute(
-                    f"SELECT claim_discriminates FROM {runs_tbl} WHERE id = ?", [mid]
-                ).fetchall()
-                if rows and rows[0][0]:
-                    disc_list = json.loads(rows[0][0]) if isinstance(rows[0][0], str) else rows[0][0]
+                try:
+                    rows = db.execute(
+                        f"SELECT claim_discriminates, outcome FROM {runs_tbl} WHERE id = ?", [mid]
+                    ).fetchall()
+                    row_disc, row_outcome = (rows[0][0], rows[0][1]) if rows else (None, "")
+                except Exception:
+                    rows = db.execute(
+                        f"SELECT claim_discriminates FROM {runs_tbl} WHERE id = ?", [mid]
+                    ).fetchall()
+                    row_disc, row_outcome = (rows[0][0], "") if rows else (None, "")
+                if row_disc:
+                    if row_outcome and str(row_outcome).strip() in non_verdict_explicit:
+                        continue
+                    disc_list = json.loads(row_disc) if isinstance(row_disc, str) else row_disc
                     if isinstance(disc_list, list):
                         disc_by_run[mid] = [str(x) for x in disc_list]
                         continue
@@ -1311,6 +1400,9 @@ def run_union_gate(
 
                     for r in read_runs(cat_dir):
                         if r.id == mid:
+                            r_out = str(getattr(r, "outcome", "") or "").strip()
+                            if r_out in non_verdict_explicit:
+                                break
                             cd = getattr(r, "claim_discriminates", None)
                             if isinstance(cd, list):
                                 disc_by_run[mid] = [str(x) for x in cd]
@@ -1967,8 +2059,9 @@ def review_coverage_check(
     }
 
 
-_NON_VERDICT_OUTCOMES = frozenset(
-    {"", "unknown", "observed", "error", "invalid_measurement", "invariant_fail"}
+_NON_VERDICT_OUTCOMES = (
+    frozenset({"", "unknown", "observed", "error", "invalid_measurement", "invariant_fail"})
+    | EPISTEMIC_OUTCOME_LABELS
 )
 
 
@@ -2315,7 +2408,7 @@ def check_decision_scope(
     label_hashes: dict[str, set[str]] = {}
 
     for _run_id, outcome, metadata_json in rows:
-        if outcome in ("error", "invalid_measurement", "invariant_fail"):
+        if (outcome or "") in _NON_VERDICT_OUTCOMES:
             continue
         try:
             meta = json.loads(metadata_json or "{}")
@@ -2420,7 +2513,7 @@ def factor_coverage_check(
     warnings: list[str] = []
 
     for run_id, outcome, metadata_json, sidecar_path, sidecar_sha256 in rows:
-        if outcome in ("error", "invalid_measurement", "invariant_fail"):
+        if (outcome or "") in _NON_VERDICT_OUTCOMES:
             continue
         try:
             meta = json.loads(metadata_json or "{}")

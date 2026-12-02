@@ -19,6 +19,7 @@ from contextlib import suppress
 from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import duckdb
 
@@ -1496,6 +1497,7 @@ def run_script(
     push_bundle: bool = False,
     remote_bth: str | None = None,
     coverage_validation: bool = False,
+    deciding_check_for: str | None = None,
 ) -> int:
     """Public entry point: one call is one `bth run` unit of work (runlog
     Mode section). `unit_of_work()` fixes the log-mode flag for the whole
@@ -1556,6 +1558,7 @@ def run_script(
             from_observation=from_observation,
             allow_unbound_outputs=allow_unbound_outputs,
             coverage_validation=coverage_validation,
+            deciding_check_for=deciding_check_for,
         )
     return exit_code
 
@@ -1579,6 +1582,7 @@ def _run_script_impl(
     from_observation: str | None = None,
     allow_unbound_outputs: bool = False,
     coverage_validation: bool = False,
+    deciding_check_for: str | None = None,
 ) -> int:
     cwd = Path.cwd() if cwd is None else cwd
     # Resolve the lock/ignore settings FIRST, before any run record or event is written: a malformed config or an
@@ -2085,6 +2089,61 @@ def _run_script_impl(
             collected.append({"code": "synthetic_guard_violated", "message": str(e)})
         return 1
 
+    # #3097 pre-execution downstream non-building gate: fail closed before launch/probes if
+    # the target script, sidecar, campaign, claim, or hypothesis is inside an active blocker scope.
+    from bathos.epistemic import check_epistemic_blockers_for_run
+    from bathos.errors import (
+        EXCEPTION_TO_CODE,
+        RESOLUTION_HINTS,
+        BathosErrorCode,
+        EpistemicError,
+    )
+    from bathos.workspace import resolve_workspace
+
+    try:
+        try:
+            ep_ws_root = resolve_workspace(cwd).fs_root
+        except OSError:
+            ep_ws_root = cwd
+        check_epistemic_blockers_for_run(
+            workspace_root=ep_ws_root,
+            catalog_dir=catalog_dir,
+            script_path=script_path,
+            sidecar=sidecar,
+            sidecar_path=bundle.path if bundle and bundle.found else None,
+            sidecar_sha256=bundle.sha256 if bundle and bundle.found else "",
+            no_sidecar=no_sidecar,
+            campaign_id=resolved_campaign_id or "",
+            derived_from=derived_from or "",
+            deciding_check_for=deciding_check_for or "",
+        )
+    except EpistemicError as e:
+        ep_code = EXCEPTION_TO_CODE.get(type(e).__name__, BathosErrorCode.EPISTEMIC_SCOPE_BLOCKED)
+        ep_hint = RESOLUTION_HINTS.get(ep_code, "")
+        event("run.epistemic_blocked", error_code=ep_code.value, error=str(e))
+        print(
+            json.dumps(
+                {
+                    "error_code": ep_code.value,
+                    "error": str(e),
+                    "resolution_hint": ep_hint,
+                    "run_id": getattr(e, "run_id", None),
+                    "packet_id": getattr(e, "packet_id", None),
+                }
+            ),
+            file=sys.stderr,
+        )
+        collected = run_advisories_var.get(None)
+        if collected is not None:
+            collected.append(
+                {
+                    "code": ep_code.value,
+                    "message": str(e),
+                    "resolution_hint": ep_hint,
+                }
+            )
+        return 1
+
     # Probe only once the gates have let the run through: a refused run must not first spend
     # up to PROBE_TIMEOUT_S (or a `uv run` sync) describing an environment it will never use.
     # capture_dependency_provenance never raises.
@@ -2166,6 +2225,8 @@ def _run_script_impl(
     if holdout_record is not None:
         initial_meta["holdout"] = holdout_record
         initial_meta["holdout_verified"] = False
+    if deciding_check_for and deciding_check_for.strip():
+        initial_meta["deciding_check_for"] = deciding_check_for.strip()
 
     validated_run_id: str | None = None
     if os.environ.get("BTH_REMOTE_LAUNCH") == "1":
@@ -2819,6 +2880,9 @@ def _run_script_impl(
     # per-run BTH_RESULTS_PATH temp file is inherently fresh (unique per run id); a fallback
     # file is trusted here only if its mtime is >= the wall-clock timestamp captured right
     # before this run's subprocess was spawned).
+    pre_epistemic_dict = _parse_result_dict(metadata) if exit_code == 0 else {}
+    has_epistemic_emission = exit_code == 0 and "epistemic_outcome" in pre_epistemic_dict
+
     if exit_code != 0 and epistemic_class in ("exploratory", "calibrating"):
         # Observation runs (spec §3.2): a non-zero exit is an error, never a verdict. A fresh,
         # complete payload's evaluated label is kept as tentative_outcome only, for the record.
@@ -2884,12 +2948,21 @@ def _run_script_impl(
                     # queryable rather than dropping it behind an empty reason.
                     outcome = candidate_outcome
                     outcome_error_reason = f"exit_code={exit_code}"
-    elif sidecar is not None and epistemic_class not in ("exploratory", "calibrating"):
+    elif (
+        sidecar is not None
+        and epistemic_class not in ("exploratory", "calibrating")
+        and not has_epistemic_emission
+    ):
         # Exploratory and calibrating runs take the observation precedence below instead (§3.2).
         outcome, outcome_error_reason = _evaluate_sidecar_outcome(sidecar, metadata, resolved_mode)
 
     # A clean exit whose outcome could not be resolved used to be completely silent.
-    if sidecar is not None and exit_code == 0 and epistemic_class not in ("exploratory", "calibrating"):
+    if (
+        sidecar is not None
+        and exit_code == 0
+        and epistemic_class not in ("exploratory", "calibrating")
+        and not has_epistemic_emission
+    ):
         unresolved = _unresolved_outcome_warning(
             sidecar,
             outcome,
@@ -2916,7 +2989,7 @@ def _run_script_impl(
         outcome, outcome_error_reason, tentative_outcome, metadata = _apply_observation_precedence(
             sidecar, epistemic_class, metadata, bth_output_dir, resolved_mode
         )
-        if tentative_outcome == "error" and outcome_error_reason:
+        if tentative_outcome == "error" and outcome_error_reason and not has_epistemic_emission:
             unresolved = _unresolved_outcome_warning(
                 sidecar,
                 "error",
@@ -3009,6 +3082,73 @@ def _run_script_impl(
             if exit_code == 0:
                 exit_code = 1
 
+    # #3097 Post-guard epistemic outcome finalization: runs after [sanity], [invariants], and
+    # synthetic_guard regardless of whether sidecar is None, never overriding failed/invalid runs.
+    validated_epistemic_payload: dict[str, Any] | None = None
+    if has_epistemic_emission and exit_code == 0 and outcome not in (
+        "error",
+        "invalid_measurement",
+        "invariant_fail",
+    ):
+        from bathos.epistemic import validate_epistemic_outcome_payload
+
+        raw_ep = pre_epistemic_dict.get("epistemic_outcome")
+        if isinstance(raw_ep, dict):
+            ep_label = str(
+                raw_ep.get("outcome_label")
+                or raw_ep.get("label")
+                or raw_ep.get("outcome")
+                or ""
+            ).strip()
+            ep_payload: dict[str, Any] = dict(raw_ep)
+        elif isinstance(raw_ep, str):
+            ep_label = raw_ep.strip()
+            ep_payload = dict(pre_epistemic_dict)
+        else:
+            ep_label = ""
+            ep_payload = {}
+
+        try:
+            validated_epistemic_payload = validate_epistemic_outcome_payload(
+                ep_label,
+                ep_payload,
+                workspace_root=resolve_workspace(cwd).fs_root,
+            )
+            outcome = ep_label
+            outcome_error_reason = ""
+            tentative_outcome = None
+            metadata = _with_metadata_key(
+                metadata, "epistemic_outcome", validated_epistemic_payload
+            )
+        except EpistemicError as exc:
+            err_code = BathosErrorCode.EPISTEMIC_OUTCOME_INVALID.value
+            hint = RESOLUTION_HINTS[BathosErrorCode.EPISTEMIC_OUTCOME_INVALID]
+            outcome = "error"
+            outcome_error_reason = json.dumps(
+                {
+                    "error_code": err_code,
+                    "error": str(exc),
+                }
+            )
+            status = "failed"
+            exit_code = 1
+            event(
+                "run.epistemic_invalid",
+                run_uuid=run.id,
+                error_code=err_code,
+                error=str(exc),
+            )
+            print(f"Error: {err_code}: {exc}", file=sys.stderr)
+            collected = run_advisories_var.get(None)
+            if collected is not None:
+                collected.append(
+                    {
+                        "code": err_code,
+                        "message": str(exc),
+                        "resolution_hint": hint,
+                    }
+                )
+
     # Emit calibration_probe_summary.json after observation precedence, [invariants], and synthetic
     # guard ONLY when final outcome == "observed" and exit_code == 0 (idea-004).
     if (
@@ -3058,15 +3198,10 @@ def _run_script_impl(
             )
 
     # Populate outcome_is_residual flag
+    from bathos.sidecar import NEUTRAL_OUTCOME_LABELS
+
     outcome_is_residual = False
-    if sidecar and outcome and outcome not in (
-        "unknown",
-        "",
-        "error",
-        "observed",
-        "invalid_measurement",
-        "invariant_fail",
-    ):
+    if sidecar and outcome and outcome not in NEUTRAL_OUTCOME_LABELS and outcome != "error":
         spec = sidecar.outcomes.get(outcome)
         if spec:
             outcome_is_residual = getattr(spec, "is_residual", False)
@@ -3132,6 +3267,8 @@ def _run_script_impl(
     if holdout_record is not None:
         metadata = _with_metadata_key(metadata, "holdout", holdout_record)
         metadata = _with_metadata_key(metadata, "holdout_verified", False)
+    if deciding_check_for and deciding_check_for.strip():
+        metadata = _with_metadata_key(metadata, "deciding_check_for", deciding_check_for.strip())
     if sanity_check_record is not None:
         metadata = _with_metadata_key(metadata, "sanity_check", sanity_check_record)
     if sidecar is not None and (sidecar.parity_record or sidecar.parity_binding_error):
@@ -3320,6 +3457,16 @@ def _run_script_impl(
             data=run_event_data(run),
             cwd=cwd,
         )
+        if validated_epistemic_payload is not None:
+            emit_event(
+                kind="run.epistemic_recorded",
+                entity=[run.id],
+                data={
+                    "outcome": outcome,
+                    "epistemic_outcome": validated_epistemic_payload,
+                },
+                cwd=cwd,
+            )
         exit_code = apply_run_finished_exit_semantics(exit_code, finish_outcome)
     else:
         # Record parquet write with telemetry

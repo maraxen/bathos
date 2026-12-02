@@ -228,6 +228,35 @@ def render_advisor_brief(
         lines.append(f"- **Data Status**: {data_status} ({n_runs} runs)")
         lines.append("")
 
+        # Epistemic blockers (open escalation packets & unresolved undecidable/stopped runs)
+        ep_open_packets: list[dict[str, Any]] = []
+        ep_undecidable: list[dict[str, Any]] = []
+        ep_stopped: list[dict[str, Any]] = []
+        try:
+            from bathos.epistemic import discover_active_epistemic_blockers, scope_matches_target
+
+            ep_root = ws_root or Path.cwd()
+            blk = discover_active_epistemic_blockers(ep_root, catalog_dir=cat_dir, db=con)
+            ep_open_packets = [
+                p
+                for p in blk["open_escalation_packets"]
+                if scope_matches_target(
+                    p["effective_blocked_scope"], campaign_id=full_id, run_ids=members
+                )
+            ]
+            ep_undecidable = [
+                u
+                for u in blk["unresolved_undecidable_runs"]
+                if scope_matches_target(u["blocked_scope"], campaign_id=full_id, run_ids=members)
+            ]
+            ep_stopped = [
+                s
+                for s in blk["active_stopped_runs"]
+                if scope_matches_target(s["blocked_scope"], campaign_id=full_id, run_ids=members)
+            ]
+        except Exception:
+            pass
+
         # Section 2: Trajectory & Outcomes
         lines.append("## 2. Trajectory & Outcomes")
         lines.append(f"- **Total Runs Evaluated**: {n_runs}")
@@ -239,6 +268,19 @@ def render_advisor_brief(
             lines.append(f"- **Recent Outcome Trajectory (last {len(recent)})**: {' → '.join(f'`{o}`' for o in recent)}")
         else:
             lines.append("- *No runs recorded for this campaign.*")
+        if ep_undecidable:
+            lines.append(f"- **Unresolved Undecidable Runs ({len(ep_undecidable)})**:")
+            for u in ep_undecidable:
+                eo = (u["run"].get("metadata") or {}).get("epistemic_outcome") or {}
+                lines.append(
+                    f"  - `{u['run']['id'][:8]}`: deciding_check={eo.get('deciding_check', '')!r} "
+                    f"(cost={eo.get('deciding_check_cost', '')!r})"
+                )
+        if ep_stopped:
+            lines.append(f"- **Active Stopped Lines ({len(ep_stopped)})**:")
+            for s in ep_stopped:
+                sb = ((s["run"].get("metadata") or {}).get("epistemic_outcome") or {}).get("stop_basis") or {}
+                lines.append(f"  - `{s['run']['id'][:8]}`: decision={sb.get('decision', '')!r}")
         lines.append("")
 
         # Section 3: Threshold Basis & Drift
@@ -330,6 +372,13 @@ def render_advisor_brief(
             lines.append(f"- **Recent Escalation History ({len(recent_escs)})**:")
             for e in recent_escs:
                 lines.append(f"  - `{e.opened_at}`: Level {e.level} ({e.status}) by {e.opened_by_kind}: {e.trigger_reason}")
+        if ep_open_packets:
+            lines.append(f"- **Open Escalation Packets ({len(ep_open_packets)})**:")
+            for pkt in ep_open_packets:
+                lines.append(
+                    f"  - `{pkt['id']}`: {pkt.get('decision_question', '')} "
+                    f"(recommendation: `{pkt.get('recommendation', '')}`)"
+                )
         if dir_rubric["checks"] or dir_rubric["inquiries"]:
             lines.append("- **Direction & Avenue Diagnostics**:")
             for chk in dir_rubric["checks"]:

@@ -1062,14 +1062,27 @@ ENFORCED_DIRS = {"experiments", "benchmarks", "validation"}
 #
 # "observed" (spec §3.2, epistemic class) is what exploratory and calibrating runs store as their
 # outcome: a value was recorded, no verdict was reached. It is bathos-exclusive for the same reason.
-RESERVED_OUTCOME_LABELS = {"invalid_measurement", "observed", "invariant_fail"}
+# Bathos-exclusive epistemic trajectory disposition labels (item #3097).
+# Never user-declarable in [outcomes.*]; always neutral for e-values and pass/fail obligations.
+EPISTEMIC_OUTCOME_LABELS = frozenset(
+    {"undecidable_with_this_data", "escalated", "stopped_no_decision_change"}
+)
+
+RESERVED_OUTCOME_LABELS = {
+    "invalid_measurement",
+    "observed",
+    "invariant_fail",
+    *EPISTEMIC_OUTCOME_LABELS,
+}
 
 # Labels that never open an outcome_failed obligation (spec 261015 §3.2, C5). "observed" is what
 # exploratory and calibrating runs store; "invalid_measurement" is the instrument-failure label
-# (debt #1071); "invariant_fail" is a violated [invariants] assertion (spec 260707 §3.3).
-# All three are neutral: no failure, no e-value evidence.
-NEUTRAL_OUTCOME_LABELS = frozenset(
-    {"", "unknown", "observed", "invalid_measurement", "invariant_fail"}
+# (debt #1071); "invariant_fail" is a violated [invariants] assertion (spec 260707 §3.3);
+# EPISTEMIC_OUTCOME_LABELS are trajectory dispositions (#3097).
+# All of them are neutral: no failure, no e-value evidence.
+NEUTRAL_OUTCOME_LABELS = (
+    frozenset({"", "unknown", "observed", "invalid_measurement", "invariant_fail"})
+    | EPISTEMIC_OUTCOME_LABELS
 )
 
 # Canonical set: the advisory vocabulary for stage_name values.
@@ -3856,9 +3869,9 @@ def compute_evalue(
     Error, unknown, observed, invalid_measurement, and invariant_fail outcomes always
     return 1.0 (non-overridable).
     """
-    # Same neutral set as before plus invalid_measurement and invariant_fail; "" is deliberately
-    # not here (it always fell through to the fail-direction formula, and still does).
-    if outcome_label in ("error", "unknown", "observed", "invalid_measurement", "invariant_fail"):
+    # Same neutral set as before plus invalid_measurement, invariant_fail, and epistemic labels;
+    # "" is deliberately not here (it always fell through to the fail-direction formula, and still does).
+    if outcome_label == "error" or outcome_label in (NEUTRAL_OUTCOME_LABELS - {""}):
         return 1.0
 
     if sidecar.popper_continuous is not None and isinstance(result_values, dict):

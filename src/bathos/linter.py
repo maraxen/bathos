@@ -459,6 +459,11 @@ def lint_project(
     # Direction Checks (#3353): [direction] validation, non-sidecar rejection, and catalog health
     issues.extend(check_direction_checks(project_root))
 
+    # Epistemic outcomes, escalation packets, and S3/S8 step-back drift (#3097)
+    issues.extend(check_epistemic_outcomes(project_root))
+    issues.extend(check_escalation_packets(project_root))
+    issues.extend(check_stepback_drift(project_root))
+
     return issues
 
 
@@ -4530,4 +4535,369 @@ def check_correction_sweep(project_root: Path) -> list[LintIssue]:
                 ),
             )
         )
+    return issues
+
+
+# ── #3097: Epistemic Outcomes, Escalation Packets, & Step-Back Drift ─────────
+
+
+def check_epistemic_outcomes(
+    project_root: Path, catalog_dir: Path | None = None
+) -> list[LintIssue]:
+    """Check reserved epistemic labels, epistemic run metadata, and downstream non-building (#3097)."""
+    from bathos.direction import _has_catalog_content
+    from bathos.epistemic import (
+        _iter_catalog_runs,
+        _resolve_sidecar_hypothesis,
+        _run_sort_key,
+        _stopped_line_is_active_for_run,
+        discover_active_epistemic_blockers,
+        scope_matches_target,
+        validate_epistemic_outcome_payload,
+    )
+    from bathos.errors import EpistemicOutcomeInvalidError
+    from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS
+
+    issues: list[LintIssue] = []
+
+    # 1. Reject reserved epistemic outcome labels declared in user sidecars
+    for sc_path in iter_project_sidecars(project_root):
+        try:
+            raw = tomllib.loads(sc_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        outcomes = raw.get("outcomes")
+        if isinstance(outcomes, dict):
+            for lbl in sorted(outcomes):
+                if lbl in EPISTEMIC_OUTCOME_LABELS:
+                    issues.append(
+                        LintIssue(
+                            path=sc_path,
+                            directory=sc_path.parent.name,
+                            issue="epistemic_reserved_label",
+                            severity=IssueSeverity.ERROR,
+                            detail=f"Reserved epistemic outcome label {lbl!r} cannot be declared in [outcomes.{lbl}]",
+                        )
+                    )
+
+    cat_dir = catalog_dir if catalog_dir is not None else _resolve_lint_catalog_dir(project_root)
+    readable_cat = cat_dir if _has_catalog_content(cat_dir) else None
+    if readable_cat is None:
+        return issues
+
+    runs = _iter_catalog_runs(readable_cat, workspace_root=project_root)
+    blockers = discover_active_epistemic_blockers(project_root, catalog_dir=readable_cat)
+    resolved_ids = {str(p["id"]) for p in blockers.get("resolved_escalation_packets", [])}
+
+    # 2. Validate structural metadata on recorded epistemic runs
+    for r in runs:
+        out = str(r.get("outcome") or "").strip()
+        if out not in EPISTEMIC_OUTCOME_LABELS:
+            continue
+        ep_meta = (r.get("metadata") or {}).get("epistemic_outcome")
+        if not isinstance(ep_meta, dict):
+            issues.append(
+                LintIssue(
+                    path=readable_cat,
+                    directory="catalog",
+                    issue="epistemic_outcome_invalid",
+                    severity=IssueSeverity.ERROR,
+                    detail=f"Run {r['id'][:8]} has outcome {out!r} without epistemic_outcome metadata",
+                )
+            )
+            continue
+        if out == "escalated" and str(ep_meta.get("escalation_packet_id") or "").strip() in resolved_ids:
+            continue
+        try:
+            validate_epistemic_outcome_payload(out, ep_meta, workspace_root=project_root)
+        except EpistemicOutcomeInvalidError as exc:
+            issues.append(
+                LintIssue(
+                    path=readable_cat,
+                    directory="catalog",
+                    issue="epistemic_outcome_invalid",
+                    severity=IssueSeverity.ERROR,
+                    detail=f"Run {r['id'][:8]} ({out}): {exc}",
+                )
+            )
+
+    # 3. Downstream non-building audit across subsequent runs, claims, and verdicts
+    for pkt in blockers.get("open_escalation_packets", []):
+        pkt_ts = str(pkt.get("created_at") or "")
+        pkt_rids = set(pkt.get("run_ids") or [])
+        for r in runs:
+            if r["id"] in pkt_rids:
+                continue
+            r_ts = _run_sort_key(r)[0]
+            if pkt_ts and r_ts and r_ts <= pkt_ts:
+                continue
+            reasons = scope_matches_target(
+                pkt["effective_blocked_scope"],
+                campaign_id=str(r.get("campaign_id") or ""),
+                stem=str(r.get("stem") or ""),
+                paths=[str(r.get("sidecar_path") or "")],
+                run_ids=[str(r.get("parent_run_id") or "")],
+            )
+            if reasons:
+                issues.append(
+                    LintIssue(
+                        path=Path(str(pkt.get("_path") or project_root / ".bth" / "escalations")),
+                        directory=".bth/escalations",
+                        issue="epistemic_downstream_violation",
+                        severity=IssueSeverity.ERROR,
+                        detail=(
+                            f"Run {r['id'][:8]} executed inside open escalation packet {pkt['id']!r} "
+                            f"blocked_scope ({', '.join(reasons)})"
+                        ),
+                    )
+                )
+
+    for undec in blockers.get("unresolved_undecidable_runs", []):
+        ur = undec["run"]
+        ur_key = _run_sort_key(ur)
+        for r in runs:
+            if _run_sort_key(r) <= ur_key:
+                continue
+            dec_for = str((r.get("metadata") or {}).get("deciding_check_for") or "").strip()
+            if dec_for and (dec_for == ur["id"] or ur["id"].startswith(dec_for)):
+                continue
+            reasons = scope_matches_target(
+                undec["blocked_scope"],
+                campaign_id=str(r.get("campaign_id") or ""),
+                stem=str(r.get("stem") or ""),
+                paths=[str(r.get("sidecar_path") or "")],
+                run_ids=[str(r.get("parent_run_id") or "")],
+            )
+            if reasons:
+                issues.append(
+                    LintIssue(
+                        path=readable_cat,
+                        directory="catalog",
+                        issue="epistemic_downstream_violation",
+                        severity=IssueSeverity.ERROR,
+                        detail=(
+                            f"Run {r['id'][:8]} silently built on unresolved undecidable_with_this_data "
+                            f"run {ur['id'][:8]} ({', '.join(reasons)}) without --deciding-check-for"
+                        ),
+                    )
+                )
+
+    for stp in blockers.get("active_stopped_runs", []):
+        sr = stp["run"]
+        sr_key = _run_sort_key(sr)
+        for r in runs:
+            if _run_sort_key(r) <= sr_key:
+                continue
+            r_hyp = _resolve_sidecar_hypothesis(
+                str(r.get("sidecar_path") or ""),
+                project_root,
+                catalog_dir=readable_cat,
+                sidecar_sha256=str(r.get("sidecar_sha256") or ""),
+                run_id=str(r.get("id") or ""),
+            )
+            if _stopped_line_is_active_for_run(
+                stp,
+                campaign_id=str(r.get("campaign_id") or ""),
+                stem=str(r.get("stem") or ""),
+                sidecar_sha256=str(r.get("sidecar_sha256") or ""),
+                hypothesis=r_hyp,
+            ):
+                issues.append(
+                    LintIssue(
+                        path=readable_cat,
+                        directory="catalog",
+                        issue="epistemic_downstream_violation",
+                        severity=IssueSeverity.ERROR,
+                        detail=(
+                            f"Run {r['id'][:8]} re-ran active stopped_no_decision_change line from "
+                            f"{sr['id'][:8]} without revising hypothesis/sidecar"
+                        ),
+                    )
+                )
+
+    # Check registered/local claim files and verdicts
+    claims_dir = project_root / ".bth" / "claims"
+    if claims_dir.is_dir():
+        from bathos.claim import parse_claim
+        from bathos.epistemic import check_epistemic_blockers_for_claim
+        from bathos.errors import EpistemicError
+
+        for cp in sorted(claims_dir.glob("*.toml")):
+            with suppress(Exception):
+                cf = parse_claim(cp)
+                try:
+                    check_epistemic_blockers_for_claim(
+                        claim_path=cp,
+                        claim_obj=cf,
+                        workspace_root=project_root,
+                        catalog_dir=readable_cat,
+                    )
+                except EpistemicError as exc:
+                    issues.append(
+                        LintIssue(
+                            path=cp,
+                            directory=".bth/claims",
+                            issue="epistemic_downstream_violation",
+                            severity=IssueSeverity.ERROR,
+                            detail=str(exc),
+                        )
+                    )
+
+    verdicts_dir = project_root / ".bth" / "verdicts"
+    if verdicts_dir.is_dir():
+        for vp in sorted(verdicts_dir.glob("*.toml")):
+            with suppress(Exception):
+                vdata = tomllib.loads(vp.read_text(encoding="utf-8"))
+                v_cids = [str(c) for c in (vdata.get("campaign_ids") or []) if str(c).strip()]
+                v_rids = [str(r) for r in (vdata.get("run_ids") or []) if str(r).strip()]
+                for pkt in blockers.get("open_escalation_packets", []):
+                    for cid in v_cids:
+                        if scope_matches_target(pkt["effective_blocked_scope"], campaign_id=cid, run_ids=v_rids):
+                            issues.append(
+                                LintIssue(
+                                    path=vp,
+                                    directory=".bth/verdicts",
+                                    issue="epistemic_downstream_violation",
+                                    severity=IssueSeverity.ERROR,
+                                    detail=f"Verdict {vp.name} references open escalation packet {pkt['id']!r}",
+                                )
+                            )
+                            break
+                for undec in blockers.get("unresolved_undecidable_runs", []):
+                    if any(
+                        scope_matches_target(undec["blocked_scope"], campaign_id=cid, run_ids=v_rids)
+                        for cid in (v_cids or [""])
+                    ):
+                        issues.append(
+                            LintIssue(
+                                path=vp,
+                                directory=".bth/verdicts",
+                                issue="epistemic_downstream_violation",
+                                severity=IssueSeverity.ERROR,
+                                detail=f"Verdict {vp.name} builds on unresolved undecidable run {undec['run']['id'][:8]}",
+                            )
+                        )
+
+    return issues
+
+
+def check_escalation_packets(
+    project_root: Path, catalog_dir: Path | None = None
+) -> list[LintIssue]:
+    """Validate `.bth/escalations/*.toml` packets and verify `escalated` runs reference valid packets (#3097)."""
+    from bathos.direction import _has_catalog_content
+    from bathos.epistemic import (
+        _iter_catalog_runs,
+        escalations_dir,
+        list_escalation_packets,
+    )
+
+    issues: list[LintIssue] = []
+    esc_dir = escalations_dir(project_root)
+    packets = list_escalation_packets(project_root)
+    valid_ids: set[str] = set()
+
+    for pkt in packets:
+        p_path = Path(str(pkt.get("_path") or esc_dir))
+        if pkt.get("_parse_error"):
+            issues.append(
+                LintIssue(
+                    path=p_path,
+                    directory=".bth/escalations",
+                    issue="escalation_packet_invalid",
+                    severity=IssueSeverity.ERROR,
+                    detail=f"Failed to parse escalation packet: {pkt['_parse_error']}",
+                )
+            )
+            continue
+        if pkt.get("_validation_errors"):
+            issues.append(
+                LintIssue(
+                    path=p_path,
+                    directory=".bth/escalations",
+                    issue="escalation_packet_invalid",
+                    severity=IssueSeverity.ERROR,
+                    detail="; ".join(pkt["_validation_errors"]),
+                )
+            )
+            continue
+        valid_ids.add(str(pkt.get("id") or ""))
+
+    cat_dir = catalog_dir if catalog_dir is not None else _resolve_lint_catalog_dir(project_root)
+    if _has_catalog_content(cat_dir):
+        for r in _iter_catalog_runs(cat_dir, workspace_root=project_root):
+            if str(r.get("outcome") or "").strip() != "escalated":
+                continue
+            ep = (r.get("metadata") or {}).get("epistemic_outcome") or {}
+            pid = str(ep.get("escalation_packet_id") or "").strip() if isinstance(ep, dict) else ""
+            if not pid or pid not in valid_ids:
+                issues.append(
+                    LintIssue(
+                        path=esc_dir,
+                        directory=".bth/escalations",
+                        issue="escalation_packet_missing",
+                        severity=IssueSeverity.ERROR,
+                        detail=f"Escalated run {r['id'][:8]} references missing or invalid packet {pid!r}",
+                    )
+                )
+
+    return issues
+
+
+def check_stepback_drift(
+    project_root: Path, catalog_dir: Path | None = None
+) -> list[LintIssue]:
+    """Detect unaddressed S3/S8 step-back drift across open campaigns (#3097)."""
+    from bathos.campaigns import connect_catalog_db, list_campaigns, union_campaign_member_ids
+    from bathos.direction import _has_catalog_content
+    from bathos.stepback.catalog import get_escalation_state
+    from bathos.stepback.engine import member_runs_chronological
+    from bathos.stepback.triggers import (
+        evaluate_grind_no_hypothesis,
+        evaluate_no_decision_change,
+        evaluate_threshold_edit,
+    )
+
+    issues: list[LintIssue] = []
+    cat_dir = catalog_dir if catalog_dir is not None else _resolve_lint_catalog_dir(project_root)
+    if cat_dir is None or not _has_catalog_content(cat_dir):
+        return issues
+
+    db = None
+    try:
+        db = connect_catalog_db(cat_dir, read_only=True)
+        for camp in list_campaigns(db, status="open", catalog_dir=cat_dir):
+            members = union_campaign_member_ids(db, camp.id, cat_dir)
+            if not members:
+                continue
+            runs = member_runs_chronological(db, members, cat_dir)
+            if not runs:
+                continue
+            state = get_escalation_state(camp.id, catalog_dir=cat_dir, db=db)
+            anchor = getattr(state, "pivot_anchor_run_id", None)
+            for res in (
+                evaluate_no_decision_change(runs, anchor_run_id=anchor, mode=camp.mode),
+                evaluate_grind_no_hypothesis(runs, mode=camp.mode, anchor_run_id=anchor),
+                evaluate_threshold_edit(runs, anchor_run_id=anchor),
+            ):
+                if res.get("fired"):
+                    issues.append(
+                        LintIssue(
+                            path=cat_dir,
+                            directory="campaigns",
+                            issue="stepback_drift_detected",
+                            severity=IssueSeverity.WARNING,
+                            detail=(
+                                f"Campaign {camp.id[:8]} ({camp.name}): {res['trigger']} fired "
+                                f"({res.get('reason', 'drift')})"
+                            ),
+                        )
+                    )
+    except Exception:
+        return issues
+    finally:
+        if db is not None:
+            with suppress(Exception):
+                db.close()
+
     return issues

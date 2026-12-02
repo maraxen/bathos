@@ -1,14 +1,17 @@
 """Tests for System-Evaluated Event Triggers (spec 261027 Section 2)."""
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from bathos.stepback.triggers import (
     evaluate_all_triggers,
     evaluate_campaign_staleness,
     evaluate_entropy_collapse,
+    evaluate_grind_no_hypothesis,
     evaluate_metric_plateau,
     evaluate_near_bound_hits,
+    evaluate_no_decision_change,
     evaluate_repeated_marginal,
     evaluate_scale_up,
     evaluate_threshold_edit,
@@ -774,6 +777,186 @@ def test_snooze_confirmatory_and_bth_toml_caps(tmp_path):
         cwd=tmp_path,
     )
     assert res_override["snooze_until_runs"] == 2
+
+
+def test_no_decision_change_trigger_and_guards():
+    assert not evaluate_no_decision_change([])["fired"]
+
+    # Non-verdict/error/observed outcomes stay quiet
+    for out in ("error", "unknown", "", "invalid_measurement", "invariant_fail", "observed"):
+        assert not evaluate_no_decision_change([{"outcome": out, "decision_changed": False}] * 4)["fired"]
+
+    # Exploratory fail without explicit decision_changed=False stays quiet
+    assert not evaluate_no_decision_change(
+        [{"outcome": "fail", "decision": "keep"}], mode="exploration"
+    )["fired"]
+    assert not evaluate_no_decision_change(
+        [{"outcome": "fail", "decision": "keep"}] * 3, mode="exploration"
+    )["fired"]
+
+    # Fires on decision_changed=False streak
+    res_dc = evaluate_no_decision_change(
+        [{"run_id": f"r{i}", "outcome": "fail", "decision_changed": False} for i in range(3)],
+        mode="confirmation",
+    )
+    assert res_dc["fired"] is True
+    assert res_dc["streak"] == 3
+
+    # Fires on identical decision text streak in confirmation
+    res_same_dec = evaluate_no_decision_change(
+        [{"run_id": f"r{i}", "outcome": "fail", "decision": "Hold baseline V1"} for i in range(3)],
+        mode="confirmation",
+    )
+    assert res_same_dec["fired"] is True
+
+    # Fires on repeated undecidable_with_this_data
+    res_und = evaluate_no_decision_change(
+        [{"run_id": f"r{i}", "outcome": "undecidable_with_this_data"} for i in range(3)]
+    )
+    assert res_und["fired"] is True
+
+
+def test_grind_no_hypothesis_trigger_and_guards():
+    assert not evaluate_grind_no_hypothesis([])["fired"]
+    # Single 5h run must NOT fire
+    assert not evaluate_grind_no_hypothesis(
+        [{"run_id": "r1", "hypothesis": "H1", "duration_s": 18000.0}]
+    )["fired"]
+
+    # Exploratory 6 observed runs stay quiet (min_runs=10)
+    assert not evaluate_grind_no_hypothesis(
+        [{"run_id": f"r{i}", "outcome": "observed", "hypothesis": "H1"} for i in range(6)],
+        mode="exploration",
+    )["fired"]
+
+    # Minimal mock fixtures lacking hypothesis/sidecar/spend fields stay quiet
+    assert not evaluate_grind_no_hypothesis([{"outcome": "fail"} for _ in range(6)])["fired"]
+
+    # Confirmatory 6 unchanged-hypothesis runs fire
+    res_runs = evaluate_grind_no_hypothesis(
+        [{"run_id": f"r{i}", "outcome": "fail", "hypothesis": "H1", "sidecar_sha256": "abc"} for i in range(6)],
+        mode="confirmation",
+    )
+    assert res_runs["fired"] is True
+    assert res_runs["reason"] == "unchanged_hypothesis_run_limit"
+
+    # >= 2 runs exceeding 14400s spend limit fire
+    res_spend = evaluate_grind_no_hypothesis(
+        [
+            {"run_id": "r1", "hypothesis": "H1", "duration_s": 8000.0},
+            {"run_id": "r2", "hypothesis": "H1", "duration_s": 7000.0},
+        ],
+        mode="confirmation",
+    )
+    assert res_spend["fired"] is True
+    assert res_spend["reason"] == "unchanged_hypothesis_spend_limit"
+
+
+def test_threshold_edit_catches_target_metric_and_non_pass_conditions():
+    res_metric = evaluate_threshold_edit(
+        [
+            {"run_id": "r1", "target_metric": "rmsd", "pass_condition": "rmsd < 1.0"},
+            {"run_id": "r2", "target_metric": "tm_score", "pass_condition": "rmsd < 1.0"},
+        ]
+    )
+    assert res_metric["fired"] is True
+    assert res_metric["reason"] == "threshold_condition_mutated"
+
+    res_nonpass = evaluate_threshold_edit(
+        [
+            {
+                "run_id": "r1",
+                "sidecar": {
+                    "outcomes": {
+                        "pass": {"condition": "x > 5"},
+                        "marginal": {"condition": "x > 2"},
+                    }
+                },
+            },
+            {
+                "run_id": "r2",
+                "sidecar": {
+                    "outcomes": {
+                        "pass": {"condition": "x > 5"},
+                        "marginal": {"condition": "x > 0"},
+                    }
+                },
+            },
+        ]
+    )
+    assert res_nonpass["fired"] is True
+
+
+def test_scale_up_array_parsing_scale_jump_and_submit_wiring(tmp_path: Path, monkeypatch):
+    # Parses 0-19%4 (20 tasks) and 1-50:2 (25 tasks)
+    res_throttle = evaluate_scale_up({"runs": []}, proposed_tasks="0-19%4")
+    assert res_throttle["fired"] is True
+    assert res_throttle["task_count"] == 20
+
+    res_step = evaluate_scale_up({"runs": []}, proposed_tasks="1-50:2")
+    assert res_step["fired"] is True
+    assert res_step["task_count"] == 25
+
+    # Relative scale jump (>= 4*prior_tasks and >= 8) fires scale_jump_exceeded with <3 pilots
+    res_jump = evaluate_scale_up(
+        {"runs": [{"outcome": "pass", "exit_code": 0}]},
+        proposed_tasks=8,
+        prior_tasks=2,
+    )
+    assert res_jump["fired"] is True
+    assert res_jump["reason"] == "scale_jump_exceeded"
+
+    # Clears once 3 clean smaller-scale pilots exist (no 4x deadlock!)
+    res_cleared = evaluate_scale_up(
+        {
+            "runs": [
+                {"outcome": "pass", "exit_code": 0, "task_count": 2},
+                {"outcome": "pass", "exit_code": 0, "task_count": 2},
+                {"outcome": "pass", "exit_code": 0, "task_count": 2},
+            ]
+        },
+        proposed_tasks="0-19%4",
+    )
+    assert res_cleared["fired"] is False
+    assert res_cleared["reason"] == "sufficient_clean_pilots"
+
+    # bth submit --array wiring blocks under [stepback] enforce = true
+    import subprocess
+
+    from bathos.catalog import init_catalog
+    from bathos.cli_cyclopts import app
+    from tests._cyclopts_runner import CyclopticRunner
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    (repo / ".bth.toml").write_text(
+        f'[project]\nslug = "testproj"\nroot = "{repo}"\n\n[remotes.cluster]\npreset = "gpu"\n\n[stepback]\nenforce = true\n',
+        encoding="utf-8",
+    )
+    exp_dir = repo / "scripts" / "experiments"
+    exp_dir.mkdir(parents=True)
+    sc_py = exp_dir / "run_sweep.py"
+    sc_py.write_text("print('ok')\n", encoding="utf-8")
+    (exp_dir / "run_sweep.bth.toml").write_text(
+        '[experiment]\nhypothesis = "Sweep"\n[outcomes.pass]\ncondition = "x > 0"\ndecision = "go"\nreasoning = "r"\n[result_schema]\nx = "float"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(cat))
+    monkeypatch.chdir(repo)
+
+    runner = CyclopticRunner()
+    sub_res = runner.invoke(
+        app,
+        ["submit", "--no-push-first", "--array", "0-19%4", "--", "python", str(sc_py)],
+    )
+    assert sub_res.exit_code != 0
+    assert "STEPBACK_SCALE_UP" in sub_res.output
+
 
 
 

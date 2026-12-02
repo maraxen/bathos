@@ -288,6 +288,44 @@ def _pack_within_budget(
     return "\n".join(chosen_lines)
 
 
+def _format_epistemic_blockers(
+    catalog_dir: Path | str | None, main_root: Path
+) -> tuple[list[str], list[str], dict[str, Any]]:
+    """Return (escalation_alerts, undecidable_rechecks, summary) for session_start."""
+    alerts: list[str] = []
+    rechecks: list[str] = []
+    summary: dict[str, Any] = {"open_escalations": 0, "unresolved_undecidable": 0}
+    try:
+        from bathos.epistemic import discover_active_epistemic_blockers
+
+        cat_path = Path(catalog_dir) if catalog_dir is not None else None
+        blockers = discover_active_epistemic_blockers(main_root, catalog_dir=cat_path)
+    except Exception as exc:
+        logger.debug("Epistemic blocker scan unavailable: %s", exc)
+        return alerts, rechecks, summary
+
+    open_pkts = blockers.get("open_escalation_packets", [])
+    unlinked_esc = blockers.get("unlinked_escalated_runs", [])
+    undec_runs = blockers.get("unresolved_undecidable_runs", [])
+
+    for pkt in open_pkts:
+        q = _truncate_text(str(pkt.get("decision_question") or "human decision required"), 70)
+        alerts.append(f"! ESCALATION OPEN: '{pkt['id']}' — {q}")
+    for esc in unlinked_esc:
+        rid = esc["run"]["id"][:8]
+        alerts.append(f"! ESCALATION OPEN: run {rid} awaiting escalation packet resolution")
+
+    for undec in undec_runs:
+        ur = undec["run"]
+        ep = (ur.get("metadata") or {}).get("epistemic_outcome") or {}
+        chk = _truncate_text(str(ep.get("deciding_check") or "deciding check required"), 70)
+        rechecks.append(f"? UNDECIDABLE: run {ur['id'][:8]} — {chk}")
+
+    summary["open_escalations"] = len(open_pkts) + len(unlinked_esc)
+    summary["unresolved_undecidable"] = len(undec_runs)
+    return alerts, rechecks, summary
+
+
 def generate_session_start_cache(
     catalog_dir: Path | str | None = None,
     workspace_root: Path | None = None,
@@ -304,6 +342,9 @@ def generate_session_start_cache(
     registries = load_instrument_registries(main_root)
     alerts = _format_defect_alerts(registries)
     rechecks, settled, open_items = _format_findings(catalog_dir, main_root)
+    ep_alerts, ep_rechecks, ep_summary = _format_epistemic_blockers(catalog_dir, main_root)
+    alerts = ep_alerts + alerts
+    rechecks = ep_rechecks + rechecks
 
     avenue_lines: list[str] = []
     avenue_summary: dict[str, Any] = {
@@ -351,4 +392,5 @@ def generate_session_start_cache(
         "branch_warnings": branch_warnings,
         "branch_warning_count": len(branch_warnings),
         "avenue_summary": avenue_summary,
+        "epistemic_summary": ep_summary,
     }

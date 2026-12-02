@@ -30,13 +30,15 @@ from bathos.errors import (
     DirectionHeadroomMissingError,
     DirectionUnresolvedWorkError,
 )
+from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS
 from bathos.telemetry import event
 
 AVENUE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,79}$")
 _UNBOUNDED_SCAN_LIMIT = 100_000
 
-NON_OUTCOME_BEARING_OUTCOMES: frozenset[str] = frozenset(
-    {"", "unknown", "error", "invalid_measurement", "invariant_fail"}
+NON_OUTCOME_BEARING_OUTCOMES: frozenset[str] = (
+    frozenset({"", "unknown", "error", "invalid_measurement", "invariant_fail"})
+    | EPISTEMIC_OUTCOME_LABELS
 )
 CLOSED_OR_VOID_AVENUE_STATUSES: frozenset[str] = frozenset(
     {"CLOSED-MECHANISM", "CLOSED-SCOPED", "COMPARATOR-ONLY", "VOID"}

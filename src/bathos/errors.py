@@ -248,6 +248,14 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     DIRECTION_UNRESOLVED_WORK = "direction_unresolved_work"
     DIRECTION_CIRCLING = "direction_circling"
 
+    # Epistemic Outcomes & Escalation Packets (#3097).
+    EPISTEMIC_OUTCOME_INVALID = "epistemic_outcome_invalid"
+    ESCALATION_PACKET_NOT_FOUND = "escalation_packet_not_found"
+    ESCALATION_PACKET_INVALID = "escalation_packet_invalid"
+    ESCALATION_PACKET_CONFLICT = "escalation_packet_conflict"
+    EPISTEMIC_UNDECIDABLE_BLOCKED = "epistemic_undecidable_blocked"
+    EPISTEMIC_SCOPE_BLOCKED = "epistemic_scope_blocked"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -426,6 +434,13 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.DIRECTION_HEADROOM_GATE: "Intermediate-metric headroom limit N reached without a valid headroom run. Run and link an end-metric oracle-vs-baseline headroom check, target the end metric directly, or complete an independent step-back review.",
     BathosErrorCode.DIRECTION_UNRESOLVED_WORK: "Avenue-scoped unrun built arms or stale open sibling campaigns remain. Run or archive the unresolved arms/siblings before closing negative, or supply a non-placeholder --ack-unresolved-arms rationale.",
     BathosErrorCode.DIRECTION_CIRCLING: "This avenue has been reopened K times without a structured scope change or independent step-back clearance. Change structured scope (scope_n, scope_model, scope_regime, or target_metric) or complete an independent step-back review.",
+    # Epistemic Outcomes & Escalation Packets (#3097).
+    BathosErrorCode.EPISTEMIC_OUTCOME_INVALID: "Provide complete non-placeholder epistemic metadata: deciding_check + quantified deciding_check_cost for undecidable_with_this_data; an open valid escalation_packet_id for escalated; or stop_basis (decision, non-empty remaining_options, why_unchanged) for stopped_no_decision_change.",
+    BathosErrorCode.ESCALATION_PACKET_NOT_FOUND: "Create the escalation packet under .bth/escalations/<id>.toml via `bth escalate create` or verify the packet ID with `bth escalate list`.",
+    BathosErrorCode.ESCALATION_PACKET_INVALID: "Fix the escalation packet TOML: ensure schema_version='1.0', valid id matching filename, >=2 options with matching cost_per_option entries, non-empty what_was_tried and evidence_paths, valid recommendation, and non-placeholder [blocked_scope].",
+    BathosErrorCode.ESCALATION_PACKET_CONFLICT: "The escalation packet already exists or is already resolved. Inspect it with `bth escalate show <id>` or create a new packet with a distinct ID.",
+    BathosErrorCode.EPISTEMIC_UNDECIDABLE_BLOCKED: "Downstream building on an unresolved undecidable_with_this_data run is blocked. Run the deciding check with `bth run --deciding-check-for <run_id> ...` (with a valid scope-linked non-neutral result) before proceeding.",
+    BathosErrorCode.EPISTEMIC_SCOPE_BLOCKED: "This target falls inside an open escalation packet's blocked_scope or an active stopped_no_decision_change line. Resolve the escalation packet via interactive CLI `bth escalate resolve`, or revise the hypothesis/sidecar before continuing.",
 }
 
 
@@ -734,6 +749,14 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "DirectionHeadroomGateError": BathosErrorCode.DIRECTION_HEADROOM_GATE,
     "DirectionUnresolvedWorkError": BathosErrorCode.DIRECTION_UNRESOLVED_WORK,
     "DirectionCirclingError": BathosErrorCode.DIRECTION_CIRCLING,
+    # Epistemic Outcomes & Escalation Packets (#3097)
+    "EpistemicError": BathosErrorCode.EPISTEMIC_OUTCOME_INVALID,
+    "EpistemicOutcomeInvalidError": BathosErrorCode.EPISTEMIC_OUTCOME_INVALID,
+    "EscalationPacketNotFoundError": BathosErrorCode.ESCALATION_PACKET_NOT_FOUND,
+    "EscalationPacketInvalidError": BathosErrorCode.ESCALATION_PACKET_INVALID,
+    "EscalationPacketConflictError": BathosErrorCode.ESCALATION_PACKET_CONFLICT,
+    "EpistemicUndecidableBlockedError": BathosErrorCode.EPISTEMIC_UNDECIDABLE_BLOCKED,
+    "EpistemicScopeBlockedError": BathosErrorCode.EPISTEMIC_SCOPE_BLOCKED,
 }
 
 
@@ -1490,3 +1513,65 @@ class DirectionCirclingError(DirectionError):
         self.avenue_id = avenue_id
         self.reopen_count = reopen_count
         self.limit_k = limit_k
+
+
+# ── Epistemic Outcomes & Escalation Packet Domain Exceptions (#3097) ─────────
+
+
+class EpistemicError(BathosError):
+    """Base error for epistemic outcome and escalation packet operations."""
+
+    code: BathosErrorCode = BathosErrorCode.EPISTEMIC_OUTCOME_INVALID
+
+    def __init__(
+        self,
+        message: str = "Epistemic outcome or escalation gate failed",
+        *,
+        packet_id: str | None = None,
+        run_id: str | None = None,
+        outcome_label: str | None = None,
+        blocked_scope: dict[str, Any] | None = None,
+        errors: list[str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.packet_id = packet_id
+        self.run_id = run_id
+        self.outcome_label = outcome_label
+        self.blocked_scope = blocked_scope or {}
+        self.errors = errors or []
+
+
+class EpistemicOutcomeInvalidError(EpistemicError):
+    """Epistemic outcome payload failed structural or anti-placeholder validation."""
+
+    code = BathosErrorCode.EPISTEMIC_OUTCOME_INVALID
+
+
+class EscalationPacketNotFoundError(EpistemicError):
+    """Requested escalation packet does not exist under .bth/escalations/."""
+
+    code = BathosErrorCode.ESCALATION_PACKET_NOT_FOUND
+
+
+class EscalationPacketInvalidError(EpistemicError):
+    """Escalation packet failed schema, cost, option, or blocked_scope validation."""
+
+    code = BathosErrorCode.ESCALATION_PACKET_INVALID
+
+
+class EscalationPacketConflictError(EpistemicError):
+    """Escalation packet already exists or was already resolved."""
+
+    code = BathosErrorCode.ESCALATION_PACKET_CONFLICT
+
+
+class EpistemicUndecidableBlockedError(EpistemicError):
+    """Downstream build blocked by an unresolved undecidable_with_this_data run."""
+
+    code = BathosErrorCode.EPISTEMIC_UNDECIDABLE_BLOCKED
+
+
+class EpistemicScopeBlockedError(EpistemicError):
+    """Downstream operation blocked by an open escalation packet or active stop line."""
+
+    code = BathosErrorCode.EPISTEMIC_SCOPE_BLOCKED

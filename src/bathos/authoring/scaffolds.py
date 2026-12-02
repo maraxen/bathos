@@ -17,6 +17,8 @@ from bathos.authoring.models import (
     ClaimPayload,
     ConfoundPayload,
     DiscriminabilityPayload,
+    EscalationOptionPayload,
+    EscalationPacketPayload,
     HypothesisPayload,
     UnionGateClausePayload,
     VerdictPayload,
@@ -137,3 +139,43 @@ def scaffold_addendum_payload() -> AddendumPayload:
         sprint_id="Optional: sprint or campaign ID",
         evidence_runs=[],
     )
+
+
+def scaffold_escalation_packet_payload() -> EscalationPacketPayload:
+    """Placeholder payload for a structured escalation packet (`# Schema: bathos-escalation-packet-v1.0`)."""
+    return EscalationPacketPayload(
+        schema_version="1.0",
+        id="esc-sample-decision",
+        campaign_id="Optional: campaign_id",
+        run_ids=[],
+        stepback_escalation_id="",
+        decision_question="REQUIRED: Concrete decision requiring human chair ruling",
+        what_was_tried=["REQUIRED: Specific diagnostic or check already run"],
+        evidence_paths=["REQUIRED: path/to/evidence_or_report.md"],
+        options=[
+            EscalationOptionPayload(
+                id="opt_a",
+                label="REQUIRED: First concrete option",
+                description="REQUIRED: Action to take if option A is selected",
+            ),
+            EscalationOptionPayload(
+                id="opt_b",
+                label="REQUIRED: Second concrete option",
+                description="REQUIRED: Action to take if option B is selected",
+            ),
+        ],
+        cost_per_option={
+            "opt_a": "REQUIRED: quantified cost (e.g. 4 GPU-hours)",
+            "opt_b": "REQUIRED: quantified cost (e.g. 0 GPU-hours)",
+        },
+        recommendation="opt_a",
+        recommendation_basis="REQUIRED: Concrete evidence supporting the recommendation",
+        blocked_scope_description="REQUIRED: Exact scope blocked while escalation is open",
+        blocked_scope_independent_work_note="Optional: Unrelated scripts/campaigns unaffected",
+        blocked_scope_stems=["REQUIRED: blocked_script_stem"],
+    )
+
+
+def scaffold_escalation_packet() -> EscalationPacketPayload:
+    """Alias for :func:`scaffold_escalation_packet_payload`."""
+    return scaffold_escalation_packet_payload()

@@ -628,61 +628,101 @@ def evaluate_campaign_staleness(
     }
 
 
-def _extract_run_condition(run: Any) -> str | None:
-    """Extract condition or threshold representation from a run record."""
+def _parse_metadata_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        import json as _json
+
+        with contextlib.suppress(Exception):
+            parsed = _json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+    return {}
+
+
+def _extract_run_target_and_conditions(run: Any) -> str | None:
+    """Extract canonical target, metric, and all outcome conditions from a run record."""
+    parts: list[str] = []
+
     cond = _get_item_attr(run, "pass_condition")
-    if cond is not None:
-        return str(cond).strip()
+    if cond is not None and str(cond).strip():
+        parts.append(str(cond).strip())
 
     thresh = _get_item_attr(run, "threshold")
     if thresh is not None:
-        return f"threshold={thresh}"
+        parts.append(f"threshold={thresh}")
+
+    target_metric = _get_item_attr(run, "target_metric")
+    if target_metric is not None and str(target_metric).strip():
+        parts.append(f"target_metric={str(target_metric).strip()}")
+
+    target = _get_item_attr(run, "target")
+    if target is not None and str(target).strip():
+        parts.append(f"target={str(target).strip()}")
 
     outcomes = _get_item_attr(run, "outcomes")
     if isinstance(outcomes, dict):
-        pass_item = outcomes.get("pass")
-        if isinstance(pass_item, dict):
-            c = pass_item.get("condition")
-            if c:
-                return str(c).strip()
-        elif isinstance(pass_item, str):
-            return pass_item.strip()
-        cond_items = []
         for k in sorted(outcomes.keys()):
             v = outcomes[k]
             if isinstance(v, dict) and "condition" in v:
-                cond_items.append(f"{k}:{v['condition']}")
+                parts.append(f"{k}:{str(v['condition']).strip()}")
             else:
-                cond_items.append(f"{k}:{v}")
-        if cond_items:
-            return "; ".join(cond_items)
+                parts.append(f"{k}:{v}")
 
     sidecar = _get_item_attr(run, "sidecar")
     if isinstance(sidecar, dict):
         sc_outcomes = sidecar.get("outcomes", {})
         if isinstance(sc_outcomes, dict):
-            pass_item = sc_outcomes.get("pass", {})
-            if isinstance(pass_item, dict) and "condition" in pass_item:
-                return str(pass_item["condition"]).strip()
+            for k in sorted(sc_outcomes.keys()):
+                item = sc_outcomes[k]
+                if isinstance(item, dict) and "condition" in item:
+                    c_str = str(item["condition"]).strip()
+                    if len(sc_outcomes) == 1 and k == "pass" and not parts:
+                        parts.append(c_str)
+                    else:
+                        parts.append(f"outcomes.{k}:{c_str}")
         benchmark = sidecar.get("benchmark", {})
-        if isinstance(benchmark, dict) and "regression_threshold" in benchmark:
-            return f"regression_threshold={benchmark['regression_threshold']}"
+        if isinstance(benchmark, dict):
+            for bk in ("metric", "target", "regression_threshold"):
+                if bk in benchmark and benchmark[bk] is not None:
+                    parts.append(f"benchmark.{bk}={str(benchmark[bk]).strip()}")
+        stepback_cfg = sidecar.get("stepback", {})
+        if isinstance(stepback_cfg, dict) and stepback_cfg.get("target_metric"):
+            parts.append(f"stepback.target_metric={str(stepback_cfg['target_metric']).strip()}")
 
-    metadata = _get_item_attr(run, "metadata")
-    if isinstance(metadata, dict):
-        for k in ("pass_condition", "condition", "threshold"):
-            if k in metadata:
-                return str(metadata[k]).strip()
-        if "outcomes" in metadata and isinstance(metadata["outcomes"], dict):
-            pass_item = metadata["outcomes"].get("pass")
-            if isinstance(pass_item, dict) and "condition" in pass_item:
-                return str(pass_item["condition"]).strip()
+    metadata = _parse_metadata_dict(_get_item_attr(run, "metadata"))
+    if metadata:
+        for k in ("pass_condition", "condition", "threshold", "target_metric", "target"):
+            if k in metadata and metadata[k] is not None:
+                val_s = str(metadata[k]).strip()
+                if k in ("pass_condition", "condition") and not parts:
+                    parts.append(val_s)
+                else:
+                    parts.append(f"{k}={val_s}")
+        md_outcomes = metadata.get("outcomes")
+        if isinstance(md_outcomes, dict):
+            for k in sorted(md_outcomes.keys()):
+                item = md_outcomes[k]
+                if isinstance(item, dict) and "condition" in item:
+                    parts.append(f"outcomes.{k}:{str(item['condition']).strip()}")
+
+    if parts:
+        # Preserve single plain condition string directly for backwards compatibility
+        if len(parts) == 1:
+            return parts[0]
+        return "; ".join(parts)
 
     sidecar_sha = _get_item_attr(run, "sidecar_sha256")
     if sidecar_sha:
         return f"sidecar_sha256={sidecar_sha}"
 
     return None
+
+
+def _extract_run_condition(run: Any) -> str | None:
+    """Extract condition or threshold representation from a run record."""
+    return _extract_run_target_and_conditions(run)
 
 
 def evaluate_threshold_edit(
@@ -754,53 +794,96 @@ def evaluate_threshold_edit(
     }
 
 
+def _parse_array_task_count(spec: int | list[Any] | tuple[Any, ...] | set[Any] | str | None) -> int:
+    if isinstance(spec, bool):
+        return 0
+    if isinstance(spec, int):
+        return spec
+    if isinstance(spec, (list, tuple, set)):
+        return len(spec)
+    if isinstance(spec, str):
+        s_no_throttle = spec.strip().split("%", 1)[0].strip()
+        if not s_no_throttle:
+            return 0
+        if "-" in s_no_throttle:
+            try:
+                range_part, *step_parts = s_no_throttle.split(":", 1)
+                start_s, end_s = range_part.split("-", 1)
+                start = int(start_s.strip())
+                end = int(end_s.strip())
+                step = int(step_parts[0].strip()) if step_parts else 1
+                if step <= 0:
+                    step = 1
+                return max(0, ((end - start) // step) + 1) if end >= start else 0
+            except Exception:
+                return 0
+        if "," in s_no_throttle:
+            return len([p for p in s_no_throttle.split(",") if p.strip()])
+        try:
+            return int(s_no_throttle)
+        except Exception:
+            return 0
+    return 0
+
+
 def evaluate_scale_up(
     campaign: Any,
     proposed_tasks: int | list[Any] | str | None = None,
     pilot_run_count: int = 3,
+    *,
+    prior_tasks: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate scale-up acceleration trigger (T_scale_up).
 
-    Flags large array jobs (>10 tasks) launched without sufficient clean pilot history.
+    Flags large array jobs (>10 tasks) or >=4x scale jumps launched without sufficient
+    clean pilot history.
     """
     task_count: int = 0
-    if isinstance(proposed_tasks, int):
-        task_count = proposed_tasks
-    elif isinstance(proposed_tasks, (list, tuple, set)):
-        task_count = len(proposed_tasks)
-    elif isinstance(proposed_tasks, str):
-        s = proposed_tasks.strip()
-        if "-" in s:
-            try:
-                parts = s.split("-")
-                start = int(parts[0])
-                end = int(parts[1].split(":")[0])
-                task_count = max(0, end - start + 1)
-            except Exception:
-                task_count = 0
-        else:
-            try:
-                task_count = int(s)
-            except Exception:
-                task_count = 0
-    elif proposed_tasks is None:
+    if proposed_tasks is not None:
+        task_count = _parse_array_task_count(proposed_tasks)
+    else:
         for attr in ("proposed_tasks", "array_tasks", "requested_tasks", "tasks"):
             val = _get_item_attr(campaign, attr)
             if val is not None:
-                if isinstance(val, int):
-                    task_count = val
+                parsed = _parse_array_task_count(val)
+                if parsed > 0 or val == 0:
+                    task_count = parsed
                     break
-                elif isinstance(val, (list, tuple, set)):
-                    task_count = len(val)
-                    break
-                elif isinstance(val, str):
-                    try:
-                        task_count = int(val)
-                        break
-                    except ValueError:
-                        pass
 
-    if task_count <= 10:
+    member_runs = _get_item_attr(campaign, "runs") or _get_item_attr(campaign, "member_runs") or []
+    if isinstance(member_runs, dict):
+        member_runs = list(member_runs.values())
+    elif not isinstance(member_runs, list):
+        member_runs = []
+
+    eff_prior_tasks = prior_tasks
+    if eff_prior_tasks is None:
+        raw_prior = _get_item_attr(campaign, "prior_tasks")
+        if isinstance(raw_prior, int) and not isinstance(raw_prior, bool):
+            eff_prior_tasks = raw_prior
+        else:
+            prior_counts = [
+                c
+                for c in (
+                    _parse_array_task_count(
+                        _get_item_attr(r, "task_count")
+                        or _get_item_attr(r, "array_tasks")
+                        or _parse_metadata_dict(_get_item_attr(r, "metadata")).get("task_count")
+                    )
+                    for r in member_runs
+                )
+                if c >= 1
+            ]
+            if prior_counts:
+                eff_prior_tasks = max(prior_counts)
+
+    is_scale_jump = bool(
+        eff_prior_tasks is not None
+        and eff_prior_tasks >= 1
+        and task_count >= max(4 * eff_prior_tasks, 8)
+    )
+
+    if task_count <= 10 and not is_scale_jump:
         return {
             "trigger": "scale_up",
             "fired": False,
@@ -808,12 +891,6 @@ def evaluate_scale_up(
             "task_count": task_count,
             "pilot_run_count": pilot_run_count,
         }
-
-    member_runs = _get_item_attr(campaign, "runs") or _get_item_attr(campaign, "member_runs") or []
-    if isinstance(member_runs, dict):
-        member_runs = list(member_runs.values())
-    elif not isinstance(member_runs, list):
-        member_runs = []
 
     total_runs = len(member_runs)
     clean_pilot_count = 0
@@ -829,7 +906,7 @@ def evaluate_scale_up(
             unclean_reasons.append(f"exit_code_{exit_code}")
         elif outcome in ("pass", "promising", "clean_run", "sound", "headroom_confirmed"):
             clean_pilot_count += 1
-        elif outcome in ("fail", "error", "guardrail_violated", "invalid"):
+        elif outcome in ("fail", "error", "guardrail_violated", "invalid", "invalid_measurement", "invariant_fail"):
             has_unclean_history = True
             unclean_reasons.append(f"outcome_{outcome}")
 
@@ -851,11 +928,13 @@ def evaluate_scale_up(
         }
 
     if clean_pilot_count < pilot_run_count:
+        reason = "scale_jump_exceeded" if is_scale_jump else "insufficient_pilot_runs"
         return {
             "trigger": "scale_up",
             "fired": True,
-            "reason": "insufficient_pilot_runs",
+            "reason": reason,
             "task_count": task_count,
+            "prior_tasks": eff_prior_tasks,
             "pilot_run_count": pilot_run_count,
             "clean_pilot_runs": clean_pilot_count,
             "total_runs": total_runs,
@@ -866,6 +945,7 @@ def evaluate_scale_up(
         "fired": False,
         "reason": "sufficient_clean_pilots",
         "task_count": task_count,
+        "prior_tasks": eff_prior_tasks,
         "pilot_run_count": pilot_run_count,
         "clean_pilot_runs": clean_pilot_count,
         "total_runs": total_runs,
@@ -1012,6 +1092,227 @@ def evaluate_avenue_circling_trigger(
     }
 
 
+_NON_DECISION_EXCLUDED_OUTCOMES = frozenset(
+    {"error", "unknown", "", "invalid_measurement", "invariant_fail", "observed"}
+)
+_EPISTEMIC_NON_DECISION_OUTCOMES = frozenset(
+    {"undecidable_with_this_data", "stopped_no_decision_change"}
+)
+
+
+def evaluate_no_decision_change(
+    runs: list[Any],
+    min_streak: int = 3,
+    anchor_run_id: str | None = None,
+    mode: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate S3/S8 no-decision-change trigger (T_no_decision_change).
+
+    Fires on >= min_streak (3) active runs where:
+    - decision_changed is False, OR
+    - outcome is repeated undecidable_with_this_data / stopped_no_decision_change, OR
+    - identical normalized non-empty decision text repeats across the streak.
+    Excludes non-verdict/error/observed outcomes and guards exploratory fail/marginal
+    streaks lacking explicit decision metadata.
+    """
+    active_runs = _filter_active_runs(runs, anchor_run_id)
+    n = len(active_runs)
+    if n < min_streak:
+        return {
+            "trigger": "no_decision_change",
+            "fired": False,
+            "reason": "insufficient_runs",
+            "run_count": n,
+            "streak": 0,
+        }
+
+    is_exploratory = str(mode or "").lower().strip() in ("exploration", "exploratory")
+    streak = 0
+    streak_decision: str | None = None
+    offending: list[str] = []
+
+    for idx, r in enumerate(reversed(active_runs)):
+        outcome = str(_get_item_attr(r, "outcome") or "").lower().strip()
+        if outcome in _NON_DECISION_EXCLUDED_OUTCOMES:
+            break
+
+        meta = _parse_metadata_dict(_get_item_attr(r, "metadata"))
+        raw_ep = meta.get("epistemic_outcome")
+        ep: dict[str, Any] = raw_ep if isinstance(raw_ep, dict) else {}
+        dec_changed = _get_item_attr(r, "decision_changed")
+        if dec_changed is None and "decision_changed" in meta:
+            dec_changed = meta.get("decision_changed")
+
+        raw_dec = (
+            _get_item_attr(r, "decision")
+            or meta.get("decision")
+            or (ep.get("stop_basis", {}).get("decision") if isinstance(ep.get("stop_basis"), dict) else None)
+            or ep.get("deciding_check")
+        )
+        norm_dec = " ".join(str(raw_dec).strip().lower().split()) if isinstance(raw_dec, str) and raw_dec.strip() else ""
+
+        if dec_changed is True:
+            break
+
+        qualifies = False
+        if outcome in _EPISTEMIC_NON_DECISION_OUTCOMES or dec_changed is False:
+            qualifies = True
+        elif norm_dec:
+            if outcome in ("fail", "marginal") and is_exploratory:
+                qualifies = False
+            elif streak_decision is None:
+                streak_decision = norm_dec
+                qualifies = True
+            elif norm_dec == streak_decision:
+                qualifies = True
+
+        if not qualifies:
+            break
+
+        streak += 1
+        rid = _get_item_attr(r, "run_id") or _get_item_attr(r, "id") or f"run_{n - 1 - idx}"
+        offending.append(str(rid))
+
+    offending.reverse()
+    fired = streak >= min_streak
+    return {
+        "trigger": "no_decision_change",
+        "fired": fired,
+        "reason": "no_decision_change_streak" if fired else "decision_changing_or_short_streak",
+        "streak": streak,
+        "min_streak": min_streak,
+        "run_count": n,
+        "offending_run_ids": offending if fired else [],
+    }
+
+
+def evaluate_grind_no_hypothesis(
+    runs: list[Any],
+    mode: str | None = None,
+    anchor_run_id: str | None = None,
+    sidecar: dict[str, Any] | None = None,
+    min_runs: int | None = None,
+    duration_threshold_s: float = 14400.0,
+    token_budget: int | None = None,
+) -> dict[str, Any]:
+    """Evaluate S3/S8 grind-without-hypothesis-change trigger (T_grind_no_hypothesis).
+
+    Fires when consecutive active runs repeat the same hypothesis/sidecar without
+    hypothesis revision or plan-changing outcomes:
+    - runs_since_change >= min_runs (6 confirmatory / 10 exploratory), OR
+    - runs_since_change >= 2 and cumulative duration >= 14400s (or token_budget exceeded).
+    """
+    active_runs = _filter_active_runs(runs, anchor_run_id)
+    is_exploratory = str(mode or "").lower().strip() in ("exploration", "exploratory")
+    eff_min_runs = min_runs if min_runs is not None else (10 if is_exploratory else 6)
+
+    if len(active_runs) < 2:
+        return {
+            "trigger": "grind_no_hypothesis",
+            "fired": False,
+            "reason": "insufficient_runs",
+            "runs_since_change": len(active_runs),
+            "min_runs": eff_min_runs,
+        }
+
+    default_hyp = ""
+    if isinstance(sidecar, dict):
+        exp_tbl = sidecar.get("experiment")
+        if isinstance(exp_tbl, dict) and exp_tbl.get("hypothesis"):
+            default_hyp = str(exp_tbl["hypothesis"]).strip()
+        elif sidecar.get("hypothesis"):
+            default_hyp = str(sidecar["hypothesis"]).strip()
+
+    def _run_sig_and_spend(r: Any) -> tuple[bool, str, float, int, bool]:
+        meta = _parse_metadata_dict(_get_item_attr(r, "metadata"))
+        r_sc = _get_item_attr(r, "sidecar")
+        r_hyp = _get_item_attr(r, "hypothesis") or meta.get("hypothesis") or ""
+        if not r_hyp and isinstance(r_sc, dict):
+            r_hyp = (
+                (r_sc.get("experiment") or {}).get("hypothesis")
+                if isinstance(r_sc.get("experiment"), dict)
+                else r_sc.get("hypothesis")
+            ) or ""
+        if not r_hyp and default_hyp:
+            r_hyp = default_hyp
+        r_sha = str(_get_item_attr(r, "sidecar_sha256") or meta.get("sidecar_sha256") or "").strip()
+        r_sp = str(_get_item_attr(r, "sidecar_path") or "").strip()
+
+        raw_dur = _get_item_attr(r, "duration_s")
+        if raw_dur is None:
+            raw_dur = meta.get("duration_s")
+        dur = 0.0
+        if raw_dur is not None and not isinstance(raw_dur, bool):
+            with contextlib.suppress(ValueError, TypeError):
+                dur = max(0.0, float(raw_dur))
+
+        raw_tok = _get_item_attr(r, "tokens_used")
+        if raw_tok is None:
+            raw_tok = _get_item_attr(r, "token_spend") or meta.get("tokens_used") or meta.get("token_spend")
+        tok = 0
+        if raw_tok is not None and not isinstance(raw_tok, bool):
+            with contextlib.suppress(ValueError, TypeError):
+                tok = max(0, int(raw_tok))
+
+        has_signal = bool(str(r_hyp).strip() or r_sha or r_sp or dur > 0.0 or tok > 0 or isinstance(r_sc, dict))
+        changed_flag = bool(
+            _get_item_attr(r, "hypothesis_changed")
+            or _get_item_attr(r, "plan_changed")
+            or meta.get("hypothesis_changed")
+            or meta.get("plan_changed")
+            or str(_get_item_attr(r, "outcome") or "").lower().strip() == "pass"
+        )
+        sig = f"{str(r_hyp).strip().lower()}|{r_sha}"
+        return has_signal, sig, dur, tok, changed_flag
+
+    runs_since_change = 0
+    duration_since_change = 0.0
+    tokens_since_change = 0
+    prev_sig: str | None = None
+
+    for r in active_runs:
+        has_signal, sig, dur, tok, changed_flag = _run_sig_and_spend(r)
+        if not has_signal:
+            # Minimal fixture without hypothesis/sidecar/spend fields: do not false-fire
+            runs_since_change = 0
+            duration_since_change = 0.0
+            tokens_since_change = 0
+            prev_sig = None
+            continue
+
+        if changed_flag or (prev_sig is not None and sig != prev_sig):
+            runs_since_change = 1
+            duration_since_change = dur
+            tokens_since_change = tok
+        else:
+            runs_since_change += 1
+            duration_since_change += dur
+            tokens_since_change += tok
+        prev_sig = sig
+
+    fired = False
+    reason = "within_hypothesis_budget"
+    if runs_since_change >= eff_min_runs:
+        fired = True
+        reason = "unchanged_hypothesis_run_limit"
+    elif runs_since_change >= 2 and (
+        duration_since_change >= duration_threshold_s
+        or (token_budget is not None and token_budget > 0 and tokens_since_change >= token_budget)
+    ):
+        fired = True
+        reason = "unchanged_hypothesis_spend_limit"
+
+    return {
+        "trigger": "grind_no_hypothesis",
+        "fired": fired,
+        "reason": reason,
+        "runs_since_change": runs_since_change,
+        "min_runs": eff_min_runs,
+        "duration_s_since_change": round(duration_since_change, 2),
+        "tokens_since_change": tokens_since_change,
+    }
+
+
 def evaluate_all_triggers(
     campaign: Any,
     member_runs: list[Any],
@@ -1061,6 +1362,17 @@ def evaluate_all_triggers(
     res_scale_up = evaluate_scale_up(
         camp_for_scale, proposed_tasks=proposed_tasks, pilot_run_count=3
     )
+    res_no_decision = evaluate_no_decision_change(
+        member_runs,
+        anchor_run_id=anchor_id,
+        mode=str(camp_mode) if camp_mode is not None else None,
+    )
+    res_grind = evaluate_grind_no_hypothesis(
+        member_runs,
+        mode=str(camp_mode) if camp_mode is not None else None,
+        anchor_run_id=anchor_id,
+        sidecar=sidecar,
+    )
 
     evaluated = {
         "repeated_marginal": res_marginal,
@@ -1070,6 +1382,8 @@ def evaluate_all_triggers(
         "campaign_staleness": res_stale,
         "threshold_edit": res_threshold,
         "scale_up": res_scale_up,
+        "no_decision_change": res_no_decision,
+        "grind_no_hypothesis": res_grind,
     }
     if direction_context is not None:
         evaluated["intermediate_headroom_missing"] = evaluate_intermediate_headroom_gate(
