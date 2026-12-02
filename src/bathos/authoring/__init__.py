@@ -21,19 +21,24 @@ from bathos.authoring.models import (
     ClaimPayload,
     ConfoundPayload,
     DiscriminabilityPayload,
+    EscalationOptionPayload,
+    EscalationPacketPayload,
     HypothesisPayload,
     UnionGateClausePayload,
     unknown_keys,
 )
-from bathos.authoring.render import render_claim
+from bathos.authoring.render import render_claim, render_escalation_packet
 
 __all__ = [
     "AssumptionPayload",
     "ClaimPayload",
     "ConfoundPayload",
     "DiscriminabilityPayload",
+    "EscalationOptionPayload",
+    "EscalationPacketPayload",
     "HypothesisPayload",
     "UnionGateClausePayload",
     "render_claim",
+    "render_escalation_packet",
     "unknown_keys",
 ]

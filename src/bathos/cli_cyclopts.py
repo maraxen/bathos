@@ -187,6 +187,13 @@ wire(
         "direction_unrun_arms",
         "direction_rollup",
         "direction_bind",
+        # epistemic outcomes & escalation packets (#3097)
+        "escalation_create",
+        "escalation_show",
+        "escalation_list",
+        "escalation_validate",
+        "outcome_record",
+        "outcome_blockers",
     ],
 )
 
@@ -267,6 +274,62 @@ def campaign_approve_cmd(
             f"Approved batch '{res.batch}' at {res.head_commit} | tag={res.tag_name} | "
             f"owner={res.owner.raw} | expires_at={res.expires_at}"
         )
+
+
+@app["escalate"].command(name="resolve")
+def escalate_resolve_cmd(
+    packet_id: str,
+    *,
+    chosen_option: str,
+    resolution_note: str,
+    workspace_root: str = "",
+    resolved_by: str = "",
+    resolved_kind: str = "chair",
+    chair_token: str = "",
+) -> None:
+    """Human/chair-only resolution of an open escalation packet (#3097).
+
+    Parameters
+    ----------
+    packet_id: Escalation packet ID under .bth/escalations/.
+    chosen_option: Selected option ID from [[options]].
+    resolution_note: Concrete human/chair rationale for the decision.
+    workspace_root: Repository root (empty = auto-resolve workspace).
+    resolved_by: Reviewer/chair name or identifier.
+    resolved_kind: Authority kind ('chair' or 'human').
+    chair_token: Optional chair token matching ~/.bth/chair_token (0600).
+    """
+    from bathos.epistemic import resolve_escalation_packet
+    from bathos.errors import (
+        EXCEPTION_TO_CODE,
+        RESOLUTION_HINTS,
+        BathosError,
+        BathosErrorCode,
+    )
+
+    try:
+        updated = resolve_escalation_packet(
+            packet_id=packet_id,
+            chosen_option=chosen_option,
+            resolution_note=resolution_note,
+            workspace_root=workspace_root or None,
+            resolved_by=resolved_by,
+            resolved_kind=resolved_kind,
+            interactive_tty=sys.stdin.isatty(),
+            chair_token=chair_token or None,
+            strict_agent_refusal=False,
+        )
+    except BathosError as exc:
+        code = getattr(exc, "code", None)
+        if not isinstance(code, BathosErrorCode):
+            code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.STEPBACK_UNAUTHORIZED_CHAIR)
+        print(f"Error [{code.value}]: {exc}", file=sys.stderr)
+        hint = RESOLUTION_HINTS.get(code)
+        if hint:
+            print(f"  hint: {hint}", file=sys.stderr)
+        raise SystemExit(1) from None
+
+    print(json.dumps({"ok": True, "packet": updated}, indent=2, default=str))
 
 
 app.command(app["campaign"]["approve"], name="approve")
@@ -1303,6 +1366,104 @@ def submit(
                 print(f"  - {ob.obligation_id} ({ob.trigger})", file=sys.stderr)
     except Exception as e:
         print(f"Warning: obligation check failed: {e}", file=sys.stderr)
+
+    # 3d. #3097 Epistemic downstream non-building gate & S3/S8 scale_up check on array submit
+    def _extract_cmd_flag(tokens: list[str], *names: str) -> str:
+        for i, tok in enumerate(tokens):
+            for name in names:
+                if tok == name and i + 1 < len(tokens):
+                    return tokens[i + 1].strip()
+                if tok.startswith(name + "="):
+                    return tok.split("=", 1)[1].strip()
+        return ""
+
+    submit_campaign_arg = _extract_cmd_flag(command, "--campaign", "--campaign-id")
+    submit_deciding_for = _extract_cmd_flag(command, "--deciding-check-for")
+    resolved_submit_cid = ""
+    if submit_campaign_arg:
+        with contextlib.suppress(Exception):
+            from bathos.campaigns import _resolve_campaign_id, connect_catalog_db
+
+            c_db = connect_catalog_db(cat_dir, read_only=True)
+            try:
+                resolved_submit_cid = _resolve_campaign_id(c_db, submit_campaign_arg, catalog_dir=cat_dir)
+            finally:
+                c_db.close()
+        if not resolved_submit_cid:
+            resolved_submit_cid = submit_campaign_arg
+
+    submit_script_path = existing_py[0] if existing_py else None
+    submit_sidecar_sha = ""
+    if sidecar_path and sidecar_path.is_file():
+        import hashlib as _hashlib
+
+        with contextlib.suppress(OSError):
+            submit_sidecar_sha = _hashlib.sha256(sidecar_path.read_bytes()).hexdigest()
+
+    from bathos.epistemic import _iter_catalog_runs, check_epistemic_blockers_for_run
+    from bathos.errors import EXCEPTION_TO_CODE, RESOLUTION_HINTS, BathosErrorCode, EpistemicError
+
+    try:
+        check_epistemic_blockers_for_run(
+            workspace_root=cfg_path.parent,
+            catalog_dir=cat_dir,
+            script_path=submit_script_path,
+            sidecar=parsed_sidecar,
+            sidecar_path=sidecar_path,
+            sidecar_sha256=submit_sidecar_sha,
+            no_sidecar=sidecar_path is None,
+            campaign_id=resolved_submit_cid,
+            deciding_check_for=submit_deciding_for,
+        )
+    except EpistemicError as exc:
+        ep_code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.EPISTEMIC_SCOPE_BLOCKED)
+        print(f"BLOCKED [{ep_code.value}]: {exc}", file=sys.stderr)
+        hint = RESOLUTION_HINTS.get(ep_code)
+        if hint:
+            print(f"  hint: {hint}", file=sys.stderr)
+        raise SystemExit(1) from None
+
+    if array:
+        from bathos.config import env_override
+        from bathos.stepback.triggers import evaluate_scale_up
+
+        all_cat_runs = _iter_catalog_runs(cat_dir, workspace_root=cfg_path.parent)
+        if resolved_submit_cid:
+            pilot_runs = [r for r in all_cat_runs if r.get("campaign_id") == resolved_submit_cid]
+        else:
+            target_stems: set[str] = set()
+            for sc_script, sc_file in pairs:
+                target_stems.add(sc_script.stem)
+                if sc_file.name.endswith(".bth.toml"):
+                    target_stems.add(sc_file.name[: -len(".bth.toml")])
+            if submit_script_path is not None:
+                target_stems.add(submit_script_path.stem)
+            pilot_runs = [
+                r for r in all_cat_runs if target_stems and r.get("stem") in target_stems
+            ]
+        scale_res = evaluate_scale_up(
+            {"runs": pilot_runs},
+            proposed_tasks=array,
+            pilot_run_count=3,
+        )
+        if scale_res.get("fired"):
+            env_sb = env_override("BTH_STEP_BACK_ENFORCE")
+            if env_sb is not None:
+                enforce_sb = env_sb
+            else:
+                enforce_sb = False
+                with contextlib.suppress(Exception):
+                    cfg_raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+                    enforce_sb = bool((cfg_raw.get("stepback") or {}).get("enforce", False))
+            msg = (
+                f"stepback scale_up triggered ({scale_res.get('reason')}): "
+                f"array={array!r} ({scale_res.get('task_count')} tasks, "
+                f"{scale_res.get('clean_pilot_runs', 0)}/{scale_res.get('pilot_run_count', 3)} clean pilots)"
+            )
+            if enforce_sb:
+                print(f"BLOCKED STEPBACK_SCALE_UP: {msg}", file=sys.stderr)
+                raise SystemExit(1)
+            print(f"WARNING: {msg}", file=sys.stderr)
 
     # 4. Resolve cluster config
     try:

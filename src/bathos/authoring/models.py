@@ -299,3 +299,84 @@ class AddendumPayload(_Payload):
     evidence_runs: list[str] = Field(
         default_factory=list, description="Run IDs supporting this addendum"
     )
+
+
+# ---------------------------------------------------------------------------
+# Escalation Packet payload (#3097)
+# ---------------------------------------------------------------------------
+
+
+class EscalationOptionPayload(_Payload):
+    """One decision option in ``[[options]]`` of a structured escalation packet."""
+
+    id: Annotated[str, Field(min_length=1, description="Stable option identifier (e.g. opt_pivot)")]
+    label: Annotated[str, Field(min_length=1, description="Short human-readable option label")]
+    description: Annotated[str, Field(min_length=1, description="Concrete action this option takes")]
+
+
+class EscalationPacketPayload(_Payload):
+    """Structured human/chair escalation packet (`# Schema: bathos-escalation-packet-v1.0`).
+
+    ``[blocked_scope]`` fields are flattened with ``blocked_scope_`` prefixes so the
+    JSON schema stays at depth <= 2.
+    """
+
+    schema_version: str = Field(
+        default="1.0", description="Escalation packet schema version ('1.0')"
+    )
+    id: Annotated[
+        str,
+        Field(min_length=1, description="Packet slug matching ^[a-z0-9][a-z0-9_-]{1,79}$"),
+    ]
+    campaign_id: str = Field(default="", description="Associated campaign ID (optional)")
+    run_ids: list[str] = Field(default_factory=list, description="Linked run IDs")
+    stepback_escalation_id: str = Field(
+        default="", description="Optional linked step-back EscalationRecord ID"
+    )
+    decision_question: Annotated[
+        str, Field(min_length=1, description="Concrete decision requiring human/chair ruling")
+    ]
+    what_was_tried: list[str] = Field(
+        default_factory=list, description="Concrete diagnostic/experimental steps already attempted"
+    )
+    evidence_paths: list[str] = Field(
+        default_factory=list, description="Paths/references to evidence supporting escalation"
+    )
+    options: list[EscalationOptionPayload] = Field(
+        default_factory=list, description="At least 2 concrete decision options"
+    )
+    cost_per_option: dict[str, str] = Field(
+        default_factory=dict,
+        description="Quantified cost estimate per option id (e.g. '4 GPU-hours')",
+    )
+    recommendation: Annotated[
+        str, Field(min_length=1, description="Recommended option id from options")
+    ]
+    recommendation_basis: Annotated[
+        str, Field(min_length=1, description="Evidence-backed justification for recommendation")
+    ]
+    blocked_scope_description: Annotated[
+        str, Field(min_length=1, description="Summary of what work is blocked pending resolution")
+    ]
+    blocked_scope_independent_work_note: str | None = Field(
+        default=None, description="Why unrelated work outside blocked_scope remains safe to proceed"
+    )
+    blocked_scope_campaigns: list[str] = Field(
+        default_factory=list, description="Blocked campaign IDs"
+    )
+    blocked_scope_stems: list[str] = Field(
+        default_factory=list, description="Blocked script/sidecar stems"
+    )
+    blocked_scope_claims: list[str] = Field(
+        default_factory=list, description="Blocked claim paths or IDs"
+    )
+    blocked_scope_hypotheses: list[str] = Field(
+        default_factory=list, description="Blocked hypothesis IDs or statements"
+    )
+    blocked_scope_run_ids: list[str] = Field(
+        default_factory=list, description="Blocked parent/lineage run IDs"
+    )
+    blocked_scope_paths: list[str] = Field(
+        default_factory=list, description="Blocked script/file paths or globs"
+    )
+    created_by: str = Field(default="", description="Author or agent identifier")

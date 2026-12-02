@@ -18,7 +18,7 @@ from uuid import uuid4
 import duckdb
 
 from bathos.index import connect_read
-from bathos.sidecar import compute_evalue
+from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS, NEUTRAL_OUTCOME_LABELS, compute_evalue
 from bathos.telemetry import event
 
 
@@ -1044,6 +1044,7 @@ def _add_run_to_campaign_impl(
             evalue = (
                 1.0
                 if run_outcome in ("invalid_measurement", "invariant_fail")
+                or run_outcome in EPISTEMIC_OUTCOME_LABELS
                 else compute_evalue(
                     resolved_sidecar,
                     run_outcome or "unknown",
@@ -1059,15 +1060,11 @@ def _add_run_to_campaign_impl(
         ).fetchone()
         seq_position = pos_row[0] if pos_row else 1
 
-        # Threshold lock logic (only locks for non-error/non-unknown outcomes)
-        is_neutral_outcome = run_outcome in (
-            "error",
-            "unknown",
-            "observed",
-            "invalid_measurement",
-            "invariant_fail",
-            None,
-            "",
+        # Threshold lock logic (only locks for non-error/non-unknown/non-epistemic outcomes)
+        is_neutral_outcome = (
+            run_outcome is None
+            or run_outcome == "error"
+            or run_outcome in NEUTRAL_OUTCOME_LABELS
         )
         if not is_neutral_outcome:
             if campaign_threshold is None and sidecar_stopping_threshold is not None:
@@ -1302,6 +1299,7 @@ def link_cool_runs_to_campaigns(
                     evalue = (
                         1.0
                         if run.outcome in ("invalid_measurement", "invariant_fail")
+                        or run.outcome in EPISTEMIC_OUTCOME_LABELS
                         else compute_evalue(
                             sidecar,
                             run.outcome or "unknown",
@@ -1311,14 +1309,10 @@ def link_cool_runs_to_campaigns(
                     sidecar_stopping_threshold = sidecar.popper_stopping_threshold
             except (SidecarError, ValueError):
                 evalue = None
-            is_neutral_outcome = run.outcome in (
-                "error",
-                "unknown",
-                "observed",
-                "invalid_measurement",
-                "invariant_fail",
-                None,
-                "",
+            is_neutral_outcome = (
+                run.outcome is None
+                or run.outcome == "error"
+                or run.outcome in NEUTRAL_OUTCOME_LABELS
             )
             if (
                 not is_neutral_outcome
@@ -1372,9 +1366,10 @@ def link_cool_runs_to_campaigns(
 
 def _campaign_threshold_met(db, campaign_id: str, stopping_threshold: float) -> bool:
     """Return True if all scripts in the campaign have E_n >= stopping_threshold."""
+    excluded = ", ".join(f"'{lbl}'" for lbl in sorted({"error", "unknown", *EPISTEMIC_OUTCOME_LABELS}))
     rows = db.execute(
-        """
-        SELECT EXP(SUM(LN(cr.evalue)) FILTER (WHERE r.outcome != 'error' AND r.outcome != 'unknown'))
+        f"""
+        SELECT EXP(SUM(LN(cr.evalue)) FILTER (WHERE r.outcome NOT IN ({excluded})))
         FROM campaign_runs cr
         INNER JOIN runs r ON cr.run_id = r.id
         WHERE cr.campaign_id = ?
@@ -1624,6 +1619,10 @@ def conclude_campaign(
     allow_mixed_estimand: str = "",
     ack_unresolved_arms: str = "",
     strict_direction: bool | None = None,
+    deciding_check: str = "",
+    deciding_check_cost: Any = None,
+    escalation_packet_id: str = "",
+    stop_basis: dict[str, Any] | None = None,
 ) -> None:
     """Mark campaign as concluded. Thin wrapper: fixes the runlog mode for this
     unit of work (AC-25), then delegates to `_conclude_campaign_impl` for the
@@ -1646,6 +1645,10 @@ def conclude_campaign(
             allow_mixed_estimand=allow_mixed_estimand,
             ack_unresolved_arms=ack_unresolved_arms,
             strict_direction=strict_direction,
+            deciding_check=deciding_check,
+            deciding_check_cost=deciding_check_cost,
+            escalation_packet_id=escalation_packet_id,
+            stop_basis=stop_basis,
         )
 
 
@@ -1664,6 +1667,10 @@ def _conclude_campaign_impl(
     allow_mixed_estimand: str = "",
     ack_unresolved_arms: str = "",
     strict_direction: bool | None = None,
+    deciding_check: str = "",
+    deciding_check_cost: Any = None,
+    escalation_packet_id: str = "",
+    stop_basis: dict[str, Any] | None = None,
 ) -> None:
     """Mark campaign as concluded.
 
@@ -1788,6 +1795,48 @@ def _conclude_campaign_impl(
     # Unconditional validity check of all campaign members (AC-P1-10)
     member_ids = union_campaign_member_ids(db, full_id, catalog_dir)
     precomputed_member_ids = member_ids
+
+    # #3097 Epistemic non-building gate & structural metadata validation
+    from bathos.epistemic import (
+        check_epistemic_blockers_for_campaign,
+        validate_epistemic_outcome_payload,
+    )
+
+    ep_ws_root = (
+        Path(workspace_root).expanduser().resolve()
+        if workspace_root is not None
+        else resolve_workspace(Path.cwd()).fs_root
+    )
+    ep_warnings = check_epistemic_blockers_for_campaign(
+        campaign_id=full_id,
+        campaign_mode=campaign_mode or "exploration",
+        outcome_label=outcome_label,
+        member_run_ids=member_ids,
+        claim_path_rel=claim_path_rel,
+        workspace_root=ep_ws_root,
+        catalog_dir=catalog_dir,
+        db=db,
+    )
+    for ep_w in ep_warnings:
+        print(f"WARNING: Epistemic gate ({full_id[:8]}): {ep_w}")
+
+    validated_epistemic: dict[str, Any] | None = None
+    if outcome_label in EPISTEMIC_OUTCOME_LABELS:
+        ep_payload: dict[str, Any] = {}
+        if outcome_label == "undecidable_with_this_data":
+            ep_payload = {
+                "deciding_check": deciding_check,
+                "deciding_check_cost": deciding_check_cost,
+            }
+        elif outcome_label == "escalated":
+            ep_payload = {"escalation_packet_id": escalation_packet_id}
+        elif outcome_label == "stopped_no_decision_change":
+            ep_payload = {"stop_basis": stop_basis}
+        validated_epistemic = validate_epistemic_outcome_payload(
+            outcome_label,
+            ep_payload,
+            workspace_root=ep_ws_root,
+        )
     if member_ids:
         from bathos.errors import (
             HIDDEN_STATE_TO_EXCEPTION,
@@ -1972,7 +2021,7 @@ def _conclude_campaign_impl(
                 )
 
     # AC-08: Union Gate short-circuits if claim_path IS NULL (opt-in adoption ladder)
-    if claim_path_rel and registered_sha:
+    if claim_path_rel and registered_sha and outcome_label not in EPISTEMIC_OUTCOME_LABELS:
         # Resolve workspace root if not provided
         if workspace_root is None:
             workspace_root = resolve_workspace(Path.cwd()).fs_root
@@ -2611,16 +2660,20 @@ def _conclude_campaign_impl(
                 write_campaign_cool(refreshed, catalog_dir)
 
     # AC-25: campaign.concluded
+    concluded_data: dict[str, Any] = {
+        "concluded_at": concluded_at,
+        "outcome_label": outcome_label,
+        "conclusion": conclusion,
+        "negative_check": negative_check,
+        "stepback_status": "bypassed" if stepback_bypassed else ("hold_downgraded" if stepback_downgraded else "nominal"),
+    }
+    if validated_epistemic is not None:
+        concluded_data["epistemic_outcome"] = validated_epistemic
+
     emit_or_legacy(
         kind="campaign.concluded",
         entity=[full_id],
-        data={
-            "concluded_at": concluded_at,
-            "outcome_label": outcome_label,
-            "conclusion": conclusion,
-            "negative_check": negative_check,
-            "stepback_status": "bypassed" if stepback_bypassed else ("hold_downgraded" if stepback_downgraded else "nominal"),
-        },
+        data=concluded_data,
         legacy_write=_concluded_legacy_write,
         cwd=workspace_root,
     )
@@ -2910,14 +2963,17 @@ def review_campaign(
         stopping_threshold = campaign_meta[1]
         script_rows = []
         if db is not None:
+            excluded = ", ".join(
+                f"'{lbl}'" for lbl in sorted({"error", "unknown", *EPISTEMIC_OUTCOME_LABELS})
+            )
             try:
                 script_rows = db.execute(
-                    """
+                    f"""
             SELECT
                 COALESCE(NULLIF(r.script_sha256, ''), r.sidecar_path, '_ungrouped') AS script_key,
-                COUNT(*) FILTER (WHERE r.outcome != 'error' AND r.outcome != 'unknown') AS n_effective,
-                COUNT(*) FILTER (WHERE r.outcome = 'error' OR r.outcome = 'unknown') AS n_excluded,
-                EXP(SUM(LN(cr.evalue)) FILTER (WHERE r.outcome != 'error' AND r.outcome != 'unknown')) AS evalue_product
+                COUNT(*) FILTER (WHERE r.outcome NOT IN ({excluded})) AS n_effective,
+                COUNT(*) FILTER (WHERE r.outcome IN ({excluded})) AS n_excluded,
+                EXP(SUM(LN(cr.evalue)) FILTER (WHERE r.outcome NOT IN ({excluded}))) AS evalue_product
             FROM campaign_runs cr
             INNER JOIN runs r ON cr.run_id = r.id
             WHERE cr.campaign_id = ? AND cr.evalue IS NOT NULL
@@ -3105,6 +3161,61 @@ def review_campaign(
     except Exception:
         direction_data = {}
 
+    epistemic_blockers: dict[str, Any] = {
+        "open_escalation_packets": [],
+        "unresolved_undecidable_runs": [],
+        "active_stopped_runs": [],
+    }
+    open_escalation_packets: list[dict[str, Any]] = []
+    if verdict_workspace_root is not None:
+        with suppress(Exception):
+            from bathos.epistemic import discover_active_epistemic_blockers, scope_matches_target
+
+            all_blk = discover_active_epistemic_blockers(
+                verdict_workspace_root, catalog_dir=catalog_dir, db=db
+            )
+            open_escalation_packets = [
+                {
+                    "id": p["id"],
+                    "decision_question": p.get("decision_question", ""),
+                    "recommendation": p.get("recommendation", ""),
+                    "blocked_scope": p["effective_blocked_scope"],
+                }
+                for p in all_blk["open_escalation_packets"]
+                if scope_matches_target(
+                    p["effective_blocked_scope"],
+                    campaign_id=campaign_id,
+                    run_ids=member_run_ids,
+                )
+            ]
+            epistemic_blockers = {
+                "open_escalation_packets": open_escalation_packets,
+                "unresolved_undecidable_runs": [
+                    {
+                        "run_id": u["run"]["id"],
+                        "epistemic_outcome": u["run"].get("metadata", {}).get("epistemic_outcome", {}),
+                    }
+                    for u in all_blk["unresolved_undecidable_runs"]
+                    if scope_matches_target(
+                        u["blocked_scope"],
+                        campaign_id=campaign_id,
+                        run_ids=member_run_ids,
+                    )
+                ],
+                "active_stopped_runs": [
+                    {
+                        "run_id": s["run"]["id"],
+                        "epistemic_outcome": s["run"].get("metadata", {}).get("epistemic_outcome", {}),
+                    }
+                    for s in all_blk["active_stopped_runs"]
+                    if scope_matches_target(
+                        s["blocked_scope"],
+                        campaign_id=campaign_id,
+                        run_ids=member_run_ids,
+                    )
+                ],
+            }
+
     return {
         "total_runs": total,
         "residual_rate": residual_rate,
@@ -3127,6 +3238,8 @@ def review_campaign(
         "assumption_waivers": me_audit.assumption_waivers,
         "unverified_assumptions": me_audit.unverified_assumptions,
         "direction": direction_data,
+        "epistemic_blockers": epistemic_blockers,
+        "open_escalation_packets": open_escalation_packets,
     }
 
 

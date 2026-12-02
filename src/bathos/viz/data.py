@@ -7,6 +7,7 @@ from typing import Any, TypedDict
 
 from bathos.campaigns import Campaign
 from bathos.schema import Run
+from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS
 
 
 class RunDisplay(TypedDict):
@@ -167,7 +168,10 @@ def project_run(
     )
 
 
-_NEUTRAL_OUTCOMES = frozenset({"error", "unknown", "observed", "invalid_measurement", "invariant_fail"})
+_NEUTRAL_OUTCOMES = (
+    frozenset({"error", "unknown", "observed", "invalid_measurement", "invariant_fail"})
+    | EPISTEMIC_OUTCOME_LABELS
+)
 _EN_LOG_MIN = 1e-300
 _EN_LOG_MAX = 1e300
 

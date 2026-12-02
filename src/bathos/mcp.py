@@ -29,7 +29,12 @@ from bathos.anchor import find_anchors, get_anchor, register_anchor
 
 # Import core modules
 from bathos.archive import archive as archive_runs
-from bathos.authoring.models import AddendumPayload, ClaimPayload, VerdictPayload
+from bathos.authoring.models import (
+    AddendumPayload,
+    ClaimPayload,
+    EscalationPacketPayload,
+    VerdictPayload,
+)
 from bathos.blast_radius import _UNBOUNDED_SCAN_LIMIT
 from bathos.campaigns import (
     CAMPAIGN_MODES,
@@ -4499,6 +4504,7 @@ def run_tool(
     push_bundle: bool = False,
     remote_bth: str = "",
     coverage_validation: bool = False,
+    deciding_check_for: str = "",
 ) -> dict:
     """Run a script and record provenance.
 
@@ -4678,6 +4684,7 @@ def run_tool(
             from_observation=from_observation or None,
             allow_unbound_outputs=allow_unbound_outputs,
             coverage_validation=coverage_validation,
+            deciding_check_for=deciding_check_for or None,
         )
         outcome_pair = run_outcome_var.get(None)
     except RemoteOutputsUndeclaredError as exc:
@@ -4718,6 +4725,34 @@ def run_tool(
             response["outcome"] = outcome_val
         if outcome_reason:
             response["outcome_error_reason"] = outcome_reason
+
+    # #3097 Propagate pre-execution or post-execution epistemic blocks/errors cleanly
+    if exit_code != 0:
+        ep_codes = {
+            BathosErrorCode.EPISTEMIC_OUTCOME_INVALID.value,
+            BathosErrorCode.ESCALATION_PACKET_NOT_FOUND.value,
+            BathosErrorCode.ESCALATION_PACKET_INVALID.value,
+            BathosErrorCode.ESCALATION_PACKET_CONFLICT.value,
+            BathosErrorCode.EPISTEMIC_UNDECIDABLE_BLOCKED.value,
+            BathosErrorCode.EPISTEMIC_SCOPE_BLOCKED.value,
+        }
+        ep_adv = next((a for a in advisories if a.get("code") in ep_codes), None)
+        if ep_adv is not None:
+            response["ok"] = False
+            response["error_code"] = ep_adv["code"]
+            response["error"] = ep_adv.get("message", "Epistemic gate refused run")
+            response["resolution_hint"] = ep_adv.get("resolution_hint", "")
+        elif outcome_pair is not None and outcome_pair[1]:
+            with contextlib.suppress(Exception):
+                parsed_reason = json.loads(outcome_pair[1])
+                if isinstance(parsed_reason, dict) and parsed_reason.get("error_code") in ep_codes:
+                    ec = parsed_reason["error_code"]
+                    response["ok"] = False
+                    response["error_code"] = ec
+                    response["error"] = parsed_reason.get("error", outcome_pair[1])
+                    with contextlib.suppress(ValueError):
+                        response["resolution_hint"] = RESOLUTION_HINTS.get(BathosErrorCode(ec), "")
+
     if interpreter_warning:
         response["warning"] = interpreter_warning
     if run_id and os.environ.get("SLURM_JOB_ID", "").strip():
@@ -4754,6 +4789,7 @@ def run_cli_tool(
     bth_push_bundle: bool = False,
     bth_remote_bth: str = "",
     coverage_validation: bool = False,
+    deciding_check_for: str = "",
 ) -> dict:
     """CLI-facing wrapper over run_tool: propagates the run script's own exit
     code as the `bth run` process's exit code (matching the shipped Typer
@@ -4796,6 +4832,7 @@ def run_cli_tool(
         push_bundle=bth_push_bundle,
         remote_bth=bth_remote_bth,
         coverage_validation=coverage_validation,
+        deciding_check_for=deciding_check_for,
     )
     print(json.dumps(result, indent=2, default=str))
     raise SystemExit(1 if result.get("error") else result.get("exit_code", 0))
@@ -5116,6 +5153,31 @@ campaign_approval_status_tool.__annotations__["json_output"] = Annotated[
 ]
 
 
+def _parse_optional_json_dict(raw: Any, field_name: str) -> dict[str, Any] | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        try:
+            parsed = json.loads(s)
+        except json.JSONDecodeError as exc:
+            from bathos.errors import EpistemicOutcomeInvalidError
+
+            raise EpistemicOutcomeInvalidError(f"Invalid JSON for {field_name}: {exc}") from exc
+        if not isinstance(parsed, dict):
+            from bathos.errors import EpistemicOutcomeInvalidError
+
+            raise EpistemicOutcomeInvalidError(f"{field_name} JSON must decode to an object")
+        return parsed
+    from bathos.errors import EpistemicOutcomeInvalidError
+
+    raise EpistemicOutcomeInvalidError(f"{field_name} must be a dict or JSON object string")
+
+
 @cisternal.tool(
     registry="bathos-cli", name="campaign_conclude", cli_group="campaign", cli_name="conclude"
 )
@@ -5131,6 +5193,10 @@ def campaign_conclude_tool(
     allow_mixed_estimand: str = "",
     ack_unresolved_arms: str = "",
     strict_direction: bool = False,
+    deciding_check: str = "",
+    deciding_check_cost: str | dict[str, Any] | None = None,
+    escalation_packet_id: str = "",
+    stop_basis: str | dict[str, Any] | None = None,
 ) -> dict:
     """Conclude a campaign with an outcome label.
 
@@ -5168,6 +5234,10 @@ def campaign_conclude_tool(
         if db is None:
             return {"error": f"Catalog database not found at {cat_dir / 'bathos.db'}"}
         try:
+            parsed_cost: Any = deciding_check_cost
+            if isinstance(deciding_check_cost, str) and deciding_check_cost.strip().startswith("{"):
+                parsed_cost = _parse_optional_json_dict(deciding_check_cost, "deciding_check_cost")
+            parsed_stop_basis = _parse_optional_json_dict(stop_basis, "stop_basis")
             conclude_campaign(
                 db,
                 campaign_id,
@@ -5183,6 +5253,10 @@ def campaign_conclude_tool(
                 allow_mixed_estimand=allow_mixed_estimand,
                 ack_unresolved_arms=ack_unresolved_arms,
                 strict_direction=True if strict_direction else None,
+                deciding_check=deciding_check,
+                deciding_check_cost=parsed_cost,
+                escalation_packet_id=escalation_packet_id,
+                stop_basis=parsed_stop_basis,
             )
             return {
                 "status": "concluded",
@@ -6521,6 +6595,7 @@ async def mcp_run_tool(
     push_bundle: bool = False,
     remote_bth: str = "",
     coverage_validation: bool = False,
+    deciding_check_for: str = "",
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Run a script and record provenance.
@@ -6545,6 +6620,7 @@ async def mcp_run_tool(
         push_bundle=push_bundle,
         remote_bth=remote_bth,
         coverage_validation=coverage_validation,
+        deciding_check_for=deciding_check_for,
     )
 
 
@@ -6661,6 +6737,10 @@ async def mcp_campaign_conclude_tool(
     allow_mixed_estimand: str = "",
     ack_unresolved_arms: str = "",
     strict_direction: bool = False,
+    deciding_check: str = "",
+    deciding_check_cost: str | dict[str, Any] | None = None,
+    escalation_packet_id: str = "",
+    stop_basis: str | dict[str, Any] | None = None,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Conclude a campaign with an outcome label.
@@ -6678,6 +6758,10 @@ async def mcp_campaign_conclude_tool(
         allow_mixed_estimand=allow_mixed_estimand,
         ack_unresolved_arms=ack_unresolved_arms,
         strict_direction=strict_direction,
+        deciding_check=deciding_check,
+        deciding_check_cost=deciding_check_cost,
+        escalation_packet_id=escalation_packet_id,
+        stop_basis=stop_basis,
     )
 
 
@@ -7154,13 +7238,15 @@ def claim_validate_tool(
     except ValueError as e:
         return {"ok": False, "error": str(e) or type(e).__name__, "error_code": "parse_error"}
 
-    # Optionally query catalog for regime coverage (Phase 2)
+    # Optionally query catalog for regime coverage (Phase 2) and log-mode epistemic checks (#3097)
     db = None
+    cat_dir: Path | None = None
     if catalog_dir:
         try:
+            from bathos.index import catalog_readable
+
             cat_dir = Path(catalog_dir).expanduser().resolve()
-            db_path = cat_dir / "bathos.db"
-            if db_path.exists():
+            if catalog_readable(cat_dir):
                 db = connect_read(cat_dir, read_only=True)
         except Exception:
             pass
@@ -7168,7 +7254,7 @@ def claim_validate_tool(
     from bathos.workspace import resolve_workspace
 
     ws_root = resolve_workspace().fs_root
-    result = validate_claim(claim, db=db, workspace_root=ws_root)
+    result = validate_claim(claim, db=db, workspace_root=ws_root, catalog_dir=cat_dir)
 
     if db:
         db.close()
@@ -7562,6 +7648,7 @@ async def doc_schema(kind: str = "claim") -> dict:
         "claim": ClaimPayload,
         "verdict": VerdictPayload,
         "addendum": AddendumPayload,
+        "escalation": EscalationPacketPayload,
     }
     model = schemas.get(kind)
     if model is None:
@@ -7585,6 +7672,10 @@ async def doc_schema(kind: str = "claim") -> dict:
         from bathos.authoring.scaffolds import scaffold_addendum_payload
 
         example = scaffold_addendum_payload().model_dump(exclude_none=True)
+    elif kind == "escalation":
+        from bathos.authoring.scaffolds import scaffold_escalation_packet_payload
+
+        example = scaffold_escalation_packet_payload().model_dump(exclude_none=True)
 
     return {
         "ok": True,
@@ -11298,6 +11389,472 @@ async def mcp_doc_inspect_tool(
     )
 
 
+# ── Epistemic Outcomes & Escalation Packet Tools (#3097) ─────────────────────
+
+
+def _epistemic_error_dict(exc: Exception) -> dict[str, Any]:
+    from bathos.errors import EXCEPTION_TO_CODE
+
+    code = getattr(exc, "code", None)
+    if not isinstance(code, BathosErrorCode):
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.EPISTEMIC_OUTCOME_INVALID)
+    out: dict[str, Any] = {
+        "ok": False,
+        "error": str(exc),
+        "error_code": code.value,
+        "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+    }
+    errs = getattr(exc, "errors", None)
+    if errs:
+        out["errors"] = list(errs)
+    pid = getattr(exc, "packet_id", None)
+    if pid:
+        out["packet_id"] = pid
+    rid = getattr(exc, "run_id", None)
+    if rid:
+        out["run_id"] = rid
+    return out
+
+
+def _parse_json_list_or_value(raw: Any, field_name: str) -> list[Any]:
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return []
+        try:
+            parsed = json.loads(s)
+        except json.JSONDecodeError as exc:
+            from bathos.errors import EscalationPacketInvalidError
+
+            raise EscalationPacketInvalidError(f"Invalid JSON for {field_name}: {exc}") from exc
+        if not isinstance(parsed, list):
+            from bathos.errors import EscalationPacketInvalidError
+
+            raise EscalationPacketInvalidError(f"{field_name} JSON must decode to a list")
+        return parsed
+    from bathos.errors import EscalationPacketInvalidError
+
+    raise EscalationPacketInvalidError(f"{field_name} must be a list or JSON array string")
+
+
+@cisternal.tool(
+    registry="bathos-cli", name="escalation_create", cli_group="escalate", cli_name="create"
+)
+def escalation_create_tool(
+    packet_id: str = "",
+    decision_question: str = "",
+    what_was_tried: list[str] | None = None,
+    evidence_paths: list[str] | None = None,
+    options: str | list[dict[str, Any]] | None = None,
+    cost_per_option: str | dict[str, Any] | None = None,
+    recommendation: str = "",
+    recommendation_basis: str = "",
+    blocked_scope_description: str = "",
+    blocked_scope_independent_work_note: str = "",
+    blocked_scope_campaigns: list[str] | None = None,
+    blocked_scope_stems: list[str] | None = None,
+    blocked_scope_claims: list[str] | None = None,
+    blocked_scope_hypotheses: list[str] | None = None,
+    blocked_scope_run_ids: list[str] | None = None,
+    blocked_scope_paths: list[str] | None = None,
+    campaign_id: str = "",
+    run_ids: list[str] | None = None,
+    stepback_escalation_id: str = "",
+    created_by: str = "",
+    packet: str | dict[str, Any] | None = None,
+    workspace_root: str = "",
+    force: bool = False,
+) -> dict:
+    """Create and validate a structured `.bth/escalations/<id>.toml` escalation packet."""
+    from bathos.epistemic import create_escalation_packet, create_escalation_packet_from_payload
+    from bathos.errors import EpistemicError
+
+    try:
+        if packet is not None and packet != "":
+            pkt_dict = (
+                packet
+                if isinstance(packet, (dict, EscalationPacketPayload))
+                else _parse_optional_json_dict(packet, "packet")
+            )
+            created = create_escalation_packet_from_payload(
+                pkt_dict,
+                workspace_root=workspace_root or None,
+                force=force,
+            )
+        else:
+            parsed_options = _parse_json_list_or_value(options, "options")
+            parsed_costs = _parse_optional_json_dict(cost_per_option, "cost_per_option") or {}
+            created = create_escalation_packet(
+                packet_id=packet_id,
+                decision_question=decision_question,
+                what_was_tried=list(what_was_tried or []),
+                evidence_paths=list(evidence_paths or []),
+                options=parsed_options,
+                cost_per_option=parsed_costs,
+                recommendation=recommendation,
+                recommendation_basis=recommendation_basis,
+                blocked_scope={
+                    "description": blocked_scope_description,
+                    "independent_work_note": blocked_scope_independent_work_note,
+                    "campaigns": list(blocked_scope_campaigns or []),
+                    "stems": list(blocked_scope_stems or []),
+                    "claims": list(blocked_scope_claims or []),
+                    "hypotheses": list(blocked_scope_hypotheses or []),
+                    "run_ids": list(blocked_scope_run_ids or []),
+                    "paths": list(blocked_scope_paths or []),
+                },
+                campaign_id=campaign_id,
+                run_ids=list(run_ids or []),
+                stepback_escalation_id=stepback_escalation_id,
+                created_by=created_by,
+                workspace_root=workspace_root or None,
+                force=force,
+            )
+        return {"ok": True, "packet": created, "id": created["id"], "path": created.get("_path", "")}
+    except EpistemicError as exc:
+        return _epistemic_error_dict(exc)
+
+
+@cisternal.tool(registry="bathos", name="escalation_create")
+@traced_tool
+@require_write_token
+async def mcp_escalation_create_tool(
+    packet_id: str = "",
+    decision_question: str = "",
+    what_was_tried: list[str] | None = None,
+    evidence_paths: list[str] | None = None,
+    options: str | list[dict[str, Any]] | None = None,
+    cost_per_option: str | dict[str, Any] | None = None,
+    recommendation: str = "",
+    recommendation_basis: str = "",
+    blocked_scope_description: str = "",
+    blocked_scope_independent_work_note: str = "",
+    blocked_scope_campaigns: list[str] | None = None,
+    blocked_scope_stems: list[str] | None = None,
+    blocked_scope_claims: list[str] | None = None,
+    blocked_scope_hypotheses: list[str] | None = None,
+    blocked_scope_run_ids: list[str] | None = None,
+    blocked_scope_paths: list[str] | None = None,
+    campaign_id: str = "",
+    run_ids: list[str] | None = None,
+    stepback_escalation_id: str = "",
+    created_by: str = "",
+    packet: str | dict[str, Any] | None = None,
+    workspace_root: str = "",
+    force: bool = False,
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
+) -> dict:
+    """Create and validate a structured `.bth/escalations/<id>.toml` escalation packet."""
+    return escalation_create_tool(
+        packet_id=packet_id,
+        decision_question=decision_question,
+        what_was_tried=what_was_tried,
+        evidence_paths=evidence_paths,
+        options=options,
+        cost_per_option=cost_per_option,
+        recommendation=recommendation,
+        recommendation_basis=recommendation_basis,
+        blocked_scope_description=blocked_scope_description,
+        blocked_scope_independent_work_note=blocked_scope_independent_work_note,
+        blocked_scope_campaigns=blocked_scope_campaigns,
+        blocked_scope_stems=blocked_scope_stems,
+        blocked_scope_claims=blocked_scope_claims,
+        blocked_scope_hypotheses=blocked_scope_hypotheses,
+        blocked_scope_run_ids=blocked_scope_run_ids,
+        blocked_scope_paths=blocked_scope_paths,
+        campaign_id=campaign_id,
+        run_ids=run_ids,
+        stepback_escalation_id=stepback_escalation_id,
+        created_by=created_by,
+        packet=packet,
+        workspace_root=workspace_root,
+        force=force,
+    )
+
+
+@cisternal.tool(
+    registry="bathos-cli", name="escalation_show", cli_group="escalate", cli_name="show"
+)
+def escalation_show_tool(
+    packet_id: str = "",
+    workspace_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
+    """Show a structured escalation packet and its effective blocked_scope."""
+    from bathos.epistemic import effective_blocked_scope, load_escalation_packet
+    from bathos.errors import EpistemicError
+
+    if not packet_id.strip():
+        return {
+            "ok": False,
+            "error": "packet_id is required",
+            "error_code": BathosErrorCode.INVALID_PARAM.value,
+            "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+        }
+    cat_dir = _get_catalog_dir(catalog_dir or None)
+    try:
+        pkt = load_escalation_packet(packet_id, workspace_root=workspace_root or None, validate=True)
+        eff = effective_blocked_scope(
+            pkt, catalog_dir=cat_dir, workspace_root=Path(workspace_root) if workspace_root else None
+        )
+        return {"ok": True, "packet": pkt, "effective_blocked_scope": eff}
+    except EpistemicError as exc:
+        return _epistemic_error_dict(exc)
+
+
+@cisternal.tool(registry="bathos", name="escalation_show")
+@traced_tool
+async def mcp_escalation_show_tool(
+    packet_id: str = "",
+    workspace_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
+    """Show a structured escalation packet and its effective blocked_scope."""
+    return escalation_show_tool(
+        packet_id=packet_id,
+        workspace_root=workspace_root,
+        catalog_dir=catalog_dir,
+    )
+
+
+@cisternal.tool(
+    registry="bathos-cli", name="escalation_list", cli_group="escalate", cli_name="list"
+)
+def escalation_list_tool(
+    status: str = "",
+    workspace_root: str = "",
+) -> dict:
+    """List escalation packets under .bth/escalations/."""
+    from bathos.epistemic import list_escalation_packets
+
+    packets = list_escalation_packets(workspace_root=workspace_root or None, status=status or None)
+    return {"ok": True, "count": len(packets), "packets": packets}
+
+
+@cisternal.tool(registry="bathos", name="escalation_list")
+@traced_tool
+async def mcp_escalation_list_tool(
+    status: str = "",
+    workspace_root: str = "",
+) -> dict:
+    """List escalation packets under .bth/escalations/."""
+    return escalation_list_tool(status=status, workspace_root=workspace_root)
+
+
+@cisternal.tool(
+    registry="bathos-cli", name="escalation_validate", cli_group="escalate", cli_name="validate"
+)
+def escalation_validate_tool(
+    path_or_id: str = "",
+    workspace_root: str = "",
+) -> dict:
+    """Validate an escalation packet file or packet ID."""
+    from bathos.epistemic import validate_escalation_packet_file
+    from bathos.errors import EpistemicError
+
+    if not path_or_id.strip():
+        return {
+            "ok": False,
+            "error": "path_or_id is required",
+            "error_code": BathosErrorCode.INVALID_PARAM.value,
+            "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+        }
+    try:
+        return validate_escalation_packet_file(path_or_id, workspace_root=workspace_root or None)
+    except EpistemicError as exc:
+        return _epistemic_error_dict(exc)
+
+
+@cisternal.tool(registry="bathos", name="escalation_validate")
+@traced_tool
+async def mcp_escalation_validate_tool(
+    path_or_id: str = "",
+    workspace_root: str = "",
+) -> dict:
+    """Validate an escalation packet file or packet ID."""
+    return escalation_validate_tool(path_or_id=path_or_id, workspace_root=workspace_root)
+
+
+@cisternal.tool(registry="bathos", name="escalation_resolve")
+@traced_tool
+async def mcp_escalation_resolve_tool(
+    packet_id: str = "",
+    chosen_option: str = "",
+    resolution_note: str = "",
+    workspace_root: str = "",
+    resolved_by: str = "",
+    resolved_kind: str = "chair",
+    chair_token: str | None = None,
+) -> dict:
+    """Resolve an open escalation packet.
+
+    INVIOLABLE HUMAN CHAIR INVARIANCE:
+    In FastMCP, callers are autonomous agents. Any attempt to resolve an
+    escalation packet over MCP is strictly and unconditionally refused.
+    """
+    from bathos.epistemic import resolve_escalation_packet
+
+    return resolve_escalation_packet(
+        packet_id=packet_id,
+        chosen_option=chosen_option,
+        resolution_note=resolution_note,
+        workspace_root=workspace_root or None,
+        resolved_by=resolved_by,
+        resolved_kind=resolved_kind,
+        chair_token=chair_token,
+        strict_agent_refusal=True,
+    )
+
+
+@cisternal.tool(
+    registry="bathos-cli", name="outcome_record", cli_group="outcome", cli_name="record"
+)
+def outcome_record_tool(
+    run_id: str = "",
+    outcome_label: str = "",
+    deciding_check: str = "",
+    deciding_check_cost: str | dict[str, Any] | None = None,
+    rivals: list[str] | None = None,
+    blocked_scope: str | dict[str, Any] | None = None,
+    escalation_packet_id: str = "",
+    stop_basis: str | dict[str, Any] | None = None,
+    catalog_dir: str = "",
+    workspace_root: str = "",
+) -> dict:
+    """Record a validated epistemic disposition on an existing clean completed run."""
+    from bathos.epistemic import record_run_epistemic_outcome
+    from bathos.errors import EpistemicError
+
+    if not run_id.strip() or not outcome_label.strip():
+        return {
+            "ok": False,
+            "error": "run_id and outcome_label are required",
+            "error_code": BathosErrorCode.INVALID_PARAM.value,
+            "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+        }
+    cat_dir = _get_catalog_dir(catalog_dir or None)
+    try:
+        parsed_cost: Any = deciding_check_cost
+        if isinstance(deciding_check_cost, str) and deciding_check_cost.strip().startswith("{"):
+            parsed_cost = _parse_optional_json_dict(deciding_check_cost, "deciding_check_cost")
+        parsed_scope = _parse_optional_json_dict(blocked_scope, "blocked_scope")
+        parsed_stop = _parse_optional_json_dict(stop_basis, "stop_basis")
+        return record_run_epistemic_outcome(
+            run_id,
+            outcome_label=outcome_label,
+            deciding_check=deciding_check,
+            deciding_check_cost=parsed_cost,
+            rivals=list(rivals or []) if rivals is not None else None,
+            blocked_scope=parsed_scope,
+            escalation_packet_id=escalation_packet_id,
+            stop_basis=parsed_stop,
+            catalog_dir=cat_dir,
+            workspace_root=workspace_root or None,
+        )
+    except EpistemicError as exc:
+        return _epistemic_error_dict(exc)
+
+
+@cisternal.tool(registry="bathos", name="outcome_record")
+@traced_tool
+@require_write_token
+async def mcp_outcome_record_tool(
+    run_id: str = "",
+    outcome_label: str = "",
+    deciding_check: str = "",
+    deciding_check_cost: str | dict[str, Any] | None = None,
+    rivals: list[str] | None = None,
+    blocked_scope: str | dict[str, Any] | None = None,
+    escalation_packet_id: str = "",
+    stop_basis: str | dict[str, Any] | None = None,
+    catalog_dir: str = "",
+    workspace_root: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
+) -> dict:
+    """Record a validated epistemic disposition on an existing clean completed run."""
+    return outcome_record_tool(
+        run_id=run_id,
+        outcome_label=outcome_label,
+        deciding_check=deciding_check,
+        deciding_check_cost=deciding_check_cost,
+        rivals=rivals,
+        blocked_scope=blocked_scope,
+        escalation_packet_id=escalation_packet_id,
+        stop_basis=stop_basis,
+        catalog_dir=catalog_dir,
+        workspace_root=workspace_root,
+    )
+
+
+@cisternal.tool(
+    registry="bathos-cli", name="outcome_blockers", cli_group="outcome", cli_name="blockers"
+)
+def outcome_blockers_tool(
+    workspace_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
+    """List active epistemic blockers (open escalation packets, unresolved undecidable runs, stopped lines)."""
+    from bathos.epistemic import discover_active_epistemic_blockers
+
+    cat_dir = _get_catalog_dir(catalog_dir or None)
+    blk = discover_active_epistemic_blockers(
+        workspace_root=workspace_root or None,
+        catalog_dir=cat_dir,
+    )
+    return {
+        "ok": True,
+        "open_escalation_packets": [
+            {
+                "id": p["id"],
+                "decision_question": p.get("decision_question", ""),
+                "effective_blocked_scope": p["effective_blocked_scope"],
+            }
+            for p in blk["open_escalation_packets"]
+        ],
+        "unlinked_escalated_runs": [
+            {
+                "run_id": e["run"]["id"],
+                "packet_id": e.get("packet_id", ""),
+                "effective_blocked_scope": e["effective_blocked_scope"],
+            }
+            for e in blk["unlinked_escalated_runs"]
+        ],
+        "unresolved_undecidable_runs": [
+            {
+                "run_id": u["run"]["id"],
+                "epistemic_outcome": (u["run"].get("metadata") or {}).get("epistemic_outcome", {}),
+                "blocked_scope": u["blocked_scope"],
+            }
+            for u in blk["unresolved_undecidable_runs"]
+        ],
+        "active_stopped_runs": [
+            {
+                "run_id": s["run"]["id"],
+                "epistemic_outcome": (s["run"].get("metadata") or {}).get("epistemic_outcome", {}),
+                "blocked_scope": s["blocked_scope"],
+            }
+            for s in blk["active_stopped_runs"]
+        ],
+    }
+
+
+@cisternal.tool(registry="bathos", name="outcome_blockers")
+@traced_tool
+async def mcp_outcome_blockers_tool(
+    workspace_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
+    """List active epistemic blockers (open escalation packets, unresolved undecidable runs, stopped lines)."""
+    return outcome_blockers_tool(
+        workspace_root=workspace_root,
+        catalog_dir=catalog_dir,
+    )
+
+
 _WIRED = wire(
     app,
     registry="bathos",
@@ -11439,6 +11996,14 @@ _WIRED = wire(
         "direction_unrun_arms",
         "direction_rollup",
         "direction_bind",
+        # epistemic outcomes & escalation packets (#3097)
+        "escalation_create",
+        "escalation_show",
+        "escalation_list",
+        "escalation_validate",
+        "escalation_resolve",
+        "outcome_record",
+        "outcome_blockers",
     ],
 )
 

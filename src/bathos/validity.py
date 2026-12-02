@@ -29,6 +29,7 @@ import duckdb
 
 from bathos.config import default_catalog_dir
 from bathos.runlog.project_id import list_registered_roots
+from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS
 from bathos.version_resolver import (
     DefectEntry,
     _get_uv_lock_packages,
@@ -44,8 +45,11 @@ from bathos.version_resolver import (
 
 logger = logging.getLogger(__name__)
 
-NEUTRAL_OUTCOME_LABELS = frozenset(
-    {"", "unknown", "observed", "invalid_measurement", "error", "collected", "recorded", "reaped", "unassigned"}
+NEUTRAL_OUTCOME_LABELS = (
+    frozenset(
+        {"", "unknown", "observed", "invalid_measurement", "error", "collected", "recorded", "reaped", "unassigned"}
+    )
+    | EPISTEMIC_OUTCOME_LABELS
 )
 
 VALIDITY_CACHE_META_DDL = """

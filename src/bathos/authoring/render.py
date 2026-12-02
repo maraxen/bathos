@@ -18,7 +18,11 @@ from __future__ import annotations
 
 import tomlkit
 
-from bathos.authoring.models import ClaimPayload, ConfoundPayload
+from bathos.authoring.models import (
+    ClaimPayload,
+    ConfoundPayload,
+    EscalationPacketPayload,
+)
 
 # The scaffold's guidance prose. Kept as named constants rather than inline strings so
 # the "scaffold still explains itself" test can assert on them by name, and so editing
@@ -163,5 +167,62 @@ def render_claim(
                 lines.append(_kv("positive_control", clause.positive_control))
             elif guidance:
                 lines.extend(_comment(POSITIVE_CONTROL_GUIDANCE))
+
+    return "\n".join(lines) + "\n"
+
+
+def render_escalation_packet(
+    payload: EscalationPacketPayload,
+    *,
+    status: str = "open",
+    created_at: str = "",
+) -> str:
+    """Render *payload* as a canonical `# Schema: bathos-escalation-packet-v1.0` TOML document."""
+    lines: list[str] = [
+        "# Schema: bathos-escalation-packet-v1.0",
+        _kv("schema_version", payload.schema_version),
+        _kv("id", payload.id),
+        _kv("status", status),
+        _kv("created_at", created_at),
+        _kv("created_by", payload.created_by),
+        _kv("campaign_id", payload.campaign_id),
+        _kv("run_ids", list(payload.run_ids)),
+        _kv("stepback_escalation_id", payload.stepback_escalation_id),
+        _kv("decision_question", payload.decision_question),
+        _kv("what_was_tried", list(payload.what_was_tried)),
+        _kv("evidence_paths", list(payload.evidence_paths)),
+        _kv("recommendation", payload.recommendation),
+        _kv("recommendation_basis", payload.recommendation_basis),
+    ]
+    for opt in payload.options:
+        lines.append("")
+        lines.append("[[options]]")
+        lines.append(_kv("id", opt.id))
+        lines.append(_kv("label", opt.label))
+        lines.append(_kv("description", opt.description))
+
+    lines.append("")
+    lines.append("[cost_per_option]")
+    for opt_id, cost_val in payload.cost_per_option.items():
+        lines.append(_kv(opt_id, cost_val))
+
+    lines.append("")
+    lines.append("[blocked_scope]")
+    lines.append(_kv("description", payload.blocked_scope_description))
+    if payload.blocked_scope_independent_work_note:
+        lines.append(
+            _kv("independent_work_note", payload.blocked_scope_independent_work_note)
+        )
+    for key, attr in (
+        ("campaigns", "blocked_scope_campaigns"),
+        ("stems", "blocked_scope_stems"),
+        ("claims", "blocked_scope_claims"),
+        ("hypotheses", "blocked_scope_hypotheses"),
+        ("run_ids", "blocked_scope_run_ids"),
+        ("paths", "blocked_scope_paths"),
+    ):
+        vals = list(getattr(payload, attr, []) or [])
+        if vals:
+            lines.append(_kv(key, vals))
 
     return "\n".join(lines) + "\n"

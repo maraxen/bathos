@@ -30,6 +30,7 @@ events directly.
 
 from __future__ import annotations
 
+import contextlib
 import json
 from typing import Any
 
@@ -593,26 +594,56 @@ def fold_run(events: list[dict]) -> dict[str, Any]:
         row["postmortem_asset_links"] = pdata.get("asset_links")
         postmortem_verdict_override = pdata.get("verdict_override")
 
-    # The stored (non-sticky) outcome: the latest postmortem override if not
-    # "none", else the winning claim's raw outcome.
+    # The stored (non-sticky) outcome: latest of (run.epistemic_recorded,
+    # run.postmortem_applied with verdict_override != "none") by (ts, eid),
+    # falling back to the winning claim's raw outcome.
     raw_outcome = bundle.get("outcome", "")
-    if postmortem_verdict_override and postmortem_verdict_override != "none":
+    ep_events = [ev for ev in events if ev.get("kind") == "run.epistemic_recorded"]
+    latest_ep = max(ep_events, key=lambda ev: (ev.get("ts", ""), ev.get("eid", ""))) if ep_events else None
+
+    pm_tie = (
+        (latest_pm.get("ts", ""), latest_pm.get("eid", ""))
+        if pm_events and postmortem_verdict_override and postmortem_verdict_override != "none"
+        else None
+    )
+    ep_tie = (latest_ep.get("ts", ""), latest_ep.get("eid", "")) if latest_ep is not None else None
+
+    if ep_tie is not None and (pm_tie is None or ep_tie >= pm_tie):
+        ep_outcome = (latest_ep.get("data") or {}).get("outcome") if latest_ep is not None else None
+        row["outcome"] = ep_outcome or raw_outcome
+    elif postmortem_verdict_override and postmortem_verdict_override != "none":
         row["outcome"] = postmortem_verdict_override
     else:
         row["outcome"] = raw_outcome
 
-    # metadata.reaped: the latest not-cancelled LEDGER-SHAPED abandoned claim
-    # (`_ledger_shaped_reaped_claim`, distinct from `reaped_claim`/
-    # `abandoned_active` above, which decide the STATUS bundle and also
-    # count a full-row import whose own `status` column is "abandoned"),
-    # independent of the winning status (AC-26: a reaped run that later
-    # finishes keeps metadata.reaped; a reap then revert has none). Only the
-    # known ledger-record fields are kept -- never the claim event's whole
-    # `data` -- so neither the importer's bookkeeping keys (source_class,
-    # source_locator, source_sha256, canon, snapshot) nor the `status`
-    # marker a ledger_json-sourced `run.imported` carries leak into the
-    # stored value.
+    # metadata.reaped + epistemic metadata (epistemic_outcome, deciding_check_for):
+    # parse JSON-string metadata carried on run.finished / run.imported so epistemic
+    # payloads survive folding while leaving normal runs with metadata == {}.
     metadata: dict[str, Any] = {}
+    candidate_meta_sources: list[Any] = []
+    if winning is not None:
+        candidate_meta_sources.append((winning.ev.get("data") or {}).get("metadata"))
+    for ev in reversed(live_general):
+        candidate_meta_sources.append((ev.get("data") or {}).get("metadata"))
+    for raw_m in candidate_meta_sources:
+        parsed_m: dict[str, Any] | None = None
+        if isinstance(raw_m, dict):
+            parsed_m = raw_m
+        elif isinstance(raw_m, str) and raw_m.strip():
+            with contextlib.suppress(Exception):
+                loaded_m = json.loads(raw_m)
+                if isinstance(loaded_m, dict):
+                    parsed_m = loaded_m
+        if parsed_m:
+            for ep_key in ("epistemic_outcome", "deciding_check_for"):
+                if ep_key in parsed_m and ep_key not in metadata:
+                    metadata[ep_key] = parsed_m[ep_key]
+
+    if latest_ep is not None:
+        ep_payload = (latest_ep.get("data") or {}).get("epistemic_outcome")
+        if isinstance(ep_payload, dict):
+            metadata["epistemic_outcome"] = ep_payload
+
     ledger_claim = _ledger_shaped_reaped_claim(claims)
     if ledger_claim is not None:
         cdata = ledger_claim.ev.get("data") or {}

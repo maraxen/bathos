@@ -38,6 +38,7 @@ from typing import Any
 
 from bathos.runlog.fold_merge import dedup_import_snapshots, import_precedence_key, is_empty
 from bathos.runlog.fold_runs import fold_run
+from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS
 
 _INTERNAL_METADATA_KEYS = frozenset(
     {
@@ -116,7 +117,7 @@ def _extract_run_result_values(run_events: list[dict]) -> dict[str, int | float]
             return extracted
     return None
 
-NEUTRAL_OUTCOMES = frozenset({"error", "unknown", None, ""})
+NEUTRAL_OUTCOMES = frozenset({"error", "unknown", None, ""}) | EPISTEMIC_OUTCOME_LABELS
 
 # Direct campaign-entity kinds folded as ordinary general fields (spec
 # "Clock-skew-sensitive results": "every field set by campaign.updated,
