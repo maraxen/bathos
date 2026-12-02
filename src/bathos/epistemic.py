@@ -2099,12 +2099,11 @@ def record_run_epistemic_outcome(
                 target.metadata = json.dumps(meta)
                 write_run(target, cat_dir)
 
-            db_path = cat_dir / "bathos.db"
-            if db_path.is_file():
-                with contextlib.suppress(Exception):
-                    import duckdb
+            with contextlib.suppress(Exception):
+                from bathos.campaigns import connect_catalog_db
 
-                    con = duckdb.connect(str(db_path))
+                con = connect_catalog_db(cat_dir, read_only=False)
+                if con is not None:
                     try:
                         con.execute(
                             "UPDATE runs SET outcome = ?, metadata = ? WHERE id = ?",
