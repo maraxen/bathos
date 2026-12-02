@@ -182,6 +182,38 @@ def test_probe_command_reads_a_python_shebang(tmp_path: Path):
     assert probe_command([str(s)], tmp_path) == (["python3"], str(tmp_path.resolve()))
 
 
+def test_probe_command_resolves_uv_run_console_script_via_venv_or_virtual_env_or_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # 1) <cwd>/.venv/bin/<tok>
+    ws1 = tmp_path / "ws1"
+    (ws1 / ".venv" / "bin").mkdir(parents=True)
+    t1 = ws1 / ".venv" / "bin" / "mycli"
+    t1.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    assert probe_command(["uv", "run", "--no-sync", "mycli", "--arg"], ws1) == (
+        ["uv", "run", "--no-sync", "python3"],
+        str((ws1 / ".venv" / "bin").resolve()),
+    )
+
+    # 2) $VIRTUAL_ENV/bin/<tok>
+    ws2 = tmp_path / "ws2"
+    ws2.mkdir()
+    venv = tmp_path / "ext_venv"
+    (venv / "bin").mkdir(parents=True)
+    t2 = venv / "bin" / "venvcli"
+    t2.write_text("#!/opt/venv/bin/python3.13\n", encoding="utf-8")
+    monkeypatch.setenv("VIRTUAL_ENV", str(venv))
+    assert probe_command(["uv", "run", "venvcli"], ws2) == (
+        ["uv", "run", "/opt/venv/bin/python3.13"],
+        str((venv / "bin").resolve()),
+    )
+
+    # 3) Non-Python console script (e.g. bash) returns None
+    non_py = ws1 / ".venv" / "bin" / "shcli"
+    non_py.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    assert probe_command(["uv", "run", "shcli"], ws1) is None
+
+
 def test_non_python_command_records_unknown_with_a_reason(tmp_path: Path):
     prov = capture_dependency_provenance(["fakepkg"], ["bash", "run.sh"], tmp_path)
     assert prov is not None

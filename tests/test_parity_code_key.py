@@ -70,51 +70,52 @@ def test_key_is_the_documented_canonical_digest() -> None:
         "package": "aminx",
         "status": "ok",
         "provider": "file_hash",
-        "key": expected,
+        "code_digest": expected,
         "files": 2,
         "coverage": "exit_hook_only",
         "scope": "package",
         "members_without_file": 0,
         "members_without_file_truncated": False,
     }
+    assert "key" not in _key(rows)
 
 
 def test_a_member_hash_change_changes_the_key() -> None:
     before = _key([_row("aminx", H1), _row("aminx.models", H2)])
     after = _key([_row("aminx", H1), _row("aminx.models", H3)])
-    assert before["key"] != after["key"]
+    assert before["code_digest"] != after["code_digest"]
 
 
 def test_a_row_outside_the_package_does_not_change_the_key() -> None:
     base = [_row("aminx", H1), _row("aminx.models", H2)]
     added = base + [_row("otherpkg.x", H3)]
     changed = base + [_row("otherpkg.x", H1)]
-    assert _key(base)["key"] == _key(added)["key"] == _key(changed)["key"]
+    assert _key(base)["code_digest"] == _key(added)["code_digest"] == _key(changed)["code_digest"]
 
 
 def test_a_prefix_without_a_dot_is_not_a_member() -> None:
     base = [_row("aminx", H1)]
     with_lookalike = base + [_row("aminxtra", H2)]
-    assert _key(base)["key"] == _key(with_lookalike)["key"]
+    assert _key(base)["code_digest"] == _key(with_lookalike)["code_digest"]
     assert _key([_row("aminxtra", H2)]) == {"package": "aminx", "status": "failed:no_loaded_files"}
 
 
 def test_no_members_is_failed_and_carries_no_key() -> None:
     out = _key([_row("otherpkg", H1)])
     assert out == {"package": "aminx", "status": "failed:no_loaded_files"}
-    assert "key" not in out
+    assert "code_digest" not in out and "key" not in out
 
 
 def test_one_unhashed_member_is_failed_and_carries_no_key() -> None:
     out = _key([_row("aminx", H1), _row("aminx.models", "failed:FileNotFoundError")])
     assert out == {"package": "aminx", "status": "failed:unhashed_file"}
-    assert "key" not in out
+    assert "code_digest" not in out and "key" not in out
 
 
 def test_one_module_with_two_hashes_is_inconsistent_and_carries_no_key() -> None:
     out = _key([_row("aminx", H1), _row("aminx.models", H2), _row("aminx.models", H3, path="/other.py")])
     assert out == {"package": "aminx", "status": "failed:inconsistent_hashes"}
-    assert "key" not in out
+    assert "code_digest" not in out and "key" not in out
 
 
 def test_the_same_module_and_hash_from_two_paths_is_one_file() -> None:
@@ -129,7 +130,7 @@ def test_an_incomplete_module_list_fails_every_package_and_carries_no_key() -> N
     assert _key(rows)["status"] == "ok"  # the same rows are ok when the list is complete
     out = file_hash_code_keys(rows, ["aminx"], complete=False)
     assert out == [{"package": "aminx", "status": "failed:unreadable_records"}]
-    assert "key" not in out[0]
+    assert "code_digest" not in out[0] and "key" not in out[0]
 
 
 def test_output_is_sorted_by_package_and_covers_each_requested_package() -> None:
@@ -192,13 +193,14 @@ def test_records_with_packages_give_code_keys_sorted_by_package(base_env: Path) 
     shim_dir = base_env / "rec"
     _write_process(shim_dir, 21, [["aminx", lib], ["otherpkg", other]], ["otherpkg", "aminx", "nothere"], SHIM_RECORD_SCHEMA)
     merged = merge_records(shim_dir)
-    assert merged["schema"] == "bathos.loaded_files/3"
+    assert merged["schema"] == "bathos.loaded_files/4"
     rows = {r["package"]: r for r in merged["code_keys"]}
     assert [r["package"] for r in merged["code_keys"]] == ["aminx", "nothere", "otherpkg"]
     assert rows["aminx"]["status"] == "ok"
     assert rows["otherpkg"]["status"] == "ok"
     assert rows["nothere"]["status"] == "failed:no_loaded_files"
-    assert all(len(r.get("key", "")) in (0, 64) for r in merged["code_keys"])
+    assert all(len(r.get("code_digest", "")) in (0, 64) for r in merged["code_keys"])
+    assert all("key" not in r for r in merged["code_keys"])
 
 
 def test_one_unreadable_record_fails_the_package_key_through_merge(base_env: Path) -> None:
@@ -216,7 +218,7 @@ def test_one_unreadable_record_fails_the_package_key_through_merge(base_env: Pat
     assert merged["unreadable_records"] == 1
     (row,) = merged["code_keys"]
     assert row == {"package": "aminx", "status": "failed:unreadable_records"}
-    assert "key" not in row
+    assert "code_digest" not in row and "key" not in row
 
 
 def test_a_v2_per_process_record_merges_without_packages(base_env: Path) -> None:
@@ -287,6 +289,32 @@ def test_a_stored_v2_record_loads_and_reads_as_absent(base_env: Path, monkeypatc
     assert store_loaded_files(run_id="run-v2", merged=merged, cwd=base_env, environ=env) == "stored"
     assert "code_keys" not in load_loaded_files(store, "run-v2")
     assert code_key_for(store, "run-v2", "aminx") == {"status": "absent", "reason": "record_predates_code_keys"}
+
+
+def test_code_key_for_reads_legacy_v3_record_with_key_field(
+    base_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env, store = _store_env(base_env, monkeypatch)
+    legacy_row = {
+        "package": "aminx",
+        "status": "ok",
+        "provider": "file_hash",
+        "key": H1,
+        "files": 1,
+        "coverage": "exit_hook_only",
+        "scope": "package",
+    }
+    merged = {
+        "schema": "bathos.loaded_files/3",
+        "coverage": "exit_hook_only",
+        "seed_reads": "not_counted",
+        "processes": [{"pid": 1, "token": "t", "chain": "absent", "module_count": 1}],
+        "unreadable_records": 0,
+        "modules": [{"module": "aminx", "path": "~/x.py", "sha256": H1}],
+        "code_keys": [legacy_row],
+    }
+    assert store_loaded_files(run_id="run-v3", merged=merged, cwd=base_env, environ=env) == "stored"
+    assert code_key_for(store, "run-v3", "aminx") == legacy_row
 
 
 def test_a_record_that_fails_verification_still_raises(base_env: Path) -> None:
@@ -375,12 +403,12 @@ def test_real_child_gives_an_ok_key_that_tracks_package_files_only(tmp_path: Pat
     }
 
     again, _, _ = _run_child(proj, tmp_path / "t2")
-    assert again["key"] == first["key"]
+    assert again["code_digest"] == first["code_digest"]
 
     (proj / PKG / "core.py").write_text("def entry(x):\n    return x + 2\n", encoding="utf-8")
     edited, _, _ = _run_child(proj, tmp_path / "t3")
     assert edited["status"] == "ok"
-    assert edited["key"] != first["key"]
+    assert edited["code_digest"] != first["code_digest"]
 
 
 def test_real_child_key_ignores_a_loaded_module_outside_the_package(tmp_path: Path) -> None:
@@ -391,7 +419,7 @@ def test_real_child_key_ignores_a_loaded_module_outside_the_package(tmp_path: Pa
     (proj / f"{HELPER}.py").write_text("VALUE = 4\n", encoding="utf-8")
     edited, _, merged = _run_child(proj, tmp_path / "t2")
     assert HELPER in _module_names(merged)  # loaded by the child, so the edit is really in the record
-    assert edited["key"] == first["key"]
+    assert edited["code_digest"] == first["code_digest"]
 
 
 def test_real_child_key_ignores_a_file_that_was_never_loaded(tmp_path: Path) -> None:
@@ -401,7 +429,7 @@ def test_real_child_key_ignores_a_file_that_was_never_loaded(tmp_path: Path) -> 
     (proj / f"{UNLOADED}.py").write_text("NEVER = 1\n", encoding="utf-8")
     edited, _, merged = _run_child(proj, tmp_path / "t2")
     assert UNLOADED not in _module_names(merged)
-    assert edited["key"] == first["key"]
+    assert edited["code_digest"] == first["code_digest"]
 
 
 # --- the compared-call pointer -------------------------------------------------------------
@@ -497,7 +525,7 @@ def test_ok_rows_carry_scope_coverage_and_members_without_file() -> None:
 def test_a_lone_surrogate_module_name_gives_a_row_without_raising() -> None:
     out = _key([_row("aminx", H1), _row("aminx.\udc80", H2)])
     assert out["status"] == "ok"
-    assert len(out["key"]) == 64
+    assert len(out["code_digest"]) == 64
 
 
 def test_members_without_file_is_read_through_merge(base_env: Path) -> None:
@@ -571,7 +599,7 @@ def test_code_key_for_reports_no_loaded_files_list_for_a_v3_record_with_coverage
     empty = base_env / "none_cov"
     empty.mkdir()
     merged = merge_records(empty)
-    assert merged["coverage"] == "none" and merged["schema"] == "bathos.loaded_files/3"
+    assert merged["coverage"] == "none" and merged["schema"] == "bathos.loaded_files/4"
     assert store_loaded_files(run_id="run-none-cov", merged=merged, cwd=base_env, environ=env) == "stored"
     assert code_key_for(store, "run-none-cov", "aminx") == {"status": "absent", "reason": "no_loaded_files_list"}
 
@@ -587,18 +615,16 @@ def test_code_key_for_reports_malformed_code_keys_for_a_non_list(base_env: Path,
     assert code_key_for(store, "run-mal", "aminx") == {"status": "absent", "reason": "malformed_code_keys"}
 
 
-def test_zero_budget_on_a_good_record_is_unreadable_through_merge(base_env: Path) -> None:
+def test_zero_budget_on_a_good_record_reads_record_and_marks_unhashed_through_merge(base_env: Path) -> None:
     lib = _module_file(base_env, "aminx_zb", "X = 1\n")
     shim_dir = base_env / "zb"
     _write_process(shim_dir, 111, [["aminx", lib]], ["aminx"], SHIM_RECORD_SCHEMA)
     merged = merge_records(shim_dir, hash_budget_s=0.0)
-    # Actual outcome: the zero deadline makes the record unreadable before it is parsed. No process
-    # survives, so coverage is "none" and no code_keys is written at all. The failed:unreadable_records
-    # status is NOT what a zero budget produces; see the report.
-    assert merged["unreadable_records"] == 1
-    assert merged["processes"] == []
-    assert merged["coverage"] == "none"
-    assert "code_keys" not in merged
+    assert merged["unreadable_records"] == 0
+    assert len(merged["processes"]) == 1
+    assert merged["coverage"] == "exit_hook_only"
+    assert merged["modules"] == [{"module": "aminx", "path": lib, "sha256": "failed:deadline"}]
+    assert merged["code_keys"] == [{"package": "aminx", "status": "failed:unhashed_file"}]
 
 
 def test_a_listed_missing_file_reaches_unhashed_through_merge(base_env: Path) -> None:

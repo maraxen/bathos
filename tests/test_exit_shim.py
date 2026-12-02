@@ -360,13 +360,13 @@ def test_merge_budget_exhaustion_marks_unreached_files(clean_env: Path, monkeypa
     assert merged["modules"][0]["sha256"] == "failed:deadline"
 
 
-def test_zero_budget_reads_and_hashes_nothing_even_with_a_frozen_clock(
+def test_zero_budget_reads_records_and_skips_hashing_even_with_a_frozen_clock(
     clean_env: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(exit_shim, "time", SimpleNamespace(monotonic=lambda: 100.0))
 
     def no_hashing(*_a, **_k):
-        raise AssertionError("hashing must not run once the budget is spent")
+        raise AssertionError("hashing must not run when budget is zero")
 
     monkeypatch.setattr(exit_shim, "_hash_path", no_hashing)
     target = clean_env / "module_frozen.py"
@@ -374,9 +374,10 @@ def test_zero_budget_reads_and_hashes_nothing_even_with_a_frozen_clock(
     shim_dir = clean_env / "rec"
     _record(shim_dir, 22, [["module_frozen", str(target)]])
     merged = merge_records(shim_dir, hash_budget_s=0.0)
-    assert merged["processes"] == []
-    assert merged["modules"] == []
-    assert merged["unreadable_records"] == 1
+    assert len(merged["processes"]) == 1
+    assert merged["coverage"] == "exit_hook_only"
+    assert merged["unreadable_records"] == 0
+    assert merged["modules"] == [{"module": "module_frozen", "path": str(target), "sha256": "failed:deadline"}]
 
 
 def test_record_larger_than_the_cap_is_unreadable_not_parsed(clean_env: Path, monkeypatch) -> None:
@@ -388,13 +389,14 @@ def test_record_larger_than_the_cap_is_unreadable_not_parsed(clean_env: Path, mo
     assert merged["unreadable_records"] == 1
 
 
-def test_records_after_the_read_deadline_are_counted_unreadable(clean_env: Path) -> None:
+def test_records_are_still_read_when_hash_budget_is_zero(clean_env: Path) -> None:
     shim_dir = clean_env / "rec"
     _record(shim_dir, 24, [])
     _record(shim_dir, 25, [])
     merged = merge_records(shim_dir, hash_budget_s=0.0)
-    assert merged["processes"] == []
-    assert merged["unreadable_records"] == 2
+    assert [p["pid"] for p in merged["processes"]] == [24, 25]
+    assert merged["coverage"] == "exit_hook_only"
+    assert merged["unreadable_records"] == 0
 
 
 def test_oversized_merged_record_is_not_stored(clean_env: Path, monkeypatch) -> None:
@@ -577,3 +579,57 @@ def test_child_run_id_is_its_own_name_and_parent_remote_id_is_untouched(clean_en
     seen_parent, seen_child = out.read_text(encoding="utf-8").split("|")
     assert seen_parent == "parent-sentinel"
     assert seen_child == run.id
+
+
+def test_shim_gate_allows_uv_run_python_console_script(
+    clean_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = clean_env / "store"
+    venv_bin = clean_env / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    tool = venv_bin / "parity-cli"
+    tool.write_text(f"#!{sys.executable}\nprint('ok')\n", encoding="utf-8")
+    tool.chmod(0o755)
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+    assert (
+        shim_gate(
+            env_capture_on=True,
+            argv=["uv", "run", "parity-cli", "--step", "1"],
+            cwd=clean_env,
+            environ={"BTH_PARITY_STORE": str(store)},
+        )
+        is None
+    )
+
+
+def test_runner_warns_when_parity_bound_run_skips_shim_as_non_python(
+    clean_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("BTH_PARITY_STORE", str(clean_env / "store"))
+    repo = clean_env / "repo"
+    repo.mkdir()
+    decl = repo / "demo.parity.bth.toml"
+    decl.write_text("[parity]\nrecord_id = 'demo-record-v1'\n", encoding="utf-8")
+    script = repo / "nonpy.sh"
+    script.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    script.chmod(0o755)
+    sidecar = repo / "nonpy.bth.toml"
+    sidecar.write_text(
+        '[experiment]\nstage_name = "exploration"\nhypothesis = "shim warn"\n\n'
+        '[outcomes.ok]\ncondition = "x > 0"\ndecision = "keep"\n\n'
+        '[parity]\nrecord = "demo-record-v1"\ndeclaration = "demo.parity.bth.toml"\n',
+        encoding="utf-8",
+    )
+    rc = run_script(
+        ["/bin/sh", str(script)],
+        "testproj",
+        clean_env / "catalog",
+        [],
+        [],
+        cwd=repo,
+        sidecar_path=sidecar,
+    )
+    assert rc == 0
+    err = capsys.readouterr().err
+    assert "exit shim skipped (child_not_python)" in err
+    assert "no code key will be produced" in err

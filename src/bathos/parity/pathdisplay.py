@@ -28,7 +28,7 @@ _PACKAGE_DIRS = ("site-packages", "dist-packages")
 @lru_cache(maxsize=1)
 def _stdlib_root() -> str | None:
     try:
-        return os.path.abspath(sysconfig.get_paths()["stdlib"])
+        return os.path.realpath(sysconfig.get_paths()["stdlib"])
     except (KeyError, OSError, ValueError):
         return None
 
@@ -42,21 +42,36 @@ def _under_package_root(path: str) -> str | None:
     return None
 
 
+def _collapse_prefix(candidate: str, root: str, prefix: str) -> str | None:
+    if candidate == root:
+        return prefix
+    if root != os.sep and candidate.startswith(root + os.sep):
+        return prefix + candidate[len(root) :]
+    return None
+
+
 def display_path(raw: str) -> str:
     """The stored form of *raw* (no secret scan). Never raises."""
     try:
         path = os.path.abspath(raw)
+        real = os.path.realpath(raw)
     except (TypeError, ValueError, OSError):
         return raw
-    site = _under_package_root(path)
-    if site is not None:
-        return site
+    for candidate in (path, real):
+        site = _under_package_root(candidate)
+        if site is not None:
+            return site
     stdlib = _stdlib_root()
-    if stdlib and (path == stdlib or path.startswith(stdlib + os.sep)):
-        return "<stdlib>" + path[len(stdlib) :]
+    if stdlib:
+        shown = _collapse_prefix(real, os.path.realpath(stdlib), "<stdlib>")
+        if shown is not None:
+            return shown
     home = os.path.expanduser("~")
-    if home and home != "~" and (path == home or path.startswith(home + os.sep)):
-        return "~" + path[len(home) :]
+    if home and home != "~":
+        for candidate, root in ((path, os.path.abspath(home)), (real, os.path.realpath(home))):
+            shown = _collapse_prefix(candidate, root, "~")
+            if shown is not None:
+                return shown
     return path
 
 

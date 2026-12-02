@@ -188,9 +188,9 @@ def _read_jax() -> dict[str, Any]:
     return fields
 
 
-def _scrub_or_value(value: str | None, field: str) -> Any:
+def _scrub_or_value(value: str | None, field: str) -> str | None:
     if value is None:
-        raise AttributeError(field)
+        return None
     return _scrub(value, field)
 
 

@@ -9,7 +9,7 @@ the cell's ``env_evidence``, and ``grade --verify`` re-reads and compares them.
 G06, implemented
 - every evidence run carries our code key: the WP56 file-hash key row, found through the deferred pointer
   in the run's ``ours`` compared-call records (``exit_shim.code_key_for``). No pointer, no stored row, a
-  ``failed:*`` row, a row with a missing or non-64-hex ``key``, or a ``coverage`` other than
+  ``failed:*`` row, a row with a missing or non-64-hex ``code_digest`` (or ``key`` in ``/3`` records), or a ``coverage`` other than
   ``exit_hook_only`` (the only value WP56 writes): ``code_key_absent``.
 - a row with ``scope: main_script_only`` (or the package ``__main__``) does NOT satisfy G06 on its own
   (``code_key_script_scope``). It counts only beside a valid package-scope row of the same run, and then its
@@ -267,10 +267,15 @@ def our_code_keys(
     return out
 
 
+def _row_code_digest(row: Mapping[str, Any]) -> Any:
+    """Read ``code_digest`` (loaded_files/4) or legacy ``key`` (loaded_files/3)."""
+    return row.get("code_digest") or row.get("key")
+
+
 def _row_flag(row: Mapping[str, Any]) -> str | None:
     """The G06 flag a key row earns, or None when the row satisfies G06."""
-    key = row.get("key")
-    if row.get("status") != "ok" or not (isinstance(key, str) and _HEX64.fullmatch(key)):
+    digest = _row_code_digest(row)
+    if row.get("status") != "ok" or not (isinstance(digest, str) and _HEX64.fullmatch(digest)):
         return FLAG_CODE_KEY_ABSENT
     if row.get("coverage") != ACCEPTED_KEY_COVERAGE:
         return FLAG_CODE_KEY_ABSENT
@@ -298,7 +303,7 @@ def _g06(
         pairs: list[tuple[str, str]] = []
         for row, flag in judged:
             if flag is None or (flag == FLAG_CODE_KEY_SCRIPT_SCOPE and has_package_row):
-                pairs.append((str(row.get("package", "")), str(row["key"])))
+                pairs.append((str(row.get("package", "")), str(_row_code_digest(row))))
             else:
                 flags.append(flag)  # absent and invalid rows, or a script row with no package row beside it
         if pairs:
@@ -470,7 +475,7 @@ def _evidence(
             {
                 "package": row.get("package"),
                 "status": row.get("status"),
-                "key": row.get("key"),
+                "code_digest": _row_code_digest(row),
                 "scope": row.get("scope"),
                 "coverage": row.get("coverage"),
             }

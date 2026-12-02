@@ -157,9 +157,35 @@ def test_jax_fields_read_without_initialising_a_backend(monkeypatch: pytest.Monk
     fields = runtime_snapshot(["jax"])["jax"]["fields"]
     assert fields["x64_enabled"] == {"status": "captured", "value": True}
     assert fields["default_matmul_precision"] == {"status": "captured", "value": "high"}
-    assert fields["xla_flags"] == {"status": "absent"}
+    assert fields["xla_flags"] == {"status": "captured", "value": None}
     assert fields["platform"] == {"status": "absent", "reason": "backend_not_initialised"}
     assert fields["device_kind"] == {"status": "absent", "reason": "backend_not_initialised"}
+
+
+def test_jax_xla_flags_unset_is_captured_none_and_distinct_from_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    jax = types.ModuleType("jax")
+    jax.config = types.SimpleNamespace(jax_enable_x64=False, jax_default_matmul_precision=None)
+    xla_bridge = types.ModuleType("jax._src.xla_bridge")
+    xla_bridge._backends = {"cpu": object()}
+    jax.default_backend = lambda: "cpu"
+    jax.devices = lambda: [types.SimpleNamespace(device_kind="cpu")]
+    monkeypatch.setitem(sys.modules, "jax", jax)
+    monkeypatch.setitem(sys.modules, "jax._src.xla_bridge", xla_bridge)
+
+    monkeypatch.delenv("XLA_FLAGS", raising=False)
+    with compared_call(side="ours", frameworks=["jax"]) as cc_unset:
+        cc_unset.call(_double, 1)
+    unset_rec = cc_unset.records[0]
+    assert unset_rec["runtime"]["jax"]["fields"]["xla_flags"] == {"status": "captured", "value": None}
+    assert unset_rec["runtime_complete"] is True
+
+    monkeypatch.setenv("XLA_FLAGS", "")
+    with compared_call(side="ours", frameworks=["jax"]) as cc_empty:
+        cc_empty.call(_double, 1)
+    empty_rec = cc_empty.records[0]
+    assert empty_rec["runtime"]["jax"]["fields"]["xla_flags"] == {"status": "captured", "value": ""}
+    assert empty_rec["runtime_complete"] is True
+    assert unset_rec["runtime"] != empty_rec["runtime"]
 
 
 def test_secret_in_xla_flags_is_not_stored(monkeypatch: pytest.MonkeyPatch) -> None:

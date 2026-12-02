@@ -2907,6 +2907,33 @@ class TestRevision11VerifySeparatesEnvironment:
         with pytest.raises(ParityVerifyError, match="two different parity stores"):
             grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
 
+    def test_store_under_home_writes_tilde_path_and_verifies_raw_home_record(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake_home = tmp_path / "home_user"
+        fake_home.mkdir()
+        monkeypatch.setenv("HOME", str(fake_home))
+        sub = fake_home / "ws"
+        sub.mkdir()
+        _repo, store, cat, decl_path, res_path = self._setup(sub, monkeypatch)
+        obj = json.loads(res_path.read_text(encoding="utf-8"))
+        assert obj["parity_store"]["path"].startswith("~/")
+        assert obj["grade_inputs"]["parity_store"]["path"] == obj["parity_store"]["path"]
+        assert str(fake_home) not in obj["parity_store"]["path"]
+
+        raw_path = str(store.resolve())
+
+        def _mut(rec: dict[str, Any]) -> None:
+            rec["parity_store"]["path"] = raw_path
+            rec["grade_inputs"]["parity_store"]["path"] = raw_path
+
+        self._edit(res_path, _mut)
+        graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+        assert graded.verified is True
+        assert graded.environment_note is not None
+        assert graded.environment_note.startswith("VERIFIED (environment differs: parity_store.path ")
+        assert f"vs {raw_path}" in graded.environment_note
+
     def test_numpy_only_difference_passes_with_exact_statement(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -966,3 +966,37 @@ def test_settings_resolve_sidecar_over_bth_toml_and_record_malformed_values(tmp_
     # Both malformed keys are reported, not only the last one read.
     assert "env_capture must be" in s.config_error
     assert "probe_timeout_s must be" in s.config_error
+
+
+def test_settings_accept_zero_shim_hash_budget_and_reject_negative(tmp_path: Path):
+    zero = tmp_path / "zero.bth.toml"
+    zero.write_text("[provenance]\nshim_hash_budget_s = 0\n", encoding="utf-8")
+    s_zero = resolve_env_capture_settings(zero, tmp_path / "nowhere")
+    assert s_zero.shim_hash_budget_s == 0.0
+    assert s_zero.config_error is None
+
+    neg = tmp_path / "neg.bth.toml"
+    neg.write_text("[provenance]\nshim_hash_budget_s = -1\n", encoding="utf-8")
+    s_neg = resolve_env_capture_settings(neg, tmp_path / "nowhere")
+    assert s_neg.shim_hash_budget_s == 10.0
+    assert s_neg.config_error is not None
+    assert "shim_hash_budget_s must be a non-negative number" in s_neg.config_error
+
+
+def test_uv_run_console_script_is_recognized_as_python_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from bathos.env_capture import _launch_command
+
+    venv_bin = tmp_path / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    tool = venv_bin / "mytool"
+    tool.write_text(f"#!{sys.executable}\nimport sys\nprint(sys.argv)\n", encoding="utf-8")
+    tool.chmod(0o755)
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+
+    got = _launch_command(["uv", "run", "--no-sync", "mytool", "--flag"], tmp_path)
+    assert got is not None
+    cmd, path0 = got
+    assert cmd == ["uv", "run", "--no-sync", sys.executable]
+    assert Path(path0) == venv_bin.resolve()

@@ -2702,6 +2702,12 @@ def _run_script_impl(
         shim_dir, shim_status = prepare_shim(results_temp_dir, run.id, env)
     else:
         shim_dir, shim_status = None, f"skipped:{shim_skip}"
+        if shim_skip == "child_not_python" and sidecar is not None and sidecar.parity_record:
+            print(
+                "warning: exit shim skipped (child_not_python) for parity-bound run; "
+                "no code key will be produced",
+                file=sys.stderr,
+            )
     event("run.shim_prepare", run_uuid=run.id, status=shim_status)
     if seed is not None:
         # The recorded seed is only a claim about the run if the script can read the same

@@ -10,9 +10,10 @@ What the child does, and must not be able to notice:
 - The shim adds ``atexit`` to the child's loaded modules and imports ``json`` at exit.
 
 What the parent does after the child exits (``finish_shim``): it reads those records, hashes each
-listed file once under one total budget (``[provenance] shim_hash_budget_s``, default 10 s; a
-per-file size cap; ``failed:deadline`` for files not reached), normalises the paths (home to ``~``,
-package files relative to their package root), and stores the merge under the run id.
+listed file once under one total budget (``[provenance] shim_hash_budget_s``, default 10 s; ``0``
+reads records and skips hashing; a per-file size cap; ``failed:deadline`` for files not reached),
+normalises the paths (home to ``~``, package files relative to their package root), and stores the
+merge under the run id.
 
 Limits, recorded in the merged record:
 
@@ -56,7 +57,9 @@ SHIM_FILENAME = "sitecustomize.py"
 SHIM_RECORD_SCHEMA = "bathos.exit_shim/3"
 #: Per-process record schemas the parent still reads. ``/2`` has no ``entry_packages`` field.
 SHIM_RECORD_SCHEMAS_READ = ("bathos.exit_shim/2", "bathos.exit_shim/3")
-MERGED_SCHEMA = "bathos.loaded_files/3"
+MERGED_SCHEMA = "bathos.loaded_files/4"
+#: Previous merged schema where code_keys rows carried ``key`` instead of ``code_digest``.
+MERGED_SCHEMA_V3 = "bathos.loaded_files/3"
 #: The merged schema before code keys existed. A stored ``/2`` record has no ``code_keys`` key.
 MERGED_SCHEMA_V2 = "bathos.loaded_files/2"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
@@ -269,11 +272,11 @@ class _Records(NamedTuple):
     unreadable: int
 
 
-def _read_records(shim_dir: Path, deadline: float) -> _Records:
-    """Read the per-process records. Oversized files, records past *deadline*, and records with a
-    malformed module row count as unreadable; a malformed row also means none of that record's rows
-    are added. A ``/2`` record has no ``entry_packages`` or ``no_file``. A malformed ``entry_packages``
-    or ``no_file`` field is ignored, not treated as an unreadable record.
+def _read_records(shim_dir: Path) -> _Records:
+    """Read the per-process records. Oversized files and records with a malformed module row count as
+    unreadable; a malformed row also means none of that record's rows are added. A ``/2`` record has
+    no ``entry_packages`` or ``no_file``. A malformed ``entry_packages`` or ``no_file`` field is
+    ignored, not treated as an unreadable record.
     """
     processes: list[dict[str, Any]] = []
     rows: list[tuple[str, str]] = []
@@ -282,9 +285,6 @@ def _read_records(shim_dir: Path, deadline: float) -> _Records:
     no_file_truncated = False
     unreadable = 0
     for path in sorted(shim_dir.glob("*.json")):
-        if time.monotonic() >= deadline:
-            unreadable += 1
-            continue
         try:
             if path.stat().st_size > MAX_RECORD_BYTES:
                 raise ExitShimError("record exceeds MAX_RECORD_BYTES")
@@ -334,11 +334,11 @@ def file_hash_code_keys(
 ) -> list[dict[str, Any]]:
     """The file-hash code key of each entry package, from merged module rows. Pure; never raises.
 
-    Statuses: ``ok`` (with ``key``), ``failed:no_loaded_files`` (no member rows),
+    Statuses: ``ok`` (with ``code_digest``), ``failed:no_loaded_files`` (no member rows),
     ``failed:unhashed_file`` (a member hash is not 64 lowercase hex), ``failed:inconsistent_hashes``
     (one module name with two hashes), and ``failed:unreadable_records`` for every package when
     *complete* is False (a per-process record was unreadable, so the module list may be partial).
-    Only ``ok`` rows carry a ``key``.
+    Only ``ok`` rows carry a ``code_digest``.
 
     An ``ok`` row also carries ``coverage: "exit_hook_only"``, ``scope`` (``main_script_only`` for the
     package ``__main__``, else ``package``), and ``members_without_file``: the count of *no_file* names
@@ -382,13 +382,13 @@ def file_hash_code_keys(
             continue
         # ensure_ascii keeps a lone surrogate in a module name from failing the UTF-8 encode.
         blob = json.dumps([[name, digest] for name, digest in pairs], sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-        key = hashlib.sha256(blob.encode("utf-8")).hexdigest()
+        code_digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()
         out.append(
             {
                 "package": package,
                 "status": "ok",
                 "provider": CODE_KEY_PROVIDER,
-                "key": key,
+                "code_digest": code_digest,
                 "files": len(hashes_by_module),
                 "coverage": KEY_COVERAGE,
                 "scope": "main_script_only" if package == "__main__" else "package",
@@ -401,20 +401,29 @@ def file_hash_code_keys(
 
 
 def merge_records(shim_dir: Path, *, hash_budget_s: float = DEFAULT_HASH_BUDGET_S) -> dict[str, Any]:
-    """Merge the per-process records in *shim_dir*, hashing each listed file once. Never raises."""
-    deadline = time.monotonic() + max(float(hash_budget_s), 0.0)
-    read = _read_records(shim_dir, deadline)
-    processes, rows, packages, no_file, unreadable = read.processes, read.rows, read.packages, read.no_file, read.unreadable
-    hashes: dict[str, str] = {}
-    # Files of entry-package modules are hashed first, so a tight budget spends itself on them; the
-    # output order below is unchanged (it is sorted after hashing).
-    def in_entry_package(module: str) -> bool:
-        return any(module == p or module.startswith(p + ".") for p in packages)
+    """Merge the per-process records in *shim_dir*, hashing each listed file once. Never raises.
 
-    entry_paths = sorted({path for module, path in rows if in_entry_package(module)})
-    other_paths = sorted({path for module, path in rows if not in_entry_package(module)} - set(entry_paths))
-    for raw in entry_paths + other_paths:
-        hashes[raw] = _hash_path(raw, deadline)
+    ``hash_budget_s <= 0`` still reads every per-process record and records ``failed:deadline``
+    for each listed file without hashing.
+    """
+    read = _read_records(shim_dir)
+    processes, rows, packages, no_file, unreadable = read.processes, read.rows, read.packages, read.no_file, read.unreadable
+    budget = float(hash_budget_s)
+    hashes: dict[str, str] = {}
+    if not (budget > 0.0):
+        for _module, raw in rows:
+            hashes[raw] = "failed:deadline"
+    else:
+        deadline = time.monotonic() + budget
+        # Files of entry-package modules are hashed first, so a tight budget spends itself on them; the
+        # output order below is unchanged (it is sorted after hashing).
+        def in_entry_package(module: str) -> bool:
+            return any(module == p or module.startswith(p + ".") for p in packages)
+
+        entry_paths = sorted({path for module, path in rows if in_entry_package(module)})
+        other_paths = sorted({path for module, path in rows if not in_entry_package(module)} - set(entry_paths))
+        for raw in entry_paths + other_paths:
+            hashes[raw] = _hash_path(raw, deadline)
     seen: set[tuple[str, str, str]] = set()
     modules: list[dict[str, str]] = []
     for module, raw in rows:
@@ -522,11 +531,12 @@ def code_key_for(store_root: Path | str, run_id: str, package: str) -> dict[str,
 
     Absent cases return ``{"status": "absent", "reason": ...}``: no stored index (``no_loaded_files_record``),
     an index whose status is not ``stored`` (the status is the reason), a ``/2`` record
-    (``record_predates_code_keys``), a ``/3`` record with no ``code_keys`` such as coverage ``none``
+    (``record_predates_code_keys``), a ``/3`` or ``/4`` record with no ``code_keys`` such as coverage ``none``
     (``no_loaded_files_list``), a ``code_keys`` value that is not a list (``malformed_code_keys``), or a
     package the record does not list (``package_not_listed``). Otherwise the stored row is returned, whose
     status is one of ``ok``, ``failed:no_loaded_files``, ``failed:unhashed_file``,
-    ``failed:inconsistent_hashes`` or ``failed:unreadable_records``; only ``ok`` carries a ``key``.
+    ``failed:inconsistent_hashes`` or ``failed:unreadable_records``; only ``ok`` carries a ``code_digest``
+    (or ``key`` in ``/3`` records).
 
     What raises: :class:`ExitShimError` for a stored index or record that is unreadable or does not
     verify. A ``ValueError`` (from ``validate_safe_store_segment``) for a run id that is empty, has
