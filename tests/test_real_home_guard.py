@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import socket
+import time
 from pathlib import Path
 
 import pytest
@@ -200,14 +202,135 @@ def test_index_db_concurrent_external_vs_test_leak(tmp_path, monkeypatch):
     con.close()
     assert g.diff(before, g.fingerprint()) == []
 
-    # Test leak inserts an event with this session's PID -> flagged.
+    # Test leak inserts an event with this session's PID, host, and current timestamp -> flagged.
     own_pid = os.getpid()
+    own_host = socket.gethostname()
+    now_ns = time.time_ns()
     con = duckdb.connect(str(idx))
-    con.execute(f"INSERT INTO events VALUES ('testhost.{own_pid}.1702', '/other', '/other')")
+    con.execute(f"INSERT INTO events VALUES ('{own_host}.{own_pid}.{now_ns}', '/other', '/other')")
     con.close()
     findings = g.diff(before, g.fingerprint())
     assert len(findings) == 1
     assert f"test writer PID {own_pid}" in findings[0]
+
+
+def test_index_db_preexisting_colliding_pid_does_not_flag(tmp_path, monkeypatch):
+    """#3793: pre-existing events whose bare PID collides with os.getpid() never fail the session."""
+    import duckdb
+
+    fake_real_bth = tmp_path / "real_bth"
+    cat_dir = fake_real_bth / "catalog"
+    cat_dir.mkdir(parents=True)
+    idx = cat_dir / "index.db"
+
+    own_pid = os.getpid()
+    own_host = socket.gethostname()
+    old_ns = time.time_ns() - 60_000_000_000
+
+    con = duckdb.connect(str(idx))
+    con.execute("CREATE TABLE events (writer VARCHAR, main_root VARCHAR, worktree_root VARCHAR)")
+    con.execute("CREATE TABLE ingest_watermarks (path VARCHAR)")
+    con.execute(
+        f"INSERT INTO events VALUES ('{own_host}.{own_pid}.{old_ns}', '/home/user/real', '/home/user/real')"
+    )
+    con.close()
+
+    monkeypatch.setattr(g, "REAL_BTH", fake_real_bth)
+    monkeypatch.setattr(g, "exposed_subprocesses", list)
+    before = g.fingerprint()
+
+    # An unrelated concurrent real `bth` update changes index.db's stat/mtime -> old colliding row ignored.
+    con = duckdb.connect(str(idx))
+    con.execute(
+        "INSERT INTO events VALUES ('realhost.999994.1701', '/home/user/real2', '/home/user/real2')"
+    )
+    con.close()
+    assert g.diff(before, g.fingerprint()) == []
+
+
+def test_index_db_concurrent_bare_pid_collision_in_other_namespace_or_before_start_does_not_flag(
+    tmp_path, monkeypatch
+):
+    """#3793: newly ingested events from another namespace/host or pre-session timestamp with colliding PID do not flag."""
+    import duckdb
+
+    fake_real_bth = tmp_path / "real_bth"
+    cat_dir = fake_real_bth / "catalog"
+    cat_dir.mkdir(parents=True)
+    idx = cat_dir / "index.db"
+
+    con = duckdb.connect(str(idx))
+    con.execute("CREATE TABLE events (writer VARCHAR, main_root VARCHAR, worktree_root VARCHAR)")
+    con.execute("CREATE TABLE ingest_watermarks (path VARCHAR)")
+    con.close()
+
+    monkeypatch.setattr(g, "REAL_BTH", fake_real_bth)
+    monkeypatch.setattr(g, "exposed_subprocesses", list)
+    before = g.fingerprint()
+
+    own_pid = os.getpid()
+    own_host = socket.gethostname()
+    now_ns = time.time_ns()
+    before_start_ns = before["catalog/index.db"]["captured_ns"] - 1_000_000_000
+
+    con = duckdb.connect(str(idx))
+    # Colliding PID from another host/namespace during the session
+    con.execute(
+        f"INSERT INTO events VALUES ('otherhost.{own_pid}.{now_ns}', '/home/user/real_a', '/home/user/real_a')"
+    )
+    # Colliding PID on the same host from a segment opened before session start (ingested later)
+    con.execute(
+        f"INSERT INTO events VALUES ('{own_host}.{own_pid}.{before_start_ns}', '/home/user/real_b', '/home/user/real_b')"
+    )
+    con.close()
+
+    assert g.diff(before, g.fingerprint()) == []
+
+
+def test_index_db_leaked_event_with_session_root_or_exposed_subprocess_flags(tmp_path, monkeypatch):
+    """#3793: real leaks attributable via session_roots() or exposed_subprocesses() are still caught."""
+    import duckdb
+
+    fake_real_bth = tmp_path / "real_bth"
+    cat_dir = fake_real_bth / "catalog"
+    cat_dir.mkdir(parents=True)
+    idx = cat_dir / "index.db"
+
+    con = duckdb.connect(str(idx))
+    con.execute("CREATE TABLE events (writer VARCHAR, main_root VARCHAR, worktree_root VARCHAR)")
+    con.execute("CREATE TABLE ingest_watermarks (path VARCHAR)")
+    con.close()
+
+    monkeypatch.setattr(g, "REAL_BTH", fake_real_bth)
+    monkeypatch.setattr(g, "exposed_subprocesses", list)
+    before = g.fingerprint()
+
+    # 1. Leak attributable via session_roots()
+    leaked_proj = tmp_path / "leaked_proj"
+    leaked_proj.mkdir()
+    g.register_session_root(leaked_proj)
+    con = duckdb.connect(str(idx))
+    con.execute(f"INSERT INTO events VALUES ('otherhost.888882.1705', '{leaked_proj}', '{leaked_proj}')")
+    con.close()
+
+    findings = g.diff(before, g.fingerprint())
+    assert len(findings) == 1
+    assert f"test event root {leaked_proj}" in findings[0]
+
+    # 2. Leak attributable via exposed_subprocesses() even without matching root or writer PID
+    before2 = g.fingerprint()
+    monkeypatch.setattr(
+        g,
+        "exposed_subprocesses",
+        lambda: [(77777, "bth run", f"HOME={g.REAL_HOME}")],
+    )
+    con = duckdb.connect(str(idx))
+    con.execute("INSERT INTO events VALUES ('otherhost.77777.1706', '/outside', '/outside')")
+    con.close()
+
+    findings2 = g.diff(before2, g.fingerprint())
+    assert len(findings2) == 1
+    assert "exposed subprocess PID 77777" in findings2[0]
 
 
 def test_cutover_json_still_strictly_flagged(tmp_path, monkeypatch):
