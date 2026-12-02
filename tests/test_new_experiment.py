@@ -13,7 +13,11 @@ def test_creates_script_and_sidecar(tmp_path):
     assert result.sidecar.exists()
     assert result.script.name == "run_nvt.py"
     assert result.sidecar.name == "run_nvt.bth.toml"
-    assert "run_nvt" in result.script.read_text()
+    script_text = result.script.read_text()
+    assert "run_nvt" in script_text
+    assert "--output-paths path/to/file.json --" in script_text
+    assert "BTH_RESULTS_PATH" in script_text
+    assert "--out " not in script_text
     assert "[experiment]" in result.sidecar.read_text()
 
 

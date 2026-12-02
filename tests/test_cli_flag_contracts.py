@@ -346,3 +346,34 @@ def test_doc_invocations_use_real_flags(command):
                 violations.append(f"{rel_path}: {invocation!r} uses unknown flag(s) {sorted(unknown)}")
 
     assert not violations, "stale/invalid flags in documented invocations:\n" + "\n".join(violations)
+
+
+# --- 4. `bth run` passthrough and `--output-paths` flag binding (#3761) ----
+
+
+def test_bth_run_forwards_repeated_out_flags_after_script():
+    """`bth run script.py --out a.json --out b.json` forwards `--out` untouched."""
+    _, bound, _ = app.parse_args(["run", "script.py", "--out", "a.json", "--out", "b.json"])
+    assert bound.arguments["script_path"] == "script.py"
+    assert bound.arguments["args"] == ("--out", "a.json", "--out", "b.json")
+    assert "output_paths" not in bound.arguments
+
+
+def test_bth_run_separator_prevents_output_paths_theft():
+    """Tokens after `--` belong to the wrapped command, never `bth run`."""
+    _, bound, _ = app.parse_args(
+        ["run", "--", "python", "script.py", "--output-paths", "y.json", "--out", "a.json"]
+    )
+    assert bound.arguments["script_path"] == "python"
+    assert bound.arguments["args"] == ("script.py", "--output-paths", "y.json", "--out", "a.json")
+    assert "output_paths" not in bound.arguments
+
+
+def test_bth_run_binds_output_paths_before_separator_and_forwards_out_after():
+    """`--output-paths` before `--` binds to `bth run`; `--out` after `--` forwards."""
+    _, bound, _ = app.parse_args(
+        ["run", "--output-paths", "x.json", "--", "python", "script.py", "--out", "a.json"]
+    )
+    assert bound.arguments["output_paths"] == ["x.json"]
+    assert bound.arguments["script_path"] == "python"
+    assert bound.arguments["args"] == ("script.py", "--out", "a.json")
