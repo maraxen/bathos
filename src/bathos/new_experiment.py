@@ -60,8 +60,9 @@ def main(argv: list[str] | None = None) -> int:
     if out_dir:
         Path(out_dir, "results.json").write_text(payload)
 
-    # For files outside BTH_OUTPUT_DIR, pass --out to `bth run` explicitly:
-    #   bth run scripts/experiments/{name}.py --out path/to/file.json
+    # For files outside BTH_OUTPUT_DIR, pass --output-paths to `bth run` before `--`
+    # (for outcome evaluation, write result JSON to BTH_RESULTS_PATH above):
+    #   bth run --output-paths path/to/file.json -- scripts/experiments/{name}.py
     # Query registered outputs with:
     #   bth outputs list <run_id>
     #   bth outputs summary
