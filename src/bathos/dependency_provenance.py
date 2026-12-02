@@ -35,6 +35,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -330,6 +331,43 @@ def _python_tail(tokens: list[str], cwd: Path) -> tuple[list[str], str | None] |
     return None
 
 
+def _python_shebang_interpreter(script: Path) -> str | None:
+    """Return the Python interpreter from *script*'s ``#!`` line, or None."""
+    try:
+        with script.open("rb") as fh:
+            first = fh.readline(512).decode("utf-8", "replace").strip()
+    except OSError:
+        return None
+    if not first.startswith("#!"):
+        return None
+    parts = first[2:].split()
+    if parts and Path(parts[0]).name == "env":
+        parts = parts[1:]
+    if not parts or not _PYTHON_RE.match(Path(parts[0]).name.lower()):
+        return None
+    return parts[0]
+
+
+def _resolve_console_script(tok: str, cwd: Path) -> Path | None:
+    """Resolve *tok* via ``cwd / tok``, ``<cwd>/.venv/bin/<tok>``, ``$VIRTUAL_ENV/bin/<tok>``, or ``PATH``."""
+    if Path(tok).is_absolute():
+        candidates = [Path(tok)]
+    elif os.sep in tok:
+        candidates = [cwd / tok]
+    else:
+        candidates = [cwd / tok, cwd / ".venv" / "bin" / tok]
+        venv = os.environ.get("VIRTUAL_ENV")
+        if venv:
+            candidates.append(Path(venv) / "bin" / tok)
+        found = shutil.which(tok)
+        if found:
+            candidates.append(Path(found))
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
 def probe_command(argv: list[str], cwd: Path) -> tuple[list[str], str | None] | None:
     """Rebuild ``argv`` so it runs the probe under the same interpreter and launcher.
 
@@ -389,6 +427,11 @@ def probe_command(argv: list[str], cwd: Path) -> tuple[list[str], str | None] | 
         if core[i].endswith(".py"):
             script = Path(core[i]) if Path(core[i]).is_absolute() else cwd / core[i]
             return prefix + uv_prefix + ["python"], str(script.resolve().parent)
+        script = _resolve_console_script(core[i], cwd)
+        if script is not None:
+            interp = _python_shebang_interpreter(script)
+            if interp is not None:
+                return prefix + uv_prefix + [interp], str(script.resolve().parent)
         return None
     if core[0].endswith(".py"):
         script = Path(core[0]) if Path(core[0]).is_absolute() else cwd / core[0]

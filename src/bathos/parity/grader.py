@@ -82,6 +82,7 @@ from bathos.parity.ledger import (
     read_entries,
 )
 from bathos.parity.metrics import compare_bitwise, compare_within_tolerance, get_backend_identity
+from bathos.parity.pathdisplay import display_path
 from bathos.parity.schema import (
     DATA_TIER_RANK,
     ENVIRONMENT_BACKEND_KEYS,
@@ -1738,7 +1739,7 @@ def _build_result_payload(
     else:
         prior_records_count = store_prior_count
 
-    store_meta = {"path": str(store.root), "layer": store_res.source}
+    store_meta = {"path": display_path(str(store.root)), "layer": store_res.source}
     norm_cell_runs = {
         str(cid): [str(r) for r in rids]
         for cid, rids in sorted(declared_cell_runs.items())
@@ -2175,7 +2176,7 @@ def grade_parity_record(
                 slug = str(cfg.get("project", {}).get("slug") or slug)
             except Exception:
                 pass
-        store_meta = {"path": str(store.root), "layer": store_res.source}
+        store_meta = {"path": display_path(str(store.root)), "layer": store_res.source}
         run = Run(
             project_slug=slug,
             command=f"bth parity grade {dpath.name}",

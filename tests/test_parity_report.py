@@ -634,7 +634,9 @@ class TestReportCoreAndDisclosureTiers:
             res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir, output_path=rep_path
         )
         # S4: parity_store recorded in report_body and T3 bundle
-        assert rep["parity_store"] == {"path": str(store_dir.resolve()), "layer": "cli_arg"}
+        from bathos.parity.pathdisplay import display_path
+
+        assert rep["parity_store"] == {"path": display_path(str(store_dir.resolve())), "layer": "cli_arg"}
         store = ParityStore(store_dir)
         t3_obj = json.loads(store.get_bytes(rep["bundle_sha256"]).decode("utf-8"))
         assert t3_obj["parity_store"] == rep["parity_store"]
@@ -1612,13 +1614,15 @@ class TestRing1Findings5And6Report:
         assert "['note']" in str(exc_info.value)
 
     def test_report_verify_layer_only_difference_passes_with_its_note(self, tmp_path: Path) -> None:
+        from bathos.parity.pathdisplay import display_path
+
         decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
         rep_path, _rep = build_parity_report(
             res_path,
             decl_path=decl_path,
             parity_store=store_dir,
             catalog_dir=cat_dir,
-            pinned_store_meta={"path": str(store_dir), "layer": "other"},
+            pinned_store_meta={"path": display_path(str(store_dir)), "layer": "other"},
         )
         info = verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)
         assert info["result_verified"] is True
@@ -1646,8 +1650,58 @@ class TestRing1Findings5And6Report:
         assert info["result_verified"] is True
         # The store is environment, so the same content verifies and the store difference is listed.
         assert [d["field"] for d in info["environment_differs"]] == ["parity_store.path"]
-        assert Path(info["environment_differs"][0]["replay"]).resolve() == moved.resolve()
+        from bathos.parity.pathdisplay import display_path
+
+        assert info["environment_differs"][0]["replay"] == display_path(str(moved.resolve()))
         assert info["environment_note"].startswith("VERIFIED (environment differs: parity_store.path ")
+
+    def test_store_under_home_writes_tilde_path_and_verifies_legacy_raw_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from bathos.parity.declare import load_parsed_declaration
+        from bathos.parity.grader import serialize_result
+        from bathos.parity.report import build_t3_bundle_manifest
+
+        fake_home = tmp_path / "home_user"
+        fake_home.mkdir()
+        monkeypatch.setenv("HOME", str(fake_home))
+        sub = fake_home / "work"
+        sub.mkdir()
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(sub)
+        res_obj = json.loads(res_path.read_text(encoding="utf-8"))
+        assert res_obj["parity_store"]["path"].startswith("~/")
+        assert res_obj["grade_inputs"]["parity_store"]["path"] == res_obj["parity_store"]["path"]
+        assert str(fake_home) not in res_obj["parity_store"]["path"]
+
+        rep_path, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        assert rep["parity_store"]["path"] == res_obj["parity_store"]["path"]
+        assert str(fake_home) not in rep["parity_store"]["path"]
+        assert verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)["verified"] is True
+
+        # Legacy record with raw /home/... store path still verifies as an environment difference.
+        raw_path = str(store_dir.resolve())
+        res_obj["parity_store"]["path"] = raw_path
+        res_obj["grade_inputs"]["parity_store"]["path"] = raw_path
+        res_path.write_bytes(serialize_result(res_obj))
+        res_sha = hashlib.sha256(res_path.read_bytes()).hexdigest()
+        t3_sha, _ = build_t3_bundle_manifest(
+            result=res_obj,
+            declaration=load_parsed_declaration(decl_path)[1],
+            store=ParityStore(store_dir),
+            store_meta={"path": raw_path, "layer": "cli_arg"},
+            write=True,
+        )
+        rep["result_sha256"] = res_sha
+        rep["bundle_sha256"] = t3_sha
+        rep["parity_store"]["path"] = raw_path
+        rep = _recompute_badge(rep)
+        rep_path.write_bytes(canonical_report_bytes(rep))
+        info = verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)
+        assert info["verified"] is True
+        assert info["environment_note"].startswith("VERIFIED (environment differs: ")
+        assert any(d["field"] == "parity_store.path" and d["recorded"] == raw_path for d in info["environment_differs"])
 
     def test_report_build_refuses_result_without_revision11_fields(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

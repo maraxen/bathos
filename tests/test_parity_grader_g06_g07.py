@@ -590,6 +590,47 @@ def test_g07_a_pooled_ours_runtime_difference_is_flagged_without_the_reference_s
     assert "runtime_not_unanimous" in findings.g07_flags
 
 
+def test_g07_jax_xla_flags_unset_passes_when_unanimous_and_flags_when_different() -> None:
+    def _jax_rt(xla_value: Any) -> dict[str, Any]:
+        return {
+            "jax": {
+                "status": "captured",
+                "fields": {
+                    "x64_enabled": {"status": "captured", "value": True},
+                    "default_matmul_precision": {"status": "captured", "value": None},
+                    "xla_flags": {"status": "captured", "value": xla_value},
+                    "platform": {"status": "captured", "value": "cpu"},
+                    "device_kind": {"status": "captured", "value": "cpu"},
+                },
+            }
+        }
+
+    m_unset1 = _ours(_jax_rt(None))
+    m_unset2 = {**_ours(_jax_rt(None)), "run_id": "r2"}
+    same = _unit(
+        [m_unset1, m_unset2],
+        declared={"ours": ["jax"], "reference": []},
+        runs={"r": _unit_run("r"), "r2": _unit_run("r2")},
+    )
+    assert same.g07_flags == []
+
+    m_set = {**_ours(_jax_rt("--xla_gpu_deterministic_ops=true")), "run_id": "r2"}
+    diff = _unit(
+        [m_unset1, m_set],
+        declared={"ours": ["jax"], "reference": []},
+        runs={"r": _unit_run("r"), "r2": _unit_run("r2")},
+    )
+    assert diff.g07_flags == ["runtime_not_unanimous"]
+
+    m_empty = {**_ours(_jax_rt("")), "run_id": "r2"}
+    diff_empty = _unit(
+        [m_unset1, m_empty],
+        declared={"ours": ["jax"], "reference": []},
+        runs={"r": _unit_run("r"), "r2": _unit_run("r2")},
+    )
+    assert diff_empty.g07_flags == ["runtime_not_unanimous"]
+
+
 def _pids(ours: int | None, reference: int | None) -> list[dict[str, Any]]:
     """The default records with the given pid on each side; None removes the pid."""
     calls = _calls()
@@ -831,7 +872,7 @@ def _store_rows(store: Path, run_id: str, rows: list[dict[str, Any]]) -> None:
     )
 
 
-_OK_ROW = {"package": "aminx", "status": "ok", "key": "e" * 64, "scope": "package", "coverage": "exit_hook_only"}
+_OK_ROW = {"package": "aminx", "status": "ok", "code_digest": "e" * 64, "scope": "package", "coverage": "exit_hook_only"}
 
 
 @pytest.mark.parametrize(
@@ -839,10 +880,10 @@ _OK_ROW = {"package": "aminx", "status": "ok", "key": "e" * 64, "scope": "packag
     [
         {**_OK_ROW, "coverage": "something_new"},
         {k: v for k, v in _OK_ROW.items() if k != "coverage"},
-        {k: v for k, v in _OK_ROW.items() if k != "key"},
-        {**_OK_ROW, "key": "not-hex"},
+        {k: v for k, v in _OK_ROW.items() if k != "code_digest"},
+        {**_OK_ROW, "code_digest": "not-hex"},
     ],
-    ids=["unknown_coverage", "missing_coverage", "missing_key", "non_hex_key"],
+    ids=["unknown_coverage", "missing_coverage", "missing_code_digest", "non_hex_code_digest"],
 )
 def test_g06_row_shape_is_checked_so_an_unknown_value_cannot_pass(ws, row: dict[str, Any]) -> None:
     store, cat, decl_path, decl = ws
@@ -863,7 +904,7 @@ def test_g06_well_formed_row_passes(ws) -> None:
 # --- G06, D-S: a script-scope key counts beside a valid package key of the same run -------------
 
 _SCRIPT_KEY = "f" * 64
-_SCRIPT_ROW = {**_OK_ROW, "package": "__main__", "key": _SCRIPT_KEY, "scope": "main_script_only"}
+_SCRIPT_ROW = {**_OK_ROW, "package": "__main__", "code_digest": _SCRIPT_KEY, "scope": "main_script_only"}
 
 
 def _calls_with_script_pointer() -> list[dict[str, Any]]:
@@ -888,7 +929,7 @@ def test_g06_script_row_beside_a_valid_package_row_counts(ws) -> None:
 def test_g06_script_row_never_rescues_an_invalid_package_row(ws) -> None:
     store, cat, decl_path, decl = ws
     _add_run(store, cat, decl, decl_path, "run-badpkg", calls=_calls_with_script_pointer())
-    _store_rows(store, "run-badpkg", [{**_OK_ROW, "key": "not-hex"}, _SCRIPT_ROW])
+    _store_rows(store, "run-badpkg", [{**_OK_ROW, "code_digest": "not-hex"}, _SCRIPT_ROW])
     cell = _grade(ws)
     assert cell["verdict"] == "inconclusive"
     assert "revision_mismatch" in cell["flags"] and "code_key_absent" in cell["flags"]
@@ -900,7 +941,7 @@ def test_g06_pooled_runs_with_different_script_keys_are_inconclusive(ws) -> None
     _add_run(store, cat, decl, decl_path, "run-sk1", calls=_calls_with_script_pointer())
     _add_run(store, cat, decl, decl_path, "run-sk2", calls=_calls_with_script_pointer())
     _store_rows(store, "run-sk1", [_OK_ROW, _SCRIPT_ROW])
-    _store_rows(store, "run-sk2", [_OK_ROW, {**_SCRIPT_ROW, "key": "a" * 64}])
+    _store_rows(store, "run-sk2", [_OK_ROW, {**_SCRIPT_ROW, "code_digest": "a" * 64}])
     cell = _grade(ws)
     assert cell["verdict"] == "inconclusive"
     assert "code_key_mismatch" in cell["flags"] and "code_key_script_scope" not in cell["flags"]
@@ -951,7 +992,8 @@ def test_the_result_records_what_decided_and_verify_names_a_swapped_loaded_recor
     cell = _cell(graded.result, decl)
     (evidence,) = cell["env_evidence"]
     assert evidence["run_id"] == "run-evid"
-    assert evidence["code_keys"][0]["package"] == "aminx" and len(evidence["code_keys"][0]["key"]) == 64
+    assert evidence["code_keys"][0]["package"] == "aminx" and len(evidence["code_keys"][0]["code_digest"]) == 64
+    assert "key" not in evidence["code_keys"][0]
     assert evidence["code_keys"][0]["coverage"] == "exit_hook_only"
     assert len(evidence["loaded_record_sha256"]) == 64
     assert graded.result["grade_inputs"]["partially_applied"]["G06"] == ["code_key"]
@@ -1068,6 +1110,38 @@ def test_judgement_mark_must_exist_and_its_hash_is_checked_on_verify(ws) -> None
     _entry_path(judgement_root(store), mark).unlink()
     with pytest.raises(ParityVerifyError, match=mark):
         grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
+
+
+def test_g06_reads_legacy_loaded_files_v3_and_emits_code_digest(ws) -> None:
+    """Backward compatibility: loaded_files/3 records carrying ``key`` pass G06 and emit ``code_digest``."""
+    from bathos.parity.report import build_parity_report
+
+    store, cat, decl_path, decl = ws
+    _add_run(store, cat, decl, decl_path, "run-v3-compat", calls=_calls())
+    legacy_row = {"package": "aminx", "status": "ok", "key": "e" * 64, "scope": "package", "coverage": "exit_hook_only"}
+    assert (
+        store_loaded_files(
+            run_id="run-v3-compat",
+            merged={"schema": "bathos.loaded_files/3", "code_keys": [legacy_row]},
+            cwd=store,
+            environ={"BTH_PARITY_STORE": str(store)},
+        )
+        == "stored"
+    )
+    graded = grade_parity_record(
+        decl_path, parity_store=store, catalog_dir=cat, as_of="2026-11-30T12:00:00Z", track_run=False
+    )
+    cell = _cell(graded.result, decl)
+    assert cell["verdict"] == "pass"
+    (ev_key,) = cell["env_evidence"][0]["code_keys"]
+    assert ev_key["code_digest"] == "e" * 64
+    assert "key" not in ev_key
+
+    _, rep = build_parity_report(graded.result_path, decl_path=decl_path, parity_store=store, catalog_dir=cat)
+    rep_cell = _cell(rep, decl)
+    (rep_key,) = rep_cell["env_evidence"][0]["code_keys"]
+    assert rep_key["code_digest"] == "e" * 64
+    assert "key" not in rep_key
 
 
 def test_declaration_is_parsed_confirmatory(ws) -> None:

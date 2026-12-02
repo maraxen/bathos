@@ -37,7 +37,7 @@ def install_code_key_seed(monkeypatch: pytest.MonkeyPatch) -> None:
             {
                 "package": "seeded",
                 "status": "ok",
-                "key": SEED_KEY,
+                "code_digest": SEED_KEY,
                 "scope": "package",
                 "coverage": "exit_hook_only",
             }

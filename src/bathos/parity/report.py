@@ -26,6 +26,7 @@ from bathos.parity.badge import (
 from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.evidence import load_cell_evidence_for_record
 from bathos.parity.grader import CellOverlayHook, environment_note, grade_parity_record
+from bathos.parity.pathdisplay import display_path
 from bathos.parity.schema import (
     ENVIRONMENT_STORE_KEYS,
     WEIGHTS_CHECKPOINT_STATUSES,
@@ -256,7 +257,10 @@ def build_t3_bundle_manifest(
     }
     effective_store_meta = store_meta if store_meta is not None else result.get("parity_store")
     if isinstance(effective_store_meta, Mapping):
-        manifest["parity_store"] = dict(effective_store_meta)
+        copied_meta = dict(effective_store_meta)
+        if store_meta is None and isinstance(copied_meta.get("path"), str):
+            copied_meta["path"] = display_path(copied_meta["path"])
+        manifest["parity_store"] = copied_meta
     manifest_bytes = canonical_report_bytes(manifest)
     bundle_sha = hashlib.sha256(manifest_bytes).hexdigest()
     if write:
@@ -354,7 +358,7 @@ def build_parity_report(
     store_meta = (
         dict(pinned_store_meta)
         if pinned_store_meta is not None
-        else {"path": str(store.root), "layer": store_res.source}
+        else {"path": display_path(str(store.root)), "layer": store_res.source}
     )
     bundle_sha, _t3_manifest = build_t3_bundle_manifest(
         result=result, declaration=declaration, store=store, store_meta=store_meta, write=write
@@ -770,7 +774,7 @@ def verify_parity_report(
                 "TIER_LINK_BROKEN:T2 report parity_store has content keys outside the environment fields "
                 f"{list(ENVIRONMENT_STORE_KEYS)}: {sorted(recorded_content)}"
             )
-        local_store = {"path": str(store.root), "layer": _store_res.source}
+        local_store = {"path": display_path(str(store.root)), "layer": _store_res.source}
         listed = {d["field"]: d for d in environment_differs}
         for key in ENVIRONMENT_STORE_KEYS:
             recorded_value = recorded_env.get(key)

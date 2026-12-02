@@ -46,6 +46,7 @@ import fnmatch
 import hashlib
 import json
 import logging
+import math
 import os
 import platform
 import re
@@ -61,7 +62,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from bathos.dependency_provenance import _PYTHON_RE, _load_toml, _nearest, probe_command
+from bathos.dependency_provenance import (
+    _load_toml,
+    _nearest,
+    _python_shebang_interpreter,
+    probe_command,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -198,7 +204,7 @@ class EnvCaptureSettings:
     source: str
     config_error: str | None = None
     #: Total budget for the parent's hashing of the exit shim's loaded files (WP12c). Read from
-    #: ``[provenance] shim_hash_budget_s``; the child never hashes.
+    #: ``[provenance] shim_hash_budget_s`` (``0`` reads records and skips hashing); the child never hashes.
     shim_hash_budget_s: float = 10.0
 
 
@@ -251,10 +257,15 @@ def resolve_env_capture_settings(sidecar_path: Path | None, start: Path) -> EnvC
         if "shim_hash_budget_s" in section and not seen_budget:
             seen_budget = True
             value = section["shim_hash_budget_s"]
-            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+                and value >= 0
+            ):
                 shim_budget = float(value)
             else:
-                errors.append(f"{path} [provenance] shim_hash_budget_s must be a positive number")
+                errors.append(f"{path} [provenance] shim_hash_budget_s must be a non-negative number")
     # Every malformed key is reported, not just the last one seen.
     error = "; ".join(errors) if errors else None
     return EnvCaptureSettings(enabled, timeout_s, source, error, shim_budget)
@@ -419,19 +430,10 @@ def _launch_command(argv: list[str], cwd: Path) -> tuple[list[str], str | None] 
         return None
     if not script.is_absolute():
         script = cwd / script
-    try:
-        with script.open("rb") as fh:
-            first = fh.readline(512).decode("utf-8", "replace").strip()
-    except OSError:
+    interp = _python_shebang_interpreter(script)
+    if interp is None:
         return None
-    if not first.startswith("#!"):
-        return None
-    parts = first[2:].split()
-    if parts and Path(parts[0]).name == "env":
-        parts = parts[1:]
-    if not parts or not _PYTHON_RE.match(Path(parts[0]).name.lower()):
-        return None
-    return [parts[0]], str(script.resolve().parent)
+    return [interp], str(script.resolve().parent)
 
 
 #: How long the parent waits for a killed probe to be reaped before it gives up and records
