@@ -10670,6 +10670,153 @@ async def mcp_parity_amend_tool(
     )
 
 
+@cisternal.tool(registry="bathos-cli", name="parity_audit", cli_group="parity", cli_name="audit")
+def parity_audit_tool(
+    parity_store: str = "",
+    project_root: str = "",
+    result_paths: list[str] | None = None,
+    json_output: bool = False,
+) -> dict:
+    """Audit parity store integrity: chains, blobs, index vs scan, and external tail anchors."""
+    from bathos.errors import EXCEPTION_TO_CODE
+    from bathos.parity.audit import audit_parity_store
+    from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    start_dir = Path(project_root).resolve() if project_root else None
+    try:
+        verdict = audit_parity_store(
+            parity_store=parity_store or None,
+            start_dir=start_dir,
+            result_paths=result_paths,
+        )
+    except (
+        ParityLedgerError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.CATALOG_ERROR)
+        return {
+            "ok": False,
+            "error": str(exc),
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+        }
+
+    if not verdict["ok"]:
+        code = BathosErrorCode.CATALOG_ERROR
+        summary = "; ".join(f["message"] for f in verdict["findings"]) or "Parity store audit failed"
+        verdict["error_code"] = code.value
+        verdict["error"] = summary
+        verdict["resolution_hint"] = RESOLUTION_HINTS.get(code, "")
+        return verdict
+
+    if not json_output:
+        verdict["message"] = (
+            f"OK: parity store {verdict['store_root']} clean "
+            f"(ledger={verdict['ledger_tail']['entries_checked']}, "
+            f"judgements={verdict['judgement_tail']['entries_checked']}, "
+            f"blobs={verdict['blobs_checked']}, "
+            f"anchors={verdict['external_anchors_checked']})"
+        )
+    return verdict
+
+
+parity_audit_tool.__annotations__["json_output"] = Annotated[
+    bool, cyclopts.Parameter(name="--json")
+]
+
+
+@cisternal.tool(registry="bathos", name="parity_audit")
+@traced_tool
+async def mcp_parity_audit_tool(
+    parity_store: str = "",
+    project_root: str = "",
+    result_paths: list[str] | None = None,
+    json_output: bool = False,
+) -> dict:
+    """Audit parity store integrity: chains, blobs, index vs scan, and external tail anchors."""
+    return parity_audit_tool(
+        parity_store=parity_store,
+        project_root=project_root,
+        result_paths=result_paths,
+        json_output=json_output,
+    )
+
+
+@cisternal.tool(
+    registry="bathos-cli",
+    name="parity_ledger_backfill",
+    cli_group="parity ledger",
+    cli_name="backfill",
+)
+def parity_ledger_backfill_tool(
+    parity_store: str = "",
+    project_root: str = "",
+    json_output: bool = False,
+) -> dict:
+    """One-shot backfill of pre-ledger declaration blobs into an empty parity ledger."""
+    from bathos.errors import EXCEPTION_TO_CODE
+    from bathos.parity.audit import backfill_parity_ledger
+    from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    start_dir = Path(project_root).resolve() if project_root else None
+    try:
+        res = backfill_parity_ledger(
+            parity_store=parity_store or None,
+            start_dir=start_dir,
+        )
+    except (
+        ParityLedgerError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.CATALOG_ERROR)
+        return {
+            "ok": False,
+            "error": str(exc),
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+        }
+
+    out = res.to_dict()
+    if not json_output:
+        out["message"] = (
+            f"Backfilled {res.entries_appended} declaration entry(ies) "
+            f"across {res.records_backfilled} record(s) in {res.store_root}"
+        )
+    return out
+
+
+parity_ledger_backfill_tool.__annotations__["json_output"] = Annotated[
+    bool, cyclopts.Parameter(name="--json")
+]
+
+
+@cisternal.tool(registry="bathos", name="parity_ledger_backfill")
+@traced_tool
+@require_write_token
+async def mcp_parity_ledger_backfill_tool(
+    parity_store: str = "",
+    project_root: str = "",
+    json_output: bool = False,
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """One-shot backfill of pre-ledger declaration blobs into an empty parity ledger.
+
+    Requires token= (~/.bth/mcp_token) except over stdio (debt #619, #2841)."""
+    return parity_ledger_backfill_tool(
+        parity_store=parity_store,
+        project_root=project_root,
+        json_output=json_output,
+    )
+
+
 def add_campaign_edge_tool(
     child_campaign_id: str = "",
     parent_campaign_id: str = "",
@@ -12119,6 +12266,8 @@ _WIRED = wire(
         "appraise",
         "parity_register",
         "parity_amend",
+        "parity_audit",
+        "parity_ledger_backfill",
         "closing_verify",
         "closing_dry_run",
         # closure register (#3350)

@@ -89,6 +89,8 @@ def _append_declaration_entry(
     decl_sha: str,
     data: dict[str, Any],
     meta_payload: dict[str, Any],
+    *,
+    store: ParityStore | None = None,
 ) -> None:
     """Append this declaration version to the ledger unless the ledger already holds it.
 
@@ -101,9 +103,10 @@ def _append_declaration_entry(
         declaration_sha256=decl_sha,
         pair_key=pair_key_string(pair_identity_key(data)),
         payload=meta_payload,
+        store=store,
     )
     # declare is one of the two writers allowed to persist the index (the other is the audit check).
-    refresh_index(store_root, persist=True)
+    refresh_index(store_root, persist=True, store=store)
 
 
 def declare_parity_record(
@@ -156,7 +159,7 @@ def declare_parity_record(
         first_data = json.loads(first_meta_path.read_text(encoding="utf-8"))
         first_sha = str(first_data["declaration_sha256"])
 
-    _append_declaration_entry(store.root, record_id, decl_sha, data, ledger_payload)
+    _append_declaration_entry(store.root, record_id, decl_sha, data, ledger_payload, store=store)
 
     return DeclareResult(
         record_id=record_id,

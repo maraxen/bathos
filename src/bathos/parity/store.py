@@ -10,6 +10,12 @@ Spec 261123 §3.1 and §12.2 WP01:
 - Plain content-addressed layout: ``<store>/<sha[:2]>/<sha>``
 - Atomic per-writer writes via temp file + ``os.replace``.
 - Pre-write file-count and byte-quota check emitting a warning when exceeded.
+
+Supported filesystem semantics:
+- Requires a POSIX-compliant local or shared filesystem providing atomic same-filesystem
+  ``os.replace`` and ``os.fsync`` durability (and atomic ``os.link`` plus advisory
+  ``fcntl.flock`` for ledger writes). Object stores and non-POSIX filesystems lacking
+  atomic rename/hard-link semantics are not supported.
 """
 
 from __future__ import annotations
@@ -556,6 +562,8 @@ class ParityStore:
         for dirpath, _dirnames, filenames in self.root.walk():
             for name in filenames:
                 if name.startswith(".") and name.endswith(".tmp"):
+                    continue
+                if name.endswith(".tmp.parquet") or name == ".lock":
                     continue
                 count += 1
                 with contextlib.suppress(OSError):

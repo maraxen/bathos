@@ -24,6 +24,15 @@ failing entry and why. What it catches, and what it does not:
   at the next entry, by ``prev_hash`` mismatch, and the verdict names that next entry.
 - A recomputed tail, or a truncated tail, is not caught without an external anchor of the
   tail hash. The chain is tamper-evident in the middle, not against rewriting the end.
+
+Supported filesystem semantics:
+- Requires a POSIX-compliant local or shared filesystem with atomic ``os.link`` (exclusive
+  hard-link create), atomic ``os.replace``, and ``os.fsync`` durability.
+- ``ledger_lock`` uses ``fcntl.flock``, which is advisory and local to one host/kernel.
+  Because ``flock`` cannot be relied upon alone across remote/network filesystems (such as
+  NFS), ``append_declaration_once`` and ``append_registration_once`` re-check their duplicate
+  keys and ``supersedes`` links inside ``append_entry``'s ``os.link`` retry loop on every
+  retry.
 """
 
 from __future__ import annotations
@@ -38,14 +47,14 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, overload
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from bathos.ledger import AppendOnlyLedger
 from bathos.parity.schema import canonical_json
-from bathos.parity.store import ParityStore, atomic_write_json
+from bathos.parity.store import ParityStore, atomic_write_json, resolve_parity_store
 
 LEDGER_DIRNAME = "ledger"
 FRAGMENT_PREFIX = "entry"
@@ -290,8 +299,24 @@ def claim_retry_count() -> int:
         return _claim_retries
 
 
+def _quota_store(
+    store_root: Path | str | ParityStore,
+    *,
+    store: ParityStore | None = None,
+) -> ParityStore:
+    """Resolve a :class:`ParityStore` with configured quota caps for ledger write checks."""
+    if store is not None:
+        return store
+    if isinstance(store_root, ParityStore):
+        return store_root
+    root = Path(store_root)
+    res = resolve_parity_store(explicit=root)
+    return ParityStore(root, max_files=res.max_files, max_bytes=res.max_bytes)
+
+
+@overload
 def append_entry(
-    store_root: Path | str,
+    store_root: Path | str | ParityStore,
     *,
     kind: str,
     record_id: str,
@@ -299,16 +324,66 @@ def append_entry(
     pair_key: str,
     payload: dict[str, Any],
     supersedes: str = "",
-) -> ParityLedgerEntry:
-    """Append one hash-chained entry and return it.
+    store: ParityStore | None = None,
+    dedupe_check: None = None,
+) -> ParityLedgerEntry: ...
+
+
+@overload
+def append_entry(
+    store_root: Path | str | ParityStore,
+    *,
+    kind: str,
+    record_id: str,
+    declaration_sha256: str,
+    pair_key: str,
+    payload: dict[str, Any],
+    supersedes: str = "",
+    store: ParityStore | None = None,
+    dedupe_check: Callable[[list[ParityLedgerEntry]], tuple[bool, str]],
+) -> ParityLedgerEntry | None: ...
+
+
+def append_entry(
+    store_root: Path | str | ParityStore,
+    *,
+    kind: str,
+    record_id: str,
+    declaration_sha256: str,
+    pair_key: str,
+    payload: dict[str, Any],
+    supersedes: str = "",
+    store: ParityStore | None = None,
+    dedupe_check: Callable[[list[ParityLedgerEntry]], tuple[bool, str]] | None = None,
+) -> ParityLedgerEntry | None:
+    """Append one hash-chained entry and return it (or ``None`` if ``dedupe_check`` hits).
 
     The entry id is claimed with an exclusive create (``os.link``). A second appender for the same
-    id fails the link and re-reads the tail, so the chain does not fork. This is tested with
-    threads on one host. It is not tested across hosts on network filesystems.
+    id fails the link and re-reads the tail, so the chain does not fork. When ``dedupe_check`` is
+    supplied, it is re-evaluated inside the retry loop on every attempt so duplicate-key avoidance
+    does not depend solely on local advisory ``fcntl.flock``.
     """
-    root = Path(store_root)
+    quota_store = _quota_store(store_root, store=store)
+    root = quota_store.root if isinstance(store_root, ParityStore) else Path(store_root)
+    payload_json = canonical_json(payload)
+    quota_checked = False
     for _ in range(MAX_APPEND_ATTEMPTS):
+        effective_supersedes = supersedes
+        entries: list[ParityLedgerEntry] | None = None
+        if dedupe_check is not None:
+            entries = read_entries(root)
+            is_dup, effective_supersedes = dedupe_check(entries)
+            if is_dup:
+                return None
         tail = high_water_mark(root)
+        if dedupe_check is not None and tail is not None and (
+            entries is None or not entries or entries[-1].entry_id != tail
+        ):
+            entries = read_entries(root)
+            is_dup, effective_supersedes = dedupe_check(entries)
+            if is_dup:
+                return None
+            tail = entries[-1].entry_id if entries else None
         seq = 1 if tail is None else int(tail) + 1
         prev_hash = GENESIS_HASH if tail is None else _read_entry_file(_entry_path(root, tail)).entry_hash
         fields: dict[str, Any] = {
@@ -316,13 +391,17 @@ def append_entry(
             "kind": kind,
             "record_id": record_id,
             "declaration_sha256": declaration_sha256,
-            "supersedes": supersedes,
+            "supersedes": effective_supersedes,
             "pair_key": pair_key,
-            "payload": canonical_json(payload),
+            "payload": payload_json,
             "appended_at": datetime.now(UTC).isoformat(),
             "prev_hash": prev_hash,
         }
         entry = ParityLedgerEntry(**fields, entry_hash=entry_hash_of(fields))
+        if not quota_checked:
+            est_bytes = len(canonical_json(asdict(entry)).encode("utf-8"))
+            quota_store.check_quota(additional_files=1, additional_bytes=est_bytes)
+            quota_checked = True
         try:
             PARITY_LEDGER.write_fragment(entry, root, exclusive=True)
         except FileExistsError:
@@ -347,6 +426,57 @@ def delete_entry(store_root: Path | str, entry_id: str) -> None:
     )
 
 
+def _verify_and_read_entries(
+    store_root: Path | str, *, up_to: str | None = None
+) -> tuple[ChainVerdict, list[ParityLedgerEntry]]:
+    """Verify the ledger chain and return ``(verdict, entries)`` in a single pass."""
+    ids = _listed_ids(store_root)
+    if up_to is not None:
+        ids = [i for i in ids if i <= up_to]
+    expected_prev = GENESIS_HASH
+    prev_id: str | None = None
+    entries: list[ParityLedgerEntry] = []
+    for seq, present in enumerate(ids, start=1):
+        want = format_entry_id(seq)
+        if present != want:
+            return (
+                ChainVerdict(False, seq - 1, want, f"missing entry {want} (next on disk is {present})"),
+                entries,
+            )
+        try:
+            entry = _read_entry_file(_entry_path(store_root, want))
+        except Exception as exc:  # noqa: BLE001 - any unreadable entry is a broken link
+            return ChainVerdict(False, seq - 1, want, f"unreadable entry: {exc}"), entries
+        if entry.entry_id != want:
+            return (
+                ChainVerdict(
+                    False, seq - 1, want, f"file entry_{want} holds entry_id {entry.entry_id}"
+                ),
+                entries,
+            )
+        if entry_hash_of(asdict(entry)) != entry.entry_hash:
+            return (
+                ChainVerdict(False, seq - 1, want, "entry_hash does not match this entry's content"),
+                entries,
+            )
+        if entry.prev_hash != expected_prev:
+            where = f"predecessor {prev_id}" if prev_id is not None else "the genesis hash"
+            return (
+                ChainVerdict(
+                    False,
+                    seq - 1,
+                    want,
+                    f"prev_hash does not match the entry_hash of {where}; an earlier entry was edited, "
+                    "reordered or removed",
+                ),
+                entries,
+            )
+        expected_prev = entry.entry_hash
+        prev_id = want
+        entries.append(entry)
+    return ChainVerdict(True, len(ids), None, None), entries
+
+
 def verify_chain(store_root: Path | str, *, up_to: str | None = None) -> ChainVerdict:
     """Walk the ledger in id order and name the first entry that breaks the chain.
 
@@ -357,37 +487,8 @@ def verify_chain(store_root: Path | str, *, up_to: str | None = None) -> ChainVe
     With ``up_to`` the walk stops at that id (inclusive), so an entry appended after a grade's
     high-water mark cannot break a replay of that grade.
     """
-    ids = _listed_ids(store_root)
-    if up_to is not None:
-        ids = [i for i in ids if i <= up_to]
-    expected_prev = GENESIS_HASH
-    prev_id: str | None = None
-    for seq, present in enumerate(ids, start=1):
-        want = format_entry_id(seq)
-        if present != want:
-            return ChainVerdict(False, seq - 1, want, f"missing entry {want} (next on disk is {present})")
-        try:
-            entry = _read_entry_file(_entry_path(store_root, want))
-        except Exception as exc:  # noqa: BLE001 - any unreadable entry is a broken link
-            return ChainVerdict(False, seq - 1, want, f"unreadable entry: {exc}")
-        if entry.entry_id != want:
-            return ChainVerdict(
-                False, seq - 1, want, f"file entry_{want} holds entry_id {entry.entry_id}"
-            )
-        if entry_hash_of(asdict(entry)) != entry.entry_hash:
-            return ChainVerdict(False, seq - 1, want, "entry_hash does not match this entry's content")
-        if entry.prev_hash != expected_prev:
-            where = f"predecessor {prev_id}" if prev_id is not None else "the genesis hash"
-            return ChainVerdict(
-                False,
-                seq - 1,
-                want,
-                f"prev_hash does not match the entry_hash of {where}; an earlier entry was edited, "
-                "reordered or removed",
-            )
-        expected_prev = entry.entry_hash
-        prev_id = want
-    return ChainVerdict(True, len(ids), None, None)
+    verdict, _entries = _verify_and_read_entries(store_root, up_to=up_to)
+    return verdict
 
 
 # ---------------------------------------------------------------------------
@@ -455,11 +556,118 @@ def _fold_into_pairs(pairs: dict[str, list[str]], entries: Iterable[ParityLedger
             bucket.append(e.record_id)
 
 
-def refresh_index(
+def _declarations_dir_digest(store_root: Path | str) -> str:
+    """Deterministic digest of ``<store>/declarations/`` listing and ``first.json`` contents."""
+    decl_root = Path(store_root) / "declarations"
+    items: list[Any] = []
+    if decl_root.is_dir():
+        for rec_dir in sorted(decl_root.iterdir(), key=lambda p: p.name):
+            if not rec_dir.is_dir():
+                continue
+            non_first = sorted(jf.name for jf in rec_dir.glob("*.json") if jf.name != "first.json")
+            first = rec_dir / "first.json"
+            if first.is_file():
+                try:
+                    first_tag = hashlib.sha256(first.read_bytes()).hexdigest()
+                except OSError:
+                    first_tag = "<unreadable>"
+            else:
+                first_tag = "<absent>"
+            items.append([rec_dir.name, non_first, first_tag])
+    return hashlib.sha256(canonical_json(items).encode("utf-8")).hexdigest()
+
+
+def _tail_id_and_hash(
+    store_root: Path | str, entries: list[ParityLedgerEntry] | None = None
+) -> tuple[str | None, str | None]:
+    """Return ``(tail_entry_id, tail_entry_hash)`` reading at most the single tail fragment."""
+    if entries is not None:
+        if not entries:
+            return None, None
+        tail = entries[-1]
+        return tail.entry_id, tail.entry_hash
+    tail_id = high_water_mark(store_root)
+    if tail_id is None:
+        return None, None
+    tail_entry = _read_entry_file(_entry_path(store_root, tail_id))
+    return tail_id, tail_entry.entry_hash
+
+
+def _compute_coverage_gaps(
+    store_root: Path | str, entries: list[ParityLedgerEntry]
+) -> list[tuple[str, str]]:
+    decl_root = Path(store_root) / "declarations"
+    on_disk: set[tuple[str, str]] = set()
+    gaps: set[tuple[str, str]] = set()
+    if decl_root.is_dir():
+        for rec_dir in decl_root.iterdir():
+            if not rec_dir.is_dir():
+                continue
+            for jf in rec_dir.glob("*.json"):
+                if jf.name != "first.json":
+                    on_disk.add((rec_dir.name, jf.stem))
+            first = rec_dir / "first.json"
+            if first.is_file():
+                try:
+                    sha = json.loads(first.read_text(encoding="utf-8"))["declaration_sha256"]
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError):
+                    gaps.add((rec_dir.name, "<unreadable first.json>"))
+                else:
+                    on_disk.add((rec_dir.name, str(sha)))
+    in_ledger = {(e.record_id, e.declaration_sha256) for e in entries if e.kind == KIND_DECLARATION}
+    return sorted((on_disk - in_ledger) | gaps)
+
+
+def _build_coverage_gap_cache(
     store_root: Path | str,
+    entries: list[ParityLedgerEntry],
+    *,
+    tail_id: str | None,
+    tail_hash: str | None,
+    decl_digest: str | None = None,
+) -> dict[str, Any]:
+    digest = decl_digest if decl_digest is not None else _declarations_dir_digest(store_root)
+    gaps = _compute_coverage_gaps(store_root, entries)
+    return {
+        "tail_entry_id": tail_id,
+        "tail_entry_hash": tail_hash,
+        "declarations_dir_digest": digest,
+        "gaps": [[rid, sha] for rid, sha in gaps],
+    }
+
+
+def _coverage_gap_cache_matches(
+    cache: Any,
+    *,
+    tail_id: str | None,
+    tail_hash: str | None,
+    decl_digest: str,
+) -> list[tuple[str, str]] | None:
+    if not isinstance(cache, dict):
+        return None
+    if (
+        cache.get("tail_entry_id") != tail_id
+        or cache.get("tail_entry_hash") != tail_hash
+        or cache.get("declarations_dir_digest") != decl_digest
+    ):
+        return None
+    raw_gaps = cache.get("gaps")
+    if not isinstance(raw_gaps, list):
+        return None
+    parsed: list[tuple[str, str]] = []
+    for item in raw_gaps:
+        if not isinstance(item, list) or len(item) != 2:
+            return None
+        parsed.append((str(item[0]), str(item[1])))
+    return parsed
+
+
+def refresh_index(
+    store_root: Path | str | ParityStore,
     *,
     persist: bool,
     entries: list[ParityLedgerEntry] | None = None,
+    store: ParityStore | None = None,
 ) -> dict[str, Any]:
     """Return the store index, brought up to the ledger high-water mark.
 
@@ -468,10 +676,14 @@ def refresh_index(
     stale index. A missing, malformed or stale index is rebuilt from the declaration entries; a
     current index whose mark is behind the tail is extended with only the later entries.
 
+    Also maintains ``coverage_gap_cache`` keyed by
+    ``(tail_entry_id, tail_entry_hash, declarations_dir_digest)`` when ``persist=True``.
+
     ``persist=False`` computes in memory and writes nothing. Only ``declare`` and the audit check
     pass ``persist=True``; grading must not write to the store.
     """
-    root = Path(store_root)
+    quota_store = _quota_store(store_root, store=store)
+    root = quota_store.root if isinstance(store_root, ParityStore) else Path(store_root)
     if entries is None:
         entries = read_entries(root)
     tail_entry = entries[-1] if entries else None
@@ -482,6 +694,7 @@ def refresh_index(
         mark_entry = next((e for e in entries if e.entry_id == stored["high_water"]), None)
         if mark_entry is None or mark_entry.entry_hash != stored.get("high_water_hash"):
             stored = None  # dangling or replaced mark: the index is stale
+    decl_digest = _declarations_dir_digest(root) if persist else None
     if stored is None:
         idx: dict[str, Any] = {
             "schema": INDEX_SCHEMA,
@@ -497,9 +710,34 @@ def refresh_index(
         idx["high_water"] = tail
         idx["high_water_hash"] = tail_hash
     else:
-        return stored
+        if not persist:
+            return stored
+        assert decl_digest is not None
+        if _coverage_gap_cache_matches(
+            stored.get("coverage_gap_cache"),
+            tail_id=tail,
+            tail_hash=tail_hash,
+            decl_digest=decl_digest,
+        ) is not None:
+            return stored
+        idx = stored
     if persist:
-        atomic_write_json(_index_path(root), idx)
+        idx["coverage_gap_cache"] = _build_coverage_gap_cache(
+            root,
+            entries,
+            tail_id=tail,
+            tail_hash=tail_hash,
+            decl_digest=decl_digest,
+        )
+        idx_path = _index_path(root)
+        serialized_bytes = (
+            json.dumps(idx, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
+        ).encode("utf-8")
+        quota_store.check_quota(
+            additional_files=0 if idx_path.is_file() else 1,
+            additional_bytes=len(serialized_bytes),
+        )
+        atomic_write_json(idx_path, idx)
     return idx
 
 
@@ -542,29 +780,26 @@ def ledger_coverage_gap(
     Every ``declarations/<record_id>/<sha>.json`` and the sha named by ``first.json`` count as
     versions. Blobs are not read. An unreadable ``first.json`` is reported as a gap, so the scan
     still decides and raises on it. A non-empty result means the index cannot answer alone.
+
+    Uses ``coverage_gap_cache`` in ``ledger_index.json`` when
+    ``(tail_entry_id, tail_entry_hash, declarations_dir_digest)`` matches, avoiding a full read
+    of all ledger parquet fragments.
     """
-    decl_root = Path(store_root) / "declarations"
-    on_disk: set[tuple[str, str]] = set()
-    gaps: set[tuple[str, str]] = set()
-    if decl_root.is_dir():
-        for rec_dir in decl_root.iterdir():
-            if not rec_dir.is_dir():
-                continue
-            for jf in rec_dir.glob("*.json"):
-                if jf.name != "first.json":
-                    on_disk.add((rec_dir.name, jf.stem))
-            first = rec_dir / "first.json"
-            if first.is_file():
-                try:
-                    sha = json.loads(first.read_text(encoding="utf-8"))["declaration_sha256"]
-                except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError):
-                    gaps.add((rec_dir.name, "<unreadable first.json>"))
-                else:
-                    on_disk.add((rec_dir.name, str(sha)))
+    decl_digest = _declarations_dir_digest(store_root)
+    tail_id, tail_hash = _tail_id_and_hash(store_root, entries)
+    stored = _read_index(store_root)
+    if stored is not None:
+        cached = _coverage_gap_cache_matches(
+            stored.get("coverage_gap_cache"),
+            tail_id=tail_id,
+            tail_hash=tail_hash,
+            decl_digest=decl_digest,
+        )
+        if cached is not None:
+            return cached
     if entries is None:
         entries = read_entries(store_root)
-    in_ledger = {(e.record_id, e.declaration_sha256) for e in entries if e.kind == KIND_DECLARATION}
-    return sorted((on_disk - in_ledger) | gaps)
+    return _compute_coverage_gaps(store_root, entries)
 
 
 @dataclass(frozen=True)
@@ -620,7 +855,12 @@ def check_index_against_scan(
     latest = latest_per_record(entries)
     checked = 0
     for rid in sorted(latest):
-        decl = tomllib.loads(store.get_bytes(latest[rid].declaration_sha256).decode("utf-8"))
+        sha = latest[rid].declaration_sha256
+        try:
+            decl = tomllib.loads(store.get_bytes(sha).decode("utf-8"))
+        except (FileNotFoundError, ValueError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+            meta = _scan_order_meta_path(root, rid, sha)
+            return IndexVerdict(False, checked, rid, prior_blob_error_message(sha, meta, exc))
         key = pair_identity_key(decl)
         indexed = 0 if not key[0] else sum(
             1 for other in idx["pairs"].get(pair_key_string(key), []) if other != rid
@@ -652,13 +892,12 @@ def indexed_prior_count(
     key = pair_identity_key(declaration)
     if not key[0]:
         return 0
-    chain = verify_chain(store_root, up_to=up_to)
+    chain, entries = _verify_and_read_entries(store_root, up_to=up_to)
     if not chain.ok:
         raise ParityLedgerError(
             f"parity ledger chain is broken at {chain.first_broken}: {chain.reason}; "
             "refusing to count prior records from it"
         )
-    entries = read_entries(store_root, up_to=up_to)
     if up_to is None and ledger_coverage_gap(store_root, entries):
         return None
     # Grading folds the pairs from the ledger entries it has just verified. The persisted
@@ -694,29 +933,36 @@ def ledger_lock(store_root: Path | str) -> Iterator[None]:
 
 
 def append_declaration_once(
-    store_root: Path | str,
+    store_root: Path | str | ParityStore,
     *,
     record_id: str,
     declaration_sha256: str,
     pair_key: str,
     payload: dict[str, Any],
+    store: ParityStore | None = None,
 ) -> ParityLedgerEntry | None:
     """Append a declaration version unless ``(record_id, declaration_sha256)`` is already held.
 
-    The dedupe check and the append are one step under :func:`ledger_lock`, so two concurrent
-    declares of the same bytes yield one entry, and two versions yield a linear supersedes chain.
+    The dedupe check and the append run under :func:`ledger_lock` and are also re-checked inside
+    :func:`append_entry`'s exclusive-create retry loop on every retry, so two concurrent declares of
+    the same bytes yield one entry and two versions yield a linear supersedes chain even when
+    advisory ``flock`` is unavailable or bypassed.
     Returns the new entry, or ``None`` when the version was already present.
     """
-    with ledger_lock(store_root):
-        entries = read_entries(store_root)
+
+    def _dedupe(entries: list[ParityLedgerEntry]) -> tuple[bool, str]:
         if any(
             e.kind == KIND_DECLARATION
             and e.record_id == record_id
             and e.declaration_sha256 == declaration_sha256
             for e in entries
         ):
-            return None
+            return True, ""
         prior = latest_per_record(entries).get(record_id)
+        return False, prior.entry_id if prior is not None else ""
+
+    lock_root = store_root.root if isinstance(store_root, ParityStore) else store_root
+    with ledger_lock(lock_root):
         return append_entry(
             store_root,
             kind=KIND_DECLARATION,
@@ -724,27 +970,29 @@ def append_declaration_once(
             declaration_sha256=declaration_sha256,
             pair_key=pair_key,
             payload=payload,
-            supersedes=prior.entry_id if prior is not None else "",
+            store=store,
+            dedupe_check=_dedupe,
         )
 
 
 def append_registration_once(
-    store_root: Path | str,
+    store_root: Path | str | ParityStore,
     *,
     record_id: str,
     declaration_sha256: str,
     result_sha256: str,
     pair_key: str,
     payload: dict[str, Any],
+    store: ParityStore | None = None,
 ) -> ParityLedgerEntry | None:
     """Append a ``registration`` ledger entry unless this ``(record_id, decl_sha, result_sha)``
     was already registered.
 
-    Serialized under :func:`ledger_lock` and chained via ``supersedes`` onto the latest entry
-    for ``record_id``.
+    Serialized under :func:`ledger_lock` and re-checked inside :func:`append_entry`'s retry loop
+    on every retry, chaining ``supersedes`` onto the latest entry for ``record_id``.
     """
-    with ledger_lock(store_root):
-        entries = read_entries(store_root)
+
+    def _dedupe(entries: list[ParityLedgerEntry]) -> tuple[bool, str]:
         for e in entries:
             if (
                 e.kind == KIND_REGISTRATION
@@ -756,8 +1004,12 @@ def append_registration_once(
                 except (ValueError, TypeError):
                     existing_payload = {}
                 if existing_payload.get("result_sha256") == result_sha256:
-                    return None
+                    return True, ""
         prior = max((e for e in entries if e.record_id == record_id), key=lambda e: e.entry_id, default=None)
+        return False, prior.entry_id if prior is not None else ""
+
+    lock_root = store_root.root if isinstance(store_root, ParityStore) else store_root
+    with ledger_lock(lock_root):
         return append_entry(
             store_root,
             kind=KIND_REGISTRATION,
@@ -765,5 +1017,6 @@ def append_registration_once(
             declaration_sha256=declaration_sha256,
             pair_key=pair_key,
             payload=payload,
-            supersedes=prior.entry_id if prior is not None else "",
+            store=store,
+            dedupe_check=_dedupe,
         )

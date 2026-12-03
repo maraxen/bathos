@@ -52,6 +52,11 @@ init_telemetry()
 with contextlib.suppress(OSError):
     get_or_create_token()
 
+parity_app = cyclopts.App(
+    name="parity", help="Parity-record and comparison-evidence standard commands."
+)
+app.command(parity_app)
+
 # Importing bathos.mcp executes its module-level @cisternal.tool decorations,
 # populating the "bathos-cli" registry partition this wire() call snapshots.
 import bathos.mcp as _bathos_mcp  # noqa: E402 — must follow app construction, F401 — decoration side effect
@@ -60,6 +65,9 @@ wire(
     None,
     app,
     registry="bathos-cli",
+    cli_group_help={
+        ("parity", "ledger"): "Parity ledger inspection and backfill commands.",
+    },
     expected=[
         # campaign group (Milestone 1 pilot)
         "campaign_create",
@@ -194,6 +202,9 @@ wire(
         "escalation_validate",
         "outcome_record",
         "outcome_blockers",
+        # parity ledger audit & backfill (#6832, #3693, #3695)
+        "parity_audit",
+        "parity_ledger_backfill",
     ],
 )
 
@@ -3140,8 +3151,6 @@ def bearings_shadow_check_cmd(
     print(json.dumps(res, indent=2, default=str))
 
 
-parity_app = cyclopts.App(name="parity", help="Parity-record and comparison-evidence standard commands.")
-app.command(parity_app)
 app.command(judgement_app)
 
 
