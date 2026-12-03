@@ -31,7 +31,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import duckdb
 import pyarrow as pa
@@ -45,6 +45,9 @@ from bathos.lock_ref import read_lock_bytes
 from bathos.query import get_run, list_runs
 from bathos.schema import Run
 from bathos.telemetry import event
+
+if TYPE_CHECKING:
+    from packaging.specifiers import SpecifierSet
 
 _LEDGER_TABLE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS blast_radius_ledger (
@@ -959,15 +962,22 @@ def _assess_input_artifact_run(
     )
 
 
+_PEP440_OP_RE = re.compile(r"===|~=|<=|>=|!=|==|<|>")
+_VALID_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+
+
 def _resolve_instrument_spec(
     instrument: str, project_root: Path
-) -> tuple[str, str | None, Any | None]:
-    """Parse *instrument* into ``(package, target_version, defect_entry)``."""
+) -> tuple[str, str | None, SpecifierSet | None, Any | None]:
+    """Parse *instrument* into ``(package, target_version, specifier, defect_entry)``."""
     from bathos.version_resolver import load_instrument_registries
 
     val = instrument.strip()
+    if not val:
+        raise ValueError(f"malformed instrument anchor {instrument!r}")
     registries = load_instrument_registries(project_root)
 
+    # 1. Scoped defect ID: pkg:defect_id
     if ":" in val and "://" not in val:
         pkg, _, defect_id = val.partition(":")
         pkg, defect_id = pkg.strip(), defect_id.strip()
@@ -979,26 +989,69 @@ def _resolve_instrument_spec(
         entry = next((e for e in reg.entries if e.id == defect_id), None)
         if entry is None:
             raise ValueError(f"instrument defect {defect_id!r} not found in {pkg!r} registry")
-        return pkg, None, entry
+        return pkg, None, None, entry
 
-    if "==" in val:
-        pkg, _, ver = val.partition("==")
-        if not pkg.strip() or not ver.strip():
-            raise ValueError(f"malformed instrument anchor {instrument!r}")
-        return pkg.strip(), ver.strip(), None
-
+    # 2. Exact pin @: pkg@ver_or_commit
     if "@" in val:
         pkg, _, ver = val.partition("@")
-        if not pkg.strip() or not ver.strip():
+        pkg, ver = pkg.strip(), ver.strip()
+        if not pkg or not ver:
             raise ValueError(f"malformed instrument anchor {instrument!r}")
-        return pkg.strip(), ver.strip(), None
+        return pkg, ver, None, None
 
+    # 3. PEP 440 specifier expressions & === / ==
+    op_match = _PEP440_OP_RE.search(val)
+    if op_match is not None:
+        if op_match.start() == 0:
+            raise ValueError(f"malformed instrument anchor {instrument!r}")
+        pkg = val[: op_match.start()].strip()
+        spec_str = val[op_match.start() :].strip()
+        op = op_match.group(0)
+        rhs = val[op_match.end() :].strip()
+        if "[" in pkg or "]" in pkg:
+            raise ValueError(
+                "package extras syntax '[...]' is not supported in --instrument; "
+                "pass the distribution name cleanly"
+            )
+        if not _VALID_PKG_NAME_RE.fullmatch(pkg):
+            raise ValueError(f"malformed instrument package name {pkg!r} in {instrument!r}")
+        if (
+            op == "=="
+            and rhs
+            and "," not in rhs
+            and "*" not in rhs
+            and not _PEP440_OP_RE.search(rhs)
+        ):
+            return pkg, rhs, None, None
+
+        clauses = [c.strip() for c in spec_str.split(",")]
+        if not clauses or any(not c for c in clauses):
+            raise ValueError(f"malformed instrument version specifier {instrument!r}")
+        from packaging.specifiers import InvalidSpecifier, SpecifierSet
+
+        try:
+            spec_obj = SpecifierSet(spec_str, prereleases=True)
+        except InvalidSpecifier as exc:
+            raise ValueError(f"malformed instrument version specifier {instrument!r}: {exc}") from exc
+        if not len(spec_obj):
+            raise ValueError(f"malformed instrument version specifier {instrument!r}")
+        return pkg, None, spec_obj, None
+
+    # 4. Bare defect ID lookup across loaded registries
     for pkg, reg in registries.items():
         for entry in reg.entries:
             if entry.id == val:
-                return pkg, None, entry
+                return pkg, None, None, entry
 
-    return val, None, None
+    # 5. Bare package name
+    if "[" in val or "]" in val:
+        raise ValueError(
+            "package extras syntax '[...]' is not supported in --instrument; "
+            "pass the distribution name cleanly"
+        )
+    if not _VALID_PKG_NAME_RE.fullmatch(val):
+        raise ValueError(f"malformed instrument anchor {instrument!r}")
+    return val, None, None, None
 
 
 def _resolve_inst_git_repo(
@@ -1033,7 +1086,9 @@ def _assess_instrument_run(
     *,
     pkg: str,
     target_version: str | None,
+    specifier: SpecifierSet | None = None,
     defect_entry: Any | None,
+    where: str | None = None,
     campaign_id: str,
     ver_key: str,
     project_root: Path | None = None,
@@ -1129,6 +1184,7 @@ def _assess_instrument_run(
     recorded_pkg = True
     ver_label = ver or commit or "unknown"
 
+    # Step A: Package & version/range/defect match first.
     if defect_entry is not None:
         if not defect_entry.ranges:
             matches_range = True
@@ -1222,39 +1278,32 @@ def _assess_instrument_run(
                     )
                 return "unaffected", None, recorded_pkg
 
-        return (
-            "affected",
-            BlastRadiusMatch(
-                run_id=run.id,
-                git_hash=run.git_hash,
-                command=run.command,
-                campaign_id=campaign_id,
-                matched_files=[],
-                reason=f"instrument {pkg}=={ver_label} matches defect {defect_entry.id}",
-            ),
-            recorded_pkg,
-        )
+        base_reason = f"instrument {pkg}=={ver_label} matches defect {defect_entry.id}"
 
-    if target_version is not None:
-        if ver:
+    elif specifier is not None:
+        if not ver:
+            return (
+                "unverifiable",
+                BlastRadiusMatch(
+                    run_id=run.id,
+                    git_hash=run.git_hash,
+                    command=run.command,
+                    campaign_id=campaign_id,
+                    matched_files=[],
+                    reason=(
+                        f"instrument {pkg} version missing (commit={commit or 'none'}) "
+                        f"-- cannot evaluate specifier {specifier}"
+                    ),
+                ),
+                recorded_pkg,
+            )
+        all_arbitrary = bool(len(specifier)) and all(s.operator == "===" for s in specifier)
+        if all_arbitrary:
+            is_match = specifier.contains(ver, prereleases=True)
+        else:
             try:
                 parsed_v = Version(ver)
             except InvalidVersion:
-                if ver == target_version or (
-                    commit and (commit == target_version or commit.startswith(target_version))
-                ):
-                    return (
-                        "affected",
-                        BlastRadiusMatch(
-                            run_id=run.id,
-                            git_hash=run.git_hash,
-                            command=run.command,
-                            campaign_id=campaign_id,
-                            matched_files=[],
-                            reason=f"instrument {pkg}=={ver} matches defective version {target_version}",
-                        ),
-                        recorded_pkg,
-                    )
                 return (
                     "unverifiable",
                     BlastRadiusMatch(
@@ -1263,54 +1312,91 @@ def _assess_instrument_run(
                         command=run.command,
                         campaign_id=campaign_id,
                         matched_files=[],
-                        reason=f"unparseable {pkg} version {ver!r} -- cannot compare to {target_version}",
+                        reason=(
+                            f"unparseable {pkg} version {ver!r} "
+                            f"-- cannot evaluate specifier {specifier}"
+                        ),
                     ),
                     recorded_pkg,
                 )
-            try:
-                parsed_target = Version(target_version)
-                is_match = parsed_v == parsed_target
-            except InvalidVersion:
-                is_match = ver == target_version
-            if is_match:
-                return (
-                    "affected",
-                    BlastRadiusMatch(
-                        run_id=run.id,
-                        git_hash=run.git_hash,
-                        command=run.command,
-                        campaign_id=campaign_id,
-                        matched_files=[],
-                        reason=f"instrument {pkg}=={ver} matches defective version {target_version}",
-                    ),
-                    recorded_pkg,
-                )
+            is_match = specifier.contains(parsed_v, prereleases=True)
+        if not is_match:
             return "unaffected", None, recorded_pkg
-        if commit and (commit == target_version or commit.startswith(target_version)):
+        base_reason = f"instrument {pkg}=={ver} matches specifier {specifier}"
+
+    elif target_version is not None:
+        if ver:
+            try:
+                parsed_v = Version(ver)
+            except InvalidVersion:
+                if ver == target_version or (
+                    commit and (commit == target_version or commit.startswith(target_version))
+                ):
+                    base_reason = (
+                        f"instrument {pkg}=={ver} matches defective version {target_version}"
+                    )
+                else:
+                    return (
+                        "unverifiable",
+                        BlastRadiusMatch(
+                            run_id=run.id,
+                            git_hash=run.git_hash,
+                            command=run.command,
+                            campaign_id=campaign_id,
+                            matched_files=[],
+                            reason=f"unparseable {pkg} version {ver!r} -- cannot compare to {target_version}",
+                        ),
+                        recorded_pkg,
+                    )
+            else:
+                try:
+                    parsed_target = Version(target_version)
+                    is_match = parsed_v == parsed_target
+                except InvalidVersion:
+                    is_match = ver == target_version
+                if not is_match:
+                    return "unaffected", None, recorded_pkg
+                base_reason = f"instrument {pkg}=={ver} matches defective version {target_version}"
+        elif commit and (commit == target_version or commit.startswith(target_version)):
+            base_reason = f"instrument {pkg}@{commit} matches defective target {target_version}"
+        else:
             return (
-                "affected",
+                "unverifiable",
                 BlastRadiusMatch(
                     run_id=run.id,
                     git_hash=run.git_hash,
                     command=run.command,
                     campaign_id=campaign_id,
                     matched_files=[],
-                    reason=f"instrument {pkg}@{commit} matches defective target {target_version}",
+                    reason=f"instrument {pkg} version missing -- cannot compare to {target_version}",
                 ),
                 recorded_pkg,
             )
-        return (
-            "unverifiable",
-            BlastRadiusMatch(
-                run_id=run.id,
-                git_hash=run.git_hash,
-                command=run.command,
-                campaign_id=campaign_id,
-                matched_files=[],
-                reason=f"instrument {pkg} version missing -- cannot compare to {target_version}",
-            ),
-            recorded_pkg,
-        )
+
+    else:
+        base_reason = f"instrument {pkg}=={ver_label} recorded in dependency_provenance"
+
+    # Step B: Ad-hoc --where predicate applied uniformly across all Step A matches.
+    if where is not None:
+        pred_match, pred_err = evaluate_predicate(where, run)
+        if not pred_match:
+            if pred_err:
+                return (
+                    "unverifiable",
+                    BlastRadiusMatch(
+                        run_id=run.id,
+                        git_hash=run.git_hash,
+                        command=run.command,
+                        campaign_id=campaign_id,
+                        matched_files=[],
+                        reason=f"{base_reason}, but where predicate unverified ({pred_err})",
+                    ),
+                    recorded_pkg,
+                )
+            return "unaffected", None, recorded_pkg
+        final_reason = f"{base_reason}; matches where ({where})"
+    else:
+        final_reason = base_reason
 
     return (
         "affected",
@@ -1320,7 +1406,7 @@ def _assess_instrument_run(
             command=run.command,
             campaign_id=campaign_id,
             matched_files=[],
-            reason=f"instrument {pkg}=={ver_label} recorded in dependency_provenance",
+            reason=final_reason,
         ),
         recorded_pkg,
     )
@@ -1337,9 +1423,10 @@ def assess_blast_radius(
     sidecar: str | None = None,
     input_artifact: str | None = None,
     instrument: str | None = None,
+    where: str | None = None,
     project: str | None = None,
 ) -> BlastRadiusReport:
-    """Assess which catalogued runs a bug/fix implicates (AC-1..AC-5, #2686).
+    """Assess which catalogued runs a bug/fix implicates (AC-1..AC-5, #2686, #3833).
 
     Exactly one of `commit`, `commit_range`, `files`, `dependency=True`,
     `sidecar`, `input_artifact`, or `instrument` must be given. This function
@@ -1359,9 +1446,14 @@ def assess_blast_radius(
             sidecar/clause.
         input_artifact: Non-code defect anchor (#2686): input artifact path,
             digest, or `<path>@<digest>` implicating runs referencing that input.
-        instrument: Non-code defect anchor (#2686): instrument package (`"aminx"`),
-            pinned version (`"aminx@0.12.1"` or `"aminx==0.12.1"`), or defect ID
-            (`"AMINX-2026-001"` / `"aminx:AMINX-2026-001"`).
+        instrument: Non-code defect anchor (#2686, #3833): instrument package
+            (`"aminx"`), pinned version (`"aminx@0.12.1"` or `"aminx==0.12.1"`),
+            PEP 440 specifier (`"aminx<0.5.6"`, `"aminx>=0.2.0,<0.5.6"`,
+            `"aminx==0.5.*"`), or defect ID (`"AMINX-2026-001"` /
+            `"aminx:AMINX-2026-001"`).
+        where: Optional DuckDB SQL predicate expression filtering runs matched by
+            ``instrument`` (e.g. `"parity_regime.multichain = true"` or `"seed = 1"`).
+            Only supported with ``instrument``.
         project: Optional project_slug filter.
 
     Returns:
@@ -1377,6 +1469,19 @@ def assess_blast_radius(
             f"dependency=True, sidecar, input_artifact, or instrument (got {n_anchors})"
         )
 
+    where_clean: str | None = None
+    if where is not None:
+        if instrument is None:
+            raise ValueError("--where is only supported with --instrument")
+        where_clean = where.strip()
+        if not where_clean:
+            raise ValueError("where predicate must be non-empty when provided")
+        from bathos.version_resolver import validate_predicate_expr
+
+        pred_errors = validate_predicate_expr(where_clean)
+        if pred_errors:
+            raise ValueError("; ".join(pred_errors))
+
     project_root = Path(project_root)
     boundary: str | None = None
     changed_files: list[str] = []
@@ -1391,6 +1496,7 @@ def assess_blast_radius(
 
     inst_pkg = ""
     inst_ver: str | None = None
+    inst_spec: SpecifierSet | None = None
     inst_defect: Any | None = None
     inst_ver_key = ""
 
@@ -1459,14 +1565,21 @@ def assess_blast_radius(
             changed_files = [art_path]
     else:
         assert instrument is not None
-        anchor_value = instrument.strip()
-        if not anchor_value:
+        raw_instrument = instrument.strip()
+        if not raw_instrument:
             raise ValueError("instrument anchor must be non-empty")
         anchor_kind = "instrument"
         from bathos.version_resolver import key_prefix
 
-        inst_pkg, inst_ver, inst_defect = _resolve_instrument_spec(anchor_value, project_root)
+        inst_pkg, inst_ver, inst_spec, inst_defect = _resolve_instrument_spec(
+            raw_instrument, project_root
+        )
         inst_ver_key = f"{key_prefix(inst_pkg)}_version"
+        anchor_value = (
+            f"{raw_instrument} [where: {where_clean}]"
+            if where_clean is not None
+            else raw_instrument
+        )
 
     warnings: list[str] = []
 
@@ -1597,7 +1710,9 @@ def assess_blast_radius(
                 run,
                 pkg=inst_pkg,
                 target_version=inst_ver,
+                specifier=inst_spec,
                 defect_entry=inst_defect,
+                where=where_clean,
                 campaign_id=camp_id,
                 ver_key=inst_ver_key,
                 project_root=project_root,

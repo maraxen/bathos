@@ -2506,8 +2506,12 @@ def blast_radius_assess_tool(
     dependency: bool = False,
     project: str = "",
     flag: bool = True,
+    sidecar: str = "",
+    input_artifact: str = "",
+    instrument: str = "",
+    where: str | None = None,
 ) -> dict:
-    """Assess which runs a bug/fix implicates (backlog #4551/#4552; real).
+    """Assess which runs a bug/fix implicates (backlog #4551/#4552, #2686, #3833; real).
 
     Requires token= (~/.bth/mcp_token) except over stdio (debt #619, #2841) at the MCP
     wrapper layer — see mcp_blast_radius_assess_tool. Gated because flag=True by
@@ -2524,8 +2528,17 @@ def blast_radius_assess_tool(
         project: Optional project_slug filter (empty = whole catalog).
         flag: If True (default), also durably record affected/unverifiable runs
             in the blast_radius_ledger (AC-6), and propagate to campaign/claim
-            records (AC-7/AC-8). Exactly one of commit/commit_range/files/
-            dependency=True must be given.
+            records (AC-7/AC-8).
+        sidecar: Non-code anchor (#2686): sidecar path, `<path>#<clause>`, or
+            sidecar sha256 (prefix or full).
+        input_artifact: Non-code anchor (#2686): input artifact path, digest, or
+            `<path>@<digest>`.
+        instrument: Non-code anchor (#2686, #3833): package (`aminx`), pinned
+            version (`aminx@0.12.1` or `aminx==0.12.1`), PEP 440 specifier
+            (`aminx<0.5.6`, `aminx>=0.2.0,<0.5.6`, `aminx==0.5.*`), or defect ID
+            (`AMINX-2026-001` / `aminx:AMINX-2026-001`).
+        where: Optional DuckDB SQL predicate filtering runs matched by
+            `instrument` (e.g. `"parity_regime.multichain = true"`).
 
     Returns:
         Dict with anchor_kind/anchor_value/changed_files/affected/unverifiable/
@@ -2544,10 +2557,16 @@ def blast_radius_assess_tool(
         propagate_to_claims,
     )
 
-    n = sum(bool(x) for x in (commit, commit_range, files)) + int(dependency)
+    n = (
+        sum(bool(x) for x in (commit, commit_range, files, sidecar, input_artifact, instrument))
+        + int(dependency)
+    )
     if n != 1:
         return {
-            "error": "exactly one of commit, commit_range, files, or dependency=True is required"
+            "error": (
+                "exactly one of commit, commit_range, files, dependency=True, "
+                "sidecar, input_artifact, or instrument is required"
+            )
         }
 
     cat_dir = _get_catalog_dir(catalog_dir or None)
@@ -2562,6 +2581,10 @@ def blast_radius_assess_tool(
             commit_range=commit_range or None,
             files=file_list,
             dependency=dependency,
+            sidecar=sidecar or None,
+            input_artifact=input_artifact or None,
+            instrument=instrument or None,
+            where=where,
             project=project or None,
         )
     except ValueError as e:
@@ -2590,6 +2613,8 @@ def blast_radius_clear_tool(
     entity_id: str = "",
     reason: str = "",
     catalog_dir: str = "",
+    anchor_kind: str = "",
+    anchor_value: str = "",
 ) -> dict:
     """Manually clear a blast-radius flag (backlog #4551, AC-9; real).
 
@@ -2601,6 +2626,10 @@ def blast_radius_clear_tool(
         entity_type: 'run', 'campaign', or 'claim'.
         entity_id: Entity ID to clear.
         reason: Required non-empty justification.
+        anchor_kind: Optional anchor kind recorded on the clear entry (use
+            `'dependency_range'` with `anchor_value='<entry_id>@r<rev>'` for
+            per-revision instrument defect exemptions).
+        anchor_value: Optional anchor value recorded on the clear entry.
 
     Returns:
         Dict with the appended ledger record, or {"error": ...} if reason is empty.
@@ -2613,7 +2642,14 @@ def blast_radius_clear_tool(
         return {"error": "entity_type and entity_id are required"}
     cat_dir = _get_catalog_dir(catalog_dir or None)
     try:
-        record = clear_blast_radius_flag(cat_dir, entity_type, entity_id, reason=reason)
+        record = clear_blast_radius_flag(
+            cat_dir,
+            entity_type,
+            entity_id,
+            reason=reason,
+            anchor_kind=anchor_kind or None,
+            anchor_value=anchor_value or None,
+        )
     except ValueError as e:
         return {"error": str(e)}
     return dataclasses.asdict(record)
@@ -6004,10 +6040,14 @@ async def mcp_blast_radius_assess_tool(
     dependency: bool = False,
     project: str = "",
     flag: bool = True,
+    sidecar: str = "",
+    input_artifact: str = "",
+    instrument: str = "",
+    where: str | None = None,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Assess which runs a bug/fix implicates, then flag + propagate to
-    campaign/claim records (backlog #4551/#4552).
+    campaign/claim records (backlog #4551/#4552, #2686, #3833).
 
     Requires token= (~/.bth/mcp_token) except over stdio (debt #619, #2841) — gated because
     flag=True by default performs a durable ledger write (security-audit finding,
@@ -6021,6 +6061,10 @@ async def mcp_blast_radius_assess_tool(
         dependency=dependency,
         project=project,
         flag=flag,
+        sidecar=sidecar,
+        input_artifact=input_artifact,
+        instrument=instrument,
+        where=where,
     )
 
 
@@ -6032,13 +6076,20 @@ async def mcp_blast_radius_clear_tool(
     entity_type: str = "",
     entity_id: str = "",
     reason: str = "",
+    anchor_kind: str = "",
+    anchor_value: str = "",
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Manually clear a blast-radius flag (backlog #4551, AC-9).
 
     Requires token= (~/.bth/mcp_token) except over stdio (debt #619, #2841)."""
     return blast_radius_clear_tool(
-        catalog_dir=catalog_dir, entity_type=entity_type, entity_id=entity_id, reason=reason
+        catalog_dir=catalog_dir,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        reason=reason,
+        anchor_kind=anchor_kind,
+        anchor_value=anchor_value,
     )
 
 

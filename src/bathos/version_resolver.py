@@ -363,6 +363,7 @@ def commit_in_range(
 
 
 _PRED_CON: duckdb.DuckDBPyConnection | None = None
+_NEG_NUM_RE = re.compile(r"^-\d+(?:\.\d+)?$")
 
 
 def _get_pred_con() -> duckdb.DuckDBPyConnection:
@@ -370,6 +371,72 @@ def _get_pred_con() -> duckdb.DuckDBPyConnection:
     if _PRED_CON is None:
         _PRED_CON = duckdb.connect()
     return _PRED_CON
+
+
+def _predicate_ast_has_subquery(node: Any) -> bool:
+    """Return True if any AST node under *node* is a subquery or nested query node."""
+    stack: list[Any] = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if cur.get("class") == "SUBQUERY" or cur.get("type") in (
+                "SELECT_NODE",
+                "SET_OPERATION_NODE",
+                "CTE_NODE",
+                "VALUES_NODE",
+            ):
+                return True
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return False
+
+
+def validate_predicate_expr(condition: str) -> list[str]:
+    """Validate a DuckDB SQL predicate expression upfront without executing it.
+
+    Mirrors ``bathos.sidecar.check_sanity_expr`` structural checks: parses via
+    ``SELECT json_serialize_sql(?)`` on ``SELECT (<condition>)``, requiring a
+    single ``SELECT_NODE`` with one select item, an ``EMPTY`` from_table, no
+    ``where_clause``/grouping/modifiers/CTEs, and no subquery nodes.
+    Returns a list of error strings (empty means valid).
+    """
+    if not isinstance(condition, str) or not condition.strip():
+        return ["predicate expression is empty"]
+    try:
+        row = (
+            _get_pred_con()
+            .execute("SELECT json_serialize_sql(?)", [f"SELECT ({condition})"])
+            .fetchone()
+        )
+    except duckdb.Error as exc:
+        return [f"predicate {condition!r}: does not parse ({exc})"]
+    if row is None or not row[0]:
+        return [f"predicate {condition!r}: does not parse (no serialization returned)"]
+    parsed = json.loads(row[0])
+    if parsed.get("error"):
+        return [
+            f"predicate {condition!r}: does not parse ({parsed.get('error_message', 'parse error')})"
+        ]
+    statements = parsed.get("statements", [])
+    if len(statements) != 1:
+        return [f"predicate {condition!r}: must be a single expression"]
+    node = statements[0].get("node", {})
+    if (
+        node.get("type") != "SELECT_NODE"
+        or len(node.get("select_list", [])) != 1
+        or (node.get("from_table") or {}).get("type") != "EMPTY"
+        or node.get("where_clause") is not None
+        or bool(node.get("group_expressions"))
+        or node.get("having") is not None
+        or node.get("qualify") is not None
+        or bool(node.get("modifiers"))
+        or bool((node.get("cte_map") or {}).get("map"))
+    ):
+        return [f"predicate {condition!r}: must be a single expression"]
+    if _predicate_ast_has_subquery(node["select_list"][0]):
+        return [f"predicate {condition!r}: subqueries are not allowed"]
+    return []
 
 
 @functools.lru_cache(maxsize=128)
@@ -394,8 +461,11 @@ def extract_predicate_columns(condition: str) -> list[str]:
     def _walk(node: Any) -> None:
         if isinstance(node, dict):
             if node.get("class") == "COLUMN_REF":
-                names = node.get("column_names") or []
-                cols.extend(names)
+                names = [str(n) for n in (node.get("column_names") or []) if n]
+                if names:
+                    col_name = ".".join(names)
+                    if col_name not in cols:
+                        cols.append(col_name)
             for val in node.values():
                 _walk(val)
         elif isinstance(node, list):
@@ -404,6 +474,17 @@ def extract_predicate_columns(condition: str) -> list[str]:
 
     _walk(parsed)
     return cols
+
+
+def _walk_nested_dict(mapping: Any, parts: list[str]) -> Any:
+    """Walk *parts* through nested dicts; returns None if any hop is missing."""
+    cur: Any = mapping
+    for part in parts:
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
 
 
 def _get_run_field(run: Any, field_name: str) -> Any:
@@ -416,7 +497,7 @@ def _get_run_field(run: Any, field_name: str) -> Any:
         if val is not None:
             return val
 
-    # 2. metadata
+    # 2. metadata (direct key, dotted path, and nested parity_regime / params)
     meta = None
     if isinstance(run, dict):
         meta = run.get("metadata")
@@ -428,8 +509,25 @@ def _get_run_field(run: Any, field_name: str) -> Any:
                 meta = json.loads(meta)
             except Exception:
                 meta = None
-        if isinstance(meta, dict) and field_name in meta and meta[field_name] is not None:
-            return meta[field_name]
+        if isinstance(meta, dict):
+            if field_name in meta and meta[field_name] is not None:
+                return meta[field_name]
+            if "." in field_name:
+                parts = field_name.split(".")
+                for root in (meta, meta.get("parity_regime"), meta.get("params")):
+                    if isinstance(root, dict):
+                        nested = _walk_nested_dict(root, parts)
+                        if nested is not None:
+                            return nested
+                if parts[0] == "metadata" and len(parts) > 1:
+                    nested = _walk_nested_dict(meta, parts[1:])
+                    if nested is not None:
+                        return nested
+            else:
+                for sub_key in ("parity_regime", "params"):
+                    sub = meta.get(sub_key)
+                    if isinstance(sub, dict) and field_name in sub and sub[field_name] is not None:
+                        return sub[field_name]
 
     # 3. argv
     argv = None
@@ -456,17 +554,23 @@ def _get_run_field(run: Any, field_name: str) -> Any:
             ]
             for i, arg in enumerate(argv):
                 for cand in candidates:
-                    val_str = None
-                    if arg == cand and i + 1 < len(argv):
-                        val_str = argv[i + 1]
-                    elif arg.startswith(f"{cand}="):
+                    val_str: str | None = None
+                    if arg == cand:
+                        if i + 1 < len(argv):
+                            nxt = str(argv[i + 1])
+                            if not nxt.startswith("-") or _NEG_NUM_RE.fullmatch(nxt):
+                                val_str = nxt
+                            else:
+                                val_str = "true"
+                        else:
+                            val_str = "true"
+                    elif isinstance(arg, str) and arg.startswith(f"{cand}="):
                         val_str = arg.split("=", 1)[1]
 
                     if val_str is not None:
                         # Strip surrounding quotes if present (e.g. --sample_s="4")
                         if (
-                            isinstance(val_str, str)
-                            and len(val_str) >= 2
+                            len(val_str) >= 2
                             and val_str[0] in ('"', "'")
                             and val_str[-1] == val_str[0]
                         ):
@@ -482,6 +586,17 @@ def _get_run_field(run: Any, field_name: str) -> Any:
     return None
 
 
+def _to_pa_array(node: Any) -> pa.Array:
+    """Convert a scalar, list, or nested dict tree into a 1-row PyArrow array."""
+    if isinstance(node, dict):
+        if not node:
+            return pa.array(["{}"])
+        names = list(node.keys())
+        arrays = [_to_pa_array(node[name]) for name in names]
+        return pa.StructArray.from_arrays(arrays, names=names)
+    return pa.array([node])
+
+
 def evaluate_predicate(condition: str, run: Any) -> tuple[bool, str | None]:
     """Evaluate predicate condition against run.
 
@@ -489,6 +604,10 @@ def evaluate_predicate(condition: str, run: Any) -> tuple[bool, str | None]:
     If any field is missing, return (False, f"missing predicate field: {field}").
     If all present, evaluate SQL condition in DuckDB.
     """
+    syntax_errors = validate_predicate_expr(condition)
+    if syntax_errors:
+        return False, f"predicate evaluation error: {'; '.join(syntax_errors)}"
+
     cols = extract_predicate_columns(condition)
     values: dict[str, Any] = {}
     for c in cols:
@@ -497,12 +616,38 @@ def evaluate_predicate(condition: str, run: Any) -> tuple[bool, str | None]:
             return False, f"missing predicate field: {c}"
         values[c] = val
 
-    # Evaluate SQL condition using a temporary PyArrow table in DuckDB
+    # Evaluate SQL condition using a temporary 1-row PyArrow table in DuckDB
     try:
-        tbl = pa.Table.from_pydict({k: [v] for k, v in values.items()})
+        col_trees: dict[str, Any] = {}
+        for col, val in values.items():
+            if "." not in col:
+                if col not in col_trees:
+                    col_trees[col] = val
+                continue
+            parts = col.split(".")
+            cur: dict[str, Any] = col_trees
+            for part in parts[:-1]:
+                nxt = cur.get(part)
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    cur[part] = nxt
+                cur = nxt
+            cur[parts[-1]] = val
+
+        if not col_trees:
+            tbl = pa.Table.from_pydict({"_dummy": [1]})
+        else:
+            col_names = list(col_trees.keys())
+            col_arrays = [_to_pa_array(col_trees[name]) for name in col_names]
+            tbl = pa.Table.from_arrays(col_arrays, names=col_names)
+
         con = _get_pred_con()
         con.register("_run_row", tbl)
-        res = con.execute(f"SELECT ({condition}) FROM _run_row").fetchone()
+        try:
+            res = con.execute(f"SELECT ({condition}) FROM _run_row").fetchone()
+        finally:
+            with contextlib.suppress(Exception):
+                con.unregister("_run_row")
         if res and res[0] is not None:
             return bool(res[0]), None
         return False, None

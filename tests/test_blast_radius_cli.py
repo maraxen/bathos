@@ -101,6 +101,91 @@ class TestBlastRadiusAssessCmd:
         assert result.exit_code == 0, result.output
         assert '"anchor_kind": "dependency"' in result.output
 
+    def test_assess_instrument_range_where_and_noncode_anchors(
+        self, repo, catalog_dir, monkeypatch
+    ):
+        sc_dir = repo / "scripts" / "experiments"
+        sc_dir.mkdir(parents=True)
+        sc = sc_dir / "exp_cli.bth.toml"
+        sc.write_text('[experiment]\nhypothesis = "h"\n')
+
+        r1 = Run(
+            project_slug="p",
+            command="python scripts/experiments/exp_cli.py --data data/in.parquet",
+            argv=["python", "scripts/experiments/exp_cli.py", "--data", "data/in.parquet"],
+            git_hash="abc",
+            git_branch="main",
+            git_dirty=False,
+            sidecar_path="scripts/experiments/exp_cli.bth.toml",
+            dependency_provenance=json.dumps({"aminx_version": "0.5.5"}),
+            metadata=json.dumps({"parity_regime": {"multichain": True}}),
+        )
+        r2 = Run(
+            project_slug="p",
+            command="python other.py",
+            argv=["python", "other.py"],
+            git_hash="abc",
+            git_branch="main",
+            git_dirty=False,
+            dependency_provenance=json.dumps({"aminx_version": "0.5.5"}),
+            metadata=json.dumps({"parity_regime": {"multichain": False}}),
+        )
+        write_run(r1, catalog_dir)
+        write_run(r2, catalog_dir)
+
+        monkeypatch.chdir(repo)
+        monkeypatch.setenv("BTH_CATALOG_DIR", str(catalog_dir))
+
+        res_inst = runner.invoke(
+            app,
+            [
+                "blast-radius",
+                "assess",
+                "--instrument",
+                "aminx>=0.2.0,<0.5.6",
+                "--where",
+                "parity_regime.multichain = true",
+                "--no-flag",
+            ],
+        )
+        assert res_inst.exit_code == 0, res_inst.output
+        data_inst = json.loads(res_inst.output)
+        assert data_inst["anchor_kind"] == "instrument"
+        assert data_inst["anchor_value"] == "aminx>=0.2.0,<0.5.6 [where: parity_regime.multichain = true]"
+        assert [m["run_id"] for m in data_inst["affected"]] == [r1.id]
+        assert r2.id in data_inst["unaffected_run_ids"]
+
+        res_sc = runner.invoke(
+            app,
+            ["blast-radius", "assess", "--sidecar", "scripts/experiments/exp_cli.bth.toml", "--no-flag"],
+        )
+        assert res_sc.exit_code == 0, res_sc.output
+        assert [m["run_id"] for m in json.loads(res_sc.output)["affected"]] == [r1.id]
+
+        res_art = runner.invoke(
+            app,
+            ["blast-radius", "assess", "--input-artifact", "data/in.parquet", "--no-flag"],
+        )
+        assert res_art.exit_code == 0, res_art.output
+        assert [m["run_id"] for m in json.loads(res_art.output)["affected"]] == [r1.id]
+
+    def test_assess_rejects_empty_where_and_where_without_instrument(
+        self, repo, catalog_dir, monkeypatch
+    ):
+        fix_sha = _fix_commit(repo)
+        monkeypatch.chdir(repo)
+        monkeypatch.setenv("BTH_CATALOG_DIR", str(catalog_dir))
+
+        res_empty = runner.invoke(
+            app, ["blast-radius", "assess", "--instrument", "aminx<0.5.6", "--where", ""]
+        )
+        assert res_empty.exit_code != 0
+
+        res_non_inst = runner.invoke(
+            app, ["blast-radius", "assess", "--commit", fix_sha, "--where", "true"]
+        )
+        assert res_non_inst.exit_code != 0
+
 
 class TestBlastRadiusClearCmd:
     def test_clear_requires_reason(self, catalog_dir, monkeypatch):
@@ -111,11 +196,25 @@ class TestBlastRadiusClearCmd:
     def test_clear_writes_record(self, catalog_dir, monkeypatch):
         monkeypatch.setenv("BTH_CATALOG_DIR", str(catalog_dir))
         result = runner.invoke(
-            app, ["blast-radius", "clear", "run", "run-x", "--reason", "verified fine"]
+            app,
+            [
+                "blast-radius",
+                "clear",
+                "run",
+                "run-x",
+                "--anchor-kind",
+                "instrument",
+                "--anchor-value",
+                "aminx<0.5.6 [where: multichain = true]",
+                "--reason",
+                "verified fine",
+            ],
         )
         assert result.exit_code == 0, result.output
         data = json.loads(result.output)
         assert data["to_state"] == "cleared"
+        assert data["anchor_kind"] == "instrument"
+        assert data["anchor_value"] == "aminx<0.5.6 [where: multichain = true]"
 
 
 class TestBlastRadiusHookCmds:
