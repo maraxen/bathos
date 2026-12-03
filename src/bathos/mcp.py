@@ -47,7 +47,7 @@ from bathos.campaigns import (
     list_campaigns,
     review_campaign,
 )
-from bathos.capability import probe_capabilities
+from bathos.capability import check_capability_requirements, probe_capabilities
 from bathos.catalog import init_catalog
 from bathos.checker import check_runs
 from bathos.cli_common import normalise_output_paths, normalise_tags, require_project_slug
@@ -4085,21 +4085,32 @@ def check_tool(
     return result_dict
 
 
-def capability_probe_tool(catalog_dir: str = "") -> dict:
-    """Machine-checkable liveness of Run.seed + the stats battery (B2-06, AC-20).
+def capability_probe_tool(
+    catalog_dir: str = "",
+    require_parity_ring: int | None = None,
+    require_capabilities: str = "",
+    require_commit: str = "",
+) -> dict:
+    """Machine-checkable liveness of Run.seed + the stats battery (B2-06, AC-20) and parity capability stamp (#6928).
 
-    REAL, catalog-specific probe (not a hand-maintained attestation) — a loop controller can
-    call this before starting a confirmatory campaign to check whether this bathos instance
-    can actually support seed-tracking (B2-02, requires a compacted warm DB carrying the
-    seed/baseline_hpo_* columns) and the statistical battery (B2-01, requires scipy installed).
+    When any ``require_*`` argument is supplied, short-circuits via ``runtime_info.get_bathos_identity()``
+    without importing ``bathos.index`` or opening ``bathos.db``.
 
     Args:
         catalog_dir: Catalog directory (empty = use default)
+        require_parity_ring: Minimum required parity ring level (e.g. 1)
+        require_capabilities: Comma-separated required capability names
+        require_commit: Required bathos git commit SHA
 
     Returns:
-        Dict with seed_live, missing_seed_columns, stats_battery_live,
-        stats_unavailable_reason.
+        Dict with capability/identity fields and optional ``ok``/``error_code`` on requirement failure.
     """
+    if require_parity_ring is not None or require_capabilities.strip() or require_commit.strip():
+        return check_capability_requirements(
+            require_parity_ring=require_parity_ring,
+            require_capabilities=require_capabilities,
+            require_commit=require_commit,
+        )
     cat_dir = _get_catalog_dir(catalog_dir or None)
     report = probe_capabilities(cat_dir)
     return {
@@ -4107,6 +4118,12 @@ def capability_probe_tool(catalog_dir: str = "") -> dict:
         "missing_seed_columns": list(report.missing_seed_columns),
         "stats_battery_live": report.stats_battery_live,
         "stats_unavailable_reason": report.stats_unavailable_reason,
+        "bathos_version": report.bathos_version,
+        "bathos_commit": report.bathos_commit,
+        "commit_dirty": report.commit_dirty,
+        "commit_source": report.commit_source,
+        "parity_ring": report.parity_ring,
+        "capabilities": list(report.capabilities),
     }
 
 
@@ -4735,6 +4752,7 @@ def run_tool(
             BathosErrorCode.ESCALATION_PACKET_CONFLICT.value,
             BathosErrorCode.EPISTEMIC_UNDECIDABLE_BLOCKED.value,
             BathosErrorCode.EPISTEMIC_SCOPE_BLOCKED.value,
+            BathosErrorCode.CAPABILITY_SKEW.value,
         }
         ep_adv = next((a for a in advisories if a.get("code") in ep_codes), None)
         if ep_adv is not None:
@@ -6441,9 +6459,17 @@ async def mcp_check_tool(
 @traced_tool
 async def mcp_capability_probe_tool(
     catalog_dir: str = "",
+    require_parity_ring: int | None = None,
+    require_capabilities: str = "",
+    require_commit: str = "",
 ) -> dict:
-    """Machine-checkable liveness of Run.seed + the stats battery (B2-06, AC-20; real)."""
-    return capability_probe_tool(catalog_dir=catalog_dir)
+    """Machine-checkable liveness of Run.seed + the stats battery and parity capability stamp (#6928)."""
+    return capability_probe_tool(
+        catalog_dir=catalog_dir,
+        require_parity_ring=require_parity_ring,
+        require_capabilities=require_capabilities,
+        require_commit=require_commit,
+    )
 
 
 @cisternal.tool(registry="bathos", name="bundle_export")

@@ -1693,24 +1693,27 @@ def _build_result_payload(
             eff_hidden = bool(val.is_hidden)
         git_fields = _run_git_fields(run)
         env_fields = _run_env_fields(run, store)
-        evidence_runs_summary.append(
-            {
-                "run_id": rid,
-                "status": run.status if run else "unknown",
-                "outcome": run.outcome if run else "",
-                "validity_state": eff_state,
-                "is_hidden": eff_hidden,
-                "cited_by_counted_cell": rid in cited_by_counted,
-                "git_hash": git_fields["git_hash"],
-                "git_dirty": git_fields["git_dirty"],
-                "git_provenance_source": git_fields["git_provenance_source"],
-                "git_group_status": env_fields["git_group_status"],
-                "env_blob_sha256": env_fields["env_blob_sha256"],
-                # The run row's sha is the version the run cites (G03). Not the manifest's, and not
-                # the graded sha when the row carries none.
-                "declaration_blob_sha256": run.declaration_blob_sha256 if run is not None else None,
-            }
-        )
+        er_entry: dict[str, Any] = {
+            "run_id": rid,
+            "status": run.status if run else "unknown",
+            "outcome": run.outcome if run else "",
+            "validity_state": eff_state,
+            "is_hidden": eff_hidden,
+            "cited_by_counted_cell": rid in cited_by_counted,
+            "git_hash": git_fields["git_hash"],
+            "git_dirty": git_fields["git_dirty"],
+            "git_provenance_source": git_fields["git_provenance_source"],
+            "git_group_status": env_fields["git_group_status"],
+            "env_blob_sha256": env_fields["env_blob_sha256"],
+            # The run row's sha is the version the run cites (G03). Not the manifest's, and not
+            # the graded sha when the row carries none.
+            "declaration_blob_sha256": run.declaration_blob_sha256 if run is not None else None,
+        }
+        if env_fields.get("bathos_commit") is not None:
+            er_entry["bathos_commit"] = env_fields["bathos_commit"]
+        if env_fields.get("bathos_version") is not None:
+            er_entry["bathos_version"] = env_fields["bathos_version"]
+        evidence_runs_summary.append(er_entry)
     dirty_evidence_run_ids = sorted(
         {
             str(er["run_id"])
@@ -1913,10 +1916,50 @@ def _run_git_fields(run: Any) -> dict[str, Any]:
     }
 
 
+def _extract_bathos_provenance(run: Any, blob: Mapping[str, Any] | None) -> tuple[str | None, str | None]:
+    """Extract ``(bathos_commit, bathos_version)`` from recorded run metadata or env blob."""
+    commit: str | None = None
+    version: str | None = None
+
+    raw_meta = run.get("metadata") if isinstance(run, Mapping) else getattr(run, "metadata", None)
+    if isinstance(raw_meta, str) and raw_meta.strip():
+        try:
+            parsed_meta = json.loads(raw_meta)
+        except (ValueError, TypeError):
+            parsed_meta = None
+        if isinstance(parsed_meta, Mapping) and isinstance(parsed_meta.get("bathos"), Mapping):
+            meta_bathos = parsed_meta["bathos"]
+            raw_c = meta_bathos.get("commit")
+            raw_v = meta_bathos.get("version")
+            if isinstance(raw_c, str) and raw_c.strip():
+                commit = raw_c.strip()
+            if isinstance(raw_v, str) and raw_v.strip():
+                version = raw_v.strip()
+
+    if isinstance(blob, Mapping) and isinstance(blob.get("bathos"), Mapping):
+        launcher = blob["bathos"].get("launcher")
+        if isinstance(launcher, Mapping):
+            if commit is None:
+                raw_c = launcher.get("commit")
+                if isinstance(raw_c, str) and raw_c.strip():
+                    commit = raw_c.strip()
+            if version is None:
+                raw_v = launcher.get("version")
+                if isinstance(raw_v, str) and raw_v.strip():
+                    version = raw_v.strip()
+
+    return commit, version
+
+
 def _run_env_fields(run: Any, store: ParityStore) -> dict[str, Any]:
-    """Read ``env_blob_sha256`` and the env blob's ``git.status`` from ``Run`` (WP12a, spec §3.2/§3.11.2)."""
+    """Read ``env_blob_sha256``, ``git.status``, and bathos identity from ``Run`` (WP12a, #6928)."""
     if run is None:
-        return {"env_blob_sha256": None, "git_group_status": None}
+        return {
+            "env_blob_sha256": None,
+            "git_group_status": None,
+            "bathos_commit": None,
+            "bathos_version": None,
+        }
     if isinstance(run, Mapping):
         sha = run.get("env_blob_sha256")
         inline = run.get("env_blob_inline")
@@ -1932,9 +1975,21 @@ def _run_env_fields(run: Any, store: ParityStore) -> dict[str, Any]:
             if isinstance(parsed, Mapping):
                 blob = parsed
             else:
-                return {"env_blob_sha256": norm_sha, "git_group_status": "failed:corrupt_env_blob"}
+                b_commit, b_version = _extract_bathos_provenance(run, None)
+                return {
+                    "env_blob_sha256": norm_sha,
+                    "git_group_status": "failed:corrupt_env_blob",
+                    "bathos_commit": b_commit,
+                    "bathos_version": b_version,
+                }
         except (ValueError, TypeError):
-            return {"env_blob_sha256": norm_sha, "git_group_status": "failed:corrupt_env_blob"}
+            b_commit, b_version = _extract_bathos_provenance(run, None)
+            return {
+                "env_blob_sha256": norm_sha,
+                "git_group_status": "failed:corrupt_env_blob",
+                "bathos_commit": b_commit,
+                "bathos_version": b_version,
+            }
     elif norm_sha is not None and is_sha256_hex(norm_sha):
         try:
             raw = store.get_bytes(norm_sha)
@@ -1942,25 +1997,55 @@ def _run_env_fields(run: Any, store: ParityStore) -> dict[str, Any]:
             if isinstance(parsed, Mapping):
                 blob = parsed
             else:
-                return {"env_blob_sha256": norm_sha, "git_group_status": "failed:corrupt_env_blob"}
+                b_commit, b_version = _extract_bathos_provenance(run, None)
+                return {
+                    "env_blob_sha256": norm_sha,
+                    "git_group_status": "failed:corrupt_env_blob",
+                    "bathos_commit": b_commit,
+                    "bathos_version": b_version,
+                }
         except FileNotFoundError:
             blob = None
         except (ValueError, OSError, UnicodeDecodeError):
-            return {"env_blob_sha256": norm_sha, "git_group_status": "failed:corrupt_env_blob"}
+            b_commit, b_version = _extract_bathos_provenance(run, None)
+            return {
+                "env_blob_sha256": norm_sha,
+                "git_group_status": "failed:corrupt_env_blob",
+                "bathos_commit": b_commit,
+                "bathos_version": b_version,
+            }
 
+    b_commit, b_version = _extract_bathos_provenance(run, blob)
     if blob is None:
-        return {"env_blob_sha256": norm_sha, "git_group_status": None}
+        return {
+            "env_blob_sha256": norm_sha,
+            "git_group_status": None,
+            "bathos_commit": b_commit,
+            "bathos_version": b_version,
+        }
     git_grp = blob.get("git")
     if isinstance(git_grp, Mapping):
         status = git_grp.get("status")
         return {
             "env_blob_sha256": norm_sha,
             "git_group_status": str(status) if isinstance(status, str) else None,
+            "bathos_commit": b_commit,
+            "bathos_version": b_version,
         }
     cap_err = blob.get("capture_error")
     if isinstance(cap_err, str) and cap_err.startswith("failed:"):
-        return {"env_blob_sha256": norm_sha, "git_group_status": cap_err}
-    return {"env_blob_sha256": norm_sha, "git_group_status": None}
+        return {
+            "env_blob_sha256": norm_sha,
+            "git_group_status": cap_err,
+            "bathos_commit": b_commit,
+            "bathos_version": b_version,
+        }
+    return {
+        "env_blob_sha256": norm_sha,
+        "git_group_status": None,
+        "bathos_commit": b_commit,
+        "bathos_version": b_version,
+    }
 
 
 def _strip_environment(result: Mapping[str, Any]) -> dict[str, Any]:

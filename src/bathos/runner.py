@@ -515,6 +515,7 @@ _INTERNAL_METADATA_KEYS = frozenset(
         "run_label",
         "metadata",
         "warnings",
+        "bathos",
     }
 )
 
@@ -2144,6 +2145,85 @@ def _run_script_impl(
             )
         return 1
 
+    # #6928 Check 1 (pre-probe, pre-spawn): validate running bathos identity against parity
+    # requirements (or BTH_REQUIRE_* overrides) before spending probe or compute budget.
+    from bathos.runtime_info import (
+        PARITY_CAPABILITIES,
+        PARITY_RING,
+        check_identity_requirements,
+        get_bathos_identity,
+    )
+
+    bathos_identity = get_bathos_identity()
+    bathos_id = bathos_identity.to_dict()
+    parity_bound_sidecar = not no_sidecar and sidecar is not None and bool(sidecar.parity_record)
+    env_req_ring = os.environ.get("BTH_REQUIRE_PARITY_RING", "").strip()
+    env_req_caps = os.environ.get("BTH_REQUIRE_PARITY_CAPABILITIES", "").strip()
+    env_req_commit = os.environ.get("BTH_REQUIRE_BATHOS_COMMIT", "").strip()
+
+    if parity_bound_sidecar or env_req_ring or env_req_caps or env_req_commit:
+        skew_failures: list[str] = []
+        req_ring: int | None = None
+        if env_req_ring:
+            try:
+                req_ring = int(env_req_ring)
+            except ValueError:
+                skew_failures.append(f"invalid BTH_REQUIRE_PARITY_RING={env_req_ring!r}")
+        elif parity_bound_sidecar:
+            req_ring = (
+                sidecar.parity_min_ring
+                if sidecar is not None and sidecar.parity_min_ring is not None
+                else PARITY_RING
+            )
+
+        req_caps: tuple[str, ...] | str = ()
+        if env_req_caps:
+            req_caps = env_req_caps
+        elif parity_bound_sidecar:
+            req_caps = (
+                tuple(sidecar.parity_required_capabilities)
+                if sidecar is not None and sidecar.parity_required_capabilities
+                else PARITY_CAPABILITIES
+            )
+
+        req_commit = env_req_commit or None
+        id_failures, _ = check_identity_requirements(
+            bathos_identity,
+            min_parity_ring=req_ring,
+            required_capabilities=req_caps,
+            required_commit=req_commit,
+        )
+        skew_failures.extend(id_failures)
+        if skew_failures:
+            skew_msg = "; ".join(skew_failures)
+            skew_hint = RESOLUTION_HINTS[BathosErrorCode.CAPABILITY_SKEW]
+            event(
+                "run.capability_skew",
+                phase="pre_probe",
+                error_code=BathosErrorCode.CAPABILITY_SKEW.value,
+                error=skew_msg,
+            )
+            print(
+                json.dumps(
+                    {
+                        "error_code": BathosErrorCode.CAPABILITY_SKEW.value,
+                        "error": skew_msg,
+                        "resolution_hint": skew_hint,
+                    }
+                ),
+                file=sys.stderr,
+            )
+            collected = run_advisories_var.get(None)
+            if collected is not None:
+                collected.append(
+                    {
+                        "code": BathosErrorCode.CAPABILITY_SKEW.value,
+                        "message": skew_msg,
+                        "resolution_hint": skew_hint,
+                    }
+                )
+            return 1
+
     # Probe only once the gates have let the run through: a refused run must not first spend
     # up to probe_timeout_s (or a `uv run` sync) describing an environment it will never use.
     # Runtime-environment capture (WP12a, spec 261123 §6) is default-on, never fails the run,
@@ -2207,6 +2287,111 @@ def _run_script_impl(
         store_error=env_capture.store_error if env_capture else None,
     )
 
+    # #6928 Check 2 (post-probe, pre-child-script spawn on parity-bound runs): verify child bathos
+    # provenance matches launcher so skewed cluster wheels cannot produce silent parity drift.
+    if parity_bound_sidecar:
+        check2_errors: list[str] = []
+        allow_child_skew = bool(sidecar is not None and sidecar.parity_allow_child_version_skew)
+        if allow_child_skew:
+            if epistemic_class == "confirmatory":
+                check2_errors.append(
+                    "[parity].allow_child_version_skew = true is forbidden in confirmatory mode"
+                )
+        else:
+            if env_capture is None:
+                if epistemic_class == "confirmatory":
+                    check2_errors.append(
+                        "confirmatory parity-bound runs require environment capture (env_capture='off' refused)"
+                    )
+            else:
+                bathos_grp = env_capture.blob.get("bathos")
+                child_info = (
+                    bathos_grp.get("child") if isinstance(bathos_grp, dict) else None
+                )
+                child_status = (
+                    child_info.get("status") if isinstance(child_info, dict) else None
+                )
+                if not isinstance(child_info, dict):
+                    if epistemic_class == "confirmatory":
+                        check2_errors.append("missing child bathos probe data in env_capture")
+                elif child_status != "captured":
+                    if (
+                        child_status != "failed:no_python_interpreter"
+                        and epistemic_class == "confirmatory"
+                    ):
+                        check2_errors.append(
+                            f"child bathos probe failed ({child_status}); cannot verify child version"
+                        )
+                elif child_info.get("installed") is True:
+                    child_commit: str | None = None
+                    child_direct = child_info.get("direct_url")
+                    if isinstance(child_direct, dict):
+                        vcs_info = child_direct.get("vcs_info")
+                        if isinstance(vcs_info, dict) and isinstance(
+                            vcs_info.get("commit_id"), str
+                        ):
+                            raw_c = vcs_info["commit_id"].strip().lower()
+                            if raw_c:
+                                child_commit = raw_c
+                    if child_commit is None and isinstance(
+                        child_info.get("editable_git_commit"), str
+                    ):
+                        raw_e = child_info["editable_git_commit"].strip().lower()
+                        if raw_e:
+                            child_commit = raw_e
+
+                    launcher_commit_raw = bathos_id.get("commit")
+                    launcher_commit = (
+                        launcher_commit_raw.strip().lower()
+                        if isinstance(launcher_commit_raw, str) and launcher_commit_raw.strip()
+                        else None
+                    )
+                    if child_info.get("module_in_record") is False and (
+                        not launcher_commit or not child_commit or child_commit != launcher_commit
+                    ):
+                        check2_errors.append(
+                            "child bathos module is shadowed (module_in_record=false) and "
+                            f"commit ({child_commit or 'none'}) != launcher ({launcher_commit or 'none'})"
+                        )
+                    if launcher_commit is not None:
+                        if child_commit is None:
+                            check2_errors.append(
+                                f"child bathos installation has no commit provenance (expected {launcher_commit})"
+                            )
+                        elif child_commit != launcher_commit:
+                            check2_errors.append(
+                                f"child bathos commit {child_commit} != launcher commit {launcher_commit}"
+                            )
+        if check2_errors:
+            c2_msg = "; ".join(check2_errors)
+            c2_hint = RESOLUTION_HINTS[BathosErrorCode.CAPABILITY_SKEW]
+            event(
+                "run.capability_skew",
+                phase="post_probe",
+                error_code=BathosErrorCode.CAPABILITY_SKEW.value,
+                error=c2_msg,
+            )
+            print(
+                json.dumps(
+                    {
+                        "error_code": BathosErrorCode.CAPABILITY_SKEW.value,
+                        "error": c2_msg,
+                        "resolution_hint": c2_hint,
+                    }
+                ),
+                file=sys.stderr,
+            )
+            collected = run_advisories_var.get(None)
+            if collected is not None:
+                collected.append(
+                    {
+                        "code": BathosErrorCode.CAPABILITY_SKEW.value,
+                        "message": c2_msg,
+                        "resolution_hint": c2_hint,
+                    }
+                )
+            return 1
+
     # Determine sidecar_mode string
     if no_sidecar:
         sidecar_mode_str = "bypassed"
@@ -2217,7 +2402,7 @@ def _run_script_impl(
     agent_session = (
         os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("BTH_AGENT_SESSION") or None
     )
-    initial_meta: dict[str, object] = {}
+    initial_meta: dict[str, object] = {"bathos": bathos_id}
     if requires_waiver_reason:
         initial_meta["requires_waiver"] = {"reason": requires_waiver_reason}
     if linked_obs is not None:
@@ -3282,6 +3467,8 @@ def _run_script_impl(
     if sidecar is not None and (sidecar.parity_record or sidecar.parity_binding_error):
         # WP19: the script's result JSON replaces the Run's metadata; merge the anchor back in.
         metadata = _merge_prereg_anchor(metadata, prereg.as_metadata())
+    # #6928: unconditionally preserve launcher bathos identity across script result writes & env_capture="off".
+    metadata = _with_metadata_key(metadata, "bathos", bathos_id)
 
     explicit_run_label = _resolve_explicit_run_label(tags)
     parsed_result_dict = _parse_result_dict(metadata)

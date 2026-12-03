@@ -21,6 +21,7 @@ from typing import Any
 
 import duckdb
 
+from bathos.prereg_status import DEFAULT_ANCHOR_TIMEOUT_S
 from bathos.telemetry import event
 
 logger = logging.getLogger(__name__)
@@ -450,8 +451,7 @@ class ReagentSpec:
     max_cost_per_rxn_usd: float | None = None
 
 
-#: Default total budget for run-start anchoring (git plus store), `[provenance] anchor_timeout_s`.
-DEFAULT_ANCHOR_TIMEOUT_S: float = 10.0
+# (DEFAULT_ANCHOR_TIMEOUT_S is re-exported at top of module from bathos.prereg_status.)
 
 DIRECTION_KEYS: frozenset[str] = frozenset(
     {
@@ -596,6 +596,9 @@ class Sidecar:
     # path (relative to the sidecar), "" when absent
     parity_record: str = ""
     parity_declaration: str = ""
+    parity_min_ring: int | None = None
+    parity_required_capabilities: list[str] = field(default_factory=list)
+    parity_allow_child_version_skew: bool = False
     # why the record binding is unusable (record_invalid, declaration_missing, declaration_absolute);
     # set on read, reported as the status reason at launch, never raised while reading
     parity_binding_error: str = ""
@@ -946,10 +949,19 @@ PROVENANCE_KEYS: frozenset[str] = frozenset(
     {"derived_from_observation", "track_packages", "anchor_timeout_s"}
 )
 
-#: Keys the sidecar `[parity]` table accepts (WP19). `record` names the parity record; `declaration`
-#: is the path, relative to the sidecar, of the record's `*.parity.bth.toml`. The rest of the
-#: declaration (mode, prior_runs, cells) lives in that file, not here.
-PARITY_SIDECAR_KEYS: frozenset[str] = frozenset({"record", "declaration"})
+#: Keys the sidecar `[parity]` table accepts (WP19, #6928). `record` names the parity record;
+#: `declaration` is the path, relative to the sidecar, of the record's `*.parity.bth.toml`.
+#: `min_parity_ring`, `required_capabilities`, and `allow_child_version_skew` configure
+#: cluster capability-skew gating.
+PARITY_SIDECAR_KEYS: frozenset[str] = frozenset(
+    {
+        "record",
+        "declaration",
+        "min_parity_ring",
+        "required_capabilities",
+        "allow_child_version_skew",
+    }
+)
 #: A parity record id, as in a declaration (spec 261123 §3.2).
 _PARITY_RECORD_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{2,80}")
 
@@ -1625,6 +1637,33 @@ def parse_sidecar(path: Path) -> Sidecar:
                     sidecar.parity_binding_error = "declaration_missing"
                 elif Path(decl).is_absolute():
                     sidecar.parity_binding_error = "declaration_absolute"
+        if "min_parity_ring" in parity_data:
+            raw_ring = parity_data.get("min_parity_ring")
+            if isinstance(raw_ring, int) and not isinstance(raw_ring, bool) and raw_ring >= 0:
+                sidecar.parity_min_ring = raw_ring
+            else:
+                logger.warning(
+                    f"{path}: [parity] min_parity_ring must be a non-negative integer "
+                    f"(got {raw_ring!r}); ignoring"
+                )
+        if "required_capabilities" in parity_data:
+            raw_caps = parity_data.get("required_capabilities")
+            if isinstance(raw_caps, list) and all(isinstance(c, str) and c.strip() for c in raw_caps):
+                sidecar.parity_required_capabilities = [c.strip() for c in raw_caps]
+            else:
+                logger.warning(
+                    f"{path}: [parity] required_capabilities must be a list of non-empty strings "
+                    f"(got {raw_caps!r}); ignoring"
+                )
+        if "allow_child_version_skew" in parity_data:
+            raw_skew = parity_data.get("allow_child_version_skew")
+            if isinstance(raw_skew, bool):
+                sidecar.parity_allow_child_version_skew = raw_skew
+            else:
+                logger.warning(
+                    f"{path}: [parity] allow_child_version_skew must be a bool "
+                    f"(got {raw_skew!r}); ignoring"
+                )
 
     # Parse [holdout] block (optional, experiment sidecars, spec 261015 §3.4)
     if "holdout" in data:

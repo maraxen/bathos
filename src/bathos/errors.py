@@ -259,6 +259,9 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     EPISTEMIC_UNDECIDABLE_BLOCKED = "epistemic_undecidable_blocked"
     EPISTEMIC_SCOPE_BLOCKED = "epistemic_scope_blocked"
 
+    # Cluster / child bathos version & capability skew (#6928).
+    CAPABILITY_SKEW = "capability_skew"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -447,6 +450,8 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.ESCALATION_PACKET_CONFLICT: "The escalation packet already exists or is already resolved. Inspect it with `bth escalate show <id>` or create a new packet with a distinct ID.",
     BathosErrorCode.EPISTEMIC_UNDECIDABLE_BLOCKED: "Downstream building on an unresolved undecidable_with_this_data run is blocked. Run the deciding check with `bth run --deciding-check-for <run_id> ...` (with a valid scope-linked non-neutral result) before proceeding.",
     BathosErrorCode.EPISTEMIC_SCOPE_BLOCKED: "This target falls inside an open escalation packet's blocked_scope or an active stopped_no_decision_change line. Resolve the escalation packet via interactive CLI `bth escalate resolve`, or revise the hypothesis/sidecar before continuing.",
+    # Cluster / child bathos version & capability skew (#6928).
+    BathosErrorCode.CAPABILITY_SKEW: "Upgrade bathos so local, cluster, and child environments match the required parity ring, capabilities, and commit (e.g. `uv tool install --force git+https://github.com/maraxen/bathos@<commit>` or `uv tool install --force .`).",
 }
 
 
@@ -767,6 +772,8 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "EscalationPacketConflictError": BathosErrorCode.ESCALATION_PACKET_CONFLICT,
     "EpistemicUndecidableBlockedError": BathosErrorCode.EPISTEMIC_UNDECIDABLE_BLOCKED,
     "EpistemicScopeBlockedError": BathosErrorCode.EPISTEMIC_SCOPE_BLOCKED,
+    # Cluster / child bathos version & capability skew (#6928)
+    "CapabilitySkewError": BathosErrorCode.CAPABILITY_SKEW,
 }
 
 
@@ -1612,3 +1619,9 @@ class EpistemicScopeBlockedError(EpistemicError):
     """Downstream operation blocked by an open escalation packet or active stop line."""
 
     code = BathosErrorCode.EPISTEMIC_SCOPE_BLOCKED
+
+
+class CapabilitySkewError(BathosError):
+    """Raised when local, cluster, or child bathos fails parity ring, capability, or commit checks (#6928)."""
+
+    code: BathosErrorCode = BathosErrorCode.CAPABILITY_SKEW

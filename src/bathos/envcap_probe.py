@@ -30,7 +30,9 @@ import json
 import os
 import platform
 import signal
+import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -291,6 +293,133 @@ def _tracked_packages(entries):
     return [_safe_probe_tracked_package(e) for e in entries]
 
 
+def _has_git_ancestor(directory: Path) -> bool:
+    return any((candidate / ".git").exists() for candidate in (directory, *directory.parents))
+
+
+def _resolve_git_commit(cwd: Path) -> str | None:
+    if not cwd.exists() or not _has_git_ancestor(cwd):
+        return None
+    scrubbed = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        proc = subprocess.Popen(
+            ["git", "-c", "core.useReplaceRefs=false", "rev-parse", "HEAD"],
+            cwd=str(cwd),
+            env=scrubbed,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError:
+        return None
+    try:
+        out, _err = proc.communicate(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            with contextlib.suppress(OSError):
+                proc.kill()
+        with contextlib.suppress(OSError):
+            proc.communicate()
+        return None
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    sha = out.decode("utf-8", errors="replace").strip().lower()
+    return sha or None
+
+
+def _bathos_dist_facts() -> dict[str, Any]:
+    """Inspect bathos presence and provenance in child interpreter without importing bathos."""
+    try:
+        spec = importlib.util.find_spec("bathos")
+    except Exception:  # noqa: BLE001
+        spec = None
+    locations: list[str] = []
+    if spec is not None:
+        if spec.origin and spec.origin not in ("namespace", "built-in", "frozen"):
+            locations = [spec.origin]
+        elif spec.submodule_search_locations:
+            locations = list(spec.submodule_search_locations)
+    origin = locations[0] if locations else None
+    module_path = str(Path(origin).resolve()) if origin else None
+
+    try:
+        dist = importlib.metadata.distribution("bathos")
+    except importlib.metadata.PackageNotFoundError:
+        dist = None
+    except Exception:  # noqa: BLE001
+        dist = None
+
+    dist_installed = dist is not None
+    installed = bool(dist_installed or spec is not None)
+    version: str | None = None
+    direct_url: Any = None
+    module_in_record: bool | None = None
+
+    if dist is not None:
+        with contextlib.suppress(Exception):
+            version = dist.version
+        try:
+            direct_url = json.loads(dist.read_text("direct_url.json") or "null")
+        except Exception:  # noqa: BLE001
+            direct_url = None
+        files = dist.files or []
+        if locations and files:
+            installed_files = set()
+            for f in files:
+                try:
+                    installed_files.add(Path(str(dist.locate_file(f))).resolve())
+                except Exception:  # noqa: BLE001
+                    continue
+            module_in_record = False
+            for loc in locations:
+                target = Path(loc).resolve()
+                if target in installed_files or any(target in p.parents for p in installed_files):
+                    module_in_record = True
+                    break
+    elif locations:
+        module_in_record = False
+
+    editable_git_commit: str | None = None
+    if module_path:
+        mod_parent = Path(module_path).parent
+        if _has_git_ancestor(mod_parent):
+            editable_git_commit = _resolve_git_commit(mod_parent)
+    if (
+        editable_git_commit is None
+        and isinstance(direct_url, dict)
+        and isinstance(direct_url.get("dir_info"), dict)
+        and direct_url["dir_info"].get("editable")
+        and isinstance(direct_url.get("url"), str)
+        and direct_url["url"].startswith("file://")
+    ):
+        parsed_url = urllib.parse.urlparse(direct_url["url"])
+        direct_path = Path(urllib.parse.unquote(parsed_url.path))
+        if _has_git_ancestor(direct_path):
+            editable_git_commit = _resolve_git_commit(direct_path)
+
+    return {
+        "status": "captured",
+        "installed": installed,
+        "dist_installed": dist_installed,
+        "version": version,
+        "direct_url": direct_url,
+        "module_path": module_path,
+        "module_in_record": module_in_record,
+        "editable_git_commit": editable_git_commit,
+    }
+
+
+def _safe_bathos_dist_facts() -> dict[str, Any]:
+    try:
+        return _bathos_dist_facts()
+    except Exception as exc:  # noqa: BLE001
+        return {"status": f"failed:{type(exc).__name__}"}
+
+
 def main():
     if _probe_mode == "packages_only":
         entries = json.loads(_raw_packages) if _raw_packages else []
@@ -298,6 +427,8 @@ def main():
         return
     try:
         _state["python"] = _python_facts()
+        _write()
+        _state["bathos"] = _safe_bathos_dist_facts()
         _write()
         _state["packages"] = _packages()
         # Set only after the whole scan: a probe killed or failing mid-scan must not look like a
