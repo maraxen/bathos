@@ -10530,6 +10530,146 @@ async def mcp_appraise_tool(
     )
 
 
+def parity_register_tool(
+    declaration_path: str = "",
+    result_path: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    campaign_id: str = "",
+    grade_run_id: str = "",
+    project_root: str = "",
+) -> dict:
+    """Validate, verify (``grade --verify``), and durably anchor a parity record (WP04)."""
+    from bathos.parity.register import register_parity_record
+
+    if not declaration_path:
+        raise ValueError("declaration_path is required")
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    res = register_parity_record(
+        declaration_path,
+        result_path=result_path or None,
+        parity_store=parity_store or None,
+        catalog_dir=cat_dir,
+        campaign_id=campaign_id or None,
+        grade_run_id=grade_run_id or None,
+    )
+    return {
+        "ok": True,
+        "record_id": res.record_id,
+        "declaration_sha256": res.declaration_sha256,
+        "result_sha256": res.result_sha256,
+        "decl_path": str(res.decl_path),
+        "result_path": str(res.result_path),
+        "grade_run_id": res.grade_run_id,
+        "anchor": dataclasses.asdict(res.anchor),
+        "ledger_entry_id": res.ledger_entry.entry_id if res.ledger_entry is not None else None,
+        "environment_differences": list(res.environment_differences),
+    }
+
+
+@cisternal.tool(registry="bathos", name="parity_register")
+@traced_tool
+@require_write_token
+async def mcp_parity_register_tool(
+    declaration_path: str = "",
+    result_path: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    campaign_id: str = "",
+    grade_run_id: str = "",
+    project_root: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Validate, verify (``grade --verify``), and durably anchor a parity record (WP04).
+
+    Requires token= (~/.bth/mcp_token) except over stdio (debt #619, #2841)."""
+    return parity_register_tool(
+        declaration_path=declaration_path,
+        result_path=result_path,
+        parity_store=parity_store,
+        catalog_dir=catalog_dir,
+        campaign_id=campaign_id,
+        grade_run_id=grade_run_id,
+        project_root=project_root,
+    )
+
+
+def parity_amend_tool(
+    declaration_path: str = "",
+    judgement_id: str = "",
+    reason: str = "",
+    derived_from_observation: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    judgement_store: str = "",
+    output_path: str = "",
+    project_root: str = "",
+) -> dict:
+    """Amend a parity declaration with ``[amendment]`` and append a superseding ledger entry (WP04)."""
+    from bathos.parity.amend import amend_parity_record
+
+    if not declaration_path:
+        raise ValueError("declaration_path is required")
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    res = amend_parity_record(
+        declaration_path,
+        judgement_id=judgement_id or None,
+        reason=reason or None,
+        derived_from_observation=derived_from_observation or None,
+        parity_store=parity_store or None,
+        catalog_dir=cat_dir,
+        output_path=output_path or None,
+        judgement_store=judgement_store or None,
+    )
+    return {
+        "ok": True,
+        "record_id": res.record_id,
+        "declaration_sha256": res.declaration_sha256,
+        "previous_declaration_sha256": res.previous_declaration_sha256,
+        "supersedes": res.supersedes,
+        "head_commit": res.head_commit,
+        "decl_path": str(res.decl_path),
+        "blob_path": str(res.blob_path),
+        "ledger_entry_id": res.ledger_entry.entry_id,
+        "ledger_supersedes": res.ledger_entry.supersedes,
+        "results_seen": res.results_seen,
+        "judgement_id": res.judgement_id,
+        "reason": res.reason,
+        "derived_from_observation": res.derived_from_observation,
+    }
+
+
+@cisternal.tool(registry="bathos", name="parity_amend")
+@traced_tool
+@require_write_token
+async def mcp_parity_amend_tool(
+    declaration_path: str = "",
+    judgement_id: str = "",
+    reason: str = "",
+    derived_from_observation: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    judgement_store: str = "",
+    output_path: str = "",
+    project_root: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Amend a parity declaration with ``[amendment]`` and append a superseding ledger entry (WP04).
+
+    Requires token= (~/.bth/mcp_token) except over stdio (debt #619, #2841)."""
+    return parity_amend_tool(
+        declaration_path=declaration_path,
+        judgement_id=judgement_id,
+        reason=reason,
+        derived_from_observation=derived_from_observation,
+        parity_store=parity_store,
+        catalog_dir=catalog_dir,
+        judgement_store=judgement_store,
+        output_path=output_path,
+        project_root=project_root,
+    )
+
+
 def add_campaign_edge_tool(
     child_campaign_id: str = "",
     parent_campaign_id: str = "",
@@ -11977,6 +12117,8 @@ _WIRED = wire(
         "bearings_compare",
         "observe",
         "appraise",
+        "parity_register",
+        "parity_amend",
         "closing_verify",
         "closing_dry_run",
         # closure register (#3350)

@@ -54,6 +54,7 @@ ID_WIDTH = 12
 MAX_APPEND_ATTEMPTS = 1000
 
 KIND_DECLARATION = "declaration"
+KIND_REGISTRATION = "registration"
 
 _COLUMNS: tuple[str, ...] = (
     "entry_id",
@@ -201,9 +202,11 @@ def high_water_mark(store_root: Path | str) -> str | None:
 
 
 def latest_per_record(entries: Iterable[ParityLedgerEntry]) -> dict[str, ParityLedgerEntry]:
-    """Fold-latest: the newest entry for each ``record_id`` (append order decides)."""
+    """Fold-latest: the newest declaration entry for each ``record_id`` (append order decides)."""
     latest: dict[str, ParityLedgerEntry] = {}
     for e in entries:
+        if e.kind != KIND_DECLARATION:
+            continue
         cur = latest.get(e.record_id)
         if cur is None or e.entry_id > cur.entry_id:
             latest[e.record_id] = e
@@ -445,6 +448,8 @@ def _normalised(pairs: Mapping[str, Any]) -> dict[str, list[str]]:
 
 def _fold_into_pairs(pairs: dict[str, list[str]], entries: Iterable[ParityLedgerEntry]) -> None:
     for e in entries:
+        if e.kind != KIND_DECLARATION:
+            continue
         bucket = pairs.setdefault(e.pair_key, [])
         if e.record_id not in bucket:
             bucket.append(e.record_id)
@@ -558,7 +563,7 @@ def ledger_coverage_gap(
                     on_disk.add((rec_dir.name, str(sha)))
     if entries is None:
         entries = read_entries(store_root)
-    in_ledger = {(e.record_id, e.declaration_sha256) for e in entries}
+    in_ledger = {(e.record_id, e.declaration_sha256) for e in entries if e.kind == KIND_DECLARATION}
     return sorted((on_disk - in_ledger) | gaps)
 
 
@@ -598,7 +603,10 @@ def check_index_against_scan(
         if mark is None or (mark_entry is not None and mark_entry.entry_hash == stored.get("high_water_hash")):
             # The file claims to be the ledger as of its mark: its pairs must be exactly that.
             as_of: dict[str, list[str]] = {}
-            _fold_into_pairs(as_of, [e for e in entries if mark is not None and e.entry_id <= mark])
+            _fold_into_pairs(
+                as_of,
+                [e for e in entries if e.kind == KIND_DECLARATION and mark is not None and e.entry_id <= mark],
+            )
             if _normalised(stored["pairs"]) != _normalised(as_of):
                 return IndexVerdict(
                     False,
@@ -663,7 +671,7 @@ def indexed_prior_count(
     # raises here too instead of being silently counted.
     store = ParityStore(store_root)
     for entry in entries:
-        if entry.record_id in counted and entry.pair_key == pk:
+        if entry.kind == KIND_DECLARATION and entry.record_id in counted and entry.pair_key == pk:
             _verify_ledgered_blob(store, entry)
     return len(counted)
 
@@ -701,12 +709,58 @@ def append_declaration_once(
     """
     with ledger_lock(store_root):
         entries = read_entries(store_root)
-        if any(e.record_id == record_id and e.declaration_sha256 == declaration_sha256 for e in entries):
+        if any(
+            e.kind == KIND_DECLARATION
+            and e.record_id == record_id
+            and e.declaration_sha256 == declaration_sha256
+            for e in entries
+        ):
             return None
         prior = latest_per_record(entries).get(record_id)
         return append_entry(
             store_root,
             kind=KIND_DECLARATION,
+            record_id=record_id,
+            declaration_sha256=declaration_sha256,
+            pair_key=pair_key,
+            payload=payload,
+            supersedes=prior.entry_id if prior is not None else "",
+        )
+
+
+def append_registration_once(
+    store_root: Path | str,
+    *,
+    record_id: str,
+    declaration_sha256: str,
+    result_sha256: str,
+    pair_key: str,
+    payload: dict[str, Any],
+) -> ParityLedgerEntry | None:
+    """Append a ``registration`` ledger entry unless this ``(record_id, decl_sha, result_sha)``
+    was already registered.
+
+    Serialized under :func:`ledger_lock` and chained via ``supersedes`` onto the latest entry
+    for ``record_id``.
+    """
+    with ledger_lock(store_root):
+        entries = read_entries(store_root)
+        for e in entries:
+            if (
+                e.kind == KIND_REGISTRATION
+                and e.record_id == record_id
+                and e.declaration_sha256 == declaration_sha256
+            ):
+                try:
+                    existing_payload = json.loads(e.payload)
+                except (ValueError, TypeError):
+                    existing_payload = {}
+                if existing_payload.get("result_sha256") == result_sha256:
+                    return None
+        prior = max((e for e in entries if e.record_id == record_id), key=lambda e: e.entry_id, default=None)
+        return append_entry(
+            store_root,
+            kind=KIND_REGISTRATION,
             record_id=record_id,
             declaration_sha256=declaration_sha256,
             pair_key=pair_key,
