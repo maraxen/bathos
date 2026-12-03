@@ -103,7 +103,11 @@ from bathos.parity.schema import (
     split_store_environment,
     validate_declaration,
 )
-from bathos.parity.sealed_dump import SealedDumpError, load_sealed_dump_arrays
+from bathos.parity.sealed_dump import (
+    SealedDumpError,
+    compute_sealed_dump_floor,
+    load_sealed_dump_arrays,
+)
 from bathos.parity.store import (
     ParityStore,
     ParityStoreResolution,
@@ -551,6 +555,42 @@ def _target_revisions_from_decl(declaration: Mapping[str, Any], impl_rev: str) -
     }
 
 
+def _resolve_basis_evidence_dump_sha(
+    tol: Mapping[str, Any],
+    declaration: Mapping[str, Any],
+    ref_kind: str,
+    ref_entry: Mapping[str, Any],
+) -> tuple[bool, str | None]:
+    be = tol.get("basis_evidence")
+    if not isinstance(be, Mapping):
+        return False, None
+    raw_sha = be.get("dump_sha256")
+    if isinstance(raw_sha, str) and raw_sha.strip():
+        return True, raw_sha.strip().lower()
+    if raw_sha is not None:
+        return True, str(raw_sha)
+    ref_id = be.get("reference_id") or be.get("ref_id")
+    if isinstance(ref_id, str) and ref_id.strip():
+        for ref in declaration.get("reference", ()):
+            if isinstance(ref, Mapping) and ref.get("id") == ref_id:
+                if ref.get("kind") == "sealed_dump":
+                    ident = ref.get("identity", {})
+                    dsha = ident.get("dump_sha256") if isinstance(ident, Mapping) else None
+                    return True, str(dsha).strip().lower() if isinstance(dsha, str) and dsha.strip() else None
+                return False, None
+    if (
+        be.get("kind") == "sealed_dump"
+        or be.get("ref_kind") == "sealed_dump"
+        or be.get("reference_kind") == "sealed_dump"
+    ):
+        if ref_kind == "sealed_dump":
+            ident = ref_entry.get("identity", {})
+            dsha = ident.get("dump_sha256") if isinstance(ident, Mapping) else None
+            return True, str(dsha).strip().lower() if isinstance(dsha, str) and dsha.strip() else None
+        return True, None
+    return False, None
+
+
 def _evaluate_single_manifest(
     *,
     manifest: Mapping[str, Any],
@@ -561,6 +601,7 @@ def _evaluate_single_manifest(
     ref_entry: Mapping[str, Any],
     store: ParityStore,
     sealed_dump_cache: dict[str, dict[str, np.ndarray]],
+    floor_cache: dict[tuple[str, str | None], bool] | None = None,
 ) -> dict[str, Any]:
     rid = str(manifest["run_id"])
     m_sha = manifest.get("manifest_sha256")
@@ -762,6 +803,7 @@ def _evaluate_single_manifest(
     all_bitwise = True
     all_within_tol = True
     missing_tolerance = False
+    floor_confounded = False
     saw_degenerate = False
     degenerate_reasons: list[str] = []
     worst_abs: float | None = None
@@ -787,6 +829,44 @@ def _evaluate_single_manifest(
         tol = _select_tolerance(declaration, plan_cell, ref_a.dtype.str)
         if tol is not None:
             tol_used = str(tol["id"])
+            if tol.get("basis") == "decomposition_floor":
+                cites_dump, floor_dump_sha = _resolve_basis_evidence_dump_sha(
+                    tol, declaration, ref_kind, ref_entry
+                )
+                if cites_dump:
+                    be = tol.get("basis_evidence", {})
+                    case_arg = (
+                        str(be["case"]).strip()
+                        if isinstance(be, Mapping) and isinstance(be.get("case"), str) and be["case"].strip()
+                        else None
+                    )
+                    if not floor_dump_sha:
+                        floor_confounded = True
+                    else:
+                        fcache_key = (floor_dump_sha, case_arg)
+                        if floor_cache is not None and fcache_key in floor_cache:
+                            ok_floor = floor_cache[fcache_key]
+                        else:
+                            raw_sp = be.get("stem_pairs") if isinstance(be, Mapping) else None
+                            stem_pairs_arg = (
+                                [(str(p[0]), str(p[1])) for p in raw_sp if isinstance(p, Sequence) and len(p) == 2]
+                                if isinstance(raw_sp, Sequence) and not isinstance(raw_sp, (str, bytes))
+                                else None
+                            )
+                            try:
+                                compute_sealed_dump_floor(
+                                    store,
+                                    floor_dump_sha,
+                                    case=case_arg,
+                                    stem_pairs=stem_pairs_arg,
+                                )
+                                ok_floor = True
+                            except SealedDumpError:
+                                ok_floor = False
+                            if floor_cache is not None:
+                                floor_cache[fcache_key] = ok_floor
+                        if not ok_floor:
+                            floor_confounded = True
             ew = compare_within_tolerance(
                 ours_a,
                 ref_a,
@@ -849,13 +929,17 @@ def _evaluate_single_manifest(
     if not saw_degenerate:
         if all_bitwise:
             achieved.append("bitwise")
-        if all_bitwise or (all_within_tol and not missing_tolerance):
+        if not floor_confounded and (all_bitwise or (all_within_tol and not missing_tolerance)):
             achieved.append("within_tolerance")
 
-    if saw_degenerate:
+    if floor_confounded:
+        verdict = "fail"
+        flags = ["basis_insufficient", "input_quantization_confounded"]
+        nondeg: dict[str, Any] = {"status": "not_checked_ring0"}
+    elif saw_degenerate:
         verdict = "inconclusive"
         flags = ["degenerate_capture"]
-        nondeg: dict[str, Any] = {"status": "degenerate", "reasons": degenerate_reasons}
+        nondeg = {"status": "degenerate", "reasons": degenerate_reasons}
     elif missing_tolerance:
         verdict = "fail"
         flags = ["basis_insufficient"]
@@ -961,6 +1045,7 @@ def _evaluate_cell(
     run_orderings: Mapping[str, RunOrdering] | None = None,
     missing_judgement_keys: frozenset[tuple[str, str]] = frozenset(),
     env_cache: dict[Any, Any] | None = None,
+    floor_cache: dict[tuple[str, str | None], bool] | None = None,
 ) -> dict[str, Any]:
     comp_id = str(plan_cell["component_id"])
     use_id = str(plan_cell["use_id"])
@@ -1168,6 +1253,7 @@ def _evaluate_cell(
                 ref_entry=ref_entry,
                 store=store,
                 sealed_dump_cache=sealed_dump_cache,
+                floor_cache=floor_cache,
             )
             for m in usable_manifests
         ]
@@ -1509,6 +1595,7 @@ def _build_result_payload(
         first_has_prior_runs=first_has_prior_runs,
     )
     sealed_dump_cache: dict[str, dict[str, np.ndarray]] = {}
+    floor_cache: dict[tuple[str, str | None], bool] = {}
     evaluated_cells: list[dict[str, Any]] = []
     for plan_cell in declaration.get("cell_plan", []):
         uid = str(plan_cell["use_id"])
@@ -1534,6 +1621,7 @@ def _build_result_payload(
                 run_orderings=ordering_by_run,
                 missing_judgement_keys=missing_keys,
                 env_cache=env_cache,
+                floor_cache=floor_cache,
             )
         )
     evaluated_cells.sort(key=lambda c: str(c["cell_id"]))

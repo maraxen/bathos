@@ -1698,3 +1698,151 @@ def test_6926_failing_cell_keeps_fail_verdict_and_gains_diagnostic_flags(ws) -> 
     assert cell["verdict"] == "fail"
     assert "gpu_nondeterministic_ops" in cell["flags"]
     assert "gpu_tf32_enabled" in cell["flags"]
+
+
+def test_6924_writer_ingest_verify_and_check_cell_g07_roundtrip(tmp_path: Path) -> None:
+    from bathos.parity.grader_env import (
+        FLAG_GPU_NONDETERMINISTIC_OPS,
+        FLAG_GPU_RUNTIME_UNVERIFIED,
+        FLAG_GPU_TF32_ENABLED,
+        FLAG_TORCH_DEFAULT_DTYPE_ABSENT,
+        check_cell,
+    )
+    from bathos.parity.sealed_dump import ingest_sealed_dump, verify_pinned_dump
+    from bathos.parity.sealed_dump_writer import write_sealed_dump
+
+    writer_store = tmp_path / "writer_store"
+    grade_store = tmp_path / "grade_store"
+    export_dir = tmp_path / "export"
+    script_p = tmp_path / "oracle_script.py"
+    script_p.write_text("# oracle\n", encoding="utf-8")
+
+    x32 = np.array([1.0, 2.0], dtype=np.float32)
+    x64 = x32.astype(np.float64)
+    y32 = np.array([3.0, 4.0], dtype=np.float32)
+    y64 = np.array([3.0, 4.0], dtype=np.float64)
+
+    # 1. Valid multi-arm quantized dump with GPU torch determinism + TF32 off -> passes G07
+    rt32_gpu_ok = _torch_rt_full(
+        default_dtype="torch.float32", det=True, warn_only=False, tf32_matmul=False, tf32_cudnn=False, cuda_initialized=True
+    )
+    rt64_gpu_ok = _torch_rt_full(
+        default_dtype="torch.float64", det=True, warn_only=False, tf32_matmul=False, tf32_cudnn=False, cuda_initialized=True
+    )
+    res_ok = write_sealed_dump(
+        store=writer_store,
+        upstream_repo="org/prodit",
+        upstream_commit="2de7036f1a2b3c4d5e6f",
+        producer_script=script_p,
+        producer_run_id="run-oracle-ok-9c12",
+        cases={
+            "case_03": {"f32_x": x32, "f64_x": x64, "f32_scores": y32, "f64_scores": y64},
+        },
+        arm_runtimes={"f32": rt32_gpu_ok, "fp64": rt64_gpu_ok},
+        input_pairs=[{"case": "case_03", "lower_key": "f32_x", "higher_key": "f64_x"}],
+        out_dir=export_dir,
+    )
+    pinned_p = tmp_path / "pinned.json"
+    pinned_p.write_text(json.dumps({"oracle": res_ok.dump_sha256}), encoding="utf-8")
+    verified = verify_pinned_dump(export_dir, pinned_p, "oracle")
+    assert verified.dump_sha256 == res_ok.dump_sha256
+    ingested = ingest_sealed_dump(export_dir, expected_sha256=res_ok.dump_sha256, store=grade_store, stem="oracle")
+    assert ingested.dump_sha256 == res_ok.dump_sha256
+
+    decl = {
+        "environment": {"frameworks": {"ours": [], "reference": ["torch"]}},
+        "tolerance": [{"id": "t64", "dtype": "float64", "applies_to": ["model"], "atol": 1e-12, "rtol": 1e-12}],
+    }
+    plan = {
+        "component_id": "model",
+        "knob_setting": {},
+        "tolerance_id": "t64",
+        "reference_members": {"scores": "case_03/f64_scores"},
+    }
+    manifest = {
+        "run_id": "r1",
+        "ours_arrays": {"scores": {"dtype": "<f8", "shape": [2]}},
+        "compared_calls": [{"side": "ours", "runtime": _NA, "runtime_complete": True}],
+    }
+    f_ok = check_cell(
+        usable_manifests=[manifest],
+        runs_by_id={"r1": _unit_run("r1")},
+        store_root=grade_store,
+        declaration=decl,
+        ref_kind="sealed_dump",
+        pairing="fixture",
+        plan_cell=plan,
+        declared_kind="within_tolerance",
+        dump_sha256=res_ok.dump_sha256,
+    )
+    assert f_ok.g07_flags == []
+
+    # 2. GPU torch with warn_only=True & tf32_matmul=True on float32 tight-ULP cell -> G07 flags
+    rt32_gpu_bad = _torch_rt_full(
+        default_dtype="torch.float32", det=True, warn_only=True, tf32_matmul=True, tf32_cudnn=False, cuda_initialized=True
+    )
+    res_bad_gpu = write_sealed_dump(
+        store=grade_store,
+        upstream_repo="org/prodit",
+        upstream_commit="2de7036f1a2b3c4d5e6f",
+        producer_script=script_p,
+        cases={"case_03": {"f32_scores": y32}},
+        arm_runtimes={"f32": rt32_gpu_bad},
+    )
+    decl_32 = {
+        "environment": {"frameworks": {"ours": [], "reference": ["torch"]}},
+        "tolerance": [{"id": "t32", "dtype": "float32", "applies_to": ["model"], "atol": 1e-6, "rtol": 0.0}],
+    }
+    plan_32 = {
+        "component_id": "model",
+        "knob_setting": {},
+        "tolerance_id": "t32",
+        "reference_members": {"scores": "case_03/f32_scores"},
+    }
+    manifest_32 = {
+        "run_id": "r1",
+        "ours_arrays": {"scores": {"dtype": "<f4", "shape": [2]}},
+        "compared_calls": [{"side": "ours", "runtime": _NA, "runtime_complete": True}],
+    }
+    f_bad_gpu = check_cell(
+        usable_manifests=[manifest_32],
+        runs_by_id={"r1": _unit_run("r1")},
+        store_root=grade_store,
+        declaration=decl_32,
+        ref_kind="sealed_dump",
+        pairing="fixture",
+        plan_cell=plan_32,
+        declared_kind="within_tolerance",
+        dump_sha256=res_bad_gpu.dump_sha256,
+    )
+    assert {FLAG_GPU_NONDETERMINISTIC_OPS, FLAG_GPU_TF32_ENABLED} <= set(f_bad_gpu.g07_flags)
+
+    # 3. Missing runtime on GPU env_blob -> FLAG_GPU_RUNTIME_UNVERIFIED & FLAG_TORCH_DEFAULT_DTYPE_ABSENT
+    gpu_env_sha = _store_env_blob(
+        grade_store,
+        {"env_completeness": "complete", "accelerators": {"driver": {"status": "captured", "value": "550.54.15"}}},
+    )
+    res_unverified = write_sealed_dump(
+        store=grade_store,
+        upstream_repo="org/prodit",
+        upstream_commit="2de7036f1a2b3c4d5e6f",
+        producer_script=script_p,
+        cases={"case_03": {"f64_scores": y64}},
+        env_blob_sha256=gpu_env_sha,
+    )
+    f_unverified = check_cell(
+        usable_manifests=[manifest],
+        runs_by_id={"r1": _unit_run("r1")},
+        store_root=grade_store,
+        declaration={
+            "environment": {"frameworks": {"ours": [], "reference": ["torch"]}},
+            "tolerance": [{"id": "t64", "dtype": "float64", "applies_to": ["model"], "atol": 1e-15, "rtol": 0.0}],
+        },
+        ref_kind="sealed_dump",
+        pairing="fixture",
+        plan_cell=plan,
+        declared_kind="within_tolerance",
+        dump_sha256=res_unverified.dump_sha256,
+    )
+    assert {FLAG_TORCH_DEFAULT_DTYPE_ABSENT, FLAG_GPU_RUNTIME_UNVERIFIED} <= set(f_unverified.g07_flags)
+
