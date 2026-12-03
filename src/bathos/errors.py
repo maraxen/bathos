@@ -183,6 +183,9 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     CITATION_INVALID = "citation_invalid"
     GATE_LADDER_CONFIG_INVALID = "gate_ladder_config_invalid"
     PARITY_BACKEND_VERSION_MISMATCH = "parity_backend_version_mismatch"
+    PARITY_REGISTER_ERROR = "parity_register_error"
+    PARITY_AMEND_ERROR = "parity_amend_error"
+    PARITY_ANCHOR_SHA_MISMATCH = "parity_anchor_sha_mismatch"
 
     # Cross-host run bundles & remote import (spec 261125).
     RUN_BUNDLE_INVALID = "run_bundle_invalid"
@@ -383,6 +386,9 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.CITATION_INVALID: "Verify that <sources_dir>/manifest.json digests, .numbered.txt coordinates, and blockquote text match the source extracts.",
     BathosErrorCode.GATE_LADDER_CONFIG_INVALID: "Fix the WP17 gate mode-state TOML or family corpus config: ensure min_labels, min_precision_lower_bound, min_recall_lower_bound, threshold_basis, writes_isolated=true, and writes_isolated_enforced_by are present.",
     BathosErrorCode.PARITY_BACKEND_VERSION_MISMATCH: "The comparison backend (e.g. numpy_version) differs from the recorded grade_inputs.comparison_backend. Re-verify in a matching backend environment, or re-grade locally if semantic_match=True confirms all cells, metrics, and verdicts match.",
+    BathosErrorCode.PARITY_REGISTER_ERROR: "Ensure the parity declaration is valid, declared in the parity store, and its graded result passes `bth parity grade --verify` before registering.",
+    BathosErrorCode.PARITY_AMEND_ERROR: "Provide a valid `amend` judgement with a non-empty rationale (required after results in confirmatory mode), ensure `results_seen` is not declared, and run `bth parity declare` first.",
+    BathosErrorCode.PARITY_ANCHOR_SHA_MISMATCH: "The registered declaration file on disk differs from its anchored SHA256. Restore the registered declaration or amend it via `bth parity amend`.",
     BathosErrorCode.RUN_BUNDLE_INVALID: "Inspect the bundle archive and run metadata; re-export with `bth bundle export` (or pass `--allow-missing-sidecar` if the sidecar bytes are unavailable).",
     BathosErrorCode.RUN_BUNDLE_TAMPERED: "Bundle digest or content check failed; do not trust or import this archive -- re-export a fresh bundle from the source host.",
     BathosErrorCode.RUN_BUNDLE_UNSAFE_PATH: "Bundle contains an unsafe member path, link, special file, or exceeds archive limits; reject the archive and re-export from a trusted source.",
@@ -682,6 +688,10 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "ParityLedgerAppendError": BathosErrorCode.CATALOG_ERROR,
     "ParityLedgerTamperedError": BathosErrorCode.CATALOG_ERROR,
     "PriorDeclarationBlobError": BathosErrorCode.CATALOG_ERROR,
+    # Parity WP04 registration and amendment (spec 261123)
+    "ParityRegisterError": BathosErrorCode.PARITY_REGISTER_ERROR,
+    "ParityAmendError": BathosErrorCode.PARITY_AMEND_ERROR,
+    "ParityAnchorShaMismatchError": BathosErrorCode.PARITY_ANCHOR_SHA_MISMATCH,
     # Parity WP14 judgement records (spec 261123 §10.2)
     "JudgementError": BathosErrorCode.CATALOG_ERROR,
     "JudgementInvalidError": BathosErrorCode.DOCUMENT_INVALID,
@@ -1155,6 +1165,33 @@ class ParityBackendVersionMismatchError(ParityVerifyError):
         self.recorded_backend: dict[str, Any] = dict(recorded_backend) if recorded_backend is not None else {}
         self.local_backend: dict[str, Any] = dict(local_backend) if local_backend is not None else {}
         self.semantic_match: bool = bool(semantic_match)
+
+
+class ParityRegisterError(BathosError):
+    """Raised when ``bth parity register`` refuses or fails to anchor a parity record."""
+
+
+class ParityAnchorShaMismatchError(ParityRegisterError):
+    """Raised when a registered declaration file's SHA256 differs from its anchored digest."""
+
+    def __init__(
+        self,
+        message: str = "Registered parity declaration SHA256 mismatch",
+        *,
+        record_id: str | None = None,
+        expected_sha256: str | None = None,
+        actual_sha256: str | None = None,
+        decl_path: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.record_id = record_id
+        self.expected_sha256 = expected_sha256
+        self.actual_sha256 = actual_sha256
+        self.decl_path = decl_path
+
+
+class ParityAmendError(BathosError):
+    """Raised when ``bth parity amend`` refuses an amendment or cannot record a new version."""
 
 
 # ── Cross-Host Run Bundle & Remote Import Exceptions (spec 261125) ──────────

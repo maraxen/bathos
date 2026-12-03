@@ -605,6 +605,14 @@ def validate_declaration(data: Mapping[str, Any]) -> list[ValidationIssue]:
             issues.append(ValidationIssue(block_key, "WP03B_UNAVAILABLE", msg))  # gitleaks:allow
 
     # Required top-level sections (D blocks)
+    if "results_seen" in data:
+        issues.append(
+            ValidationIssue(
+                "results_seen",
+                "G01_FORBIDDEN_FIELD",
+                "results_seen is derived, never declared (§3.17.1)",
+            )
+        )
     for req_section in ("parity", "implementation", "reference", "registry", "use", "cell_plan", "environment"):
         if req_section not in data:
             issues.append(
@@ -703,6 +711,14 @@ def validate_declaration(data: Mapping[str, Any]) -> list[ValidationIssue]:
                 issues.append(ValidationIssue("parity.prior_runs", "G01_TYPE", "prior_runs must be a list of strings"))
         if "control" in parity and not isinstance(parity["control"], bool):
             issues.append(ValidationIssue("parity.control", "G01_TYPE", "control must be a boolean"))
+        if "results_seen" in parity:
+            issues.append(
+                ValidationIssue(
+                    "parity.results_seen",
+                    "G01_FORBIDDEN_FIELD",
+                    "results_seen is derived, never declared (§3.17.1)",
+                )
+            )
         sup = parity.get("supersedes")
         if sup not in (None, ""):
             if not isinstance(sup, str) or not _SUPERSEDES_RE.match(sup):
@@ -1182,7 +1198,15 @@ def validate_declaration(data: Mapping[str, Any]) -> list[ValidationIssue]:
                         "results_seen is derived, never declared (§3.17.1)",
                     )
                 )
-            _require_nonempty_str_fields(am, "amendment", ("reason", "judgement_id", "derived_from_observation"), issues)
+            if mode == "exploratory":
+                _require_nonempty_str_fields(am, "amendment", ("reason",), issues)
+                for opt_f in ("judgement_id", "derived_from_observation"):
+                    if opt_f in am and am[opt_f] is not None:
+                        _require_nonempty_str_fields(am, "amendment", (opt_f,), issues)
+            else:
+                _require_nonempty_str_fields(
+                    am, "amendment", ("reason", "judgement_id", "derived_from_observation"), issues
+                )
 
     # [holdout]
     if "holdout" in data:

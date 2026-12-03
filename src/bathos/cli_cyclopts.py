@@ -3146,10 +3146,13 @@ app.command(judgement_app)
 
 
 def _emit_parity_cli_error(exc: Exception, *, json_out: bool) -> None:
-    from bathos.errors import BathosErrorCode, ParityBackendVersionMismatchError
+    from bathos.errors import EXCEPTION_TO_CODE, BathosErrorCode, ParityBackendVersionMismatchError
 
     if json_out:
         payload: dict[str, object] = {"ok": False, "error": str(exc)}
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__)
+        if code is not None:
+            payload["error_code"] = code.value
         if isinstance(exc, ParityBackendVersionMismatchError):
             payload["error_code"] = BathosErrorCode.PARITY_BACKEND_VERSION_MISMATCH.value
             payload["recorded_backend"] = exc.recorded_backend
@@ -3401,6 +3404,158 @@ def parity_grade_cmd(
         prov_prefix = "PROVISIONAL · " if is_prov else ""
         summary = "; ".join(clause_parts) if clause_parts else "NO RESULT 0/0"
         print(f"graded {res.record_id}: {prov_prefix}{summary} -> {res.result_path}")
+
+
+@parity_app.command(name="register")
+def parity_register_cmd(
+    declaration_path: str,
+    *,
+    result_path: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    campaign_id: str = "",
+    grade_run_id: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Validate, verify (``grade --verify``), and durably anchor a parity record (WP04)."""
+    from bathos.errors import (
+        ParityAnchorShaMismatchError,
+        ParityBackendVersionMismatchError,
+        ParityRegisterError,
+        ParityVerifyError,
+    )
+    from bathos.parity.declare import ParityDeclareError
+    from bathos.parity.evidence import CellEvidenceError
+    from bathos.parity.grader import ParityGradeError
+    from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.register import register_parity_record
+    from bathos.parity.schema import ParityValidationError
+    from bathos.parity.sealed_dump import SealedDumpError
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    try:
+        res = register_parity_record(
+            declaration_path,
+            result_path=result_path or None,
+            parity_store=parity_store or None,
+            catalog_dir=catalog_dir or None,
+            campaign_id=campaign_id or None,
+            grade_run_id=grade_run_id or None,
+        )
+    except (
+        ParityRegisterError,
+        ParityAnchorShaMismatchError,
+        ParityDeclareError,
+        ParityLedgerError,
+        ParityGradeError,
+        ParityValidationError,
+        ParityVerifyError,
+        ParityBackendVersionMismatchError,
+        CellEvidenceError,
+        SealedDumpError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        ValueError,
+        OSError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+
+    payload = {
+        "ok": True,
+        "record_id": res.record_id,
+        "declaration_sha256": res.declaration_sha256,
+        "result_sha256": res.result_sha256,
+        "decl_path": str(res.decl_path),
+        "result_path": str(res.result_path),
+        "grade_run_id": res.grade_run_id,
+        "anchor_kind": res.anchor.kind,
+        "ledger_entry_id": res.ledger_entry.entry_id if res.ledger_entry is not None else None,
+        "environment_differences": list(res.environment_differences),
+    }
+    if json_out:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        env_note = (
+            f" (environment differs: {', '.join(res.environment_differences)})"
+            if res.environment_differences
+            else ""
+        )
+        run_note = f" grade_run={res.grade_run_id}" if res.grade_run_id else ""
+        print(
+            f"registered {res.record_id}: decl={res.declaration_sha256[:12]} "
+            f"result={res.result_sha256[:12]}{run_note}{env_note}"
+        )
+
+
+@parity_app.command(name="amend")
+def parity_amend_cmd(
+    declaration_path: str,
+    *,
+    judgement_id: str = "",
+    reason: str = "",
+    derived_from_observation: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    judgement_store: str = "",
+    out: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Write a new amended declaration version with ``[amendment]`` and ledger entry (WP04)."""
+    from bathos.errors import ParityAmendError
+    from bathos.parity.amend import amend_parity_record
+    from bathos.parity.declare import ParityDeclareError
+    from bathos.parity.judgement import JudgementError
+    from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.schema import ParityValidationError
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    try:
+        res = amend_parity_record(
+            declaration_path,
+            judgement_id=judgement_id or None,
+            reason=reason or None,
+            derived_from_observation=derived_from_observation or None,
+            parity_store=parity_store or None,
+            catalog_dir=catalog_dir or None,
+            output_path=out or None,
+            judgement_store=judgement_store or None,
+        )
+    except (
+        ParityAmendError,
+        ParityDeclareError,
+        ParityLedgerError,
+        JudgementError,
+        ParityValidationError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        ValueError,
+        OSError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+
+    payload = {
+        "ok": True,
+        "record_id": res.record_id,
+        "declaration_sha256": res.declaration_sha256,
+        "previous_declaration_sha256": res.previous_declaration_sha256,
+        "supersedes": res.supersedes,
+        "head_commit": res.head_commit,
+        "decl_path": str(res.decl_path),
+        "blob_path": str(res.blob_path),
+        "ledger_entry_id": res.ledger_entry.entry_id,
+        "ledger_supersedes": res.ledger_entry.supersedes,
+        "results_seen": res.results_seen,
+        "judgement_id": res.judgement_id,
+        "reason": res.reason,
+        "derived_from_observation": res.derived_from_observation,
+    }
+    if json_out:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(
+            f"amended {res.record_id}: sha256={res.declaration_sha256[:12]} "
+            f"supersedes={res.supersedes} ledger={res.ledger_entry.entry_id}"
+        )
 
 
 parity_report_app = cyclopts.App(name="report", help="Parity report generation and rendering (WP30a).")
