@@ -11,6 +11,7 @@ import pytest
 
 from bathos.blast_radius import (
     assess_blast_radius,
+    clear_blast_radius_flag,
     flag_blast_radius,
     fold_blast_radius_state,
     latest_ledger_record,
@@ -574,3 +575,309 @@ events = [{{ introduced = "{c_intro}" }}, {{ fixed = "{c_fix}" }}]
         rep_none = assess_blast_radius(catalog_dir, repo, instrument="untracked_pkg")
         assert rep_none.affected == []
         assert any("untracked_pkg" in w and "{inst_pkg}" not in w for w in rep_none.warnings)
+
+
+class TestInstrumentPep440AndWhere:
+    """PEP 440 version ranges and ad-hoc --where regime predicates (#3833)."""
+
+    def test_pep440_specifiers_prereleases_wildcards_and_arbitrary_eq(
+        self, repo: Path, catalog_dir: Path
+    ) -> None:
+        r_050 = Run(
+            project_slug="proj",
+            command="python r050.py",
+            argv=["python", "r050.py"],
+            git_hash="abc",
+            git_branch="main",
+            git_dirty=False,
+            dependency_provenance=json.dumps({"aminx_version": "0.5.0"}),
+        )
+        r_055a1 = Run(
+            project_slug="proj",
+            command="python r055a1.py",
+            argv=["python", "r055a1.py"],
+            git_hash="abc",
+            git_branch="main",
+            git_dirty=False,
+            dependency_provenance=json.dumps({"aminx_version": "0.5.5a1"}),
+        )
+        r_056 = Run(
+            project_slug="proj",
+            command="python r056.py",
+            argv=["python", "r056.py"],
+            git_hash="abc",
+            git_branch="main",
+            git_dirty=False,
+            dependency_provenance=json.dumps({"aminx_version": "0.5.6"}),
+        )
+        r_010 = Run(
+            project_slug="proj",
+            command="python r010.py",
+            argv=["python", "r010.py"],
+            git_hash="abc",
+            git_branch="main",
+            git_dirty=False,
+            dependency_provenance=json.dumps({"aminx_version": "0.1.0"}),
+        )
+        r_commit_only = Run(
+            project_slug="proj",
+            command="python rc.py",
+            argv=["python", "rc.py"],
+            git_hash="abc",
+            git_branch="main",
+            git_dirty=False,
+            dependency_provenance=json.dumps({"aminx_source_commit": "deadbeef1234"}),
+        )
+        r_bad_ver = Run(
+            project_slug="proj",
+            command="python rb.py",
+            argv=["python", "rb.py"],
+            git_hash="abc",
+            git_branch="main",
+            git_dirty=False,
+            dependency_provenance=json.dumps({"aminx_version": "custom-tag"}),
+        )
+        for r in (r_050, r_055a1, r_056, r_010, r_commit_only, r_bad_ver):
+            write_run(r, catalog_dir)
+
+        # <0.5.6 includes prereleases (0.5.5a1 < 0.5.6) and fails closed on commit-only & unparseable
+        rep_lt = assess_blast_radius(catalog_dir, repo, instrument="aminx<0.5.6")
+        assert {m.run_id for m in rep_lt.affected} == {r_050.id, r_055a1.id, r_010.id}
+        assert {m.run_id for m in rep_lt.unverifiable} == {r_commit_only.id, r_bad_ver.id}
+        assert r_056.id in rep_lt.unaffected_run_ids
+
+        # Compound comma range >=0.2.0,<0.5.6
+        rep_compound = assess_blast_radius(catalog_dir, repo, instrument="aminx>=0.2.0,<0.5.6")
+        assert {m.run_id for m in rep_compound.affected} == {r_050.id, r_055a1.id}
+        assert {r_010.id, r_056.id}.issubset(set(rep_compound.unaffected_run_ids))
+
+        # Wildcard ==0.5.* (matches 0.5.0, 0.5.6a1, 0.5.6)
+        rep_wild = assess_blast_radius(catalog_dir, repo, instrument="aminx==0.5.*")
+        assert {m.run_id for m in rep_wild.affected} == {r_050.id, r_055a1.id, r_056.id}
+        assert r_010.id in rep_wild.unaffected_run_ids
+
+        # Compatible release ~=0.5.0 and !=0.5.6
+        rep_compat = assess_blast_radius(catalog_dir, repo, instrument="aminx~=0.5.0,!=0.5.6")
+        assert {m.run_id for m in rep_compat.affected} == {r_050.id, r_055a1.id}
+
+        # Arbitrary equality === falls back to raw str when Version() raises InvalidVersion
+        rep_arb = assess_blast_radius(catalog_dir, repo, instrument="aminx===custom-tag")
+        assert [m.run_id for m in rep_arb.affected] == [r_bad_ver.id]
+        assert [m.run_id for m in rep_arb.unverifiable] == [r_commit_only.id]
+        assert {r_050.id, r_055a1.id, r_056.id, r_010.id}.issubset(set(rep_arb.unaffected_run_ids))
+
+        # Single non-wildcard == preserves SHA-prefix / exact non-PEP matching
+        rep_sha = assess_blast_radius(catalog_dir, repo, instrument="aminx==deadbeef")
+        assert [m.run_id for m in rep_sha.affected] == [r_commit_only.id]
+
+    @pytest.mark.parametrize(
+        "bad_spec",
+        [
+            "aminx[cuda]<0.5.6",
+            "aminx[cuda]==0.5.5",
+            "aminx[cuda]",
+            "---<0.5",
+            "<0.5",
+            "aminx<>0.5",
+            "aminx>=",
+            "aminx<0.5.6,",
+            "aminx,<0.5.6",
+        ],
+    )
+    def test_invalid_specifiers_extras_and_identifiers_raise(
+        self, repo: Path, catalog_dir: Path, bad_spec: str
+    ) -> None:
+        with pytest.raises(ValueError):
+            assess_blast_radius(catalog_dir, repo, instrument=bad_spec)
+
+    def test_where_predicate_step_a_then_step_b_and_fail_closed(
+        self, repo: Path, catalog_dir: Path
+    ) -> None:
+        inst_dir = repo / ".bth" / "instruments"
+        inst_dir.mkdir(parents=True)
+        (inst_dir / "aminx.toml").write_text(
+            """
+package = "aminx"
+ecosystem = "PyPI"
+
+[[entries]]
+id = "AMINX-2026-010"
+severity = "void"
+description = "multichain bug"
+[[entries.ranges]]
+type = "ECOSYSTEM"
+events = [{ introduced = "0.2.0" }, { fixed = "0.5.6" }]
+"""
+        )
+
+        r_match = Run(
+            project_slug="proj",
+            command="python a.py --multichain --seed 1",
+            argv=["python", "a.py", "--multichain", "--seed", "1"],
+            git_hash="abc",
+            git_branch="main",
+            git_dirty=False,
+            dependency_provenance=json.dumps({"aminx_version": "0.5.5"}),
+            metadata=json.dumps({"parity_regime": {"multichain": True, "device": "gpu"}}),
+        )
+        r_false = Run(
+            project_slug="proj",
+            command="python b.py",
+            argv=["python", "b.py"],
+            git_hash="abc",
+            git_branch="main",
+            git_dirty=False,
+            dependency_provenance=json.dumps({"aminx_version": "0.5.4"}),
+            metadata=json.dumps({"parity_regime": {"multichain": False, "device": "cpu"}}),
+        )
+        r_missing_meta = Run(
+            project_slug="proj",
+            command="python c.py",
+            argv=["python", "c.py"],
+            git_hash="abc",
+            git_branch="main",
+            git_dirty=False,
+            dependency_provenance=json.dumps({"aminx_version": "0.5.3"}),
+            metadata="{}",
+        )
+        # Fixed version lacks parity_regime metadata, but Step A eliminates it -> unaffected!
+        r_fixed_no_meta = Run(
+            project_slug="proj",
+            command="python d.py",
+            argv=["python", "d.py"],
+            git_hash="abc",
+            git_branch="main",
+            git_dirty=False,
+            dependency_provenance=json.dumps({"aminx_version": "0.5.6"}),
+            metadata="{}",
+        )
+        for r in (r_match, r_false, r_missing_meta, r_fixed_no_meta):
+            write_run(r, catalog_dir)
+
+        # Dotted COLUMN_REF + PEP 440 range
+        rep = assess_blast_radius(
+            catalog_dir,
+            repo,
+            instrument="aminx<0.5.6",
+            where="parity_regime.multichain = true",
+        )
+        assert rep.anchor_value == "aminx<0.5.6 [where: parity_regime.multichain = true]"
+        assert [m.run_id for m in rep.affected] == [r_match.id]
+        assert "0.5.5" in rep.affected[0].reason
+        assert "parity_regime.multichain = true" in rep.affected[0].reason
+        assert [m.run_id for m in rep.unverifiable] == [r_missing_meta.id]
+        assert "missing predicate field" in rep.unverifiable[0].reason
+        assert {r_false.id, r_fixed_no_meta.id}.issubset(set(rep.unaffected_run_ids))
+
+        # Defect ID + bare nested parity_regime lookup
+        rep_def = assess_blast_radius(
+            catalog_dir,
+            repo,
+            instrument="AMINX-2026-010",
+            where="multichain = true AND device = 'gpu'",
+        )
+        assert [m.run_id for m in rep_def.affected] == [r_match.id]
+        assert [m.run_id for m in rep_def.unverifiable] == [r_missing_meta.id]
+        assert {r_false.id, r_fixed_no_meta.id}.issubset(set(rep_def.unaffected_run_ids))
+
+        # Exact == + --where
+        rep_eq = assess_blast_radius(
+            catalog_dir,
+            repo,
+            instrument="aminx==0.5.5",
+            where="seed = 1",
+        )
+        assert [m.run_id for m in rep_eq.affected] == [r_match.id]
+        assert {r_false.id, r_missing_meta.id, r_fixed_no_meta.id}.issubset(
+            set(rep_eq.unaffected_run_ids)
+        )
+
+        # 0-column constant predicate
+        rep_true = assess_blast_radius(catalog_dir, repo, instrument="aminx<0.5.6", where="true")
+        assert {m.run_id for m in rep_true.affected} == {
+            r_match.id,
+            r_false.id,
+            r_missing_meta.id,
+        }
+        rep_false = assess_blast_radius(catalog_dir, repo, instrument="aminx<0.5.6", where="false")
+        assert rep_false.affected == []
+        assert rep_false.unverifiable == []
+
+        # Ledger persists [where: ...] anchor_value and clear records audit anchor_kind/anchor_value
+        records = flag_blast_radius(rep, catalog_dir)
+        assert len(records) == 2
+        latest = latest_ledger_record(catalog_dir, "run", r_match.id)
+        assert latest is not None
+        assert latest.anchor_value == "aminx<0.5.6 [where: parity_regime.multichain = true]"
+
+        cleared = clear_blast_radius_flag(
+            catalog_dir,
+            "run",
+            r_match.id,
+            reason="verified unaffected",
+            anchor_kind="instrument",
+            anchor_value=rep.anchor_value,
+        )
+        assert cleared.to_state == "cleared"
+        assert cleared.anchor_kind == "instrument"
+        assert cleared.anchor_value == rep.anchor_value
+        assert fold_blast_radius_state(catalog_dir, "run", r_match.id) == "cleared"
+
+    def test_where_validation_rejects_empty_non_instrument_and_unsafe_sql(
+        self, repo: Path, catalog_dir: Path
+    ) -> None:
+        with pytest.raises(ValueError, match="non-empty"):
+            assess_blast_radius(catalog_dir, repo, instrument="aminx<0.5.6", where="")
+        with pytest.raises(ValueError, match="non-empty"):
+            assess_blast_radius(catalog_dir, repo, instrument="aminx<0.5.6", where="   ")
+        with pytest.raises(ValueError, match="only supported with --instrument"):
+            assess_blast_radius(catalog_dir, repo, files=["foo.py"], where="true")
+        with pytest.raises(ValueError, match="only supported with --instrument"):
+            assess_blast_radius(catalog_dir, repo, dependency=True, where="true")
+        for bad_sql in (
+            "seed >",
+            "1 = 1; DROP TABLE runs",
+            "true) FROM runs WHERE (true",
+            "seed IN (SELECT 1)",
+            "(SELECT 1) = 1",
+        ):
+            with pytest.raises(ValueError):
+                assess_blast_radius(catalog_dir, repo, instrument="aminx", where=bad_sql)
+
+
+class TestPredicateLookupHardening:
+    def test_boolean_argv_flags_and_nested_metadata_lookup(self) -> None:
+        from bathos.version_resolver import (
+            _get_run_field,
+            evaluate_predicate,
+            extract_predicate_columns,
+            validate_predicate_expr,
+        )
+
+        assert validate_predicate_expr("parity_regime.multichain = true AND params.lr < 0.01") == []
+        assert validate_predicate_expr("true) FROM runs WHERE (true") != []
+        assert validate_predicate_expr("seed = (SELECT 1)") != []
+        assert extract_predicate_columns("parity_regime.multichain = true AND seed = 1") == [
+            "parity_regime.multichain",
+            "seed",
+        ]
+
+        run = Run(
+            project_slug="proj",
+            command="python run.py --multichain --seed 1 --offset -3.5 --tail",
+            argv=["python", "run.py", "--multichain", "--seed", "1", "--offset", "-3.5", "--tail"],
+            git_hash="abc",
+            git_branch="main",
+            git_dirty=False,
+            metadata=json.dumps({"params": {"lr": 0.005}}),
+        )
+        assert _get_run_field(run, "multichain") == "true"
+        assert _get_run_field(run, "seed") == 1
+        assert _get_run_field(run, "offset") == -3.5
+        assert _get_run_field(run, "tail") == "true"
+        assert _get_run_field(run, "params.lr") == 0.005
+        assert _get_run_field(run, "lr") == 0.005
+
+        ok, err = evaluate_predicate('multichain = true AND seed = 1 AND "offset" < -2 AND params.lr < 0.01', run)
+        assert ok is True
+        assert err is None

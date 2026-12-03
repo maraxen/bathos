@@ -6,6 +6,8 @@ tests/test_trust_ledger_mcp.py.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import subprocess
 
 import pytest
@@ -176,3 +178,136 @@ def test_status_tool_reports_unverifiable_and_surfaces_db_errors(catalog_dir, tm
     assert "error" in res_err
     assert res_err["status"] != "clean"
     assert res_err["status"] == "unknown"
+
+
+def test_assess_tool_noncode_anchors_pep440_where_and_clear_audit_fields(
+    repo, catalog_dir, tmp_path, monkeypatch
+):
+    from bathos.mcp import (
+        blast_radius_assess_tool,
+        blast_radius_clear_tool,
+        mcp_blast_radius_assess_tool,
+        mcp_blast_radius_clear_tool,
+    )
+    from bathos.mcp_auth import get_or_create_token
+
+    monkeypatch.setenv("BTH_MCP_TOKEN_PATH", str(tmp_path / "mcp_token"))
+    token = get_or_create_token()
+
+    sc_dir = repo / "scripts" / "experiments"
+    sc_dir.mkdir(parents=True)
+    (sc_dir / "exp_mcp.bth.toml").write_text('[experiment]\nhypothesis = "h"\n')
+
+    r_hit = Run(
+        project_slug="p",
+        command="python scripts/experiments/exp_mcp.py --data data/bad.parquet",
+        argv=["python", "scripts/experiments/exp_mcp.py", "--data", "data/bad.parquet"],
+        git_hash="abc",
+        git_branch="main",
+        git_dirty=False,
+        sidecar_path="scripts/experiments/exp_mcp.bth.toml",
+        dependency_provenance=json.dumps({"aminx_version": "0.5.4"}),
+        metadata=json.dumps({"parity_regime": {"multichain": True}}),
+    )
+    r_miss = Run(
+        project_slug="p",
+        command="python clean.py",
+        argv=["python", "clean.py"],
+        git_hash="abc",
+        git_branch="main",
+        git_dirty=False,
+        dependency_provenance=json.dumps({"aminx_version": "0.5.4"}),
+        metadata=json.dumps({"parity_regime": {"multichain": False}}),
+    )
+    write_run(r_hit, catalog_dir)
+    write_run(r_miss, catalog_dir)
+
+    # 7-anchor exclusivity & verbatim where="" check
+    err_multi = blast_radius_assess_tool(
+        catalog_dir=str(catalog_dir),
+        project_root=str(repo),
+        sidecar="scripts/experiments/exp_mcp.bth.toml",
+        instrument="aminx<0.5.6",
+    )
+    assert "error" in err_multi
+
+    err_empty_where = blast_radius_assess_tool(
+        catalog_dir=str(catalog_dir),
+        project_root=str(repo),
+        instrument="aminx<0.5.6",
+        where="",
+        flag=False,
+    )
+    assert "error" in err_empty_where
+
+    err_non_inst_where = blast_radius_assess_tool(
+        catalog_dir=str(catalog_dir),
+        project_root=str(repo),
+        sidecar="scripts/experiments/exp_mcp.bth.toml",
+        where="true",
+        flag=False,
+    )
+    assert "error" in err_non_inst_where
+
+    # sidecar & input_artifact anchors via blast_radius_assess_tool
+    res_sc = blast_radius_assess_tool(
+        catalog_dir=str(catalog_dir),
+        project_root=str(repo),
+        sidecar="scripts/experiments/exp_mcp.bth.toml",
+        flag=False,
+    )
+    assert "error" not in res_sc
+    assert [m["run_id"] for m in res_sc["affected"]] == [r_hit.id]
+
+    res_art = blast_radius_assess_tool(
+        catalog_dir=str(catalog_dir),
+        project_root=str(repo),
+        input_artifact="data/bad.parquet",
+        flag=False,
+    )
+    assert "error" not in res_art
+    assert [m["run_id"] for m in res_art["affected"]] == [r_hit.id]
+
+    # Async MCP wrapper forwards instrument + where cleanly
+    res_inst = asyncio.run(
+        mcp_blast_radius_assess_tool(
+            catalog_dir=str(catalog_dir),
+            project_root=str(repo),
+            instrument="aminx<0.5.6",
+            where="parity_regime.multichain = true",
+            flag=True,
+            token=token,
+        )
+    )
+    assert res_inst["ok"] is True
+    assert res_inst["anchor_value"] == "aminx<0.5.6 [where: parity_regime.multichain = true]"
+    assert [m["run_id"] for m in res_inst["affected"]] == [r_hit.id]
+    assert res_inst["flagged_count"] == 1
+
+    # Sync + async clear tools forward anchor_kind and anchor_value
+    cleared_sync = blast_radius_clear_tool(
+        catalog_dir=str(catalog_dir),
+        entity_type="run",
+        entity_id=r_hit.id,
+        reason="verified clean",
+        anchor_kind="instrument",
+        anchor_value=res_inst["anchor_value"],
+    )
+    assert cleared_sync["to_state"] == "cleared"
+    assert cleared_sync["anchor_kind"] == "instrument"
+    assert cleared_sync["anchor_value"] == res_inst["anchor_value"]
+
+    cleared_mcp = asyncio.run(
+        mcp_blast_radius_clear_tool(
+            catalog_dir=str(catalog_dir),
+            entity_type="run",
+            entity_id=r_hit.id,
+            reason="exempt r1",
+            anchor_kind="dependency_range",
+            anchor_value="AMINX-2026-001@r1",
+            token=token,
+        )
+    )
+    assert cleared_mcp["ok"] is True
+    assert cleared_mcp["anchor_kind"] == "dependency_range"
+    assert cleared_mcp["anchor_value"] == "AMINX-2026-001@r1"
