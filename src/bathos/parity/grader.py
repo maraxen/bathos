@@ -74,12 +74,16 @@ from bathos.parity.grader_env import PARTIALLY_APPLIED
 from bathos.parity.grader_env import check_cell as check_cell_env
 from bathos.parity.judgement import judgement_root
 from bathos.parity.ledger import (
+    KIND_DECLARATION,
+    ParityLedgerError,
     PriorDeclarationBlobError,
     high_water_mark,
     indexed_prior_count,
     pair_identity_key,
+    pair_key_string,
     prior_blob_error_message,
     read_entries,
+    verify_chain,
 )
 from bathos.parity.metrics import compare_bitwise, compare_within_tolerance, get_backend_identity
 from bathos.parity.pathdisplay import display_path
@@ -552,6 +556,18 @@ def _count_prior_records_on_pair(
     target_key = pair_identity_key(declaration)
     if not target_key[0]:
         return 0
+    target_pk = pair_key_string(target_key)
+    # When the parity ledger chain is intact, skip reading blobs that a ledger entry already
+    # classifies under a different comparator pair (#3699). Blobs of counted records (matching
+    # pair) and unledgered blobs are still opened and verified loudly.
+    ledger_pairs: dict[tuple[str, str], str] = {}
+    try:
+        if verify_chain(store.root).ok:
+            for entry in read_entries(store.root):
+                if entry.kind == KIND_DECLARATION:
+                    ledger_pairs[(entry.record_id, entry.declaration_sha256)] = entry.pair_key
+    except ParityLedgerError:
+        ledger_pairs = {}
     count = 0
     for rec_dir in sorted(decl_root.iterdir()):
         if not rec_dir.is_dir() or rec_dir.name == current_record_id:
@@ -574,6 +590,9 @@ def _count_prior_records_on_pair(
             decl_sha = meta.get("declaration_sha256")
             if not isinstance(decl_sha, str) or not decl_sha.strip():
                 raise ParityDeclareError(f"Prior declaration metadata {mf} missing valid declaration_sha256")
+            ledger_pk = ledger_pairs.get((rec_dir.name, decl_sha))
+            if ledger_pk is not None and ledger_pk != target_pk:
+                continue
             try:
                 other_decl = tomllib.loads(store.get_bytes(decl_sha).decode("utf-8"))
             except (FileNotFoundError, ValueError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:

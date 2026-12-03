@@ -446,6 +446,7 @@ def amend_parity_record(
         declaration_sha256=new_sha,
         pair_key=pair_key_string(pair_identity_key(updated_data)),
         payload=ledger_payload,
+        store=store,
     )
     if ledger_entry is None:
         refreshed = [
@@ -458,7 +459,7 @@ def amend_parity_record(
                 f"Failed to locate ledger entry for {record_id!r} ({new_sha[:12]}) after amend"
             )
         ledger_entry = refreshed[-1]
-    refresh_index(store.root, persist=True)
+    refresh_index(store.root, persist=True, store=store)
 
     return AmendResult(
         record_id=record_id,

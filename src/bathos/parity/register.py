@@ -293,6 +293,16 @@ def register_parity_record(
         "campaign_id": campaign_id or None,
         "registered_at": registered_at,
     }
+    grade_inputs = verified_result.get("grade_inputs")
+    if isinstance(grade_inputs, Mapping):
+        for hw_key in (
+            "ledger_high_water_mark",
+            "ledger_high_water_hash",
+            "judgement_high_water_mark",
+            "judgement_high_water_hash",
+        ):
+            if grade_inputs.get(hw_key) is not None:
+                reg_payload[hw_key] = grade_inputs[hw_key]
     atomic_write_json(_registration_meta_path(store, record_id), reg_payload)
 
     ledger_entry = append_registration_once(
@@ -302,8 +312,9 @@ def register_parity_record(
         result_sha256=result_sha,
         pair_key=pair_key_string(pair_identity_key(declaration)),
         payload=reg_payload,
+        store=store,
     )
-    refresh_index(store.root, persist=True)
+    refresh_index(store.root, persist=True, store=store)
 
     return RegisterResult(
         record_id=record_id,
