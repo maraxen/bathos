@@ -167,6 +167,35 @@ class TestParitySchemaCore:
         assert any("cells[0].flags" in i.path for i in issues)
         assert any("grade_inputs.comparison_backend" in i.path for i in issues)
 
+        # Optional r11 fields are type-checked when present
+        bad_types = copy.deepcopy(res)
+        bad_types["evidence_runs"] = [
+            {
+                "run_id": "r1",
+                "outcome": "pass",
+                "validity_state": "current",
+                "env_blob_sha256": 123,
+                "declaration_blob_sha256": "a" * 64,
+                "git_hash": 456,
+                "git_provenance_source": False,
+                "git_group_status": 789,
+                "cited_by_counted_cell": "yes",
+            }
+        ]
+        bad_types["cell_counts"]["dirty_runs"] = True
+        type_issues = validate_result_structure(bad_types)
+        paths = {i.path for i in type_issues}
+        assert "result.evidence_runs[0].env_blob_sha256" in paths
+        assert "result.evidence_runs[0].git_hash" in paths
+        assert "result.evidence_runs[0].git_provenance_source" in paths
+        assert "result.evidence_runs[0].git_group_status" in paths
+        assert "result.evidence_runs[0].cited_by_counted_cell" in paths
+        assert "result.cell_counts.dirty_runs" in paths
+
+        bad_neg = copy.deepcopy(res)
+        bad_neg["cell_counts"]["dirty_runs"] = -1
+        assert any(i.path == "result.cell_counts.dirty_runs" for i in validate_result_structure(bad_neg))
+
 
 class TestWP03aNegativeControls:
     @pytest.mark.parametrize(

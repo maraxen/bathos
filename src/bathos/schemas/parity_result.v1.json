@@ -85,6 +85,8 @@
           "git_dirty": { "type": "boolean" },
           "git_hash": { "type": ["string", "null"] },
           "git_provenance_source": { "type": ["string", "null"] },
+          "git_group_status": { "type": ["string", "null"] },
+          "env_blob_sha256": { "type": ["string", "null"] },
           "cited_by_counted_cell": { "type": "boolean" }
         }
       }

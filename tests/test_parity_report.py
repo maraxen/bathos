@@ -1594,6 +1594,158 @@ class TestRing1Findings5And6Report:
         captured = capsys.readouterr()
         assert "predates the dirty-run fields (revision 11)" in captured.err + captured.out
 
+    def test_report_build_under_differing_numpy_prints_verified_statement(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from bathos.parity.metrics import get_backend_identity as real_get_backend_identity
+
+        def _fake_recorded() -> dict[str, str]:
+            ident = real_get_backend_identity()
+            ident["numpy_version"] = "2.5.5"
+            return ident
+
+        monkeypatch.setattr("bathos.parity.grader.get_backend_identity", _fake_recorded)
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
+
+        def _fake_local() -> dict[str, str]:
+            ident = real_get_backend_identity()
+            ident["numpy_version"] = "2.5.1"
+            return ident
+
+        monkeypatch.setattr("bathos.parity.grader.get_backend_identity", _fake_local)
+        res_out = tmp_path / "built_np.parity.report.json"
+        built = build_parity_report(
+            res_path,
+            decl_path=decl_path,
+            parity_store=store_dir,
+            catalog_dir=cat_dir,
+            output_path=res_out,
+        )
+        out_p, rep = built
+        assert out_p == res_out.resolve()
+        assert built.environment_note == "VERIFIED (environment differs: numpy 2.5.1 vs 2.5.5)"
+        assert built.environment_differs == [{"field": "numpy", "replay": "2.5.1", "recorded": "2.5.5"}]
+        assert "environment_note" not in rep
+
+        cli_out = tmp_path / "cli_np.parity.report.json"
+        app(
+            [
+                "parity",
+                "report",
+                "build",
+                str(res_path),
+                "--decl-path",
+                str(decl_path),
+                "--parity-store",
+                str(store_dir),
+                "--catalog-dir",
+                str(cat_dir),
+                "--out",
+                str(cli_out),
+            ],
+            exit_on_error=False,
+        )
+        lines = capsys.readouterr().out.splitlines()
+        assert lines[0] == "VERIFIED (environment differs: numpy 2.5.1 vs 2.5.5)"
+        assert lines[1] == rep["badge"]["t0"]
+        assert lines[2] == rep["badge"]["t1"]
+        assert lines[3].startswith("report: ")
+
+        # --json keeps stdout valid parity_report.v1 JSON and prints the VERIFIED statement to stderr
+        cli_json_out = tmp_path / "cli_np_json.parity.report.json"
+        app(
+            [
+                "parity",
+                "report",
+                "build",
+                str(res_path),
+                "--decl-path",
+                str(decl_path),
+                "--parity-store",
+                str(store_dir),
+                "--catalog-dir",
+                str(cat_dir),
+                "--out",
+                str(cli_json_out),
+                "--json",
+            ],
+            exit_on_error=False,
+        )
+        captured_json = capsys.readouterr()
+        assert captured_json.err.strip() == "VERIFIED (environment differs: numpy 2.5.1 vs 2.5.5)"
+        parsed_rep = json.loads(captured_json.out)
+        assert parsed_rep["badge"]["t0"] == rep["badge"]["t0"]
+
+        # Negative control: tampered result refuses to build or print VERIFIED
+        bad_res = tmp_path / "tampered.parity.result.json"
+        bad_obj = json.loads(res_path.read_text(encoding="utf-8"))
+        bad_obj["cells"][0]["verdict"] = "fail"
+        bad_res.write_text(json.dumps(bad_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        never_written = tmp_path / "never.parity.report.json"
+        with pytest.raises(SystemExit) as sysexit:
+            app(
+                [
+                    "parity",
+                    "report",
+                    "build",
+                    str(bad_res),
+                    "--decl-path",
+                    str(decl_path),
+                    "--parity-store",
+                    str(store_dir),
+                    "--catalog-dir",
+                    str(cat_dir),
+                    "--out",
+                    str(never_written),
+                ],
+                exit_on_error=False,
+            )
+        assert sysexit.value.code == 1
+        assert not never_written.exists()
+        assert "VERIFIED" not in capsys.readouterr().out
+
+    def test_report_build_under_differing_parity_store_prints_verified_statement(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import shutil
+
+        from bathos.parity.pathdisplay import display_path
+
+        sub = tmp_path / "moved_build"
+        sub.mkdir()
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(sub)
+        moved = tmp_path / "moved_store_for_build"
+        shutil.copytree(store_dir, moved)
+
+        built_out = tmp_path / "built_moved.parity.report.json"
+        app(
+            [
+                "parity",
+                "report",
+                "build",
+                str(res_path),
+                "--decl-path",
+                str(decl_path),
+                "--parity-store",
+                str(moved),
+                "--catalog-dir",
+                str(cat_dir),
+                "--out",
+                str(built_out),
+            ],
+            exit_on_error=False,
+        )
+        lines = capsys.readouterr().out.splitlines()
+        expected_note = (
+            f"VERIFIED (environment differs: parity_store.path "
+            f"{display_path(str(moved.resolve()))} vs {display_path(str(store_dir.resolve()))})"
+        )
+        assert lines[0] == expected_note
+        assert built_out.is_file()
+        info = verify_parity_report(built_out, result_path=res_path, decl_path=decl_path, parity_store=moved, catalog_dir=cat_dir)
+        assert info["verified"] is True
+        assert info["environment_note"] == expected_note
+
     def test_report_verify_refuses_extra_key_in_recorded_report_store(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

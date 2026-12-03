@@ -9,7 +9,7 @@ import hashlib
 import html
 import json
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +49,26 @@ REPORT_SCHEMA_VERSION = "parity_report.v1"
 
 class ParityReportVerifyError(RuntimeError):
     """Raised when report T0->T1->T2->T3 tier chain or bundle verification fails."""
+
+
+class BuildReportResult(tuple[Path, dict[str, Any]]):
+    """2-tuple ``(report_path, report)`` carrying ``grade --verify`` environment metadata."""
+
+    environment_note: str | None
+    environment_differs: list[dict[str, Any]]
+
+    def __new__(
+        cls,
+        report_path: Path,
+        report: dict[str, Any],
+        *,
+        environment_note: str | None = None,
+        environment_differs: Sequence[Mapping[str, Any]] = (),
+    ) -> BuildReportResult:
+        inst = super().__new__(cls, (report_path, report))
+        inst.environment_note = environment_note
+        inst.environment_differs = [dict(d) for d in environment_differs]
+        return inst
 
 
 def _verified_blob_status(store: ParityStore, sha: str) -> str:
@@ -308,7 +328,8 @@ def build_parity_report(
     optional_sections: Mapping[str, Any] | None = None,
     write: bool = True,
     pinned_store_meta: Mapping[str, str] | None = None,
-) -> tuple[Path, dict[str, Any]]:
+    on_verified: Callable[[str | None, Sequence[Mapping[str, Any]]], None] | None = None,
+) -> BuildReportResult:
     """Build T2 report JSON (`parity_report.v1`), T3 manifest, and T0/T1 badge.
 
     `pinned_store_meta` is used only by `verify_parity_report`: it pins the recorded store path and layer
@@ -341,7 +362,7 @@ def build_parity_report(
         )
 
     # B2: Refuse forged/stale result.json by replaying deterministic verification before building T2/T3
-    grade_parity_record(
+    replay = grade_parity_record(
         dpath,
         parity_store=parity_store,
         catalog_dir=catalog_dir,
@@ -353,6 +374,8 @@ def build_parity_report(
         track_run=False,
         overlay_hooks=overlay_hooks,
     )
+    if on_verified is not None:
+        on_verified(replay.environment_note, list(replay.environment_differs))
 
     store, store_res = require_parity_store(explicit=parity_store, start_dir=resolve_start_dir(dpath))
     store_meta = (
@@ -540,7 +563,12 @@ def build_parity_report(
     )
     if write:
         atomic_write_bytes(out_p, canonical_report_bytes(full_report))
-    return out_p, full_report
+    return BuildReportResult(
+        out_p,
+        full_report,
+        environment_note=replay.environment_note,
+        environment_differs=replay.environment_differs,
+    )
 
 
 def verify_report_tier_chain_in_memory(report: Mapping[str, Any]) -> None:
