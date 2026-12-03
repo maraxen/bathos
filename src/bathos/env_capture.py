@@ -10,11 +10,11 @@ Rules this module keeps (spec §6.3, §6.4):
 
 - Capture never raises into the run. Every failure becomes a ``failed:<reason>`` status, and
   the failure is recorded in the blob (``storage.status``, ``capture_error``).
-- The NEW capture (child probe, plugins, nvidia-smi) shares one time budget
-  (``[provenance] probe_timeout_s``, default 60 s). The #2946 dependency probe is outside it and
-  keeps its own 300 s bound, so total capture time can exceed 60 s by up to that until #2946 is
-  folded in (owner decision 2026-11-30).
+- The capture (child probe including tracked package provenance #2946/#3701, plugins,
+  nvidia-smi) shares one time budget (``[provenance] probe_timeout_s``, default 60 s).
   The child probe, the plugins (each bounded at 10 s) and ``nvidia-smi`` all draw from it.
+  Standalone ``capture_dependency_provenance`` (used when ``env_capture = "off"`` or called
+  directly) keeps its own ``PROBE_TIMEOUT_S`` (300 s).
 - A field that cannot be read is recorded by name, never as a silent "unknown".
 - ``env_completeness`` is ``complete`` when every static pool-critical field is ``captured``
   or ``not_applicable``, and ``partial`` otherwise. The blob states its scope is ``static``:
@@ -66,6 +66,7 @@ from bathos.dependency_provenance import (
     _load_toml,
     _nearest,
     _python_shebang_interpreter,
+    build_dependency_provenance,
     probe_command,
 )
 
@@ -473,6 +474,7 @@ def _run_probe(
     environ: Mapping[str, str],
     timeout_s: float,
     plugin_timeout_s: float,
+    tracked_packages: list[str] | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Run ``envcap_probe.py`` in the script's interpreter. Returns (state, probe_status).
 
@@ -489,10 +491,17 @@ def _run_probe(
     with tempfile.TemporaryDirectory(prefix="bth-envcap-") as tmp:
         out_path = Path(tmp) / "probe.json"
         env["BTH_PROBE_OUT"] = str(out_path)
+        env["BTH_PROBE_MODE"] = "all"
         env["BTH_PROBE_PLUGIN_GROUP"] = PLUGIN_GROUP
         env["BTH_PROBE_PLUGIN_TIMEOUT_S"] = repr(float(plugin_timeout_s))
+        if tracked_packages:
+            env["BTH_PROBE_PACKAGES"] = json.dumps(tracked_packages)
+        else:
+            env.pop("BTH_PROBE_PACKAGES", None)
         if path0:
             env["BTH_PROBE_PATH0"] = path0
+        else:
+            env.pop("BTH_PROBE_PATH0", None)
         status = "captured"
         with open(Path(tmp) / "probe.stderr", "wb") as err:
             try:
@@ -644,6 +653,8 @@ class EnvCapture:
     #: ``failed:<reason>`` when the parity store was configured but could not take the blob,
     #: or the store configuration could not be read. The same string is in ``blob.storage``.
     store_error: str | None
+    #: Flat dependency provenance dict (#2946 / #3701) when ``tracked_packages`` was non-empty.
+    dependency_provenance: dict[str, object] | None = None
 
     @property
     def inline_json(self) -> str | None:
@@ -724,7 +735,59 @@ def _put_bounded(plan: _StorePlan, blob_bytes: bytes, digest: str, deadline: flo
     return outcome[0] if outcome else "failed:deadline"
 
 
-def _fallback(error: BaseException) -> EnvCapture:
+def _extract_dependency_provenance(
+    tracked_packages: list[str] | None,
+    cwd: Path,
+    state: dict[str, Any] | None,
+    probe_status: str,
+) -> dict[str, object] | None:
+    """Build the flat dependency provenance dict from the unified probe state."""
+    if not tracked_packages:
+        return None
+    if probe_status == "failed:no_python_interpreter":
+        return build_dependency_provenance(
+            tracked_packages,
+            cwd,
+            probe_python=None,
+            packages_facts=None,
+            probe_status="no_python_interpreter_in_command",
+        )
+    probe_python = (
+        str((state.get("python") or {}).get("executable") or "") or None
+        if isinstance(state, dict)
+        else None
+    )
+    if (
+        isinstance(state, dict)
+        and state.get("dependency_provenance_done") is True
+        and isinstance(state.get("dependency_provenance"), list)
+    ):
+        return build_dependency_provenance(
+            tracked_packages,
+            cwd,
+            probe_python=probe_python,
+            packages_facts=state["dependency_provenance"],
+            probe_status="ok",
+        )
+    dep_status = (
+        probe_status
+        if probe_status.startswith("failed:")
+        else "failed:dependency_provenance_not_scanned"
+    )
+    return build_dependency_provenance(
+        tracked_packages,
+        cwd,
+        probe_python=probe_python,
+        packages_facts=None,
+        probe_status=dep_status,
+    )
+
+
+def _fallback(
+    error: BaseException,
+    tracked_packages: list[str] | None = None,
+    cwd: Path | None = None,
+) -> EnvCapture:
     """The blob recording that capture itself failed. Built without any call that can fail."""
     blob: dict[str, Any] = {
         "schema": BLOB_SCHEMA,
@@ -734,6 +797,17 @@ def _fallback(error: BaseException) -> EnvCapture:
         "env_completeness": PARTIAL,
     }
     blob_bytes = canonical_json(blob)
+    dep_prov = (
+        build_dependency_provenance(
+            tracked_packages,
+            cwd or Path("."),
+            probe_python=None,
+            packages_facts=None,
+            probe_status=f"error: {type(error).__name__}: {error}",
+        )
+        if tracked_packages
+        else None
+    )
     return EnvCapture(
         blob=blob,
         blob_bytes=blob_bytes,
@@ -741,6 +815,7 @@ def _fallback(error: BaseException) -> EnvCapture:
         completeness=PARTIAL,
         storage="inline",
         store_error=None,
+        dependency_provenance=dep_prov,
     )
 
 
@@ -756,6 +831,7 @@ def capture_env(
     deadline: float | None = None,
     allow_off: bool = False,
     plugin_timeout_s: float | None = None,
+    tracked_packages: list[str] | None = None,
 ) -> EnvCapture | None:
     """Capture, build and store the env blob for one run. Never raises.
 
@@ -786,8 +862,14 @@ def capture_env(
             min(PLUGIN_TIMEOUT_S, budget) if plugin_timeout_s is None else plugin_timeout_s
         )
         state, probe_status = _run_probe(
-            argv, cwd, env, max(0.5, remaining - reserve), plugin_bound
+            argv,
+            cwd,
+            env,
+            max(0.5, remaining - reserve),
+            plugin_bound,
+            tracked_packages=tracked_packages,
         )
+        dep_prov = _extract_dependency_provenance(tracked_packages, cwd, state, probe_status)
         driver = _nvidia_smi_driver(
             max(0.5, min(NVIDIA_SMI_TIMEOUT_S, deadline - time.monotonic()))
         )
@@ -845,7 +927,8 @@ def capture_env(
             completeness=str(blob["env_completeness"]),
             storage=storage,
             store_error=storage_status if storage_status.startswith("failed:") else None,
+            dependency_provenance=dep_prov,
         )
     except Exception as exc:  # noqa: BLE001 - capture must never fail the run
         logger.warning("env capture failed: %s", exc)
-        return _fallback(exc)
+        return _fallback(exc, tracked_packages=tracked_packages, cwd=cwd)
