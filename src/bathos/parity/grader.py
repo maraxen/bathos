@@ -73,6 +73,7 @@ from bathos.parity.grader_core import (
 )
 from bathos.parity.grader_env import PARTIALLY_APPLIED
 from bathos.parity.grader_env import check_cell as check_cell_env
+from bathos.parity.grader_env import select_tolerance as _select_tolerance
 from bathos.parity.judgement import judgement_root
 from bathos.parity.ledger import (
     KIND_DECLARATION,
@@ -438,81 +439,6 @@ def _load_bundle_arrays(store: ParityStore, bundle_sha: str) -> dict[str, np.nda
     npz_bytes = store.get_bytes(bundle_sha)
     with np.load(io.BytesIO(npz_bytes), allow_pickle=False) as z:
         return {k: np.asarray(z[k]) for k in sorted(z.files)}
-
-
-_DTYPE_ALIASES: dict[str, str] = {
-    "b1": "bool",
-    "bool": "bool",
-    "bool_": "bool",
-    "u1": "uint8",
-    "uint8": "uint8",
-    "i1": "int8",
-    "int8": "int8",
-    "u2": "uint16",
-    "uint16": "uint16",
-    "i2": "int16",
-    "int16": "int16",
-    "u4": "uint32",
-    "uint32": "uint32",
-    "i4": "int32",
-    "int32": "int32",
-    "u8": "uint64",
-    "uint64": "uint64",
-    "i8": "int64",
-    "int64": "int64",
-    "f2": "float16",
-    "float16": "float16",
-    "f4": "float32",
-    "float32": "float32",
-    "f8": "float64",
-    "float64": "float64",
-    "c8": "complex64",
-    "complex64": "complex64",
-    "c16": "complex128",
-    "complex128": "complex128",
-}
-
-
-def _tol_matches(
-    tol: Mapping[str, Any],
-    *,
-    friendly_dtype: str,
-    raw_dtype_str: str,
-    comp_id: str,
-) -> bool:
-    tol_dtype = str(tol.get("dtype", "")).strip()
-    tol_friendly = _DTYPE_ALIASES.get(tol_dtype.lstrip("<>=|"), tol_dtype)
-    if tol_dtype not in (friendly_dtype, raw_dtype_str) and tol_friendly != friendly_dtype:
-        return False
-    applies_to = tol.get("applies_to")
-    if not isinstance(applies_to, Sequence) or isinstance(applies_to, (str, bytes)) or not applies_to:
-        return False
-    return comp_id in applies_to or "*" in applies_to
-
-
-def _select_tolerance(
-    declaration: Mapping[str, Any],
-    cell_plan_entry: Mapping[str, Any],
-    arr_dtype_str: str,
-) -> dict[str, Any] | None:
-    tolerances = declaration.get("tolerance", [])
-    if not tolerances:
-        return None
-    norm_dtype = arr_dtype_str.lstrip("<>=|")
-    friendly = _DTYPE_ALIASES.get(norm_dtype, arr_dtype_str)
-    comp_id = str(cell_plan_entry.get("component_id", "model"))
-    tol_id = cell_plan_entry.get("tolerance_id")
-    if tol_id:
-        for tol in tolerances:
-            if tol.get("id") == tol_id:
-                if _tol_matches(tol, friendly_dtype=friendly, raw_dtype_str=arr_dtype_str, comp_id=comp_id):
-                    return dict(tol)
-                return None
-        return None
-    for tol in tolerances:
-        if _tol_matches(tol, friendly_dtype=friendly, raw_dtype_str=arr_dtype_str, comp_id=comp_id):
-            return dict(tol)
-    return None
 
 
 def _finite_or_none(val: float | None) -> float | None:
@@ -1318,6 +1244,11 @@ def _evaluate_cell(
         and not plan_cell.get("exploratory", False)
         and usable_manifests
     ):
+        dump_sha256 = (
+            str(ref_entry.get("identity", {}).get("dump_sha256", "")).strip().lower() or None
+            if ref_kind == "sealed_dump"
+            else None
+        )
         env_findings = check_cell_env(
             usable_manifests=usable_manifests,
             runs_by_id=runs_by_id,
@@ -1326,6 +1257,9 @@ def _evaluate_cell(
             ref_kind=ref_kind,
             pairing=str(plan_cell.get("pairing") or ""),
             cache=env_cache,
+            plan_cell=plan_cell,
+            declared_kind=declared_kind,
+            dump_sha256=dump_sha256,
         )
         base_row["env_evidence"] = env_findings.evidence
         for fl in env_findings.flags:

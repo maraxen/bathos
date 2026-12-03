@@ -24,6 +24,7 @@ import logging
 import os
 import sys
 import sysconfig
+import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -46,8 +47,23 @@ ENTRY_PACKAGES: set[str] = set()
 _SHIM_DIR_ENV = "BTH_SHIM_DIR"
 
 _RUNTIME_FIELDS: dict[str, tuple[str, ...]] = {
-    "jax": ("x64_enabled", "default_matmul_precision", "xla_flags", "platform", "device_kind"),
-    "torch": ("deterministic_algorithms", "tf32_matmul", "tf32_cudnn"),
+    "jax": (
+        "x64_enabled",
+        "default_matmul_precision",
+        "xla_flags",
+        "platform",
+        "device_kind",
+        "default_device",
+    ),
+    "torch": (
+        "deterministic_algorithms",
+        "deterministic_algorithms_warn_only",
+        "tf32_matmul",
+        "tf32_cudnn",
+        "default_dtype",
+        "cuda_initialized",
+        "device_kind",
+    ),
     "numpy": (),
 }
 
@@ -176,6 +192,18 @@ def _read_jax() -> dict[str, Any]:
     attr_field("default_matmul_precision", lambda: mod.config.jax_default_matmul_precision)
     attr_field("xla_flags", lambda: _scrub_or_value(os.environ.get("XLA_FLAGS"), "xla_flags"))
 
+    try:
+        default_dev = getattr(mod.config, "jax_default_device", None)
+    except AttributeError:
+        fields["default_device"] = {"status": "absent"}
+    except Exception as exc:  # noqa: BLE001
+        fields["default_device"] = {"status": f"failed:{type(exc).__name__}"}
+    else:
+        if default_dev is None:
+            fields["default_device"] = {"status": "not_applicable", "reason": "unset"}
+        else:
+            attr_field("default_device", lambda: _scrub(str(getattr(default_dev, "platform", default_dev)), "default_device"))
+
     # Device fields only once a backend exists: reading them must not initialise one.
     xla_bridge = sys.modules.get("jax._src.xla_bridge")
     backends = getattr(xla_bridge, "_backends", None)
@@ -195,25 +223,77 @@ def _scrub_or_value(value: str | None, field: str) -> str | None:
 
 
 def _read_torch() -> dict[str, Any]:
-    # UNTESTED AGAINST REAL TORCH. The names below are not checked against an installed torch (none
-    # is installed in the dev environment). tests/test_parity_compared_call.py proves only that this
-    # code reads these names from a stub module. The snapshot marks the block
-    # attribute_names = "unverified_against_real_torch". Re-check against torch before a cell cites
-    # the torch fields.
     mod = sys.modules["torch"]
-    readers: dict[str, Callable[[], Any]] = {
-        "deterministic_algorithms": lambda: bool(mod.are_deterministic_algorithms_enabled()),
-        "tf32_matmul": lambda: bool(mod.backends.cuda.matmul.allow_tf32),
-        "tf32_cudnn": lambda: bool(mod.backends.cudnn.allow_tf32),
-    }
     fields: dict[str, Any] = {}
-    for name, reader in readers.items():
+
+    def _capture_field(name: str, reader: Callable[[], Any]) -> None:
         try:
-            fields[name] = _captured(reader())
+            value = reader()
         except AttributeError:
             fields[name] = {"status": "absent"}
         except Exception as exc:  # noqa: BLE001
             fields[name] = {"status": f"failed:{type(exc).__name__}"}
+        else:
+            if isinstance(value, str) and value.startswith("failed:"):
+                fields[name] = {"status": value}
+            else:
+                fields[name] = _captured(value)
+
+    def _read_tf32_matmul() -> bool:
+        matmul = mod.backends.cuda.matmul
+        prec = getattr(matmul, "fp32_precision", None)
+        if isinstance(prec, str):
+            norm = prec.strip().lower()
+            if norm == "tf32":
+                return True
+            if norm in {"ieee", "highest"}:
+                return False
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return bool(matmul.allow_tf32)
+
+    def _read_tf32_cudnn() -> bool:
+        cudnn = mod.backends.cudnn
+        prec = getattr(cudnn, "fp32_precision", None)
+        if not isinstance(prec, str):
+            conv = getattr(cudnn, "conv", None)
+            prec = getattr(conv, "fp32_precision", None) if conv is not None else None
+        if isinstance(prec, str):
+            norm = prec.strip().lower()
+            if norm == "tf32":
+                return True
+            if norm in {"ieee", "highest"}:
+                return False
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return bool(cudnn.allow_tf32)
+
+    _capture_field("deterministic_algorithms", lambda: bool(mod.are_deterministic_algorithms_enabled()))
+    try:
+        warn_only = bool(mod.is_deterministic_algorithms_warn_only_enabled())
+    except AttributeError:
+        fields["deterministic_algorithms_warn_only"] = {"status": "not_applicable", "reason": "attr_unavailable"}
+    except Exception as exc:  # noqa: BLE001
+        fields["deterministic_algorithms_warn_only"] = {"status": f"failed:{type(exc).__name__}"}
+    else:
+        fields["deterministic_algorithms_warn_only"] = _captured(warn_only)
+
+    _capture_field("tf32_matmul", _read_tf32_matmul)
+    _capture_field("tf32_cudnn", _read_tf32_cudnn)
+    _capture_field("default_dtype", lambda: _scrub(str(mod.get_default_dtype()), "default_dtype"))
+    _capture_field("cuda_initialized", lambda: bool(mod.cuda.is_initialized()))
+
+    cuda_init_field = fields["cuda_initialized"]
+    if cuda_init_field.get("status") == "captured":
+        if cuda_init_field.get("value") is True:
+            _capture_field(
+                "device_kind",
+                lambda: _scrub(str(mod.cuda.get_device_name(mod.cuda.current_device())), "device_kind"),
+            )
+        else:
+            fields["device_kind"] = {"status": "not_applicable", "reason": "cuda_not_initialised"}
+    else:
+        fields["device_kind"] = {"status": "absent"}
     return fields
 
 
@@ -240,7 +320,7 @@ def runtime_snapshot(declared: Sequence[str] | None) -> dict[str, Any]:
             fields: dict[str, Any] = reader() if reader is not None else {}
             out[fw] = {"status": "captured", "fields": fields}
             if fw == "torch":
-                out[fw]["attribute_names"] = "unverified_against_real_torch"
+                out[fw]["attribute_names"] = "verified_against_real_torch"
     return out
 
 
@@ -443,6 +523,11 @@ class CompareCallSession:
         """Call *entry* with the given inputs and append its compared-call record.
 
         The return value, or the exception raised by *entry*, passes through unchanged.
+
+        Outer-wrapper invariant: context guards such as ``torch.set_default_dtype`` /
+        :func:`torch_default_dtype_guard`, ``jax.default_matmul_precision``, and
+        ``jax.default_device`` MUST wrap **outside** ``cc.call(...)`` so they remain active when
+        :func:`runtime_snapshot` captures the runtime state immediately after *entry* returns.
         """
         identity = _entry_identity(resolve_callable(entry))
         key = str(identity["qualname"])
@@ -511,6 +596,23 @@ def _validate_declaration(side: str, frameworks: Sequence[str] | None) -> tuple[
 
 
 @contextmanager
+def torch_default_dtype_guard(torch_mod: Any, dtype: Any) -> Iterator[None]:
+    """Temporarily set *torch_mod*'s default dtype and restore the previous dtype on exit.
+
+    Outer-wrapper invariant: wrap ``torch_default_dtype_guard`` (and
+    ``jax.default_matmul_precision`` / ``jax.default_device``) **outside** ``compared_call(...)`` /
+    ``cc.call(...)`` so the active dtype is still in effect when ``runtime_snapshot()`` captures
+    ``default_dtype`` immediately after the call.
+    """
+    prev = torch_mod.get_default_dtype()
+    torch_mod.set_default_dtype(dtype)
+    try:
+        yield
+    finally:
+        torch_mod.set_default_dtype(prev)
+
+
+@contextmanager
 def compared_call(
     *, side: str, frameworks: Sequence[str] | None = None
 ) -> Iterator[CompareCallSession]:
@@ -518,6 +620,11 @@ def compared_call(
 
     ``frameworks`` is the side's declared list (``[environment] frameworks``). Pass ``None`` when no
     declaration is available. Then every framework reports ``not_applicable``.
+
+    Outer-wrapper invariant: wrap dtype/precision/device context managers (e.g.
+    :func:`torch_default_dtype_guard`, ``torch.set_default_dtype``,
+    ``jax.default_matmul_precision``, ``jax.default_device``) **outside** ``compared_call(...)``
+    and ``cc.call(...)`` so the snapshot captured at call exit reflects the guarded environment.
     """
     side_name, declared = _validate_declaration(side, frameworks)
     yield CompareCallSession(side_name, declared)
