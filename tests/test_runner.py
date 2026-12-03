@@ -2932,7 +2932,8 @@ def test_structured_numeric_outcome_values_and_run_label_emission(
     assert eval_events[0]["outcome"] == "pass"
     assert eval_events[0]["outcome_values"] == {"temp_std": 2.25, "n_steps": 100, "metrics.loss": 0.125}
 
-    # Negative control: script emitting no result JSON (and no BTH_RUN_LABEL) preserves empty metadata "{}"
+    # Negative control: script emitting no result JSON (and no BTH_RUN_LABEL) adds no outcome_values/run_label
+    # (only the unconditional #6928 bathos identity stamp is present)
     monkeypatch.delenv("BTH_RUN_LABEL", raising=False)
     silent_script = tmp_path / "silent.py"
     silent_script.write_text("print('hi')\n")
@@ -2947,7 +2948,7 @@ def test_structured_numeric_outcome_values_and_run_label_emission(
     )
     assert rc2 == 0
     silent_run = [r for r in read_runs(tmp_catalog) if r.id != runs[0].id][0]
-    assert silent_run.metadata == "{}"
+    assert set(json.loads(silent_run.metadata)) == {"bathos"}
 
 
 def test_keyboard_interrupt_during_popen_finalizes_killed_and_cleans_shim(

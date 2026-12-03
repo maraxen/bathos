@@ -101,7 +101,10 @@ def test_unknown_parity_key_warns_and_names_the_allowed_keys(tmp_path: Path, cap
     with caplog.at_level("WARNING"):
         sc = parse_sidecar(_write_sidecar(tmp_path, text))
     assert sc.parity_record == "aminx-ligandmpnn-score-v1"
-    assert "allowed keys: declaration, record" in caplog.text
+    assert (
+        "allowed keys: allow_child_version_skew, declaration, min_parity_ring, record, required_capabilities"
+        in caplog.text
+    )
 
 
 def test_anchor_budget_defaults_to_ten_seconds(tmp_path: Path) -> None:

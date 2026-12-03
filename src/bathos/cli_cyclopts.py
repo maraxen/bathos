@@ -877,6 +877,20 @@ def _print_requires_outcome(outcome, stream) -> None:
         print(f"  hint: {outcome.hint}", file=stream)
 
 
+def _tokenize_submit_command(command: list[str]) -> list[str]:
+    """Tokenize single-string shell commands via ``shlex`` before scanning for ``.py`` tokens."""
+    if len(command) == 1 and any(ch in command[0] for ch in (" ", "\t", "\n", ";", "&", "|")):
+        import shlex
+
+        lexer = shlex.shlex(command[0], posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        try:
+            return list(lexer)
+        except ValueError:
+            return command[0].split()
+    return list(command)
+
+
 def discover_submit_sidecars(command: list[str]) -> tuple[list[tuple[Path, Path]], list[str]]:
     """Find (script, adjacent sidecar) for every ``.py`` token of a job command, and why not.
 
@@ -885,9 +899,10 @@ def discover_submit_sidecars(command: list[str]) -> tuple[list[tuple[Path, Path]
     finding #1: every ``.py`` token is scanned, not only the first). Returns the pairs found and a
     message for each miss.
     """
+    tokens = _tokenize_submit_command(command)
     pairs: list[tuple[Path, Path]] = []
     misses: list[str] = []
-    for cmd_token in command:
+    for cmd_token in tokens:
         if not cmd_token.endswith(".py"):
             continue
         candidate_py = Path(cmd_token)
@@ -902,7 +917,7 @@ def discover_submit_sidecars(command: list[str]) -> tuple[list[tuple[Path, Path]
                 f"no sidecar found at {candidate_sidecar} "
                 f"(looked next to {cmd_token}, relative to {Path.cwd()})"
             )
-    if not any(t.endswith(".py") for t in command):
+    if not any(t.endswith(".py") for t in tokens):
         misses.append("no .py script found in the command, so no sidecar could be located")
     return pairs, misses
 
@@ -1235,7 +1250,8 @@ def submit(
     from bathos.requires_gate import preflight as requires_preflight
     from bathos.sidecar import is_in_enforced_dir
 
-    existing_py = [Path(t) for t in command if t.endswith(".py") and Path(t).is_file()]
+    tokenized_cmd = _tokenize_submit_command(command)
+    existing_py = [Path(t) for t in tokenized_cmd if t.endswith(".py") and Path(t).is_file()]
     if sidecar:
         # Explicit sidecar: evaluate it against the enforced script, or against no script when the
         # command names none enforced (so a `bash run.sh` submit is still checked).
@@ -1544,11 +1560,32 @@ def submit(
             env_pairs.append(f"BTH_PROJECT_ID={project_id}")
 
     # 7. Submit
+    req_ring: int | None = None
+    req_caps: list[str] | None = None
+    req_commit: str | None = None
+    if parsed_sidecar is not None and parsed_sidecar.parity_record:
+        from bathos.runtime_info import PARITY_CAPABILITIES, PARITY_RING, get_bathos_identity
+
+        req_ring = (
+            parsed_sidecar.parity_min_ring
+            if parsed_sidecar.parity_min_ring is not None
+            else PARITY_RING
+        )
+        req_caps = (
+            list(parsed_sidecar.parity_required_capabilities)
+            if parsed_sidecar.parity_required_capabilities
+            else list(PARITY_CAPABILITIES)
+        )
+        req_commit = get_bathos_identity().commit
+
     cmd_str = build_submit_command(
         command,
         env_pairs=env_pairs or None,
         sidecar=sidecar,
         project_root=cfg_path.parent,
+        require_parity_ring=req_ring,
+        require_capabilities=req_caps,
+        require_commit=req_commit,
     )
     try:
         result = submit_job(
@@ -2325,6 +2362,67 @@ def catalog_version_cmd() -> None:
             con.close()
     else:
         print("Warm DB: not yet created (run bth compact).")
+
+
+@app.command(name="capability-probe")
+def capability_probe_cmd(
+    catalog_dir: str = "",
+    require_parity_ring: Annotated[
+        int | None, cyclopts.Parameter(name="--require-parity-ring")
+    ] = None,
+    require_capabilities: Annotated[
+        str, cyclopts.Parameter(name="--require-capabilities")
+    ] = "",
+    require_commit: Annotated[str, cyclopts.Parameter(name="--require-commit")] = "",
+    json_output: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Probe bathos runtime identity, parity capabilities, and optional catalog readiness (#6928).
+
+    When any ``--require-*`` flag is passed, checks ``bathos.runtime_info.get_bathos_identity()``
+    directly without importing ``bathos.index`` or opening ``bathos.db``.
+    """
+    from bathos.capability import check_capability_requirements
+
+    has_requirements = (
+        require_parity_ring is not None
+        or bool(require_capabilities.strip())
+        or bool(require_commit.strip())
+    )
+    if has_requirements:
+        payload = check_capability_requirements(
+            require_parity_ring=require_parity_ring,
+            require_capabilities=require_capabilities,
+            require_commit=require_commit,
+        )
+        if json_output:
+            print(json.dumps(payload, indent=2))
+        elif payload["ok"]:
+            print(
+                f"capability-probe ok: version={payload['bathos_version']} "
+                f"commit={payload['bathos_commit'] or 'none'} "
+                f"parity_ring={payload['parity_ring']}"
+            )
+        else:
+            print(f"Error [{payload['error_code']}]: {payload['error']}", file=sys.stderr)
+            if payload.get("resolution_hint"):
+                print(f"  hint: {payload['resolution_hint']}", file=sys.stderr)
+        if not payload["ok"]:
+            raise SystemExit(1)
+        return
+
+    from bathos.mcp import capability_probe_tool
+
+    payload = capability_probe_tool(catalog_dir=catalog_dir)
+    if json_output:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(
+            f"bathos_version={payload['bathos_version']} "
+            f"bathos_commit={payload['bathos_commit'] or 'none'} "
+            f"parity_ring={payload['parity_ring']} "
+            f"seed_live={payload['seed_live']} "
+            f"stats_battery_live={payload['stats_battery_live']}"
+        )
 
 
 # ---------------------------------------------------------------------------

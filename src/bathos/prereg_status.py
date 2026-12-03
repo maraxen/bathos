@@ -37,7 +37,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from bathos.sidecar import DEFAULT_ANCHOR_TIMEOUT_S
+#: Default total budget for run-start anchoring (git plus store), `[provenance] anchor_timeout_s`.
+DEFAULT_ANCHOR_TIMEOUT_S: float = 10.0
 
 logger = logging.getLogger(__name__)
 

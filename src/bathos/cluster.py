@@ -3,9 +3,13 @@ from __future__ import annotations
 import json
 import shlex
 import subprocess
+import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from bathos.runtime_info import PARITY_CAPABILITIES, PARITY_RING, get_bathos_identity
 
 if TYPE_CHECKING:
     from bathos.config import ProjectConfig
@@ -123,33 +127,142 @@ def _inject_sidecar_for_bth_run(tokens: list[str], sidecar_arg: str) -> list[str
     return [*tokens[: run_idx + 1], "--sidecar", sidecar_arg, *tokens[run_idx + 1 :]]
 
 
+def _is_python_token(token: str) -> bool:
+    name = Path(token).name
+    return name == "python" or name == "python3" or name.startswith("python3.")
+
+
+def _derive_probe_exe_tokens(tokens: list[str], *, is_single_string: bool) -> list[str]:
+    """Derive probe executable from leading ``bth`` (or ``.../bth``) or ``<python> -m bathos``."""
+    lead = tokens
+    if is_single_string and tokens:
+        lx = shlex.shlex(tokens[0], posix=True, punctuation_chars=";&|")
+        lx.whitespace_split = True
+        try:
+            lead = list(lx)
+        except ValueError:
+            lead = tokens[0].split()
+    if lead:
+        if Path(lead[0]).name == "bth":
+            return [lead[0]]
+        if len(lead) >= 3 and _is_python_token(lead[0]) and lead[1] == "-m" and lead[2] == "bathos":
+            return lead[:3]
+    return ["bth"]
+
+
+def _resolve_parity_probe_requirements(
+    *,
+    sidecar: str | None,
+    project_root: Path | None,
+    require_parity_ring: int | None,
+    require_capabilities: Sequence[str] | None,
+    require_commit: str | None,
+) -> tuple[int, tuple[str, ...], str | None] | None:
+    """Return ``(ring, capabilities, commit)`` when a parity-bound probe is required, else None."""
+    if (
+        require_parity_ring is not None
+        or require_capabilities is not None
+        or require_commit is not None
+    ):
+        ring = PARITY_RING if require_parity_ring is None else require_parity_ring
+        caps = PARITY_CAPABILITIES if require_capabilities is None else tuple(require_capabilities)
+        return ring, caps, require_commit
+
+    if not sidecar:
+        return None
+    p = Path(sidecar)
+    if not p.is_absolute() and project_root is not None:
+        p = project_root / p
+    if not p.is_file():
+        return None
+    try:
+        raw = tomllib.loads(p.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    parity = raw.get("parity")
+    if not isinstance(parity, dict):
+        return None
+    raw_record = parity.get("record")
+    if not isinstance(raw_record, str) or not raw_record.strip():
+        return None
+    raw_ring = parity.get("min_parity_ring")
+    ring = (
+        raw_ring
+        if isinstance(raw_ring, int) and not isinstance(raw_ring, bool) and raw_ring >= 0
+        else PARITY_RING
+    )
+    raw_caps = parity.get("required_capabilities")
+    caps = (
+        tuple(c.strip() for c in raw_caps)
+        if isinstance(raw_caps, list) and raw_caps and all(isinstance(c, str) and c.strip() for c in raw_caps)
+        else PARITY_CAPABILITIES
+    )
+    commit = get_bathos_identity().commit
+    return ring, caps, commit
+
+
 def build_submit_command(
     command: list[str],
     *,
     env_pairs: list[str] | None = None,
     sidecar: str | None = None,
     project_root: Path | None = None,
+    require_parity_ring: int | None = None,
+    require_capabilities: Sequence[str] | None = None,
+    require_commit: str | None = None,
 ) -> str:
     """Build the shell command string passed to ``myxcel submit-job --command``.
 
     Preserves single-string shell commands verbatim, safely quotes multi-token
-    commands, prepends log-mode env vars when provided, and forwards an explicit
-    ``--sidecar`` into an inner ``bth run`` invocation so cluster-submitted jobs
-    evaluate sidecar outcomes instead of falling back to ``'unknown'``.
+    commands, prepends log-mode env vars when provided, forwards an explicit
+    ``--sidecar`` into an inner ``bth run`` invocation, and prepends a fail-fast
+    ``bth capability-probe`` gate when submitting a parity-bound job (#6928).
     """
     tokens = list(command)
     if sidecar:
         portable = _portable_submit_sidecar(sidecar, project_root)
         tokens = _inject_sidecar_for_bth_run(tokens, portable)
 
-    if len(tokens) == 1 and any(ch in tokens[0] for ch in (" ", "\t", "\n", ";", "&", "|")):
-        body = tokens[0]
-    else:
-        body = shlex.join(tokens)
+    is_single_string = len(tokens) == 1 and any(
+        ch in tokens[0] for ch in (" ", "\t", "\n", ";", "&", "|")
+    )
+    body = tokens[0] if is_single_string else shlex.join(tokens)
+
+    probe_req = _resolve_parity_probe_requirements(
+        sidecar=sidecar,
+        project_root=project_root,
+        require_parity_ring=require_parity_ring,
+        require_capabilities=require_capabilities,
+        require_commit=require_commit,
+    )
+    if probe_req is None:
+        if env_pairs:
+            return "env " + " ".join(env_pairs) + (" " + body if body else "")
+        return body
+
+    ring, caps, commit = probe_req
+    probe_exe = _derive_probe_exe_tokens(tokens, is_single_string=is_single_string)
+    probe_tokens = [
+        *probe_exe,
+        "capability-probe",
+        "--require-parity-ring",
+        str(ring),
+    ]
+    if caps:
+        probe_tokens.extend(["--require-capabilities", ",".join(caps)])
+    if commit:
+        probe_tokens.extend(["--require-commit", commit])
+    probe_cmd = shlex.join(probe_tokens)
+
+    if is_single_string:
+        if env_pairs:
+            return f"{probe_cmd} && {{\nexport {' '.join(env_pairs)};\n{body}\n}}"
+        return f"{probe_cmd} && {{\n{body}\n}}"
 
     if env_pairs:
-        return "env " + " ".join(env_pairs) + (" " + body if body else "")
-    return body
+        env_prefix = "env " + " ".join(env_pairs)
+        return f"{probe_cmd} && {env_prefix}" + (f" {body}" if body else "")
+    return f"{probe_cmd} && {body}" if body else probe_cmd
 
 
 def _parse_myxcel_json(result, what: str, *, hint: str = "") -> dict:

@@ -69,6 +69,7 @@ from bathos.dependency_provenance import (
     build_dependency_provenance,
     probe_command,
 )
+from bathos.runtime_info import get_bathos_identity
 
 logger = logging.getLogger(__name__)
 
@@ -877,6 +878,11 @@ def capture_env(
         scanned = packages_group["status"] == "captured"
         no_python = probe_status == "failed:no_python_interpreter"
         argv0 = Path(argv[0]).name if argv else ""
+        child_bathos = (
+            state.get("bathos")
+            if isinstance(state, dict) and "bathos" in state
+            else {"status": probe_status}
+        )
         parts: dict[str, Any] = {
             "capture_settings": {
                 "budget_s": budget,
@@ -891,6 +897,11 @@ def capture_env(
                 str(packages_group["status"]),
                 driver,
             ),
+            "bathos": {
+                "status": "captured",
+                "launcher": get_bathos_identity().to_dict(),
+                "child": child_bathos,
+            },
             "launcher": {"status": "captured", "argv0": argv0, "python": not no_python},
             "foreign_runtime": (
                 {"status": "captured", "engine": argv0, "version": _field("failed:not_probed")}
