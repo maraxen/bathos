@@ -302,9 +302,17 @@ def encode_npz(arrays: Mapping[str, Any], *, compress: bool = True) -> bytes:
 def decode_npz(data: bytes) -> dict[str, RawArray]:
     """Decode a `.npz` archive into ``{name_without_npy: RawArray}`` without NumPy."""
     out: dict[str, RawArray] = {}
+    seen_members: set[str] = set()
     with zipfile.ZipFile(io.BytesIO(data), mode="r") as zf:
         for info in zf.infolist():
             name = info.filename
+            if name in seen_members:
+                raise ValueError(f"Duplicate ZIP member name in .npz archive: {name!r}")
+            seen_members.add(name)
             key = name[:-4] if name.endswith(".npy") else name
-            out[key] = decode_npy(zf.read(name))
+            if key in out:
+                raise ValueError(
+                    f"Duplicate array member key in .npz archive: {key!r} (from {name!r})"
+                )
+            out[key] = decode_npy(zf.read(info))
     return out

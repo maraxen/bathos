@@ -850,6 +850,12 @@ def _check_sealed_dump_v1(
                 gpu_rts = list(arm_runtimes.values())
         elif not gpu_rts and prod_rt is not None:
             gpu_rts = [prod_rt]
+        if (
+            not gpu_rts
+            and ("torch" in declared_ref_fws or "jax" in declared_ref_fws)
+            and _env_blob_has_gpu_hardware(prod_env_blob)
+        ):
+            flags.add(FLAG_GPU_RUNTIME_UNVERIFIED)
         for rt in gpu_rts:
             flags.update(
                 _check_runtime_gpu(
