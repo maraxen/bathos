@@ -826,9 +826,12 @@ def test_plugin_failures_do_not_fail_a_run_script_run(tmp_path: Path, monkeypatc
 
 
 def test_runner_calls_the_dependency_probe_with_its_default_bound(tmp_path: Path, monkeypatch):
-    """Owner decision 2026-11-30: the #2946 dependency probe keeps its own 300 s bound and is not
-    handed a slice of the env-capture budget, even when probe_timeout_s is 60. Spy, no sleep."""
+    """When env_capture is active (#3701), dependency provenance is folded into the single
+    env_capture child probe under probe_timeout_s (no separate capture_dependency_provenance call).
+    When env_capture = "off" on an exploratory run, standalone capture_dependency_provenance still
+    runs with its 300 s PROBE_TIMEOUT_S bound and no reduced timeout."""
     import bathos.dependency_provenance as dep
+    from bathos.catalog import read_runs
     from bathos.dependency_provenance import PROBE_TIMEOUT_S
     from bathos.runner import run_script
 
@@ -846,11 +849,36 @@ def test_runner_calls_the_dependency_probe_with_its_default_bound(tmp_path: Path
         toml='[provenance]\nprobe_timeout_s = 60\ntrack_packages = ["not-a-real-pkg"]\n',
     )
     assert _run(run_script, proj, catalog) == 0
+    assert len(calls) == 0, "active env_capture must fold dependency provenance into one probe"
+
+    # Exploratory run with env_capture = "off" falls back to standalone capture_dependency_provenance.
+    proj_off = tmp_path / "proj_off"
+    (proj_off / "scripts" / "explore").mkdir(parents=True)
+    (proj_off / ".bth.toml").write_text(
+        '[provenance]\nenv_capture = "off"\ntrack_packages = ["not-a-real-pkg"]\n',
+        encoding="utf-8",
+    )
+    script = proj_off / "scripts" / "explore" / "exp.py"
+    script.write_text('import os, json\np = os.environ.get("BTH_RESULTS_PATH")\nif p: json.dump({"x": 1.0}, open(p, "w"))\n', encoding="utf-8")
+    (proj_off / "scripts" / "explore" / "exp.bth.toml").write_text(
+        '[experiment]\nhypothesis = "h"\nstage_name = "exploration"\n'
+        '[observe]\nlooking_for = "x"\n'
+        '[outcomes.pass]\ncondition = "x > 0"\ndecision = "ok"\nreasoning = "pos"\n'
+        '[outcomes.fail]\ncondition = "x <= 0"\ndecision = "stop"\nreasoning = "neg"\nis_residual = true\n'
+        '[result_schema]\nx = "float"\n',
+        encoding="utf-8",
+    )
+    cat_off = tmp_path / "cat_off"
+    assert run_script([sys.executable, str(script)], "envproj", cat_off, [], [], cwd=proj_off) == 0
     assert len(calls) == 1
     args, kwargs = calls[0]
-    assert kwargs == {}, "the dependency probe must not get a reduced timeout"
+    assert kwargs == {}, "the standalone dependency probe must not get a reduced timeout"
     assert len(args) == 3
     assert PROBE_TIMEOUT_S == 300.0
+    (run_off,) = read_runs(cat_off)
+    assert run_off.env_completeness == "off"
+    assert run_off.dependency_provenance is not None
+    assert run_off.toolchain_version_source == "recorded"
 
 
 def test_store_resolver_oserror_does_not_fail_the_run(tmp_path: Path, monkeypatch):
@@ -1000,3 +1028,100 @@ def test_uv_run_console_script_is_recognized_as_python_launcher(
     cmd, path0 = got
     assert cmd == ["uv", "run", "--no-sync", sys.executable]
     assert Path(path0) == venv_bin.resolve()
+
+
+def test_run_with_env_capture_and_track_packages_spawns_only_one_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """#3701: active env_capture + track_packages must spawn ONE child probe subprocess, not two."""
+    from bathos.catalog import read_runs
+    from bathos.runner import run_script
+
+    probe_spawns = 0
+    orig_popen = subprocess.Popen
+    orig_run = subprocess.run
+
+    def _is_probe_cmd(cmd, kwargs) -> bool:
+        env = kwargs.get("env") or {}
+        if "BTH_PROBE_OUT" in env:
+            return True
+        if isinstance(cmd, (list, tuple)) and "-c" in cmd:
+            idx = list(cmd).index("-c")
+            if idx + 1 < len(cmd) and "BTH_PROBE_OUT" in str(cmd[idx + 1]):
+                return True
+        return False
+
+    class CountingPopen(orig_popen):
+        def __init__(self, args, *pargs, **kwargs):
+            nonlocal probe_spawns
+            if _is_probe_cmd(args, kwargs):
+                probe_spawns += 1
+            super().__init__(args, *pargs, **kwargs)
+
+    def counting_run(args, *pargs, **kwargs):
+        nonlocal probe_spawns
+        if _is_probe_cmd(args, kwargs):
+            probe_spawns += 1
+        return orig_run(args, *pargs, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", CountingPopen)
+    monkeypatch.setattr(subprocess, "run", counting_run)
+
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "fakepkg").mkdir()
+    (site / "fakepkg" / "__init__.py").write_text('__version__ = "2.0.0"\n', encoding="utf-8")
+    info = site / "fakepkg-2.0.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: fakepkg\nVersion: 2.0.0\n")
+    (info / "WHEEL").write_text("Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+    (info / "RECORD").write_text("fakepkg/__init__.py,,\n")
+    monkeypatch.setenv("PYTHONPATH", str(site))
+
+    proj, catalog = _run_project(
+        tmp_path,
+        monkeypatch,
+        toml='[provenance]\ntrack_packages = ["fakepkg"]\n',
+    )
+    assert _run(run_script, proj, catalog) == 0
+    assert probe_spawns == 1, f"expected 1 probe subprocess, got {probe_spawns}"
+    (run,) = read_runs(catalog)
+    assert run.env_blob_sha256 is not None
+    assert run.env_completeness in ("complete", "partial")
+    prov = json.loads(run.dependency_provenance)
+    assert prov["probe_status"] == "ok"
+    assert prov["fakepkg_version"] == "2.0.0"
+    assert run.toolchain_version_source == "recorded"
+
+
+def test_unified_probe_timeout_degrades_both_without_crashing_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    """Unified probe timeout bound (probe_timeout_s) kills a hung probe cleanly and degrades
+    both env_capture and dependency_provenance without crashing bth run."""
+    from bathos.catalog import read_runs
+    from bathos.runner import run_script
+
+    slow_bin = tmp_path / "slowbin"
+    slow_bin.mkdir()
+    slow_py = slow_bin / "python3"
+    slow_py.write_text(
+        f"#!/bin/sh\nif [ \"$1\" = \"-c\" ]; then\n  sleep 30\nfi\nexec {sys.executable} \"$@\"\n",
+        encoding="utf-8",
+    )
+    slow_py.chmod(0o755)
+
+    proj, catalog = _run_project(
+        tmp_path,
+        monkeypatch,
+        toml='[provenance]\nprobe_timeout_s = 1.0\ntrack_packages = ["fakepkg"]\n',
+    )
+    assert run_script([str(slow_py), "s.py"], "envproj", catalog, [], [], cwd=proj, no_sidecar=True) == 0
+    err = capsys.readouterr().err
+    assert "dependency provenance probe did not run" in err
+    (run,) = read_runs(catalog)
+    assert run.env_completeness == "partial"
+    prov = json.loads(run.dependency_provenance)
+    assert prov["probe_status"] == "failed:timeout"
+    assert prov["fakepkg_version"] == "unknown"
+    assert run.toolchain_version_source == "recorded"

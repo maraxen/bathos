@@ -139,119 +139,14 @@ def key_prefix(dist_name: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Probe: stdlib-only source executed by the script's interpreter via `-c`.
-# Inputs arrive through env vars, output goes to a file (never stdout, which a
-# sitecustomize or a uv banner could pollute).
+# Probe: stdlib-only source (envcap_probe.py in packages_only mode) executed by
+# the script's interpreter via `-c`. Inputs arrive through env vars, output goes
+# to a file (never stdout, which a sitecustomize or a uv banner could pollute).
 # ---------------------------------------------------------------------------
 
-_PROBE_SOURCE = r"""
-import json, os, sys
-from pathlib import Path
-path0 = os.environ.get("BTH_PROBE_PATH0")
-# `python -c` puts '' (cwd) at sys.path[0]; the script would have had its own directory
-# there instead. Mirror that, unless -P/-I (safe_path) means nothing is prepended at all.
-if path0 and not getattr(sys.flags, "safe_path", False) and sys.path and sys.path[0] == "":
-    sys.path[0] = path0
-import importlib.util
-from importlib.metadata import PackageNotFoundError, distribution
 
-def top_level_modules(dist):
-    try:
-        text = dist.read_text("top_level.txt")
-    except Exception:
-        text = None
-    if text:
-        return [line.strip() for line in text.splitlines() if line.strip()]
-    names = []
-    for f in dist.files or []:
-        parts = f.parts
-        if not parts or parts[0].endswith((".dist-info", ".data")) or parts[0] in ("..", "__pycache__"):
-            continue
-        name = parts[0][:-3] if len(parts) == 1 and parts[0].endswith(".py") else parts[0]
-        if len(parts) == 1 and not parts[0].endswith(".py"):
-            continue
-        if name.isidentifier() and name not in names:
-            names.append(name)
-    return names
-
-def probe(entry):
-    dist_name, _, module = entry.partition(":")
-    out = {"dist": dist_name}
-    try:
-        dist = distribution(dist_name)
-    except PackageNotFoundError:
-        dist = None
-    norm = dist_name.replace("-", "_").replace(".", "_").lower()
-    if not module:
-        candidates = top_level_modules(dist) if dist is not None else []
-        public = [c for c in candidates if not c.startswith("_")]  # pyyaml: yaml, not _yaml
-        if norm in candidates or not candidates:
-            module = norm
-        else:
-            module = (public or candidates)[0]
-    out["module"] = module
-    try:
-        spec = importlib.util.find_spec(module)
-    except Exception as e:
-        spec = None
-        out["find_spec_error"] = f"{type(e).__name__}: {e}"
-    locations = []
-    if spec is not None:
-        if spec.origin and spec.origin not in ("namespace", "built-in", "frozen"):
-            locations = [spec.origin]
-        elif spec.submodule_search_locations:
-            locations = list(spec.submodule_search_locations)  # every namespace portion
-    origin = locations[0] if locations else None
-    out["module_path"] = str(Path(origin).resolve()) if origin else None
-    if dist is None:
-        out["installed"] = False
-        return out
-    out["installed"] = True
-    out["version"] = dist.version
-    try:
-        out["direct_url"] = json.loads(dist.read_text("direct_url.json") or "null")
-    except Exception:
-        out["direct_url"] = None
-    try:
-        wheel = dist.read_text("WHEEL") or ""
-    except Exception:
-        wheel = ""
-    out["wheel_tags"] = [l.split(":", 1)[1].strip() for l in wheel.splitlines() if l.startswith("Tag:")]
-    try:
-        out["record"] = dist.read_text("RECORD")
-    except Exception:
-        out["record"] = None
-    # None (unknown) when the dist lists no files at all (egg-info, distro packages):
-    # absence from an empty RECORD is not evidence of shadowing.
-    in_record = None
-    files = dist.files or []
-    if locations and files:
-        installed = set()
-        for f in files:
-            try:
-                installed.add(Path(str(dist.locate_file(f))).resolve())
-            except Exception:
-                continue
-        in_record = False
-        for loc in locations:
-            target = Path(loc).resolve()
-            if target in installed or any(target in p.parents for p in installed):
-                in_record = True
-                break
-    out["module_in_record"] = in_record
-    return out
-
-def safe_probe(entry):
-    try:
-        return probe(entry)
-    except Exception as e:
-        return {"dist": entry.partition(":")[0], "probe_error": f"{type(e).__name__}: {e}"}
-
-entries = json.loads(os.environ["BTH_PROBE_PACKAGES"])
-result = {"python": sys.executable, "packages": [safe_probe(e) for e in entries]}
-with open(os.environ["BTH_PROBE_OUT"], "w") as fh:
-    json.dump(result, fh)
-"""
+def _probe_source() -> str:
+    return (Path(__file__).parent / "envcap_probe.py").read_text(encoding="utf-8")
 
 _PYTHON_RE = re.compile(r"^python(\d+(\.\d+)?)?$")
 # Python options that consume the NEXT token as their value.
@@ -458,13 +353,16 @@ def _run_probe(
     with tempfile.TemporaryDirectory(prefix="bth-depprobe-") as tmp:
         out_path = Path(tmp) / "probe.json"
         env = os.environ.copy()
+        env["BTH_PROBE_MODE"] = "packages_only"
         env["BTH_PROBE_PACKAGES"] = json.dumps(entries)
         env["BTH_PROBE_OUT"] = str(out_path)
         if path0:
             env["BTH_PROBE_PATH0"] = path0
+        else:
+            env.pop("BTH_PROBE_PATH0", None)
         try:
             proc = subprocess.run(
-                [*command, "-c", _PROBE_SOURCE],
+                [*command, "-c", _probe_source()],
                 cwd=cwd,
                 env=env,
                 stdin=subprocess.DEVNULL,
@@ -735,6 +633,44 @@ def _apply_facts(result: dict[str, object], facts: dict, lock: dict | None) -> N
     result[f"{p}_source_commit"] = _source_commit(facts)
 
 
+def build_dependency_provenance(
+    entries: list[str],
+    cwd: Path,
+    *,
+    probe_python: str | None,
+    packages_facts: list[dict] | None,
+    probe_status: str,
+) -> dict[str, object] | None:
+    """Assemble the flat provenance dict from probed package facts, or None if none tracked.
+
+    Shared by standalone ``capture_dependency_provenance`` and the folded ``env_capture`` probe
+    (#3701) so both produce byte-compatible output. Never raises.
+    """
+    if not entries:
+        return None
+    result: dict[str, object] = {}
+    for entry in entries:
+        result.update(_unknown_keys(entry))
+    try:
+        result["probe_status"] = probe_status
+        if packages_facts is None:
+            result["probe_python"] = probe_python or UNKNOWN
+            return result
+        py = probe_python or ""
+        result["probe_python"] = py or UNKNOWN
+        lock = _load_lock(cwd, py) if py else None
+        for facts in packages_facts:
+            _apply_facts(result, facts, lock)
+    except Exception as e:  # noqa: BLE001 - see docstring
+        fresh: dict[str, object] = {}
+        for entry in entries:
+            fresh.update(_unknown_keys(entry))
+        fresh["probe_python"] = result.get("probe_python", UNKNOWN)
+        fresh["probe_status"] = f"error: {type(e).__name__}: {e}"
+        return fresh
+    return result
+
+
 def capture_dependency_provenance(
     entries: list[str], argv: list[str], cwd: Path
 ) -> dict[str, object] | None:
@@ -746,34 +682,40 @@ def capture_dependency_provenance(
     """
     if not entries:
         return None
-    result: dict[str, object] = {}
-    for entry in entries:
-        result.update(_unknown_keys(entry))
     try:
         cmd = probe_command(argv, cwd)
         if cmd is None:
-            result["probe_python"] = UNKNOWN
-            result["probe_status"] = "no_python_interpreter_in_command"
-            return result
+            return build_dependency_provenance(
+                entries,
+                cwd,
+                probe_python=None,
+                packages_facts=None,
+                probe_status="no_python_interpreter_in_command",
+            )
         command, path0 = cmd
         probed, status = _run_probe(command, path0, entries, cwd)
-        result["probe_status"] = status
         if probed is None:
-            result["probe_python"] = UNKNOWN
-            return result
-        probe_python = str(probed.get("python") or "")
-        result["probe_python"] = probe_python or UNKNOWN
-        lock = _load_lock(cwd, probe_python) if probe_python else None
-        for facts in probed.get("packages", []):
-            _apply_facts(result, facts, lock)
+            return build_dependency_provenance(
+                entries,
+                cwd,
+                probe_python=None,
+                packages_facts=None,
+                probe_status=status,
+            )
+        return build_dependency_provenance(
+            entries,
+            cwd,
+            probe_python=str(probed.get("python") or "") or None,
+            packages_facts=probed.get("packages", []),
+            probe_status=status,
+        )
     except Exception as e:  # noqa: BLE001 - see docstring
         fresh: dict[str, object] = {}
         for entry in entries:
             fresh.update(_unknown_keys(entry))
-        fresh["probe_python"] = result.get("probe_python", UNKNOWN)
+        fresh["probe_python"] = UNKNOWN
         fresh["probe_status"] = f"error: {type(e).__name__}: {e}"
         return fresh
-    return result
 
 
 def shadowed_packages(provenance: dict[str, object] | None, entries: list[str]) -> list[str]:

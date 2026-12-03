@@ -1,17 +1,22 @@
 """Stdlib-only environment probe for bathos run capture (WP12a, spec 261123 §6.1).
 
-This file is READ as source and executed with ``<script interpreter> -c <source>``, the same
-pattern as ``dependency_provenance._PROBE_SOURCE``. It is never run as a script path, because
-that would put ``src/bathos`` on ``sys.path`` and let bathos modules shadow the user's.
+This file is READ as source and executed with ``<script interpreter> -c <source>``. It is never
+run as a script path, because that would put ``src/bathos`` on ``sys.path`` and let bathos
+modules shadow the user's.
 
-Contract with the parent (``bathos.env_capture``):
+Contract with the parent (``bathos.env_capture`` and ``bathos.dependency_provenance``):
 
 - ``-I`` is NOT used: the child's environment and import path are the script's own.
-- ``BTH_PROBE_PATH0`` (when set) replaces the ``''`` entry that ``-c`` puts at ``sys.path[0]``.
+- ``BTH_PROBE_PATH0`` (when set) replaces the ``''`` entry that ``-c`` puts at ``sys.path[0]``,
+  unless ``-P``/``-I`` (``sys.flags.safe_path``) means nothing was prepended.
 - ``BTH_PROBE_OUT`` names the JSON file to write. It is rewritten atomically after every
   step, so a probe killed at the total time bound still leaves the facts gathered so far.
 - ``BTH_PROBE_PLUGIN_GROUP`` names the entry-point group of static capture plugins.
 - ``BTH_PROBE_PLUGIN_TIMEOUT_S`` bounds each plugin (spec §WP13: 10 s).
+- ``BTH_PROBE_PACKAGES`` (optional JSON list of ``dist`` or ``dist:module`` entries) enables
+  per-package dependency provenance inspection (#2946 / #3701).
+- ``BTH_PROBE_MODE``: ``"all"`` (default) runs the full env probe + tracked packages + plugins;
+  ``"packages_only"`` runs only tracked package inspection for standalone ``capture_dependency_provenance``.
 - The file ends with ``"done": true`` only when every step ran. The parent treats a state
   without it as an incomplete probe.
 
@@ -20,18 +25,22 @@ Nothing here imports a framework (jax, torch, numpy): versions come from package
 
 import contextlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 import platform
 import signal
 import sys
+from pathlib import Path
 from typing import Any
 
 _out_path = os.environ["BTH_PROBE_OUT"]
 _plugin_group = os.environ.get("BTH_PROBE_PLUGIN_GROUP", "bathos.env_capture")
 _plugin_timeout_s = float(os.environ.get("BTH_PROBE_PLUGIN_TIMEOUT_S", "10"))
+_probe_mode = os.environ.get("BTH_PROBE_MODE", "all")
+_raw_packages = os.environ.get("BTH_PROBE_PACKAGES", "")
 _path0 = os.environ.get("BTH_PROBE_PATH0")
-if _path0 is not None and sys.path:
+if _path0 and not getattr(sys.flags, "safe_path", False) and sys.path and sys.path[0] == "":
     sys.path[0] = _path0
 
 _state: dict[str, Any] = {"python": {}, "packages": {}, "plugins": {}, "running": None}
@@ -43,15 +52,17 @@ class _PluginTimeout(BaseException):
     cannot swallow the bound."""
 
 
+def _write_json(payload: dict[str, Any]) -> None:
+    tmp = _out_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, sort_keys=True, default=str)
+    os.replace(tmp, _out_path)
+
+
 def _write():
     """Best effort: a write failure must not end the probe (the parent sees no ``done``)."""
-    try:
-        tmp = _out_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(_state, fh, sort_keys=True, default=str)
-        os.replace(tmp, _out_path)
-    except Exception:  # noqa: BLE001 - see docstring
-        pass
+    with contextlib.suppress(Exception):
+        _write_json(_state)
 
 
 def _normalise(name):
@@ -178,7 +189,113 @@ def _run_plugins():
         _write()
 
 
+def _top_level_modules(dist):
+    try:
+        text = dist.read_text("top_level.txt")
+    except Exception:  # noqa: BLE001
+        text = None
+    if text:
+        return [line.strip() for line in text.splitlines() if line.strip()]
+    names = []
+    for f in dist.files or []:
+        parts = f.parts
+        if (
+            not parts
+            or parts[0].endswith((".dist-info", ".data"))
+            or parts[0] in ("..", "__pycache__")
+        ):
+            continue
+        name = parts[0][:-3] if len(parts) == 1 and parts[0].endswith(".py") else parts[0]
+        if len(parts) == 1 and not parts[0].endswith(".py"):
+            continue
+        if name.isidentifier() and name not in names:
+            names.append(name)
+    return names
+
+
+def _probe_tracked_package(entry):
+    dist_name, _, module = entry.partition(":")
+    out: dict[str, Any] = {"dist": dist_name}
+    try:
+        dist = importlib.metadata.distribution(dist_name)
+    except importlib.metadata.PackageNotFoundError:
+        dist = None
+    norm = dist_name.replace("-", "_").replace(".", "_").lower()
+    if not module:
+        candidates = _top_level_modules(dist) if dist is not None else []
+        public = [c for c in candidates if not c.startswith("_")]  # pyyaml: yaml, not _yaml
+        module = norm if norm in candidates or not candidates else (public or candidates)[0]
+    out["module"] = module
+    try:
+        spec = importlib.util.find_spec(module)
+    except Exception as e:  # noqa: BLE001
+        spec = None
+        out["find_spec_error"] = f"{type(e).__name__}: {e}"
+    locations = []
+    if spec is not None:
+        if spec.origin and spec.origin not in ("namespace", "built-in", "frozen"):
+            locations = [spec.origin]
+        elif spec.submodule_search_locations:
+            locations = list(spec.submodule_search_locations)  # every namespace portion
+    origin = locations[0] if locations else None
+    out["module_path"] = str(Path(origin).resolve()) if origin else None
+    if dist is None:
+        out["installed"] = False
+        return out
+    out["installed"] = True
+    out["version"] = dist.version
+    try:
+        out["direct_url"] = json.loads(dist.read_text("direct_url.json") or "null")
+    except Exception:  # noqa: BLE001
+        out["direct_url"] = None
+    try:
+        wheel = dist.read_text("WHEEL") or ""
+    except Exception:  # noqa: BLE001
+        wheel = ""
+    out["wheel_tags"] = [
+        ln.split(":", 1)[1].strip() for ln in wheel.splitlines() if ln.startswith("Tag:")
+    ]
+    try:
+        out["record"] = dist.read_text("RECORD")
+    except Exception:  # noqa: BLE001
+        out["record"] = None
+    # None (unknown) when the dist lists no files at all (egg-info, distro packages):
+    # absence from an empty RECORD is not evidence of shadowing.
+    in_record = None
+    files = dist.files or []
+    if locations and files:
+        installed = set()
+        for f in files:
+            try:
+                installed.add(Path(str(dist.locate_file(f))).resolve())
+            except Exception:  # noqa: BLE001
+                continue
+        in_record = False
+        for loc in locations:
+            target = Path(loc).resolve()
+            if target in installed or any(target in p.parents for p in installed):
+                in_record = True
+                break
+    out["module_in_record"] = in_record
+    return out
+
+
+def _safe_probe_tracked_package(entry):
+    try:
+        return _probe_tracked_package(entry)
+    except Exception as e:  # noqa: BLE001
+        return {"dist": entry.partition(":")[0], "probe_error": f"{type(e).__name__}: {e}"}
+
+
+def _tracked_packages(entries):
+    return [_safe_probe_tracked_package(e) for e in entries]
+
+
 def main():
+    if _probe_mode == "packages_only":
+        entries = json.loads(_raw_packages) if _raw_packages else []
+        _write_json({"python": sys.executable, "packages": _tracked_packages(entries)})
+        return
     try:
         _state["python"] = _python_facts()
         _write()
@@ -187,6 +304,12 @@ def main():
         # finished scan that found no packages.
         _state["packages_done"] = True
         _write()
+        if _raw_packages:
+            entries = json.loads(_raw_packages)
+            if entries:
+                _state["dependency_provenance"] = _tracked_packages(entries)
+                _state["dependency_provenance_done"] = True
+                _write()
         _run_plugins()
         _state["done"] = True
     except _PluginTimeout:

@@ -477,3 +477,105 @@ def test_run_is_refused_on_malformed_track_packages(tmp_path: Path, script: Path
     )
     assert '"error_code": "invalid_param"' in capsys.readouterr().err
     assert not (catalog / "runs").exists() or read_runs(catalog) == []
+
+
+def test_folded_env_capture_matches_standalone_byte_for_byte(
+    site: Path, script: Path, tmp_path: Path, monkeypatch
+):
+    """Folded capture_env(..., tracked_packages=...) produces byte-identical JSON to
+    standalone capture_dependency_provenance() across VCS, editable, dirty, shadowed,
+    absent, and non-python cases."""
+    import os
+
+    from bathos.env_capture import EnvCaptureSettings, capture_env
+
+    settings = EnvCaptureSettings(enabled=True, timeout_s=30.0, source="test")
+    cwd = script.parent.parent
+
+    # 1) Editable install (clean -> dirty) + absent + VCS package
+    src = tmp_path / "editable_src"
+    (src / "editpkg").mkdir(parents=True)
+    (src / "editpkg" / "__init__.py").write_text("")
+    _git(src, "init", "-q")
+    _git(src, "add", ".")
+    _git(src, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init")
+    _install_fake_dist(
+        site,
+        dist="editpkg",
+        module="editpkg",
+        package_files=False,
+        direct_url={"url": src.as_uri(), "dir_info": {"editable": True}},
+    )
+    _install_fake_dist(
+        site,
+        dist="vcspkg",
+        module="vcspkg",
+        direct_url={
+            "url": "https://example.invalid/vcspkg-1.2.3-py3-none-any.whl",
+            "archive_info": {"hashes": {"sha256": "ab" * 32}},
+            "vcs_info": {"vcs": "git", "commit_id": "deadbeef" * 5},
+        },
+    )
+    # Shadowed package next to the script
+    _install_fake_dist(site, dist="shadpkg", module="shadpkg")
+    (script.parent / "shadpkg").mkdir()
+    (script.parent / "shadpkg" / "__init__.py").write_text("__version__ = 'vendored'\n")
+
+    monkeypatch.setenv("PYTHONPATH", f"{site}:{src}")
+    entries = ["editpkg", "vcspkg", "shadpkg", "nosuchpkg"]
+    argv = [PY, str(script)]
+
+    def _assert_matches() -> None:
+        standalone = capture_dependency_provenance(entries, argv, cwd)
+        cap = capture_env(
+            argv=argv,
+            cwd=cwd,
+            git=None,
+            lock_sha256=None,
+            environ={**os.environ, "BTH_PARITY_STORE": "none"},
+            settings=settings,
+            tracked_packages=entries,
+        )
+        assert cap is not None and cap.dependency_provenance is not None
+        assert json.dumps(cap.dependency_provenance, sort_keys=True) == json.dumps(
+            standalone, sort_keys=True
+        )
+        assert shadowed_packages(cap.dependency_provenance, entries) == shadowed_packages(
+            standalone, entries
+        )
+        assert shadowed_packages(cap.dependency_provenance, entries) == ["shadpkg"]
+
+    _assert_matches()
+
+    # Dirty the editable checkout -> -dirty suffix must match identically
+    (src / "editpkg" / "__init__.py").write_text("x = 1\n")
+    _assert_matches()
+
+    # End-to-end through run_script must match standalone JSON byte-for-byte too
+    (cwd / ".bth.toml").write_text(
+        f"[provenance]\ntrack_packages = {json.dumps(entries)}\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("BTH_PARITY_STORE", "none")
+    catalog = tmp_path / "catalog"
+    assert run_script(argv, "testproj", catalog, [], [], cwd=cwd, no_sidecar=True) == 0
+    (run,) = read_runs(catalog)
+    standalone = capture_dependency_provenance(entries, argv, cwd)
+    assert run.dependency_provenance == json.dumps(standalone, sort_keys=True)
+    assert run.toolchain_version_source == "recorded"
+
+    # Non-python command must also match byte-for-byte
+    non_py_argv = ["/bin/sh", "-c", "true"]
+    standalone_sh = capture_dependency_provenance(entries, non_py_argv, cwd)
+    cap_sh = capture_env(
+        argv=non_py_argv,
+        cwd=cwd,
+        git=None,
+        lock_sha256=None,
+        environ={**os.environ, "BTH_PARITY_STORE": "none"},
+        settings=settings,
+        tracked_packages=entries,
+    )
+    assert cap_sh is not None and cap_sh.dependency_provenance is not None
+    assert json.dumps(cap_sh.dependency_provenance, sort_keys=True) == json.dumps(
+        standalone_sh, sort_keys=True
+    )
