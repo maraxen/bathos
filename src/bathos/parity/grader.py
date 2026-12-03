@@ -59,6 +59,7 @@ from bathos.parity.grader_core import (
     FLAG_OTHER_VERSION,
     GradeContext,
     RunOrdering,
+    _aware,
     build_grade_context,
     classify_run,
     declaration_entries_by_sha,
@@ -92,7 +93,7 @@ from bathos.parity.schema import (
     ENVIRONMENT_BACKEND_KEYS,
     PARITY_KINDS_ORDER,
     STANDARD_VERSION,
-    WEIGHTS_CHECKPOINT_STATUSES,
+    WEIGHTS_CHECKPOINT_STATUSES_GRADABLE,
     ParityValidationError,
     compute_cell_id,
     evidence_run_counts_as_dirty,
@@ -176,18 +177,23 @@ def _verify_implementation_weights(
     if not isinstance(weights_sec, Mapping):
         raise ParityGradeError("[implementation.weights] must be a table")
 
+    status = weights_sec.get("source_checkpoint_status")
+    if status == "pending_conversion":
+        raise ParityGradeError(
+            "[implementation.weights].source_checkpoint_status is 'pending_conversion'; "
+            "complete weight conversion and run 'bth parity amend' before grading"
+        )
+    if not isinstance(status, str) or status not in WEIGHTS_CHECKPOINT_STATUSES_GRADABLE:
+        raise ParityGradeError(
+            f"[implementation.weights].source_checkpoint_status invalid: {status!r} "
+            f"(expected one of {sorted(WEIGHTS_CHECKPOINT_STATUSES_GRADABLE)})"
+        )
     raw_art_path = weights_sec.get("artifact_path")
     if not isinstance(raw_art_path, str) or not raw_art_path.strip():
         raise ParityGradeError("[implementation.weights].artifact_path must be a non-empty string")
     expected_sha = weights_sec.get("artifact_sha256")
     if not is_sha256_hex(expected_sha):
         raise ParityGradeError("[implementation.weights].artifact_sha256 must be a 64-char lowercase hex sha256")
-    status = weights_sec.get("source_checkpoint_status")
-    if not isinstance(status, str) or status not in WEIGHTS_CHECKPOINT_STATUSES:
-        raise ParityGradeError(
-            f"[implementation.weights].source_checkpoint_status invalid: {status!r} "
-            f"(expected one of {sorted(WEIGHTS_CHECKPOINT_STATUSES)})"
-        )
     for opt_field in ("hf_repo", "hf_revision"):
         if opt_field in weights_sec and weights_sec[opt_field] is not None:
             opt_val = weights_sec[opt_field]
@@ -1531,9 +1537,10 @@ def _build_result_payload(
     # G20 (spec §3.16): a load-bearing unprobed assumption is carried by every citing cell.
     g20_cell_overlays = g20_overlays(declaration)
     # G03 and G05 apply to confirmatory records only (§3.17.2). An exploratory record amends freely.
+    mode_str = str(declaration.get("parity", {}).get("mode", ""))
+    entries_by_sha = declaration_entries_by_sha(grade_context)
     ordering_by_run: dict[str, RunOrdering] = {}
-    if str(declaration.get("parity", {}).get("mode", "")) == "confirmatory":
-        entries_by_sha = declaration_entries_by_sha(grade_context)
+    if mode_str == "confirmatory":
         ordering_by_run = {rid: classify_run(run, entries_by_sha) for rid, run in runs_by_id.items()}
     # G16: judgement records are read up to the recorded judgement mark, so a judgement appended after
     # the grade does not change what --verify reproduces.
@@ -1541,12 +1548,31 @@ def _build_result_payload(
     # Registered declaration (§3.17.3): the latest version anchored before the first result. Results
     # start with the earliest run any manifest or declared cell run of the record names, before the
     # evidence_run_ids filter. Pilot runs are NOT enumerated (see REGISTRATION_BASIS).
+    results_start = first_result_start(
+        [clock_runs_by_id[rid] for rid in results_clock_run_ids if rid in clock_runs_by_id]
+    )
+    first_has_prior_runs = bool((first_decl or {}).get("parity", {}).get("prior_runs"))
+    am_sec = declaration.get("amendment")
+    if (
+        mode_str == "confirmatory"
+        and isinstance(am_sec, Mapping)
+        and am_sec.get("phase") == "pre_results"
+    ):
+        graded_decl_entry = entries_by_sha.get(decl_sha)
+        decl_has_prior_runs = bool(declaration.get("parity", {}).get("prior_runs"))
+        if (
+            first_has_prior_runs
+            or decl_has_prior_runs
+            or graded_decl_entry is None
+            or (results_start is not None and _aware(graded_decl_entry.appended_at) >= results_start)
+        ):
+            raise ParityGradeError(
+                "pre_results amendment cannot apply after results exist"
+            )
     registered_sha = registered_declaration_sha(
         grade_context,
-        results_start=first_result_start(
-            [clock_runs_by_id[rid] for rid in results_clock_run_ids if rid in clock_runs_by_id]
-        ),
-        first_has_prior_runs=bool((first_decl or {}).get("parity", {}).get("prior_runs")),
+        results_start=results_start,
+        first_has_prior_runs=first_has_prior_runs,
     )
     sealed_dump_cache: dict[str, dict[str, np.ndarray]] = {}
     evaluated_cells: list[dict[str, Any]] = []

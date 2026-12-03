@@ -29,6 +29,7 @@ from bathos.parity.schema import (
 )
 from bathos.requires_gate import discover_sidecar
 from bathos.sidecar import find_sidecar, is_parity_or_discrepancy_toml
+from tests._parity_judgements import materialize_test_declaration, render_test_declaration
 
 
 def _load_json_schema(name: str) -> dict:
@@ -53,7 +54,7 @@ def _run_bth_cli(*args: str, env_extra: dict[str, str] | None = None, cwd: Path 
 
 
 def _minimal_valid_decl() -> dict:
-    return tomllib.loads(render_declaration_scaffold("demo-record-v1"))
+    return tomllib.loads(render_test_declaration("demo-record-v1"))
 
 
 def _init_git_repo(repo_dir: Path) -> str:
@@ -71,6 +72,11 @@ def _init_git_repo(repo_dir: Path) -> str:
 
 class TestParitySchemaCore:
     def test_scaffold_roundtrip_validates_cleanly(self) -> None:
+        scaffold_decl = tomllib.loads(render_declaration_scaffold("demo-record-v1"))
+        assert validate_declaration(scaffold_decl, allow_draft=True) == []
+        strict_issues = validate_declaration(scaffold_decl)
+        assert strict_issues and all(i.code == "G01_PLACEHOLDER" for i in strict_issues)
+
         decl = _minimal_valid_decl()
         assert validate_declaration(decl) == []
         assert tuple(decl["environment"]["pool_critical"]) == STANDARD_POOL_CRITICAL_1_0_0
@@ -385,9 +391,9 @@ class TestWP03aNegativeControls:
         d_app["tolerance"][0]["applies_to"] = []
         assert any("applies_to" in i.path for i in validate_declaration(d_app))
 
-        # supersedes requires [amendment], [amendment] requires derived_from_observation
+        # supersedes requires [amendment], [amendment] requires derived_from_observation when phase omitted/post_results
         d_sup = _minimal_valid_decl()
-        d_sup["parity"]["supersedes"] = "demo-record-v1@1234567890ab"
+        d_sup["parity"]["supersedes"] = "demo-record-v1@c4e8a1b93f27"
         assert any(i.path == "amendment" for i in validate_declaration(d_sup))
         d_sup["amendment"] = {"reason": "fix", "judgement_id": "jdg_1"}
         assert any("derived_from_observation" in i.path for i in validate_declaration(d_sup))
@@ -413,13 +419,33 @@ class TestWP03aNegativeControls:
         proc_bad_scaf = _run_bth_cli("parity", "scaffold", "BAD/ID", cwd=tmp_path)
         assert proc_bad_scaf.returncode == 1
 
-        # validate valid + --json
-        proc_val = _run_bth_cli("parity", "validate", str(out_path), "--json", cwd=tmp_path)
+        # scaffold fails strict validate & declare, passes validate --draft
+        proc_val_strict = _run_bth_cli("parity", "validate", str(out_path), "--json", cwd=tmp_path)
+        assert proc_val_strict.returncode == 1
+        strict_json = json.loads(proc_val_strict.stdout)
+        assert strict_json["ok"] is False
+        assert any(i["code"] == "G01_PLACEHOLDER" for i in strict_json["issues"])
+
+        proc_val_draft = _run_bth_cli("parity", "validate", str(out_path), "--draft", "--json", cwd=tmp_path)
+        assert proc_val_draft.returncode == 0
+        draft_json = json.loads(proc_val_draft.stdout)
+        assert draft_json["ok"] is True
+        assert draft_json["draft"] is True
+        assert draft_json["issues"] == []
+        assert len(draft_json["placeholders"]) >= 8
+        assert "WARNING (draft):" in proc_val_draft.stderr
+
+        # materialized declaration passes strict validate + --json
+        decl_path.write_text(materialize_test_declaration(out_path.read_text(encoding="utf-8")), encoding="utf-8")
+        proc_val = _run_bth_cli("parity", "validate", str(decl_path), "--json", cwd=tmp_path)
         assert proc_val.returncode == 0
         assert json.loads(proc_val.stdout)["ok"] is True
 
         # validate invalid exits 1
-        decl_path.write_text(out_path.read_text(encoding="utf-8").replace('mode = "confirmatory"\n', ""), encoding="utf-8")
+        decl_path.write_text(
+            decl_path.read_text(encoding="utf-8").replace('mode = "confirmatory"\n', ""),
+            encoding="utf-8",
+        )
         proc_val_bad = _run_bth_cli("parity", "validate", str(decl_path), "--json", cwd=tmp_path)
         assert proc_val_bad.returncode == 1
         assert json.loads(proc_val_bad.stdout)["ok"] is False
@@ -436,7 +462,7 @@ class TestDeclareCommand:
         monkeypatch.setenv("BTH_PARITY_STORE", str(store_dir))
 
         decl_path = repo / "demo.parity.bth.toml"
-        raw_v1 = render_declaration_scaffold("demo-record-v1")
+        raw_v1 = render_test_declaration("demo-record-v1")
         decl_path.write_text(raw_v1, encoding="utf-8")
 
         app(["parity", "declare", str(decl_path), "--json"], exit_on_error=False)
@@ -531,10 +557,10 @@ class TestImplementationWeightsSchema:
         decl["implementation"]["loads_trained_parameters"] = True
         decl["implementation"]["weights"] = {
             "artifact_path": "data/weights/model.eqx.zst",
-            "artifact_sha256": "a" * 64,
+            "artifact_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "source_checkpoint_status": status,
             "hf_repo": "owner/repo",
-            "hf_revision": "b" * 40,
+            "hf_revision": "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f",
         }
         assert validate_declaration(decl) == []
         jsonschema.validate(instance=decl, schema=_load_json_schema("parity_declaration.v1.json"))
@@ -607,4 +633,290 @@ class TestImplementationWeightsSchema:
         decl_true_missing["implementation"]["loads_trained_parameters"] = True
         issues = validate_declaration(decl_true_missing)
         assert any("implementation.weights" in i.path for i in issues), issues
+
+
+class TestPendingConversionAndPreResultsSchema:
+    _VALID_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    _VALID_SHA_2 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180"
+    _VALID_SHA_3 = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b"
+
+    def test_pending_conversion_weights_schema_and_jsonschema_roundtrip(self) -> None:
+        decl_schema = _load_json_schema("parity_declaration.v1.json")
+
+        # Valid pending_conversion with required + all optional fields
+        decl = _minimal_valid_decl()
+        decl["implementation"]["loads_trained_parameters"] = True
+        decl["implementation"]["weights"] = {
+            "source_checkpoint_status": "pending_conversion",
+            "attested_source_checkpoint": "checkpoints/prodit_321m_torch.pt",
+            "attested_source_checkpoint_sha256": self._VALID_SHA,
+            "weights_lock_path": "locks/weights.lock.json",
+            "weights_lock_sha256": self._VALID_SHA_2,
+            "source_leaf_hash": self._VALID_SHA_3,
+            "hf_repo": "bjing2016/prodit-321m",
+            "hf_revision": "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f",
+            "provenance_note": "Equinox conversion planned after reference dump",
+        }
+        assert validate_declaration(decl) == []
+        jsonschema.validate(instance=decl, schema=decl_schema)
+
+        # Gradable status with optional conversion fields also validates cleanly
+        grad_decl = _minimal_valid_decl()
+        grad_decl["implementation"]["loads_trained_parameters"] = True
+        grad_decl["implementation"]["weights"] = {
+            "artifact_path": "data/weights/prodit_321m.eqx.zst",
+            "artifact_sha256": self._VALID_SHA,
+            "source_checkpoint_status": "rederived",
+            "attested_source_checkpoint": "checkpoints/prodit_321m_torch.pt",
+            "attested_source_checkpoint_sha256": self._VALID_SHA_2,
+            "weights_lock_path": "locks/weights.lock.json",
+            "weights_lock_sha256": self._VALID_SHA_3,
+            "source_leaf_hash": self._VALID_SHA_2,
+            "manifest_path": "data/weights/manifest.json",
+            "conversion_script": "scripts/convert_prodit.py",
+            "conversion_script_sha256": self._VALID_SHA_3,
+            "conversion_command": "uv run python scripts/convert_prodit.py",
+            "hf_repo": "bjing2016/prodit-321m",
+            "hf_revision": "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f",
+            "provenance_note": "Converted from upstream PyTorch checkpoint",
+        }
+        assert validate_declaration(grad_decl) == []
+        jsonschema.validate(instance=grad_decl, schema=decl_schema)
+
+        # pending_conversion forbids artifact_path and artifact_sha256 in both validators
+        for forbidden_k, forbidden_v in (
+            ("artifact_path", "data/weights/model.eqx.zst"),
+            ("artifact_sha256", self._VALID_SHA_2),
+        ):
+            bad = copy.deepcopy(decl)
+            bad["implementation"]["weights"][forbidden_k] = forbidden_v
+            issues = validate_declaration(bad)
+            assert any(i.code == "G01_FORBIDDEN_FIELD" and forbidden_k in i.path for i in issues), issues
+            with pytest.raises(jsonschema.ValidationError):
+                jsonschema.validate(instance=bad, schema=decl_schema)
+
+        # pending_conversion missing required attested_source_checkpoint or sha256 fails both
+        for missing_k in ("attested_source_checkpoint", "attested_source_checkpoint_sha256"):
+            bad_missing = copy.deepcopy(decl)
+            del bad_missing["implementation"]["weights"][missing_k]
+            issues = validate_declaration(bad_missing)
+            assert any(missing_k in i.path for i in issues), issues
+            with pytest.raises(jsonschema.ValidationError):
+                jsonschema.validate(instance=bad_missing, schema=decl_schema)
+
+        # pending_conversion is rejected in validate_result_structure (gradable-only isolation)
+        res = {
+            "schema_version": "parity_result.v1",
+            "standard_version": "1.0.0",
+            "record_id": "demo-record-v1",
+            "record_sha256": self._VALID_SHA,
+            "ledger_entry_id": None,
+            "grader_version": "0.18.0",
+            "results_seen": False,
+            "grade_inputs": {
+                "as_of": "2026-11-24T00:00:00Z",
+                "target_revisions": {},
+                "drift_run_id": None,
+                "ledger_high_water_mark": None,
+                "gate_stages": {},
+                "comparison_backend": {"name": "numpy"},
+            },
+            "evidence_runs": [],
+            "implementation_weights": {
+                "attested_source_checkpoint": "ckpt.pt",
+                "attested_source_checkpoint_sha256": self._VALID_SHA,
+                "source_checkpoint_status": "pending_conversion",
+            },
+            "cells": [],
+            "components": [],
+            "supplementary": [],
+            "checks_admissibility": [],
+            "cell_counts": {
+                "required": 1,
+                "passing": 0,
+                "by_kind": {},
+                "not_covered": 0,
+                "waived": 0,
+                "not_run": 1,
+                "declared_deviations": 0,
+                "registry_knobs_non_excluded": 0,
+                "registry_knobs_covered": 0,
+                "unplanned_knobs": 0,
+                "dirty_runs": 0,
+            },
+            "clauses": [],
+            "gates": [],
+            "amendments": [],
+            "prior_records_on_pair": 0,
+            "bundle_sha256": None,
+            "badge": None,
+        }
+        res_issues = validate_result_structure(res)
+        assert any(i.code == "RESULT_ENUM" and "source_checkpoint_status" in i.path for i in res_issues), res_issues
+
+    def test_amendment_phase_schema_and_jsonschema(self) -> None:
+        decl_schema = _load_json_schema("parity_declaration.v1.json")
+
+        # pre_results requires only reason; judgement_id and derived_from_observation optional
+        d_pre = _minimal_valid_decl()
+        d_pre["parity"]["supersedes"] = "demo-record-v1@c4e8a1b93f27"
+        d_pre["amendment"] = {"phase": "pre_results", "reason": "converted weights before any run"}
+        assert validate_declaration(d_pre) == []
+        jsonschema.validate(instance=d_pre, schema=decl_schema)
+
+        # post_results (or omitted phase) still requires reason, judgement_id, derived_from_observation
+        d_post = _minimal_valid_decl()
+        d_post["parity"]["supersedes"] = "demo-record-v1@c4e8a1b93f27"
+        d_post["amendment"] = {"phase": "post_results", "reason": "fix"}
+        post_issues = validate_declaration(d_post)
+        assert any("judgement_id" in i.path for i in post_issues)
+        assert any("derived_from_observation" in i.path for i in post_issues)
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(instance=d_post, schema=decl_schema)
+
+        # invalid phase rejected by both validators
+        d_bad_phase = _minimal_valid_decl()
+        d_bad_phase["parity"]["supersedes"] = "demo-record-v1@c4e8a1b93f27"
+        d_bad_phase["amendment"] = {"phase": "mid_results", "reason": "fix"}
+        assert any(i.code == "G01_ENUM" and i.path == "amendment.phase" for i in validate_declaration(d_bad_phase))
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(instance=d_bad_phase, schema=decl_schema)
+
+
+class TestHardenedPlaceholderDetection:
+    def test_detects_all_placeholder_classes_and_allows_prose_or_synthetic_repo(self) -> None:
+        from bathos.parity.schema import detect_placeholders
+
+        # 1. Low-entropy hex patterns across hash/commit/supersedes/basis_evidence/corpus_sha256
+        hex_cases = [
+            ("all_ones", "1" * 64),
+            ("all_f", "f" * 64),
+            ("leading_zeros", "00000000" + "a1b2c3d4" * 7),
+            ("trailing_zeros", "a1b2c3d4" * 7 + "00000000"),
+            ("motif_8", "deadbeef" * 8),
+            ("motif_4", "1234" * 16),
+            ("motif_2", "ab" * 32),
+            ("seq_asc", "01234567" + "9a8b7c6d" * 7),
+            ("seq_wrap", "fedcba9876543210" + "9a8b7c6d" * 6),
+        ]
+        for label, bad_hex in hex_cases:
+            d = _minimal_valid_decl()
+            d["registry"]["registry_id"] = bad_hex
+            issues = detect_placeholders(d)
+            assert any(i.code == "G01_PLACEHOLDER" and i.path == "registry.registry_id" for i in issues), (label, issues)
+
+        # supersedes 12-hex suffix & tolerance[*].basis_evidence.dump_sha256 & cell_plan[*].corpus_sha256
+        d_extra_hex = _minimal_valid_decl()
+        d_extra_hex["parity"]["supersedes"] = "demo-record-v1@0123456789ab"
+        d_extra_hex["amendment"] = {"phase": "pre_results", "reason": "test"}
+        d_extra_hex["cell_plan"][0]["corpus_sha256"] = "deadbeef" * 8
+        d_extra_hex["tolerance"][0]["basis"] = "decomposition_floor"
+        d_extra_hex["tolerance"][0]["floor_multiple"] = 4.0
+        d_extra_hex["tolerance"][0]["basis_evidence"] = {
+            "run_id": "run_floor_9c12",
+            "data_tier": "toy",
+            "shapes": {"scores": [4]},
+            "dtypes": {"scores": "float32"},
+            "dump_sha256": "1234" * 16,
+        }
+        extra_paths = {i.path for i in detect_placeholders(d_extra_hex)}
+        assert {
+            "parity.supersedes",
+            "cell_plan[0].corpus_sha256",
+            "tolerance[0].basis_evidence.dump_sha256",
+        } <= extra_paths
+
+        # 2. Sentinel jdg_0{12,} across use, both fallback_use shapes, tolerance, waiver, amendment, reference
+        d_jdg = _minimal_valid_decl()
+        d_jdg["reference"][0]["use_restriction"] = "non-commercial"
+        d_jdg["reference"][0]["permitted_use_basis"] = "jdg_000000000000abcd"
+        d_jdg["use"][0]["judgement_id"] = "jdg_0000000000000001"
+        fb_use = copy.deepcopy(d_jdg["use"][0])
+        fb_use["id"] = "fb-1"
+        fb_use["parity_kind"] = "distributional"
+        fb_use["judgement_id"] = "jdg_0000000000000003"
+        fb_use["metric"]["impl"] = "pkg.metrics:todo_metric"
+        fb_use["negative_control"]["impl"] = "pkg.nc:fixme@deadbeef"
+        d_jdg["use"][0]["precision_amplification"] = {
+            "fallback_use": fb_use,
+            "max_useful_tolerance": {"float32": {"atol": 1e-4, "rtol": 1e-4}},
+        }
+        fb_incompat = copy.deepcopy(fb_use)
+        fb_incompat["judgement_id"] = "jdg_0000000000000004"
+        d_jdg["cell_plan"][0]["incompatibility"] = {
+            "class": "convention",
+            "evidence": "note",
+            "fallback_use": fb_incompat,
+        }
+        d_jdg["waiver"] = [
+            {
+                "cell_selector": "*",
+                "reason_code": "out_of_scope",
+                "reason_text": "pending review in prose is fine",
+                "judgement_id": "jdg_0000000000000005",
+            }
+        ]
+        d_jdg["amendment"] = {"reason": "fix", "judgement_id": "jdg_0000000000000006", "derived_from_observation": "o1"}
+        jdg_paths = {i.path for i in detect_placeholders(d_jdg)}
+        assert {
+            "reference[0].permitted_use_basis",
+            "use[0].judgement_id",
+            "use[0].precision_amplification.fallback_use.judgement_id",
+            "use[0].precision_amplification.fallback_use.metric.impl",
+            "use[0].precision_amplification.fallback_use.negative_control.impl",
+            "cell_plan[0].incompatibility.fallback_use.judgement_id",
+            "waiver[0].judgement_id",
+            "amendment.judgement_id",
+        } <= jdg_paths
+
+        # 3. Scoped run_id sentinels, <...> templates, example.org, and NO false positives on prose or repo names
+        d_clean = _minimal_valid_decl()
+        d_clean["implementation"]["repo"] = "https://github.com/org/synthetic-bench"
+        d_clean["implementation"]["weights"] = {
+            "source_checkpoint_status": "pending_conversion",
+            "attested_source_checkpoint": "checkpoints/synthetic_model_v1.pt",
+            "attested_source_checkpoint_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "hf_revision": "main",
+            "provenance_note": "pending conversion; placeholder example.com synthetic todo unknown",
+        }
+        d_clean["use"][0]["purpose"] = "Validate synthetic pending example.com unknown prose safely"
+        d_clean["use"][0]["quantity"] = "TBD prose description should not trigger"
+        assert detect_placeholders(d_clean) == []
+        assert validate_declaration(d_clean) == []
+
+        # Exact 'synthetic' on run_id fields IS refused; '<sha256>' and 'example.org' ARE refused
+        d_run_syn = _minimal_valid_decl()
+        d_run_syn["reference"][0]["identity"]["producer_run_id"] = "synthetic"
+        d_run_syn["reference"][0]["identity"]["upstream_commit"] = "<commit>"
+        d_run_syn["implementation"]["repo"] = "https://example.org/my-tool"
+        bad_paths = {i.path for i in detect_placeholders(d_run_syn)}
+        assert {
+            "reference[0].identity.producer_run_id",
+            "reference[0].identity.upstream_commit",
+            "implementation.repo",
+        } <= bad_paths
+
+    def test_declare_refuses_placeholders_even_via_cli(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _init_git_repo(repo)
+        store_dir = tmp_path / "store"
+        monkeypatch.setenv("BTH_PARITY_STORE", str(store_dir))
+
+        decl_path = repo / "scaffold.parity.bth.toml"
+        decl_path.write_text(render_declaration_scaffold("demo-scaffold-v1"), encoding="utf-8")
+
+        proc_decl = _run_bth_cli(
+            "parity", "declare", str(decl_path), "--parity-store", str(store_dir), "--json", cwd=repo
+        )
+        assert proc_decl.returncode == 1
+        err_json = json.loads(proc_decl.stdout)
+        assert err_json["ok"] is False
+        assert "G01_PLACEHOLDER" in err_json["error"]
+
+        # Non-json validate prints hint pointing to --draft
+        proc_val = _run_bth_cli("parity", "validate", str(decl_path), cwd=repo)
+        assert proc_val.returncode == 1
+        assert "--draft" in proc_val.stderr
+
 

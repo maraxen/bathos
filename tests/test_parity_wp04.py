@@ -57,7 +57,6 @@ from bathos.parity.register import read_registered_parity_record, register_parit
 from bathos.parity.schema import (
     ParityValidationError,
     compute_cell_id,
-    render_declaration_scaffold,
     validate_declaration,
 )
 from bathos.parity.store import lint_no_default_store_path
@@ -67,7 +66,7 @@ from tests._cyclopts_runner import CyclopticRunner
 from tests._parity_clock import freeze_ledger_clock
 from tests._parity_compared_calls import both_sides
 from tests._parity_env_seed import install_code_key_seed, without_declared_frameworks
-from tests._parity_judgements import install_declare_seed
+from tests._parity_judgements import install_declare_seed, render_test_declaration
 
 runner = CyclopticRunner()
 
@@ -150,16 +149,16 @@ def _setup_graded_fixture(
     cat = tmp_path / "catalog"
     init_catalog(cat)
 
-    raw_toml = render_declaration_scaffold(record_id, impl_name="demo-impl")
+    raw_toml = render_test_declaration(record_id, impl_name="demo-impl")
     if mode != "confirmatory":
         raw_toml = raw_toml.replace('mode = "confirmatory"', f'mode = "{mode}"')
     raw_toml = raw_toml.replace(
         'kind = "sealed_dump"\n'
-        'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", '
-        'producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
+        'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", '
+        'producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
         'kind = "upstream_live"\n'
-        'identity = { repo = "https://github.com/example/ref", '
-        'commit = "1111111111111111111111111111111111111111" }',
+        'identity = { repo = "https://github.com/bathos-tests/ref", '
+        'commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
     )
     raw_toml = without_declared_frameworks(raw_toml)
     # Use toy tier for concise fixture setup
@@ -366,7 +365,7 @@ class TestWP04Register:
             cat.mkdir(parents=True, exist_ok=True)
             monkeypatch.setenv("BTH_CATALOG_DIR", str(cat))
 
-            raw_toml = without_declared_frameworks(render_declaration_scaffold("demo-log-v1", impl_name="demo-impl"))
+            raw_toml = without_declared_frameworks(render_test_declaration("demo-log-v1", impl_name="demo-impl"))
             raw_toml = raw_toml.replace('data_tier = "production_shape"', 'data_tier = "toy"')
             raw_toml = raw_toml.replace('badge_min_tier = "production_shape"', 'badge_min_tier = "toy"')
             decl_path = repo / "demo-log-v1.parity.bth.toml"
@@ -410,7 +409,7 @@ class TestWP04Register:
 
         bad_decl = repo / "bad.parity.bth.toml"
         bad_decl.write_text(
-            render_declaration_scaffold("demo-bad-v1").replace('mode = "confirmatory"\n', ""),
+            render_test_declaration("demo-bad-v1").replace('mode = "confirmatory"\n', ""),
             encoding="utf-8",
         )
         with pytest.raises(ParityValidationError):
@@ -862,3 +861,244 @@ class TestWP04CliMcpAndHygiene:
         assert EXCEPTION_TO_CODE["ParityAnchorShaMismatchError"] is BathosErrorCode.PARITY_ANCHOR_SHA_MISMATCH
         parity_dir = Path(__file__).resolve().parent.parent / "src" / "bathos" / "parity"
         assert lint_no_default_store_path(parity_dir) == []
+
+
+class TestWP04PreResultsAmend:
+    _SRC_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    _CONV_SHA = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180"
+
+    def _setup_pending_conversion_decl(self, tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _init_git_repo(repo)
+        (repo / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
+        store = tmp_path / "parity_store"
+        store.mkdir()
+        cat = tmp_path / "catalog"
+        init_catalog(cat)
+
+        raw = without_declared_frameworks(render_test_declaration("demo-pre-v1", impl_name="demo-impl"))
+        raw = raw.replace(
+            'kind = "sealed_dump"\n'
+            'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", '
+            'producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
+            'kind = "upstream_live"\n'
+            'identity = { repo = "https://github.com/bathos-tests/ref", '
+            'commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
+        )
+        raw = raw + (
+            "\n[implementation.weights]\n"
+            'source_checkpoint_status = "pending_conversion"\n'
+            'attested_source_checkpoint = "checkpoints/source.pt"\n'
+            f'attested_source_checkpoint_sha256 = "{self._SRC_SHA}"\n'
+        )
+        decl_path = repo / "demo-pre-v1.parity.bth.toml"
+        decl_path.write_text(raw, encoding="utf-8")
+        declare_parity_record(decl_path, parity_store=store)
+        return repo, store, cat, decl_path
+
+    def test_pre_results_pending_conversion_to_rederived_amend_yields_prospective(self, tmp_path: Path) -> None:
+        repo, store, cat, decl_path = self._setup_pending_conversion_decl(tmp_path)
+
+        # Convert weights and update declaration to rederived before any runs
+        weights_file = repo / "data" / "weights" / "converted.eqx.zst"
+        weights_file.parent.mkdir(parents=True)
+        wbytes = b"converted-equinox-weights"
+        weights_file.write_bytes(wbytes)
+        wsha = hashlib.sha256(wbytes).hexdigest()
+
+        updated_text = decl_path.read_text(encoding="utf-8").replace(
+            'source_checkpoint_status = "pending_conversion"\n'
+            'attested_source_checkpoint = "checkpoints/source.pt"\n'
+            f'attested_source_checkpoint_sha256 = "{self._SRC_SHA}"\n',
+            'source_checkpoint_status = "rederived"\n'
+            'artifact_path = "data/weights/converted.eqx.zst"\n'
+            f'artifact_sha256 = "{wsha}"\n'
+            'attested_source_checkpoint = "checkpoints/source.pt"\n'
+            f'attested_source_checkpoint_sha256 = "{self._SRC_SHA}"\n',
+        )
+        decl_path.write_text(updated_text, encoding="utf-8")
+
+        res = amend_parity_record(
+            decl_path,
+            reason="Completed Equinox weight conversion before first run",
+            parity_store=store,
+            catalog_dir=cat,
+        )
+        assert res.results_seen is False
+        assert res.phase == "pre_results"
+        assert res.judgement_id == ""
+        parsed = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+        assert parsed["amendment"]["phase"] == "pre_results"
+        assert validate_declaration(parsed) == []
+
+        # Write a run citing v2 after v2 was anchored -> grades as prospective!
+        decl_sha_v2 = hashlib.sha256(decl_path.read_bytes()).hexdigest()
+        cid = _cell_id_from_decl(parsed)
+        write_run(
+            Run(
+                project_slug="demo",
+                command="bth run ev.py",
+                argv=[],
+                git_hash="3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f",
+                git_branch="main",
+                git_dirty=False,
+                declaration_blob_sha256=decl_sha_v2,
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                env_completeness="complete",
+                id="r-after-v2",
+                exit_code=0,
+                status="completed",
+                outcome="pass",
+            ),
+            cat,
+        )
+        write_cell_evidence(
+            store=store,
+            record_id="demo-pre-v1",
+            cell_id=cid,
+            run_id="r-after-v2",
+            ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
+            reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
+            input_sha256={"ours": ["3b7d1f9e" * 8], "reference": ["4f8e2c1a" * 8]},
+            compared_calls=both_sides(),
+        )
+        graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+        assert graded.result["clauses"][0]["axes"]["registration"]["value"] == "prospective"
+        assert graded.result["clauses"][0]["axes"]["result"]["value"] == "PASSES"
+
+    def test_pre_results_amend_with_optional_judgement_without_observed(self, tmp_path: Path) -> None:
+        _repo, store, cat, decl_path = self._setup_pending_conversion_decl(tmp_path)
+
+        # Optional pre-results judgement (e.g. set_tolerance without observed) is verified & accepted
+        append_judgement(
+            store,
+            {
+                "id": "jdg_5555000000000001",
+                "step": "set_tolerance",
+                "subject": "record:demo-pre-v1",
+                "choice": "pre-results refinement",
+                "rationale": "Pre-results adjustment rationale",
+                "wrong_if": "later test disproves",
+                "actor": _ACTOR_A,
+                "created_at": "2026-11-30T11:00:00+00:00",
+            },
+            mirror=None,
+        )
+        res = amend_parity_record(
+            decl_path,
+            judgement_id="jdg_5555000000000001",
+            parity_store=store,
+            catalog_dir=cat,
+        )
+        assert res.results_seen is False
+        assert res.phase == "pre_results"
+        assert res.judgement_id == "jdg_5555000000000001"
+        assert res.reason == "Pre-results adjustment rationale"
+
+        # Superseded optional judgement is refused pre-results too
+        append_judgement(
+            store,
+            {
+                "id": "jdg_5555000000000002",
+                "step": "set_tolerance",
+                "subject": "record:demo-pre-v1",
+                "choice": "newer pre-results refinement",
+                "rationale": "Superseding rationale",
+                "wrong_if": "later test disproves",
+                "supersedes": "jdg_5555000000000001",
+                "actor": _ACTOR_A,
+                "created_at": "2026-11-30T11:05:00+00:00",
+            },
+            mirror=None,
+        )
+        with pytest.raises(ParityAmendError, match="superseded"):
+            amend_parity_record(
+                decl_path,
+                judgement_id="jdg_5555000000000001",
+                parity_store=store,
+                catalog_dir=cat,
+            )
+
+        # Missing optional judgement is refused pre-results too
+        with pytest.raises(ParityAmendError, match="not found"):
+            amend_parity_record(
+                decl_path,
+                judgement_id="jdg_5555000000009999",
+                parity_store=store,
+                catalog_dir=cat,
+            )
+
+    def test_pre_results_amend_with_full_amend_judgement_emits_post_results_phase(self, tmp_path: Path) -> None:
+        _repo, store, cat, decl_path = self._setup_pending_conversion_decl(tmp_path)
+        _append_amend_judgement(
+            store,
+            judgement_id="jdg_6666000000000001",
+            rationale="Full amend judgement supplied pre-results",
+            observed=["obs_pre_001"],
+        )
+        res = amend_parity_record(
+            decl_path,
+            judgement_id="jdg_6666000000000001",
+            parity_store=store,
+            catalog_dir=cat,
+        )
+        assert res.results_seen is False
+        assert res.phase == "post_results"
+
+    def test_nc_amend_refuses_pre_results_phase_after_results_seen_and_refuses_placeholders(
+        self, tmp_path: Path
+    ) -> None:
+        _repo, store, cat, decl_path, _res_path, _gid = _setup_graded_fixture(tmp_path)
+        _append_amend_judgement(
+            store,
+            judgement_id="jdg_7777000000000001",
+            rationale="Post-results judgement",
+            observed=["obs_post_001"],
+        )
+        # Even with a valid judgement, phase="pre_results" after results_seen=True is refused
+        with pytest.raises(ParityAmendError, match="pre_results"):
+            amend_parity_record(
+                decl_path,
+                judgement_id="jdg_7777000000000001",
+                phase="pre_results",
+                parity_store=store,
+                catalog_dir=cat,
+            )
+
+        # CLI --phase pre_results also refused
+        cli_bad = runner.invoke(
+            app,
+            [
+                "parity",
+                "amend",
+                str(decl_path),
+                "--judgement-id",
+                "jdg_7777000000000001",
+                "--phase",
+                "pre_results",
+                "--parity-store",
+                str(store),
+                "--catalog-dir",
+                str(cat),
+                "--json",
+            ],
+        )
+        assert cli_bad.exit_code == 1
+        assert json.loads(cli_bad.output)["error_code"] == BathosErrorCode.PARITY_AMEND_ERROR.value
+
+        # Placeholders in declaration refused by amend (strict allow_draft=False)
+        decl_path.write_text(
+            decl_path.read_text(encoding="utf-8").replace(
+                "https://github.com/bathos-tests/", "https://github.com/example/"
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ParityValidationError, match="G01_PLACEHOLDER"):
+            amend_parity_record(
+                decl_path,
+                judgement_id="jdg_7777000000000001",
+                parity_store=store,
+                catalog_dir=cat,
+            )

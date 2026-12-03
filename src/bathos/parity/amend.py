@@ -46,8 +46,9 @@ from bathos.parity.judgement import (
     JudgementRecord,
     judgement_root,
     load_judgement,
+    parse_actor,
+    same_actor,
     superseded_by,
-    validate_recorded_judgement,
     verify_judgement_chain,
 )
 from bathos.parity.ledger import (
@@ -61,7 +62,7 @@ from bathos.parity.ledger import (
     read_entries,
     refresh_index,
 )
-from bathos.parity.schema import ParityValidationError, validate_declaration
+from bathos.parity.schema import AMENDMENT_PHASES, ParityValidationError, validate_declaration
 from bathos.parity.store import (
     ParityStore,
     atomic_write_bytes,
@@ -88,6 +89,7 @@ class AmendResult:
     judgement_id: str
     reason: str
     derived_from_observation: str
+    phase: str = "post_results"
 
 
 def _resolve_catalog_dir(catalog_dir: Path | str | None) -> Path:
@@ -197,19 +199,6 @@ def _load_amend_judgement(
             f"{verdict.first_broken}: {verdict.reason}"
         )
 
-    if not_actor is not None:
-        try:
-            return validate_recorded_judgement(
-                j_store_root,
-                judgement_id,
-                AMEND_STEP,
-                not_actor=not_actor,
-            )
-        except JudgementNotFoundError:
-            return None
-        except (JudgementError, ParityLedgerError, OSError, ValueError) as exc:
-            raise ParityAmendError(str(exc)) from exc
-
     try:
         rec = load_judgement(j_store_root, judgement_id)
     except JudgementNotFoundError:
@@ -225,6 +214,20 @@ def _load_amend_judgement(
         raise ParityAmendError(
             f"Amend judgement {judgement_id!r} is superseded by {newer}"
         )
+
+    if not rec.rationale.strip():
+        raise ParityAmendError(f"Amend judgement {rec.id!r} has an empty rationale/reason")
+
+    if not_actor is not None:
+        try:
+            actor_dict = not_actor.to_dict() if isinstance(not_actor, JudgementActor) else not_actor
+            other = parse_actor(actor_dict)
+        except (JudgementError, ValueError, TypeError) as exc:
+            raise ParityAmendError(str(exc)) from exc
+        if same_actor(rec.actor, other):
+            raise ParityAmendError(
+                f"Judgement {rec.id!r} is by the same actor as the one it must differ from"
+            )
 
     return rec
 
@@ -272,6 +275,7 @@ def amend_parity_record(
     judgement_id: str | None = None,
     reason: str | None = None,
     derived_from_observation: str | None = None,
+    phase: str | None = None,
     parity_store: Path | str | None = None,
     catalog_dir: Path | str | None = None,
     repo_root: Path | str | None = None,
@@ -289,12 +293,23 @@ def amend_parity_record(
         raise ParityAmendError(str(exc)) from exc
 
     if _has_declared_results_seen(data):
-        issues = validate_declaration(data)
+        issues = validate_declaration(data, allow_draft=False)
         raise ParityValidationError(issues)
 
     parity_sec = data.get("parity")
     if not isinstance(parity_sec, Mapping):
-        raise ParityValidationError(validate_declaration(data))
+        raise ParityValidationError(validate_declaration(data, allow_draft=False))
+
+    if phase is not None:
+        if not isinstance(phase, str) or not phase.strip():
+            raise ParityAmendError("Amendment phase must not be empty or whitespace")
+        requested_phase: str | None = phase.strip()
+        if requested_phase not in AMENDMENT_PHASES:
+            raise ParityAmendError(
+                f"Invalid amendment phase {requested_phase!r}; expected one of {sorted(AMENDMENT_PHASES)}"
+            )
+    else:
+        requested_phase = None
 
     record_id = validate_safe_store_segment(str(parity_sec.get("record_id", "")), "record_id")
     mode = str(parity_sec.get("mode", "")).strip()
@@ -309,6 +324,11 @@ def amend_parity_record(
         record_id=record_id,
         result_path=res_path,
     )
+
+    if mode == "confirmatory" and results_seen and requested_phase == "pre_results":
+        raise ParityAmendError(
+            "Cannot create a 'pre_results' amendment after results exist in confirmatory mode"
+        )
 
     raw_am = data.get("amendment")
     existing_am: Mapping[str, Any] = raw_am if isinstance(raw_am, Mapping) else {}
@@ -331,6 +351,7 @@ def amend_parity_record(
         else str(existing_am.get("derived_from_observation", "")).strip()
     )
 
+    has_post_results_judgement = False
     if eff_judgement_id:
         judgement_rec = _load_amend_judgement(
             j_store_root,
@@ -338,28 +359,48 @@ def amend_parity_record(
             not_actor=not_actor,
         )
         if judgement_rec is not None:
-            j_reason, j_obs = _extract_amend_judgement_fields(judgement_rec)
-            if not eff_reason:
-                eff_reason = j_reason
-            if not eff_obs and j_obs:
-                eff_obs = j_obs
-        elif (mode == "confirmatory" and results_seen) or not_actor is not None:
+            if not results_seen and requested_phase != "post_results":
+                try:
+                    j_reason, j_obs = _extract_amend_judgement_fields(judgement_rec)
+                except ParityAmendError:
+                    if not eff_reason:
+                        eff_reason = judgement_rec.rationale.strip()
+                else:
+                    has_post_results_judgement = True
+                    if not eff_reason:
+                        eff_reason = j_reason
+                    if not eff_obs and j_obs:
+                        eff_obs = j_obs
+            else:
+                j_reason, j_obs = _extract_amend_judgement_fields(judgement_rec)
+                has_post_results_judgement = True
+                if not eff_reason:
+                    eff_reason = j_reason
+                if not eff_obs and j_obs:
+                    eff_obs = j_obs
+        elif (mode == "confirmatory" and results_seen) or not results_seen or not_actor is not None:
             raise ParityAmendError(
-                f"Amendment after results in confirmatory mode requires a valid 'amend' judgement "
-                f"(judgement_id {eff_judgement_id!r} not found)"
+                f"Amendment requires a valid recorded judgement (judgement_id {eff_judgement_id!r} not found)"
             )
     elif mode == "confirmatory" and results_seen:
         raise ParityAmendError(
             "Amendment after results in confirmatory mode requires an 'amend' judgement (--judgement-id)"
         )
 
+    if results_seen:
+        eff_phase = requested_phase or "post_results"
+    elif requested_phase is not None:
+        eff_phase = requested_phase
+    else:
+        eff_phase = "post_results" if has_post_results_judgement else "pre_results"
+
+    if mode == "confirmatory" and eff_phase == "post_results" and not eff_judgement_id:
+        raise ParityAmendError(
+            "Confirmatory declaration [amendment] with phase='post_results' requires a non-empty judgement_id"
+        )
+
     if not eff_reason:
         raise ParityAmendError("Amendment requires a non-empty reason")
-
-    if mode == "confirmatory" and not eff_judgement_id:
-        raise ParityAmendError(
-            "Confirmatory declaration [amendment] requires a non-empty judgement_id"
-        )
 
     entries = read_entries(store.root)
     latest_for_rec = latest_per_record(entries).get(record_id)
@@ -390,6 +431,7 @@ def amend_parity_record(
     parity_tbl["supersedes"] = supersedes_ref
 
     am_table = tomlkit.table()
+    am_table["phase"] = eff_phase
     am_table["reason"] = eff_reason
     if eff_judgement_id:
         am_table["judgement_id"] = eff_judgement_id
@@ -399,7 +441,7 @@ def amend_parity_record(
 
     updated_text = tomlkit.dumps(doc)
     updated_data = tomllib.loads(updated_text)
-    issues = validate_declaration(updated_data)
+    issues = validate_declaration(updated_data, allow_draft=False)
     if issues:
         raise ParityValidationError(issues)
 
@@ -429,6 +471,7 @@ def amend_parity_record(
         "source_path": str(target_path),
         "supersedes": supersedes_ref,
         "amendment": {
+            "phase": eff_phase,
             "reason": eff_reason,
             **({"judgement_id": eff_judgement_id} if eff_judgement_id else {}),
             **({"derived_from_observation": eff_obs} if eff_obs else {}),
@@ -474,4 +517,5 @@ def amend_parity_record(
         judgement_id=eff_judgement_id,
         reason=eff_reason,
         derived_from_observation=eff_obs,
+        phase=eff_phase,
     )

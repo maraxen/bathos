@@ -344,8 +344,11 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
     raw = render_declaration_scaffold("wp17-stage-v1").replace(
         'kind = "sealed_dump"\n'
         'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
-        'kind = "upstream_live"\nidentity = { repo = "https://example.com/u", commit = "' + "a" * 40 + '" }',
+        'kind = "upstream_live"\nidentity = { repo = "https://bathos-tests.invalid/u", commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
     )
+    from tests._parity_judgements import materialize_test_declaration, seed_scaffold_judgements
+
+    raw = materialize_test_declaration(raw)
     decl_path.write_text(raw, encoding="utf-8")
     decl = tomllib.loads(raw)
     c = decl["cell_plan"][0]
@@ -353,8 +356,6 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
     declare_parity_record(decl_path, parity_store=store)
     # G16: the scaffold's judgement ids need records. Imported here, not at module top: cisternal loads
     # this file by path as the enforcer, where the `tests` package is not importable.
-    from tests._parity_judgements import seed_scaffold_judgements
-
     seed_scaffold_judgements(store)
     write_run(
         Run(
