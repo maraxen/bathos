@@ -7,6 +7,7 @@ import importlib.util
 import subprocess
 import sys
 import types
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +18,7 @@ from bathos.parity.compared_call import (
     compared_call,
     digest_value,
     runtime_snapshot,
+    torch_default_dtype_guard,
 )
 from bathos.parity.npy_stdlib import canonical_array_digest
 
@@ -108,22 +110,54 @@ def test_secret_in_defining_path_is_not_stored(tmp_path: Path) -> None:
     assert rec["entry"]["file_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def test_stub_framework_flag_set_after_import_is_recorded_at_call_time(monkeypatch: pytest.MonkeyPatch) -> None:
+def _make_torch_stub(
+    *,
+    deterministic: bool = True,
+    warn_only: bool = False,
+    allow_tf32_matmul: bool = False,
+    allow_tf32_cudnn: bool = False,
+    default_dtype: str = "torch.float32",
+    cuda_initialized: bool = False,
+    device_name: str = "NVIDIA H200",
+) -> types.ModuleType:
     stub = types.ModuleType("torch")
-    stub.deterministic = False  # set after import, the way a script would
+    stub.deterministic = deterministic
+    stub.default_dtype = default_dtype
     stub.are_deterministic_algorithms_enabled = lambda: stub.deterministic
+    stub.is_deterministic_algorithms_warn_only_enabled = lambda: warn_only
+    stub.get_default_dtype = lambda: stub.default_dtype
+    stub.set_default_dtype = lambda dt: setattr(stub, "default_dtype", dt)
     stub.backends = types.SimpleNamespace(
-        cuda=types.SimpleNamespace(matmul=types.SimpleNamespace(allow_tf32=False)),
-        cudnn=types.SimpleNamespace(allow_tf32=False),
+        cuda=types.SimpleNamespace(matmul=types.SimpleNamespace(allow_tf32=allow_tf32_matmul)),
+        cudnn=types.SimpleNamespace(allow_tf32=allow_tf32_cudnn),
     )
+    stub.cuda = types.SimpleNamespace(
+        is_initialized=lambda: cuda_initialized,
+        current_device=lambda: 0,
+        get_device_name=lambda _idx: device_name,
+    )
+    return stub
+
+
+def test_stub_framework_flag_set_after_import_is_recorded_at_call_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bathos.parity.compared_call import _RUNTIME_FIELDS
+
+    stub = _make_torch_stub(deterministic=False)  # set after import, the way a script would
     monkeypatch.setitem(sys.modules, "torch", stub)
     stub.deterministic = True
     with compared_call(side="ours", frameworks=["torch"]) as cc:
         cc.call(_double, 1)
     (rec,) = cc.records
-    fields = rec["runtime"]["torch"]["fields"]
+    torch_block = rec["runtime"]["torch"]
+    fields = torch_block["fields"]
+    assert torch_block["status"] == "captured"
+    assert torch_block["attribute_names"] == "verified_against_real_torch"
+    assert set(fields) == set(_RUNTIME_FIELDS["torch"])
     assert fields["deterministic_algorithms"] == {"status": "captured", "value": True}
-    assert rec["runtime"]["torch"]["status"] == "captured"
+    assert fields["deterministic_algorithms_warn_only"] == {"status": "captured", "value": False}
+    assert fields["default_dtype"] == {"status": "captured", "value": "torch.float32"}
+    assert fields["cuda_initialized"] == {"status": "captured", "value": False}
+    assert fields["device_kind"] == {"status": "not_applicable", "reason": "cuda_not_initialised"}
     assert rec["runtime_complete"] is True
 
 
@@ -270,3 +304,142 @@ def test_entry_path_under_home_collapses_to_tilde(monkeypatch: pytest.MonkeyPatc
     path = cc.records[0]["entry"]["file"]
     assert path.startswith("~/"), path
     assert str(home) not in path
+
+
+def test_torch_warn_only_unavailable_on_pre_2_0_is_not_applicable_and_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stub = _make_torch_stub()
+    del stub.is_deterministic_algorithms_warn_only_enabled
+    monkeypatch.setitem(sys.modules, "torch", stub)
+    with compared_call(side="ours", frameworks=["torch"]) as cc:
+        cc.call(_double, 1)
+    (rec,) = cc.records
+    fields = rec["runtime"]["torch"]["fields"]
+    assert fields["deterministic_algorithms_warn_only"] == {
+        "status": "not_applicable",
+        "reason": "attr_unavailable",
+    }
+    assert rec["runtime_complete"] is True
+
+
+def test_torch_fp32_precision_precedence_and_scoped_warning_suppression(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. PyTorch 2.9+ fp32_precision takes precedence over allow_tf32
+    stub = _make_torch_stub(allow_tf32_matmul=True, allow_tf32_cudnn=True)
+    stub.backends.cuda.matmul.fp32_precision = "ieee"
+    stub.backends.cudnn.conv = types.SimpleNamespace(fp32_precision="highest")
+    monkeypatch.setitem(sys.modules, "torch", stub)
+    fields = runtime_snapshot(["torch"])["torch"]["fields"]
+    assert fields["tf32_matmul"] == {"status": "captured", "value": False}
+    assert fields["tf32_cudnn"] == {"status": "captured", "value": False}
+
+    stub.backends.cuda.matmul.fp32_precision = "tf32"
+    stub.backends.cudnn.fp32_precision = "tf32"
+    fields_tf32 = runtime_snapshot(["torch"])["torch"]["fields"]
+    assert fields_tf32["tf32_matmul"] == {"status": "captured", "value": True}
+    assert fields_tf32["tf32_cudnn"] == {"status": "captured", "value": True}
+
+    # 2. Fallback to allow_tf32 suppresses deprecation warning locally without mutating process filters
+    class DeprecatedBackends:
+        @property
+        def allow_tf32(self) -> bool:
+            warnings.warn("allow_tf32 is deprecated", UserWarning, stacklevel=2)
+            return False
+
+    stub2 = _make_torch_stub()
+    stub2.backends = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(matmul=DeprecatedBackends()),
+        cudnn=DeprecatedBackends(),
+    )
+    monkeypatch.setitem(sys.modules, "torch", stub2)
+    filters_before = list(warnings.filters)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        snap = runtime_snapshot(["torch"])["torch"]["fields"]
+    assert snap["tf32_matmul"] == {"status": "captured", "value": False}
+    assert snap["tf32_cudnn"] == {"status": "captured", "value": False}
+    assert caught == []
+    assert list(warnings.filters) == filters_before
+
+
+def test_torch_cuda_initialized_controls_device_kind_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    # False -> never queries current_device() or get_device_name()
+    stub_cpu = _make_torch_stub(cuda_initialized=False)
+    stub_cpu.cuda.current_device = lambda: (_ for _ in ()).throw(AssertionError("must not query cuda"))
+    stub_cpu.cuda.get_device_name = lambda _i: (_ for _ in ()).throw(AssertionError("must not query cuda"))
+    monkeypatch.setitem(sys.modules, "torch", stub_cpu)
+    fields_cpu = runtime_snapshot(["torch"])["torch"]["fields"]
+    assert fields_cpu["cuda_initialized"] == {"status": "captured", "value": False}
+    assert fields_cpu["device_kind"] == {"status": "not_applicable", "reason": "cuda_not_initialised"}
+
+    # True -> captures device name
+    stub_gpu = _make_torch_stub(cuda_initialized=True, device_name="NVIDIA H200")
+    monkeypatch.setitem(sys.modules, "torch", stub_gpu)
+    fields_gpu = runtime_snapshot(["torch"])["torch"]["fields"]
+    assert fields_gpu["cuda_initialized"] == {"status": "captured", "value": True}
+    assert fields_gpu["device_kind"] == {"status": "captured", "value": "NVIDIA H200"}
+
+
+def test_torch_default_dtype_guard_outer_wrapper_invariant(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub = _make_torch_stub(default_dtype="torch.float32")
+    monkeypatch.setitem(sys.modules, "torch", stub)
+
+    # Wrapping OUTSIDE compared_call captures torch.float64 and restores torch.float32 on exit
+    with torch_default_dtype_guard(stub, "torch.float64"), compared_call(side="ours", frameworks=["torch"]) as cc:
+        cc.call(_double, 1)
+    assert stub.get_default_dtype() == "torch.float32"
+    assert cc.records[0]["runtime"]["torch"]["fields"]["default_dtype"] == {
+        "status": "captured",
+        "value": "torch.float64",
+    }
+
+    # Wrapping INSIDE the called entry exits before runtime_snapshot runs -> captures torch.float32
+    def inner_guarded(x: int) -> int:
+        with torch_default_dtype_guard(stub, "torch.float64"):
+            return x * 2
+
+    with compared_call(side="ours", frameworks=["torch"]) as cc_inner:
+        cc_inner.call(inner_guarded, 1)
+    assert cc_inner.records[0]["runtime"]["torch"]["fields"]["default_dtype"] == {
+        "status": "captured",
+        "value": "torch.float32",
+    }
+
+
+def test_jax_default_device_capture_without_backend_init(monkeypatch: pytest.MonkeyPatch) -> None:
+    jax = types.ModuleType("jax")
+    jax.config = types.SimpleNamespace(
+        jax_enable_x64=False,
+        jax_default_matmul_precision="highest",
+        jax_default_device=types.SimpleNamespace(platform="cpu"),
+    )
+    xla_bridge = types.ModuleType("jax._src.xla_bridge")
+    xla_bridge._backends = {}
+    monkeypatch.setitem(sys.modules, "jax", jax)
+    monkeypatch.setitem(sys.modules, "jax._src.xla_bridge", xla_bridge)
+    fields = runtime_snapshot(["jax"])["jax"]["fields"]
+    assert fields["default_device"] == {"status": "captured", "value": "cpu"}
+    assert fields["platform"] == {"status": "absent", "reason": "backend_not_initialised"}
+
+
+def test_real_torch_runtime_snapshot_when_installed() -> None:
+    from bathos.parity.compared_call import _RUNTIME_FIELDS
+
+    torch = pytest.importorskip("torch")
+    with torch_default_dtype_guard(torch, torch.float64), compared_call(side="ours", frameworks=["torch"]) as cc:
+        cc.call(_double, 1)
+    (rec,) = cc.records
+    torch_block = rec["runtime"]["torch"]
+    assert torch_block["status"] == "captured"
+    assert torch_block["attribute_names"] == "verified_against_real_torch"
+    fields = torch_block["fields"]
+    assert set(fields) == set(_RUNTIME_FIELDS["torch"])
+    assert fields["default_dtype"] == {"status": "captured", "value": "torch.float64"}
+    assert fields["deterministic_algorithms"]["status"] == "captured"
+    assert fields["deterministic_algorithms_warn_only"]["status"] == "captured"
+    assert fields["tf32_matmul"]["status"] == "captured"
+    assert fields["tf32_cudnn"]["status"] == "captured"
+    assert fields["cuda_initialized"]["status"] == "captured"
+    assert rec["runtime_complete"] is True

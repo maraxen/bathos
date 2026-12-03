@@ -1148,3 +1148,553 @@ def test_declaration_is_parsed_confirmatory(ws) -> None:
     """Guard: the G06/G07 checks apply to confirmatory records, which is what the workspace declares."""
     _store, _cat, decl_path, _decl = ws
     assert tomllib.loads(decl_path.read_text(encoding="utf-8"))["parity"]["mode"] == "confirmatory"
+
+
+# --- #6925 (torch_default_dtype) & #6926 (GPU determinism / TF32 / XLA_FLAGS) -------------------
+
+
+def _jax_rt_full(
+    *,
+    x64: bool = False,
+    dmp: str | None = "highest",
+    xla_flags: str | None = "--xla_gpu_deterministic_ops=true",
+    platform: str = "gpu",
+    device_kind: str = "NVIDIA H200",
+    default_device: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "jax": {
+            "status": "captured",
+            "fields": {
+                "x64_enabled": {"status": "captured", "value": x64},
+                "default_matmul_precision": {"status": "captured", "value": dmp},
+                "xla_flags": {"status": "captured", "value": xla_flags},
+                "platform": {"status": "captured", "value": platform},
+                "device_kind": {"status": "captured", "value": device_kind},
+                "default_device": (
+                    {"status": "not_applicable", "reason": "unset"}
+                    if default_device is None
+                    else {"status": "captured", "value": default_device}
+                ),
+            },
+        }
+    }
+
+
+def _torch_rt_full(
+    *,
+    det: bool = True,
+    warn_only: Any = False,
+    tf32_matmul: bool = False,
+    tf32_cudnn: bool = False,
+    default_dtype: str = "torch.float32",
+    cuda_initialized: bool = False,
+    device_kind: str | None = None,
+) -> dict[str, Any]:
+    warn_field = (
+        warn_only
+        if isinstance(warn_only, dict)
+        else {"status": "captured", "value": warn_only}
+    )
+    dev_field = (
+        {"status": "not_applicable", "reason": "cuda_not_initialised"}
+        if not cuda_initialized and device_kind is None
+        else {"status": "captured", "value": device_kind or "NVIDIA H200"}
+    )
+    return {
+        "torch": {
+            "status": "captured",
+            "attribute_names": "verified_against_real_torch",
+            "fields": {
+                "deterministic_algorithms": {"status": "captured", "value": det},
+                "deterministic_algorithms_warn_only": warn_field,
+                "tf32_matmul": {"status": "captured", "value": tf32_matmul},
+                "tf32_cudnn": {"status": "captured", "value": tf32_cudnn},
+                "default_dtype": {"status": "captured", "value": default_dtype},
+                "cuda_initialized": {"status": "captured", "value": cuda_initialized},
+                "device_kind": dev_field,
+            },
+        }
+    }
+
+
+def _store_env_blob(store: Path, payload: dict[str, Any]) -> str:
+    from bathos.parity.store import ParityStore
+
+    return ParityStore(store).put_bytes(json.dumps(payload, sort_keys=True).encode("utf-8"))
+
+
+def test_schema_and_partially_applied_include_6925_and_6926() -> None:
+    from bathos.parity.grader_env import PARTIALLY_APPLIED
+    from bathos.parity.schema import STANDARD_POOL_CRITICAL_1_0_0
+
+    assert "torch_default_dtype" in STANDARD_POOL_CRITICAL_1_0_0
+    assert {"torch_default_dtype", "gpu_determinism", "gpu_tf32"} <= set(PARTIALLY_APPLIED["G07"])
+
+
+def test_6925_live_torch_float64_default_dtype_guard_and_knob_separation() -> None:
+    from bathos.parity.grader_env import (
+        FLAG_TORCH_DEFAULT_DTYPE_ABSENT,
+        FLAG_TORCH_DEFAULT_DTYPE_MISMATCH,
+        cell_requires_float64,
+        cell_tolerance_spec_for_gpu,
+        check_cell,
+    )
+
+    decl_f64 = {
+        "environment": {"frameworks": {"ours": ["torch"], "reference": []}},
+        "tolerance": [{"id": "t64", "dtype": "float64", "applies_to": ["model"], "atol": 1e-12, "rtol": 1e-12}],
+    }
+    plan_f64 = {"component_id": "model", "knob_setting": {}, "tolerance_id": "t64"}
+    manifest_f64 = {
+        "run_id": "r",
+        "ours_arrays": {"scores": {"dtype": "<f8", "shape": [2]}},
+        "compared_calls": [
+            {"side": "ours", "runtime": _torch_rt_full(default_dtype="torch.float32"), "runtime_complete": True}
+        ],
+    }
+
+    assert cell_requires_float64(plan_f64, decl_f64, [manifest_f64]) is True
+    bad = check_cell(
+        usable_manifests=[manifest_f64],
+        runs_by_id={"r": _unit_run()},
+        store_root=Path("/nonexistent-store"),
+        declaration=decl_f64,
+        plan_cell=plan_f64,
+        declared_kind="within_tolerance",
+    )
+    assert FLAG_TORCH_DEFAULT_DTYPE_MISMATCH in bad.g07_flags
+    assert "env_partial" in bad.reasons
+
+    manifest_ok = copy.deepcopy(manifest_f64)
+    manifest_ok["compared_calls"][0]["runtime"] = _torch_rt_full(default_dtype="torch.float64")
+    ok = check_cell(
+        usable_manifests=[manifest_ok],
+        runs_by_id={"r": _unit_run()},
+        store_root=Path("/nonexistent-store"),
+        declaration=decl_f64,
+        plan_cell=plan_f64,
+        declared_kind="within_tolerance",
+    )
+    assert ok.g07_flags == []
+
+    manifest_absent = copy.deepcopy(manifest_f64)
+    del manifest_absent["compared_calls"][0]["runtime"]["torch"]["fields"]["default_dtype"]
+    absent = check_cell(
+        usable_manifests=[manifest_absent],
+        runs_by_id={"r": _unit_run()},
+        store_root=Path("/nonexistent-store"),
+        declaration=decl_f64,
+        plan_cell=plan_f64,
+        declared_kind="within_tolerance",
+    )
+    assert FLAG_TORCH_DEFAULT_DTYPE_ABSENT in absent.g07_flags
+
+    # knob_setting.dtype = "float64" triggers #6925 even on a float32 tolerance, without conflating #6926 tolerance dtype
+    decl_mixed = {
+        "environment": {"frameworks": {"ours": ["torch"], "reference": []}},
+        "tolerance": [{"id": "t32", "dtype": "float32", "applies_to": ["model"], "atol": 1e-4, "rtol": 1e-4}],
+    }
+    plan_mixed = {"component_id": "model", "knob_setting": {"dtype": "float64"}, "tolerance_id": "t32"}
+    manifest_f32_arr = {
+        "run_id": "r",
+        "ours_arrays": {"scores": {"dtype": "<f4", "shape": [2]}},
+        "compared_calls": [
+            {"side": "ours", "runtime": _torch_rt_full(default_dtype="torch.float32"), "runtime_complete": True}
+        ],
+    }
+    assert cell_requires_float64(plan_mixed, decl_mixed, [manifest_f32_arr]) is True
+    assert cell_tolerance_spec_for_gpu(plan_mixed, decl_mixed, [manifest_f32_arr]) == [("float32", 1e-4, 1e-4)]
+    mixed = check_cell(
+        usable_manifests=[manifest_f32_arr],
+        runs_by_id={"r": _unit_run()},
+        store_root=Path("/nonexistent-store"),
+        declaration=decl_mixed,
+        plan_cell=plan_mixed,
+        declared_kind="within_tolerance",
+    )
+    assert FLAG_TORCH_DEFAULT_DTYPE_MISMATCH in mixed.g07_flags
+
+    # bitwise cell with <f8 array requires torch.float64 even without tolerance/knob
+    bw_flags = check_cell(
+        usable_manifests=[manifest_f64],
+        runs_by_id={"r": _unit_run()},
+        store_root=Path("/nonexistent-store"),
+        declaration={"environment": {"frameworks": {"ours": ["torch"], "reference": []}}},
+        plan_cell={"component_id": "model", "knob_setting": {}},
+        declared_kind="bitwise",
+    )
+    assert FLAG_TORCH_DEFAULT_DTYPE_MISMATCH in bw_flags.g07_flags
+
+
+def test_6925_sealed_dump_v1_arm_matching_and_legacy_npz_skip(tmp_path: Path) -> None:
+    from bathos.parity.grader_env import (
+        FLAG_TORCH_DEFAULT_DTYPE_ABSENT,
+        FLAG_TORCH_DEFAULT_DTYPE_MISMATCH,
+        check_cell,
+    )
+    from bathos.parity.npy_stdlib import encode_npz
+    from bathos.parity.store import ParityStore
+
+    store = tmp_path / "store"
+    ps = ParityStore(store)
+    decl = {
+        "environment": {"frameworks": {"ours": [], "reference": ["torch"]}},
+        "tolerance": [{"id": "t64", "dtype": "float64", "applies_to": ["model"], "atol": 1e-12, "rtol": 1e-12}],
+    }
+    plan = {
+        "component_id": "model",
+        "knob_setting": {},
+        "tolerance_id": "t64",
+        "reference_members": {"scores": "case_03/f64_scores"},
+    }
+    manifest = {
+        "run_id": "r",
+        "ours_arrays": {"scores": {"dtype": "<f8", "shape": [2]}},
+        "compared_calls": [{"side": "ours", "runtime": _NA, "runtime_complete": True}],
+    }
+
+    # 1. Multi-arm sealed_dump.v1 with wrong default_dtype on fp64 arm -> mismatch
+    dump_bad = {
+        "schema_version": "sealed_dump.v1",
+        "arm_runtimes": {
+            "f32": _torch_rt_full(default_dtype="torch.float32"),
+            "fp64": _torch_rt_full(default_dtype="torch.float32"),
+        },
+    }
+    sha_bad = ps.put_bytes(json.dumps(dump_bad, sort_keys=True).encode("utf-8"))
+    f_bad = check_cell(
+        usable_manifests=[manifest],
+        runs_by_id={"r": _unit_run()},
+        store_root=store,
+        declaration=decl,
+        ref_kind="sealed_dump",
+        pairing="fixture",
+        plan_cell=plan,
+        declared_kind="within_tolerance",
+        dump_sha256=sha_bad,
+    )
+    assert FLAG_TORCH_DEFAULT_DTYPE_MISMATCH in f_bad.g07_flags
+
+    # 2. Correct torch.float64 -> pass
+    dump_ok = {
+        "schema_version": "sealed_dump.v1",
+        "arm_runtimes": {
+            "f32": _torch_rt_full(default_dtype="torch.float32"),
+            "f64": _torch_rt_full(default_dtype="torch.float64"),
+        },
+    }
+    sha_ok = ps.put_bytes(json.dumps(dump_ok, sort_keys=True).encode("utf-8"))
+    f_ok = check_cell(
+        usable_manifests=[manifest],
+        runs_by_id={"r": _unit_run()},
+        store_root=store,
+        declaration=decl,
+        ref_kind="sealed_dump",
+        pairing="fixture",
+        plan_cell=plan,
+        declared_kind="within_tolerance",
+        dump_sha256=sha_ok,
+    )
+    assert f_ok.g07_flags == []
+
+    # 3. Missing / not_applicable torch block -> fail closed with FLAG_TORCH_DEFAULT_DTYPE_ABSENT
+    dump_na = {"schema_version": "sealed_dump.v1", "arm_runtimes": {"float64": {"torch": {"status": "not_applicable"}}}}
+    sha_na = ps.put_bytes(json.dumps(dump_na, sort_keys=True).encode("utf-8"))
+    f_na = check_cell(
+        usable_manifests=[manifest],
+        runs_by_id={"r": _unit_run()},
+        store_root=store,
+        declaration=decl,
+        ref_kind="sealed_dump",
+        pairing="fixture",
+        plan_cell=plan,
+        declared_kind="within_tolerance",
+        dump_sha256=sha_na,
+    )
+    assert FLAG_TORCH_DEFAULT_DTYPE_ABSENT in f_na.g07_flags
+
+    # 4. Legacy PK\x03\x04 raw .npz dump -> skipped cleanly
+    sha_npz = ps.put_bytes(encode_npz({"case_03/f64_scores": np.array([1.0, 2.0], dtype=np.float64)}))
+    f_npz = check_cell(
+        usable_manifests=[manifest],
+        runs_by_id={"r": _unit_run()},
+        store_root=store,
+        declaration=decl,
+        ref_kind="sealed_dump",
+        pairing="fixture",
+        plan_cell=plan,
+        declared_kind="within_tolerance",
+        dump_sha256=sha_npz,
+    )
+    assert f_npz.g07_flags == []
+
+
+def test_6926_tight_ulp_and_tf32_boundaries_and_flag_parser() -> None:
+    from bathos.parity.grader_env import (
+        TIGHT_ULP_EPS_MULTIPLE,
+        requires_gpu_deterministic_ops,
+        requires_gpu_tf32_disabled,
+        xla_gpu_deterministic_ops_enabled,
+    )
+
+    assert TIGHT_ULP_EPS_MULTIPLE == 100.0
+    eps32 = 2.0**-23
+    # Boundary at 100 * eps32
+    assert requires_gpu_deterministic_ops("within_tolerance", "float32", 100.0 * eps32, 100.0 * eps32) is True
+    assert requires_gpu_deterministic_ops("within_tolerance", "float32", 1e-4, 1e-4) is False
+    # atol == 0 and rtol <= 1e-3 closes the AND loophole
+    assert requires_gpu_deterministic_ops("within_tolerance", "float32", 0.0, 1e-3) is True
+    assert requires_gpu_deterministic_ops("within_tolerance", "float32", 0.0, 2e-3) is False
+    # Integer / bool exactness
+    assert requires_gpu_deterministic_ops("within_tolerance", "int32", 0.0, 0.0) is True
+    assert requires_gpu_deterministic_ops("within_tolerance", "bool", 0.0, 0.0) is True
+    assert requires_gpu_deterministic_ops("within_tolerance", "int32", 1.0, 0.0) is False
+    assert requires_gpu_tf32_disabled("within_tolerance", "int32", 0.0, 0.0) is False
+    # Bitwise & TF32 floor (1e-2)
+    assert requires_gpu_deterministic_ops("bitwise", "float32", 0.0, 0.0) is True
+    assert requires_gpu_tf32_disabled("bitwise", "float32", 0.0, 0.0) is True
+    assert requires_gpu_tf32_disabled("within_tolerance", "float32", 1e-4, 1e-4) is True
+    assert requires_gpu_tf32_disabled("within_tolerance", "float32", 1e-2, 1e-2) is False
+    assert requires_gpu_tf32_disabled("within_tolerance", "float64", 1e-12, 1e-12) is False
+
+    # XLA_FLAGS last-flag-wins parser
+    assert xla_gpu_deterministic_ops_enabled(None) is False
+    assert xla_gpu_deterministic_ops_enabled("") is False
+    assert xla_gpu_deterministic_ops_enabled("--xla_gpu_deterministic_ops") is True
+    assert xla_gpu_deterministic_ops_enabled("--xla_gpu_deterministic_ops=true") is True
+    assert xla_gpu_deterministic_ops_enabled("--xla_gpu_deterministic_ops=1") is True
+    assert xla_gpu_deterministic_ops_enabled("--xla_gpu_deterministic_ops true") is True
+    assert xla_gpu_deterministic_ops_enabled("--xla_gpu_deterministic_ops=false") is False
+    assert xla_gpu_deterministic_ops_enabled("--xla_gpu_deterministic_ops=true --xla_gpu_deterministic_ops=false") is False
+    assert xla_gpu_deterministic_ops_enabled("--xla_gpu_deterministic_ops=true --noxla_gpu_deterministic_ops") is False
+    assert xla_gpu_deterministic_ops_enabled("--noxla_gpu_deterministic_ops --xla_gpu_deterministic_ops=1") is True
+
+
+def test_6926_ae30b_regression_and_default_device_cpu_and_tpu_non_gpu(ws) -> None:
+    store, cat, decl_path, _decl = ws
+    # Configure workspace for JAX on both sides with AE-30b 8-ULP float32 tolerance
+    raw = decl_path.read_text(encoding="utf-8")
+    raw = raw.replace('frameworks = { ours = ["none"], reference = ["none"] }', 'frameworks = { ours = ["jax"], reference = ["jax"] }')
+    raw = raw.replace("atol = 1e-4", f"atol = {8 * 2.0**-23}").replace("rtol = 1e-4", "rtol = 0.0")
+    decl_path.write_text(raw, encoding="utf-8")
+    decl = tomllib.loads(raw)
+    declare_parity_record(decl_path, parity_store=store)
+
+    # 1. AE-30b failure: GPU JAX with highest matmul precision, missing --xla_gpu_deterministic_ops=true
+    blob_no_xla = _store_env_blob(store, {"env_completeness": "complete", "env": {"values": {}}})
+    rt_ae30b = _jax_rt_full(dmp="highest", xla_flags=None, platform="gpu")
+    _add_run(store, cat, decl, decl_path, "run-ae30b", calls=_calls(runtime=rt_ae30b), env_blob_sha256=blob_no_xla)
+    _store_key(store, "run-ae30b", modules=_MODULES)
+    cell = _grade((store, cat, decl_path, decl))
+    assert cell["verdict"] == "inconclusive"
+    assert "env_partial" in cell["flags"]
+    assert "gpu_nondeterministic_ops" in cell["flags"]
+
+    # 2. Mixed CPU/GPU script (default_device="cpu" while platform="gpu") -> NOT GPU -> passes cleanly
+    from bathos.parity.grader_env import check_cell, is_jax_gpu
+
+    rt_cpu_dev = _jax_rt_full(dmp=None, xla_flags=None, platform="gpu", default_device="cpu")
+    assert is_jax_gpu(rt_cpu_dev) is False
+    cpu_findings = check_cell(
+        usable_manifests=[{"run_id": "r", "compared_calls": [{"side": "ours", "runtime": rt_cpu_dev, "runtime_complete": True}]}],
+        runs_by_id={"r": _unit_run()},
+        store_root=store,
+        declaration=decl,
+        plan_cell=decl["cell_plan"][0],
+        declared_kind="within_tolerance",
+    )
+    assert cpu_findings.g07_flags == []
+
+    # 3. TPU non-GPU negative case -> is_jax_gpu must be False
+    assert is_jax_gpu(_jax_rt_full(dmp=None, xla_flags=None, platform="gpu", default_device="tpu")) is False
+    assert is_jax_gpu(_jax_rt_full(dmp=None, xla_flags=None, platform="tpu", default_device=None)) is False
+
+
+def test_6926_post_launch_xla_flags_mutation_ours_and_separate_process_live_ref(tmp_path: Path) -> None:
+    from bathos.parity.grader_env import (
+        FLAG_GPU_NONDETERMINISTIC_OPS,
+        FLAG_XLA_FLAGS_MUTATED_POST_LAUNCH,
+        check_cell,
+    )
+
+    store = tmp_path / "store"
+    decl = {
+        "environment": {"frameworks": {"ours": ["jax"], "reference": ["jax"]}},
+        "tolerance": [{"id": "t32", "dtype": "float32", "applies_to": ["model"], "atol": 1e-6, "rtol": 0.0}],
+    }
+    plan = {"component_id": "model", "knob_setting": {}, "tolerance_id": "t32"}
+    rt_spoofed = _jax_rt_full(dmp="highest", xla_flags="--xla_gpu_deterministic_ops=true", platform="gpu")
+    blob_clean_det = _store_env_blob(
+        store, {"env_completeness": "complete", "env": {"values": {"XLA_FLAGS": "--xla_gpu_deterministic_ops=true"}}}
+    )
+    blob_missing_det = _store_env_blob(
+        store, {"env_completeness": "complete", "env": {"values": {}}}
+    )
+
+    # 1. ours mutated XLA_FLAGS post-launch
+    manifest_ours_spoof = {
+        "run_id": "r1",
+        "compared_calls": [
+            {"side": "ours", "pid": 10, "runtime": rt_spoofed, "runtime_complete": True},
+            {"side": "reference", "pid": 10, "runtime": rt_spoofed, "runtime_complete": True},
+        ],
+        "ref_env_blob_sha256": blob_missing_det,
+    }
+    f_ours = check_cell(
+        usable_manifests=[manifest_ours_spoof],
+        runs_by_id={"r1": _unit_run("r1", env_blob_sha256=blob_missing_det)},
+        store_root=store,
+        declaration=decl,
+        ref_kind="upstream_live",
+        pairing="live",
+        plan_cell=plan,
+        declared_kind="within_tolerance",
+    )
+    assert {FLAG_XLA_FLAGS_MUTATED_POST_LAUNCH, FLAG_GPU_NONDETERMINISTIC_OPS} <= set(f_ours.g07_flags)
+
+    # 2. separate_process live reference mutated XLA_FLAGS post-launch (ours was clean at launch)
+    manifest_sep_ref_spoof = {
+        "run_id": "r2",
+        "compared_calls": [
+            {"side": "ours", "pid": 10, "runtime": rt_spoofed, "runtime_complete": True},
+            {"side": "reference", "pid": 20, "runtime": rt_spoofed, "runtime_complete": True},
+        ],
+        "ref_env_blob_sha256": blob_missing_det,
+    }
+    f_ref = check_cell(
+        usable_manifests=[manifest_sep_ref_spoof],
+        runs_by_id={"r2": _unit_run("r2", env_blob_sha256=blob_clean_det)},
+        store_root=store,
+        declaration=decl,
+        ref_kind="upstream_live",
+        pairing="live",
+        plan_cell=plan,
+        declared_kind="within_tolerance",
+    )
+    assert {FLAG_XLA_FLAGS_MUTATED_POST_LAUNCH, FLAG_GPU_NONDETERMINISTIC_OPS} <= set(f_ref.g07_flags)
+
+    # 3. Both launch env blobs enabled deterministic ops (distinct blobs for separate_process) -> passes cleanly
+    blob_ref_clean_det = _store_env_blob(
+        store,
+        {
+            "env_completeness": "complete",
+            "host": {"hostname": "ref-host"},
+            "env": {"values": {"XLA_FLAGS": "--xla_gpu_deterministic_ops=true"}},
+        },
+    )
+    manifest_clean = {
+        "run_id": "r3",
+        "compared_calls": [
+            {"side": "ours", "pid": 10, "runtime": rt_spoofed, "runtime_complete": True},
+            {"side": "reference", "pid": 20, "runtime": rt_spoofed, "runtime_complete": True},
+        ],
+        "ref_env_blob_sha256": blob_ref_clean_det,
+    }
+    f_ok = check_cell(
+        usable_manifests=[manifest_clean],
+        runs_by_id={"r3": _unit_run("r3", env_blob_sha256=blob_clean_det)},
+        store_root=store,
+        declaration=decl,
+        ref_kind="upstream_live",
+        pairing="live",
+        plan_cell=plan,
+        declared_kind="within_tolerance",
+    )
+    assert f_ok.g07_flags == []
+
+
+def test_6926_torch_gpu_determinism_tf32_and_pre6926_unverified_fallback(tmp_path: Path) -> None:
+    from bathos.parity.grader_env import (
+        FLAG_GPU_NONDETERMINISTIC_OPS,
+        FLAG_GPU_RUNTIME_UNVERIFIED,
+        FLAG_GPU_TF32_ENABLED,
+        check_cell,
+    )
+
+    store = tmp_path / "store"
+    decl = {
+        "environment": {"frameworks": {"ours": ["torch"], "reference": []}},
+        "tolerance": [{"id": "t32", "dtype": "float32", "applies_to": ["model"], "atol": 1e-6, "rtol": 1e-6}],
+    }
+    plan = {"component_id": "model", "knob_setting": {}, "tolerance_id": "t32"}
+
+    def _run_check(rt: dict[str, Any], *, env_blob_sha: str | None = None) -> list[str]:
+        return check_cell(
+            usable_manifests=[{"run_id": "r", "compared_calls": [{"side": "ours", "runtime": rt, "runtime_complete": True}]}],
+            runs_by_id={"r": _unit_run("r", env_blob_sha256=env_blob_sha)},
+            store_root=store,
+            declaration=decl,
+            plan_cell=plan,
+            declared_kind="within_tolerance",
+        ).g07_flags
+
+    # Good GPU torch
+    assert _run_check(_torch_rt_full(det=True, warn_only=False, tf32_matmul=False, tf32_cudnn=False, cuda_initialized=True)) == []
+    # PyTorch < 2.0 warn_only=not_applicable/attr_unavailable passes determinism
+    assert _run_check(
+        _torch_rt_full(
+            det=True,
+            warn_only={"status": "not_applicable", "reason": "attr_unavailable"},
+            tf32_matmul=False,
+            tf32_cudnn=False,
+            cuda_initialized=True,
+        )
+    ) == []
+    # warn_only=True or absent fails closed
+    assert FLAG_GPU_NONDETERMINISTIC_OPS in _run_check(
+        _torch_rt_full(det=True, warn_only=True, tf32_matmul=False, tf32_cudnn=False, cuda_initialized=True)
+    )
+    rt_no_warn = _torch_rt_full(det=True, warn_only=False, tf32_matmul=False, tf32_cudnn=False, cuda_initialized=True)
+    del rt_no_warn["torch"]["fields"]["deterministic_algorithms_warn_only"]
+    assert FLAG_GPU_NONDETERMINISTIC_OPS in _run_check(rt_no_warn)
+    # TF32 enabled fails
+    assert FLAG_GPU_TF32_ENABLED in _run_check(
+        _torch_rt_full(det=True, warn_only=False, tf32_matmul=True, tf32_cudnn=False, cuda_initialized=True)
+    )
+    assert FLAG_GPU_TF32_ENABLED in _run_check(
+        _torch_rt_full(det=True, warn_only=False, tf32_matmul=False, tf32_cudnn=True, cuda_initialized=True)
+    )
+
+    # Pre-#6926 legacy torch record (no cuda_initialized / device_kind) with GPU hardware in env_blob -> unverified
+    legacy_rt = {
+        "torch": {
+            "status": "captured",
+            "fields": {
+                "deterministic_algorithms": {"status": "captured", "value": True},
+                "tf32_matmul": {"status": "captured", "value": False},
+                "tf32_cudnn": {"status": "captured", "value": False},
+            },
+        }
+    }
+    gpu_blob_sha = _store_env_blob(
+        store,
+        {
+            "env_completeness": "complete",
+            "accelerators": {"driver": {"status": "captured", "value": "550.54.15"}},
+        },
+    )
+    assert FLAG_GPU_RUNTIME_UNVERIFIED in _run_check(legacy_rt, env_blob_sha=gpu_blob_sha)
+
+
+def test_6926_failing_cell_keeps_fail_verdict_and_gains_diagnostic_flags(ws) -> None:
+    store, cat, decl_path, _decl = ws
+    raw = decl_path.read_text(encoding="utf-8")
+    raw = raw.replace('frameworks = { ours = ["none"], reference = ["none"] }', 'frameworks = { ours = ["jax"], reference = ["none"] }')
+    raw = raw.replace("atol = 1e-4", "atol = 1e-6").replace("rtol = 1e-4", "rtol = 0.0")
+    decl_path.write_text(raw, encoding="utf-8")
+    decl = tomllib.loads(raw)
+    declare_parity_record(decl_path, parity_store=store)
+
+    rt_jax_bad = _jax_rt_full(dmp=None, xla_flags=None, platform="gpu")
+    calls = _calls()
+    for rec in calls:
+        if rec["side"] == "ours":
+            rec["runtime"] = rt_jax_bad
+            rec["runtime_complete"] = True
+    _add_run(store, cat, decl, decl_path, "run-fail-gpu", calls=calls, ours=9.0)
+    _store_key(store, "run-fail-gpu", modules=_MODULES)
+    cell = _grade((store, cat, decl_path, decl))
+    assert cell["verdict"] == "fail"
+    assert "gpu_nondeterministic_ops" in cell["flags"]
+    assert "gpu_tf32_enabled" in cell["flags"]

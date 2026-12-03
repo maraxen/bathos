@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -83,8 +84,82 @@ FLAG_UNKNOWN_FRAMEWORK = "unknown_declared_framework"
 FLAG_REF_ENV_IS_OURS = "reference_env_is_ours"
 FLAG_GIT_STATE_UNUSABLE = "git_state_unusable"
 FLAG_DIRTY_NO_PIN_COPY = "dirty_no_pin_copy"
+FLAG_TORCH_DEFAULT_DTYPE_MISMATCH = "torch_default_dtype_mismatch"
+FLAG_TORCH_DEFAULT_DTYPE_ABSENT = "torch_default_dtype_absent"
+FLAG_GPU_NONDETERMINISTIC_OPS = "gpu_nondeterministic_ops"
+FLAG_GPU_TF32_ENABLED = "gpu_tf32_enabled"
+FLAG_GPU_RUNTIME_UNVERIFIED = "gpu_runtime_unverified"
+FLAG_XLA_FLAGS_MUTATED_POST_LAUNCH = "xla_flags_mutated_post_launch"
 #: One flag per failing pin condition: ``pin_snapshot_<field>``.
 PIN_FLAG_PREFIX = "pin_snapshot_"
+
+#: Tight-ULP threshold constants (spec §3.3 & Owner Decision A2).
+TIGHT_ULP_EPS_MULTIPLE = 100.0
+TF32_RTOL_ATOL_FLOOR = 1e-2
+ATOL_ZERO_RTOL_TIGHT_CEILING = 1e-3
+
+_FLOAT_EPS: dict[str, float] = {
+    "float16": 2.0**-10,
+    "bfloat16": 2.0**-7,
+    "float32": 2.0**-23,
+    "complex64": 2.0**-23,
+    "float64": 2.0**-52,
+    "complex128": 2.0**-52,
+}
+_INT_OR_BOOL_DTYPES = frozenset(
+    {"bool", "uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64", "int64"}
+)
+_TF32_SENSITIVE_DTYPES = frozenset({"float32", "complex64"})
+_GPU_DEVICE_PLATFORMS = frozenset({"gpu", "cuda", "rocm"})
+_ARM_ALIASES: dict[str, str] = {
+    "f64": "float64",
+    "float64": "float64",
+    "fp64": "float64",
+    "f32": "float32",
+    "float32": "float32",
+    "fp32": "float32",
+    "f16": "float16",
+    "float16": "float16",
+    "fp16": "float16",
+}
+
+DTYPE_ALIASES: dict[str, str] = {
+    "b1": "bool",
+    "bool": "bool",
+    "bool_": "bool",
+    "u1": "uint8",
+    "uint8": "uint8",
+    "i1": "int8",
+    "int8": "int8",
+    "u2": "uint16",
+    "uint16": "uint16",
+    "i2": "int16",
+    "int16": "int16",
+    "u4": "uint32",
+    "uint32": "uint32",
+    "i4": "int32",
+    "int32": "int32",
+    "u8": "uint64",
+    "uint64": "uint64",
+    "i8": "int64",
+    "int64": "int64",
+    "f2": "float16",
+    "float16": "float16",
+    "fp16": "float16",
+    "bf16": "bfloat16",
+    "bfloat16": "bfloat16",
+    "f4": "float32",
+    "float32": "float32",
+    "fp32": "float32",
+    "f8": "float64",
+    "float64": "float64",
+    "fp64": "float64",
+    "c8": "complex64",
+    "complex64": "complex64",
+    "c16": "complex128",
+    "complex128": "complex128",
+}
+_DTYPE_ALIASES = DTYPE_ALIASES
 
 #: Informational only: set no verdict by themselves.
 INFORMATIONAL_FLAGS = frozenset({FLAG_FRAMEWORK_MISMATCH})
@@ -104,8 +179,11 @@ PARTIALLY_APPLIED: dict[str, list[str]] = {
         "dirty_pin_snapshot",
         "env_complete",
         "git_state",
+        "gpu_determinism",
+        "gpu_tf32",
         "reference_env_complete",
         "runtime_unanimity",
+        "torch_default_dtype",
     ],
 }
 
@@ -137,6 +215,673 @@ class CellEnvFindings:
     def flags(self) -> list[str]:
         out = [*self.reasons, *self.g06_flags, *self.g07_flags]
         return out
+
+
+def _normalize_friendly_dtype(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip().lower()
+    for prefix in ("torch.", "numpy.", "np."):
+        if s.startswith(prefix):
+            s = s[len(prefix) :]
+            break
+    s = s.lstrip("<>=|")
+    return DTYPE_ALIASES.get(s)
+
+
+def _tol_matches(
+    tol: Mapping[str, Any],
+    *,
+    friendly_dtype: str,
+    raw_dtype_str: str,
+    comp_id: str,
+) -> bool:
+    tol_dtype = str(tol.get("dtype", "")).strip()
+    tol_friendly = DTYPE_ALIASES.get(tol_dtype.lstrip("<>=|"), tol_dtype)
+    if tol_dtype not in (friendly_dtype, raw_dtype_str) and tol_friendly != friendly_dtype:
+        return False
+    applies_to = tol.get("applies_to")
+    if not isinstance(applies_to, Sequence) or isinstance(applies_to, (str, bytes)) or not applies_to:
+        return False
+    return comp_id in applies_to or "*" in applies_to
+
+
+def select_tolerance(
+    declaration: Mapping[str, Any],
+    cell_plan_entry: Mapping[str, Any],
+    arr_dtype_str: str,
+) -> dict[str, Any] | None:
+    """Match a ``[[tolerance]]`` entry for *cell_plan_entry* and array dtype string (shared with ``grader.py``)."""
+    tolerances = declaration.get("tolerance", [])
+    if not tolerances:
+        return None
+    norm_dtype = arr_dtype_str.lstrip("<>=|")
+    friendly = DTYPE_ALIASES.get(norm_dtype, arr_dtype_str)
+    comp_id = str(cell_plan_entry.get("component_id", "model"))
+    tol_id = cell_plan_entry.get("tolerance_id")
+    if tol_id:
+        for tol in tolerances:
+            if tol.get("id") == tol_id:
+                if _tol_matches(tol, friendly_dtype=friendly, raw_dtype_str=arr_dtype_str, comp_id=comp_id):
+                    return dict(tol)
+                return None
+        return None
+    for tol in tolerances:
+        if _tol_matches(tol, friendly_dtype=friendly, raw_dtype_str=arr_dtype_str, comp_id=comp_id):
+            return dict(tol)
+    return None
+
+
+_select_tolerance = select_tolerance
+
+
+def _manifest_raw_dtypes(usable_manifests: Sequence[Mapping[str, Any]], *, prefer_reference: bool = False) -> list[str]:
+    """Collect raw array dtype strings from cell-evidence manifests."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in usable_manifests:
+        if prefer_reference:
+            ref_map = m.get("reference_arrays")
+            ours_map = m.get("ours_arrays")
+            maps = [ref_map] if isinstance(ref_map, Mapping) and ref_map else [ours_map]
+        else:
+            maps = [m.get("ours_arrays"), m.get("reference_arrays")]
+        for arr_map in maps:
+            if not isinstance(arr_map, Mapping):
+                continue
+            for desc in arr_map.values():
+                if not isinstance(desc, Mapping):
+                    continue
+                dt = desc.get("dtype")
+                if isinstance(dt, str) and dt.strip() and dt not in seen:
+                    seen.add(dt)
+                    out.append(dt)
+    return out
+
+
+def _fallback_tolerance_without_arrays(
+    declaration: Mapping[str, Any] | None,
+    plan_cell: Mapping[str, Any] | None,
+) -> list[Mapping[str, Any]]:
+    """Resolve candidate tolerance entries when synthetic manifests carry no array descriptors."""
+    if not isinstance(declaration, Mapping):
+        return []
+    tolerances = declaration.get("tolerance", [])
+    if not isinstance(tolerances, list) or not tolerances:
+        return []
+    comp_id = str(plan_cell.get("component_id", "model")) if isinstance(plan_cell, Mapping) else "model"
+    tol_id = plan_cell.get("tolerance_id") if isinstance(plan_cell, Mapping) else None
+    matched: list[Mapping[str, Any]] = []
+    for tol in tolerances:
+        if not isinstance(tol, Mapping):
+            continue
+        if tol_id and tol.get("id") != tol_id:
+            continue
+        applies_to = tol.get("applies_to")
+        if isinstance(applies_to, Sequence) and not isinstance(applies_to, (str, bytes)) and (
+            comp_id in applies_to or "*" in applies_to
+        ):
+            matched.append(tol)
+            break
+    return matched
+
+
+def cell_requires_float64(
+    plan_cell: Mapping[str, Any] | None,
+    declaration: Mapping[str, Any] | None,
+    usable_manifests: Sequence[Mapping[str, Any]],
+) -> bool:
+    """True when this cell compares float64 values (#6925).
+
+    True if any matched tolerance ``dtype`` normalizes to ``float64``, OR
+    ``plan_cell["knob_setting"].get("dtype")`` normalizes to ``float64``, OR (when neither sets a
+    dtype, e.g. ``bitwise``) any array descriptor in ``usable_manifests`` (``ours_arrays`` or
+    ``reference_arrays``) has normalized dtype ``float64`` (``<f8``).
+    """
+    all_raw_dtypes = _manifest_raw_dtypes(usable_manifests, prefer_reference=False)
+    matched_tols: list[Mapping[str, Any]] = []
+    if isinstance(declaration, Mapping):
+        if all_raw_dtypes:
+            for raw_dt in all_raw_dtypes:
+                tol = select_tolerance(declaration, plan_cell or {}, raw_dt)
+                if tol is not None:
+                    matched_tols.append(tol)
+        else:
+            matched_tols = _fallback_tolerance_without_arrays(declaration, plan_cell)
+
+    tol_dtypes = [
+        dt
+        for tol in matched_tols
+        if (dt := _normalize_friendly_dtype(tol.get("dtype"))) is not None
+    ]
+    if "float64" in tol_dtypes:
+        return True
+
+    knob_dtype: str | None = None
+    if isinstance(plan_cell, Mapping):
+        knob = plan_cell.get("knob_setting")
+        if isinstance(knob, Mapping) and knob.get("dtype") is not None:
+            knob_dtype = _normalize_friendly_dtype(knob.get("dtype"))
+            if knob_dtype == "float64":
+                return True
+
+    if tol_dtypes or knob_dtype is not None:
+        return False
+
+    return any(_normalize_friendly_dtype(raw_dt) == "float64" for raw_dt in all_raw_dtypes)
+
+
+def cell_tolerance_spec_for_gpu(
+    plan_cell: Mapping[str, Any] | None,
+    declaration: Mapping[str, Any] | None,
+    usable_manifests: Sequence[Mapping[str, Any]],
+) -> list[tuple[str, float, float]]:
+    """Resolve ``(tol_dtype, atol, rtol)`` strictly from matched tolerances against compared array dtypes."""
+    if not isinstance(declaration, Mapping):
+        return []
+    raw_dtypes = _manifest_raw_dtypes(usable_manifests, prefer_reference=True)
+    matched: list[Mapping[str, Any]] = []
+    if raw_dtypes:
+        for raw_dt in raw_dtypes:
+            tol = select_tolerance(declaration, plan_cell or {}, raw_dt)
+            if tol is not None:
+                matched.append(tol)
+    else:
+        matched = _fallback_tolerance_without_arrays(declaration, plan_cell)
+
+    specs: list[tuple[str, float, float]] = []
+    for tol in matched:
+        tol_dtype = _normalize_friendly_dtype(tol.get("dtype"))
+        atol = tol.get("atol")
+        rtol = tol.get("rtol")
+        if tol_dtype is None or isinstance(atol, bool) or isinstance(rtol, bool):
+            continue
+        if isinstance(atol, (int, float)) and isinstance(rtol, (int, float)):
+            specs.append((tol_dtype, float(atol), float(rtol)))
+    return specs
+
+
+def requires_gpu_deterministic_ops(
+    declared_kind: str | None,
+    tol_dtype: str | None,
+    atol: float,
+    rtol: float,
+) -> bool:
+    """True when GPU deterministic ops are required for the cell (#6926, Decision A2)."""
+    if declared_kind == "bitwise":
+        return True
+    if declared_kind != "within_tolerance":
+        return False
+    norm = _normalize_friendly_dtype(tol_dtype)
+    if norm in _INT_OR_BOOL_DTYPES:
+        return atol == 0.0 and rtol == 0.0
+    eps = _FLOAT_EPS.get(norm or "")
+    if eps is None:
+        return False
+    limit = TIGHT_ULP_EPS_MULTIPLE * eps
+    return (atol <= limit and rtol <= limit) or (atol == 0.0 and rtol <= ATOL_ZERO_RTOL_TIGHT_CEILING)
+
+
+def requires_gpu_tf32_disabled(
+    declared_kind: str | None,
+    tol_dtype: str | None,
+    atol: float,
+    rtol: float,
+) -> bool:
+    """True when GPU TF32 must be disabled for the cell (#6926)."""
+    if declared_kind == "bitwise":
+        return True
+    if declared_kind != "within_tolerance":
+        return False
+    norm = _normalize_friendly_dtype(tol_dtype)
+    return norm in _TF32_SENSITIVE_DTYPES and max(atol, rtol) < TF32_RTOL_ATOL_FLOOR
+
+
+def is_jax_gpu(runtime_block: Mapping[str, Any] | None) -> bool:
+    """True when a JAX compared-call runtime block executed on GPU (respecting ``default_device``)."""
+    if not isinstance(runtime_block, Mapping):
+        return False
+    jax_block = runtime_block["jax"] if "jax" in runtime_block and "fields" not in runtime_block else runtime_block
+    if not isinstance(jax_block, Mapping) or jax_block.get("status") != "captured":
+        return False
+    fields = jax_block.get("fields")
+    if not isinstance(fields, Mapping):
+        return False
+    default_dev = fields.get("default_device")
+    if isinstance(default_dev, Mapping) and default_dev.get("status") == "captured":
+        val = default_dev.get("value")
+        if val is not None and str(val).strip():
+            return str(val).strip().lower() in _GPU_DEVICE_PLATFORMS
+    plat = fields.get("platform")
+    if isinstance(plat, Mapping) and plat.get("status") == "captured":
+        val = plat.get("value")
+        if val is not None:
+            return str(val).strip().lower() in _GPU_DEVICE_PLATFORMS
+    return False
+
+
+def is_torch_gpu(runtime_block: Mapping[str, Any] | None) -> bool:
+    """True when a PyTorch compared-call runtime block indicates GPU execution."""
+    if not isinstance(runtime_block, Mapping):
+        return False
+    torch_block = (
+        runtime_block["torch"] if "torch" in runtime_block and "fields" not in runtime_block else runtime_block
+    )
+    if not isinstance(torch_block, Mapping) or torch_block.get("status") != "captured":
+        return False
+    fields = torch_block.get("fields")
+    if not isinstance(fields, Mapping):
+        return False
+    cuda_init = fields.get("cuda_initialized")
+    if isinstance(cuda_init, Mapping) and cuda_init.get("status") == "captured":
+        return cuda_init.get("value") is True
+    dev_kind = fields.get("device_kind")
+    if isinstance(dev_kind, Mapping) and dev_kind.get("status") == "captured":
+        val = dev_kind.get("value")
+        if val is not None and str(val).strip():
+            return "cpu" not in str(val).lower()
+    return False
+
+
+def xla_gpu_deterministic_ops_enabled(xla_flags: str | None) -> bool:
+    """Parse ``XLA_FLAGS`` left-to-right (last-flag-wins) for ``--xla_gpu_deterministic_ops``."""
+    if not xla_flags or not isinstance(xla_flags, str):
+        return False
+    try:
+        tokens = shlex.split(xla_flags)
+    except ValueError:
+        tokens = xla_flags.split()
+    enabled = False
+    i = 0
+    while i < len(tokens):
+        low = tokens[i].strip().lower()
+        if low == "--noxla_gpu_deterministic_ops":
+            enabled = False
+        elif low == "--xla_gpu_deterministic_ops":
+            if i + 1 < len(tokens) and tokens[i + 1].strip().lower() in {"true", "false", "1", "0"}:
+                enabled = tokens[i + 1].strip().lower() in {"true", "1"}
+                i += 1
+            else:
+                enabled = True
+        elif low.startswith("--xla_gpu_deterministic_ops="):
+            val = low.split("=", 1)[1].strip()
+            if val in {"true", "1"}:
+                enabled = True
+            elif val in {"false", "0"}:
+                enabled = False
+        i += 1
+    return enabled
+
+
+def _torch_gpu_fields_missing(torch_block: Mapping[str, Any]) -> bool:
+    if torch_block.get("status") != "captured":
+        return False
+    fields = torch_block.get("fields")
+    if not isinstance(fields, Mapping):
+        return True
+    cuda_init = fields.get("cuda_initialized")
+    if isinstance(cuda_init, Mapping) and cuda_init.get("status") == "captured":
+        return False
+    dev_kind = fields.get("device_kind")
+    if isinstance(dev_kind, Mapping) and dev_kind.get("status") == "captured":
+        val = dev_kind.get("value")
+        if val is not None and str(val).strip():
+            return False
+    return True
+
+
+def _env_blob_has_gpu_hardware(env_blob: Mapping[str, Any] | None) -> bool:
+    if not isinstance(env_blob, Mapping):
+        return False
+    acc = env_blob.get("accelerators")
+    if isinstance(acc, Mapping):
+        drv = acc.get("driver")
+        if isinstance(drv, Mapping) and drv.get("status") == "captured":
+            return True
+    sched = env_blob.get("scheduler")
+    if isinstance(sched, Mapping):
+        fields = sched.get("fields")
+        if isinstance(fields, Mapping):
+            for var in ("SLURM_JOB_GPUS", "SLURM_GPUS_ON_NODE"):
+                val = fields.get(var)
+                if isinstance(val, str) and val.strip():
+                    return True
+    return False
+
+
+def _load_blob_by_sha(
+    sha: Any, store_root: Path | str, cache: dict[Any, Any]
+) -> Mapping[str, Any] | None:
+    if not isinstance(sha, str):
+        return None
+    norm = sha.strip().lower()
+    if not _HEX64.fullmatch(norm):
+        return None
+    ck = ("blob_json", norm)
+    if ck not in cache:
+        try:
+            parsed = json.loads(ParityStore(store_root).get_bytes(norm).decode("utf-8"))
+            cache[ck] = parsed if isinstance(parsed, Mapping) else None
+        except (OSError, ValueError, UnicodeDecodeError):
+            cache[ck] = None
+    return cache[ck]
+
+
+def _load_run_env_blob(
+    run: Any, store_root: Path | str, cache: dict[Any, Any]
+) -> Mapping[str, Any] | None:
+    if run is None:
+        return None
+    inline = run.get("env_blob_inline") if isinstance(run, Mapping) else getattr(run, "env_blob_inline", None)
+    if isinstance(inline, str) and inline.strip():
+        try:
+            parsed = json.loads(inline)
+            if isinstance(parsed, Mapping):
+                return parsed
+        except (ValueError, TypeError):
+            return None
+    sha = run.get("env_blob_sha256") if isinstance(run, Mapping) else getattr(run, "env_blob_sha256", None)
+    return _load_blob_by_sha(sha, store_root, cache)
+
+
+def _check_torch_default_dtype_block(runtime: Mapping[str, Any] | None) -> set[str]:
+    if not isinstance(runtime, Mapping):
+        return {FLAG_TORCH_DEFAULT_DTYPE_ABSENT}
+    torch_block = runtime.get("torch")
+    if not isinstance(torch_block, Mapping) or torch_block.get("status") != "captured":
+        return {FLAG_TORCH_DEFAULT_DTYPE_ABSENT}
+    fields = torch_block.get("fields")
+    if not isinstance(fields, Mapping):
+        return {FLAG_TORCH_DEFAULT_DTYPE_ABSENT}
+    dt_field = fields.get("default_dtype")
+    if not isinstance(dt_field, Mapping) or dt_field.get("status") != "captured":
+        return {FLAG_TORCH_DEFAULT_DTYPE_ABSENT}
+    if dt_field.get("value") != "torch.float64":
+        return {FLAG_TORCH_DEFAULT_DTYPE_MISMATCH}
+    return set()
+
+
+def _check_runtime_gpu(
+    runtime: Mapping[str, Any],
+    declared_side_fws: Sequence[str],
+    *,
+    need_det_ops: bool,
+    need_tf32_off: bool,
+    env_blob: Mapping[str, Any] | None,
+) -> set[str]:
+    flags: set[str] = set()
+    if not (need_det_ops or need_tf32_off):
+        return flags
+
+    if "jax" in declared_side_fws:
+        jax_block = runtime.get("jax")
+        if isinstance(jax_block, Mapping) and jax_block.get("status") == "captured":
+            jax_fields = jax_block.get("fields")
+            if isinstance(jax_fields, Mapping) and is_jax_gpu(jax_block):
+                if need_det_ops:
+                    xla_field = jax_fields.get("xla_flags")
+                    xla_val = (
+                        xla_field.get("value")
+                        if isinstance(xla_field, Mapping) and xla_field.get("status") == "captured"
+                        else None
+                    )
+                    cc_det = xla_gpu_deterministic_ops_enabled(xla_val if isinstance(xla_val, str) else None)
+                    if not cc_det:
+                        flags.add(FLAG_GPU_NONDETERMINISTIC_OPS)
+                    elif isinstance(env_blob, Mapping):
+                        env_grp = env_blob.get("env")
+                        env_vals = env_grp.get("values") if isinstance(env_grp, Mapping) else None
+                        if isinstance(env_vals, Mapping):
+                            launch_xla = env_vals.get("XLA_FLAGS")
+                            if not xla_gpu_deterministic_ops_enabled(
+                                launch_xla if isinstance(launch_xla, str) else None
+                            ):
+                                flags.add(FLAG_XLA_FLAGS_MUTATED_POST_LAUNCH)
+                                flags.add(FLAG_GPU_NONDETERMINISTIC_OPS)
+                if need_tf32_off:
+                    dmp = jax_fields.get("default_matmul_precision")
+                    dmp_val = (
+                        dmp.get("value")
+                        if isinstance(dmp, Mapping) and dmp.get("status") == "captured"
+                        else None
+                    )
+                    if not (isinstance(dmp_val, str) and dmp_val.strip().lower() in {"highest", "float32"}):
+                        flags.add(FLAG_GPU_TF32_ENABLED)
+
+    if "torch" in declared_side_fws:
+        torch_block = runtime.get("torch")
+        if isinstance(torch_block, Mapping) and torch_block.get("status") == "captured":
+            torch_fields = torch_block.get("fields")
+            if isinstance(torch_fields, Mapping):
+                if _torch_gpu_fields_missing(torch_block):
+                    if _env_blob_has_gpu_hardware(env_blob):
+                        flags.add(FLAG_GPU_RUNTIME_UNVERIFIED)
+                elif is_torch_gpu(torch_block):
+                    if need_det_ops:
+                        det = torch_fields.get("deterministic_algorithms")
+                        det_ok = (
+                            isinstance(det, Mapping)
+                            and det.get("status") == "captured"
+                            and det.get("value") is True
+                        )
+                        warn = torch_fields.get("deterministic_algorithms_warn_only")
+                        warn_ok = isinstance(warn, Mapping) and (
+                            (warn.get("status") == "captured" and warn.get("value") is False)
+                            or (
+                                warn.get("status") == "not_applicable"
+                                and warn.get("reason") == "attr_unavailable"
+                            )
+                        )
+                        if not (det_ok and warn_ok):
+                            flags.add(FLAG_GPU_NONDETERMINISTIC_OPS)
+                    if need_tf32_off:
+                        tf32_mm = torch_fields.get("tf32_matmul")
+                        tf32_cn = torch_fields.get("tf32_cudnn")
+                        mm_ok = (
+                            isinstance(tf32_mm, Mapping)
+                            and tf32_mm.get("status") == "captured"
+                            and tf32_mm.get("value") is False
+                        )
+                        cn_ok = (
+                            isinstance(tf32_cn, Mapping)
+                            and tf32_cn.get("status") == "captured"
+                            and tf32_cn.get("value") is False
+                        )
+                        if not (mm_ok and cn_ok):
+                            flags.add(FLAG_GPU_TF32_ENABLED)
+
+    return flags
+
+
+def _unwrap_runtime_snapshot(entry: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    if any(fw in entry for fw in RUNTIME_FRAMEWORKS):
+        return entry
+    rt = entry.get("runtime")
+    return rt if isinstance(rt, Mapping) else None
+
+
+def _arm_from_leaf_key(ref_key: str) -> str | None:
+    leaf = ref_key.rsplit("/", 1)[-1].lower()
+    for prefix, arm in (
+        ("f64_", "float64"),
+        ("float64_", "float64"),
+        ("fp64_", "float64"),
+        ("f32_", "float32"),
+        ("float32_", "float32"),
+        ("fp32_", "float32"),
+        ("f16_", "float16"),
+        ("float16_", "float16"),
+        ("fp16_", "float16"),
+    ):
+        if leaf.startswith(prefix):
+            return arm
+    return None
+
+
+def _check_sealed_dump_v1(
+    *,
+    dump_sha256: str | None,
+    declaration: Mapping[str, Any] | None,
+    plan_cell: Mapping[str, Any] | None,
+    usable_manifests: Sequence[Mapping[str, Any]],
+    store_root: Path | str,
+    declared_ref_fws: Sequence[str],
+    requires_f64: bool,
+    need_det_ops: bool,
+    need_tf32_off: bool,
+    cache: dict[Any, Any],
+) -> set[str]:
+    flags: set[str] = set()
+    if not ((requires_f64 and "torch" in declared_ref_fws) or need_det_ops or need_tf32_off):
+        return flags
+
+    candidate_sha = dump_sha256
+    if not candidate_sha and isinstance(declaration, Mapping):
+        refs = declaration.get("reference")
+        if isinstance(refs, list) and refs and isinstance(refs[0], Mapping):
+            ident = refs[0].get("identity")
+            if isinstance(ident, Mapping):
+                raw_sha = ident.get("dump_sha256")
+                if isinstance(raw_sha, str) and raw_sha.strip():
+                    candidate_sha = raw_sha.strip().lower()
+    if not candidate_sha and usable_manifests:
+        raw_sha = usable_manifests[0].get("reference_dump_sha256")
+        if isinstance(raw_sha, str) and raw_sha.strip():
+            candidate_sha = raw_sha.strip().lower()
+    if not isinstance(candidate_sha, str):
+        return flags
+    norm_sha = candidate_sha.strip().lower()
+    if not _HEX64.fullmatch(norm_sha):
+        return flags
+
+    ck = ("dump_bytes", norm_sha)
+    if ck not in cache:
+        try:
+            cache[ck] = ParityStore(store_root).get_bytes(norm_sha)
+        except OSError:
+            cache[ck] = None
+    blob = cache[ck]
+    if not isinstance(blob, (bytes, bytearray)):
+        return flags
+    if blob.startswith(b"PK\x03\x04"):
+        return flags
+    if not blob.startswith(b"{"):
+        return flags
+    try:
+        dump_manifest = json.loads(blob.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return flags
+    if not isinstance(dump_manifest, Mapping):
+        return flags
+
+    producer = dump_manifest.get("producer")
+    raw_arms = dump_manifest.get("arm_runtimes")
+    if not isinstance(raw_arms, Mapping) and isinstance(producer, Mapping):
+        raw_arms = producer.get("arm_runtimes")
+    arm_runtimes: dict[str, Mapping[str, Any]] = {}
+    if isinstance(raw_arms, Mapping):
+        for raw_arm, entry in raw_arms.items():
+            if not isinstance(entry, Mapping):
+                continue
+            unwrapped = _unwrap_runtime_snapshot(entry)
+            if unwrapped is None:
+                continue
+            norm_arm = _ARM_ALIASES.get(str(raw_arm).strip().lower(), str(raw_arm).strip().lower())
+            arm_runtimes[norm_arm] = unwrapped
+
+    raw_prod_rt = producer.get("runtime") if isinstance(producer, Mapping) else dump_manifest.get("runtime")
+    prod_rt = raw_prod_rt if isinstance(raw_prod_rt, Mapping) else None
+
+    ref_members: Mapping[str, Any] | None = None
+    if isinstance(plan_cell, Mapping) and isinstance(plan_cell.get("reference_members"), Mapping):
+        ref_members = plan_cell["reference_members"]
+    elif usable_manifests and isinstance(usable_manifests[0].get("reference_dump_keys"), Mapping):
+        ref_members = usable_manifests[0]["reference_dump_keys"]
+
+    if requires_f64 and "torch" in declared_ref_fws:
+        target_arms: set[str] = set()
+        if ref_members:
+            for ref_key in ref_members.values():
+                arm = _arm_from_leaf_key(str(ref_key))
+                if arm is not None:
+                    target_arms.add(arm)
+        if "float64" in target_arms:
+            if "float64" in arm_runtimes:
+                flags.update(_check_torch_default_dtype_block(arm_runtimes["float64"]))
+            elif not arm_runtimes and prod_rt is not None:
+                flags.update(_check_torch_default_dtype_block(prod_rt))
+            else:
+                flags.add(FLAG_TORCH_DEFAULT_DTYPE_ABSENT)
+        elif "float64" in arm_runtimes:
+            flags.update(_check_torch_default_dtype_block(arm_runtimes["float64"]))
+        elif len(arm_runtimes) == 1:
+            only_rt = next(iter(arm_runtimes.values()))
+            flags.update(_check_torch_default_dtype_block(only_rt))
+        elif not arm_runtimes and prod_rt is not None:
+            flags.update(_check_torch_default_dtype_block(prod_rt))
+        else:
+            flags.add(FLAG_TORCH_DEFAULT_DTYPE_ABSENT)
+
+    if need_det_ops or need_tf32_off:
+        prod_env_sha = (
+            producer.get("env_blob_sha256")
+            if isinstance(producer, Mapping)
+            else None
+        ) or dump_manifest.get("env_blob_sha256")
+        prod_env_blob = _load_blob_by_sha(prod_env_sha, store_root, cache)
+        gpu_rts: list[Mapping[str, Any]] = []
+        if ref_members and arm_runtimes:
+            matched_arms = {
+                arm
+                for ref_key in ref_members.values()
+                if (arm := _arm_from_leaf_key(str(ref_key))) is not None and arm in arm_runtimes
+            }
+            if matched_arms:
+                gpu_rts = [arm_runtimes[a] for a in sorted(matched_arms)]
+        if not gpu_rts and arm_runtimes:
+            knob_dt = (
+                _normalize_friendly_dtype(plan_cell.get("knob_setting", {}).get("dtype"))
+                if isinstance(plan_cell, Mapping) and isinstance(plan_cell.get("knob_setting"), Mapping)
+                else None
+            )
+            if knob_dt and knob_dt in arm_runtimes:
+                gpu_rts = [arm_runtimes[knob_dt]]
+            else:
+                gpu_rts = list(arm_runtimes.values())
+        elif not gpu_rts and prod_rt is not None:
+            gpu_rts = [prod_rt]
+        for rt in gpu_rts:
+            flags.update(
+                _check_runtime_gpu(
+                    rt,
+                    declared_ref_fws,
+                    need_det_ops=need_det_ops,
+                    need_tf32_off=need_tf32_off,
+                    env_blob=prod_env_blob,
+                )
+            )
+
+    return flags
+
+
+def _infer_declared_kind(
+    declaration: Mapping[str, Any] | None,
+    plan_cell: Mapping[str, Any] | None,
+) -> str | None:
+    if not isinstance(declaration, Mapping) or not isinstance(plan_cell, Mapping):
+        return None
+    incompat = plan_cell.get("incompatibility")
+    if isinstance(incompat, Mapping) and isinstance(incompat.get("fallback_use"), Mapping):
+        pk = incompat["fallback_use"].get("parity_kind")
+        return str(pk) if isinstance(pk, str) else None
+    uid = plan_cell.get("use_id")
+    uses = declaration.get("use")
+    if isinstance(uid, str) and isinstance(uses, list):
+        for u in uses:
+            if isinstance(u, Mapping) and u.get("id") == uid:
+                pk = u.get("parity_kind")
+                return str(pk) if isinstance(pk, str) else None
+    return None
 
 
 def declared_frameworks(declaration: Mapping[str, Any]) -> dict[str, list[str]]:
@@ -416,6 +1161,13 @@ def _g07(
     declared: Mapping[str, Sequence[str]],
     reference_runs_code: bool,
     cache: dict[Any, Any],
+    *,
+    declaration: Mapping[str, Any] | None = None,
+    ref_kind: str = "",
+    plan_cell: Mapping[str, Any] | None = None,
+    declared_kind: str | None = None,
+    dump_sha256: str | None = None,
+    usable_manifests: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[list[str], list[dict[str, str]]]:
     flags: set[str] = set()
     snapshots: list[dict[str, str]] = []
@@ -423,6 +1175,24 @@ def _g07(
     for names in declared.values():
         if any(name not in DECLARABLE_FRAMEWORKS for name in names):
             flags.update({FLAG_UNKNOWN_FRAMEWORK, FLAG_RUNTIME_PARTIAL})
+
+    eff_kind = declared_kind if declared_kind is not None else _infer_declared_kind(declaration, plan_cell)
+    requires_f64 = cell_requires_float64(plan_cell, declaration, usable_manifests)
+    if eff_kind == "bitwise":
+        need_det_ops = True
+        need_tf32_off = True
+    elif eff_kind == "within_tolerance":
+        tol_specs = cell_tolerance_spec_for_gpu(plan_cell, declaration, usable_manifests)
+        need_det_ops = any(
+            requires_gpu_deterministic_ops(eff_kind, td, at, rt) for td, at, rt in tol_specs
+        )
+        need_tf32_off = any(
+            requires_gpu_tf32_disabled(eff_kind, td, at, rt) for td, at, rt in tol_specs
+        )
+    else:
+        need_det_ops = False
+        need_tf32_off = False
+
     runtime_by_side: dict[str, set[frozenset[str]]] = {side: set() for side in sides}
     for run_id, manifests in runs:
         run = runs_by_id.get(run_id)
@@ -432,14 +1202,41 @@ def _g07(
         # getattr: a test double or an older row may lack a field; a missing field reads as not recorded.
         if not pool_complete(getattr(run, "env_completeness", None)):
             flags.add(FLAG_ENV_INCOMPLETE)
+        proc_mode = _process_mode(manifests) if reference_runs_code else "same_process"
         if reference_runs_code:
-            own = None if _process_mode(manifests) == "same_process" else getattr(run, "env_blob_sha256", None)
+            own = None if proc_mode == "same_process" else getattr(run, "env_blob_sha256", None)
             for m in manifests:
                 flags.update(reference_env_complete(m, store_root, own))
+        ours_env_blob = _load_run_env_blob(run, store_root, cache)
         for side in sides:
             records = _records(manifests, side)
-            flags.update(_side_runtime_flags(records, declared.get(side, ())))
+            side_fws = declared.get(side, ())
+            flags.update(_side_runtime_flags(records, side_fws))
             runtime_by_side[side].add(_runtime_signature(records))
+            if side == "ours" or proc_mode == "same_process":
+                side_blobs: list[Mapping[str, Any] | None] = [ours_env_blob for _ in manifests]
+            else:
+                side_blobs = [_load_blob_by_sha(m.get("ref_env_blob_sha256"), store_root, cache) for m in manifests]
+            for m, side_env_blob in zip(manifests, side_blobs, strict=True):
+                m_records = [
+                    r
+                    for r in (m.get("compared_calls") or ())
+                    if isinstance(r, Mapping) and r.get("side") == side
+                ]
+                for rec in m_records:
+                    rt = rec.get("runtime")
+                    if requires_f64 and "torch" in side_fws:
+                        flags.update(_check_torch_default_dtype_block(rt if isinstance(rt, Mapping) else None))
+                    if isinstance(rt, Mapping) and rt:
+                        flags.update(
+                            _check_runtime_gpu(
+                                rt,
+                                side_fws,
+                                need_det_ops=need_det_ops,
+                                need_tf32_off=need_tf32_off,
+                                env_blob=side_env_blob,
+                            )
+                        )
         raw_hash = getattr(run, "git_hash", None)
         git_hash = raw_hash if isinstance(raw_hash, str) else ""
         if not _FULL_SHA.fullmatch(git_hash) or getattr(run, "git_provenance_source", None) == "none":
@@ -456,6 +1253,21 @@ def _g07(
                 snapshots.append({"run_id": run_id, "wip_commit": str(copy["wip_commit"])})
     if any(len(seen) > 1 for seen in runtime_by_side.values()):
         flags.add(FLAG_RUNTIME_NOT_UNANIMOUS)
+    if ref_kind == "sealed_dump":
+        flags.update(
+            _check_sealed_dump_v1(
+                dump_sha256=dump_sha256,
+                declaration=declaration,
+                plan_cell=plan_cell,
+                usable_manifests=usable_manifests,
+                store_root=store_root,
+                declared_ref_fws=declared.get("reference", ()),
+                requires_f64=requires_f64,
+                need_det_ops=need_det_ops,
+                need_tf32_off=need_tf32_off,
+                cache=cache,
+            )
+        )
     return sorted(flags), sorted(snapshots, key=lambda s: s["run_id"])
 
 
@@ -509,6 +1321,9 @@ def check_cell(
     ref_kind: str = "",
     pairing: str | None = None,
     cache: dict[Any, Any] | None = None,
+    plan_cell: Mapping[str, Any] | None = None,
+    declared_kind: str | None = None,
+    dump_sha256: str | None = None,
 ) -> CellEnvFindings:
     """G06 and G07 over the runs that survived G03/G05 and G04 for this cell (dropped runs are not pooled).
 
@@ -536,6 +1351,12 @@ def check_cell(
         declared_frameworks(declaration or {}),
         reference_runs_code,
         cache,
+        declaration=declaration,
+        ref_kind=ref_kind,
+        plan_cell=plan_cell,
+        declared_kind=declared_kind,
+        dump_sha256=dump_sha256,
+        usable_manifests=usable_manifests,
     )
     findings.evidence = _evidence(runs, rows_by_run, runs_by_id, store_root, cache, reference_runs_code)
     return findings

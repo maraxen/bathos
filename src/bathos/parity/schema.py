@@ -166,6 +166,7 @@ STANDARD_POOL_CRITICAL_1_0_0: tuple[str, ...] = (
     "git_sha",
     "torch_deterministic_algorithms",
     "torch_tf32",
+    "torch_default_dtype",
     "python_version",
     "jax_version",
     "jaxlib_version",
