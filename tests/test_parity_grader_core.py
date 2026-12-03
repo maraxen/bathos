@@ -26,12 +26,17 @@ from bathos.parity.declare import declare_parity_record as declare_without_seede
 from bathos.parity.evidence import write_cell_evidence
 from bathos.parity.grader import grade_parity_record
 from bathos.parity.grader_core import GradeContext
-from bathos.parity.schema import compute_cell_id, render_declaration_scaffold
+from bathos.parity.schema import compute_cell_id
 from bathos.schema import Run
 from tests._parity_clock import LEDGER_CLOCK, freeze_ledger_clock, set_ledger_clock
 from tests._parity_compared_calls import both_sides
 from tests._parity_env_seed import install_code_key_seed
-from tests._parity_judgements import install_declare_seed, seed_scaffold_judgements
+from tests._parity_judgements import (
+    SCAFFOLD_USE_JUDGEMENT,
+    install_declare_seed,
+    render_test_declaration,
+    seed_scaffold_judgements,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -86,11 +91,11 @@ def _workspace(tmp_path: Path) -> tuple[Path, Path, Path, Path, dict[str, Any]]:
     cat = tmp_path / "catalog"
     init_catalog(cat)
     decl_path = repo / "demo.parity.bth.toml"
-    raw = render_declaration_scaffold("demo-record-v1").replace(
+    raw = render_test_declaration("demo-record-v1").replace(
         'kind = "sealed_dump"\n'
-        'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
+        'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
         'kind = "upstream_live"\n'
-        f'identity = {{ repo = "https://github.com/example/upstream", commit = "{"a" * 40}" }}',
+        'identity = { repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
     )
     decl_path.write_text(raw, encoding="utf-8")
     return repo, store, cat, decl_path, tomllib.loads(raw)
@@ -287,7 +292,7 @@ def test_g16_is_presence_only_a_record_of_another_step_still_satisfies_it(tmp_pa
     declare_without_seeded_judgements(decl_path, parity_store=store)
     # The use's judgement id, recorded under a set_tolerance step; the tolerance's record is correct.
     wrong_step = {
-        "id": "jdg_0000000000000001",
+        "id": SCAFFOLD_USE_JUDGEMENT,
         "step": "set_tolerance",
         "subject": "use:score-main",
         "choice": "atol = 1e-4",
@@ -298,7 +303,7 @@ def test_g16_is_presence_only_a_record_of_another_step_still_satisfies_it(tmp_pa
             "name": "specification-specialist",
             "model": "claude-model-x",
             "session_id": "sess-1",
-            "dispatch_id": "dsp_0000000000000001",
+            "dispatch_id": "dsp_a1b2c3d4e5f60001",
             "agent_id": "agt-1",
         },
         "created_at": "2026-11-30T10:00:00+00:00",
@@ -363,11 +368,11 @@ def test_g20_probed_assumptions_add_no_overlay_and_no_count(tmp_path: Path) -> N
 
 def _declare_other_record(repo: Path, store: Path, name: str) -> None:
     """Append a ledger entry for a second record. Its file is not the graded declaration."""
-    raw = render_declaration_scaffold(name).replace(
+    raw = render_test_declaration(name).replace(
         'kind = "sealed_dump"\n'
-        'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
+        'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
         'kind = "upstream_live"\n'
-        f'identity = {{ repo = "https://github.com/example/upstream", commit = "{"b" * 40}" }}',
+        'identity = { repo = "https://github.com/bathos-tests/upstream", commit = "8c2e4a6f0b1d3e5a7c9b1d3f5e7a9c0b2d4e6f8a" }',
     )
     path = repo / f"{name}.parity.bth.toml"
     path.write_text(raw, encoding="utf-8")
@@ -402,11 +407,11 @@ def test_verify_stable_when_a_later_declaration_shares_the_pair_identity(tmp_pat
     assert graded.result["prior_records_on_pair"] == 0
 
     # Another record with the same implementation repository and comparator (same reference commit).
-    raw = render_declaration_scaffold("sibling-record-v1").replace(
+    raw = render_test_declaration("sibling-record-v1").replace(
         'kind = "sealed_dump"\n'
-        'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
+        'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
         'kind = "upstream_live"\n'
-        f'identity = {{ repo = "https://github.com/example/upstream", commit = "{"a" * 40}" }}',
+        'identity = { repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
     )
     sibling = repo / "sibling.parity.bth.toml"
     sibling.write_text(raw, encoding="utf-8")
@@ -620,11 +625,11 @@ def test_verify_ignores_a_corrupt_entry_appended_after_the_mark(tmp_path: Path) 
 def test_verify_ignores_a_later_pair_sibling_with_a_bad_blob(tmp_path: Path) -> None:
     """A later declaration on the same pair whose blob is unreadable does not fail the replay."""
     repo, store, cat, decl_path, _out, _next_id = _graded_then_a_later_entry(tmp_path)
-    raw = render_declaration_scaffold("sibling-record-v1").replace(
+    raw = render_test_declaration("sibling-record-v1").replace(
         'kind = "sealed_dump"\n'
-        'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
+        'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
         'kind = "upstream_live"\n'
-        f'identity = {{ repo = "https://github.com/example/upstream", commit = "{"a" * 40}" }}',
+        'identity = { repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
     )
     sibling = repo / "sibling.parity.bth.toml"
     sibling.write_text(raw, encoding="utf-8")

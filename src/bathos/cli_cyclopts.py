@@ -3219,37 +3219,53 @@ def parity_lint_store_cmd(source_root: str = "") -> None:
 def parity_validate_cmd(
     declaration_path: str,
     *,
+    draft: bool = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Validate a ``*.parity.bth.toml`` declaration against WP03a schema/G01/G02 rules."""
     from bathos.parity.declare import ParityDeclareError, load_parsed_declaration
-    from bathos.parity.schema import validate_declaration
+    from bathos.parity.schema import detect_placeholders, validate_declaration
 
     try:
         _raw, data = load_parsed_declaration(Path(declaration_path))
     except ParityDeclareError as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
 
-    issues = validate_declaration(data)
+    issues = validate_declaration(data, allow_draft=draft)
+    placeholders = detect_placeholders(data) if draft else []
+
     if json_out:
-        print(
-            json.dumps(
-                {
-                    "ok": len(issues) == 0,
-                    "issues": [
-                        {"path": i.path, "code": i.code, "message": i.message} for i in issues
-                    ],
-                },
-                indent=2,
-            )
-        )
+        payload: dict[str, object] = {
+            "ok": len(issues) == 0,
+            "issues": [
+                {"path": i.path, "code": i.code, "message": i.message} for i in issues
+            ],
+        }
+        if draft:
+            payload["draft"] = True
+            payload["placeholders"] = [
+                {"path": p.path, "code": p.code, "message": p.message} for p in placeholders
+            ]
+        print(json.dumps(payload, indent=2))
+    if draft and placeholders:
+        for placeholder in placeholders:
+            print(f"WARNING (draft): {placeholder}", file=sys.stderr)
     if issues:
         if not json_out:
             for issue in issues:
                 print(f"ERROR: {issue}", file=sys.stderr)
+            if not draft and any(i.code == "G01_PLACEHOLDER" for i in issues):
+                print(
+                    "Hint: pass --draft to validate a draft declaration containing placeholders "
+                    "(bth parity declare and bth parity amend still refuse placeholders).",
+                    file=sys.stderr,
+                )
         raise SystemExit(1)
     if not json_out:
-        print(f"OK: {declaration_path} valid")
+        if draft:
+            print(f"OK (draft): {declaration_path} structurally valid ({len(placeholders)} placeholder(s))")
+        else:
+            print(f"OK: {declaration_path} valid")
 
 
 @parity_app.command(name="declare")
@@ -3503,6 +3519,7 @@ def parity_amend_cmd(
     judgement_id: str = "",
     reason: str = "",
     derived_from_observation: str = "",
+    phase: str = "",
     parity_store: str = "",
     catalog_dir: str = "",
     judgement_store: str = "",
@@ -3524,6 +3541,7 @@ def parity_amend_cmd(
             judgement_id=judgement_id or None,
             reason=reason or None,
             derived_from_observation=derived_from_observation or None,
+            phase=phase or None,
             parity_store=parity_store or None,
             catalog_dir=catalog_dir or None,
             output_path=out or None,
@@ -3557,6 +3575,7 @@ def parity_amend_cmd(
         "judgement_id": res.judgement_id,
         "reason": res.reason,
         "derived_from_observation": res.derived_from_observation,
+        "phase": res.phase,
     }
     if json_out:
         print(json.dumps(payload, indent=2, sort_keys=True))

@@ -15,7 +15,7 @@ from bathos.parity.schema import (
     DATA_TIERS,
     PARITY_KINDS_ORDER,
     STANDARD_VERSION,
-    WEIGHTS_CHECKPOINT_STATUSES,
+    WEIGHTS_CHECKPOINT_STATUSES_GRADABLE,
     evidence_run_counts_as_dirty,
 )
 
@@ -295,7 +295,7 @@ def _weights_attested_only_checked(parity_meta: Mapping[str, Any]) -> bool:
     if raw_wao is not None and not isinstance(raw_wao, bool):
         raise BadgeValidationError(f"parity_metadata.weights_attested_only must be boolean, got {raw_wao!r}")
     if w_status is not None:
-        if not isinstance(w_status, str) or w_status not in WEIGHTS_CHECKPOINT_STATUSES:
+        if not isinstance(w_status, str) or w_status not in WEIGHTS_CHECKPOINT_STATUSES_GRADABLE:
             raise BadgeValidationError(f"invalid parity_metadata.weights_status {w_status!r}")
         expected_wao = w_status.startswith("attested_only")
         if raw_wao is not None and raw_wao is not expected_wao:

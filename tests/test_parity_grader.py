@@ -46,7 +46,11 @@ from bathos.schema import Run
 from tests._parity_clock import LEDGER_CLOCK, freeze_ledger_clock, set_ledger_clock
 from tests._parity_compared_calls import both_sides
 from tests._parity_env_seed import install_code_key_seed, write_pin_copy
-from tests._parity_judgements import install_declare_seed
+from tests._parity_judgements import (
+    install_declare_seed,
+    materialize_test_declaration,
+    render_test_declaration,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -239,20 +243,20 @@ class TestMinimalGraderAndNCs:
         cat = tmp_path / "catalog"
         init_catalog(cat)
         decl_path = repo / "demo.parity.bth.toml"
-        decl = tomllib.loads(render_declaration_scaffold("demo-record-v1"))
+        decl = tomllib.loads(render_test_declaration("demo-record-v1"))
         decl["reference"][0] = {
             "id": "upstream-ref",
             "role": "comparator",
             "kind": "upstream_live",
-            "identity": {"repo": "https://github.com/example/upstream", "commit": "a" * 40},
+            "identity": {"repo": "https://github.com/bathos-tests/upstream", "commit": "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f"},
             "licence": "MIT",
         }
         # Rewrite TOML using upstream_live for reference_arrays fixture tests
-        raw_toml = render_declaration_scaffold("demo-record-v1").replace(
+        raw_toml = render_test_declaration("demo-record-v1").replace(
             'kind = "sealed_dump"\n'
-            'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
+            'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
             'kind = "upstream_live"\n'
-            f'identity = {{ repo = "https://github.com/example/upstream", commit = "{"a" * 40}" }}',
+            'identity = { repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
         )
         decl_path.write_text(raw_toml, encoding="utf-8")
         decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
@@ -426,10 +430,12 @@ class TestMinimalGraderAndNCs:
         dump_path.write_bytes(dump_bytes)
         ingest_sealed_dump(dump_path, expected_sha256=dump_sha, store=store, stem="multi")
 
-        base_toml = render_declaration_scaffold("sealed-b4-v1").replace(
-            "0000000000000000000000000000000000000000000000000000000000000000",
-            dump_sha,
-            1,
+        base_toml = materialize_test_declaration(
+            render_declaration_scaffold("sealed-b4-v1").replace(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                dump_sha,
+                1,
+            )
         )
         decl_path = repo / "b4.parity.bth.toml"
         decl_path.write_text(base_toml, encoding="utf-8")
@@ -533,7 +539,7 @@ class TestMinimalGraderAndNCs:
         with pytest.raises(ParityValidationError, match="mode"):
             grade_parity_record(decl_path, parity_store=store, catalog_dir=cat)
 
-        bad_g02 = render_declaration_scaffold("demo-record-v1").replace('pairing = "fixture"', 'pairing = "live"')
+        bad_g02 = render_test_declaration("demo-record-v1").replace('pairing = "fixture"', 'pairing = "live"')
         decl_path.write_text(bad_g02, encoding="utf-8")
         with pytest.raises(ParityValidationError, match="G02_LIVE_PAIRING_FORBIDDEN"):
             grade_parity_record(decl_path, parity_store=store, catalog_dir=cat)
@@ -761,10 +767,12 @@ class TestMinimalGraderAndNCs:
         fake_p.write_bytes(fake_bytes)
         ingest_sealed_dump(fake_p, expected_sha256=fake_sha, store=store, stem="fake")
 
-        decl_toml = render_declaration_scaffold("sealed-demo-v1").replace(
-            "0000000000000000000000000000000000000000000000000000000000000000",
-            real_sha,
-            1,
+        decl_toml = materialize_test_declaration(
+            render_declaration_scaffold("sealed-demo-v1").replace(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                real_sha,
+                1,
+            )
         )
         decl_path = repo / "sealed.parity.bth.toml"
         decl_path.write_text(decl_toml, encoding="utf-8")
@@ -1751,7 +1759,7 @@ class TestMinimalGraderAndNCs:
         cat = tmp_path / "catalog"
         init_catalog(cat)
         decl_path = repo / "demo.parity.bth.toml"
-        decl_path.write_text(render_declaration_scaffold("item-a-v1", impl_name="aminx"), encoding="utf-8")
+        decl_path.write_text(render_test_declaration("item-a-v1", impl_name="aminx"), encoding="utf-8")
         declare_parity_record(decl_path, parity_store=store)
 
         # Missing .bth.toml and unset BTH_PROJECT_SLUG MUST raise (never fall back to implementation.name)
@@ -1981,11 +1989,11 @@ class TestRing1FindingsWeightsAndDirtyRuns:
         cat = tmp_path / "catalog"
         init_catalog(cat)
         decl_path = repo / "demo.parity.bth.toml"
-        raw_toml = render_declaration_scaffold("demo-weights-v1", impl_name="aminx").replace(
+        raw_toml = render_test_declaration("demo-weights-v1", impl_name="aminx").replace(
             'kind = "sealed_dump"\n'
-            'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
+            'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
             'kind = "upstream_live"\n'
-            f'identity = {{ repo = "https://github.com/example/upstream", commit = "{"a" * 40}" }}',
+            'identity = { repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
         )
         decl_path.write_text(raw_toml, encoding="utf-8")
         decl = tomllib.loads(raw_toml)
@@ -2040,8 +2048,8 @@ class TestRing1FindingsWeightsAndDirtyRuns:
                 'artifact_path = "data/weights/model.eqx.zst"\n'
                 f'artifact_sha256 = "{weights_sha}"\n'
                 'source_checkpoint_status = "rederived"\n'
-                'hf_repo = "example/aminx-weights"\n'
-                f'hf_revision = "{"c" * 40}"\n'
+                'hf_repo = "bathos-tests/aminx-weights"\n'
+                'hf_revision = "8c2e4a6f0b1d3e5a7c9b1d3f5e7a9c0b2d4e6f8a"\n'
             ),
             encoding="utf-8",
         )
@@ -2054,8 +2062,8 @@ class TestRing1FindingsWeightsAndDirtyRuns:
             "artifact_path": "data/weights/model.eqx.zst",
             "artifact_sha256": weights_sha,
             "source_checkpoint_status": "rederived",
-            "hf_repo": "example/aminx-weights",
-            "hf_revision": "c" * 40,
+            "hf_repo": "bathos-tests/aminx-weights",
+            "hf_revision": "8c2e4a6f0b1d3e5a7c9b1d3f5e7a9c0b2d4e6f8a",
         }
         res_schema = json.loads(
             importlib.resources.files("bathos").joinpath("schemas", "parity_result.v1.json").read_text(encoding="utf-8")
@@ -2233,11 +2241,11 @@ class TestRing1Finding5BackendVersionMismatch:
         cat = tmp_path / "catalog"
         init_catalog(cat)
         decl_path = repo / "demo.parity.bth.toml"
-        raw_toml = render_declaration_scaffold("demo-f5-v1", impl_name="aminx").replace(
+        raw_toml = render_test_declaration("demo-f5-v1", impl_name="aminx").replace(
             'kind = "sealed_dump"\n'
-            'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
+            'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
             'kind = "upstream_live"\n'
-            f'identity = {{ repo = "https://github.com/example/upstream", commit = "{"a" * 40}" }}',
+            'identity = { repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
         )
         decl_path.write_text(raw_toml, encoding="utf-8")
         decl = tomllib.loads(raw_toml)
@@ -2458,10 +2466,12 @@ class TestRing1Finding6AminxMultiRunSingleStore:
         dump_p.write_bytes(dump_bytes)
         ingest_sealed_dump(dump_p, expected_sha256=dump_sha, store=store, stem="frustrampnn_1ubq")
 
-        raw_toml = render_declaration_scaffold("aminx-frustrampnn-score-v1", impl_name="aminx").replace(
-            "0000000000000000000000000000000000000000000000000000000000000000",
-            dump_sha,
-            1,
+        raw_toml = materialize_test_declaration(
+            render_declaration_scaffold("aminx-frustrampnn-score-v1", impl_name="aminx").replace(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                dump_sha,
+                1,
+            )
         )
         base_decl = tomllib.loads(raw_toml)
         c0 = base_decl["cell_plan"][0]
@@ -2647,10 +2657,12 @@ class TestRing1Finding6AminxMultiRunSingleStore:
         dump_p.write_bytes(dump_bytes)
         ingest_sealed_dump(dump_p, expected_sha256=dump_sha, store=store, stem="frustrampnn_1ubq")
 
-        raw_toml = render_declaration_scaffold("aminx-frustrampnn-score-v1", impl_name="aminx").replace(
-            "0000000000000000000000000000000000000000000000000000000000000000",
-            dump_sha,
-            1,
+        raw_toml = materialize_test_declaration(
+            render_declaration_scaffold("aminx-frustrampnn-score-v1", impl_name="aminx").replace(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                dump_sha,
+                1,
+            )
         )
         base_decl = tomllib.loads(raw_toml)
         c0 = base_decl["cell_plan"][0]
@@ -2745,10 +2757,12 @@ class TestRing1Finding6AminxMultiRunSingleStore:
         dump_p.write_bytes(dump_bytes)
         ingest_sealed_dump(dump_p, expected_sha256=dump_sha, store=store, stem="frustrampnn_1ubq")
 
-        raw_toml = render_declaration_scaffold("aminx-frustrampnn-score-v1", impl_name="aminx").replace(
-            "0000000000000000000000000000000000000000000000000000000000000000",
-            dump_sha,
-            1,
+        raw_toml = materialize_test_declaration(
+            render_declaration_scaffold("aminx-frustrampnn-score-v1", impl_name="aminx").replace(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                dump_sha,
+                1,
+            )
         )
         base_decl = tomllib.loads(raw_toml)
         c0 = base_decl["cell_plan"][0]
@@ -3512,12 +3526,12 @@ class TestRevision11CitedAndUnknownRuns:
         init_catalog(cat)
 
         raw = (
-            render_declaration_scaffold("sup-smoke-v1", impl_name="demo")
+            render_test_declaration("sup-smoke-v1", impl_name="demo")
             .replace(
                 'kind = "sealed_dump"\n'
-                'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
+                'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
                 'kind = "upstream_live"\n'
-                f'identity = {{ repo = "https://github.com/example/upstream", commit = "{"a" * 40}" }}',
+                'identity = { repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
             )
             .replace('axis_value = { input = "example" }', 'axis_value = { input = "counted" }')
         )
@@ -3606,5 +3620,139 @@ class TestRevision11CitedAndUnknownRuns:
         assert dirty_entry["cited_by_counted_cell"] is False
         assert res["cell_counts"]["dirty_runs"] == 0
         assert res["dirty_evidence_run_ids"] == []
+
+
+class TestPendingConversionAndPreResultsAntiBypassGate:
+    _SRC_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    def test_pending_conversion_unconditionally_refused_in_grader(self, tmp_path: Path) -> None:
+        from bathos.parity.grader import ParityGradeError, _verify_implementation_weights
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _init_git_repo(repo)
+        (repo / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
+        store = tmp_path / "store"
+        cat = tmp_path / "catalog"
+        init_catalog(cat)
+
+        decl_path = repo / "pending.parity.bth.toml"
+        raw = render_test_declaration("demo-pending-v1", impl_name="aminx") + (
+            "\n[implementation.weights]\n"
+            'source_checkpoint_status = "pending_conversion"\n'
+            'attested_source_checkpoint = "checkpoints/source.pt"\n'
+            f'attested_source_checkpoint_sha256 = "{self._SRC_SHA}"\n'
+        )
+        decl_path.write_text(raw, encoding="utf-8")
+        declare_parity_record(decl_path, parity_store=store)
+
+        with pytest.raises(ParityGradeError, match="pending_conversion"):
+            grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+        # Even if someone constructs a dict with artifact_path + pending_conversion, _verify_implementation_weights refuses
+        with pytest.raises(ParityGradeError, match="pending_conversion"):
+            _verify_implementation_weights(
+                declaration={
+                    "implementation": {
+                        "weights": {
+                            "artifact_path": "data/w.bin",
+                            "artifact_sha256": self._SRC_SHA,
+                            "source_checkpoint_status": "pending_conversion",
+                        }
+                    }
+                },
+                decl_path=decl_path,
+                manifests=[],
+            )
+
+    def test_grader_anti_bypass_gate_refuses_pre_results_amendment_after_results(
+        self, tmp_path: Path
+    ) -> None:
+        from bathos.parity.amend import amend_parity_record
+        from bathos.parity.grader import ParityGradeError
+
+        # 1. Run starts before amended v2 ledger entry -> ParityGradeError
+        repo = tmp_path / "repo1"
+        repo.mkdir()
+        _init_git_repo(repo)
+        (repo / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
+        store = tmp_path / "store1"
+        cat = tmp_path / "cat1"
+        init_catalog(cat)
+
+        decl_path = repo / "bypass.parity.bth.toml"
+        raw_v1 = render_test_declaration("demo-bypass-v1", impl_name="aminx")
+        decl_path.write_text(raw_v1, encoding="utf-8")
+        declare_parity_record(decl_path, parity_store=store)
+        decl_v1 = tomllib.loads(raw_v1)
+        cid = _cell_id_from_decl(decl_v1)
+
+        # Amend pre-results (no evidence exists yet) to create v2 with phase = "pre_results"
+        amend_parity_record(decl_path, reason="pre-results tweak", parity_store=store, catalog_dir=cat)
+        decl_sha_v2 = _sha_file(decl_path)
+
+        # Now write an evidence run whose timestamp is BEFORE LEDGER_CLOCK (results_start <= v2.appended_at)
+        write_run(
+            Run(
+                project_slug="demo",
+                command="bth run ev.py",
+                argv=[],
+                git_hash="3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f",
+                git_branch="main",
+                git_dirty=False,
+                declaration_blob_sha256=decl_sha_v2,
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                env_completeness="complete",
+                id="r-before-v2",
+                timestamp=LEDGER_CLOCK - timedelta(minutes=5),
+                exit_code=0,
+                status="completed",
+                outcome="pass",
+            ),
+            cat,
+        )
+        write_cell_evidence(
+            store=store,
+            record_id="demo-bypass-v1",
+            cell_id=cid,
+            run_id="r-before-v2",
+            ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
+            reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
+            input_sha256={"ours": ["3b7d1f9e" * 8], "reference": ["4f8e2c1a" * 8]},
+            compared_calls=both_sides(),
+        )
+
+        with pytest.raises(ParityGradeError, match="pre_results amendment cannot apply after results exist"):
+            grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+        # 2. first_has_prior_runs=True with [amendment].phase="pre_results" -> ParityGradeError
+        repo2 = tmp_path / "repo2"
+        repo2.mkdir()
+        _init_git_repo(repo2)
+        (repo2 / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
+        store2 = tmp_path / "store2"
+        cat2 = tmp_path / "cat2"
+        init_catalog(cat2)
+
+        decl_path2 = repo2 / "prior.parity.bth.toml"
+        raw2 = render_test_declaration("demo-prior-v1", impl_name="aminx").replace(
+            "prior_runs = []", 'prior_runs = ["run_prev_1"]'
+        )
+        decl_path2.write_text(raw2, encoding="utf-8")
+        v1_res = declare_parity_record(decl_path2, parity_store=store2)
+        decl_path2.write_text(
+            raw2.replace(
+                'badge_min_tier = "toy"',
+                f'badge_min_tier = "toy"\nsupersedes = "demo-prior-v1@{v1_res.declaration_sha256[:12]}"',
+            )
+            + '\n[amendment]\nphase = "pre_results"\nreason = "forged pre_results with prior_runs"\n',
+            encoding="utf-8",
+        )
+        declare_parity_record(decl_path2, parity_store=store2)
+
+        with pytest.raises(ParityGradeError, match="pre_results amendment cannot apply after results exist"):
+            grade_parity_record(decl_path2, parity_store=store2, catalog_dir=cat2, track_run=False)
+
 
 

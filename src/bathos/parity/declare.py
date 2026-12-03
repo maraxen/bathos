@@ -118,7 +118,7 @@ def declare_parity_record(
     """Validate and write a declaration blob + HEAD metadata to the parity store."""
     path = Path(decl_path).resolve()
     raw_bytes, data = load_parsed_declaration(path)
-    issues = validate_declaration(data)
+    issues = validate_declaration(data, allow_draft=False)
     if issues:
         raise ParityValidationError(issues)
 

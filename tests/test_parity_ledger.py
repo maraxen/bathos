@@ -120,14 +120,14 @@ def _git_repo(repo: Path) -> None:
 
 def test_declare_before_and_after_package_blob_unchanged_and_second_run_appends(tmp_path: Path) -> None:
     from bathos.parity.declare import declare_parity_record
-    from bathos.parity.schema import render_declaration_scaffold
     from bathos.parity.store import ParityStore, atomic_write_json
+    from tests._parity_judgements import render_test_declaration
 
     repo = tmp_path / "repo"
     _git_repo(repo)
     store = tmp_path / "store"
     decl = repo / "demo.parity.bth.toml"
-    raw_v1 = render_declaration_scaffold("demo-record-v1").encode("utf-8")
+    raw_v1 = render_test_declaration("demo-record-v1").encode("utf-8")
     decl.write_bytes(raw_v1)
 
     # State left by the pre-WP02 declare: blob, version metadata and first.json, no ledger.
@@ -518,12 +518,12 @@ def _run_declares_concurrently(decls: list[Path], store: Path) -> list[int]:
 
 
 def test_two_processes_declaring_the_same_bytes_append_one_entry(tmp_path: Path) -> None:
-    from bathos.parity.schema import render_declaration_scaffold
+    from tests._parity_judgements import render_test_declaration
 
     repo = tmp_path / "repo"
     _git_repo(repo)
     decl = repo / "demo.parity.bth.toml"
-    decl.write_text(render_declaration_scaffold("demo-record-v1"), encoding="utf-8")
+    decl.write_text(render_test_declaration("demo-record-v1"), encoding="utf-8")
     store = tmp_path / "store"
 
     codes = _run_declares_concurrently([decl, decl], store)
@@ -535,11 +535,11 @@ def test_two_processes_declaring_the_same_bytes_append_one_entry(tmp_path: Path)
 
 
 def test_two_processes_declaring_two_versions_make_a_linear_supersedes_chain(tmp_path: Path) -> None:
-    from bathos.parity.schema import render_declaration_scaffold
+    from tests._parity_judgements import render_test_declaration
 
     repo = tmp_path / "repo"
     _git_repo(repo)
-    raw_v1 = render_declaration_scaffold("demo-record-v1")
+    raw_v1 = render_test_declaration("demo-record-v1")
     raw_v2 = raw_v1.replace("atol = 1e-4", "atol = 1e-2")
     assert raw_v1 != raw_v2
     a = repo / "a.parity.bth.toml"
@@ -659,7 +659,7 @@ def test_declare_records_the_on_disk_metadata_when_the_version_is_already_known(
 
     from bathos.parity import declare as declare_mod
     from bathos.parity.declare import declare_parity_record
-    from bathos.parity.schema import render_declaration_scaffold
+    from tests._parity_judgements import render_test_declaration
 
     # Injected clock with two distinct fixed stamps: the second declare must not be what is recorded.
     first_stamp = _dt.datetime(2026, 1, 1, tzinfo=_dt.UTC)
@@ -677,7 +677,7 @@ def test_declare_records_the_on_disk_metadata_when_the_version_is_already_known(
     _git_repo(repo)
     store = tmp_path / "store"
     decl = repo / "demo.parity.bth.toml"
-    decl.write_text(render_declaration_scaffold("demo-record-v1"), encoding="utf-8")
+    decl.write_text(render_test_declaration("demo-record-v1"), encoding="utf-8")
     first = declare_parity_record(decl, parity_store=store)
     on_disk = json.loads((store / "declarations" / "demo-record-v1" / f"{first.declaration_sha256}.json").read_text())
 
@@ -756,12 +756,12 @@ def test_declare_cli_turns_ledger_and_os_failures_into_an_error_exit(
 ) -> None:
     from bathos.cli_cyclopts import app
     from bathos.parity import declare as declare_mod
-    from bathos.parity.schema import render_declaration_scaffold
+    from tests._parity_judgements import render_test_declaration
 
     repo = tmp_path / "repo"
     _git_repo(repo)
     decl = repo / "demo.parity.bth.toml"
-    decl.write_text(render_declaration_scaffold("demo-record-v1"), encoding="utf-8")
+    decl.write_text(render_test_declaration("demo-record-v1"), encoding="utf-8")
     monkeypatch.setenv("BTH_PARITY_STORE", str(tmp_path / "store"))
 
     def _fail(*_args: object, **_kwargs: object) -> None:

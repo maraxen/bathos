@@ -10599,6 +10599,7 @@ def parity_amend_tool(
     judgement_id: str = "",
     reason: str = "",
     derived_from_observation: str = "",
+    phase: str = "",
     parity_store: str = "",
     catalog_dir: str = "",
     judgement_store: str = "",
@@ -10616,6 +10617,7 @@ def parity_amend_tool(
         judgement_id=judgement_id or None,
         reason=reason or None,
         derived_from_observation=derived_from_observation or None,
+        phase=phase or None,
         parity_store=parity_store or None,
         catalog_dir=cat_dir,
         output_path=output_path or None,
@@ -10636,6 +10638,7 @@ def parity_amend_tool(
         "judgement_id": res.judgement_id,
         "reason": res.reason,
         "derived_from_observation": res.derived_from_observation,
+        "phase": res.phase,
     }
 
 
@@ -10647,6 +10650,7 @@ async def mcp_parity_amend_tool(
     judgement_id: str = "",
     reason: str = "",
     derived_from_observation: str = "",
+    phase: str = "",
     parity_store: str = "",
     catalog_dir: str = "",
     judgement_store: str = "",
@@ -10662,6 +10666,7 @@ async def mcp_parity_amend_tool(
         judgement_id=judgement_id,
         reason=reason,
         derived_from_observation=derived_from_observation,
+        phase=phase,
         parity_store=parity_store,
         catalog_dir=catalog_dir,
         judgement_store=judgement_store,

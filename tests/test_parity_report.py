@@ -51,7 +51,11 @@ from tests._parity_env_seed import (
     without_declared_frameworks,
     write_pin_copy,
 )
-from tests._parity_judgements import install_declare_seed
+from tests._parity_judgements import (
+    install_declare_seed,
+    materialize_test_declaration,
+    render_test_declaration,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -287,11 +291,11 @@ def _build_graded_fixture(tmp_path: Path, *, run_evidence: bool = True) -> tuple
     init_catalog(cat_dir)
     decl_path = repo / "demo.parity.bth.toml"
     raw_toml = without_declared_frameworks(
-        render_declaration_scaffold("demo-report-v1", impl_name="aminx").replace(
+        render_test_declaration("demo-report-v1", impl_name="aminx").replace(
             'kind = "sealed_dump"\n'
-            'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
+            'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
             'kind = "upstream_live"\n'
-            f'identity = {{ repo = "https://github.com/example/upstream", commit = "{"a" * 40}" }}',
+            'identity = { repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
         )
     )
     decl_path.write_text(raw_toml, encoding="utf-8")
@@ -746,11 +750,11 @@ class TestReportCoreAndDisclosureTiers:
         init_catalog(cat_dir)
 
         decl_path = repo / "frustra_demo.parity.bth.toml"
-        raw_toml = render_declaration_scaffold("aminx-demo-v1", impl_name="aminx").replace(
+        raw_toml = render_test_declaration("aminx-demo-v1", impl_name="aminx").replace(
             'kind = "sealed_dump"\n'
-            'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
+            'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
             'kind = "upstream_live"\n'
-            f'identity = {{ repo = "https://github.com/example/upstream", commit = "{"a" * 40}" }}',
+            'identity = { repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
         )
         decl_path.write_text(raw_toml, encoding="utf-8")
         decl = tomllib.loads(raw_toml)
@@ -884,10 +888,12 @@ class TestReportCoreAndDisclosureTiers:
         ingest_sealed_dump(dump_p, expected_sha256=dump_sha, store=s_store, stem="dump")
 
         s_decl_path = s_repo / "sealed.parity.bth.toml"
-        s_toml = render_declaration_scaffold("sealed-badge-v1", impl_name="aminx").replace(
-            "0000000000000000000000000000000000000000000000000000000000000000",
-            dump_sha,
-            1,
+        s_toml = materialize_test_declaration(
+            render_declaration_scaffold("sealed-badge-v1", impl_name="aminx").replace(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                dump_sha,
+                1,
+            )
         )
         s_decl_path.write_text(s_toml, encoding="utf-8")
         s_decl = tomllib.loads(s_toml)
@@ -1320,11 +1326,11 @@ class TestReportCoreAndDisclosureTiers:
         cat_dir = tmp_path / "catalog"
         init_catalog(cat_dir)
         decl_path = repo / "dirty.parity.bth.toml"
-        raw_toml = render_declaration_scaffold("demo-dirty-v1", impl_name="aminx").replace(
+        raw_toml = render_test_declaration("demo-dirty-v1", impl_name="aminx").replace(
             'kind = "sealed_dump"\n'
-            'identity = { dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", producer_run_id = "run_0000", upstream_commit = "0000000000000000000000000000000000000000" }',
+            'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
             'kind = "upstream_live"\n'
-            f'identity = {{ repo = "https://github.com/example/upstream", commit = "{"a" * 40}" }}',
+            'identity = { repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
         )
         decl_path.write_text(raw_toml, encoding="utf-8")
         decl = tomllib.loads(raw_toml)
@@ -1934,10 +1940,12 @@ class TestRing1Findings5And6Report:
         dump_p.write_bytes(dump_bytes)
         ingest_sealed_dump(dump_p, expected_sha256=dump_sha, store=store, stem="frustrampnn_1ubq")
 
-        raw_toml = render_declaration_scaffold("aminx-frustrampnn-score-v1", impl_name="aminx").replace(
-            "0000000000000000000000000000000000000000000000000000000000000000",
-            dump_sha,
-            1,
+        raw_toml = materialize_test_declaration(
+            render_declaration_scaffold("aminx-frustrampnn-score-v1", impl_name="aminx").replace(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                dump_sha,
+                1,
+            )
         )
         base_decl = tomllib.loads(raw_toml)
         c0 = base_decl["cell_plan"][0]
@@ -2114,10 +2122,12 @@ class TestRing1Findings5And6Report:
             dump_p = sub / "frustrampnn_1ubq.npz"
             dump_p.write_bytes(dump_bytes)
             ingest_sealed_dump(dump_p, expected_sha256=dump_sha, store=store, stem="frustrampnn_1ubq")
-            raw_toml = render_declaration_scaffold("aminx-frustrampnn-score-v1", impl_name="aminx").replace(
-                "0000000000000000000000000000000000000000000000000000000000000000",
-                dump_sha,
-                1,
+            raw_toml = materialize_test_declaration(
+                render_declaration_scaffold("aminx-frustrampnn-score-v1", impl_name="aminx").replace(
+                    "0000000000000000000000000000000000000000000000000000000000000000",
+                    dump_sha,
+                    1,
+                )
             )
             base_decl = tomllib.loads(raw_toml)
             c0 = base_decl["cell_plan"][0]
@@ -2257,3 +2267,55 @@ class TestRing1Findings5And6Report:
         assert "dirty runs (1)" in rep2["badge"]["t1"].split(" · ")
         assert "superseded runs (1)" in rep2["badge"]["t1"].split(" · ")
         assert verify_parity_report(rep_p2, parity_store=store_dir2, catalog_dir=cat2)["verified"] is True
+
+
+def test_report_and_badge_refuse_pending_conversion_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from bathos.parity import report as report_mod
+    from bathos.parity.badge import BadgeValidationError, _weights_attested_only_checked
+    from bathos.parity.grader import ParityGradeError
+    from bathos.parity.report import _weights_provenance_text
+
+    with pytest.raises(BadgeValidationError, match="weights_status"):
+        _weights_attested_only_checked({"weights_status": "pending_conversion"})
+
+    with pytest.raises(ParityReportVerifyError, match="source_checkpoint_status"):
+        _weights_provenance_text({"parity_metadata": {"weights_status": "pending_conversion"}})
+
+    (tmp_path / "pend").mkdir()
+    decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path / "pend", run_evidence=False)
+    decl_path.write_text(
+        decl_path.read_text(encoding="utf-8")
+        + (
+            "\n[implementation.weights]\n"
+            'source_checkpoint_status = "pending_conversion"\n'
+            'attested_source_checkpoint = "checkpoints/source.pt"\n'
+            'attested_source_checkpoint_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"\n'
+        ),
+        encoding="utf-8",
+    )
+    res_obj = json.loads(res_path.read_text(encoding="utf-8"))
+    res_obj["record_sha256"] = hashlib.sha256(decl_path.read_bytes()).hexdigest()
+    res_path.write_text(json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    with pytest.raises(ParityGradeError, match="pending_conversion"):
+        build_parity_report(res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            report_mod,
+            "grade_parity_record",
+            lambda *_a, **_k: SimpleNamespace(environment_note=None, environment_differs=[]),
+        )
+        with pytest.raises(ParityReportVerifyError, match="source_checkpoint_status"):
+            build_parity_report(res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir)
+
+    # Also verify validate_report_structure rejects pending_conversion in parity_metadata.weights_status
+    (tmp_path / "ok").mkdir()
+    decl_ok, res_ok, store_ok, cat_ok = _build_graded_fixture(tmp_path / "ok", run_evidence=False)
+    _, rep_ok = build_parity_report(res_ok, decl_path=decl_ok, parity_store=store_ok, catalog_dir=cat_ok)
+    rep_ok["parity_metadata"]["weights_status"] = "pending_conversion"
+    rep_issues = validate_report_structure(rep_ok)
+    assert any(i.code == "REPORT_ENUM" and "weights_status" in i.path for i in rep_issues), rep_issues

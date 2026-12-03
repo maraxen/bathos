@@ -22,7 +22,11 @@ _SUPERSEDES_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,80}@[0-9a-f]{12}\Z")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 
 # Closed vocabularies (§3.2 - §3.10)
-WEIGHTS_CHECKPOINT_STATUSES = frozenset({"rederived", "attested_only", "attested_only_source_deleted"})
+WEIGHTS_CHECKPOINT_STATUSES_GRADABLE = frozenset(
+    {"rederived", "attested_only", "attested_only_source_deleted"}
+)
+WEIGHTS_CHECKPOINT_STATUSES = WEIGHTS_CHECKPOINT_STATUSES_GRADABLE | {"pending_conversion"}
+AMENDMENT_PHASES = frozenset({"pre_results", "post_results"})
 PRONGS = frozenset({"reimplementation", "optimisation", "approximation"})
 LAYERS_UNDER_TEST = frozenset({"kernel", "module", "model", "pipeline", "api", "cli"})
 INSTRUMENTATIONS = frozenset({"instrumented", "black_box"})
@@ -253,56 +257,111 @@ def is_sha256_hex(val: Any) -> bool:
     return isinstance(val, str) and bool(_SHA256_HEX_RE.match(val))
 
 
+_WEIGHTS_SHA256_FIELDS = frozenset(
+    {
+        "artifact_sha256",
+        "attested_source_checkpoint_sha256",
+        "weights_lock_sha256",
+        "source_leaf_hash",
+        "conversion_script_sha256",
+    }
+)
+_WEIGHTS_PENDING_OPTIONAL_FIELDS = (
+    "weights_lock_path",
+    "weights_lock_sha256",
+    "source_leaf_hash",
+    "hf_repo",
+    "hf_revision",
+    "provenance_note",
+)
+_WEIGHTS_GRADABLE_OPTIONAL_FIELDS = (
+    "attested_source_checkpoint",
+    "attested_source_checkpoint_sha256",
+    "weights_lock_path",
+    "weights_lock_sha256",
+    "source_leaf_hash",
+    "manifest_path",
+    "conversion_script",
+    "conversion_script_sha256",
+    "conversion_command",
+    "hf_repo",
+    "hf_revision",
+    "provenance_note",
+)
+
+
 def _validate_implementation_weights(
     weights: Any,
     prefix: str,
     issues: list[ValidationIssue],
     *,
     code_prefix: str = "G01",
+    allowed_statuses: frozenset[str] = WEIGHTS_CHECKPOINT_STATUSES,
 ) -> None:
     if not isinstance(weights, Mapping):
         issues.append(ValidationIssue(prefix, f"{code_prefix}_TYPE", f"{prefix} must be a table"))
         return
-    _require_fields(
-        weights,
-        prefix,
-        ("artifact_path", "artifact_sha256", "source_checkpoint_status"),
-        issues,
-    )
-    _require_nonempty_str_fields(
-        weights,
-        prefix,
-        ("artifact_path", "artifact_sha256", "source_checkpoint_status"),
-        issues,
-    )
-    asha = weights.get("artifact_sha256")
-    if isinstance(asha, str) and asha.strip() and not is_sha256_hex(asha):
-        issues.append(
-            ValidationIssue(
-                f"{prefix}.artifact_sha256",
-                f"{code_prefix}_VALUE",
-                "artifact_sha256 must be a 64-char lowercase hex sha256",
-            )
-        )
+    _require_fields(weights, prefix, ("source_checkpoint_status",), issues)
+    _require_nonempty_str_fields(weights, prefix, ("source_checkpoint_status",), issues)
     status = weights.get("source_checkpoint_status")
-    if isinstance(status, str) and status.strip() and status not in WEIGHTS_CHECKPOINT_STATUSES:
+    if isinstance(status, str) and status.strip() and status not in allowed_statuses:
         issues.append(
             ValidationIssue(
                 f"{prefix}.source_checkpoint_status",
                 f"{code_prefix}_ENUM",
-                f"invalid source_checkpoint_status {status!r}; expected one of {sorted(WEIGHTS_CHECKPOINT_STATUSES)}",
+                f"invalid source_checkpoint_status {status!r}; expected one of {sorted(allowed_statuses)}",
             )
         )
-    for opt_field in ("hf_repo", "hf_revision"):
+
+    if status == "pending_conversion" and "pending_conversion" in allowed_statuses:
+        req_fields: tuple[str, ...] = ("attested_source_checkpoint", "attested_source_checkpoint_sha256")
+        opt_fields = _WEIGHTS_PENDING_OPTIONAL_FIELDS
+        for forbidden_f in ("artifact_path", "artifact_sha256"):
+            if forbidden_f in weights:
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.{forbidden_f}",
+                        f"{code_prefix}_FORBIDDEN_FIELD",
+                        f"'{prefix}.{forbidden_f}' is forbidden when source_checkpoint_status is 'pending_conversion'",
+                    )
+                )
+    else:
+        req_fields = ("artifact_path", "artifact_sha256")
+        opt_fields = _WEIGHTS_GRADABLE_OPTIONAL_FIELDS
+
+    _require_fields(weights, prefix, req_fields, issues)
+    _require_nonempty_str_fields(weights, prefix, req_fields, issues)
+
+    for opt_field in opt_fields:
         if opt_field in weights and weights[opt_field] is not None:
             val = weights[opt_field]
             if not isinstance(val, str):
                 issues.append(
-                    ValidationIssue(f"{prefix}.{opt_field}", f"{code_prefix}_TYPE", f"'{prefix}.{opt_field}' must be a string")
+                    ValidationIssue(
+                        f"{prefix}.{opt_field}",
+                        f"{code_prefix}_TYPE",
+                        f"'{prefix}.{opt_field}' must be a string",
+                    )
                 )
             elif not val.strip():
                 issues.append(
-                    ValidationIssue(f"{prefix}.{opt_field}", f"{code_prefix}_EMPTY_FIELD", f"'{prefix}.{opt_field}' must be non-empty")
+                    ValidationIssue(
+                        f"{prefix}.{opt_field}",
+                        f"{code_prefix}_EMPTY_FIELD",
+                        f"'{prefix}.{opt_field}' must be non-empty",
+                    )
+                )
+
+    for sha_field in _WEIGHTS_SHA256_FIELDS:
+        if sha_field in weights and weights[sha_field] is not None:
+            sha_val = weights[sha_field]
+            if isinstance(sha_val, str) and sha_val.strip() and not is_sha256_hex(sha_val):
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.{sha_field}",
+                        f"{code_prefix}_VALUE",
+                        f"{sha_field} must be a 64-char lowercase hex sha256",
+                    )
                 )
 
 
@@ -595,7 +654,236 @@ def _validate_use_entry(
                 )
 
 
-def validate_declaration(data: Mapping[str, Any]) -> list[ValidationIssue]:
+_HEX_DIGEST_RE = re.compile(r"^[0-9a-f]{8,}\Z")
+_HEX_SEQ_ASC = "0123456789abcdef" * 2
+_HEX_SEQ_DESC = "fedcba9876543210" * 2
+_SENTINEL_JDG_RE = re.compile(r"^jdg_0{12,}[0-9a-f]{0,4}\Z", re.IGNORECASE)
+_SENTINEL_TOKEN_RE = re.compile(
+    r"(?:^|[:/@._-])(pending|todo|tbd|fixme|changeme|placeholder|unknown)(?:$|[:/@._-])",
+    re.IGNORECASE,
+)
+_ANGLE_PLACEHOLDER_RE = re.compile(r"<[^>]+>")
+_RUN_ID_ZERO_RE = re.compile(r"^run_0+\Z", re.IGNORECASE)
+_SCAFFOLD_URL_RE = re.compile(
+    r"(?:^|[:/@.])(?:github\.com/example|example\.com|example\.org)(?:$|[:/?#\s])",
+    re.IGNORECASE,
+)
+
+_PLACEHOLDER_HINT = " (replace before declare/amend, or pass --draft to bth parity validate)"
+
+
+def _is_low_entropy_hex_digest(raw: Any) -> bool:
+    if not isinstance(raw, str):
+        return False
+    h = raw.strip().lower()
+    if not _HEX_DIGEST_RE.match(h):
+        return False
+    if len(set(h)) == 1:
+        return True
+    if h.startswith("00000000") or h.endswith("00000000"):
+        return True
+    for unit_len in (2, 4, 8):
+        if len(h) >= unit_len * 2 and len(h) % unit_len == 0 and h == h[:unit_len] * (len(h) // unit_len):
+            return True
+    return any(
+        h[i : i + 8] in _HEX_SEQ_ASC or h[i : i + 8] in _HEX_SEQ_DESC
+        for i in range(len(h) - 7)
+    )
+
+
+def _has_sentinel_pin_token(raw: Any, *, is_run_id: bool = False) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if _SENTINEL_TOKEN_RE.search(s):
+        return "sentinel token (pending/todo/tbd/fixme/changeme/placeholder/unknown)"
+    if "@deadbeef" in s.lower():
+        return "'@deadbeef' placeholder"
+    if _ANGLE_PLACEHOLDER_RE.search(s):
+        return "angle-bracket template placeholder"
+    if _SCAFFOLD_URL_RE.search(s):
+        return "scaffold example URL"
+    if is_run_id and (_RUN_ID_ZERO_RE.match(s) or s.lower() == "synthetic"):
+        return "synthetic/zero run_id placeholder"
+    return None
+
+
+def _check_hex_placeholder(val: Any, path: str, issues: list[ValidationIssue]) -> None:
+    if _is_low_entropy_hex_digest(val):
+        issues.append(
+            ValidationIssue(
+                path,
+                "G01_PLACEHOLDER",
+                f"low-entropy or sentinel hex digest in '{path}'{_PLACEHOLDER_HINT}",
+            )
+        )
+
+
+def _check_pin_placeholder(
+    val: Any, path: str, issues: list[ValidationIssue], *, is_run_id: bool = False
+) -> None:
+    reason = _has_sentinel_pin_token(val, is_run_id=is_run_id)
+    if reason is not None:
+        issues.append(
+            ValidationIssue(
+                path,
+                "G01_PLACEHOLDER",
+                f"{reason} in '{path}'{_PLACEHOLDER_HINT}",
+            )
+        )
+
+
+def _check_jdg_placeholder(val: Any, path: str, issues: list[ValidationIssue]) -> None:
+    if isinstance(val, str) and _SENTINEL_JDG_RE.match(val.strip()):
+        issues.append(
+            ValidationIssue(
+                path,
+                "G01_PLACEHOLDER",
+                f"sentinel judgement id in '{path}'{_PLACEHOLDER_HINT}",
+            )
+        )
+
+
+def _check_use_placeholders(use_obj: Any, prefix: str, issues: list[ValidationIssue]) -> None:
+    if not isinstance(use_obj, Mapping):
+        return
+    _check_jdg_placeholder(use_obj.get("judgement_id"), f"{prefix}.judgement_id", issues)
+    metric = use_obj.get("metric")
+    if isinstance(metric, Mapping):
+        _check_pin_placeholder(metric.get("impl"), f"{prefix}.metric.impl", issues)
+    neg = use_obj.get("negative_control")
+    if isinstance(neg, Mapping):
+        _check_pin_placeholder(neg.get("impl"), f"{prefix}.negative_control.impl", issues)
+    _check_pin_placeholder(use_obj.get("decision_function"), f"{prefix}.decision_function", issues)
+
+
+def detect_placeholders(data: Mapping[str, Any]) -> list[ValidationIssue]:
+    """Detect scaffold/sentinel placeholders in structured pin, digest, and judgement fields."""
+    issues: list[ValidationIssue] = []
+
+    parity = data.get("parity")
+    if isinstance(parity, Mapping):
+        sup = parity.get("supersedes")
+        if isinstance(sup, str) and "@" in sup:
+            _check_hex_placeholder(sup.rsplit("@", 1)[1], "parity.supersedes", issues)
+
+    reg = data.get("registry")
+    if isinstance(reg, Mapping):
+        _check_hex_placeholder(reg.get("registry_id"), "registry.registry_id", issues)
+
+    impl = data.get("implementation")
+    if isinstance(impl, Mapping):
+        _check_pin_placeholder(impl.get("repo"), "implementation.repo", issues)
+        weights = impl.get("weights")
+        if isinstance(weights, Mapping):
+            for hf in (
+                "artifact_sha256",
+                "attested_source_checkpoint_sha256",
+                "weights_lock_sha256",
+                "source_leaf_hash",
+                "conversion_script_sha256",
+                "hf_revision",
+            ):
+                _check_hex_placeholder(weights.get(hf), f"implementation.weights.{hf}", issues)
+            for pf in ("artifact_path", "attested_source_checkpoint", "hf_repo"):
+                _check_pin_placeholder(weights.get(pf), f"implementation.weights.{pf}", issues)
+
+    refs = data.get("reference")
+    if isinstance(refs, list):
+        for idx, ref in enumerate(refs):
+            if not isinstance(ref, Mapping):
+                continue
+            _check_jdg_placeholder(ref.get("permitted_use_basis"), f"reference[{idx}].permitted_use_basis", issues)
+            ident = ref.get("identity")
+            if not isinstance(ident, Mapping):
+                continue
+            for hf in (
+                "dump_sha256",
+                "upstream_commit",
+                "commit",
+                "artifact_sha256",
+                "dataset_sha256",
+                "base_result_sha256",
+                "weights_sha256",
+            ):
+                _check_hex_placeholder(ident.get(hf), f"reference[{idx}].identity.{hf}", issues)
+            for pf in (
+                "producer_run_id",
+                "producer_record_id",
+                "transcription_run_id",
+                "base_record",
+                "commit",
+                "upstream_commit",
+                "repo",
+                "package",
+                "entrypoint",
+            ):
+                _check_pin_placeholder(
+                    ident.get(pf),
+                    f"reference[{idx}].identity.{pf}",
+                    issues,
+                    is_run_id=(pf in ("producer_run_id", "transcription_run_id")),
+                )
+
+    uses = data.get("use")
+    if isinstance(uses, list):
+        for idx, use in enumerate(uses):
+            _check_use_placeholders(use, f"use[{idx}]", issues)
+            if isinstance(use, Mapping):
+                pa = use.get("precision_amplification")
+                if isinstance(pa, Mapping):
+                    _check_use_placeholders(
+                        pa.get("fallback_use"),
+                        f"use[{idx}].precision_amplification.fallback_use",
+                        issues,
+                    )
+
+    tolerances = data.get("tolerance")
+    if isinstance(tolerances, list):
+        for idx, tol in enumerate(tolerances):
+            if not isinstance(tol, Mapping):
+                continue
+            _check_jdg_placeholder(tol.get("judgement_id"), f"tolerance[{idx}].judgement_id", issues)
+            be = tol.get("basis_evidence")
+            if isinstance(be, Mapping):
+                _check_hex_placeholder(be.get("dump_sha256"), f"tolerance[{idx}].basis_evidence.dump_sha256", issues)
+                _check_pin_placeholder(
+                    be.get("run_id"),
+                    f"tolerance[{idx}].basis_evidence.run_id",
+                    issues,
+                    is_run_id=True,
+                )
+
+    cell_plan = data.get("cell_plan")
+    if isinstance(cell_plan, list):
+        for idx, cell in enumerate(cell_plan):
+            if not isinstance(cell, Mapping):
+                continue
+            _check_hex_placeholder(cell.get("corpus_sha256"), f"cell_plan[{idx}].corpus_sha256", issues)
+            incompat = cell.get("incompatibility")
+            if isinstance(incompat, Mapping):
+                _check_use_placeholders(
+                    incompat.get("fallback_use"),
+                    f"cell_plan[{idx}].incompatibility.fallback_use",
+                    issues,
+                )
+
+    waivers = data.get("waiver")
+    if isinstance(waivers, list):
+        for idx, w in enumerate(waivers):
+            if isinstance(w, Mapping):
+                _check_jdg_placeholder(w.get("judgement_id"), f"waiver[{idx}].judgement_id", issues)
+
+    am = data.get("amendment")
+    if isinstance(am, Mapping):
+        _check_jdg_placeholder(am.get("judgement_id"), "amendment.judgement_id", issues)
+
+    return issues
+
+
+def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) -> list[ValidationIssue]:
     """Validate a parsed parity declaration TOML dict for WP03a (G01 + G02)."""
     issues: list[ValidationIssue] = []
 
@@ -1198,7 +1486,16 @@ def validate_declaration(data: Mapping[str, Any]) -> list[ValidationIssue]:
                         "results_seen is derived, never declared (§3.17.1)",
                     )
                 )
-            if mode == "exploratory":
+            phase = am.get("phase")
+            if phase is not None and phase not in AMENDMENT_PHASES:
+                issues.append(
+                    ValidationIssue(
+                        "amendment.phase",
+                        "G01_ENUM",
+                        f"invalid amendment phase {phase!r}; expected one of {sorted(AMENDMENT_PHASES)}",
+                    )
+                )
+            if mode == "exploratory" or phase == "pre_results":
                 _require_nonempty_str_fields(am, "amendment", ("reason",), issues)
                 for opt_f in ("judgement_id", "derived_from_observation"):
                     if opt_f in am and am[opt_f] is not None:
@@ -1215,6 +1512,9 @@ def validate_declaration(data: Mapping[str, Any]) -> list[ValidationIssue]:
             issues.append(ValidationIssue("holdout", "G01_TYPE", "[holdout] must be a table"))
         else:
             _require_fields(ho, "holdout", ("pool", "permutation", "floor"), issues)
+
+    if not allow_draft:
+        issues.extend(detect_placeholders(data))
 
     return issues
 
@@ -1427,6 +1727,7 @@ def validate_result_structure(result: Mapping[str, Any]) -> list[ValidationIssue
             "result.implementation_weights",
             issues,
             code_prefix="RESULT",
+            allowed_statuses=WEIGHTS_CHECKPOINT_STATUSES_GRADABLE,
         )
 
     cells = result.get("cells")

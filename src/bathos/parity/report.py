@@ -29,7 +29,7 @@ from bathos.parity.grader import CellOverlayHook, environment_note, grade_parity
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.schema import (
     ENVIRONMENT_STORE_KEYS,
-    WEIGHTS_CHECKPOINT_STATUSES,
+    WEIGHTS_CHECKPOINT_STATUSES_GRADABLE,
     ValidationIssue,
     canonical_json,
     evidence_run_counts_as_dirty,
@@ -397,10 +397,10 @@ def build_parity_report(
         if not isinstance(weights_sec, Mapping):
             raise ParityReportVerifyError("[implementation.weights] must be a table")
         raw_status = weights_sec.get("source_checkpoint_status")
-        if not isinstance(raw_status, str) or raw_status not in WEIGHTS_CHECKPOINT_STATUSES:
+        if not isinstance(raw_status, str) or raw_status not in WEIGHTS_CHECKPOINT_STATUSES_GRADABLE:
             raise ParityReportVerifyError(
                 f"[implementation.weights].source_checkpoint_status invalid: {raw_status!r} "
-                f"(expected one of {sorted(WEIGHTS_CHECKPOINT_STATUSES)})"
+                f"(expected one of {sorted(WEIGHTS_CHECKPOINT_STATUSES_GRADABLE)})"
             )
         weights_status = raw_status
         weights_attested_only = raw_status.startswith("attested_only")
@@ -909,7 +909,7 @@ def _weights_provenance_text(report: Mapping[str, Any]) -> str | None:
     if status is None and not attested_only:
         return None
     if status is not None:
-        if not isinstance(status, str) or status not in WEIGHTS_CHECKPOINT_STATUSES:
+        if not isinstance(status, str) or status not in WEIGHTS_CHECKPOINT_STATUSES_GRADABLE:
             raise ParityReportVerifyError(f"Invalid weights source_checkpoint_status {status!r}")
         sha_suffix = ""
         if isinstance(w_obj, Mapping) and w_obj.get("artifact_sha256"):
@@ -1195,7 +1195,7 @@ def validate_report_structure(report: Mapping[str, Any]) -> list[ValidationIssue
                     ValidationIssue(f"report.parity_metadata.{bool_k}", "REPORT_TYPE", f"{bool_k} must be boolean")
                 )
         w_st = pmeta.get("weights_status")
-        if w_st is not None and (not isinstance(w_st, str) or w_st not in WEIGHTS_CHECKPOINT_STATUSES):
+        if w_st is not None and (not isinstance(w_st, str) or w_st not in WEIGHTS_CHECKPOINT_STATUSES_GRADABLE):
             issues.append(
                 ValidationIssue(
                     "report.parity_metadata.weights_status",

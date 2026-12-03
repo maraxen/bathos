@@ -17,16 +17,24 @@ import pytest
 
 from bathos.parity.judgement import append_judgement, judgement_root
 from bathos.parity.ledger import read_entries
+from bathos.parity.schema import render_declaration_scaffold
 
-SCAFFOLD_USE_JUDGEMENT = "jdg_0000000000000001"
-SCAFFOLD_TOLERANCE_JUDGEMENT = "jdg_0000000000000002"
+SCAFFOLD_USE_JUDGEMENT = "jdg_a1b2c3d4e5f60001"
+SCAFFOLD_TOLERANCE_JUDGEMENT = "jdg_a1b2c3d4e5f60002"
+
+TEST_DUMP_SHA256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180"
+TEST_REGISTRY_ID = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b"
+TEST_UPSTREAM_COMMIT = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f"
+TEST_PRODUCER_RUN_ID = "run_prod_71c2"
+TEST_REPO_URL = "https://github.com/bathos-tests/my-tool"
+TEST_NEGATIVE_CONTROL_IMPL = "tests/parity/mutants.py::example_mutant@c4e8a1b93f27"
 
 _ACTOR: dict[str, Any] = {
     "kind": "agent",
     "name": "specification-specialist",
     "model": "claude-model-x",
     "session_id": "sess-1",
-    "dispatch_id": "dsp_0000000000000001",
+    "dispatch_id": "dsp_a1b2c3d4e5f60001",
     "agent_id": "agt-1",
 }
 
@@ -52,6 +60,48 @@ _TOLERANCE_RECORD: dict[str, Any] = {
     "actor": _ACTOR,
     "created_at": "2026-11-30T10:00:00+00:00",
 }
+
+
+def materialize_test_declaration(raw_toml: str) -> str:
+    """Replace scaffold placeholders in *raw_toml* with realistic non-sentinel test values."""
+    out = raw_toml
+    out = out.replace("https://github.com/example/", "https://github.com/bathos-tests/")
+    out = out.replace("https://example.com/", "https://bathos-tests.invalid/")
+    out = out.replace(
+        'dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"',
+        f'dump_sha256 = "{TEST_DUMP_SHA256}"',
+    )
+    out = out.replace(
+        'registry_id = "0000000000000000000000000000000000000000000000000000000000000000"',
+        f'registry_id = "{TEST_REGISTRY_ID}"',
+    )
+    out = out.replace('producer_run_id = "run_0000"', f'producer_run_id = "{TEST_PRODUCER_RUN_ID}"')
+    out = out.replace(
+        'upstream_commit = "0000000000000000000000000000000000000000"',
+        f'upstream_commit = "{TEST_UPSTREAM_COMMIT}"',
+    )
+    out = out.replace("example_mutant@deadbeef", "example_mutant@c4e8a1b93f27")
+    out = out.replace("jdg_0000000000000001", SCAFFOLD_USE_JUDGEMENT)
+    out = out.replace("jdg_0000000000000002", SCAFFOLD_TOLERANCE_JUDGEMENT)
+    return out
+
+
+def render_test_declaration(
+    record_id: str,
+    *,
+    impl_name: str = "my-tool",
+    impl_repo: str = TEST_REPO_URL,
+    impl_licence: str = "MIT",
+) -> str:
+    """Render a non-placeholder ``*.parity.bth.toml`` declaration for test fixtures."""
+    return materialize_test_declaration(
+        render_declaration_scaffold(
+            record_id,
+            impl_name=impl_name,
+            impl_repo=impl_repo,
+            impl_licence=impl_licence,
+        )
+    )
 
 
 def seed_scaffold_judgements(store_root: Path | str) -> None:

@@ -22,7 +22,6 @@ from bathos.parity import anchoring
 from bathos.parity import ledger as ledger_mod
 from bathos.parity.declare import declare_parity_record
 from bathos.parity.ledger import read_entries
-from bathos.parity.schema import render_declaration_scaffold
 from bathos.parity.store import ParityStoreConfigError
 from bathos.prereg_status import (
     PREREG_BYPASSED,
@@ -47,6 +46,7 @@ from bathos.prereg_status import (
     evaluate_prereg,
 )
 from bathos.sidecar import parse_sidecar
+from tests._parity_judgements import render_test_declaration
 
 _RECORD = "demo-record-v1"
 _OTHER = "other-record-v1"
@@ -120,7 +120,7 @@ def _declare(
 ) -> str:
     decl = (decl_dir or repo) / f"{record}.parity.bth.toml"
     decl.write_text(
-        text if text is not None else render_declaration_scaffold(record), encoding="utf-8"
+        text if text is not None else render_test_declaration(record), encoding="utf-8"
     )
     if commit:
         _git(repo, "add", "-A")
@@ -233,7 +233,7 @@ def test_sidecar_with_no_repository_above_it_is_unverifiable_not_committed(
     loose.mkdir()
     sidecar = loose / "s.bth.toml"
     sidecar.write_text(_sidecar_text(), encoding="utf-8")
-    (loose / _DECL).write_text(render_declaration_scaffold(_RECORD), encoding="utf-8")
+    (loose / _DECL).write_text(render_test_declaration(_RECORD), encoding="utf-8")
     assert _sha_of(loose / _DECL) == sha
     r = _evaluate(sidecar, store)
     assert (r.status, r.reason) == (PREREG_UNVERIFIABLE, REASON_NO_REPO)
@@ -306,7 +306,7 @@ def test_ledger_reads_stop_at_the_deadline_and_do_not_continue_afterwards(
 ) -> None:
     repo, sidecar = _project(tmp_path)
     store = tmp_path / "store"
-    v1_text = render_declaration_scaffold(_RECORD)
+    v1_text = render_test_declaration(_RECORD)
     _declare(repo, store, text=v1_text)
     for i in range(2, 5):
         _declare(repo, store, text=v1_text + f"\n# version {i}\n")
@@ -337,7 +337,7 @@ def test_declaration_path_leaving_the_repository_with_dotdot_is_refused(tmp_path
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "x.parity.bth.toml").write_text(
-        render_declaration_scaffold(_RECORD), encoding="utf-8"
+        render_test_declaration(_RECORD), encoding="utf-8"
     )
     repo, sidecar = _project(
         tmp_path, sidecar_text=_sidecar_text(declaration="../outside/x.parity.bth.toml")
@@ -352,7 +352,7 @@ def test_symlink_inside_the_repository_pointing_outside_is_refused(tmp_path: Pat
     outside = tmp_path / "outside"
     outside.mkdir()
     target = outside / "x.parity.bth.toml"
-    target.write_text(render_declaration_scaffold(_RECORD), encoding="utf-8")
+    target.write_text(render_test_declaration(_RECORD), encoding="utf-8")
     repo, sidecar = _project(
         tmp_path, sidecar_text=_sidecar_text(declaration="link.parity.bth.toml")
     )
@@ -379,7 +379,7 @@ def test_declaration_path_leaving_the_sidecar_directory_is_refused_without_a_rep
 
     monkeypatch.setattr(prereg_status, "_has_git_ancestor", lambda _directory: False)
     store = tmp_path / "store"
-    (tmp_path / "x.parity.bth.toml").write_text(render_declaration_scaffold(_RECORD), encoding="utf-8")
+    (tmp_path / "x.parity.bth.toml").write_text(render_test_declaration(_RECORD), encoding="utf-8")
     loose = tmp_path / "loose"
     loose.mkdir()
     sidecar = loose / "s.bth.toml"
@@ -425,7 +425,7 @@ def test_anchor_uses_the_declarations_store_and_records_a_store_mismatch(
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "store config")
     decl = repo / _DECL
-    decl.write_text(render_declaration_scaffold(_RECORD), encoding="utf-8")
+    decl.write_text(render_test_declaration(_RECORD), encoding="utf-8")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "decl")
     # `declare` resolves from the declaration's directory: store_a.
@@ -465,7 +465,7 @@ def test_declaration_edited_before_launch_is_not_ledgered_even_when_the_sidecar_
 def test_revert_to_an_older_version_resolves_to_that_version(tmp_path: Path) -> None:
     repo, sidecar = _project(tmp_path)
     store = tmp_path / "store"
-    v1_text = render_declaration_scaffold(_RECORD)
+    v1_text = render_test_declaration(_RECORD)
     v1 = _declare(repo, store, text=v1_text)
     _declare(repo, store, text=v1_text + _V2_SUFFIX)
     v1_again = _declare(repo, store, text=v1_text)
@@ -479,7 +479,7 @@ def test_run_with_the_v2_file_names_v2_when_v1_and_v2_precede_launch(tmp_path: P
     # A mutant that returns the first (or any fixed) entry must fail this test.
     repo, sidecar = _project(tmp_path)
     store = tmp_path / "store"
-    v1_text = render_declaration_scaffold(_RECORD)
+    v1_text = render_test_declaration(_RECORD)
     v1 = _declare(repo, store, text=v1_text)
     v2 = _declare(repo, store, text=v1_text + _V2_SUFFIX)
     assert v1 != v2
@@ -531,7 +531,7 @@ def test_record_without_ledger_entry_is_uncommitted_and_keeps_the_file_sha(tmp_p
     repo, sidecar = _project(tmp_path)
     store = tmp_path / "store"
     _declare(repo, store, record=_OTHER)
-    (repo / _DECL).write_text(render_declaration_scaffold(_RECORD), encoding="utf-8")
+    (repo / _DECL).write_text(render_test_declaration(_RECORD), encoding="utf-8")
     r = _evaluate(sidecar, store)
     assert (r.status, r.reason) == (PREREG_UNCOMMITTED, REASON_NO_LEDGER_ENTRY)
     assert r.declaration_blob_sha256 == _sha_of(repo / _DECL)
@@ -542,7 +542,7 @@ def test_empty_ledger_is_no_ledger_entry(tmp_path: Path) -> None:
     repo, sidecar = _project(tmp_path)
     store = tmp_path / "store"
     (store / "ledger").mkdir(parents=True)
-    (repo / _DECL).write_text(render_declaration_scaffold(_RECORD), encoding="utf-8")
+    (repo / _DECL).write_text(render_test_declaration(_RECORD), encoding="utf-8")
     r = _evaluate(sidecar, store)
     assert (r.status, r.reason) == (PREREG_UNCOMMITTED, REASON_NO_LEDGER_ENTRY)
     assert r.declaration_blob_sha256 == _sha_of(repo / _DECL)
@@ -556,7 +556,7 @@ def test_a_declare_landing_while_the_file_is_read_is_not_treated_as_before_launc
 ) -> None:
     repo, sidecar = _project(tmp_path)
     store = tmp_path / "store"
-    v1_text = render_declaration_scaffold(_RECORD)
+    v1_text = render_test_declaration(_RECORD)
     _declare(repo, store, text=v1_text)
     v2_text = v1_text + _V2_SUFFIX
     real_mark = anchoring.high_water_mark
@@ -580,7 +580,7 @@ def test_no_parity_store_is_uncommitted_with_no_declaration_sha(tmp_path: Path) 
     # Without a store there is no ledger to compare with, and the lookup stops before reading the
     # file, so no sha is recorded (review item 8 orders the mark before the read).
     repo, sidecar = _project(tmp_path)
-    (repo / _DECL).write_text(render_declaration_scaffold(_RECORD), encoding="utf-8")
+    (repo / _DECL).write_text(render_test_declaration(_RECORD), encoding="utf-8")
     r = _evaluate(sidecar, None)
     assert (r.status, r.reason) == (PREREG_UNCOMMITTED, REASON_NO_PARITY_STORE)
     assert r.declaration_blob_sha256 is None
@@ -799,7 +799,7 @@ def test_drift_check_for_a_record_without_ledger_entry(tmp_path: Path) -> None:
     store = tmp_path / "store"
     _declare(repo, store)  # the ledger holds _RECORD only
     other_decl = repo / f"{_OTHER}.parity.bth.toml"
-    other_decl.write_text(render_declaration_scaffold(_OTHER), encoding="utf-8")
+    other_decl.write_text(render_test_declaration(_OTHER), encoding="utf-8")
     verdict = anchoring.declaration_drift(_OTHER, other_decl, parity_store=store)
     assert verdict == anchoring.DRIFT_NO_LEDGER_ENTRY
 
@@ -849,12 +849,12 @@ def test_run_row_names_the_version_in_force_even_when_declared_during_the_run(
 
     store = tmp_path / "store"
     repo, catalog, v1 = _anchored_project(tmp_path, monkeypatch, store)
+    v2_text = render_test_declaration(_RECORD) + _V2_SUFFIX
     (repo / "s.py").write_text(
         "from pathlib import Path\n"
         "from bathos.parity.declare import declare_parity_record\n"
-        "from bathos.parity.schema import render_declaration_scaffold\n"
         f"decl = Path({str(repo / _DECL)!r})\n"
-        f"decl.write_text(render_declaration_scaffold({_RECORD!r}) + {_V2_SUFFIX!r}, encoding='utf-8')\n"
+        f"decl.write_text({v2_text!r}, encoding='utf-8')\n"
         f"declare_parity_record(decl, parity_store={str(store)!r}, repo_root=Path({str(repo)!r}))\n",
         encoding="utf-8",
     )
@@ -874,7 +874,7 @@ def test_run_row_names_v2_when_v2_precedes_launch(tmp_path: Path, monkeypatch) -
 
     store = tmp_path / "store"
     repo, catalog, _v1 = _anchored_project(tmp_path, monkeypatch, store)
-    v2 = _declare(repo, store, text=render_declaration_scaffold(_RECORD) + _V2_SUFFIX)
+    v2 = _declare(repo, store, text=render_test_declaration(_RECORD) + _V2_SUFFIX)
     assert run_script([sys.executable, "s.py"], "anchored", catalog, [], [], cwd=repo) == 0
     (run,) = read_runs(catalog)
     assert run.declaration_blob_sha256 == v2
