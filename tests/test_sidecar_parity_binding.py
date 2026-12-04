@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from bathos.sidecar import DEFAULT_ANCHOR_TIMEOUT_S, SidecarError, parse_sidecar
+from bathos.sidecar import DEFAULT_ANCHOR_TIMEOUT_S, Sidecar, SidecarError, parse_sidecar
 
 _BASE_SIDECAR = textwrap.dedent(
     """\
@@ -102,7 +102,7 @@ def test_unknown_parity_key_warns_and_names_the_allowed_keys(tmp_path: Path, cap
         sc = parse_sidecar(_write_sidecar(tmp_path, text))
     assert sc.parity_record == "aminx-ligandmpnn-score-v1"
     assert (
-        "allowed keys: allow_child_version_skew, declaration, min_parity_ring, record, required_capabilities"
+        "allowed keys: allow_child_version_skew, declaration, min_parity_ring, record, regime, required_capabilities"
         in caplog.text
     )
 
@@ -131,3 +131,55 @@ def test_invalid_anchor_budget_warns_and_uses_the_default(tmp_path: Path, bad: s
 def test_malformed_toml_still_raises(tmp_path: Path) -> None:
     with pytest.raises(SidecarError):
         parse_sidecar(_write_sidecar(tmp_path, "\n[parity\nrecord = \n"))
+
+
+def test_parity_regime_parses_without_triggering_ring1_binding(tmp_path: Path) -> None:
+    path = _write_sidecar(
+        tmp_path,
+        """
+[parity.regime]
+multichain = true
+scored_scope = "designable_only"
+decoding_order = ["random", "sequential"]
+device = "gpu"
+temperature = 0.1
+""",
+    )
+    sc = parse_sidecar(path)
+    assert sc.parity_regime_error == ""
+    assert sc.parity_regime == {
+        "multichain": True,
+        "scored_scope": "designable_only",
+        "decoding_order": ["random", "sequential"],
+        "device": "gpu",
+        "temperature": 0.1,
+    }
+    # [parity.regime] alone must not trigger Ring 1 parity_record / parity_binding_error gates.
+    assert sc.parity_record == ""
+    assert sc.parity_binding_error == ""
+
+    round_tripped = Sidecar.from_declaration(sc.to_declaration())
+    assert round_tripped.parity_regime == sc.parity_regime
+    assert round_tripped.parity_regime_error == ""
+
+
+@pytest.mark.parametrize(
+    "bad_block",
+    [
+        '\n[parity]\nregime = "not_a_table"\n',
+        '\n[parity.regime]\ndecoding_order = []\n',
+        '\n[parity.regime]\nnested = { a = 1 }\n',
+        '\n[parity.regime]\ntemperature = nan\n',
+    ],
+)
+def test_parity_regime_lenient_parse_records_error_without_raising(
+    tmp_path: Path,
+    bad_block: str,
+) -> None:
+    path = _write_sidecar(tmp_path, bad_block)
+    sc = parse_sidecar(path)
+    assert sc.parity_regime == {}
+    assert sc.parity_regime_error != ""
+    round_tripped = Sidecar.from_declaration(sc.to_declaration())
+    assert round_tripped.parity_regime_error == sc.parity_regime_error
+

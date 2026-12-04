@@ -3011,3 +3011,193 @@ def test_keyboard_interrupt_during_popen_finalizes_killed_and_cleans_shim(
     assert len(prepared_dirs) == 1 and prepared_dirs[0] is not None
     assert finished_dirs == prepared_dirs
     assert not prepared_dirs[0].exists()
+
+
+def test_runner_persists_parity_regime_and_resists_spoof_and_nondict_output(
+    tmp_path: Path,
+    tmp_catalog: Path,
+) -> None:
+    from bathos.runner import extract_numeric_outcome_values
+
+    init_catalog(tmp_catalog)
+    project_dir = tmp_path / "proj"
+    scripts_dir = project_dir / "scripts" / "experiments"
+    scripts_dir.mkdir(parents=True)
+    (project_dir / ".bth.toml").write_text('[project]\nslug = "proj"\n')
+
+    script_path = scripts_dir / "run_eval.py"
+    # Emit a JSON list (non-dict) AND test spoof resistance in another run below.
+    script_path.write_text(
+        "import json, os\n"
+        "with open(os.environ['BTH_RESULTS_PATH'], 'w') as f:\n"
+        "    json.dump([1, 2, 3], f)\n"
+    )
+    sidecar_path = scripts_dir / "run_eval.bth.toml"
+    sidecar_path.write_text(
+        """
+[experiment]
+hypothesis = "test parity regime persistence"
+
+[outcomes.pass]
+condition = "x >= 0"
+decision = "accept"
+reasoning = "within threshold"
+
+[outcomes.fallback]
+condition = "1 == 1"
+decision = "fallback"
+reasoning = "catch-all"
+is_residual = true
+
+[result_schema]
+x = "float"
+
+[parity.regime]
+multichain = true
+scored_scope = "designable_only"
+temperature = 0.2
+"""
+    )
+
+    rc = run_script(
+        argv=[sys.executable, str(script_path)],
+        project_slug="proj",
+        catalog_dir=tmp_catalog,
+        output_paths=[],
+        tags=[],
+        cwd=project_dir,
+    )
+    assert rc == 0
+
+    # Also run with spoofed parity_regime in dict output: sidecar parity_regime must win.
+    script_path.write_text(
+        "import json, os\n"
+        "with open(os.environ['BTH_RESULTS_PATH'], 'w') as f:\n"
+        '    json.dump({"x": 1.0, "parity_regime": {"multichain": False, "scored_scope": "all"}}, f)\n'
+    )
+    rc2 = run_script(
+        argv=[sys.executable, str(script_path)],
+        project_slug="proj",
+        catalog_dir=tmp_catalog,
+        output_paths=[],
+        tags=[],
+        cwd=project_dir,
+    )
+    assert rc2 == 0
+
+    runs = sorted(read_runs(tmp_catalog), key=lambda r: r.timestamp)
+    assert len(runs) == 2
+    for run in runs:
+        meta = json.loads(run.metadata)
+        assert meta["parity_regime"] == {
+            "multichain": True,
+            "scored_scope": "designable_only",
+            "temperature": 0.2,
+        }
+
+    # Internal metadata key parity_regime must not leak as a numeric outcome column.
+    extracted = extract_numeric_outcome_values({"x": 1.0, "parity_regime": {"temperature": 0.2}})
+    assert extracted == {"x": 1.0}
+
+
+def test_runner_parity_regime_preflight_confirmatory_vs_exploratory(
+    tmp_path: Path,
+    tmp_catalog: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    init_catalog(tmp_catalog)
+    project_dir = tmp_path / "proj_preflight"
+    scripts_dir = project_dir / "scripts" / "experiments"
+    scripts_dir.mkdir(parents=True)
+    (project_dir / ".bth.toml").write_text('[project]\nslug = "proj_preflight"\n')
+
+    script_path = scripts_dir / "check_regime.py"
+    script_path.write_text(
+        "import json, os\n"
+        "with open(os.environ['BTH_RESULTS_PATH'], 'w') as f:\n"
+        '    json.dump({"x": 1.0}, f)\n'
+    )
+    sidecar_path = scripts_dir / "check_regime.bth.toml"
+    sidecar_path.write_text(
+        """
+[experiment]
+hypothesis = "confirmatory blocks invalid parity.regime"
+stage_name = "production"
+
+[outcomes.pass]
+condition = "x > 0"
+decision = "keep"
+reasoning = "expected"
+source = "provisional:test"
+
+[outcomes.fallback]
+condition = "1 == 1"
+decision = "fallback"
+reasoning = "catch-all"
+is_residual = true
+source = "provisional:catchall"
+
+[result_schema]
+x = "float"
+
+[parity.regime]
+scored_scope = "bad_scope"
+"""
+    )
+
+    rc_conf = run_script(
+        argv=[sys.executable, str(script_path)],
+        project_slug="proj_preflight",
+        catalog_dir=tmp_catalog,
+        output_paths=[],
+        tags=[],
+        cwd=project_dir,
+    )
+    assert rc_conf != 0
+    assert read_runs(tmp_catalog) == []
+
+    # Exploratory should warn and proceed.
+    sidecar_path.write_text(
+        """
+[experiment]
+hypothesis = "exploratory warns on invalid parity.regime"
+stage_name = "exploration"
+
+[observe]
+looking_for = "parity regime warnings"
+outputs = ["x"]
+
+[outcomes.pass]
+condition = "x > 0"
+decision = "keep"
+reasoning = "expected"
+source = "provisional:test"
+
+[outcomes.fallback]
+condition = "1 == 1"
+decision = "fallback"
+reasoning = "catch-all"
+is_residual = true
+source = "provisional:catchall"
+
+[result_schema]
+x = "float"
+
+[parity.regime]
+scored_scope = "bad_scope"
+"""
+    )
+    capsys.readouterr()
+    rc_expl = run_script(
+        argv=[sys.executable, str(script_path)],
+        project_slug="proj_preflight",
+        catalog_dir=tmp_catalog,
+        output_paths=[],
+        tags=[],
+        cwd=project_dir,
+    )
+    assert rc_expl == 0
+    captured = capsys.readouterr()
+    assert "parity.regime" in captured.err or "scored_scope" in captured.err
+    assert len(read_runs(tmp_catalog)) == 1
+

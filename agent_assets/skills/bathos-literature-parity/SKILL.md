@@ -52,7 +52,30 @@ The protocol is **operator-driven** (you orchestrate the agents) and **blind-fir
 
 Phase templates (orchestrator-facing agent prompts) are bundled with this skill in `assets/` (`01_reconstruct.md` through `05_verdict.md`).
 
-## Configuration: `parity.bth.toml`
+## Configuration: `parity.bth.toml` vs `<script-stem>.bth.toml`
+
+Two distinct TOML files participate in literature parity:
+
+1. **`parity.bth.toml`** (C2 protocol manifest for `parity_validate()`): declares `paper_pdf`, `impl_paths`, lenses, and hypotheses. A starter is bundled at `assets/parity.bth.toml.template`.
+2. **`<script-stem>.bth.toml`** (per-script `bth run` sidecar): declares outcomes, `result_schema`, and optional **`[parity.regime]`** on *both* literature-parity scripts and downstream production experiment scripts. `[parity.regime]` stays independent of `[parity] record` — declaring `[parity.regime]` alone does not trigger Ring 1 capability gates.
+
+### Regime-scoped parity (`[parity.regime]`)
+
+A parity run that passed only on single-chain, designable-only, or unconstrained decoding cannot silently attest a multichain, full-sequence, or fixed-order production campaign. Declare `[parity.regime]` in `<script-stem>.bth.toml` (for both parity and production scripts) and/or `[confounds.reference_parity.regime]` in `claim.bth.toml`:
+
+```toml
+[parity.regime]
+multichain = true                  # bool axes: multichain, ligand_context, side_chain_context
+scored_scope = "all"               # closed enum: "all" (subsumes designable_only) | "designable_only"
+decoding_order = "explicit"        # "fixed"/"deterministic" -> "explicit"; "unconstrained"/"random" -> "arbitrary"; "all"/"any" covers all
+device = "gpu"                     # "cuda"/"cuda:0"/"rocm" -> "gpu"; specific tags ("h200", "l40s") stay distinct
+```
+
+Compatibility is **fail-closed**:
+- Missing `[parity.regime]` or an omitted active axis on the attested parity run fails with `scope-differs` when production declares active constraints.
+- `bth campaign attest-parity` (F4), `bth claim validate --campaign-id <id>`, `bth campaign conclude` (F2), and `bth sprint-audit` Signal 13 all enforce regime compatibility (downgrading confirmation/sequential campaigns to `confounded` on mismatch).
+
+### `parity.bth.toml` structure
 
 Create a `parity.bth.toml` sidecar alongside the relevant script. A starter is bundled at `assets/parity.bth.toml.template`. Example structure:
 
@@ -109,13 +132,15 @@ Once a parity run completes successfully:
    by hand; leave `parity_run_id` empty.
 2. **Bind the run — never hand-edit `parity_run_id`** — `bth campaign attest-parity
    <campaign-id> <parity-run-id>` (MCP: `claim_attest_parity`, gate F4). It validates the run is a
-   real passing parity run, then atomically replaces the literal `parity_run_id = ""` placeholder
+   real passing parity run and that its `[parity.regime]` covers `[confounds.reference_parity.regime]`
+   plus all active campaign production runs (failing with `regime mismatch (scope-differs)` otherwise),
+   then atomically replaces the literal `parity_run_id = ""` placeholder
    and re-anchors the claim's recorded SHA. It works by text-replacing that exact empty string —
    if you fill it in by hand first there is nothing left to bind, and the command refuses with
    "parity_run_id already set or TOML format mismatch."
-3. **At campaign conclude** (F2 gate) — the Union Gate reads the parity run's verdict:
-   - PARITY or PARTIAL → confound marked controlled; campaign proceeds
-   - FAIL → confound uncontrolled; confirmation/sequential campaign downgrades to `confounded`
+3. **At campaign conclude** (F2 gate) — the Union Gate reads the parity run's verdict and regime compatibility:
+   - PARITY or PARTIAL and `[parity.regime]` compatible → confound marked controlled (`regime_status = "compatible"` or `"not_declared"`); campaign proceeds
+   - FAIL, missing/hidden run, SHA drift, or regime `scope-differs` → confound uncontrolled (`regime_status = "scope-differs"` on mismatch); confirmation/sequential campaign downgrades to `confounded`
 4. **At campaign submit** (F3 gate) — a reproduction sidecar can declare a prerequisite parity run
    by *script stem*, not run ID — any future passing `literature_parity` run whose command
    contains this stem satisfies the gate:

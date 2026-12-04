@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import tomllib
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -285,11 +286,552 @@ def load_registered_claim(
     return parse_claim(abs_path)
 
 
+_BOOLEAN_REGIME_AXES = frozenset({"multichain", "ligand_context", "side_chain_context"})
+_SCORED_SCOPE_VALUES = frozenset({"all", "designable_only"})
+_DECODING_ORDER_SYNONYMS: dict[str, str] = {
+    "fixed": "explicit",
+    "deterministic": "explicit",
+    "unconstrained": "arbitrary",
+    "random": "arbitrary",
+}
+
+
+def _normalize_device_token(token: str) -> str:
+    t = token.strip().lower()
+    if not t:
+        raise ValueError("device token must not be empty")
+    if t == "cuda" or t.startswith("cuda:") or t == "rocm" or t.startswith("rocm:"):
+        return "gpu"
+    return t
+
+
+def _normalize_decoding_token(token: str) -> str:
+    t = token.strip().lower()
+    if not t:
+        raise ValueError("decoding_order token must not be empty")
+    return _DECODING_ORDER_SYNONYMS.get(t, t)
+
+
+def _scalar_token(val: Any) -> tuple[str, Any]:
+    if isinstance(val, bool):
+        return ("bool", val)
+    if isinstance(val, int):
+        return ("num", val)
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError(f"regime float must be finite, got {val!r}")
+        return ("num", val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if not s:
+            raise ValueError("regime string value must not be empty")
+        return ("str", s)
+    raise ValueError(f"unsupported regime scalar type {type(val).__name__}")
+
+
+def _custom_sort_key(val: Any) -> tuple[int, Any]:
+    if isinstance(val, bool):
+        return (0, val)
+    if isinstance(val, (int, float)):
+        return (1, val)
+    return (2, str(val))
+
+
+def canonicalize_regime(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Canonicalize a `[parity.regime]` or `[confounds.reference_parity.regime]` mapping."""
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"regime must be a mapping, got {type(raw).__name__}")
+
+    canon: dict[str, Any] = {}
+    for raw_key, raw_val in raw.items():
+        axis = str(raw_key).strip()
+        if not axis:
+            raise ValueError("regime axis name must not be blank")
+
+        if axis in _BOOLEAN_REGIME_AXES:
+            if not isinstance(raw_val, bool):
+                raise ValueError(f"{axis}: expected bool, got {type(raw_val).__name__}")
+            canon[axis] = raw_val
+        elif axis == "scored_scope":
+            if isinstance(raw_val, str):
+                s = raw_val.strip().lower()
+                if s not in _SCORED_SCOPE_VALUES:
+                    raise ValueError(
+                        f"scored_scope: invalid value {raw_val!r} "
+                        f"(expected one of {sorted(_SCORED_SCOPE_VALUES)})"
+                    )
+                canon[axis] = s
+            elif isinstance(raw_val, (list, tuple, set, frozenset)):
+                if not raw_val:
+                    raise ValueError("scored_scope collection must not be empty")
+                scopes: set[str] = set()
+                for item in raw_val:
+                    if not isinstance(item, str):
+                        raise ValueError(
+                            f"scored_scope: invalid value {item!r} "
+                            f"(expected one of {sorted(_SCORED_SCOPE_VALUES)})"
+                        )
+                    s = item.strip().lower()
+                    if s not in _SCORED_SCOPE_VALUES:
+                        raise ValueError(
+                            f"scored_scope: invalid value {item!r} "
+                            f"(expected one of {sorted(_SCORED_SCOPE_VALUES)})"
+                        )
+                    scopes.add(s)
+                canon[axis] = "all" if "all" in scopes else "designable_only"
+            else:
+                raise ValueError(f"scored_scope: expected str, got {type(raw_val).__name__}")
+        elif axis in ("decoding_order", "device"):
+            norm_fn = _normalize_decoding_token if axis == "decoding_order" else _normalize_device_token
+            if isinstance(raw_val, str):
+                canon[axis] = norm_fn(raw_val)
+            elif isinstance(raw_val, (list, tuple, set, frozenset)):
+                if not raw_val:
+                    raise ValueError(f"{axis}: collection must not be empty")
+                normed: list[str] = []
+                seen: set[str] = set()
+                for item in raw_val:
+                    if not isinstance(item, str):
+                        raise ValueError(
+                            f"{axis}: expected string entry, got {type(item).__name__}"
+                        )
+                    tok = norm_fn(item)
+                    if tok not in seen:
+                        seen.add(tok)
+                        normed.append(tok)
+                normed.sort()
+                canon[axis] = normed[0] if len(normed) == 1 else normed
+            else:
+                raise ValueError(
+                    f"{axis}: expected str or list of str, got {type(raw_val).__name__}"
+                )
+        elif isinstance(raw_val, (bool, int)):
+            canon[axis] = raw_val
+        elif isinstance(raw_val, float):
+            if not math.isfinite(raw_val):
+                raise ValueError(f"{axis}: float must be finite, got {raw_val!r}")
+            canon[axis] = raw_val
+        elif isinstance(raw_val, str):
+            s = raw_val.strip().lower()
+            if not s:
+                raise ValueError(f"{axis}: string must not be empty")
+            canon[axis] = s
+        elif isinstance(raw_val, (list, tuple, set, frozenset)):
+            if not raw_val:
+                raise ValueError(f"{axis}: collection must not be empty")
+            seen_tokens: set[tuple[str, Any]] = set()
+            items_out: list[Any] = []
+            for item in raw_val:
+                kind, val = _scalar_token(item)
+                tok = (kind, val)
+                if tok not in seen_tokens:
+                    seen_tokens.add(tok)
+                    items_out.append(val)
+            items_out.sort(key=_custom_sort_key)
+            canon[axis] = items_out[0] if len(items_out) == 1 else items_out
+        else:
+            raise ValueError(
+                f"{axis}: unsupported value type {type(raw_val).__name__}"
+            )
+
+    return canon
+
+
+def _active_regime_axes(canon: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in canon.items() if not isinstance(v, bool) or v is True}
+
+
+def check_regime_compatibility(
+    prod_regime: Mapping[str, Any],
+    parity_regime: Mapping[str, Any] | None,
+) -> tuple[bool, list[str]]:
+    """Check whether `parity_regime` covers every active constraint in `prod_regime`."""
+    try:
+        prod_canon = canonicalize_regime(prod_regime)
+    except ValueError as exc:
+        return (False, [str(exc)])
+
+    active_prod = _active_regime_axes(prod_canon)
+    if not active_prod:
+        if parity_regime:
+            try:
+                canonicalize_regime(parity_regime)
+            except ValueError as exc:
+                return (False, [str(exc)])
+        return (True, [])
+
+    if not parity_regime:
+        axes_desc = ", ".join(sorted(active_prod))
+        return (
+            False,
+            [
+                f"attested parity run declares no [parity.regime] covering active production axes: {axes_desc}"
+            ],
+        )
+
+    try:
+        parity_canon = canonicalize_regime(parity_regime)
+    except ValueError as exc:
+        return (False, [str(exc)])
+
+    mismatches: list[str] = []
+    for axis, req in sorted(active_prod.items()):
+        if axis in _BOOLEAN_REGIME_AXES:
+            p_val = parity_canon.get(axis)
+            if p_val is not True:
+                mismatches.append(f"{axis}: production=True requires parity=True (got {p_val!r})")
+            continue
+
+        if axis not in parity_canon:
+            mismatches.append(
+                f"{axis}: omitted in parity [parity.regime] (production requires {req!r})"
+            )
+            continue
+
+        p_val = parity_canon[axis]
+        if axis == "scored_scope":
+            req_set = {req} if isinstance(req, str) else set(req)
+            if p_val == "all":
+                continue
+            if p_val == "designable_only":
+                if "all" in req_set:
+                    mismatches.append(
+                        f"scored_scope: parity='designable_only' does not cover production={req!r}"
+                    )
+            else:
+                p_set = {p_val} if isinstance(p_val, str) else set(p_val)
+                if not req_set.issubset(p_set):
+                    mismatches.append(
+                        f"scored_scope: parity={p_val!r} does not cover production={req!r}"
+                    )
+        elif axis == "decoding_order":
+            p_set = {p_val} if isinstance(p_val, str) else set(p_val)
+            req_set = {req} if isinstance(req, str) else set(req)
+            if "all" in p_set or "any" in p_set:
+                continue
+            if not req_set.issubset(p_set):
+                mismatches.append(
+                    f"decoding_order: parity={p_val!r} does not cover production={req!r}"
+                )
+        elif axis == "device":
+            p_set = {p_val} if isinstance(p_val, str) else set(p_val)
+            req_set = {req} if isinstance(req, str) else set(req)
+            if not req_set.issubset(p_set):
+                mismatches.append(f"device: parity={p_val!r} does not cover production={req!r}")
+        else:
+            if isinstance(req, bool):
+                if p_val is not True:
+                    mismatches.append(
+                        f"{axis}: production=True requires parity=True (got {p_val!r})"
+                    )
+            else:
+                req_items = req if isinstance(req, (list, tuple, set, frozenset)) else [req]
+                p_items = p_val if isinstance(p_val, (list, tuple, set, frozenset)) else [p_val]
+                req_tokens = {_scalar_token(x) for x in req_items}
+                p_tokens = {_scalar_token(x) for x in p_items}
+                if not req_tokens.issubset(p_tokens):
+                    mismatches.append(
+                        f"{axis}: parity={p_val!r} does not cover production={req!r}"
+                    )
+
+    return (len(mismatches) == 0, mismatches)
+
+
+def _merge_canonical_regimes(sources: list[Mapping[str, Any]]) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for src in sources:
+        canon = canonicalize_regime(src)
+        for axis, val in canon.items():
+            if axis in _BOOLEAN_REGIME_AXES:
+                merged[axis] = bool(merged.get(axis, False) or val)
+            elif axis == "scored_scope":
+                if merged.get("scored_scope") == "all" or val == "all":
+                    merged["scored_scope"] = "all"
+                else:
+                    merged["scored_scope"] = "designable_only"
+            elif axis in ("decoding_order", "device"):
+                vals: set[str] = set()
+                prev = merged.get(axis)
+                if isinstance(prev, str):
+                    vals.add(prev)
+                elif isinstance(prev, list):
+                    vals.update(prev)
+                if isinstance(val, str):
+                    vals.add(val)
+                elif isinstance(val, list):
+                    vals.update(val)
+                svals = sorted(vals)
+                merged[axis] = svals[0] if len(svals) == 1 else svals
+            else:
+                if axis not in merged:
+                    merged[axis] = val
+                elif isinstance(merged[axis], bool) and isinstance(val, bool):
+                    merged[axis] = bool(merged[axis] or val)
+                else:
+                    prev_items = (
+                        merged[axis]
+                        if isinstance(merged[axis], (list, tuple, set, frozenset))
+                        else [merged[axis]]
+                    )
+                    cur_items = (
+                        val if isinstance(val, (list, tuple, set, frozenset)) else [val]
+                    )
+                    seen_tokens: set[tuple[str, Any]] = set()
+                    combined: list[Any] = []
+                    for item in [*prev_items, *cur_items]:
+                        tok = _scalar_token(item)
+                        if tok not in seen_tokens:
+                            seen_tokens.add(tok)
+                            combined.append(item)
+                    combined.sort(key=_custom_sort_key)
+                    merged[axis] = combined[0] if len(combined) == 1 else combined
+    return merged
+
+
+def _parse_metadata_dict(raw: object) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, dict):
+                return loaded
+        except (json.JSONDecodeError, TypeError):
+            return {}
+    return {}
+
+
+def resolve_production_regime(
+    confound: Mapping[str, Any] | None,
+    *,
+    db: duckdb.DuckDBPyConnection | None = None,
+    catalog_dir: Path | None = None,
+    campaign_id: str | None = None,
+    coverage_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve effective production regime from confound declaration and campaign member runs."""
+    sources: list[Mapping[str, Any]] = []
+    if isinstance(confound, Mapping):
+        ref_par = confound.get("reference_parity")
+        if isinstance(ref_par, Mapping) and "regime" in ref_par and ref_par["regime"] is not None:
+            raw_claim_regime = ref_par["regime"]
+            if not isinstance(raw_claim_regime, Mapping):
+                raise ValueError(
+                    f"[confounds.reference_parity.regime] must be a table, got {type(raw_claim_regime).__name__}"
+                )
+            sources.append(raw_claim_regime)
+
+    runs_with_regime: list[str] = []
+    runs_without_regime: list[str] = []
+
+    if campaign_id:
+        from bathos.campaigns import union_campaign_member_ids
+
+        cat_dir = _infer_catalog_dir(db, catalog_dir, None)
+        member_ids = union_campaign_member_ids(db, campaign_id, cat_dir)
+
+        hidden_ids: set[str] = set()
+        if member_ids:
+            with suppress(Exception):
+                from bathos.validity import resolve_validity
+
+                v_map = resolve_validity(member_ids, cat_dir or Path.cwd(), db=db)
+                hidden_ids = {rid for rid, v in v_map.items() if v and v.is_hidden}
+
+        cool_by_id: dict[str, Any] | None = None
+        runs_tbl = _runs_table_name(db) if db is not None else "runs"
+
+        for mid in member_ids:
+            if mid in hidden_ids:
+                continue
+
+            outcome: str | None = None
+            raw_meta: Any = None
+            parity_run_type: str | None = None
+            found_row = False
+
+            if db is not None:
+                try:
+                    rows = db.execute(
+                        f"SELECT outcome, metadata, parity_run_type FROM {runs_tbl} WHERE id = ?",
+                        [mid],
+                    ).fetchall()
+                    if rows:
+                        outcome, raw_meta, parity_run_type = rows[0]
+                        found_row = True
+                except Exception:
+                    with suppress(Exception):
+                        rows = db.execute(
+                            f"SELECT outcome, metadata FROM {runs_tbl} WHERE id = ?",
+                            [mid],
+                        ).fetchall()
+                        if rows:
+                            outcome, raw_meta = rows[0]
+                            found_row = True
+
+            if not found_row and cat_dir is not None:
+                if cool_by_id is None:
+                    cool_by_id = {}
+                    with suppress(Exception):
+                        from bathos.catalog import read_runs
+
+                        for cr in read_runs(cat_dir):
+                            cool_by_id[cr.id] = cr
+                cool_run = cool_by_id.get(mid)
+                if cool_run is not None:
+                    outcome = getattr(cool_run, "outcome", None)
+                    raw_meta = getattr(cool_run, "metadata", None)
+                    parity_run_type = getattr(cool_run, "parity_run_type", None)
+                    found_row = True
+
+            if not found_row:
+                continue
+            if (outcome or "").strip() in _NON_VERDICT_OUTCOMES:
+                continue
+
+            meta_dict = _parse_metadata_dict(raw_meta)
+            raw_nested = meta_dict.get("metadata")
+            nested_meta: dict[str, Any] = raw_nested if isinstance(raw_nested, dict) else {}
+            if (
+                parity_run_type == "literature_parity"
+                or nested_meta.get("parity_run_type") == "literature_parity"
+            ):
+                continue
+
+            raw_pr = meta_dict.get("parity_regime")
+            if isinstance(raw_pr, Mapping) and raw_pr:
+                runs_with_regime.append(mid)
+                sources.append(raw_pr)
+            else:
+                runs_without_regime.append(mid)
+
+    if coverage_info is not None:
+        coverage_info["partial_coverage"] = bool(runs_with_regime and runs_without_regime)
+        coverage_info["runs_with_regime"] = runs_with_regime
+        coverage_info["runs_without_regime"] = runs_without_regime
+
+    return _merge_canonical_regimes(sources)
+
+
+def _escape_sql_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _query_parity_run_rows(
+    db: duckdb.DuckDBPyConnection,
+    where_clause: str,
+    params: list[Any],
+    *,
+    include_output_metadata: bool = False,
+) -> list[tuple[str, Any, Any, Any, Any]]:
+    if include_output_metadata:
+        try:
+            return db.execute(
+                f"SELECT id, outcome, metadata, parity_run_type, output_metadata FROM runs WHERE {where_clause}",
+                params,
+            ).fetchall()
+        except Exception:
+            pass
+    rows = db.execute(
+        f"SELECT id, outcome, metadata, parity_run_type FROM runs WHERE {where_clause}",
+        params,
+    ).fetchall()
+    return [(r[0], r[1], r[2], r[3], None) for r in rows]
+
+
+def _lookup_parity_run(
+    db: duckdb.DuckDBPyConnection,
+    run_ref: str,
+    *,
+    include_output_metadata: bool = False,
+) -> tuple[str, tuple[str, Any, Any, Any, Any] | None, int]:
+    """Hardened run lookup: exact `id = ?` first, else escaped `LIKE ? ESCAPE '\\'`."""
+    if not run_ref:
+        return ("not_found", None, 0)
+    exact = _query_parity_run_rows(
+        db, "id = ?", [run_ref], include_output_metadata=include_output_metadata
+    )
+    if len(exact) == 1:
+        return ("found", exact[0], 1)
+    if len(exact) > 1:
+        return ("ambiguous", None, len(exact))
+    escaped = _escape_sql_like(run_ref)
+    prefixed = _query_parity_run_rows(
+        db,
+        "id LIKE ? ESCAPE '\\'",
+        [escaped + "%"],
+        include_output_metadata=include_output_metadata,
+    )
+    if not prefixed:
+        return ("not_found", None, 0)
+    if len(prefixed) > 1:
+        return ("ambiguous", None, len(prefixed))
+    return ("found", prefixed[0], 1)
+
+
+def _matching_campaign_ids_for_claim(
+    db: duckdb.DuckDBPyConnection | None,
+    claim_path: Path | str | None,
+    *,
+    workspace_root: Path | None = None,
+) -> list[str]:
+    """Return campaign IDs whose `claim_path` exactly matches `claim_path` after normalization."""
+    if db is None or not claim_path:
+        return []
+    target_path = Path(str(claim_path))
+    target_raw = target_path.as_posix()
+    target_resolved: Path | None = None
+    with suppress(OSError):
+        target_resolved = target_path.resolve()
+    ws_root = workspace_root
+    if ws_root is None:
+        with suppress(Exception):
+            from bathos.workspace import resolve_workspace
+
+            ws_root = resolve_workspace(target_path.parent).fs_root
+
+    try:
+        rows = db.execute(
+            "SELECT id, claim_path FROM campaigns WHERE claim_path IS NOT NULL AND claim_path != ''"
+        ).fetchall()
+    except Exception:
+        return []
+
+    matches: list[str] = []
+    for cid, raw_cp in rows:
+        if not cid or not raw_cp:
+            continue
+        cp_str = str(raw_cp)
+        cp_path = Path(cp_str)
+        matched = cp_path.as_posix() == target_raw
+        if not matched and target_resolved is not None and cp_path.is_absolute():
+            with suppress(OSError):
+                matched = cp_path.resolve() == target_resolved
+        if not matched and target_resolved is not None and ws_root is not None and not cp_path.is_absolute():
+            with suppress(OSError):
+                matched = (ws_root.resolve() / cp_path).resolve() == target_resolved
+        if matched and str(cid) not in matches:
+            matches.append(str(cid))
+    return matches
+
+
+def _infer_campaign_id_for_claim(
+    db: duckdb.DuckDBPyConnection | None,
+    claim_path: Path | str | None,
+    *,
+    workspace_root: Path | None = None,
+) -> str | None:
+    """Return the unique campaign ID for `claim_path`, or None if unlinked/ambiguous."""
+    matches = _matching_campaign_ids_for_claim(db, claim_path, workspace_root=workspace_root)
+    return matches[0] if len(matches) == 1 else None
+
+
 def validate_claim(
     claim: ClaimFile,
     db: duckdb.DuckDBPyConnection | None = None,
     workspace_root: Path | None = None,
     catalog_dir: Path | None = None,
+    campaign_id: str | None = None,
 ) -> ValidationResult:
     """Validate a parsed claim file.
 
@@ -366,6 +908,20 @@ def validate_claim(
             )
 
     # AC-13: Validate [confounds.reference_parity] sub-blocks in confounds
+    eff_campaign_id: str | None = None
+    if campaign_id:
+        if db is not None:
+            try:
+                from bathos.campaigns import _resolve_campaign_id
+
+                eff_campaign_id = _resolve_campaign_id(db, campaign_id, catalog_dir=catalog_dir)
+            except Exception:
+                eff_campaign_id = campaign_id
+        else:
+            eff_campaign_id = campaign_id
+    elif db is not None and getattr(claim, "path", None):
+        eff_campaign_id = _infer_campaign_id_for_claim(db, claim.path, workspace_root=workspace_root)
+
     for confound in claim.confounds:
         ref_par = confound.get("reference_parity", {})
         if not ref_par:
@@ -377,6 +933,24 @@ def validate_claim(
         reference_value = ref_par.get("reference_value")
         equivalence_bound = ref_par.get("equivalence_bound")
         confound_label = display_label(confound)
+
+        if "regime" in ref_par and ref_par["regime"] is not None:
+            raw_regime = ref_par["regime"]
+            if not isinstance(raw_regime, Mapping):
+                errors.append(
+                    ValidationError(
+                        f"[confounds.reference_parity.regime] for '{confound_label}' must be a table"
+                    )
+                )
+            else:
+                try:
+                    canonicalize_regime(raw_regime)
+                except ValueError as exc:
+                    errors.append(
+                        ValidationError(
+                            f"[confounds.reference_parity.regime] for '{confound_label}': {exc}"
+                        )
+                    )
 
         # State 1: parity_run_id empty or missing
         if not parity_run_id:
@@ -398,12 +972,17 @@ def validate_claim(
             # AND parity_run_type column (for graded path). The column is authoritative for
             # literature_parity runs; the legacy equivalence-bound path is retained for confounds
             # that use reference_metric/equivalence_bound without a parity run type.
-            row = db.execute(
-                "SELECT outcome, parity_run_type FROM runs WHERE id=? OR id LIKE ?",
-                [parity_run_id, parity_run_id + "%"],
-            ).fetchone()
+            lookup_status, run_row, match_count = _lookup_parity_run(db, parity_run_id)
 
-            if row is None:
+            if lookup_status == "ambiguous":
+                errors.append(
+                    ValidationError(
+                        f"parity run prefix '{parity_run_id}' is ambiguous ({match_count} matches)"
+                    )
+                )
+                continue
+
+            if run_row is None:
                 # Run not compacted (not in warm DB)
                 errors.append(
                     ValidationError(
@@ -411,11 +990,16 @@ def validate_claim(
                     )
                 )
             else:
+                resolved_run_id, run_outcome, metadata_raw, run_parity_type, _ = run_row
+
                 from bathos.errors import HIDDEN_STATE_TO_ERROR_CODE
                 from bathos.validity import resolve_validity
 
-                v_map = resolve_validity([parity_run_id], catalog_dir or workspace_root or Path.cwd(), db=db)
-                v = v_map.get(parity_run_id)
+                cat_dir = _infer_catalog_dir(db, catalog_dir, workspace_root)
+                v_map = resolve_validity(
+                    [str(resolved_run_id)], cat_dir or workspace_root or Path.cwd(), db=db
+                )
+                v = v_map.get(str(resolved_run_id))
                 if v and v.is_hidden:
                     err_code = HIDDEN_STATE_TO_ERROR_CODE.get(v.state, "result_hidden")
                     errors.append(
@@ -423,17 +1007,57 @@ def validate_claim(
                             f"parity run '{parity_run_id}' is hidden ({v.state}): {v.reason or ''} (code: {err_code})"
                         )
                     )
-                run_outcome, run_parity_type = row
+
+                meta = _parse_metadata_dict(metadata_raw)
+                raw_pr = meta.get("parity_regime")
+                parity_regime: dict[str, Any] | None
+                if "parity_regime" in meta and raw_pr is not None:
+                    if isinstance(raw_pr, Mapping):
+                        parity_regime = dict(raw_pr)
+                    else:
+                        parity_regime = {"__invalid__": raw_pr}
+                else:
+                    parity_regime = None
 
                 # GRADED PATH (F-1): if the run is a literature_parity run, use graded verdict
                 # (controlled/controlled-by-protocol/uncontrolled). This fires beside the legacy path.
                 if run_parity_type == "literature_parity":
                     if run_outcome in ("pass", "partial"):
-                        status = "controlled" if run_outcome == "pass" else "controlled-by-protocol"
-                        infos.append(
-                            f"reference_parity {status} for '{confound_label}' "
-                            f"(parity_run_type='literature_parity', outcome='{run_outcome}')"
-                        )
+                        cov_info: dict[str, Any] = {}
+                        try:
+                            prod_regime = resolve_production_regime(
+                                confound,
+                                db=db,
+                                catalog_dir=cat_dir,
+                                campaign_id=eff_campaign_id,
+                                coverage_info=cov_info,
+                            )
+                            regime_ok, mismatches = check_regime_compatibility(
+                                prod_regime, parity_regime
+                            )
+                        except ValueError as exc:
+                            prod_regime = {}
+                            regime_ok = False
+                            mismatches = [str(exc)]
+                        if cov_info.get("partial_coverage"):
+                            without = cov_info.get("runs_without_regime") or []
+                            warnings.append(
+                                f"reference_parity partial_coverage for '{confound_label}': "
+                                f"{len(without)} sibling production run(s) omit [parity.regime]"
+                            )
+                        if not regime_ok:
+                            errors.append(
+                                ValidationError(
+                                    f"reference_parity regime scope-differs for '{confound_label}': "
+                                    f"{'; '.join(mismatches)}"
+                                )
+                            )
+                        else:
+                            status = "controlled" if run_outcome == "pass" else "controlled-by-protocol"
+                            infos.append(
+                                f"reference_parity {status} for '{confound_label}' "
+                                f"(parity_run_type='literature_parity', outcome='{run_outcome}')"
+                            )
                     else:
                         errors.append(
                             ValidationError(
@@ -446,49 +1070,67 @@ def validate_claim(
                 # LEGACY PATH: numeric reference_metric / equivalence_bound check.
                 # Only fires when parity_run_type != 'literature_parity' (non-parity or NULL).
                 # Requires metadata JSON for numeric comparison.
-                meta_row = db.execute(
-                    "SELECT metadata FROM runs WHERE id=? OR id LIKE ?",
-                    [parity_run_id, parity_run_id + "%"],
-                ).fetchone()
-
-                if meta_row is None:
-                    errors.append(
-                        ValidationError(
-                            f"parity run '{parity_run_id}' not compacted — run `bth compact` to enable baseline parity check"
-                        )
-                    )
-                else:
+                if metadata_raw and not meta:
                     try:
-                        meta = json.loads(meta_row[0] or "{}")
+                        json.loads(metadata_raw)
                     except json.JSONDecodeError as e:
                         errors.append(
                             ValidationError(f"failed to parse run metadata for parity check: {e}")
                         )
                         continue
 
-                    # State 2b: metric missing from metadata (HARD ERROR, not swallowed by exception)
-                    if reference_metric not in meta:
-                        errors.append(
-                            ValidationError(
-                                f"parity_metric key '{reference_metric}' not found in baseline run metadata — check field name"
-                            )
+                # State 2b: metric missing from metadata (HARD ERROR, not swallowed by exception)
+                if reference_metric not in meta:
+                    errors.append(
+                        ValidationError(
+                            f"parity_metric key '{reference_metric}' not found in baseline run metadata — check field name"
                         )
-                    else:
-                        # Metric found, check equivalence bound
-                        try:
-                            result_val = float(meta[reference_metric])
-                            if abs(result_val - reference_value) < equivalence_bound:
+                    )
+                else:
+                    # Metric found, check equivalence bound
+                    try:
+                        result_val = float(meta[reference_metric])
+                        if abs(result_val - reference_value) < equivalence_bound:
+                            cov_info_leg: dict[str, Any] = {}
+                            try:
+                                prod_regime_leg = resolve_production_regime(
+                                    confound,
+                                    db=db,
+                                    catalog_dir=cat_dir,
+                                    campaign_id=eff_campaign_id,
+                                    coverage_info=cov_info_leg,
+                                )
+                                regime_ok_leg, mismatches_leg = check_regime_compatibility(
+                                    prod_regime_leg, parity_regime
+                                )
+                            except ValueError as exc:
+                                regime_ok_leg = False
+                                mismatches_leg = [str(exc)]
+                            if cov_info_leg.get("partial_coverage"):
+                                without_leg = cov_info_leg.get("runs_without_regime") or []
+                                warnings.append(
+                                    f"reference_parity partial_coverage for '{confound_label}': "
+                                    f"{len(without_leg)} sibling production run(s) omit [parity.regime]"
+                                )
+                            if not regime_ok_leg:
+                                errors.append(
+                                    ValidationError(
+                                        f"reference_parity regime scope-differs for '{confound_label}': "
+                                        f"{'; '.join(mismatches_leg)}"
+                                    )
+                                )
+                            else:
                                 infos.append(
                                     f"baseline parity PASS for '{confound_label}' (|{result_val:.4f} - {reference_value}| < {equivalence_bound})"
                                 )
-                            else:
-                                errors.append(
-                                    ValidationError(
-                                        f"parity run '{parity_run_id}' does not satisfy equivalence bound for '{confound_label}'"
-                                    )
+                        else:
+                            errors.append(
+                                ValidationError(
+                                    f"parity run '{parity_run_id}' does not satisfy equivalence bound for '{confound_label}'"
                                 )
-                        except (ValueError, TypeError) as e:
-                            errors.append(ValidationError(f"failed to compare parity metric: {e}"))
+                            )
+                    except (ValueError, TypeError) as e:
+                        errors.append(ValidationError(f"failed to compare parity metric: {e}"))
         else:
             # State 3: parity_run_id set, db is None
             infos.append(
@@ -658,20 +1300,18 @@ def validate_claim(
 
         linked_cids: list[str] = []
         linked_mids: list[str] = []
-        if db is not None and getattr(claim, "path", None):
+        if eff_campaign_id:
+            linked_cids.append(eff_campaign_id)
+        elif db is not None and getattr(claim, "path", None):
+            linked_cids.extend(
+                _matching_campaign_ids_for_claim(db, claim.path, workspace_root=workspace_root)
+            )
+        if db is not None and linked_cids:
             with suppress(Exception):
-                cp_name = Path(str(claim.path)).name
-                for (cid,) in db.execute(
-                    "SELECT id FROM campaigns WHERE claim_path = ? OR claim_path LIKE ?",
-                    [str(claim.path), f"%{cp_name}"],
-                ).fetchall():
-                    if cid:
-                        linked_cids.append(str(cid))
-                if linked_cids:
-                    from bathos.campaigns import union_campaign_member_ids
+                from bathos.campaigns import union_campaign_member_ids
 
-                    for cid in linked_cids:
-                        linked_mids.extend(union_campaign_member_ids(db, cid, catalog_dir))
+                for cid in linked_cids:
+                    linked_mids.extend(union_campaign_member_ids(db, cid, catalog_dir))
         try:
             check_epistemic_blockers_for_claim(
                 claim_path=getattr(claim, "path", None),
@@ -1549,26 +2189,29 @@ def _attest_parity_impl(
         )
 
     # AC-12: Validate that parity_run_id is a real passing parity run
-    run_rows = db.execute(
-        "SELECT outcome, metadata, parity_run_type FROM runs WHERE id = ? OR id LIKE ?",
-        [parity_run_id, parity_run_id + "%"],
-    ).fetchall()
-
-    if not run_rows:
+    lookup_status, run_row, match_count = _lookup_parity_run(db, parity_run_id)
+    if lookup_status == "ambiguous":
+        raise ValueError(
+            f"Ambiguous parity run ID prefix '{parity_run_id}' matches {match_count} runs"
+        )
+    if run_row is None:
         raise ValueError(f"Parity run '{parity_run_id}' not found in catalog")
 
-    outcome, metadata_json, parity_run_type_col = run_rows[0]
+    resolved_run_id, outcome, metadata_json, parity_run_type_col, _ = run_row
 
     from bathos.errors import HIDDEN_STATE_TO_EXCEPTION, ResultHiddenError
     from bathos.validity import resolve_validity
 
-    v_map = resolve_validity([parity_run_id], catalog_dir or workspace_root or Path.cwd(), db=db)
-    v = v_map.get(parity_run_id)
+    cat_dir = _infer_catalog_dir(db, catalog_dir, workspace_root)
+    v_map = resolve_validity(
+        [str(resolved_run_id)], cat_dir or workspace_root or Path.cwd(), db=db
+    )
+    v = v_map.get(str(resolved_run_id))
     if v and v.is_hidden:
         exc_cls = HIDDEN_STATE_TO_EXCEPTION.get(v.state, ResultHiddenError)
         raise exc_cls(
-            f"Parity run '{parity_run_id}' is hidden ({v.state}): {v.reason or ''}",
-            run_id=parity_run_id,
+            f"Parity run '{resolved_run_id}' is hidden ({v.state}): {v.reason or ''}",
+            run_id=str(resolved_run_id),
             state=v.state,
             defect_id=v.defect_id,
             reason=v.reason,
@@ -1602,9 +2245,41 @@ def _attest_parity_impl(
     # Presence check only. The write below is a targeted text edit against the
     # original bytes (to preserve comments and formatting), so the parsed claim is
     # never serialized -- mutating it here would be dead code.
-    if not any("reference_parity" in confound for confound in claim.confounds):
+    parity_confounds = [c for c in claim.confounds if "reference_parity" in c]
+    if not parity_confounds:
         raise ValueError(
             f"Campaign {campaign_id}'s claim has no [confounds.reference_parity] block"
+        )
+
+    unbound_confounds = [
+        c
+        for c in parity_confounds
+        if not (c.get("reference_parity") or {}).get("parity_run_id")
+    ]
+    target_confound = unbound_confounds[0] if len(unbound_confounds) == 1 else parity_confounds[0]
+
+    meta_dict = _parse_metadata_dict(metadata_json)
+    raw_pr = meta_dict.get("parity_regime")
+    parity_regime: dict[str, Any] | None = None
+    if "parity_regime" in meta_dict and raw_pr is not None:
+        parity_regime = dict(raw_pr) if isinstance(raw_pr, Mapping) else {"__invalid__": raw_pr}
+
+    try:
+        prod_regime = resolve_production_regime(
+            target_confound,
+            db=db,
+            catalog_dir=cat_dir,
+            campaign_id=full_id,
+        )
+        regime_ok, mismatches = check_regime_compatibility(prod_regime, parity_regime)
+    except ValueError as exc:
+        regime_ok = False
+        mismatches = [str(exc)]
+
+    if not regime_ok:
+        raise ValueError(
+            f"Parity run '{resolved_run_id}' has regime mismatch (scope-differs) for "
+            f"campaign {full_id[:8]}: {'; '.join(mismatches)}"
         )
 
     # R2: Atomic write-then-rename pattern with best-effort rollback on DB failure
@@ -1744,24 +2419,50 @@ def _attest_parity_impl(
 def parity_confound_check(
     claim_path: Path,
     db: duckdb.DuckDBPyConnection | None = None,
+    *,
+    campaign_id: str | None = None,
 ) -> dict:
     """Check confounds with reference_parity blocks and infer their status from live runs.
 
     For each confound with a [confounds.reference_parity] block carrying a parity_run_id,
-    queries the run's outcome and metadata.parity_run_type to infer:
-    - 'controlled' if outcome='pass' and parity_run_type='literature_parity'
-    - 'controlled-by-protocol' if outcome='partial' and parity_run_type='literature_parity'
-    - 'uncontrolled' if parity_run_id is empty, run not found, or output SHA drifted (AC-20)
+    queries the run's outcome, parity_run_type, output SHA drift (AC-20), validity state,
+    and regime compatibility (#3831) to infer:
+    - 'controlled' if outcome='pass' and parity_run_type='literature_parity' and regime compatible
+    - 'controlled-by-protocol' if outcome='partial' and parity_run_type='literature_parity' and regime compatible
+    - 'uncontrolled' if parity_run_id is empty, run not found/hidden/ambiguous, output SHA drifted, or regime differs
 
     Args:
         claim_path: Path to claim.bth.toml
         db: Optional DuckDB connection (if None, all parity confounds marked 'uncontrolled')
+        campaign_id: Optional campaign ID for production-run regime aggregation
 
     Returns:
-        Dict with 'confounds' key containing list of confound dicts with 'status' inferred
+        Dict with 'confounds' key containing list of confound dicts with 'status',
+        'regime_status', and 'regime_mismatches'
     """
+    from bathos.workspace import resolve_workspace
+
     claim = parse_claim(claim_path)
     result_confounds = []
+
+    ws_root: Path | None = None
+    with suppress(Exception):
+        ws_root = resolve_workspace(claim_path.parent).fs_root
+    cat_dir = _infer_catalog_dir(db, None, ws_root)
+
+    eff_campaign_id: str | None = None
+    if campaign_id:
+        if db is not None:
+            try:
+                from bathos.campaigns import _resolve_campaign_id
+
+                eff_campaign_id = _resolve_campaign_id(db, campaign_id, catalog_dir=cat_dir)
+            except Exception:
+                eff_campaign_id = campaign_id
+        else:
+            eff_campaign_id = campaign_id
+    elif db is not None:
+        eff_campaign_id = _infer_campaign_id_for_claim(db, claim_path, workspace_root=ws_root)
 
     for confound in claim.confounds:
         ref_par = confound.get("reference_parity", {})
@@ -1769,10 +2470,12 @@ def parity_confound_check(
             # No parity block, skip
             continue
 
-        confound_info = {
+        confound_info: dict[str, Any] = {
             "id": confound.get("id", "unknown"),
             "label": display_label(confound),
             "status": "uncontrolled",  # default
+            "regime_status": "not_declared",
+            "regime_mismatches": [],
         }
 
         parity_run_id = ref_par.get("parity_run_id", "")
@@ -1781,36 +2484,46 @@ def parity_confound_check(
             # Empty parity_run_id
             confound_info["status"] = "uncontrolled"
         elif db is not None:
-            # Query the run (output_metadata column may be absent in minimal test schemas)
-            output_metadata_json: str | None = None
-            resolved_run_id = parity_run_id
-            try:
-                run_rows = db.execute(
-                    "SELECT id, outcome, metadata, parity_run_type, output_metadata FROM runs WHERE id = ? OR id LIKE ?",
-                    [parity_run_id, parity_run_id + "%"],
-                ).fetchall()
-                if run_rows:
-                    resolved_run_id, outcome, metadata_json, parity_run_type_col, output_metadata_json = run_rows[0]
-            except Exception:
-                run_rows = db.execute(
-                    "SELECT outcome, metadata, parity_run_type FROM runs WHERE id = ? OR id LIKE ?",
-                    [parity_run_id, parity_run_id + "%"],
-                ).fetchall()
-                if run_rows:
-                    outcome, metadata_json, parity_run_type_col = run_rows[0]
-                else:
-                    run_rows = []
+            lookup_status, run_row, match_count = _lookup_parity_run(
+                db, parity_run_id, include_output_metadata=True
+            )
 
-            if not run_rows:
+            if lookup_status == "ambiguous":
+                confound_info["status"] = "uncontrolled"
+                confound_info["regime_mismatches"] = [
+                    f"ambiguous parity_run_id prefix {parity_run_id!r} ({match_count} matches)"
+                ]
+            elif run_row is None:
                 # Run not found
                 confound_info["status"] = "uncontrolled"
             else:
+                (
+                    resolved_run_id,
+                    outcome,
+                    metadata_json,
+                    parity_run_type_col,
+                    output_metadata_json,
+                ) = run_row
+
+                is_hidden = False
+                with suppress(Exception):
+                    from bathos.validity import resolve_validity
+
+                    v_map = resolve_validity(
+                        [str(resolved_run_id)],
+                        cat_dir or ws_root or Path.cwd(),
+                        db=db,
+                    )
+                    v = v_map.get(str(resolved_run_id))
+                    if v and v.is_hidden:
+                        is_hidden = True
+
                 # Use the parity_run_type COLUMN as authoritative — it survives cool→warm
                 # compaction. The metadata JSON path is unreliable (NULL after compact).
                 parity_type = parity_run_type_col or ""
 
                 # Infer status from outcome and parity_type
-                if parity_type == "literature_parity":
+                if not is_hidden and parity_type == "literature_parity":
                     if outcome == "pass":
                         confound_info["status"] = "controlled"
                     elif outcome == "partial":
@@ -1823,12 +2536,7 @@ def parity_confound_check(
                 # AC-20: downgrade controlled parity when verdict artifacts drift on disk
                 if confound_info["status"] in ("controlled", "controlled-by-protocol"):
                     from bathos.checker import output_metadata_has_sha_drift
-                    from bathos.workspace import resolve_workspace
 
-                    ws_root = None
-                    with suppress(Exception):
-                        ws_root = resolve_workspace(claim_path.parent).fs_root
-                    cat_dir = _infer_catalog_dir(db, None, ws_root)
                     if output_metadata_has_sha_drift(
                         output_metadata_json,
                         worktree_root=ws_root,
@@ -1836,6 +2544,52 @@ def parity_confound_check(
                         catalog_dir=cat_dir,
                     ):
                         confound_info["status"] = "uncontrolled"
+
+                # #3831: Regime compatibility check
+                meta_dict = _parse_metadata_dict(metadata_json)
+                raw_pr = meta_dict.get("parity_regime")
+                parity_regime: dict[str, Any] | None = None
+                if "parity_regime" in meta_dict and raw_pr is not None:
+                    parity_regime = (
+                        dict(raw_pr) if isinstance(raw_pr, Mapping) else {"__invalid__": raw_pr}
+                    )
+
+                cov_info: dict[str, Any] = {}
+                try:
+                    prod_regime = resolve_production_regime(
+                        confound,
+                        db=db,
+                        catalog_dir=cat_dir,
+                        campaign_id=eff_campaign_id,
+                        coverage_info=cov_info,
+                    )
+                    active_prod = _active_regime_axes(canonicalize_regime(prod_regime))
+                    regime_ok, mismatches = check_regime_compatibility(prod_regime, parity_regime)
+                except ValueError as exc:
+                    active_prod = {"__error__": True}
+                    regime_ok = False
+                    mismatches = [str(exc)]
+
+                partial_notes: list[str] = []
+                if cov_info.get("partial_coverage"):
+                    confound_info["partial_coverage"] = True
+                    runs_with = cov_info.get("runs_with_regime") or []
+                    runs_without = cov_info.get("runs_without_regime") or []
+                    partial_notes.append(
+                        f"partial_coverage: {len(runs_without)} sibling production run(s) omit "
+                        f"[parity.regime] alongside {len(runs_with)} run(s) declaring it"
+                    )
+
+                if not regime_ok:
+                    confound_info["regime_status"] = "scope-differs"
+                    confound_info["regime_mismatches"] = [*mismatches, *partial_notes]
+                    if confound_info["status"] in ("controlled", "controlled-by-protocol"):
+                        confound_info["status"] = "uncontrolled"
+                else:
+                    confound_info["regime_status"] = (
+                        "not_declared" if (not active_prod and not parity_regime) else "compatible"
+                    )
+                    confound_info["regime_mismatches"] = partial_notes
         else:
             # DB is None, mark as uncontrolled
             confound_info["status"] = "uncontrolled"

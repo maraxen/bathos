@@ -7297,6 +7297,7 @@ def claim_scaffold_tool(
 def claim_validate_tool(
     path: str,
     catalog_dir: str | None = None,
+    campaign_id: str | None = None,
 ) -> dict:
     """Validate a claim TOML file.
 
@@ -7315,14 +7316,19 @@ def claim_validate_tool(
     except ValueError as e:
         return {"ok": False, "error": str(e) or type(e).__name__, "error_code": "parse_error"}
 
-    # Optionally query catalog for regime coverage (Phase 2) and log-mode epistemic checks (#3097)
+    # Optionally query catalog for regime coverage (Phase 2), regime compatibility (#3831),
+    # and log-mode epistemic checks (#3097).
     db = None
     cat_dir: Path | None = None
-    if catalog_dir:
+    if catalog_dir or campaign_id:
         try:
             from bathos.index import catalog_readable
 
-            cat_dir = Path(catalog_dir).expanduser().resolve()
+            cat_dir = (
+                Path(catalog_dir).expanduser().resolve()
+                if catalog_dir
+                else _get_catalog_dir(None)
+            )
             if catalog_readable(cat_dir):
                 db = connect_read(cat_dir, read_only=True)
         except Exception:
@@ -7331,7 +7337,13 @@ def claim_validate_tool(
     from bathos.workspace import resolve_workspace
 
     ws_root = resolve_workspace().fs_root
-    result = validate_claim(claim, db=db, workspace_root=ws_root, catalog_dir=cat_dir)
+    result = validate_claim(
+        claim,
+        db=db,
+        workspace_root=ws_root,
+        catalog_dir=cat_dir,
+        campaign_id=campaign_id or None,
+    )
 
     if db:
         db.close()
@@ -7381,12 +7393,13 @@ async def claim_scaffold(
 async def claim_validate(
     path: str,
     catalog_dir: str | None = None,
+    campaign_id: str | None = None,
 ) -> dict:
     """Validate a claim TOML file.
 
     Returns {'ok': True} on success or {'ok': False, 'errors': [...]} on failure.
     """
-    result = claim_validate_tool(path, catalog_dir=catalog_dir)
+    result = claim_validate_tool(path, catalog_dir=catalog_dir, campaign_id=campaign_id)
     # Only strip the CLI-injected "error" when validation errors are already in "errors"
     # (mirrors mcp_lint_tool/mcp_verify_tool); preserve file-not-found / parse errors.
     if result.get("error_code") == "validation_failed":
