@@ -545,3 +545,126 @@ status = "unverified"
         fired_ids = {c.id for c in applicable_cards(ctx)[0]}
         for cid in ("PREREG-009", "PREREG-010", "PREREG-011", "STAT-009"):
             assert cid in fired_ids, f"{cid} did not fire on {ctx}"
+
+
+def test_parity_corpus_cards_and_has_parity_context(tmp_path):
+    """PRTY-001..PRTY-003 load cleanly and fire via `has_parity` / `sidecar_kind`, including [parity]-only TOML."""
+    load = load_corpus()
+    assert load.errors == []
+    by_id = load.by_id()
+    for cid, expected_domain, expected_sev, expected_check in (
+        ("PRTY-001", "parity", "warning", "check_parity_full_support_regime"),
+        ("PRTY-002", "parity", "info", "check_parity_preencoder_feature_diff"),
+        ("PRTY-003", "parity", "warning", "check_parity_full_boundary_deliverable"),
+    ):
+        assert cid in by_id, f"Missing corpus card {cid}"
+        card = by_id[cid]
+        assert card.domain == expected_domain
+        assert card.severity == expected_sev
+        assert card.source_check == expected_check
+
+    # 1. Experiment sidecar with [parity.regime] -> has_parity=True, all three PRTY cards fire
+    exp_dir = tmp_path / "case_regime" / "scripts" / "experiments"
+    exp_dir.mkdir(parents=True)
+    exp_script = exp_dir / "score_nll.py"
+    exp_script.write_text("print(1)\n", encoding="utf-8")
+    (exp_dir / "score_nll.bth.toml").write_text(
+        """
+[experiment]
+hypothesis = "teacher-forced full-sequence parity"
+stage_name = "validation"
+
+[parity.regime]
+multichain = true
+scored_scope = "all"
+decoding_order = "explicit"
+
+[outcomes.pass]
+condition = "x < 0.05"
+decision = "go"
+
+[result_schema]
+x = "float"
+""",
+        encoding="utf-8",
+    )
+    ctx_regime = build_context(exp_script)
+    assert ctx_regime["has_parity"] is True
+    assert ctx_regime["sidecar_kind"] == "experiment"
+    fired_regime = {c.id for c in applicable_cards(ctx_regime)[0]}
+    assert {"PRTY-001", "PRTY-002", "PRTY-003"} <= fired_regime
+
+    # 2. [parity]-only TOML sidecar (raises SidecarError in parse_sidecar) still yields has_parity=True
+    parity_dir = tmp_path / "case_parity_only" / "scripts" / "validation"
+    parity_dir.mkdir(parents=True)
+    parity_script = parity_dir / "run_parity.py"
+    parity_script.write_text("print(1)\n", encoding="utf-8")
+    (parity_dir / "run_parity.bth.toml").write_text(
+        """
+[parity]
+paper_pdf = "paper.pdf"
+impl_paths = ["src/model.py"]
+""",
+        encoding="utf-8",
+    )
+    ctx_parity_only = build_context(parity_script)
+    assert ctx_parity_only["has_sidecar"] is True
+    assert ctx_parity_only["has_parity"] is True
+    assert ctx_parity_only["sidecar_kind"] == ""
+    fired_parity_only = {c.id for c in applicable_cards(ctx_parity_only)[0]}
+    assert {"PRTY-001", "PRTY-002"} <= fired_parity_only
+    assert "PRTY-003" not in fired_parity_only
+
+    # 3. Sidecar declaring literature_parity without [parity] table also yields has_parity=True
+    lit_dir = tmp_path / "case_lit" / "scripts" / "validation"
+    lit_dir.mkdir(parents=True)
+    lit_script = lit_dir / "check_lit.py"
+    lit_script.write_text("print(1)\n", encoding="utf-8")
+    (lit_dir / "check_lit.bth.toml").write_text(
+        """
+[validation]
+property = "literature_parity check"
+reference = "paper"
+tolerance = "0.05"
+
+[outcomes.pass]
+condition = "err < 0.05"
+decision = "accept"
+
+[result_schema]
+err = "float"
+""",
+        encoding="utf-8",
+    )
+    ctx_lit = build_context(lit_script)
+    assert ctx_lit["has_parity"] is True
+    fired_lit = {c.id for c in applicable_cards(ctx_lit)[0]}
+    assert {"PRTY-001", "PRTY-002", "PRTY-003"} <= fired_lit
+
+    # 4. Plain [validation] sidecar without parity -> has_parity=False, only PRTY-003 fires
+    plain_dir = tmp_path / "case_plain" / "scripts" / "validation"
+    plain_dir.mkdir(parents=True)
+    plain_script = plain_dir / "check_plain.py"
+    plain_script.write_text("print(1)\n", encoding="utf-8")
+    (plain_dir / "check_plain.bth.toml").write_text(
+        """
+[validation]
+property = "energy conservation"
+reference = "analytic"
+tolerance = "1e-4"
+
+[outcomes.pass]
+condition = "err < 1e-4"
+decision = "accept"
+
+[result_schema]
+err = "float"
+""",
+        encoding="utf-8",
+    )
+    ctx_plain = build_context(plain_script)
+    assert ctx_plain["has_parity"] is False
+    fired_plain = {c.id for c in applicable_cards(ctx_plain)[0]}
+    assert "PRTY-003" in fired_plain
+    assert "PRTY-001" not in fired_plain
+    assert "PRTY-002" not in fired_plain
