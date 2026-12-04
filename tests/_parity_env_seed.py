@@ -18,8 +18,9 @@ from bathos.parity.pin_copy import fields_from_pin, store_pin_copy
 
 SEED_KEY = "c" * 64
 
-#: The real lookup, captured before any test seeds it.
+#: The real lookups, captured before any test seeds them.
 _REAL_OUR_CODE_KEYS = grader_env.our_code_keys
+_REAL_REF_REV_CHECKOUT = grader_env.reference_revision_and_checkout
 
 
 def install_code_key_seed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -43,7 +44,31 @@ def install_code_key_seed(monkeypatch: pytest.MonkeyPatch) -> None:
             }
         ]
 
+    def _seeded_ref_check(
+        manifests: Any,
+        ref_entry: Any,
+        store_root: Any,
+        cache: Any,
+        *,
+        reference_runs_code: bool,
+    ) -> tuple[list[str], list[str], dict[str, Any]]:
+        has_witnesses = any(isinstance(m, dict) and m.get("witnesses") is not None for m in manifests)
+        rkind = ref_entry.get("kind") if isinstance(ref_entry, dict) else None
+        is_release = rkind == "upstream_live" and any(
+            k in (ref_entry.get("identity") or {}) for k in ("package", "version", "artifact_sha256")
+        )
+        if has_witnesses or rkind == "chained_record" or is_release:
+            return _REAL_REF_REV_CHECKOUT(
+                manifests,
+                ref_entry,
+                store_root,
+                cache,
+                reference_runs_code=reference_runs_code,
+            )
+        return [], [], {}
+
     monkeypatch.setattr(grader_env, "our_code_keys", _seeded)
+    monkeypatch.setattr(grader_env, "reference_revision_and_checkout", _seeded_ref_check)
     # The scaffold declares jax and torch, which these fixtures never load, and their references carry no
     # reference env blob. Fixtures that are not about G07 declare no framework and a complete reference env.
     monkeypatch.setattr(grader_env, "declared_frameworks", lambda _decl: {"ours": [], "reference": []})

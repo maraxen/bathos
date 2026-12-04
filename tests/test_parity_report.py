@@ -316,6 +316,7 @@ def _build_graded_fixture(tmp_path: Path, *, run_evidence: bool = True) -> tuple
             reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
             # A real stored code key: the CLI verify below runs in a subprocess, where the seed is absent.
             input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=keyed_both_sides(store_dir, "r1"),
+            witnesses={"reference_checkout": {"commit": "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f", "dirty": False, "status": "ok"}},
             ref_env_blob_sha256=complete_reference_env_blob(store_dir),  # G07: a live reference needs its env
         )
     graded = grade_parity_record(

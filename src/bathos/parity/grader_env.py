@@ -20,9 +20,12 @@ G06, implemented
 - The key's package is NOT tied to the declaration. The declaration names the implementation
   (``implementation.name``, schema.py:730) but no Python package or entry callable, and none is invented here.
   The package comes from the ``ours`` records' pointers; each must be keyed and pooled runs must agree.
-
-G06, pending (no input is recorded by a run today)
-- reference revisions equal the declared ones (commit form and release form); ``chained_record`` sub-rules.
+- reference revisions in the runs equal the declared ones: ``upstream_live`` commit form checks in-run checkout
+  HEAD (``reference_commit_mismatch`` / ``reference_commit_unverified``); release form checks wheel file sha256,
+  installed name and version, and wheel ``RECORD`` entry hash, or executable sha256 (``reference_wheel_sha256_mismatch``,
+  ``reference_version_mismatch``, ``reference_record_hash_mismatch``, ``reference_executable_sha256_mismatch``,
+  ``reference_release_unverified``); ``chained_record`` verifies checkout HEAD plus base result hash/id/declaration
+  and flags unresolved bases (``base_record_mismatch`` / ``base_record_unresolved``).
 
 G07, implemented
 - ``env_completeness == complete`` on the run row (``env_capture.pool_complete``), for our side;
@@ -38,20 +41,19 @@ G07, implemented
   flagged ``framework_declaration_mismatch`` (no extra verdict change);
 - a record on a side that runs code with no ``runtime`` block, an empty one, or a ``runtime_complete`` that is
   not true (or that recomputation from the block contradicts) is partial: a missing block is never trusted;
-- pooled runs agree on the runtime block, per side;
+- pooled runs agree on the runtime block, static pool-critical environment fields, and ``git_sha``, per side;
+- a clean reference checkout is required (``reference_checkout_dirty``);
 - a usable git state (a 40-hex ``git_hash``, a provenance source other than ``none``);
 - a dirty implementation tree needs a pin snapshot: the run's pin-record copy meets all eight conditions
   (spec §3.11.2). Its snapshot commit is named in the cell's evidence.
 
-G07, pending (inputs not recorded)
-- a clean reference checkout (nothing records the reference checkout's dirtiness);
-- the stored-patch alternative to a pin snapshot (WP12b, not built);
-- unanimity of the static environment fields and ``git_sha`` across pooled runs (only the runtime block is
-  compared).
+G07, pending (Ring 3 / WP12b)
+- the stored-patch alternative to a pin snapshot (WP12b, not built).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shlex
@@ -64,21 +66,34 @@ from bathos.env_capture import pool_complete
 from bathos.parity.compared_call import DECLARABLE_FRAMEWORKS, RUNTIME_FRAMEWORKS
 from bathos.parity.exit_shim import ExitShimError, code_key_for
 from bathos.parity.pin_copy import PinCopyError, load_pin_copy
-from bathos.parity.schema import LIVE_PAIRING_ALLOWED_REFS
+from bathos.parity.schema import LIVE_PAIRING_ALLOWED_REFS, parse_base_record_ref
 from bathos.parity.store import ParityStore
 from bathos.schema import Run
 
 REASON_REVISION_MISMATCH = "revision_mismatch"
+REASON_BASE_RECORD_UNRESOLVED = "base_record_unresolved"
 REASON_ENV_PARTIAL = "env_partial"
 
 FLAG_CODE_KEY_ABSENT = "code_key_absent"
 FLAG_CODE_KEY_SCRIPT_SCOPE = "code_key_script_scope"
 FLAG_CODE_KEY_MISMATCH = "code_key_mismatch"
+FLAG_REF_COMMIT_MISMATCH = "reference_commit_mismatch"
+FLAG_REF_COMMIT_UNVERIFIED = "reference_commit_unverified"
+FLAG_REF_WHEEL_SHA_MISMATCH = "reference_wheel_sha256_mismatch"
+FLAG_REF_VERSION_MISMATCH = "reference_version_mismatch"
+FLAG_REF_RECORD_HASH_MISMATCH = "reference_record_hash_mismatch"
+FLAG_REF_EXE_SHA_MISMATCH = "reference_executable_sha256_mismatch"
+FLAG_REF_RELEASE_UNVERIFIED = "reference_release_unverified"
+FLAG_BASE_RESULT_UNRESOLVED = "base_record_unresolved"
+FLAG_BASE_RESULT_MISMATCH = "base_result_mismatch"
 
 FLAG_ENV_INCOMPLETE = "env_incomplete"
 FLAG_REF_ENV_INCOMPLETE = "reference_env_incomplete"
 FLAG_RUNTIME_PARTIAL = "runtime_partial"
 FLAG_RUNTIME_NOT_UNANIMOUS = "runtime_not_unanimous"
+FLAG_STATIC_ENV_NOT_UNANIMOUS = "static_env_not_unanimous"
+FLAG_GIT_SHA_NOT_UNANIMOUS = "git_sha_not_unanimous"
+FLAG_REF_CHECKOUT_DIRTY = "reference_checkout_dirty"
 FLAG_FRAMEWORK_MISMATCH = "framework_declaration_mismatch"
 FLAG_UNKNOWN_FRAMEWORK = "unknown_declared_framework"
 FLAG_REF_ENV_IS_OURS = "reference_env_is_ours"
@@ -171,23 +186,25 @@ REFERENCE_KINDS_THAT_RUN = LIVE_PAIRING_ALLOWED_REFS
 #: The only coverage WP56 writes for a code key row.
 ACCEPTED_KEY_COVERAGE = "exit_hook_only"
 
-#: Sub-rules of the still-pending codes that this grader applies (recorded in the grade inputs).
-PARTIALLY_APPLIED: dict[str, list[str]] = {
-    "G06": ["code_key"],
-    "G07": [
-        "declared_framework_loaded",
-        "dirty_pin_snapshot",
-        "env_complete",
-        "git_state",
-        "gpu_determinism",
-        "gpu_tf32",
-        "reference_env_complete",
-        "runtime_unanimity",
-        "torch_default_dtype",
-    ],
-}
+#: Sub-rules of still-pending codes applied early (empty once G06 and G07 are active in Ring 1).
+PARTIALLY_APPLIED: dict[str, list[str]] = {}
 
-G06_FLAGS = frozenset({FLAG_CODE_KEY_ABSENT, FLAG_CODE_KEY_SCRIPT_SCOPE, FLAG_CODE_KEY_MISMATCH})
+G06_FLAGS = frozenset(
+    {
+        FLAG_CODE_KEY_ABSENT,
+        FLAG_CODE_KEY_SCRIPT_SCOPE,
+        FLAG_CODE_KEY_MISMATCH,
+        FLAG_REF_COMMIT_MISMATCH,
+        FLAG_REF_COMMIT_UNVERIFIED,
+        FLAG_REF_WHEEL_SHA_MISMATCH,
+        FLAG_REF_VERSION_MISMATCH,
+        FLAG_REF_RECORD_HASH_MISMATCH,
+        FLAG_REF_EXE_SHA_MISMATCH,
+        FLAG_REF_RELEASE_UNVERIFIED,
+        FLAG_BASE_RESULT_UNRESOLVED,
+        FLAG_BASE_RESULT_MISMATCH,
+    }
+)
 
 _FULL_SHA = re.compile(r"[0-9a-f]{40}\Z")
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
@@ -205,7 +222,9 @@ class CellEnvFindings:
     @property
     def reasons(self) -> list[str]:
         out: list[str] = []
-        if self.g06_flags:
+        if FLAG_BASE_RESULT_UNRESOLVED in self.g06_flags:
+            out.append(REASON_BASE_RECORD_UNRESOLVED)
+        if any(f != FLAG_BASE_RESULT_UNRESOLVED for f in self.g06_flags):
             out.append(REASON_REVISION_MISMATCH)
         if any(f not in INFORMATIONAL_FLAGS for f in self.g07_flags):
             out.append(REASON_ENV_PARTIAL)
@@ -1037,6 +1056,227 @@ def _row_flag(row: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _static_pool_critical_signature(blob: Mapping[str, Any] | None) -> str | None:
+    """Canonical JSON of static pool-critical groups from an ``env_blob/1`` mapping, or None."""
+    if not isinstance(blob, Mapping):
+        return None
+    groups = blob.get("groups")
+    if not isinstance(groups, Mapping):
+        return None
+    py_grp = groups.get("python")
+    acc_grp = groups.get("accelerators")
+    tp_grp = groups.get("threads_precision")
+    extracted: dict[str, Any] = {}
+    if isinstance(py_grp, Mapping):
+        extracted["python_version"] = py_grp.get("version")
+    if isinstance(acc_grp, Mapping):
+        extracted["accelerators"] = {
+            k: acc_grp.get(k)
+            for k in ("jax", "jaxlib", "torch", "cuda", "cudnn", "driver")
+            if k in acc_grp
+        }
+    if isinstance(tp_grp, Mapping):
+        extracted["threads_precision"] = tp_grp
+    if not extracted:
+        return None
+    return json.dumps(extracted, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _commits_match(declared: str, observed: str) -> bool:
+    d = declared.strip().lower()
+    o = observed.strip().lower()
+    if not d or not o:
+        return False
+    if len(d) == 40 and len(o) == 40:
+        return d == o
+    if len(d) >= 7 and len(o) == 40:
+        return o.startswith(d)
+    if len(o) >= 7 and len(d) == 40:
+        return d.startswith(o)
+    return d == o
+
+
+def resolve_chained_base_result(
+    ref_entry: Mapping[str, Any],
+    store_root: Path | str,
+    cache: dict[Any, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve and verify a ``chained_record`` reference's base result in *store_root* (G06, §3.3)."""
+    cache = cache if cache is not None else {}
+    ident = ref_entry.get("identity") if isinstance(ref_entry, Mapping) else None
+    if not isinstance(ident, Mapping):
+        return {"status": "unresolved", "result": None, "result_sha256": None}
+    base_record = str(ident.get("base_record", "")).strip()
+    expected_sha = str(ident.get("base_result_sha256", "")).strip().lower()
+    if not base_record or not _HEX64.fullmatch(expected_sha):
+        return {"status": "unresolved", "result": None, "result_sha256": None}
+    try:
+        base_id, decl_prefix = parse_base_record_ref(base_record)
+    except ValueError:
+        return {"status": "unresolved", "result": None, "result_sha256": None}
+
+    ck = ("chained_base", base_id, decl_prefix, expected_sha)
+    if ck in cache:
+        return cache[ck]
+
+    store = ParityStore(store_root)
+    raw_bytes: bytes | None = None
+    try:
+        raw_bytes = store.get_bytes(expected_sha)
+    except (FileNotFoundError, OSError, ValueError):
+        candidate = Path(store_root) / "results" / f"{base_id}.json"
+        if candidate.is_file():
+            try:
+                raw_bytes = candidate.read_bytes()
+            except OSError:
+                raw_bytes = None
+
+    if raw_bytes is None:
+        out = {"status": "unresolved", "result": None, "result_sha256": None, "base_id": base_id, "decl_prefix": decl_prefix}
+        cache[ck] = out
+        return out
+
+    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        out = {"status": "mismatch", "result": None, "result_sha256": actual_sha, "base_id": base_id, "decl_prefix": decl_prefix}
+        cache[ck] = out
+        return out
+
+    if not isinstance(parsed, Mapping) or not parsed.get("clauses"):
+        out = {"status": "unresolved", "result": parsed if isinstance(parsed, Mapping) else None, "result_sha256": actual_sha, "base_id": base_id, "decl_prefix": decl_prefix}
+        cache[ck] = out
+        return out
+
+    rec_id_ok = str(parsed.get("record_id", "")) == base_id
+    rec_sha_ok = str(parsed.get("record_sha256", "")).lower().startswith(decl_prefix)
+    hash_ok = actual_sha == expected_sha
+    status = "ok" if (rec_id_ok and rec_sha_ok and hash_ok) else "mismatch"
+    out = {
+        "status": status,
+        "result": dict(parsed),
+        "result_sha256": actual_sha,
+        "base_id": base_id,
+        "decl_prefix": decl_prefix,
+    }
+    cache[ck] = out
+    return out
+
+
+def reference_revision_and_checkout(
+    manifests: Sequence[Mapping[str, Any]],
+    ref_entry: Mapping[str, Any] | None,
+    store_root: Path | str,
+    cache: dict[Any, Any],
+    *,
+    reference_runs_code: bool,
+) -> tuple[list[str], list[str], dict[str, Any]]:
+    """G06 reference-revision and G07 clean-reference-checkout checks for one cell's manifests.
+
+    This is a seam so legacy non-G06/G07 fixture seeds can pass through when no witnesses exist.
+    """
+    if not isinstance(ref_entry, Mapping) or not ref_entry:
+        return [], [], {}
+
+    rkind = str(ref_entry.get("kind", ""))
+    ident = ref_entry.get("identity")
+    if not isinstance(ident, Mapping):
+        return [], [], {}
+
+    g06_flags: set[str] = set()
+    g07_flags: set[str] = set()
+    ref_evidence: dict[str, Any] = {"kind": rkind}
+
+    if rkind == "chained_record":
+        base_info = resolve_chained_base_result(ref_entry, store_root, cache)
+        ref_evidence["base_status"] = base_info["status"]
+        ref_evidence["base_result_sha256"] = base_info.get("result_sha256")
+        if base_info["status"] == "unresolved":
+            g06_flags.add(FLAG_BASE_RESULT_UNRESOLVED)
+        elif base_info["status"] == "mismatch":
+            g06_flags.add(FLAG_BASE_RESULT_MISMATCH)
+
+    if not reference_runs_code:
+        return sorted(g06_flags), sorted(g07_flags), ref_evidence
+
+    is_release_form = rkind == "upstream_live" and any(
+        k in ident for k in ("package", "version", "artifact_sha256")
+    )
+    if is_release_form:
+        exp_pkg = str(ident.get("package", ""))
+        exp_ver = str(ident.get("version", ""))
+        exp_sha = str(ident.get("artifact_sha256", "")).strip().lower()
+        observed_releases: list[dict[str, Any]] = []
+        for m in manifests:
+            wit = m.get("witnesses")
+            rr = wit.get("reference_release") if isinstance(wit, Mapping) else None
+            if not isinstance(rr, Mapping):
+                g06_flags.add(FLAG_REF_RELEASE_UNVERIFIED)
+                continue
+            observed_releases.append(dict(rr))
+            rr_kind = rr.get("kind")
+            if rr_kind == "wheel":
+                wsha = str(rr.get("wheel_sha256") or "").strip().lower()
+                if wsha != exp_sha:
+                    g06_flags.add(FLAG_REF_WHEEL_SHA_MISMATCH)
+                if rr.get("installed_name") != exp_pkg or rr.get("installed_version") != exp_ver:
+                    g06_flags.add(FLAG_REF_VERSION_MISMATCH)
+                ef = rr.get("entry_file_sha256")
+                rf = rr.get("record_entry_sha256")
+                if not (
+                    isinstance(ef, str)
+                    and _HEX64.fullmatch(ef)
+                    and isinstance(rf, str)
+                    and _HEX64.fullmatch(rf)
+                    and ef == rf
+                    and rr.get("record_match") is True
+                ):
+                    g06_flags.add(FLAG_REF_RECORD_HASH_MISMATCH)
+            elif rr_kind == "executable":
+                esha = str(rr.get("executable_sha256") or "").strip().lower()
+                if esha != exp_sha:
+                    g06_flags.add(FLAG_REF_EXE_SHA_MISMATCH)
+            else:
+                g06_flags.add(FLAG_REF_RELEASE_UNVERIFIED)
+        if observed_releases:
+            ref_evidence["reference_release"] = observed_releases[-1]
+    elif rkind in LIVE_PAIRING_ALLOWED_REFS:
+        exp_commit = str(ident.get("commit", "")).strip().lower()
+        observed_checkouts: list[dict[str, Any]] = []
+        for m in manifests:
+            wit = m.get("witnesses")
+            rc = wit.get("reference_checkout") if isinstance(wit, Mapping) else None
+            obs_commit: str | None = None
+            obs_dirty: bool | None = None
+            if isinstance(rc, Mapping):
+                cval = rc.get("commit")
+                if isinstance(cval, str) and cval.strip():
+                    obs_commit = cval.strip().lower()
+                dval = rc.get("dirty")
+                if isinstance(dval, bool):
+                    obs_dirty = dval
+            if obs_commit is None or obs_dirty is None:
+                ref_blob = _load_blob_by_sha(m.get("ref_env_blob_sha256"), store_root, cache)
+                git_grp = (ref_blob or {}).get("groups", {}).get("git") if isinstance(ref_blob, Mapping) else None
+                if isinstance(git_grp, Mapping):
+                    if obs_commit is None and isinstance(git_grp.get("commit"), str):
+                        obs_commit = str(git_grp["commit"]).strip().lower()
+                    if obs_dirty is None and isinstance(git_grp.get("dirty"), bool):
+                        obs_dirty = bool(git_grp["dirty"])
+            if obs_commit is None:
+                g06_flags.add(FLAG_REF_COMMIT_UNVERIFIED)
+            elif exp_commit and not _commits_match(exp_commit, obs_commit):
+                g06_flags.add(FLAG_REF_COMMIT_MISMATCH)
+            if obs_dirty is True:
+                g07_flags.add(FLAG_REF_CHECKOUT_DIRTY)
+            observed_checkouts.append({"commit": obs_commit, "dirty": obs_dirty})
+        if observed_checkouts:
+            ref_evidence["reference_checkout"] = observed_checkouts[-1]
+
+    return sorted(g06_flags), sorted(g07_flags), ref_evidence
+
+
 def _g06(
     runs: Sequence[tuple[str, Sequence[Mapping[str, Any]]]],
     store_root: Path | str,
@@ -1200,6 +1440,8 @@ def _g07(
         need_tf32_off = False
 
     runtime_by_side: dict[str, set[frozenset[str]]] = {side: set() for side in sides}
+    static_by_side: dict[str, set[str]] = {side: set() for side in sides}
+    ours_git_shas: set[str] = set()
     for run_id, manifests in runs:
         run = runs_by_id.get(run_id)
         if run is None:
@@ -1208,6 +1450,9 @@ def _g07(
         # getattr: a test double or an older row may lack a field; a missing field reads as not recorded.
         if not pool_complete(getattr(run, "env_completeness", None)):
             flags.add(FLAG_ENV_INCOMPLETE)
+        raw_hash = getattr(run, "git_hash", None)
+        if isinstance(raw_hash, str) and _FULL_SHA.fullmatch(raw_hash):
+            ours_git_shas.add(raw_hash)
         proc_mode = _process_mode(manifests) if reference_runs_code else "same_process"
         if reference_runs_code:
             own = None if proc_mode == "same_process" else getattr(run, "env_blob_sha256", None)
@@ -1223,6 +1468,10 @@ def _g07(
                 side_blobs: list[Mapping[str, Any] | None] = [ours_env_blob for _ in manifests]
             else:
                 side_blobs = [_load_blob_by_sha(m.get("ref_env_blob_sha256"), store_root, cache) for m in manifests]
+            for sb in side_blobs:
+                sig = _static_pool_critical_signature(sb)
+                if sig is not None:
+                    static_by_side[side].add(sig)
             for m, side_env_blob in zip(manifests, side_blobs, strict=True):
                 m_records = [
                     r
@@ -1259,6 +1508,11 @@ def _g07(
                 snapshots.append({"run_id": run_id, "wip_commit": str(copy["wip_commit"])})
     if any(len(seen) > 1 for seen in runtime_by_side.values()):
         flags.add(FLAG_RUNTIME_NOT_UNANIMOUS)
+    if len(runs) > 1:
+        if len(ours_git_shas) > 1:
+            flags.add(FLAG_GIT_SHA_NOT_UNANIMOUS)
+        if any(len(seen) > 1 for seen in static_by_side.values()):
+            flags.add(FLAG_STATIC_ENV_NOT_UNANIMOUS)
     if ref_kind == "sealed_dump":
         flags.update(
             _check_sealed_dump_v1(
@@ -1284,6 +1538,7 @@ def _evidence(
     store_root: Path | str,
     cache: dict[Any, Any],
     reference_runs_code: bool = False,
+    ref_evidence_by_run: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """What decided, per pooled run: the code key rows, the loaded-record digest, the pin-copy digest and,
     where the reference side is checked, the reference env blob digests the run's manifests name."""
@@ -1314,6 +1569,8 @@ def _evidence(
                 {str(m.get("ref_env_blob_sha256")) for m in manifests}
             )
             entry["reference_env"] = _process_mode(manifests)
+        if ref_evidence_by_run and ref_evidence_by_run.get(run_id):
+            entry["reference_evidence"] = dict(ref_evidence_by_run[run_id])
         out.append(entry)
     return out
 
@@ -1330,6 +1587,7 @@ def check_cell(
     plan_cell: Mapping[str, Any] | None = None,
     declared_kind: str | None = None,
     dump_sha256: str | None = None,
+    ref_entry: Mapping[str, Any] | None = None,
 ) -> CellEnvFindings:
     """G06 and G07 over the runs that survived G03/G05 and G04 for this cell (dropped runs are not pooled).
 
@@ -1349,8 +1607,14 @@ def check_cell(
     if not runs:
         return findings
     reference_runs_code = pairing == "live" if pairing else ref_kind in REFERENCE_KINDS_THAT_RUN
-    findings.g06_flags, rows_by_run = _g06(runs, store_root, cache)
-    findings.g07_flags, findings.snapshot_commits = _g07(
+    eff_ref_entry = ref_entry
+    if eff_ref_entry is None and isinstance(declaration, Mapping):
+        refs = declaration.get("reference")
+        if isinstance(refs, list) and refs and isinstance(refs[0], Mapping):
+            eff_ref_entry = refs[0]
+
+    g06_code, rows_by_run = _g06(runs, store_root, cache)
+    g07_base, findings.snapshot_commits = _g07(
         runs,
         runs_by_id,
         store_root,
@@ -1364,5 +1628,30 @@ def check_cell(
         dump_sha256=dump_sha256,
         usable_manifests=usable_manifests,
     )
-    findings.evidence = _evidence(runs, rows_by_run, runs_by_id, store_root, cache, reference_runs_code)
+    g06_ref_all: set[str] = set(g06_code)
+    g07_ref_all: set[str] = set(g07_base)
+    ref_evidence_by_run: dict[str, dict[str, Any]] = {}
+    for run_id, r_manifests in runs:
+        g06_r, g07_r, r_ev = reference_revision_and_checkout(
+            r_manifests,
+            eff_ref_entry,
+            store_root,
+            cache,
+            reference_runs_code=reference_runs_code,
+        )
+        g06_ref_all.update(g06_r)
+        g07_ref_all.update(g07_r)
+        if r_ev:
+            ref_evidence_by_run[run_id] = r_ev
+    findings.g06_flags = sorted(g06_ref_all)
+    findings.g07_flags = sorted(g07_ref_all)
+    findings.evidence = _evidence(
+        runs,
+        rows_by_run,
+        runs_by_id,
+        store_root,
+        cache,
+        reference_runs_code,
+        ref_evidence_by_run=ref_evidence_by_run,
+    )
     return findings

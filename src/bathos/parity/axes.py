@@ -16,9 +16,12 @@ from bathos.parity.schema import (
 )
 
 RING0_ACTIVE_G_CODES: frozenset[str] = frozenset({"G01", "G02", "G04"})
-#: Ring 0 plus the WP05a part A checks (spec §3.11.2). Each code joins here in the commit that
-#: implements it, so the pending count on the badge falls only as checks really run.
-RING1_PART_A_ACTIVE_G_CODES: frozenset[str] = RING0_ACTIVE_G_CODES | frozenset({"G03", "G05", "G16", "G20"})
+#: Ring 1 active checks (WP05a complete: G03, G05, G06, G07, G16, G20; spec §12.4.2, 15 pending).
+RING1_ACTIVE_G_CODES: frozenset[str] = RING0_ACTIVE_G_CODES | frozenset(
+    {"G03", "G05", "G06", "G07", "G16", "G20"}
+)
+#: Backwards-compatible alias for callers that imported the Part-A constant.
+RING1_PART_A_ACTIVE_G_CODES: frozenset[str] = RING1_ACTIVE_G_CODES
 
 _STAGE_ORDER = {"shadow": 0, "advisory": 1, "enforce": 2}
 _RESULT_ORDER = {
@@ -128,6 +131,7 @@ def compute_axes_and_clauses(
     knobs_non_excluded: int | None = None,
     knobs_covered: int | None = None,
     accounted_differences: bool = False,
+    chained_base: Mapping[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]], dict[str, Any]]:
     """Compute clauses with five axes, 26 gate records, and cell_counts per §9.3."""
     active_set = frozenset(active_g_codes)
@@ -301,6 +305,9 @@ def compute_axes_and_clauses(
         elif r_val.startswith("VALID EXCEPT DECLARED DEVIATIONS"):
             res_ax["value"] = f"VALID EXCEPT DECLARED DEVIATIONS ({int(res_ax['d_count'])})"
 
+    if chained_base:
+        _apply_chained_floor_to_clauses(merged, chained_base)
+
     merged.sort(
         key=lambda cl: (
             _result_sort_rank(cl["axes"]["result"]["value"]),
@@ -346,3 +353,102 @@ def compute_axes_and_clauses(
     }
 
     return merged, gate_records, cell_counts
+
+
+_REG_ORDER = {"amended": 0, "retrospective": 1, "prospective": 2}
+
+
+def extract_chained_base_axes(base_result: Mapping[str, Any]) -> dict[str, Any]:
+    """Compute the weakest effective axis values across a base result's leading clauses (§9.3.2)."""
+    clauses = [c for c in base_result.get("clauses", []) if isinstance(c, Mapping)]
+    if not clauses:
+        return {"status": "unresolved"}
+    weakest_res = min(
+        (str(c["axes"]["result"]["value"]) for c in clauses),
+        key=_result_sort_rank,
+    )
+    weakest_cov = (
+        "partial"
+        if any(c["axes"]["coverage"].get("value") == "partial" for c in clauses)
+        else "full"
+    )
+    is_prov = any(c["axes"]["assurance"].get("value") == "PROVISIONAL" for c in clauses)
+    if is_prov:
+        pend = max(int(c["axes"]["assurance"].get("pending_count") or 0) for c in clauses)
+        weakest_assur: dict[str, Any] = {"value": "PROVISIONAL", "pending_count": pend, "lowest_stage": None}
+    else:
+        stages = [
+            str(c["axes"]["assurance"].get("lowest_stage") or "shadow")
+            for c in clauses
+        ]
+        weakest_assur = {
+            "value": "gated",
+            "pending_count": 0,
+            "lowest_stage": min(stages, key=lambda s: _STAGE_ORDER.get(s, 0)),
+        }
+    weakest_fresh = (
+        "stale"
+        if any(c["axes"]["freshness"].get("value") == "stale" for c in clauses)
+        else "current"
+    )
+    weakest_reg = min(
+        (str(c["axes"]["registration"].get("value", "prospective")) for c in clauses),
+        key=lambda v: _REG_ORDER.get(v, 99),
+    )
+    return {
+        "status": "ok",
+        "record_id": base_result.get("record_id"),
+        "record_sha256": base_result.get("record_sha256"),
+        "result": weakest_res,
+        "coverage": weakest_cov,
+        "assurance": weakest_assur,
+        "freshness": weakest_fresh,
+        "registration": weakest_reg,
+    }
+
+
+def _apply_chained_floor_to_clauses(
+    clauses: list[dict[str, Any]],
+    base: Mapping[str, Any],
+) -> None:
+    """Apply the 5-axis chained-record floor in place (§9.3.2)."""
+    if base.get("status") != "ok":
+        return
+    base_res = str(base.get("result", ""))
+    base_res_rank = _result_sort_rank(base_res)
+    base_cov = str(base.get("coverage", "full"))
+    raw_assur = base.get("assurance")
+    base_assur: Mapping[str, Any] = raw_assur if isinstance(raw_assur, Mapping) else {}
+    base_fresh = str(base.get("freshness", "current"))
+    base_reg = str(base.get("registration", "prospective"))
+
+    for cl in clauses:
+        axes = cl["axes"]
+        own_res = str(axes["result"]["value"])
+        if base_res_rank < 4 and base_res_rank < _result_sort_rank(own_res):
+            axes["result"]["value"] = base_res
+            axes["result"]["floored_by_base"] = True
+
+        if base_cov == "partial":
+            axes["coverage"]["value"] = "partial"
+            axes["coverage"]["base_partial"] = True
+
+        own_assur = axes["assurance"]
+        if base_assur.get("value") == "PROVISIONAL":
+            own_assur["value"] = "PROVISIONAL"
+            own_assur["base_pending_count"] = int(base_assur.get("pending_count") or 0)
+            own_assur["lowest_stage"] = None
+        elif own_assur.get("value") == "gated" and base_assur.get("value") == "gated":
+            b_stage = str(base_assur.get("lowest_stage") or "shadow")
+            o_stage = str(own_assur.get("lowest_stage") or "shadow")
+            if _STAGE_ORDER.get(b_stage, 0) < _STAGE_ORDER.get(o_stage, 0):
+                own_assur["lowest_stage"] = b_stage
+
+        if base_fresh == "stale":
+            axes["freshness"]["value"] = "stale"
+            axes["freshness"]["base_stale"] = True
+
+        own_reg = str(axes["registration"]["value"])
+        if _REG_ORDER.get(base_reg, 99) < _REG_ORDER.get(own_reg, 99):
+            axes["registration"]["value"] = base_reg
+            axes["registration"]["from_base"] = True

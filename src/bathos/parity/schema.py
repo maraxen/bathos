@@ -49,10 +49,11 @@ REFERENCE_KINDS = frozenset(
         "experimental_data",
         "own_prior_version",
         "reference_implementation",
+        "chained_record",
     }
 )
 LIVE_PAIRING_ALLOWED_REFS = frozenset(
-    {"upstream_live", "own_prior_version", "reference_implementation"}
+    {"upstream_live", "own_prior_version", "reference_implementation", "chained_record"}
 )
 
 # Exact §3.4 order
@@ -76,6 +77,7 @@ SUPPORT_MATRIX: dict[str, frozenset[str]] = {
     "experimental_data": frozenset({"distributional", "behavioural", "association", "approximate"}),
     "own_prior_version": PARITY_KINDS,
     "reference_implementation": PARITY_KINDS,
+    "chained_record": PARITY_KINDS,
 }
 
 # Closed 8 verdicts (§3.2)
@@ -404,6 +406,21 @@ def _require_nonempty_str_fields(
             )
 
 
+_BASE_RECORD_RE = re.compile(r"^(?P<record_id>[A-Za-z0-9._-]+)@(?P<sha12>[0-9a-f]{12})\Z")
+
+
+def parse_base_record_ref(base_record: str) -> tuple[str, str]:
+    """Parse ``<record_id>@<12-hex-sha>`` into ``(record_id, sha12)``."""
+    m = _BASE_RECORD_RE.match(base_record.strip())
+    if m is None:
+        raise ValueError(f"base_record must match '<record_id>@<12-hex>', got {base_record!r}")
+    return m.group("record_id"), m.group("sha12")
+
+
+def _is_upstream_release_form(identity: Mapping[str, Any]) -> bool:
+    return any(k in identity for k in ("package", "version", "artifact_sha256"))
+
+
 def _validate_reference_identity(
     kind: str,
     identity: Any,
@@ -414,7 +431,34 @@ def _validate_reference_identity(
         issues.append(ValidationIssue(f"{prefix}.identity", "G01_TYPE", "identity must be a table"))
         return
     if kind == "upstream_live":
-        _require_nonempty_str_fields(identity, f"{prefix}.identity", ("repo", "commit"), issues)
+        has_commit_form = any(k in identity for k in ("repo", "commit"))
+        has_release_form = _is_upstream_release_form(identity)
+        if has_commit_form and has_release_form:
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.identity",
+                    "G01_CONFLICTING_IDENTITY",
+                    "upstream_live identity cannot mix commit form (repo, commit) and release form (package, version, artifact_sha256)",
+                )
+            )
+        elif has_release_form:
+            _require_nonempty_str_fields(
+                identity,
+                f"{prefix}.identity",
+                ("package", "version", "artifact_sha256"),
+                issues,
+            )
+            asha = identity.get("artifact_sha256")
+            if isinstance(asha, str) and asha.strip() and not _SHA256_HEX_RE.match(asha.strip().lower()):
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.identity.artifact_sha256",
+                        "G01_VALUE",
+                        "artifact_sha256 must be 64-hex sha256",
+                    )
+                )
+        else:
+            _require_nonempty_str_fields(identity, f"{prefix}.identity", ("repo", "commit"), issues)
     elif kind == "sealed_dump":
         _require_nonempty_str_fields(identity, f"{prefix}.identity", ("dump_sha256", "upstream_commit"), issues)
         dsha = identity.get("dump_sha256")
@@ -446,6 +490,31 @@ def _validate_reference_identity(
         _require_nonempty_str_fields(identity, f"{prefix}.identity", ("repo", "commit"), issues)
     elif kind == "reference_implementation":
         _require_nonempty_str_fields(identity, f"{prefix}.identity", ("repo", "commit", "entrypoint"), issues)
+    elif kind == "chained_record":
+        _require_nonempty_str_fields(
+            identity,
+            f"{prefix}.identity",
+            ("base_record", "base_result_sha256", "repo", "commit"),
+            issues,
+        )
+        brec = identity.get("base_record")
+        if isinstance(brec, str) and brec.strip() and _BASE_RECORD_RE.match(brec.strip()) is None:
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.identity.base_record",
+                    "G01_VALUE",
+                    f"base_record must match '<record_id>@<12-hex>', got {brec!r}",
+                )
+            )
+        bsha = identity.get("base_result_sha256")
+        if isinstance(bsha, str) and bsha.strip() and not _SHA256_HEX_RE.match(bsha.strip().lower()):
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.identity.base_result_sha256",
+                    "G01_VALUE",
+                    "base_result_sha256 must be 64-hex sha256",
+                )
+            )
 
 
 def _validate_use_entry(
@@ -1113,6 +1182,38 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                             "permitted_use_basis is required when use_restriction is non-empty",
                         )
                     )
+                if "in_house" in ref and ref["in_house"] is not None:
+                    ih = ref["in_house"]
+                    if not isinstance(ih, bool):
+                        issues.append(
+                            ValidationIssue("reference[0].in_house", "G01_TYPE", "in_house must be a boolean")
+                        )
+                    elif ih:
+                        if rkind in {
+                            "published_values",
+                            "experimental_data",
+                            "own_prior_version",
+                            "chained_record",
+                        }:
+                            issues.append(
+                                ValidationIssue(
+                                    "reference[0].in_house",
+                                    "G02_IN_HOUSE_FORBIDDEN",
+                                    f"in_house=true is forbidden for reference kind {rkind!r}",
+                                )
+                            )
+                        elif (
+                            rkind == "upstream_live"
+                            and isinstance(ref.get("identity"), Mapping)
+                            and _is_upstream_release_form(ref["identity"])
+                        ):
+                            issues.append(
+                                ValidationIssue(
+                                    "reference[0].in_house",
+                                    "G02_IN_HOUSE_FORBIDDEN",
+                                    "in_house=true is forbidden for release-form upstream_live references",
+                                )
+                            )
     elif refs is not None:
         issues.append(ValidationIssue("reference", "G01_TYPE", "[[reference]] must be an array of tables"))
 

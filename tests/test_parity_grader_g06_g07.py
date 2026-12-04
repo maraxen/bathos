@@ -73,6 +73,9 @@ def _store_key(store: Path, run_id: str, *, modules: list[tuple[str, str]], pack
     return code_keys
 
 
+_UNSET = object()
+
+
 def _add_run(
     store: Path,
     cat: Path,
@@ -84,6 +87,7 @@ def _add_run(
     ours: float = 2.0,
     ref_env: str | None | bool = True,
     cell_index: int = 0,
+    witnesses: Any = _UNSET,
     **run_fields: Any,
 ) -> Run:
     """Write one run and its evidence. ``ref_env`` True stores a complete reference env blob (the workspace's
@@ -92,6 +96,22 @@ def _add_run(
     for name, value in run_fields.items():
         setattr(run, name, value)
     write_run(run, cat)
+    eff_witnesses: dict[str, Any] | None
+    if witnesses is _UNSET:
+        refs = decl.get("reference", [])
+        ident = refs[0].get("identity", {}) if refs else {}
+        if isinstance(ident, dict) and ident.get("commit"):
+            eff_witnesses = {
+                "reference_checkout": {
+                    "commit": str(ident["commit"]),
+                    "dirty": False,
+                    "status": "ok",
+                }
+            }
+        else:
+            eff_witnesses = None
+    else:
+        eff_witnesses = witnesses
     write_cell_evidence(
         store=store,
         record_id="demo-record-v1",
@@ -101,6 +121,7 @@ def _add_run(
         reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
         input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
         compared_calls=calls,
+        witnesses=eff_witnesses,
         ref_env_blob_sha256=complete_reference_env_blob(store) if ref_env is True else (ref_env or None),
     )
     return run
@@ -113,6 +134,7 @@ def ws(tmp_path: Path) -> tuple[Path, Path, Path, dict[str, Any]]:
 
 
 def _declared_workspace(tmp_path: Path, *, pairing: str) -> tuple[Path, Path, Path, dict[str, Any]]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     _repo, store, cat, decl_path, _decl = _workspace(tmp_path)
     text = without_declared_frameworks(decl_path.read_text(encoding="utf-8"))
     assert 'pairing = "fixture"' in text
@@ -192,13 +214,21 @@ def test_g06_pooled_runs_with_different_keys_are_inconclusive(ws) -> None:
 
 def test_g06_later_commit_with_an_unchanged_key_has_no_effect(ws) -> None:
     store, cat, decl_path, decl = ws
-    _add_run(store, cat, decl, decl_path, "run-c1", calls=_calls(), git_hash="1" * 40)
     _add_run(store, cat, decl, decl_path, "run-c2", calls=_calls(), git_hash="2" * 40)
-    _store_key(store, "run-c1", modules=_MODULES)
     _store_key(store, "run-c2", modules=_MODULES)
     cell = _grade(ws)
     assert cell["verdict"] == "pass"
     assert "revision_mismatch" not in cell["flags"]
+    assert "env_partial" not in cell["flags"]
+
+    # Pooling two commits with the same code key triggers no G06 mismatch, while G07 blocks cross-commit pooling (§6.4).
+    _add_run(store, cat, decl, decl_path, "run-c1", calls=_calls(), git_hash="1" * 40)
+    _store_key(store, "run-c1", modules=_MODULES)
+    cell2 = _grade(ws)
+    assert cell2["verdict"] == "inconclusive"
+    assert "revision_mismatch" not in cell2["flags"]
+    assert "code_key_mismatch" not in cell2["flags"]
+    assert {"env_partial", "git_sha_not_unanimous"} <= set(cell2["flags"])
 
 
 def test_g06_main_script_only_key_alone_fails_closed(ws) -> None:
@@ -403,7 +433,7 @@ def test_g07_live_reference_with_a_partial_reference_env_is_env_partial(ws) -> N
         ("sealed_dump", False),
         ("published_values", False),
         ("experimental_data", False),
-        ("chained_record", False),  # not a reference kind in schema.py: never treated as running code
+        ("chained_record", True),  # in schema.LIVE_PAIRING_ALLOWED_REFS (WP05a)
         ("upstream_live", True),
         ("own_prior_version", True),
         ("reference_implementation", True),
@@ -996,7 +1026,7 @@ def test_the_result_records_what_decided_and_verify_names_a_swapped_loaded_recor
     assert "key" not in evidence["code_keys"][0]
     assert evidence["code_keys"][0]["coverage"] == "exit_hook_only"
     assert len(evidence["loaded_record_sha256"]) == 64
-    assert graded.result["grade_inputs"]["partially_applied"]["G06"] == ["code_key"]
+    assert graded.result["grade_inputs"]["partially_applied"] == {}
     assert grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True).verified is True
 
     _store_key(store, "run-evid", modules=[("aminx", "a" * 64), ("aminx.model", "9" * 64)])  # another valid key
@@ -1225,11 +1255,13 @@ def _store_env_blob(store: Path, payload: dict[str, Any]) -> str:
 
 
 def test_schema_and_partially_applied_include_6925_and_6926() -> None:
+    from bathos.parity.axes import RING1_ACTIVE_G_CODES
     from bathos.parity.grader_env import PARTIALLY_APPLIED
     from bathos.parity.schema import STANDARD_POOL_CRITICAL_1_0_0
 
     assert "torch_default_dtype" in STANDARD_POOL_CRITICAL_1_0_0
-    assert {"torch_default_dtype", "gpu_determinism", "gpu_tf32"} <= set(PARTIALLY_APPLIED["G07"])
+    assert {"G06", "G07"} <= RING1_ACTIVE_G_CODES
+    assert "G07" not in PARTIALLY_APPLIED
 
 
 def test_6925_live_torch_float64_default_dtype_guard_and_knob_separation() -> None:
@@ -1845,4 +1877,193 @@ def test_6924_writer_ingest_verify_and_check_cell_g07_roundtrip(tmp_path: Path) 
         dump_sha256=res_unverified.dump_sha256,
     )
     assert {FLAG_TORCH_DEFAULT_DTYPE_ABSENT, FLAG_GPU_RUNTIME_UNVERIFIED} <= set(f_unverified.g07_flags)
+
+
+# --- WP05a completion: G06 reference revisions & G07 reference checkout / static unanimity ------
+
+
+def test_g06_reference_commit_mismatch_and_unverified(ws) -> None:
+    from bathos.parity.grader_env import FLAG_REF_COMMIT_MISMATCH, FLAG_REF_COMMIT_UNVERIFIED
+
+    store, cat, decl_path, decl = ws
+    _store_key(store, "run-bad-ref", modules=_MODULES)
+    _add_run(
+        store,
+        cat,
+        decl,
+        decl_path,
+        "run-bad-ref",
+        calls=_calls(),
+        witnesses={"reference_checkout": {"commit": "f" * 40, "dirty": False, "status": "ok"}},
+    )
+    cell = _grade(ws)
+    assert cell["verdict"] == "inconclusive"
+    assert {"revision_mismatch", FLAG_REF_COMMIT_MISMATCH} <= set(cell["flags"])
+
+    # Missing witness -> reference_commit_unverified
+    store2, cat2, decl_path2, decl2 = _declared_workspace(decl_path.parent.parent / "unver", pairing="live")
+    _store_key(store2, "run-no-wit", modules=_MODULES)
+    _add_run(store2, cat2, decl2, decl_path2, "run-no-wit", calls=_calls(), witnesses=None)
+    cell2 = _grade((store2, cat2, decl_path2, decl2))
+    assert cell2["verdict"] == "inconclusive"
+    assert {"revision_mismatch", FLAG_REF_COMMIT_UNVERIFIED} <= set(cell2["flags"])
+
+
+def test_g06_release_form_wheel_and_executable_ncs(tmp_path: Path) -> None:
+    from bathos.parity.grader_env import (
+        FLAG_REF_EXE_SHA_MISMATCH,
+        FLAG_REF_RECORD_HASH_MISMATCH,
+        FLAG_REF_VERSION_MISMATCH,
+        FLAG_REF_WHEEL_SHA_MISMATCH,
+        check_cell,
+    )
+
+    art_sha = "a" * 64
+    decl_wheel = {
+        "reference": [
+            {
+                "id": "biopython",
+                "kind": "upstream_live",
+                "identity": {"package": "biopython", "version": "1.84", "artifact_sha256": art_sha},
+            }
+        ],
+        "environment": {"frameworks": {"ours": [], "reference": []}},
+    }
+    good_wit = {
+        "reference_release": {
+            "kind": "wheel",
+            "wheel_sha256": art_sha,
+            "installed_name": "biopython",
+            "installed_version": "1.84",
+            "entry_file_sha256": "b" * 64,
+            "record_entry_sha256": "b" * 64,
+            "record_match": True,
+        }
+    }
+    store = tmp_path / "store"
+    _store_key(store, "r", modules=_MODULES)
+    m_base = {
+        "run_id": "r",
+        "compared_calls": [
+            {"side": "ours", "runtime": _NA, "runtime_complete": True, "code_key": _POINTER},
+            {"side": "reference", "runtime": _NA, "runtime_complete": True},
+        ],
+        "ref_env_blob_sha256": complete_reference_env_blob(store),
+    }
+    ok = check_cell(
+        usable_manifests=[{**m_base, "witnesses": good_wit}],
+        runs_by_id={"r": _unit_run("r")},
+        store_root=store,
+        declaration=decl_wheel,
+        ref_kind="upstream_live",
+        pairing="live",
+    )
+    assert ok.g06_flags == []
+
+    # 1. Wrong installed version
+    bad_ver = copy.deepcopy(good_wit)
+    bad_ver["reference_release"]["installed_version"] = "1.83"
+    f_ver = check_cell(
+        usable_manifests=[{**m_base, "witnesses": bad_ver}],
+        runs_by_id={"r": _unit_run("r")},
+        store_root=store,
+        declaration=decl_wheel,
+        ref_kind="upstream_live",
+        pairing="live",
+    )
+    assert FLAG_REF_VERSION_MISMATCH in f_ver.g06_flags
+
+    # 2. Entry file hash != wheel RECORD hash
+    bad_rec = copy.deepcopy(good_wit)
+    bad_rec["reference_release"]["entry_file_sha256"] = "c" * 64
+    bad_rec["reference_release"]["record_match"] = False
+    f_rec = check_cell(
+        usable_manifests=[{**m_base, "witnesses": bad_rec}],
+        runs_by_id={"r": _unit_run("r")},
+        store_root=store,
+        declaration=decl_wheel,
+        ref_kind="upstream_live",
+        pairing="live",
+    )
+    assert FLAG_REF_RECORD_HASH_MISMATCH in f_rec.g06_flags
+
+    # 3. Tampered wheel with self-consistent rewritten RECORD (wheel_sha256 != artifact_sha256)
+    bad_whl = copy.deepcopy(good_wit)
+    bad_whl["reference_release"]["wheel_sha256"] = "d" * 64
+    f_whl = check_cell(
+        usable_manifests=[{**m_base, "witnesses": bad_whl}],
+        runs_by_id={"r": _unit_run("r")},
+        store_root=store,
+        declaration=decl_wheel,
+        ref_kind="upstream_live",
+        pairing="live",
+    )
+    assert FLAG_REF_WHEEL_SHA_MISMATCH in f_whl.g06_flags
+
+    # 4. Executable sha256 mismatch
+    f_exe = check_cell(
+        usable_manifests=[{**m_base, "witnesses": {"reference_release": {"kind": "executable", "executable_sha256": "e" * 64}}}],
+        runs_by_id={"r": _unit_run("r")},
+        store_root=store,
+        declaration=decl_wheel,
+        ref_kind="upstream_live",
+        pairing="live",
+    )
+    assert FLAG_REF_EXE_SHA_MISMATCH in f_exe.g06_flags
+
+
+def test_g07_dirty_reference_checkout_and_pooled_static_and_git_sha_unanimity(ws) -> None:
+    from bathos.parity.grader_env import (
+        FLAG_GIT_SHA_NOT_UNANIMOUS,
+        FLAG_REF_CHECKOUT_DIRTY,
+        FLAG_STATIC_ENV_NOT_UNANIMOUS,
+    )
+
+    store, cat, decl_path, decl = ws
+    # 1. Dirty reference checkout -> inconclusive, env_partial
+    _store_key(store, "run-dirty-ref", modules=_MODULES)
+    _add_run(
+        store,
+        cat,
+        decl,
+        decl_path,
+        "run-dirty-ref",
+        calls=_calls(),
+        witnesses={
+            "reference_checkout": {
+                "commit": decl["reference"][0]["identity"]["commit"],
+                "dirty": True,
+                "status": "ok",
+            }
+        },
+    )
+    cell_dirty = _grade(ws)
+    assert cell_dirty["verdict"] == "inconclusive"
+    assert {"env_partial", FLAG_REF_CHECKOUT_DIRTY} <= set(cell_dirty["flags"])
+
+    # 2. Pooled static env mismatch + pooled git_sha mismatch
+    store2, cat2, decl_path2, decl2 = _declared_workspace(decl_path.parent.parent / "pool2", pairing="live")
+    blob1 = _store_env_blob(store2, {"env_completeness": "complete", "groups": {"python": {"version": "3.13.1"}}})
+    blob2 = _store_env_blob(store2, {"env_completeness": "complete", "groups": {"python": {"version": "3.12.9"}}})
+    _store_key(store2, "run-p1", modules=_MODULES)
+    _store_key(store2, "run-p2", modules=_MODULES)
+    _add_run(store2, cat2, decl2, decl_path2, "run-p1", calls=_calls(), git_hash="1" * 40, env_blob_sha256=blob1)
+    _add_run(store2, cat2, decl2, decl_path2, "run-p2", calls=_calls(), git_hash="2" * 40, env_blob_sha256=blob2)
+    cell_pool = _grade((store2, cat2, decl_path2, decl2))
+    assert cell_pool["verdict"] == "inconclusive"
+    assert {"env_partial", FLAG_STATIC_ENV_NOT_UNANIMOUS, FLAG_GIT_SHA_NOT_UNANIMOUS} <= set(cell_pool["flags"])
+
+
+def test_g06_verify_catches_tampered_reference_evidence(ws) -> None:
+    store, cat, decl_path, decl = ws
+    _store_key(store, "run-ref-ver", modules=_MODULES)
+    _add_run(store, cat, decl, decl_path, "run-ref-ver", calls=_calls())
+    graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+    obj = json.loads(graded.result_path.read_text(encoding="utf-8"))
+    cell = next(c for c in obj["cells"] if c["cell_id"] == _cell_id(decl))
+    cell["env_evidence"][0]["reference_evidence"]["reference_checkout"]["commit"] = "9" * 40
+    graded.result_path.write_text(json.dumps(obj, sort_keys=True), encoding="utf-8")
+    with pytest.raises(ParityVerifyError):
+        grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, output_path=graded.result_path, verify=True, track_run=False)
+
 

@@ -456,6 +456,7 @@ def build_parity_report(
     if not isinstance(grader_ver, str) or not grader_ver.strip():
         raise ParityReportVerifyError("Result JSON missing required grader_version")
 
+    chained_base = result.get("grade_inputs", {}).get("chained_base")
     # Report body WITHOUT badge (§9.3.3 no hash cycle)
     report_body: dict[str, Any] = {
         "schema_version": REPORT_SCHEMA_VERSION,
@@ -464,6 +465,7 @@ def build_parity_report(
         "record_sha256": result["record_sha256"],
         "result_sha256": result_sha,
         "parity_store": store_meta,
+        **({"chained_base": chained_base} if isinstance(chained_base, Mapping) else {}),
         "parity_metadata": {
             "prong": parity_sec.get("prong"),
             "layer_under_test": parity_sec.get("layer_under_test"),
