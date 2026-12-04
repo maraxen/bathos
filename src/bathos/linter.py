@@ -464,6 +464,11 @@ def lint_project(
     issues.extend(check_escalation_packets(project_root))
     issues.extend(check_stepback_drift(project_root))
 
+    # Parity regime, pre-encoder feature diff, and full-boundary deliverable checks (#3832)
+    issues.extend(check_parity_full_support_regime(project_root))
+    issues.extend(check_parity_preencoder_feature_diff(project_root))
+    issues.extend(check_parity_full_boundary_deliverable(project_root))
+
     return issues
 
 
@@ -4899,5 +4904,405 @@ def check_stepback_drift(
         if db is not None:
             with suppress(Exception):
                 db.close()
+
+    return issues
+
+
+# ── #3832: Parity rule cards (PRTY-001..PRTY-003) ────────────────────────────
+
+_FULL_SEQ_SCORING_RE = re.compile(
+    r"\b(?:full[-_ ]?sequence\s*(?:nll|log[-_ ]?likelihood|logp|log_prob|scoring|loss|perplexity)|"
+    r"full[-_ ]?support|fixed[-_ ]?boundary|teacher[-_ ]?forc(?:ed|ing)|"
+    r"ar_nll|sequence_nll|full_nll|conditional_nll)\b",
+    re.IGNORECASE,
+)
+_DESIGNABLE_OR_SAMPLING_ONLY_RE = re.compile(
+    r"\b(?:designable[-_ ]?only|sampling[-_ ]?only|marginal[-_ ]?only|"
+    r"marginal_kl|sampling_kl|sample_jsd)\b",
+    re.IGNORECASE,
+)
+_SCORING_REGIME_KEYS = frozenset({"scored_scope", "decoding_order", "multichain"})
+_EXPLICIT_DECODING_ORDERS = frozenset({"explicit", "fixed", "deterministic", "all", "any"})
+_ARBITRARY_DECODING_ORDERS = frozenset({"arbitrary", "random", "unconstrained"})
+_PREENCODER_DIFF_RE = re.compile(
+    r"(?:\bpre[-_ ]?encoder\b|\bpreencoder\b|\bfeature[-_ ]?(?:tensor[-_ ]?)?diff\b|"
+    r"\btensor[-_ ]?diff\b|\bE_idx\b|\bE\s*,\s*V\s*,\s*E_idx\b|"
+    r"\b(?:e|v|e_idx)_(?:max_diff|diff|mismatch)\b|\bPRTY-002\b)",
+    re.IGNORECASE,
+)
+_CONSTRUCT_ASSEMBLY_RE = re.compile(
+    r"\b(?:golden[-_ ]?gate|overhangs?|flanking(?:[-_ ](?:codons?|sequences?|regions?|sites?))?|"
+    r"cloning|plasmid|dna[-_ ]?assembly|sequence[-_ ]?assembly|gene[-_ ]?assembly|"
+    r"construct[-_ ]?assembly|assembled[-_ ]?(?:construct|sequence|dna|orf)|"
+    r"restriction[-_ ]?sites?|bbsi|bsai|bsmbi)\b",
+    re.IGNORECASE,
+)
+_FULL_BOUNDARY_VERIFY_RE = re.compile(
+    r"(?:\bfull[-_ ]?boundary\b|\bfull[-_ ]?construct\b|\bfull[-_ ]?length\b|"
+    r"\bentire[-_ ]?construct\b|\bend[-_ ]?to[-_ ]?end[-_ ]?(?:construct|sequence|orf)\b|"
+    r"\bflank(?:s|ing)?\s*(?:\+|and)\s*interior\b|\binterior\s*(?:\+|and)\s*flank\b|"
+    r"\boverhangs?\s*(?:\+|and)\s*interior\b|\bfull_construct_\w+|\bconstruct_boundary_\w+|"
+    r"\bassembled_(?:construct|sequence)_verified\b|\bfull_sequence_verified\b|\bPRTY-003\b)",
+    re.IGNORECASE,
+)
+
+
+def _iter_parity_and_sidecar_tomls(project_root: Path) -> Iterator[tuple[Path, dict[str, Any]]]:
+    """Yield ``(path, data)`` for script sidecars plus parity TOML manifests (excluding `.bth.toml`)."""
+    seen: set[Path] = set()
+    for path, data in _iter_parsed_toml_sidecars(project_root):
+        seen.add(path.resolve())
+        yield path, data
+
+    for path in iter_project_files(project_root, _SIDECAR_SUFFIX, event_name="lint.boundary_pruned"):
+        resolved = path.resolve()
+        if resolved in seen or path.name == ".bth.toml":
+            continue
+        if path.name != "parity.bth.toml" and not path.name.endswith(".parity.bth.toml"):
+            continue
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            seen.add(resolved)
+            yield path, data
+
+
+def _toml_has_parity_tag(obj: object) -> bool:
+    """Return True if parsed TOML declares `[parity]` / `[parity.regime]` or `literature_parity`."""
+    if isinstance(obj, dict):
+        if "parity" in obj:
+            return True
+        return any(
+            (isinstance(k, str) and "literature_parity" in k.lower())
+            or _toml_has_parity_tag(v)
+            for k, v in obj.items()
+        )
+    if isinstance(obj, list):
+        return any(_toml_has_parity_tag(v) for v in obj)
+    if isinstance(obj, str):
+        return "literature_parity" in obj.lower()
+    return False
+
+
+def _collect_string_fragments(obj: object) -> list[str]:
+    """Collect string leaves from nested dicts/lists for keyword checks."""
+    out: list[str] = []
+    if isinstance(obj, str):
+        if obj.strip():
+            out.append(obj)
+    elif isinstance(obj, list):
+        for item in obj:
+            out.extend(_collect_string_fragments(item))
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and k.strip():
+                out.append(k)
+            out.extend(_collect_string_fragments(v))
+    return out
+
+
+def _collect_parity_text(data: dict[str, Any]) -> str:
+    """Collect text across prose, schema keys, expressions, notes, verification, and assumptions."""
+    parts: list[str] = []
+    prose = _collect_sidecar_prose(data)
+    if prose:
+        parts.append(prose)
+    schema_keys = _collect_schema_keys(data.get("result_schema"))
+    if schema_keys:
+        parts.append(" ".join(sorted(schema_keys)))
+    for _, expr in _collect_sidecar_expressions(data):
+        parts.append(expr)
+
+    for key in ("notes", "verification", "description", "assumptions", "invariants", "params", "parity"):
+        val = data.get(key)
+        if val is not None:
+            parts.extend(_collect_string_fragments(val))
+
+    for sec_name in ("experiment", "validation", "benchmark", "debug"):
+        sec = data.get(sec_name)
+        if isinstance(sec, dict):
+            for f_name in ("notes", "verification", "description", "target", "tags", "run_type", "parity_run_type"):
+                val = sec.get(f_name)
+                if val is not None:
+                    parts.extend(_collect_string_fragments(val))
+
+    return " \n ".join(parts)
+
+
+def _collect_verification_notes_assumptions_text(data: dict[str, Any]) -> str:
+    """Collect text from verification, notes, assumptions, invariants, outcomes, and schema keys."""
+    parts: list[str] = []
+    for key in ("verification", "notes", "assumptions", "invariants", "outcomes", "result_schema"):
+        val = data.get(key)
+        if val is not None:
+            parts.extend(_collect_string_fragments(val))
+
+    for sec_name in ("experiment", "validation", "benchmark", "debug", "parity"):
+        sec = data.get(sec_name)
+        if isinstance(sec, dict):
+            for f_name in (
+                "verification",
+                "notes",
+                "hypothesis",
+                "property",
+                "reference",
+                "hypotheses",
+                "citation_note",
+            ):
+                val = sec.get(f_name)
+                if val is not None:
+                    parts.extend(_collect_string_fragments(val))
+
+    return " \n ".join(parts)
+
+
+def _has_explicit_decoding_order(regime: dict[str, Any]) -> bool:
+    """Return True if `decoding_order` explicitly covers deterministic/explicit order."""
+    raw = regime.get("decoding_order")
+    if isinstance(raw, str):
+        tok = raw.strip().lower()
+        return tok in _EXPLICIT_DECODING_ORDERS
+    if isinstance(raw, list) and raw:
+        tokens = [str(item).strip().lower() for item in raw if isinstance(item, str) and item.strip()]
+        if not tokens:
+            return False
+        return any(t in _EXPLICIT_DECODING_ORDERS for t in tokens) and not all(
+            t in _ARBITRARY_DECODING_ORDERS for t in tokens
+        )
+    return False
+
+
+def _iter_claim_tomls(project_root: Path) -> Iterator[tuple[Path, dict[str, Any]]]:
+    """Yield `(claim_path, data)` for `.bth/claims/**/*.toml` and root `claim.bth.toml`."""
+    seen: set[Path] = set()
+    candidates: list[Path] = []
+    claims_dir = project_root / ".bth" / "claims"
+    if claims_dir.is_dir():
+        candidates.extend(sorted(claims_dir.rglob("*.toml")))
+    root_claim = project_root / "claim.bth.toml"
+    if root_claim.is_file():
+        candidates.append(root_claim)
+
+    for claim_path in candidates:
+        resolved = claim_path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        try:
+            data = tomllib.loads(claim_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            yield claim_path, data
+
+
+def check_parity_full_support_regime(project_root: Path) -> list[LintIssue]:
+    """Tier-2 advisory (`PRTY-001`): full-sequence scoring requires full-support teacher-forced parity.
+
+    Scans parity sidecars, `[confounds.reference_parity]` in claim TOMLs, and experiment/validation
+    sidecars declaring `[parity.regime]` or full-sequence scoring (`scored_scope`, `decoding_order`,
+    `multichain`). Emits WARNING referencing `PRTY-001` if a full-sequence scoring or parity regime
+    sidecar/claim declares `scored_scope = "designable_only"`, sampling-only parity, or lacks
+    explicit `decoding_order` / `[parity.regime]`.
+    """
+    issues: list[LintIssue] = []
+
+    for toml_path, data in _iter_parity_and_sidecar_tomls(project_root):
+        parity_tbl = data.get("parity")
+        regime = parity_tbl.get("regime") if isinstance(parity_tbl, dict) and isinstance(parity_tbl.get("regime"), dict) else None
+        full_text = _collect_parity_text(data)
+        schema_keys = _collect_schema_keys(data.get("result_schema"))
+        is_parity = _toml_has_parity_tag(data) or "parity" in toml_path.stem.lower()
+        has_full_seq_signal = bool(_FULL_SEQ_SCORING_RE.search(full_text))
+        has_designable_or_sampling = bool(_DESIGNABLE_OR_SAMPLING_ONLY_RE.search(full_text))
+        has_scoring_keys = bool(schema_keys & _SCORING_REGIME_KEYS)
+        directory = toml_path.parent.name or "sidecar"
+
+        if regime is not None:
+            scored_scope = str(regime.get("scored_scope", "") or "").strip().lower()
+            if scored_scope == "designable_only":
+                issues.append(
+                    LintIssue(
+                        path=toml_path,
+                        directory=directory,
+                        issue="parity_full_support_regime",
+                        severity=IssueSeverity.WARNING,
+                        detail=(
+                            "[parity.regime] declares scored_scope = 'designable_only'; full-sequence "
+                            "NLL / fixed-boundary conditioning requires full-support teacher-forced "
+                            "log p(s_i | s_{<i}, X) with scored_scope = 'all' (rule PRTY-001)"
+                        ),
+                    )
+                )
+            elif not _has_explicit_decoding_order(regime):
+                issues.append(
+                    LintIssue(
+                        path=toml_path,
+                        directory=directory,
+                        issue="parity_full_support_regime",
+                        severity=IssueSeverity.WARNING,
+                        detail=(
+                            "[parity.regime] lacks explicit decoding_order (e.g. 'explicit', 'fixed', "
+                            "'deterministic') required for teacher-forced autoregressive parity (rule PRTY-001)"
+                        ),
+                    )
+                )
+            elif has_designable_or_sampling and scored_scope != "all":
+                issues.append(
+                    LintIssue(
+                        path=toml_path,
+                        directory=directory,
+                        issue="parity_full_support_regime",
+                        severity=IssueSeverity.WARNING,
+                        detail=(
+                            "parity sidecar references designable-only or sampling-only checks without "
+                            "scored_scope = 'all' in [parity.regime] (rule PRTY-001)"
+                        ),
+                    )
+                )
+        elif (is_parity and (has_full_seq_signal or has_designable_or_sampling or has_scoring_keys)) or (
+            has_full_seq_signal and (has_scoring_keys or has_designable_or_sampling)
+        ):
+            issues.append(
+                LintIssue(
+                    path=toml_path,
+                    directory=directory,
+                    issue="parity_full_support_regime",
+                    severity=IssueSeverity.WARNING,
+                    detail=(
+                        "full-sequence scoring / parity sidecar lacks [parity.regime] declaring "
+                        "scored_scope = 'all' and explicit decoding_order for teacher-forced parity "
+                        "(rule PRTY-001)"
+                    ),
+                )
+            )
+
+    for claim_path, data in _iter_claim_tomls(project_root):
+        confounds = data.get("confounds")
+        if not isinstance(confounds, list):
+            continue
+        claim_tbl = data.get("claim")
+        claim_prose = " ".join(_collect_string_fragments(claim_tbl)) if isinstance(claim_tbl, dict) else ""
+        for confound in confounds:
+            if not isinstance(confound, dict):
+                continue
+            rp = confound.get("reference_parity")
+            if not isinstance(rp, dict):
+                continue
+            rp_regime = rp.get("regime")
+            rp_text = " ".join(
+                [claim_prose, str(confound.get("label", "")), *_collect_string_fragments(rp)]
+            )
+            if isinstance(rp_regime, dict):
+                scored_scope = str(rp_regime.get("scored_scope", "") or "").strip().lower()
+                if scored_scope == "designable_only":
+                    issues.append(
+                        LintIssue(
+                            path=claim_path,
+                            directory=claim_path.parent.name or "claims",
+                            issue="parity_full_support_regime",
+                            severity=IssueSeverity.WARNING,
+                            detail=(
+                                "[confounds.reference_parity.regime] declares scored_scope = 'designable_only'; "
+                                "full-sequence scoring requires scored_scope = 'all' (rule PRTY-001)"
+                            ),
+                        )
+                    )
+                elif not _has_explicit_decoding_order(rp_regime):
+                    issues.append(
+                        LintIssue(
+                            path=claim_path,
+                            directory=claim_path.parent.name or "claims",
+                            issue="parity_full_support_regime",
+                            severity=IssueSeverity.WARNING,
+                            detail=(
+                                "[confounds.reference_parity.regime] lacks explicit decoding_order "
+                                "(rule PRTY-001)"
+                            ),
+                        )
+                    )
+            elif _FULL_SEQ_SCORING_RE.search(rp_text) or _DESIGNABLE_OR_SAMPLING_ONLY_RE.search(rp_text):
+                issues.append(
+                    LintIssue(
+                        path=claim_path,
+                        directory=claim_path.parent.name or "claims",
+                        issue="parity_full_support_regime",
+                        severity=IssueSeverity.WARNING,
+                        detail=(
+                            "[confounds.reference_parity] references full-sequence / designable-only / "
+                            "sampling-only parity without [confounds.reference_parity.regime] "
+                            "(scored_scope = 'all', explicit decoding_order) (rule PRTY-001)"
+                        ),
+                    )
+                )
+
+    return issues
+
+
+def check_parity_preencoder_feature_diff(project_root: Path) -> list[LintIssue]:
+    """Tier-2 advisory (`PRTY-002`): check that parity-tagged sidecars note Step 0 pre-encoder tensor diff.
+
+    Emits INFO advisory citing `PRTY-002` when a parity-tagged script sidecar lacks a pre-encoder
+    feature-diff note or check reference (`E, V, E_idx`) in `verification` / `notes` / `assumptions`
+    / `invariants` (lesson #805).
+    """
+    issues: list[LintIssue] = []
+
+    for toml_path, data in _iter_parity_and_sidecar_tomls(project_root):
+        if not _toml_has_parity_tag(data):
+            continue
+        verify_text = _collect_verification_notes_assumptions_text(data)
+        if _PREENCODER_DIFF_RE.search(verify_text):
+            continue
+        issues.append(
+            LintIssue(
+                path=toml_path,
+                directory=toml_path.parent.name or "sidecar",
+                issue="parity_missing_preencoder_feature_diff",
+                severity=IssueSeverity.INFO,
+                detail=(
+                    "parity-tagged sidecar has no pre-encoder feature tensor diff (E, V, E_idx) check "
+                    "in verification, notes, or assumptions — compare pre-encoder features as Step 0 "
+                    "before downstream activations or sampling KL/JSD (rule PRTY-002)"
+                ),
+            )
+        )
+
+    return issues
+
+
+def check_parity_full_boundary_deliverable(project_root: Path) -> list[LintIssue]:
+    """Tier-2 advisory (`PRTY-003`): require full-construct boundary verification for cloning/assembly deliverables.
+
+    Checks validation and experiment sidecars referencing assembly/overhang/flanking/cloning
+    keywords without full-boundary verification notes or assertions (`flanking codons + linkers +
+    Golden Gate overhangs + interior`, lesson #778), emitting WARNING citing `PRTY-003`.
+    """
+    issues: list[LintIssue] = []
+
+    for toml_path, data in _iter_parsed_toml_sidecars(project_root):
+        if "experiment" not in data and "validation" not in data:
+            continue
+        full_text = _collect_parity_text(data)
+        if not _CONSTRUCT_ASSEMBLY_RE.search(full_text):
+            continue
+        verify_text = _collect_verification_notes_assumptions_text(data)
+        if _FULL_BOUNDARY_VERIFY_RE.search(verify_text):
+            continue
+        issues.append(
+            LintIssue(
+                path=toml_path,
+                directory=toml_path.parent.name or "sidecar",
+                issue="parity_unverified_full_boundary_deliverable",
+                severity=IssueSeverity.WARNING,
+                detail=(
+                    "sidecar references cloning/overhang/flanking assembly without full-boundary "
+                    "construct verification (flanking codons, linkers, Golden Gate overhangs + interior) "
+                    "in verification, notes, invariants, or assumptions (rule PRTY-003)"
+                ),
+            )
+        )
 
     return issues

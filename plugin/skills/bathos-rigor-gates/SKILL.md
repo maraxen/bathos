@@ -196,6 +196,22 @@ guards    = ["src/model/loss.py", "src/model/train.py"]
 Controlled at conclude iff `gate_state == "GREEN"` — anything else fails closed to
 `"uncontrolled"`.
 
+**Multi-file cross-path equivalence guards:** when a gate protects cross-path equivalence (e.g.
+two feature extractors and their equivalence test suite), list every implementation file and the
+test file together in `guards` (and pass `--guard` for each path on `bth gate status`):
+
+```toml
+[confounds.synthetic_recovery]
+gate_name = "feature_equivalence"
+guards    = ["src/pkg/features.py", "src/pkg/ligand_features.py", "tests/test_feature_equivalence.py"]
+```
+
+**Track and commit new guard files before stamping.** `paths_changed_since` (`src/bathos/git.py`)
+checks every guarded path against the stamped commit via `git diff --quiet <sha> -- *guards`
+(comparing `<sha>` to index+worktree). Any newly added guard file (or uncommitted edit to a guarded
+file) must be `git add`-ed and committed **before** running `bth gate stamp`, otherwise the file is
+absent from `<sha>` or dirty in the working tree and `gate_state` fails closed to `STALE`.
+
 ## Negative-Outcome Hedging (`--negative-check`)
 
 When a claim is registered and `--outcome` matches the negative-outcome vocabulary
@@ -212,7 +228,7 @@ registration — a campaign with no claim never hits this regardless of outcome 
 
 ## Rule-Card Corpus (`bth ref`)
 
-20 shipped rule cards (`agent_assets/corpus/<domain>/<ID>_<slug>.md`), independently citable by id:
+Shipped rule cards (`agent_assets/corpus/<domain>/<ID>_<slug>.md`) across design, hygiene, prereg, stat, and parity domains, independently citable by id:
 
 ```bash
 bth ref list                          # every card, one line each, severity + title

@@ -1,10 +1,13 @@
-# parity.bth.toml — Pre-registration for literature-parity validation workflows
+# parity.bth.toml — C2 protocol manifest for literature-parity validation workflows
 #
-# Copy this template alongside your validation script and fill in the fields below.
-# This sidecar declares the paper you are validating against, the implementation paths,
-# and the configuration parameters for the 5-phase validation protocol.
+# NOTE: This file is the C2 `parity_validate()` protocol manifest (`paper_pdf`,
+# `impl_paths`, lenses, hypotheses, N/M). It is distinct from `<script-stem>.bth.toml`,
+# which is the per-script `bth run` sidecar where `[parity.regime]` (e.g.
+# `multichain`, `scored_scope`, `decoding_order`, `device`), `[outcomes.*]`, and
+# `[result_schema]` are declared for both parity and production runs.
 #
-# See also: agent_assets/skills/using-bathos/literature-parity/ for phase templates.
+# Copy this template alongside your C2 parity configuration and fill in the fields below.
+# See also: agent_assets/skills/bathos-literature-parity/ for phase templates and `[parity.regime]`.
 
 [parity]
 

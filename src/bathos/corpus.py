@@ -79,6 +79,7 @@ CONTEXT_COLUMNS: dict[str, str] = {
     "n_unverified_assumptions": "int  — count of sidecar [[assumptions]] entries with status='unverified'",
     "has_intermediate_metric": "bool — [direction].metric_role is 'intermediate'",
     "has_headroom_anchor": "bool — [direction].headroom_run_id is non-empty",
+    "has_parity": "bool — script sidecar declares [parity] / [parity.regime] or literature_parity",
     "run_count": "int  — runs of this script in the catalog (0 when unavailable)",
     "campaign_run_count": "int  — runs in the script's campaign (0 when unavailable)",
 }
@@ -282,6 +283,23 @@ def applicable_cards(
     return fired, unevaluable
 
 
+def _raw_toml_has_parity(obj: object) -> bool:
+    """Return True if raw TOML declares ``[parity]`` / ``[parity.regime]`` or ``literature_parity``."""
+    if isinstance(obj, dict):
+        if "parity" in obj:
+            return True
+        return any(
+            (isinstance(k, str) and "literature_parity" in k.lower())
+            or _raw_toml_has_parity(v)
+            for k, v in obj.items()
+        )
+    if isinstance(obj, list):
+        return any(_raw_toml_has_parity(v) for v in obj)
+    if isinstance(obj, str):
+        return "literature_parity" in obj.lower()
+    return False
+
+
 def build_context(script: Path, catalog_dir: Path | None = None) -> dict:
     """Assemble the `applies_when` context row for a script.
 
@@ -322,6 +340,7 @@ def build_context(script: Path, catalog_dir: Path | None = None) -> dict:
         "n_unverified_assumptions": 0,
         "has_intermediate_metric": False,
         "has_headroom_anchor": False,
+        "has_parity": False,
         "run_count": 0,
         "campaign_run_count": 0,
     }
@@ -334,6 +353,15 @@ def build_context(script: Path, catalog_dir: Path | None = None) -> dict:
 
     if sidecar_path and Path(sidecar_path).exists():
         ctx["has_sidecar"] = True
+        raw_toml: dict | None = None
+        try:
+            parsed_raw = tomllib.loads(Path(sidecar_path).read_text(encoding="utf-8"))
+            if isinstance(parsed_raw, dict):
+                raw_toml = parsed_raw
+                ctx["has_parity"] = _raw_toml_has_parity(raw_toml)
+        except Exception:
+            raw_toml = None
+
         try:
             sc = parse_sidecar(Path(sidecar_path))
         except (SidecarError, ValueError, OSError):
@@ -453,14 +481,13 @@ def build_context(script: Path, catalog_dir: Path | None = None) -> dict:
         ctx["has_unprovenanced_lit_threshold"] = has_unprov_lit
 
         # Pure TOML reads for STAT-007 (#3094) and STAT-008 (#3095)
-        try:
-            from bathos.linter import (
-                assess_source_batch_confound_sidecar,
-                assess_unit_of_independence_sidecar,
-            )
+        if raw_toml is not None:
+            try:
+                from bathos.linter import (
+                    assess_source_batch_confound_sidecar,
+                    assess_unit_of_independence_sidecar,
+                )
 
-            raw_toml = tomllib.loads(Path(sidecar_path).read_text(encoding="utf-8"))
-            if isinstance(raw_toml, dict):
                 sp = Path(sidecar_path)
                 ctx["has_unit_of_independence_risk"] = bool(
                     assess_unit_of_independence_sidecar(raw_toml, sp)
@@ -468,8 +495,8 @@ def build_context(script: Path, catalog_dir: Path | None = None) -> dict:
                 ctx["has_source_batch_confound_risk"] = bool(
                     assess_source_batch_confound_sidecar(raw_toml, sp)
                 )
-        except Exception:
-            pass
+            except Exception:
+                pass
 
     if catalog_dir is not None:
         ctx.update(_catalog_counts(script, Path(catalog_dir)))

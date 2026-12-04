@@ -48,7 +48,13 @@
    - If deviations are accepted, explain why and document trade-offs
    - Include instructions for future maintainers to re-run this protocol
 
-6. **Populate the claim-tier `[confounds.reference_parity]` block**:
+6. **Verify the C2 parity rubric gate checklist (`PRTY-001`..`PRTY-003` + `[parity.regime]`)**:
+   - **`PRTY-001` (Full-support teacher-forced parity)**: For full-sequence NLL / fixed-boundary conditioning, deterministic teacher-forced $\log p(s_i \mid s_{<i}, X)$ was verified over **all** positions (fixed + designable) under explicit decoding order (never designable-only or sampling-only).
+   - **`PRTY-002` (Pre-encoder feature diff first)**: Step 0 pre-encoder tensor diff (`E`, `V`, `E_idx`) passed on shared inputs before downstream activation or sampling checks.
+   - **`PRTY-003` (Full-boundary deliverable)**: Any cloning/assembly deliverable was verified over the full construct domain (fixed flanking codons, linkers, Golden Gate overhangs + interior), not interior alone.
+   - **`[parity.regime]` coverage**: The parity run's `<script-stem>.bth.toml` `[parity.regime]` (`multichain`, `scored_scope`, `decoding_order`, `device`) covers `[confounds.reference_parity.regime]` and every active production run in the campaign.
+
+7. **Populate the claim-tier `[confounds.reference_parity]` block**:
    ```toml
    [[confounds]]
    id = "C_baseline"
@@ -58,13 +64,18 @@
    reference_metric = "relevant_metric"
    reference_value = 0.0
    equivalence_bound = 0.05
-   parity_run_id = "run_<uuid>"  # the ID of THIS parity run
+   parity_run_id = ""  # leave empty; bind with `bth campaign attest-parity`
+   [confounds.reference_parity.regime]
+   multichain = true
+   scored_scope = "all"
+   decoding_order = "explicit"
+   device = "gpu"
    ```
 
-7. **Register outputs**:
+8. **Register outputs**:
    - Verdict report → `.praxia/docs/audits/YYMMDD_<paper-slug>-parity-verdict.md`
    - Invariant tests → `tests/test_<method>_invariants.py` (checksummed via `bth run --output-paths`)
    - Reproduce plan → as appendix in verdict or as standalone document
    - All paths registered in the parity run's metadata via `output_paths`
 
-8. **Final gate (Constraint 1)**: Confirm that the invariant tests pass locally on your implementation before declaring the run complete.
+9. **Final gate (Constraint 1)**: Confirm that the invariant tests pass locally on your implementation before declaring the run complete.
