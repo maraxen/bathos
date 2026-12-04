@@ -512,6 +512,7 @@ def test_sidecar_parses_new_parity_capability_keys(tmp_path: Path) -> None:
     assert set(PARITY_SIDECAR_KEYS) == {
         "record",
         "declaration",
+        "regime",
         "min_parity_ring",
         "required_capabilities",
         "allow_child_version_skew",
