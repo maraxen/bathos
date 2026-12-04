@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-03
+
+### Added
+- **Parity Evidence Standard (`WP01`–`WP56`, Ring 0/1, Rev 11; `#6827`–`#6839`, `#6924`–`#6928`):** `sealed_dump.v1` stdlib writer & quantization contract, `cell_evidence.v1`, `bathos[torch]` optional extra, `WP12a` default-on env capture + hash-chained append-only parity ledger (`WP02`/`WP14`), `WP19` run-start declaration anchoring & `WP56` file-hash code keys, `WP12c` `compared_call` records + PyTorch `default_dtype`/GPU determinism/TF32/`XLA_FLAGS` (`G07`) & `G11` floor checks, `pending_conversion` weights + strict placeholder refusal + pre-results `amend`, `T0`–`T3` disclosure badges & replay verify, `bathos_commit` + capability stamps + cluster version-skew gate (`#6928`), and `parity_audit` / ledger backfill (`#6832`, `#3693`, `#3695`–`#3700`).
+- **Regime-Scoped Parity Attestation & Corpus Rules (`#3831`, `#3832`):** `[parity.regime]` sidecar schema persisted across `compact.py` and `runlog/fold_runs.py`; canonical regime subsumption enforced across `attest_parity` (F4), `parity_confound_check` (F2), `validate_claim`, `conclude_campaign`, `sprint_audit` Signal 13, `claim_validate` MCP, and `authoring/`; shipped `PRTY-001`..`PRTY-003` parity rule cards backed 1:1 by `check_parity_*` linter checks, `has_parity` corpus context, C2 parity rubric templates, and multi-file `bth gate` cross-path equivalence docs.
+- **Non-Code Blast Radius Ranges & Predicates (`#3833`):** PEP 440 specifier ranges (`<`, `<=`, `>`, `>=`, `!=`, `~=`, `===`, wildcard `==`) on `--instrument`, upfront DuckDB AST-validated `--where` regime predicates (including nested `parity_regime` keys and boolean argv flags), and full 7-anchor CLI/MCP alignment (`sidecar`, `input_artifact`, `instrument`, `where`, `clear --anchor-kind/--anchor-value`).
+- **Cross-Host Run Sync & Verifiable Bundles (`#169`, `#170`):** `bathos.bundle.v1` sync, durable import receipts, equivocation checks, selective pull, Option E output binding, reader localization, and `bth run --bth-on-remote` push-back.
+- **Epistemic, Closing & Preregistration Rigor (`#3096`, `#3097`, `#2677`, `#3350`–`#3354`, `#3633`, `#3711`, `#6870`–`#6872`):** `[epistemic]` outcomes & escalation packets (`#3097`), `[scope]` premises & lineage inheritance (`#3711`), closure register & branch-aware records (`#3350`/`#3351`), structured verdict scope/strength & failure taxonomy (`#3352`/`#3354`), headroom gate & avenue circling (`#3353`), human-only T2-32 campaign approval (`#3633`), measure provenance / calibration probes / estimand gates (`#3096`/`#2677`/`idea-004`), scoped `[outputs]` globs & `[outcomes]` NULL binding (`#6870`/`#3619`/`#6872`), and normalized empty `min_runs=0` closing (`#6871`).
+
+### Changed
+- **CI & Env Probe (`#175`, `#3701`, `#4379`):** 6-shard CI test workflow with tested-tree deduplication, dependency provenance probe folded into `envcap_probe.py`, and repo bundle self-contained MCP packaging.
+
+### Fixed
+- **Runlog, Schema, Catalog & Parity Hardening (`#176`–`#204`):** fail-closed `index.db` rebuild (`#3372`), `output_copy.recorded` refolding (`#3371`), worktree lock relocation (`#3376`), interpreter filtering (`#3050`), mixed Arrow string-list/timestamp normalization (`#3738`/`#3709`), `Popen` `KeyboardInterrupt` guard & `index.db` ownership (`#3789`/`#3793`), SLURM skip-ingest & `stepback` / `run --out` fixes, and resolved parity regrade debts (`#3790`–`#3795`).
+
 ## [0.18.0] - 2026-11-24
 
 ### Added
