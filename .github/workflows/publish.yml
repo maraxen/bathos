@@ -17,6 +17,9 @@ jobs:
   # copy that drifts is the one nobody watches, because it only runs on tags.
   verify:
     uses: ./.github/workflows/test.yml
+    permissions:
+      contents: read
+      statuses: write
 
   publish:
     needs: verify
