@@ -211,3 +211,144 @@ def test_mcp_tool_routes_through_the_shared_core():
     assert claim_author_calls_claim_author_tool, (
         "the claim_author MCP tool must delegate to claim_author_tool, the shared core"
     )
+
+
+def test_authoring_reference_parity_regime_and_mcp_campaign_id(tmp_path: Path) -> None:
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    import duckdb
+
+    from bathos.authoring.models import ClaimPayload, ConfoundPayload
+    from bathos.authoring.render import render_claim
+    from bathos.authoring.write import author_claim
+    from bathos.campaigns import add_run_to_campaign, create_campaign
+    from bathos.catalog import init_catalog, write_run
+    from bathos.compact import compact
+    from bathos.mcp import claim_validate_tool
+    from bathos.schema import Run
+
+    payload = ClaimPayload.model_validate(
+        {
+            **VALID_CLAIM,
+            "confounds": [
+                ConfoundPayload(
+                    id="C_parity",
+                    label="Reference parity",
+                    reference_parity_paper="Author 2024",
+                    reference_parity_metric="nll",
+                    reference_parity_value=1.2,
+                    reference_parity_equivalence_bound=0.05,
+                    reference_parity_regime={
+                        "multichain": True,
+                        "scored_scope": "designable_only",
+                        "decoding_order": ["random", "autoregressive"],
+                    },
+                )
+            ],
+        }
+    )
+    assert payload.confounds
+    assert payload.confounds[0].has_reference_parity is True
+
+    rendered = render_claim(payload)
+    assert "[confounds.reference_parity.regime]" in rendered
+    assert "multichain = true" in rendered
+    assert 'scored_scope = "designable_only"' in rendered
+
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    t0 = datetime.now(UTC) + timedelta(minutes=5)
+    parity_run = Run(
+        id="mcp_parity_narrow",
+        project_slug="proj",
+        command="python p.py",
+        argv=["python", "p.py"],
+        git_hash="abc",
+        git_branch="main",
+        git_dirty=False,
+        timestamp=t0,
+        status="completed",
+        exit_code=0,
+        outcome="pass",
+        parity_run_type="literature_parity",
+        metadata=json.dumps({"parity_regime": {"multichain": False, "scored_scope": "designable_only"}}),
+    )
+    prod_run = Run(
+        id="mcp_prod_wide",
+        project_slug="proj",
+        command="python q.py",
+        argv=["python", "q.py"],
+        git_hash="abc",
+        git_branch="main",
+        git_dirty=False,
+        timestamp=t0 + timedelta(minutes=1),
+        status="completed",
+        exit_code=0,
+        outcome="pass",
+        metadata=json.dumps({"parity_regime": {"multichain": True, "scored_scope": "all"}}),
+    )
+    write_run(parity_run, cat)
+    write_run(prod_run, cat)
+    compact(cat)
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    db = duckdb.connect(str(cat / "bathos.db"))
+    try:
+        camp = create_campaign(db, name="mcp_camp", project_slug="proj", mode="confirmation")
+        add_run_to_campaign(db, camp.id, prod_run.id)
+
+        bad_payload = ClaimPayload.model_validate(
+            {
+                **VALID_CLAIM,
+                "confounds": [
+                    ConfoundPayload(
+                        id="C_parity",
+                        label="Reference parity",
+                        reference_parity_paper="Author 2024",
+                        reference_parity_metric="nll",
+                        reference_parity_value=1.2,
+                        reference_parity_equivalence_bound=0.05,
+                        reference_parity_regime={"scored_scope": "bad_scope"},
+                    )
+                ],
+            }
+        )
+        res = author_claim(
+            bad_payload,
+            ws / "authored.claim.toml",
+            catalog_db=db,
+            workspace_root=ws,
+            campaign_id=camp.id,
+        )
+        assert res.ok is False
+        assert any("scored_scope" in e for e in res.errors)
+
+        ok_res = author_claim(
+            payload,
+            ws / "authored.claim.toml",
+            catalog_db=db,
+            workspace_root=ws,
+            campaign_id=camp.id,
+        )
+        # Valid [confounds.reference_parity.regime] emits no regime errors (only the pre-attestation
+        # missing parity_run_id gate applies when parity_run_id is still unbound).
+        assert not any("regime" in e.lower() for e in ok_res.errors)
+    finally:
+        db.close()
+
+    # Write a claim file referencing mcp_parity_narrow, then verify claim_validate_tool
+    # catches the regime mismatch when passed campaign_id=camp.id.
+    claim_path = ws / "mcp_check.claim.toml"
+    claim_path.write_text(
+        render_claim(payload).replace(
+            'parity_run_id = ""',
+            'parity_run_id = "mcp_parity_narrow"',
+        )
+    )
+    val = claim_validate_tool(str(claim_path), catalog_dir=str(cat), campaign_id=camp.id)
+    assert val.get("valid", val.get("ok")) is False
+    combined_msgs = " ".join(str(x) for x in [*val.get("errors", []), val.get("error", "")]).lower()
+    assert "regime" in combined_msgs or "multichain" in combined_msgs or "scored_scope" in combined_msgs
+

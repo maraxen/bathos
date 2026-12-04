@@ -1776,3 +1776,111 @@ def test_list_and_get_campaigns_on_fresh_db_without_campaigns_table(tmp_path: Pa
         assert fetched.name == "Cool Only"
     finally:
         db.close()
+
+
+def test_conclude_campaign_downgrades_on_parity_regime_scope_differs(
+    populated_warm_catalog: Path,
+    tmp_path: Path,
+    capsys,
+) -> None:
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    from bathos.claim import register_claim
+
+    db = duckdb.connect(str(populated_warm_catalog / "bathos.db"))
+    try:
+        campaign = create_campaign(
+            db, name="Regime Scope Differs", project_slug="prolix", mode="confirmation"
+        )
+        campaign_time = datetime.fromisoformat(campaign.started_at)
+        if campaign_time.tzinfo is None:
+            campaign_time = campaign_time.replace(tzinfo=UTC)
+
+        parity_run = Run(
+            id="parity_scope_narrow",
+            project_slug="prolix",
+            command="python parity.py",
+            argv=["python", "parity.py"],
+            git_hash="abc",
+            git_branch="main",
+            git_dirty=False,
+            timestamp=campaign_time + timedelta(minutes=1),
+            status="completed",
+            exit_code=0,
+            outcome="pass",
+            parity_run_type="literature_parity",
+            metadata=json.dumps({"parity_regime": {"multichain": False, "scored_scope": "designable_only"}}),
+        )
+        prod_run = Run(
+            id="prod_scope_wide",
+            project_slug="prolix",
+            command="python prod.py",
+            argv=["python", "prod.py"],
+            git_hash="abc",
+            git_branch="main",
+            git_dirty=False,
+            timestamp=campaign_time + timedelta(minutes=2),
+            status="completed",
+            exit_code=0,
+            outcome="pass",
+            claim_discriminates='["H_primary", "H_null"]',
+            metadata=json.dumps({"parity_regime": {"multichain": True, "scored_scope": "all"}}),
+        )
+        db.close()
+        write_run(parity_run, populated_warm_catalog)
+        write_run(prod_run, populated_warm_catalog)
+        compact(populated_warm_catalog)
+        db = duckdb.connect(str(populated_warm_catalog / "bathos.db"))
+        add_run_to_campaign(db, campaign.id, prod_run.id)
+
+        claim_path = tmp_path / "regime_scope.claim.toml"
+        claim_path.write_text(
+            """[claim]
+headline = "Regime scoped claim"
+kill_condition = "Outcome != expected"
+
+[[hypotheses]]
+id = "H_primary"
+label = "Primary hypothesis"
+
+[[hypotheses]]
+id = "H_null"
+label = "Null hypothesis"
+
+[claim.union_gate]
+[[claim.union_gate.clauses]]
+id = "C_main"
+description = "Main clause"
+hypothesis_ids = ["H_primary", "H_null"]
+
+[[confounds]]
+id = "C_parity"
+label = "Reference parity"
+
+[confounds.reference_parity]
+source = "Baseline Paper 2024"
+parity_run_id = "parity_scope_narrow"
+"""
+        )
+        register_claim(claim_path, campaign.id, db, tmp_path)
+
+        capsys.readouterr()
+        conclude_campaign(
+            db,
+            campaign.id,
+            "pass",
+            "Should downgrade on regime mismatch",
+            catalog_dir=populated_warm_catalog,
+            workspace_root=tmp_path,
+        )
+        out = capsys.readouterr().out
+        assert "scope-differs" in out
+
+        row = db.execute(
+            "SELECT outcome_label FROM campaigns WHERE id = ?", [campaign.id]
+        ).fetchone()
+        assert row is not None
+        assert row[0] == "confounded"
+    finally:
+        db.close()

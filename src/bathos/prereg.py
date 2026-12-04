@@ -917,6 +917,7 @@ def gate_check(
         workspace_root=ws_root,
         gate_ready=gate_ready,
         direction_gate_ready=has_direction,
+        strict_parity_regime=(epistemic_cls != "exploratory"),
     )
     # Warnings (e.g. migration-window missing sources) are surfaced but never deny the gate.
     for w in validation.warnings:

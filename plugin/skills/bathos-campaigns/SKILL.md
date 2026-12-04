@@ -299,7 +299,7 @@ bth claim scaffold <campaign-id>
 #    -> writes .bth/claims/<campaign-name>.claim.toml + per-run sidecar snippets
 
 # 2. Author it (headline, kill_condition, hypotheses, confounds, discriminability, clauses), then validate
-bth claim validate .bth/claims/<campaign-name>.claim.toml
+bth claim validate .bth/claims/<campaign-name>.claim.toml --campaign-id <campaign-id>
 
 # 3. Register BEFORE any confirmatory run — records claim_path + claim_sha256 (the tamper anchor)
 bth claim register .bth/claims/<campaign-name>.claim.toml --campaign-id <campaign-id>
@@ -361,6 +361,12 @@ reference_metric  = "recovery_hamming"
 reference_value   = 0.0
 equivalence_bound = 0.0
 parity_run_id     = ""                                    # the run that establishes parity — see bathos-literature-parity
+# optional regime requirements that the attested parity run's [parity.regime] must cover:
+[confounds.reference_parity.regime]
+multichain        = true
+scored_scope      = "all"
+decoding_order    = "explicit"
+device            = "gpu"
 
 # which planned run separates which hypothesis pair (every row needs a predicted_outcome)
 [[claim.discriminability]]
@@ -375,6 +381,10 @@ id             = "C_main_effect"
 description    = "primary hypothesis distinguishable from the null on the target metric"
 hypothesis_ids = ["H_main_effect", "H_null_misspec"]      # cross-ref to [[hypotheses]] ids
 ```
+
+**Authoring via typed payload:** `ConfoundPayload` accepts a flat `reference_parity_regime` dict (e.g. `{"multichain": True, "scored_scope": "all"}`), which renders to `[confounds.reference_parity.regime]`. Pass `--campaign-id` to `bth claim validate` (or `campaign_id=` to MCP `claim_validate`) to verify regime compatibility against all active production runs in the campaign.
+
+**Distinction between sidecar and parity manifest:** Declare per-run `[parity.regime]` in `<script-stem>.bth.toml` (not `parity.bth.toml`, which configures the 5-phase C2 protocol inputs). `bth campaign attest-parity` (F4), `bth campaign conclude` (F2), and `bth sprint-audit` Signal 13 fail closed (`scope-differs`) when an attested parity run omits or narrows an active production regime axis.
 
 Confirmatory **sidecars** cross-reference the claim by short id:
 

@@ -2176,8 +2176,16 @@ def _conclude_campaign_impl(
         # Check for uncontrolled reference_parity confounds and downgrade if needed
         from bathos.claim import parity_confound_check
 
-        parity_result = parity_confound_check(abs_path, db)
+        parity_result = parity_confound_check(abs_path, db, campaign_id=full_id)
         parity_confounds = parity_result.get("confounds", [])
+
+        for confound in parity_confounds:
+            if confound.get("partial_coverage"):
+                notes = [
+                    m for m in (confound.get("regime_mismatches") or []) if str(m).startswith("partial_coverage:")
+                ]
+                if notes:
+                    print(f"WARNING: Parity confound '{confound['label']}': {'; '.join(notes)}")
 
         # Downgrade verdict to 'confounded' if any parity confound is uncontrolled
         # (except for exploration mode, which only warns)
@@ -2186,14 +2194,26 @@ def _conclude_campaign_impl(
             if campaign_mode in ("confirmation", "sequential"):
                 # Hard downgrade for confirmation/sequential
                 for confound in parity_uncontrolled:
-                    print(f"Parity confound check: '{confound['label']}' is uncontrolled")
+                    regime_status = confound.get("regime_status", "not_declared")
+                    mismatches = confound.get("regime_mismatches") or []
+                    detail = ""
+                    if regime_status == "scope-differs" and mismatches:
+                        detail = f" (regime_status={regime_status}: {'; '.join(mismatches)})"
+                    elif regime_status and regime_status != "not_declared":
+                        detail = f" (regime_status={regime_status})"
+                    print(f"Parity confound check: '{confound['label']}' is uncontrolled{detail}")
                 print("Parity confound check: verdict downgraded to 'confounded'")
                 outcome_label = "confounded"
             elif campaign_mode == "exploration":
                 # Advisory warning for exploration
                 for confound in parity_uncontrolled:
+                    regime_status = confound.get("regime_status", "not_declared")
+                    mismatches = confound.get("regime_mismatches") or []
+                    detail = ""
+                    if regime_status == "scope-differs" and mismatches:
+                        detail = f" (regime_status={regime_status}: {'; '.join(mismatches)})"
                     print(
-                        f"WARNING: Parity confound '{confound['label']}' is uncontrolled "
+                        f"WARNING: Parity confound '{confound['label']}' is uncontrolled{detail} "
                         "(exploration mode, no downgrade)"
                     )
 

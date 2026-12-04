@@ -1841,3 +1841,81 @@ def test_validate_sidecar_excluded_levels_without_premise_warns(tmp_path: Path):
     res = validate_sidecar(parse_sidecar(p), sidecar_path=p)
     assert res.ok is True
     assert any("excluded_levels_without_premise" in w for w in res.warnings)
+
+
+def test_validate_sidecar_parity_regime_valid(tmp_path: Path) -> None:
+    from bathos.sidecar import parse_sidecar
+    from bathos.validate import validate_sidecar
+
+    p = _write_toml(
+        tmp_path,
+        """
+[experiment]
+hypothesis = "regime-valid"
+
+[outcomes.pass]
+condition = "x > 0"
+decision = "keep"
+reasoning = "positive signal"
+
+[outcomes.fallback]
+condition = "1 == 1"
+decision = "fallback"
+reasoning = "catch-all"
+is_residual = true
+
+[result_schema]
+x = "float"
+
+[parity.regime]
+multichain = true
+scored_scope = "all"
+decoding_order = "random"
+device = ["cuda", "cpu"]
+""",
+    )
+    res = validate_sidecar(parse_sidecar(p), sidecar_path=p)
+    assert res.ok is True
+
+
+@pytest.mark.parametrize(
+    "regime_toml",
+    [
+        '[parity]\nregime = "bad"\n',
+        '[parity.regime]\nmultichain = "yes"\n',
+        '[parity.regime]\nscored_scope = "invalid_scope"\n',
+        '[parity.regime]\ndecoding_order = 123\n',
+        '[parity.regime]\ndevice = [true]\n',
+    ],
+)
+def test_validate_sidecar_parity_regime_errors(tmp_path: Path, regime_toml: str) -> None:
+    from bathos.sidecar import parse_sidecar
+    from bathos.validate import validate_sidecar
+
+    p = _write_toml(
+        tmp_path,
+        f"""
+[experiment]
+hypothesis = "regime-invalid"
+
+[outcomes.pass]
+condition = "x > 0"
+decision = "keep"
+reasoning = "positive signal"
+
+[outcomes.fallback]
+condition = "1 == 1"
+decision = "fallback"
+reasoning = "catch-all"
+is_residual = true
+
+[result_schema]
+x = "float"
+
+{regime_toml}
+""",
+    )
+    res = validate_sidecar(parse_sidecar(p), sidecar_path=p)
+    assert res.ok is False
+    assert any("parity.regime" in str(e.field) or "parity_regime" in str(e.field) or "parity.regime" in e.message for e in res.errors)
+

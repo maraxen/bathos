@@ -126,6 +126,13 @@ class ConfoundPayload(_Payload):
     reference_parity_equivalence_bound: float | None = Field(
         default=None, description="Tolerance within which the reimplementation counts as parity"
     )
+    reference_parity_regime: dict[str, bool | str | int | float | list[str]] | None = Field(
+        default=None,
+        description=(
+            "Optional regime requirements for [confounds.reference_parity.regime] "
+            "(e.g. multichain, scored_scope, decoding_order, device)"
+        ),
+    )
 
     synthetic_recovery_gate_name: str | None = Field(
         default=None, description="Name of the known-answer invariant test proving soundness"
@@ -144,6 +151,7 @@ class ConfoundPayload(_Payload):
                 self.reference_parity_metric,
                 self.reference_parity_value,
                 self.reference_parity_equivalence_bound,
+                self.reference_parity_regime,
             )
         )
 

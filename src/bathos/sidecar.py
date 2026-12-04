@@ -602,6 +602,9 @@ class Sidecar:
     # why the record binding is unusable (record_invalid, declaration_missing, declaration_absolute);
     # set on read, reported as the status reason at launch, never raised while reading
     parity_binding_error: str = ""
+    # regime-scoped parity constraints (`[parity.regime]`, #3831)
+    parity_regime: dict[str, Any] = field(default_factory=dict)
+    parity_regime_error: str = ""
     # sha256 of the exact bytes this object was parsed from (WP19: the status must describe them)
     source_sha256: str = ""
     # total run-start anchoring budget in seconds, `[provenance] anchor_timeout_s`
@@ -960,6 +963,7 @@ PARITY_SIDECAR_KEYS: frozenset[str] = frozenset(
         "min_parity_ring",
         "required_capabilities",
         "allow_child_version_skew",
+        "regime",
     }
 )
 #: A parity record id, as in a declaration (spec 261123 §3.2).
@@ -1664,6 +1668,12 @@ def parse_sidecar(path: Path) -> Sidecar:
                     f"{path}: [parity] allow_child_version_skew must be a bool "
                     f"(got {raw_skew!r}); ignoring"
                 )
+        if "regime" in parity_data:
+            parsed_regime, regime_err = _parse_parity_regime_lenient(parity_data.get("regime"))
+            sidecar.parity_regime = parsed_regime
+            if regime_err:
+                sidecar.parity_regime_error = regime_err
+                logger.warning(f"{path}: [parity.regime] {regime_err}")
 
     # Parse [holdout] block (optional, experiment sidecars, spec 261015 §3.4)
     if "holdout" in data:
@@ -1713,6 +1723,70 @@ def parse_sidecar(path: Path) -> Sidecar:
 
     sidecar.source_sha256 = hashlib.sha256(sidecar_bytes).hexdigest()
     return sidecar
+
+
+def _parse_parity_regime_lenient(raw: object) -> tuple[dict[str, Any], str]:
+    """Leniently parse `[parity.regime]` on sidecar read (never raises `SidecarError`).
+
+    Stores valid scalar or list-of-scalar entries in the returned dict and reports
+    non-table/invalid entries in the error string for downstream validators.
+    """
+    if not isinstance(raw, dict):
+        return {}, f"must be a table, got {type(raw).__name__}"
+
+    parsed: dict[str, Any] = {}
+    errors: list[str] = []
+    for raw_k, raw_v in raw.items():
+        key = str(raw_k).strip()
+        if not key:
+            errors.append("regime key must not be blank")
+            continue
+        if isinstance(raw_v, (bool, int)):
+            parsed[key] = raw_v
+        elif isinstance(raw_v, float):
+            if not math.isfinite(raw_v):
+                errors.append(f"{key} must be finite, got {raw_v!r}")
+            else:
+                parsed[key] = raw_v
+        elif isinstance(raw_v, str):
+            stripped = raw_v.strip()
+            if not stripped:
+                errors.append(f"{key} must not be empty")
+            else:
+                parsed[key] = stripped
+        elif isinstance(raw_v, list):
+            if not raw_v:
+                errors.append(f"{key} list must not be empty")
+                continue
+            items: list[Any] = []
+            bad_item = False
+            for idx, item in enumerate(raw_v):
+                if isinstance(item, (bool, int)):
+                    items.append(item)
+                elif isinstance(item, float):
+                    if not math.isfinite(item):
+                        errors.append(f"{key}[{idx}] must be finite, got {item!r}")
+                        bad_item = True
+                        break
+                    items.append(item)
+                elif isinstance(item, str):
+                    stripped_item = item.strip()
+                    if not stripped_item:
+                        errors.append(f"{key}[{idx}] must not be empty")
+                        bad_item = True
+                        break
+                    items.append(stripped_item)
+                else:
+                    errors.append(f"{key}[{idx}] must be a scalar, got {type(item).__name__}")
+                    bad_item = True
+                    break
+            if not bad_item:
+                parsed[key] = items
+        else:
+            errors.append(
+                f"{key} must be a scalar or list of scalars, got {type(raw_v).__name__}"
+            )
+    return parsed, "; ".join(errors)
 
 
 def _parse_str_list_field(

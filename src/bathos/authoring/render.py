@@ -16,6 +16,8 @@ This module must not import from ``bathos`` -- see :mod:`bathos.authoring.models
 
 from __future__ import annotations
 
+import json
+
 import tomlkit
 
 from bathos.authoring.models import (
@@ -57,8 +59,15 @@ def _fmt(value: object) -> str:
     return tomlkit.item(value).as_string()
 
 
+def _toml_key(key: str) -> str:
+    """Format a TOML key, quoting only when non-bare characters are present."""
+    if key and all(c.isalnum() or c in "_-" for c in key):
+        return key
+    return json.dumps(key)
+
+
 def _kv(key: str, value: object) -> str:
-    return f"{key} = {_fmt(value)}"
+    return f"{_toml_key(key)} = {_fmt(value)}"
 
 
 def _comment(text: str) -> list[str]:
@@ -81,6 +90,10 @@ def _confound_lines(confound: ConfoundPayload, *, guidance: bool) -> list[str]:
             if value is not None:
                 out.append(_kv(key, value))
         out.append(EMPTY_PARITY_RUN_ID)
+        if confound.reference_parity_regime is not None:
+            out.append("[confounds.reference_parity.regime]")
+            for r_key, r_val in sorted(confound.reference_parity_regime.items()):
+                out.append(_kv(r_key, list(r_val) if isinstance(r_val, tuple) else r_val))
 
     if confound.has_synthetic_recovery:
         out.append("[confounds.synthetic_recovery]")

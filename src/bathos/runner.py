@@ -516,6 +516,7 @@ _INTERNAL_METADATA_KEYS = frozenset(
         "metadata",
         "warnings",
         "bathos",
+        "parity_regime",
     }
 )
 
@@ -589,6 +590,18 @@ def _merge_prereg_anchor(metadata: str, anchor: dict[str, object]) -> str:
         parsed["prereg_anchor"] = anchor
         return json.dumps(parsed)
     return json.dumps({"prereg_anchor": anchor, "script_result": parsed})
+
+
+def _merge_parity_regime(metadata: str, parity_regime: dict[str, Any]) -> str:
+    """Unconditionally merge `parity_regime` into metadata, surviving non-dict/string payloads."""
+    try:
+        parsed: object = json.loads(metadata) if metadata else {}
+    except (json.JSONDecodeError, TypeError):
+        parsed = metadata
+    if isinstance(parsed, dict):
+        parsed["parity_regime"] = dict(parity_regime)
+        return json.dumps(parsed)
+    return json.dumps({"parity_regime": dict(parity_regime), "script_result": parsed})
 
 
 def _with_metadata_key(metadata: str, key: str, value: object, *, append: bool = False) -> str:
@@ -1928,6 +1941,36 @@ def _run_script_impl(
         None if no_sidecar else _resolve_run_epistemic_class(sidecar, script_path, catalog_dir)
     )
 
+    # #3831: validate [parity.regime] preflight (strict in confirmatory, warning in exploratory).
+    if sidecar is not None and not no_sidecar:
+        from bathos.validate import validate_parity_regime_block
+
+        regime_errors = validate_parity_regime_block(
+            sidecar, bundle.path if bundle and bundle.found else None
+        )
+        if regime_errors:
+            if epistemic_class == "confirmatory":
+                payload_dict = dataclasses.asdict(
+                    _gate_failure_payload(
+                        error_code=GateErrorCode.SIDECAR_INVALID,
+                        phase="pre_execution",
+                        errors=[f"[{e.field}] {e.message}" for e in regime_errors],
+                        agent_mode=resolved_mode,
+                        taxonomy_label="parity_regime_invalid",
+                    )
+                )
+                event(
+                    "prereg.gate_deny",
+                    reason="parity_regime_invalid",
+                    errors=[e.message for e in regime_errors],
+                )
+                print(json.dumps(payload_dict), file=sys.stderr)
+                return 1
+            for err in regime_errors:
+                warn_msg = f"warning: [{err.field}] {err.message}"
+                print(warn_msg, file=sys.stderr)
+                _advise("parity_regime_invalid", warn_msg, field=err.field)
+
     # Observation promotion & [holdout] enforcement (spec 261015 §3.4, S4).
     # Runs before dependency probes / run.started so invalid linkages fail closed before compute.
     linked_obs = None
@@ -2412,6 +2455,8 @@ def _run_script_impl(
         initial_meta["holdout_verified"] = False
     if deciding_check_for and deciding_check_for.strip():
         initial_meta["deciding_check_for"] = deciding_check_for.strip()
+    if sidecar is not None and sidecar.parity_regime:
+        initial_meta["parity_regime"] = dict(sidecar.parity_regime)
 
     validated_run_id: str | None = None
     if os.environ.get("BTH_REMOTE_LAUNCH") == "1":
@@ -3467,6 +3512,8 @@ def _run_script_impl(
     if sidecar is not None and (sidecar.parity_record or sidecar.parity_binding_error):
         # WP19: the script's result JSON replaces the Run's metadata; merge the anchor back in.
         metadata = _merge_prereg_anchor(metadata, prereg.as_metadata())
+    if sidecar is not None and sidecar.parity_regime:
+        metadata = _merge_parity_regime(metadata, dict(sidecar.parity_regime))
     # #6928: unconditionally preserve launcher bathos identity across script result writes & env_capture="off".
     metadata = _with_metadata_key(metadata, "bathos", bathos_id)
 

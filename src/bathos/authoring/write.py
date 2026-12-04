@@ -247,6 +247,8 @@ def author_claim(
     # 3. Render.
     rendered = render_claim(payload, guidance=False)
 
+    root = Path(workspace_root) if workspace_root else _default_workspace_root(target)
+
     # 4. Re-parse the RENDERED BYTES with the real reader, in a scratch location so a
     #    failure cannot leave anything behind at the target.
     with tempfile.TemporaryDirectory() as scratch:
@@ -261,7 +263,12 @@ def author_claim(
             )
 
         # 5. Validate, and gate on it.
-        result = validate_claim(parsed, db=catalog_db)
+        result = validate_claim(
+            parsed,
+            db=catalog_db,
+            workspace_root=root,
+            campaign_id=campaign_id,
+        )
 
     if not result.ok:
         return AuthorResult(
@@ -273,7 +280,6 @@ def author_claim(
         )
 
     # 6. Write atomically.
-    root = Path(workspace_root) if workspace_root else _default_workspace_root(target)
 
     # Stash the superseded bytes in the git object store BEFORE overwriting them, so the
     # ledger's before_blob_sha refers to content that is actually recoverable.

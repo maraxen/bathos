@@ -1093,17 +1093,24 @@ def sprint_audit(hours: int = 24) -> dict:
                     if not has_reference_parity:
                         continue
 
-                    parity_result = parity_confound_check(abs_claim_path, db)
+                    parity_result = parity_confound_check(abs_claim_path, db, campaign_id=cid)
                     uncontrolled = [
                         c
                         for c in parity_result.get("confounds", [])
                         if c.get("status") == "uncontrolled"
                     ]
                     for confound in uncontrolled:
+                        regime_status = confound.get("regime_status", "")
+                        mismatches = confound.get("regime_mismatches") or []
+                        regime_detail = ""
+                        if regime_status == "scope-differs" and mismatches:
+                            regime_detail = f" [regime scope-differs: {'; '.join(mismatches)}]"
+                        elif mismatches:
+                            regime_detail = f" [{'; '.join(mismatches)}]"
                         anomalies.append(
                             f"Confirmation campaign '{cname}' ({cid[:8]}) has "
                             f"uncontrolled reference_parity confound "
-                            f"'{confound.get('label', confound.get('id', '?'))}' — "
+                            f"'{confound.get('label', confound.get('id', '?'))}'{regime_detail} — "
                             "run `bth campaign attest-parity` or conclude will downgrade."
                         )
             except Exception as e:

@@ -4075,6 +4075,140 @@ def validate_direction_block(
     return errors
 
 
+def validate_parity_regime_block(
+    sidecar: Sidecar,
+    sidecar_path: Path | None = None,
+) -> list[ValidationError]:
+    """Strictly validate `[parity.regime]` types and closed enums (#3831)."""
+    errors: list[ValidationError] = []
+    parity_err = getattr(sidecar, "parity_regime_error", "")
+    if parity_err:
+        _record_validation_error(
+            errors,
+            sidecar_path,
+            "parity.regime",
+            f"[parity.regime] {parity_err}",
+        )
+
+    regime = getattr(sidecar, "parity_regime", None)
+    if not regime:
+        return errors
+    if not isinstance(regime, dict):
+        _record_validation_error(
+            errors,
+            sidecar_path,
+            "parity.regime",
+            f"[parity.regime] must be a table, got {type(regime).__name__}",
+        )
+        return errors
+
+    bool_axes = {"multichain", "ligand_context", "side_chain_context"}
+    scored_scopes = {"all", "designable_only"}
+
+    for raw_key, val in regime.items():
+        key = str(raw_key).strip()
+        if not key:
+            _record_validation_error(
+                errors,
+                sidecar_path,
+                "parity.regime",
+                "[parity.regime] key must not be blank",
+            )
+            continue
+        field = f"parity.regime.{key}"
+        if key in bool_axes:
+            if not isinstance(val, bool):
+                _record_validation_error(
+                    errors,
+                    sidecar_path,
+                    field,
+                    f"[parity.regime].{key} must be a boolean, got {type(val).__name__}",
+                )
+        elif key == "scored_scope":
+            if not isinstance(val, str) or val.strip().lower() not in scored_scopes:
+                _record_validation_error(
+                    errors,
+                    sidecar_path,
+                    field,
+                    f"[parity.regime].scored_scope must be one of {sorted(scored_scopes)}, got {val!r}",
+                )
+        elif key in {"decoding_order", "device"}:
+            if isinstance(val, str):
+                if not val.strip():
+                    _record_validation_error(
+                        errors,
+                        sidecar_path,
+                        field,
+                        f"[parity.regime].{key} must not be empty",
+                    )
+            elif isinstance(val, (list, tuple)):
+                if not val or any(not isinstance(item, str) or not item.strip() for item in val):
+                    _record_validation_error(
+                        errors,
+                        sidecar_path,
+                        field,
+                        f"[parity.regime].{key} must be a non-empty string or list of non-empty strings, got {val!r}",
+                    )
+            else:
+                _record_validation_error(
+                    errors,
+                    sidecar_path,
+                    field,
+                    f"[parity.regime].{key} must be a string or list of strings, got {type(val).__name__}",
+                )
+        else:
+            if isinstance(val, (bool, int)):
+                continue
+            if isinstance(val, float):
+                if not math.isfinite(val):
+                    _record_validation_error(
+                        errors,
+                        sidecar_path,
+                        field,
+                        f"[parity.regime].{key} must be finite, got {val!r}",
+                    )
+            elif isinstance(val, str):
+                if not val.strip():
+                    _record_validation_error(
+                        errors,
+                        sidecar_path,
+                        field,
+                        f"[parity.regime].{key} must not be empty",
+                    )
+            elif isinstance(val, (list, tuple)):
+                if not val:
+                    _record_validation_error(
+                        errors,
+                        sidecar_path,
+                        field,
+                        f"[parity.regime].{key} list must not be empty",
+                    )
+                else:
+                    for idx, item in enumerate(val):
+                        if isinstance(item, (bool, int)):
+                            continue
+                        if isinstance(item, float) and math.isfinite(item):
+                            continue
+                        if isinstance(item, str) and item.strip():
+                            continue
+                        _record_validation_error(
+                            errors,
+                            sidecar_path,
+                            field,
+                            f"[parity.regime].{key}[{idx}] must be a valid scalar, got {item!r}",
+                        )
+                        break
+            else:
+                _record_validation_error(
+                    errors,
+                    sidecar_path,
+                    field,
+                    f"[parity.regime].{key} must be a scalar or list of scalars, got {type(val).__name__}",
+                )
+
+    return errors
+
+
 def validate_sidecar(
     sidecar: Sidecar,
     sidecar_path: Path | None = None,
@@ -4088,6 +4222,7 @@ def validate_sidecar(
     gate_ready: bool = False,
     strict_measures: bool = False,
     direction_gate_ready: bool = False,
+    strict_parity_regime: bool = True,
 ) -> ValidationResult:
     """Validate a parsed Sidecar for structural integrity and logical consistency.
 
@@ -4192,6 +4327,14 @@ def validate_sidecar(
                                 f"bears_on {entry.bears_on!r} is not a hypothesis or confound id in the claim",
                             )
                         )
+
+    # ── [parity.regime] structural & enum validation (#3831) ─────────────────────
+    regime_errors = validate_parity_regime_block(sidecar, sidecar_path)
+    if strict_parity_regime:
+        errors.extend(regime_errors)
+    else:
+        for reg_err in regime_errors:
+            warnings.append(f"[{reg_err.field}] {reg_err.message}")
 
     # ── epistemic class (spec §3.1, §3.2, §3.5) ──────────────────────────────────
     # Only experiment sidecars carry a class; every other kind resolves to "legacy" and keeps
