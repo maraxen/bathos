@@ -605,6 +605,11 @@ class Sidecar:
     # regime-scoped parity constraints (`[parity.regime]`, #3831)
     parity_regime: dict[str, Any] = field(default_factory=dict)
     parity_regime_error: str = ""
+    # non-parity-record parity scope (`[parity]` without `record`, #2322)
+    parity_comparison_kind: str = ""
+    parity_layer_under_test: str = ""
+    parity_oracle: str = ""
+    parity_scope_error: str = ""
     # sha256 of the exact bytes this object was parsed from (WP19: the status must describe them)
     source_sha256: str = ""
     # total run-start anchoring budget in seconds, `[provenance] anchor_timeout_s`
@@ -949,13 +954,28 @@ HOLDOUT_KEYS: frozenset[str] = frozenset(
     {"kind", "unit", "split_manifest", "description", "attestation"}
 )
 PROVENANCE_KEYS: frozenset[str] = frozenset(
-    {"derived_from_observation", "track_packages", "anchor_timeout_s"}
+    {
+        "derived_from_observation",
+        "track_packages",
+        "anchor_timeout_s",
+        "env_capture",
+        "probe_timeout_s",
+        "shim_hash_budget_s",
+    }
 )
 
-#: Keys the sidecar `[parity]` table accepts (WP19, #6928). `record` names the parity record;
+PARITY_COMPARISON_KINDS: frozenset[str] = frozenset(
+    {"reference", "self_consistency", "golden_pin"}
+)
+PARITY_LAYERS_UNDER_TEST: frozenset[str] = frozenset(
+    {"kernel", "module", "model", "pipeline", "api", "cli"}
+)
+
+#: Keys the sidecar `[parity]` table accepts (WP19, #6928, #2322). `record` names the parity record;
 #: `declaration` is the path, relative to the sidecar, of the record's `*.parity.bth.toml`.
 #: `min_parity_ring`, `required_capabilities`, and `allow_child_version_skew` configure
-#: cluster capability-skew gating.
+#: cluster capability-skew gating. Non-parity-record sidecars (when `record` is absent) may
+#: declare `comparison_kind`, `layer_under_test`, and `oracle` (#2322).
 PARITY_SIDECAR_KEYS: frozenset[str] = frozenset(
     {
         "record",
@@ -964,6 +984,9 @@ PARITY_SIDECAR_KEYS: frozenset[str] = frozenset(
         "required_capabilities",
         "allow_child_version_skew",
         "regime",
+        "comparison_kind",
+        "layer_under_test",
+        "oracle",
     }
 )
 #: A parity record id, as in a declaration (spec 261123 §3.2).
@@ -1674,6 +1697,49 @@ def parse_sidecar(path: Path) -> Sidecar:
             if regime_err:
                 sidecar.parity_regime_error = regime_err
                 logger.warning(f"{path}: [parity.regime] {regime_err}")
+        scope_errors: list[str] = []
+        if "comparison_kind" in parity_data:
+            raw_ck = parity_data.get("comparison_kind")
+            if isinstance(raw_ck, str) and raw_ck.strip():
+                ck = raw_ck.strip()
+                sidecar.parity_comparison_kind = ck
+                if ck not in PARITY_COMPARISON_KINDS:
+                    msg = (
+                        f"comparison_kind must be one of {sorted(PARITY_COMPARISON_KINDS)} "
+                        f"(got {ck!r})"
+                    )
+                    scope_errors.append(msg)
+                    logger.warning(f"{path}: [parity] {msg}")
+            else:
+                msg = f"comparison_kind must be a non-empty string (got {raw_ck!r})"
+                scope_errors.append(msg)
+                logger.warning(f"{path}: [parity] {msg}")
+        if "layer_under_test" in parity_data:
+            raw_lut = parity_data.get("layer_under_test")
+            if isinstance(raw_lut, str) and raw_lut.strip():
+                lut = raw_lut.strip()
+                sidecar.parity_layer_under_test = lut
+                if lut not in PARITY_LAYERS_UNDER_TEST:
+                    msg = (
+                        f"layer_under_test must be one of {sorted(PARITY_LAYERS_UNDER_TEST)} "
+                        f"(got {lut!r})"
+                    )
+                    scope_errors.append(msg)
+                    logger.warning(f"{path}: [parity] {msg}")
+            else:
+                msg = f"layer_under_test must be a non-empty string (got {raw_lut!r})"
+                scope_errors.append(msg)
+                logger.warning(f"{path}: [parity] {msg}")
+        if "oracle" in parity_data:
+            raw_oracle = parity_data.get("oracle")
+            if isinstance(raw_oracle, str) and raw_oracle.strip():
+                sidecar.parity_oracle = raw_oracle.strip()
+            else:
+                msg = f"oracle must be a non-empty string (got {raw_oracle!r})"
+                scope_errors.append(msg)
+                logger.warning(f"{path}: [parity] {msg}")
+        if scope_errors:
+            sidecar.parity_scope_error = "; ".join(scope_errors)
 
     # Parse [holdout] block (optional, experiment sidecars, spec 261015 §3.4)
     if "holdout" in data:

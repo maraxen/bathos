@@ -464,10 +464,11 @@ def lint_project(
     issues.extend(check_escalation_packets(project_root))
     issues.extend(check_stepback_drift(project_root))
 
-    # Parity regime, pre-encoder feature diff, and full-boundary deliverable checks (#3832)
+    # Parity regime, pre-encoder feature diff, full-boundary deliverable, and layer scope checks (#3832, #2322)
     issues.extend(check_parity_full_support_regime(project_root))
     issues.extend(check_parity_preencoder_feature_diff(project_root))
     issues.extend(check_parity_full_boundary_deliverable(project_root))
+    issues.extend(check_parity_layer_scope(project_root))
 
     return issues
 
@@ -5304,5 +5305,86 @@ def check_parity_full_boundary_deliverable(project_root: Path) -> list[LintIssue
                 ),
             )
         )
+
+    return issues
+
+
+_BROAD_LAYER_SCOPE_RE = re.compile(
+    r"\b(?:cli|pipeline|runner|end[- ]to[- ]end|campaign|workflow)\b",
+    re.IGNORECASE,
+)
+
+
+def check_parity_layer_scope(project_root: Path) -> list[LintIssue]:
+    """Tier-2 advisory (`#2322`): warn when parity sidecar/claim scope exceeds `layer_under_test`.
+
+    A parity number is only as wide as the layer it called: if `[parity].layer_under_test`
+    names a narrow unit (`kernel`, `module`, or `model`) while the sidecar's claims/decision/
+    hypothesis prose (or a claim's `code_paths` / `reference_parity`) asserts CLI, runner,
+    pipeline, or campaign equivalence, emit a WARNING.
+    """
+    narrow_layers = {"kernel", "module", "model"}
+    broad_layers = {"cli", "pipeline"}
+    issues: list[LintIssue] = []
+    layers_seen: set[str] = set()
+
+    for toml_path, data in _iter_parsed_toml_sidecars(project_root):
+        parity_tbl = data.get("parity")
+        if not isinstance(parity_tbl, dict):
+            continue
+        raw_layer = parity_tbl.get("layer_under_test")
+        if not isinstance(raw_layer, str) or not raw_layer.strip():
+            continue
+        layer = raw_layer.strip().lower()
+        layers_seen.add(layer)
+        if layer not in narrow_layers:
+            continue
+        directory = toml_path.parent.name or "sidecar"
+        broad_text = _collect_verification_notes_assumptions_text(data)
+        for sec_name in ("experiment", "validation", "benchmark"):
+            sec = data.get(sec_name)
+            if isinstance(sec, dict):
+                broad_text += " " + " ".join(_collect_string_fragments(sec))
+        outcomes = data.get("outcomes")
+        if isinstance(outcomes, dict):
+            broad_text += " " + " ".join(_collect_string_fragments(outcomes))
+        if _BROAD_LAYER_SCOPE_RE.search(broad_text):
+            issues.append(
+                LintIssue(
+                    path=toml_path,
+                    directory=directory,
+                    issue="parity_layer_scope_mismatch",
+                    severity=IssueSeverity.WARNING,
+                    detail=(
+                        f"[parity].layer_under_test is {layer!r}, but sidecar references broader "
+                        "CLI/runner/pipeline/campaign scope — a parity number is only as wide as the layer it called (#2322)"
+                    ),
+                )
+            )
+
+    if layers_seen and layers_seen <= narrow_layers:
+        for claim_path, data in _iter_claim_tomls(project_root):
+            confounds = data.get("confounds")
+            has_ref_parity = isinstance(confounds, list) and any(
+                isinstance(c, dict) and isinstance(c.get("reference_parity"), dict) for c in confounds
+            )
+            if not has_ref_parity:
+                continue
+            claim_tbl = data.get("claim")
+            code_paths = claim_tbl.get("code_paths") if isinstance(claim_tbl, dict) else None
+            path_text = " ".join(str(p) for p in code_paths) if isinstance(code_paths, list) else ""
+            if _BROAD_LAYER_SCOPE_RE.search(path_text) and not (layers_seen & broad_layers):
+                issues.append(
+                    LintIssue(
+                        path=claim_path,
+                        directory=claim_path.parent.name or "claims",
+                        issue="parity_layer_scope_mismatch",
+                        severity=IssueSeverity.WARNING,
+                        detail=(
+                            f"claim code_paths reference broader CLI/runner/pipeline scope than parity "
+                            f"layer_under_test={sorted(layers_seen)!r} — a parity number is only as wide as the layer it called (#2322)"
+                        ),
+                    )
+                )
 
     return issues

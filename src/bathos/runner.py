@@ -517,8 +517,23 @@ _INTERNAL_METADATA_KEYS = frozenset(
         "warnings",
         "bathos",
         "parity_regime",
+        "parity_scope",
     }
 )
+
+
+def _sidecar_parity_scope_dict(sidecar: Sidecar | None) -> dict[str, str]:
+    """Extract non-empty `[parity]` non-record scope fields (`#2322`) for Run metadata."""
+    if sidecar is None or sidecar.parity_record:
+        return {}
+    scope: dict[str, str] = {}
+    if sidecar.parity_comparison_kind:
+        scope["comparison_kind"] = sidecar.parity_comparison_kind
+    if sidecar.parity_layer_under_test:
+        scope["layer_under_test"] = sidecar.parity_layer_under_test
+    if sidecar.parity_oracle:
+        scope["oracle"] = sidecar.parity_oracle
+    return scope
 
 
 def extract_numeric_outcome_values(
@@ -1941,13 +1956,13 @@ def _run_script_impl(
         None if no_sidecar else _resolve_run_epistemic_class(sidecar, script_path, catalog_dir)
     )
 
-    # #3831: validate [parity.regime] preflight (strict in confirmatory, warning in exploratory).
+    # #3831 & #2322: validate [parity.regime] and non-record [parity] scope preflight
+    # (strict in confirmatory, warning in exploratory).
     if sidecar is not None and not no_sidecar:
-        from bathos.validate import validate_parity_regime_block
+        from bathos.validate import validate_parity_regime_block, validate_parity_scope_block
 
-        regime_errors = validate_parity_regime_block(
-            sidecar, bundle.path if bundle and bundle.found else None
-        )
+        sidecar_file_path = bundle.path if bundle and bundle.found else None
+        regime_errors = validate_parity_regime_block(sidecar, sidecar_file_path)
         if regime_errors:
             if epistemic_class == "confirmatory":
                 payload_dict = dataclasses.asdict(
@@ -1970,6 +1985,30 @@ def _run_script_impl(
                 warn_msg = f"warning: [{err.field}] {err.message}"
                 print(warn_msg, file=sys.stderr)
                 _advise("parity_regime_invalid", warn_msg, field=err.field)
+
+        scope_errors = validate_parity_scope_block(sidecar, sidecar_file_path)
+        if scope_errors:
+            if epistemic_class == "confirmatory":
+                payload_dict = dataclasses.asdict(
+                    _gate_failure_payload(
+                        error_code=GateErrorCode.SIDECAR_INVALID,
+                        phase="pre_execution",
+                        errors=[f"[{e.field}] {e.message}" for e in scope_errors],
+                        agent_mode=resolved_mode,
+                        taxonomy_label="parity_scope_invalid",
+                    )
+                )
+                event(
+                    "prereg.gate_deny",
+                    reason="parity_scope_invalid",
+                    errors=[e.message for e in scope_errors],
+                )
+                print(json.dumps(payload_dict), file=sys.stderr)
+                return 1
+            for err in scope_errors:
+                warn_msg = f"warning: [{err.field}] {err.message}"
+                print(warn_msg, file=sys.stderr)
+                _advise("parity_scope_invalid", warn_msg, field=err.field)
 
     # Observation promotion & [holdout] enforcement (spec 261015 §3.4, S4).
     # Runs before dependency probes / run.started so invalid linkages fail closed before compute.
@@ -2457,6 +2496,9 @@ def _run_script_impl(
         initial_meta["deciding_check_for"] = deciding_check_for.strip()
     if sidecar is not None and sidecar.parity_regime:
         initial_meta["parity_regime"] = dict(sidecar.parity_regime)
+    parity_scope_meta = _sidecar_parity_scope_dict(sidecar)
+    if parity_scope_meta:
+        initial_meta["parity_scope"] = parity_scope_meta
 
     validated_run_id: str | None = None
     if os.environ.get("BTH_REMOTE_LAUNCH") == "1":
@@ -3514,6 +3556,8 @@ def _run_script_impl(
         metadata = _merge_prereg_anchor(metadata, prereg.as_metadata())
     if sidecar is not None and sidecar.parity_regime:
         metadata = _merge_parity_regime(metadata, dict(sidecar.parity_regime))
+    if parity_scope_meta := _sidecar_parity_scope_dict(sidecar):
+        metadata = _with_metadata_key(metadata, "parity_scope", parity_scope_meta)
     # #6928: unconditionally preserve launcher bathos identity across script result writes & env_capture="off".
     metadata = _with_metadata_key(metadata, "bathos", bathos_id)
 

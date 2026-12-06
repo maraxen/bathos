@@ -4209,6 +4209,68 @@ def validate_parity_regime_block(
     return errors
 
 
+def validate_parity_scope_block(
+    sidecar: Sidecar,
+    sidecar_path: Path | None = None,
+) -> list[ValidationError]:
+    """Validate non-parity-record `[parity]` scope keys (`comparison_kind`, `layer_under_test`, `oracle`) (#2322)."""
+    from bathos.sidecar import PARITY_COMPARISON_KINDS, PARITY_LAYERS_UNDER_TEST
+
+    errors: list[ValidationError] = []
+    has_scope_fields = bool(
+        getattr(sidecar, "parity_comparison_kind", "")
+        or getattr(sidecar, "parity_layer_under_test", "")
+        or getattr(sidecar, "parity_oracle", "")
+    )
+    scope_err = getattr(sidecar, "parity_scope_error", "")
+    if getattr(sidecar, "parity_record", "") and (has_scope_fields or scope_err):
+        _record_validation_error(
+            errors,
+            sidecar_path,
+            "parity",
+            "[parity] comparison_kind/layer_under_test/oracle cannot be set alongside [parity].record "
+            "(the parity declaration is the single source of truth)",
+        )
+        return errors
+
+    if scope_err:
+        _record_validation_error(
+            errors,
+            sidecar_path,
+            "parity",
+            f"[parity] {scope_err}",
+        )
+
+    comp_kind = getattr(sidecar, "parity_comparison_kind", "").strip()
+    if comp_kind and comp_kind not in PARITY_COMPARISON_KINDS and not scope_err:
+        _record_validation_error(
+            errors,
+            sidecar_path,
+            "parity.comparison_kind",
+            f"[parity] comparison_kind must be one of {sorted(PARITY_COMPARISON_KINDS)}, got {comp_kind!r}",
+        )
+
+    layer = getattr(sidecar, "parity_layer_under_test", "").strip()
+    if layer and layer not in PARITY_LAYERS_UNDER_TEST and not scope_err:
+        _record_validation_error(
+            errors,
+            sidecar_path,
+            "parity.layer_under_test",
+            f"[parity] layer_under_test must be one of {sorted(PARITY_LAYERS_UNDER_TEST)}, got {layer!r}",
+        )
+
+    oracle = getattr(sidecar, "parity_oracle", "").strip()
+    if comp_kind == "reference" and not oracle:
+        _record_validation_error(
+            errors,
+            sidecar_path,
+            "parity.oracle",
+            "[parity] oracle is required when comparison_kind = 'reference'",
+        )
+
+    return errors
+
+
 def validate_sidecar(
     sidecar: Sidecar,
     sidecar_path: Path | None = None,
@@ -4335,6 +4397,14 @@ def validate_sidecar(
     else:
         for reg_err in regime_errors:
             warnings.append(f"[{reg_err.field}] {reg_err.message}")
+
+    # ── non-record [parity] scope validation (#2322) ─────────────────────────────
+    scope_errors = validate_parity_scope_block(sidecar, sidecar_path)
+    if strict_parity_regime:
+        errors.extend(scope_errors)
+    else:
+        for sc_err in scope_errors:
+            warnings.append(f"[{sc_err.field}] {sc_err.message}")
 
     # ── epistemic class (spec §3.1, §3.2, §3.5) ──────────────────────────────────
     # Only experiment sidecars carry a class; every other kind resolves to "legacy" and keeps
