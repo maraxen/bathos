@@ -357,7 +357,41 @@ def validate_cell_evidence(
         )
 
     _validate_compared_calls(manifest, errors)
+    _validate_witnesses(manifest, errors)
     return errors
+
+
+def _validate_witnesses(manifest: Mapping[str, Any], errors: list[str]) -> None:
+    """Validate optional ``witnesses`` (reference_checkout / reference_release) when present."""
+    if "witnesses" not in manifest or manifest["witnesses"] is None:
+        return
+    witnesses = manifest["witnesses"]
+    if not isinstance(witnesses, Mapping):
+        errors.append("witnesses must be a mapping")
+        return
+    rc = witnesses.get("reference_checkout")
+    if rc is not None:
+        if not isinstance(rc, Mapping):
+            errors.append("witnesses.reference_checkout must be a mapping")
+        else:
+            commit = rc.get("commit")
+            if commit is not None and (not isinstance(commit, str) or not commit.strip()):
+                errors.append("witnesses.reference_checkout.commit must be a non-empty string or null")
+            dirty = rc.get("dirty")
+            if dirty is not None and not isinstance(dirty, bool):
+                errors.append("witnesses.reference_checkout.dirty must be a boolean or null")
+    rr = witnesses.get("reference_release")
+    if rr is not None:
+        if not isinstance(rr, Mapping):
+            errors.append("witnesses.reference_release must be a mapping")
+        else:
+            kind = rr.get("kind")
+            if kind not in ("wheel", "executable"):
+                errors.append("witnesses.reference_release.kind must be 'wheel' or 'executable'")
+            for sha_key in ("wheel_sha256", "entry_file_sha256", "record_entry_sha256", "executable_sha256"):
+                val = rr.get(sha_key)
+                if val is not None and (not isinstance(val, str) or not _HEX64_RE.match(val)):
+                    errors.append(f"witnesses.reference_release.{sha_key} must be 64 lowercase hex or null")
 
 
 #: Reason strings for a compared-call problem (spec 261123 §3.11.1; the G25 row in §5).

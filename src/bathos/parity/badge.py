@@ -9,7 +9,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from bathos.parity.axes import RING1_PART_A_ACTIVE_G_CODES
+from bathos.parity.axes import RING1_ACTIVE_G_CODES
 from bathos.parity.schema import (
     APPLICABLE_G_CODES,
     DATA_TIERS,
@@ -49,7 +49,11 @@ def format_kind_set(kinds: Sequence[str], *, fallback_from: str | None = None, i
     return joined
 
 
-def format_reference_qualifier(references: Sequence[Mapping[str, Any]]) -> str:
+def format_reference_qualifier(
+    references: Sequence[Mapping[str, Any]],
+    *,
+    chained_base: Mapping[str, Any] | None = None,
+) -> str:
     """Render `<REFERENCE-QUALIFIER>@<REF-REV>` per §9.3.4."""
     if not references:
         return "upstream unknown@000000000000"
@@ -58,8 +62,18 @@ def format_reference_qualifier(references: Sequence[Mapping[str, Any]]) -> str:
     ref_id = str(ref.get("id", "unknown"))
     ident = ref.get("identity", {})
     if kind == "upstream_live":
-        rev = str(ident.get("commit", ""))[:12]
-        base = f"upstream {ref_id}@{rev}"
+        if ident.get("commit"):
+            rev = str(ident.get("commit", ""))[:12]
+            base = f"upstream {ref_id}@{rev}"
+        else:
+            pkg = str(ident.get("package", ref_id))
+            ver = str(ident.get("version", "unknown"))
+            asha = str(ident.get("artifact_sha256", ""))[:12]
+            base = f"upstream {pkg}@{ver} (artifact {asha})"
+    elif kind == "chained_record":
+        brec = str(ident.get("base_record", f"{ref_id}@000000000000"))
+        bres = str((chained_base or {}).get("result") or "base")
+        base = f"chained record {brec} ({bres})"
     elif kind == "sealed_dump":
         ucommit = str(ident.get("upstream_commit", ""))[:12]
         dsha = str(ident.get("dump_sha256", ""))[:12]
@@ -163,16 +177,25 @@ def _axis_tokens_for_clause(
             pt = _coverage_parts_token(cov)
             if pt is not None:
                 tokens.append(pt)
+            elif cov.get("base_partial"):
+                tokens.append("partial (base)")
             if cov.get("knobs_uncovered") is None and include_knobs_not_computed:
                 tokens.append("knobs not computed")
 
     fresh = axes["freshness"]
     if fresh.get("value") == "stale":
-        tokens.append(f"stale ({int(fresh.get('stale_count') or 0)})")
+        stale_k = int(fresh.get("stale_count") or 0)
+        if fresh.get("base_stale"):
+            tokens.append(f"stale ({stale_k}, base)" if stale_k > 0 else "stale (base)")
+        else:
+            tokens.append(f"stale ({stale_k})")
 
     reg = axes["registration"]
     if reg.get("value") in ("retrospective", "amended"):
-        tokens.append(str(reg["value"]))
+        reg_tok = str(reg["value"])
+        if reg.get("from_base"):
+            reg_tok = f"{reg_tok} (base)"
+        tokens.append(reg_tok)
 
     return tokens
 
@@ -364,6 +387,8 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
 
     if tool.get("third_party"):
         quals.append("kinds declared by us")
+    if _has_in_house_reference(report_body):
+        quals.append("in-house reference")
     if parity_meta.get("control"):
         quals.append("control")
     if parity_meta.get("legacy"):
@@ -380,6 +405,13 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
     return quals
 
 
+def _has_in_house_reference(report_body: Mapping[str, Any]) -> bool:
+    return any(
+        isinstance(r, Mapping) and r.get("in_house") is True and r.get("role", "comparator") == "comparator"
+        for r in report_body.get("references", [])
+    )
+
+
 def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
     """Render the full T1 badge line carrying ``T2 <h2[:12]>`` (§9.3.4)."""
     parity_meta = report_body.get("parity_metadata", {})
@@ -394,7 +426,7 @@ def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
 
     # With no clauses there is no computed assurance: the pending count is every applicable check the
     # grader has not activated, derived from the same constants the grader uses (not a literal).
-    no_clause_pending = len([c for c in APPLICABLE_G_CODES if c not in RING1_PART_A_ACTIVE_G_CODES])
+    no_clause_pending = len([c for c in APPLICABLE_G_CODES if c not in RING1_ACTIVE_G_CODES])
     assur = (
         clauses[0]["axes"]["assurance"]
         if clauses
@@ -402,7 +434,11 @@ def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
     )
     if assur.get("value") == "PROVISIONAL":
         k_pend = int(assur.get("pending_count") or 0)
-        parts.append(f"PROVISIONAL ({k_pend} checks pending)")
+        base_pend = assur.get("base_pending_count")
+        if base_pend is not None:
+            parts.append(f"PROVISIONAL ({k_pend} checks pending, base {int(base_pend)})")
+        else:
+            parts.append(f"PROVISIONAL ({k_pend} checks pending)")
 
     clauses_txt, shared_tokens = _render_clauses_and_shared_tokens(
         clauses,
@@ -418,7 +454,10 @@ def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
 
     impl_name = str(tool.get("name", "unknown"))
     impl_rev = format_impl_revision(str(tool.get("revision", "000000000000")))
-    ref_qual = format_reference_qualifier(report_body.get("references", []))
+    ref_qual = format_reference_qualifier(
+        report_body.get("references", []),
+        chained_base=report_body.get("chained_base"),
+    )
     parts.append(f"{impl_name}@{impl_rev} vs {ref_qual}")
 
     parts.append(f"layer {parity_meta.get('layer_under_test', 'model')}")
@@ -471,11 +510,16 @@ def render_t0(report_body: Mapping[str, Any], h1_full: str) -> str:
 
     impl_name = str(tool.get("name", "unknown"))
     impl_rev = format_impl_revision(str(tool.get("revision", "000000000000")))
-    ref_qual = format_reference_qualifier(report_body.get("references", []))
+    ref_qual = format_reference_qualifier(
+        report_body.get("references", []),
+        chained_base=report_body.get("chained_base"),
+    )
     parts.append(f"{impl_name}@{impl_rev} vs {ref_qual}")
 
     if parity_meta.get("has_owner_stated_tolerance"):
         parts.append("owner-stated tolerance")
+    if _has_in_house_reference(report_body):
+        parts.append("in-house reference")
     dirty_k = _dirty_runs_count(report_body)
     if dirty_k > 0:
         parts.append(f"dirty runs ({dirty_k})")
@@ -567,6 +611,11 @@ def validate_badge(t0: str, t1: str, report_body: Mapping[str, Any]) -> list[str
             errors.append("T0 missing 'owner-stated tolerance' qualifier")
         if "owner-stated tolerance" not in t1_segs:
             errors.append("T1 missing 'owner-stated tolerance' qualifier")
+    if _has_in_house_reference(report_body):
+        if "in-house reference" not in t0_segs:
+            errors.append("T0 missing 'in-house reference' qualifier")
+        if "in-house reference" not in t1_segs:
+            errors.append("T1 missing 'in-house reference' qualifier")
 
     ev_level = str(report_body.get("evidence_level", "self_reported"))
     expected_ev_tok = _evidence_token(ev_level)
@@ -641,13 +690,13 @@ def validate_badge(t0: str, t1: str, report_body: Mapping[str, Any]) -> list[str
         cov = axes["coverage"]
         fresh = axes["freshness"]["value"]
         reg = axes["registration"]["value"]
-        if reg == "amended":
+        if reg == "amended" and not axes["registration"].get("from_base"):
             saw_amended = True
 
         if assur == "PROVISIONAL":
             if "PROVISIONAL" not in t0_segs:
                 errors.append("T0 missing PROVISIONAL when assurance is PROVISIONAL")
-            if not any(s.startswith("PROVISIONAL (") and "checks pending)" in s for s in t1_segs):
+            if not any(s.startswith("PROVISIONAL (") and "checks pending" in s and s.endswith(")") for s in t1_segs):
                 errors.append("T1 missing 'PROVISIONAL (<k> checks pending)'")
         if cov["value"] == "partial":
             if split_cov:
@@ -666,6 +715,8 @@ def validate_badge(t0: str, t1: str, report_body: Mapping[str, Any]) -> list[str
                             errors.append(f"T1 missing knob coverage token {knob_pt!r} or 'knobs <cov>/<tot>'")
             else:
                 pt = _coverage_parts_token(cov)
+                if pt is None and cov.get("base_partial"):
+                    pt = "partial (base)"
                 if pt and (not _segment_has_token(t0_segs, pt) or not _segment_has_token(t1_segs, pt)):
                     errors.append(f"badge missing coverage token {pt!r}")
                 if cov.get("knobs_uncovered") is None and (
@@ -674,13 +725,17 @@ def validate_badge(t0: str, t1: str, report_body: Mapping[str, Any]) -> list[str
                 ):
                     errors.append("badge missing 'knobs not computed' for uncomputed u")
         if fresh == "stale":
-            st_tok = f"stale ({int(axes['freshness'].get('stale_count') or 0)})"
+            stale_k = int(axes["freshness"].get("stale_count") or 0)
+            if axes["freshness"].get("base_stale"):
+                st_tok = f"stale ({stale_k}, base)" if stale_k > 0 else "stale (base)"
+            else:
+                st_tok = f"stale ({stale_k})"
             if not _segment_has_token(t0_segs, st_tok) or not _segment_has_token(t1_segs, st_tok):
                 errors.append(f"badge missing non-default freshness token {st_tok!r}")
-        if reg in ("retrospective", "amended") and (
-            not _segment_has_token(t0_segs, reg) or not _segment_has_token(t1_segs, reg)
-        ):
-            errors.append(f"badge missing non-default registration token {reg!r}")
+        if reg in ("retrospective", "amended"):
+            reg_tok = f"{reg} (base)" if axes["registration"].get("from_base") else reg
+            if not _segment_has_token(t0_segs, reg_tok) or not _segment_has_token(t1_segs, reg_tok):
+                errors.append(f"badge missing non-default registration token {reg_tok!r}")
 
     dual = report_body.get("dual_display_result")
     if saw_amended and dual is None:

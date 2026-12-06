@@ -35,7 +35,11 @@ from bathos.config import default_catalog_dir
 from bathos.errors import ParityVerifyError
 from bathos.git import capture_git_state
 from bathos.index import connect_read
-from bathos.parity.axes import RING1_PART_A_ACTIVE_G_CODES, compute_axes_and_clauses
+from bathos.parity.axes import (
+    RING1_ACTIVE_G_CODES,
+    compute_axes_and_clauses,
+    extract_chained_base_axes,
+)
 from bathos.parity.declare import (
     ParityDeclareError,
     load_declaration_baseline,
@@ -71,7 +75,7 @@ from bathos.parity.grader_core import (
     registered_declaration_sha,
     unprobed_assumption_ids,
 )
-from bathos.parity.grader_env import PARTIALLY_APPLIED
+from bathos.parity.grader_env import PARTIALLY_APPLIED, resolve_chained_base_result
 from bathos.parity.grader_env import check_cell as check_cell_env
 from bathos.parity.grader_env import select_tolerance as _select_tolerance
 from bathos.parity.judgement import judgement_root
@@ -1346,6 +1350,7 @@ def _evaluate_cell(
             plan_cell=plan_cell,
             declared_kind=declared_kind,
             dump_sha256=dump_sha256,
+            ref_entry=ref_entry,
         )
         base_row["env_evidence"] = env_findings.evidence
         for fl in env_findings.flags:
@@ -1723,18 +1728,35 @@ def _build_result_payload(
     )
     has_dirty_evidence_run = bool(dirty_evidence_run_ids)
 
+    refs_list = declaration.get("reference", [])
+    primary_ref = refs_list[0] if refs_list else {}
+    chained_base_axes: dict[str, Any] | None = None
+    if primary_ref.get("kind") == "chained_record":
+        base_res_info = resolve_chained_base_result(primary_ref, store.root, env_cache)
+        if base_res_info["status"] == "ok" and isinstance(base_res_info.get("result"), Mapping):
+            chained_base_axes = extract_chained_base_axes(base_res_info["result"])
+        else:
+            chained_base_axes = {"status": str(base_res_info["status"])}
+            if base_res_info["status"] == "unresolved":
+                for c in evaluated_cells:
+                    if c.get("verdict") in ("pass", "not_run"):
+                        c["verdict"] = "inconclusive"
+                        if "base_record_unresolved" not in c["flags"]:
+                            c["flags"].append("base_record_unresolved")
+
     clauses, gates, cell_counts = compute_axes_and_clauses(
         declaration=declaration,
         cells=evaluated_cells,
-        active_g_codes=RING1_PART_A_ACTIVE_G_CODES,
+        active_g_codes=RING1_ACTIVE_G_CODES,
         gate_stages=gate_stages,
         baseline_sha=registered_sha if registered_sha is not None else baseline_sha,
         graded_sha=decl_sha,
         has_registered_declaration=registered_sha is not None,
-        knobs_uncovered=None,  # G09 WP05e not active in Ring 0
+        knobs_uncovered=None,  # G09 WP05e not active in Ring 0/1
         knobs_non_excluded=None,
         knobs_covered=None,
         accounted_differences=False,
+        chained_base=chained_base_axes,
     )
     if all_superseded_runs:
         cell_counts["superseded_runs"] = len(all_superseded_runs)
@@ -1779,13 +1801,14 @@ def _build_result_payload(
         first_clauses, _first_gates, first_counts = compute_axes_and_clauses(
             declaration=first_decl,
             cells=first_cells,
-            active_g_codes=RING1_PART_A_ACTIVE_G_CODES,
+            active_g_codes=RING1_ACTIVE_G_CODES,
             gate_stages=gate_stages,
             baseline_sha=baseline_sha,
             graded_sha=baseline_sha,
             has_registered_declaration=False,
             knobs_uncovered=None,
             accounted_differences=False,
+            chained_base=chained_base_axes,
         )
         first_sup = sorted({str(rid) for c in first_cells for rid in c.get("superseded_run_ids", [])})
         if first_sup:
@@ -1838,6 +1861,8 @@ def _build_result_payload(
         grade_inputs["registration_basis"] = REGISTRATION_BASIS
     if judgement_mark is not None:
         grade_inputs["judgement_high_water_hash"] = judgement_mark_hash
+    if chained_base_axes is not None:
+        grade_inputs["chained_base"] = chained_base_axes
     # Sub-rules of codes that are still pending (not in the active set) that this grader applied.
     grade_inputs["partially_applied"] = {code: list(rules) for code, rules in PARTIALLY_APPLIED.items()}
 
@@ -2207,7 +2232,7 @@ def grade_parity_record(
     )
     effective_gate_stages = {
         code: discovered_stages.get(code, "shadow")
-        for code in RING1_PART_A_ACTIVE_G_CODES
+        for code in RING1_ACTIVE_G_CODES
     }
 
     if verify:

@@ -24,7 +24,12 @@ from bathos.parity.ledger import (
     pair_key_string,
     refresh_index,
 )
-from bathos.parity.schema import ParityValidationError, validate_declaration
+from bathos.parity.schema import (
+    ParityValidationError,
+    ValidationIssue,
+    parse_base_record_ref,
+    validate_declaration,
+)
 from bathos.parity.store import (
     ParityStore,
     atomic_write_json,
@@ -109,6 +114,81 @@ def _append_declaration_entry(
     refresh_index(store_root, persist=True, store=store)
 
 
+def _load_declaration_blob_by_prefix(
+    store: ParityStore,
+    record_id: str,
+    sha12: str,
+) -> dict[str, Any] | None:
+    """Load stored declaration TOML for ``<record_id>@<sha12>`` if present in *store*."""
+    try:
+        safe_rid = validate_safe_store_segment(record_id, "record_id")
+    except ValueError:
+        return None
+    decl_dir = store.root / "declarations" / safe_rid
+    if not decl_dir.is_dir():
+        return None
+    for meta_file in sorted(decl_dir.glob("*.json")):
+        if meta_file.name == "first.json":
+            continue
+        if meta_file.stem.startswith(sha12):
+            try:
+                raw = store.get_bytes(meta_file.stem)
+                return tomllib.loads(raw.decode("utf-8"))
+            except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
+                return None
+    return None
+
+
+def _check_chained_record_cycles(
+    record_id: str,
+    data: dict[str, Any],
+    store: ParityStore,
+) -> None:
+    """Reject self-references or multi-hop cycles among ``chained_record`` links (G02, §3.3)."""
+    refs = data.get("reference", [])
+    if not isinstance(refs, list):
+        return
+    queue: list[tuple[str, str]] = []
+    for ref in refs:
+        if not isinstance(ref, dict) or ref.get("kind") != "chained_record":
+            continue
+        ident = ref.get("identity", {})
+        brec = ident.get("base_record") if isinstance(ident, dict) else None
+        if isinstance(brec, str) and brec.strip():
+            try:
+                queue.append(parse_base_record_ref(brec))
+            except ValueError:
+                continue
+
+    visited = {record_id}
+    while queue:
+        base_id, base_sha12 = queue.pop(0)
+        if base_id in visited:
+            raise ParityValidationError(
+                [
+                    ValidationIssue(
+                        "reference[0].identity.base_record",
+                        "G02_CHAIN_CYCLE",
+                        f"chained_record cycle detected involving {base_id!r}",
+                    )
+                ]
+            )
+        visited.add(base_id)
+        base_decl = _load_declaration_blob_by_prefix(store, base_id, base_sha12)
+        if base_decl is None:
+            continue
+        for bref in base_decl.get("reference", []):
+            if not isinstance(bref, dict) or bref.get("kind") != "chained_record":
+                continue
+            bident = bref.get("identity", {})
+            next_rec = bident.get("base_record") if isinstance(bident, dict) else None
+            if isinstance(next_rec, str) and next_rec.strip():
+                try:
+                    queue.append(parse_base_record_ref(next_rec))
+                except ValueError:
+                    continue
+
+
 def declare_parity_record(
     decl_path: Path | str,
     *,
@@ -127,6 +207,7 @@ def declare_parity_record(
     head_commit = _capture_git_head(head_dir)
 
     store, _res = require_parity_store(explicit=parity_store, start_dir=resolve_start_dir(path))
+    _check_chained_record_cycles(record_id, data, store)
     decl_sha = store.put_bytes(raw_bytes)
     blob_path = store.blob_path(decl_sha)
 

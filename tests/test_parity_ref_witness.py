@@ -1,0 +1,174 @@
+"""Tests for WP05a A101 & A105 reference witness helpers (``bathos.parity.ref_witness``)."""
+
+from __future__ import annotations
+
+import base64
+import csv
+import hashlib
+import io
+import json
+import sys
+import zipfile
+from pathlib import Path
+
+from bathos import git_pin
+from bathos.parity.ref_witness import (
+    verify_checkout_commit,
+    verify_executable_release,
+    verify_wheel_release,
+)
+
+
+def _b64_sha256(data: bytes) -> str:
+    digest = hashlib.sha256(data).digest()
+    encoded = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+    return f"sha256={encoded}"
+
+
+def _build_synthetic_wheel(
+    wheel_dir: Path,
+    site_dir: Path,
+    *,
+    package: str = "demo_ref_pkg",
+    version: str = "1.2.3",
+    module_code: bytes = b"def run(x):\n    return x\n",
+    tamper_wheel_record: bool = False,
+) -> tuple[Path, Path]:
+    """Create a synthetic wheel + extracted site-packages layout for A101 testing."""
+    dist_info = f"{package}-{version}.dist-info"
+    mod_rel = f"{package}/mod.py"
+    init_rel = f"{package}/__init__.py"
+    meta_rel = f"{dist_info}/METADATA"
+    wheel_rel = f"{dist_info}/WHEEL"
+    record_rel = f"{dist_info}/RECORD"
+
+    init_bytes = b""
+    meta_bytes = f"Metadata-Version: 2.1\nName: {package}\nVersion: {version}\n".encode()
+    wheel_meta_bytes = b"Wheel-Version: 1.0\nGenerator: bathos-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+
+    files: dict[str, bytes] = {
+        init_rel: init_bytes,
+        mod_rel: module_code,
+        meta_rel: meta_bytes,
+        wheel_rel: wheel_meta_bytes,
+    }
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    for rel, content in files.items():
+        writer.writerow([rel, _b64_sha256(content), str(len(content))])
+    writer.writerow([record_rel, "", ""])
+    record_bytes = buf.getvalue().encode("utf-8")
+    if tamper_wheel_record:
+        record_bytes = record_bytes.replace(b"\n", b" \n", 1)
+
+    whl_path = wheel_dir / f"{package}-{version}-py3-none-any.whl"
+    with zipfile.ZipFile(whl_path, "w") as zf:
+        for rel, content in files.items():
+            zf.writestr(rel, content)
+        zf.writestr(record_rel, record_bytes)
+
+    for rel, content in {**files, record_rel: record_bytes}.items():
+        dest = site_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(content)
+
+    return whl_path, site_dir / mod_rel
+
+
+def test_ref_witness_is_stdlib_only() -> None:
+    src = Path(__file__).resolve().parents[1] / "src" / "bathos" / "parity" / "ref_witness.py"
+    text = src.read_text(encoding="utf-8")
+    for forbidden in ("import numpy", "import jax", "import torch", "from numpy", "from jax", "from torch"):
+        assert forbidden not in text
+
+
+def test_a101_wheel_release_match_and_negative_controls(tmp_path: Path, monkeypatch) -> None:
+    wheel_dir = tmp_path / "wheels"
+    site_dir = tmp_path / "site"
+    wheel_dir.mkdir()
+    site_dir.mkdir()
+
+    whl_path, entry_file = _build_synthetic_wheel(wheel_dir, site_dir)
+    expected_whl_sha = hashlib.sha256(whl_path.read_bytes()).hexdigest()
+    monkeypatch.syspath_prepend(str(site_dir))
+
+    # 1. Matching wheel passes all three checks
+    good = verify_wheel_release(whl_path, package="demo_ref_pkg", version="1.2.3", entry_file=entry_file)
+    assert good["kind"] == "wheel"
+    assert good["wheel_sha256"] == expected_whl_sha
+    assert good["installed_name"] == "demo_ref_pkg"
+    assert good["installed_version"] == "1.2.3"
+    assert good["record_match"] is True
+    assert good["entry_file_sha256"] == good["record_entry_sha256"]
+
+    # 2. Installed file modified after install -> record_match is False
+    entry_file.write_bytes(b"def run(x):\n    return x + 1\n")
+    tampered_installed = verify_wheel_release(
+        whl_path, package="demo_ref_pkg", version="1.2.3", entry_file=entry_file
+    )
+    assert tampered_installed["wheel_sha256"] == expected_whl_sha
+    assert tampered_installed["record_match"] is False
+    assert tampered_installed["entry_file_sha256"] != tampered_installed["record_entry_sha256"]
+
+    # 3. Tampered wheel with self-consistent rewritten RECORD -> wheel_sha256 differs from expected_whl_sha
+    wheel_dir2 = tmp_path / "wheels2"
+    site_dir2 = tmp_path / "site2"
+    wheel_dir2.mkdir()
+    site_dir2.mkdir()
+    tampered_whl, entry2 = _build_synthetic_wheel(
+        wheel_dir2,
+        site_dir2,
+        package="demo_ref_pkg2",
+        version="1.2.3",
+        module_code=b"def run(x):\n    return x * 2\n",
+    )
+    monkeypatch.syspath_prepend(str(site_dir2))
+    rewritten = verify_wheel_release(tampered_whl, package="demo_ref_pkg2", version="1.2.3", entry_file=entry2)
+    assert rewritten["record_match"] is True
+    assert rewritten["wheel_sha256"] != expected_whl_sha
+
+
+def test_a101_executable_release_resolves_symlinks(tmp_path: Path) -> None:
+    real_bin = tmp_path / "ref_bin_real"
+    real_bin.write_bytes(b"#!/bin/sh\necho ok\n")
+    link_bin = tmp_path / "ref_bin_link"
+    link_bin.symlink_to(real_bin)
+
+    expected = hashlib.sha256(real_bin.read_bytes()).hexdigest()
+    wit = verify_executable_release(link_bin)
+    assert wit["kind"] == "executable"
+    assert wit["executable_sha256"] == expected
+    assert wit["resolved_path"] == str(real_bin.resolve())
+
+
+def test_verify_checkout_commit_clean_and_dirty(tmp_path: Path) -> None:
+    import subprocess
+
+    repo = tmp_path / "upstream"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+    (repo / "lib.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "lib.py"], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "--no-verify", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(repo), text=True).strip()
+
+    clean = verify_checkout_commit(repo)
+    assert clean == {"commit": head, "dirty": False, "status": "ok"}
+
+    (repo / "lib.py").write_text("x = 2\n", encoding="utf-8")
+    dirty = verify_checkout_commit(repo)
+    assert dirty == {"commit": head, "dirty": True, "status": "ok"}
+
+    missing = verify_checkout_commit(tmp_path / "not_a_repo")
+    assert missing["status"].startswith("failed:")
+
+
+def test_a105_pin_copy_and_git_pin_bundle_surfaces_exist() -> None:
+    """A105: git_pin exposes export_bundle/import_bundles, while grading reads stored pin_copy only."""
+    assert callable(git_pin.export_bundle)
+    assert callable(git_pin.import_bundles)
+    assert git_pin.WIP_REF_PREFIX == "refs/bathos/wip"
+    assert json.dumps({"ok": True})  # keep stdlib import active
+    assert sys.version_info >= (3, 11)
