@@ -72,6 +72,7 @@ from tests._parity_judgements import (
     SCAFFOLD_USE_JUDGEMENT,
     render_test_declaration,
 )
+from tests._parity_registry_seed import seed_default_test_registry
 
 _REF_COMMIT = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f"
 _SPEC_SHA = hashlib.sha256(b"wp44-paper-specification-source").hexdigest()
@@ -124,6 +125,7 @@ def _seed_scaffold_judgements(store: Path) -> None:
         },
     ):
         append_judgement(store, jrec)
+    seed_default_test_registry(store)
 
 
 def _init_repo(tmp_path: Path, *, slug: str = "demo") -> Path:
