@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-07
+
+### Added
+- **Parity Evidence Standard — Ring 2 & Port Provenance (`#6949`–`#6952`, `#6954`–`#6958`, `#2314`, `#2322`; PR `#218`, `#219`):**
+  - **`WP03b` & `WP10a`/`WP10b`/`WP11` (Registry & Alias Review):** Content-addressed knob registry (`bathos.registry`), AST + `aminx_adapter` + `manual` extractors, upstream drift checks, fail-closed `run_proving_tests()`, `load_alias_map()` vs strict `lint_alias_map()`, `bth registry review` / `review-check` with `same_actor()` separation & PF5 `parity.alias_review` shadow mode, unlocked `[reference_set]`/`[[component]]`/`[rng]`/`[[check]]`/`[provenance]`/`[[shared_stage]]`, `resolve_authoritative_reference()`, and 4-way `check_schema_version()`.
+  - **`WP59` & `WP58` (Typed Parsing Evidence & Portable Bundles):** Stdlib-only `npy_stdlib.py`, `corpus.py`, `per_input` / dual-member `.npz` / `input_shapes` in `evidence.py`, `str.utf8` metrics, `Run.input_digests`, and deterministic PAX `.tar` portable archive export/import (`portable.py`) with `withheld` support and replay grading.
+  - **`WP22` & `#2322` (`[port_provenance]` & Non-Record Parity Scope):** Clean-room D3 verifier-only TOML SHA-256 link + append-only `spec_sha256` check (`declare.py`), zero-import AST `__provenance__` scanner (`parity/provenance.py`), `PRTY-004` & `PRTY-005` rule cards, `[port_provenance]` sidecar/linter/claim gates, non-record `[parity]` scope validation (`LAYERS_UNDER_TEST`, `comparison_kind`, `oracle`), and regenerated skill/`plugin/` bundles.
+  - **`WP05e` & `WP44` (Grader Checks `G08`/`G09`/`G19`/`G21` & Discrepancies):** `grader_registry.py` (`G08` drift age & deterministic replay, `G09` non-excluded upstream denominator, `G19` fail-closed `production_shape` bounds + `input_shapes`), `axes.py` waiver deduplication, `registry unverified` T1 qualifier, `discrepancy.py` (`*.discrepancies.bth.toml`), first-class `G21` (`[reference_set]` authority gate, `code_defect`, `policy_difference`, §3.17.6 late predicate, black-box gap check, `published_values` transcription check), `select_authoritative_source`/`resolve_discrepancy` judgements (`up_to=judgement_mark`), `deviations:` T0/T1 split badges, `chained_record` lineage & floor, `in_house_only`, and `bth parity checklist import` (`ACTIVE_G_CODES` 13 active / 11 pending checks).
+
+### Fixed
+- **Errors & Sidecar Provenance Registry:** Registered Ring 2 domain exceptions in `EXCEPTION_TO_CODE` (`src/bathos/errors.py`) and restored `env_capture`, `probe_timeout_s`, and `shim_hash_budget_s` in `PROVENANCE_KEYS` (`src/bathos/sidecar.py`).
+
 ## [0.19.1] - 2026-12-06
 
 ### Added
