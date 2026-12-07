@@ -102,7 +102,7 @@ def test_unknown_parity_key_warns_and_names_the_allowed_keys(tmp_path: Path, cap
         sc = parse_sidecar(_write_sidecar(tmp_path, text))
     assert sc.parity_record == "aminx-ligandmpnn-score-v1"
     assert (
-        "allowed keys: allow_child_version_skew, declaration, min_parity_ring, record, regime, required_capabilities"
+        "allowed keys: allow_child_version_skew, comparison_kind, declaration, layer_under_test, min_parity_ring, oracle, record, regime, required_capabilities"
         in caplog.text
     )
 

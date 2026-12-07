@@ -441,6 +441,24 @@ def _active_regime_axes(canon: Mapping[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in canon.items() if not isinstance(v, bool) or v is True}
 
 
+def _check_parity_scope_comparison_kind(
+    meta: Mapping[str, Any], run_id: str
+) -> str | None:
+    """Reject `[confounds.reference_parity]` attestation on non-reference runs (`#2322`)."""
+    raw_scope = meta.get("parity_scope")
+    if raw_scope is None:
+        return None
+    if not isinstance(raw_scope, Mapping):
+        return f"parity run '{run_id}' has malformed parity_scope metadata"
+    comp_kind = str(raw_scope.get("comparison_kind", "") or "").strip()
+    if comp_kind and comp_kind != "reference":
+        return (
+            f"parity run '{run_id}' has comparison_kind={comp_kind!r}; "
+            "only 'reference' comparisons can satisfy [confounds.reference_parity]"
+        )
+    return None
+
+
 def check_regime_compatibility(
     prod_regime: Mapping[str, Any],
     parity_regime: Mapping[str, Any] | None,
@@ -1009,6 +1027,14 @@ def validate_claim(
                     )
 
                 meta = _parse_metadata_dict(metadata_raw)
+                scope_err = _check_parity_scope_comparison_kind(meta, str(resolved_run_id))
+                if scope_err is not None:
+                    errors.append(
+                        ValidationError(
+                            f"reference_parity invalid comparison_kind for '{confound_label}': {scope_err}"
+                        )
+                    )
+                    continue
                 raw_pr = meta.get("parity_regime")
                 parity_regime: dict[str, Any] | None
                 if "parity_regime" in meta and raw_pr is not None:
@@ -2259,6 +2285,9 @@ def _attest_parity_impl(
     target_confound = unbound_confounds[0] if len(unbound_confounds) == 1 else parity_confounds[0]
 
     meta_dict = _parse_metadata_dict(metadata_json)
+    scope_err = _check_parity_scope_comparison_kind(meta_dict, str(resolved_run_id))
+    if scope_err is not None:
+        raise ValueError(scope_err)
     raw_pr = meta_dict.get("parity_regime")
     parity_regime: dict[str, Any] | None = None
     if "parity_regime" in meta_dict and raw_pr is not None:
@@ -2545,8 +2574,9 @@ def parity_confound_check(
                     ):
                         confound_info["status"] = "uncontrolled"
 
-                # #3831: Regime compatibility check
+                # #3831 & #2322: Parity scope comparison_kind + regime compatibility check
                 meta_dict = _parse_metadata_dict(metadata_json)
+                scope_err = _check_parity_scope_comparison_kind(meta_dict, str(resolved_run_id))
                 raw_pr = meta_dict.get("parity_regime")
                 parity_regime: dict[str, Any] | None = None
                 if "parity_regime" in meta_dict and raw_pr is not None:
@@ -2571,6 +2601,9 @@ def parity_confound_check(
                     mismatches = [str(exc)]
 
                 partial_notes: list[str] = []
+                if scope_err is not None:
+                    confound_info["status"] = "uncontrolled"
+                    partial_notes.append(scope_err)
                 if cov_info.get("partial_coverage"):
                     confound_info["partial_coverage"] = True
                     runs_with = cov_info.get("runs_with_regime") or []

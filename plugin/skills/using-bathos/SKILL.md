@@ -1108,16 +1108,20 @@ When grounding hypotheses, thresholds (`source = "lit:<ref>"`), or baseline comp
 
 ## Code & Port Parity Verification (`#2323`)
 
-When porting an algorithm, kernel, or baseline across languages or frameworks (e.g. PyTorch → JAX, reference repo → custom implementation), do not rely on a single ad-hoc smoke value. Structure parity verification around four explicit dimensions:
+When porting an algorithm, kernel, or baseline across languages or frameworks (e.g. PyTorch → JAX, reference repo → custom implementation), do not rely on a single ad-hoc smoke value. Structure parity verification around explicit oracle, layer, equivalence, and coverage dimensions (**a parity number is only as wide as the layer it called**):
 
-1. **Declare `comparison_kind` upfront** — State which equivalence relation the test asserts so tolerances and pass criteria are falsifiable:
+1. **Declare `parity_kind` (equivalence relation) upfront** — State which equivalence relation the test asserts so tolerances and pass criteria are falsifiable:
    - `exact_bitwise` / `exact_deterministic`: identical outputs under fixed inputs and pinned RNG/seed (e.g. `repro_floor` attestation).
    - `numeric_tolerance`: outputs agree within explicit `equivalence_bound` / `rtol` + `atol` bounds (e.g. floating-point kernel/port parity, `oracle_match` attestation).
    - `distributional` / `statistical`: stochastic methods where single draws diverge; compare pooled/multi-seed ensemble distributions and effect sizes rather than single-seed trajectories.
    - `behavioral` / `structural`: rank ordering, symmetries, or qualitative regime transitions hold when raw scales differ.
-2. **Oracle coverage** — Compare against a frozen, independent reference oracle (hashed inputs/outputs, `oracle_match` attestation via `bth attestation scaffold oracle_match`, or **bathos-literature-parity** for published methods), never against expectations derived solely from the port itself.
-3. **RNG & seed coverage** — Reconcile PRNG algorithms, draw order, seed-splitting semantics (`torch.Generator` vs `numpy.random` vs `jax.random.PRNGKey`), and dtype/broadcasting rules before asserting deterministic parity; pass `--bth-seed` (`$BTH_SEED`) explicitly when pinning seeds.
-4. **Knob & branch coverage** — Sweep every configuration knob, optional regularizer, boundary condition, and normalization mode (pairing load-bearing knobs with `[differential]` pre-flight checks) so an inert or dead-wired flag cannot pass parity under default settings.
+2. **Non-record `[parity]` sidecar scope (`#2322`)** — For script sidecars that do not bind a full parity record (`[parity].record`), declare:
+   - `comparison_kind = "reference" | "self_consistency" | "golden_pin"` (only `reference` runs may attest `[confounds.reference_parity]`; `self_consistency` and `golden_pin` are refused by `bth campaign attest-parity` and `bth claim validate`).
+   - `oracle` (required when `comparison_kind = "reference"`, e.g. `"pkg.mod:fn@commit"`).
+   - `layer_under_test = "kernel" | "module" | "model" | "pipeline" | "api" | "cli"` (never claim CLI/pipeline parity from a `kernel`/`module`/`model`-only check).
+3. **Oracle coverage** — Compare against a frozen, independent reference oracle (hashed inputs/outputs, `oracle_match` attestation via `bth attestation scaffold oracle_match`, or **bathos-literature-parity** for published methods), never against expectations derived solely from the port itself.
+4. **RNG & seed coverage** — Reconcile PRNG algorithms, draw order, seed-splitting semantics (`torch.Generator` vs `numpy.random` vs `jax.random.PRNGKey`), and dtype/broadcasting rules before asserting deterministic parity; pass `--bth-seed` (`$BTH_SEED`) explicitly when pinning seeds.
+5. **Knob & branch coverage** — Sweep every configuration knob, optional regularizer, boundary condition, and normalization mode (pairing load-bearing knobs with `[differential]` pre-flight checks) so an inert or dead-wired flag cannot pass parity under default settings.
 
 ## PyTorch / ML Device-Placement Sanity Checks (`#2177`)
 
