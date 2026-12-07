@@ -4558,6 +4558,7 @@ def run_tool(
     remote_bth: str = "",
     coverage_validation: bool = False,
     deciding_check_for: str = "",
+    inputs: list[str] | None = None,
 ) -> dict:
     """Run a script and record provenance.
 
@@ -4718,6 +4719,10 @@ def run_tool(
     advisories_token = run_advisories_var.set(advisories)
 
     # Call run_script with new parameters
+    norm_inputs = normalise_output_paths(inputs) if inputs is not None else []
+    extra_run_kwargs: dict[str, Any] = {}
+    if norm_inputs:
+        extra_run_kwargs["inputs"] = norm_inputs
     try:
         exit_code = run_script(
             argv=argv,
@@ -4738,6 +4743,7 @@ def run_tool(
             allow_unbound_outputs=allow_unbound_outputs,
             coverage_validation=coverage_validation,
             deciding_check_for=deciding_check_for or None,
+            **extra_run_kwargs,
         )
         outcome_pair = run_outcome_var.get(None)
     except RemoteOutputsUndeclaredError as exc:
@@ -4844,6 +4850,7 @@ def run_cli_tool(
     bth_remote_bth: str = "",
     coverage_validation: bool = False,
     deciding_check_for: str = "",
+    inputs: list[str] | None = None,
 ) -> dict:
     """CLI-facing wrapper over run_tool: propagates the run script's own exit
     code as the `bth run` process's exit code (matching the shipped Typer
@@ -4887,6 +4894,7 @@ def run_cli_tool(
         remote_bth=bth_remote_bth,
         coverage_validation=coverage_validation,
         deciding_check_for=deciding_check_for,
+        inputs=inputs,
     )
     print(json.dumps(result, indent=2, default=str))
     raise SystemExit(1 if result.get("error") else result.get("exit_code", 0))
@@ -6673,6 +6681,7 @@ async def mcp_run_tool(
     remote_bth: str = "",
     coverage_validation: bool = False,
     deciding_check_for: str = "",
+    inputs: list[str] | None = None,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Run a script and record provenance.
@@ -6698,6 +6707,7 @@ async def mcp_run_tool(
         remote_bth=remote_bth,
         coverage_validation=coverage_validation,
         deciding_check_for=deciding_check_for,
+        inputs=inputs,
     )
 
 

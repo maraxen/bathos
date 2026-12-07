@@ -40,6 +40,12 @@ from bathos.parity.axes import (
     compute_axes_and_clauses,
     extract_chained_base_axes,
 )
+from bathos.parity.corpus import (
+    CorpusError,
+    check_corpus_disjointness,
+    compare_per_input_statuses,
+    load_corpus_list,
+)
 from bathos.parity.declare import (
     ParityDeclareError,
     load_declaration_baseline,
@@ -92,6 +98,7 @@ from bathos.parity.ledger import (
     verify_chain,
 )
 from bathos.parity.metrics import compare_bitwise, compare_within_tolerance, get_backend_identity
+from bathos.parity.npy_stdlib import STRING_DTYPE, RawArray, StringArray
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.schema import (
     DATA_TIER_RANK,
@@ -100,6 +107,7 @@ from bathos.parity.schema import (
     STANDARD_VERSION,
     WEIGHTS_CHECKPOINT_STATUSES_GRADABLE,
     ParityValidationError,
+    ValidationIssue,
     compute_cell_id,
     evidence_run_counts_as_dirty,
     is_sha256_hex,
@@ -449,6 +457,84 @@ def _load_bundle_arrays(store: ParityStore, bundle_sha: str) -> dict[str, np.nda
         return {k: np.asarray(z[k]) for k in sorted(z.files)}
 
 
+def _is_exact_only_value(val: np.ndarray | StringArray) -> bool:
+    if isinstance(val, StringArray):
+        return True
+    return val.dtype.kind == "b" or val.dtype == np.int64 or val.dtype.kind in ("U", "S", "T")
+
+
+def _array_dtype_str(val: np.ndarray | StringArray) -> str:
+    return STRING_DTYPE if isinstance(val, StringArray) else val.dtype.str
+
+
+def _array_le_dtype(val: np.ndarray | StringArray) -> Any:
+    return STRING_DTYPE if isinstance(val, StringArray) else val.dtype.newbyteorder("<")
+
+
+def _extract_entries_from_npz(
+    raw_npz: Mapping[str, np.ndarray],
+    descriptors: Mapping[str, Mapping[str, Any]] | None,
+) -> dict[str, np.ndarray | StringArray]:
+    if descriptors is None:
+        out: dict[str, np.ndarray | StringArray] = {}
+        for k, arr in raw_npz.items():
+            if arr.dtype == np.bool_:
+                RawArray("|b1", arr.shape, arr.tobytes("C"))
+            out[k] = arr
+        return out
+    out = {}
+    for arr_name in sorted(descriptors):
+        meta = descriptors[arr_name]
+        if meta.get("dtype") == STRING_DTYPE:
+            mnames = meta["member_names"]
+            off_key = str(mnames[0])[:-4]
+            utf_key = str(mnames[1])[:-4]
+            off_arr = raw_npz[off_key]
+            utf_arr = raw_npz[utf_key]
+            out[arr_name] = StringArray.from_parts(
+                RawArray("<i8", off_arr.shape, off_arr.tobytes("C")),
+                RawArray("|u1", utf_arr.shape, utf_arr.tobytes("C")),
+                shape=meta["shape"],
+            )
+        else:
+            mkey = str(meta["member_name"])[:-4]
+            arr = raw_npz[mkey]
+            if arr.dtype == np.bool_:
+                RawArray("|b1", arr.shape, arr.tobytes("C"))
+            out[arr_name] = arr
+    return out
+
+
+def _load_bundle_entries(
+    store: ParityStore,
+    bundle_sha: str,
+    descriptors: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, np.ndarray | StringArray]:
+    raw_npz = _load_bundle_arrays(store, bundle_sha)
+    return _extract_entries_from_npz(raw_npz, descriptors)
+
+
+def _reject_non_float_for_kind(
+    declared_kind: str,
+    use_id: str,
+    arrays_map: Mapping[str, np.ndarray | StringArray],
+) -> None:
+    if declared_kind in ("bitwise", "behavioural"):
+        return
+    for arr_name, val in sorted(arrays_map.items()):
+        if _is_exact_only_value(val):
+            raise ParityValidationError(
+                [
+                    ValidationIssue(
+                        f"use[{use_id}]",
+                        "G10_NON_FLOAT_KIND",
+                        f"string/bool/int64 array {arr_name!r} ({_array_dtype_str(val)}) is forbidden under "
+                        f"parity_kind={declared_kind!r}; only bitwise or behavioural apply (§3.4)",
+                    )
+                ]
+            )
+
+
 def _finite_or_none(val: float | None) -> float | None:
     if val is None or not math.isfinite(val):
         return None
@@ -595,6 +681,351 @@ def _resolve_basis_evidence_dump_sha(
     return False, None
 
 
+def _resolve_decision_fn(spec: str) -> Callable[[Any], Any] | None:
+    if not isinstance(spec, str) or ":" not in spec:
+        return None
+    mod_name, _, attr_name = spec.partition(":")
+    if not mod_name.strip() or not attr_name.strip():
+        return None
+    import importlib
+
+    try:
+        mod = importlib.import_module(mod_name.strip())
+        fn: Any = mod
+        for part in attr_name.strip().split("."):
+            fn = getattr(fn, part)
+        return fn if callable(fn) else None
+    except Exception:
+        return None
+
+
+def _evaluate_per_input_manifest(
+    *,
+    manifest: Mapping[str, Any],
+    declaration: Mapping[str, Any],
+    plan_cell: Mapping[str, Any],
+    declared_kind: str,
+    ref_kind: str,
+    ref_entry: Mapping[str, Any],
+    store: ParityStore,
+    sealed_dump_cache: dict[str, dict[str, np.ndarray]],
+    rid: str,
+    m_sha: Any,
+    input_key: tuple[tuple[str, ...], tuple[str, ...]],
+    inp: Mapping[str, Any],
+    ref_source: str | None,
+    manifest_ev_level: str,
+) -> dict[str, Any]:
+    use_id = str(plan_cell["use_id"])
+    use_obj = next((u for u in declaration.get("use", []) if u.get("id") == use_id), {})
+    csha = str(plan_cell.get("corpus_sha256", "")).strip()
+    try:
+        corpus_list = load_corpus_list(store, csha)
+    except CorpusError:
+        return {
+            "run_id": rid,
+            "manifest_sha256": m_sha,
+            "verdict": "inconclusive",
+            "flags": ["input_mismatch"],
+            "achieved_kinds": [],
+            "max_abs_diff": None,
+            "max_rel_diff": None,
+            "saw_nonfinite_abs": True,
+            "saw_nonfinite_rel": True,
+            "per_array_metrics": {},
+            "tolerance_ref": plan_cell.get("tolerance_id"),
+            "n": 0,
+            "nondegeneracy": {"status": "not_checked_ring0"},
+            "input_key": input_key,
+            "input_sha256": inp,
+            "reference_source": ref_source,
+            "evidence_level": manifest_ev_level,
+        }
+
+    ours_npz: dict[str, np.ndarray] = {}
+    ref_npz: dict[str, np.ndarray] = {}
+    load_flag: str | None = None
+    if manifest.get("ours_bundle_sha256"):
+        try:
+            ours_npz = _load_bundle_arrays(store, str(manifest["ours_bundle_sha256"]))
+        except (FileNotFoundError, ValueError, KeyError, zipfile.BadZipFile, EOFError, OSError):
+            load_flag = "digest_mismatch"
+    if load_flag is None and manifest.get("reference_bundle_sha256"):
+        try:
+            ref_npz = _load_bundle_arrays(store, str(manifest["reference_bundle_sha256"]))
+        except (FileNotFoundError, ValueError, KeyError, zipfile.BadZipFile, EOFError, OSError):
+            load_flag = "digest_mismatch"
+
+    if load_flag is not None:
+        return {
+            "run_id": rid,
+            "manifest_sha256": m_sha,
+            "verdict": "fail",
+            "flags": [load_flag],
+            "achieved_kinds": [],
+            "max_abs_diff": None,
+            "max_rel_diff": None,
+            "saw_nonfinite_abs": True,
+            "saw_nonfinite_rel": True,
+            "per_array_metrics": {},
+            "tolerance_ref": plan_cell.get("tolerance_id"),
+            "n": 0,
+            "nondegeneracy": {"status": "not_checked_ring0"},
+            "input_key": input_key,
+            "input_sha256": inp,
+            "reference_source": ref_source,
+            "evidence_level": manifest_ev_level,
+        }
+
+    per_input_map: Mapping[str, Any] = manifest.get("per_input", {})
+    decision_fn = (
+        _resolve_decision_fn(str(use_obj.get("decision_function", "")))
+        if declared_kind == "behavioural"
+        else None
+    )
+
+    per_input_results: dict[str, dict[str, Any]] = {}
+    n_agree = 0
+    n_fail = 0
+    n_missing = 0
+    n_crashed = 0
+    n_both_rejected = 0
+    all_bitwise = True
+    all_within_tol = True
+    saw_degenerate = False
+    saw_missing_tol = False
+    saw_fixture_mismatch = False
+    saw_pending_behav = False
+    worst_abs: float | None = None
+    worst_rel: float | None = None
+    saw_nonfinite_abs = False
+    saw_nonfinite_rel = False
+    total_elems = 0
+    degenerate_reasons: list[str] = []
+
+    for inp_sha in corpus_list:
+        entry = per_input_map.get(inp_sha)
+        if not isinstance(entry, Mapping):
+            n_missing += 1
+            n_fail += 1
+            all_bitwise = False
+            all_within_tol = False
+            per_input_results[inp_sha] = {"agreed": False, "status": "missing"}
+            continue
+        ours_side = entry["ours"]
+        ref_side = entry.get("reference")
+        ours_st = str(ours_side["status"])
+        ref_st = str(ref_side["status"]) if isinstance(ref_side, Mapping) else "accepted"
+        status_ok, status_reason = compare_per_input_statuses(ours_st, ref_st)
+        if not status_ok:
+            n_fail += 1
+            if status_reason == "crashed":
+                n_crashed += 1
+            all_bitwise = False
+            all_within_tol = False
+            per_input_results[inp_sha] = {"agreed": False, "status": status_reason}
+            continue
+        if status_reason == "both_rejected":
+            n_agree += 1
+            n_both_rejected += 1
+            per_input_results[inp_sha] = {"agreed": True, "status": "both_rejected"}
+            continue
+
+        # both_accepted
+        try:
+            ours_entries = _extract_entries_from_npz(ours_npz, ours_side.get("arrays"))
+            if isinstance(ref_side, Mapping):
+                ref_entries = _extract_entries_from_npz(ref_npz, ref_side.get("arrays"))
+            elif ref_kind == "sealed_dump":
+                dump_sha = str(ref_entry.get("identity", {}).get("dump_sha256", "")).strip().lower()
+                if dump_sha not in sealed_dump_cache:
+                    sealed_dump_cache[dump_sha] = load_sealed_dump_arrays(store, dump_sha)
+                ref_entries = dict(sealed_dump_cache[dump_sha])
+            else:
+                ref_entries = {}
+        except (ValueError, KeyError):
+            saw_fixture_mismatch = True
+            n_fail += 1
+            all_bitwise = False
+            all_within_tol = False
+            per_input_results[inp_sha] = {"agreed": False, "status": "digest_mismatch"}
+            continue
+
+        if set(ours_entries.keys()) != set(ref_entries.keys()):
+            saw_fixture_mismatch = True
+            n_fail += 1
+            all_bitwise = False
+            all_within_tol = False
+            per_input_results[inp_sha] = {"agreed": False, "status": "fixture_mismatch"}
+            continue
+
+        _reject_non_float_for_kind(declared_kind, use_id, ours_entries)
+        _reject_non_float_for_kind(declared_kind, use_id, ref_entries)
+
+        if declared_kind == "behavioural":
+            if decision_fn is None:
+                saw_pending_behav = True
+                per_input_results[inp_sha] = {"agreed": None, "status": "pending_wp05c"}
+            else:
+                arg_o = (
+                    next(iter(ours_entries.values()))
+                    if len(ours_entries) == 1
+                    else ours_entries
+                )
+                arg_r = (
+                    next(iter(ref_entries.values()))
+                    if len(ref_entries) == 1
+                    else ref_entries
+                )
+                dec_o = decision_fn(arg_o)
+                dec_r = decision_fn(arg_r)
+                ok = bool(dec_o == dec_r)
+                if ok:
+                    n_agree += 1
+                else:
+                    n_fail += 1
+                per_input_results[inp_sha] = {
+                    "agreed": ok,
+                    "status": "agree" if ok else "disagree",
+                }
+            continue
+
+        inp_bw_ok = True
+        inp_tol_ok = True
+        inp_deg = False
+        for arr_name in sorted(ours_entries):
+            ours_a = ours_entries[arr_name]
+            ref_a = ref_entries[arr_name]
+            bw = compare_bitwise(ours_a, ref_a)
+            if not bw.equal:
+                inp_bw_ok = False
+                all_bitwise = False
+            if bw.degenerate or ours_a.size == 0 or ref_a.size == 0:
+                inp_deg = True
+                saw_degenerate = True
+                reason_txt = f"{inp_sha[:8]}/{arr_name}: {bw.reason or 'degenerate 0-element array'}"
+                if reason_txt not in degenerate_reasons:
+                    degenerate_reasons.append(reason_txt)
+            total_elems += int(ours_a.size)
+            if _is_exact_only_value(ours_a) or _is_exact_only_value(ref_a):
+                inp_tol_ok = False
+                all_within_tol = False
+                continue
+            tol = _select_tolerance(declaration, plan_cell, _array_dtype_str(ref_a))
+            if tol is not None:
+                ew = compare_within_tolerance(
+                    ours_a,
+                    ref_a,
+                    atol=float(tol["atol"]),
+                    rtol=float(tol["rtol"]),
+                )
+                if not ew.within_tolerance:
+                    inp_tol_ok = False
+                    all_within_tol = False
+                if ew.degenerate:
+                    inp_deg = True
+                    saw_degenerate = True
+                fin_abs = _finite_or_none(ew.max_abs_diff)
+                fin_rel = _finite_or_none(ew.max_rel_diff)
+                if fin_abs is None:
+                    saw_nonfinite_abs = True
+                elif not saw_nonfinite_abs:
+                    worst_abs = fin_abs if worst_abs is None else max(worst_abs, fin_abs)
+                if fin_rel is None:
+                    saw_nonfinite_rel = True
+                elif not saw_nonfinite_rel:
+                    worst_rel = fin_rel if worst_rel is None else max(worst_rel, fin_rel)
+            elif declared_kind == "within_tolerance":
+                saw_missing_tol = True
+                inp_tol_ok = False
+                all_within_tol = False
+            else:
+                inp_tol_ok = inp_bw_ok
+
+        inp_ok = (not inp_deg) and (inp_bw_ok if declared_kind == "bitwise" else inp_tol_ok)
+        if inp_ok:
+            n_agree += 1
+            per_input_results[inp_sha] = {"agreed": True, "status": "agree"}
+        else:
+            n_fail += 1
+            per_input_results[inp_sha] = {"agreed": False, "status": "disagree"}
+
+    input_counts = {
+        "total": len(corpus_list),
+        "agreeing": n_agree,
+        "failing": n_fail,
+        "missing": n_missing,
+        "crashed": n_crashed,
+        "both_rejected": n_both_rejected,
+    }
+    min_n = int(use_obj.get("min_n", 1))
+    achieved: list[str] = []
+    if declared_kind == "behavioural":
+        if saw_pending_behav or float(use_obj.get("threshold", 1.0)) < 1.0:
+            verdict = "inconclusive"
+            flags = ["kind_grader_not_active_ring0"]
+        elif len(corpus_list) < min_n:
+            verdict = "inconclusive"
+            flags = ["statistic_undefined"]
+        elif n_agree == len(corpus_list):
+            verdict = "pass"
+            flags = []
+            achieved = ["behavioural"]
+        else:
+            verdict = "fail"
+            flags = ["kind_shortfall"]
+    else:
+        if not saw_degenerate and n_agree == len(corpus_list) and n_missing == 0 and n_crashed == 0:
+            if all_bitwise:
+                achieved.append("bitwise")
+            if all_within_tol and not saw_missing_tol:
+                achieved.append("within_tolerance")
+        if len(corpus_list) < min_n:
+            verdict = "inconclusive"
+            flags = ["statistic_undefined"]
+        elif saw_fixture_mismatch:
+            verdict = "fail"
+            flags = ["fixture_mismatch"]
+        elif saw_degenerate:
+            verdict = "inconclusive"
+            flags = ["degenerate_capture"]
+        elif saw_missing_tol:
+            verdict = "fail"
+            flags = ["basis_insufficient"]
+        elif declared_kind in achieved:
+            verdict = "pass"
+            flags = []
+        else:
+            verdict = "fail"
+            flags = ["kind_shortfall"]
+
+    return {
+        "run_id": rid,
+        "manifest_sha256": m_sha,
+        "verdict": verdict,
+        "flags": flags,
+        "achieved_kinds": achieved,
+        "max_abs_diff": None if saw_nonfinite_abs else worst_abs,
+        "max_rel_diff": None if saw_nonfinite_rel else worst_rel,
+        "saw_nonfinite_abs": saw_nonfinite_abs,
+        "saw_nonfinite_rel": saw_nonfinite_rel,
+        "per_array_metrics": {},
+        "tolerance_ref": plan_cell.get("tolerance_id"),
+        "n": total_elems,
+        "nondegeneracy": (
+            {"status": "degenerate", "reasons": degenerate_reasons}
+            if degenerate_reasons
+            else {"status": "not_checked_ring0"}
+        ),
+        "input_key": input_key,
+        "input_sha256": inp,
+        "reference_source": ref_source,
+        "evidence_level": manifest_ev_level,
+        "per_input_results": per_input_results,
+        "input_counts": input_counts,
+    }
+
+
 def _evaluate_single_manifest(
     *,
     manifest: Mapping[str, Any],
@@ -632,7 +1063,12 @@ def _evaluate_single_manifest(
     # Owner ruling (2026-11-30): evidence without compared-call records is refused, first and by name.
     if "compared_calls" not in manifest:
         raise CellEvidenceError(f"{PREDATES_COMPARED_CALLS} (manifest {m_sha})")
-    ingest_errors = validate_cell_evidence(manifest, store=store)
+    corpus_sha = (
+        str(plan_cell["corpus_sha256"]).strip()
+        if plan_cell.get("pooling_rule") == "per_input" and plan_cell.get("corpus_sha256")
+        else None
+    )
+    ingest_errors = validate_cell_evidence(manifest, store=store, corpus_sha256=corpus_sha)
     if ingest_errors:
         # Compared-call problems go to the spec's verdict and reason (G25 row, §3.11.1); any other
         # ingest error keeps the existing `fail` with `digest_mismatch`.
@@ -664,13 +1100,33 @@ def _evaluate_single_manifest(
             "evidence_level": manifest_ev_level,
         }
 
-    ours_arrays: dict[str, np.ndarray] = {}
-    ref_arrays: dict[str, np.ndarray] = {}
+    if manifest.get("per_input") is not None:
+        return _evaluate_per_input_manifest(
+            manifest=manifest,
+            declaration=declaration,
+            plan_cell=plan_cell,
+            declared_kind=declared_kind,
+            ref_kind=ref_kind,
+            ref_entry=ref_entry,
+            store=store,
+            sealed_dump_cache=sealed_dump_cache,
+            rid=rid,
+            m_sha=m_sha,
+            input_key=input_key,
+            inp=inp,
+            ref_source=ref_source,
+            manifest_ev_level=manifest_ev_level,
+        )
+
+    ours_arrays: dict[str, np.ndarray | StringArray] = {}
+    ref_arrays: dict[str, np.ndarray | StringArray] = {}
     missing_ours: list[str] = []
     load_flag: str | None = None
 
     try:
-        ours_arrays = _load_bundle_arrays(store, str(manifest["ours_bundle_sha256"]))
+        ours_arrays = _load_bundle_entries(
+            store, str(manifest["ours_bundle_sha256"]), manifest.get("ours_arrays")
+        )
     except (FileNotFoundError, ValueError, KeyError, zipfile.BadZipFile, EOFError, OSError):
         load_flag = "digest_mismatch"
 
@@ -734,7 +1190,9 @@ def _evaluate_single_manifest(
                         missing_ours = []
         elif manifest.get("reference_bundle_sha256"):
             try:
-                ref_arrays = _load_bundle_arrays(store, str(manifest["reference_bundle_sha256"]))
+                ref_arrays = _load_bundle_entries(
+                    store, str(manifest["reference_bundle_sha256"]), manifest.get("reference_arrays")
+                )
             except (FileNotFoundError, ValueError, KeyError, zipfile.BadZipFile, EOFError, OSError):
                 load_flag = "digest_mismatch"
             else:
@@ -783,6 +1241,10 @@ def _evaluate_single_manifest(
             "evidence_level": manifest_ev_level,
         }
 
+    use_id = str(plan_cell["use_id"])
+    _reject_non_float_for_kind(declared_kind, use_id, ours_arrays)
+    _reject_non_float_for_kind(declared_kind, use_id, ref_arrays)
+
     if declared_kind not in ("bitwise", "within_tolerance"):
         return {
             "run_id": rid,
@@ -806,6 +1268,7 @@ def _evaluate_single_manifest(
 
     all_bitwise = True
     all_within_tol = True
+    saw_exact_only = False
     missing_tolerance = False
     floor_confounded = False
     saw_degenerate = False
@@ -830,8 +1293,18 @@ def _evaluate_single_manifest(
             if reason_txt not in degenerate_reasons:
                 degenerate_reasons.append(reason_txt)
 
-        tol = _select_tolerance(declaration, plan_cell, ref_a.dtype.str)
-        if tol is not None:
+        tol = _select_tolerance(declaration, plan_cell, _array_dtype_str(ref_a))
+        exact_only = _is_exact_only_value(ours_a) or _is_exact_only_value(ref_a)
+        if exact_only:
+            saw_exact_only = True
+            all_within_tol = False
+            total_elems += int(ours_a.size)
+            per_array_metrics[arr_name] = {
+                "bitwise_equal": bw.equal,
+                "dtype_mismatch": _array_le_dtype(ours_a) != _array_le_dtype(ref_a),
+                "degenerate": bw.degenerate,
+            }
+        elif tol is not None:
             tol_used = str(tol["id"])
             if tol.get("basis") == "decomposition_floor":
                 cites_dump, floor_dump_sha = _resolve_basis_evidence_dump_sha(
@@ -916,7 +1389,7 @@ def _evaluate_single_manifest(
             total_elems += int(ours_a.size)
             per_array_metrics[arr_name] = {
                 "bitwise_equal": bw.equal,
-                "dtype_mismatch": ours_a.dtype.newbyteorder("<") != ref_a.dtype.newbyteorder("<"),
+                "dtype_mismatch": _array_le_dtype(ours_a) != _array_le_dtype(ref_a),
                 "degenerate": bw.degenerate,
                 "tolerance_missing": True,
             }
@@ -925,7 +1398,7 @@ def _evaluate_single_manifest(
             total_elems += int(ours_a.size)
             per_array_metrics[arr_name] = {
                 "bitwise_equal": bw.equal,
-                "dtype_mismatch": ours_a.dtype.newbyteorder("<") != ref_a.dtype.newbyteorder("<"),
+                "dtype_mismatch": _array_le_dtype(ours_a) != _array_le_dtype(ref_a),
                 "degenerate": bw.degenerate,
             }
 
@@ -933,7 +1406,11 @@ def _evaluate_single_manifest(
     if not saw_degenerate:
         if all_bitwise:
             achieved.append("bitwise")
-        if not floor_confounded and (all_bitwise or (all_within_tol and not missing_tolerance)):
+        if (
+            not saw_exact_only
+            and not floor_confounded
+            and (all_bitwise or (all_within_tol and not missing_tolerance))
+        ):
             achieved.append("within_tolerance")
 
     if floor_confounded:
@@ -1325,6 +1802,10 @@ def _evaluate_cell(
         }
         base_row["verdict"] = verdict
         base_row["flags"] = flags
+        if "input_counts" in latest_eval:
+            base_row["input_counts"] = latest_eval["input_counts"]
+        if "per_input_results" in latest_eval:
+            base_row["per_input_results"] = latest_eval["per_input_results"]
 
     # G06 and G07 (§3.11.2, §6.4): our code key, environment, runtime and git state of the runs that
     # survived G03/G05. Confirmatory records only. Only a pass becomes inconclusive; any other verdict
@@ -1630,6 +2111,39 @@ def _build_result_payload(
             )
         )
     evaluated_cells.sort(key=lambda c: str(c["cell_id"]))
+
+    # WP59 (§3.4): re-check pairwise disjointness across corpus cells of each use;
+    # any overlapping cell becomes inconclusive ('input_mismatch').
+    corpora_by_use: dict[str, list[tuple[str, list[str]]]] = {}
+    corpus_error_cells: set[str] = set()
+    for plan_cell in declaration.get("cell_plan", []):
+        if plan_cell.get("pooling_rule") != "per_input":
+            continue
+        cid = compute_cell_id(
+            str(plan_cell["component_id"]),
+            str(plan_cell["use_id"]),
+            plan_cell["knob_setting"],
+            plan_cell["axis_value"],
+            str(plan_cell["data_tier"]),
+            str(plan_cell["pairing"]),
+        )
+        csha = str(plan_cell.get("corpus_sha256", "")).strip()
+        try:
+            digests = load_corpus_list(store, csha)
+        except CorpusError:
+            corpus_error_cells.add(cid)
+            continue
+        corpora_by_use.setdefault(str(plan_cell["use_id"]), []).append((cid, digests))
+    overlapping_cells = set(corpus_error_cells)
+    for _use_id, cid_a, cid_b, _shared in check_corpus_disjointness(corpora_by_use):
+        overlapping_cells.add(cid_a)
+        overlapping_cells.add(cid_b)
+    if overlapping_cells:
+        for cell_row in evaluated_cells:
+            if str(cell_row["cell_id"]) in overlapping_cells:
+                cell_row["verdict"] = "inconclusive"
+                if "input_mismatch" not in cell_row["flags"]:
+                    cell_row["flags"].append("input_mismatch")
 
     all_superseded_runs = sorted(
         {str(rid) for c in evaluated_cells for rid in c.get("superseded_run_ids", [])}

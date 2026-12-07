@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from bathos.parity.corpus import CorpusError, check_corpus_disjointness, load_corpus_list
 from bathos.parity.ledger import (
     append_declaration_once,
     pair_identity_key,
@@ -27,6 +28,7 @@ from bathos.parity.ledger import (
 from bathos.parity.schema import (
     ParityValidationError,
     ValidationIssue,
+    compute_cell_id,
     parse_base_record_ref,
     validate_declaration,
 )
@@ -189,6 +191,45 @@ def _check_chained_record_cycles(
                     continue
 
 
+def _check_corpus_lists(data: dict[str, Any], store: ParityStore) -> None:
+    """Verify corpus_sha256 presence, canonicality, and pairwise disjointness within each use (§3.4)."""
+    cell_plan = data.get("cell_plan", [])
+    if not isinstance(cell_plan, list):
+        return
+    corpora_by_use: dict[str, list[tuple[str, list[str]]]] = {}
+    for idx, cell in enumerate(cell_plan):
+        if not isinstance(cell, dict) or cell.get("pooling_rule") != "per_input":
+            continue
+        csha = str(cell.get("corpus_sha256", "")).strip()
+        try:
+            digests = load_corpus_list(store, csha)
+        except CorpusError as exc:
+            raise ParityValidationError(
+                [ValidationIssue(f"cell_plan[{idx}].corpus_sha256", "G01_CORPUS_INVALID", str(exc))]
+            ) from exc
+        cid = compute_cell_id(
+            str(cell["component_id"]),
+            str(cell["use_id"]),
+            cell["knob_setting"],
+            cell["axis_value"],
+            str(cell["data_tier"]),
+            str(cell["pairing"]),
+        )
+        corpora_by_use.setdefault(str(cell["use_id"]), []).append((cid, digests))
+    overlaps = check_corpus_disjointness(corpora_by_use)
+    if overlaps:
+        use_id, cid_a, cid_b, shared = overlaps[0]
+        raise ParityValidationError(
+            [
+                ValidationIssue(
+                    "cell_plan",
+                    "G01_CORPUS_OVERLAP",
+                    f"corpus cells {cid_a} and {cid_b} in use {use_id!r} share input(s): {shared[:3]}",
+                )
+            ]
+        )
+
+
 def declare_parity_record(
     decl_path: Path | str,
     *,
@@ -208,6 +249,7 @@ def declare_parity_record(
 
     store, _res = require_parity_store(explicit=parity_store, start_dir=resolve_start_dir(path))
     _check_chained_record_cycles(record_id, data, store)
+    _check_corpus_lists(data, store)
     decl_sha = store.put_bytes(raw_bytes)
     blob_path = store.blob_path(decl_sha)
 
