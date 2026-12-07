@@ -11542,6 +11542,53 @@ async def mcp_judgement_record_tool(
     return record_judgement(judgement, transcript_path=transcript_path, parity_store=parity_store)
 
 
+@cisternal.tool(registry="bathos", name="registry_show")
+@traced_tool
+async def mcp_registry_show_tool(
+    registry_id: str,
+    parity_store: str = "",
+) -> dict:
+    """Inspect a stored knob/axis registry snapshot and its drift records (spec §4)."""
+    from bathos.registry.mcp import registry_show_envelope
+
+    return registry_show_envelope(registry_id, parity_store=parity_store)
+
+
+@cisternal.tool(registry="bathos", name="registry_drift")
+@traced_tool
+@require_write_token
+async def mcp_registry_drift_tool(
+    registry_id: str,
+    checkout: str = "",
+    checkout_env: str = "",
+    upstream_checkout: str = "",
+    check_upstream_head: bool = False,
+    config_path: str = "",
+    surface_path: str = "",
+    extractor: str = "python_ast",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    project_slug: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Verify knob registry drift against a pinned checkout and record a tracked drift run (spec §4.4)."""
+    from bathos.registry.mcp import registry_drift_envelope
+
+    return registry_drift_envelope(
+        registry_id,
+        checkout=checkout,
+        checkout_env=checkout_env,
+        upstream_checkout=upstream_checkout,
+        check_upstream_head=check_upstream_head,
+        config_path=config_path,
+        surface_path=surface_path,
+        extractor=extractor,
+        parity_store=parity_store,
+        catalog_dir=catalog_dir,
+        project_slug=project_slug,
+    )
+
+
 # ── Structured Verdicts, Addenda & Doc Inspection (#3352, #3354) ──────────────
 
 
@@ -12243,6 +12290,8 @@ _WIRED = wire(
     expected=[
         "list_runs",
         "judgement_record",
+        "registry_show",
+        "registry_drift",
         "find_runs",
         "get_run",
         "run_premises",

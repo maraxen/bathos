@@ -28,6 +28,7 @@ from cisternal.registration.wired import wire
 from bathos.cli_render import cyclopts_result_action
 from bathos.mcp_auth import get_or_create_token
 from bathos.parity.judgement_cli import judgement_app
+from bathos.registry.cli import registry_app
 from bathos.telemetry import init_telemetry
 
 if TYPE_CHECKING:
@@ -3250,6 +3251,7 @@ def bearings_shadow_check_cmd(
 
 
 app.command(judgement_app)
+app.command(registry_app)
 
 
 def _emit_parity_cli_error(exc: Exception, *, json_out: bool) -> None:
