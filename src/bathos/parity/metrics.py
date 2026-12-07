@@ -13,6 +13,8 @@ from typing import Any
 
 import numpy as np
 
+from bathos.parity.npy_stdlib import STRING_DTYPE, StringArray
+
 
 @dataclass(frozen=True)
 class BitwiseComparisonResult:
@@ -91,14 +93,105 @@ def _le_c_contiguous(arr: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(arr)
 
 
-def compare_bitwise(ours: np.ndarray, ref: np.ndarray) -> BitwiseComparisonResult:
+def _validate_bool_bytes(arr: np.ndarray, side: str) -> None:
+    if arr.dtype.kind == "b":
+        raw = np.frombuffer(arr.tobytes("C"), dtype=np.uint8)
+        if raw.size and int(np.max(raw)) > 1:
+            raise ValueError(f"bool (|b1) array on {side} contains byte values outside {{0, 1}}")
+
+
+def compare_bitwise_strings(ours: StringArray, ref: StringArray) -> BitwiseComparisonResult:
+    """Compare two :class:`StringArray` instances byte-for-byte without NumPy ``<U``.
+
+    An array containing ``""`` (e.g. ``StringArray.from_sequence([""])``) has 1 element and
+    is valid (``degenerate=False``); only 0-element arrays are degenerate.
+    """
+    if not isinstance(ours, StringArray) or not isinstance(ref, StringArray):
+        raise TypeError(
+            "compare_bitwise_strings requires StringArray (str.utf8) instances; NumPy <U is forbidden"
+        )
+    if ours.shape != ref.shape:
+        p_a = ours.payload_bytes()
+        p_b = ref.payload_bytes()
+        return BitwiseComparisonResult(
+            equal=False,
+            dtype_ours=STRING_DTYPE,
+            dtype_ref=STRING_DTYPE,
+            shape_ours=ours.shape,
+            shape_ref=ref.shape,
+            n_differing_bytes=0,
+            n_bytes=max(len(p_a), len(p_b)),
+            reason=f"shape mismatch: ours={ours.shape} vs ref={ref.shape}",
+        )
+    p_a = ours.payload_bytes()
+    p_b = ref.payload_bytes()
+    if ours.size == 0:
+        return BitwiseComparisonResult(
+            equal=False,
+            dtype_ours=STRING_DTYPE,
+            dtype_ref=STRING_DTYPE,
+            shape_ours=ours.shape,
+            shape_ref=ref.shape,
+            n_differing_bytes=0,
+            n_bytes=len(p_b),
+            degenerate=True,
+            reason="degenerate empty array (0 elements)",
+        )
+    min_len = min(len(p_a), len(p_b))
+    n_diff = sum(1 for x, y in zip(p_a[:min_len], p_b[:min_len], strict=True) if x != y) + abs(
+        len(p_a) - len(p_b)
+    )
+    return BitwiseComparisonResult(
+        equal=(p_a == p_b),
+        dtype_ours=STRING_DTYPE,
+        dtype_ref=STRING_DTYPE,
+        shape_ours=ours.shape,
+        shape_ref=ref.shape,
+        n_differing_bytes=n_diff,
+        n_bytes=max(len(p_a), len(p_b)),
+        degenerate=False,
+        reason="" if p_a == p_b else f"{n_diff} byte(s) differ in str.utf8 payload",
+    )
+
+
+def compare_bitwise(
+    ours: Any,
+    ref: Any,
+    *,
+    allow_all_nonfinite_matching_masks: bool = False,
+) -> BitwiseComparisonResult:
     """Compare raw little-endian C-order bytes of ``ours`` and ``ref``.
 
     Requires identical dtype and shape; ``+0.0`` and ``-0.0`` are unequal,
     and differing NaN bit payloads are unequal (§3.4).
+
+    When ``allow_all_nonfinite_matching_masks=True`` (used for ``bug_compatible``
+    reference defects, §3.14.3), all-nonfinite arrays do not short-circuit to
+    ``degenerate=True`` and are compared byte-for-byte normally.
     """
+    if isinstance(ours, StringArray) and isinstance(ref, StringArray):
+        return compare_bitwise_strings(ours, ref)
+    if isinstance(ours, StringArray) or isinstance(ref, StringArray):
+        dt_o = STRING_DTYPE if isinstance(ours, StringArray) else np.asarray(ours).dtype.str
+        dt_r = STRING_DTYPE if isinstance(ref, StringArray) else np.asarray(ref).dtype.str
+        sh_o = ours.shape if isinstance(ours, StringArray) else np.asarray(ours).shape
+        sh_r = ref.shape if isinstance(ref, StringArray) else np.asarray(ref).shape
+        return BitwiseComparisonResult(
+            equal=False,
+            dtype_ours=dt_o,
+            dtype_ref=dt_r,
+            shape_ours=sh_o,
+            shape_ref=sh_r,
+            n_differing_bytes=0,
+            n_bytes=0,
+            reason=f"dtype mismatch: ours={dt_o} vs ref={dt_r}",
+        )
     a = _le_c_contiguous(ours)
     b = _le_c_contiguous(ref)
+    if a.dtype.kind in ("U", "S") or b.dtype.kind in ("U", "S"):
+        raise ValueError("NumPy string arrays (<U/|S) are forbidden; use StringArray (str.utf8)")
+    _validate_bool_bytes(a, "ours")
+    _validate_bool_bytes(b, "ref")
     if a.dtype != b.dtype:
         return BitwiseComparisonResult(
             equal=False,
@@ -138,8 +231,10 @@ def compare_bitwise(ours: np.ndarray, ref: np.ndarray) -> BitwiseComparisonResul
             reason="degenerate empty array (0 elements)",
         )
     if (
-        np.issubdtype(b.dtype, np.floating) or np.issubdtype(b.dtype, np.complexfloating)
-    ) and not np.any(np.isfinite(b)):
+        not allow_all_nonfinite_matching_masks
+        and (np.issubdtype(b.dtype, np.floating) or np.issubdtype(b.dtype, np.complexfloating))
+        and not np.any(np.isfinite(b))
+    ):
         return BitwiseComparisonResult(
             equal=False,
             dtype_ours=a.dtype.str,
@@ -216,22 +311,53 @@ def _exact_int_abs_diff(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, bool]
     return np.array(flat_diffs, dtype=object).reshape(a.shape), False
 
 
+def _reject_exact_only_dtype(arr: np.ndarray | StringArray, side: str) -> None:
+    if isinstance(arr, StringArray):
+        raise ValueError(
+            f"G10: within_tolerance is forbidden for str.utf8 ({side}); only bitwise or behavioural apply"
+        )
+    if arr.dtype.kind == "b":
+        raise ValueError(
+            f"G10: within_tolerance is forbidden for bool (|b1) ({side}); only bitwise or behavioural apply"
+        )
+    if arr.dtype == np.int64:
+        raise ValueError(
+            f"G10: within_tolerance is forbidden for int64 (<i8) ({side}); only bitwise or behavioural apply"
+        )
+    if arr.dtype.kind in ("U", "S", "T"):
+        raise ValueError(
+            f"G10: within_tolerance is forbidden for string dtype {arr.dtype.str!r} ({side})"
+        )
+
+
 def compare_within_tolerance(
-    ours: np.ndarray,
-    ref: np.ndarray,
+    ours: np.ndarray | StringArray,
+    ref: np.ndarray | StringArray,
     *,
     atol: float,
     rtol: float,
+    allow_all_nonfinite_matching_masks: bool = False,
 ) -> ElementwiseComparisonResult:
-    """Compare ``abs(a - b) <= atol + rtol * abs(b)`` with ``b`` the reference side (§3.4)."""
+    """Compare ``abs(a - b) <= atol + rtol * abs(b)`` with ``b`` the reference side (§3.4).
+
+    When ``allow_all_nonfinite_matching_masks=True`` (used for ``bug_compatible``
+    reference defects, §3.14.3), matching non-finite masks (including all-NaN) pass
+    without short-circuiting to ``degenerate=True``, while mismatched masks still fail.
+    """
     if isinstance(atol, bool) or isinstance(rtol, bool):
         raise ValueError(f"atol and rtol must be finite non-negative floats (got atol={atol}, rtol={rtol})")
     atol_f = float(atol)
     rtol_f = float(rtol)
     if not (math.isfinite(atol_f) and math.isfinite(rtol_f)) or atol_f < 0 or rtol_f < 0:
         raise ValueError(f"atol and rtol must be finite and non-negative (got atol={atol}, rtol={rtol})")
+    if isinstance(ours, StringArray):
+        _reject_exact_only_dtype(ours, "ours")
+    if isinstance(ref, StringArray):
+        _reject_exact_only_dtype(ref, "ref")
     a = np.asarray(ours)
     b = np.asarray(ref)
+    _reject_exact_only_dtype(a, "ours")
+    _reject_exact_only_dtype(b, "ref")
     if a.shape != b.shape:
         return ElementwiseComparisonResult(
             within_tolerance=False,
@@ -392,6 +518,24 @@ def compare_within_tolerance(
         )
 
     if not np.any(fin_b):
+        if allow_all_nonfinite_matching_masks:
+            return ElementwiseComparisonResult(
+                within_tolerance=True,
+                max_abs_diff=None,
+                max_rel_diff=None,
+                mean_abs_diff=None,
+                n_exceeding=0,
+                n_elements=int(b_cmp.size),
+                atol=atol_f,
+                rtol=rtol_f,
+                dtype_ours=a.dtype.str,
+                dtype_ref=b.dtype.str,
+                shape_ours=a.shape,
+                shape_ref=b.shape,
+                nonfinite_mismatch=False,
+                degenerate=False,
+                reason="",
+            )
         return ElementwiseComparisonResult(
             within_tolerance=False,
             max_abs_diff=None,

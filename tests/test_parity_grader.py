@@ -290,8 +290,8 @@ class TestMinimalGraderAndNCs:
         # WP05a: the record was declared before its run, with empty prior_runs, so the ledger holds a
         # registered declaration and registration reads prospective (spec §3.17.3). Was retrospective.
         assert graded.result["clauses"][0]["axes"]["registration"]["value"] == "prospective"
-        # WP05a: G03, G05, G06, G07, G16, G20 (plus Ring 0) are active -> 9 active, 15 pending (spec §3.11.2).
-        assert graded.result["clauses"][0]["axes"]["assurance"]["pending_count"] == 15
+        # Ring 0 + Ring 1 + WP05e (G08, G09, G19) + WP44 (G21) are active -> 13 active, 11 pending.
+        assert graded.result["clauses"][0]["axes"]["assurance"]["pending_count"] == 11
         assert graded.result["grade_inputs"]["target_revisions"]["implementation"] == res_decl.head_commit
 
         # Verify passes verbatim
@@ -1299,7 +1299,15 @@ class TestMinimalGraderAndNCs:
         assert c_all["metric_values"]["max_abs_diff"] == pytest.approx(0.5)
 
         # per_input pooling across two inputs where one input had a fail-then-pass
-        pi_toml = decl_path.read_text(encoding="utf-8").replace('pooling_rule = "all_runs"', 'pooling_rule = "per_input"').replace("demo-record-v1", "demo-per-input-v1")
+        from bathos.parity.corpus import store_corpus_list
+
+        csha = store_corpus_list(store, ["a" * 64, "c" * 64])
+        pi_toml = (
+            decl_path.read_text(encoding="utf-8")
+            .replace('pooling_rule = "all_runs"', f'pooling_rule = "per_input"\ncorpus_sha256 = "{csha}"')
+            .replace("[[use]]\n", "[[use]]\nmin_n = 1\n", 1)
+            .replace("demo-record-v1", "demo-per-input-v1")
+        )
         pi_path = repo / "pi.parity.bth.toml"
         pi_path.write_text(pi_toml, encoding="utf-8")
         pi_decl = tomllib.loads(pi_toml)

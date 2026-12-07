@@ -28,6 +28,7 @@ from cisternal.registration.wired import wire
 from bathos.cli_render import cyclopts_result_action
 from bathos.mcp_auth import get_or_create_token
 from bathos.parity.judgement_cli import judgement_app
+from bathos.registry.cli import registry_app
 from bathos.telemetry import init_telemetry
 
 if TYPE_CHECKING:
@@ -3250,6 +3251,7 @@ def bearings_shadow_check_cmd(
 
 
 app.command(judgement_app)
+app.command(registry_app)
 
 
 def _emit_parity_cli_error(exc: Exception, *, json_out: bool) -> None:
@@ -3371,6 +3373,8 @@ def parity_declare_cmd(
     declaration_path: str,
     *,
     parity_store: str = "",
+    verifier_toml: str = "",
+    require_verifier_toml: bool = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Validate a declaration and store its content-addressed blob + HEAD commit."""
@@ -3383,6 +3387,8 @@ def parity_declare_cmd(
         res = declare_parity_record(
             declaration_path,
             parity_store=parity_store or None,
+            verifier_toml=verifier_toml or None,
+            require_verifier_toml=require_verifier_toml,
         )
     except (
         ParityDeclareError,
@@ -3402,6 +3408,7 @@ def parity_declare_cmd(
         "blob_path": str(res.blob_path),
         "is_first_declaration": res.is_first_declaration,
         "first_declaration_sha256": res.first_declaration_sha256,
+        "verifier_toml_verified": res.verifier_toml_verified,
     }
     if json_out:
         print(json.dumps(payload, indent=2, sort_keys=True))
@@ -3805,11 +3812,20 @@ def parity_report_verify_cmd(
     else:
         if info.get("environment_note"):
             print(info["environment_note"])
+        withheld_part = (
+            f", withheld={info['withheld_members']}"
+            if info.get("withheld_members")
+            else ""
+        )
         print(
             f"VERIFIED: {info['report_path']} "
             f"(bundle={info['bundle_sha256'][:12]}, present={info['present_members']}, "
-            f"absent={info['absent_members']}, result_verified={info['result_verified']})"
+            f"absent={info['absent_members']}{withheld_part}, result_verified={info['result_verified']})"
         )
+        if info.get("skipped_cells"):
+            print(
+                f"skipped array replay for withheld cell(s): {', '.join(info['skipped_cells'])}"
+            )
 
 
 @parity_report_app.command(name="render")
@@ -3858,6 +3874,209 @@ def parity_report_render_cmd(
     ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(1) from None
+
+
+@parity_app.command(name="export")
+def parity_export_cmd(
+    report_path: str,
+    *,
+    out: str = "",
+    result_path: str = "",
+    decl_path: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    include_weights: bool = False,
+    withheld: Annotated[list[str] | None, cyclopts.Parameter(name="--withheld")] = None,
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Export a verified parity record into a deterministic portable PAX ``.tar`` (WP58)."""
+    from bathos.parity.badge import BadgeValidationError
+    from bathos.parity.declare import ParityDeclareError
+    from bathos.parity.evidence import CellEvidenceError
+    from bathos.parity.grader import ParityGradeError, ParityVerifyError
+    from bathos.parity.portable import PortableRecordError, export_portable_record
+    from bathos.parity.report import ParityReportVerifyError
+    from bathos.parity.schema import ParityValidationError
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    if not out.strip():
+        _emit_parity_cli_error(ValueError("--out <file> is required for bth parity export"), json_out=json_out)
+
+    withheld_map: dict[str, str] = {}
+    for raw_item in withheld or ():
+        if "=" in raw_item:
+            sha_part, reason_part = raw_item.split("=", 1)
+        elif ":" in raw_item:
+            sha_part, reason_part = raw_item.split(":", 1)
+        else:
+            _emit_parity_cli_error(
+                ValueError(f"--withheld entry must be <sha256>=<reason>, got {raw_item!r}"),
+                json_out=json_out,
+            )
+            return
+        withheld_map[sha_part.strip()] = reason_part.strip()
+
+    try:
+        info = export_portable_record(
+            report_path,
+            out,
+            result_path=result_path or None,
+            decl_path=decl_path or None,
+            parity_store=parity_store or None,
+            catalog_dir=catalog_dir or None,
+            include_weights=include_weights,
+            withheld_members=withheld_map or None,
+        )
+    except (
+        FileNotFoundError,
+        OSError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        KeyError,
+        ValueError,
+        ParityDeclareError,
+        ParityGradeError,
+        ParityValidationError,
+        ParityVerifyError,
+        ParityReportVerifyError,
+        PortableRecordError,
+        CellEvidenceError,
+        BadgeValidationError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+
+    if json_out:
+        print(json.dumps(info, indent=2, sort_keys=True))
+    else:
+        print(
+            f"exported {info['record_id']} -> {info['out_path']} "
+            f"(sha256={info['tar_sha256'][:12]}, members={info['member_count']}, "
+            f"withheld={info['withheld_members']}, absent={info['absent_members']}, "
+            f"weights_included={info['weights_included']})"
+        )
+
+
+@parity_app.command(name="import")
+def parity_import_cmd(
+    tar_path: str,
+    *,
+    parity_store: str = "",
+    out_dir: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Verify and import a portable parity ``.tar`` into ``--parity-store`` and verify clean-shell (WP58)."""
+    from bathos.parity.badge import BadgeValidationError
+    from bathos.parity.declare import ParityDeclareError
+    from bathos.parity.evidence import CellEvidenceError
+    from bathos.parity.grader import ParityGradeError, ParityVerifyError
+    from bathos.parity.portable import PortableRecordError, import_portable_record
+    from bathos.parity.report import ParityReportVerifyError
+    from bathos.parity.schema import ParityValidationError
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    if not parity_store.strip():
+        _emit_parity_cli_error(
+            ValueError("--parity-store <dir> is required for bth parity import"),
+            json_out=json_out,
+        )
+
+    try:
+        info = import_portable_record(
+            tar_path,
+            parity_store=parity_store,
+            out_dir=out_dir or None,
+        )
+    except (
+        FileNotFoundError,
+        OSError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        KeyError,
+        ValueError,
+        ParityDeclareError,
+        ParityGradeError,
+        ParityValidationError,
+        ParityVerifyError,
+        ParityReportVerifyError,
+        PortableRecordError,
+        CellEvidenceError,
+        BadgeValidationError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+
+    if json_out:
+        print(json.dumps(info, indent=2, sort_keys=True))
+    else:
+        if info.get("environment_note"):
+            print(info["environment_note"])
+        print(info["t0"])
+        print(info["t1"])
+        print(info["replay_statement"])
+        print(info["store_statement"])
+        for chk in info.get("unrepeatable_checks", ()):
+            print(f"unrepeatable: {chk}")
+        print(
+            f"VERIFIED: {info['report_path']} "
+            f"(bundle={info['bundle_sha256'][:12]}, present={info['present_members']}, "
+            f"withheld={info['withheld_members']}, absent={info['absent_members']}, "
+            f"result_verified={info['result_verified']})"
+        )
+
+
+parity_checklist_app = cyclopts.App(
+    name="checklist",
+    help="Checklist helpers for reference source sets and discrepancies (WP44).",
+)
+parity_app.command(parity_checklist_app)
+
+
+@parity_checklist_app.command(name="import")
+def parity_checklist_import_cmd(
+    checklist_path: str,
+    *,
+    out: str = "",
+    paper_source: str = "paper",
+    comparator_source: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Import a §3.14.2 literature checklist JSON/TOML into ``*.discrepancies.bth.toml``."""
+    from bathos.parity.discrepancy import DiscrepancyError, import_literature_checklist
+
+    try:
+        res = import_literature_checklist(
+            Path(checklist_path),
+            out_path=out or None,
+            paper_source=paper_source,
+            comparator_source=comparator_source or None,
+        )
+    except (DiscrepancyError, FileNotFoundError, OSError, ValueError) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+
+    payload = {
+        "ok": True,
+        "matched_count": res.matched_count,
+        "discrepancies_count": len(res.discrepancies),
+        "ours_defects": res.ours_defects,
+        "out_path": str(res.out_path) if res.out_path is not None else None,
+        "toml_text": res.toml_text,
+    }
+    if json_out:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(
+            f"imported {len(res.discrepancies)} discrepancies "
+            f"(matched={res.matched_count}, ours_defects={len(res.ours_defects)})"
+            + (f" -> {res.out_path}" if res.out_path is not None else "")
+        )
+        if res.out_path is None and res.toml_text:
+            print(res.toml_text, end="")
+        for od in res.ours_defects:
+            print(f"OURS DEFECT (no comparator): {od.get('element', '')}: {od.get('notice', '')}")
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ import threading
 import time
 import tomllib
 import uuid
+from collections.abc import Sequence
 from contextlib import suppress
 from contextvars import ContextVar
 from pathlib import Path
@@ -518,8 +519,43 @@ _INTERNAL_METADATA_KEYS = frozenset(
         "bathos",
         "parity_regime",
         "parity_scope",
+        "port_provenance",
     }
 )
+
+
+def _sidecar_port_provenance_dict(sidecar: Sidecar | None) -> dict[str, Any] | None:
+    """Serialize `[port_provenance]` for Run.metadata persistence (#2314, D1)."""
+    if sidecar is None or getattr(sidecar, "port_provenance", None) is None:
+        return None
+    pp = sidecar.port_provenance
+    assert pp is not None
+
+    def _entry_dict(entry: Any) -> dict[str, Any]:
+        d: dict[str, Any] = {}
+        for key in (
+            "module",
+            "upstream",
+            "relationship",
+            "revision",
+            "licence",
+            "licence_sha256",
+            "waiver_reason",
+        ):
+            val = str(getattr(entry, key, "") or "").strip()
+            if val:
+                d[key] = val
+        rus = getattr(entry, "read_upstream_source", None)
+        if rus is not None:
+            d["read_upstream_source"] = bool(rus)
+        return d
+
+    out = _entry_dict(pp)
+    mods = [_entry_dict(m) for m in (getattr(pp, "modules", ()) or ())]
+    mods = [m for m in mods if m]
+    if mods:
+        out["modules"] = mods
+    return out or None
 
 
 def _sidecar_parity_scope_dict(sidecar: Sidecar | None) -> dict[str, str]:
@@ -1527,6 +1563,7 @@ def run_script(
     remote_bth: str | None = None,
     coverage_validation: bool = False,
     deciding_check_for: str | None = None,
+    inputs: Sequence[str] | None = None,
 ) -> int:
     """Public entry point: one call is one `bth run` unit of work (runlog
     Mode section). `unit_of_work()` fixes the log-mode flag for the whole
@@ -1588,6 +1625,7 @@ def run_script(
             allow_unbound_outputs=allow_unbound_outputs,
             coverage_validation=coverage_validation,
             deciding_check_for=deciding_check_for,
+            inputs=inputs,
         )
     return exit_code
 
@@ -1612,6 +1650,7 @@ def _run_script_impl(
     allow_unbound_outputs: bool = False,
     coverage_validation: bool = False,
     deciding_check_for: str | None = None,
+    inputs: Sequence[str] | None = None,
 ) -> int:
     cwd = Path.cwd() if cwd is None else cwd
     # Resolve the lock/ignore settings FIRST, before any run record or event is written: a malformed config or an
@@ -2009,6 +2048,27 @@ def _run_script_impl(
                 warn_msg = f"warning: [{err.field}] {err.message}"
                 print(warn_msg, file=sys.stderr)
                 _advise("parity_scope_invalid", warn_msg, field=err.field)
+
+        from bathos.validate import validate_port_provenance_block
+
+        port_prov_errors = validate_port_provenance_block(sidecar, sidecar_file_path)
+        if port_prov_errors:
+            payload_dict = dataclasses.asdict(
+                _gate_failure_payload(
+                    error_code=GateErrorCode.SIDECAR_INVALID,
+                    phase="pre_execution",
+                    errors=[f"[{e.field}] {e.message}" for e in port_prov_errors],
+                    agent_mode=resolved_mode,
+                    taxonomy_label="port_provenance_invalid",
+                )
+            )
+            event(
+                "prereg.gate_deny",
+                reason="port_provenance_invalid",
+                errors=[e.message for e in port_prov_errors],
+            )
+            print(json.dumps(payload_dict), file=sys.stderr)
+            return 1
 
     # Observation promotion & [holdout] enforcement (spec 261015 §3.4, S4).
     # Runs before dependency probes / run.started so invalid linkages fail closed before compute.
@@ -2499,6 +2559,8 @@ def _run_script_impl(
     parity_scope_meta = _sidecar_parity_scope_dict(sidecar)
     if parity_scope_meta:
         initial_meta["parity_scope"] = parity_scope_meta
+    if port_prov_meta := _sidecar_port_provenance_dict(sidecar):
+        initial_meta["port_provenance"] = port_prov_meta
 
     validated_run_id: str | None = None
     if os.environ.get("BTH_REMOTE_LAUNCH") == "1":
@@ -2517,6 +2579,79 @@ def _run_script_impl(
                     f"Invalid BTH_RUN_ID {raw_run_id!r}: expected canonical hyphenated UUID"
                 )
             validated_run_id = str(parsed_uuid)
+
+    # WP59 (D7): capture and verify declared run inputs ([parity] inputs / corpus_file + --inputs).
+    run_input_digests: str | None = None
+    sidecar_inputs = list(sidecar.parity_inputs) if (not no_sidecar and sidecar is not None) else []
+    sidecar_corpus_file = (
+        sidecar.parity_corpus_file
+        if (not no_sidecar and sidecar is not None and sidecar.parity_corpus_file)
+        else None
+    )
+    sidecar_inputs_err = (
+        sidecar.parity_inputs_error if (not no_sidecar and sidecar is not None) else ""
+    )
+    cli_inputs = [str(x).strip() for x in (inputs or ()) if isinstance(x, str) and str(x).strip()]
+    if inputs is not None and any(not isinstance(x, str) or not str(x).strip() for x in inputs):
+        sidecar_inputs_err = sidecar_inputs_err or "cli_inputs_invalid"
+
+    if sidecar_inputs_err or sidecar_inputs or sidecar_corpus_file or cli_inputs:
+        from bathos.parity.corpus import (
+            CorpusError,
+            canonical_input_digests_json,
+            capture_run_input_digests,
+        )
+        from bathos.parity.store import ParityStore, ParityStoreConfigError, resolve_parity_store
+
+        if sidecar_inputs_err:
+            err_msg = f"Invalid declared parity inputs in sidecar/CLI ({sidecar_inputs_err})"
+            event("run.error", phase="input_digests", exc_type="CorpusError", exc_msg=err_msg)
+            print(f"Error: input_digests_invalid: {err_msg}", file=sys.stderr)
+            collected = run_advisories_var.get(None)
+            if collected is not None:
+                collected.append({"code": "input_digests_invalid", "message": err_msg})
+            return 1
+        try:
+            store_res = resolve_parity_store(start_dir=cwd)
+            parity_store_obj = (
+                ParityStore(
+                    store_res.path,
+                    max_files=store_res.max_files,
+                    max_bytes=store_res.max_bytes,
+                )
+                if store_res.path is not None
+                else None
+            )
+            combined: list[str] = []
+            if sidecar_inputs or sidecar_corpus_file:
+                sidecar_base = (
+                    bundle.path.parent if (bundle is not None and bundle.found and bundle.path) else cwd
+                )
+                sc_json = capture_run_input_digests(
+                    sidecar_inputs,
+                    corpus_file=sidecar_corpus_file,
+                    base_dir=sidecar_base,
+                    store=parity_store_obj,
+                )
+                if sc_json is not None:
+                    combined.extend(json.loads(sc_json))
+            if cli_inputs:
+                cli_json = capture_run_input_digests(
+                    cli_inputs,
+                    base_dir=cwd,
+                    store=parity_store_obj,
+                )
+                if cli_json is not None:
+                    combined.extend(json.loads(cli_json))
+            run_input_digests = canonical_input_digests_json(combined)
+        except (CorpusError, ParityStoreConfigError, OSError, ValueError) as exc:
+            err_msg = str(exc)
+            event("run.error", phase="input_digests", exc_type=type(exc).__name__, exc_msg=err_msg)
+            print(f"Error: input_digests_invalid: {err_msg}", file=sys.stderr)
+            collected = run_advisories_var.get(None)
+            if collected is not None:
+                collected.append({"code": "input_digests_invalid", "message": err_msg})
+            return 1
 
     # WP19 (spec 261123 §7.3): every run records its prereg status. --no-sidecar is `bypassed`;
     # otherwise the sidecar is checked against HEAD, and a parity-bound sidecar is also anchored to
@@ -2604,10 +2739,11 @@ def _run_script_impl(
         # land in the run's free-form metadata JSON.
         metadata=json.dumps(initial_meta) if initial_meta else "{}",
         toolchain_version_source="recorded" if dependency_provenance is not None else None,
-        # v21 (WP12a): env capture. WP19 prereg columns and input digests stay null (see schema).
+        # v21 (WP12a): env capture. WP59 (D7): Run.input_digests (None when undeclared).
         env_blob_sha256=env_capture.blob_sha256 if env_capture else None,
         env_completeness=env_completeness_value,
         env_blob_inline=env_capture.inline_json if env_capture else None,
+        input_digests=run_input_digests,
         # v21 (WP19): prereg status for every run; the declaration blob sha only for a parity-bound
         # sidecar whose declaration is ledgered.
         prereg_status=prereg.status,
@@ -3558,6 +3694,8 @@ def _run_script_impl(
         metadata = _merge_parity_regime(metadata, dict(sidecar.parity_regime))
     if parity_scope_meta := _sidecar_parity_scope_dict(sidecar):
         metadata = _with_metadata_key(metadata, "parity_scope", parity_scope_meta)
+    if port_prov_meta := _sidecar_port_provenance_dict(sidecar):
+        metadata = _with_metadata_key(metadata, "port_provenance", port_prov_meta)
     # #6928: unconditionally preserve launcher bathos identity across script result writes & env_capture="off".
     metadata = _with_metadata_key(metadata, "bathos", bathos_id)
 

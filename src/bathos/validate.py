@@ -4271,6 +4271,152 @@ def validate_parity_scope_block(
     return errors
 
 
+_PORT_PROVENANCE_SPDX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-+]*$")
+_PORT_PROVENANCE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _validate_port_provenance_entry(
+    entry: Any,
+    *,
+    where: str,
+    sidecar_path: Path | None,
+    errors: list[ValidationError],
+) -> None:
+    from bathos.sidecar import PORT_PROVENANCE_RELATIONSHIPS
+
+    if not getattr(entry, "upstream", "").strip():
+        _record_validation_error(
+            errors,
+            sidecar_path,
+            f"{where}.upstream",
+            f"[{where}] 'upstream' is required",
+        )
+    rel = getattr(entry, "relationship", "").strip()
+    if not rel:
+        _record_validation_error(
+            errors,
+            sidecar_path,
+            f"{where}.relationship",
+            f"[{where}] 'relationship' is required ({sorted(PORT_PROVENANCE_RELATIONSHIPS)})",
+        )
+    elif rel not in PORT_PROVENANCE_RELATIONSHIPS:
+        _record_validation_error(
+            errors,
+            sidecar_path,
+            f"{where}.relationship",
+            f"[{where}] relationship must be one of {sorted(PORT_PROVENANCE_RELATIONSHIPS)}, got {rel!r}",
+        )
+
+    waiver = getattr(entry, "waiver_reason", "").strip()
+    revision = getattr(entry, "revision", "").strip()
+    licence = getattr(entry, "licence", "").strip()
+    if not waiver:
+        if not revision:
+            _record_validation_error(
+                errors,
+                sidecar_path,
+                f"{where}.revision",
+                f"[{where}] 'revision' is required unless 'waiver_reason' is set",
+            )
+        if not licence:
+            _record_validation_error(
+                errors,
+                sidecar_path,
+                f"{where}.licence",
+                f"[{where}] 'licence' (UK spelling, SPDX id) is required unless 'waiver_reason' is set",
+            )
+
+    if licence and _PORT_PROVENANCE_SPDX_RE.fullmatch(licence) is None:
+        _record_validation_error(
+            errors,
+            sidecar_path,
+            f"{where}.licence",
+            f"[{where}] licence must be a valid SPDX identifier, got {licence!r}",
+        )
+
+    lic_sha = getattr(entry, "licence_sha256", "").strip()
+    if lic_sha and _PORT_PROVENANCE_SHA256_RE.fullmatch(lic_sha) is None:
+        _record_validation_error(
+            errors,
+            sidecar_path,
+            f"{where}.licence_sha256",
+            f"[{where}] licence_sha256 must be a 64-char lowercase hex SHA-256, got {lic_sha!r}",
+        )
+
+    if rel == "clean_room" and getattr(entry, "read_upstream_source", None) is True:
+        _record_validation_error(
+            errors,
+            sidecar_path,
+            f"{where}.read_upstream_source",
+            f"[{where}] relationship='clean_room' contradicts read_upstream_source=true",
+        )
+
+
+def validate_port_provenance_block(
+    sidecar: Sidecar,
+    sidecar_path: Path | None = None,
+) -> list[ValidationError]:
+    """Validate `[port_provenance]` sidecar block (#2314, D1)."""
+    pp = getattr(sidecar, "port_provenance", None)
+    if pp is None:
+        return []
+
+    errors: list[ValidationError] = []
+    for err in getattr(pp, "parse_errors", ()) or ():
+        _record_validation_error(errors, sidecar_path, "port_provenance", str(err))
+
+    unknown = tuple(getattr(pp, "unknown_keys", ()) or ())
+    if unknown:
+        hint = (
+            " (use UK spelling 'licence', not 'license')"
+            if "license" in unknown
+            else ""
+        )
+        _record_validation_error(
+            errors,
+            sidecar_path,
+            "port_provenance",
+            f"[port_provenance] unknown keys: {', '.join(unknown)}{hint}",
+        )
+
+    modules = tuple(getattr(pp, "modules", ()) or ())
+    has_top_entry = any(
+        [
+            bool(getattr(pp, "upstream", "").strip()),
+            bool(getattr(pp, "relationship", "").strip()),
+            bool(getattr(pp, "revision", "").strip()),
+            bool(getattr(pp, "licence", "").strip()),
+            bool(getattr(pp, "licence_sha256", "").strip()),
+            bool(getattr(pp, "waiver_reason", "").strip()),
+            getattr(pp, "read_upstream_source", None) is not None,
+        ]
+    )
+
+    if not has_top_entry and not modules and not errors:
+        _record_validation_error(
+            errors,
+            sidecar_path,
+            "port_provenance",
+            "[port_provenance] must declare upstream/relationship or non-empty modules",
+        )
+        return errors
+
+    if has_top_entry:
+        _validate_port_provenance_entry(
+            pp, where="port_provenance", sidecar_path=sidecar_path, errors=errors
+        )
+
+    for idx, mod in enumerate(modules):
+        _validate_port_provenance_entry(
+            mod,
+            where=f"port_provenance.modules[{idx}]",
+            sidecar_path=sidecar_path,
+            errors=errors,
+        )
+
+    return errors
+
+
 def validate_sidecar(
     sidecar: Sidecar,
     sidecar_path: Path | None = None,
@@ -4405,6 +4551,9 @@ def validate_sidecar(
     else:
         for sc_err in scope_errors:
             warnings.append(f"[{sc_err.field}] {sc_err.message}")
+
+    # ── [port_provenance] validation (#2314, D1) ──────────────────────────────────
+    errors.extend(validate_port_provenance_block(sidecar, sidecar_path))
 
     # ── epistemic class (spec §3.1, §3.2, §3.5) ──────────────────────────────────
     # Only experiment sidecars carry a class; every other kind resolves to "legacy" and keeps

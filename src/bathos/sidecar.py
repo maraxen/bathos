@@ -497,6 +497,38 @@ class DirectionBlock:
     scope_change: str = ""
 
 
+@dataclass(frozen=True)
+class PortProvenanceEntry:
+    """One upstream origin entry inside `[port_provenance]` or `[[port_provenance.modules]]` (#2314, D1)."""
+
+    upstream: str = ""
+    relationship: str = ""
+    revision: str = ""
+    licence: str = ""
+    licence_sha256: str = ""
+    waiver_reason: str = ""
+    read_upstream_source: bool | None = None
+    module: str = ""
+    parse_errors: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PortProvenanceBlock:
+    """Top-level `[port_provenance]` run sidecar block (#2314, D1)."""
+
+    upstream: str = ""
+    relationship: str = ""
+    revision: str = ""
+    licence: str = ""
+    licence_sha256: str = ""
+    waiver_reason: str = ""
+    read_upstream_source: bool | None = None
+    module: str = ""
+    modules: tuple[PortProvenanceEntry, ...] = ()
+    unknown_keys: tuple[str, ...] = ()
+    parse_errors: tuple[str, ...] = ()
+
+
 @dataclass
 class Sidecar:
     kind: SidecarKind
@@ -610,6 +642,12 @@ class Sidecar:
     parity_layer_under_test: str = ""
     parity_oracle: str = ""
     parity_scope_error: str = ""
+    # declared parity run inputs / corpus_file (WP59, D7)
+    parity_inputs: list[str] = field(default_factory=list)
+    parity_corpus_file: str = ""
+    parity_inputs_error: str = ""
+    # upstream port provenance (`[port_provenance]`, #2314 / D1)
+    port_provenance: PortProvenanceBlock | None = None
     # sha256 of the exact bytes this object was parsed from (WP19: the status must describe them)
     source_sha256: str = ""
     # total run-start anchoring budget in seconds, `[provenance] anchor_timeout_s`
@@ -964,6 +1002,23 @@ PROVENANCE_KEYS: frozenset[str] = frozenset(
     }
 )
 
+PORT_PROVENANCE_RELATIONSHIPS: frozenset[str] = frozenset(
+    {"vendored", "ported", "derived", "inspired", "clean_room"}
+)
+PORT_PROVENANCE_ENTRY_KEYS: frozenset[str] = frozenset(
+    {
+        "upstream",
+        "relationship",
+        "revision",
+        "licence",
+        "licence_sha256",
+        "waiver_reason",
+        "read_upstream_source",
+        "module",
+    }
+)
+PORT_PROVENANCE_KEYS: frozenset[str] = PORT_PROVENANCE_ENTRY_KEYS | frozenset({"modules"})
+
 PARITY_COMPARISON_KINDS: frozenset[str] = frozenset(
     {"reference", "self_consistency", "golden_pin"}
 )
@@ -987,6 +1042,8 @@ PARITY_SIDECAR_KEYS: frozenset[str] = frozenset(
         "comparison_kind",
         "layer_under_test",
         "oracle",
+        "inputs",
+        "corpus_file",
     }
 )
 #: A parity record id, as in a declaration (spec 261123 §3.2).
@@ -1255,6 +1312,123 @@ EXPERIMENT_KEYS: frozenset[str] = frozenset(
         "excluded_levels",
     }
 )
+
+
+def _parse_port_provenance_entry(
+    raw: dict[str, Any],
+    *,
+    where: str,
+    allow_modules_key: bool = False,
+) -> tuple[PortProvenanceEntry, tuple[str, ...]]:
+    allowed = PORT_PROVENANCE_KEYS if allow_modules_key else PORT_PROVENANCE_ENTRY_KEYS
+    unknown = tuple(sorted(k for k in raw if k not in allowed))
+    errors: list[str] = []
+
+    def _opt_str(key: str) -> str:
+        val = raw.get(key)
+        if val is None:
+            return ""
+        if not isinstance(val, str):
+            errors.append(f"{where}.{key} must be a string, got {type(val).__name__}")
+            return ""
+        return val.strip()
+
+    read_upstream: bool | None = None
+    if "read_upstream_source" in raw and raw["read_upstream_source"] is not None:
+        val = raw["read_upstream_source"]
+        if isinstance(val, bool):
+            read_upstream = val
+        else:
+            errors.append(
+                f"{where}.read_upstream_source must be a bool, got {type(val).__name__}"
+            )
+
+    return (
+        PortProvenanceEntry(
+            upstream=_opt_str("upstream"),
+            relationship=_opt_str("relationship"),
+            revision=_opt_str("revision"),
+            licence=_opt_str("licence"),
+            licence_sha256=_opt_str("licence_sha256"),
+            waiver_reason=_opt_str("waiver_reason"),
+            read_upstream_source=read_upstream,
+            module=_opt_str("module"),
+            parse_errors=tuple(errors),
+        ),
+        unknown,
+    )
+
+
+def _parse_port_provenance_block(raw: Any, path: Path) -> PortProvenanceBlock:
+    if not isinstance(raw, dict):
+        msg = f"{path}: [port_provenance] must be a table, got {type(raw).__name__}"
+        logger.warning(msg)
+        return PortProvenanceBlock(parse_errors=(msg,))
+
+    top_entry, unknown = _parse_port_provenance_entry(
+        raw, where="port_provenance", allow_modules_key=True
+    )
+    errors: list[str] = list(top_entry.parse_errors)
+    modules: list[PortProvenanceEntry] = []
+
+    raw_mods = raw.get("modules")
+    if raw_mods is not None:
+        if isinstance(raw_mods, list):
+            for idx, item in enumerate(raw_mods):
+                if not isinstance(item, dict):
+                    errors.append(
+                        f"port_provenance.modules[{idx}] must be a table, got {type(item).__name__}"
+                    )
+                    continue
+                mod_entry, mod_unknown = _parse_port_provenance_entry(
+                    item, where=f"port_provenance.modules[{idx}]"
+                )
+                errors.extend(mod_entry.parse_errors)
+                if mod_unknown:
+                    errors.append(
+                        f"port_provenance.modules[{idx}] has unknown keys: {', '.join(mod_unknown)}"
+                    )
+                modules.append(mod_entry)
+        elif isinstance(raw_mods, dict):
+            for mod_name, item in raw_mods.items():
+                if not isinstance(item, dict):
+                    errors.append(
+                        f"port_provenance.modules.{mod_name} must be a table, got {type(item).__name__}"
+                    )
+                    continue
+                item_with_mod = {"module": str(mod_name), **item}
+                mod_entry, mod_unknown = _parse_port_provenance_entry(
+                    item_with_mod, where=f"port_provenance.modules.{mod_name}"
+                )
+                errors.extend(mod_entry.parse_errors)
+                if mod_unknown:
+                    errors.append(
+                        f"port_provenance.modules.{mod_name} has unknown keys: {', '.join(mod_unknown)}"
+                    )
+                modules.append(mod_entry)
+        else:
+            errors.append(
+                f"port_provenance.modules must be a list or table, got {type(raw_mods).__name__}"
+            )
+
+    if unknown:
+        logger.warning(f"{path}: unknown keys in [port_provenance]: {', '.join(unknown)}")
+    for err in errors:
+        logger.warning(f"{path}: {err}")
+
+    return PortProvenanceBlock(
+        upstream=top_entry.upstream,
+        relationship=top_entry.relationship,
+        revision=top_entry.revision,
+        licence=top_entry.licence,
+        licence_sha256=top_entry.licence_sha256,
+        waiver_reason=top_entry.waiver_reason,
+        read_upstream_source=top_entry.read_upstream_source,
+        module=top_entry.module,
+        modules=tuple(modules),
+        unknown_keys=unknown,
+        parse_errors=tuple(errors),
+    )
 
 
 def parse_sidecar(path: Path) -> Sidecar:
@@ -1630,6 +1804,9 @@ def parse_sidecar(path: Path) -> Sidecar:
                 if key not in PROVENANCE_KEYS:
                     logger.warning(f"Unknown key in [provenance]: {key!r}")
 
+    if "port_provenance" in data:
+        sidecar.port_provenance = _parse_port_provenance_block(data.get("port_provenance"), path)
+
     # Parse [parity] block (optional, WP19): names the parity record this run is a pilot or
     # evidence run of. Reading never fails on it: a stored sidecar must still display, lint and
     # snapshot. A problem with the `record` binding is kept in parity_binding_error, and the
@@ -1740,6 +1917,29 @@ def parse_sidecar(path: Path) -> Sidecar:
                 logger.warning(f"{path}: [parity] {msg}")
         if scope_errors:
             sidecar.parity_scope_error = "; ".join(scope_errors)
+        if "inputs" in parity_data:
+            raw_inputs = parity_data.get("inputs")
+            if (
+                isinstance(raw_inputs, list)
+                and raw_inputs
+                and all(isinstance(item, str) and item.strip() for item in raw_inputs)
+            ):
+                sidecar.parity_inputs = [item.strip() for item in raw_inputs]
+            else:
+                sidecar.parity_inputs_error = "inputs_invalid"
+                logger.warning(
+                    f"{path}: [parity] inputs must be a non-empty list of non-empty strings "
+                    f"(got {raw_inputs!r})"
+                )
+        if "corpus_file" in parity_data:
+            raw_cf = parity_data.get("corpus_file")
+            if isinstance(raw_cf, str) and raw_cf.strip():
+                sidecar.parity_corpus_file = raw_cf.strip()
+            else:
+                sidecar.parity_inputs_error = "corpus_file_invalid"
+                logger.warning(
+                    f"{path}: [parity] corpus_file must be a non-empty string (got {raw_cf!r})"
+                )
 
     # Parse [holdout] block (optional, experiment sidecars, spec 261015 §3.4)
     if "holdout" in data:

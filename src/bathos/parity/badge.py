@@ -9,7 +9,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from bathos.parity.axes import RING1_ACTIVE_G_CODES
+from bathos.parity.axes import ACTIVE_G_CODES
 from bathos.parity.schema import (
     APPLICABLE_G_CODES,
     DATA_TIERS,
@@ -17,6 +17,7 @@ from bathos.parity.schema import (
     STANDARD_VERSION,
     WEIGHTS_CHECKPOINT_STATUSES_GRADABLE,
     evidence_run_counts_as_dirty,
+    resolve_authoritative_reference_from_list,
 )
 
 # Word 'parity' MUST be followed by one of: a kind word, "record(s)", or "report(s)" (§9.3.4, Rev 9 L2260).
@@ -53,11 +54,12 @@ def format_reference_qualifier(
     references: Sequence[Mapping[str, Any]],
     *,
     chained_base: Mapping[str, Any] | None = None,
+    reference_set: Mapping[str, Any] | None = None,
 ) -> str:
     """Render `<REFERENCE-QUALIFIER>@<REF-REV>` per §9.3.4."""
     if not references:
         return "upstream unknown@000000000000"
-    ref = references[0]
+    ref = resolve_authoritative_reference_from_list(references, reference_set)
     kind = str(ref.get("kind", ""))
     ref_id = str(ref.get("id", "unknown"))
     ident = ref.get("identity", {})
@@ -72,7 +74,7 @@ def format_reference_qualifier(
             base = f"upstream {pkg}@{ver} (artifact {asha})"
     elif kind == "chained_record":
         brec = str(ident.get("base_record", f"{ref_id}@000000000000"))
-        bres = str((chained_base or {}).get("result") or "base")
+        bres = str((chained_base or {}).get("base_reading") or (chained_base or {}).get("result") or "base")
         base = f"chained record {brec} ({bres})"
     elif kind == "sealed_dump":
         ucommit = str(ident.get("upstream_commit", ""))[:12]
@@ -95,7 +97,7 @@ def format_reference_qualifier(
     else:
         base = f"{kind} {ref_id}@000000000000"
     if len(references) > 1:
-        auth = next((r.get("id") for r in references if r.get("authoritative")), references[0].get("id"))
+        auth = ref.get("id")
         base = f"{base} (authoritative: {auth})"
     return base
 
@@ -133,6 +135,8 @@ def _coverage_parts_token(cov: Mapping[str, Any]) -> str | None:
     if u is not None and int(u) > 0:
         noun = "knob" if int(u) == 1 else "knobs"
         parts.append(f"{int(u)} {noun} uncovered")
+    if cov.get("base_partial"):
+        parts.append("base")
     if not parts:
         return None
     return f"partial ({', '.join(parts)})"
@@ -329,6 +333,38 @@ def _weights_attested_only_checked(parity_meta: Mapping[str, Any]) -> bool:
     return bool(raw_wao)
 
 
+def _is_registry_unverified(report_body: Mapping[str, Any]) -> bool:
+    parity_meta = report_body.get("parity_metadata", {})
+    if bool(parity_meta.get("registry_unverified")):
+        return True
+    return any(
+        "registry_unverified" in (c.get("flags") or ())
+        for c in report_body.get("cells", [])
+        if isinstance(c, Mapping)
+    )
+
+
+def _deviation_summary_token(report_body: Mapping[str, Any]) -> str | None:
+    """Format ``deviations: <DEV-SPLIT> (<n> of <N> inputs)`` when categorized deviations exist."""
+    counts = report_body.get("cell_counts", {})
+    dev_cnt = int(counts.get("declared_deviations") or 0)
+    dev_cats = counts.get("deviations_by_category")
+    if dev_cnt <= 0 or not isinstance(dev_cats, Mapping):
+        return None
+    defect_n = int(dev_cats.get("defect") or 0)
+    policy_n = int(dev_cats.get("policy") or 0)
+    if defect_n + policy_n <= 0:
+        return None
+    split_parts: list[str] = []
+    if defect_n > 0:
+        split_parts.append(f"defect {defect_n}")
+    if policy_n > 0:
+        split_parts.append(f"policy {policy_n}")
+    n_aff = int(counts.get("deviation_inputs_affected") or 0)
+    n_tot = int(counts.get("deviation_inputs_total") or 0)
+    return f"deviations: {', '.join(split_parts)} ({n_aff} of {n_tot} inputs)"
+
+
 def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
     quals: list[str] = []
     parity_meta = report_body.get("parity_metadata", {})
@@ -346,12 +382,15 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
     if contested_cnt > 0:
         quals.append(f"contested ({contested_cnt})")
 
-    # declared deviations (k) unless result step 5 set the result (§9.3.4)
+    # declared deviations (k) unless result step 5 set the result (§9.3.4), or categorized WP44 token
     any_step5 = any(
         "EXCEPT DECLARED DEVIATIONS" in str(cl["axes"]["result"]["value"]) for cl in clauses
     )
     dev_cnt = int(counts.get("declared_deviations") or 0)
-    if dev_cnt > 0 and not any_step5:
+    dev_tok = _deviation_summary_token(report_body)
+    if dev_tok is not None:
+        quals.append(dev_tok)
+    elif dev_cnt > 0 and not any_step5:
         quals.append(f"declared deviations ({dev_cnt})")
 
     late_dev_cnt = sum(
@@ -374,6 +413,8 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
 
     if parity_meta.get("has_owner_stated_tolerance"):
         quals.append("owner-stated tolerance")
+    if _is_registry_unverified(report_body):
+        quals.append("registry unverified")
     if _weights_attested_only_checked(parity_meta):
         quals.append("weights attested-only")
 
@@ -426,7 +467,7 @@ def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
 
     # With no clauses there is no computed assurance: the pending count is every applicable check the
     # grader has not activated, derived from the same constants the grader uses (not a literal).
-    no_clause_pending = len([c for c in APPLICABLE_G_CODES if c not in RING1_ACTIVE_G_CODES])
+    no_clause_pending = len([c for c in APPLICABLE_G_CODES if c not in ACTIVE_G_CODES])
     assur = (
         clauses[0]["axes"]["assurance"]
         if clauses
@@ -457,6 +498,7 @@ def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
     ref_qual = format_reference_qualifier(
         report_body.get("references", []),
         chained_base=report_body.get("chained_base"),
+        reference_set=report_body.get("reference_set"),
     )
     parts.append(f"{impl_name}@{impl_rev} vs {ref_qual}")
 
@@ -513,6 +555,7 @@ def render_t0(report_body: Mapping[str, Any], h1_full: str) -> str:
     ref_qual = format_reference_qualifier(
         report_body.get("references", []),
         chained_base=report_body.get("chained_base"),
+        reference_set=report_body.get("reference_set"),
     )
     parts.append(f"{impl_name}@{impl_rev} vs {ref_qual}")
 
@@ -523,6 +566,9 @@ def render_t0(report_body: Mapping[str, Any], h1_full: str) -> str:
     dirty_k = _dirty_runs_count(report_body)
     if dirty_k > 0:
         parts.append(f"dirty runs ({dirty_k})")
+    dev_tok = _deviation_summary_token(report_body)
+    if dev_tok is not None:
+        parts.append(dev_tok)
 
     ev_level = str(report_body.get("evidence_level", "self_reported"))
     parts.append(_evidence_token(ev_level))
@@ -640,6 +686,36 @@ def validate_badge(t0: str, t1: str, report_body: Mapping[str, Any]) -> list[str
     if not is_attested_only and "weights attested-only" in t1_segs:
         errors.append("T1 must not contain 'weights attested-only' when weights are not attested-only")
 
+    reg_unverified = _is_registry_unverified(report_body)
+    if reg_unverified and "registry unverified" not in t1_segs:
+        errors.append("T1 missing 'registry unverified' qualifier")
+    if not reg_unverified and "registry unverified" in t1_segs:
+        errors.append("T1 must not contain 'registry unverified' when registry is verified")
+    if "registry unverified" in t0_segs:
+        errors.append("T0 must not contain 'registry unverified' qualifier")
+    if "registry unverified" in t1_segs:
+        ru_idx = t1_segs.index("registry unverified")
+        if "owner-stated tolerance" in t1_segs and t1_segs.index("owner-stated tolerance") > ru_idx:
+            errors.append("T1 'registry unverified' must appear after 'owner-stated tolerance' (§9.3.4)")
+        for later_exact in (
+            "weights attested-only",
+            "kinds declared by us",
+            "in-house reference",
+            "control",
+            "legacy",
+            "self-reported",
+            "reexecuted",
+            "no evidence",
+            "reference self-reported",
+        ):
+            if later_exact in t1_segs and t1_segs.index(later_exact) < ru_idx:
+                errors.append(f"T1 'registry unverified' must appear before {later_exact!r} (§9.3.4)")
+        for idx, seg in enumerate(t1_segs):
+            if idx < ru_idx and seg.startswith(
+                ("superseded runs (", "unprobed assumptions (", "dirty runs (", "std ")
+            ):
+                errors.append(f"T1 'registry unverified' must appear before {seg!r} (§9.3.4)")
+
     try:
         dirty_k: int | None = _dirty_runs_count(report_body)
     except ValueError as exc:
@@ -680,6 +756,82 @@ def validate_badge(t0: str, t1: str, report_body: Mapping[str, Any]) -> list[str
             errors.append("T0 must not contain 'superseded runs (k)' qualifier")
     if parity_meta.get("legacy") and "legacy" not in t1_segs:
         errors.append("T1 missing 'legacy' qualifier")
+
+    # Deviations split validation on both T0 and T1 when deviations_by_category is provided (§9.3.4)
+    cell_counts = report_body.get("cell_counts", {})
+    decl_dev_k = int(cell_counts.get("declared_deviations") or 0)
+    dev_cats = cell_counts.get("deviations_by_category")
+    if dev_cats is not None:
+        if not isinstance(dev_cats, Mapping):
+            errors.append("cell_counts.deviations_by_category must be an object")
+        else:
+            defect_n = dev_cats.get("defect", 0)
+            policy_n = dev_cats.get("policy", 0)
+            if (
+                not isinstance(defect_n, int)
+                or isinstance(defect_n, bool)
+                or defect_n < 0
+                or not isinstance(policy_n, int)
+                or isinstance(policy_n, bool)
+                or policy_n < 0
+            ):
+                errors.append("cell_counts.deviations_by_category defect/policy must be non-negative ints")
+            elif defect_n + policy_n != decl_dev_k:
+                errors.append(
+                    f"cell_counts.deviations_by_category sum ({defect_n + policy_n}) != declared_deviations ({decl_dev_k})"
+                )
+            elif decl_dev_k > 0:
+                n_aff = cell_counts.get("deviation_inputs_affected")
+                n_tot = cell_counts.get("deviation_inputs_total")
+                if (
+                    not isinstance(n_aff, int)
+                    or isinstance(n_aff, bool)
+                    or n_aff < 0
+                    or not isinstance(n_tot, int)
+                    or isinstance(n_tot, bool)
+                    or n_tot < 1
+                    or n_aff > n_tot
+                ):
+                    errors.append(
+                        f"cell_counts deviation_inputs_affected={n_aff!r} / deviation_inputs_total={n_tot!r} invalid"
+                    )
+                else:
+                    expected_dev_tok = _deviation_summary_token(report_body)
+                    for label, segs in (("T0", t0_segs), ("T1", t1_segs)):
+                        claims = [s for s in segs if s.startswith("deviations:")]
+                        if expected_dev_tok not in segs:
+                            errors.append(f"{label} missing {expected_dev_tok!r} qualifier")
+                        if len(claims) > 1:
+                            errors.append(f"{label} has {len(claims)} 'deviations:' segments; expected one")
+
+    # Chained base 5-axis floor check (§9.3.2)
+    chained_base = report_body.get("chained_base")
+    if isinstance(chained_base, Mapping) and chained_base.get("status") == "ok":
+        from bathos.parity.axes import _REG_ORDER, _result_sort_rank
+
+        base_res_val = str(chained_base.get("result", ""))
+        base_res_rank = _result_sort_rank(base_res_val)
+        base_cov_val = str(chained_base.get("coverage", "full"))
+        raw_base_assur = chained_base.get("assurance")
+        base_assur_val = (
+            str(raw_base_assur.get("value", "")) if isinstance(raw_base_assur, Mapping) else ""
+        )
+        base_fresh_val = str(chained_base.get("freshness", "current"))
+        base_reg_val = str(chained_base.get("registration", "prospective"))
+        for cl in report_body.get("clauses", []):
+            axes = cl["axes"]
+            if base_res_rank < 4 and _result_sort_rank(str(axes["result"]["value"])) > base_res_rank:
+                errors.append(
+                    f"clause {cl.get('clause_id')} result {axes['result']['value']!r} violates chained base floor {base_res_val!r}"
+                )
+            if base_cov_val == "partial" and axes["coverage"].get("value") != "partial":
+                errors.append(f"clause {cl.get('clause_id')} coverage violates chained base partial floor")
+            if base_assur_val == "PROVISIONAL" and axes["assurance"].get("value") != "PROVISIONAL":
+                errors.append(f"clause {cl.get('clause_id')} assurance violates chained base PROVISIONAL floor")
+            if base_fresh_val == "stale" and axes["freshness"].get("value") != "stale":
+                errors.append(f"clause {cl.get('clause_id')} freshness violates chained base stale floor")
+            if _REG_ORDER.get(base_reg_val, 99) < _REG_ORDER.get(str(axes["registration"].get("value")), 99):
+                errors.append(f"clause {cl.get('clause_id')} registration violates chained base {base_reg_val!r} floor")
 
     clauses = report_body.get("clauses", [])
     split_cov = _clauses_differ_in_cell_coverage(clauses)

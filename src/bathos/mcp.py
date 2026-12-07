@@ -4558,6 +4558,7 @@ def run_tool(
     remote_bth: str = "",
     coverage_validation: bool = False,
     deciding_check_for: str = "",
+    inputs: list[str] | None = None,
 ) -> dict:
     """Run a script and record provenance.
 
@@ -4718,6 +4719,10 @@ def run_tool(
     advisories_token = run_advisories_var.set(advisories)
 
     # Call run_script with new parameters
+    norm_inputs = normalise_output_paths(inputs) if inputs is not None else []
+    extra_run_kwargs: dict[str, Any] = {}
+    if norm_inputs:
+        extra_run_kwargs["inputs"] = norm_inputs
     try:
         exit_code = run_script(
             argv=argv,
@@ -4738,6 +4743,7 @@ def run_tool(
             allow_unbound_outputs=allow_unbound_outputs,
             coverage_validation=coverage_validation,
             deciding_check_for=deciding_check_for or None,
+            **extra_run_kwargs,
         )
         outcome_pair = run_outcome_var.get(None)
     except RemoteOutputsUndeclaredError as exc:
@@ -4844,6 +4850,7 @@ def run_cli_tool(
     bth_remote_bth: str = "",
     coverage_validation: bool = False,
     deciding_check_for: str = "",
+    inputs: list[str] | None = None,
 ) -> dict:
     """CLI-facing wrapper over run_tool: propagates the run script's own exit
     code as the `bth run` process's exit code (matching the shipped Typer
@@ -4887,6 +4894,7 @@ def run_cli_tool(
         remote_bth=bth_remote_bth,
         coverage_validation=coverage_validation,
         deciding_check_for=deciding_check_for,
+        inputs=inputs,
     )
     print(json.dumps(result, indent=2, default=str))
     raise SystemExit(1 if result.get("error") else result.get("exit_code", 0))
@@ -6673,6 +6681,7 @@ async def mcp_run_tool(
     remote_bth: str = "",
     coverage_validation: bool = False,
     deciding_check_for: str = "",
+    inputs: list[str] | None = None,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Run a script and record provenance.
@@ -6698,6 +6707,7 @@ async def mcp_run_tool(
         remote_bth=remote_bth,
         coverage_validation=coverage_validation,
         deciding_check_for=deciding_check_for,
+        inputs=inputs,
     )
 
 
@@ -10765,6 +10775,65 @@ async def mcp_parity_amend_tool(
     )
 
 
+def parity_checklist_import_tool(
+    checklist_path: str = "",
+    out_path: str = "",
+    paper_source: str = "paper",
+    comparator_source: str = "",
+    project_root: str = "",
+) -> dict:
+    """Import a §3.14.2 literature checklist JSON/TOML into a ``*.discrepancies.bth.toml`` skeleton (WP44)."""
+    from bathos.parity.discrepancy import import_literature_checklist
+
+    if not checklist_path:
+        raise ValueError("checklist_path is required")
+    cpath = Path(checklist_path)
+    if not cpath.is_absolute() and project_root:
+        cpath = (Path(project_root).resolve() / cpath).resolve()
+    resolved_out: Path | None = None
+    if out_path:
+        op = Path(out_path)
+        resolved_out = op if op.is_absolute() or not project_root else (Path(project_root).resolve() / op).resolve()
+    res = import_literature_checklist(
+        cpath,
+        out_path=resolved_out,
+        paper_source=paper_source or "paper",
+        comparator_source=comparator_source or None,
+    )
+    return {
+        "ok": True,
+        "matched_count": res.matched_count,
+        "discrepancies_count": len(res.discrepancies),
+        "discrepancies": list(res.discrepancies),
+        "ours_defects": list(res.ours_defects),
+        "out_path": str(res.out_path) if res.out_path is not None else None,
+        "toml_text": res.toml_text,
+    }
+
+
+@cisternal.tool(registry="bathos", name="parity_checklist_import")
+@traced_tool
+@require_write_token
+async def mcp_parity_checklist_import_tool(
+    checklist_path: str = "",
+    out_path: str = "",
+    paper_source: str = "paper",
+    comparator_source: str = "",
+    project_root: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Import a §3.14.2 literature checklist JSON/TOML into a ``*.discrepancies.bth.toml`` skeleton (WP44).
+
+    Requires token= (~/.bth/mcp_token) except over stdio (debt #619, #2841)."""
+    return parity_checklist_import_tool(
+        checklist_path=checklist_path,
+        out_path=out_path,
+        paper_source=paper_source,
+        comparator_source=comparator_source,
+        project_root=project_root,
+    )
+
+
 @cisternal.tool(registry="bathos-cli", name="parity_audit", cli_group="parity", cli_name="audit")
 def parity_audit_tool(
     parity_store: str = "",
@@ -11542,6 +11611,209 @@ async def mcp_judgement_record_tool(
     return record_judgement(judgement, transcript_path=transcript_path, parity_store=parity_store)
 
 
+@cisternal.tool(registry="bathos", name="registry_show")
+@traced_tool
+async def mcp_registry_show_tool(
+    registry_id: str,
+    parity_store: str = "",
+) -> dict:
+    """Inspect a stored knob/axis registry snapshot and its drift records (spec §4)."""
+    from bathos.registry.mcp import registry_show_envelope
+
+    return registry_show_envelope(registry_id, parity_store=parity_store)
+
+
+@cisternal.tool(registry="bathos", name="registry_drift")
+@traced_tool
+@require_write_token
+async def mcp_registry_drift_tool(
+    registry_id: str,
+    checkout: str = "",
+    checkout_env: str = "",
+    upstream_checkout: str = "",
+    check_upstream_head: bool = False,
+    config_path: str = "",
+    surface_path: str = "",
+    extractor: str = "python_ast",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    project_slug: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Verify knob registry drift against a pinned checkout and record a tracked drift run (spec §4.4)."""
+    from bathos.registry.mcp import registry_drift_envelope
+
+    return registry_drift_envelope(
+        registry_id,
+        checkout=checkout,
+        checkout_env=checkout_env,
+        upstream_checkout=upstream_checkout,
+        check_upstream_head=check_upstream_head,
+        config_path=config_path,
+        surface_path=surface_path,
+        extractor=extractor,
+        parity_store=parity_store,
+        catalog_dir=catalog_dir,
+        project_slug=project_slug,
+    )
+
+
+@cisternal.tool(registry="bathos", name="registry_lint")
+@traced_tool
+async def mcp_registry_lint_tool(
+    alias_map_path: str = "",
+    registry_id: str = "",
+    surface_path: str = "",
+    not_plumbed_path: str = "",
+    deferred_ids_path: str = "",
+    proving_outcomes_path: str = "",
+    family: str = "",
+    extension_prefix: str = "",
+    allow_empty_notes: bool = False,
+    allow_missing_tests: bool = False,
+    parity_store: str = "",
+) -> dict:
+    """Lint an alias map for bijection, evidence notes, inert safeguard, and refusal waivers (spec §4.3)."""
+    from bathos.registry.mcp import registry_lint_envelope
+
+    return registry_lint_envelope(
+        alias_map_path,
+        registry_id=registry_id,
+        surface_path=surface_path,
+        not_plumbed_path=not_plumbed_path,
+        deferred_ids_path=deferred_ids_path,
+        proving_outcomes_path=proving_outcomes_path,
+        family=family,
+        extension_prefix=extension_prefix,
+        allow_empty_notes=allow_empty_notes,
+        allow_missing_tests=allow_missing_tests,
+        parity_store=parity_store,
+    )
+
+
+@cisternal.tool(registry="bathos", name="registry_prove")
+@traced_tool
+@require_write_token
+async def mcp_registry_prove_tool(
+    alias_map_path: str = "",
+    registry_id: str = "",
+    repo_root: str = "",
+    outcomes_path: str = "",
+    not_plumbed_path: str = "",
+    family: str = "",
+    fail_on_not_covered: bool = False,
+    parity_store: str = "",
+    catalog_dir: str = "",
+    project_slug: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Execute proving tests for inert/refused knobs and record a tracked proving run (spec §4.3, WP10b)."""
+    from bathos.registry.mcp import registry_prove_envelope
+
+    return registry_prove_envelope(
+        alias_map_path,
+        registry_id=registry_id,
+        repo_root=repo_root,
+        outcomes_path=outcomes_path,
+        not_plumbed_path=not_plumbed_path,
+        family=family,
+        fail_on_not_covered=fail_on_not_covered,
+        parity_store=parity_store,
+        catalog_dir=catalog_dir,
+        project_slug=project_slug,
+    )
+
+
+@cisternal.tool(registry="bathos", name="registry_review")
+@traced_tool
+@require_write_token
+async def mcp_registry_review_tool(
+    registry_id: str,
+    reviews: list[dict] | None = None,
+    reviews_path: str = "",
+    reviewer: dict | None = None,
+    proposer: dict | None = None,
+    baseline_registry_id: str = "",
+    only_changed: bool = False,
+    not_plumbed_path: str = "",
+    allowlist_scoped_targets: list[str] | None = None,
+    deferred_ids_path: str = "",
+    proving_outcomes_path: str = "",
+    expected_targets: list[str] | None = None,
+    extension_prefix: str = "",
+    allow_empty_notes: bool = False,
+    allow_missing_tests: bool = False,
+    parity_store: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Lint an alias map and record independent peer-review judgements (spec §4.3, WP11)."""
+    from bathos.registry.mcp import registry_review_envelope
+
+    return registry_review_envelope(
+        registry_id,
+        reviews=reviews,
+        reviews_path=reviews_path,
+        reviewer=reviewer,
+        proposer=proposer,
+        baseline_registry_id=baseline_registry_id,
+        only_changed=only_changed,
+        not_plumbed_path=not_plumbed_path,
+        allowlist_scoped_targets=allowlist_scoped_targets,
+        deferred_ids_path=deferred_ids_path,
+        proving_outcomes_path=proving_outcomes_path,
+        expected_targets=expected_targets,
+        extension_prefix=extension_prefix,
+        allow_empty_notes=allow_empty_notes,
+        allow_missing_tests=allow_missing_tests,
+        parity_store=parity_store,
+    )
+
+
+@cisternal.tool(registry="bathos", name="registry_review_check")
+@traced_tool
+async def mcp_registry_review_check_tool(
+    registry_id: str,
+    baseline_registry_id: str = "",
+    alias_map_path: str = "",
+    proposer: dict | None = None,
+    require_proposer: bool = False,
+    not_plumbed_path: str = "",
+    allowlist_scoped_targets: list[str] | None = None,
+    deferred_ids_path: str = "",
+    proving_outcomes_path: str = "",
+    expected_targets: list[str] | None = None,
+    extension_prefix: str = "",
+    allow_empty_notes: bool = False,
+    allow_missing_tests: bool = False,
+    strict: bool | None = None,
+    shadow_log_dir: str = "",
+    emit_shadow: bool = False,
+    parity_store: str = "",
+) -> dict:
+    """Run read-only PF5 alias_review CI check for unreviewed, stale, rejected, commented, or self-reviewed rows."""
+    from bathos.registry.mcp import registry_review_check_envelope
+
+    return registry_review_check_envelope(
+        registry_id,
+        baseline_registry_id=baseline_registry_id,
+        alias_map_path=alias_map_path,
+        proposer=proposer,
+        require_proposer=require_proposer,
+        not_plumbed_path=not_plumbed_path,
+        allowlist_scoped_targets=allowlist_scoped_targets,
+        deferred_ids_path=deferred_ids_path,
+        proving_outcomes_path=proving_outcomes_path,
+        expected_targets=expected_targets,
+        extension_prefix=extension_prefix,
+        allow_empty_notes=allow_empty_notes,
+        allow_missing_tests=allow_missing_tests,
+        strict=strict,
+        shadow_log_dir=shadow_log_dir,
+        emit_shadow=emit_shadow,
+        parity_store=parity_store,
+    )
+
+
 # ── Structured Verdicts, Addenda & Doc Inspection (#3352, #3354) ──────────────
 
 
@@ -12243,6 +12515,12 @@ _WIRED = wire(
     expected=[
         "list_runs",
         "judgement_record",
+        "registry_show",
+        "registry_drift",
+        "registry_lint",
+        "registry_prove",
+        "registry_review",
+        "registry_review_check",
         "find_runs",
         "get_run",
         "run_premises",
@@ -12361,6 +12639,7 @@ _WIRED = wire(
         "appraise",
         "parity_register",
         "parity_amend",
+        "parity_checklist_import",
         "parity_audit",
         "parity_ledger_backfill",
         "closing_verify",

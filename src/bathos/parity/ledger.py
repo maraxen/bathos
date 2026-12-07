@@ -53,7 +53,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from bathos.ledger import AppendOnlyLedger
-from bathos.parity.schema import canonical_json
+from bathos.parity.schema import canonical_json, resolve_authoritative_reference
 from bathos.parity.store import ParityStore, atomic_write_json, resolve_parity_store
 
 LEDGER_DIRNAME = "ledger"
@@ -64,6 +64,7 @@ MAX_APPEND_ATTEMPTS = 1000
 
 KIND_DECLARATION = "declaration"
 KIND_REGISTRATION = "registration"
+KIND_DISCREPANCY = "discrepancy"
 
 _COLUMNS: tuple[str, ...] = (
     "entry_id",
@@ -506,8 +507,7 @@ def pair_identity_key(declaration: Mapping[str, Any]) -> tuple[str, str, str]:
     share one definition. An empty repo means "no pair" and counts as zero.
     """
     impl_repo = str(declaration.get("implementation", {}).get("repo", "")).strip()
-    refs = declaration.get("reference", [])
-    primary_ref = refs[0] if refs and isinstance(refs[0], Mapping) else {}
+    primary_ref = resolve_authoritative_reference(declaration) if declaration.get("reference") else {}
     ref_kind = str(primary_ref.get("kind", "")).strip()
     ref_identity = primary_ref.get("identity", {})
     ident_json = canonical_json(ref_identity) if isinstance(ref_identity, Mapping) else "{}"
@@ -1019,4 +1019,37 @@ def append_registration_once(
             payload=payload,
             store=store,
             dedupe_check=_dedupe,
+        )
+
+
+def append_discrepancy_entry(
+    store_root: Path | str | ParityStore,
+    *,
+    record_id: str,
+    discrepancy_id: str,
+    discrepancy_sha256: str,
+    pair_key: str = "",
+    payload: Mapping[str, Any] | None = None,
+    supersedes: str = "",
+    store: ParityStore | None = None,
+) -> ParityLedgerEntry:
+    """Append a ``discrepancy`` ledger entry (WP44, §3.14.2 / §3.17.6).
+
+    Idempotency / supersession is managed under :func:`ledger_lock` using ``entry_id`` as the
+    discrepancy's ``created`` ordering stamp against evidence runs.
+    """
+    body = dict(payload or {})
+    body.setdefault("discrepancy_id", discrepancy_id)
+    body.setdefault("discrepancy_sha256", discrepancy_sha256)
+    lock_root = store_root.root if isinstance(store_root, ParityStore) else store_root
+    with ledger_lock(lock_root):
+        return append_entry(
+            store_root,
+            kind=KIND_DISCREPANCY,
+            record_id=record_id,
+            declaration_sha256=discrepancy_sha256,
+            pair_key=pair_key,
+            payload=body,
+            supersedes=supersedes,
+            store=store,
         )

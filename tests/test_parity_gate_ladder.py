@@ -347,6 +347,7 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
         'kind = "upstream_live"\nidentity = { repo = "https://bathos-tests.invalid/u", commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
     )
     from tests._parity_judgements import materialize_test_declaration, seed_scaffold_judgements
+    from tests._parity_registry_seed import seed_default_test_registry
 
     raw = materialize_test_declaration(raw)
     decl_path.write_text(raw, encoding="utf-8")
@@ -357,6 +358,7 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
     # G16: the scaffold's judgement ids need records. Imported here, not at module top: cisternal loads
     # this file by path as the enforcer, where the `tests` package is not importable.
     seed_scaffold_judgements(store)
+    seed_default_test_registry(store)
     write_run(
         Run(
             project_slug="demo",
@@ -409,5 +411,5 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
     assert len(g_adv.result["grade_inputs"]["gate_stages"]) == 26
 
     _, rep = build_parity_report(g_adv.result_path, decl_path=decl_path, parity_store=store, catalog_dir=cat, mode_state_dir=ms_dir)
-    # WP05a activates G03, G05, G06, G07, G16 and G20 as shadow (default stage): 1 advisory + 8 shadow.
-    assert "gates: 0 enforce, 1 advisory, 8 shadow, 17 not active" in rep["badge"]["t1"]
+    # WP05e (G08, G09, G19) + WP44 (G21) on top of Ring 1 -> 13 active (1 advisory + 12 shadow), 13 not active.
+    assert "gates: 0 enforce, 1 advisory, 12 shadow, 13 not active" in rep["badge"]["t1"]

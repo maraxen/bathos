@@ -9,10 +9,12 @@
     "cell_id",
     "run_id",
     "input_sha256",
-    "ours_bundle_sha256",
-    "ours_arrays",
     "adapter",
     "compared_calls"
+  ],
+  "anyOf": [
+    { "required": ["ours_bundle_sha256", "ours_arrays"] },
+    { "required": ["per_input"] }
   ],
   "properties": {
     "schema_version": { "type": "string", "const": "cell_evidence.v1" },
@@ -36,13 +38,27 @@
       }
     },
     "input_transforms": { "type": "array" },
-    "ours_bundle_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "ours_bundle_sha256": {
+      "oneOf": [
+        { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        { "type": "null" }
+      ]
+    },
     "ours_arrays": {
-      "type": "object",
-      "additionalProperties": {
-        "type": "object",
-        "required": ["member_name", "canonical_digest", "dtype", "shape"]
-      }
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["canonical_digest", "dtype", "shape"],
+            "anyOf": [
+              { "required": ["member_name"] },
+              { "required": ["member_names"] }
+            ]
+          }
+        },
+        { "type": "null" }
+      ]
     },
     "reference_bundle_sha256": {
       "oneOf": [
@@ -56,12 +72,30 @@
           "type": "object",
           "additionalProperties": {
             "type": "object",
-            "required": ["member_name", "canonical_digest", "dtype", "shape"]
+            "required": ["canonical_digest", "dtype", "shape"],
+            "anyOf": [
+              { "required": ["member_name"] },
+              { "required": ["member_names"] }
+            ]
           }
         },
         { "type": "null" }
       ]
     },
+    "per_input": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "required": ["ours"],
+        "properties": {
+          "ours": { "$ref": "#/$defs/per_input_side" },
+          "reference": { "$ref": "#/$defs/per_input_side" },
+          "input_shapes": { "$ref": "#/$defs/input_shapes_map" }
+        }
+      }
+    },
+    "input_shapes": { "$ref": "#/$defs/input_shapes_map" },
     "reference_dump_sha256": {
       "oneOf": [
         { "type": "string", "pattern": "^[0-9a-f]{64}$" },
@@ -117,6 +151,7 @@
             ]
           },
           "exception": { "type": "string" },
+          "exit_status": { "type": ["integer", "null"] },
           "call_count": { "type": "integer", "minimum": 1 },
           "pid": { "type": "integer", "minimum": 1 },
           "code_key": { "type": "object" },
@@ -128,5 +163,34 @@
     "witnesses": { "type": "object" },
     "evidence_level": { "type": "string", "enum": ["self_reported", "reexecuted"] },
     "created_at": { "type": "string" }
+  },
+  "$defs": {
+    "input_shapes_map": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "type": "string", "pattern": "\\S" },
+      "additionalProperties": { "type": "integer", "minimum": 0 }
+    },
+    "per_input_side": {
+      "type": "object",
+      "required": ["status", "accepted", "crashed"],
+      "properties": {
+        "status": { "type": "string", "enum": ["accepted", "rejected", "crashed"] },
+        "accepted": { "type": "boolean" },
+        "crashed": { "type": "boolean" },
+        "reason": { "type": "string", "minLength": 1 },
+        "arrays": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["canonical_digest", "dtype", "shape"],
+            "anyOf": [
+              { "required": ["member_name"] },
+              { "required": ["member_names"] }
+            ]
+          }
+        }
+      }
+    }
   }
 }

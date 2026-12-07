@@ -20,7 +20,7 @@ import math
 import os
 import tomllib
 import zipfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import field as dc_field
 from datetime import UTC, datetime
@@ -36,15 +36,26 @@ from bathos.errors import ParityVerifyError
 from bathos.git import capture_git_state
 from bathos.index import connect_read
 from bathos.parity.axes import (
-    RING1_ACTIVE_G_CODES,
+    ACTIVE_G_CODES,
     compute_axes_and_clauses,
     extract_chained_base_axes,
+)
+from bathos.parity.corpus import (
+    CorpusError,
+    check_corpus_disjointness,
+    compare_per_input_statuses,
+    load_corpus_list,
 )
 from bathos.parity.declare import (
     ParityDeclareError,
     load_declaration_baseline,
     load_declaration_version_meta,
     load_parsed_declaration,
+)
+from bathos.parity.discrepancy import (
+    collect_discrepancy_run_ids,
+    discover_discrepancies_path,
+    parse_discrepancies_toml,
 )
 from bathos.parity.evidence import (
     COMPARED_CALL_MALFORMED,
@@ -56,6 +67,10 @@ from bathos.parity.evidence import (
     compared_call_messages,
     load_cell_evidence_for_record,
     validate_cell_evidence,
+)
+from bathos.parity.g21 import (
+    evaluate_g21_record,
+    is_bug_compatible_cell,
 )
 from bathos.parity.gate_ladder import load_parity_gate_stages
 from bathos.parity.grader_core import (
@@ -78,6 +93,15 @@ from bathos.parity.grader_core import (
 from bathos.parity.grader_env import PARTIALLY_APPLIED, resolve_chained_base_result
 from bathos.parity.grader_env import check_cell as check_cell_env
 from bathos.parity.grader_env import select_tolerance as _select_tolerance
+from bathos.parity.grader_registry import (
+    FLAG_NOT_EXPOSED,
+    FLAG_REGISTRY_UNVERIFIED,
+    RegistryDriftCheckResult,
+    check_cell_tier_bounds,
+    evaluate_knob_coverage,
+    evaluate_registry_drift,
+    waiver_matches_cell,
+)
 from bathos.parity.judgement import judgement_root
 from bathos.parity.ledger import (
     KIND_DECLARATION,
@@ -92,6 +116,7 @@ from bathos.parity.ledger import (
     verify_chain,
 )
 from bathos.parity.metrics import compare_bitwise, compare_within_tolerance, get_backend_identity
+from bathos.parity.npy_stdlib import STRING_DTYPE, RawArray, StringArray
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.schema import (
     DATA_TIER_RANK,
@@ -100,11 +125,16 @@ from bathos.parity.schema import (
     STANDARD_VERSION,
     WEIGHTS_CHECKPOINT_STATUSES_GRADABLE,
     ParityValidationError,
+    SchemaVersionError,
+    ValidationIssue,
+    check_schema_version,
     compute_cell_id,
     evidence_run_counts_as_dirty,
     is_sha256_hex,
+    resolve_authoritative_reference,
     revision11_missing_fields,
     split_store_environment,
+    upgrade_declaration,
     validate_declaration,
 )
 from bathos.parity.sealed_dump import (
@@ -163,6 +193,7 @@ def _verify_implementation_weights(
     declaration: Mapping[str, Any],
     decl_path: Path,
     manifests: Sequence[Mapping[str, Any]],
+    portable_context: PortableReplayContext | None = None,
 ) -> dict[str, Any] | None:
     impl = declaration.get("implementation")
     if not isinstance(impl, Mapping):
@@ -209,24 +240,40 @@ def _verify_implementation_weights(
             if not isinstance(opt_val, str) or not opt_val.strip():
                 raise ParityGradeError(f"[implementation.weights].{opt_field} must be a non-empty string")
 
-    art_p = _resolve_weights_artifact_path(decl_path, raw_art_path)
-    if not art_p.is_file():
-        raise ParityGradeError(
-            f"[implementation.weights] artifact_path does not exist: {art_p} (declared {raw_art_path!r})"
+    if portable_context is not None and not portable_context.weights_included:
+        # Portable export omits weight binaries by default (spec §9.4.1); digests are verified
+        # against the portable manifest metadata while the unrepeatable file check is reported.
+        w_meta = portable_context.weights_metadata
+        if isinstance(w_meta, Mapping):
+            meta_sha = w_meta.get("artifact_sha256")
+            if meta_sha is not None and str(meta_sha).strip().lower() != str(expected_sha).strip().lower():
+                raise ParityGradeError(
+                    f"[implementation.weights] artifact_sha256 mismatch against portable manifest: "
+                    f"expected {expected_sha}, manifest has {meta_sha}"
+                )
+    else:
+        art_p = (
+            portable_context.weights_local_path
+            if portable_context is not None and portable_context.weights_local_path is not None
+            else _resolve_weights_artifact_path(decl_path, raw_art_path)
         )
-    h = hashlib.sha256()
-    try:
-        with art_p.open("rb") as fh:
-            while chunk := fh.read(1024 * 1024):
-                h.update(chunk)
-    except OSError as exc:
-        raise ParityGradeError(f"[implementation.weights] failed to read {art_p}: {exc}") from exc
-    actual_sha = h.hexdigest()
-    if actual_sha != expected_sha:
-        raise ParityGradeError(
-            f"[implementation.weights] artifact_sha256 mismatch for {art_p}: "
-            f"expected {expected_sha}, got {actual_sha}"
-        )
+        if not art_p.is_file():
+            raise ParityGradeError(
+                f"[implementation.weights] artifact_path does not exist: {art_p} (declared {raw_art_path!r})"
+            )
+        h = hashlib.sha256()
+        try:
+            with art_p.open("rb") as fh:
+                while chunk := fh.read(1024 * 1024):
+                    h.update(chunk)
+        except OSError as exc:
+            raise ParityGradeError(f"[implementation.weights] failed to read {art_p}: {exc}") from exc
+        actual_sha = h.hexdigest()
+        if actual_sha != expected_sha:
+            raise ParityGradeError(
+                f"[implementation.weights] artifact_sha256 mismatch for {art_p}: "
+                f"expected {expected_sha}, got {actual_sha}"
+            )
 
     verified: dict[str, Any] = {
         "artifact_path": raw_art_path,
@@ -238,6 +285,21 @@ def _verify_implementation_weights(
     if weights_sec.get("hf_revision") is not None:
         verified["hf_revision"] = str(weights_sec["hf_revision"])
     return verified
+
+
+@dataclass(frozen=True)
+class PortableReplayContext:
+    """Clean-shell replay context supplied by an imported portable record (WP58)."""
+
+    project_slug: str
+    runs_by_id: Mapping[str, Run] = dc_field(default_factory=dict)
+    validity_by_id: Mapping[str, ValidityResult] = dc_field(default_factory=dict)
+    run_supersession_edges: tuple[tuple[str, str, str], ...] = ()
+    withheld_shas: frozenset[str] = frozenset()
+    withheld_reasons: Mapping[str, str] = dc_field(default_factory=dict)
+    weights_included: bool = False
+    weights_local_path: Path | None = None
+    weights_metadata: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -256,6 +318,8 @@ class GradeResult:
     environment_differs: list[dict[str, Any]] = dc_field(default_factory=list)
     #: On ``--verify``, the stored result parsed from the same bytes that were verified (read once).
     stored_result: dict[str, Any] | None = None
+    #: Cells whose array replay was skipped because a referenced member was marked ``withheld``.
+    skipped_cells: tuple[str, ...] = ()
 
 
 def _package_version() -> str:
@@ -267,8 +331,13 @@ def _package_version() -> str:
     return ver
 
 
-def _resolve_record_project_slug(dpath: Path, declaration: Mapping[str, Any]) -> str:
-    """Resolve the owning bathos project slug from ``.bth.toml`` or ``BTH_PROJECT_SLUG`` (no silent fallback)."""
+def _resolve_record_project_slug(
+    dpath: Path,
+    declaration: Mapping[str, Any],
+    *,
+    portable_context: PortableReplayContext | None = None,
+) -> str:
+    """Resolve the owning bathos project slug from ``.bth.toml``, ``BTH_PROJECT_SLUG``, or ``portable_context``."""
     from bathos.config import find_project_config
 
     _ = declaration
@@ -291,6 +360,8 @@ def _resolve_record_project_slug(dpath: Path, declaration: Mapping[str, Any]) ->
     env_slug = os.environ.get("BTH_PROJECT_SLUG", "").strip()
     if env_slug:
         return env_slug
+    if portable_context is not None and portable_context.project_slug.strip():
+        return portable_context.project_slug.strip()
     raise ParityDeclareError(
         f"Cannot resolve project slug for {dpath}: no .bth.toml found and BTH_PROJECT_SLUG is unset"
     )
@@ -338,7 +409,18 @@ def _hook_identity(hook: CellOverlayHook | ContextCellHook) -> str:
     return f"{mod}:{qual}" if mod else str(qual)
 
 
-def _load_runs_by_id(catalog_dir: Path | None, run_ids: Sequence[str]) -> dict[str, Run]:
+def _load_runs_by_id(
+    catalog_dir: Path | None,
+    run_ids: Sequence[str],
+    *,
+    portable_context: PortableReplayContext | None = None,
+) -> dict[str, Run]:
+    if portable_context is not None:
+        return {
+            rid: portable_context.runs_by_id[rid]
+            for rid in dict.fromkeys(str(r) for r in run_ids if r)
+            if rid in portable_context.runs_by_id
+        }
     if catalog_dir is None or not catalog_dir.exists() or not run_ids:
         return {}
     by_id: dict[str, Run] = {}
@@ -376,8 +458,14 @@ def _is_strictly_later(later_run: Run, earlier_run: Run) -> bool:
         return False
 
 
-def _load_run_supersession_edges(catalog_dir: Path | None) -> list[tuple[str, str, str]]:
+def _load_run_supersession_edges(
+    catalog_dir: Path | None,
+    *,
+    portable_context: PortableReplayContext | None = None,
+) -> list[tuple[str, str, str]]:
     """Return all ``(entity_id, superseded_by_id, reason)`` run->run supersession edges from catalog."""
+    if portable_context is not None:
+        return list(portable_context.run_supersession_edges)
     if catalog_dir is None or not catalog_dir.exists():
         return []
     backend = _resolve_backend(catalog_dir)
@@ -447,6 +535,84 @@ def _load_bundle_arrays(store: ParityStore, bundle_sha: str) -> dict[str, np.nda
     npz_bytes = store.get_bytes(bundle_sha)
     with np.load(io.BytesIO(npz_bytes), allow_pickle=False) as z:
         return {k: np.asarray(z[k]) for k in sorted(z.files)}
+
+
+def _is_exact_only_value(val: np.ndarray | StringArray) -> bool:
+    if isinstance(val, StringArray):
+        return True
+    return val.dtype.kind == "b" or val.dtype == np.int64 or val.dtype.kind in ("U", "S", "T")
+
+
+def _array_dtype_str(val: np.ndarray | StringArray) -> str:
+    return STRING_DTYPE if isinstance(val, StringArray) else val.dtype.str
+
+
+def _array_le_dtype(val: np.ndarray | StringArray) -> Any:
+    return STRING_DTYPE if isinstance(val, StringArray) else val.dtype.newbyteorder("<")
+
+
+def _extract_entries_from_npz(
+    raw_npz: Mapping[str, np.ndarray],
+    descriptors: Mapping[str, Mapping[str, Any]] | None,
+) -> dict[str, np.ndarray | StringArray]:
+    if descriptors is None:
+        out: dict[str, np.ndarray | StringArray] = {}
+        for k, arr in raw_npz.items():
+            if arr.dtype == np.bool_:
+                RawArray("|b1", arr.shape, arr.tobytes("C"))
+            out[k] = arr
+        return out
+    out = {}
+    for arr_name in sorted(descriptors):
+        meta = descriptors[arr_name]
+        if meta.get("dtype") == STRING_DTYPE:
+            mnames = meta["member_names"]
+            off_key = str(mnames[0])[:-4]
+            utf_key = str(mnames[1])[:-4]
+            off_arr = raw_npz[off_key]
+            utf_arr = raw_npz[utf_key]
+            out[arr_name] = StringArray.from_parts(
+                RawArray("<i8", off_arr.shape, off_arr.tobytes("C")),
+                RawArray("|u1", utf_arr.shape, utf_arr.tobytes("C")),
+                shape=meta["shape"],
+            )
+        else:
+            mkey = str(meta["member_name"])[:-4]
+            arr = raw_npz[mkey]
+            if arr.dtype == np.bool_:
+                RawArray("|b1", arr.shape, arr.tobytes("C"))
+            out[arr_name] = arr
+    return out
+
+
+def _load_bundle_entries(
+    store: ParityStore,
+    bundle_sha: str,
+    descriptors: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, np.ndarray | StringArray]:
+    raw_npz = _load_bundle_arrays(store, bundle_sha)
+    return _extract_entries_from_npz(raw_npz, descriptors)
+
+
+def _reject_non_float_for_kind(
+    declared_kind: str,
+    use_id: str,
+    arrays_map: Mapping[str, np.ndarray | StringArray],
+) -> None:
+    if declared_kind in ("bitwise", "behavioural"):
+        return
+    for arr_name, val in sorted(arrays_map.items()):
+        if _is_exact_only_value(val):
+            raise ParityValidationError(
+                [
+                    ValidationIssue(
+                        f"use[{use_id}]",
+                        "G10_NON_FLOAT_KIND",
+                        f"string/bool/int64 array {arr_name!r} ({_array_dtype_str(val)}) is forbidden under "
+                        f"parity_kind={declared_kind!r}; only bitwise or behavioural apply (§3.4)",
+                    )
+                ]
+            )
 
 
 def _finite_or_none(val: float | None) -> float | None:
@@ -546,8 +712,7 @@ def _count_prior_records_on_pair(
 
 
 def _target_revisions_from_decl(declaration: Mapping[str, Any], impl_rev: str) -> dict[str, Any]:
-    refs = declaration.get("reference", [])
-    ref_entry = refs[0] if refs else {}
+    ref_entry = resolve_authoritative_reference(declaration) if declaration.get("reference") else {}
     return {
         "implementation": impl_rev,
         "reference": {
@@ -595,6 +760,353 @@ def _resolve_basis_evidence_dump_sha(
     return False, None
 
 
+def _resolve_decision_fn(spec: str) -> Callable[[Any], Any] | None:
+    if not isinstance(spec, str) or ":" not in spec:
+        return None
+    mod_name, _, attr_name = spec.partition(":")
+    if not mod_name.strip() or not attr_name.strip():
+        return None
+    import importlib
+
+    try:
+        mod = importlib.import_module(mod_name.strip())
+        fn: Any = mod
+        for part in attr_name.strip().split("."):
+            fn = getattr(fn, part)
+        return fn if callable(fn) else None
+    except Exception:
+        return None
+
+
+def _evaluate_per_input_manifest(
+    *,
+    manifest: Mapping[str, Any],
+    declaration: Mapping[str, Any],
+    plan_cell: Mapping[str, Any],
+    declared_kind: str,
+    ref_kind: str,
+    ref_entry: Mapping[str, Any],
+    store: ParityStore,
+    sealed_dump_cache: dict[str, dict[str, np.ndarray]],
+    rid: str,
+    m_sha: Any,
+    input_key: tuple[tuple[str, ...], tuple[str, ...]],
+    inp: Mapping[str, Any],
+    ref_source: str | None,
+    manifest_ev_level: str,
+    bug_compatible: bool = False,
+) -> dict[str, Any]:
+    use_id = str(plan_cell["use_id"])
+    use_obj = next((u for u in declaration.get("use", []) if u.get("id") == use_id), {})
+    csha = str(plan_cell.get("corpus_sha256", "")).strip()
+    try:
+        corpus_list = load_corpus_list(store, csha)
+    except CorpusError:
+        return {
+            "run_id": rid,
+            "manifest_sha256": m_sha,
+            "verdict": "inconclusive",
+            "flags": ["input_mismatch"],
+            "achieved_kinds": [],
+            "max_abs_diff": None,
+            "max_rel_diff": None,
+            "saw_nonfinite_abs": True,
+            "saw_nonfinite_rel": True,
+            "per_array_metrics": {},
+            "tolerance_ref": plan_cell.get("tolerance_id"),
+            "n": 0,
+            "nondegeneracy": {"status": "not_checked_ring0"},
+            "input_key": input_key,
+            "input_sha256": inp,
+            "reference_source": ref_source,
+            "evidence_level": manifest_ev_level,
+        }
+
+    ours_npz: dict[str, np.ndarray] = {}
+    ref_npz: dict[str, np.ndarray] = {}
+    load_flag: str | None = None
+    if manifest.get("ours_bundle_sha256"):
+        try:
+            ours_npz = _load_bundle_arrays(store, str(manifest["ours_bundle_sha256"]))
+        except (FileNotFoundError, ValueError, KeyError, zipfile.BadZipFile, EOFError, OSError):
+            load_flag = "digest_mismatch"
+    if load_flag is None and manifest.get("reference_bundle_sha256"):
+        try:
+            ref_npz = _load_bundle_arrays(store, str(manifest["reference_bundle_sha256"]))
+        except (FileNotFoundError, ValueError, KeyError, zipfile.BadZipFile, EOFError, OSError):
+            load_flag = "digest_mismatch"
+
+    if load_flag is not None:
+        return {
+            "run_id": rid,
+            "manifest_sha256": m_sha,
+            "verdict": "fail",
+            "flags": [load_flag],
+            "achieved_kinds": [],
+            "max_abs_diff": None,
+            "max_rel_diff": None,
+            "saw_nonfinite_abs": True,
+            "saw_nonfinite_rel": True,
+            "per_array_metrics": {},
+            "tolerance_ref": plan_cell.get("tolerance_id"),
+            "n": 0,
+            "nondegeneracy": {"status": "not_checked_ring0"},
+            "input_key": input_key,
+            "input_sha256": inp,
+            "reference_source": ref_source,
+            "evidence_level": manifest_ev_level,
+        }
+
+    per_input_map: Mapping[str, Any] = manifest.get("per_input", {})
+    decision_fn = (
+        _resolve_decision_fn(str(use_obj.get("decision_function", "")))
+        if declared_kind == "behavioural"
+        else None
+    )
+
+    per_input_results: dict[str, dict[str, Any]] = {}
+    n_agree = 0
+    n_fail = 0
+    n_missing = 0
+    n_crashed = 0
+    n_both_rejected = 0
+    all_bitwise = True
+    all_within_tol = True
+    saw_degenerate = False
+    saw_missing_tol = False
+    saw_fixture_mismatch = False
+    saw_pending_behav = False
+    worst_abs: float | None = None
+    worst_rel: float | None = None
+    saw_nonfinite_abs = False
+    saw_nonfinite_rel = False
+    total_elems = 0
+    degenerate_reasons: list[str] = []
+
+    for inp_sha in corpus_list:
+        entry = per_input_map.get(inp_sha)
+        if not isinstance(entry, Mapping):
+            n_missing += 1
+            n_fail += 1
+            all_bitwise = False
+            all_within_tol = False
+            per_input_results[inp_sha] = {"agreed": False, "status": "missing"}
+            continue
+        ours_side = entry["ours"]
+        ref_side = entry.get("reference")
+        ours_st = str(ours_side["status"])
+        ref_st = str(ref_side["status"]) if isinstance(ref_side, Mapping) else "accepted"
+        status_ok, status_reason = compare_per_input_statuses(ours_st, ref_st)
+        if not status_ok:
+            n_fail += 1
+            if status_reason == "crashed":
+                n_crashed += 1
+            all_bitwise = False
+            all_within_tol = False
+            per_input_results[inp_sha] = {"agreed": False, "status": status_reason}
+            continue
+        if status_reason == "both_rejected":
+            n_agree += 1
+            n_both_rejected += 1
+            per_input_results[inp_sha] = {"agreed": True, "status": "both_rejected"}
+            continue
+
+        # both_accepted
+        try:
+            ours_entries = _extract_entries_from_npz(ours_npz, ours_side.get("arrays"))
+            if isinstance(ref_side, Mapping):
+                ref_entries = _extract_entries_from_npz(ref_npz, ref_side.get("arrays"))
+            elif ref_kind == "sealed_dump":
+                dump_sha = str(ref_entry.get("identity", {}).get("dump_sha256", "")).strip().lower()
+                if dump_sha not in sealed_dump_cache:
+                    sealed_dump_cache[dump_sha] = load_sealed_dump_arrays(store, dump_sha)
+                ref_entries = dict(sealed_dump_cache[dump_sha])
+            else:
+                ref_entries = {}
+        except (ValueError, KeyError):
+            saw_fixture_mismatch = True
+            n_fail += 1
+            all_bitwise = False
+            all_within_tol = False
+            per_input_results[inp_sha] = {"agreed": False, "status": "digest_mismatch"}
+            continue
+
+        if set(ours_entries.keys()) != set(ref_entries.keys()):
+            saw_fixture_mismatch = True
+            n_fail += 1
+            all_bitwise = False
+            all_within_tol = False
+            per_input_results[inp_sha] = {"agreed": False, "status": "fixture_mismatch"}
+            continue
+
+        _reject_non_float_for_kind(declared_kind, use_id, ours_entries)
+        _reject_non_float_for_kind(declared_kind, use_id, ref_entries)
+
+        if declared_kind == "behavioural":
+            if decision_fn is None:
+                saw_pending_behav = True
+                per_input_results[inp_sha] = {"agreed": None, "status": "pending_wp05c"}
+            else:
+                arg_o = (
+                    next(iter(ours_entries.values()))
+                    if len(ours_entries) == 1
+                    else ours_entries
+                )
+                arg_r = (
+                    next(iter(ref_entries.values()))
+                    if len(ref_entries) == 1
+                    else ref_entries
+                )
+                dec_o = decision_fn(arg_o)
+                dec_r = decision_fn(arg_r)
+                ok = bool(dec_o == dec_r)
+                if ok:
+                    n_agree += 1
+                else:
+                    n_fail += 1
+                per_input_results[inp_sha] = {
+                    "agreed": ok,
+                    "status": "agree" if ok else "disagree",
+                }
+            continue
+
+        inp_bw_ok = True
+        inp_tol_ok = True
+        inp_deg = False
+        for arr_name in sorted(ours_entries):
+            ours_a = ours_entries[arr_name]
+            ref_a = ref_entries[arr_name]
+            bw = compare_bitwise(ours_a, ref_a, allow_all_nonfinite_matching_masks=bug_compatible)
+            if not bw.equal:
+                inp_bw_ok = False
+                all_bitwise = False
+            if bw.degenerate or ours_a.size == 0 or ref_a.size == 0:
+                inp_deg = True
+                saw_degenerate = True
+                reason_txt = f"{inp_sha[:8]}/{arr_name}: {bw.reason or 'degenerate 0-element array'}"
+                if reason_txt not in degenerate_reasons:
+                    degenerate_reasons.append(reason_txt)
+            total_elems += int(ours_a.size)
+            if _is_exact_only_value(ours_a) or _is_exact_only_value(ref_a):
+                inp_tol_ok = False
+                all_within_tol = False
+                continue
+            tol = _select_tolerance(declaration, plan_cell, _array_dtype_str(ref_a))
+            if tol is not None:
+                ew = compare_within_tolerance(
+                    ours_a,
+                    ref_a,
+                    atol=float(tol["atol"]),
+                    rtol=float(tol["rtol"]),
+                    allow_all_nonfinite_matching_masks=bug_compatible,
+                )
+                if not ew.within_tolerance:
+                    inp_tol_ok = False
+                    all_within_tol = False
+                if ew.degenerate:
+                    inp_deg = True
+                    saw_degenerate = True
+                fin_abs = _finite_or_none(ew.max_abs_diff)
+                fin_rel = _finite_or_none(ew.max_rel_diff)
+                if fin_abs is None:
+                    saw_nonfinite_abs = True
+                elif not saw_nonfinite_abs:
+                    worst_abs = fin_abs if worst_abs is None else max(worst_abs, fin_abs)
+                if fin_rel is None:
+                    saw_nonfinite_rel = True
+                elif not saw_nonfinite_rel:
+                    worst_rel = fin_rel if worst_rel is None else max(worst_rel, fin_rel)
+            elif declared_kind == "within_tolerance":
+                saw_missing_tol = True
+                inp_tol_ok = False
+                all_within_tol = False
+            else:
+                inp_tol_ok = inp_bw_ok
+
+        inp_ok = (not inp_deg) and (inp_bw_ok if declared_kind == "bitwise" else inp_tol_ok)
+        if inp_ok:
+            n_agree += 1
+            per_input_results[inp_sha] = {"agreed": True, "status": "agree"}
+        else:
+            n_fail += 1
+            per_input_results[inp_sha] = {"agreed": False, "status": "disagree"}
+
+    input_counts = {
+        "total": len(corpus_list),
+        "agreeing": n_agree,
+        "failing": n_fail,
+        "missing": n_missing,
+        "crashed": n_crashed,
+        "both_rejected": n_both_rejected,
+    }
+    min_n = int(use_obj.get("min_n", 1))
+    achieved: list[str] = []
+    if declared_kind == "behavioural":
+        if saw_pending_behav or float(use_obj.get("threshold", 1.0)) < 1.0:
+            verdict = "inconclusive"
+            flags = ["kind_grader_not_active_ring0"]
+        elif len(corpus_list) < min_n:
+            verdict = "inconclusive"
+            flags = ["statistic_undefined"]
+        elif n_agree == len(corpus_list):
+            verdict = "pass"
+            flags = []
+            achieved = ["behavioural"]
+        else:
+            verdict = "fail"
+            flags = ["kind_shortfall"]
+    else:
+        if not saw_degenerate and n_agree == len(corpus_list) and n_missing == 0 and n_crashed == 0:
+            if all_bitwise:
+                achieved.append("bitwise")
+            if all_within_tol and not saw_missing_tol:
+                achieved.append("within_tolerance")
+        if len(corpus_list) < min_n:
+            verdict = "inconclusive"
+            flags = ["statistic_undefined"]
+        elif saw_fixture_mismatch:
+            verdict = "fail"
+            flags = ["fixture_mismatch"]
+        elif saw_degenerate:
+            verdict = "inconclusive"
+            flags = ["degenerate_capture"]
+        elif saw_missing_tol:
+            verdict = "fail"
+            flags = ["basis_insufficient"]
+        elif declared_kind in achieved:
+            verdict = "pass"
+            flags = []
+        else:
+            verdict = "fail"
+            flags = ["kind_shortfall"]
+
+    return {
+        "run_id": rid,
+        "manifest_sha256": m_sha,
+        "verdict": verdict,
+        "flags": flags,
+        "achieved_kinds": achieved,
+        "max_abs_diff": None if saw_nonfinite_abs else worst_abs,
+        "max_rel_diff": None if saw_nonfinite_rel else worst_rel,
+        "saw_nonfinite_abs": saw_nonfinite_abs,
+        "saw_nonfinite_rel": saw_nonfinite_rel,
+        "per_array_metrics": {},
+        "tolerance_ref": plan_cell.get("tolerance_id"),
+        "n": total_elems,
+        "nondegeneracy": (
+            {"status": "degenerate", "reasons": degenerate_reasons}
+            if degenerate_reasons
+            else {"status": "not_checked_ring0"}
+        ),
+        "input_key": input_key,
+        "input_sha256": inp,
+        "reference_source": ref_source,
+        "evidence_level": manifest_ev_level,
+        "per_input_results": per_input_results,
+        "input_counts": input_counts,
+    }
+
+
 def _evaluate_single_manifest(
     *,
     manifest: Mapping[str, Any],
@@ -606,6 +1118,7 @@ def _evaluate_single_manifest(
     store: ParityStore,
     sealed_dump_cache: dict[str, dict[str, np.ndarray]],
     floor_cache: dict[tuple[str, str | None], bool] | None = None,
+    bug_compatible: bool = False,
 ) -> dict[str, Any]:
     rid = str(manifest["run_id"])
     m_sha = manifest.get("manifest_sha256")
@@ -632,7 +1145,12 @@ def _evaluate_single_manifest(
     # Owner ruling (2026-11-30): evidence without compared-call records is refused, first and by name.
     if "compared_calls" not in manifest:
         raise CellEvidenceError(f"{PREDATES_COMPARED_CALLS} (manifest {m_sha})")
-    ingest_errors = validate_cell_evidence(manifest, store=store)
+    corpus_sha = (
+        str(plan_cell["corpus_sha256"]).strip()
+        if plan_cell.get("pooling_rule") == "per_input" and plan_cell.get("corpus_sha256")
+        else None
+    )
+    ingest_errors = validate_cell_evidence(manifest, store=store, corpus_sha256=corpus_sha)
     if ingest_errors:
         # Compared-call problems go to the spec's verdict and reason (G25 row, §3.11.1); any other
         # ingest error keeps the existing `fail` with `digest_mismatch`.
@@ -664,13 +1182,34 @@ def _evaluate_single_manifest(
             "evidence_level": manifest_ev_level,
         }
 
-    ours_arrays: dict[str, np.ndarray] = {}
-    ref_arrays: dict[str, np.ndarray] = {}
+    if manifest.get("per_input") is not None:
+        return _evaluate_per_input_manifest(
+            manifest=manifest,
+            declaration=declaration,
+            plan_cell=plan_cell,
+            declared_kind=declared_kind,
+            ref_kind=ref_kind,
+            ref_entry=ref_entry,
+            store=store,
+            sealed_dump_cache=sealed_dump_cache,
+            rid=rid,
+            m_sha=m_sha,
+            input_key=input_key,
+            inp=inp,
+            ref_source=ref_source,
+            manifest_ev_level=manifest_ev_level,
+            bug_compatible=bug_compatible,
+        )
+
+    ours_arrays: dict[str, np.ndarray | StringArray] = {}
+    ref_arrays: dict[str, np.ndarray | StringArray] = {}
     missing_ours: list[str] = []
     load_flag: str | None = None
 
     try:
-        ours_arrays = _load_bundle_arrays(store, str(manifest["ours_bundle_sha256"]))
+        ours_arrays = _load_bundle_entries(
+            store, str(manifest["ours_bundle_sha256"]), manifest.get("ours_arrays")
+        )
     except (FileNotFoundError, ValueError, KeyError, zipfile.BadZipFile, EOFError, OSError):
         load_flag = "digest_mismatch"
 
@@ -734,7 +1273,9 @@ def _evaluate_single_manifest(
                         missing_ours = []
         elif manifest.get("reference_bundle_sha256"):
             try:
-                ref_arrays = _load_bundle_arrays(store, str(manifest["reference_bundle_sha256"]))
+                ref_arrays = _load_bundle_entries(
+                    store, str(manifest["reference_bundle_sha256"]), manifest.get("reference_arrays")
+                )
             except (FileNotFoundError, ValueError, KeyError, zipfile.BadZipFile, EOFError, OSError):
                 load_flag = "digest_mismatch"
             else:
@@ -783,6 +1324,10 @@ def _evaluate_single_manifest(
             "evidence_level": manifest_ev_level,
         }
 
+    use_id = str(plan_cell["use_id"])
+    _reject_non_float_for_kind(declared_kind, use_id, ours_arrays)
+    _reject_non_float_for_kind(declared_kind, use_id, ref_arrays)
+
     if declared_kind not in ("bitwise", "within_tolerance"):
         return {
             "run_id": rid,
@@ -806,6 +1351,7 @@ def _evaluate_single_manifest(
 
     all_bitwise = True
     all_within_tol = True
+    saw_exact_only = False
     missing_tolerance = False
     floor_confounded = False
     saw_degenerate = False
@@ -821,7 +1367,7 @@ def _evaluate_single_manifest(
     for arr_name in sorted(ours_arrays):
         ours_a = ours_arrays[arr_name]
         ref_a = ref_arrays[arr_name]
-        bw = compare_bitwise(ours_a, ref_a)
+        bw = compare_bitwise(ours_a, ref_a, allow_all_nonfinite_matching_masks=bug_compatible)
         if not bw.equal:
             all_bitwise = False
         if bw.degenerate or ours_a.size == 0 or ref_a.size == 0:
@@ -830,8 +1376,18 @@ def _evaluate_single_manifest(
             if reason_txt not in degenerate_reasons:
                 degenerate_reasons.append(reason_txt)
 
-        tol = _select_tolerance(declaration, plan_cell, ref_a.dtype.str)
-        if tol is not None:
+        tol = _select_tolerance(declaration, plan_cell, _array_dtype_str(ref_a))
+        exact_only = _is_exact_only_value(ours_a) or _is_exact_only_value(ref_a)
+        if exact_only:
+            saw_exact_only = True
+            all_within_tol = False
+            total_elems += int(ours_a.size)
+            per_array_metrics[arr_name] = {
+                "bitwise_equal": bw.equal,
+                "dtype_mismatch": _array_le_dtype(ours_a) != _array_le_dtype(ref_a),
+                "degenerate": bw.degenerate,
+            }
+        elif tol is not None:
             tol_used = str(tol["id"])
             if tol.get("basis") == "decomposition_floor":
                 cites_dump, floor_dump_sha = _resolve_basis_evidence_dump_sha(
@@ -876,6 +1432,7 @@ def _evaluate_single_manifest(
                 ref_a,
                 atol=float(tol["atol"]),
                 rtol=float(tol["rtol"]),
+                allow_all_nonfinite_matching_masks=bug_compatible,
             )
             if not ew.within_tolerance:
                 all_within_tol = False
@@ -916,7 +1473,7 @@ def _evaluate_single_manifest(
             total_elems += int(ours_a.size)
             per_array_metrics[arr_name] = {
                 "bitwise_equal": bw.equal,
-                "dtype_mismatch": ours_a.dtype.newbyteorder("<") != ref_a.dtype.newbyteorder("<"),
+                "dtype_mismatch": _array_le_dtype(ours_a) != _array_le_dtype(ref_a),
                 "degenerate": bw.degenerate,
                 "tolerance_missing": True,
             }
@@ -925,7 +1482,7 @@ def _evaluate_single_manifest(
             total_elems += int(ours_a.size)
             per_array_metrics[arr_name] = {
                 "bitwise_equal": bw.equal,
-                "dtype_mismatch": ours_a.dtype.newbyteorder("<") != ref_a.dtype.newbyteorder("<"),
+                "dtype_mismatch": _array_le_dtype(ours_a) != _array_le_dtype(ref_a),
                 "degenerate": bw.degenerate,
             }
 
@@ -933,7 +1490,11 @@ def _evaluate_single_manifest(
     if not saw_degenerate:
         if all_bitwise:
             achieved.append("bitwise")
-        if not floor_confounded and (all_bitwise or (all_within_tol and not missing_tolerance)):
+        if (
+            not saw_exact_only
+            and not floor_confounded
+            and (all_bitwise or (all_within_tol and not missing_tolerance))
+        ):
             achieved.append("within_tolerance")
 
     if floor_confounded:
@@ -1050,6 +1611,7 @@ def _evaluate_cell(
     missing_judgement_keys: frozenset[tuple[str, str]] = frozenset(),
     env_cache: dict[Any, Any] | None = None,
     floor_cache: dict[tuple[str, str | None], bool] | None = None,
+    registry_check: RegistryDriftCheckResult | None = None,
 ) -> dict[str, Any]:
     comp_id = str(plan_cell["component_id"])
     use_id = str(plan_cell["use_id"])
@@ -1074,10 +1636,14 @@ def _evaluate_cell(
     else:
         declared_kind = str(use_obj["parity_kind"])
         fallback_from = None
-        incompat_cls = None
+        incompat_cls = (
+            str(incompat["class"])
+            if isinstance(incompat, Mapping) and isinstance(incompat.get("class"), str) and incompat["class"].strip()
+            else None
+        )
+    bug_compatible = is_bug_compatible_cell(plan_cell)
 
-    refs = declaration.get("reference", [])
-    ref_entry = refs[0] if refs else {}
+    ref_entry = resolve_authoritative_reference(declaration) if declaration.get("reference") else {}
     ref_kind = str(ref_entry.get("kind", ""))
 
     cell_manifests = list(manifests_by_cell.get(cell_id, []))
@@ -1222,8 +1788,23 @@ def _evaluate_cell(
         base_row["superseded_run_ids"] = sorted(qualifying_superseded)
 
     per_run_evals: list[dict[str, Any]] = []
+    instrumentation = str(declaration.get("parity", {}).get("instrumentation", "instrumented"))
+    is_waived = any(
+        waiver_matches_cell(w, base_row, instrumentation=instrumentation)
+        for w in (declaration.get("waiver", ()) or ())
+        if isinstance(w, Mapping)
+    )
+    if is_waived:
+        base_row["verdict"] = "waived"
+        base_row["flags"] = list(extra_flags)
+    elif bool(plan_cell.get("not_exposed", False)):
+        base_row["verdict"] = "not_covered"
+        if instrumentation == "black_box":
+            base_row["flags"] = [FLAG_NOT_EXPOSED, *extra_flags]
+        else:
+            base_row["flags"] = ["not_exposed_forbidden", *extra_flags]
     # G04 evidence-absence, terminal-status, and invariant rules take precedence before G10
-    if saw_invariant_fail:
+    elif saw_invariant_fail:
         base_row["verdict"] = "fail"
         base_row["flags"] = ["invariant_fail", *extra_flags]
     elif saw_failed_run_status:
@@ -1258,6 +1839,7 @@ def _evaluate_cell(
                 store=store,
                 sealed_dump_cache=sealed_dump_cache,
                 floor_cache=floor_cache,
+                bug_compatible=bug_compatible,
             )
             for m in usable_manifests
         ]
@@ -1325,6 +1907,10 @@ def _evaluate_cell(
         }
         base_row["verdict"] = verdict
         base_row["flags"] = flags
+        if "input_counts" in latest_eval:
+            base_row["input_counts"] = latest_eval["input_counts"]
+        if "per_input_results" in latest_eval:
+            base_row["per_input_results"] = latest_eval["per_input_results"]
 
     # G06 and G07 (§3.11.2, §6.4): our code key, environment, runtime and git state of the runs that
     # survived G03/G05. Confirmatory records only. Only a pass becomes inconclusive; any other verdict
@@ -1332,6 +1918,7 @@ def _evaluate_cell(
     if (
         str(declaration.get("parity", {}).get("mode", "")) == "confirmatory"
         and not plan_cell.get("exploratory", False)
+        and base_row["verdict"] not in ("waived", "not_covered")
         and usable_manifests
     ):
         dump_sha256 = (
@@ -1374,6 +1961,27 @@ def _evaluate_cell(
         if FLAG_JUDGEMENT_MISSING not in base_row["flags"]:
             base_row["flags"].append(FLAG_JUDGEMENT_MISSING)
 
+    # G08 (§3.11.2, §4.4): unverified registry or drift flips pass -> inconclusive and marks registry_unverified.
+    if registry_check is not None and not registry_check.verified:
+        if base_row["verdict"] == "pass":
+            base_row["verdict"] = "inconclusive"
+        if FLAG_REGISTRY_UNVERIFIED not in base_row["flags"]:
+            base_row["flags"].append(FLAG_REGISTRY_UNVERIFIED)
+
+    # G19 (§3.15.6): production_shape cells must satisfy registry AxisBounds across all pooled manifests.
+    if base_row["verdict"] not in ("waived", "not_covered", "not_run") and usable_manifests:
+        tier_verdict, tier_flags = check_cell_tier_bounds(
+            plan_cell,
+            usable_manifests,
+            registry_check.snapshot if registry_check is not None else None,
+        )
+        if tier_verdict is not None:
+            if base_row["verdict"] in ("pass", "inconclusive"):
+                base_row["verdict"] = tier_verdict
+            for fl in tier_flags:
+                if fl not in base_row["flags"]:
+                    base_row["flags"].append(fl)
+
     for hook in hooks:
         extra_overlays = hook(base_row, declaration)
         for ov in extra_overlays:
@@ -1393,6 +2001,78 @@ def _evaluate_cell(
         flags=base_row["flags"],
     )
     return base_row
+
+
+def _cell_referenced_shas(
+    *,
+    cell_id: str,
+    plan_cell: Mapping[str, Any],
+    declaration: Mapping[str, Any],
+    manifests_by_cell: Mapping[str, list[dict[str, Any]]],
+    runs_by_id: Mapping[str, Run],
+    declared_cell_runs: Mapping[str, Sequence[str]],
+    stored_cell: Mapping[str, Any] | None = None,
+) -> set[str]:
+    """Return all lowercase SHA-256 digests referenced by *cell_id* across manifests, runs, and dumps."""
+    shas: set[str] = set()
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str):
+            norm = val.strip().lower()
+            if len(norm) == 64 and all(c in "0123456789abcdef" for c in norm):
+                shas.add(norm)
+
+    for m in manifests_by_cell.get(cell_id, ()):
+        _add(m.get("manifest_sha256"))
+        _add(m.get("ours_bundle_sha256"))
+        _add(m.get("reference_bundle_sha256"))
+        _add(m.get("reference_dump_sha256"))
+        _add(m.get("ref_env_blob_sha256"))
+        inp = m.get("input_sha256")
+        if isinstance(inp, Mapping):
+            for side in ("ours", "reference"):
+                for s in inp.get(side, ()) or ():
+                    _add(s)
+        for arr_key in ("ours_arrays", "reference_arrays"):
+            amap = m.get(arr_key)
+            if isinstance(amap, Mapping):
+                for meta in amap.values():
+                    if isinstance(meta, Mapping):
+                        _add(meta.get("canonical_digest"))
+        rid = str(m.get("run_id", ""))
+        run = runs_by_id.get(rid)
+        if run is not None:
+            _add(getattr(run, "env_blob_sha256", None))
+
+    for rid in declared_cell_runs.get(cell_id, ()):
+        run = runs_by_id.get(str(rid))
+        if run is not None:
+            _add(getattr(run, "env_blob_sha256", None))
+
+    if isinstance(stored_cell, Mapping):
+        _add(stored_cell.get("cell_evidence_sha256"))
+        for s in stored_cell.get("cell_evidence_sha256s", ()) or ():
+            _add(s)
+        inp = stored_cell.get("input_sha256")
+        if isinstance(inp, Mapping):
+            for side in ("ours", "reference"):
+                for s in inp.get(side, ()) or ():
+                    _add(s)
+
+    for ref in declaration.get("reference", ()) or ():
+        if isinstance(ref, Mapping) and ref.get("kind") == "sealed_dump":
+            ident = ref.get("identity")
+            if isinstance(ident, Mapping):
+                _add(ident.get("dump_sha256"))
+
+    tol_id = plan_cell.get("tolerance_id")
+    for tol in declaration.get("tolerance", ()) or ():
+        if isinstance(tol, Mapping) and (tol_id is None or tol.get("id") == tol_id):
+            be = tol.get("basis_evidence")
+            if isinstance(be, Mapping):
+                _add(be.get("dump_sha256"))
+
+    return shas
 
 
 def _build_result_payload(
@@ -1419,8 +2099,39 @@ def _build_result_payload(
     replay: bool = False,
     recorded_mark_hash: str | None = None,
     recorded_judgement_hash: str | None = None,
+    portable_context: PortableReplayContext | None = None,
+    withheld_shas: frozenset[str] = frozenset(),
+    stored_result: Mapping[str, Any] | None = None,
+    skipped_cells_out: list[str] | None = None,
+    recorded_drift_run_id: str | None = None,
+    recorded_drift_sha256: str | None = None,
+    recorded_proving_run_id: str | None = None,
+    recorded_proving_sha256: str | None = None,
+    recorded_first_drift_run_id: str | None = None,
+    recorded_first_drift_sha256: str | None = None,
+    recorded_first_proving_run_id: str | None = None,
+    recorded_first_proving_sha256: str | None = None,
+    recorded_discrepancies_sha256: str | None = None,
 ) -> dict[str, Any]:
     record_id = str(declaration["parity"]["record_id"])
+    disc_sha: str | None = None
+    discrepancy_doc: dict[str, Any] | None = None
+    if replay:
+        if recorded_discrepancies_sha256 is not None:
+            if not store.has(recorded_discrepancies_sha256):
+                raise ParityVerifyError(
+                    f"Missing discrepancies CAS blob {recorded_discrepancies_sha256!r} in store {store.root}"
+                )
+            disc_sha = recorded_discrepancies_sha256
+            discrepancy_doc = parse_discrepancies_toml(store.get_bytes(disc_sha))
+    else:
+        disc_path = discover_discrepancies_path(decl_path)
+        if disc_path is not None:
+            raw_disc_bytes = disc_path.read_bytes()
+            disc_sha = hashlib.sha256(raw_disc_bytes).hexdigest()
+            if not store.has(disc_sha):
+                store.put_bytes(raw_disc_bytes)
+            discrepancy_doc = parse_discrepancies_toml(raw_disc_bytes)
     uses_by_id = {str(u["id"]): u for u in declaration.get("use", [])}
     allowed_cell_ids = {
         compute_cell_id(
@@ -1483,11 +2194,42 @@ def _build_result_payload(
         for rid in rids:
             if str(rid) not in results_clock_run_ids:
                 results_clock_run_ids.append(str(rid))
-    clock_runs_by_id = _load_runs_by_id(catalog_dir, [*referenced_run_ids, *results_clock_run_ids])
+    clock_runs_by_id = (
+        _load_runs_by_id(
+            catalog_dir,
+            [*referenced_run_ids, *results_clock_run_ids],
+            portable_context=portable_context,
+        )
+        if portable_context is not None
+        else _load_runs_by_id(catalog_dir, [*referenced_run_ids, *results_clock_run_ids])
+    )
     runs_by_id = {rid: clock_runs_by_id[rid] for rid in referenced_run_ids if rid in clock_runs_by_id}
+    aux_run_ids = list(collect_discrepancy_run_ids(discrepancy_doc))
+    for ref_item in declaration.get("reference", []) or []:
+        if isinstance(ref_item, Mapping) and ref_item.get("kind") == "published_values":
+            ident = ref_item.get("identity")
+            if isinstance(ident, Mapping) and isinstance(ident.get("transcription_run_id"), str):
+                trid = ident["transcription_run_id"].strip()
+                if trid and trid not in aux_run_ids:
+                    aux_run_ids.append(trid)
+    if aux_run_ids:
+        aux_runs_by_id = (
+            _load_runs_by_id(catalog_dir, aux_run_ids, portable_context=portable_context)
+            if portable_context is not None
+            else _load_runs_by_id(catalog_dir, aux_run_ids)
+        )
+    else:
+        aux_runs_by_id = {}
+    all_runs_by_id = {**aux_runs_by_id, **runs_by_id}
     known_run_ids = [rid for rid in referenced_run_ids if rid in runs_by_id]
     validity_by_id: dict[str, ValidityResult] = {}
-    if known_run_ids and catalog_dir is not None:
+    if portable_context is not None:
+        validity_by_id = {
+            rid: portable_context.validity_by_id[rid]
+            for rid in known_run_ids
+            if rid in portable_context.validity_by_id
+        }
+    elif known_run_ids and catalog_dir is not None:
         validity_by_id = resolve_validity(known_run_ids, catalog_dir=catalog_dir)
         if not (catalog_dir / "bathos.db").is_file() and (catalog_dir / "archived_items").is_dir():
             # Cool-tier archived_items fallback before `bth compact` creates bathos.db (S5: never swallow errors)
@@ -1513,7 +2255,7 @@ def _build_result_payload(
                         is_hidden=True,
                     )
 
-    run_supersession_edges = _load_run_supersession_edges(catalog_dir)
+    run_supersession_edges = _load_run_supersession_edges(catalog_dir, portable_context=portable_context)
 
     all_hooks = [*_REGISTERED_OVERLAY_HOOKS, *overlay_hooks]
     all_context_hooks = [*_REGISTERED_CONTEXT_HOOKS, *context_hooks]
@@ -1601,10 +2343,57 @@ def _build_result_payload(
     )
     sealed_dump_cache: dict[str, dict[str, np.ndarray]] = {}
     floor_cache: dict[tuple[str, str | None], bool] = {}
+    registry_check = evaluate_registry_drift(
+        store,
+        declaration,
+        as_of=as_of,
+        replay=replay,
+        recorded_drift_run_id=recorded_drift_run_id,
+        recorded_drift_sha256=recorded_drift_sha256,
+        baseline_declaration=first_decl,
+    )
+    eff_withheld = frozenset(s.strip().lower() for s in withheld_shas if isinstance(s, str) and s.strip())
+    if portable_context is not None and portable_context.withheld_shas:
+        eff_withheld = eff_withheld | frozenset(
+            s.strip().lower() for s in portable_context.withheld_shas if isinstance(s, str) and s.strip()
+        )
+    stored_cells_by_id: dict[str, dict[str, Any]] = {}
+    stored_ev_runs_by_id: dict[str, dict[str, Any]] = {}
+    if isinstance(stored_result, Mapping):
+        for sc in stored_result.get("cells", ()) or ():
+            if isinstance(sc, Mapping) and sc.get("cell_id"):
+                stored_cells_by_id[str(sc["cell_id"])] = dict(sc)
+        for sr in stored_result.get("evidence_runs", ()) or ():
+            if isinstance(sr, Mapping) and sr.get("run_id"):
+                stored_ev_runs_by_id[str(sr["run_id"])] = dict(sr)
     evaluated_cells: list[dict[str, Any]] = []
     for plan_cell in declaration.get("cell_plan", []):
         uid = str(plan_cell["use_id"])
         use_obj = uses_by_id[uid]
+        cid = compute_cell_id(
+            str(plan_cell["component_id"]),
+            uid,
+            plan_cell["knob_setting"],
+            plan_cell["axis_value"],
+            str(plan_cell["data_tier"]),
+            str(plan_cell["pairing"]),
+        )
+        stored_c = stored_cells_by_id.get(cid)
+        if eff_withheld and replay and stored_c is not None:
+            ref_shas = _cell_referenced_shas(
+                cell_id=cid,
+                plan_cell=plan_cell,
+                declaration=declaration,
+                manifests_by_cell=manifests_by_cell,
+                runs_by_id=runs_by_id,
+                declared_cell_runs=declared_cell_runs,
+                stored_cell=stored_c,
+            )
+            if ref_shas & eff_withheld:
+                if skipped_cells_out is not None and cid not in skipped_cells_out:
+                    skipped_cells_out.append(cid)
+                evaluated_cells.append(stored_c)
+                continue
         evaluated_cells.append(
             _evaluate_cell(
                 declaration=declaration,
@@ -1627,9 +2416,43 @@ def _build_result_payload(
                 missing_judgement_keys=missing_keys,
                 env_cache=env_cache,
                 floor_cache=floor_cache,
+                registry_check=registry_check,
             )
         )
     evaluated_cells.sort(key=lambda c: str(c["cell_id"]))
+
+    # WP59 (§3.4): re-check pairwise disjointness across corpus cells of each use;
+    # any overlapping cell becomes inconclusive ('input_mismatch').
+    corpora_by_use: dict[str, list[tuple[str, list[str]]]] = {}
+    corpus_error_cells: set[str] = set()
+    for plan_cell in declaration.get("cell_plan", []):
+        if plan_cell.get("pooling_rule") != "per_input":
+            continue
+        cid = compute_cell_id(
+            str(plan_cell["component_id"]),
+            str(plan_cell["use_id"]),
+            plan_cell["knob_setting"],
+            plan_cell["axis_value"],
+            str(plan_cell["data_tier"]),
+            str(plan_cell["pairing"]),
+        )
+        csha = str(plan_cell.get("corpus_sha256", "")).strip()
+        try:
+            digests = load_corpus_list(store, csha)
+        except CorpusError:
+            corpus_error_cells.add(cid)
+            continue
+        corpora_by_use.setdefault(str(plan_cell["use_id"]), []).append((cid, digests))
+    overlapping_cells = set(corpus_error_cells)
+    for _use_id, cid_a, cid_b, _shared in check_corpus_disjointness(corpora_by_use):
+        overlapping_cells.add(cid_a)
+        overlapping_cells.add(cid_b)
+    if overlapping_cells:
+        for cell_row in evaluated_cells:
+            if str(cell_row["cell_id"]) in overlapping_cells:
+                cell_row["verdict"] = "inconclusive"
+                if "input_mismatch" not in cell_row["flags"]:
+                    cell_row["flags"].append("input_mismatch")
 
     all_superseded_runs = sorted(
         {str(rid) for c in evaluated_cells for rid in c.get("superseded_run_ids", [])}
@@ -1678,6 +2501,7 @@ def _build_result_payload(
         declaration=declaration,
         decl_path=decl_path,
         manifests=graded_manifests,
+        portable_context=portable_context,
     )
 
     evidence_runs_summary: list[dict[str, Any]] = []
@@ -1686,6 +2510,16 @@ def _build_result_payload(
     cited_by_counted = _runs_cited_by_counted_cells(evaluated_cells, declaration) - not_evidence
     for rid in referenced_run_ids:
         run = runs_by_id.get(rid)
+        run_env_sha = getattr(run, "env_blob_sha256", None) if run is not None else None
+        if (
+            eff_withheld
+            and replay
+            and isinstance(run_env_sha, str)
+            and run_env_sha.strip().lower() in eff_withheld
+            and rid in stored_ev_runs_by_id
+        ):
+            evidence_runs_summary.append(stored_ev_runs_by_id[rid])
+            continue
         val = validity_by_id.get(rid)
         if val is None:
             eff_state = "superseded" if rid in globally_superseded_set else ("current" if run else "unknown")
@@ -1728,8 +2562,7 @@ def _build_result_payload(
     )
     has_dirty_evidence_run = bool(dirty_evidence_run_ids)
 
-    refs_list = declaration.get("reference", [])
-    primary_ref = refs_list[0] if refs_list else {}
+    primary_ref = resolve_authoritative_reference(declaration) if declaration.get("reference") else {}
     chained_base_axes: dict[str, Any] | None = None
     if primary_ref.get("kind") == "chained_record":
         base_res_info = resolve_chained_base_result(primary_ref, store.root, env_cache)
@@ -1744,17 +2577,47 @@ def _build_result_payload(
                         if "base_record_unresolved" not in c["flags"]:
                             c["flags"].append("base_record_unresolved")
 
+    evaluate_g21_record(
+        declaration=declaration,
+        first_decl=first_decl,
+        evaluated_cells=evaluated_cells,
+        discrepancy_doc=discrepancy_doc,
+        store=store,
+        grade_context=grade_context,
+        all_runs_by_id=all_runs_by_id,
+        clock_runs_by_id=clock_runs_by_id,
+        expected_project_slug=expected_project_slug,
+        judgement_mark=judgement_mark,
+        results_start=results_start,
+        first_has_prior_runs=first_has_prior_runs,
+    )
+    knob_cov = evaluate_knob_coverage(
+        store,
+        declaration,
+        registry_check.snapshot,
+        evaluated_cells=evaluated_cells,
+        has_registered_declaration=registered_sha is not None,
+        as_of=as_of,
+        replay=replay,
+        recorded_proving_run_id=recorded_proving_run_id,
+        recorded_proving_sha256=recorded_proving_sha256,
+    )
+
     clauses, gates, cell_counts = compute_axes_and_clauses(
         declaration=declaration,
         cells=evaluated_cells,
-        active_g_codes=RING1_ACTIVE_G_CODES,
+        active_g_codes=ACTIVE_G_CODES,
         gate_stages=gate_stages,
         baseline_sha=registered_sha if registered_sha is not None else baseline_sha,
         graded_sha=decl_sha,
         has_registered_declaration=registered_sha is not None,
-        knobs_uncovered=None,  # G09 WP05e not active in Ring 0/1
-        knobs_non_excluded=None,
-        knobs_covered=None,
+        knobs_uncovered=knob_cov.knobs_uncovered,
+        knobs_non_excluded=knob_cov.knobs_non_excluded,
+        knobs_covered=knob_cov.knobs_covered,
+        knobs_excluded=knob_cov.knobs_excluded,
+        knobs_extension=knob_cov.knobs_extension,
+        refused_waivers=knob_cov.refused_waivers,
+        force_amended=registry_check.registry_id_changed,
         accounted_differences=False,
         chained_base=chained_base_axes,
     )
@@ -1766,59 +2629,130 @@ def _build_result_payload(
 
     # Dual display: whenever graded declaration differs from first declaration (§3.17.3, WP05d)
     dual_display_result: dict[str, Any] | None = None
+    first_reg_check: RegistryDriftCheckResult | None = None
+    first_knob_cov_res: Any = None
     if baseline_sha and first_decl is not None and decl_sha != baseline_sha:
-        first_missing_keys = missing_judgements(first_decl, judgement_ids_upto(store.root, judgement_mark))
-        first_uses = {str(u["id"]): u for u in first_decl.get("use", [])}
-        first_cells: list[dict[str, Any]] = []
-        for plan_cell in first_decl.get("cell_plan", []):
-            uid = str(plan_cell["use_id"])
-            if uid not in first_uses:
-                continue
-            first_cells.append(
-                _evaluate_cell(
-                    declaration=first_decl,
+        first_has_withheld = False
+        if eff_withheld and replay and isinstance(stored_result, Mapping):
+            for plan_cell in first_decl.get("cell_plan", []):
+                cid_first = compute_cell_id(
+                    str(plan_cell["component_id"]),
+                    str(plan_cell["use_id"]),
+                    plan_cell["knob_setting"],
+                    plan_cell["axis_value"],
+                    str(plan_cell["data_tier"]),
+                    str(plan_cell["pairing"]),
+                )
+                ref_shas_first = _cell_referenced_shas(
+                    cell_id=cid_first,
                     plan_cell=plan_cell,
-                    use_obj=first_uses[uid],
-                    store=store,
+                    declaration=first_decl,
                     manifests_by_cell=manifests_by_cell,
                     runs_by_id=runs_by_id,
-                    validity_by_id=validity_by_id,
-                    run_supersession_edges=run_supersession_edges,
                     declared_cell_runs=declared_cell_runs,
-                    expected_project_slug=expected_project_slug,
-                    sealed_dump_cache=sealed_dump_cache,
-                    hooks=all_hooks,
-                    context=grade_context,
-                    context_hooks=all_context_hooks,
-                    static_overlays=g20_cell_overlays,
-                    version_sha=baseline_sha,
-                    run_orderings=ordering_by_run,
-                    missing_judgement_keys=first_missing_keys,
-                    env_cache=env_cache,
+                    stored_cell=stored_cells_by_id.get(cid_first),
                 )
+                if ref_shas_first & eff_withheld:
+                    first_has_withheld = True
+                    if skipped_cells_out is not None and cid_first not in skipped_cells_out:
+                        skipped_cells_out.append(cid_first)
+        stored_dual = stored_result.get("dual_display_result") if isinstance(stored_result, Mapping) else None
+        if first_has_withheld and isinstance(stored_dual, Mapping):
+            dual_display_result = dict(stored_dual)
+        else:
+            first_reg_check = evaluate_registry_drift(
+                store,
+                first_decl,
+                as_of=as_of,
+                replay=replay,
+                recorded_drift_run_id=recorded_first_drift_run_id,
+                recorded_drift_sha256=recorded_first_drift_sha256,
+                baseline_declaration=None,
             )
-        first_cells.sort(key=lambda c: str(c["cell_id"]))
-        first_clauses, _first_gates, first_counts = compute_axes_and_clauses(
-            declaration=first_decl,
-            cells=first_cells,
-            active_g_codes=RING1_ACTIVE_G_CODES,
-            gate_stages=gate_stages,
-            baseline_sha=baseline_sha,
-            graded_sha=baseline_sha,
-            has_registered_declaration=False,
-            knobs_uncovered=None,
-            accounted_differences=False,
-            chained_base=chained_base_axes,
-        )
-        first_sup = sorted({str(rid) for c in first_cells for rid in c.get("superseded_run_ids", [])})
-        if first_sup:
-            first_counts["superseded_runs"] = len(first_sup)
-        dual_display_result = {
-            "basis": "first_declared",
-            "declaration_sha256": baseline_sha,
-            "clauses": first_clauses,
-            "cell_counts": first_counts,
-        }
+            first_missing_keys = missing_judgements(first_decl, judgement_ids_upto(store.root, judgement_mark))
+            first_uses = {str(u["id"]): u for u in first_decl.get("use", [])}
+            first_cells: list[dict[str, Any]] = []
+            for plan_cell in first_decl.get("cell_plan", []):
+                uid = str(plan_cell["use_id"])
+                if uid not in first_uses:
+                    continue
+                first_cells.append(
+                    _evaluate_cell(
+                        declaration=first_decl,
+                        plan_cell=plan_cell,
+                        use_obj=first_uses[uid],
+                        store=store,
+                        manifests_by_cell=manifests_by_cell,
+                        runs_by_id=runs_by_id,
+                        validity_by_id=validity_by_id,
+                        run_supersession_edges=run_supersession_edges,
+                        declared_cell_runs=declared_cell_runs,
+                        expected_project_slug=expected_project_slug,
+                        sealed_dump_cache=sealed_dump_cache,
+                        hooks=all_hooks,
+                        context=grade_context,
+                        context_hooks=all_context_hooks,
+                        static_overlays=g20_cell_overlays,
+                        version_sha=baseline_sha,
+                        run_orderings=ordering_by_run,
+                        missing_judgement_keys=first_missing_keys,
+                        env_cache=env_cache,
+                        floor_cache=floor_cache,
+                        registry_check=first_reg_check,
+                    )
+                )
+            first_cells.sort(key=lambda c: str(c["cell_id"]))
+            evaluate_g21_record(
+                declaration=first_decl,
+                first_decl=first_decl,
+                evaluated_cells=first_cells,
+                discrepancy_doc=discrepancy_doc,
+                store=store,
+                grade_context=grade_context,
+                all_runs_by_id=all_runs_by_id,
+                clock_runs_by_id=clock_runs_by_id,
+                expected_project_slug=expected_project_slug,
+                judgement_mark=judgement_mark,
+                results_start=results_start,
+                first_has_prior_runs=first_has_prior_runs,
+            )
+            first_knob_cov_res = evaluate_knob_coverage(
+                store,
+                first_decl,
+                first_reg_check.snapshot,
+                evaluated_cells=first_cells,
+                has_registered_declaration=False,
+                as_of=as_of,
+                replay=replay,
+                recorded_proving_run_id=recorded_first_proving_run_id,
+                recorded_proving_sha256=recorded_first_proving_sha256,
+            )
+            first_clauses, _first_gates, first_counts = compute_axes_and_clauses(
+                declaration=first_decl,
+                cells=first_cells,
+                active_g_codes=ACTIVE_G_CODES,
+                gate_stages=gate_stages,
+                baseline_sha=baseline_sha,
+                graded_sha=baseline_sha,
+                has_registered_declaration=False,
+                knobs_uncovered=first_knob_cov_res.knobs_uncovered,
+                knobs_non_excluded=first_knob_cov_res.knobs_non_excluded,
+                knobs_covered=first_knob_cov_res.knobs_covered,
+                knobs_excluded=first_knob_cov_res.knobs_excluded,
+                knobs_extension=first_knob_cov_res.knobs_extension,
+                refused_waivers=first_knob_cov_res.refused_waivers,
+                accounted_differences=False,
+                chained_base=chained_base_axes,
+            )
+            first_sup = sorted({str(rid) for c in first_cells for rid in c.get("superseded_run_ids", [])})
+            if first_sup:
+                first_counts["superseded_runs"] = len(first_sup)
+            dual_display_result = {
+                "basis": "first_declared",
+                "declaration_sha256": baseline_sha,
+                "clauses": first_clauses,
+                "cell_counts": first_counts,
+            }
 
     # Derived results_seen (§3.17.1): true iff prior_runs non-empty OR any evidence run exists
     prior_runs = list(declaration.get("parity", {}).get("prior_runs", []))
@@ -1843,7 +2777,10 @@ def _build_result_payload(
     grade_inputs = {
         "as_of": as_of,
         "target_revisions": _target_revisions_from_decl(declaration, impl_rev),
-        "drift_run_id": None,
+        "drift_run_id": registry_check.drift_run_id,
+        "drift_result_sha256": registry_check.drift_result_sha256,
+        "proving_run_id": knob_cov.proving_run_id,
+        "proving_result_sha256": knob_cov.proving_result_sha256,
         "ledger_high_water_mark": ledger_mark,
         "judgement_high_water_mark": judgement_mark,
         "gate_stages": {g["code"]: g["stage"] for g in gates},
@@ -1863,6 +2800,14 @@ def _build_result_payload(
         grade_inputs["judgement_high_water_hash"] = judgement_mark_hash
     if chained_base_axes is not None:
         grade_inputs["chained_base"] = chained_base_axes
+    if first_reg_check is not None and first_reg_check.drift_run_id is not None:
+        grade_inputs["first_drift_run_id"] = first_reg_check.drift_run_id
+        grade_inputs["first_drift_result_sha256"] = first_reg_check.drift_result_sha256
+    if first_knob_cov_res is not None and first_knob_cov_res.proving_run_id is not None:
+        grade_inputs["first_proving_run_id"] = first_knob_cov_res.proving_run_id
+        grade_inputs["first_proving_result_sha256"] = first_knob_cov_res.proving_result_sha256
+    if disc_sha is not None:
+        grade_inputs["discrepancies_sha256"] = disc_sha
     # Sub-rules of codes that are still pending (not in the active set) that this grader applied.
     grade_inputs["partially_applied"] = {code: list(rules) for code, rules in PARTIALLY_APPLIED.items()}
 
@@ -2193,6 +3138,8 @@ def grade_parity_record(
     track_run: bool = True,
     overlay_hooks: Sequence[CellOverlayHook] = (),
     context_hooks: Sequence[ContextCellHook] = (),
+    portable_context: PortableReplayContext | None = None,
+    withheld_shas: Collection[str] | None = None,
 ) -> GradeResult:
     """Grade a parity declaration against stored ``cell_evidence.v1`` (WP05d)."""
     dpath = Path(decl_path).resolve()
@@ -2200,6 +3147,25 @@ def grade_parity_record(
     issues = validate_declaration(declaration)
     if issues:
         raise ParityValidationError(issues)
+    decl_sv = declaration.get("parity", {}).get("schema_version")
+    sv_res = check_schema_version(decl_sv)
+    if not sv_res.can_read:
+        raise ParityGradeError(sv_res.warning or f"Unsupported schema_version {decl_sv!r}")
+    if sv_res.status == "newer_minor_warning":
+        raise ParityGradeError(
+            sv_res.warning
+            or f"Refusing to grade or re-grade newer minor schema_version {decl_sv!r} (§3.15.4)"
+        )
+    if sv_res.status == "older_major_upgrade_needed":
+        if not sv_res.can_grade:
+            raise ParityGradeError(
+                sv_res.warning
+                or f"Declaration schema_version {decl_sv!r} ({sv_res.label}) requires a registered upgrader before grading"
+            )
+        try:
+            declaration, _ = upgrade_declaration(declaration)
+        except SchemaVersionError as exc:
+            raise ParityGradeError(str(exc)) from exc
 
     decl_sha = hashlib.sha256(raw_bytes).hexdigest()
     record_id = str(declaration["parity"]["record_id"])
@@ -2213,10 +3179,11 @@ def grade_parity_record(
     cat_dir: Path | None = None
     if catalog_dir is not None:
         cat_dir = Path(catalog_dir).resolve()
-    elif os.environ.get("BTH_CATALOG_DIR"):
-        cat_dir = Path(os.environ["BTH_CATALOG_DIR"]).resolve()
-    else:
-        cat_dir = default_catalog_dir()
+    elif portable_context is None:
+        if os.environ.get("BTH_CATALOG_DIR"):
+            cat_dir = Path(os.environ["BTH_CATALOG_DIR"]).resolve()
+        else:
+            cat_dir = default_catalog_dir()
 
     first_meta, first_decl = load_declaration_baseline(store, record_id)
     if first_meta is None:
@@ -2225,14 +3192,16 @@ def grade_parity_record(
         )
     baseline_sha = str(first_meta["declaration_sha256"])
     impl_rev = _resolve_decl_revision(store, record_id, decl_sha, first_meta)
-    expected_project_slug = _resolve_record_project_slug(dpath, declaration)
+    expected_project_slug = _resolve_record_project_slug(
+        dpath, declaration, portable_context=portable_context
+    )
     discovered_stages = load_parity_gate_stages(
         mode_state_dir=mode_state_dir,
         start_dir=dpath.parent,
     )
     effective_gate_stages = {
         code: discovered_stages.get(code, "shadow")
-        for code in RING1_ACTIVE_G_CODES
+        for code in ACTIVE_G_CODES
     }
 
     if verify:
@@ -2245,6 +3214,17 @@ def grade_parity_record(
             raise ParityVerifyError(f"Malformed result JSON at {out_p}: {exc}") from exc
         if not isinstance(existing_obj, Mapping):
             raise ParityVerifyError(f"Result JSON at {out_p} must be an object")
+        rec_std_ver = existing_obj.get("standard_version")
+        if isinstance(rec_std_ver, str):
+            try:
+                rec_sv = check_schema_version(rec_std_ver)
+            except SchemaVersionError as exc:
+                raise ParityVerifyError(str(exc)) from exc
+            if not rec_sv.can_grade:
+                raise ParityVerifyError(
+                    rec_sv.warning
+                    or f"Refusing to re-grade result with standard_version {rec_std_ver!r} (§3.15.4)"
+                )
         # grader_version is content (spec §3.11): a result recorded under a different grader cannot be
         # reproduced by this one, so the failure names both versions before the byte comparison.
         recorded_grader = existing_obj.get("grader_version")
@@ -2297,6 +3277,35 @@ def grade_parity_record(
         replay_judgement_hash: str | None = None
         if replay_judgement_mark is not None:
             replay_judgement_hash = _recorded_mark(recorded_inputs, "judgement_high_water_hash", out_p)
+        def _opt_recorded_str(key: str) -> str | None:
+            val = recorded_inputs.get(key)
+            if val is not None and not isinstance(val, str):
+                raise ParityVerifyError(f"Result JSON at {out_p} has invalid grade_inputs.{key}")
+            return val
+
+        replay_drift_run_id = _opt_recorded_str("drift_run_id")
+        replay_drift_sha256 = _opt_recorded_str("drift_result_sha256")
+        replay_proving_run_id = _opt_recorded_str("proving_run_id")
+        replay_proving_sha256 = _opt_recorded_str("proving_result_sha256")
+        replay_first_drift_run_id = _opt_recorded_str("first_drift_run_id")
+        replay_first_drift_sha256 = _opt_recorded_str("first_drift_result_sha256")
+        replay_first_proving_run_id = _opt_recorded_str("first_proving_run_id")
+        replay_first_proving_sha256 = _opt_recorded_str("first_proving_result_sha256")
+
+        raw_disc_sha = recorded_inputs.get("discrepancies_sha256")
+        replay_disc_sha: str | None = None
+        if raw_disc_sha is not None:
+            if not isinstance(raw_disc_sha, str) or not raw_disc_sha.strip():
+                raise ParityVerifyError(f"Result JSON at {out_p} has invalid grade_inputs.discrepancies_sha256")
+            replay_disc_sha = raw_disc_sha.strip().lower()
+        skipped_cells_list: list[str] = []
+        eff_withheld_shas = frozenset(
+            s.strip().lower() for s in (withheld_shas or ()) if isinstance(s, str) and s.strip()
+        )
+        if portable_context is not None and portable_context.withheld_shas:
+            eff_withheld_shas = eff_withheld_shas | frozenset(
+                s.strip().lower() for s in portable_context.withheld_shas if isinstance(s, str) and s.strip()
+            )
         replayed = _build_result_payload(
             declaration=declaration,
             decl_path=dpath,
@@ -2320,6 +3329,19 @@ def grade_parity_record(
             replay=True,
             recorded_mark_hash=replay_mark_hash,
             recorded_judgement_hash=replay_judgement_hash,
+            portable_context=portable_context,
+            withheld_shas=eff_withheld_shas,
+            stored_result=existing_obj,
+            skipped_cells_out=skipped_cells_list,
+            recorded_drift_run_id=replay_drift_run_id,
+            recorded_drift_sha256=replay_drift_sha256,
+            recorded_proving_run_id=replay_proving_run_id,
+            recorded_proving_sha256=replay_proving_sha256,
+            recorded_first_drift_run_id=replay_first_drift_run_id,
+            recorded_first_drift_sha256=replay_first_drift_sha256,
+            recorded_first_proving_run_id=replay_first_proving_run_id,
+            recorded_first_proving_sha256=replay_first_proving_sha256,
+            recorded_discrepancies_sha256=replay_disc_sha,
         )
         replayed_bytes = serialize_result(replayed)
         if replayed_bytes != existing_bytes:
@@ -2347,6 +3369,7 @@ def grade_parity_record(
                     environment_note=environment_note(diffs),
                     environment_differs=diffs,
                     stored_result=existing_obj,
+                    skipped_cells=tuple(sorted(skipped_cells_list)),
                 )
             # Content differs. The cause is content, so the error is the plain verify error; any
             # environment difference is named only as a secondary line (spec §3.11, revision 11).
@@ -2362,6 +3385,7 @@ def grade_parity_record(
             grade_run_id=None,
             verified=True,
             stored_result=existing_obj,
+            skipped_cells=tuple(sorted(skipped_cells_list)),
         )
 
     effective_as_of = as_of or datetime.now(UTC).isoformat()
