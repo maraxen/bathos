@@ -3,7 +3,7 @@
     "bathos": {
       "args": [
         "--from",
-        "bathos==0.19.1",
+        "bathos==0.20.0",
         "bth-mcp"
       ],
       "command": "uvx",

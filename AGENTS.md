@@ -10,11 +10,13 @@ bathos is a standalone experiment tracking CLI for a single researcher across 10
 
 ---
 
-## Current Status (as of 2026-12-06)
+## Current Status (as of 2026-12-07)
 
-**Latest: v0.19.1 (2026-12-06) — 7,600+ tests collected.**
+**Latest: v0.20.0 (2026-12-07) — 7,600+ tests collected.**
 
 Full version history is in [`CHANGELOG.md`](CHANGELOG.md). Summary of recent versions:
+
+- **Parity Evidence Standard — Ring 2 & Port Provenance (`v0.20.0`)** — `WP03b`/`WP10a`/`WP10b`/`WP11` knob registry, extractors, drift/proving, & alias review protocol; `WP59`/`WP58` stdlib `npy_stdlib` + `corpus` + `str.utf8` + portable PAX `.tar` bundles; `WP22`/`#2314`/`#2322` clean-room verifier TOML, AST `__provenance__` scanner, `[port_provenance]`, & non-record parity scope (`PRTY-004`/`PRTY-005`); and `WP05e`/`WP44` `G08`/`G09`/`G19`/`G21` grader gates, `discrepancies`, `deviations:` T0/T1 split badges, `chained_record` lineage, & `in_house_only` (`ACTIVE_G_CODES`: 13 active / 11 pending checks; `#6949`–`#6958`)
 
 - **Ring 1 Completion & Hygiene (`v0.19.1`)** — `WP05a` full `G06`/`G07` activation (`ref_witness.py` wheel/executable/checkout witnesses, `upstream_live` release form, `chained_record` base resolution/cycle checks/5-axis floor, `in_house` tokens, pooled static env & `git_sha` unanimity; 9 active / 15 pending checks; `#6840`, Ring 1 `#6826` closed) and hygiene cleanup (`#3858`, `#3100`, `#2818`)
 
