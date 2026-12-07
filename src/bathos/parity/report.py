@@ -85,6 +85,23 @@ def _verified_blob_status(store: ParityStore, sha: str) -> str:
         return "absent"
 
 
+def _member_status_fields(
+    store: ParityStore,
+    section: str,
+    sha: str,
+    member_status_overrides: Mapping[Any, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    if member_status_overrides is not None:
+        norm = sha.strip().lower()
+        override = member_status_overrides.get((section, norm)) or member_status_overrides.get(norm)
+        if isinstance(override, Mapping) and "status" in override:
+            out = {"status": str(override["status"])}
+            if isinstance(override.get("reason"), str) and override["reason"].strip():
+                out["reason"] = str(override["reason"])
+            return out
+    return {"status": _verified_blob_status(store, sha)}
+
+
 def canonical_report_bytes(payload: Mapping[str, Any]) -> bytes:
     """Deterministically serialize report JSON with sorted keys and compact canonical float repr."""
     text = canonical_json(payload) + "\n"
@@ -98,6 +115,7 @@ def build_t3_bundle_manifest(
     store: ParityStore,
     store_meta: Mapping[str, str] | None = None,
     write: bool = True,
+    member_status_overrides: Mapping[Any, Mapping[str, Any]] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Build deterministic T3 bundle manifest (§9.3.3) with `absent` markers for un-stored members."""
     record_id = validate_safe_store_segment(str(result["record_id"]), "record_id")
@@ -158,7 +176,7 @@ def build_t3_bundle_manifest(
                         "dtype": None,
                         "shape": None,
                         "declared_span": None,
-                        "status": _verified_blob_status(store, str(sha)),
+                        **_member_status_fields(store, "inputs", str(sha), member_status_overrides),
                     }
                 )
         for arr_side_key in ("ours_arrays", "reference_arrays"):
@@ -181,7 +199,7 @@ def build_t3_bundle_manifest(
                         "dtype": meta.get("dtype"),
                         "shape": meta.get("shape"),
                         "bundle_sha256": bundle_sha,
-                        "status": _verified_blob_status(store, bundle_sha),
+                        **_member_status_fields(store, "arrays", bundle_sha, member_status_overrides),
                     }
                 )
 
@@ -192,7 +210,7 @@ def build_t3_bundle_manifest(
         {
             "sha256": decl_sha,
             "role": "graded",
-            "status": _verified_blob_status(store, decl_sha),
+            **_member_status_fields(store, "declarations", decl_sha, member_status_overrides),
         }
     ]
     dual_display = result.get("dual_display_result")
@@ -203,7 +221,7 @@ def build_t3_bundle_manifest(
                 {
                     "sha256": dual_sha,
                     "role": "first_declared",
-                    "status": _verified_blob_status(store, dual_sha),
+                    **_member_status_fields(store, "declarations", dual_sha, member_status_overrides),
                 }
             )
 
@@ -239,7 +257,10 @@ def build_t3_bundle_manifest(
         else [{"status": "absent"}]
     )
     env_blobs_entries = (
-        [{"sha256": sha, "status": _verified_blob_status(store, sha)} for sha in sorted(env_blob_shas)]
+        [
+            {"sha256": sha, **_member_status_fields(store, "env_blobs", sha, member_status_overrides)}
+            for sha in sorted(env_blob_shas)
+        ]
         if env_blob_shas
         else [{"status": "absent"}]
     )
@@ -256,7 +277,12 @@ def build_t3_bundle_manifest(
         "arrays": arrays_entries,
         "reference_dump_sha256": ref_dump_sha,
         "sealed_dumps": (
-            [{"dump_sha256": ref_dump_sha, "status": _verified_blob_status(store, ref_dump_sha)}]
+            [
+                {
+                    "dump_sha256": ref_dump_sha,
+                    **_member_status_fields(store, "sealed_dumps", ref_dump_sha, member_status_overrides),
+                }
+            ]
             if ref_dump_sha
             else []
         ),
@@ -332,6 +358,9 @@ def build_parity_report(
     write: bool = True,
     pinned_store_meta: Mapping[str, str] | None = None,
     on_verified: Callable[[str | None, Sequence[Mapping[str, Any]]], None] | None = None,
+    portable_context: Any = None,
+    withheld_shas: Sequence[str] | frozenset[str] | None = None,
+    member_status_overrides: Mapping[Any, Mapping[str, Any]] | None = None,
 ) -> BuildReportResult:
     """Build T2 report JSON (`parity_report.v1`), T3 manifest, and T0/T1 badge.
 
@@ -376,6 +405,8 @@ def build_parity_report(
         verify=True,
         track_run=False,
         overlay_hooks=overlay_hooks,
+        portable_context=portable_context,
+        withheld_shas=withheld_shas,
     )
     if on_verified is not None:
         on_verified(replay.environment_note, list(replay.environment_differs))
@@ -387,7 +418,12 @@ def build_parity_report(
         else {"path": display_path(str(store.root)), "layer": store_res.source}
     )
     bundle_sha, _t3_manifest = build_t3_bundle_manifest(
-        result=result, declaration=declaration, store=store, store_meta=store_meta, write=write
+        result=result,
+        declaration=declaration,
+        store=store,
+        store_meta=store_meta,
+        write=write,
+        member_status_overrides=member_status_overrides,
     )
 
     parity_sec = declaration.get("parity", {})
@@ -704,6 +740,7 @@ def verify_parity_report(
     evidence_run_ids: Sequence[str] | None = None,
     cell_runs: Mapping[str, Sequence[str]] | None = None,
     overlay_hooks: Sequence[CellOverlayHook] = (),
+    portable_context: Any = None,
 ) -> dict[str, Any]:
     """Verify full T0 -> T1 -> T2 -> T3 disclosure chain and result/declaration replay."""
     rpath = Path(report_path).resolve()
@@ -749,8 +786,23 @@ def verify_parity_report(
     if not isinstance(t3_manifest, Mapping):
         raise ParityReportVerifyError(f"TIER_LINK_BROKEN:T3 bundle {bundle_sha} must be a JSON object")
 
+    portable_withheld_reasons: dict[str, str] = {}
+    if portable_context is not None:
+        raw_reasons = getattr(portable_context, "withheld_reasons", None)
+        if isinstance(raw_reasons, Mapping):
+            for k, v in raw_reasons.items():
+                if isinstance(k, str) and k.strip():
+                    portable_withheld_reasons[k.strip().lower()] = str(v) if isinstance(v, str) else ""
+        for s in getattr(portable_context, "withheld_shas", ()) or ():
+            if isinstance(s, str) and s.strip():
+                portable_withheld_reasons.setdefault(s.strip().lower(), "")
+
     present_count = 0
     absent_count = 0
+    withheld_shas: set[str] = set()
+    withheld_counted_keys: set[tuple[str, str]] = set()
+    withheld_details: list[dict[str, Any]] = []
+    member_status_overrides: dict[tuple[str, str], dict[str, Any]] = {}
     for section, sha_key in (
         ("declarations", "sha256"),
         ("inputs", "sha256"),
@@ -767,21 +819,64 @@ def verify_parity_report(
                     f"TIER_LINK_BROKEN:T3 manifest {section}[{idx}] must be an object"
                 )
             status = item.get("status")
+            member_sha = item.get(sha_key)
+            norm_sha = member_sha.strip().lower() if isinstance(member_sha, str) and member_sha.strip() else ""
+            canon_dig = (
+                str(item.get("canonical_digest", "")).strip().lower()
+                if section == "arrays" and isinstance(item.get("canonical_digest"), str)
+                else ""
+            )
             if status == "absent":
                 absent_count += 1
+            elif status == "withheld":
+                if not norm_sha:
+                    raise ParityReportVerifyError(
+                        f"TIER_LINK_BROKEN:T3 manifest {section}[{idx}] withheld entry missing {sha_key}"
+                    )
+                reason = item.get("reason")
+                if not isinstance(reason, str) or not reason.strip():
+                    raise ParityReportVerifyError(
+                        f"TIER_LINK_BROKEN:T3 withheld member {section}[{idx}] ({norm_sha}) missing non-empty reason"
+                    )
+                withheld_shas.add(norm_sha)
+                if canon_dig:
+                    withheld_shas.add(canon_dig)
+                if (section, norm_sha) not in withheld_counted_keys:
+                    withheld_counted_keys.add((section, norm_sha))
+                    withheld_details.append({"section": section, "sha256": norm_sha, "reason": reason.strip()})
+                member_status_overrides[(section, norm_sha)] = {"status": "withheld", "reason": reason}
             elif status == "present":
-                member_sha = item.get(sha_key)
-                if not isinstance(member_sha, str) or not member_sha:
+                if not norm_sha:
                     raise ParityReportVerifyError(
                         f"TIER_LINK_BROKEN:T3 manifest {section}[{idx}] missing {sha_key}"
                     )
-                try:
-                    store.get_bytes(member_sha)
-                except (FileNotFoundError, ValueError) as exc:
-                    raise ParityReportVerifyError(
-                        f"TIER_LINK_BROKEN:T3 present member {section}[{idx}] ({member_sha}) missing or corrupt: {exc}"
-                    ) from exc
-                present_count += 1
+                matched_reason: str | None = None
+                if norm_sha in portable_withheld_reasons:
+                    matched_reason = portable_withheld_reasons[norm_sha]
+                elif canon_dig and canon_dig in portable_withheld_reasons:
+                    matched_reason = portable_withheld_reasons[canon_dig]
+                if matched_reason is not None:
+                    if not matched_reason.strip():
+                        raise ParityReportVerifyError(
+                            f"TIER_LINK_BROKEN:T3 withheld member {section}[{idx}] ({norm_sha}) missing non-empty reason"
+                        )
+                    withheld_shas.add(norm_sha)
+                    if canon_dig:
+                        withheld_shas.add(canon_dig)
+                    if (section, norm_sha) not in withheld_counted_keys:
+                        withheld_counted_keys.add((section, norm_sha))
+                        withheld_details.append(
+                            {"section": section, "sha256": norm_sha, "reason": matched_reason.strip()}
+                        )
+                    member_status_overrides[(section, norm_sha)] = {"status": "present"}
+                else:
+                    try:
+                        store.get_bytes(norm_sha)
+                    except (FileNotFoundError, ValueError) as exc:
+                        raise ParityReportVerifyError(
+                            f"TIER_LINK_BROKEN:T3 present member {section}[{idx}] ({norm_sha}) missing or corrupt: {exc}"
+                        ) from exc
+                    present_count += 1
             else:
                 raise ParityReportVerifyError(
                     f"TIER_LINK_BROKEN:T3 manifest {section}[{idx}] has invalid status {status!r}"
@@ -789,6 +884,7 @@ def verify_parity_report(
 
     result_verified = False
     environment_differs: list[dict[str, Any]] = []
+    skipped_cells: list[str] = []
     if res_p is not None and dpath is not None:
         if not res_p.is_file():
             raise ParityReportVerifyError(f"Result file not found: {res_p}")
@@ -809,7 +905,10 @@ def verify_parity_report(
             verify=True,
             track_run=False,
             overlay_hooks=overlay_hooks,
+            portable_context=portable_context,
+            withheld_shas=sorted(withheld_shas),
         )
+        skipped_cells = list(replay.skipped_cells)
         environment_differs.extend(replay.environment_differs)
         # Store path and layer are environment (spec §9.3.3), the same ENVIRONMENT_STORE_KEYS grade verify
         # strips. Any other parity_store key is content: it is refused here, not passed through the rebuild.
@@ -846,6 +945,7 @@ def verify_parity_report(
             store=store,
             store_meta=report.get("parity_store") if isinstance(report.get("parity_store"), Mapping) else None,
             write=False,
+            member_status_overrides=member_status_overrides or None,
         )
         if recomputed_bundle_sha != bundle_sha:
             raise ParityReportVerifyError(
@@ -864,6 +964,9 @@ def verify_parity_report(
                 overlay_hooks=overlay_hooks,
                 write=False,
                 pinned_store_meta=recorded_env,
+                portable_context=portable_context,
+                withheld_shas=sorted(withheld_shas),
+                member_status_overrides=member_status_overrides or None,
             )
         except (BadgeValidationError, ReportLintError, ValueError) as exc:
             raise ParityReportVerifyError(
@@ -891,6 +994,9 @@ def verify_parity_report(
         "bundle_sha256": bundle_sha,
         "present_members": present_count,
         "absent_members": absent_count,
+        "withheld_members": len(withheld_counted_keys),
+        "withheld_details": withheld_details,
+        "skipped_cells": skipped_cells,
         "result_verified": result_verified,
         "environment_differs": environment_differs,
         "environment_note": environment_note(environment_differs) if environment_differs else None,
