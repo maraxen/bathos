@@ -836,6 +836,16 @@ def _validate_use_entry(
     elif kind == "behavioural":
         _require_fields(use, prefix, ("decision_function", "threshold"), issues)
         _require_nonempty_str_fields(use, prefix, ("decision_function",), issues)
+        thr = use.get("threshold")
+        if thr is not None and (
+            isinstance(thr, bool)
+            or not isinstance(thr, (int, float))
+            or not math.isfinite(float(thr))
+            or not (0.0 < float(thr) <= 1.0)
+        ):
+            issues.append(
+                ValidationIssue(f"{prefix}.threshold", "G01_VALUE", f"behavioural threshold must be in (0, 1], got {thr!r}")
+            )
     elif kind == "approximate":
         _require_fields(
             use,
@@ -844,6 +854,43 @@ def _validate_use_entry(
             issues,
         )
         _require_nonempty_str_fields(use, prefix, ("quality_metric", "gained_quantity", "gained_measurement"), issues)
+
+    if "rejects_with" in use and use["rejects_with"] is not None:
+        rw = use["rejects_with"]
+        if not isinstance(rw, list):
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.rejects_with",
+                    "G01_TYPE",
+                    "rejects_with must be a list of exception names or non-zero integer exit statuses",
+                )
+            )
+        else:
+            for rw_idx, item in enumerate(rw):
+                if isinstance(item, bool) or not isinstance(item, (str, int)):
+                    issues.append(
+                        ValidationIssue(
+                            f"{prefix}.rejects_with[{rw_idx}]",
+                            "G01_TYPE",
+                            f"rejects_with entry must be non-empty str or non-zero int, got {item!r}",
+                        )
+                    )
+                elif isinstance(item, str) and not item.strip():
+                    issues.append(
+                        ValidationIssue(
+                            f"{prefix}.rejects_with[{rw_idx}]",
+                            "G01_EMPTY_FIELD",
+                            "rejects_with string entry must be non-empty",
+                        )
+                    )
+                elif isinstance(item, int) and item == 0:
+                    issues.append(
+                        ValidationIssue(
+                            f"{prefix}.rejects_with[{rw_idx}]",
+                            "G01_VALUE",
+                            "rejects_with exit status must be non-zero (0 indicates acceptance)",
+                        )
+                    )
 
     if "floor_multiple" in use:
         fm = use["floor_multiple"]
@@ -2400,6 +2447,7 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
 
             # G02 checks on (reference_kind, parity_kind) and (reference_kind, pairing)
             eff_kind = use_obj.get("parity_kind") if use_obj else None
+            eff_use = use_obj
             incompat = cell.get("incompatibility")
             if incompat is not None:
                 if not isinstance(incompat, Mapping):
@@ -2428,8 +2476,64 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                         _validate_use_entry(fb, f"{prefix}.incompatibility.fallback_use", issues)
                         if isinstance(fb, Mapping) and fb.get("parity_kind") in PARITY_KINDS:
                             eff_kind = fb.get("parity_kind")
+                            eff_use = fb
                             if eff_kind == "within_tolerance":
                                 any_within_tol = True
+
+            # WP59 (§3.4): per_input corpus cell validation (allowed kinds, corpus_sha256, min_n, multiplicity)
+            if pr == "per_input":
+                if isinstance(eff_kind, str) and eff_kind in PARITY_KINDS and eff_kind not in ("bitwise", "within_tolerance", "behavioural"):
+                    issues.append(
+                        ValidationIssue(
+                            f"{prefix}.pooling_rule",
+                            "G10_PER_INPUT_KIND",
+                            f"pooling_rule='per_input' is only valid for bitwise, within_tolerance, or behavioural uses, got {eff_kind!r}",
+                        )
+                    )
+                csha = cell.get("corpus_sha256")
+                if not _is_nonempty_str(csha):
+                    issues.append(
+                        ValidationIssue(
+                            f"{prefix}.corpus_sha256",
+                            "G01_MISSING_FIELD",
+                            "pooling_rule='per_input' requires non-empty corpus_sha256 (§3.4)",
+                        )
+                    )
+                elif not is_sha256_hex(str(csha).strip()):
+                    issues.append(
+                        ValidationIssue(
+                            f"{prefix}.corpus_sha256",
+                            "G01_VALUE",
+                            f"corpus_sha256 must be 64-hex sha256, got {csha!r}",
+                        )
+                    )
+                if isinstance(eff_use, Mapping):
+                    min_n_val = eff_use.get("min_n")
+                    if min_n_val is None or isinstance(min_n_val, bool) or not isinstance(min_n_val, int) or min_n_val < 1:
+                        issues.append(
+                            ValidationIssue(
+                                f"{prefix}.use_id",
+                                "G01_MIN_N",
+                                f"per_input cell use {uid!r} requires integer min_n >= 1, got {min_n_val!r}",
+                            )
+                        )
+                    if eff_kind == "behavioural":
+                        thr_val = eff_use.get("threshold")
+                        if (
+                            isinstance(thr_val, (int, float))
+                            and not isinstance(thr_val, bool)
+                            and math.isfinite(float(thr_val))
+                            and float(thr_val) < 1.0
+                        ):
+                            mult_val = eff_use.get("multiplicity")
+                            if mult_val not in MULTIPLICITY_VALUES:
+                                issues.append(
+                                    ValidationIssue(
+                                        f"{prefix}.use_id",
+                                        "G01_MISSING_FIELD",
+                                        f"behavioural corpus use {uid!r} with threshold < 1 requires multiplicity in {sorted(MULTIPLICITY_VALUES)}",
+                                    )
+                                )
 
             if (
                 auth_ref_kind in REFERENCE_KINDS

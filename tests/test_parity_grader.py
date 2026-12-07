@@ -1299,7 +1299,15 @@ class TestMinimalGraderAndNCs:
         assert c_all["metric_values"]["max_abs_diff"] == pytest.approx(0.5)
 
         # per_input pooling across two inputs where one input had a fail-then-pass
-        pi_toml = decl_path.read_text(encoding="utf-8").replace('pooling_rule = "all_runs"', 'pooling_rule = "per_input"').replace("demo-record-v1", "demo-per-input-v1")
+        from bathos.parity.corpus import store_corpus_list
+
+        csha = store_corpus_list(store, ["a" * 64, "c" * 64])
+        pi_toml = (
+            decl_path.read_text(encoding="utf-8")
+            .replace('pooling_rule = "all_runs"', f'pooling_rule = "per_input"\ncorpus_sha256 = "{csha}"')
+            .replace("[[use]]\n", "[[use]]\nmin_n = 1\n", 1)
+            .replace("demo-record-v1", "demo-per-input-v1")
+        )
         pi_path = repo / "pi.parity.bth.toml"
         pi_path.write_text(pi_toml, encoding="utf-8")
         pi_decl = tomllib.loads(pi_toml)

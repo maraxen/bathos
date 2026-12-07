@@ -15,6 +15,7 @@ import threading
 import time
 import tomllib
 import uuid
+from collections.abc import Sequence
 from contextlib import suppress
 from contextvars import ContextVar
 from pathlib import Path
@@ -1527,6 +1528,7 @@ def run_script(
     remote_bth: str | None = None,
     coverage_validation: bool = False,
     deciding_check_for: str | None = None,
+    inputs: Sequence[str] | None = None,
 ) -> int:
     """Public entry point: one call is one `bth run` unit of work (runlog
     Mode section). `unit_of_work()` fixes the log-mode flag for the whole
@@ -1588,6 +1590,7 @@ def run_script(
             allow_unbound_outputs=allow_unbound_outputs,
             coverage_validation=coverage_validation,
             deciding_check_for=deciding_check_for,
+            inputs=inputs,
         )
     return exit_code
 
@@ -1612,6 +1615,7 @@ def _run_script_impl(
     allow_unbound_outputs: bool = False,
     coverage_validation: bool = False,
     deciding_check_for: str | None = None,
+    inputs: Sequence[str] | None = None,
 ) -> int:
     cwd = Path.cwd() if cwd is None else cwd
     # Resolve the lock/ignore settings FIRST, before any run record or event is written: a malformed config or an
@@ -2518,6 +2522,79 @@ def _run_script_impl(
                 )
             validated_run_id = str(parsed_uuid)
 
+    # WP59 (D7): capture and verify declared run inputs ([parity] inputs / corpus_file + --inputs).
+    run_input_digests: str | None = None
+    sidecar_inputs = list(sidecar.parity_inputs) if (not no_sidecar and sidecar is not None) else []
+    sidecar_corpus_file = (
+        sidecar.parity_corpus_file
+        if (not no_sidecar and sidecar is not None and sidecar.parity_corpus_file)
+        else None
+    )
+    sidecar_inputs_err = (
+        sidecar.parity_inputs_error if (not no_sidecar and sidecar is not None) else ""
+    )
+    cli_inputs = [str(x).strip() for x in (inputs or ()) if isinstance(x, str) and str(x).strip()]
+    if inputs is not None and any(not isinstance(x, str) or not str(x).strip() for x in inputs):
+        sidecar_inputs_err = sidecar_inputs_err or "cli_inputs_invalid"
+
+    if sidecar_inputs_err or sidecar_inputs or sidecar_corpus_file or cli_inputs:
+        from bathos.parity.corpus import (
+            CorpusError,
+            canonical_input_digests_json,
+            capture_run_input_digests,
+        )
+        from bathos.parity.store import ParityStore, ParityStoreConfigError, resolve_parity_store
+
+        if sidecar_inputs_err:
+            err_msg = f"Invalid declared parity inputs in sidecar/CLI ({sidecar_inputs_err})"
+            event("run.error", phase="input_digests", exc_type="CorpusError", exc_msg=err_msg)
+            print(f"Error: input_digests_invalid: {err_msg}", file=sys.stderr)
+            collected = run_advisories_var.get(None)
+            if collected is not None:
+                collected.append({"code": "input_digests_invalid", "message": err_msg})
+            return 1
+        try:
+            store_res = resolve_parity_store(start_dir=cwd)
+            parity_store_obj = (
+                ParityStore(
+                    store_res.path,
+                    max_files=store_res.max_files,
+                    max_bytes=store_res.max_bytes,
+                )
+                if store_res.path is not None
+                else None
+            )
+            combined: list[str] = []
+            if sidecar_inputs or sidecar_corpus_file:
+                sidecar_base = (
+                    bundle.path.parent if (bundle is not None and bundle.found and bundle.path) else cwd
+                )
+                sc_json = capture_run_input_digests(
+                    sidecar_inputs,
+                    corpus_file=sidecar_corpus_file,
+                    base_dir=sidecar_base,
+                    store=parity_store_obj,
+                )
+                if sc_json is not None:
+                    combined.extend(json.loads(sc_json))
+            if cli_inputs:
+                cli_json = capture_run_input_digests(
+                    cli_inputs,
+                    base_dir=cwd,
+                    store=parity_store_obj,
+                )
+                if cli_json is not None:
+                    combined.extend(json.loads(cli_json))
+            run_input_digests = canonical_input_digests_json(combined)
+        except (CorpusError, ParityStoreConfigError, OSError, ValueError) as exc:
+            err_msg = str(exc)
+            event("run.error", phase="input_digests", exc_type=type(exc).__name__, exc_msg=err_msg)
+            print(f"Error: input_digests_invalid: {err_msg}", file=sys.stderr)
+            collected = run_advisories_var.get(None)
+            if collected is not None:
+                collected.append({"code": "input_digests_invalid", "message": err_msg})
+            return 1
+
     # WP19 (spec 261123 §7.3): every run records its prereg status. --no-sidecar is `bypassed`;
     # otherwise the sidecar is checked against HEAD, and a parity-bound sidecar is also anchored to
     # its declaration version. The whole evaluation is bounded by [provenance] anchor_timeout_s
@@ -2604,10 +2681,11 @@ def _run_script_impl(
         # land in the run's free-form metadata JSON.
         metadata=json.dumps(initial_meta) if initial_meta else "{}",
         toolchain_version_source="recorded" if dependency_provenance is not None else None,
-        # v21 (WP12a): env capture. WP19 prereg columns and input digests stay null (see schema).
+        # v21 (WP12a): env capture. WP59 (D7): Run.input_digests (None when undeclared).
         env_blob_sha256=env_capture.blob_sha256 if env_capture else None,
         env_completeness=env_completeness_value,
         env_blob_inline=env_capture.inline_json if env_capture else None,
+        input_digests=run_input_digests,
         # v21 (WP19): prereg status for every run; the declaration blob sha only for a parity-bound
         # sidecar whose declaration is ledgered.
         prereg_status=prereg.status,

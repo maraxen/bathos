@@ -30,7 +30,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from bathos.parity.npy_stdlib import canonical_array_digest, coerce_to_raw_array
+from bathos.parity.npy_stdlib import StringArray, canonical_array_digest, coerce_to_raw_array
 from bathos.parity.pathdisplay import path_for_record
 
 logger = logging.getLogger(__name__)
@@ -112,6 +112,8 @@ def digest_value(value: Any) -> str:
         tag = ["map", items]
     elif isinstance(value, (list, tuple)):
         tag = ["seq", [digest_value(v) for v in value]]
+    elif isinstance(value, StringArray):
+        tag = ["array", value.canonical_digest()]
     else:
         tag = ["array", _array_digest(value)]
     return hashlib.sha256(_canonical_bytes(tag)).hexdigest()
@@ -129,6 +131,8 @@ def _array_digest(value: Any) -> str:
     copying path, because the canonical bytes are little-endian. A non-contiguous host array is copied
     once, through ``tobytes``.
     """
+    if isinstance(value, StringArray):
+        return value.canonical_digest()
     dtype = getattr(value, "dtype", None)
     shape = getattr(value, "shape", None)
     if dtype is None or shape is None:
@@ -554,6 +558,54 @@ class CompareCallSession:
             self._append(base, outcome="returned", output_sha256=_safe(lambda: digest_value(result)))
         return result
 
+    def record_executable(
+        self,
+        executable: Path | str,
+        *,
+        input_sha256: str,
+        exit_status: int,
+        output_sha256: str | None = None,
+    ) -> None:
+        """Append a compared-call record for an external executable invocation (§3.11.1)."""
+        if isinstance(exit_status, bool) or not isinstance(exit_status, int):
+            raise ValueError(f"exit_status must be an int, got {exit_status!r}")
+        exe_path = Path(executable)
+        exe_str = str(executable)
+        try:
+            name = _scrub(exe_path.name or exe_str, "entry_name")
+        except Exception as exc:  # noqa: BLE001
+            name = f"failed:{type(exc).__name__}"
+        file_sha = _safe(lambda: _file_sha256(exe_path)) if exe_path.is_file() else "failed:no_source_file"
+        identity = {
+            "qualname": name,
+            "file": path_for_record(exe_str),
+            "file_sha256": file_sha,
+        }
+        self._counts[name] = self._counts.get(name, 0) + 1
+        base: dict[str, Any] = {
+            "schema": COMPARED_CALL_SCHEMA,
+            "side": self.side,
+            "entry": identity,
+            "input_sha256": input_sha256,
+            "call_count": self._counts[name],
+            "pid": os.getpid(),
+            "code_key": _code_key_pointer(None),
+        }
+        if exit_status == 0:
+            self._append(
+                base,
+                outcome="returned",
+                output_sha256=output_sha256,
+                exit_status=0,
+            )
+        else:
+            self._append(
+                base,
+                outcome="raised",
+                output_sha256=None,
+                exit_status=exit_status,
+            )
+
     def _append(
         self,
         base: dict[str, Any],
@@ -561,6 +613,7 @@ class CompareCallSession:
         outcome: str,
         output_sha256: Any,
         exc: BaseException | None = None,
+        exit_status: int | None = None,
     ) -> None:
         try:
             record = dict(base)
@@ -568,6 +621,8 @@ class CompareCallSession:
             record["output_sha256"] = output_sha256
             if exc is not None:
                 record["exception"] = _scrub(type(exc).__qualname__, "exception")
+            if exit_status is not None:
+                record["exit_status"] = exit_status
             snapshot = runtime_snapshot(self.frameworks)
             record["runtime"] = snapshot
             record["runtime_complete"] = _runtime_complete(snapshot)

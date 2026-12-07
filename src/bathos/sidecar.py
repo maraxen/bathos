@@ -610,6 +610,10 @@ class Sidecar:
     parity_layer_under_test: str = ""
     parity_oracle: str = ""
     parity_scope_error: str = ""
+    # declared parity run inputs / corpus_file (WP59, D7)
+    parity_inputs: list[str] = field(default_factory=list)
+    parity_corpus_file: str = ""
+    parity_inputs_error: str = ""
     # sha256 of the exact bytes this object was parsed from (WP19: the status must describe them)
     source_sha256: str = ""
     # total run-start anchoring budget in seconds, `[provenance] anchor_timeout_s`
@@ -987,6 +991,8 @@ PARITY_SIDECAR_KEYS: frozenset[str] = frozenset(
         "comparison_kind",
         "layer_under_test",
         "oracle",
+        "inputs",
+        "corpus_file",
     }
 )
 #: A parity record id, as in a declaration (spec 261123 §3.2).
@@ -1740,6 +1746,29 @@ def parse_sidecar(path: Path) -> Sidecar:
                 logger.warning(f"{path}: [parity] {msg}")
         if scope_errors:
             sidecar.parity_scope_error = "; ".join(scope_errors)
+        if "inputs" in parity_data:
+            raw_inputs = parity_data.get("inputs")
+            if (
+                isinstance(raw_inputs, list)
+                and raw_inputs
+                and all(isinstance(item, str) and item.strip() for item in raw_inputs)
+            ):
+                sidecar.parity_inputs = [item.strip() for item in raw_inputs]
+            else:
+                sidecar.parity_inputs_error = "inputs_invalid"
+                logger.warning(
+                    f"{path}: [parity] inputs must be a non-empty list of non-empty strings "
+                    f"(got {raw_inputs!r})"
+                )
+        if "corpus_file" in parity_data:
+            raw_cf = parity_data.get("corpus_file")
+            if isinstance(raw_cf, str) and raw_cf.strip():
+                sidecar.parity_corpus_file = raw_cf.strip()
+            else:
+                sidecar.parity_inputs_error = "corpus_file_invalid"
+                logger.warning(
+                    f"{path}: [parity] corpus_file must be a non-empty string (got {raw_cf!r})"
+                )
 
     # Parse [holdout] block (optional, experiment sidecars, spec 261015 §3.4)
     if "holdout" in data:

@@ -519,6 +519,8 @@ def test_sidecar_parses_new_parity_capability_keys(tmp_path: Path) -> None:
         "layer_under_test",
         "comparison_kind",
         "oracle",
+        "inputs",
+        "corpus_file",
     }
     sc_path = tmp_path / "p.bth.toml"
     sc_path.write_text(

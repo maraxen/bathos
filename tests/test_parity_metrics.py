@@ -56,13 +56,19 @@ class TestBitwiseAndElementwiseMetrics:
                 compare_within_tolerance(a, b, atol=bad_atol, rtol=bad_rtol)
 
     def test_int64_uint64_exact_and_complex_modulus(self) -> None:
-        # int64 > 2**53 must not truncate to float64
-        i_a = np.array([2**53 + 1], dtype=np.int64)
-        i_b = np.array([2**53], dtype=np.int64)
-        res_i = compare_within_tolerance(i_a, i_b, atol=0.0, rtol=0.0)
+        # G10 (r11): int64 (<i8) is refused in within_tolerance; int32 and uint64 remain supported
+        i64_a = np.array([2**53 + 1], dtype=np.int64)
+        i64_b = np.array([2**53], dtype=np.int64)
+        with pytest.raises(ValueError, match="int64"):
+            compare_within_tolerance(i64_a, i64_b, atol=0.0, rtol=0.0)
+        assert not compare_bitwise(i64_a, i64_b).equal
+
+        i32_a = np.array([1001], dtype=np.int32)
+        i32_b = np.array([1000], dtype=np.int32)
+        res_i = compare_within_tolerance(i32_a, i32_b, atol=0.0, rtol=0.0)
         assert not res_i.within_tolerance
         assert res_i.max_abs_diff == 1.0
-        assert compare_within_tolerance(i_a, i_b, atol=1.0, rtol=0.0).within_tolerance
+        assert compare_within_tolerance(i32_a, i32_b, atol=1.0, rtol=0.0).within_tolerance
 
         u_a = np.array([2**63 + 1], dtype=np.uint64)
         u_b = np.array([2**63], dtype=np.uint64)
