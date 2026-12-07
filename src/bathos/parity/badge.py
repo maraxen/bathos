@@ -17,6 +17,7 @@ from bathos.parity.schema import (
     STANDARD_VERSION,
     WEIGHTS_CHECKPOINT_STATUSES_GRADABLE,
     evidence_run_counts_as_dirty,
+    resolve_authoritative_reference_from_list,
 )
 
 # Word 'parity' MUST be followed by one of: a kind word, "record(s)", or "report(s)" (§9.3.4, Rev 9 L2260).
@@ -53,11 +54,12 @@ def format_reference_qualifier(
     references: Sequence[Mapping[str, Any]],
     *,
     chained_base: Mapping[str, Any] | None = None,
+    reference_set: Mapping[str, Any] | None = None,
 ) -> str:
     """Render `<REFERENCE-QUALIFIER>@<REF-REV>` per §9.3.4."""
     if not references:
         return "upstream unknown@000000000000"
-    ref = references[0]
+    ref = resolve_authoritative_reference_from_list(references, reference_set)
     kind = str(ref.get("kind", ""))
     ref_id = str(ref.get("id", "unknown"))
     ident = ref.get("identity", {})
@@ -95,7 +97,7 @@ def format_reference_qualifier(
     else:
         base = f"{kind} {ref_id}@000000000000"
     if len(references) > 1:
-        auth = next((r.get("id") for r in references if r.get("authoritative")), references[0].get("id"))
+        auth = ref.get("id")
         base = f"{base} (authoritative: {auth})"
     return base
 
@@ -457,6 +459,7 @@ def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
     ref_qual = format_reference_qualifier(
         report_body.get("references", []),
         chained_base=report_body.get("chained_base"),
+        reference_set=report_body.get("reference_set"),
     )
     parts.append(f"{impl_name}@{impl_rev} vs {ref_qual}")
 
@@ -513,6 +516,7 @@ def render_t0(report_body: Mapping[str, Any], h1_full: str) -> str:
     ref_qual = format_reference_qualifier(
         report_body.get("references", []),
         chained_base=report_body.get("chained_base"),
+        reference_set=report_body.get("reference_set"),
     )
     parts.append(f"{impl_name}@{impl_rev} vs {ref_qual}")
 

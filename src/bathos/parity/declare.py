@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import subprocess
 import tomllib
+import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,7 +28,9 @@ from bathos.parity.ledger import (
 )
 from bathos.parity.schema import (
     ParityValidationError,
+    SchemaVersionError,
     ValidationIssue,
+    check_schema_version,
     parse_base_record_ref,
     validate_declaration,
 )
@@ -77,7 +81,7 @@ def _capture_git_head(repo_dir: Path) -> str:
 
 
 def load_parsed_declaration(decl_path: Path) -> tuple[bytes, dict[str, Any]]:
-    """Read raw declaration bytes and parse TOML."""
+    """Read raw declaration bytes, parse TOML, and enforce §3.15.4 reader version policy."""
     if not decl_path.is_file():
         raise ParityDeclareError(f"Declaration file not found: {decl_path}")
     raw_bytes = decl_path.read_bytes()
@@ -85,6 +89,19 @@ def load_parsed_declaration(decl_path: Path) -> tuple[bytes, dict[str, Any]]:
         data = tomllib.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ParityDeclareError(f"Malformed TOML in {decl_path}: {exc}") from exc
+    parity_sec = data.get("parity")
+    if isinstance(parity_sec, Mapping):
+        sv = parity_sec.get("schema_version")
+        if isinstance(sv, str) and sv.strip():
+            try:
+                sv_res = check_schema_version(sv)
+            except SchemaVersionError:
+                sv_res = None
+            if sv_res is not None:
+                if not sv_res.can_read:
+                    raise ParityDeclareError(sv_res.warning or f"Unsupported newer major schema_version {sv!r}")
+                if sv_res.warning:
+                    warnings.warn(sv_res.warning, UserWarning, stacklevel=2)
     return raw_bytes, data
 
 
@@ -148,26 +165,27 @@ def _check_chained_record_cycles(
     refs = data.get("reference", [])
     if not isinstance(refs, list):
         return
-    queue: list[tuple[str, str]] = []
-    for ref in refs:
+    queue: list[tuple[int, str, str]] = []
+    for idx, ref in enumerate(refs):
         if not isinstance(ref, dict) or ref.get("kind") != "chained_record":
             continue
         ident = ref.get("identity", {})
         brec = ident.get("base_record") if isinstance(ident, dict) else None
         if isinstance(brec, str) and brec.strip():
             try:
-                queue.append(parse_base_record_ref(brec))
+                b_id, b_sha12 = parse_base_record_ref(brec)
+                queue.append((idx, b_id, b_sha12))
             except ValueError:
                 continue
 
     visited = {record_id}
     while queue:
-        base_id, base_sha12 = queue.pop(0)
+        src_idx, base_id, base_sha12 = queue.pop(0)
         if base_id in visited:
             raise ParityValidationError(
                 [
                     ValidationIssue(
-                        "reference[0].identity.base_record",
+                        f"reference[{src_idx}].identity.base_record",
                         "G02_CHAIN_CYCLE",
                         f"chained_record cycle detected involving {base_id!r}",
                     )
@@ -184,7 +202,8 @@ def _check_chained_record_cycles(
             next_rec = bident.get("base_record") if isinstance(bident, dict) else None
             if isinstance(next_rec, str) and next_rec.strip():
                 try:
-                    queue.append(parse_base_record_ref(next_rec))
+                    n_id, n_sha12 = parse_base_record_ref(next_rec)
+                    queue.append((src_idx, n_id, n_sha12))
                 except ValueError:
                     continue
 

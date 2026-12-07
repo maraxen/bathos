@@ -287,12 +287,18 @@ class TestWP03aNegativeControls:
         issues = validate_declaration(decl)
         assert any(i.code == "G10_CORRELATION_REQUIRES_ASSOCIATION" for i in issues)
 
-    @pytest.mark.parametrize("wp3b_key", ["component", "rng", "check", "reference_set", "provenance"])
-    def test_wp03b_blocks_refused_naming_package(self, wp3b_key: str) -> None:
+    def test_wp03b_blocks_unlocked_and_validated(self) -> None:
         decl = _minimal_valid_decl()
-        decl[wp3b_key] = {}
-        issues = validate_declaration(decl)
-        assert any(i.code == "WP03B_UNAVAILABLE" and "WP03b" in i.message for i in issues)
+        decl["shared_stage"] = [
+            {
+                "id": "featurize",
+                "name": "molecule-to-graph",
+                "library": "rdkit",
+                "version": "2024.09.1",
+                "produces": "atom features and bond graph",
+            }
+        ]
+        assert validate_declaration(decl) == []
 
     def test_nc_sidecar_walker_and_find_sidecar_exclude_parity_and_discrepancies(
         self, tmp_path: Path

@@ -13,6 +13,7 @@ from bathos.parity.schema import (
     APPLICABLE_G_CODES,
     DATA_TIER_RANK,
     PARITY_KIND_ORDER_INDEX,
+    resolve_authoritative_reference,
 )
 
 RING0_ACTIVE_G_CODES: frozenset[str] = frozenset({"G01", "G02", "G04"})
@@ -146,8 +147,8 @@ def compute_axes_and_clauses(
     parity_cfg = declaration.get("parity", {})
     badge_min_tier = str(parity_cfg.get("badge_min_tier", "production_shape"))
     min_rank = DATA_TIER_RANK.get(badge_min_tier, 2)
-    refs = declaration.get("reference", [])
-    is_experimental = bool(refs and refs[0].get("kind") == "experimental_data")
+    auth_ref = resolve_authoritative_reference(declaration) if declaration.get("reference") else {}
+    is_experimental = auth_ref.get("kind") == "experimental_data"
 
     # Registration comparison (§9.3.2 step 5)
     unaccounted_diff = bool(

@@ -9,6 +9,7 @@ import hashlib
 import html
 import json
 import tomllib
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -30,9 +31,12 @@ from bathos.parity.pathdisplay import display_path
 from bathos.parity.schema import (
     ENVIRONMENT_STORE_KEYS,
     WEIGHTS_CHECKPOINT_STATUSES_GRADABLE,
+    SchemaVersionError,
     ValidationIssue,
     canonical_json,
+    check_schema_version,
     evidence_run_counts_as_dirty,
+    resolve_authoritative_reference,
     revision11_missing_fields,
     split_store_environment,
 )
@@ -203,8 +207,7 @@ def build_t3_bundle_manifest(
                 }
             )
 
-    refs = declaration.get("reference", [])
-    ref_entry = refs[0] if refs and isinstance(refs[0], Mapping) else {}
+    ref_entry = resolve_authoritative_reference(declaration) if declaration.get("reference") else {}
     ref_dump_sha: str | None = None
     if ref_entry.get("kind") == "sealed_dump":
         raw_dump = str(ref_entry.get("identity", {}).get("dump_sha256", "")).strip().lower()
@@ -496,6 +499,11 @@ def build_parity_report(
             "third_party": bool(impl_sec.get("third_party", False)),
         },
         "references": list(declaration.get("reference", [])),
+        **(
+            {"reference_set": dict(declaration["reference_set"])}
+            if isinstance(declaration.get("reference_set"), Mapping)
+            else {}
+        ),
         "environment": {
             "pool_critical": list(declaration.get("environment", {}).get("pool_critical", [])),
             "frameworks": dict(declaration.get("environment", {}).get("frameworks", {})),
@@ -575,6 +583,16 @@ def build_parity_report(
 
 def verify_report_tier_chain_in_memory(report: Mapping[str, Any]) -> None:
     """Recompute and verify T0 -> T1 -> T2 hash and badge consistency for an in-memory report."""
+    std_ver = report.get("standard_version")
+    if isinstance(std_ver, str):
+        try:
+            sv_res = check_schema_version(std_ver)
+        except SchemaVersionError as exc:
+            raise ParityReportVerifyError(f"REPORT_SCHEMA: {exc}") from exc
+        if not sv_res.can_read:
+            raise ParityReportVerifyError(sv_res.warning or f"Unsupported newer major standard_version {std_ver!r}")
+        if sv_res.warning:
+            warnings.warn(sv_res.warning, UserWarning, stacklevel=2)
     badge = report.get("badge")
     if not isinstance(badge, Mapping):
         raise ParityReportVerifyError("TIER_LINK_BROKEN:T0 missing or invalid badge object")
@@ -1157,6 +1175,37 @@ def validate_report_structure(report: Mapping[str, Any]) -> list[ValidationIssue
         issues.append(
             ValidationIssue("report.schema_version", "REPORT_SCHEMA", f"schema_version must be {REPORT_SCHEMA_VERSION!r}")
         )
+    std_ver = report.get("standard_version")
+    if isinstance(std_ver, str):
+        try:
+            sv_res = check_schema_version(std_ver)
+        except SchemaVersionError:
+            issues.append(
+                ValidationIssue("report.standard_version", "REPORT_SCHEMA", f"invalid standard_version {std_ver!r}")
+            )
+        else:
+            if not sv_res.can_read:
+                issues.append(
+                    ValidationIssue(
+                        "report.standard_version",
+                        "REPORT_UNSUPPORTED_SCHEMA_MAJOR",
+                        sv_res.warning or f"unsupported newer major standard_version {std_ver!r}",
+                    )
+                )
+    rset = report.get("reference_set")
+    if rset is not None:
+        if not isinstance(rset, Mapping):
+            issues.append(ValidationIssue("report.reference_set", "REPORT_TYPE", "reference_set must be an object"))
+        else:
+            for rk in ("authoritative", "authority_judgement"):
+                if not isinstance(rset.get(rk), str) or not str(rset.get(rk)).strip():
+                    issues.append(
+                        ValidationIssue(
+                            f"report.reference_set.{rk}",
+                            "REPORT_MISSING_FIELD",
+                            f"reference_set.{rk} must be a non-empty string",
+                        )
+                    )
     for hex_key in ("record_sha256", "result_sha256", "bundle_sha256"):
         val = report.get(hex_key)
         if val is not None and (not isinstance(val, str) or len(val) != 64 or any(c not in "0123456789abcdef" for c in val)):
