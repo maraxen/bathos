@@ -80,6 +80,7 @@ CONTEXT_COLUMNS: dict[str, str] = {
     "has_intermediate_metric": "bool — [direction].metric_role is 'intermediate'",
     "has_headroom_anchor": "bool — [direction].headroom_run_id is non-empty",
     "has_parity": "bool — script sidecar declares [parity] / [parity.regime] or literature_parity",
+    "has_port_provenance": "bool — script sidecar declares [port_provenance]",
     "run_count": "int  — runs of this script in the catalog (0 when unavailable)",
     "campaign_run_count": "int  — runs in the script's campaign (0 when unavailable)",
 }
@@ -341,6 +342,7 @@ def build_context(script: Path, catalog_dir: Path | None = None) -> dict:
         "has_intermediate_metric": False,
         "has_headroom_anchor": False,
         "has_parity": False,
+        "has_port_provenance": False,
         "run_count": 0,
         "campaign_run_count": 0,
     }
@@ -359,6 +361,7 @@ def build_context(script: Path, catalog_dir: Path | None = None) -> dict:
             if isinstance(parsed_raw, dict):
                 raw_toml = parsed_raw
                 ctx["has_parity"] = _raw_toml_has_parity(raw_toml)
+                ctx["has_port_provenance"] = "port_provenance" in raw_toml
         except Exception:
             raw_toml = None
 
@@ -399,6 +402,8 @@ def build_context(script: Path, catalog_dir: Path | None = None) -> dict:
         ctx["has_controls"] = bool(controls is not None and controls.positive_outcome)
         ctx["has_differential"] = getattr(sc, "differential", None) is not None
         ctx["declares_novel"] = bool(getattr(sc, "novel", False))
+        if getattr(sc, "port_provenance", None) is not None:
+            ctx["has_port_provenance"] = True
         ctx["has_uncovered_aggregate"] = bool(uncovered_aggregates(sc))
         dir_blk = getattr(sc, "direction", None)
         if dir_blk is not None:

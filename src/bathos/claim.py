@@ -459,6 +459,77 @@ def _check_parity_scope_comparison_kind(
     return None
 
 
+def _check_port_provenance_for_claim(
+    meta: Mapping[str, Any],
+    confound: Mapping[str, Any],
+    run_id: str,
+) -> tuple[list[str], list[str]]:
+    """Verify `#2314` `[port_provenance]` metadata on a cited parity run.
+
+    Enforces 'parity proves behaviour, never independence' and checks upstream revision
+    against `[confounds.reference_parity]` declarations when present.
+    """
+    raw_pp = meta.get("port_provenance")
+    if raw_pp is None:
+        return [], []
+    if not isinstance(raw_pp, Mapping):
+        return [f"parity run '{run_id}' has malformed port_provenance metadata"], []
+
+    entries: list[Mapping[str, Any]] = []
+    if raw_pp.get("upstream") or raw_pp.get("relationship"):
+        entries.append(raw_pp)
+    raw_mods = raw_pp.get("modules")
+    if isinstance(raw_mods, list):
+        entries.extend(m for m in raw_mods if isinstance(m, Mapping))
+
+    ref_par_raw = confound.get("reference_parity")
+    ref_par: Mapping[str, Any] = ref_par_raw if isinstance(ref_par_raw, Mapping) else {}
+    claims_independent = bool(
+        ref_par.get("independent")
+        or ref_par.get("clean_room")
+        or ref_par.get("claims_independence")
+        or confound.get("independent")
+        or confound.get("clean_room")
+    )
+    expected_rev = str(
+        ref_par.get("upstream_revision")
+        or ref_par.get("expected_revision")
+        or ref_par.get("revision")
+        or ""
+    ).strip()
+    expected_upstream = str(ref_par.get("upstream") or "").strip()
+
+    errors: list[str] = []
+    for entry in entries:
+        rel = str(entry.get("relationship") or "").strip()
+        rev = str(entry.get("revision") or "").strip()
+        up = str(entry.get("upstream") or "").strip()
+        rus = entry.get("read_upstream_source")
+        if rel == "clean_room" and rus is True:
+            errors.append(
+                f"parity run '{run_id}' has contradictory port_provenance: "
+                "relationship='clean_room' with read_upstream_source=true"
+            )
+        if claims_independent and (rel != "clean_room" or rus is True):
+            errors.append(
+                f"parity proves behaviour, never independence — run '{run_id}' declares "
+                f"port_provenance relationship={rel!r}, read_upstream_source={rus!r} and cannot attest independence"
+            )
+        if expected_rev and rev and rev != expected_rev:
+            errors.append(
+                f"port_provenance upstream revision mismatch for run '{run_id}': "
+                f"expected {expected_rev!r}, got {rev!r}"
+            )
+        if expected_upstream and up and up != expected_upstream:
+            errors.append(
+                f"port_provenance upstream mismatch for run '{run_id}': "
+                f"expected {expected_upstream!r}, got {up!r}"
+            )
+
+    notes = ["parity proves behaviour, never independence"]
+    return errors, notes
+
+
 def check_regime_compatibility(
     prod_regime: Mapping[str, Any],
     parity_regime: Mapping[str, Any] | None,
@@ -1034,6 +1105,17 @@ def validate_claim(
                             f"reference_parity invalid comparison_kind for '{confound_label}': {scope_err}"
                         )
                     )
+                    continue
+                pp_errs, pp_notes = _check_port_provenance_for_claim(
+                    meta, confound, str(resolved_run_id)
+                )
+                for pp_err in pp_errs:
+                    errors.append(
+                        ValidationError(f"reference_parity port_provenance for '{confound_label}': {pp_err}")
+                    )
+                for pp_note in pp_notes:
+                    infos.append(f"port_provenance for '{confound_label}': {pp_note}")
+                if pp_errs:
                     continue
                 raw_pr = meta.get("parity_regime")
                 parity_regime: dict[str, Any] | None
@@ -2288,6 +2370,11 @@ def _attest_parity_impl(
     scope_err = _check_parity_scope_comparison_kind(meta_dict, str(resolved_run_id))
     if scope_err is not None:
         raise ValueError(scope_err)
+    pp_errs, _pp_notes = _check_port_provenance_for_claim(
+        meta_dict, target_confound, str(resolved_run_id)
+    )
+    if pp_errs:
+        raise ValueError("; ".join(pp_errs))
     raw_pr = meta_dict.get("parity_regime")
     parity_regime: dict[str, Any] | None = None
     if "parity_regime" in meta_dict and raw_pr is not None:
@@ -2574,9 +2661,18 @@ def parity_confound_check(
                     ):
                         confound_info["status"] = "uncontrolled"
 
-                # #3831 & #2322: Parity scope comparison_kind + regime compatibility check
+                # #3831 & #2322 & #2314: Parity scope + port_provenance + regime compatibility check
                 meta_dict = _parse_metadata_dict(metadata_json)
                 scope_err = _check_parity_scope_comparison_kind(meta_dict, str(resolved_run_id))
+                pp_errs, pp_notes = _check_port_provenance_for_claim(
+                    meta_dict, confound, str(resolved_run_id)
+                )
+                if isinstance(meta_dict.get("port_provenance"), Mapping):
+                    confound_info["port_provenance"] = dict(meta_dict["port_provenance"])
+                if pp_notes:
+                    confound_info["independence_note"] = pp_notes[0]
+                if pp_errs:
+                    confound_info["port_provenance_errors"] = pp_errs
                 raw_pr = meta_dict.get("parity_regime")
                 parity_regime: dict[str, Any] | None = None
                 if "parity_regime" in meta_dict and raw_pr is not None:
@@ -2604,6 +2700,9 @@ def parity_confound_check(
                 if scope_err is not None:
                     confound_info["status"] = "uncontrolled"
                     partial_notes.append(scope_err)
+                if pp_errs:
+                    confound_info["status"] = "uncontrolled"
+                    partial_notes.extend(pp_errs)
                 if cov_info.get("partial_coverage"):
                     confound_info["partial_coverage"] = True
                     runs_with = cov_info.get("runs_with_regime") or []

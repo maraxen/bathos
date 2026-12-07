@@ -384,7 +384,7 @@ hypothesis_ids = ["H_main_effect", "H_null_misspec"]      # cross-ref to [[hypot
 
 **Authoring via typed payload:** `ConfoundPayload` accepts a flat `reference_parity_regime` dict (e.g. `{"multichain": True, "scored_scope": "all"}`), which renders to `[confounds.reference_parity.regime]`. Pass `--campaign-id` to `bth claim validate` (or `campaign_id=` to MCP `claim_validate`) to verify regime compatibility against all active production runs in the campaign.
 
-**Distinction between sidecar and parity manifest:** Declare per-run `[parity.regime]` in `<script-stem>.bth.toml` (not `parity.bth.toml`, which configures the 5-phase C2 protocol inputs). `bth campaign attest-parity` (F4), `bth campaign conclude` (F2), and `bth sprint-audit` Signal 13 fail closed (`scope-differs`) when an attested parity run omits or narrows an active production regime axis.
+**Distinction between sidecar and parity manifest:** Declare per-run `[parity.regime]` in `<script-stem>.bth.toml` (not `parity.bth.toml`, which configures the 5-phase C2 protocol inputs). `bth campaign attest-parity` (F4), `bth campaign conclude` (F2), and `bth sprint-audit` Signal 13 fail closed (`scope-differs`) when an attested parity run omits or narrows an active production regime axis. If the parity run's sidecar declares `[port_provenance]` (`#2314`, WP22), `bth cite` and `claim.py` surface `port_provenance` with the reminder **"parity proves behaviour, never independence"**, fail closed on upstream `revision` mismatches against `[confounds.reference_parity]`, and refuse independence/`clean_room` claims contradicted by `relationship` or `read_upstream_source = true`.
 
 Confirmatory **sidecars** cross-reference the claim by short id:
 

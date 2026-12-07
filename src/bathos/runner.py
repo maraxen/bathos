@@ -519,8 +519,43 @@ _INTERNAL_METADATA_KEYS = frozenset(
         "bathos",
         "parity_regime",
         "parity_scope",
+        "port_provenance",
     }
 )
+
+
+def _sidecar_port_provenance_dict(sidecar: Sidecar | None) -> dict[str, Any] | None:
+    """Serialize `[port_provenance]` for Run.metadata persistence (#2314, D1)."""
+    if sidecar is None or getattr(sidecar, "port_provenance", None) is None:
+        return None
+    pp = sidecar.port_provenance
+    assert pp is not None
+
+    def _entry_dict(entry: Any) -> dict[str, Any]:
+        d: dict[str, Any] = {}
+        for key in (
+            "module",
+            "upstream",
+            "relationship",
+            "revision",
+            "licence",
+            "licence_sha256",
+            "waiver_reason",
+        ):
+            val = str(getattr(entry, key, "") or "").strip()
+            if val:
+                d[key] = val
+        rus = getattr(entry, "read_upstream_source", None)
+        if rus is not None:
+            d["read_upstream_source"] = bool(rus)
+        return d
+
+    out = _entry_dict(pp)
+    mods = [_entry_dict(m) for m in (getattr(pp, "modules", ()) or ())]
+    mods = [m for m in mods if m]
+    if mods:
+        out["modules"] = mods
+    return out or None
 
 
 def _sidecar_parity_scope_dict(sidecar: Sidecar | None) -> dict[str, str]:
@@ -2014,6 +2049,27 @@ def _run_script_impl(
                 print(warn_msg, file=sys.stderr)
                 _advise("parity_scope_invalid", warn_msg, field=err.field)
 
+        from bathos.validate import validate_port_provenance_block
+
+        port_prov_errors = validate_port_provenance_block(sidecar, sidecar_file_path)
+        if port_prov_errors:
+            payload_dict = dataclasses.asdict(
+                _gate_failure_payload(
+                    error_code=GateErrorCode.SIDECAR_INVALID,
+                    phase="pre_execution",
+                    errors=[f"[{e.field}] {e.message}" for e in port_prov_errors],
+                    agent_mode=resolved_mode,
+                    taxonomy_label="port_provenance_invalid",
+                )
+            )
+            event(
+                "prereg.gate_deny",
+                reason="port_provenance_invalid",
+                errors=[e.message for e in port_prov_errors],
+            )
+            print(json.dumps(payload_dict), file=sys.stderr)
+            return 1
+
     # Observation promotion & [holdout] enforcement (spec 261015 §3.4, S4).
     # Runs before dependency probes / run.started so invalid linkages fail closed before compute.
     linked_obs = None
@@ -2503,6 +2559,8 @@ def _run_script_impl(
     parity_scope_meta = _sidecar_parity_scope_dict(sidecar)
     if parity_scope_meta:
         initial_meta["parity_scope"] = parity_scope_meta
+    if port_prov_meta := _sidecar_port_provenance_dict(sidecar):
+        initial_meta["port_provenance"] = port_prov_meta
 
     validated_run_id: str | None = None
     if os.environ.get("BTH_REMOTE_LAUNCH") == "1":
@@ -3636,6 +3694,8 @@ def _run_script_impl(
         metadata = _merge_parity_regime(metadata, dict(sidecar.parity_regime))
     if parity_scope_meta := _sidecar_parity_scope_dict(sidecar):
         metadata = _with_metadata_key(metadata, "parity_scope", parity_scope_meta)
+    if port_prov_meta := _sidecar_port_provenance_dict(sidecar):
+        metadata = _with_metadata_key(metadata, "port_provenance", port_prov_meta)
     # #6928: unconditionally preserve launcher bathos identity across script result writes & env_capture="off".
     metadata = _with_metadata_key(metadata, "bathos", bathos_id)
 

@@ -464,11 +464,12 @@ def lint_project(
     issues.extend(check_escalation_packets(project_root))
     issues.extend(check_stepback_drift(project_root))
 
-    # Parity regime, pre-encoder feature diff, full-boundary deliverable, and layer scope checks (#3832, #2322)
+    # Parity regime, pre-encoder feature diff, full-boundary deliverable, layer scope, and port provenance (#3832, #2322, WP22/#2314)
     issues.extend(check_parity_full_support_regime(project_root))
     issues.extend(check_parity_preencoder_feature_diff(project_root))
     issues.extend(check_parity_full_boundary_deliverable(project_root))
     issues.extend(check_parity_layer_scope(project_root))
+    issues.extend(check_port_provenance(project_root))
 
     return issues
 
@@ -5386,5 +5387,311 @@ def check_parity_layer_scope(project_root: Path) -> list[LintIssue]:
                         ),
                     )
                 )
+
+    return issues
+
+
+def _collect_parity_declaration_provenance(
+    project_root: Path,
+) -> dict[str, list[tuple[Path, dict[str, Any]]]]:
+    """Collect `[provenance]` module entries from all `*.parity.bth.toml` files under *project_root*."""
+    from bathos.parity.schema import _iter_provenance_modules
+
+    by_module: dict[str, list[tuple[Path, dict[str, Any]]]] = {}
+    for decl_path in iter_project_files(
+        project_root, ".parity.bth.toml", event_name="lint.boundary_pruned"
+    ):
+        try:
+            parsed = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            continue
+        prov = parsed.get("provenance")
+        if not isinstance(prov, dict):
+            continue
+        for mod_path, entry in _iter_provenance_modules(prov):
+            if not isinstance(entry, dict):
+                continue
+            mod_name = str(entry.get("module") or "").strip()
+            if not mod_name and mod_path.startswith("provenance.modules."):
+                mod_name = mod_path.removeprefix("provenance.modules.")
+            elif not mod_name and mod_path.startswith("provenance."):
+                mod_name = mod_path.removeprefix("provenance.")
+            if mod_name:
+                by_module.setdefault(mod_name, []).append((decl_path, dict(entry)))
+    return by_module
+
+
+def _matching_declared_entries(
+    module_name: str,
+    rel_posix: str,
+    declared: dict[str, list[tuple[Path, dict[str, Any]]]],
+) -> list[tuple[Path, dict[str, Any]]]:
+    if module_name in declared:
+        return declared[module_name]
+    rel_no_ext = rel_posix.removesuffix(".py")
+    if rel_no_ext in declared:
+        return declared[rel_no_ext]
+    for key, entries in declared.items():
+        if key == module_name or module_name.endswith(f".{key}") or key.endswith(f".{module_name}"):
+            return entries
+    return []
+
+
+def check_port_provenance(project_root: Path) -> list[LintIssue]:
+    """Audit ``__provenance__``, ``[port_provenance]``, and clean-room consistency (WP22, #2314)."""
+    from bathos.parity.provenance import (
+        _is_excluded_scan_path,
+        _module_name_for_path,
+        detect_undeclared_port_cues,
+        find_cleanroom_source_contradictions,
+        scan_repo_provenance,
+    )
+    from bathos.sidecar import SidecarError, parse_sidecar
+    from bathos.validate import validate_port_provenance_block
+
+    issues: list[LintIssue] = []
+    declared_by_module = _collect_parity_declaration_provenance(project_root)
+
+    # Index sidecar [port_provenance] declarations and validate them.
+    sidecar_by_script: dict[Path, tuple[Path, list[dict[str, Any]]]] = {}
+    sidecar_by_module: dict[str, list[tuple[Path, dict[str, Any]]]] = {}
+
+    for sc_path in iter_project_sidecars(project_root):
+        try:
+            sc = parse_sidecar(sc_path)
+        except (SidecarError, ValueError, OSError):
+            continue
+        pp = getattr(sc, "port_provenance", None)
+        if pp is None:
+            continue
+        dir_label = sc_path.parent.name or "sidecar"
+        for err in validate_port_provenance_block(sc, sc_path):
+            issues.append(
+                LintIssue(
+                    path=sc_path,
+                    directory=dir_label,
+                    issue="port_provenance_invalid",
+                    severity=IssueSeverity.ERROR,
+                    detail=err.message,
+                )
+            )
+        entries: list[dict[str, Any]] = []
+        if pp.upstream or pp.relationship:
+            entries.append(
+                {
+                    "module": pp.module,
+                    "upstream": pp.upstream,
+                    "relationship": pp.relationship,
+                    "revision": pp.revision,
+                    "licence": pp.licence,
+                    "read_upstream_source": pp.read_upstream_source,
+                }
+            )
+        for mod in pp.modules:
+            entries.append(
+                {
+                    "module": mod.module,
+                    "upstream": mod.upstream,
+                    "relationship": mod.relationship,
+                    "revision": mod.revision,
+                    "licence": mod.licence,
+                    "read_upstream_source": mod.read_upstream_source,
+                }
+            )
+        script_stem = sc_path.name.removesuffix(_SIDECAR_SUFFIX)
+        script_py = (sc_path.parent / f"{script_stem}.py").resolve()
+        sidecar_by_script[script_py] = (sc_path, entries)
+        for entry in entries:
+            mname = str(entry.get("module") or "").strip()
+            if mname:
+                sidecar_by_module.setdefault(mname, []).append((sc_path, entry))
+
+        # Cross-check [port_provenance] against linked [parity].declaration if present.
+        if sc.parity_declaration and not Path(sc.parity_declaration).is_absolute():
+            decl_path = (sc_path.parent / sc.parity_declaration).resolve()
+            if decl_path.is_file():
+                try:
+                    decl_data = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+                    decl_data = {}
+                from bathos.parity.schema import _iter_provenance_modules
+
+                decl_prov = decl_data.get("provenance")
+                if isinstance(decl_prov, dict):
+                    decl_entries = [e for _p, e in _iter_provenance_modules(decl_prov) if isinstance(e, dict)]
+                    for pp_e in entries:
+                        for d_e in decl_entries:
+                            if pp_e.get("upstream") and d_e.get("upstream") == pp_e.get("upstream"):
+                                d_rev = str(d_e.get("revision") or "").strip()
+                                p_rev = str(pp_e.get("revision") or "").strip()
+                                if d_rev and p_rev and d_rev != p_rev:
+                                    issues.append(
+                                        LintIssue(
+                                            path=sc_path,
+                                            directory=dir_label,
+                                            issue="port_provenance_revision_mismatch",
+                                            severity=IssueSeverity.ERROR,
+                                            detail=(
+                                                f"[port_provenance] revision {p_rev!r} differs from "
+                                                f"linked parity declaration revision {d_rev!r}"
+                                            ),
+                                        )
+                                    )
+                                d_rel = str(d_e.get("relationship") or "").strip()
+                                p_rel = str(pp_e.get("relationship") or "").strip()
+                                if d_rel and p_rel and d_rel != p_rel:
+                                    issues.append(
+                                        LintIssue(
+                                            path=sc_path,
+                                            directory=dir_label,
+                                            issue="clean_room_contradiction"
+                                            if "clean_room" in (d_rel, p_rel)
+                                            else "port_provenance_contradiction",
+                                            severity=IssueSeverity.ERROR,
+                                            detail=(
+                                                f"[port_provenance] relationship {p_rel!r} contradicts "
+                                                f"linked parity declaration relationship {d_rel!r}"
+                                            ),
+                                        )
+                                    )
+
+    scanned_records, scan_errors = scan_repo_provenance(project_root, exclude_tests=True)
+    for bad_path, msg in scan_errors:
+        issues.append(
+            LintIssue(
+                path=bad_path,
+                directory=bad_path.parent.name or "src",
+                issue="port_provenance_invalid",
+                severity=IssueSeverity.ERROR,
+                detail=f"invalid __provenance__ declaration: {msg}",
+            )
+        )
+
+    scanned_paths: set[Path] = set()
+    for rec in scanned_records:
+        resolved_rec = rec.path.resolve()
+        scanned_paths.add(resolved_rec)
+        dir_label = rec.path.parent.name or "src"
+        try:
+            rel_posix = rec.path.relative_to(project_root).as_posix()
+        except ValueError:
+            rel_posix = rec.path.name
+
+        matched_decl = _matching_declared_entries(rec.module_name, rel_posix, declared_by_module)
+        matched_sc = sidecar_by_module.get(rec.module_name, [])
+        if not matched_sc and resolved_rec in sidecar_by_script:
+            sc_p, sc_entries = sidecar_by_script[resolved_rec]
+            matched_sc = [(sc_p, e) for e in sc_entries]
+
+        if not matched_decl and not matched_sc:
+            issues.append(
+                LintIssue(
+                    path=rec.path,
+                    directory=dir_label,
+                    issue="port_provenance_undeclared",
+                    severity=IssueSeverity.ERROR,
+                    detail=(
+                        f"module {rec.module_name!r} declares __provenance__ "
+                        f"(relationship={rec.relationship!r}, upstream={rec.upstream!r}) "
+                        "but is missing from any *.parity.bth.toml [provenance] or [port_provenance] sidecar"
+                    ),
+                )
+            )
+        else:
+            for src_path, entry in [*matched_decl, *matched_sc]:
+                d_rel = str(entry.get("relationship") or "").strip()
+                if d_rel and d_rel != rec.relationship:
+                    code = (
+                        "clean_room_contradiction"
+                        if "clean_room" in (d_rel, rec.relationship)
+                        else "port_provenance_contradiction"
+                    )
+                    issues.append(
+                        LintIssue(
+                            path=rec.path,
+                            directory=dir_label,
+                            issue=code,
+                            severity=IssueSeverity.ERROR,
+                            detail=(
+                                f"__provenance__ relationship={rec.relationship!r} contradicts "
+                                f"{src_path.name} relationship={d_rel!r}"
+                            ),
+                        )
+                    )
+                d_rev = str(entry.get("revision") or "").strip()
+                if d_rev and rec.revision and d_rev != rec.revision:
+                    issues.append(
+                        LintIssue(
+                            path=rec.path,
+                            directory=dir_label,
+                            issue="port_provenance_revision_mismatch",
+                            severity=IssueSeverity.ERROR,
+                            detail=(
+                                f"__provenance__ revision={rec.revision!r} differs from "
+                                f"{src_path.name} revision={d_rev!r}"
+                            ),
+                        )
+                    )
+                if rec.relationship == "clean_room" and entry.get("read_upstream_source") is True:
+                    issues.append(
+                        LintIssue(
+                            path=rec.path,
+                            directory=dir_label,
+                            issue="clean_room_contradiction",
+                            severity=IssueSeverity.ERROR,
+                            detail=f"__provenance__ claims clean_room but {src_path.name} sets read_upstream_source=true",
+                        )
+                    )
+
+        if rec.relationship == "clean_room":
+            try:
+                source = rec.path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                source = ""
+            for lineno, cue in find_cleanroom_source_contradictions(source):
+                issues.append(
+                    LintIssue(
+                        path=rec.path,
+                        directory=dir_label,
+                        issue="clean_room_contradiction",
+                        severity=IssueSeverity.ERROR,
+                        detail=f"line {lineno}: clean_room module cites upstream implementation detail ({cue})",
+                    )
+                )
+
+    for py_path in iter_project_files(project_root, ".py", event_name="lint.boundary_pruned"):
+        if _is_excluded_scan_path(project_root, py_path, exclude_tests=True):
+            continue
+        resolved_py = py_path.resolve()
+        if resolved_py in scanned_paths or resolved_py in sidecar_by_script:
+            continue
+        mod_name = _module_name_for_path(project_root, py_path)
+        try:
+            rel_posix = py_path.relative_to(project_root).as_posix()
+        except ValueError:
+            rel_posix = py_path.name
+        if _matching_declared_entries(mod_name, rel_posix, declared_by_module) or (
+            mod_name in sidecar_by_module
+        ):
+            continue
+        try:
+            source = py_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        cues = detect_undeclared_port_cues(source)
+        if cues:
+            lineno, cue_desc = cues[0]
+            issues.append(
+                LintIssue(
+                    path=py_path,
+                    directory=py_path.parent.name or "src",
+                    issue="port_provenance_missing",
+                    severity=IssueSeverity.WARNING,
+                    detail=(
+                        f"line {lineno}: module looks ported/copied ({cue_desc}) without "
+                        "__provenance__ or [port_provenance] / *.parity.bth.toml [provenance]"
+                    ),
+                )
+            )
 
     return issues

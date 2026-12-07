@@ -148,6 +148,7 @@ Once a parity run completes successfully:
    [reproduction]
    requires_parity_stem = "parity_validate"  # hard-blocks validation/production if unmet
    ```
+5. **Port provenance & clean-room checks (`#2314`, WP22)** — **Parity proves behaviour, never independence.** Sidecars for ported implementations declare top-level `[port_provenance]` (`upstream`, `relationship`, `revision`, UK-spelled `licence`, optional `licence_sha256`, `waiver_reason`, `read_upstream_source`), which is persisted in `Run.metadata`, echoed by `bth cite`, and checked against `[confounds.reference_parity]` in `bth claim validate` / `bth campaign attest-parity`. Python modules with `__provenance__` or port-origin cues must be covered by `[provenance]` in `*.parity.bth.toml` (or `[port_provenance]`) and pass `bth lint` (`PRTY-005`). Clean-room parity declarations keep verifier-only fields in a SHA-256-referenced verifier-only TOML (`bth parity declare --verifier-toml`) with append-only `spec_sha256`.
 
 ## Evidence channels and evidence severity
 

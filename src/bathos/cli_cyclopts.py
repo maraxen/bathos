@@ -3373,6 +3373,8 @@ def parity_declare_cmd(
     declaration_path: str,
     *,
     parity_store: str = "",
+    verifier_toml: str = "",
+    require_verifier_toml: bool = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Validate a declaration and store its content-addressed blob + HEAD commit."""
@@ -3385,6 +3387,8 @@ def parity_declare_cmd(
         res = declare_parity_record(
             declaration_path,
             parity_store=parity_store or None,
+            verifier_toml=verifier_toml or None,
+            require_verifier_toml=require_verifier_toml,
         )
     except (
         ParityDeclareError,
@@ -3404,6 +3408,7 @@ def parity_declare_cmd(
         "blob_path": str(res.blob_path),
         "is_first_declaration": res.is_first_declaration,
         "first_declaration_sha256": res.first_declaration_sha256,
+        "verifier_toml_verified": res.verifier_toml_verified,
     }
     if json_out:
         print(json.dumps(payload, indent=2, sort_keys=True))
