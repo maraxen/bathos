@@ -53,7 +53,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from bathos.ledger import AppendOnlyLedger
-from bathos.parity.schema import canonical_json
+from bathos.parity.schema import canonical_json, resolve_authoritative_reference
 from bathos.parity.store import ParityStore, atomic_write_json, resolve_parity_store
 
 LEDGER_DIRNAME = "ledger"
@@ -506,8 +506,7 @@ def pair_identity_key(declaration: Mapping[str, Any]) -> tuple[str, str, str]:
     share one definition. An empty repo means "no pair" and counts as zero.
     """
     impl_repo = str(declaration.get("implementation", {}).get("repo", "")).strip()
-    refs = declaration.get("reference", [])
-    primary_ref = refs[0] if refs and isinstance(refs[0], Mapping) else {}
+    primary_ref = resolve_authoritative_reference(declaration) if declaration.get("reference") else {}
     ref_kind = str(primary_ref.get("kind", "")).strip()
     ref_identity = primary_ref.get("identity", {})
     ident_json = canonical_json(ref_identity) if isinstance(ref_identity, Mapping) else "{}"

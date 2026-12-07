@@ -100,11 +100,15 @@ from bathos.parity.schema import (
     STANDARD_VERSION,
     WEIGHTS_CHECKPOINT_STATUSES_GRADABLE,
     ParityValidationError,
+    SchemaVersionError,
+    check_schema_version,
     compute_cell_id,
     evidence_run_counts_as_dirty,
     is_sha256_hex,
+    resolve_authoritative_reference,
     revision11_missing_fields,
     split_store_environment,
+    upgrade_declaration,
     validate_declaration,
 )
 from bathos.parity.sealed_dump import (
@@ -546,8 +550,7 @@ def _count_prior_records_on_pair(
 
 
 def _target_revisions_from_decl(declaration: Mapping[str, Any], impl_rev: str) -> dict[str, Any]:
-    refs = declaration.get("reference", [])
-    ref_entry = refs[0] if refs else {}
+    ref_entry = resolve_authoritative_reference(declaration) if declaration.get("reference") else {}
     return {
         "implementation": impl_rev,
         "reference": {
@@ -1076,8 +1079,7 @@ def _evaluate_cell(
         fallback_from = None
         incompat_cls = None
 
-    refs = declaration.get("reference", [])
-    ref_entry = refs[0] if refs else {}
+    ref_entry = resolve_authoritative_reference(declaration) if declaration.get("reference") else {}
     ref_kind = str(ref_entry.get("kind", ""))
 
     cell_manifests = list(manifests_by_cell.get(cell_id, []))
@@ -1728,8 +1730,7 @@ def _build_result_payload(
     )
     has_dirty_evidence_run = bool(dirty_evidence_run_ids)
 
-    refs_list = declaration.get("reference", [])
-    primary_ref = refs_list[0] if refs_list else {}
+    primary_ref = resolve_authoritative_reference(declaration) if declaration.get("reference") else {}
     chained_base_axes: dict[str, Any] | None = None
     if primary_ref.get("kind") == "chained_record":
         base_res_info = resolve_chained_base_result(primary_ref, store.root, env_cache)
@@ -2200,6 +2201,25 @@ def grade_parity_record(
     issues = validate_declaration(declaration)
     if issues:
         raise ParityValidationError(issues)
+    decl_sv = declaration.get("parity", {}).get("schema_version")
+    sv_res = check_schema_version(decl_sv)
+    if not sv_res.can_read:
+        raise ParityGradeError(sv_res.warning or f"Unsupported schema_version {decl_sv!r}")
+    if sv_res.status == "newer_minor_warning":
+        raise ParityGradeError(
+            sv_res.warning
+            or f"Refusing to grade or re-grade newer minor schema_version {decl_sv!r} (§3.15.4)"
+        )
+    if sv_res.status == "older_major_upgrade_needed":
+        if not sv_res.can_grade:
+            raise ParityGradeError(
+                sv_res.warning
+                or f"Declaration schema_version {decl_sv!r} ({sv_res.label}) requires a registered upgrader before grading"
+            )
+        try:
+            declaration, _ = upgrade_declaration(declaration)
+        except SchemaVersionError as exc:
+            raise ParityGradeError(str(exc)) from exc
 
     decl_sha = hashlib.sha256(raw_bytes).hexdigest()
     record_id = str(declaration["parity"]["record_id"])
@@ -2245,6 +2265,17 @@ def grade_parity_record(
             raise ParityVerifyError(f"Malformed result JSON at {out_p}: {exc}") from exc
         if not isinstance(existing_obj, Mapping):
             raise ParityVerifyError(f"Result JSON at {out_p} must be an object")
+        rec_std_ver = existing_obj.get("standard_version")
+        if isinstance(rec_std_ver, str):
+            try:
+                rec_sv = check_schema_version(rec_std_ver)
+            except SchemaVersionError as exc:
+                raise ParityVerifyError(str(exc)) from exc
+            if not rec_sv.can_grade:
+                raise ParityVerifyError(
+                    rec_sv.warning
+                    or f"Refusing to re-grade result with standard_version {rec_std_ver!r} (§3.15.4)"
+                )
         # grader_version is content (spec §3.11): a result recorded under a different grader cannot be
         # reproduced by this one, so the failure names both versions before the byte comparison.
         recorded_grader = existing_obj.get("grader_version")

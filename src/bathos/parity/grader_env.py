@@ -66,7 +66,11 @@ from bathos.env_capture import pool_complete
 from bathos.parity.compared_call import DECLARABLE_FRAMEWORKS, RUNTIME_FRAMEWORKS
 from bathos.parity.exit_shim import ExitShimError, code_key_for
 from bathos.parity.pin_copy import PinCopyError, load_pin_copy
-from bathos.parity.schema import LIVE_PAIRING_ALLOWED_REFS, parse_base_record_ref
+from bathos.parity.schema import (
+    LIVE_PAIRING_ALLOWED_REFS,
+    parse_base_record_ref,
+    resolve_authoritative_reference,
+)
 from bathos.parity.store import ParityStore
 from bathos.schema import Run
 
@@ -755,10 +759,13 @@ def _check_sealed_dump_v1(
         return flags
 
     candidate_sha = dump_sha256
-    if not candidate_sha and isinstance(declaration, Mapping):
-        refs = declaration.get("reference")
-        if isinstance(refs, list) and refs and isinstance(refs[0], Mapping):
-            ident = refs[0].get("identity")
+    if not candidate_sha and isinstance(declaration, Mapping) and declaration.get("reference"):
+        try:
+            auth_ref = resolve_authoritative_reference(declaration)
+        except ValueError:
+            auth_ref = None
+        if isinstance(auth_ref, Mapping):
+            ident = auth_ref.get("identity")
             if isinstance(ident, Mapping):
                 raw_sha = ident.get("dump_sha256")
                 if isinstance(raw_sha, str) and raw_sha.strip():
@@ -1608,10 +1615,8 @@ def check_cell(
         return findings
     reference_runs_code = pairing == "live" if pairing else ref_kind in REFERENCE_KINDS_THAT_RUN
     eff_ref_entry = ref_entry
-    if eff_ref_entry is None and isinstance(declaration, Mapping):
-        refs = declaration.get("reference")
-        if isinstance(refs, list) and refs and isinstance(refs[0], Mapping):
-            eff_ref_entry = refs[0]
+    if eff_ref_entry is None and isinstance(declaration, Mapping) and declaration.get("reference"):
+        eff_ref_entry = resolve_authoritative_reference(declaration)
 
     g06_code, rows_by_run = _g06(runs, store_root, cache)
     g07_base, findings.snapshot_commits = _g07(

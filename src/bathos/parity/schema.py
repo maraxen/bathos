@@ -10,13 +10,16 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+import tomllib
+import warnings
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 STANDARD_VERSION = "1.0.0"
 
-_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+\Z")
+_SEMVER_RE = re.compile(r"^(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)\Z")
 _RECORD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,80}\Z")
 _SUPERSEDES_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,80}@[0-9a-f]{12}\Z")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
@@ -41,6 +44,7 @@ PAIRINGS = frozenset({"fixture", "live"})
 POOLING_RULES = frozenset({"all_runs", "per_input"})
 
 REFERENCE_ROLES = frozenset({"comparator", "specification"})
+SPECIFICATION_KINDS = frozenset({"paper", "supplement", "documentation", "functional_spec"})
 REFERENCE_KINDS = frozenset(
     {
         "upstream_live",
@@ -193,14 +197,165 @@ APPLICABLE_G_CODES: tuple[str, ...] = tuple(
     c for c in ALL_G_CODES if c not in INFORMATIONAL_G_CODES
 )
 
-# Blocks deferred to WP03b (§3.2)
-WP03B_BLOCK_ERRORS: dict[str, str] = {
-    "component": "[[component]] is owned by WP03b (component tree) and is refused until WP03b lands",
-    "rng": "[rng] is owned by WP03b (RNG strategies) and is refused until WP03b lands",
-    "check": "[[check]] is owned by WP03b (supplementary checks) and is refused until WP03b lands",
-    "reference_set": "[reference_set] is owned by WP03b (multi-source comparator selection) and is refused until WP03b lands",
-    "provenance": "[provenance] is owned by WP03b (port provenance and clean-room) and is refused until WP03b lands",
-}
+# WP03b closed vocabularies (§3.5, §3.8, §3.9, §3.14.5, §5.1)
+COMPONENT_KINDS = frozenset({"system", "model", "module", "layer", "kernel", "stage", "function"})
+RNG_STRATEGIES = frozenset({"deterministic", "injected_stream", "teacher_forced", "distributional_fallback"})
+RNG_TRANSFORMS = frozenset({"identity", "abs_argsort_order", "inverse_cdf_categorical"})
+CHECK_STATUSES = frozenset({"required", "supplementary"})
+CHECK_KINDS = frozenset({"probe", "invariant", "adversarial_input", "component_split", "metric"})
+PROVENANCE_RELATIONSHIPS = frozenset({"vendored", "ported", "derived", "inspired", "clean_room"})
+CLEAN_ROOM_LEVELS = frozenset({"L1", "L2-hook", "L2-os"})
+
+_PROVENANCE_TOP_KEYS = frozenset(
+    {
+        "modules",
+        "spec_sha256",
+        "spec_author",
+        "implementer_sessions",
+        "deny_policy_sha256",
+        "level_claimed",
+        "verifier_only_toml_sha256",
+        "verifier_only_toml_path",
+        "verifier_sessions",
+        "live_reference",
+    }
+)
+_CLEANROOM_FIELDS = (
+    "spec_sha256",
+    "spec_author",
+    "implementer_sessions",
+    "deny_policy_sha256",
+    "level_claimed",
+    "verifier_only_toml_sha256",
+)
+
+
+class SchemaVersionError(ValueError):
+    """Raised when a parity ``schema_version`` is malformed or an unsupported newer major."""
+
+
+@dataclass(frozen=True)
+class SchemaVersionResult:
+    """Four-way semantic versioning check result per Spec 261123 §3.15.4."""
+
+    status: str  # compatible | newer_minor_warning | older_major_upgrade_needed | unknown_newer_major
+    declared_version: str
+    own_version: str
+    can_read: bool
+    can_grade: bool
+    warning: str | None = None
+    label: str | None = None
+    upgrade_available: bool = False
+
+
+SchemaUpgrader = Callable[[Mapping[str, Any]], dict[str, Any]]
+_SCHEMA_UPGRADERS: dict[int, SchemaUpgrader] = {}
+
+
+def register_schema_upgrader(from_major: int, upgrader: SchemaUpgrader) -> None:
+    """Register a declaration upgrade function from an older major version (WP47)."""
+    if isinstance(from_major, bool) or not isinstance(from_major, int) or from_major < 0:
+        raise ValueError(f"from_major must be a non-negative integer, got {from_major!r}")
+    _SCHEMA_UPGRADERS[from_major] = upgrader
+
+
+def get_schema_upgrader(from_major: int) -> SchemaUpgrader | None:
+    """Return the registered upgrade function for *from_major*, if any."""
+    return _SCHEMA_UPGRADERS.get(from_major)
+
+
+def parse_semver(version: Any) -> tuple[int, int, int]:
+    """Parse ``MAJOR.MINOR.PATCH`` into integer triple or raise :class:`SchemaVersionError`."""
+    if not isinstance(version, str):
+        raise SchemaVersionError(f"schema_version must be a MAJOR.MINOR.PATCH string, got {version!r}")
+    m = _SEMVER_RE.match(version)
+    if m is None:
+        raise SchemaVersionError(f"schema_version must match MAJOR.MINOR.PATCH, got {version!r}")
+    return int(m.group("major")), int(m.group("minor")), int(m.group("patch"))
+
+
+def check_schema_version(
+    version: Any,
+    *,
+    own_version: str = STANDARD_VERSION,
+) -> SchemaVersionResult:
+    """Evaluate the 4-way semantic versioning reader policy (§3.15.4).
+
+    1. Same major, ``minor <= own`` -> ``compatible`` (read & grade).
+    2. Same major, ``minor > own`` -> ``newer_minor_warning`` (read with warning; refuse re-grade).
+    3. Older major (``declared_major < own_major``) -> ``older_major_upgrade_needed`` (``upgrade-needed`` label).
+    4. Unknown newer major (``declared_major > own_major``) -> ``unknown_newer_major`` (refused everywhere).
+    """
+    d_maj, d_min, _d_pat = parse_semver(version)
+    o_maj, o_min, _o_pat = parse_semver(own_version)
+    declared_s = str(version)
+    if d_maj > o_maj:
+        return SchemaVersionResult(
+            status="unknown_newer_major",
+            declared_version=declared_s,
+            own_version=own_version,
+            can_read=False,
+            can_grade=False,
+            warning=(
+                f"schema_version {declared_s!r} has unknown newer major version {d_maj} > {o_maj}; "
+                "refused (§3.15.4)"
+            ),
+        )
+    if d_maj < o_maj:
+        upgrader = get_schema_upgrader(d_maj)
+        return SchemaVersionResult(
+            status="older_major_upgrade_needed",
+            declared_version=declared_s,
+            own_version=own_version,
+            can_read=True,
+            can_grade=upgrader is not None,
+            label="upgrade-needed",
+            warning=(
+                f"schema_version {declared_s!r} uses older major version {d_maj} < {o_maj}; "
+                "upgrade-needed (§3.15.4)"
+            ),
+            upgrade_available=upgrader is not None,
+        )
+    if d_min > o_min:
+        return SchemaVersionResult(
+            status="newer_minor_warning",
+            declared_version=declared_s,
+            own_version=own_version,
+            can_read=True,
+            can_grade=False,
+            warning=(
+                f"schema_version {declared_s!r} has newer minor version {d_maj}.{d_min} > {o_maj}.{o_min}; "
+                "reading with warning and refusing re-grade (§3.15.4)"
+            ),
+        )
+    return SchemaVersionResult(
+        status="compatible",
+        declared_version=declared_s,
+        own_version=own_version,
+        can_read=True,
+        can_grade=True,
+    )
+
+
+def upgrade_declaration(
+    data: Mapping[str, Any],
+    *,
+    own_version: str = STANDARD_VERSION,
+) -> tuple[dict[str, Any], SchemaVersionResult]:
+    """Check ``parity.schema_version`` and apply a registered older-major upgrader if needed."""
+    sv = data.get("parity", {}).get("schema_version") if isinstance(data.get("parity"), Mapping) else None
+    res = check_schema_version(sv, own_version=own_version)
+    if res.status == "unknown_newer_major":
+        raise SchemaVersionError(res.warning or f"Unsupported newer major schema_version {sv!r}")
+    if res.status == "older_major_upgrade_needed":
+        d_maj, _, _ = parse_semver(sv)
+        upgrader = get_schema_upgrader(d_maj)
+        if upgrader is None:
+            raise SchemaVersionError(
+                f"Declaration uses older major schema_version {sv!r} (upgrade-needed) and no upgrader is registered"
+            )
+        return dict(upgrader(data)), res
+    return dict(data), res
 
 
 @dataclass(frozen=True)
@@ -419,6 +574,67 @@ def parse_base_record_ref(base_record: str) -> tuple[str, str]:
 
 def _is_upstream_release_form(identity: Mapping[str, Any]) -> bool:
     return any(k in identity for k in ("package", "version", "artifact_sha256"))
+
+
+def _validate_specification_identity(
+    identity: Any,
+    prefix: str,
+    issues: list[ValidationIssue],
+) -> None:
+    if not isinstance(identity, Mapping):
+        issues.append(ValidationIssue(f"{prefix}.identity", "G01_TYPE", "identity must be a table"))
+        return
+    _require_nonempty_str_fields(identity, f"{prefix}.identity", ("sha256",), issues)
+    sha = identity.get("sha256")
+    if isinstance(sha, str) and sha.strip() and not is_sha256_hex(sha):
+        issues.append(
+            ValidationIssue(
+                f"{prefix}.identity.sha256",
+                "G01_VALUE",
+                "specification identity.sha256 must be a 64-char lowercase hex sha256",
+            )
+        )
+
+
+def resolve_authoritative_reference_from_list(
+    references: Sequence[Mapping[str, Any]],
+    reference_set: Mapping[str, Any] | None = None,
+) -> Mapping[str, Any]:
+    """Resolve the authoritative ``[[reference]]`` entry from *references* and optional *reference_set*.
+
+    When *reference_set* specifies a scalar ``authoritative`` id, return the matching entry.
+    Otherwise a single-entry *references* list resolves to ``references[0]``, and a multi-source
+    list without ``[reference_set].authoritative`` raises ``ValueError``.
+    """
+    if isinstance(references, (str, bytes)) or not isinstance(references, Sequence) or not references:
+        raise ValueError("declaration must define at least one [[reference]] entry")
+    if isinstance(reference_set, Mapping) and "authoritative" in reference_set:
+        auth = reference_set.get("authoritative")
+        if not isinstance(auth, str) or not auth.strip():
+            raise ValueError("reference_set.authoritative must be a scalar non-empty string")
+        matches = [r for r in references if isinstance(r, Mapping) and r.get("id") == auth]
+        if not matches:
+            raise ValueError(f"reference_set.authoritative {auth!r} does not match any [[reference]] id")
+        if len(matches) > 1:
+            raise ValueError(f"duplicate [[reference]] id {auth!r}")
+        return matches[0]
+    if len(references) > 1:
+        raise ValueError("multiple [[reference]] sources require [reference_set].authoritative")
+    if not isinstance(references[0], Mapping):
+        raise ValueError("reference[0] must be a table")
+    return references[0]
+
+
+def resolve_authoritative_reference(declaration: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Resolve the authoritative ``[[reference]]`` entry for a parity declaration (§3.14.1)."""
+    refs = declaration.get("reference")
+    if not isinstance(refs, Sequence) or isinstance(refs, (str, bytes)):
+        raise ValueError("declaration [[reference]] must be a list of tables")
+    ref_set = declaration.get("reference_set")
+    return resolve_authoritative_reference_from_list(
+        refs,
+        ref_set if isinstance(ref_set, Mapping) else None,
+    )
 
 
 def _validate_reference_identity(
@@ -879,6 +1095,7 @@ def detect_placeholders(data: Mapping[str, Any]) -> list[ValidationIssue]:
                 "weights_sha256",
             ):
                 _check_hex_placeholder(ident.get(hf), f"reference[{idx}].identity.{hf}", issues)
+            _check_hex_placeholder(ident.get("sha256"), f"reference[{idx}].identity.sha256", issues)
             for pf in (
                 "producer_run_id",
                 "producer_record_id",
@@ -950,17 +1167,673 @@ def detect_placeholders(data: Mapping[str, Any]) -> list[ValidationIssue]:
     if isinstance(am, Mapping):
         _check_jdg_placeholder(am.get("judgement_id"), "amendment.judgement_id", issues)
 
+    ref_set = data.get("reference_set")
+    if isinstance(ref_set, Mapping):
+        _check_jdg_placeholder(ref_set.get("authority_judgement"), "reference_set.authority_judgement", issues)
+
+    checks = data.get("check")
+    if isinstance(checks, list):
+        for idx, chk in enumerate(checks):
+            if not isinstance(chk, Mapping):
+                continue
+            _check_pin_placeholder(chk.get("impl"), f"check[{idx}].impl", issues)
+            _check_jdg_placeholder(chk.get("proposed_by"), f"check[{idx}].proposed_by", issues)
+            for ctrl_key in ("positive_control", "negative_control"):
+                ctrl = chk.get(ctrl_key)
+                if isinstance(ctrl, Mapping):
+                    _check_pin_placeholder(ctrl.get("impl"), f"check[{idx}].{ctrl_key}.impl", issues)
+
+    rng = data.get("rng")
+    if isinstance(rng, Mapping):
+        _check_hex_placeholder(rng.get("stream_bundle_sha256"), "rng.stream_bundle_sha256", issues)
+        uses_rng = rng.get("uses")
+        if isinstance(uses_rng, Mapping):
+            for uid, entry in uses_rng.items():
+                if isinstance(entry, Mapping):
+                    _check_hex_placeholder(
+                        entry.get("stream_bundle_sha256"), f"rng.uses.{uid}.stream_bundle_sha256", issues
+                    )
+        for key, val in rng.items():
+            if key not in ("strategy", "draw_sites", "scheme_mapping", "stream_bundle_sha256", "uses") and isinstance(
+                val, Mapping
+            ):
+                _check_hex_placeholder(
+                    val.get("stream_bundle_sha256"), f"rng.{key}.stream_bundle_sha256", issues
+                )
+
+    prov = data.get("provenance")
+    if isinstance(prov, Mapping):
+        _check_hex_placeholder(prov.get("deny_policy_sha256"), "provenance.deny_policy_sha256", issues)
+        _check_hex_placeholder(prov.get("verifier_only_toml_sha256"), "provenance.verifier_only_toml_sha256", issues)
+        specs = prov.get("spec_sha256")
+        if isinstance(specs, list):
+            for idx, ssha in enumerate(specs):
+                _check_hex_placeholder(ssha, f"provenance.spec_sha256[{idx}]", issues)
+        for mod_path, mod_entry in _iter_provenance_modules(prov):
+            if isinstance(mod_entry, Mapping):
+                _check_hex_placeholder(mod_entry.get("revision"), f"{mod_path}.revision", issues)
+                _check_pin_placeholder(mod_entry.get("revision"), f"{mod_path}.revision", issues)
+                _check_pin_placeholder(mod_entry.get("upstream"), f"{mod_path}.upstream", issues)
+
+    shared_stages = data.get("shared_stage")
+    if isinstance(shared_stages, list):
+        for idx, st in enumerate(shared_stages):
+            if isinstance(st, Mapping):
+                _check_pin_placeholder(st.get("version"), f"shared_stage[{idx}].version", issues)
+
     return issues
 
 
-def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) -> list[ValidationIssue]:
-    """Validate a parsed parity declaration TOML dict for WP03a (G01 + G02)."""
-    issues: list[ValidationIssue] = []
+def _iter_provenance_modules(prov: Mapping[str, Any]) -> list[tuple[str, Any]]:
+    """Collect ``(path, entry)`` pairs for module entries inside ``[provenance]``."""
+    out: list[tuple[str, Any]] = []
+    mods = prov.get("modules")
+    if isinstance(mods, list):
+        for idx, entry in enumerate(mods):
+            out.append((f"provenance.modules[{idx}]", entry))
+    elif isinstance(mods, Mapping):
+        for name, entry in mods.items():
+            out.append((f"provenance.modules.{name}", entry))
+    for key, val in prov.items():
+        if key not in _PROVENANCE_TOP_KEYS and isinstance(val, Mapping):
+            out.append((f"provenance.{key}", val))
+    return out
 
-    # WP03b-owned block refusals
-    for block_key, msg in WP03B_BLOCK_ERRORS.items():
-        if block_key in data:
-            issues.append(ValidationIssue(block_key, "WP03B_UNAVAILABLE", msg))  # gitleaks:allow
+
+def _is_clean_room_provenance(prov: Any) -> bool:
+    if not isinstance(prov, Mapping):
+        return False
+    if any(k in prov for k in _CLEANROOM_FIELDS):
+        return True
+    return any(
+        isinstance(entry, Mapping) and entry.get("relationship") == "clean_room"
+        for _path, entry in _iter_provenance_modules(prov)
+    )
+
+
+def _validate_seam_table(seam: Any, prefix: str, issues: list[ValidationIssue]) -> None:
+    if not isinstance(seam, Mapping):
+        issues.append(ValidationIssue(prefix, "G01_TYPE", f"{prefix} must be a table"))
+        return
+    _require_nonempty_str_fields(seam, prefix, ("adapter",), issues)
+    if "locator" not in seam or seam["locator"] is None:
+        issues.append(ValidationIssue(f"{prefix}.locator", "G01_MISSING_FIELD", f"missing required field '{prefix}.locator'"))
+    elif not isinstance(seam["locator"], str):
+        issues.append(ValidationIssue(f"{prefix}.locator", "G01_TYPE", f"'{prefix}.locator' must be a string"))
+    if "allow_constant" in seam and seam["allow_constant"] is not None and not isinstance(seam["allow_constant"], bool):
+        issues.append(ValidationIssue(f"{prefix}.allow_constant", "G01_TYPE", "allow_constant must be a boolean"))
+
+
+def _validate_component_tree(
+    components: Any,
+    issues: list[ValidationIssue],
+    *,
+    is_clean_room: bool,
+) -> set[str]:
+    comp_ids: set[str] = set()
+    if not isinstance(components, list):
+        issues.append(ValidationIssue("component", "G01_TYPE", "[[component]] must be an array of tables"))
+        return comp_ids
+    if not components:
+        issues.append(ValidationIssue("component", "G01_EMPTY", "[[component]] must not be empty when declared"))
+        return comp_ids
+
+    parents: dict[str, str] = {}
+    has_root = False
+    for idx, comp in enumerate(components):
+        prefix = f"component[{idx}]"
+        if not isinstance(comp, Mapping):
+            issues.append(ValidationIssue(prefix, "G01_TYPE", "component entry must be a table"))
+            continue
+        _require_nonempty_str_fields(comp, prefix, ("id", "kind"), issues)
+        if "parent" not in comp or comp["parent"] is None:
+            issues.append(ValidationIssue(f"{prefix}.parent", "G01_MISSING_FIELD", f"missing required field '{prefix}.parent'"))
+        elif not isinstance(comp["parent"], str):
+            issues.append(ValidationIssue(f"{prefix}.parent", "G01_TYPE", f"'{prefix}.parent' must be a string"))
+        elif comp["parent"] == "":
+            has_root = True
+
+        cid = comp.get("id")
+        if _is_nonempty_str(cid):
+            cid_s = str(cid)
+            if cid_s in comp_ids:
+                issues.append(ValidationIssue(f"{prefix}.id", "G01_DUPLICATE", f"duplicate component id {cid_s!r}"))
+            else:
+                comp_ids.add(cid_s)
+                if isinstance(comp.get("parent"), str):
+                    parents[cid_s] = comp["parent"]
+
+        ckind = comp.get("kind")
+        if ckind is not None and ckind not in COMPONENT_KINDS:
+            issues.append(ValidationIssue(f"{prefix}.kind", "G01_ENUM", f"invalid component kind {ckind!r}"))
+
+        if "seam" not in comp or comp["seam"] is None:
+            issues.append(ValidationIssue(f"{prefix}.seam", "G01_MISSING_FIELD", f"missing required field '{prefix}.seam'"))
+        else:
+            _validate_seam_table(comp["seam"], f"{prefix}.seam", issues)
+
+        if "order" in comp and comp["order"] is not None:
+            order_val = comp["order"]
+            if isinstance(order_val, bool) or not isinstance(order_val, int) or order_val < 0:
+                issues.append(ValidationIssue(f"{prefix}.order", "G01_VALUE", "order must be a non-negative integer"))
+
+        if "reference_seam" in comp and comp["reference_seam"] is not None:
+            if is_clean_room:
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.reference_seam",
+                        "G01_FORBIDDEN_FIELD",
+                        "[[component]].reference_seam is verifier-only in clean_room records and must be stored in the sha256-referenced verifier-only TOML (D3)",
+                    )
+                )
+            else:
+                _validate_seam_table(comp["reference_seam"], f"{prefix}.reference_seam", issues)
+
+    if comp_ids and not has_root:
+        issues.append(ValidationIssue("component", "G01_MISSING_ROOT", "[[component]] must declare at least one root with parent = ''"))
+
+    for cid_s, parent_id in parents.items():
+        if parent_id and parent_id not in comp_ids:
+            issues.append(
+                ValidationIssue(
+                    "component",
+                    "G01_UNKNOWN_COMPONENT",
+                    f"component {cid_s!r} references unknown parent {parent_id!r}",
+                )
+            )
+    # Cycle detection
+    for cid_s in parents:
+        seen: set[str] = set()
+        cur = cid_s
+        while cur:
+            if cur in seen:
+                issues.append(ValidationIssue("component", "G01_COMPONENT_CYCLE", f"component parent cycle involving {cur!r}"))
+                break
+            seen.add(cur)
+            cur = parents.get(cur, "")
+
+    return comp_ids
+
+
+def _validate_rng_entry(entry: Any, prefix: str, issues: list[ValidationIssue]) -> None:
+    if not isinstance(entry, Mapping):
+        issues.append(ValidationIssue(prefix, "G01_TYPE", f"{prefix} must be a table"))
+        return
+    _require_nonempty_str_fields(entry, prefix, ("strategy",), issues)
+    strat = entry.get("strategy")
+    if isinstance(strat, str) and strat.strip() and strat not in RNG_STRATEGIES:
+        issues.append(ValidationIssue(f"{prefix}.strategy", "G01_ENUM", f"invalid rng strategy {strat!r}"))
+
+    if "stream_bundle_sha256" in entry and entry["stream_bundle_sha256"] is not None:
+        sbs = entry["stream_bundle_sha256"]
+        if not isinstance(sbs, str) or not is_sha256_hex(sbs):
+            issues.append(
+                ValidationIssue(f"{prefix}.stream_bundle_sha256", "G01_VALUE", "stream_bundle_sha256 must be 64-hex sha256")
+            )
+
+    if "draw_sites" in entry and entry["draw_sites"] is not None:
+        sites = entry["draw_sites"]
+        if not isinstance(sites, list):
+            issues.append(ValidationIssue(f"{prefix}.draw_sites", "G01_TYPE", "draw_sites must be a list of tables"))
+        else:
+            seen_sites: set[str] = set()
+            for idx, site in enumerate(sites):
+                sp = f"{prefix}.draw_sites[{idx}]"
+                if not isinstance(site, Mapping):
+                    issues.append(ValidationIssue(sp, "G01_TYPE", "draw_site must be a table"))
+                    continue
+                _require_fields(site, sp, ("id", "distribution", "shape", "dtype"), issues)
+                _require_nonempty_str_fields(site, sp, ("id", "distribution", "dtype"), issues)
+                sid = site.get("id")
+                if _is_nonempty_str(sid):
+                    if sid in seen_sites:
+                        issues.append(ValidationIssue(f"{sp}.id", "G01_DUPLICATE", f"duplicate draw_site id {sid!r}"))
+                    seen_sites.add(str(sid))
+                shp = site.get("shape")
+                if shp is not None and (
+                    not isinstance(shp, list)
+                    or any(isinstance(dim, bool) or not isinstance(dim, int) or dim < 0 for dim in shp)
+                ):
+                    issues.append(ValidationIssue(f"{sp}.shape", "G01_VALUE", "draw_site shape must be list of non-negative ints"))
+
+    if "scheme_mapping" in entry and entry["scheme_mapping"] is not None:
+        mappings = entry["scheme_mapping"]
+        if not isinstance(mappings, list):
+            issues.append(ValidationIssue(f"{prefix}.scheme_mapping", "G01_TYPE", "scheme_mapping must be a list of tables"))
+        else:
+            for idx, mp in enumerate(mappings):
+                mp_p = f"{prefix}.scheme_mapping[{idx}]"
+                if not isinstance(mp, Mapping):
+                    issues.append(ValidationIssue(mp_p, "G01_TYPE", "scheme_mapping entry must be a table"))
+                    continue
+                _require_nonempty_str_fields(mp, mp_p, ("reference_site", "our_site", "transform"), issues)
+                tf = mp.get("transform")
+                if isinstance(tf, str) and tf.strip() and tf not in RNG_TRANSFORMS:
+                    issues.append(ValidationIssue(f"{mp_p}.transform", "G01_ENUM", f"invalid rng transform {tf!r}"))
+
+
+def _validate_rng_block(
+    rng: Any,
+    uses_by_id: Mapping[str, Mapping[str, Any]],
+    issues: list[ValidationIssue],
+) -> None:
+    if not isinstance(rng, Mapping):
+        issues.append(ValidationIssue("rng", "G01_TYPE", "[rng] must be a table"))
+        return
+    if not rng:
+        issues.append(ValidationIssue("rng.strategy", "G01_MISSING_FIELD", "missing required field 'rng.strategy'"))
+        return
+    if "strategy" in rng:
+        _validate_rng_entry(rng, "rng", issues)
+    uses_tbl = rng.get("uses")
+    if uses_tbl is not None:
+        if not isinstance(uses_tbl, Mapping) or not uses_tbl:
+            issues.append(ValidationIssue("rng.uses", "G01_TYPE", "rng.uses must be a non-empty table keyed by use_id"))
+        else:
+            for uid, entry in uses_tbl.items():
+                if uses_by_id and uid not in uses_by_id:
+                    issues.append(ValidationIssue(f"rng.uses.{uid}", "G01_UNKNOWN_USE", f"unknown use_id {uid!r}"))
+                _validate_rng_entry(entry, f"rng.uses.{uid}", issues)
+    per_use_keys = [k for k in rng if k not in ("strategy", "draw_sites", "scheme_mapping", "stream_bundle_sha256", "uses")]
+    if "strategy" not in rng and uses_tbl is None and not per_use_keys:
+        issues.append(ValidationIssue("rng.strategy", "G01_MISSING_FIELD", "missing required field 'rng.strategy'"))
+        return
+    for uid in per_use_keys:
+        if uses_by_id and uid not in uses_by_id:
+            issues.append(ValidationIssue(f"rng.{uid}", "G01_UNKNOWN_USE", f"unknown use_id {uid!r}"))
+        _validate_rng_entry(rng[uid], f"rng.{uid}", issues)
+
+
+def _validate_checks_block(checks: Any, issues: list[ValidationIssue]) -> None:
+    if not isinstance(checks, list):
+        issues.append(ValidationIssue("check", "G01_TYPE", "[[check]] must be an array of tables"))
+        return
+    seen_ids: set[str] = set()
+    for idx, chk in enumerate(checks):
+        prefix = f"check[{idx}]"
+        if not isinstance(chk, Mapping):
+            issues.append(ValidationIssue(prefix, "G01_TYPE", "check entry must be a table"))
+            continue
+        _require_fields(
+            chk,
+            prefix,
+            ("id", "status", "kind", "impl", "targets", "positive_control", "negative_control"),
+            issues,
+        )
+        _require_nonempty_str_fields(chk, prefix, ("id", "status", "kind", "impl"), issues)
+        cid = chk.get("id")
+        if _is_nonempty_str(cid):
+            if cid in seen_ids:
+                issues.append(ValidationIssue(f"{prefix}.id", "G01_DUPLICATE", f"duplicate check id {cid!r}"))
+            seen_ids.add(str(cid))
+        st = chk.get("status")
+        if st is not None and st not in CHECK_STATUSES:
+            issues.append(ValidationIssue(f"{prefix}.status", "G01_ENUM", f"invalid check status {st!r}"))
+        kd = chk.get("kind")
+        if kd is not None and kd not in CHECK_KINDS:
+            issues.append(ValidationIssue(f"{prefix}.kind", "G01_ENUM", f"invalid check kind {kd!r}"))
+        targets = chk.get("targets")
+        if targets is not None and (
+            not isinstance(targets, list) or not targets or any(not _is_nonempty_str(t) for t in targets)
+        ):
+            issues.append(ValidationIssue(f"{prefix}.targets", "G01_VALUE", "targets must be a non-empty list of strings"))
+        pos = chk.get("positive_control")
+        if pos is not None:
+            if not isinstance(pos, Mapping):
+                issues.append(ValidationIssue(f"{prefix}.positive_control", "G01_TYPE", "positive_control must be a table"))
+            else:
+                _require_nonempty_str_fields(pos, f"{prefix}.positive_control", ("kind", "impl"), issues)
+        neg = chk.get("negative_control")
+        if neg is not None:
+            if not isinstance(neg, Mapping):
+                issues.append(ValidationIssue(f"{prefix}.negative_control", "G01_TYPE", "negative_control must be a table"))
+            else:
+                _require_nonempty_str_fields(neg, f"{prefix}.negative_control", ("kind", "impl", "expect"), issues)
+        if "proposed_by" in chk and chk["proposed_by"] is not None:
+            _require_nonempty_str_fields(chk, prefix, ("proposed_by",), issues)
+
+
+def _validate_provenance_block(prov: Any, issues: list[ValidationIssue]) -> bool:
+    if not isinstance(prov, Mapping):
+        issues.append(ValidationIssue("provenance", "G01_TYPE", "[provenance] must be a table"))
+        return False
+    if not prov:
+        issues.append(ValidationIssue("provenance", "G01_EMPTY", "[provenance] must not be empty"))
+        return False
+
+    for forbidden in ("verifier_sessions", "live_reference"):
+        if forbidden in prov:
+            issues.append(
+                ValidationIssue(
+                    f"provenance.{forbidden}",
+                    "G01_FORBIDDEN_FIELD",
+                    f"provenance.{forbidden} is verifier-only and must live in the separate sha256-referenced verifier-only TOML (D3)",
+                )
+            )
+
+    modules = _iter_provenance_modules(prov)
+    if "modules" in prov:
+        mods_raw = prov["modules"]
+        if isinstance(mods_raw, list) and not mods_raw:
+            issues.append(ValidationIssue("provenance.modules", "G01_EMPTY", "provenance.modules must not be empty"))
+        elif not isinstance(mods_raw, (list, Mapping)):
+            issues.append(ValidationIssue("provenance.modules", "G01_TYPE", "provenance.modules must be a list or table"))
+
+    for mod_path, entry in modules:
+        if not isinstance(entry, Mapping):
+            issues.append(ValidationIssue(mod_path, "G01_TYPE", f"{mod_path} must be a table"))
+            continue
+        if mod_path.startswith("provenance.modules["):
+            _require_nonempty_str_fields(entry, mod_path, ("module",), issues)
+        _require_nonempty_str_fields(entry, mod_path, ("upstream", "relationship"), issues)
+        rel = entry.get("relationship")
+        if isinstance(rel, str) and rel.strip() and rel not in PROVENANCE_RELATIONSHIPS:
+            issues.append(
+                ValidationIssue(
+                    f"{mod_path}.relationship",
+                    "G01_ENUM",
+                    f"invalid provenance relationship {rel!r}; expected one of {sorted(PROVENANCE_RELATIONSHIPS)}",
+                )
+            )
+        has_waiver = _is_nonempty_str(entry.get("waiver_reason"))
+        if not has_waiver:
+            _require_nonempty_str_fields(entry, mod_path, ("revision", "licence"), issues)
+        else:
+            for opt_k in ("revision", "licence"):
+                if opt_k in entry and entry[opt_k] is not None:
+                    _require_nonempty_str_fields(entry, mod_path, (opt_k,), issues)
+
+    is_clean_room = _is_clean_room_provenance(prov)
+    if is_clean_room:
+        _require_fields(prov, "provenance", _CLEANROOM_FIELDS, issues)
+        _require_nonempty_str_fields(
+            prov,
+            "provenance",
+            ("spec_author", "deny_policy_sha256", "level_claimed", "verifier_only_toml_sha256"),
+            issues,
+        )
+        specs = prov.get("spec_sha256")
+        if specs is not None:
+            if not isinstance(specs, list) or not specs:
+                issues.append(
+                    ValidationIssue("provenance.spec_sha256", "G01_VALUE", "spec_sha256 must be a non-empty list of 64-hex sha256 strings")
+                )
+            else:
+                seen_specs: set[str] = set()
+                for idx, ssha in enumerate(specs):
+                    if not isinstance(ssha, str) or not is_sha256_hex(ssha):
+                        issues.append(
+                            ValidationIssue(
+                                f"provenance.spec_sha256[{idx}]",
+                                "G01_VALUE",
+                                "spec_sha256 entries must be 64-char lowercase hex sha256",
+                            )
+                        )
+                    elif ssha in seen_specs:
+                        issues.append(
+                            ValidationIssue(
+                                f"provenance.spec_sha256[{idx}]",
+                                "G01_DUPLICATE",
+                                f"duplicate spec_sha256 entry {ssha!r}",
+                            )
+                        )
+                    else:
+                        seen_specs.add(ssha)
+
+        for sha_key in ("deny_policy_sha256", "verifier_only_toml_sha256"):
+            sval = prov.get(sha_key)
+            if isinstance(sval, str) and sval.strip() and not is_sha256_hex(sval):
+                issues.append(
+                    ValidationIssue(
+                        f"provenance.{sha_key}",
+                        "G01_VALUE",
+                        f"{sha_key} must be a 64-char lowercase hex sha256",
+                    )
+                )
+
+        lvl = prov.get("level_claimed")
+        if isinstance(lvl, str) and lvl.strip() and lvl not in CLEAN_ROOM_LEVELS:
+            issues.append(
+                ValidationIssue(
+                    "provenance.level_claimed",
+                    "G01_ENUM",
+                    f"invalid level_claimed {lvl!r}; expected one of {sorted(CLEAN_ROOM_LEVELS)}",
+                )
+            )
+
+        impl_sessions = prov.get("implementer_sessions")
+        impl_set: set[str] = set()
+        if impl_sessions is not None:
+            if not isinstance(impl_sessions, list) or not impl_sessions or any(not _is_nonempty_str(s) for s in impl_sessions):
+                issues.append(
+                    ValidationIssue(
+                        "provenance.implementer_sessions",
+                        "G01_VALUE",
+                        "implementer_sessions must be a non-empty list of session strings",
+                    )
+                )
+            else:
+                for idx, sess in enumerate(impl_sessions):
+                    if sess in impl_set:
+                        issues.append(
+                            ValidationIssue(
+                                f"provenance.implementer_sessions[{idx}]",
+                                "G01_DUPLICATE",
+                                f"duplicate implementer session {sess!r}",
+                            )
+                        )
+                    impl_set.add(sess)
+
+        spec_author = prov.get("spec_author")
+        if isinstance(spec_author, str) and spec_author.strip() and spec_author in impl_set:
+            issues.append(
+                ValidationIssue(
+                    "provenance.spec_author",
+                    "G01_CLEANROOM_ACTOR_CONFLICT",
+                    f"spec_author {spec_author!r} must differ from every implementer_sessions entry (§5.1)",
+                )
+            )
+
+        if "verifier_only_toml_path" in prov and prov["verifier_only_toml_path"] is not None:
+            _require_nonempty_str_fields(prov, "provenance", ("verifier_only_toml_path",), issues)
+
+    return is_clean_room
+
+
+def _validate_shared_stages_block(stages: Any, issues: list[ValidationIssue]) -> None:
+    if not isinstance(stages, list):
+        issues.append(ValidationIssue("shared_stage", "G01_TYPE", "[[shared_stage]] must be an array of tables"))
+        return
+    seen_ids: set[str] = set()
+    for idx, st in enumerate(stages):
+        prefix = f"shared_stage[{idx}]"
+        if not isinstance(st, Mapping):
+            issues.append(ValidationIssue(prefix, "G01_TYPE", "shared_stage entry must be a table"))
+            continue
+        _require_fields(st, prefix, ("id", "name", "library", "version", "produces"), issues)
+        _require_nonempty_str_fields(st, prefix, ("id", "name", "library", "version", "produces"), issues)
+        sid = st.get("id")
+        if _is_nonempty_str(sid):
+            if sid in seen_ids:
+                issues.append(ValidationIssue(f"{prefix}.id", "G01_DUPLICATE", f"duplicate shared_stage id {sid!r}"))
+            seen_ids.add(str(sid))
+
+
+def validate_verifier_only_toml(
+    data: Mapping[str, Any],
+    *,
+    raw_bytes: bytes | None = None,
+    expected_sha256: str | None = None,
+    implementer_sessions: Sequence[str] = (),
+    spec_author: str | None = None,
+    component_ids: Sequence[str] | frozenset[str] | set[str] | None = None,
+) -> list[ValidationIssue]:
+    """Validate a D3 separate verifier-only TOML document and optional SHA-256 binding (§5.1, D3)."""
+    issues: list[ValidationIssue] = []
+    if expected_sha256 is not None:
+        if not is_sha256_hex(expected_sha256):
+            issues.append(
+                ValidationIssue(
+                    "verifier_only.sha256",
+                    "G01_VALUE",
+                    f"expected_sha256 must be a 64-char lowercase hex sha256, got {expected_sha256!r}",
+                )
+            )
+        elif raw_bytes is None:
+            issues.append(
+                ValidationIssue(
+                    "verifier_only.sha256",
+                    "G01_MISSING_FIELD",
+                    "raw_bytes is required to verify expected_sha256",
+                )
+            )
+        else:
+            actual = hashlib.sha256(raw_bytes).hexdigest()
+            if actual != expected_sha256:
+                issues.append(
+                    ValidationIssue(
+                        "verifier_only.sha256",
+                        "G01_SHA256_MISMATCH",
+                        f"verifier-only TOML sha256 {actual} does not match expected {expected_sha256}",
+                    )
+                )
+
+    if not isinstance(data, Mapping):
+        issues.append(ValidationIssue("verifier_only", "G01_TYPE", "verifier-only TOML must be a table"))
+        return issues
+
+    _require_fields(data, "verifier_only", ("verifier_sessions",), issues)
+    vsess = data.get("verifier_sessions")
+    impl_set = {s for s in implementer_sessions if isinstance(s, str) and s.strip()}
+    if vsess is not None:
+        if not isinstance(vsess, list) or not vsess or any(not _is_nonempty_str(s) for s in vsess):
+            issues.append(
+                ValidationIssue(
+                    "verifier_only.verifier_sessions",
+                    "G01_VALUE",
+                    "verifier_sessions must be a non-empty list of session strings",
+                )
+            )
+        else:
+            seen_v: set[str] = set()
+            for idx, sess in enumerate(vsess):
+                if sess in seen_v:
+                    issues.append(
+                        ValidationIssue(
+                            f"verifier_only.verifier_sessions[{idx}]",
+                            "G01_DUPLICATE",
+                            f"duplicate verifier session {sess!r}",
+                        )
+                    )
+                seen_v.add(sess)
+                if sess in impl_set:
+                    issues.append(
+                        ValidationIssue(
+                            f"verifier_only.verifier_sessions[{idx}]",
+                            "G01_CLEANROOM_ACTOR_CONFLICT",
+                            f"verifier session {sess!r} must not also appear in implementer_sessions (§5.1)",
+                        )
+                    )
+                if spec_author and sess == spec_author:
+                    issues.append(
+                        ValidationIssue(
+                            f"verifier_only.verifier_sessions[{idx}]",
+                            "G01_CLEANROOM_ACTOR_CONFLICT",
+                            f"verifier session {sess!r} must differ from spec_author",
+                        )
+                    )
+
+    if "live_reference" in data and data["live_reference"] is not None:
+        lr = data["live_reference"]
+        if not isinstance(lr, Mapping) or not lr:
+            issues.append(
+                ValidationIssue("verifier_only.live_reference", "G01_TYPE", "live_reference must be a non-empty table")
+            )
+
+    comp_set = set(component_ids) if component_ids is not None else None
+    if "reference_seam" in data and data["reference_seam"] is not None:
+        rseam = data["reference_seam"]
+        if not isinstance(rseam, Mapping) or not rseam:
+            issues.append(
+                ValidationIssue("verifier_only.reference_seam", "G01_TYPE", "reference_seam must be a non-empty table")
+            )
+        elif "adapter" in rseam or "locator" in rseam:
+            _validate_seam_table(rseam, "verifier_only.reference_seam", issues)
+        else:
+            for cid, seam_tbl in rseam.items():
+                if comp_set is not None and cid not in comp_set:
+                    issues.append(
+                        ValidationIssue(
+                            f"verifier_only.reference_seam.{cid}",
+                            "G01_UNKNOWN_COMPONENT",
+                            f"reference_seam component {cid!r} is not declared in [[component]]",
+                        )
+                    )
+                _validate_seam_table(seam_tbl, f"verifier_only.reference_seam.{cid}", issues)
+
+    if "component" in data and data["component"] is not None:
+        vcomps = data["component"]
+        if not isinstance(vcomps, list):
+            issues.append(ValidationIssue("verifier_only.component", "G01_TYPE", "verifier_only.component must be a list of tables"))
+        else:
+            for idx, vc in enumerate(vcomps):
+                vp = f"verifier_only.component[{idx}]"
+                if not isinstance(vc, Mapping):
+                    issues.append(ValidationIssue(vp, "G01_TYPE", "verifier_only.component entry must be a table"))
+                    continue
+                _require_nonempty_str_fields(vc, vp, ("id",), issues)
+                cid = vc.get("id")
+                if comp_set is not None and isinstance(cid, str) and cid not in comp_set:
+                    issues.append(
+                        ValidationIssue(f"{vp}.id", "G01_UNKNOWN_COMPONENT", f"unknown component {cid!r}")
+                    )
+                if "reference_seam" not in vc or vc["reference_seam"] is None:
+                    issues.append(
+                        ValidationIssue(f"{vp}.reference_seam", "G01_MISSING_FIELD", f"missing '{vp}.reference_seam'")
+                    )
+                else:
+                    _validate_seam_table(vc["reference_seam"], f"{vp}.reference_seam", issues)
+
+    return issues
+
+
+def load_verifier_only_toml(
+    path: Path | str,
+    *,
+    expected_sha256: str,
+    implementer_sessions: Sequence[str] = (),
+    spec_author: str | None = None,
+    component_ids: Sequence[str] | frozenset[str] | set[str] | None = None,
+) -> dict[str, Any]:
+    """Load and validate a D3 verifier-only TOML file against *expected_sha256*."""
+    fpath = Path(path)
+    if not fpath.is_file():
+        raise ParityValidationError(
+            [ValidationIssue("verifier_only", "G01_MISSING_FILE", f"verifier-only TOML not found: {fpath}")]
+        )
+    raw_bytes = fpath.read_bytes()
+    try:
+        parsed = tomllib.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ParityValidationError(
+            [ValidationIssue("verifier_only", "G01_TOML_PARSE", f"malformed verifier-only TOML {fpath}: {exc}")]
+        ) from exc
+    issues = validate_verifier_only_toml(
+        parsed,
+        raw_bytes=raw_bytes,
+        expected_sha256=expected_sha256,
+        implementer_sessions=implementer_sessions,
+        spec_author=spec_author,
+        component_ids=component_ids,
+    )
+    if issues:
+        raise ParityValidationError(issues)
+    return parsed
+
+
+def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) -> list[ValidationIssue]:
+    """Validate a parsed parity declaration TOML dict for WP03a + WP03b (G01 + G02 + §3.15.4)."""
+    issues: list[ValidationIssue] = []
 
     # Required top-level sections (D blocks)
     if "results_seen" in data:
@@ -1013,14 +1886,33 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
             issues,
         )
         sv = parity.get("schema_version")
-        if sv is not None and (not isinstance(sv, str) or not _SEMVER_RE.match(sv)):
-            issues.append(
-                ValidationIssue(
-                    "parity.schema_version",
-                    "G01_SCHEMA_VERSION",
-                    f"schema_version must match MAJOR.MINOR.PATCH, got {sv!r}",
+        if sv is not None:
+            if not isinstance(sv, str) or not _SEMVER_RE.match(sv):
+                issues.append(
+                    ValidationIssue(
+                        "parity.schema_version",
+                        "G01_SCHEMA_VERSION",
+                        f"schema_version must match MAJOR.MINOR.PATCH, got {sv!r}",
+                    )
                 )
-            )
+            else:
+                sv_res = check_schema_version(sv)
+                if sv_res.status == "unknown_newer_major":
+                    issues.append(
+                        ValidationIssue(
+                            "parity.schema_version",
+                            "G01_UNSUPPORTED_SCHEMA_MAJOR",
+                            sv_res.warning or f"unsupported newer major schema_version {sv!r}",
+                        )
+                    )
+                elif sv_res.status == "newer_minor_warning":
+                    warnings.warn(sv_res.warning or f"newer minor schema_version {sv!r}", UserWarning, stacklevel=2)
+                elif sv_res.status == "older_major_upgrade_needed":
+                    warnings.warn(
+                        f"[{sv_res.label}] {sv_res.warning or f'older major schema_version {sv!r}'}",
+                        UserWarning,
+                        stacklevel=2,
+                    )
         rid = parity.get("record_id")
         if rid is not None and (not isinstance(rid, str) or not _RECORD_ID_RE.match(rid)):
             issues.append(
@@ -1137,47 +2029,67 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
     elif impl is not None:
         issues.append(ValidationIssue("implementation", "G01_TYPE", "[implementation] must be a table"))
 
-    # [[reference]]
+    # [[reference]] and [reference_set] (§3.14.1)
     refs = data.get("reference")
-    single_ref_kind: str | None = None
+    refs_by_id: dict[str, Mapping[str, Any]] = {}
+    has_comparator = False
     if isinstance(refs, list):
         if not refs:
             issues.append(ValidationIssue("reference", "G01_EMPTY", "at least one [[reference]] entry is required"))
-        elif len(refs) > 1:
-            issues.append(
-                ValidationIssue(
-                    "reference",
-                    "WP03B_UNAVAILABLE",
-                    "multiple [[reference]] sources require WP03b ([reference_set])",
-                )
-            )
         else:
-            ref = refs[0]
-            if not isinstance(ref, Mapping):
-                issues.append(ValidationIssue("reference[0]", "G01_TYPE", "reference[0] must be a table"))
-            else:
-                _require_fields(ref, "reference[0]", ("id", "role", "kind", "identity", "licence"), issues)
-                _require_nonempty_str_fields(ref, "reference[0]", ("id", "role", "kind", "licence"), issues)
-                if ref.get("role") is not None and ref.get("role") not in REFERENCE_ROLES:
+            for idx, ref in enumerate(refs):
+                prefix = f"reference[{idx}]"
+                if not isinstance(ref, Mapping):
+                    issues.append(ValidationIssue(prefix, "G01_TYPE", f"{prefix} must be a table"))
+                    continue
+                if "authoritative" in ref:
                     issues.append(
-                        ValidationIssue("reference[0].role", "G01_ENUM", f"invalid role {ref.get('role')!r}")
-                    )
-                rkind = ref.get("kind")
-                if rkind is not None:
-                    if rkind not in REFERENCE_KINDS:
-                        issues.append(
-                            ValidationIssue("reference[0].kind", "G01_ENUM", f"invalid reference kind {rkind!r}")
+                        ValidationIssue(
+                            f"{prefix}.authoritative",
+                            "G01_FORBIDDEN_FIELD",
+                            "'authoritative' on [[reference]] is forbidden; use scalar [reference_set].authoritative = '<source_id>' (§3.14.1)",
                         )
+                    )
+                _require_fields(ref, prefix, ("id", "role", "kind", "identity", "licence"), issues)
+                _require_nonempty_str_fields(ref, prefix, ("id", "role", "kind", "licence"), issues)
+                rid = ref.get("id")
+                if _is_nonempty_str(rid):
+                    if rid in refs_by_id:
+                        issues.append(ValidationIssue(f"{prefix}.id", "G01_DUPLICATE", f"duplicate reference id {rid!r}"))
                     else:
-                        single_ref_kind = rkind
-                        if "identity" in ref:
-                            _validate_reference_identity(rkind, ref["identity"], "reference[0]", issues)
+                        refs_by_id[str(rid)] = ref
+                role = ref.get("role")
+                if role is not None and role not in REFERENCE_ROLES:
+                    issues.append(ValidationIssue(f"{prefix}.role", "G01_ENUM", f"invalid role {role!r}"))
+                rkind = ref.get("kind")
+                if role == "specification":
+                    if rkind is not None:
+                        if rkind not in SPECIFICATION_KINDS:
+                            issues.append(
+                                ValidationIssue(
+                                    f"{prefix}.kind",
+                                    "G01_ENUM",
+                                    f"invalid specification kind {rkind!r}; expected one of {sorted(SPECIFICATION_KINDS)}",
+                                )
+                            )
+                        elif "identity" in ref:
+                            _validate_specification_identity(ref["identity"], prefix, issues)
+                else:
+                    if role == "comparator":
+                        has_comparator = True
+                    if rkind is not None:
+                        if rkind not in REFERENCE_KINDS:
+                            issues.append(
+                                ValidationIssue(f"{prefix}.kind", "G01_ENUM", f"invalid reference kind {rkind!r}")
+                            )
+                        elif "identity" in ref:
+                            _validate_reference_identity(rkind, ref["identity"], prefix, issues)
                 if _is_nonempty_str(ref.get("use_restriction")) and not _is_nonempty_str(
                     ref.get("permitted_use_basis")
                 ):
                     issues.append(
                         ValidationIssue(
-                            "reference[0].permitted_use_basis",
+                            f"{prefix}.permitted_use_basis",
                             "G01_MISSING_FIELD",
                             "permitted_use_basis is required when use_restriction is non-empty",
                         )
@@ -1186,10 +2098,18 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                     ih = ref["in_house"]
                     if not isinstance(ih, bool):
                         issues.append(
-                            ValidationIssue("reference[0].in_house", "G01_TYPE", "in_house must be a boolean")
+                            ValidationIssue(f"{prefix}.in_house", "G01_TYPE", "in_house must be a boolean")
                         )
                     elif ih:
-                        if rkind in {
+                        if role == "specification":
+                            issues.append(
+                                ValidationIssue(
+                                    f"{prefix}.in_house",
+                                    "G02_IN_HOUSE_FORBIDDEN",
+                                    "in_house=true is forbidden for specification references",
+                                )
+                            )
+                        elif rkind in {
                             "published_values",
                             "experimental_data",
                             "own_prior_version",
@@ -1197,7 +2117,7 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                         }:
                             issues.append(
                                 ValidationIssue(
-                                    "reference[0].in_house",
+                                    f"{prefix}.in_house",
                                     "G02_IN_HOUSE_FORBIDDEN",
                                     f"in_house=true is forbidden for reference kind {rkind!r}",
                                 )
@@ -1209,13 +2129,72 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                         ):
                             issues.append(
                                 ValidationIssue(
-                                    "reference[0].in_house",
+                                    f"{prefix}.in_house",
                                     "G02_IN_HOUSE_FORBIDDEN",
                                     "in_house=true is forbidden for release-form upstream_live references",
                                 )
                             )
+            if refs and not has_comparator:
+                issues.append(
+                    ValidationIssue(
+                        "reference",
+                        "G01_MISSING_COMPARATOR",
+                        "at least one [[reference]] with role='comparator' is required",
+                    )
+                )
     elif refs is not None:
         issues.append(ValidationIssue("reference", "G01_TYPE", "[[reference]] must be an array of tables"))
+
+    # [reference_set] (§3.14.1)
+    ref_set = data.get("reference_set")
+    if isinstance(refs, list) and len(refs) > 1 and "reference_set" not in data:
+        issues.append(
+            ValidationIssue(
+                "reference_set",
+                "G01_MISSING_SECTION",
+                "[reference_set] with authoritative and authority_judgement is required when len(reference) > 1 (§3.14.1)",
+            )
+        )
+    if "reference_set" in data:
+        if not isinstance(ref_set, Mapping):
+            issues.append(ValidationIssue("reference_set", "G01_TYPE", "[reference_set] must be a table"))
+        else:
+            _require_fields(ref_set, "reference_set", ("authoritative", "authority_judgement"), issues)
+            auth_val = ref_set.get("authoritative")
+            if auth_val is not None and not isinstance(auth_val, str):
+                issues.append(
+                    ValidationIssue(
+                        "reference_set.authoritative",
+                        "G01_TYPE",
+                        "reference_set.authoritative must be a scalar source id string (§3.14.1)",
+                    )
+                )
+            elif isinstance(auth_val, str) and auth_val.strip():
+                if auth_val not in refs_by_id:
+                    issues.append(
+                        ValidationIssue(
+                            "reference_set.authoritative",
+                            "G01_UNKNOWN_REFERENCE",
+                            f"authoritative source {auth_val!r} does not match any [[reference]] id",
+                        )
+                    )
+                elif refs_by_id[auth_val].get("role") != "comparator":
+                    issues.append(
+                        ValidationIssue(
+                            "reference_set.authoritative",
+                            "G01_INVALID_AUTHORITATIVE_ROLE",
+                            f"authoritative source {auth_val!r} must have role='comparator', got {refs_by_id[auth_val].get('role')!r}",
+                        )
+                    )
+            _require_nonempty_str_fields(ref_set, "reference_set", ("authority_judgement",), issues)
+
+    auth_ref_kind: str | None = None
+    try:
+        auth_ref = resolve_authoritative_reference(data)
+        if auth_ref.get("role") == "comparator" and isinstance(auth_ref.get("kind"), str):
+            auth_ref_kind = auth_ref["kind"]
+    except ValueError:
+        auth_ref_kind = None
 
     # [registry]
     reg = data.get("registry")
@@ -1234,6 +2213,24 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
             )
     elif reg is not None:
         issues.append(ValidationIssue("registry", "G01_TYPE", "[registry] must be a table"))
+
+    # [provenance] (§5.1, D3)
+    is_clean_room = False
+    if "provenance" in data:
+        is_clean_room = _validate_provenance_block(data["provenance"], issues)
+
+    # [[component]] (§3.5)
+    declared_component_ids: set[str] = set()
+    if "component" in data:
+        declared_component_ids = _validate_component_tree(
+            data["component"],
+            issues,
+            is_clean_room=is_clean_room,
+        )
+
+    # [[shared_stage]] (§3.14.5)
+    if "shared_stage" in data:
+        _validate_shared_stages_block(data["shared_stage"], issues)
 
     # [[use]]
     uses_by_id: dict[str, Mapping[str, Any]] = {}
@@ -1256,6 +2253,12 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                     any_within_tol = True
     elif uses is not None:
         issues.append(ValidationIssue("use", "G01_TYPE", "[[use]] must be an array of tables"))
+
+    if "rng" in data:
+        _validate_rng_block(data["rng"], uses_by_id, issues)
+
+    if "check" in data:
+        _validate_checks_block(data["check"], issues)
 
     # [[tolerance]]
     tolerances = data.get("tolerance", [])
@@ -1429,28 +2432,40 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                                 any_within_tol = True
 
             if (
-                single_ref_kind in REFERENCE_KINDS
+                auth_ref_kind in REFERENCE_KINDS
                 and isinstance(eff_kind, str)
                 and eff_kind in PARITY_KINDS
-                and eff_kind not in SUPPORT_MATRIX[single_ref_kind]
+                and eff_kind not in SUPPORT_MATRIX[auth_ref_kind]
             ):
                 issues.append(
                     ValidationIssue(
                         f"{prefix}.use_id",
                         "G02_UNSUPPORTED_KIND",
-                        f"reference kind {single_ref_kind!r} cannot support parity_kind {eff_kind!r}",
+                        f"reference kind {auth_ref_kind!r} cannot support parity_kind {eff_kind!r}",
                     )
                 )
             if (
                 pairing == "live"
-                and single_ref_kind in REFERENCE_KINDS
-                and single_ref_kind not in LIVE_PAIRING_ALLOWED_REFS
+                and auth_ref_kind in REFERENCE_KINDS
+                and auth_ref_kind not in LIVE_PAIRING_ALLOWED_REFS
             ):
                 issues.append(
                     ValidationIssue(
                         f"{prefix}.pairing",
                         "G02_LIVE_PAIRING_FORBIDDEN",
-                        f"pairing='live' is not valid for reference kind {single_ref_kind!r}",
+                        f"pairing='live' is not valid for reference kind {auth_ref_kind!r}",
+                    )
+                )
+            if (
+                declared_component_ids
+                and _is_nonempty_str(cell.get("component_id"))
+                and str(cell["component_id"]) not in declared_component_ids
+            ):
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.component_id",
+                        "G01_UNKNOWN_COMPONENT",
+                        f"unknown component_id {cell['component_id']!r}",
                     )
                 )
 
