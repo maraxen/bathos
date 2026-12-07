@@ -11665,6 +11665,96 @@ async def mcp_registry_prove_tool(
     )
 
 
+@cisternal.tool(registry="bathos", name="registry_review")
+@traced_tool
+@require_write_token
+async def mcp_registry_review_tool(
+    registry_id: str,
+    reviews: list[dict] | None = None,
+    reviews_path: str = "",
+    reviewer: dict | None = None,
+    proposer: dict | None = None,
+    baseline_registry_id: str = "",
+    only_changed: bool = False,
+    not_plumbed_path: str = "",
+    allowlist_scoped_targets: list[str] | None = None,
+    deferred_ids_path: str = "",
+    proving_outcomes_path: str = "",
+    expected_targets: list[str] | None = None,
+    extension_prefix: str = "",
+    allow_empty_notes: bool = False,
+    allow_missing_tests: bool = False,
+    parity_store: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Lint an alias map and record independent peer-review judgements (spec §4.3, WP11)."""
+    from bathos.registry.mcp import registry_review_envelope
+
+    return registry_review_envelope(
+        registry_id,
+        reviews=reviews,
+        reviews_path=reviews_path,
+        reviewer=reviewer,
+        proposer=proposer,
+        baseline_registry_id=baseline_registry_id,
+        only_changed=only_changed,
+        not_plumbed_path=not_plumbed_path,
+        allowlist_scoped_targets=allowlist_scoped_targets,
+        deferred_ids_path=deferred_ids_path,
+        proving_outcomes_path=proving_outcomes_path,
+        expected_targets=expected_targets,
+        extension_prefix=extension_prefix,
+        allow_empty_notes=allow_empty_notes,
+        allow_missing_tests=allow_missing_tests,
+        parity_store=parity_store,
+    )
+
+
+@cisternal.tool(registry="bathos", name="registry_review_check")
+@traced_tool
+async def mcp_registry_review_check_tool(
+    registry_id: str,
+    baseline_registry_id: str = "",
+    alias_map_path: str = "",
+    proposer: dict | None = None,
+    require_proposer: bool = False,
+    not_plumbed_path: str = "",
+    allowlist_scoped_targets: list[str] | None = None,
+    deferred_ids_path: str = "",
+    proving_outcomes_path: str = "",
+    expected_targets: list[str] | None = None,
+    extension_prefix: str = "",
+    allow_empty_notes: bool = False,
+    allow_missing_tests: bool = False,
+    strict: bool | None = None,
+    shadow_log_dir: str = "",
+    emit_shadow: bool = False,
+    parity_store: str = "",
+) -> dict:
+    """Run read-only PF5 alias_review CI check for unreviewed, stale, rejected, commented, or self-reviewed rows."""
+    from bathos.registry.mcp import registry_review_check_envelope
+
+    return registry_review_check_envelope(
+        registry_id,
+        baseline_registry_id=baseline_registry_id,
+        alias_map_path=alias_map_path,
+        proposer=proposer,
+        require_proposer=require_proposer,
+        not_plumbed_path=not_plumbed_path,
+        allowlist_scoped_targets=allowlist_scoped_targets,
+        deferred_ids_path=deferred_ids_path,
+        proving_outcomes_path=proving_outcomes_path,
+        expected_targets=expected_targets,
+        extension_prefix=extension_prefix,
+        allow_empty_notes=allow_empty_notes,
+        allow_missing_tests=allow_missing_tests,
+        strict=strict,
+        shadow_log_dir=shadow_log_dir,
+        emit_shadow=emit_shadow,
+        parity_store=parity_store,
+    )
+
+
 # ── Structured Verdicts, Addenda & Doc Inspection (#3352, #3354) ──────────────
 
 
@@ -12370,6 +12460,8 @@ _WIRED = wire(
         "registry_drift",
         "registry_lint",
         "registry_prove",
+        "registry_review",
+        "registry_review_check",
         "find_runs",
         "get_run",
         "run_premises",

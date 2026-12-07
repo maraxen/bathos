@@ -15,6 +15,9 @@ import cyclopts
 from bathos.catalog import write_run
 from bathos.config import default_catalog_dir
 from bathos.git import capture_git_state
+from bathos.parity.gate_ladder import flush_shadow_pipeline
+from bathos.parity.judgement import JudgementError
+from bathos.parity.ledger import ParityLedgerError
 from bathos.parity.store import (
     ParityStoreConfigError,
     ParityStoreUnavailableError,
@@ -43,6 +46,7 @@ from bathos.registry.models import (
     RegistrySnapshot,
 )
 from bathos.registry.proving import load_outcomes_jsonl, run_proving_tests
+from bathos.registry.review import check_alias_review, review_alias_map
 from bathos.registry.store import (
     RegistryIntegrityError,
     list_drift_records,
@@ -53,11 +57,13 @@ from bathos.schema import Run
 
 registry_app = cyclopts.App(
     name="registry",
-    help="Knob and axis registry commands: extract, build, show, drift, lint, prove, import-aminx (spec §4).",
+    help="Knob and axis registry commands: extract, build, show, drift, lint, prove, import-aminx, review, review-check (spec §4).",
 )
 
 _CLI_ERRORS = (
     CheckoutError,
+    JudgementError,
+    ParityLedgerError,
     ParityStoreConfigError,
     ParityStoreUnavailableError,
     RegistryIntegrityError,
@@ -607,3 +613,286 @@ def registry_import_aminx_cmd(
             f"imported aminx ({snapshot.family}) -> {snapshot.registry_id} "
             f"(knobs={len(snapshot.surface.knobs)}, aliases={len(snapshot.alias_map)})"
         )
+
+
+def _actor_dict_from_flags(
+    *,
+    kind: str,
+    name: str,
+    session_id: str,
+    dispatch_id: str,
+    model: str,
+    agent_id: str,
+    required: bool,
+    role: str,
+) -> dict[str, str] | None:
+    has_any = any((kind, name, session_id, dispatch_id, model, agent_id))
+    if not has_any:
+        if required:
+            raise ValueError(f"--{role}-name is required")
+        return None
+    eff_kind = kind or (
+        "agent" if (session_id or dispatch_id or model or agent_id) else "person"
+    )
+    out: dict[str, str] = {"kind": eff_kind, "name": name}
+    if eff_kind == "agent":
+        for k, v in (
+            ("session_id", session_id),
+            ("dispatch_id", dispatch_id),
+            ("model", model),
+            ("agent_id", agent_id),
+        ):
+            if v:
+                out[k] = v
+    return out
+
+
+def _load_review_lint_kwargs(
+    *,
+    not_plumbed: str,
+    allowlist_scoped_targets: tuple[str, ...],
+    deferred_ids: str,
+    proving_outcomes: str,
+    expected_targets: tuple[str, ...],
+    extension_prefix: str,
+    allow_empty_notes: bool,
+    allow_missing_tests: bool,
+) -> dict[str, Any]:
+    outcomes_map: dict[str, bool] | None = None
+    if proving_outcomes:
+        states = load_outcomes_jsonl(proving_outcomes)
+        outcomes_map = {nid: (st == "passed") for nid, st in states.items()}
+    return {
+        "not_plumbed": load_not_plumbed_allowlist(not_plumbed) if not_plumbed else None,
+        "allowlist_scoped_targets": (
+            frozenset(allowlist_scoped_targets) if allowlist_scoped_targets else None
+        ),
+        "deferred_ids": load_deferred_ids(deferred_ids) if deferred_ids else None,
+        "proving_outcomes": outcomes_map,
+        "expected_targets": frozenset(expected_targets) if expected_targets else None,
+        "extension_prefix": extension_prefix or None,
+        "require_notes": not allow_empty_notes,
+        "require_tests": not allow_missing_tests,
+    }
+
+
+def _load_cli_reviews(
+    *,
+    reviews_path: str,
+    ref: str,
+    choice: str,
+    rationale: str,
+    wrong_if: str,
+    supersedes: str,
+    transcript: str,
+) -> list[dict[str, Any]]:
+    has_inline = any((ref, choice, rationale, wrong_if, supersedes, transcript))
+    if reviews_path and has_inline:
+        raise ValueError("Provide either --reviews <path> or --ref/--choice/--rationale, not both")
+    if not reviews_path and not has_inline:
+        raise ValueError("Provide --reviews <path> or --ref/--choice/--rationale")
+    if reviews_path:
+        raw = _load_structured_file(Path(reviews_path))
+        if isinstance(raw, list):
+            return [dict(item) for item in raw]
+        if isinstance(raw, dict):
+            for key in ("reviews", "row", "rows"):
+                if key in raw:
+                    items = raw[key]
+                    if not isinstance(items, list):
+                        raise ValueError(f"{reviews_path}: {key!r} must be a list of tables")
+                    return [dict(item) for item in items]
+            if "ref" in raw:
+                return [dict(raw)]
+        raise ValueError(f"{reviews_path}: expected a list of review objects or [[reviews]]/[[row]]")
+    return [
+        {
+            "ref": ref,
+            "choice": choice,
+            "rationale": rationale,
+            "wrong_if": wrong_if,
+            "supersedes": supersedes,
+            "transcript_path": transcript,
+        }
+    ]
+
+
+@registry_app.command(name="review")
+def registry_review_cmd(
+    registry_id: str,
+    *,
+    baseline: str = "",
+    reviews: str = "",
+    ref: str = "",
+    choice: str = "",
+    rationale: str = "",
+    wrong_if: str = "",
+    supersedes: str = "",
+    transcript: str = "",
+    reviewer_kind: str = "agent",
+    reviewer_name: str = "",
+    reviewer_session_id: str = "",
+    reviewer_dispatch_id: str = "",
+    reviewer_model: str = "",
+    reviewer_agent_id: str = "",
+    proposer_kind: str = "",
+    proposer_name: str = "",
+    proposer_session_id: str = "",
+    proposer_dispatch_id: str = "",
+    proposer_model: str = "",
+    proposer_agent_id: str = "",
+    not_plumbed: str = "",
+    allowlist_scoped_targets: tuple[str, ...] = (),
+    deferred_ids: str = "",
+    proving_outcomes: str = "",
+    expected_targets: tuple[str, ...] = (),
+    extension_prefix: str = "",
+    allow_empty_notes: bool = False,
+    allow_missing_tests: bool = False,
+    only_changed: bool = False,
+    parity_store: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Lint an alias map and record independent peer-review judgements (WP11)."""
+    try:
+        review_items = _load_cli_reviews(
+            reviews_path=reviews,
+            ref=ref,
+            choice=choice,
+            rationale=rationale,
+            wrong_if=wrong_if,
+            supersedes=supersedes,
+            transcript=transcript,
+        )
+        reviewer_dict = _actor_dict_from_flags(
+            kind=reviewer_kind,
+            name=reviewer_name,
+            session_id=reviewer_session_id,
+            dispatch_id=reviewer_dispatch_id,
+            model=reviewer_model,
+            agent_id=reviewer_agent_id,
+            required=True,
+            role="reviewer",
+        )
+        proposer_dict = _actor_dict_from_flags(
+            kind=proposer_kind,
+            name=proposer_name,
+            session_id=proposer_session_id,
+            dispatch_id=proposer_dispatch_id,
+            model=proposer_model,
+            agent_id=proposer_agent_id,
+            required=False,
+            role="proposer",
+        )
+        lint_kwargs = _load_review_lint_kwargs(
+            not_plumbed=not_plumbed,
+            allowlist_scoped_targets=allowlist_scoped_targets,
+            deferred_ids=deferred_ids,
+            proving_outcomes=proving_outcomes,
+            expected_targets=expected_targets,
+            extension_prefix=extension_prefix,
+            allow_empty_notes=allow_empty_notes,
+            allow_missing_tests=allow_missing_tests,
+        )
+        assert reviewer_dict is not None
+        res = review_alias_map(
+            registry_id,
+            review_items,
+            reviewer=reviewer_dict,
+            proposer=proposer_dict,
+            baseline_registry_id=baseline or None,
+            only_changed=only_changed,
+            parity_store=parity_store or None,
+            **lint_kwargs,
+        )
+    except _CLI_ERRORS as exc:
+        _fail(exc, json_out=json_out)
+        return
+
+    if json_out:
+        print(json.dumps(res.to_dict(), indent=2, sort_keys=True))
+    else:
+        print(
+            f"recorded {len(res.recorded)} review judgement(s) for {res.registry_id[:12]}: "
+            f"{', '.join(r.id for r in res.recorded)}"
+        )
+
+
+@registry_app.command(name="review-check")
+def registry_review_check_cmd(
+    registry_id: str,
+    *,
+    baseline: str = "",
+    alias_map: str = "",
+    proposer_kind: str = "",
+    proposer_name: str = "",
+    proposer_session_id: str = "",
+    proposer_dispatch_id: str = "",
+    proposer_model: str = "",
+    proposer_agent_id: str = "",
+    require_proposer: bool = False,
+    not_plumbed: str = "",
+    allowlist_scoped_targets: tuple[str, ...] = (),
+    deferred_ids: str = "",
+    proving_outcomes: str = "",
+    expected_targets: tuple[str, ...] = (),
+    extension_prefix: str = "",
+    allow_empty_notes: bool = False,
+    allow_missing_tests: bool = False,
+    strict: bool = False,
+    shadow_log_dir: str = "",
+    parity_store: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Check alias-map review coverage and D5 independence (PF5 ``alias_review``)."""
+    try:
+        proposer_dict = _actor_dict_from_flags(
+            kind=proposer_kind,
+            name=proposer_name,
+            session_id=proposer_session_id,
+            dispatch_id=proposer_dispatch_id,
+            model=proposer_model,
+            agent_id=proposer_agent_id,
+            required=False,
+            role="proposer",
+        )
+        lint_kwargs = _load_review_lint_kwargs(
+            not_plumbed=not_plumbed,
+            allowlist_scoped_targets=allowlist_scoped_targets,
+            deferred_ids=deferred_ids,
+            proving_outcomes=proving_outcomes,
+            expected_targets=expected_targets,
+            extension_prefix=extension_prefix,
+            allow_empty_notes=allow_empty_notes,
+            allow_missing_tests=allow_missing_tests,
+        )
+        res = check_alias_review(
+            registry_id,
+            baseline_registry_id=baseline or None,
+            alias_map_path=alias_map or None,
+            proposer=proposer_dict,
+            require_proposer=require_proposer,
+            strict=True if strict else None,
+            shadow_log_dir=shadow_log_dir or None,
+            emit_shadow=bool(shadow_log_dir),
+            parity_store=parity_store or None,
+            **lint_kwargs,
+        )
+        if shadow_log_dir:
+            flush_shadow_pipeline()
+    except _CLI_ERRORS as exc:
+        _fail(exc, json_out=json_out)
+        return
+
+    if json_out:
+        print(json.dumps(res.to_dict(), indent=2, sort_keys=True))
+    else:
+        print(
+            f"alias_review {res.status.upper()} (stage={res.stage}): "
+            f"checked={len(res.rows)}, flagged={len(res.flagged_rows)}, "
+            f"lint_ok={res.lint_ok}, chain_ok={res.chain_ok}"
+        )
+        for row in res.flagged_rows[:20]:
+            print(f"  [{row.status}] {row.ref}: {row.reason}")
+    if res.exit_code != 0:
+        raise SystemExit(res.exit_code)
