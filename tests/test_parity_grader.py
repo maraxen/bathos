@@ -290,8 +290,8 @@ class TestMinimalGraderAndNCs:
         # WP05a: the record was declared before its run, with empty prior_runs, so the ledger holds a
         # registered declaration and registration reads prospective (spec §3.17.3). Was retrospective.
         assert graded.result["clauses"][0]["axes"]["registration"]["value"] == "prospective"
-        # WP05a: G03, G05, G06, G07, G16, G20 (plus Ring 0) are active -> 9 active, 15 pending (spec §3.11.2).
-        assert graded.result["clauses"][0]["axes"]["assurance"]["pending_count"] == 15
+        # WP05e: G08, G09, G19 (plus Ring 0/1) are active -> 12 active, 12 pending (spec §3.11.2).
+        assert graded.result["clauses"][0]["axes"]["assurance"]["pending_count"] == 12
         assert graded.result["grade_inputs"]["target_revisions"]["implementation"] == res_decl.head_commit
 
         # Verify passes verbatim

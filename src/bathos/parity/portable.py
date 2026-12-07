@@ -603,6 +603,63 @@ def export_portable_record(
             rel = _validate_store_rel_path(j_path.relative_to(store.root).as_posix())
             extra_store_files[rel] = (j_path.read_bytes(), "judgement_entry")
 
+    # Registry manifest + CAS blobs + pinned drift/proving records (WP05e)
+    reg_ids: set[str] = set()
+    raw_reg_id = (declaration.get("registry") or {}).get("registry_id")
+    if isinstance(raw_reg_id, str) and is_sha256_hex(raw_reg_id.strip().lower()):
+        reg_ids.add(raw_reg_id.strip().lower())
+    if isinstance(dual_display, Mapping):
+        dual_sha = dual_display.get("declaration_sha256")
+        if isinstance(dual_sha, str) and is_sha256_hex(dual_sha.strip().lower()):
+            d_sha_norm = dual_sha.strip().lower()
+            if store.has(d_sha_norm):
+                try:
+                    dual_decl = tomllib.loads(store.get_bytes(d_sha_norm).decode("utf-8"))
+                    d_reg_id = (dual_decl.get("registry") or {}).get("registry_id")
+                    if isinstance(d_reg_id, str) and is_sha256_hex(d_reg_id.strip().lower()):
+                        reg_ids.add(d_reg_id.strip().lower())
+                except Exception:
+                    pass
+    for reg_id in sorted(reg_ids):
+        reg_manifest_path = store.root / "registries" / reg_id / "manifest.json"
+        if not reg_manifest_path.is_file():
+            continue
+        reg_bytes = reg_manifest_path.read_bytes()
+        rel = _validate_store_rel_path(f"registries/{reg_id}/manifest.json")
+        extra_store_files[rel] = (reg_bytes, "registry_manifest")
+        try:
+            reg_manifest = json.loads(reg_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            reg_manifest = None
+        if isinstance(reg_manifest, Mapping):
+            for sha_key in (
+                "surface_sha256",
+                "alias_map_sha256",
+                "axes_sha256",
+                "extraction_config_sha256",
+            ):
+                raw_s = reg_manifest.get(sha_key)
+                if isinstance(raw_s, str) and is_sha256_hex(raw_s.strip().lower()):
+                    s_norm = raw_s.strip().lower()
+                    if s_norm not in withheld_cas_shas and store.has(s_norm):
+                        cas_shas.add(s_norm)
+
+    for did in (grade_inputs.get("drift_run_id"), grade_inputs.get("first_drift_run_id")):
+        if isinstance(did, str) and did.strip():
+            safe_did = validate_safe_store_segment(did.strip(), "drift_run_id")
+            d_path = store.root / "drifts" / f"{safe_did}.json"
+            if d_path.is_file():
+                rel = _validate_store_rel_path(f"drifts/{safe_did}.json")
+                extra_store_files[rel] = (d_path.read_bytes(), "drift_record")
+
+    for pid in (grade_inputs.get("proving_run_id"), grade_inputs.get("first_proving_run_id")):
+        if isinstance(pid, str) and pid.strip():
+            safe_pid = validate_safe_store_segment(pid.strip(), "proving_run_id")
+            p_path = store.root / "proving" / f"{safe_pid}.json"
+            if p_path.is_file():
+                rel = _validate_store_rel_path(f"proving/{safe_pid}.json")
+                extra_store_files[rel] = (p_path.read_bytes(), "proving_record")
+
     # T3 bundle index file
     bundle_rel = _validate_store_rel_path(f"bundles/{record_id}.parity.bundle.json")
     extra_store_files[bundle_rel] = (bundle_bytes, "t3_bundle_index")

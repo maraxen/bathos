@@ -8,6 +8,10 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
+from bathos.parity.grader_registry import (
+    waiver_matches_cell,
+    waiver_target_keys_for_declaration,
+)
 from bathos.parity.schema import (
     ALL_G_CODES,
     APPLICABLE_G_CODES,
@@ -23,6 +27,10 @@ RING1_ACTIVE_G_CODES: frozenset[str] = RING0_ACTIVE_G_CODES | frozenset(
 )
 #: Backwards-compatible alias for callers that imported the Part-A constant.
 RING1_PART_A_ACTIVE_G_CODES: frozenset[str] = RING1_ACTIVE_G_CODES
+#: Ring 2 WP05e active checks (G08, G09, G19) added on top of Ring 1 (12 active / 12 pending).
+RING2_ACTIVE_G_CODES: frozenset[str] = RING1_ACTIVE_G_CODES | frozenset({"G08", "G09", "G19"})
+#: Shared active G-code set for Ring 2 parity grading and badge assurance checks.
+ACTIVE_G_CODES: frozenset[str] = RING2_ACTIVE_G_CODES
 
 _STAGE_ORDER = {"shadow": 0, "advisory": 1, "enforce": 2}
 _RESULT_ORDER = {
@@ -131,6 +139,10 @@ def compute_axes_and_clauses(
     knobs_uncovered: int | None = None,
     knobs_non_excluded: int | None = None,
     knobs_covered: int | None = None,
+    knobs_excluded: int | None = None,
+    knobs_extension: int | None = None,
+    refused_waivers: Sequence[Mapping[str, Any]] = (),
+    force_amended: bool = False,
     accounted_differences: bool = False,
     chained_base: Mapping[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]], dict[str, Any]]:
@@ -152,10 +164,13 @@ def compute_axes_and_clauses(
 
     # Registration comparison (§9.3.2 step 5)
     unaccounted_diff = bool(
-        baseline_sha
-        and graded_sha
-        and graded_sha != baseline_sha
-        and not accounted_differences
+        force_amended
+        or (
+            baseline_sha
+            and graded_sha
+            and graded_sha != baseline_sha
+            and not accounted_differences
+        )
     )
     if has_registered_declaration:
         reg_val = "amended" if unaccounted_diff else "prospective"
@@ -339,19 +354,67 @@ def compute_axes_and_clauses(
             bucket["declared_deviations"] += 1
 
     r_all = [c for c in all_counted if c["verdict"] in ("pass", "fail", "not_run", "inconclusive", "contested")]
-    waived_cell_cnt = sum(1 for c in all_counted if c["verdict"] == "waived")
+    instrumentation = str(parity_cfg.get("instrumentation", "instrumented"))
+    waived_counted_cells = [c for c in all_counted if c["verdict"] == "waived"]
+    waived_cell_ids = {str(c["cell_id"]) for c in waived_counted_cells}
+
+    raw_waivers = declaration.get("waiver", [])
+    waiver_list = raw_waivers if isinstance(raw_waivers, list) else []
+    unmatched_declared_waivers: list[Mapping[str, Any]] = []
+    explicit_waiver_knob_keys: set[str] = set()
+    for c in waived_counted_cells:
+        ks = c.get("knob_setting")
+        if isinstance(ks, Mapping):
+            explicit_waiver_knob_keys.update(str(k) for k in ks if str(k).strip())
+
+    for w in waiver_list:
+        if not isinstance(w, Mapping):
+            continue
+        if str(w.get("reason_code", "")) == "not_exposed" and instrumentation != "black_box":
+            continue
+        if any(waiver_matches_cell(w, c, instrumentation=instrumentation) for c in waived_counted_cells):
+            continue
+        unmatched_declared_waivers.append(w)
+        explicit_waiver_knob_keys.update(
+            waiver_target_keys_for_declaration(
+                w,
+                counted_cells=all_counted,
+                instrumentation=instrumentation,
+            )
+        )
+
+    deduped_refused_refs: set[str] = set()
+    for rw in refused_waivers:
+        if not isinstance(rw, Mapping):
+            continue
+        ref = str(rw.get("ref", "")).strip()
+        if not ref or ref in deduped_refused_refs:
+            continue
+        rw_keys = {ref, *(str(t) for t in rw.get("targets", ()) if str(t).strip())}
+        sel = str(rw.get("cell_selector", "")).strip()
+        if sel:
+            rw_keys.add(sel)
+        if rw_keys & explicit_waiver_knob_keys:
+            continue
+        deduped_refused_refs.add(ref)
+
+    waived_total = len(waived_cell_ids) + len(unmatched_declared_waivers) + len(deduped_refused_refs)
     cell_counts = {
         "required": len(r_all),
         "passing": sum(1 for c in r_all if c["verdict"] == "pass"),
         "by_kind": by_kind,
         "not_covered": sum(1 for c in all_counted if c["verdict"] == "not_covered"),
-        "waived": waived_cell_cnt or len(declaration.get("waiver", [])),
+        "waived": waived_total,
         "not_run": sum(1 for c in r_all if c["verdict"] == "not_run"),
         "declared_deviations": sum(1 for c in all_counted if c["verdict"] == "declared_deviation"),
         "registry_knobs_non_excluded": knobs_non_excluded,
         "registry_knobs_covered": knobs_covered,
         "unplanned_knobs": knobs_uncovered,
     }
+    if knobs_excluded is not None:
+        cell_counts["registry_knobs_excluded"] = knobs_excluded
+    if knobs_extension is not None:
+        cell_counts["registry_knobs_extension"] = knobs_extension
 
     return merged, gate_records, cell_counts
 

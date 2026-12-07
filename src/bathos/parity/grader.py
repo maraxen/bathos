@@ -36,7 +36,7 @@ from bathos.errors import ParityVerifyError
 from bathos.git import capture_git_state
 from bathos.index import connect_read
 from bathos.parity.axes import (
-    RING1_ACTIVE_G_CODES,
+    ACTIVE_G_CODES,
     compute_axes_and_clauses,
     extract_chained_base_axes,
 )
@@ -84,6 +84,15 @@ from bathos.parity.grader_core import (
 from bathos.parity.grader_env import PARTIALLY_APPLIED, resolve_chained_base_result
 from bathos.parity.grader_env import check_cell as check_cell_env
 from bathos.parity.grader_env import select_tolerance as _select_tolerance
+from bathos.parity.grader_registry import (
+    FLAG_NOT_EXPOSED,
+    FLAG_REGISTRY_UNVERIFIED,
+    RegistryDriftCheckResult,
+    check_cell_tier_bounds,
+    evaluate_knob_coverage,
+    evaluate_registry_drift,
+    waiver_matches_cell,
+)
 from bathos.parity.judgement import judgement_root
 from bathos.parity.ledger import (
     KIND_DECLARATION,
@@ -1588,6 +1597,7 @@ def _evaluate_cell(
     missing_judgement_keys: frozenset[tuple[str, str]] = frozenset(),
     env_cache: dict[Any, Any] | None = None,
     floor_cache: dict[tuple[str, str | None], bool] | None = None,
+    registry_check: RegistryDriftCheckResult | None = None,
 ) -> dict[str, Any]:
     comp_id = str(plan_cell["component_id"])
     use_id = str(plan_cell["use_id"])
@@ -1759,8 +1769,23 @@ def _evaluate_cell(
         base_row["superseded_run_ids"] = sorted(qualifying_superseded)
 
     per_run_evals: list[dict[str, Any]] = []
+    instrumentation = str(declaration.get("parity", {}).get("instrumentation", "instrumented"))
+    is_waived = any(
+        waiver_matches_cell(w, base_row, instrumentation=instrumentation)
+        for w in (declaration.get("waiver", ()) or ())
+        if isinstance(w, Mapping)
+    )
+    if is_waived:
+        base_row["verdict"] = "waived"
+        base_row["flags"] = list(extra_flags)
+    elif bool(plan_cell.get("not_exposed", False)):
+        base_row["verdict"] = "not_covered"
+        if instrumentation == "black_box":
+            base_row["flags"] = [FLAG_NOT_EXPOSED, *extra_flags]
+        else:
+            base_row["flags"] = ["not_exposed_forbidden", *extra_flags]
     # G04 evidence-absence, terminal-status, and invariant rules take precedence before G10
-    if saw_invariant_fail:
+    elif saw_invariant_fail:
         base_row["verdict"] = "fail"
         base_row["flags"] = ["invariant_fail", *extra_flags]
     elif saw_failed_run_status:
@@ -1873,6 +1898,7 @@ def _evaluate_cell(
     if (
         str(declaration.get("parity", {}).get("mode", "")) == "confirmatory"
         and not plan_cell.get("exploratory", False)
+        and base_row["verdict"] not in ("waived", "not_covered")
         and usable_manifests
     ):
         dump_sha256 = (
@@ -1914,6 +1940,27 @@ def _evaluate_cell(
             base_row["verdict"] = "inconclusive"
         if FLAG_JUDGEMENT_MISSING not in base_row["flags"]:
             base_row["flags"].append(FLAG_JUDGEMENT_MISSING)
+
+    # G08 (§3.11.2, §4.4): unverified registry or drift flips pass -> inconclusive and marks registry_unverified.
+    if registry_check is not None and not registry_check.verified:
+        if base_row["verdict"] == "pass":
+            base_row["verdict"] = "inconclusive"
+        if FLAG_REGISTRY_UNVERIFIED not in base_row["flags"]:
+            base_row["flags"].append(FLAG_REGISTRY_UNVERIFIED)
+
+    # G19 (§3.15.6): production_shape cells must satisfy registry AxisBounds across all pooled manifests.
+    if base_row["verdict"] not in ("waived", "not_covered", "not_run") and usable_manifests:
+        tier_verdict, tier_flags = check_cell_tier_bounds(
+            plan_cell,
+            usable_manifests,
+            registry_check.snapshot if registry_check is not None else None,
+        )
+        if tier_verdict is not None:
+            if base_row["verdict"] in ("pass", "inconclusive"):
+                base_row["verdict"] = tier_verdict
+            for fl in tier_flags:
+                if fl not in base_row["flags"]:
+                    base_row["flags"].append(fl)
 
     for hook in hooks:
         extra_overlays = hook(base_row, declaration)
@@ -2036,6 +2083,14 @@ def _build_result_payload(
     withheld_shas: frozenset[str] = frozenset(),
     stored_result: Mapping[str, Any] | None = None,
     skipped_cells_out: list[str] | None = None,
+    recorded_drift_run_id: str | None = None,
+    recorded_drift_sha256: str | None = None,
+    recorded_proving_run_id: str | None = None,
+    recorded_proving_sha256: str | None = None,
+    recorded_first_drift_run_id: str | None = None,
+    recorded_first_drift_sha256: str | None = None,
+    recorded_first_proving_run_id: str | None = None,
+    recorded_first_proving_sha256: str | None = None,
 ) -> dict[str, Any]:
     record_id = str(declaration["parity"]["record_id"])
     uses_by_id = {str(u["id"]): u for u in declaration.get("use", [])}
@@ -2100,11 +2155,17 @@ def _build_result_payload(
         for rid in rids:
             if str(rid) not in results_clock_run_ids:
                 results_clock_run_ids.append(str(rid))
-    clock_runs_by_id = _load_runs_by_id(
-        catalog_dir,
-        [*referenced_run_ids, *results_clock_run_ids],
-        portable_context=portable_context,
-    )
+    if portable_context is not None:
+        clock_runs_by_id = _load_runs_by_id(
+            catalog_dir,
+            [*referenced_run_ids, *results_clock_run_ids],
+            portable_context=portable_context,
+        )
+    else:
+        clock_runs_by_id = _load_runs_by_id(
+            catalog_dir,
+            [*referenced_run_ids, *results_clock_run_ids],
+        )
     runs_by_id = {rid: clock_runs_by_id[rid] for rid in referenced_run_ids if rid in clock_runs_by_id}
     known_run_ids = [rid for rid in referenced_run_ids if rid in runs_by_id]
     validity_by_id: dict[str, ValidityResult] = {}
@@ -2228,6 +2289,15 @@ def _build_result_payload(
     )
     sealed_dump_cache: dict[str, dict[str, np.ndarray]] = {}
     floor_cache: dict[tuple[str, str | None], bool] = {}
+    registry_check = evaluate_registry_drift(
+        store,
+        declaration,
+        as_of=as_of,
+        replay=replay,
+        recorded_drift_run_id=recorded_drift_run_id,
+        recorded_drift_sha256=recorded_drift_sha256,
+        baseline_declaration=first_decl,
+    )
     eff_withheld = frozenset(s.strip().lower() for s in withheld_shas if isinstance(s, str) and s.strip())
     if portable_context is not None and portable_context.withheld_shas:
         eff_withheld = eff_withheld | frozenset(
@@ -2292,6 +2362,7 @@ def _build_result_payload(
                 missing_judgement_keys=missing_keys,
                 env_cache=env_cache,
                 floor_cache=floor_cache,
+                registry_check=registry_check,
             )
         )
     evaluated_cells.sort(key=lambda c: str(c["cell_id"]))
@@ -2452,17 +2523,33 @@ def _build_result_payload(
                         if "base_record_unresolved" not in c["flags"]:
                             c["flags"].append("base_record_unresolved")
 
+    knob_cov = evaluate_knob_coverage(
+        store,
+        declaration,
+        registry_check.snapshot,
+        evaluated_cells=evaluated_cells,
+        has_registered_declaration=registered_sha is not None,
+        as_of=as_of,
+        replay=replay,
+        recorded_proving_run_id=recorded_proving_run_id,
+        recorded_proving_sha256=recorded_proving_sha256,
+    )
+
     clauses, gates, cell_counts = compute_axes_and_clauses(
         declaration=declaration,
         cells=evaluated_cells,
-        active_g_codes=RING1_ACTIVE_G_CODES,
+        active_g_codes=ACTIVE_G_CODES,
         gate_stages=gate_stages,
         baseline_sha=registered_sha if registered_sha is not None else baseline_sha,
         graded_sha=decl_sha,
         has_registered_declaration=registered_sha is not None,
-        knobs_uncovered=None,  # G09 WP05e not active in Ring 0/1
-        knobs_non_excluded=None,
-        knobs_covered=None,
+        knobs_uncovered=knob_cov.knobs_uncovered,
+        knobs_non_excluded=knob_cov.knobs_non_excluded,
+        knobs_covered=knob_cov.knobs_covered,
+        knobs_excluded=knob_cov.knobs_excluded,
+        knobs_extension=knob_cov.knobs_extension,
+        refused_waivers=knob_cov.refused_waivers,
+        force_amended=registry_check.registry_id_changed,
         accounted_differences=False,
         chained_base=chained_base_axes,
     )
@@ -2474,6 +2561,8 @@ def _build_result_payload(
 
     # Dual display: whenever graded declaration differs from first declaration (§3.17.3, WP05d)
     dual_display_result: dict[str, Any] | None = None
+    first_reg_check: RegistryDriftCheckResult | None = None
+    first_knob_cov_res: Any = None
     if baseline_sha and first_decl is not None and decl_sha != baseline_sha:
         first_has_withheld = False
         if eff_withheld and replay and isinstance(stored_result, Mapping):
@@ -2503,6 +2592,15 @@ def _build_result_payload(
         if first_has_withheld and isinstance(stored_dual, Mapping):
             dual_display_result = dict(stored_dual)
         else:
+            first_reg_check = evaluate_registry_drift(
+                store,
+                first_decl,
+                as_of=as_of,
+                replay=replay,
+                recorded_drift_run_id=recorded_first_drift_run_id,
+                recorded_drift_sha256=recorded_first_drift_sha256,
+                baseline_declaration=None,
+            )
             first_missing_keys = missing_judgements(first_decl, judgement_ids_upto(store.root, judgement_mark))
             first_uses = {str(u["id"]): u for u in first_decl.get("use", [])}
             first_cells: list[dict[str, Any]] = []
@@ -2531,18 +2629,36 @@ def _build_result_payload(
                         run_orderings=ordering_by_run,
                         missing_judgement_keys=first_missing_keys,
                         env_cache=env_cache,
+                        floor_cache=floor_cache,
+                        registry_check=first_reg_check,
                     )
                 )
             first_cells.sort(key=lambda c: str(c["cell_id"]))
+            first_knob_cov_res = evaluate_knob_coverage(
+                store,
+                first_decl,
+                first_reg_check.snapshot,
+                evaluated_cells=first_cells,
+                has_registered_declaration=False,
+                as_of=as_of,
+                replay=replay,
+                recorded_proving_run_id=recorded_first_proving_run_id,
+                recorded_proving_sha256=recorded_first_proving_sha256,
+            )
             first_clauses, _first_gates, first_counts = compute_axes_and_clauses(
                 declaration=first_decl,
                 cells=first_cells,
-                active_g_codes=RING1_ACTIVE_G_CODES,
+                active_g_codes=ACTIVE_G_CODES,
                 gate_stages=gate_stages,
                 baseline_sha=baseline_sha,
                 graded_sha=baseline_sha,
                 has_registered_declaration=False,
-                knobs_uncovered=None,
+                knobs_uncovered=first_knob_cov_res.knobs_uncovered,
+                knobs_non_excluded=first_knob_cov_res.knobs_non_excluded,
+                knobs_covered=first_knob_cov_res.knobs_covered,
+                knobs_excluded=first_knob_cov_res.knobs_excluded,
+                knobs_extension=first_knob_cov_res.knobs_extension,
+                refused_waivers=first_knob_cov_res.refused_waivers,
                 accounted_differences=False,
                 chained_base=chained_base_axes,
             )
@@ -2579,7 +2695,10 @@ def _build_result_payload(
     grade_inputs = {
         "as_of": as_of,
         "target_revisions": _target_revisions_from_decl(declaration, impl_rev),
-        "drift_run_id": None,
+        "drift_run_id": registry_check.drift_run_id,
+        "drift_result_sha256": registry_check.drift_result_sha256,
+        "proving_run_id": knob_cov.proving_run_id,
+        "proving_result_sha256": knob_cov.proving_result_sha256,
         "ledger_high_water_mark": ledger_mark,
         "judgement_high_water_mark": judgement_mark,
         "gate_stages": {g["code"]: g["stage"] for g in gates},
@@ -2599,6 +2718,12 @@ def _build_result_payload(
         grade_inputs["judgement_high_water_hash"] = judgement_mark_hash
     if chained_base_axes is not None:
         grade_inputs["chained_base"] = chained_base_axes
+    if first_reg_check is not None and first_reg_check.drift_run_id is not None:
+        grade_inputs["first_drift_run_id"] = first_reg_check.drift_run_id
+        grade_inputs["first_drift_result_sha256"] = first_reg_check.drift_result_sha256
+    if first_knob_cov_res is not None and first_knob_cov_res.proving_run_id is not None:
+        grade_inputs["first_proving_run_id"] = first_knob_cov_res.proving_run_id
+        grade_inputs["first_proving_result_sha256"] = first_knob_cov_res.proving_result_sha256
     # Sub-rules of codes that are still pending (not in the active set) that this grader applied.
     grade_inputs["partially_applied"] = {code: list(rules) for code, rules in PARTIALLY_APPLIED.items()}
 
@@ -2992,7 +3117,7 @@ def grade_parity_record(
     )
     effective_gate_stages = {
         code: discovered_stages.get(code, "shadow")
-        for code in RING1_ACTIVE_G_CODES
+        for code in ACTIVE_G_CODES
     }
 
     if verify:
@@ -3068,6 +3193,22 @@ def grade_parity_record(
         replay_judgement_hash: str | None = None
         if replay_judgement_mark is not None:
             replay_judgement_hash = _recorded_mark(recorded_inputs, "judgement_high_water_hash", out_p)
+
+        def _opt_recorded_str(key: str) -> str | None:
+            val = recorded_inputs.get(key)
+            if val is not None and not isinstance(val, str):
+                raise ParityVerifyError(f"Result JSON at {out_p} has invalid grade_inputs.{key}")
+            return val
+
+        replay_drift_run_id = _opt_recorded_str("drift_run_id")
+        replay_drift_sha256 = _opt_recorded_str("drift_result_sha256")
+        replay_proving_run_id = _opt_recorded_str("proving_run_id")
+        replay_proving_sha256 = _opt_recorded_str("proving_result_sha256")
+        replay_first_drift_run_id = _opt_recorded_str("first_drift_run_id")
+        replay_first_drift_sha256 = _opt_recorded_str("first_drift_result_sha256")
+        replay_first_proving_run_id = _opt_recorded_str("first_proving_run_id")
+        replay_first_proving_sha256 = _opt_recorded_str("first_proving_result_sha256")
+
         skipped_cells_list: list[str] = []
         eff_withheld_shas = frozenset(
             s.strip().lower() for s in (withheld_shas or ()) if isinstance(s, str) and s.strip()
@@ -3103,6 +3244,14 @@ def grade_parity_record(
             withheld_shas=eff_withheld_shas,
             stored_result=existing_obj,
             skipped_cells_out=skipped_cells_list,
+            recorded_drift_run_id=replay_drift_run_id,
+            recorded_drift_sha256=replay_drift_sha256,
+            recorded_proving_run_id=replay_proving_run_id,
+            recorded_proving_sha256=replay_proving_sha256,
+            recorded_first_drift_run_id=replay_first_drift_run_id,
+            recorded_first_drift_sha256=replay_first_drift_sha256,
+            recorded_first_proving_run_id=replay_first_proving_run_id,
+            recorded_first_proving_sha256=replay_first_proving_sha256,
         )
         replayed_bytes = serialize_result(replayed)
         if replayed_bytes != existing_bytes:

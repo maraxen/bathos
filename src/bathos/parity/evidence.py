@@ -241,6 +241,7 @@ def write_cell_evidence(
     evidence_level: str | None = None,
     per_input: Mapping[str, Mapping[str, Any]] | None = None,
     corpus_sha256: str | None = None,
+    input_shapes: Mapping[str, int] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Write cell arrays (`.npz`) and a validated ``cell_evidence.v1`` manifest to *store*.
 
@@ -294,6 +295,11 @@ def write_cell_evidence(
                 norm_entry["reference"] = _normalize_per_input_side(
                     inp_sha, "reference", entry["reference"], packed_ref
                 )
+            if "input_shapes" in entry and entry["input_shapes"] is not None:
+                norm_entry["input_shapes"] = _normalize_input_shapes(
+                    entry["input_shapes"],
+                    field_label=f"per_input[{inp_sha}].input_shapes",
+                )
             norm_per_input[inp_sha] = norm_entry
         if packed_ours:
             ours_bundle_sha = parity_store.put_bytes(encode_npz(packed_ours))
@@ -342,6 +348,8 @@ def write_cell_evidence(
         manifest["ref_env_blob_sha256"] = str(ref_env_blob_sha256)
     if evidence_level is not None:
         manifest["evidence_level"] = str(evidence_level)
+    if input_shapes is not None:
+        manifest["input_shapes"] = _normalize_input_shapes(input_shapes, field_label="input_shapes")
 
     errors = validate_cell_evidence(manifest, store=parity_store, corpus_sha256=corpus_sha256)
     if errors:
@@ -580,6 +588,12 @@ def _validate_per_input_records(
             continue
         if "ours" not in entry:
             errors.append(f"per_input[{inp_sha}] missing 'ours'")
+        if "input_shapes" in entry:
+            _validate_input_shapes_mapping(
+                entry["input_shapes"],
+                field_label=f"per_input[{inp_sha}].input_shapes",
+                errors=errors,
+            )
         has_ref = entry.get("reference") is not None
         saw_ref_values.append(has_ref)
 
@@ -760,9 +774,50 @@ def validate_cell_evidence(
             f"invalid 'evidence_level': {ev_level!r} (expected one of {sorted(VALID_EVIDENCE_LEVELS)})"
         )
 
+    if "input_shapes" in manifest:
+        _validate_input_shapes_mapping(
+            manifest["input_shapes"],
+            field_label="input_shapes",
+            errors=errors,
+        )
+
     _validate_compared_calls(manifest, errors)
     _validate_witnesses(manifest, errors)
     return errors
+
+
+def _validate_input_shapes_mapping(
+    raw_shapes: Any,
+    *,
+    field_label: str,
+    errors: list[str],
+) -> dict[str, int] | None:
+    if not isinstance(raw_shapes, Mapping) or not raw_shapes:
+        errors.append(f"{field_label} must be a non-empty mapping of dimension name to non-negative int")
+        return None
+    norm: dict[str, int] = {}
+    ok = True
+    for raw_dim, raw_val in raw_shapes.items():
+        if not isinstance(raw_dim, str) or not raw_dim.strip():
+            errors.append(f"{field_label} contains empty dimension name {raw_dim!r}")
+            ok = False
+            continue
+        if isinstance(raw_val, bool) or not isinstance(raw_val, int) or raw_val < 0:
+            errors.append(
+                f"{field_label}[{raw_dim!r}] must be a non-negative int (not bool), got {raw_val!r}"
+            )
+            ok = False
+            continue
+        norm[raw_dim] = raw_val
+    return dict(sorted(norm.items())) if ok else None
+
+
+def _normalize_input_shapes(raw_shapes: Any, *, field_label: str) -> dict[str, int]:
+    errors: list[str] = []
+    norm = _validate_input_shapes_mapping(raw_shapes, field_label=field_label, errors=errors)
+    if errors or norm is None:
+        raise CellEvidenceError("; ".join(errors))
+    return norm
 
 
 def _validate_witnesses(manifest: Mapping[str, Any], errors: list[str]) -> None:

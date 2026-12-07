@@ -266,8 +266,11 @@ def test_g16_missing_judgement_makes_a_passing_cell_inconclusive(tmp_path: Path)
 
 def test_g16_recording_the_judgements_clears_the_flag(tmp_path: Path) -> None:
     """Recording the judgement records for the same blocks lets the same evidence pass."""
+    from tests._parity_registry_seed import seed_default_test_registry
+
     _repo, store, cat, decl_path, decl = _workspace(tmp_path)
     declare_without_seeded_judgements(decl_path, parity_store=store)
+    seed_default_test_registry(store)
     _write_evidence(store, cat, decl, _anchored(decl_path, "run-with-judgement"))
     before = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
     assert _cell(before.result, decl)["verdict"] == "inconclusive"
@@ -287,9 +290,11 @@ def test_g16_is_presence_only_a_record_of_another_step_still_satisfies_it(tmp_pa
     which G16 does not call (see grader_core.judgement_ids_upto). A stricter check would change this test.
     """
     from bathos.parity.judgement import append_judgement
+    from tests._parity_registry_seed import seed_default_test_registry
 
     _repo, store, cat, decl_path, decl = _workspace(tmp_path)
     declare_without_seeded_judgements(decl_path, parity_store=store)
+    seed_default_test_registry(store)
     # The use's judgement id, recorded under a set_tolerance step; the tolerance's record is correct.
     wrong_step = {
         "id": SCAFFOLD_USE_JUDGEMENT,

@@ -65,6 +65,7 @@ from tests._parity_env_seed import install_code_key_seed
 from tests._parity_judgements import (
     SCAFFOLD_TOLERANCE_JUDGEMENT,
     SCAFFOLD_USE_JUDGEMENT,
+    TEST_REGISTRY_ID,
     install_declare_seed,
 )
 
@@ -143,7 +144,7 @@ def _base_decl_toml(
         'licence = "MIT"\n'
         'identity = { repo = "https://github.com/org/upstream", commit = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2" }\n\n'
         "[registry]\n"
-        f'registry_id = "{hashlib.sha256(b"wp59-registry").hexdigest()}"\n'
+        f'registry_id = "{TEST_REGISTRY_ID}"\n'
         "drift_status_max_age_days = 30\n\n"
         "[[use]]\n"
         'id = "u1"\n'
