@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-06
+
+### Added
+- **Parity Evidence Standard — Ring 1 Completion (`WP05a`, `#6840`, Ring 1 `#6826`):** stdlib-only reference witness checks ([`src/bathos/parity/ref_witness.py`](src/bathos/parity/ref_witness.py)) verifying wheel SHA-256/`RECORD` entries, executable SHA-256, and checkout HEAD/dirty status; full G06 & G07 activation in `RING1_ACTIVE_G_CODES` (`PARTIALLY_APPLIED == {}`, 9 active / 15 pending checks); `upstream_live` release form; `chained_record` base-result resolution, cycle rejection at `declare`, and 5-axis floor inheritance; `in_house` flag and badge tokens; and pooled static pool-critical environment + `git_sha` unanimity.
+
+### Fixed
+- **Hygiene & Packaging Verification (`#3858`, `#3100`, `#2818`):** Verified `uv.lock` synchronization (`#3858`), `bth stepback list` (`#3100`), and repository git attribution (`#2818`).
+
 ## [0.19.0] - 2026-12-03
 
 ### Added

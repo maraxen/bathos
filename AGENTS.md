@@ -10,11 +10,13 @@ bathos is a standalone experiment tracking CLI for a single researcher across 10
 
 ---
 
-## Current Status (as of 2026-12-03)
+## Current Status (as of 2026-12-06)
 
-**Latest: v0.19.0 (2026-12-03) — 7,574 tests collected.**
+**Latest: v0.19.1 (2026-12-06) — 7,600+ tests collected.**
 
 Full version history is in [`CHANGELOG.md`](CHANGELOG.md). Summary of recent versions:
+
+- **Ring 1 Completion & Hygiene (`v0.19.1`)** — `WP05a` full `G06`/`G07` activation (`ref_witness.py` wheel/executable/checkout witnesses, `upstream_live` release form, `chained_record` base resolution/cycle checks/5-axis floor, `in_house` tokens, pooled static env & `git_sha` unanimity; 9 active / 15 pending checks; `#6840`, Ring 1 `#6826` closed) and hygiene cleanup (`#3858`, `#3100`, `#2818`)
 
 - **Parity Evidence Standard, Cross-Host Bundles, Epistemic Rigor & Regime/Blast-Radius Sweeps (`v0.19.0`)** — `WP01`–`WP56` parity evidence standard (`sealed_dump.v1`, `bathos[torch]`, hash-chained ledger, `G07`/`G11` determinism+floor gates, `T0`–`T3` badges, `bathos_commit` skew gate `#6924`–`#6928`), regime-scoped parity attestation (`[parity.regime]` across F2/F4/runlog/sprint-audit `#3831`), `PRTY-001`..`003` rule cards & C2 rubric (`#3832`), PEP 440 + `--where` blast-radius sweeps (`#3833`), `bathos.bundle.v1` cross-host run sync & `--bth-on-remote`, `[epistemic]` outcomes (`#3097`), `[scope]` premises (`#3711`), closure register & headroom/verdict taxonomy (`#3350`–`#3354`), human-only T2-32 approval (`#3633`), and measure provenance/calibration gates (`#3096`/`#2677`)
 - **Rigor gates, output tiers, catalog ops, `ty` ratchet & audit remediation (`v0.18.0`)** — `[lint.naming]`, `real_home_guard` & postmortem/prereg/validate/query/claim fixes (`#3323`/`#2820`/`#3061`/`#2916`, `#6645`/`#2224`/`#2220`/`#2218`), `campaign_edges` + compaction `flock` + `reap`/`repair` (`#3508`/`#2238`/`#2213`/`#2079`), `ledger.py`, non-code `blast_radius`, retention & `UnitPackReader`, skill updates (`#1474`/`#2686`/`#3495`/`idea-003`/`#2789`), unit-of-independence / source-batch confound / `correction_sweep` / `[hypothesis]` / continuous e-values + `E_n` viz chart / `campaign_formulation` / `handoff_reconciliation` (`#3094`/`#3095`/`#3099`/`#3098`/`#3315`/`#2345`/`#1179`), full `ty` error-strength ratchet (`#4122`), and 4-prong adversarial audit remediation (`#2322`, `#2314`, `#2677`, `#3096`, `#3097` remain held/open)
