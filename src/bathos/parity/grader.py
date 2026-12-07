@@ -20,7 +20,7 @@ import math
 import os
 import tomllib
 import zipfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import field as dc_field
 from datetime import UTC, datetime
@@ -163,6 +163,7 @@ def _verify_implementation_weights(
     declaration: Mapping[str, Any],
     decl_path: Path,
     manifests: Sequence[Mapping[str, Any]],
+    portable_context: PortableReplayContext | None = None,
 ) -> dict[str, Any] | None:
     impl = declaration.get("implementation")
     if not isinstance(impl, Mapping):
@@ -209,24 +210,40 @@ def _verify_implementation_weights(
             if not isinstance(opt_val, str) or not opt_val.strip():
                 raise ParityGradeError(f"[implementation.weights].{opt_field} must be a non-empty string")
 
-    art_p = _resolve_weights_artifact_path(decl_path, raw_art_path)
-    if not art_p.is_file():
-        raise ParityGradeError(
-            f"[implementation.weights] artifact_path does not exist: {art_p} (declared {raw_art_path!r})"
+    if portable_context is not None and not portable_context.weights_included:
+        # Portable export omits weight binaries by default (spec §9.4.1); digests are verified
+        # against the portable manifest metadata while the unrepeatable file check is reported.
+        w_meta = portable_context.weights_metadata
+        if isinstance(w_meta, Mapping):
+            meta_sha = w_meta.get("artifact_sha256")
+            if meta_sha is not None and str(meta_sha).strip().lower() != str(expected_sha).strip().lower():
+                raise ParityGradeError(
+                    f"[implementation.weights] artifact_sha256 mismatch against portable manifest: "
+                    f"expected {expected_sha}, manifest has {meta_sha}"
+                )
+    else:
+        art_p = (
+            portable_context.weights_local_path
+            if portable_context is not None and portable_context.weights_local_path is not None
+            else _resolve_weights_artifact_path(decl_path, raw_art_path)
         )
-    h = hashlib.sha256()
-    try:
-        with art_p.open("rb") as fh:
-            while chunk := fh.read(1024 * 1024):
-                h.update(chunk)
-    except OSError as exc:
-        raise ParityGradeError(f"[implementation.weights] failed to read {art_p}: {exc}") from exc
-    actual_sha = h.hexdigest()
-    if actual_sha != expected_sha:
-        raise ParityGradeError(
-            f"[implementation.weights] artifact_sha256 mismatch for {art_p}: "
-            f"expected {expected_sha}, got {actual_sha}"
-        )
+        if not art_p.is_file():
+            raise ParityGradeError(
+                f"[implementation.weights] artifact_path does not exist: {art_p} (declared {raw_art_path!r})"
+            )
+        h = hashlib.sha256()
+        try:
+            with art_p.open("rb") as fh:
+                while chunk := fh.read(1024 * 1024):
+                    h.update(chunk)
+        except OSError as exc:
+            raise ParityGradeError(f"[implementation.weights] failed to read {art_p}: {exc}") from exc
+        actual_sha = h.hexdigest()
+        if actual_sha != expected_sha:
+            raise ParityGradeError(
+                f"[implementation.weights] artifact_sha256 mismatch for {art_p}: "
+                f"expected {expected_sha}, got {actual_sha}"
+            )
 
     verified: dict[str, Any] = {
         "artifact_path": raw_art_path,
@@ -238,6 +255,21 @@ def _verify_implementation_weights(
     if weights_sec.get("hf_revision") is not None:
         verified["hf_revision"] = str(weights_sec["hf_revision"])
     return verified
+
+
+@dataclass(frozen=True)
+class PortableReplayContext:
+    """Clean-shell replay context supplied by an imported portable record (WP58)."""
+
+    project_slug: str
+    runs_by_id: Mapping[str, Run] = dc_field(default_factory=dict)
+    validity_by_id: Mapping[str, ValidityResult] = dc_field(default_factory=dict)
+    run_supersession_edges: tuple[tuple[str, str, str], ...] = ()
+    withheld_shas: frozenset[str] = frozenset()
+    withheld_reasons: Mapping[str, str] = dc_field(default_factory=dict)
+    weights_included: bool = False
+    weights_local_path: Path | None = None
+    weights_metadata: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -256,6 +288,8 @@ class GradeResult:
     environment_differs: list[dict[str, Any]] = dc_field(default_factory=list)
     #: On ``--verify``, the stored result parsed from the same bytes that were verified (read once).
     stored_result: dict[str, Any] | None = None
+    #: Cells whose array replay was skipped because a referenced member was marked ``withheld``.
+    skipped_cells: tuple[str, ...] = ()
 
 
 def _package_version() -> str:
@@ -267,8 +301,13 @@ def _package_version() -> str:
     return ver
 
 
-def _resolve_record_project_slug(dpath: Path, declaration: Mapping[str, Any]) -> str:
-    """Resolve the owning bathos project slug from ``.bth.toml`` or ``BTH_PROJECT_SLUG`` (no silent fallback)."""
+def _resolve_record_project_slug(
+    dpath: Path,
+    declaration: Mapping[str, Any],
+    *,
+    portable_context: PortableReplayContext | None = None,
+) -> str:
+    """Resolve the owning bathos project slug from ``.bth.toml``, ``BTH_PROJECT_SLUG``, or ``portable_context``."""
     from bathos.config import find_project_config
 
     _ = declaration
@@ -291,6 +330,8 @@ def _resolve_record_project_slug(dpath: Path, declaration: Mapping[str, Any]) ->
     env_slug = os.environ.get("BTH_PROJECT_SLUG", "").strip()
     if env_slug:
         return env_slug
+    if portable_context is not None and portable_context.project_slug.strip():
+        return portable_context.project_slug.strip()
     raise ParityDeclareError(
         f"Cannot resolve project slug for {dpath}: no .bth.toml found and BTH_PROJECT_SLUG is unset"
     )
@@ -338,7 +379,18 @@ def _hook_identity(hook: CellOverlayHook | ContextCellHook) -> str:
     return f"{mod}:{qual}" if mod else str(qual)
 
 
-def _load_runs_by_id(catalog_dir: Path | None, run_ids: Sequence[str]) -> dict[str, Run]:
+def _load_runs_by_id(
+    catalog_dir: Path | None,
+    run_ids: Sequence[str],
+    *,
+    portable_context: PortableReplayContext | None = None,
+) -> dict[str, Run]:
+    if portable_context is not None:
+        return {
+            rid: portable_context.runs_by_id[rid]
+            for rid in dict.fromkeys(str(r) for r in run_ids if r)
+            if rid in portable_context.runs_by_id
+        }
     if catalog_dir is None or not catalog_dir.exists() or not run_ids:
         return {}
     by_id: dict[str, Run] = {}
@@ -376,8 +428,14 @@ def _is_strictly_later(later_run: Run, earlier_run: Run) -> bool:
         return False
 
 
-def _load_run_supersession_edges(catalog_dir: Path | None) -> list[tuple[str, str, str]]:
+def _load_run_supersession_edges(
+    catalog_dir: Path | None,
+    *,
+    portable_context: PortableReplayContext | None = None,
+) -> list[tuple[str, str, str]]:
     """Return all ``(entity_id, superseded_by_id, reason)`` run->run supersession edges from catalog."""
+    if portable_context is not None:
+        return list(portable_context.run_supersession_edges)
     if catalog_dir is None or not catalog_dir.exists():
         return []
     backend = _resolve_backend(catalog_dir)
@@ -1395,6 +1453,78 @@ def _evaluate_cell(
     return base_row
 
 
+def _cell_referenced_shas(
+    *,
+    cell_id: str,
+    plan_cell: Mapping[str, Any],
+    declaration: Mapping[str, Any],
+    manifests_by_cell: Mapping[str, list[dict[str, Any]]],
+    runs_by_id: Mapping[str, Run],
+    declared_cell_runs: Mapping[str, Sequence[str]],
+    stored_cell: Mapping[str, Any] | None = None,
+) -> set[str]:
+    """Return all lowercase SHA-256 digests referenced by *cell_id* across manifests, runs, and dumps."""
+    shas: set[str] = set()
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str):
+            norm = val.strip().lower()
+            if len(norm) == 64 and all(c in "0123456789abcdef" for c in norm):
+                shas.add(norm)
+
+    for m in manifests_by_cell.get(cell_id, ()):
+        _add(m.get("manifest_sha256"))
+        _add(m.get("ours_bundle_sha256"))
+        _add(m.get("reference_bundle_sha256"))
+        _add(m.get("reference_dump_sha256"))
+        _add(m.get("ref_env_blob_sha256"))
+        inp = m.get("input_sha256")
+        if isinstance(inp, Mapping):
+            for side in ("ours", "reference"):
+                for s in inp.get(side, ()) or ():
+                    _add(s)
+        for arr_key in ("ours_arrays", "reference_arrays"):
+            amap = m.get(arr_key)
+            if isinstance(amap, Mapping):
+                for meta in amap.values():
+                    if isinstance(meta, Mapping):
+                        _add(meta.get("canonical_digest"))
+        rid = str(m.get("run_id", ""))
+        run = runs_by_id.get(rid)
+        if run is not None:
+            _add(getattr(run, "env_blob_sha256", None))
+
+    for rid in declared_cell_runs.get(cell_id, ()):
+        run = runs_by_id.get(str(rid))
+        if run is not None:
+            _add(getattr(run, "env_blob_sha256", None))
+
+    if isinstance(stored_cell, Mapping):
+        _add(stored_cell.get("cell_evidence_sha256"))
+        for s in stored_cell.get("cell_evidence_sha256s", ()) or ():
+            _add(s)
+        inp = stored_cell.get("input_sha256")
+        if isinstance(inp, Mapping):
+            for side in ("ours", "reference"):
+                for s in inp.get(side, ()) or ():
+                    _add(s)
+
+    for ref in declaration.get("reference", ()) or ():
+        if isinstance(ref, Mapping) and ref.get("kind") == "sealed_dump":
+            ident = ref.get("identity")
+            if isinstance(ident, Mapping):
+                _add(ident.get("dump_sha256"))
+
+    tol_id = plan_cell.get("tolerance_id")
+    for tol in declaration.get("tolerance", ()) or ():
+        if isinstance(tol, Mapping) and (tol_id is None or tol.get("id") == tol_id):
+            be = tol.get("basis_evidence")
+            if isinstance(be, Mapping):
+                _add(be.get("dump_sha256"))
+
+    return shas
+
+
 def _build_result_payload(
     *,
     declaration: Mapping[str, Any],
@@ -1419,6 +1549,10 @@ def _build_result_payload(
     replay: bool = False,
     recorded_mark_hash: str | None = None,
     recorded_judgement_hash: str | None = None,
+    portable_context: PortableReplayContext | None = None,
+    withheld_shas: frozenset[str] = frozenset(),
+    stored_result: Mapping[str, Any] | None = None,
+    skipped_cells_out: list[str] | None = None,
 ) -> dict[str, Any]:
     record_id = str(declaration["parity"]["record_id"])
     uses_by_id = {str(u["id"]): u for u in declaration.get("use", [])}
@@ -1483,11 +1617,21 @@ def _build_result_payload(
         for rid in rids:
             if str(rid) not in results_clock_run_ids:
                 results_clock_run_ids.append(str(rid))
-    clock_runs_by_id = _load_runs_by_id(catalog_dir, [*referenced_run_ids, *results_clock_run_ids])
+    clock_runs_by_id = _load_runs_by_id(
+        catalog_dir,
+        [*referenced_run_ids, *results_clock_run_ids],
+        portable_context=portable_context,
+    )
     runs_by_id = {rid: clock_runs_by_id[rid] for rid in referenced_run_ids if rid in clock_runs_by_id}
     known_run_ids = [rid for rid in referenced_run_ids if rid in runs_by_id]
     validity_by_id: dict[str, ValidityResult] = {}
-    if known_run_ids and catalog_dir is not None:
+    if portable_context is not None:
+        validity_by_id = {
+            rid: portable_context.validity_by_id[rid]
+            for rid in known_run_ids
+            if rid in portable_context.validity_by_id
+        }
+    elif known_run_ids and catalog_dir is not None:
         validity_by_id = resolve_validity(known_run_ids, catalog_dir=catalog_dir)
         if not (catalog_dir / "bathos.db").is_file() and (catalog_dir / "archived_items").is_dir():
             # Cool-tier archived_items fallback before `bth compact` creates bathos.db (S5: never swallow errors)
@@ -1513,7 +1657,7 @@ def _build_result_payload(
                         is_hidden=True,
                     )
 
-    run_supersession_edges = _load_run_supersession_edges(catalog_dir)
+    run_supersession_edges = _load_run_supersession_edges(catalog_dir, portable_context=portable_context)
 
     all_hooks = [*_REGISTERED_OVERLAY_HOOKS, *overlay_hooks]
     all_context_hooks = [*_REGISTERED_CONTEXT_HOOKS, *context_hooks]
@@ -1601,10 +1745,48 @@ def _build_result_payload(
     )
     sealed_dump_cache: dict[str, dict[str, np.ndarray]] = {}
     floor_cache: dict[tuple[str, str | None], bool] = {}
+    eff_withheld = frozenset(s.strip().lower() for s in withheld_shas if isinstance(s, str) and s.strip())
+    if portable_context is not None and portable_context.withheld_shas:
+        eff_withheld = eff_withheld | frozenset(
+            s.strip().lower() for s in portable_context.withheld_shas if isinstance(s, str) and s.strip()
+        )
+    stored_cells_by_id: dict[str, dict[str, Any]] = {}
+    stored_ev_runs_by_id: dict[str, dict[str, Any]] = {}
+    if isinstance(stored_result, Mapping):
+        for sc in stored_result.get("cells", ()) or ():
+            if isinstance(sc, Mapping) and sc.get("cell_id"):
+                stored_cells_by_id[str(sc["cell_id"])] = dict(sc)
+        for sr in stored_result.get("evidence_runs", ()) or ():
+            if isinstance(sr, Mapping) and sr.get("run_id"):
+                stored_ev_runs_by_id[str(sr["run_id"])] = dict(sr)
     evaluated_cells: list[dict[str, Any]] = []
     for plan_cell in declaration.get("cell_plan", []):
         uid = str(plan_cell["use_id"])
         use_obj = uses_by_id[uid]
+        cid = compute_cell_id(
+            str(plan_cell["component_id"]),
+            uid,
+            plan_cell["knob_setting"],
+            plan_cell["axis_value"],
+            str(plan_cell["data_tier"]),
+            str(plan_cell["pairing"]),
+        )
+        stored_c = stored_cells_by_id.get(cid)
+        if eff_withheld and replay and stored_c is not None:
+            ref_shas = _cell_referenced_shas(
+                cell_id=cid,
+                plan_cell=plan_cell,
+                declaration=declaration,
+                manifests_by_cell=manifests_by_cell,
+                runs_by_id=runs_by_id,
+                declared_cell_runs=declared_cell_runs,
+                stored_cell=stored_c,
+            )
+            if ref_shas & eff_withheld:
+                if skipped_cells_out is not None and cid not in skipped_cells_out:
+                    skipped_cells_out.append(cid)
+                evaluated_cells.append(stored_c)
+                continue
         evaluated_cells.append(
             _evaluate_cell(
                 declaration=declaration,
@@ -1678,6 +1860,7 @@ def _build_result_payload(
         declaration=declaration,
         decl_path=decl_path,
         manifests=graded_manifests,
+        portable_context=portable_context,
     )
 
     evidence_runs_summary: list[dict[str, Any]] = []
@@ -1686,6 +1869,16 @@ def _build_result_payload(
     cited_by_counted = _runs_cited_by_counted_cells(evaluated_cells, declaration) - not_evidence
     for rid in referenced_run_ids:
         run = runs_by_id.get(rid)
+        run_env_sha = getattr(run, "env_blob_sha256", None) if run is not None else None
+        if (
+            eff_withheld
+            and replay
+            and isinstance(run_env_sha, str)
+            and run_env_sha.strip().lower() in eff_withheld
+            and rid in stored_ev_runs_by_id
+        ):
+            evidence_runs_summary.append(stored_ev_runs_by_id[rid])
+            continue
         val = validity_by_id.get(rid)
         if val is None:
             eff_state = "superseded" if rid in globally_superseded_set else ("current" if run else "unknown")
@@ -1767,58 +1960,86 @@ def _build_result_payload(
     # Dual display: whenever graded declaration differs from first declaration (§3.17.3, WP05d)
     dual_display_result: dict[str, Any] | None = None
     if baseline_sha and first_decl is not None and decl_sha != baseline_sha:
-        first_missing_keys = missing_judgements(first_decl, judgement_ids_upto(store.root, judgement_mark))
-        first_uses = {str(u["id"]): u for u in first_decl.get("use", [])}
-        first_cells: list[dict[str, Any]] = []
-        for plan_cell in first_decl.get("cell_plan", []):
-            uid = str(plan_cell["use_id"])
-            if uid not in first_uses:
-                continue
-            first_cells.append(
-                _evaluate_cell(
-                    declaration=first_decl,
+        first_has_withheld = False
+        if eff_withheld and replay and isinstance(stored_result, Mapping):
+            for plan_cell in first_decl.get("cell_plan", []):
+                cid_first = compute_cell_id(
+                    str(plan_cell["component_id"]),
+                    str(plan_cell["use_id"]),
+                    plan_cell["knob_setting"],
+                    plan_cell["axis_value"],
+                    str(plan_cell["data_tier"]),
+                    str(plan_cell["pairing"]),
+                )
+                ref_shas_first = _cell_referenced_shas(
+                    cell_id=cid_first,
                     plan_cell=plan_cell,
-                    use_obj=first_uses[uid],
-                    store=store,
+                    declaration=first_decl,
                     manifests_by_cell=manifests_by_cell,
                     runs_by_id=runs_by_id,
-                    validity_by_id=validity_by_id,
-                    run_supersession_edges=run_supersession_edges,
                     declared_cell_runs=declared_cell_runs,
-                    expected_project_slug=expected_project_slug,
-                    sealed_dump_cache=sealed_dump_cache,
-                    hooks=all_hooks,
-                    context=grade_context,
-                    context_hooks=all_context_hooks,
-                    static_overlays=g20_cell_overlays,
-                    version_sha=baseline_sha,
-                    run_orderings=ordering_by_run,
-                    missing_judgement_keys=first_missing_keys,
-                    env_cache=env_cache,
+                    stored_cell=stored_cells_by_id.get(cid_first),
                 )
+                if ref_shas_first & eff_withheld:
+                    first_has_withheld = True
+                    if skipped_cells_out is not None and cid_first not in skipped_cells_out:
+                        skipped_cells_out.append(cid_first)
+        stored_dual = stored_result.get("dual_display_result") if isinstance(stored_result, Mapping) else None
+        if first_has_withheld and isinstance(stored_dual, Mapping):
+            dual_display_result = dict(stored_dual)
+        else:
+            first_missing_keys = missing_judgements(first_decl, judgement_ids_upto(store.root, judgement_mark))
+            first_uses = {str(u["id"]): u for u in first_decl.get("use", [])}
+            first_cells: list[dict[str, Any]] = []
+            for plan_cell in first_decl.get("cell_plan", []):
+                uid = str(plan_cell["use_id"])
+                if uid not in first_uses:
+                    continue
+                first_cells.append(
+                    _evaluate_cell(
+                        declaration=first_decl,
+                        plan_cell=plan_cell,
+                        use_obj=first_uses[uid],
+                        store=store,
+                        manifests_by_cell=manifests_by_cell,
+                        runs_by_id=runs_by_id,
+                        validity_by_id=validity_by_id,
+                        run_supersession_edges=run_supersession_edges,
+                        declared_cell_runs=declared_cell_runs,
+                        expected_project_slug=expected_project_slug,
+                        sealed_dump_cache=sealed_dump_cache,
+                        hooks=all_hooks,
+                        context=grade_context,
+                        context_hooks=all_context_hooks,
+                        static_overlays=g20_cell_overlays,
+                        version_sha=baseline_sha,
+                        run_orderings=ordering_by_run,
+                        missing_judgement_keys=first_missing_keys,
+                        env_cache=env_cache,
+                    )
+                )
+            first_cells.sort(key=lambda c: str(c["cell_id"]))
+            first_clauses, _first_gates, first_counts = compute_axes_and_clauses(
+                declaration=first_decl,
+                cells=first_cells,
+                active_g_codes=RING1_ACTIVE_G_CODES,
+                gate_stages=gate_stages,
+                baseline_sha=baseline_sha,
+                graded_sha=baseline_sha,
+                has_registered_declaration=False,
+                knobs_uncovered=None,
+                accounted_differences=False,
+                chained_base=chained_base_axes,
             )
-        first_cells.sort(key=lambda c: str(c["cell_id"]))
-        first_clauses, _first_gates, first_counts = compute_axes_and_clauses(
-            declaration=first_decl,
-            cells=first_cells,
-            active_g_codes=RING1_ACTIVE_G_CODES,
-            gate_stages=gate_stages,
-            baseline_sha=baseline_sha,
-            graded_sha=baseline_sha,
-            has_registered_declaration=False,
-            knobs_uncovered=None,
-            accounted_differences=False,
-            chained_base=chained_base_axes,
-        )
-        first_sup = sorted({str(rid) for c in first_cells for rid in c.get("superseded_run_ids", [])})
-        if first_sup:
-            first_counts["superseded_runs"] = len(first_sup)
-        dual_display_result = {
-            "basis": "first_declared",
-            "declaration_sha256": baseline_sha,
-            "clauses": first_clauses,
-            "cell_counts": first_counts,
-        }
+            first_sup = sorted({str(rid) for c in first_cells for rid in c.get("superseded_run_ids", [])})
+            if first_sup:
+                first_counts["superseded_runs"] = len(first_sup)
+            dual_display_result = {
+                "basis": "first_declared",
+                "declaration_sha256": baseline_sha,
+                "clauses": first_clauses,
+                "cell_counts": first_counts,
+            }
 
     # Derived results_seen (§3.17.1): true iff prior_runs non-empty OR any evidence run exists
     prior_runs = list(declaration.get("parity", {}).get("prior_runs", []))
@@ -2193,6 +2414,8 @@ def grade_parity_record(
     track_run: bool = True,
     overlay_hooks: Sequence[CellOverlayHook] = (),
     context_hooks: Sequence[ContextCellHook] = (),
+    portable_context: PortableReplayContext | None = None,
+    withheld_shas: Collection[str] | None = None,
 ) -> GradeResult:
     """Grade a parity declaration against stored ``cell_evidence.v1`` (WP05d)."""
     dpath = Path(decl_path).resolve()
@@ -2213,10 +2436,11 @@ def grade_parity_record(
     cat_dir: Path | None = None
     if catalog_dir is not None:
         cat_dir = Path(catalog_dir).resolve()
-    elif os.environ.get("BTH_CATALOG_DIR"):
-        cat_dir = Path(os.environ["BTH_CATALOG_DIR"]).resolve()
-    else:
-        cat_dir = default_catalog_dir()
+    elif portable_context is None:
+        if os.environ.get("BTH_CATALOG_DIR"):
+            cat_dir = Path(os.environ["BTH_CATALOG_DIR"]).resolve()
+        else:
+            cat_dir = default_catalog_dir()
 
     first_meta, first_decl = load_declaration_baseline(store, record_id)
     if first_meta is None:
@@ -2225,7 +2449,9 @@ def grade_parity_record(
         )
     baseline_sha = str(first_meta["declaration_sha256"])
     impl_rev = _resolve_decl_revision(store, record_id, decl_sha, first_meta)
-    expected_project_slug = _resolve_record_project_slug(dpath, declaration)
+    expected_project_slug = _resolve_record_project_slug(
+        dpath, declaration, portable_context=portable_context
+    )
     discovered_stages = load_parity_gate_stages(
         mode_state_dir=mode_state_dir,
         start_dir=dpath.parent,
@@ -2297,6 +2523,14 @@ def grade_parity_record(
         replay_judgement_hash: str | None = None
         if replay_judgement_mark is not None:
             replay_judgement_hash = _recorded_mark(recorded_inputs, "judgement_high_water_hash", out_p)
+        skipped_cells_list: list[str] = []
+        eff_withheld_shas = frozenset(
+            s.strip().lower() for s in (withheld_shas or ()) if isinstance(s, str) and s.strip()
+        )
+        if portable_context is not None and portable_context.withheld_shas:
+            eff_withheld_shas = eff_withheld_shas | frozenset(
+                s.strip().lower() for s in portable_context.withheld_shas if isinstance(s, str) and s.strip()
+            )
         replayed = _build_result_payload(
             declaration=declaration,
             decl_path=dpath,
@@ -2320,6 +2554,10 @@ def grade_parity_record(
             replay=True,
             recorded_mark_hash=replay_mark_hash,
             recorded_judgement_hash=replay_judgement_hash,
+            portable_context=portable_context,
+            withheld_shas=eff_withheld_shas,
+            stored_result=existing_obj,
+            skipped_cells_out=skipped_cells_list,
         )
         replayed_bytes = serialize_result(replayed)
         if replayed_bytes != existing_bytes:
@@ -2347,6 +2585,7 @@ def grade_parity_record(
                     environment_note=environment_note(diffs),
                     environment_differs=diffs,
                     stored_result=existing_obj,
+                    skipped_cells=tuple(sorted(skipped_cells_list)),
                 )
             # Content differs. The cause is content, so the error is the plain verify error; any
             # environment difference is named only as a secondary line (spec §3.11, revision 11).
@@ -2362,6 +2601,7 @@ def grade_parity_record(
             grade_run_id=None,
             verified=True,
             stored_result=existing_obj,
+            skipped_cells=tuple(sorted(skipped_cells_list)),
         )
 
     effective_as_of = as_of or datetime.now(UTC).isoformat()

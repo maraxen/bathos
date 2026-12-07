@@ -3805,11 +3805,20 @@ def parity_report_verify_cmd(
     else:
         if info.get("environment_note"):
             print(info["environment_note"])
+        withheld_part = (
+            f", withheld={info['withheld_members']}"
+            if info.get("withheld_members")
+            else ""
+        )
         print(
             f"VERIFIED: {info['report_path']} "
             f"(bundle={info['bundle_sha256'][:12]}, present={info['present_members']}, "
-            f"absent={info['absent_members']}, result_verified={info['result_verified']})"
+            f"absent={info['absent_members']}{withheld_part}, result_verified={info['result_verified']})"
         )
+        if info.get("skipped_cells"):
+            print(
+                f"skipped array replay for withheld cell(s): {', '.join(info['skipped_cells'])}"
+            )
 
 
 @parity_report_app.command(name="render")
@@ -3858,6 +3867,157 @@ def parity_report_render_cmd(
     ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(1) from None
+
+
+@parity_app.command(name="export")
+def parity_export_cmd(
+    report_path: str,
+    *,
+    out: str = "",
+    result_path: str = "",
+    decl_path: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    include_weights: bool = False,
+    withheld: Annotated[list[str] | None, cyclopts.Parameter(name="--withheld")] = None,
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Export a verified parity record into a deterministic portable PAX ``.tar`` (WP58)."""
+    from bathos.parity.badge import BadgeValidationError
+    from bathos.parity.declare import ParityDeclareError
+    from bathos.parity.evidence import CellEvidenceError
+    from bathos.parity.grader import ParityGradeError, ParityVerifyError
+    from bathos.parity.portable import PortableRecordError, export_portable_record
+    from bathos.parity.report import ParityReportVerifyError
+    from bathos.parity.schema import ParityValidationError
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    if not out.strip():
+        _emit_parity_cli_error(ValueError("--out <file> is required for bth parity export"), json_out=json_out)
+
+    withheld_map: dict[str, str] = {}
+    for raw_item in withheld or ():
+        if "=" in raw_item:
+            sha_part, reason_part = raw_item.split("=", 1)
+        elif ":" in raw_item:
+            sha_part, reason_part = raw_item.split(":", 1)
+        else:
+            _emit_parity_cli_error(
+                ValueError(f"--withheld entry must be <sha256>=<reason>, got {raw_item!r}"),
+                json_out=json_out,
+            )
+            return
+        withheld_map[sha_part.strip()] = reason_part.strip()
+
+    try:
+        info = export_portable_record(
+            report_path,
+            out,
+            result_path=result_path or None,
+            decl_path=decl_path or None,
+            parity_store=parity_store or None,
+            catalog_dir=catalog_dir or None,
+            include_weights=include_weights,
+            withheld_members=withheld_map or None,
+        )
+    except (
+        FileNotFoundError,
+        OSError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        KeyError,
+        ValueError,
+        ParityDeclareError,
+        ParityGradeError,
+        ParityValidationError,
+        ParityVerifyError,
+        ParityReportVerifyError,
+        PortableRecordError,
+        CellEvidenceError,
+        BadgeValidationError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+
+    if json_out:
+        print(json.dumps(info, indent=2, sort_keys=True))
+    else:
+        print(
+            f"exported {info['record_id']} -> {info['out_path']} "
+            f"(sha256={info['tar_sha256'][:12]}, members={info['member_count']}, "
+            f"withheld={info['withheld_members']}, absent={info['absent_members']}, "
+            f"weights_included={info['weights_included']})"
+        )
+
+
+@parity_app.command(name="import")
+def parity_import_cmd(
+    tar_path: str,
+    *,
+    parity_store: str = "",
+    out_dir: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Verify and import a portable parity ``.tar`` into ``--parity-store`` and verify clean-shell (WP58)."""
+    from bathos.parity.badge import BadgeValidationError
+    from bathos.parity.declare import ParityDeclareError
+    from bathos.parity.evidence import CellEvidenceError
+    from bathos.parity.grader import ParityGradeError, ParityVerifyError
+    from bathos.parity.portable import PortableRecordError, import_portable_record
+    from bathos.parity.report import ParityReportVerifyError
+    from bathos.parity.schema import ParityValidationError
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    if not parity_store.strip():
+        _emit_parity_cli_error(
+            ValueError("--parity-store <dir> is required for bth parity import"),
+            json_out=json_out,
+        )
+
+    try:
+        info = import_portable_record(
+            tar_path,
+            parity_store=parity_store,
+            out_dir=out_dir or None,
+        )
+    except (
+        FileNotFoundError,
+        OSError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        KeyError,
+        ValueError,
+        ParityDeclareError,
+        ParityGradeError,
+        ParityValidationError,
+        ParityVerifyError,
+        ParityReportVerifyError,
+        PortableRecordError,
+        CellEvidenceError,
+        BadgeValidationError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+
+    if json_out:
+        print(json.dumps(info, indent=2, sort_keys=True))
+    else:
+        if info.get("environment_note"):
+            print(info["environment_note"])
+        print(info["t0"])
+        print(info["t1"])
+        print(info["replay_statement"])
+        print(info["store_statement"])
+        for chk in info.get("unrepeatable_checks", ()):
+            print(f"unrepeatable: {chk}")
+        print(
+            f"VERIFIED: {info['report_path']} "
+            f"(bundle={info['bundle_sha256'][:12]}, present={info['present_members']}, "
+            f"withheld={info['withheld_members']}, absent={info['absent_members']}, "
+            f"result_verified={info['result_verified']})"
+        )
 
 
 if __name__ == "__main__":
