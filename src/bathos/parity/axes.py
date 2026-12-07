@@ -21,6 +21,8 @@ RING0_ACTIVE_G_CODES: frozenset[str] = frozenset({"G01", "G02", "G04"})
 RING1_ACTIVE_G_CODES: frozenset[str] = RING0_ACTIVE_G_CODES | frozenset(
     {"G03", "G05", "G06", "G07", "G16", "G20"}
 )
+#: Current active checks across Ring 0 + Ring 1 + WP44 (G21).
+ACTIVE_G_CODES: frozenset[str] = RING1_ACTIVE_G_CODES | frozenset({"G21"})
 #: Backwards-compatible alias for callers that imported the Part-A constant.
 RING1_PART_A_ACTIVE_G_CODES: frozenset[str] = RING1_ACTIVE_G_CODES
 
@@ -193,10 +195,12 @@ def compute_axes_and_clauses(
         if tier_rank < min_rank or is_exp_flag:
             continue
         all_counted.append(cell)
+        fallback_from = cell.get("fallback_from")
+        incompat_cls_key = cell.get("incompatibility_class") if fallback_from is not None else None
         key = (
             str(cell["declared_kind"]),
-            cell.get("fallback_from"),
-            cell.get("incompatibility_class"),
+            fallback_from,
+            incompat_cls_key,
         )
         grouped.setdefault(key, []).append(cell)
 
@@ -340,18 +344,72 @@ def compute_axes_and_clauses(
 
     r_all = [c for c in all_counted if c["verdict"] in ("pass", "fail", "not_run", "inconclusive", "contested")]
     waived_cell_cnt = sum(1 for c in all_counted if c["verdict"] == "waived")
-    cell_counts = {
+    decl_dev_cnt = sum(1 for c in all_counted if c["verdict"] == "declared_deviation")
+    cell_counts: dict[str, Any] = {
         "required": len(r_all),
         "passing": sum(1 for c in r_all if c["verdict"] == "pass"),
         "by_kind": by_kind,
         "not_covered": sum(1 for c in all_counted if c["verdict"] == "not_covered"),
         "waived": waived_cell_cnt or len(declaration.get("waiver", [])),
         "not_run": sum(1 for c in r_all if c["verdict"] == "not_run"),
-        "declared_deviations": sum(1 for c in all_counted if c["verdict"] == "declared_deviation"),
+        "declared_deviations": decl_dev_cnt,
         "registry_knobs_non_excluded": knobs_non_excluded,
         "registry_knobs_covered": knobs_covered,
         "unplanned_knobs": knobs_uncovered,
     }
+    if decl_dev_cnt > 0 and any(
+        c.get("deviation_category") in ("defect", "policy")
+        for c in all_counted
+        if c.get("verdict") == "declared_deviation"
+    ):
+        deviations_by_category: dict[str, int] = {"defect": 0, "policy": 0}
+        total_input_keys: set[Any] = set()
+        affected_input_keys: set[Any] = set()
+        for c in all_counted:
+            v = c.get("verdict")
+            if v == "declared_deviation":
+                cat = str(c.get("deviation_category") or "").strip().lower()
+                if cat in deviations_by_category:
+                    deviations_by_category[cat] += 1
+            pir = c.get("per_input_results")
+            if isinstance(pir, Mapping) and pir:
+                for inp_sha, info in pir.items():
+                    inp_key: Any = ("inp_sha", str(inp_sha))
+                    total_input_keys.add(inp_key)
+                    if v == "declared_deviation" and isinstance(info, Mapping) and not info.get("agreed"):
+                        affected_input_keys.add(inp_key)
+            else:
+                explicit_tot = c.get("inputs_total")
+                explicit_aff = c.get("inputs_affected")
+                if isinstance(explicit_tot, int) and not isinstance(explicit_tot, bool) and explicit_tot > 0:
+                    for idx_inp in range(explicit_tot):
+                        total_input_keys.add(("cell_inp", str(c["cell_id"]), idx_inp))
+                    if v == "declared_deviation":
+                        aff_n = (
+                            explicit_aff
+                            if isinstance(explicit_aff, int) and not isinstance(explicit_aff, bool) and explicit_aff >= 0
+                            else explicit_tot
+                        )
+                        for idx_inp in range(min(aff_n, explicit_tot)):
+                            affected_input_keys.add(("cell_inp", str(c["cell_id"]), idx_inp))
+                elif v in ("pass", "fail", "inconclusive", "contested", "declared_deviation"):
+                    ours_inps = (
+                        c.get("input_sha256", {}).get("ours", [])
+                        if isinstance(c.get("input_sha256"), Mapping)
+                        else []
+                    )
+                    if len(ours_inps) == 1:
+                        inp_key = ("inp_sha", str(ours_inps[0]))
+                    elif ours_inps:
+                        inp_key = ("ours_inp", tuple(str(x) for x in ours_inps))
+                    else:
+                        inp_key = ("cell", str(c["cell_id"]))
+                    total_input_keys.add(inp_key)
+                    if v == "declared_deviation":
+                        affected_input_keys.add(inp_key)
+        cell_counts["deviations_by_category"] = deviations_by_category
+        cell_counts["deviation_inputs_affected"] = len(affected_input_keys)
+        cell_counts["deviation_inputs_total"] = len(total_input_keys)
 
     return merged, gate_records, cell_counts
 
@@ -396,10 +454,20 @@ def extract_chained_base_axes(base_result: Mapping[str, Any]) -> dict[str, Any]:
         (str(c["axes"]["registration"].get("value", "prospective")) for c in clauses),
         key=lambda v: _REG_ORDER.get(v, 99),
     )
+    reading_mods: list[str] = []
+    if weakest_cov == "partial":
+        reading_mods.append("partial")
+    if weakest_fresh == "stale":
+        reading_mods.append("stale")
+    if weakest_reg != "prospective":
+        reading_mods.append(weakest_reg)
+    base_head = f"PROVISIONAL {weakest_res}" if weakest_assur.get("value") == "PROVISIONAL" else str(weakest_res)
+    base_reading = f"{base_head} ({', '.join(reading_mods)})" if reading_mods else base_head
     return {
         "status": "ok",
         "record_id": base_result.get("record_id"),
         "record_sha256": base_result.get("record_sha256"),
+        "base_reading": base_reading,
         "result": weakest_res,
         "coverage": weakest_cov,
         "assurance": weakest_assur,

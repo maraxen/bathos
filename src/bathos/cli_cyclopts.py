@@ -4027,5 +4027,57 @@ def parity_import_cmd(
         )
 
 
+parity_checklist_app = cyclopts.App(
+    name="checklist",
+    help="Checklist helpers for reference source sets and discrepancies (WP44).",
+)
+parity_app.command(parity_checklist_app)
+
+
+@parity_checklist_app.command(name="import")
+def parity_checklist_import_cmd(
+    checklist_path: str,
+    *,
+    out: str = "",
+    paper_source: str = "paper",
+    comparator_source: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Import a §3.14.2 literature checklist JSON/TOML into ``*.discrepancies.bth.toml``."""
+    from bathos.parity.discrepancy import DiscrepancyError, import_literature_checklist
+
+    try:
+        res = import_literature_checklist(
+            Path(checklist_path),
+            out_path=out or None,
+            paper_source=paper_source,
+            comparator_source=comparator_source or None,
+        )
+    except (DiscrepancyError, FileNotFoundError, OSError, ValueError) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+
+    payload = {
+        "ok": True,
+        "matched_count": res.matched_count,
+        "discrepancies_count": len(res.discrepancies),
+        "ours_defects": res.ours_defects,
+        "out_path": str(res.out_path) if res.out_path is not None else None,
+        "toml_text": res.toml_text,
+    }
+    if json_out:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(
+            f"imported {len(res.discrepancies)} discrepancies "
+            f"(matched={res.matched_count}, ours_defects={len(res.ours_defects)})"
+            + (f" -> {res.out_path}" if res.out_path is not None else "")
+        )
+        if res.out_path is None and res.toml_text:
+            print(res.toml_text, end="")
+        for od in res.ours_defects:
+            print(f"OURS DEFECT (no comparator): {od.get('element', '')}: {od.get('notice', '')}")
+
+
 if __name__ == "__main__":
     app()

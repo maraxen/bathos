@@ -346,13 +346,15 @@ class TestReportGenerationAndNegativeControls:
         assert hashlib.sha256(canonical_report_bytes(body_without_badge)).hexdigest() == badge["t2_sha256"]
         assert hashlib.sha256(badge["t1"].encode("utf-8")).hexdigest() == badge["t1_sha256"]
 
-        # Optional sections render 'not computed' and G21 is not_active
-        assert disk_report["discrepancies"] == "not computed"
+        # Discrepancies are populated structurally and G21 is active (shadow); remaining optional sections are 'not computed'
+        assert isinstance(disk_report["discrepancies"], dict)
+        assert disk_report["discrepancies"]["entries"] == []
+        assert disk_report["discrepancies"]["summary"]["declared_deviations"] == 0
         assert disk_report["staleness"] == "not computed"
         assert disk_report["amendments"] == "not computed"
         assert disk_report["audit"] == "not computed"
         assert disk_report["provenance"] == "not computed"
-        assert next(g["stage"] for g in disk_report["gates"] if g["code"] == "G21") == "not_active"
+        assert next(g["stage"] for g in disk_report["gates"] if g["code"] == "G21") == "shadow"
 
         # T3 bundle manifest written with absent markers for un-stored inputs
         store = ParityStore(store_dir)

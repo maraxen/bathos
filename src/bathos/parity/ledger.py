@@ -64,6 +64,7 @@ MAX_APPEND_ATTEMPTS = 1000
 
 KIND_DECLARATION = "declaration"
 KIND_REGISTRATION = "registration"
+KIND_DISCREPANCY = "discrepancy"
 
 _COLUMNS: tuple[str, ...] = (
     "entry_id",
@@ -1018,4 +1019,37 @@ def append_registration_once(
             payload=payload,
             store=store,
             dedupe_check=_dedupe,
+        )
+
+
+def append_discrepancy_entry(
+    store_root: Path | str | ParityStore,
+    *,
+    record_id: str,
+    discrepancy_id: str,
+    discrepancy_sha256: str,
+    pair_key: str = "",
+    payload: Mapping[str, Any] | None = None,
+    supersedes: str = "",
+    store: ParityStore | None = None,
+) -> ParityLedgerEntry:
+    """Append a ``discrepancy`` ledger entry (WP44, §3.14.2 / §3.17.6).
+
+    Idempotency / supersession is managed under :func:`ledger_lock` using ``entry_id`` as the
+    discrepancy's ``created`` ordering stamp against evidence runs.
+    """
+    body = dict(payload or {})
+    body.setdefault("discrepancy_id", discrepancy_id)
+    body.setdefault("discrepancy_sha256", discrepancy_sha256)
+    lock_root = store_root.root if isinstance(store_root, ParityStore) else store_root
+    with ledger_lock(lock_root):
+        return append_entry(
+            store_root,
+            kind=KIND_DISCREPANCY,
+            record_id=record_id,
+            declaration_sha256=discrepancy_sha256,
+            pair_key=pair_key,
+            payload=body,
+            supersedes=supersedes,
+            store=store,
         )

@@ -77,9 +77,13 @@ JUDGEMENT_STEPS: tuple[str, ...] = (
     "choose_rng",
     "issue_clean_room",
     "amend",
+    "select_authoritative_source",
+    "resolve_discrepancy",
 )
 #: Steps that must name at least one alternative set aside.
 CHOOSE_STEPS = frozenset({"choose_metric", "choose_rng"})
+#: Steps whose record must carry at least one alternative on write and read (CHOOSE_STEPS + §3.14.3).
+ALTERNATIVES_REQUIRED_STEPS = CHOOSE_STEPS | frozenset({"resolve_discrepancy"})
 #: Steps whose record must carry a non-scaffold ``wrong_if``.
 WRONG_IF_STEPS = frozenset({"choose_metric", "set_tolerance"})
 AMEND_STEP = "amend"
@@ -507,7 +511,7 @@ def _check_required_on_read(rec: JudgementRecord) -> None:
         raise JudgementInvalidError(f"stored judgement {rec.id} is missing required field created_at")
     if rec.step in WRONG_IF_STEPS and not rec.wrong_if.strip():
         raise JudgementInvalidError(f"stored judgement {rec.id} is missing required field wrong_if for step {rec.step}")
-    if rec.step in CHOOSE_STEPS and not rec.alternatives:
+    if rec.step in ALTERNATIVES_REQUIRED_STEPS and not rec.alternatives:
         raise JudgementInvalidError(f"stored judgement {rec.id} is missing required field alternatives for step {rec.step}")
     for i, alt in enumerate(rec.alternatives):
         for key in ("option", "why_set_aside"):
@@ -599,7 +603,7 @@ def _check_record(body: Mapping[str, Any], rec: JudgementRecord) -> None:
         for key in ("option", "why_set_aside"):
             if not alt[key].strip():
                 raise JudgementInvalidError(f"alternatives[{i}].{key} is required")
-    if rec.step in CHOOSE_STEPS and not rec.alternatives:
+    if rec.step in ALTERNATIVES_REQUIRED_STEPS and not rec.alternatives:
         raise JudgementInvalidError(f"step {rec.step} needs at least one alternative in alternatives")
     if not rec.created_at.strip():
         raise JudgementInvalidError("created_at is required and must be an ISO-8601 timestamp")
@@ -839,29 +843,39 @@ def _record_from_entry(entry: ParityLedgerEntry) -> JudgementRecord:
     return rec
 
 
-def read_judgements(store_root: Path | str) -> list[JudgementRecord]:
-    """Every judgement in the chain, in append order. Checks structure and entry hashes only."""
-    return [_record_from_entry(e) for e in read_entries(judgement_root(store_root))]
+def read_judgements(store_root: Path | str, *, up_to: str | None = None) -> list[JudgementRecord]:
+    """Every judgement in the chain (up to *up_to* if given), in append order. Checks structure and entry hashes only."""
+    return [_record_from_entry(e) for e in read_entries(judgement_root(store_root), up_to=up_to)]
 
 
-def load_judgement(store_root: Path | str, judgement_id: str) -> JudgementRecord:
+def load_judgement(
+    store_root: Path | str,
+    judgement_id: str,
+    *,
+    up_to: str | None = None,
+) -> JudgementRecord:
     """Return the judgement *judgement_id* from the store's judgement chain (structure and entry hash checked)."""
     if not _ID_RE.match(judgement_id):
         raise JudgementNotFoundError(f"{judgement_id!r} is not a judgement id")
-    for entry in read_entries(judgement_root(store_root)):
+    for entry in read_entries(judgement_root(store_root), up_to=up_to):
         if entry.record_id == judgement_id:
             return _record_from_entry(entry)
     raise JudgementNotFoundError(f"no judgement {judgement_id} in {judgement_root(store_root)}")
 
 
-def verify_judgement_chain(store_root: Path | str) -> ChainVerdict:
+def verify_judgement_chain(store_root: Path | str, *, up_to: str | None = None) -> ChainVerdict:
     """Hash-chain check of the judgement chain (the same check as the parity ledger)."""
-    return verify_chain(judgement_root(store_root))
+    return verify_chain(judgement_root(store_root), up_to=up_to)
 
 
-def superseded_by(store_root: Path | str, judgement_id: str) -> str | None:
-    """The id of the judgement that supersedes *judgement_id*, or ``None``."""
-    for rec in read_judgements(store_root):
+def superseded_by(
+    store_root: Path | str,
+    judgement_id: str,
+    *,
+    up_to: str | None = None,
+) -> str | None:
+    """The id of the judgement that supersedes *judgement_id* (up to *up_to* if given), or ``None``."""
+    for rec in read_judgements(store_root, up_to=up_to):
         if rec.supersedes == judgement_id:
             return rec.id
     return None
@@ -874,19 +888,21 @@ def validate_recorded_judgement(
     *,
     not_actor: JudgementActor | Mapping[str, Any],
     allow_superseded: bool = False,
+    up_to: str | None = None,
 ) -> JudgementRecord:
     """Load a recorded judgement and check it for *step* by an actor other than *not_actor*.
 
-    Verifies the whole judgement chain first and refuses a broken one. Refuses a judgement that a later
-    record supersedes unless *allow_superseded* is true (for reading history). This is the entry point
-    other packages and the amend consumer should use; :func:`validate_judgement_for_step` is the pure check.
+    Verifies the judgement chain (up to *up_to* when given) first and refuses a broken one. Refuses a
+    judgement that a later record (up to *up_to*) supersedes unless *allow_superseded* is true (for reading
+    history). This is the entry point other packages and the amend consumer should use;
+    :func:`validate_judgement_for_step` is the pure check.
     """
-    verdict = verify_judgement_chain(store_root)
+    verdict = verify_judgement_chain(store_root, up_to=up_to)
     if not verdict.ok:
         raise JudgementInvalidError(f"judgement chain is broken at {verdict.first_broken}: {verdict.reason}")
-    rec = load_judgement(store_root, judgement_id)
+    rec = load_judgement(store_root, judgement_id, up_to=up_to)
     _check_required_on_read(rec)
-    newer = superseded_by(store_root, judgement_id)
+    newer = superseded_by(store_root, judgement_id, up_to=up_to)
     if newer is not None and not allow_superseded:
         raise JudgementInvalidError(
             f"judgement {judgement_id} is superseded by {newer}; pass allow_superseded=True to read history"
@@ -895,6 +911,32 @@ def validate_recorded_judgement(
     other = _validated_actor(not_actor)
     if same_actor(rec.actor, other):
         raise JudgementInvalidError(f"judgement {rec.id} is by the same actor as the one it must differ from")
+    return rec
+
+
+def validate_recorded_judgement_without_actor_check(
+    store_root: Path | str,
+    judgement_id: str,
+    step: str,
+    *,
+    allow_superseded: bool = False,
+    up_to: str | None = None,
+) -> JudgementRecord:
+    """Load a recorded judgement and check it for *step* without an actor-independence check.
+
+    Used for steps such as ``select_authoritative_source`` that carry no ``not_actor`` constraint.
+    """
+    verdict = verify_judgement_chain(store_root, up_to=up_to)
+    if not verdict.ok:
+        raise JudgementInvalidError(f"judgement chain is broken at {verdict.first_broken}: {verdict.reason}")
+    rec = load_judgement(store_root, judgement_id, up_to=up_to)
+    _check_required_on_read(rec)
+    newer = superseded_by(store_root, judgement_id, up_to=up_to)
+    if newer is not None and not allow_superseded:
+        raise JudgementInvalidError(
+            f"judgement {judgement_id} is superseded by {newer}; pass allow_superseded=True to read history"
+        )
+    _check_step(rec, step)
     return rec
 
 

@@ -414,7 +414,34 @@
           "tolerance_id": { "type": "string", "minLength": 1 },
           "assumptions": { "type": "array", "items": { "type": "string" } },
           "exploratory": { "type": "boolean" },
-          "incompatibility": { "type": "object" },
+          "discrepancy_id": { "type": "string", "minLength": 1 },
+          "discrepancy_ids": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "incompatibility": {
+            "type": "object",
+            "required": ["class"],
+            "properties": {
+              "class": { "type": "string", "minLength": 1 },
+              "evidence": { "type": "string", "minLength": 1 },
+              "discrepancy_id": { "type": "string", "minLength": 1 },
+              "behaviour": { "type": "string", "enum": ["bug_compatible", "corrected"] },
+              "fallback_use": { "type": "object" }
+            },
+            "if": {
+              "properties": {
+                "class": { "const": "reference_defect" }
+              },
+              "required": ["class"]
+            },
+            "then": {
+              "required": ["class"]
+            },
+            "else": {
+              "required": ["class", "evidence", "fallback_use"]
+            }
+          },
           "reference_members": {
             "type": "object",
             "minProperties": 1,

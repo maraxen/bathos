@@ -10775,6 +10775,65 @@ async def mcp_parity_amend_tool(
     )
 
 
+def parity_checklist_import_tool(
+    checklist_path: str = "",
+    out_path: str = "",
+    paper_source: str = "paper",
+    comparator_source: str = "",
+    project_root: str = "",
+) -> dict:
+    """Import a §3.14.2 literature checklist JSON/TOML into a ``*.discrepancies.bth.toml`` skeleton (WP44)."""
+    from bathos.parity.discrepancy import import_literature_checklist
+
+    if not checklist_path:
+        raise ValueError("checklist_path is required")
+    cpath = Path(checklist_path)
+    if not cpath.is_absolute() and project_root:
+        cpath = (Path(project_root).resolve() / cpath).resolve()
+    resolved_out: Path | None = None
+    if out_path:
+        op = Path(out_path)
+        resolved_out = op if op.is_absolute() or not project_root else (Path(project_root).resolve() / op).resolve()
+    res = import_literature_checklist(
+        cpath,
+        out_path=resolved_out,
+        paper_source=paper_source or "paper",
+        comparator_source=comparator_source or None,
+    )
+    return {
+        "ok": True,
+        "matched_count": res.matched_count,
+        "discrepancies_count": len(res.discrepancies),
+        "discrepancies": list(res.discrepancies),
+        "ours_defects": list(res.ours_defects),
+        "out_path": str(res.out_path) if res.out_path is not None else None,
+        "toml_text": res.toml_text,
+    }
+
+
+@cisternal.tool(registry="bathos", name="parity_checklist_import")
+@traced_tool
+@require_write_token
+async def mcp_parity_checklist_import_tool(
+    checklist_path: str = "",
+    out_path: str = "",
+    paper_source: str = "paper",
+    comparator_source: str = "",
+    project_root: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Import a §3.14.2 literature checklist JSON/TOML into a ``*.discrepancies.bth.toml`` skeleton (WP44).
+
+    Requires token= (~/.bth/mcp_token) except over stdio (debt #619, #2841)."""
+    return parity_checklist_import_tool(
+        checklist_path=checklist_path,
+        out_path=out_path,
+        paper_source=paper_source,
+        comparator_source=comparator_source,
+        project_root=project_root,
+    )
+
+
 @cisternal.tool(registry="bathos-cli", name="parity_audit", cli_group="parity", cli_name="audit")
 def parity_audit_tool(
     parity_store: str = "",
@@ -12488,6 +12547,7 @@ _WIRED = wire(
         "appraise",
         "parity_register",
         "parity_amend",
+        "parity_checklist_import",
         "parity_audit",
         "parity_ledger_backfill",
         "closing_verify",
