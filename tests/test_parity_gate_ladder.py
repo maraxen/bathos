@@ -411,5 +411,5 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
     assert len(g_adv.result["grade_inputs"]["gate_stages"]) == 26
 
     _, rep = build_parity_report(g_adv.result_path, decl_path=decl_path, parity_store=store, catalog_dir=cat, mode_state_dir=ms_dir)
-    # WP05e activates G08, G09, G19 on top of Ring 1 (1 advisory + 11 shadow, 14 not active).
-    assert "gates: 0 enforce, 1 advisory, 11 shadow, 14 not active" in rep["badge"]["t1"]
+    # WP05e (G08, G09, G19) + WP44 (G21) on top of Ring 1 -> 13 active (1 advisory + 12 shadow), 13 not active.
+    assert "gates: 0 enforce, 1 advisory, 12 shadow, 13 not active" in rep["badge"]["t1"]

@@ -551,7 +551,23 @@ class TestWP03bMultiRefEndToEndAndPlaceholders:
             decl["reference"], reference_set=decl["reference_set"]
         )
 
+        from bathos.parity.judgement import append_judgement
+
         declare_parity_record(decl_path, parity_store=store)
+        append_judgement(
+            store,
+            {
+                "id": "jdg_7b8c9d0e1f2a3b4c",
+                "step": "select_authoritative_source",
+                "subject": "record:demo-record-v1/reference_set",
+                "choice": "upstream-ref",
+                "rationale": "Upstream code comparator is executable ground truth for scores; paper specifies background equations.",
+                "alternatives": [{"option": "ligandmpnn-paper", "why_set_aside": "No per-array scores table in paper"}],
+                "wrong_if": "upstream-ref diverges from published benchmark table",
+                "actor": {"kind": "person", "name": "verifier-1"},
+                "created_at": "2026-11-30T10:00:00+00:00",
+            },
+        )
         run = _anchored(decl_path, "run-multi-1")
         write_run(run, cat)
         write_cell_evidence(

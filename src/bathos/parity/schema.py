@@ -1201,11 +1201,23 @@ def detect_placeholders(data: Mapping[str, Any]) -> list[ValidationIssue]:
             _check_hex_placeholder(cell.get("corpus_sha256"), f"cell_plan[{idx}].corpus_sha256", issues)
             incompat = cell.get("incompatibility")
             if isinstance(incompat, Mapping):
-                _check_use_placeholders(
-                    incompat.get("fallback_use"),
-                    f"cell_plan[{idx}].incompatibility.fallback_use",
+                fb = incompat.get("fallback_use")
+                if fb is not None:
+                    _check_use_placeholders(
+                        fb,
+                        f"cell_plan[{idx}].incompatibility.fallback_use",
+                        issues,
+                    )
+                _check_pin_placeholder(
+                    incompat.get("discrepancy_id"),
+                    f"cell_plan[{idx}].incompatibility.discrepancy_id",
                     issues,
                 )
+            _check_pin_placeholder(cell.get("discrepancy_id"), f"cell_plan[{idx}].discrepancy_id", issues)
+            disc_ids = cell.get("discrepancy_ids")
+            if isinstance(disc_ids, list):
+                for j, did in enumerate(disc_ids):
+                    _check_pin_placeholder(did, f"cell_plan[{idx}].discrepancy_ids[{j}]", issues)
 
     waivers = data.get("waiver")
     if isinstance(waivers, list):
@@ -2456,13 +2468,34 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                 if not isinstance(incompat, Mapping):
                     issues.append(ValidationIssue(f"{prefix}.incompatibility", "G01_TYPE", "must be a table"))
                 else:
-                    _require_fields(
-                        incompat, f"{prefix}.incompatibility", ("class", "evidence", "fallback_use"), issues
-                    )
-                    _require_nonempty_str_fields(
-                        incompat, f"{prefix}.incompatibility", ("class", "evidence"), issues
-                    )
                     icls = incompat.get("class")
+                    if icls == "reference_defect":
+                        _require_fields(incompat, f"{prefix}.incompatibility", ("class",), issues)
+                        _require_nonempty_str_fields(incompat, f"{prefix}.incompatibility", ("class",), issues)
+                        if "evidence" in incompat and incompat["evidence"] is not None:
+                            _require_nonempty_str_fields(
+                                incompat, f"{prefix}.incompatibility", ("evidence",), issues
+                            )
+                        if "discrepancy_id" in incompat and incompat["discrepancy_id"] is not None:
+                            _require_nonempty_str_fields(
+                                incompat, f"{prefix}.incompatibility", ("discrepancy_id",), issues
+                            )
+                        beh = incompat.get("behaviour")
+                        if beh is not None and beh not in ("bug_compatible", "corrected"):
+                            issues.append(
+                                ValidationIssue(
+                                    f"{prefix}.incompatibility.behaviour",
+                                    "G01_ENUM",
+                                    f"invalid reference_defect behaviour {beh!r}; expected 'bug_compatible' or 'corrected'",
+                                )
+                            )
+                    else:
+                        _require_fields(
+                            incompat, f"{prefix}.incompatibility", ("class", "evidence", "fallback_use"), issues
+                        )
+                        _require_nonempty_str_fields(
+                            incompat, f"{prefix}.incompatibility", ("class", "evidence"), issues
+                        )
                     if icls is not None and (
                         not isinstance(icls, str)
                         or (icls not in INCOMPATIBILITY_CLASSES and not icls.startswith("other:"))
@@ -2482,6 +2515,19 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                             eff_use = fb
                             if eff_kind == "within_tolerance":
                                 any_within_tol = True
+
+            if "discrepancy_id" in cell and cell["discrepancy_id"] is not None:
+                _require_nonempty_str_fields(cell, prefix, ("discrepancy_id",), issues)
+            if "discrepancy_ids" in cell and cell["discrepancy_ids"] is not None:
+                dids = cell["discrepancy_ids"]
+                if not isinstance(dids, list) or any(not _is_nonempty_str(x) for x in dids):
+                    issues.append(
+                        ValidationIssue(
+                            f"{prefix}.discrepancy_ids",
+                            "G01_VALUE",
+                            "discrepancy_ids must be a list of non-empty strings",
+                        )
+                    )
 
             # WP59 (§3.4): per_input corpus cell validation (allowed kinds, corpus_sha256, min_n, multiplicity)
             if pr == "per_input":

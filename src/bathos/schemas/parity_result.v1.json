@@ -53,6 +53,10 @@
           "type": ["array", "null"],
           "items": { "type": "string" }
         },
+        "discrepancies_sha256": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        },
         "overlay_hooks": {
           "type": "array",
           "items": { "type": "string" }
@@ -138,7 +142,15 @@
             "enum": ["pass", "fail", "not_run", "not_covered", "waived", "inconclusive", "contested", "declared_deviation"]
           },
           "evidence_level": { "type": "string", "minLength": 1 },
-          "reference_source": { "type": ["string", "null"] }
+          "reference_source": { "type": ["string", "null"] },
+          "discrepancy_ids": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "deviation_category": { "type": ["string", "null"], "enum": ["defect", "policy", null] },
+          "deviation_behaviour": { "type": ["string", "null"], "enum": ["bug_compatible", "corrected", null] },
+          "inputs_affected": { "type": "integer", "minimum": 0 },
+          "inputs_total": { "type": "integer", "minimum": 0 }
         }
       }
     },
@@ -148,7 +160,16 @@
     "cell_counts": {
       "type": "object",
       "properties": {
-        "dirty_runs": { "type": "integer", "minimum": 0 }
+        "dirty_runs": { "type": "integer", "minimum": 0 },
+        "deviations_by_category": {
+          "type": "object",
+          "properties": {
+            "defect": { "type": "integer", "minimum": 0 },
+            "policy": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "deviation_inputs_affected": { "type": "integer", "minimum": 0 },
+        "deviation_inputs_total": { "type": "integer", "minimum": 0 }
       },
       "required": [
         "required",

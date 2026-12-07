@@ -14,6 +14,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from bathos.parity.axes import extract_chained_base_axes
 from bathos.parity.badge import (
     BadgeValidationError,
     ReportLintError,
@@ -24,9 +25,12 @@ from bathos.parity.badge import (
     render_t1,
     validate_badge,
 )
-from bathos.parity.declare import load_parsed_declaration
+from bathos.parity.declare import _load_declaration_blob_by_prefix, load_parsed_declaration
+from bathos.parity.discrepancy import parse_discrepancies_toml
 from bathos.parity.evidence import load_cell_evidence_for_record
 from bathos.parity.grader import CellOverlayHook, environment_note, grade_parity_record
+from bathos.parity.grader_env import resolve_chained_base_result
+from bathos.parity.judgement import JudgementError, load_judgement
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.schema import (
     ENVIRONMENT_STORE_KEYS,
@@ -36,6 +40,7 @@ from bathos.parity.schema import (
     canonical_json,
     check_schema_version,
     evidence_run_counts_as_dirty,
+    parse_base_record_ref,
     resolve_authoritative_reference,
     revision11_missing_fields,
     split_store_environment,
@@ -499,6 +504,14 @@ def build_parity_report(
         raise ParityReportVerifyError("Result JSON missing required grader_version")
 
     chained_base = result.get("grade_inputs", {}).get("chained_base")
+    refs_list = [r for r in declaration.get("reference", []) if isinstance(r, Mapping)]
+    in_house_only = bool(refs_list) and all(r.get("in_house") is True for r in refs_list)
+    chained_lineage = _build_chained_lineage(declaration, store, result=result)
+    discrepancies_t2 = (
+        opt["discrepancies"]
+        if "discrepancies" in opt
+        else _build_discrepancies_section(result=result, store=store)
+    )
     # Report body WITHOUT badge (§9.3.3 no hash cycle)
     report_body: dict[str, Any] = {
         "schema_version": REPORT_SCHEMA_VERSION,
@@ -508,6 +521,7 @@ def build_parity_report(
         "result_sha256": result_sha,
         "parity_store": store_meta,
         **({"chained_base": chained_base} if isinstance(chained_base, Mapping) else {}),
+        **({"chained_lineage": chained_lineage} if chained_lineage else {}),
         "parity_metadata": {
             "prong": parity_sec.get("prong"),
             "layer_under_test": parity_sec.get("layer_under_test"),
@@ -516,6 +530,7 @@ def build_parity_report(
             "strictness": parity_sec.get("strictness"),
             "badge_min_tier": parity_sec.get("badge_min_tier"),
             "control": bool(parity_sec.get("control", False)),
+            "in_house_only": in_house_only,
             "has_owner_stated_tolerance": has_owner_stated_tol,
             "reference_self_reported": reference_self_reported,
             "weights_attested_only": weights_attested_only,
@@ -560,7 +575,7 @@ def build_parity_report(
         "checks_admissibility": list(result.get("checks_admissibility", [])),
         "consistency_flags": [],
         "first_divergence": "not computed",
-        "discrepancies": opt.get("discrepancies", "not computed"),
+        "discrepancies": discrepancies_t2,
         "staleness": opt.get("staleness", "not computed"),
         "amendments": opt.get("amendments", "not computed"),
         "audit": opt.get("audit", "not computed"),
@@ -1011,6 +1026,221 @@ def _md_cell(val: Any) -> str:
     return str(val).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
 
 
+def _impl_rev_from_result(res_obj: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(res_obj, Mapping):
+        return None
+    gi = res_obj.get("grade_inputs")
+    if not isinstance(gi, Mapping):
+        return None
+    trevs = gi.get("target_revisions")
+    if not isinstance(trevs, Mapping):
+        return None
+    rev = trevs.get("implementation")
+    return str(rev).strip() if isinstance(rev, str) and rev.strip() else None
+
+
+def _build_chained_lineage(
+    declaration: Mapping[str, Any],
+    store: ParityStore,
+    *,
+    result: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build transitive ``chained_record`` lineage hops with repo/commit agreement notes (T2)."""
+    if not declaration.get("reference"):
+        return []
+    lineage: list[dict[str, Any]] = []
+    cur_decl: Mapping[str, Any] | None = declaration
+    cur_res: Mapping[str, Any] | None = result
+    seen: set[tuple[str, str]] = set()
+    env_cache: dict[Any, Any] = {}
+    while cur_decl is not None and cur_decl.get("reference"):
+        cur_ref = resolve_authoritative_reference(cur_decl)
+        if cur_ref.get("kind") != "chained_record":
+            break
+        ident = cur_ref.get("identity")
+        if not isinstance(ident, Mapping):
+            break
+        base_rec_str = str(ident.get("base_record", "")).strip()
+        base_res_sha = str(ident.get("base_result_sha256", "")).strip().lower()
+        try:
+            base_id, base_sha12 = parse_base_record_ref(base_rec_str)
+        except ValueError:
+            lineage.append(
+                {
+                    "base_record": base_rec_str,
+                    "base_result_sha256": base_res_sha or None,
+                    "status": "unresolved",
+                    "repo_commit_agreement": "unknown",
+                    "note": "malformed base_record reference",
+                }
+            )
+            break
+        visit_key = (base_id, base_res_sha or base_sha12)
+        if visit_key in seen:
+            lineage.append(
+                {
+                    "base_record": base_rec_str,
+                    "base_result_sha256": base_res_sha or None,
+                    "status": "cycle",
+                    "repo_commit_agreement": "unknown",
+                    "note": "cycle halted during lineage walk",
+                }
+            )
+            break
+        seen.add(visit_key)
+        res_info = resolve_chained_base_result(cur_ref, store.root, env_cache)
+        status = str(res_info.get("status", "unresolved"))
+        base_res_obj = res_info.get("result")
+        base_axes = (
+            extract_chained_base_axes(base_res_obj)
+            if status == "ok" and isinstance(base_res_obj, Mapping)
+            else None
+        )
+        base_decl = _load_declaration_blob_by_prefix(store, base_id, base_sha12)
+        raw_cur_impl = cur_decl.get("implementation")
+        cur_impl: Mapping[str, Any] = raw_cur_impl if isinstance(raw_cur_impl, Mapping) else {}
+        raw_base_impl = base_decl.get("implementation") if isinstance(base_decl, Mapping) else None
+        base_impl: Mapping[str, Any] = raw_base_impl if isinstance(raw_base_impl, Mapping) else {}
+        cur_repo = str(cur_impl.get("repo") or "").strip() or None
+        cur_rev = str(cur_impl.get("revision") or "").strip() or _impl_rev_from_result(cur_res)
+        base_repo = str(base_impl.get("repo") or "").strip() or None
+        base_res_map = base_res_obj if isinstance(base_res_obj, Mapping) else None
+        base_rev = str(base_impl.get("revision") or "").strip() or _impl_rev_from_result(base_res_map)
+        if cur_repo and base_repo and cur_rev and base_rev:
+            if cur_repo == base_repo and cur_rev == base_rev:
+                agr = "agree"
+                note = "repo and implementation revision match base record"
+            else:
+                agr = "differs"
+                note = f"repo/revision differs ({cur_repo}@{cur_rev} vs {base_repo}@{base_rev})"
+        else:
+            agr = "unknown"
+            note = "base declaration metadata unavailable in store" if base_decl is None else "repo/revision not fully pinned"
+        hop: dict[str, Any] = {
+            "base_record": base_rec_str,
+            "base_result_sha256": base_res_sha or None,
+            "status": status,
+            "declared_repo": cur_repo,
+            "declared_revision": cur_rev,
+            "base_repo": base_repo,
+            "base_revision": base_rev,
+            "repo_commit_agreement": agr,
+            "note": note,
+        }
+        if base_axes is not None:
+            hop["effective_axes"] = base_axes
+        lineage.append(hop)
+        cur_decl = base_decl
+        cur_res = base_res_map
+    return lineage
+
+
+def _build_discrepancies_section(
+    *,
+    result: Mapping[str, Any],
+    store: ParityStore,
+) -> dict[str, Any]:
+    """Build structured T2 ``discrepancies`` payload from graded result and CAS register."""
+    grade_inputs = result.get("grade_inputs", {}) if isinstance(result.get("grade_inputs"), Mapping) else {}
+    raw_disc_sha = grade_inputs.get("discrepancies_sha256")
+    disc_sha = str(raw_disc_sha).strip().lower() if isinstance(raw_disc_sha, str) and raw_disc_sha.strip() else None
+    disc_doc: Mapping[str, Any] | None = None
+    if disc_sha and store.has(disc_sha):
+        try:
+            disc_doc = parse_discrepancies_toml(store.get_bytes(disc_sha))
+        except Exception:
+            disc_doc = None
+
+    jmark = grade_inputs.get("judgement_high_water_mark")
+    jmark_str = str(jmark).strip() if isinstance(jmark, str) and jmark.strip() else None
+    cells = [c for c in result.get("cells", []) if isinstance(c, Mapping)]
+    counts = result.get("cell_counts", {}) if isinstance(result.get("cell_counts"), Mapping) else {}
+
+    cells_by_did: dict[str, list[Mapping[str, Any]]] = {}
+    bug_compat_notes: list[dict[str, Any]] = []
+    for c in cells:
+        for did in c.get("discrepancy_ids", []) or []:
+            cells_by_did.setdefault(str(did), []).append(c)
+        if c.get("reproduces_defect"):
+            rep_id = str(c["reproduces_defect"])
+            bug_compat_notes.append(
+                {
+                    "cell_id": str(c.get("cell_id", "")),
+                    "discrepancy_id": rep_id,
+                    "note": f"reproduces reference defect {rep_id}",
+                }
+            )
+
+    entries_out: list[dict[str, Any]] = []
+    raw_entries = disc_doc.get("discrepancy", []) if isinstance(disc_doc, Mapping) else []
+    for entry in raw_entries:
+        if not isinstance(entry, Mapping):
+            continue
+        eid = str(entry.get("id", "")).strip()
+        eff = entry.get("effect")
+        measured = eff.get("measured") if isinstance(eff, Mapping) else entry.get("measured")
+        linked = cells_by_did.get(eid, [])
+        judge_actor: Any = None
+        jid = str(entry.get("judgement_id", "")).strip() if isinstance(entry.get("judgement_id"), str) else ""
+        if jid:
+            try:
+                j_obj = load_judgement(store.root, jid, up_to=jmark_str)
+                judge_actor = j_obj.actor.to_dict()
+            except (JudgementError, OSError, ValueError):
+                judge_actor = None
+        ent_out: dict[str, Any] = {
+            "id": eid,
+            "kind": entry.get("kind"),
+            "we_follow": entry.get("we_follow"),
+            "measured": measured,
+            **({"not_measured_note": "effect not measured"} if measured is False else {}),
+            **({"reason": entry.get("reason")} if entry.get("reason") is not None else {}),
+            **({"format_citation": entry.get("format_citation")} if entry.get("format_citation") is not None else {}),
+            **({"judgement_id": jid} if jid else {}),
+            **({"judge_actor": judge_actor} if judge_actor is not None else {}),
+            "linked_cell_ids": [str(c.get("cell_id", "")) for c in linked],
+            "cell_verdicts": {str(c.get("cell_id", "")): c.get("verdict") for c in linked},
+        }
+        entries_out.append(ent_out)
+
+    cats = counts.get("deviations_by_category")
+    by_cat = (
+        {"defect": int(cats.get("defect") or 0), "policy": int(cats.get("policy") or 0)}
+        if isinstance(cats, Mapping)
+        else {"defect": 0, "policy": 0}
+    )
+    return {
+        "discrepancies_sha256": disc_sha,
+        "entries": entries_out,
+        "bug_compatible_notes": bug_compat_notes,
+        "summary": {
+            "total_entries": len(entries_out),
+            "declared_deviations": int(counts.get("declared_deviations") or 0),
+            "by_category": by_cat,
+            "inputs_affected": counts.get("deviation_inputs_affected"),
+            "inputs_total": counts.get("deviation_inputs_total"),
+        },
+    }
+
+
+def _format_discrepancies_summary(val: Any) -> str:
+    """Format T2 ``discrepancies`` field (dict or legacy string) safely for MD/HTML."""
+    if isinstance(val, Mapping):
+        summary = val.get("summary")
+        if isinstance(summary, Mapping):
+            tot = int(summary.get("total_entries") or 0)
+            dd = int(summary.get("declared_deviations") or 0)
+            cats = summary.get("by_category") if isinstance(summary.get("by_category"), Mapping) else {}
+            d_n = int(cats.get("defect") or 0)
+            p_n = int(cats.get("policy") or 0)
+            txt = f"{tot} entries, {dd} declared deviations (defect={d_n}, policy={p_n})"
+            notes = val.get("bug_compatible_notes")
+            if isinstance(notes, list) and notes:
+                txt += f"; {len(notes)} bug-compatible"
+            return txt
+    return str(val)
+
+
 def _worst_cells(cells: list[Mapping[str, Any]], limit: int = 5) -> list[Mapping[str, Any]]:
     def _score(cell: Mapping[str, Any]) -> tuple[int, float]:
         verdict = str(cell.get("verdict"))
@@ -1077,7 +1307,7 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
         f"(not_run={counts['not_run']}, not_covered={counts['not_covered']}, waived={counts['waived']})",
         f"- **Gates:** {_render_gates_summary(report['gates'])}",
         f"- **Prior records on pair:** {report['prior_records_on_pair']}",
-        f"- **Discrepancies:** {report['discrepancies']}",
+        f"- **Discrepancies:** {_format_discrepancies_summary(report['discrepancies'])}",
         f"- **Staleness:** {report['staleness']}",
         f"- **Amendments:** {report['amendments']}",
         f"- **Audit:** {report['audit']}",
@@ -1113,6 +1343,16 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
         max_abs = c.get("metric_values", {}).get("max_abs_diff")
         abs_s = f"{max_abs:.3e}" if isinstance(max_abs, (int, float)) else "n/a"
         lines.append(f"- `{c['cell_id']}` (`{c['use_id']}`): **{c['verdict']}** (max_abs_diff={abs_s})")
+
+    lineage = report.get("chained_lineage")
+    if isinstance(lineage, list) and lineage:
+        lines.extend(["", "## Chained Lineage", ""])
+        for hop in lineage:
+            if isinstance(hop, Mapping):
+                lines.append(
+                    f"- `{hop.get('base_record', 'unknown')}` status={hop.get('status', 'unknown')} "
+                    f"({hop.get('repo_commit_agreement', 'unknown')}: {hop.get('note', '')})"
+                )
 
     rendered = "\n".join(lines) + "\n"
     lint_issues = lint_rendered_text(rendered, checks_pending=checks_pending)
@@ -1213,7 +1453,7 @@ th {{ background: #f6f8fa; }}
   <li><strong>Coverage:</strong> {_e(counts['passing'])}/{_e(counts['required'])} passing (not_run={_e(counts['not_run'])}, not_covered={_e(counts['not_covered'])}, waived={_e(counts['waived'])})</li>
   <li><strong>Gates:</strong> {_e(_render_gates_summary(report['gates']))}</li>
   <li><strong>Prior records on pair:</strong> {_e(report['prior_records_on_pair'])}</li>
-  <li><strong>Discrepancies:</strong> {_e(report['discrepancies'])}</li>
+  <li><strong>Discrepancies:</strong> {_e(_format_discrepancies_summary(report['discrepancies']))}</li>
   <li><strong>Staleness:</strong> {_e(report['staleness'])}</li>
   <li><strong>Amendments:</strong> {_e(report['amendments'])}</li>
   <li><strong>Audit:</strong> {_e(report['audit'])}</li>
@@ -1229,6 +1469,7 @@ th {{ background: #f6f8fa; }}
 </table>
 <h2>Five Worst Cells</h2>
 <ul>{worst_html}</ul>
+{"".join(["<h2>Chained Lineage</h2><ul>", *[f"<li><code>{_e(h.get('base_record', 'unknown'))}</code> status={_e(h.get('status', 'unknown'))} ({_e(h.get('repo_commit_agreement', 'unknown'))}: {_e(h.get('note', ''))})</li>" for h in report.get("chained_lineage", []) if isinstance(h, Mapping)], "</ul>"]) if isinstance(report.get("chained_lineage"), list) and report.get("chained_lineage") else ""}
 </body>
 </html>
 """
@@ -1350,7 +1591,7 @@ def validate_report_structure(report: Mapping[str, Any]) -> list[ValidationIssue
         issues.append(ValidationIssue("report.parity_store", "REPORT_STORE", "parity_store must have non-empty path and layer"))
     pmeta = report.get("parity_metadata")
     if isinstance(pmeta, Mapping):
-        for bool_k in ("weights_attested_only", "has_dirty_evidence_run"):
+        for bool_k in ("weights_attested_only", "has_dirty_evidence_run", "in_house_only"):
             if bool_k in pmeta and pmeta[bool_k] is not None and not isinstance(pmeta[bool_k], bool):
                 issues.append(
                     ValidationIssue(f"report.parity_metadata.{bool_k}", "REPORT_TYPE", f"{bool_k} must be boolean")

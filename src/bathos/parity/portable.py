@@ -29,7 +29,8 @@ from pathlib import Path
 from typing import Any
 
 from bathos.config import default_catalog_dir
-from bathos.parity.declare import load_parsed_declaration
+from bathos.parity.declare import _load_declaration_blob_by_prefix, load_parsed_declaration
+from bathos.parity.discrepancy import collect_discrepancy_run_ids, parse_discrepancies_toml
 from bathos.parity.evidence import load_cell_evidence_for_record
 from bathos.parity.grader import (
     PortableReplayContext,
@@ -53,7 +54,7 @@ from bathos.parity.report import (
     _discover_companion_result_path,
     verify_parity_report,
 )
-from bathos.parity.schema import canonical_json, is_sha256_hex
+from bathos.parity.schema import canonical_json, is_sha256_hex, parse_base_record_ref
 from bathos.parity.store import (
     ParityStore,
     atomic_write_bytes,
@@ -430,23 +431,84 @@ def export_portable_record(
                         cas_shas.add(s)
                         _collect_sealed_dump_case_blobs(store, s, cas_shas)
 
-    # Chained record base results
+    # Chained record base results & declarations (transitive BFS with cycle guard)
     extra_store_files: dict[str, tuple[bytes, str]] = {}
-    for ref in declaration.get("reference", ()) or ():
-        if isinstance(ref, Mapping) and ref.get("kind") == "chained_record":
-            ident = ref.get("identity")
-            if isinstance(ident, Mapping):
-                b_res_sha = ident.get("base_result_sha256")
-                if isinstance(b_res_sha, str) and is_sha256_hex(b_res_sha.strip().lower()):
-                    s = b_res_sha.strip().lower()
-                    if s not in withheld_cas_shas and store.has(s):
-                        cas_shas.add(s)
-                    elif not store.has(s) and isinstance(ident.get("base_record"), str):
-                        base_id = str(ident["base_record"]).split("@", 1)[0]
-                        cand = store.root / "results" / f"{base_id}.json"
-                        if cand.is_file():
-                            rel = _validate_store_rel_path(f"results/{base_id}.json")
-                            extra_store_files[rel] = (cand.read_bytes(), "chained_base_result")
+    chained_queue: list[Mapping[str, Any]] = [
+        ref
+        for ref in (declaration.get("reference", ()) or ())
+        if isinstance(ref, Mapping) and ref.get("kind") == "chained_record"
+    ]
+    seen_chained: set[tuple[str, str]] = set()
+    while chained_queue:
+        ref = chained_queue.pop(0)
+        ident = ref.get("identity")
+        if not isinstance(ident, Mapping):
+            continue
+        b_res_sha_raw = ident.get("base_result_sha256")
+        b_res_sha = (
+            b_res_sha_raw.strip().lower()
+            if isinstance(b_res_sha_raw, str) and is_sha256_hex(b_res_sha_raw.strip().lower())
+            else ""
+        )
+        base_rec_raw = ident.get("base_record")
+        base_id = ""
+        base_sha12 = ""
+        if isinstance(base_rec_raw, str) and base_rec_raw.strip():
+            try:
+                base_id, base_sha12 = parse_base_record_ref(base_rec_raw)
+            except ValueError:
+                base_id = base_rec_raw.split("@", 1)[0]
+                base_sha12 = ""
+        visit_k = (base_id, b_res_sha or base_sha12)
+        if visit_k in seen_chained:
+            continue
+        seen_chained.add(visit_k)
+        if b_res_sha:
+            if b_res_sha not in withheld_cas_shas and store.has(b_res_sha):
+                cas_shas.add(b_res_sha)
+            elif base_id and not store.has(b_res_sha):
+                cand = store.root / "results" / f"{base_id}.json"
+                if cand.is_file():
+                    rel = _validate_store_rel_path(f"results/{base_id}.json")
+                    extra_store_files[rel] = (cand.read_bytes(), "chained_base_result")
+        elif base_id:
+            cand = store.root / "results" / f"{base_id}.json"
+            if cand.is_file():
+                rel = _validate_store_rel_path(f"results/{base_id}.json")
+                extra_store_files[rel] = (cand.read_bytes(), "chained_base_result")
+        if base_id:
+            try:
+                safe_bid = validate_safe_store_segment(base_id, "chained_base_id")
+            except Exception:
+                safe_bid = ""
+            if safe_bid:
+                b_decl_dir = store.root / "declarations" / safe_bid
+                if b_decl_dir.is_dir():
+                    for meta_file in sorted(b_decl_dir.glob("*.json")):
+                        rel = _validate_store_rel_path(meta_file.relative_to(store.root).as_posix())
+                        extra_store_files[rel] = (meta_file.read_bytes(), "chained_base_declaration_meta")
+                        if meta_file.name != "first.json" and is_sha256_hex(meta_file.stem.lower()):
+                            d_sha = meta_file.stem.lower()
+                            if d_sha not in withheld_cas_shas and store.has(d_sha):
+                                cas_shas.add(d_sha)
+            if base_sha12:
+                base_decl = _load_declaration_blob_by_prefix(store, base_id, base_sha12)
+                if isinstance(base_decl, Mapping):
+                    for next_ref in base_decl.get("reference", ()) or ():
+                        if isinstance(next_ref, Mapping) and next_ref.get("kind") == "chained_record":
+                            chained_queue.append(next_ref)
+
+    # Discrepancies register CAS blob (WP44)
+    disc_doc_for_runs: Mapping[str, Any] | None = None
+    disc_sha_raw = (result_obj.get("grade_inputs") or {}).get("discrepancies_sha256")
+    if isinstance(disc_sha_raw, str) and is_sha256_hex(disc_sha_raw.strip().lower()):
+        disc_sha = disc_sha_raw.strip().lower()
+        if disc_sha not in withheld_cas_shas and store.has(disc_sha):
+            cas_shas.add(disc_sha)
+            try:
+                disc_doc_for_runs = parse_discrepancies_toml(store.get_bytes(disc_sha))
+            except Exception:
+                disc_doc_for_runs = None
 
     # Evidence manifests + blobs for this record
     manifests = load_cell_evidence_for_record(store, record_id)
@@ -489,6 +551,15 @@ def export_portable_record(
             all_run_ids.add(str(rid))
     for rid in result_obj.get("superseded_run_ids", ()) or ():
         all_run_ids.add(str(rid))
+    for rid in collect_discrepancy_run_ids(disc_doc_for_runs):
+        all_run_ids.add(str(rid))
+    for ref in declaration.get("reference", ()) or ():
+        if isinstance(ref, Mapping) and ref.get("kind") == "published_values":
+            ident = ref.get("identity")
+            if isinstance(ident, Mapping) and isinstance(ident.get("transcription_run_id"), str):
+                trid = ident["transcription_run_id"].strip()
+                if trid:
+                    all_run_ids.add(trid)
 
     supersession_edges = _load_run_supersession_edges(cat_dir)
     relevant_edges = sorted(

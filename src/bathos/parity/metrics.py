@@ -154,11 +154,20 @@ def compare_bitwise_strings(ours: StringArray, ref: StringArray) -> BitwiseCompa
     )
 
 
-def compare_bitwise(ours: Any, ref: Any) -> BitwiseComparisonResult:
+def compare_bitwise(
+    ours: Any,
+    ref: Any,
+    *,
+    allow_all_nonfinite_matching_masks: bool = False,
+) -> BitwiseComparisonResult:
     """Compare raw little-endian C-order bytes of ``ours`` and ``ref``.
 
     Requires identical dtype and shape; ``+0.0`` and ``-0.0`` are unequal,
     and differing NaN bit payloads are unequal (§3.4).
+
+    When ``allow_all_nonfinite_matching_masks=True`` (used for ``bug_compatible``
+    reference defects, §3.14.3), all-nonfinite arrays do not short-circuit to
+    ``degenerate=True`` and are compared byte-for-byte normally.
     """
     if isinstance(ours, StringArray) and isinstance(ref, StringArray):
         return compare_bitwise_strings(ours, ref)
@@ -222,8 +231,10 @@ def compare_bitwise(ours: Any, ref: Any) -> BitwiseComparisonResult:
             reason="degenerate empty array (0 elements)",
         )
     if (
-        np.issubdtype(b.dtype, np.floating) or np.issubdtype(b.dtype, np.complexfloating)
-    ) and not np.any(np.isfinite(b)):
+        not allow_all_nonfinite_matching_masks
+        and (np.issubdtype(b.dtype, np.floating) or np.issubdtype(b.dtype, np.complexfloating))
+        and not np.any(np.isfinite(b))
+    ):
         return BitwiseComparisonResult(
             equal=False,
             dtype_ours=a.dtype.str,
@@ -325,8 +336,14 @@ def compare_within_tolerance(
     *,
     atol: float,
     rtol: float,
+    allow_all_nonfinite_matching_masks: bool = False,
 ) -> ElementwiseComparisonResult:
-    """Compare ``abs(a - b) <= atol + rtol * abs(b)`` with ``b`` the reference side (§3.4)."""
+    """Compare ``abs(a - b) <= atol + rtol * abs(b)`` with ``b`` the reference side (§3.4).
+
+    When ``allow_all_nonfinite_matching_masks=True`` (used for ``bug_compatible``
+    reference defects, §3.14.3), matching non-finite masks (including all-NaN) pass
+    without short-circuiting to ``degenerate=True``, while mismatched masks still fail.
+    """
     if isinstance(atol, bool) or isinstance(rtol, bool):
         raise ValueError(f"atol and rtol must be finite non-negative floats (got atol={atol}, rtol={rtol})")
     atol_f = float(atol)
@@ -501,6 +518,24 @@ def compare_within_tolerance(
         )
 
     if not np.any(fin_b):
+        if allow_all_nonfinite_matching_masks:
+            return ElementwiseComparisonResult(
+                within_tolerance=True,
+                max_abs_diff=None,
+                max_rel_diff=None,
+                mean_abs_diff=None,
+                n_exceeding=0,
+                n_elements=int(b_cmp.size),
+                atol=atol_f,
+                rtol=rtol_f,
+                dtype_ours=a.dtype.str,
+                dtype_ref=b.dtype.str,
+                shape_ours=a.shape,
+                shape_ref=b.shape,
+                nonfinite_mismatch=False,
+                degenerate=False,
+                reason="",
+            )
         return ElementwiseComparisonResult(
             within_tolerance=False,
             max_abs_diff=None,
