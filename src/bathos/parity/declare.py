@@ -22,17 +22,21 @@ from typing import Any
 
 from bathos.parity.corpus import CorpusError, check_corpus_disjointness, load_corpus_list
 from bathos.parity.ledger import (
+    KIND_DECLARATION,
     append_declaration_once,
     pair_identity_key,
     pair_key_string,
+    read_entries,
     refresh_index,
 )
+from bathos.parity.provenance import check_spec_sha256_append_only, extract_spec_sha256_chain
 from bathos.parity.schema import (
     ParityValidationError,
     SchemaVersionError,
     ValidationIssue,
     check_schema_version,
     compute_cell_id,
+    load_verifier_only_toml,
     parse_base_record_ref,
     validate_declaration,
 )
@@ -59,6 +63,7 @@ class DeclareResult:
     blob_path: Path
     is_first_declaration: bool
     first_declaration_sha256: str
+    verifier_toml_verified: bool = False
 
 
 def _capture_git_head(repo_dir: Path) -> str:
@@ -249,11 +254,136 @@ def _check_corpus_lists(data: dict[str, Any], store: ParityStore) -> None:
         )
 
 
+def _check_cleanroom_verifier_toml(
+    data: Mapping[str, Any],
+    decl_path: Path,
+    *,
+    verifier_toml: Path | str | None = None,
+    require_verifier_toml: bool = False,
+) -> bool:
+    """Verify D3 verifier-only TOML SHA-256 and actor disjointness when present or required."""
+    prov = data.get("provenance")
+    if not isinstance(prov, Mapping) or "verifier_only_toml_sha256" not in prov:
+        if verifier_toml is not None:
+            raise ParityValidationError(
+                [
+                    ValidationIssue(
+                        "provenance",
+                        "G01_MISSING_FIELD",
+                        "verifier_toml provided for a declaration without clean-room [provenance].verifier_only_toml_sha256",
+                    )
+                ]
+            )
+        return False
+
+    target_vpath: Path | None = None
+    if verifier_toml is not None:
+        target_vpath = Path(verifier_toml)
+    else:
+        raw_vp = prov.get("verifier_only_toml_path")
+        if isinstance(raw_vp, str) and raw_vp.strip():
+            vp = Path(raw_vp.strip())
+            target_vpath = vp if vp.is_absolute() else (decl_path.parent / vp).resolve()
+
+    if target_vpath is None:
+        if require_verifier_toml:
+            raise ParityValidationError(
+                [
+                    ValidationIssue(
+                        "provenance.verifier_only_toml_path",
+                        "G01_MISSING_FILE",
+                        "verifier-only TOML required but neither verifier_toml nor provenance.verifier_only_toml_path is set",
+                    )
+                ]
+            )
+        return False
+
+    if not target_vpath.is_file():
+        if verifier_toml is not None or require_verifier_toml:
+            raise ParityValidationError(
+                [
+                    ValidationIssue(
+                        "provenance.verifier_only_toml_path",
+                        "G01_MISSING_FILE",
+                        f"verifier-only TOML not found: {target_vpath}",
+                    )
+                ]
+            )
+        return False
+
+    comp_ids = {
+        str(c["id"])
+        for c in (data.get("component") or [])
+        if isinstance(c, Mapping) and isinstance(c.get("id"), str) and c["id"].strip()
+    }
+    impl_sessions = [
+        str(s) for s in (prov.get("implementer_sessions") or ()) if isinstance(s, str)
+    ]
+    spec_author = prov.get("spec_author")
+    load_verifier_only_toml(
+        target_vpath,
+        expected_sha256=str(prov.get("verifier_only_toml_sha256") or ""),
+        implementer_sessions=impl_sessions,
+        spec_author=str(spec_author) if isinstance(spec_author, str) else None,
+        component_ids=comp_ids or None,
+    )
+    return True
+
+
+def _check_spec_sha256_chain(
+    record_id: str,
+    data: Mapping[str, Any],
+    store: ParityStore,
+) -> None:
+    """Enforce append-only ``provenance.spec_sha256`` across superseded ledger versions (§5.1)."""
+    priors: list[tuple[str, dict[str, Any]]] = []
+    seen_shas: set[str] = set()
+
+    for entry in read_entries(store.root):
+        if entry.kind != KIND_DECLARATION or entry.record_id != record_id:
+            continue
+        if entry.declaration_sha256 in seen_shas:
+            continue
+        seen_shas.add(entry.declaration_sha256)
+        try:
+            raw = store.get_bytes(entry.declaration_sha256)
+            prior_data = tomllib.loads(raw.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
+            continue
+        priors.append((f"ledger entry {entry.entry_id}", prior_data))
+
+    sup = data.get("parity", {}).get("supersedes") if isinstance(data.get("parity"), Mapping) else None
+    if isinstance(sup, str) and "@" in sup:
+        prev_rid, prev_sha12 = sup.split("@", 1)
+        prev_data = _load_declaration_blob_by_prefix(store, prev_rid, prev_sha12)
+        if prev_data is not None:
+            priors.append((f"superseded declaration {sup}", prev_data))
+
+    if not priors:
+        try:
+            _first_meta, first_data = load_declaration_baseline(store, record_id)
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
+            first_data = None
+        if first_data is not None:
+            priors.append(("first declaration", first_data))
+
+    curr_chain = extract_spec_sha256_chain(data)
+    for label, prior_data in priors:
+        prior_chain = extract_spec_sha256_chain(prior_data)
+        if not prior_chain:
+            continue
+        issues = check_spec_sha256_append_only(prior_chain, curr_chain, prior_label=label)
+        if issues:
+            raise ParityValidationError(issues)
+
+
 def declare_parity_record(
     decl_path: Path | str,
     *,
     parity_store: Path | str | None = None,
     repo_root: Path | None = None,
+    verifier_toml: Path | str | None = None,
+    require_verifier_toml: bool = False,
 ) -> DeclareResult:
     """Validate and write a declaration blob + HEAD metadata to the parity store."""
     path = Path(decl_path).resolve()
@@ -262,11 +392,19 @@ def declare_parity_record(
     if issues:
         raise ParityValidationError(issues)
 
+    verifier_verified = _check_cleanroom_verifier_toml(
+        data,
+        path,
+        verifier_toml=verifier_toml,
+        require_verifier_toml=require_verifier_toml,
+    )
+
     record_id = validate_safe_store_segment(str(data["parity"]["record_id"]), "record_id")
     head_dir = Path(repo_root).resolve() if repo_root is not None else path.parent
     head_commit = _capture_git_head(head_dir)
 
     store, _res = require_parity_store(explicit=parity_store, start_dir=resolve_start_dir(path))
+    _check_spec_sha256_chain(record_id, data, store)
     _check_chained_record_cycles(record_id, data, store)
     _check_corpus_lists(data, store)
     decl_sha = store.put_bytes(raw_bytes)
@@ -310,6 +448,7 @@ def declare_parity_record(
         blob_path=blob_path,
         is_first_declaration=is_first,
         first_declaration_sha256=first_sha,
+        verifier_toml_verified=verifier_verified,
     )
 
 

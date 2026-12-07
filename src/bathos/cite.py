@@ -133,6 +133,21 @@ class _LoadedSource:
     manifest_two_column: bool = False
 
 
+def _extract_port_provenance(run: Run) -> dict[str, Any] | None:
+    """Return `[port_provenance]` recorded in ``run.metadata``, if present (#2314)."""
+    raw = getattr(run, "metadata", None)
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    pp = parsed.get("port_provenance")
+    return pp if isinstance(pp, dict) and pp else None
+
+
 def format_citation(
     run: Run,
     fmt: str = "markdown",
@@ -166,6 +181,8 @@ def format_citation(
             if claim not in superseded_claims:
                 superseded_claims.append(claim)
 
+    port_prov = _extract_port_provenance(run)
+
     if fmt == "json":
         payload: dict[str, Any] = {
             "run_id": run.id,
@@ -183,6 +200,9 @@ def format_citation(
             payload["import_method"] = imp_method
             payload["imported_at"] = getattr(run, "imported_at", None)
             payload["bundle_sha256"] = bundle_sha or None
+        if port_prov is not None:
+            payload["port_provenance"] = port_prov
+            payload["port_provenance_note"] = "parity proves behaviour, never independence"
         if banners:
             payload["supersession_banners"] = banners
             payload["superseded_claims"] = superseded_claims
@@ -215,6 +235,24 @@ def format_citation(
     )
     if imported_host:
         lines.append(f"  Imported from:    {imported_host} ({imp_method}, bundle {sha_disp})")
+    if port_prov is not None:
+        parts = []
+        if rel := port_prov.get("relationship"):
+            parts.append(f"relationship={rel}")
+        if up := port_prov.get("upstream"):
+            parts.append(f"upstream={up}")
+        if rev := port_prov.get("revision"):
+            parts.append(f"revision={rev}")
+        if lic := port_prov.get("licence"):
+            parts.append(f"licence={lic}")
+        if "read_upstream_source" in port_prov:
+            parts.append(f"read_upstream_source={port_prov['read_upstream_source']}")
+        if wr := port_prov.get("waiver_reason"):
+            parts.append(f"waiver={wr}")
+        if mods := port_prov.get("modules"):
+            parts.append(f"modules={len(mods)}")
+        lines.append(f"  Port provenance:  {', '.join(parts) or 'declared'}")
+        lines.append("  Provenance note:  parity proves behaviour, never independence")
     return "\n".join(lines)
 
 
