@@ -11599,6 +11599,72 @@ async def mcp_registry_drift_tool(
     )
 
 
+@cisternal.tool(registry="bathos", name="registry_lint")
+@traced_tool
+async def mcp_registry_lint_tool(
+    alias_map_path: str = "",
+    registry_id: str = "",
+    surface_path: str = "",
+    not_plumbed_path: str = "",
+    deferred_ids_path: str = "",
+    proving_outcomes_path: str = "",
+    family: str = "",
+    extension_prefix: str = "",
+    allow_empty_notes: bool = False,
+    allow_missing_tests: bool = False,
+    parity_store: str = "",
+) -> dict:
+    """Lint an alias map for bijection, evidence notes, inert safeguard, and refusal waivers (spec §4.3)."""
+    from bathos.registry.mcp import registry_lint_envelope
+
+    return registry_lint_envelope(
+        alias_map_path,
+        registry_id=registry_id,
+        surface_path=surface_path,
+        not_plumbed_path=not_plumbed_path,
+        deferred_ids_path=deferred_ids_path,
+        proving_outcomes_path=proving_outcomes_path,
+        family=family,
+        extension_prefix=extension_prefix,
+        allow_empty_notes=allow_empty_notes,
+        allow_missing_tests=allow_missing_tests,
+        parity_store=parity_store,
+    )
+
+
+@cisternal.tool(registry="bathos", name="registry_prove")
+@traced_tool
+@require_write_token
+async def mcp_registry_prove_tool(
+    alias_map_path: str = "",
+    registry_id: str = "",
+    repo_root: str = "",
+    outcomes_path: str = "",
+    not_plumbed_path: str = "",
+    family: str = "",
+    fail_on_not_covered: bool = False,
+    parity_store: str = "",
+    catalog_dir: str = "",
+    project_slug: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Execute proving tests for inert/refused knobs and record a tracked proving run (spec §4.3, WP10b)."""
+    from bathos.registry.mcp import registry_prove_envelope
+
+    return registry_prove_envelope(
+        alias_map_path,
+        registry_id=registry_id,
+        repo_root=repo_root,
+        outcomes_path=outcomes_path,
+        not_plumbed_path=not_plumbed_path,
+        family=family,
+        fail_on_not_covered=fail_on_not_covered,
+        parity_store=parity_store,
+        catalog_dir=catalog_dir,
+        project_slug=project_slug,
+    )
+
+
 # ── Structured Verdicts, Addenda & Doc Inspection (#3352, #3354) ──────────────
 
 
@@ -12302,6 +12368,8 @@ _WIRED = wire(
         "judgement_record",
         "registry_show",
         "registry_drift",
+        "registry_lint",
+        "registry_prove",
         "find_runs",
         "get_run",
         "run_premises",

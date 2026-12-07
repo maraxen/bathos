@@ -1,7 +1,23 @@
-"""Knob and axis registry package (spec 261123 §4, WP10a)."""
+"""Knob and axis registry package (spec 261123 §4, WP10a + WP10b)."""
 
 from __future__ import annotations
 
+from bathos.registry.alias_map import (
+    EXCLUSION_REASONS,
+    INERT_TEST_PREFIX,
+    SEMANTICS_TEST_PREFIX,
+    AliasLintIssue,
+    AliasLintResult,
+    AliasMapLintError,
+    RefusalWaiver,
+    alias_map_sha256,
+    is_valid_exclusion_reason,
+    lint_alias_map,
+    load_alias_map,
+    load_deferred_ids,
+    load_not_plumbed_allowlist,
+    parse_alias_map_toml,
+)
 from bathos.registry.aminx_adapter import (
     AminxFamilySpec,
     AminxSlice,
@@ -9,6 +25,7 @@ from bathos.registry.aminx_adapter import (
 )
 from bathos.registry.drift import DriftResult, run_registry_drift
 from bathos.registry.extractors import KnobExtractor, list_extractors, load_extractor
+from bathos.registry.extractors.manual import ManualExtractor, ManualSpecConfig
 from bathos.registry.extractors.python_ast import (
     CheckoutError,
     DirtyCheckoutError,
@@ -19,6 +36,7 @@ from bathos.registry.extractors.python_ast import (
     verify_checkout,
 )
 from bathos.registry.models import (
+    ALIAS_KINDS,
     EQUIVALENCES,
     VALID_DRIFT_STATUSES,
     AliasEntry,
@@ -30,20 +48,37 @@ from bathos.registry.models import (
     RegistrySnapshot,
     compute_registry_id,
 )
+from bathos.registry.proving import (
+    ProvingEntryResult,
+    ProvingRecord,
+    ProvingResult,
+    load_outcomes_jsonl,
+    run_proving_tests,
+)
 from bathos.registry.store import (
     RegistryIntegrityError,
     list_drift_records,
+    list_proving_records,
     list_registries,
     load_drift_record,
+    load_proving_record,
     load_registry,
     save_drift_record,
+    save_proving_record,
     save_registry,
 )
 
 __all__ = [
+    "ALIAS_KINDS",
     "EQUIVALENCES",
+    "EXCLUSION_REASONS",
+    "INERT_TEST_PREFIX",
+    "SEMANTICS_TEST_PREFIX",
     "VALID_DRIFT_STATUSES",
     "AliasEntry",
+    "AliasLintIssue",
+    "AliasLintResult",
+    "AliasMapLintError",
     "AminxFamilySpec",
     "AminxSlice",
     "AxisBounds",
@@ -54,23 +89,41 @@ __all__ = [
     "DriftResult",
     "KnobEntry",
     "KnobExtractor",
+    "ManualExtractor",
+    "ManualSpecConfig",
     "PinnedCommitMismatchError",
+    "ProvingEntryResult",
+    "ProvingRecord",
+    "ProvingResult",
     "PythonAstConfig",
     "PythonAstExtractor",
     "ReferenceSurface",
+    "RefusalWaiver",
     "RegistryIntegrityError",
     "RegistrySnapshot",
+    "alias_map_sha256",
     "compute_registry_id",
     "extract_knobs_run",
+    "is_valid_exclusion_reason",
+    "lint_alias_map",
     "list_drift_records",
     "list_extractors",
+    "list_proving_records",
     "list_registries",
+    "load_alias_map",
     "load_aminx_fixtures",
+    "load_deferred_ids",
     "load_drift_record",
     "load_extractor",
+    "load_not_plumbed_allowlist",
+    "load_outcomes_jsonl",
+    "load_proving_record",
     "load_registry",
+    "parse_alias_map_toml",
+    "run_proving_tests",
     "run_registry_drift",
     "save_drift_record",
+    "save_proving_record",
     "save_registry",
     "verify_checkout",
 ]

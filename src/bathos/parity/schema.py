@@ -125,6 +125,9 @@ WAIVER_REASON_CODES = frozenset(
         "checkpoint_derived",
         "visualization",
         "training_only",
+        "internal",
+        "no_op",
+        "duplicate",
         # §3.10 additional reason codes
         "out_of_scope",
         "reference_unavailable",

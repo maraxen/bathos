@@ -261,3 +261,52 @@ def list_drift_records(
         records.append(rec)
     records.sort(key=lambda r: (r.timestamp, r.drift_run_id))
     return records
+
+
+def save_proving_record(store: ParityStore, record: Any) -> Path:
+    """Persist an immutable proving-test record at ``<store>/proving/<proving_run_id>.json``."""
+    payload = record.to_dict() if hasattr(record, "to_dict") else dict(record)
+    proving_run_id = str(payload.get("proving_run_id", ""))
+    seg = validate_safe_store_segment(proving_run_id, "proving_run_id")
+    proving_dir = store.root / "proving"
+    target = proving_dir / f"{seg}.json"
+    if target.exists():
+        raise FileExistsError(f"Immutable proving record already exists: {target}")
+    atomic_write_json(target, payload)
+    return target
+
+
+def load_proving_record(store: ParityStore, proving_run_id: str) -> dict[str, Any]:
+    """Load one proving-test record dict from ``<store>/proving/<proving_run_id>.json``."""
+    seg = validate_safe_store_segment(proving_run_id, "proving_run_id")
+    target = store.root / "proving" / f"{seg}.json"
+    if not target.is_file():
+        raise FileNotFoundError(f"Proving record not found: {target}")
+    payload = json.loads(target.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise RegistryIntegrityError(f"Proving record {target} must be a JSON object")
+    return payload
+
+
+def list_proving_records(
+    store: ParityStore,
+    *,
+    registry_id: str | None = None,
+    alias_map_sha256: str | None = None,
+) -> list[dict[str, Any]]:
+    """List stored proving-test record dicts, optionally filtered by *registry_id* or *alias_map_sha256*."""
+    proving_dir = store.root / "proving"
+    if not proving_dir.is_dir():
+        return []
+    records: list[dict[str, Any]] = []
+    for path in sorted(proving_dir.glob("*.json")):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            continue
+        if registry_id is not None and payload.get("registry_id") != registry_id:
+            continue
+        if alias_map_sha256 is not None and payload.get("alias_map_sha256") != alias_map_sha256:
+            continue
+        records.append(payload)
+    records.sort(key=lambda r: (str(r.get("timestamp", "")), str(r.get("proving_run_id", ""))))
+    return records

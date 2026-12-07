@@ -108,6 +108,7 @@ bth-preflight-hook = "bathos.hooks.preflight_hook:main"
 bth-session-start-hook = "bathos.hooks.session_start_hook:main"
 
 [project.entry-points."bathos.knob_extractors"]
+manual = "bathos.registry.extractors.manual:ManualExtractor"
 python_ast = "bathos.registry.extractors.python_ast:PythonAstExtractor"
 
 [tool.uv]

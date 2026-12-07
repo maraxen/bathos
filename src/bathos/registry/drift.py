@@ -241,15 +241,24 @@ def run_registry_drift(
         effective_cfg = stored_cfg
 
     repo, pinned_commit = _infer_repo_and_pin(committed_surface, effective_cfg, snapshot.family)
-    if effective_cfg is None:
-        raise ValueError(
-            "run_registry_drift requires extractor_config (either passed explicitly or saved in the registry manifest)"
+    ast_cfg: PythonAstConfig | None = None
+    cfg_payload: dict[str, Any] | None
+    if extractor_name == "python_ast":
+        if effective_cfg is None:
+            raise ValueError(
+                "run_registry_drift requires extractor_config (either passed explicitly or saved in the registry manifest)"
+            )
+        ast_cfg = (
+            extractor_config
+            if isinstance(extractor_config, PythonAstConfig)
+            else PythonAstConfig.from_dict(effective_cfg)
         )
-    ast_cfg = (
-        extractor_config
-        if isinstance(extractor_config, PythonAstConfig)
-        else PythonAstConfig.from_dict(effective_cfg)
-    )
+        cfg_payload = ast_cfg.to_dict()
+    else:
+        cfg_payload = dict(effective_cfg) if effective_cfg is not None else None
+
+    ignore_manual_flag = extractor_name != "manual"
+    verify_git_flag = True if cfg_payload is None else bool(cfg_payload.get("verify_git", True))
 
     cat_dir = (
         Path(catalog_dir).resolve()
@@ -285,25 +294,28 @@ def run_registry_drift(
             env_var=checkout_env_var,
             environ=environ,
         )
-        head_commit = verify_checkout(
-            resolved_checkout,
-            pinned_commit,
-            require_clean=True,
-            allow_head_mismatch=check_upstream_head and upstream_checkout is None,
-        )
+        if verify_git_flag:
+            head_commit = verify_checkout(
+                resolved_checkout,
+                pinned_commit,
+                require_clean=True,
+                allow_head_mismatch=check_upstream_head and upstream_checkout is None,
+            )
+        else:
+            head_commit = pinned_commit.strip().lower()
         checked_commits[repo] = head_commit
 
         if head_commit == pinned_commit.strip().lower():
             fresh_pinned = extractor.extract(
                 resolved_checkout,
                 pinned_commit,
-                config=ast_cfg.to_dict(),
+                config=cfg_payload,
             )
             added_refs, removed_refs, changed_refs = diff_surfaces(
                 committed_surface,
                 fresh_pinned,
                 repo=repo,
-                ignore_manual=True,
+                ignore_manual=ignore_manual_flag,
             )
             if added_refs or removed_refs or changed_refs:
                 status = "drift(pinned)"
@@ -312,26 +324,37 @@ def run_registry_drift(
                 exit_code = 1
             elif upstream_checkout is not None:
                 up_path = resolve_explicit_checkout(upstream_checkout, environ=environ)
-                up_head = verify_checkout(
-                    up_path,
-                    None,
-                    require_clean=True,
-                    allow_head_mismatch=True,
+                up_head = (
+                    verify_checkout(
+                        up_path,
+                        None,
+                        require_clean=True,
+                        allow_head_mismatch=True,
+                    )
+                    if verify_git_flag
+                    else pinned_commit.strip().lower()
                 )
                 checked_commits[f"{repo}_upstream_head"] = up_head
                 if up_head != pinned_commit.strip().lower():
-                    fresh_head = extract_surface_from_config(
-                        up_path,
-                        up_head,
-                        ast_cfg,
-                        extractor_sha256=extractor_sha,
-                        verify_git=False,
-                    )
+                    if ast_cfg is not None:
+                        fresh_head = extract_surface_from_config(
+                            up_path,
+                            up_head,
+                            ast_cfg,
+                            extractor_sha256=extractor_sha,
+                            verify_git=False,
+                        )
+                    else:
+                        fresh_head = extractor.extract(
+                            up_path,
+                            up_head,
+                            config=cfg_payload,
+                        )
                     added_refs, removed_refs, changed_refs = diff_surfaces(
                         committed_surface,
                         fresh_head,
                         repo=repo,
-                        ignore_manual=True,
+                        ignore_manual=ignore_manual_flag,
                     )
                     if added_refs or removed_refs or changed_refs:
                         status = "upstream_moved"
@@ -356,18 +379,25 @@ def run_registry_drift(
                 exit_code = 0
         else:
             # check_upstream_head=True on a clean checkout pointing at newer upstream HEAD.
-            fresh_head = extract_surface_from_config(
-                resolved_checkout,
-                head_commit,
-                ast_cfg,
-                extractor_sha256=extractor_sha,
-                verify_git=False,
-            )
+            if ast_cfg is not None:
+                fresh_head = extract_surface_from_config(
+                    resolved_checkout,
+                    head_commit,
+                    ast_cfg,
+                    extractor_sha256=extractor_sha,
+                    verify_git=False,
+                )
+            else:
+                fresh_head = extractor.extract(
+                    resolved_checkout,
+                    head_commit,
+                    config=cfg_payload,
+                )
             added_refs, removed_refs, changed_refs = diff_surfaces(
                 committed_surface,
                 fresh_head,
                 repo=repo,
-                ignore_manual=True,
+                ignore_manual=ignore_manual_flag,
             )
             if added_refs or removed_refs or changed_refs:
                 status = "upstream_moved"

@@ -48,7 +48,8 @@ def list_extractors() -> dict[str, str]:
     eps = importlib.metadata.entry_points(group=ENTRY_POINT_GROUP)
     for ep in sorted(eps, key=lambda item: item.name):
         discovered[ep.name] = ep.value
-    # Guarantee built-in python_ast is discoverable even under raw PYTHONPATH without .dist-info.
+    # Guarantee built-in extractors are discoverable even under raw PYTHONPATH without .dist-info.
+    discovered.setdefault("manual", "bathos.registry.extractors.manual:ManualExtractor")
     discovered.setdefault("python_ast", "bathos.registry.extractors.python_ast:PythonAstExtractor")
     return discovered
 
@@ -64,6 +65,10 @@ def load_extractor(name: str = "python_ast") -> KnobExtractor:
         from bathos.registry.extractors.python_ast import PythonAstExtractor
 
         return PythonAstExtractor()
+    if name == "manual":
+        from bathos.registry.extractors.manual import ManualExtractor
+
+        return ManualExtractor()
 
     available = ", ".join(sorted(list_extractors())) or "<none>"
     raise LookupError(
