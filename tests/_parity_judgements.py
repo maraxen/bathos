@@ -9,6 +9,7 @@ A test that must show a *missing* judgement calls the real declare from ``bathos
 
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -18,12 +19,13 @@ import pytest
 from bathos.parity.judgement import append_judgement, judgement_root
 from bathos.parity.ledger import read_entries
 from bathos.parity.schema import render_declaration_scaffold
+from tests._parity_registry_seed import DEFAULT_TEST_REGISTRY_ID, seed_default_test_registry
 
 SCAFFOLD_USE_JUDGEMENT = "jdg_a1b2c3d4e5f60001"
 SCAFFOLD_TOLERANCE_JUDGEMENT = "jdg_a1b2c3d4e5f60002"
 
 TEST_DUMP_SHA256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180"
-TEST_REGISTRY_ID = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b"
+TEST_REGISTRY_ID = DEFAULT_TEST_REGISTRY_ID
 TEST_UPSTREAM_COMMIT = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f"
 TEST_PRODUCER_RUN_ID = "run_prod_71c2"
 TEST_REPO_URL = "https://github.com/bathos-tests/my-tool"
@@ -120,6 +122,13 @@ def install_declare_seed(monkeypatch: pytest.MonkeyPatch, module: ModuleType) ->
         result = real(decl_path, parity_store=parity_store, **kwargs)
         if parity_store is not None:
             seed_scaffold_judgements(parity_store)
+            try:
+                parsed = tomllib.loads(Path(decl_path).read_text(encoding="utf-8"))
+                decl_reg_id = str((parsed.get("registry") or {}).get("registry_id", "")).strip().lower()
+            except Exception:
+                decl_reg_id = ""
+            if decl_reg_id == TEST_REGISTRY_ID:
+                seed_default_test_registry(parity_store)
         return result
 
     monkeypatch.setattr(module, "declare_parity_record", declare_and_seed)

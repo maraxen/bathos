@@ -90,10 +90,12 @@
         "required": ["ours"],
         "properties": {
           "ours": { "$ref": "#/$defs/per_input_side" },
-          "reference": { "$ref": "#/$defs/per_input_side" }
+          "reference": { "$ref": "#/$defs/per_input_side" },
+          "input_shapes": { "$ref": "#/$defs/input_shapes_map" }
         }
       }
     },
+    "input_shapes": { "$ref": "#/$defs/input_shapes_map" },
     "reference_dump_sha256": {
       "oneOf": [
         { "type": "string", "pattern": "^[0-9a-f]{64}$" },
@@ -163,6 +165,12 @@
     "created_at": { "type": "string" }
   },
   "$defs": {
+    "input_shapes_map": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "type": "string", "pattern": "\\S" },
+      "additionalProperties": { "type": "integer", "minimum": 0 }
+    },
     "per_input_side": {
       "type": "object",
       "required": ["status", "accepted", "crashed"],

@@ -491,6 +491,9 @@ def build_parity_report(
     else:
         evidence_level = "none"
     reference_self_reported = any(c.get("reference_source") == "evidence_bundle" for c in cells_sorted)
+    registry_unverified = any(
+        "registry_unverified" in (c.get("flags") or ()) for c in cells_sorted
+    ) or bool(result.get("grade_inputs", {}).get("registry_unverified"))
     grader_ver = result.get("grader_version")
     if not isinstance(grader_ver, str) or not grader_ver.strip():
         raise ParityReportVerifyError("Result JSON missing required grader_version")
@@ -525,6 +528,7 @@ def build_parity_report(
                 else {}
             ),
             **({"legacy": True} if is_legacy else {}),
+            **({"registry_unverified": True} if registry_unverified else {}),
         },
         **({"implementation_weights": implementation_weights} if implementation_weights is not None else {}),
         "tool": {

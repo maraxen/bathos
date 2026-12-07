@@ -45,7 +45,7 @@ from bathos.parity.sealed_dump_writer import (
 )
 from bathos.parity.store import ParityStore
 from bathos.schema import Run
-from tests._parity_judgements import SCAFFOLD_USE_JUDGEMENT, install_declare_seed
+from tests._parity_judgements import SCAFFOLD_USE_JUDGEMENT, TEST_REGISTRY_ID, install_declare_seed
 
 
 def _torch_rt(*, default_dtype: str = "torch.float64", det: bool = True) -> dict[str, Any]:
@@ -680,7 +680,7 @@ class TestFloorAndEndToEndGrader:
                 'upstream_commit = "2de7036f1a2b3c4d5e6f"\n'
                 'producer_run_id = "run-prodit-9c12"\n\n'
                 "[registry]\n"
-                'registry_id = "9f8e7d6c5b4a32109f8e7d6c5b4a32109f8e7d6c5b4a32109f8e7d6c5b4a3210"\n'
+                f'registry_id = "{TEST_REGISTRY_ID}"\n'
                 "drift_status_max_age_days = 30\n\n"
                 "[[use]]\n"
                 'id = "u1"\n'

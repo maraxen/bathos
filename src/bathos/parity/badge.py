@@ -9,7 +9,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from bathos.parity.axes import RING1_ACTIVE_G_CODES
+from bathos.parity.axes import ACTIVE_G_CODES
 from bathos.parity.schema import (
     APPLICABLE_G_CODES,
     DATA_TIERS,
@@ -331,6 +331,17 @@ def _weights_attested_only_checked(parity_meta: Mapping[str, Any]) -> bool:
     return bool(raw_wao)
 
 
+def _is_registry_unverified(report_body: Mapping[str, Any]) -> bool:
+    parity_meta = report_body.get("parity_metadata", {})
+    if bool(parity_meta.get("registry_unverified")):
+        return True
+    return any(
+        "registry_unverified" in (c.get("flags") or ())
+        for c in report_body.get("cells", [])
+        if isinstance(c, Mapping)
+    )
+
+
 def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
     quals: list[str] = []
     parity_meta = report_body.get("parity_metadata", {})
@@ -376,6 +387,8 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
 
     if parity_meta.get("has_owner_stated_tolerance"):
         quals.append("owner-stated tolerance")
+    if _is_registry_unverified(report_body):
+        quals.append("registry unverified")
     if _weights_attested_only_checked(parity_meta):
         quals.append("weights attested-only")
 
@@ -428,7 +441,7 @@ def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
 
     # With no clauses there is no computed assurance: the pending count is every applicable check the
     # grader has not activated, derived from the same constants the grader uses (not a literal).
-    no_clause_pending = len([c for c in APPLICABLE_G_CODES if c not in RING1_ACTIVE_G_CODES])
+    no_clause_pending = len([c for c in APPLICABLE_G_CODES if c not in ACTIVE_G_CODES])
     assur = (
         clauses[0]["axes"]["assurance"]
         if clauses
@@ -643,6 +656,36 @@ def validate_badge(t0: str, t1: str, report_body: Mapping[str, Any]) -> list[str
         errors.append("T0 must not contain 'weights attested-only' qualifier")
     if not is_attested_only and "weights attested-only" in t1_segs:
         errors.append("T1 must not contain 'weights attested-only' when weights are not attested-only")
+
+    reg_unverified = _is_registry_unverified(report_body)
+    if reg_unverified and "registry unverified" not in t1_segs:
+        errors.append("T1 missing 'registry unverified' qualifier")
+    if not reg_unverified and "registry unverified" in t1_segs:
+        errors.append("T1 must not contain 'registry unverified' when registry is verified")
+    if "registry unverified" in t0_segs:
+        errors.append("T0 must not contain 'registry unverified' qualifier")
+    if "registry unverified" in t1_segs:
+        ru_idx = t1_segs.index("registry unverified")
+        if "owner-stated tolerance" in t1_segs and t1_segs.index("owner-stated tolerance") > ru_idx:
+            errors.append("T1 'registry unverified' must appear after 'owner-stated tolerance' (§9.3.4)")
+        for later_exact in (
+            "weights attested-only",
+            "kinds declared by us",
+            "in-house reference",
+            "control",
+            "legacy",
+            "self-reported",
+            "reexecuted",
+            "no evidence",
+            "reference self-reported",
+        ):
+            if later_exact in t1_segs and t1_segs.index(later_exact) < ru_idx:
+                errors.append(f"T1 'registry unverified' must appear before {later_exact!r} (§9.3.4)")
+        for idx, seg in enumerate(t1_segs):
+            if idx < ru_idx and seg.startswith(
+                ("superseded runs (", "unprobed assumptions (", "dirty runs (", "std ")
+            ):
+                errors.append(f"T1 'registry unverified' must appear before {seg!r} (§9.3.4)")
 
     try:
         dirty_k: int | None = _dirty_runs_count(report_body)
