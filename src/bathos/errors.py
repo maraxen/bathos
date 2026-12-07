@@ -705,6 +705,17 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "JudgementConflictError": BathosErrorCode.INVALID_PARAM,
     "JudgementAppendError": BathosErrorCode.CATALOG_ERROR,
     "JudgementTranscriptError": BathosErrorCode.INVALID_PARAM,
+    # Parity Ring 2 (WP03b, WP10a, WP10b, WP11, WP44, WP58; spec 261123)
+    "SchemaVersionError": BathosErrorCode.DOCUMENT_INVALID,
+    "PortableRecordError": BathosErrorCode.CATALOG_ERROR,
+    "PortableSecurityError": BathosErrorCode.DOCUMENT_INVALID,
+    "DiscrepancyError": BathosErrorCode.DOCUMENT_INVALID,
+    "DiscrepancyLeakError": BathosErrorCode.DOCUMENT_INVALID,
+    "RegistryIntegrityError": BathosErrorCode.CATALOG_ERROR,
+    "AliasMapReviewError": BathosErrorCode.DOCUMENT_INVALID,
+    "CheckoutError": BathosErrorCode.INVALID_PARAM,
+    "DirtyCheckoutError": BathosErrorCode.INVALID_PARAM,
+    "PinnedCommitMismatchError": BathosErrorCode.INVALID_PARAM,
     # Cross-host run bundles & remote import (spec 261125)
     "RunBundleInvalidError": BathosErrorCode.RUN_BUNDLE_INVALID,
     "RunBundleTamperedError": BathosErrorCode.RUN_BUNDLE_TAMPERED,
