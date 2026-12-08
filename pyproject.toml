@@ -83,6 +83,7 @@ dev = [
     "pytest-cov>=5",
     "ruff>=0.6",
     "ty>=0.0.1a21",
+    "import-linter>=2.1",
 ]
 [dependency-groups]
 dev = [
@@ -92,6 +93,7 @@ dev = [
     "pytest-cov>=5",
     "ruff>=0.6",
     "ty>=0.0.1a21",
+    "import-linter>=2.1",
 ]
 
 [project.urls]
@@ -181,3 +183,18 @@ python-version = "3.13"
 
 [tool.ty.src]
 include = ["src/**/*.py"]
+
+[tool.importlinter]
+root_package = "bathos"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "bathos core forbids jax, torch, and xtrax"
+type = "forbidden"
+source_modules = ["bathos"]
+forbidden_modules = ["jax", "torch", "xtrax"]
+ignore_imports = [
+    "bathos.parity.torch_adapter -> torch",
+    "bathos.parity.torch_adapter -> torch.**",
+]
+unmatched_ignore_imports_alerting = "none"
