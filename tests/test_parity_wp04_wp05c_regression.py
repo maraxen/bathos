@@ -32,7 +32,11 @@ from bathos.schema import Run
 from tests._cyclopts_runner import CyclopticRunner
 from tests._parity_clock import freeze_ledger_clock
 from tests._parity_env_seed import complete_reference_env_blob, without_declared_frameworks
-from tests._parity_judgements import install_declare_seed, render_test_declaration
+from tests._parity_judgements import (
+    SCAFFOLD_USE_JUDGEMENT,
+    install_declare_seed,
+    render_test_declaration,
+)
 from tests._parity_registry_seed import seed_default_test_registry
 
 runner = CyclopticRunner()
@@ -367,3 +371,234 @@ def test_wp04_pre_results_amend_register_compact_and_post_results_judgement_with
     # Edited registered declaration detected on read (sha mismatch)
     with pytest.raises(ParityAnchorShaMismatchError):
         read_registered_parity_record(decl_path, parity_store=store, catalog_dir=cat)
+
+
+def test_wp05c_pa_confounded_end_to_end_and_per_input_multi_run_pooling(tmp_path: Path) -> None:
+    """Verify PA confounded dump fails closed end-to-end and multi-run per_input pooling aggregates all runs."""
+    from bathos.parity.corpus import store_corpus_list
+    from bathos.parity.sealed_dump_writer import sealed_dump_arm, write_sealed_dump
+    from bathos.parity.store import ParityStore
+
+    repo = tmp_path / "repo_pa"
+    _init_repo(repo)
+    store = tmp_path / "store_pa"
+    cat = tmp_path / "cat_pa"
+    init_catalog(cat)
+    ps = ParityStore(store)
+
+    script_p = tmp_path / "dump_pa.py"
+    script_p.write_text("# ref\n", encoding="utf-8")
+    x_32 = np.array([0.25, -0.5, 1.25], dtype=np.float32)
+    x_64 = np.array([0.2505, -0.5, 1.25], dtype=np.float64)
+    out_32 = np.array([1.004, 2.0, 3.0], dtype=np.float32)
+    out_64 = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+    with sealed_dump_arm("f32", frameworks=["none"]) as a32, sealed_dump_arm("f64", frameworks=["none"]) as a64:
+        pass
+    unq_dump = write_sealed_dump(
+        store=ps,
+        upstream_repo="org/ref",
+        upstream_commit=_REF_COMMIT,
+        producer_script=script_p,
+        producer_run_id="run-pa-unq",
+        cases={"case1": {"f32_x": x_32, "f64_x": x_64, "f32_scores": out_32, "f64_scores": out_64}},
+        arm_runtimes={"f32": a32, "f64": a64},
+        input_quantization="unquantized_distinct",
+        input_pairs=[{"case": "case1", "lower_key": "f32_x", "higher_key": "f64_x"}],
+        out_dir=tmp_path / "dump_pa_dir",
+    )
+    raw = without_declared_frameworks(
+        render_test_declaration("reg-pa-conf-v1", impl_name="aminx").replace(
+            "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180",
+            unq_dump.dump_sha256,
+        )
+    )
+    pa_block = (
+        "\n[use.precision_amplification]\n"
+        "max_useful_tolerance = { float32 = { atol = 1e-3, rtol = 1e-2 } }\n"
+        "[use.precision_amplification.fallback_use]\n"
+        'id = "pa-fb"\npurpose = "fb"\noutput_type = "scores"\nquantity = "scores"\n'
+        'parity_kind = "distributional"\ndelta = 0.5\nindependent_unit = "sample"\n'
+        'procedure = "ci_within_margin"\nalpha = 0.05\nmultiplicity = "none"\n'
+        f'judgement_id = "{SCAFFOLD_USE_JUDGEMENT}"\n'
+        'metric = { id = "ci_within_margin", impl = "bathos.parity.metrics:compare_ci_within_margin" }\n'
+        'negative_control = { kind = "mutant", impl = "m.py::m@abc", expect = "fail" }\n'
+        'precedent = { followed = [], departure_reason = "pa" }\n'
+    )
+    raw = raw.replace("[[tolerance]]", pa_block + "\n[[tolerance]]").replace(
+        'tolerance_id = "f32-owner"',
+        'tolerance_id = "f32-owner"\nreference_members = { scores = "case1/f32_scores" }',
+    )
+    dp_pa = repo / "reg_pa.parity.bth.toml"
+    dp_pa.write_text(raw, encoding="utf-8")
+    declare_parity_record(dp_pa, parity_store=store)
+    seed_default_test_registry(store)
+    decl_pa = tomllib.loads(dp_pa.read_text(encoding="utf-8"))
+    cid_pa = compute_cell_id(
+        str(decl_pa["cell_plan"][0]["component_id"]),
+        str(decl_pa["cell_plan"][0]["use_id"]),
+        decl_pa["cell_plan"][0]["knob_setting"],
+        decl_pa["cell_plan"][0]["axis_value"],
+        str(decl_pa["cell_plan"][0]["data_tier"]),
+        str(decl_pa["cell_plan"][0]["pairing"]),
+    )
+    decl_sha = hashlib.sha256(dp_pa.read_bytes()).hexdigest()
+    t0 = datetime(2026, 11, 30, 10, 0, tzinfo=UTC)
+    write_run(
+        Run(
+            id="r-pa-conf",
+            project_slug="demo",
+            command="bth run ev.py",
+            argv=["bth", "run", "ev.py"],
+            git_hash="0" * 40,
+            git_branch="main",
+            git_dirty=False,
+            declaration_blob_sha256=decl_sha,
+            epistemic_class="confirmatory",
+            stage_name="validation",
+            env_completeness="complete",
+            exit_code=0,
+            status="completed",
+            outcome="pass",
+            timestamp=t0,
+        ),
+        cat,
+    )
+    env_sha = complete_reference_env_blob(store)
+    rows = [{"module": "aminx", "sha256": "a" * 64}]
+    store_loaded_files(
+        run_id="r-pa-conf",
+        merged={"schema": MERGED_SCHEMA, "modules": rows, "code_keys": file_hash_code_keys(rows, ["aminx"])},
+        cwd=store,
+        environ={"BTH_PARITY_STORE": str(store)},
+    )
+    with compared_call(side="ours", frameworks=["none"]) as cco:
+        cco.call(lambda x: x, out_32)
+    ro = dict(cco.records[0])
+    ro["code_key"] = {"status": "deferred", "provider": "file_hash", "source": "loaded_files", "package": "aminx"}
+    write_cell_evidence(
+        store=store,
+        record_id="reg-pa-conf-v1",
+        cell_id=cid_pa,
+        run_id="r-pa-conf",
+        ours_arrays={"scores": out_32},
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        reference_dump_sha256=unq_dump.dump_sha256,
+        reference_dump_keys={"scores": "case1/f32_scores"},
+        compared_calls=[ro],
+        witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+        ref_env_blob_sha256=env_sha,
+    )
+    _write_nc_for_use(store, cat, dp_pa, "reg-pa-conf-v1", "score-main")
+    g_pa = grade_parity_record(dp_pa, parity_store=store, catalog_dir=cat, track_run=False)
+    cell_pa = g_pa.result["cells"][0]
+    assert cell_pa["declared_kind"] == "within_tolerance"
+    assert cell_pa["verdict"] == "fail"
+    assert set(cell_pa["flags"]) >= {"basis_insufficient", "input_quantization_confounded"}
+
+    # Multi-run per_input pooling merges inputs across runs without letting later passing run hide earlier failure
+    repo_pi = tmp_path / "repo_pi_pool"
+    _init_repo(repo_pi)
+    st_pi = tmp_path / "store_pi_pool"
+    ct_pi = tmp_path / "cat_pi_pool"
+    init_catalog(ct_pi)
+    inps = sorted(["1" * 64, "2" * 64])
+    csha_pi = store_corpus_list(ParityStore(st_pi), inps)
+    raw_pi = without_declared_frameworks(render_test_declaration("reg-pi-pool-v1", impl_name="aminx"))
+    raw_pi = raw_pi.replace('parity_kind = "within_tolerance"', 'parity_kind = "bitwise"\nmin_n = 1').replace(
+        'pooling_rule = "all_runs"',
+        f'pooling_rule = "per_input"\ncorpus_sha256 = "{csha_pi}"',
+    )
+    dp_pi = repo_pi / "reg_pi.parity.bth.toml"
+    dp_pi.write_text(raw_pi, encoding="utf-8")
+    declare_parity_record(dp_pi, parity_store=st_pi)
+    seed_default_test_registry(st_pi)
+    decl_pi = tomllib.loads(dp_pi.read_text(encoding="utf-8"))
+    cid_pi = compute_cell_id(
+        str(decl_pi["cell_plan"][0]["component_id"]),
+        str(decl_pi["cell_plan"][0]["use_id"]),
+        decl_pi["cell_plan"][0]["knob_setting"],
+        decl_pi["cell_plan"][0]["axis_value"],
+        str(decl_pi["cell_plan"][0]["data_tier"]),
+        str(decl_pi["cell_plan"][0]["pairing"]),
+    )
+    decl_pi_sha = hashlib.sha256(dp_pi.read_bytes()).hexdigest()
+    env_pi = complete_reference_env_blob(st_pi)
+    a_ok = np.array([1.0, 2.0], dtype=np.float32)
+    a_bad = np.array([9.0, 9.0], dtype=np.float32)
+
+    for ridx, (rid, pi_map) in enumerate(
+        [
+            (
+                "r-pi-1",
+                {
+                    inps[0]: {"ours": {"status": "accepted", "arrays": {"scores": a_ok}}, "reference": {"status": "accepted", "arrays": {"scores": a_bad}}},
+                },
+            ),
+            (
+                "r-pi-2",
+                {
+                    inps[0]: {"ours": {"status": "accepted", "arrays": {"scores": a_ok}}, "reference": {"status": "accepted", "arrays": {"scores": a_ok}}},
+                    inps[1]: {"ours": {"status": "accepted", "arrays": {"scores": a_ok}}, "reference": {"status": "accepted", "arrays": {"scores": a_ok}}},
+                },
+            ),
+        ]
+    ):
+        write_run(
+            Run(
+                id=rid,
+                project_slug="demo",
+                command="bth run ev.py",
+                argv=["bth", "run", "ev.py"],
+                git_hash="0" * 40,
+                git_branch="main",
+                git_dirty=False,
+                declaration_blob_sha256=decl_pi_sha,
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                env_completeness="complete",
+                exit_code=0,
+                status="completed",
+                outcome="pass",
+                timestamp=t0 + timedelta(seconds=ridx + 1),
+            ),
+            ct_pi,
+        )
+        store_loaded_files(
+            run_id=rid,
+            merged={"schema": MERGED_SCHEMA, "modules": rows, "code_keys": file_hash_code_keys(rows, ["aminx"])},
+            cwd=st_pi,
+            environ={"BTH_PARITY_STORE": str(st_pi)},
+        )
+        pi_calls: list[dict[str, Any]] = []
+        for isha, sides in pi_map.items():
+            with compared_call(side="ours", frameworks=["none"]) as cco:
+                cco.call(lambda x: x, sides["ours"]["arrays"]["scores"])
+            ro1 = dict(cco.records[0])
+            ro1["input_sha256"] = isha
+            ro1["code_key"] = {"status": "deferred", "provider": "file_hash", "source": "loaded_files", "package": "aminx"}
+            with compared_call(side="reference", frameworks=["none"]) as ccr:
+                ccr.call(lambda x: x, sides["reference"]["arrays"]["scores"])
+            rr1 = dict(ccr.records[0])
+            rr1["input_sha256"] = isha
+            pi_calls.extend([ro1, rr1])
+        write_cell_evidence(
+            store=st_pi,
+            record_id="reg-pi-pool-v1",
+            cell_id=cid_pi,
+            run_id=rid,
+            input_sha256={"ours": sorted(pi_map), "reference": sorted(pi_map)},
+            per_input=pi_map,
+            compared_calls=pi_calls,
+            corpus_sha256=csha_pi,
+            witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+            ref_env_blob_sha256=env_pi,
+        )
+    _write_nc_for_use(st_pi, ct_pi, dp_pi, "reg-pi-pool-v1", "score-main")
+    g_pi = grade_parity_record(dp_pi, parity_store=st_pi, catalog_dir=ct_pi, track_run=False)
+    cell_pi = g_pi.result["cells"][0]
+    assert cell_pi["verdict"] == "fail"
+    assert cell_pi["input_counts"]["total"] == 2
+    assert cell_pi["input_counts"]["agreeing"] == 1
+    assert cell_pi["input_counts"]["failing"] == 1
+    assert cell_pi["per_input_results"][inps[0]]["agreed"] is False
+    assert cell_pi["per_input_results"][inps[1]]["agreed"] is True

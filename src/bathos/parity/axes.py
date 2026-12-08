@@ -439,7 +439,7 @@ def compute_axes_and_clauses(
             for inp_sha, info in pir.items():
                 inp_key: Any = ("inp_sha", str(inp_sha))
                 tolerated_total_keys.add(inp_key)
-                if isinstance(info, Mapping) and not info.get("agreed"):
+                if isinstance(info, Mapping) and info.get("agreed") is False:
                     tolerated_failing_keys.add(inp_key)
     cell_counts["tolerated_failing"] = len(tolerated_failing_keys)
     cell_counts["tolerated_total"] = len(tolerated_total_keys)

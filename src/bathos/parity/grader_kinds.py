@@ -8,7 +8,8 @@ import math
 import os
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+import zipfile
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,7 @@ from bathos.parity.schema import (
     PARITY_KINDS_ORDER,
     ParityValidationError,
     ValidationIssue,
+    is_sha256_hex,
 )
 from bathos.parity.sealed_dump import (
     SealedDumpError,
@@ -51,15 +53,38 @@ from bathos.parity.sealed_dump import (
     load_sealed_dump_arrays,
     load_sealed_dump_manifest,
 )
-from bathos.parity.store import ParityStore, atomic_write_bytes, atomic_write_json
+from bathos.parity.store import (
+    ParityStore,
+    atomic_write_bytes,
+    atomic_write_json,
+    validate_safe_store_segment,
+)
 
 _NON_FLOAT_FRIENDLY = frozenset({"str.utf8", "string", "bool", "int", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "complex64", "complex128"})
 _EXACT_ONLY_KINDS = frozenset({"bitwise", "behavioural"})
 _CORRELATION_METRIC_ALIASES = frozenset(CORRELATION_RANK_METRICS) | frozenset({"compare_pearson", "compare_spearman", "compare_kendall", "compare_association"})
 _DEFAULT_FLOOR_MULTIPLE = 4.0
+_HOLM_NON_BLOCKING_FLAGS = frozenset({"kind_shortfall"})
+_PLUGIN_ENV_ALLOWLIST = (
+    "PATH",
+    "PYTHONPATH",
+    "HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "PYTHONHOME",
+    "PYTHONNOUSERSITE",
+    "SYSTEMROOT",
+)
 
 _PLUGIN_CHILD_CODE = r"""
 import importlib
+import importlib.metadata
 import importlib.util
 import hashlib
 import json
@@ -75,6 +100,22 @@ def _to_obj(v):
 
 payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 module_name, attr_name = payload["module_name"], payload["attr_name"]
+registered = False
+try:
+    for ep in importlib.metadata.entry_points(group="bathos.parity_metrics"):
+        ep_mod, _, ep_attr = str(getattr(ep, "value", "")).partition(":")
+        ep_attr = ep_attr.split()[0] if ep_attr else ""
+        if ep_mod.strip() == module_name and ep_attr.strip() == attr_name:
+            registered = True
+            break
+except Exception:
+    registered = False
+
+expected_sha = payload.get("expected_sha256")
+if not registered and not expected_sha:
+    print(json.dumps({"error": f"plugin metric {module_name}:{attr_name} refused: must be registered in bathos.parity_metrics or carry @sha256 pin"}))
+    sys.exit(4)
+
 spec = importlib.util.find_spec(module_name)
 if spec is None or spec.origin is None:
     print(json.dumps({"error": f"plugin module {module_name!r} could not be resolved"}))
@@ -87,7 +128,6 @@ origin_sha = hashlib.sha256(origin.read_bytes()).hexdigest()
 if origin in ev_files or origin.parent in ev_dirs or origin_sha in ev_shas:
     print(json.dumps({"error": f"plugin metric {module_name}:{attr_name} refused: resides in or matches evidence script"}))
     sys.exit(3)
-expected_sha = payload.get("expected_sha256")
 if expected_sha and origin_sha != expected_sha:
     print(json.dumps({"error": f"plugin metric sha256 mismatch: expected {expected_sha}, got {origin_sha}"}))
     sys.exit(4)
@@ -107,7 +147,11 @@ for k, v in res.items():
         clean[k] = v.item()
     else:
         clean[k] = str(v)
-print(json.dumps({"result": clean}))
+try:
+    print(json.dumps({"result": clean}, allow_nan=False))
+except (ValueError, TypeError) as exc:
+    print(json.dumps({"error": f"plugin metric returned non-JSON-finite result: {exc}"}))
+    sys.exit(6)
 """
 
 
@@ -329,6 +373,22 @@ def validate_kind_declaration_rules(
     elif kind == "approximate":
         if use.get("margin") is not None:
             validate_finite_number(use.get("margin"), field_name=f"use[{uid}].margin", positive=True)
+        for opt_tol_key in ("atol", "rtol"):
+            if use.get(opt_tol_key) is not None:
+                val = validate_finite_number(use.get(opt_tol_key), field_name=f"use[{uid}].{opt_tol_key}")
+                if val < 0.0:
+                    raise ParityValidationError(_issue("G10_NON_FINITE_PARAMETER", f"use[{uid}].{opt_tol_key}", f"{opt_tol_key} must be >= 0, got {val}"))
+        qb = use.get("quality_budget")
+        if isinstance(qb, (int, float, bool)):
+            val = validate_finite_number(qb, field_name=f"use[{uid}].quality_budget")
+            if val < 0.0:
+                raise ParityValidationError(_issue("G10_NON_FINITE_PARAMETER", f"use[{uid}].quality_budget", f"quality_budget must be >= 0, got {val}"))
+        elif isinstance(qb, Mapping):
+            for bk in ("atol", "rtol", "margin", "max_abs_diff", "threshold"):
+                if qb.get(bk) is not None:
+                    bval = validate_finite_number(qb.get(bk), field_name=f"use[{uid}].quality_budget.{bk}")
+                    if bk in ("atol", "rtol", "margin", "max_abs_diff") and bval < 0.0:
+                        raise ParityValidationError(_issue("G10_NON_FINITE_PARAMETER", f"use[{uid}].quality_budget.{bk}", f"{bk} must be >= 0, got {bval}"))
 
     # Also validate embedded fallback_use if present
     pa = use.get("precision_amplification")
@@ -466,15 +526,198 @@ def expected_output_digests(arrays: Mapping[str, Any]) -> set[str]:
     return digests
 
 
-def _latest_side_call(calls: Sequence[Mapping[str, Any]], side: str, input_sha: str | None = None) -> Mapping[str, Any] | None:
-    matches = [
+def resolve_decision_fn(spec: Any) -> Callable[[Any], Any] | None:
+    """Resolve a ``module:attr`` decision function callable safely, returning None on failure."""
+    if not isinstance(spec, str) or ":" not in spec:
+        return None
+    mod_name, _, attr_name = spec.partition(":")
+    if not mod_name.strip() or not attr_name.strip():
+        return None
+    try:
+        mod = importlib.import_module(mod_name.strip())
+        fn: Any = mod
+        for part in attr_name.strip().split("."):
+            fn = getattr(fn, part)
+        return fn if callable(fn) else None
+    except Exception:
+        return None
+
+
+def decisions_equal(dec_o: Any, dec_r: Any) -> bool:
+    """Safely compare two decision-function outputs, handling arrays and rejecting matching NaNs."""
+    try:
+        if isinstance(dec_o, StringArray) or isinstance(dec_r, StringArray):
+            if not (isinstance(dec_o, StringArray) and isinstance(dec_r, StringArray)):
+                return False
+            return dec_o.shape == dec_r.shape and dec_o.to_list() == dec_r.to_list()
+        if isinstance(dec_o, np.ndarray) or isinstance(dec_r, np.ndarray):
+            a = np.asarray(dec_o)
+            b = np.asarray(dec_r)
+            if a.shape != b.shape:
+                return False
+            if a.dtype == object or b.dtype == object:
+                return all(decisions_equal(x, y) for x, y in zip(a.ravel().tolist(), b.ravel().tolist(), strict=True))
+            return bool(np.array_equal(a, b, equal_nan=False))
+        if isinstance(dec_o, Mapping) or isinstance(dec_r, Mapping):
+            if not (isinstance(dec_o, Mapping) and isinstance(dec_r, Mapping)):
+                return False
+            if set(dec_o.keys()) != set(dec_r.keys()):
+                return False
+            return all(decisions_equal(dec_o[k], dec_r[k]) for k in dec_o)
+        if isinstance(dec_o, (list, tuple)) or isinstance(dec_r, (list, tuple)):
+            if type(dec_o) is not type(dec_r) or len(dec_o) != len(dec_r):
+                return False
+            return all(decisions_equal(x, y) for x, y in zip(dec_o, dec_r, strict=True))
+        if isinstance(dec_o, (float, np.floating)) or isinstance(dec_r, (float, np.floating)):
+            fo = float(dec_o)
+            fr = float(dec_r)
+            if math.isnan(fo) or math.isnan(fr):
+                return False
+            return fo == fr
+        if isinstance(dec_o, (bool, np.bool_)) != isinstance(dec_r, (bool, np.bool_)):
+            return False
+        return bool(dec_o == dec_r)
+    except Exception:
+        return False
+
+
+def _validate_single_transform_entry(entry: Any) -> tuple[bool, tuple[str, str] | None]:
+    if not isinstance(entry, Mapping):
+        return False, None
+    name_ok = any(
+        isinstance(entry.get(k), str) and bool(str(entry[k]).strip())
+        for k in ("name", "id", "transform", "kind", "impl", "description")
+    )
+    if not name_ok:
+        return False, None
+    sha_ok = False
+    for sk in ("sha256", "transform_sha256", "digest", "hash", "impl_sha256", "sha"):
+        sv = entry.get(sk)
+        if isinstance(sv, str) and is_sha256_hex(sv.strip().lower()):
+            sha_ok = True
+            break
+    if not sha_ok and isinstance(entry.get("impl"), str) and "@" in entry["impl"]:
+        pin = entry["impl"].partition("@")[2].strip().lower()
+        if is_sha256_hex(pin):
+            sha_ok = True
+    if not sha_ok:
+        return False, None
+    src_sha = entry.get("ours_sha256") or entry.get("source_sha256") or entry.get("input_sha256")
+    dst_sha = entry.get("reference_sha256") or entry.get("target_sha256")
+    if src_sha is not None or dst_sha is not None:
+        if not (
+            isinstance(src_sha, str)
+            and isinstance(dst_sha, str)
+            and is_sha256_hex(src_sha.strip().lower())
+            and is_sha256_hex(dst_sha.strip().lower())
+        ):
+            return False, None
+        return True, (src_sha.strip().lower(), dst_sha.strip().lower())
+    return True, None
+
+
+def has_valid_input_transform(
+    manifest: Mapping[str, Any],
+    use: Mapping[str, Any],
+    *,
+    ours_inputs: Sequence[str] | None = None,
+    ref_inputs: Sequence[str] | None = None,
+) -> bool:
+    """Return True iff a structured, hashed input transform validly covers differing input digests."""
+    candidates = [
+        manifest.get("declared_input_transform"),
+        manifest.get("input_transforms"),
+        use.get("input_transform"),
+        use.get("input_transforms"),
+    ]
+    present = [c for c in candidates if c is not None]
+    if not present:
+        return False
+    for raw in present:
+        if isinstance(raw, Mapping):
+            entries: list[Any] = [raw]
+        elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+            if not raw:
+                continue
+            entries = list(raw)
+        else:
+            return False
+        parsed_pairs: list[tuple[str, str] | None] = []
+        for entry in entries:
+            ok, pair = _validate_single_transform_entry(entry)
+            if not ok:
+                return False
+            parsed_pairs.append(pair)
+        if ours_inputs and ref_inputs:
+            bound_pairs = {p for p in parsed_pairs if p is not None}
+            if bound_pairs:
+                if len(ours_inputs) != len(ref_inputs):
+                    return False
+                for o_s, r_s in zip(ours_inputs, ref_inputs, strict=True):
+                    if o_s != r_s and (str(o_s).lower(), str(r_s).lower()) not in bound_pairs:
+                        return False
+        return True
+    return False
+
+
+def _matching_side_calls(
+    calls: Sequence[Mapping[str, Any]],
+    side: str,
+    input_sha: str | None = None,
+) -> list[Mapping[str, Any]]:
+    return [
         c
         for c in calls
         if str(c.get("side", "")) == side and (input_sha is None or str(c.get("input_sha256", "")) == input_sha)
     ]
-    if not matches and input_sha is not None:
-        return None
-    return matches[-1] if matches else None
+
+
+def _ours_entry_file_matches_loaded(
+    entry: Mapping[str, Any],
+    loaded_files: Mapping[str, Any] | None,
+) -> bool:
+    fsha_raw = entry.get("file_sha256")
+    if fsha_raw is None:
+        return True
+    fsha = str(fsha_raw).strip().lower()
+    if not is_sha256_hex(fsha):
+        return False
+    if not isinstance(loaded_files, Mapping):
+        return True
+    modules = loaded_files.get("modules")
+    if not isinstance(modules, list) or not modules:
+        return True
+    by_path: dict[str, str] = {}
+    by_mod: dict[str, str] = {}
+    all_shas: set[str] = set()
+    has_path_rows = False
+    for row in modules:
+        if not isinstance(row, Mapping):
+            continue
+        rsha = str(row.get("sha256", "")).strip().lower()
+        if is_sha256_hex(rsha):
+            all_shas.add(rsha)
+        rpath = row.get("path")
+        if isinstance(rpath, str) and rpath.strip():
+            has_path_rows = True
+            if is_sha256_hex(rsha):
+                by_path[rpath.strip()] = rsha
+        rmod = row.get("module")
+        if isinstance(rmod, str) and rmod.strip() and is_sha256_hex(rsha):
+            by_mod[rmod.strip()] = rsha
+
+    efile = str(entry.get("file") or "").strip()
+    if efile and efile in by_path:
+        return by_path[efile] == fsha
+    qual = str(entry.get("qualname") or "").strip()
+    if qual and by_mod:
+        matching_mods = [m for m in by_mod if qual == m or qual.startswith(m + ".")]
+        if matching_mods:
+            best_mod = max(matching_mods, key=len)
+            return by_mod[best_mod] == fsha
+    if ("processes" in loaded_files or has_path_rows) and all_shas:
+        return fsha in all_shas
+    return True
 
 
 def check_g25_manifest(
@@ -487,16 +730,18 @@ def check_g25_manifest(
     use: Mapping[str, Any],
     input_sha: str | None = None,
     rejection_mode: bool = False,
+    rejection_sides: Collection[str] | None = None,
     is_sealed_ref: bool | None = None,
+    loaded_files: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Verify G25 invocation, digest integrity, sealed dump key membership, and input digest matching."""
     flags: list[str] = []
-    # 1. Input SHA matching (when declared on both sides and no declared transform)
+    # 1. Input SHA matching (when declared on both sides and no valid hashed transform)
     in_map = manifest.get("input_sha256")
-    if isinstance(in_map, Mapping) and not manifest.get("declared_input_transform") and not use.get("input_transform"):
-        o_in = list(in_map.get("ours") or [])
-        r_in = list(in_map.get("reference") or [])
-        if o_in and r_in and o_in != r_in:
+    if isinstance(in_map, Mapping):
+        o_in = [str(x) for x in (in_map.get("ours") or [])]
+        r_in = [str(x) for x in (in_map.get("reference") or [])]
+        if o_in and r_in and o_in != r_in and not has_valid_input_transform(manifest, use, ours_inputs=o_in, ref_inputs=r_in):
             return {"verdict": "inconclusive", "flags": ["input_mismatch"]}
 
     # 2. Sealed dump member key presence
@@ -514,17 +759,28 @@ def check_g25_manifest(
 
     calls = [c for c in (manifest.get("compared_calls") or []) if isinstance(c, Mapping)]
     sides_to_check = ("ours",) if sealed_ref else ("ours", "reference")
+    eff_rejection_sides = set(rejection_sides) if rejection_sides is not None else (set(sides_to_check) if rejection_mode else set())
 
     for side in sides_to_check:
-        c = _latest_side_call(calls, side, input_sha=input_sha)
-        if c is None:
+        matches = _matching_side_calls(calls, side, input_sha=input_sha)
+        if not matches:
             return {"verdict": "inconclusive", "flags": ["side_not_invoked"]}
-        outcome = str(c.get("outcome", ""))
-        if outcome in {"", "not_invoked"}:
-            return {"verdict": "inconclusive", "flags": ["side_not_invoked"]}
-        if rejection_mode:
+
+        if side == "ours":
+            for c in matches:
+                entry = c.get("entry")
+                if isinstance(entry, Mapping) and not _ours_entry_file_matches_loaded(entry, loaded_files):
+                    return {"verdict": "fail", "flags": ["digest_mismatch"]}
+
+        outcomes = [str(c.get("outcome", "")) for c in matches]
+        if side in eff_rejection_sides:
+            if any(o == "returned" for o in outcomes):
+                return {"verdict": "fail", "flags": ["digest_mismatch"]}
+            raised_recs = [c for c in matches if str(c.get("outcome", "")) == "raised"]
+            if not raised_recs:
+                return {"verdict": "inconclusive", "flags": ["side_not_invoked"]}
             allowed_exc = {str(e) for e in (use.get("rejects_with") or [])}
-            if outcome == "raised":
+            for c in raised_recs:
                 exc_name = str(c.get("exception") or c.get("exception_type") or "")
                 short_exc = exc_name.split(".")[-1]
                 exit_raw = c.get("exit_status")
@@ -535,11 +791,20 @@ def check_g25_manifest(
                 if allowed_exc and exc_name not in allowed_exc and short_exc not in allowed_exc and not exit_matched:
                     return {"verdict": "fail", "flags": ["crashed"], "crashed": True}
             continue
+
+        # Normal call mode: require outcome == "returned" with non-empty matching output_sha256;
+        # inspect ALL relevant call records so trailing "deferred" cannot hide an earlier mismatch.
         side_arrays = ours_arrays if side == "ours" else ref_arrays
-        if outcome == "returned" and side_arrays:
-            out_sha = str(c.get("output_sha256") or "")
-            if out_sha and out_sha not in expected_output_digests(side_arrays):
+        expected_digests = expected_output_digests(side_arrays) if side_arrays else set()
+        returned_recs = [c for c in matches if str(c.get("outcome", "")) == "returned"]
+        for c in returned_recs:
+            out_sha = str(c.get("output_sha256") or "").strip()
+            if not out_sha or out_sha.startswith("failed:") or (expected_digests and out_sha not in expected_digests):
                 return {"verdict": "fail", "flags": ["digest_mismatch"]}
+        if not returned_recs:
+            if any(o == "raised" for o in outcomes):
+                return {"verdict": "fail", "flags": ["crashed"], "crashed": True}
+            return {"verdict": "inconclusive", "flags": ["side_not_invoked"]}
 
     return {"verdict": None, "flags": flags}
 
@@ -610,9 +875,36 @@ def _measure_ref_arm_floor_from_dump(
     """Measure precision floor strictly from reference arms inside sealed_dump (never ours)."""
     manifest = load_sealed_dump_manifest(store, dump_sha256)
     arrays = load_sealed_dump_arrays(store, dump_sha256)
+    dtypes_map = {k: str(np.asarray(v).dtype) for k, v in arrays.items()}
     has_f64 = _sealed_dump_has_f64_arm(manifest, arrays)
     if not has_f64:
-        return {"has_f64_arm": False, "floor_atol": None, "floor_rtol": None, "manifest": manifest, "arrays": arrays}
+        return {
+            "has_f64_arm": False,
+            "floor_atol": None,
+            "floor_rtol": None,
+            "manifest": manifest,
+            "arrays": arrays,
+            "dtypes": dtypes_map,
+        }
+
+    iq_raw = manifest.get("input_quantization")
+    iq_pairs = iq_raw.get("pairs") if isinstance(iq_raw, Mapping) else None
+    input_pairs = manifest.get("input_pairs") or iq_pairs or []
+    is_v1_schema = (manifest.get("schema_version") or manifest.get("schema")) == "sealed_dump.v1"
+
+    # Always enforce input_quantization proof via compute_sealed_dump_floor when sealed_dump.v1
+    # or explicit input_pairs exist — NEVER swallow SealedDumpError (input_quantization_confounded).
+    if is_v1_schema or input_pairs:
+        floor_res = compute_sealed_dump_floor(store, dump_sha256, case=case)
+        return {
+            "has_f64_arm": True,
+            "floor_atol": float(floor_res.get("floor_atol", 0.0)),
+            "floor_rtol": float(floor_res.get("floor_rtol", 0.0)),
+            "manifest": manifest,
+            "arrays": arrays,
+            "dtypes": dtypes_map,
+            "per_tensor": dict(floor_res.get("per_tensor") or {}),
+        }
 
     if lower_key and higher_key and lower_key in arrays and higher_key in arrays:
         lo_arr = np.asarray(arrays[lower_key], dtype=np.float64)
@@ -621,29 +913,21 @@ def _measure_ref_arm_floor_from_dump(
         floor_atol = float(np.max(diff))
         denom = np.maximum(np.abs(hi_arr), 1e-30)
         floor_rtol = float(np.max(diff / denom))
-        return {"has_f64_arm": True, "floor_atol": floor_atol, "floor_rtol": floor_rtol, "manifest": manifest, "arrays": arrays}
+        return {
+            "has_f64_arm": True,
+            "floor_atol": floor_atol,
+            "floor_rtol": floor_rtol,
+            "manifest": manifest,
+            "arrays": arrays,
+            "dtypes": dtypes_map,
+        }
 
-    # Try explicit sealed_dump compute_sealed_dump_floor when input_pairs exists
-    input_pairs = manifest.get("input_pairs") or []
-    if input_pairs:
-        try:
-            floor_res = compute_sealed_dump_floor(store, dump_sha256, case=case)
-            return {
-                "has_f64_arm": True,
-                "floor_atol": float(floor_res.get("floor_atol", 0.0)),
-                "floor_rtol": float(floor_res.get("floor_rtol", 0.0)),
-                "manifest": manifest,
-                "arrays": arrays,
-            }
-        except SealedDumpError:
-            pass
-
-    # Fallback: match f32_* / f64_* output pairs in the case (skipping input arrays *_x).
+    # Legacy non-v1 fallback without input_pairs: match f32_* / f64_* output pairs in the case.
     prefix = f"{case}/" if case else ""
     max_atol = 0.0
     max_rtol = 0.0
     found_pair = False
-    for k, arr in arrays.items():
+    for k in arrays:
         if prefix and not k.startswith(prefix):
             continue
         leaf = k.split("/", 1)[-1]
@@ -657,25 +941,113 @@ def _measure_ref_arm_floor_from_dump(
                 max_atol = max(max_atol, float(np.max(diff)))
                 max_rtol = max(max_rtol, float(np.max(diff / np.maximum(np.abs(hi_arr), 1e-30))))
     if not found_pair:
-        return {"has_f64_arm": False, "floor_atol": None, "floor_rtol": None, "manifest": manifest, "arrays": arrays}
-    return {"has_f64_arm": True, "floor_atol": max_atol, "floor_rtol": max_rtol, "manifest": manifest, "arrays": arrays}
+        return {
+            "has_f64_arm": False,
+            "floor_atol": None,
+            "floor_rtol": None,
+            "manifest": manifest,
+            "arrays": arrays,
+            "dtypes": dtypes_map,
+        }
+    return {
+        "has_f64_arm": True,
+        "floor_atol": max_atol,
+        "floor_rtol": max_rtol,
+        "manifest": manifest,
+        "arrays": arrays,
+        "dtypes": dtypes_map,
+    }
 
 
-def _shapes_cover(basis_shapes: Mapping[str, Any], actual_arrays: Mapping[str, Any]) -> bool:
-    if not basis_shapes:
-        return True
+def _shapes_cover(basis_shapes: Any, actual_arrays: Mapping[str, Any]) -> bool:
+    if isinstance(basis_shapes, Sequence) and not isinstance(basis_shapes, (str, bytes)):
+        if not basis_shapes or len(actual_arrays) != 1:
+            return False
+        try:
+            exp = [int(x) for x in basis_shapes]
+        except (TypeError, ValueError):
+            return False
+        got = [int(x) for x in np.asarray(next(iter(actual_arrays.values()))).shape]
+        return exp == got
+    if not isinstance(basis_shapes, Mapping) or not basis_shapes:
+        return False
     for k, arr in actual_arrays.items():
         if k in basis_shapes:
-            exp = [int(x) for x in basis_shapes[k]]
+            try:
+                exp = [int(x) for x in basis_shapes[k]]
+            except (TypeError, ValueError):
+                return False
             got = [int(x) for x in np.asarray(arr).shape]
             if exp != got:
                 return False
         elif len(basis_shapes) == 1 and len(actual_arrays) == 1:
-            exp = [int(x) for x in next(iter(basis_shapes.values()))]
+            try:
+                exp = [int(x) for x in next(iter(basis_shapes.values()))]
+            except (TypeError, ValueError):
+                return False
             got = [int(x) for x in np.asarray(arr).shape]
             if exp != got:
                 return False
+        else:
+            return False
     return True
+
+
+def _dtypes_cover(basis_dtypes: Any, norm_dt: str | None, actual_arrays: Mapping[str, Any]) -> bool:
+    if not norm_dt:
+        return False
+    if isinstance(basis_dtypes, Sequence) and not isinstance(basis_dtypes, (str, bytes)):
+        if not basis_dtypes:
+            return False
+        norm_set = {_normalize_friendly_dtype(str(v).strip().lower()) for v in basis_dtypes}
+        return norm_dt in norm_set and len(norm_set) == 1
+    if not isinstance(basis_dtypes, Mapping) or not basis_dtypes:
+        return False
+    for k, v in basis_dtypes.items():
+        if _normalize_friendly_dtype(str(v).strip().lower()) != norm_dt:
+            return False
+        if k in actual_arrays and not isinstance(actual_arrays[k], StringArray):
+            arr_dt = _normalize_friendly_dtype(str(np.asarray(actual_arrays[k]).dtype).lower())
+            if arr_dt != norm_dt:
+                return False
+    for k, arr in actual_arrays.items():
+        if k not in basis_dtypes and len(basis_dtypes) != 1 and len(actual_arrays) > 1:
+            return False
+        if not isinstance(arr, StringArray):
+            arr_dt = _normalize_friendly_dtype(str(np.asarray(arr).dtype).lower())
+            if arr_dt != norm_dt:
+                return False
+    return True
+
+
+def _basis_run_order_ok(
+    run_id: str,
+    *,
+    runs_by_id: Mapping[str, Any] | None,
+    catalog_dir: Path | None,
+    cell_earliest_ts: str | None,
+) -> bool:
+    if not run_id:
+        return False
+    run_obj = runs_by_id.get(run_id) if isinstance(runs_by_id, Mapping) else None
+    if run_obj is None and catalog_dir is not None and catalog_dir.exists():
+        try:
+            from bathos.query import get_run
+
+            run_obj = get_run(run_id, catalog_dir=catalog_dir, allow_cool_fallback=True, include_superseded=True)
+        except Exception:
+            run_obj = None
+    if run_obj is None:
+        return runs_by_id is None and catalog_dir is None
+    status = getattr(run_obj, "status", None)
+    if status != "completed":
+        return False
+    basis_ts = getattr(run_obj, "timestamp", None)
+    return not (cell_earliest_ts and basis_ts and str(basis_ts) > str(cell_earliest_ts))
+
+
+def _is_non_bool_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
 
 def evaluate_g11_cell_tolerances(
@@ -686,6 +1058,9 @@ def evaluate_g11_cell_tolerances(
     cell: Mapping[str, Any],
     ours_arrays: Mapping[str, Any],
     floor_cache: dict[str, dict[str, Any]] | None = None,
+    runs_by_id: Mapping[str, Any] | None = None,
+    catalog_dir: Path | None = None,
+    cell_earliest_ts: str | None = None,
 ) -> dict[str, Any]:
     """Enforce G11 tolerance basis verification, reference-only floor, and floor_multiple."""
     basis = str(tol.get("basis", "")).strip()
@@ -693,10 +1068,100 @@ def evaluate_g11_cell_tolerances(
     if basis == "static_error_bound":
         raise ParityValidationError(_issue("G11_NOT_SUPPORTED", f"tolerance[{tol_id}].basis", "static_error_bound is not_supported"))
     if basis == "published_precision":
-        # Published precision requires citation/corpus source or basis_evidence witness.
         be = tol.get("basis_evidence")
-        if not isinstance(be, Mapping) or not (be.get("source") or be.get("citation") or be.get("run_id") or be.get("dump_sha256")):
+        if not isinstance(be, Mapping):
             return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+        has_source = any(isinstance(be.get(k), str) and bool(be[k].strip()) for k in ("citation", "source"))
+        has_artifact = any(isinstance(be.get(k), str) and bool(be[k].strip()) for k in ("run_id", "dump_sha256"))
+        has_bound = any(k in be for k in ("unit", "max_atol", "max_rtol", "decimal_places"))
+        if not ((has_source and has_bound) or has_artifact):
+            return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+
+        cell_tier = str(cell.get("data_tier", "")).strip()
+        basis_tier = str(be.get("data_tier", "")).strip()
+        if basis_tier and cell_tier and DATA_TIER_RANK.get(basis_tier, -1) < DATA_TIER_RANK.get(cell_tier, 999):
+            return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+
+        atol = float(tol.get("atol", 0.0))
+        rtol = float(tol.get("rtol", 0.0))
+
+        # Validate unit / decimal_places / max_atol / max_rtol bounds
+        bound_atol: float | None = None
+        bound_rtol: float | None = None
+        if "max_atol" in be:
+            if not _is_non_bool_finite_number(be["max_atol"]) or float(be["max_atol"]) < 0.0:
+                return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+            bound_atol = float(be["max_atol"])
+        if "max_rtol" in be:
+            if not _is_non_bool_finite_number(be["max_rtol"]) or float(be["max_rtol"]) < 0.0:
+                return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+            bound_rtol = float(be["max_rtol"])
+        if "unit" in be:
+            u = be["unit"]
+            if isinstance(u, str):
+                if not u.strip():
+                    return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+            elif _is_non_bool_finite_number(u) and float(u) > 0.0:
+                if bound_atol is None:
+                    bound_atol = float(u)
+            else:
+                return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+        if "decimal_places" in be:
+            dp = be["decimal_places"]
+            if isinstance(dp, bool) or not isinstance(dp, int) or dp < 0:
+                return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+            dp_unit = 10.0 ** (-int(dp))
+            if bound_atol is None:
+                bound_atol = dp_unit
+
+        run_id = str(be.get("run_id") or "").strip()
+        if run_id:
+            try:
+                safe_rid = validate_safe_store_segment(run_id, "basis_evidence.run_id")
+            except ValueError:
+                return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+            basis_json = store.root / "basis_evidence" / f"{safe_rid}.json"
+            if basis_json.exists():
+                try:
+                    b_data = json.loads(basis_json.read_text(encoding="utf-8"))
+                except (ValueError, UnicodeDecodeError, OSError):
+                    return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+                if not isinstance(b_data, Mapping) or str(b_data.get("run_id") or "") != run_id:
+                    return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+                if not _basis_run_order_ok(
+                    run_id,
+                    runs_by_id=runs_by_id,
+                    catalog_dir=catalog_dir,
+                    cell_earliest_ts=cell_earliest_ts,
+                ):
+                    return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+                for bk in ("max_atol", "floor_atol", "unit"):
+                    if (
+                        bk in b_data
+                        and _is_non_bool_finite_number(b_data[bk])
+                        and float(b_data[bk]) >= 0.0
+                        and bound_atol is None
+                    ):
+                        bound_atol = float(b_data[bk])
+                for bk in ("max_rtol", "floor_rtol"):
+                    if (
+                        bk in b_data
+                        and _is_non_bool_finite_number(b_data[bk])
+                        and float(b_data[bk]) >= 0.0
+                        and bound_rtol is None
+                    ):
+                        bound_rtol = float(b_data[bk])
+
+        if (bound_atol is not None and atol > bound_atol + 1e-18) or (
+            bound_rtol is not None and rtol > bound_rtol + 1e-18
+        ):
+            raise ParityValidationError(
+                _issue(
+                    "G11_TOLERANCE_EXCEEDS_FLOOR",
+                    f"tolerance[{tol_id}]",
+                    f"published_precision tolerance (atol={atol}, rtol={rtol}) exceeds declared bound ({bound_atol}, {bound_rtol})",
+                )
+            )
         return {"verdict": None, "flags": [], "floor": None}
 
     if basis != "decomposition_floor":
@@ -706,50 +1171,101 @@ def evaluate_g11_cell_tolerances(
     if not isinstance(be, Mapping):
         return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
 
-    # Check basis tier & shape coverage against citing cell
-    cell_tier = str(cell.get("data_tier", ""))
-    basis_tier = str(be.get("data_tier", ""))
-    if basis_tier and cell_tier and DATA_TIER_RANK.get(basis_tier, -1) < DATA_TIER_RANK.get(cell_tier, 999):
+    # Check basis tier & shape/dtype coverage against citing cell
+    cell_tier = str(cell.get("data_tier", "")).strip()
+    basis_tier = str(be.get("data_tier", "")).strip()
+    if not basis_tier or (cell_tier and DATA_TIER_RANK.get(basis_tier, -1) < DATA_TIER_RANK.get(cell_tier, 999)):
         return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
 
     basis_shapes = be.get("shapes")
-    if isinstance(basis_shapes, Mapping) and ours_arrays and not _shapes_cover(basis_shapes, ours_arrays):
+    if not basis_shapes or (ours_arrays and not _shapes_cover(basis_shapes, ours_arrays)):
         return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
 
-    # Measure reference-arm floor ONLY from basis_evidence dump or explicit basis artifact
-    floor_atol = 0.0
-    floor_rtol = 0.0
-    dump_sha = str(be.get("dump_sha256") or "")
-    run_id = str(be.get("run_id") or "")
-    case = str(be.get("case") or "") or None
+    dtype_raw = str(tol.get("dtype", "float32")).strip().lower()
+    norm_dt = _normalize_friendly_dtype(dtype_raw)
+    be_dtypes = be.get("dtypes")
+    if be_dtypes is not None and not _dtypes_cover(be_dtypes, norm_dt, ours_arrays):
+        return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+
+    # Measure reference-arm floor ONLY from verified basis_evidence/<run_id>.json or sealed_dump.v1
+    dump_sha = str(be.get("dump_sha256") or "").strip()
+    run_id = str(be.get("run_id") or "").strip()
+    case = str(be.get("case") or "").strip() or None
+    if not run_id and not dump_sha:
+        return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+
+    basis_json: Path | None = None
+    if run_id:
+        try:
+            safe_rid = validate_safe_store_segment(run_id, "basis_evidence.run_id")
+        except ValueError:
+            return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+        basis_json = store.root / "basis_evidence" / f"{safe_rid}.json"
+
     cache_key = f"{dump_sha}:{case or ''}:{run_id}"
     measured: dict[str, Any] | None = floor_cache.get(cache_key) if floor_cache is not None else None
     if measured is None:
-        basis_json = store.root / "basis_evidence" / f"{run_id}.json" if run_id else None
         if basis_json is not None and basis_json.exists():
-            measured = json.loads(basis_json.read_text(encoding="utf-8"))
+            try:
+                loaded_b = json.loads(basis_json.read_text(encoding="utf-8"))
+            except (ValueError, UnicodeDecodeError, OSError):
+                return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+            if not isinstance(loaded_b, Mapping):
+                return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+            if str(loaded_b.get("run_id") or "") != run_id or loaded_b.get("has_f64_arm") is not True:
+                return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+            b_tier = str(loaded_b.get("data_tier") or "").strip()
+            if not b_tier or (cell_tier and DATA_TIER_RANK.get(b_tier, -1) < DATA_TIER_RANK.get(cell_tier, 999)):
+                return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+            b_shapes = loaded_b.get("shapes")
+            if not b_shapes or (ours_arrays and not _shapes_cover(b_shapes, ours_arrays)):
+                return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+            b_dtypes = loaded_b.get("dtypes")
+            if b_dtypes is None or not _dtypes_cover(b_dtypes, norm_dt, ours_arrays):
+                return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+            if not _is_non_bool_finite_number(loaded_b.get("floor_atol")) or float(loaded_b["floor_atol"]) < 0.0:
+                return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+            if not _is_non_bool_finite_number(loaded_b.get("floor_rtol")) or float(loaded_b["floor_rtol"]) < 0.0:
+                return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+            if not _basis_run_order_ok(
+                run_id,
+                runs_by_id=runs_by_id,
+                catalog_dir=catalog_dir,
+                cell_earliest_ts=cell_earliest_ts,
+            ):
+                return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+            measured = dict(loaded_b)
         elif dump_sha:
             try:
                 measured = _measure_ref_arm_floor_from_dump(store, dump_sha256=dump_sha, case=case)
-            except SealedDumpError:
-                return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+            except SealedDumpError as exc:
+                err_s = str(exc)
+                flags_fail = ["basis_insufficient"]
+                if "legacy_npz_unverified_input_quantization" in err_s:
+                    flags_fail.append("legacy_npz_unverified_input_quantization")
+                elif "input_quantization_confounded" in err_s:
+                    flags_fail.append("input_quantization_confounded")
+                return {"verdict": "fail", "flags": sorted(set(flags_fail)), "floor": None}
             man_raw = measured.get("manifest")
             man = man_raw if isinstance(man_raw, Mapping) else {}
             man_schema = man.get("schema_version") or man.get("schema")
             if man_schema != "sealed_dump.v1" or not measured.get("has_f64_arm"):
                 return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
         else:
-            measured = {"has_f64_arm": False, "floor_atol": 0.0, "floor_rtol": 0.0}
+            # Neither basis_evidence/<run_id>.json nor sealed_dump.v1 exists -> fail closed!
+            return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
         if floor_cache is not None:
             floor_cache[cache_key] = measured
 
-    if measured.get("floor_atol") is not None:
-        floor_atol = float(measured["floor_atol"])
-    if measured.get("floor_rtol") is not None:
-        floor_rtol = float(measured["floor_rtol"])
+    if not measured.get("has_f64_arm"):
+        return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
 
-    dtype_raw = str(tol.get("dtype", "float32")).strip().lower()
-    norm_dt = _normalize_friendly_dtype(dtype_raw)
+    if not _is_non_bool_finite_number(measured.get("floor_atol")) or not _is_non_bool_finite_number(
+        measured.get("floor_rtol")
+    ):
+        return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
+    floor_atol = float(measured["floor_atol"])
+    floor_rtol = float(measured["floor_rtol"])
     eps_dtype = float(_FLOAT_EPS.get(norm_dt, 2.0**-23))
 
     mult_raw = use.get("floor_multiple") if use.get("floor_multiple") is not None else tol.get("floor_multiple")
@@ -790,6 +1306,8 @@ def resolve_precision_amplification(
             "effective_use": use,
             "fallback_from": None,
             "incompatibility_class": None,
+            "confounded": False,
+            "confound_flag": None,
         }
 
     # Find sealed dump sha from basis_evidence or cell manifest
@@ -812,6 +1330,8 @@ def resolve_precision_amplification(
             "effective_use": use,
             "fallback_from": None,
             "incompatibility_class": None,
+            "confounded": False,
+            "confound_flag": None,
             "reason": "no_sealed_dump",
         }
 
@@ -820,8 +1340,23 @@ def resolve_precision_amplification(
     if measured is None:
         try:
             measured = _measure_ref_arm_floor_from_dump(store, dump_sha256=dump_sha, case=case)
-        except SealedDumpError:
-            measured = {"has_f64_arm": False, "floor_atol": None, "floor_rtol": None}
+        except SealedDumpError as exc:
+            err_s = str(exc)
+            cflag = (
+                "legacy_npz_unverified_input_quantization"
+                if "legacy_npz_unverified_input_quantization" in err_s
+                else "input_quantization_confounded"
+            )
+            return {
+                "triggered": False,
+                "unused_fallback": False,
+                "effective_use": use,
+                "fallback_from": None,
+                "incompatibility_class": None,
+                "confounded": True,
+                "confound_flag": cflag,
+                "error": err_s,
+            }
         if floor_cache is not None:
             floor_cache[cache_key] = measured
 
@@ -832,11 +1367,14 @@ def resolve_precision_amplification(
             "effective_use": use,
             "fallback_from": None,
             "incompatibility_class": None,
+            "confounded": False,
+            "confound_flag": None,
             "no_f64_arm": True,
         }
 
     dtype_raw = str(tol.get("dtype", "float32") if isinstance(tol, Mapping) else "float32").strip().lower()
     norm_dt = _normalize_friendly_dtype(dtype_raw)
+    eps_dtype = float(_FLOAT_EPS.get(norm_dt, 2.0**-23))
     max_ut_map = pa.get("max_useful_tolerance") or {}
     ut_spec = max_ut_map.get(dtype_raw) or max_ut_map.get(norm_dt) or next(iter(max_ut_map.values()), {})
     max_atol = float(ut_spec.get("atol", math.inf))
@@ -844,7 +1382,7 @@ def resolve_precision_amplification(
     floor_atol = float(measured["floor_atol"] or 0.0)
     floor_rtol = float(measured["floor_rtol"] or 0.0)
 
-    if floor_atol > max_atol or floor_rtol > max_rtol:
+    if max(floor_atol, eps_dtype) > max_atol or max(floor_rtol, eps_dtype) > max_rtol:
         fb = pa.get("fallback_use")
         if isinstance(fb, Mapping):
             return {
@@ -853,6 +1391,8 @@ def resolve_precision_amplification(
                 "effective_use": dict(fb),
                 "fallback_from": "within_tolerance",
                 "incompatibility_class": "precision_amplification",
+                "confounded": False,
+                "confound_flag": None,
                 "floor_atol": floor_atol,
                 "floor_rtol": floor_rtol,
             }
@@ -863,6 +1403,8 @@ def resolve_precision_amplification(
         "effective_use": use,
         "fallback_from": None,
         "incompatibility_class": None,
+        "confounded": False,
+        "confound_flag": None,
         "floor_atol": floor_atol,
         "floor_rtol": floor_rtol,
     }
@@ -886,10 +1428,19 @@ def run_plugin_metric_subprocess(
     """Execute a third-party plugin metric in an isolated child Python subprocess."""
     import tempfile
 
-    raw_impl, _, expected_sha = impl.partition("@")
+    raw_impl, has_pin, expected_sha = impl.partition("@")
     if ":" not in raw_impl:
         raise ParityValidationError(_issue("G12_PLUGIN_INVALID_IMPL", "use.metric.impl", f"plugin impl must be module:attr[@sha256], got {impl!r}"))
     module_name, attr_name = raw_impl.split(":", 1)
+    if not module_name.strip() or not attr_name.strip():
+        raise ParityValidationError(_issue("G12_PLUGIN_INVALID_IMPL", "use.metric.impl", f"plugin impl must be module:attr[@sha256], got {impl!r}"))
+    norm_pin: str | None = None
+    if has_pin:
+        norm_pin = expected_sha.strip().lower()
+        if not is_sha256_hex(norm_pin):
+            raise ParityValidationError(_issue("G12_PLUGIN_INVALID_IMPL", "use.metric.impl", f"plugin impl @sha256 pin must be 64-hex, got {expected_sha!r}"))
+
+    sanitized_env = {k: os.environ[k] for k in _PLUGIN_ENV_ALLOWLIST if k in os.environ}
 
     with tempfile.TemporaryDirectory(prefix="bth_plugin_") as tmp_dir:
         tmp = Path(tmp_dir)
@@ -904,7 +1455,7 @@ def run_plugin_metric_subprocess(
                     "module_name": module_name.strip(),
                     "attr_name": attr_name.strip(),
                     "metric_id": metric_id,
-                    "expected_sha256": expected_sha.strip() or None,
+                    "expected_sha256": norm_pin,
                     "ours_npz": str(ours_p),
                     "ref_npz": str(ref_p),
                     "kwargs": dict(kwargs or {}),
@@ -914,18 +1465,50 @@ def run_plugin_metric_subprocess(
             ),
             encoding="utf-8",
         )
-        proc = subprocess.run(
-            [sys.executable, "-c", _PLUGIN_CHILD_CODE, str(cfg_p)],
-            capture_output=True,
-            text=True,
-            env=os.environ.copy(),
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", _PLUGIN_CHILD_CODE, str(cfg_p)],
+                capture_output=True,
+                text=True,
+                env=sanitized_env,
+                timeout=30,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ParityValidationError(
+                _issue("G12_PLUGIN_REFUSED", "use.metric.impl", f"plugin metric {impl!r} timed out after 30s")
+            ) from exc
     if proc.returncode != 0:
         err_msg = proc.stdout.strip() or proc.stderr.strip() or f"plugin subprocess failed with code {proc.returncode}"
         raise ParityValidationError(_issue("G12_PLUGIN_REFUSED", "use.metric.impl", err_msg))
-    out = json.loads(proc.stdout)
-    res = dict(out.get("result") or {})
+    try:
+        out = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise ParityValidationError(
+            _issue("G12_PLUGIN_REFUSED", "use.metric.impl", f"plugin metric produced invalid JSON: {exc}")
+        ) from exc
+    if not isinstance(out, Mapping) or not isinstance(out.get("result"), Mapping):
+        raise ParityValidationError(
+            _issue("G12_PLUGIN_REFUSED", "use.metric.impl", "plugin metric output missing 'result' dict")
+        )
+    res = dict(out["result"])
+    for req_key in ("value", "ci_low", "ci_high"):
+        if req_key not in res or not _is_non_bool_finite_number(res[req_key]):
+            raise ParityValidationError(
+                _issue("G12_PLUGIN_REFUSED", "use.metric.impl", f"plugin metric result missing finite {req_key!r}")
+            )
+    if float(res["ci_low"]) > float(res["ci_high"]):
+        raise ParityValidationError(
+            _issue("G12_PLUGIN_REFUSED", "use.metric.impl", "plugin metric returned ci_low > ci_high")
+        )
+    if (
+        "p_value" in res
+        and res["p_value"] is not None
+        and (not _is_non_bool_finite_number(res["p_value"]) or not (0.0 <= float(res["p_value"]) <= 1.0))
+    ):
+        raise ParityValidationError(
+            _issue("G12_PLUGIN_REFUSED", "use.metric.impl", "plugin metric returned invalid p_value")
+        )
     res.setdefault("plugin_metric", True)
     res.setdefault("metric_id", metric_id)
     return res
@@ -1010,6 +1593,135 @@ def _eval_builtin_metric_result(
     raise ParityValidationError(_issue("G10_UNSUPPORTED_KIND", "use.parity_kind", f"unsupported non-exact kind {parity_kind!r}"))
 
 
+def evaluate_approximate_kind(
+    *,
+    use: Mapping[str, Any],
+    ours_arrays: Mapping[str, Any],
+    ref_arrays: Mapping[str, Any],
+    tol: Mapping[str, Any] | None = None,
+    evidence_script_paths: Sequence[Path] = (),
+    evidence_script_shas: Sequence[str] = (),
+    allow_all_nonfinite_matching_masks: bool = False,
+) -> dict[str, Any]:
+    """Grade ``approximate`` trade-off parity cells against tolerance / quality_budget."""
+    validate_arrays_for_kind("approximate", [ours_arrays, ref_arrays])
+    qb = use.get("quality_budget")
+    qb_map = qb if isinstance(qb, Mapping) else {}
+
+    def _pick_num(*vals: Any) -> float | None:
+        for v in vals:
+            if _is_non_bool_finite_number(v) and float(v) >= 0.0:
+                return float(v)
+        return None
+
+    atol = _pick_num(
+        tol.get("atol") if isinstance(tol, Mapping) else None,
+        use.get("atol"),
+        qb_map.get("atol"),
+        qb_map.get("max_abs_diff"),
+        use.get("margin"),
+        qb_map.get("margin"),
+        qb if not isinstance(qb, Mapping) else None,
+    )
+    if atol is None:
+        atol = 0.0
+    rtol = _pick_num(
+        tol.get("rtol") if isinstance(tol, Mapping) else None,
+        use.get("rtol"),
+        qb_map.get("rtol"),
+    )
+    if rtol is None:
+        rtol = 0.0
+
+    metric_id, impl = _metric_id_and_impl(use)
+    if impl and not impl.startswith("bathos.parity.metrics:"):
+        plugin_res = run_plugin_metric_subprocess(
+            impl=impl,
+            metric_id=metric_id or str(use.get("quality_metric") or "approximate"),
+            ours_arrays=ours_arrays,
+            ref_arrays=ref_arrays,
+            kwargs={"atol": atol, "rtol": rtol, "quality_budget": qb if not isinstance(qb, Mapping) else dict(qb_map)},
+            evidence_script_paths=evidence_script_paths,
+            evidence_script_shas=evidence_script_shas,
+        )
+        ci_hi = plugin_res.get("ci_high")
+        val = plugin_res.get("value")
+        verdict = "fail"
+        flags: list[str] = ["kind_shortfall"]
+        bound = atol if atol > 0.0 else float(use.get("margin") or 0.0)
+        if (ci_hi is not None and float(ci_hi) <= bound) or (
+            val is not None and ci_hi is None and float(val) <= bound
+        ):
+            verdict = "pass"
+            flags = []
+        return {"verdict": verdict, "flags": flags, "metric_values": plugin_res, "p_value": plugin_res.get("p_value")}
+
+    common = sorted(set(ours_arrays) & set(ref_arrays))
+    if not common:
+        return {
+            "verdict": "inconclusive",
+            "flags": ["statistic_undefined"],
+            "metric_values": {
+                "quality_metric": use.get("quality_metric"),
+                "gained_quantity": use.get("gained_quantity"),
+                "gained_measurement": use.get("gained_measurement"),
+                "atol": atol,
+                "rtol": rtol,
+            },
+            "p_value": 1.0,
+        }
+
+    max_abs = 0.0
+    max_rel = 0.0
+    all_ok = True
+    degenerate_reasons: list[str] = []
+    for k in common:
+        try:
+            ew = compare_within_tolerance(
+                ours_arrays[k],
+                ref_arrays[k],
+                atol=atol,
+                rtol=rtol,
+                allow_all_nonfinite_matching_masks=allow_all_nonfinite_matching_masks,
+            )
+        except ParityMetricError:
+            all_ok = False
+            continue
+        if ew.degenerate:
+            degenerate_reasons.append(f"{k}: {ew.reason}")
+        if not ew.within_tolerance:
+            all_ok = False
+        if ew.max_abs_diff is not None and math.isfinite(ew.max_abs_diff):
+            max_abs = max(max_abs, float(ew.max_abs_diff))
+        if ew.max_rel_diff is not None and math.isfinite(ew.max_rel_diff):
+            max_rel = max(max_rel, float(ew.max_rel_diff))
+
+    flags_out: list[str] = []
+    if degenerate_reasons:
+        verdict = "fail"
+        flags_out.append("degenerate_values")
+    elif all_ok:
+        verdict = "pass"
+    else:
+        verdict = "fail"
+        flags_out.append("kind_shortfall")
+
+    mv: dict[str, Any] = {
+        "metric_id": metric_id or str(use.get("quality_metric") or "approximate"),
+        "quality_metric": use.get("quality_metric"),
+        "gained_quantity": use.get("gained_quantity"),
+        "gained_measurement": use.get("gained_measurement"),
+        "quality_budget": qb,
+        "max_abs_diff": max_abs,
+        "max_rel_diff": max_rel,
+        "atol": atol,
+        "rtol": rtol,
+    }
+    if degenerate_reasons:
+        mv["degenerate_reasons"] = degenerate_reasons
+    return {"verdict": verdict, "flags": flags_out, "metric_values": mv, "p_value": None}
+
+
 def evaluate_non_exact_kind(
     *,
     parity_kind: str,
@@ -1017,10 +1729,22 @@ def evaluate_non_exact_kind(
     ours_arrays: Mapping[str, Any],
     ref_arrays: Mapping[str, Any],
     alpha: float | None = None,
+    tol: Mapping[str, Any] | None = None,
     evidence_script_paths: Sequence[Path] = (),
     evidence_script_shas: Sequence[str] = (),
+    allow_all_nonfinite_matching_masks: bool = False,
 ) -> dict[str, Any]:
-    """Grade association or distributional evidence (built-in or isolated plugin)."""
+    """Grade association, distributional, or approximate evidence (built-in or isolated plugin)."""
+    if parity_kind == "approximate":
+        return evaluate_approximate_kind(
+            use=use,
+            ours_arrays=ours_arrays,
+            ref_arrays=ref_arrays,
+            tol=tol,
+            evidence_script_paths=evidence_script_paths,
+            evidence_script_shas=evidence_script_shas,
+            allow_all_nonfinite_matching_masks=allow_all_nonfinite_matching_masks,
+        )
     validate_arrays_for_kind(parity_kind, [ours_arrays, ref_arrays])
     eff_alpha = float(alpha if alpha is not None else use.get("alpha", 0.05))
     metric_id, impl = _metric_id_and_impl(use)
@@ -1175,15 +1899,22 @@ def _recompute_cell_at_alpha(
     use: Mapping[str, Any],
     alpha_adj: float,
     raw_pair: tuple[dict[str, Any], dict[str, Any]] | None,
+    *,
+    evidence_script_paths: Sequence[Path] = (),
+    evidence_script_shas: Sequence[str] = (),
 ) -> dict[str, Any]:
+    if str(cell.get("verdict", "")) not in {"pass", "inconclusive"}:
+        return {}
     kind = str(cell.get("declared_kind", ""))
     if kind == "behavioural":
         counts = cell.get("input_counts") or {}
         n_total = int(counts.get("total", 0))
         n_agree = int(counts.get("agreeing", 0))
+        if n_total < 1 or n_agree < 0 or n_agree > n_total:
+            return {}
         thr = float(_threshold_scalar(use) or 1.0)
         ci_lo, ci_hi = clopper_pearson_ci(n_agree, n_total, alpha=alpha_adj)
-        if ci_lo > thr:
+        if ci_lo >= thr:
             verdict = "pass"
             flags = [f for f in cell.get("flags", []) if f != "kind_shortfall"]
             achieved = sorted(set(cell.get("achieved_kinds") or []) | {"behavioural"}, key=PARITY_KINDS_ORDER.index)
@@ -1199,7 +1930,7 @@ def _recompute_cell_at_alpha(
         mv.update({"ci_low": ci_lo, "ci_high": ci_hi, "alpha_adjusted": alpha_adj})
         return {"verdict": verdict, "flags": flags, "achieved_kinds": achieved, "metric_values": mv}
 
-    if raw_pair is None:
+    if raw_pair is None or not raw_pair[0] or not raw_pair[1]:
         return {}
     ev = evaluate_non_exact_kind(
         parity_kind=kind,
@@ -1207,6 +1938,8 @@ def _recompute_cell_at_alpha(
         ours_arrays=raw_pair[0],
         ref_arrays=raw_pair[1],
         alpha=alpha_adj,
+        evidence_script_paths=evidence_script_paths,
+        evidence_script_shas=evidence_script_shas,
     )
     achieved = [kind] if ev["verdict"] == "pass" else []
     non_ks_flags = [f for f in cell.get("flags", []) if f != "kind_shortfall"]
@@ -1224,38 +1957,63 @@ def apply_holm_multiplicity_to_cells(
     raw_pairs_by_cell_id: Mapping[str, tuple[dict[str, Any], dict[str, Any]]],
     *,
     p_values_by_cell_id: Mapping[str, float] | None = None,
+    effective_uses_by_cell_id: Mapping[str, Mapping[str, Any]] | None = None,
+    evidence_script_paths: Sequence[Path] = (),
+    evidence_script_shas: Sequence[str] = (),
 ) -> None:
     """Apply step-down Holm adjustment in-place per use_id where multiplicity == 'holm'."""
     groups: dict[str, list[dict[str, Any]]] = {}
+    group_uses: dict[str, Mapping[str, Any]] = {}
     for cell in cells:
+        verdict = str(cell.get("verdict", ""))
+        flags = list(cell.get("flags") or [])
+        if any(f not in _HOLM_NON_BLOCKING_FLAGS for f in flags):
+            continue
+        if verdict not in {"pass", "inconclusive"} and not (verdict == "fail" and set(flags) <= {"kind_shortfall"}):
+            # A measured kind_shortfall failure belongs to the tested Holm family size m,
+            # though _recompute_cell_at_alpha refuses to recompute or upgrade any fail cell.
+            continue
+        counts = cell.get("input_counts") or {}
+        if int(counts.get("crashed", 0)) != 0 or int(counts.get("missing", 0)) != 0:
+            continue
+        cid = str(cell.get("cell_id", ""))
         uid = str(cell.get("use_id", ""))
-        use = uses_by_id.get(uid)
+        use = (effective_uses_by_cell_id or {}).get(cid) or uses_by_id.get(uid)
         if not isinstance(use, Mapping) or str(use.get("multiplicity", "")) != "holm":
             continue
-        blocking = {"input_mismatch", "statistic_undefined", "basis_insufficient", "side_not_invoked", "digest_mismatch", "fixture_mismatch"}
-        if any(f in blocking for f in (cell.get("flags") or [])):
+        kind = str(cell.get("declared_kind", ""))
+        if kind not in {"behavioural", "association", "distributional"}:
             continue
-        if cell.get("declared_kind") not in {"behavioural", "association", "distributional"}:
-            continue
-        if cell.get("declared_kind") == "behavioural" and (_threshold_scalar(use) or 1.0) >= 1.0:
-            continue
-        groups.setdefault(uid, []).append(cell)
+        if kind == "behavioural":
+            if (_threshold_scalar(use) or 1.0) >= 1.0:
+                continue
+            if int(counts.get("total", 0)) < 1:
+                continue
+        else:
+            raw_pair = raw_pairs_by_cell_id.get(cid)
+            if not raw_pair or not raw_pair[0] or not raw_pair[1]:
+                continue
+        eff_uid = str(use.get("id") or uid)
+        group_uses[eff_uid] = use
+        groups.setdefault(eff_uid, []).append(cell)
 
     for uid, group in groups.items():
-        use = uses_by_id[uid]
+        use = group_uses[uid]
         base_alpha = float(use.get("alpha", 0.05))
         m = len(group)
         if m <= 1:
             continue
 
         def _sort_key(c: dict[str, Any]) -> float:
+            if str(c.get("verdict", "")) == "fail":
+                return 1.0
             cid = str(c["cell_id"])
             if p_values_by_cell_id and cid in p_values_by_cell_id:
                 return float(p_values_by_cell_id[cid])
             if c.get("declared_kind") == "behavioural":
                 cnt = c.get("input_counts") or {}
                 thr = float(_threshold_scalar(use) or 1.0)
-                return clopper_pearson_p_value(int(cnt.get("agreeing", 0)), max(1, int(cnt.get("total", 1))), thr, alternative="greater") * 2.0
+                return clopper_pearson_p_value(int(cnt.get("agreeing", 0)), int(cnt.get("total", 1)), thr, alternative="greater") * 2.0
             mv = c.get("metric_values") or {}
             p_raw = mv.get("p_value")
             return float(p_raw) if p_raw is not None else 1.0
@@ -1265,7 +2023,14 @@ def apply_holm_multiplicity_to_cells(
         for i, c in enumerate(ordered):
             alpha_i = base_alpha / float(m - i)
             cid = str(c["cell_id"])
-            upd = _recompute_cell_at_alpha(c, use, alpha_i, raw_pairs_by_cell_id.get(cid))
+            upd = _recompute_cell_at_alpha(
+                c,
+                use,
+                alpha_i,
+                raw_pairs_by_cell_id.get(cid),
+                evidence_script_paths=evidence_script_paths,
+                evidence_script_shas=evidence_script_shas,
+            )
             if upd.get("verdict") == "pass":
                 c.update(upd)
             else:
@@ -1276,7 +2041,14 @@ def apply_holm_multiplicity_to_cells(
             alpha_stop = base_alpha / float(m - stop_idx)
             for c in ordered[stop_idx:]:
                 cid = str(c["cell_id"])
-                upd = _recompute_cell_at_alpha(c, use, alpha_stop, raw_pairs_by_cell_id.get(cid))
+                upd = _recompute_cell_at_alpha(
+                    c,
+                    use,
+                    alpha_stop,
+                    raw_pairs_by_cell_id.get(cid),
+                    evidence_script_paths=evidence_script_paths,
+                    evidence_script_shas=evidence_script_shas,
+                )
                 if upd:
                     c.update(upd)
 
@@ -1287,8 +2059,12 @@ def apply_holm_multiplicity_to_cells(
 
 
 def _nc_path(store: ParityStore, record_id: str, use_id: str) -> tuple[Path, Path]:
-    safe_uid = use_id.replace("/", "_")
-    d = store.root / "negative_controls" / record_id
+    safe_rid = validate_safe_store_segment(record_id, "record_id")
+    safe_uid = validate_safe_store_segment(use_id.replace("/", "_"), "use_id")
+    nc_root = (store.root / "negative_controls").resolve()
+    d = (nc_root / safe_rid).resolve()
+    if d != nc_root / safe_rid or nc_root not in d.parents:
+        raise ValueError(f"Unsafe negative_controls directory for record_id={record_id!r}")
     return d / f"{safe_uid}.json", d / f"{safe_uid}.arrays.npz"
 
 
@@ -1335,11 +2111,21 @@ def write_negative_control_evidence(
     return json_p
 
 
-def _choose_metric_actor_for_use(store: ParityStore, use: Mapping[str, Any]) -> JudgementActor | None:
+def _choose_metric_actor_for_use(
+    store: ParityStore,
+    use: Mapping[str, Any],
+    *,
+    judgement_mark: str | None = None,
+    enforce_judgement_mark: bool = False,
+) -> JudgementActor | None:
     jid = str(use.get("judgement_id") or "")
     if not jid:
         return None
+    if enforce_judgement_mark and judgement_mark is None:
+        return None
     try:
+        if enforce_judgement_mark:
+            return load_judgement(store.root, jid, up_to=judgement_mark).actor
         return load_judgement(store.root, jid).actor
     except (JudgementError, OSError):
         return None
@@ -1351,6 +2137,7 @@ def _nc_failed_gating_metric(
     *,
     use: Mapping[str, Any],
     tol: Mapping[str, Any] | None,
+    loaded_files: Mapping[str, Any] | None = None,
 ) -> bool:
     per_input = nc_payload.get("per_input")
     if isinstance(per_input, Mapping) and per_input:
@@ -1366,22 +2153,40 @@ def _nc_failed_gating_metric(
             if thr >= 1.0:
                 return agree < total
             _, ci_hi = clopper_pearson_ci(agree, max(1, total), alpha=float(use.get("alpha", 0.05)))
-            return ci_hi < thr or (agree / max(1, total)) < thr
+            return ci_hi < thr
         return agree < total
 
     if not npz_path.exists():
         return False
+    try:
+        decoded_npz = decode_npz(npz_path.read_bytes())
+    except (ValueError, zipfile.BadZipFile, EOFError, OSError):
+        return False
     raw = {
         k: (np.frombuffer(v.data, dtype=np.dtype(v.dtype).newbyteorder("<")).reshape(v.shape) if isinstance(v, RawArray) else v)
-        for k, v in decode_npz(npz_path.read_bytes()).items()
+        for k, v in decoded_npz.items()
     }
     ours_arrays = {k[len("ours__"):]: v for k, v in raw.items() if k.startswith("ours__")}
     ref_arrays = {k[len("ref__"):]: v for k, v in raw.items() if k.startswith("ref__")}
     if not ours_arrays or not ref_arrays:
         return False
 
+    nc_calls = nc_payload.get("compared_calls")
+    if isinstance(nc_calls, Sequence) and not isinstance(nc_calls, (str, bytes)) and nc_calls:
+        g25_res = check_g25_manifest(
+            nc_payload,
+            ours_arrays=ours_arrays,
+            ref_arrays=ref_arrays,
+            dump_arrays=None,
+            ref_dump_keys={},
+            use=use,
+            is_sealed_ref=False,
+            loaded_files=loaded_files,
+        )
+        if g25_res.get("flags"):
+            return False
+
     kind = str(use.get("parity_kind", ""))
-    # Built-in elementwise comparator for bitwise / within_tolerance (even if another wrapper is declared)
     if kind == "bitwise":
         for k in sorted(set(ours_arrays) & set(ref_arrays)):
             if not compare_bitwise(ours_arrays[k], ref_arrays[k]).equal:
@@ -1398,30 +2203,47 @@ def _nc_failed_gating_metric(
                 return True
         return False
     if kind == "behavioural":
-        fn = use.get("decision_function")
-        if isinstance(fn, str) and ":" in fn:
-            mod_name, attr = fn.split(":", 1)
-            dec = getattr(importlib.import_module(mod_name), attr)
+        fn_spec = use.get("decision_function")
+        if fn_spec is not None:
+            dec = resolve_decision_fn(fn_spec)
+            if dec is None:
+                return False
             common = sorted(set(ours_arrays) & set(ref_arrays))
+            if not common:
+                return False
             o_val = ours_arrays[common[0]] if len(common) == 1 else {k: ours_arrays[k] for k in common}
             r_val = ref_arrays[common[0]] if len(common) == 1 else {k: ref_arrays[k] for k in common}
-            return dec(o_val) != dec(r_val)
+            try:
+                dec_o = dec(o_val)
+                dec_r = dec(r_val)
+            except Exception:
+                return False
+            return not decisions_equal(dec_o, dec_r)
         for k in sorted(set(ours_arrays) & set(ref_arrays)):
             if not compare_bitwise(ours_arrays[k], ref_arrays[k]).equal:
                 return True
         return False
-    ev = evaluate_non_exact_kind(parity_kind=kind, use=use, ours_arrays=ours_arrays, ref_arrays=ref_arrays)
+    try:
+        ev = evaluate_non_exact_kind(parity_kind=kind, use=use, ours_arrays=ours_arrays, ref_arrays=ref_arrays, tol=tol)
+    except (ParityValidationError, ParityMetricError):
+        return False
     return ev["verdict"] == "fail"
 
 
 def collect_nc_run_ids(store: ParityStore, record_id: str) -> list[str]:
     """Return every negative-control run_id recorded under *record_id*."""
-    nc_dir = store.root / "negative_controls" / record_id
+    safe_rid = validate_safe_store_segment(record_id, "record_id")
+    nc_dir = store.root / "negative_controls" / safe_rid
     if not nc_dir.is_dir():
         return []
     rids: list[str] = []
     for p in sorted(nc_dir.glob("*.json")):
-        payload = json.loads(p.read_text(encoding="utf-8"))
+        try:
+            payload = json.loads(p.read_text(encoding="utf-8"))
+        except (ValueError, UnicodeDecodeError, OSError):
+            continue
+        if not isinstance(payload, Mapping):
+            continue
         rid = str(payload.get("run_id") or "").strip()
         if rid and rid not in rids:
             rids.append(rid)
@@ -1437,18 +2259,22 @@ def check_g23_use_discrimination(
     tols_by_id: Mapping[str, Mapping[str, Any]],
     terminal_run_ids: set[str] | None = None,
     effective_uses_by_cell_id: Mapping[str, Mapping[str, Any]] | None = None,
+    nc_loaded_files_by_run_id: Mapping[str, Mapping[str, Any]] | None = None,
+    judgement_mark: str | None = None,
+    enforce_judgement_mark: bool = False,
 ) -> None:
     """Verify every cell's active use has a discriminating, terminal, independent negative control."""
     use_tol_map: dict[str, Mapping[str, Any] | None] = {}
     for c in cells:
         uid = str(c.get("use_id", ""))
-        tid = c.get("tolerance_id")
-        if tid and tid in tols_by_id:
+        tid = c.get("tolerance_ref") or c.get("tolerance_id")
+        if tid and str(tid) in tols_by_id:
             use_tol_map.setdefault(uid, tols_by_id[str(tid)])
 
     checked: dict[str, bool] = {}
     for c in cells:
-        if c.get("verdict") != "pass":
+        verdict = str(c.get("verdict", ""))
+        if verdict not in {"pass", "inconclusive", "not_run"}:
             continue
         cid = str(c["cell_id"])
         eff_use = (effective_uses_by_cell_id or {}).get(cid) or uses_by_id.get(str(c.get("use_id", "")))
@@ -1457,27 +2283,49 @@ def check_g23_use_discrimination(
         uid = str(eff_use.get("id") or c.get("use_id", ""))
         if uid not in checked:
             ok = False
-            json_p, npz_p = _nc_path(store, record_id, uid)
-            if json_p.exists():
-                nc = json.loads(json_p.read_text(encoding="utf-8"))
-                nc_run_id = str(nc.get("run_id") or "")
-                run_ok = terminal_run_ids is None or nc_run_id in terminal_run_ids
-                crash_ok = int(nc.get("n_crashed", 0)) == 0
-                defect_ok = str(nc.get("defect_location", "implementation")) not in {
-                    "evidence_script_output",
-                    "script_output_only",
-                    "evidence_only",
-                }
-                actor_ok = True
-                cm_actor = _choose_metric_actor_for_use(store, eff_use)
-                if cm_actor is not None:
+            try:
+                json_p, npz_p = _nc_path(store, record_id, uid)
+            except ValueError:
+                json_p, npz_p = None, None
+            if json_p is not None and npz_p is not None and json_p.exists():
+                try:
+                    nc = json.loads(json_p.read_text(encoding="utf-8"))
+                except (ValueError, UnicodeDecodeError, OSError):
+                    nc = None
+                if isinstance(nc, Mapping):
+                    nc_run_id = str(nc.get("run_id") or "").strip()
+                    run_ok = bool(nc_run_id) and (terminal_run_ids is None or nc_run_id in terminal_run_ids)
                     try:
-                        nc_actor = parse_actor(nc.get("actor"))
-                        actor_ok = not same_actor(nc_actor, cm_actor)
-                    except JudgementError:
-                        actor_ok = False
-                if run_ok and crash_ok and defect_ok and actor_ok:
-                    ok = _nc_failed_gating_metric(nc, npz_p, use=eff_use, tol=use_tol_map.get(uid))
+                        crash_ok = int(nc.get("n_crashed", 0)) == 0
+                    except (TypeError, ValueError):
+                        crash_ok = False
+                    defect_ok = str(nc.get("defect_location", "implementation")) not in {
+                        "evidence_script_output",
+                        "script_output_only",
+                        "evidence_only",
+                    }
+                    cm_actor = _choose_metric_actor_for_use(
+                        store,
+                        eff_use,
+                        judgement_mark=judgement_mark,
+                        enforce_judgement_mark=enforce_judgement_mark,
+                    )
+                    actor_ok = False
+                    if cm_actor is not None:
+                        try:
+                            nc_actor = parse_actor(nc.get("actor"))
+                            actor_ok = not same_actor(nc_actor, cm_actor)
+                        except JudgementError:
+                            actor_ok = False
+                    if run_ok and crash_ok and defect_ok and actor_ok:
+                        nc_lf = (nc_loaded_files_by_run_id or {}).get(nc_run_id)
+                        ok = _nc_failed_gating_metric(
+                            nc,
+                            npz_p,
+                            use=eff_use,
+                            tol=use_tol_map.get(uid) or use_tol_map.get(str(c.get("use_id", ""))),
+                            loaded_files=nc_lf,
+                        )
             checked[uid] = ok
 
         if not checked[uid]:
@@ -1485,6 +2333,6 @@ def check_g23_use_discrimination(
             if "use_not_discriminated" not in flags:
                 flags.append("use_not_discriminated")
             c["flags"] = sorted(flags)
-            if c.get("verdict") != "fail":
+            if verdict == "pass":
                 c["verdict"] = "inconclusive"
                 c["achieved_kinds"] = []

@@ -336,6 +336,7 @@ class TestMinimalGraderAndNCs:
             input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
             compared_calls=both_sides(),
         )
+        seed_passing_nc(store, cat, "demo-record-v1", "score-main")
         return store, cat, decl_path, cid
 
     def test_cc1_evidence_without_compared_call_records_is_refused_by_name(self, tmp_path: Path) -> None:

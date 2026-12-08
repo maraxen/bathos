@@ -434,6 +434,8 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
         quals.append("control")
     if parity_meta.get("legacy"):
         quals.append("legacy")
+    if _has_plugin_metric(report_body):
+        quals.append("plugin metric")
     dirty_k = _dirty_runs_count(report_body)
     if dirty_k > 0:
         quals.append(f"dirty runs ({dirty_k})")
@@ -456,6 +458,18 @@ def _has_in_house_reference(report_body: Mapping[str, Any]) -> bool:
     return any(
         isinstance(r, Mapping) and r.get("in_house") is True and r.get("role", "comparator") == "comparator"
         for r in report_body.get("references", [])
+    )
+
+
+def _has_plugin_metric(report_body: Mapping[str, Any]) -> bool:
+    parity_meta = report_body.get("parity_metadata", {})
+    if isinstance(parity_meta, Mapping) and bool(parity_meta.get("has_plugin_metric")):
+        return True
+    return any(
+        isinstance(c, Mapping)
+        and isinstance(c.get("metric_values"), Mapping)
+        and c["metric_values"].get("plugin_metric") is True
+        for c in report_body.get("cells", [])
     )
 
 
@@ -762,6 +776,8 @@ def validate_badge(t0: str, t1: str, report_body: Mapping[str, Any]) -> list[str
             errors.append("T0 must not contain 'superseded runs (k)' qualifier")
     if parity_meta.get("legacy") and "legacy" not in t1_segs:
         errors.append("T1 missing 'legacy' qualifier")
+    if _has_plugin_metric(report_body) and "plugin metric" not in t1_segs:
+        errors.append("T1 missing 'plugin metric' qualifier")
 
     cell_counts = report_body.get("cell_counts", {})
     tol_f = int(cell_counts.get("tolerated_failing") or 0) if isinstance(cell_counts, Mapping) else 0
