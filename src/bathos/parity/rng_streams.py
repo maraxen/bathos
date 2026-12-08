@@ -37,6 +37,7 @@ from bathos.errors import (
     StreamBundleError,
     StreamExhaustedError,
     StreamUnusedError,
+    TorchAdapterError,
 )
 from bathos.parity.npy_stdlib import (
     RawArray,
@@ -46,7 +47,7 @@ from bathos.parity.npy_stdlib import (
     encode_npz,
     normalize_dtype_str,
 )
-from bathos.parity.rng import DrawSite, DrawSiteTracker, RngCheckResult, SchemeMapping
+from bathos.parity.rng import DrawSite, DrawSiteTracker, RngCheckResult, RngViolation, SchemeMapping
 from bathos.parity.schema import RNG_TRANSFORMS
 from bathos.parity.store import validate_safe_store_segment
 
@@ -71,7 +72,9 @@ def _canonical_json_bytes(obj: Any) -> bytes:
 
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+    )
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as fh:
@@ -135,25 +138,64 @@ def transform_inverse_cdf_categorical(
     """Map uniform draws *u* in ``[0, 1)`` to categorical indices via inverse CDF of *probs*."""
     u_arr = np.asarray(u, dtype=np.float64)
     p_arr = np.asarray(probs, dtype=np.float64)
-    if p_arr.ndim == 0 or p_arr.shape[axis] == 0:
+    if p_arr.ndim == 0:
         raise RngCheckError("inverse_cdf_categorical requires non-empty probs with ndim >= 1")
     if not np.all(np.isfinite(p_arr)) or np.any(p_arr < 0.0):
         raise RngCheckError("inverse_cdf_categorical requires finite non-negative probs")
     if not np.all(np.isfinite(u_arr)) or np.any(u_arr < 0.0) or np.any(u_arr >= 1.0):
         raise RngCheckError("inverse_cdf_categorical requires uniform draws u in [0, 1)")
 
-    totals = np.sum(p_arr, axis=axis, keepdims=True)
+    if p_arr.ndim == 1:
+        k = p_arr.shape[0]
+        if k == 0:
+            raise RngCheckError("inverse_cdf_categorical requires non-empty probs with ndim >= 1")
+        out_ndim = u_arr.ndim + 1
+        norm_axis = axis if axis >= 0 else out_ndim + axis
+        if not (0 <= norm_axis < out_ndim):
+            raise RngCheckError(
+                f"inverse_cdf_categorical axis {axis} out of bounds for u.ndim={u_arr.ndim}"
+            )
+        total = float(np.sum(p_arr))
+        if not (total > 0.0):
+            raise RngCheckError(
+                "inverse_cdf_categorical requires strictly positive probability sum"
+            )
+        norm_p = p_arr / total
+        cdf_1d = np.cumsum(norm_p)
+        last_pos_idx = int(np.flatnonzero(p_arr > 0.0)[-1])
+        # Clamp the last positive-probability bin (and any trailing zero bins) to 1.0 so u near 1.0
+        # can never spill into a trailing zero-probability bin due to float rounding.
+        cdf_1d[last_pos_idx:] = 1.0
+        cdf_shape = [1] * out_ndim
+        cdf_shape[norm_axis] = k
+        cdf = cdf_1d.reshape(cdf_shape)
+        u_exp = np.expand_dims(u_arr, axis=norm_axis)
+        idx = np.argmax(u_exp < cdf, axis=norm_axis).astype(np.int64, copy=False)
+        return np.minimum(idx, last_pos_idx).astype(np.int64, copy=False)
+
+    if axis < -p_arr.ndim or axis >= p_arr.ndim:
+        raise RngCheckError(
+            f"inverse_cdf_categorical axis {axis} out of bounds for probs.ndim={p_arr.ndim}"
+        )
+    norm_axis = axis if axis >= 0 else p_arr.ndim + axis
+    k = p_arr.shape[norm_axis]
+    if k == 0:
+        raise RngCheckError("inverse_cdf_categorical requires non-empty probs with ndim >= 1")
+
+    totals = np.sum(p_arr, axis=norm_axis, keepdims=True)
     if not np.all(totals > 0.0):
         raise RngCheckError("inverse_cdf_categorical requires strictly positive probability sum")
     norm_p = p_arr / totals
-    cdf = np.cumsum(norm_p, axis=axis)
-    # Clamp the final bin edge cleanly to 1.0 to avoid float rounding past 1.0
-    final_slice: list[Any] = [slice(None)] * cdf.ndim
-    final_slice[axis] = -1
-    cdf[tuple(final_slice)] = 1.0
+    cdf = np.cumsum(norm_p, axis=norm_axis)
+    pos = p_arr > 0.0
+    rev_pos_count = np.flip(np.cumsum(np.flip(pos, axis=norm_axis), axis=norm_axis), axis=norm_axis)
+    at_or_after_last_pos = (rev_pos_count == 0) | ((rev_pos_count == 1) & pos)
+    cdf = np.where(at_or_after_last_pos, 1.0, cdf)
 
-    u_exp = np.expand_dims(u_arr, axis=axis)
-    return np.argmax(u_exp < cdf, axis=axis).astype(np.int64, copy=False)
+    u_exp = np.expand_dims(u_arr, axis=norm_axis)
+    idx = np.argmax(u_exp < cdf, axis=norm_axis).astype(np.int64, copy=False)
+    last_pos_idx = (k - 1) - np.argmax(np.flip(pos, axis=norm_axis), axis=norm_axis)
+    return np.minimum(idx, last_pos_idx).astype(np.int64, copy=False)
 
 
 def _toy_test_identity(fn: Callable[..., np.ndarray]) -> None:
@@ -191,6 +233,12 @@ def _toy_test_inverse_cdf_categorical(fn: Callable[..., np.ndarray]) -> None:
     assert out.shape == expected.shape and np.array_equal(out, expected), (
         f"inverse_cdf_categorical toy test failed: expected {expected.tolist()}, got {out.tolist()}"
     )
+    probs_trail = np.array([0.3, 0.7 - 1e-15, 0.0], dtype=np.float64)
+    u_edge = np.array([1.0 - 1.1102230246251565e-16], dtype=np.float64)
+    out_trail = np.asarray(fn(u_edge, probs=probs_trail))
+    assert out_trail.tolist() == [1], (
+        f"inverse_cdf_categorical trailing-zero toy test failed: expected [1], got {out_trail.tolist()}"
+    )
 
 
 @dataclass(frozen=True)
@@ -204,7 +252,9 @@ class TransformSpec:
 
 RNG_TRANSFORM_REGISTRY: dict[str, TransformSpec] = {
     "identity": TransformSpec("identity", transform_identity, _toy_test_identity),
-    "abs_argsort_order": TransformSpec("abs_argsort_order", transform_abs_argsort_order, _toy_test_abs_argsort_order),
+    "abs_argsort_order": TransformSpec(
+        "abs_argsort_order", transform_abs_argsort_order, _toy_test_abs_argsort_order
+    ),
     "inverse_cdf_categorical": TransformSpec(
         "inverse_cdf_categorical",
         transform_inverse_cdf_categorical,
@@ -385,7 +435,9 @@ def load_stream_bundle(
     archive_path = bdir / _ARCHIVE_FILENAME
     for req_path in (pins_path, manifest_path, archive_path):
         if req_path.is_symlink() or not req_path.is_file():
-            raise StreamBundleError(f"Stream bundle missing required file {req_path.name!r} in {bdir}")
+            raise StreamBundleError(
+                f"Stream bundle missing required file {req_path.name!r} in {bdir}"
+            )
 
     try:
         pins = json.loads(pins_path.read_text(encoding="utf-8"))
@@ -423,7 +475,10 @@ def load_stream_bundle(
         raise StreamBundleError(
             f"Manifest archive_sha256 mismatch: manifest={manifest.get('archive_sha256')!r}, actual={archive_sha!r}"
         )
-    if expected_bundle_sha256 is not None and manifest_sha != expected_bundle_sha256.strip().lower():
+    if (
+        expected_bundle_sha256 is not None
+        and manifest_sha != expected_bundle_sha256.strip().lower()
+    ):
         raise StreamBundleError(
             f"Expected stream_bundle_sha256 {expected_bundle_sha256!r}, got {manifest_sha!r}"
         )
@@ -480,9 +535,7 @@ def load_stream_bundle(
                 f"Stream digest mismatch for stem {stem!r}: pin={pinned_digest!r}, actual={actual_digest!r}"
             )
         if not isinstance(site_meta, dict) or site_meta.get("canonical_digest") != actual_digest:
-            raise StreamBundleError(
-                f"Manifest canonical_digest mismatch for stem {stem!r}"
-            )
+            raise StreamBundleError(f"Manifest canonical_digest mismatch for stem {stem!r}")
         if list(raw.shape) != site_meta.get("stream_shape"):
             raise StreamBundleError(
                 f"Stream shape mismatch for stem {stem!r}: manifest={site_meta.get('stream_shape')}, actual={list(raw.shape)}"
@@ -554,6 +607,19 @@ class _BaseDrawRecorder:
         self._call_log: list[dict[str, Any]] = []
         self._call_counter = 0
 
+    @property
+    def tracker(self) -> DrawSiteTracker | None:
+        """Return the underlying C-RNG0 :class:`DrawSiteTracker` if configured."""
+        return self._tracker
+
+    def _check_outside_rng_advance(self) -> None:
+        """Hook for subclasses to report unrecorded RNG state advances."""
+        return
+
+    def _refresh_rng_snapshot(self) -> None:
+        """Hook for subclasses to refresh expected generator state after a recorded draw."""
+        return
+
     def record_draw(
         self,
         site_id: str,
@@ -561,7 +627,7 @@ class _BaseDrawRecorder:
         *,
         distribution: str | None = None,
     ) -> np.ndarray:
-        """Record one draw array at *site_id* in call order and update C-RNG0 tracking."""
+        """Record one draw array at *site_id* in call order and update C-RNG0 recording count."""
         safe_site = validate_safe_store_segment(site_id, "site_id")
         arr = _to_le_contiguous_array(value)
         declared = self._declared_sites.get(safe_site)
@@ -569,12 +635,10 @@ class _BaseDrawRecorder:
             self._tracker.record_draw(
                 safe_site,
                 shape=arr.shape,
-                dtype=declared.dtype if declared is not None and _normalize_dtype_name(declared.dtype) == _normalize_dtype_name(arr.dtype) else arr.dtype.name,
-            )
-            self._tracker.consume_draw(
-                safe_site,
-                shape=arr.shape,
-                dtype=declared.dtype if declared is not None and _normalize_dtype_name(declared.dtype) == _normalize_dtype_name(arr.dtype) else arr.dtype.name,
+                dtype=declared.dtype
+                if declared is not None
+                and _normalize_dtype_name(declared.dtype) == _normalize_dtype_name(arr.dtype)
+                else arr.dtype.name,
             )
 
         existing = self._draws_by_site.get(safe_site)
@@ -611,10 +675,7 @@ class _BaseDrawRecorder:
 
     def site_arrays(self) -> dict[str, np.ndarray]:
         """Return stacked ``(n_draws, *draw_shape)`` arrays keyed by ``site_id``."""
-        return {
-            sid: np.stack(draws, axis=0)
-            for sid, draws in sorted(self._draws_by_site.items())
-        }
+        return {sid: np.stack(draws, axis=0) for sid, draws in sorted(self._draws_by_site.items())}
 
     def site_metadata(self) -> dict[str, dict[str, Any]]:
         """Return per-site distribution, draw_shape, and call-order metadata."""
@@ -632,10 +693,34 @@ class _BaseDrawRecorder:
         return [dict(entry) for entry in self._call_log]
 
     def verify_c_rng0(self) -> RngCheckResult:
-        """Verify reference-recording C-RNG0 (``recorded == consumed`` per declared draw site)."""
+        """Verify reference-recording C-RNG0 (``recorded == consumed`` per declared draw site, no unrecorded draws)."""
         if self._tracker is None:
             raise RngCheckError("verify_c_rng0 requires declared draw_sites or a DrawSiteTracker")
-        return self._tracker.verify_reference_recording()
+        self._check_outside_rng_advance()
+        res = self._tracker.verify_reference_recording()
+        extra_violations: list[RngViolation] = []
+        for sid in sorted(self._declared_sites):
+            if not self._draws_by_site.get(sid):
+                extra_violations.append(
+                    RngViolation(
+                        code="STREAM_UNUSED",
+                        site_id=sid,
+                        detail=f"declared draw_site {sid!r} recorded 0 draws",
+                    )
+                )
+        if extra_violations:
+            all_v = res.violations + tuple(extra_violations)
+            return RngCheckResult(
+                strategy=res.strategy,
+                passed=False,
+                c_rng0_passed=False,
+                violations=all_v,
+                intercepted_constructions=res.intercepted_constructions,
+                discovered_generators=res.discovered_generators,
+                uncovered_paths=res.uncovered_paths,
+                site_counts=res.site_counts,
+            )
+        return res
 
     def write_bundle(
         self,
@@ -666,6 +751,29 @@ class NumpyDrawRecorder(_BaseDrawRecorder):
     ) -> None:
         super().__init__(draw_sites=draw_sites, tracker=tracker)
         self.rng = rng if rng is not None else np.random.default_rng(seed)
+        self._expected_rng_hash: str | None = self._rng_state_hash()
+
+    def _rng_state_hash(self) -> str | None:
+        bg = getattr(self.rng, "bit_generator", None)
+        state = getattr(bg, "state", None)
+        if state is None:
+            return None
+        return _sha256_bytes(
+            json.dumps(state, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        )
+
+    def _check_outside_rng_advance(self) -> None:
+        if self._tracker is None or self._expected_rng_hash is None:
+            return
+        cur_hash = self._rng_state_hash()
+        if cur_hash is not None and cur_hash != self._expected_rng_hash:
+            self._tracker.note_outside_site_advance(
+                "numpy.random.Generator state advanced outside recorder.draw()"
+            )
+            self._expected_rng_hash = cur_hash
+
+    def _refresh_rng_snapshot(self) -> None:
+        self._expected_rng_hash = self._rng_state_hash()
 
     def draw(
         self,
@@ -676,6 +784,7 @@ class NumpyDrawRecorder(_BaseDrawRecorder):
         **kwargs: Any,
     ) -> np.ndarray:
         """Invoke a generator method or callable, record its draw at *site_id*, and return it."""
+        self._check_outside_rng_advance()
         if isinstance(op, str):
             fn = getattr(self.rng, op)
             dist = distribution or op
@@ -683,6 +792,7 @@ class NumpyDrawRecorder(_BaseDrawRecorder):
             fn = op
             dist = distribution or getattr(op, "__name__", "callable")
         val = fn(*args, **kwargs)
+        self._refresh_rng_snapshot()
         return self.record_draw(site_id, val, distribution=dist)
 
     def uniform(
@@ -744,10 +854,33 @@ class NumpyDrawRecorder(_BaseDrawRecorder):
     ) -> np.ndarray:
         def _bern() -> np.ndarray:
             p_arr = np.asarray(p)
-            shp = p_arr.shape if size is None else (int(size),) if isinstance(size, int) else tuple(size)
+            shp = (
+                p_arr.shape
+                if size is None
+                else (int(size),)
+                if isinstance(size, int)
+                else tuple(size)
+            )
             return (self.rng.random(shp) < p_arr).astype(dtype)
 
         return self.draw(site_id, _bern, distribution="bernoulli")
+
+
+_TORCH_GENERATOR_OPS = frozenset(
+    {
+        "rand",
+        "randn",
+        "randint",
+        "randperm",
+        "bernoulli",
+        "normal",
+        "multinomial",
+        "poisson",
+        "rand_like",
+        "randn_like",
+        "randint_like",
+    }
+)
 
 
 class TorchDrawRecorder(_BaseDrawRecorder):
@@ -768,6 +901,32 @@ class TorchDrawRecorder(_BaseDrawRecorder):
             torch_mod = _get_torch()
         self._torch = torch_mod
         self.generator = generator
+        self._expected_gen_hash: str | None = self._gen_state_hash()
+
+    def _gen_state_hash(self) -> str | None:
+        if self.generator is None:
+            return None
+        get_state = getattr(self.generator, "get_state", None)
+        if not callable(get_state):
+            return None
+        try:
+            state_np = self._tensor_to_numpy(get_state())
+        except Exception:  # noqa: BLE001
+            return None
+        return _sha256_bytes(state_np.tobytes())
+
+    def _check_outside_rng_advance(self) -> None:
+        if self._tracker is None or self._expected_gen_hash is None:
+            return
+        cur_hash = self._gen_state_hash()
+        if cur_hash is not None and cur_hash != self._expected_gen_hash:
+            self._tracker.note_outside_site_advance(
+                "torch.Generator state advanced outside recorder.draw()"
+            )
+            self._expected_gen_hash = cur_hash
+
+    def _refresh_rng_snapshot(self) -> None:
+        self._expected_gen_hash = self._gen_state_hash()
 
     @staticmethod
     def _tensor_to_numpy(tensor: Any) -> np.ndarray:
@@ -791,11 +950,15 @@ class TorchDrawRecorder(_BaseDrawRecorder):
         super().record_draw(site_id, np_val, distribution=distribution)
         return value
 
-    def _supports_generator_kw(self, fn: Any) -> bool:
+    def _supports_generator_kw(self, fn: Any) -> bool | None:
+        """Return ``True`` if *fn* accepts ``generator=``, ``False`` if known not to, or ``None`` for unknown builtins."""
         try:
             sig = inspect.signature(fn)
         except (TypeError, ValueError):
-            return False
+            name = getattr(fn, "__name__", None)
+            if isinstance(name, str) and name in _TORCH_GENERATOR_OPS:
+                return True
+            return None
         return "generator" in sig.parameters or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         )
@@ -808,7 +971,8 @@ class TorchDrawRecorder(_BaseDrawRecorder):
         distribution: str | None = None,
         **kwargs: Any,
     ) -> Any:
-        """Run a torch draw op (injecting ``self.generator`` when supported) and record it."""
+        """Run a torch draw op (injecting ``self.generator`` and failing closed if refused) and record it."""
+        self._check_outside_rng_advance()
         if isinstance(op, str):
             fn = getattr(self._torch, op)
             dist = distribution or op
@@ -816,9 +980,22 @@ class TorchDrawRecorder(_BaseDrawRecorder):
             fn = op
             dist = distribution or getattr(op, "__name__", "callable")
         call_kwargs = dict(kwargs)
-        if self.generator is not None and "generator" not in call_kwargs and self._supports_generator_kw(fn):
+        if self.generator is not None and "generator" not in call_kwargs:
+            supports = self._supports_generator_kw(fn)
+            if supports is False:
+                raise TorchAdapterError(
+                    f"Stochastic op {dist!r} does not accept generator=; refusing to pull global RNG"
+                )
             call_kwargs["generator"] = self.generator
-        tensor = fn(*args, **call_kwargs)
+            try:
+                tensor = fn(*args, **call_kwargs)
+            except TypeError as exc:
+                raise TorchAdapterError(
+                    f"Stochastic op {dist!r} refused generator= argument ({exc}); refusing to fall back to global RNG"
+                ) from exc
+        else:
+            tensor = fn(*args, **call_kwargs)
+        self._refresh_rng_snapshot()
         return self.record_draw(site_id, tensor, distribution=dist)
 
     def rand(self, site_id: str, *size: Any, **kwargs: Any) -> Any:
@@ -827,7 +1004,9 @@ class TorchDrawRecorder(_BaseDrawRecorder):
     def randn(self, site_id: str, *size: Any, **kwargs: Any) -> Any:
         return self.draw(site_id, "randn", *size, distribution="normal", **kwargs)
 
-    def randint(self, site_id: str, low: int, high: int, size: tuple[int, ...], **kwargs: Any) -> Any:
+    def randint(
+        self, site_id: str, low: int, high: int, size: tuple[int, ...], **kwargs: Any
+    ) -> Any:
         return self.draw(site_id, "randint", low, high, size, distribution="integers", **kwargs)
 
     def bernoulli(self, site_id: str, probs: Any, **kwargs: Any) -> Any:
@@ -904,7 +1083,9 @@ def verify_stream_cursors(
             length=total,
         )
     if unused:
-        summary = ", ".join(f"{sid} ({info['cursor']}/{info['length']})" for sid, info in unused.items())
+        summary = ", ".join(
+            f"{sid} ({info['cursor']}/{info['length']})" for sid, info in unused.items()
+        )
         first_sid, first_info = next(iter(unused.items()))
         raise StreamUnusedError(
             f"STREAM_UNUSED: unconsumed or partially consumed draw site(s): {summary}",
@@ -925,6 +1106,8 @@ class StreamInjector:
         *,
         scheme_mapping: Sequence[SchemeMapping | Mapping[str, Any]] = (),
         transform_params: Mapping[str, Mapping[str, Any]] | None = None,
+        allow_shared_reference_sites: Sequence[str] = (),
+        tracker: DrawSiteTracker | None = None,
     ) -> None:
         if not isinstance(streams, Mapping) or not streams:
             raise StreamBundleError("StreamInjector requires a non-empty streams mapping")
@@ -938,20 +1121,30 @@ class StreamInjector:
                 )
             raw_streams[str(sid)] = norm_arr
 
+        self._raw_lengths: dict[str, int] = {
+            sid: int(arr.shape[0]) for sid, arr in raw_streams.items()
+        }
+        self._tracker: DrawSiteTracker | None = tracker
         self._streams: dict[str, np.ndarray] = {}
         self._transforms: dict[str, str] = {}
+        self._site_to_ref_site: dict[str, str] = {}
+        self._shared_ref_sites: set[str] = {str(s) for s in allow_shared_reference_sites}
+        self._ref_consumed_indices: dict[str, set[int]] = {}
         self._transform_params: dict[str, dict[str, Any]] = {
             str(k): dict(v) for k, v in (transform_params or {}).items()
         }
 
+        mapped_ref_sites: set[str] = set()
         if scheme_mapping:
             for item in scheme_mapping:
                 if isinstance(item, SchemeMapping):
                     ref_site, our_site, tf = item.reference_site, item.our_site, item.transform
+                    item_shared = bool(getattr(item, "shared", False))
                 else:
                     ref_site = str(item["reference_site"])
                     our_site = str(item["our_site"])
                     tf = str(item["transform"])
+                    item_shared = bool(item.get("shared", False))
                 if ref_site not in raw_streams:
                     raise StreamBundleError(
                         f"scheme_mapping references missing stream site {ref_site!r}",
@@ -960,15 +1153,29 @@ class StreamInjector:
                 _ = get_transform(tf)
                 if our_site in self._streams:
                     raise StreamBundleError(f"Duplicate our_site {our_site!r} in scheme_mapping")
+                if item_shared:
+                    self._shared_ref_sites.add(ref_site)
+                if ref_site in mapped_ref_sites and ref_site not in self._shared_ref_sites:
+                    raise StreamBundleError(
+                        f"Duplicate reference_site {ref_site!r} in scheme_mapping "
+                        "(declare shared=True or allow_shared_reference_sites if intentional)"
+                    )
+                mapped_ref_sites.add(ref_site)
                 self._streams[our_site] = raw_streams[ref_site]
                 self._transforms[our_site] = tf
+                self._site_to_ref_site[our_site] = ref_site
+            self._unmapped_raw_sites: list[str] = sorted(set(raw_streams) - mapped_ref_sites)
         else:
             for sid, arr in raw_streams.items():
                 self._streams[sid] = arr
                 self._transforms[sid] = "identity"
+                self._site_to_ref_site[sid] = sid
+            self._unmapped_raw_sites = []
 
         self._cursors: dict[str, int] = {sid: 0 for sid in self._streams}
-        self._lengths: dict[str, int] = {sid: int(arr.shape[0]) for sid, arr in self._streams.items()}
+        self._lengths: dict[str, int] = {
+            sid: int(arr.shape[0]) for sid, arr in self._streams.items()
+        }
 
     @classmethod
     def from_bundle(
@@ -978,6 +1185,8 @@ class StreamInjector:
         expected_bundle_sha256: str | None = None,
         scheme_mapping: Sequence[SchemeMapping | Mapping[str, Any]] = (),
         transform_params: Mapping[str, Mapping[str, Any]] | None = None,
+        allow_shared_reference_sites: Sequence[str] = (),
+        tracker: DrawSiteTracker | None = None,
     ) -> StreamInjector:
         """Construct a :class:`StreamInjector` from a verified :class:`SealedStreamBundle` or path."""
         loaded = (
@@ -989,16 +1198,22 @@ class StreamInjector:
             loaded.streams,
             scheme_mapping=scheme_mapping,
             transform_params=transform_params,
+            allow_shared_reference_sites=allow_shared_reference_sites,
+            tracker=tracker,
         )
 
     def cursor(self, site_id: str) -> int:
         if site_id not in self._cursors:
-            raise StreamBundleError(f"Unknown injected draw site {site_id!r}", missing_stems=(site_id,))
+            raise StreamBundleError(
+                f"Unknown injected draw site {site_id!r}", missing_stems=(site_id,)
+            )
         return self._cursors[site_id]
 
     def length(self, site_id: str) -> int:
         if site_id not in self._lengths:
-            raise StreamBundleError(f"Unknown injected draw site {site_id!r}", missing_stems=(site_id,))
+            raise StreamBundleError(
+                f"Unknown injected draw site {site_id!r}", missing_stems=(site_id,)
+            )
         return self._lengths[site_id]
 
     def remaining(self, site_id: str) -> int:
@@ -1017,7 +1232,9 @@ class StreamInjector:
         Never clamps silently: reading at ``cursor >= length`` raises :class:`StreamExhaustedError`.
         """
         if site_id not in self._streams:
-            raise StreamBundleError(f"Unknown injected draw site {site_id!r}", missing_stems=(site_id,))
+            raise StreamBundleError(
+                f"Unknown injected draw site {site_id!r}", missing_stems=(site_id,)
+            )
         idx = self._cursors[site_id]
         total = self._lengths[site_id]
         if idx >= total:
@@ -1033,23 +1250,64 @@ class StreamInjector:
         merged_params = dict(self._transform_params.get(site_id, {}))
         merged_params.update(transform_kwargs)
 
-        transformed = apply_transform(tf_name, raw_slice, **merged_params) if (tf_name != "identity" or merged_params) else np.array(raw_slice, copy=True)
+        transformed = (
+            apply_transform(tf_name, raw_slice, **merged_params)
+            if (tf_name != "identity" or merged_params)
+            else np.array(raw_slice, copy=True)
+        )
 
         if shape is not None and tuple(transformed.shape) != tuple(shape):
             raise RngCheckError(
                 f"Injected draw at {site_id!r} has shape {transformed.shape}, expected {tuple(shape)}"
             )
-        if dtype is not None and _normalize_dtype_name(transformed.dtype) != _normalize_dtype_name(dtype):
+        if dtype is not None and _normalize_dtype_name(transformed.dtype) != _normalize_dtype_name(
+            dtype
+        ):
             raise RngCheckError(
                 f"Injected draw at {site_id!r} has dtype {transformed.dtype!r}, expected {dtype!r}"
             )
+
+        if self._tracker is not None:
+            ref_site = self._site_to_ref_site[site_id]
+            tracker_sites = getattr(self._tracker, "_sites", {})
+            site_decl = tracker_sites.get(ref_site)
+            cons_dtype = (
+                site_decl.dtype
+                if site_decl is not None
+                and _normalize_dtype_name(site_decl.dtype) == _normalize_dtype_name(raw_slice.dtype)
+                else raw_slice.dtype.name
+            )
+            if ref_site in self._shared_ref_sites:
+                seen_idxs = self._ref_consumed_indices.setdefault(ref_site, set())
+                if idx not in seen_idxs:
+                    self._tracker.consume_draw(ref_site, shape=raw_slice.shape, dtype=cons_dtype)
+                    seen_idxs.add(idx)
+            else:
+                self._tracker.consume_draw(ref_site, shape=raw_slice.shape, dtype=cons_dtype)
 
         self._cursors[site_id] = idx + 1
         return np.array(transformed, copy=True)
 
     def finalize(self) -> dict[str, dict[str, int | bool]]:
-        """Verify every injected draw site has ``cursor == length`` (no ``STREAM_UNUSED``)."""
-        return verify_stream_cursors(self._cursors, self._lengths)
+        """Verify every injected draw site AND every raw bundle stream has ``cursor == length`` (no ``STREAM_UNUSED``)."""
+        report = verify_stream_cursors(self._cursors, self._lengths)
+        if self._unmapped_raw_sites:
+            unused = {
+                sid: {"cursor": 0, "length": self._raw_lengths[sid]}
+                for sid in self._unmapped_raw_sites
+            }
+            summary = ", ".join(
+                f"{sid} (0/{self._raw_lengths[sid]})" for sid in self._unmapped_raw_sites
+            )
+            first_sid = self._unmapped_raw_sites[0]
+            raise StreamUnusedError(
+                f"STREAM_UNUSED: unmapped raw stream site(s) in bundle: {summary}",
+                site_id=first_sid,
+                cursor=0,
+                length=self._raw_lengths[first_sid],
+                unused_sites=unused,
+            )
+        return report
 
     def __enter__(self) -> StreamInjector:
         return self

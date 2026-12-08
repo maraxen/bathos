@@ -8,6 +8,7 @@ import subprocess
 import sys
 import types
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -18,6 +19,7 @@ from bathos.errors import (
     StreamBundleError,
     StreamExhaustedError,
     StreamUnusedError,
+    TorchAdapterError,
 )
 from bathos.parity.metrics import compare_bitwise
 from bathos.parity.rng import DrawSite, SchemeMapping
@@ -128,20 +130,24 @@ class TestSealedStreamBundle:
         u1 = rec.uniform("u_cat", size=(3,))
         z0 = rec.normal("z_noise", size=(2, 2), dtype=np.float32)
 
-        c_rng0 = rec.verify_c_rng0()
-        assert c_rng0.passed is True
+        c_rng0_before = rec.verify_c_rng0()
+        assert c_rng0_before.passed is False
+        assert any(v.code == "STREAM_UNUSED" for v in c_rng0_before.violations)
 
         bundle_dir = tmp_path / "stream_bundle"
         written = rec.write_bundle(bundle_dir)
-        assert (bundle_dir / "streams.npz").is_file()
-        assert (bundle_dir / "manifest.json").is_file()
-        assert (bundle_dir / "pins.json").is_file()
-
         loaded = load_stream_bundle(bundle_dir, expected_bundle_sha256=written.bundle_sha256)
         assert loaded.bundle_sha256 == written.bundle_sha256
         assert np.array_equal(loaded.streams["u_cat"][0], u0)
         assert np.array_equal(loaded.streams["u_cat"][1], u1)
         assert np.array_equal(loaded.streams["z_noise"][0], z0)
+
+        with StreamInjector.from_bundle(loaded, tracker=rec.tracker) as inj:
+            _ = inj.next_draw("u_cat")
+            _ = inj.next_draw("u_cat")
+            _ = inj.next_draw("z_noise")
+        c_rng0_after = rec.verify_c_rng0()
+        assert c_rng0_after.passed is True
 
     def test_nc_pin_file_stem_removed_raises_stream_bundle_error(self, tmp_path: Path) -> None:
         rec = NumpyDrawRecorder(seed=7)
@@ -167,7 +173,9 @@ class TestSealedStreamBundle:
         # Rewrite streams.npz with tampered data
         tampered = {"site_a": np.zeros((1, 4), dtype=np.float64)}
         write_stream_bundle(tmp_path / "tampered_src", tampered)
-        (bundle_dir / "streams.npz").write_bytes((tmp_path / "tampered_src" / "streams.npz").read_bytes())
+        (bundle_dir / "streams.npz").write_bytes(
+            (tmp_path / "tampered_src" / "streams.npz").read_bytes()
+        )
 
         with pytest.raises(StreamBundleError):
             load_stream_bundle(bundle_dir)
@@ -267,7 +275,10 @@ class TestToySamplerBitwiseTorchToNumpyReproduction:
         ]
         recorder = TorchDrawRecorder(torch_mod=stub_torch, draw_sites=sites)
         probs = np.array([0.1, 0.3, 0.4, 0.2], dtype=np.float64)
-        weights = np.array([[1.0, -0.5, 0.25], [0.5, 0.5, -1.0], [-0.2, 0.8, 0.3], [0.1, 0.2, 0.3]], dtype=np.float32)
+        weights = np.array(
+            [[1.0, -0.5, 0.25], [0.5, 0.5, -1.0], [-0.2, 0.8, 0.3], [0.1, 0.2, 0.3]],
+            dtype=np.float32,
+        )
 
         # Reference toy sampler (records draws at declared sites)
         u_ref = recorder.rand("cat_u", 4).numpy()
@@ -276,10 +287,14 @@ class TestToySamplerBitwiseTorchToNumpyReproduction:
         ref_out = weights[cat_ref] + np.float32(0.1) * z_ref[np.arange(4), cat_ref % 3][:, None]
 
         bundle = recorder.write_bundle(tmp_path / "toy_sampler_bundle")
-        loaded = load_stream_bundle(tmp_path / "toy_sampler_bundle", expected_bundle_sha256=bundle.bundle_sha256)
+        loaded = load_stream_bundle(
+            tmp_path / "toy_sampler_bundle", expected_bundle_sha256=bundle.bundle_sha256
+        )
 
         mapping = [
-            SchemeMapping(reference_site="cat_u", our_site="our_cat", transform="inverse_cdf_categorical"),
+            SchemeMapping(
+                reference_site="cat_u", our_site="our_cat", transform="inverse_cdf_categorical"
+            ),
             SchemeMapping(reference_site="noise_z", our_site="our_noise", transform="identity"),
         ]
         with StreamInjector.from_bundle(
@@ -289,7 +304,9 @@ class TestToySamplerBitwiseTorchToNumpyReproduction:
         ) as inj:
             cat_ours = inj.next_draw("our_cat")
             z_ours = inj.next_draw("our_noise")
-            ours_out = weights[cat_ours] + np.float32(0.1) * z_ours[np.arange(4), cat_ours % 3][:, None]
+            ours_out = (
+                weights[cat_ours] + np.float32(0.1) * z_ours[np.arange(4), cat_ours % 3][:, None]
+            )
 
         cmp_res = compare_bitwise(ours_out, ref_out)
         assert cmp_res.equal is True
@@ -307,7 +324,12 @@ class TestToySamplerBitwiseTorchToNumpyReproduction:
         recorder = TorchDrawRecorder(generator=gen, draw_sites=sites)
         probs = np.array([0.15, 0.25, 0.35, 0.25], dtype=np.float64)
         table = torch.tensor(
-            [[1.0, 2.0, 3.0, 4.0], [-1.0, 0.5, 1.5, -0.5], [0.25, -0.75, 2.5, 0.0], [3.0, 1.0, -2.0, 0.5]],
+            [
+                [1.0, 2.0, 3.0, 4.0],
+                [-1.0, 0.5, 1.5, -0.5],
+                [0.25, -0.75, 2.5, 0.0],
+                [3.0, 1.0, -2.0, 0.5],
+            ],
             dtype=torch.float32,
         )
 
@@ -320,10 +342,14 @@ class TestToySamplerBitwiseTorchToNumpyReproduction:
         ref_out = (table[cat_t] + 0.125 * z_t).cpu().numpy()
 
         bundle = recorder.write_bundle(tmp_path / "real_torch_bundle")
-        loaded = load_stream_bundle(tmp_path / "real_torch_bundle", expected_bundle_sha256=bundle.bundle_sha256)
+        loaded = load_stream_bundle(
+            tmp_path / "real_torch_bundle", expected_bundle_sha256=bundle.bundle_sha256
+        )
 
         mapping = [
-            SchemeMapping(reference_site="cat_u", our_site="our_cat", transform="inverse_cdf_categorical"),
+            SchemeMapping(
+                reference_site="cat_u", our_site="our_cat", transform="inverse_cdf_categorical"
+            ),
             SchemeMapping(reference_site="noise_z", our_site="our_noise", transform="identity"),
         ]
         table_np = table.numpy()
@@ -337,3 +363,159 @@ class TestToySamplerBitwiseTorchToNumpyReproduction:
             ours_out = table_np[cat_np] + np.float32(0.125) * z_np
 
         assert compare_bitwise(ours_out, ref_out).equal is True
+
+
+# ── P1-2 + P2-2 Adversarial Audit Regression & Negative-Control Tests ─────────
+
+
+class TestWP09bAdversarialFixesP12P22:
+    def test_nc_scheme_mapping_unmapped_raw_stream_raises_stream_unused(self) -> None:
+        streams = {
+            "site_a": np.array([[0.2], [0.4]], dtype=np.float64),
+            "site_b": np.array([[0.1], [0.9]], dtype=np.float64),
+        }
+        inj = StreamInjector(
+            streams,
+            scheme_mapping=[
+                SchemeMapping(reference_site="site_a", our_site="our_a", transform="identity")
+            ],
+        )
+        _ = inj.next_draw("our_a")
+        _ = inj.next_draw("our_a")
+        with pytest.raises(StreamUnusedError, match="site_b") as exc_info:
+            inj.finalize()
+        assert exc_info.value.code is BathosErrorCode.STREAM_UNUSED
+        assert "site_b" in exc_info.value.unused_sites
+
+    def test_nc_scheme_mapping_duplicate_ref_site_refused_unless_explicitly_shared(self) -> None:
+        streams = {"site_a": np.array([[0.25], [0.75]], dtype=np.float64)}
+        dup_mapping = [
+            SchemeMapping(reference_site="site_a", our_site="our_1", transform="identity"),
+            SchemeMapping(reference_site="site_a", our_site="our_2", transform="identity"),
+        ]
+        with pytest.raises(StreamBundleError, match="Duplicate reference_site"):
+            StreamInjector(streams, scheme_mapping=dup_mapping)
+
+        # Explicitly declared shared succeeds when both our_sites consume all draws
+        shared_mapping = [
+            {
+                "reference_site": "site_a",
+                "our_site": "our_1",
+                "transform": "identity",
+                "shared": True,
+            },
+            {
+                "reference_site": "site_a",
+                "our_site": "our_2",
+                "transform": "identity",
+                "shared": True,
+            },
+        ]
+        with StreamInjector(streams, scheme_mapping=shared_mapping) as inj:
+            assert np.array_equal(inj.next_draw("our_1"), np.array([0.25]))
+            assert np.array_equal(inj.next_draw("our_1"), np.array([0.75]))
+            assert np.array_equal(inj.next_draw("our_2"), np.array([0.25]))
+            assert np.array_equal(inj.next_draw("our_2"), np.array([0.75]))
+
+    def test_torch_draw_recorder_builtin_generator_kw_and_fail_closed_refusal(self) -> None:
+        class _FakeBuiltinCallable:
+            """Callable mimicking a C builtin whose inspect.signature raises ValueError."""
+
+            def __init__(self, name: str, accept_generator: bool) -> None:
+                self.__name__ = name
+                self._accept_gen = accept_generator
+                self.seen_generators: list[Any] = []
+
+            def __call__(self, *_args: Any, **kwargs: Any) -> np.ndarray:
+                if "generator" in kwargs:
+                    if not self._accept_gen:
+                        raise TypeError("unexpected keyword argument 'generator'")
+                    self.seen_generators.append(kwargs["generator"])
+                elif self._accept_gen:
+                    raise AssertionError("generator= was NOT passed!")
+                return np.array([0.5, 0.25], dtype=np.float32)
+
+            @property
+            def __signature__(self) -> Any:
+                raise ValueError("no signature found for builtin")
+
+        sentinel_gen = object()
+        builtin_randn = _FakeBuiltinCallable("randn", accept_generator=True)
+        stub_torch = types.SimpleNamespace(randn=builtin_randn)
+        rec = TorchDrawRecorder(generator=sentinel_gen, torch_mod=stub_torch)
+        _ = rec.randn("z", 2)
+        assert builtin_randn.seen_generators == [sentinel_gen]
+
+        # Builtin that refuses generator= MUST fail closed (never silently drop generator=)
+        bad_builtin = _FakeBuiltinCallable("custom_op", accept_generator=False)
+        with pytest.raises(TorchAdapterError):
+            rec.draw("bad_b", bad_builtin)
+
+        # Python callable lacking generator= param MUST also fail closed when generator is set
+        with pytest.raises(TorchAdapterError):
+            rec.draw("bad_py", lambda size: np.zeros(size, dtype=np.float32), 2)
+
+    def test_inverse_cdf_categorical_multidim_u_and_trailing_zeros(self) -> None:
+        # 1-D probs with 2-D u across axis=-1, axis=0, axis=1
+        probs_1d = np.array([0.2, 0.5, 0.3], dtype=np.float64)
+        u_2d = np.array([[0.05, 0.25], [0.75, 0.99]], dtype=np.float64)
+        expected_2d = np.array([[0, 1], [2, 2]], dtype=np.int64)
+        for ax in (-1, 0, 1, 2):
+            out = apply_transform("inverse_cdf_categorical", u_2d, probs=probs_1d, axis=ax)
+            assert np.array_equal(out, expected_2d)
+
+        # Trailing zero-probability bins with u very close to 1.0 MUST NEVER select a zero bin!
+        probs_trail = np.array([0.1, 0.2, 0.7 - 1e-15, 0.0, 0.0], dtype=np.float64)
+        u_edge = np.array([0.0, 0.999, 1.0 - 1.1102230246251565e-16], dtype=np.float64)
+        out_trail = apply_transform("inverse_cdf_categorical", u_edge, probs=probs_trail)
+        assert np.all(out_trail <= 2)
+        assert out_trail[-1] == 2
+
+        # 2-D probs with trailing zero bins
+        probs_2d = np.array([[1.0, 0.0, 0.0], [0.25, 0.75 - 1e-15, 0.0]], dtype=np.float64)
+        u_vec = np.array(
+            [1.0 - 1.1102230246251565e-16, 1.0 - 1.1102230246251565e-16], dtype=np.float64
+        )
+        out_2d = apply_transform("inverse_cdf_categorical", u_vec, probs=probs_2d, axis=-1)
+        assert np.array_equal(out_2d, np.array([0, 1], dtype=np.int64))
+
+    def test_c_rng0_tight_consume_vs_record_and_outside_advance(self, tmp_path: Path) -> None:
+        sites = [
+            DrawSite(id="u_site", distribution="uniform", shape=(2,), dtype="float64"),
+            DrawSite(id="unused_declared", distribution="normal", shape=(2,), dtype="float64"),
+        ]
+        # 1. Declared site with 0 recorded draws fails C-RNG0
+        rec_missing = NumpyDrawRecorder(seed=1, draw_sites=sites)
+        rec_missing.uniform("u_site", size=(2,))
+        bundle = rec_missing.write_bundle(tmp_path / "b_missing")
+        with StreamInjector.from_bundle(bundle, tracker=rec_missing.tracker) as inj:
+            _ = inj.next_draw("u_site")
+        res_missing = rec_missing.verify_c_rng0()
+        assert res_missing.passed is False
+        assert any(
+            v.code == "STREAM_UNUSED" and v.site_id == "unused_declared"
+            for v in res_missing.violations
+        )
+
+        # 2. Unrecorded RNG advance outside recorder.draw() fails C-RNG0
+        sites_one = [DrawSite(id="u_site", distribution="uniform", shape=(2,), dtype="float64")]
+        rec_outside = NumpyDrawRecorder(seed=2, draw_sites=sites_one)
+        rec_outside.uniform("u_site", size=(2,))
+        _ = rec_outside.rng.uniform(size=(2,))  # unrecorded draw!
+        b_out = rec_outside.write_bundle(tmp_path / "b_outside")
+        with StreamInjector.from_bundle(b_out, tracker=rec_outside.tracker) as inj:
+            _ = inj.next_draw("u_site")
+        res_out = rec_outside.verify_c_rng0()
+        assert res_out.passed is False
+        assert any(v.code == "outside_draw_site_advance" for v in res_out.violations)
+
+        # 3. Partial consumption via StreamInjector fails C-RNG0
+        rec_partial = NumpyDrawRecorder(seed=3, draw_sites=sites_one)
+        rec_partial.uniform("u_site", size=(2,))
+        rec_partial.uniform("u_site", size=(2,))
+        b_part = rec_partial.write_bundle(tmp_path / "b_part")
+        inj_part = StreamInjector.from_bundle(b_part, tracker=rec_partial.tracker)
+        _ = inj_part.next_draw("u_site")
+        res_part = rec_partial.verify_c_rng0()
+        assert res_part.passed is False
+        assert any(v.code == "STREAM_UNUSED" and v.site_id == "u_site" for v in res_part.violations)
