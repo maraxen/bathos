@@ -399,6 +399,24 @@ def sync_catalog(
                 logger.warning("Truncated or corrupt Parquet after sync: %s", parquet_file)
                 event("sync.truncated_fragment", path=str(parquet_file))
 
+    if pull:
+        with contextlib.suppress(Exception):
+            from bathos.cluster import compare_synced_runs_env
+
+            for comp in compare_synced_runs_env(catalog_dir):
+                if not comp.matched and comp.comparable:
+                    print(
+                        f"bathos: submit/run env mismatch for job {comp.slurm_job_id} "
+                        f"(run {comp.run_id}): {comp.summary}",
+                        file=sys.stderr,
+                    )
+                    event(
+                        "sync.submit_env_mismatch",
+                        slurm_job_id=comp.slurm_job_id,
+                        run_id=comp.run_id,
+                        mismatches=comp.mismatches,
+                    )
+
     return SyncResult(
         transferred=transferred,
         duration_s=duration_s,

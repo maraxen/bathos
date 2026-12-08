@@ -686,6 +686,7 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "SealedDumpError": BathosErrorCode.CATALOG_ERROR,
     "ParityStoreConfigError": BathosErrorCode.INVALID_PARAM,
     "ParityStoreUnavailableError": BathosErrorCode.CATALOG_ERROR,
+    "ReferenceEnvCaptureError": BathosErrorCode.CATALOG_ERROR,
     # Parity Ring 1 WP17 gate ladder kit
     "GateLadderConfigError": BathosErrorCode.GATE_LADDER_CONFIG_INVALID,
     # Parity WP02 ledger (spec 261123), same codes as the parity store and declare errors

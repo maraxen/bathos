@@ -297,13 +297,13 @@ def _has_git_ancestor(directory: Path) -> bool:
     return any((candidate / ".git").exists() for candidate in (directory, *directory.parents))
 
 
-def _resolve_git_commit(cwd: Path) -> str | None:
+def _run_git(cwd: Path, args: list[str], timeout_s: float = 2.0) -> tuple[int, str] | None:
     if not cwd.exists() or not _has_git_ancestor(cwd):
         return None
     scrubbed = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
         proc = subprocess.Popen(
-            ["git", "-c", "core.useReplaceRefs=false", "rev-parse", "HEAD"],
+            ["git", "-c", "core.useReplaceRefs=false", *args],
             cwd=str(cwd),
             env=scrubbed,
             stdout=subprocess.PIPE,
@@ -313,7 +313,7 @@ def _resolve_git_commit(cwd: Path) -> str | None:
     except OSError:
         return None
     try:
-        out, _err = proc.communicate(timeout=2.0)
+        out, _err = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -325,10 +325,87 @@ def _resolve_git_commit(cwd: Path) -> str | None:
         return None
     except OSError:
         return None
-    if proc.returncode != 0:
+    return proc.returncode, out.decode("utf-8", errors="replace")
+
+
+def _resolve_git_commit(cwd: Path) -> str | None:
+    res = _run_git(cwd, ["rev-parse", "HEAD"])
+    if res is None or res[0] != 0:
         return None
-    sha = out.decode("utf-8", errors="replace").strip().lower()
+    sha = res[1].strip().lower()
     return sha or None
+
+
+def _resolve_git_toplevel(cwd: Path) -> str | None:
+    res = _run_git(cwd, ["rev-parse", "--show-toplevel"])
+    if res is None or res[0] != 0:
+        return None
+    raw = res[1].strip()
+    if not raw:
+        return None
+    try:
+        return str(Path(raw).resolve())
+    except OSError:
+        return raw
+
+
+def _resolve_git_dirty(cwd: Path) -> bool | None:
+    res = _run_git(cwd, ["status", "--porcelain"])
+    if res is None or res[0] != 0:
+        return None
+    return bool(res[1].strip())
+
+
+def _editable_packages() -> list[dict[str, Any]]:
+    """Inspect editable distributions (PEP 610 direct_url.json) and their git root/commit/dirty state."""
+    found: list[dict[str, Any]] = []
+    for dist in importlib.metadata.distributions():
+        try:
+            name = dist.metadata["Name"]
+            version = dist.version
+            raw_direct = dist.read_text("direct_url.json")
+        except Exception:  # noqa: BLE001
+            continue
+        if not name or not raw_direct:
+            continue
+        try:
+            direct_url = json.loads(raw_direct)
+        except (ValueError, TypeError):
+            continue
+        if not (
+            isinstance(direct_url, dict)
+            and isinstance(direct_url.get("dir_info"), dict)
+            and direct_url["dir_info"].get("editable") is True
+            and isinstance(direct_url.get("url"), str)
+            and direct_url["url"].startswith("file://")
+        ):
+            continue
+        parsed_url = urllib.parse.urlparse(direct_url["url"])
+        raw_path = Path(urllib.parse.unquote(parsed_url.path))
+        try:
+            editable_path = raw_path.resolve()
+        except OSError:
+            editable_path = raw_path
+        git_root = _resolve_git_toplevel(editable_path)
+        if git_root is not None:
+            git_dir = Path(git_root)
+            commit = _resolve_git_commit(git_dir)
+            dirty = _resolve_git_dirty(git_dir)
+        else:
+            commit = None
+            dirty = None
+        found.append(
+            {
+                "package": _normalise(name),
+                "version": version,
+                "path": str(editable_path),
+                "git_root": git_root,
+                "commit": commit,
+                "dirty": dirty,
+            }
+        )
+    found.sort(key=lambda item: (str(item["package"]), str(item["path"])))
+    return found
 
 
 def _bathos_dist_facts() -> dict[str, Any]:
@@ -434,6 +511,9 @@ def main():
         # Set only after the whole scan: a probe killed or failing mid-scan must not look like a
         # finished scan that found no packages.
         _state["packages_done"] = True
+        _write()
+        _state["editable_packages"] = _editable_packages()
+        _state["editable_packages_done"] = True
         _write()
         if _raw_packages:
             entries = json.loads(_raw_packages)

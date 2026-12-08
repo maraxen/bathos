@@ -1185,6 +1185,8 @@ def submit(
     from bathos.cli_common import catalog_dir, require_project_config_path
     from bathos.cluster import (
         build_submit_command,
+        capture_submit_env_snapshot,
+        compare_submitted_job_env,
         job_wait,
         pull_project,
         push_project,
@@ -1606,11 +1608,24 @@ def submit(
     slurm_job_id = result["slurm_job_id"]
     print(f"Submitted {slurm_job_id} on {cluster.remote} using preset {cluster.preset}")
 
-    # 7a. Write submit-provenance record (AC-9 Part 1)
+    # 7a. Capture submit-time env snapshot & write submit-provenance record (AC-9 Part 1, WP12b)
     try:
         import hashlib
 
         from bathos.catalog import write_submit_provenance
+
+        submit_env_sha: str | None = None
+        submit_env_inline: str | None = None
+        try:
+            submit_snap = capture_submit_env_snapshot(
+                command,
+                cwd=cfg_path.parent,
+                sidecar_path=sidecar_path,
+            )
+            submit_env_sha = submit_snap.blob_sha256
+            submit_env_inline = submit_snap.inline_json
+        except Exception as snap_exc:
+            print(f"Warning: submit-time env snapshot failed: {snap_exc}", file=sys.stderr)
 
         sidecar_sha256 = ""
         stage_name = "exploration"
@@ -1633,6 +1648,8 @@ def submit(
             myxcel_job_id=slurm_job_id,
             stage_name=stage_name,
             catalog_dir=cat_dir,
+            submit_env_blob_sha256=submit_env_sha,
+            submit_env_blob_inline=submit_env_inline,
         )
     except Exception as e:
         print(f"Warning: submit-provenance write failed: {e}", file=sys.stderr)
@@ -1683,6 +1700,21 @@ def submit(
                     print(
                         f"Warning: {ingest_report.quarantined} event(s) quarantined during ingest",
                         file=sys.stderr,
+                    )
+            from bathos.telemetry import event
+
+            for comp in compare_submitted_job_env(cat_dir, slurm_job_id):
+                if not comp.matched:
+                    print(
+                        f"Warning: submit/run env mismatch for job {slurm_job_id} "
+                        f"(run {comp.run_id}): {comp.summary}",
+                        file=sys.stderr,
+                    )
+                    event(
+                        "cluster.submit_env_mismatch",
+                        slurm_job_id=slurm_job_id,
+                        run_id=comp.run_id,
+                        mismatches=comp.mismatches,
                     )
         except (ValueError, RuntimeError) as e:
             print(str(e), file=sys.stderr)
@@ -3299,6 +3331,55 @@ def parity_where_cmd(
     print(f"layer: {res.source}")
     print("trace:")
     print(res.format_trace())
+
+
+@parity_app.command(name="capture-ref-env")
+def parity_capture_ref_env_cmd(
+    *,
+    python: str,
+    parity_store: str = "",
+    cwd: str = "",
+    require_complete: bool = False,
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Probe a reference Python interpreter and store its ``env_blob/1`` in the parity store."""
+    from bathos.parity.env_capture_ref import (
+        ReferenceEnvCaptureError,
+        capture_reference_env_blob,
+    )
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        resolve_parity_store,
+        resolve_start_dir,
+    )
+
+    eff_cwd = Path(cwd) if cwd else Path.cwd()
+    try:
+        res = resolve_parity_store(
+            explicit=parity_store or None,
+            start_dir=resolve_start_dir(str(eff_cwd)),
+        )
+        if res.path is None:
+            raise ParityStoreUnavailableError(res)
+        sha = capture_reference_env_blob(
+            python_executable=python,
+            store=res.path,
+            cwd=eff_cwd,
+            require_complete=require_complete,
+        )
+    except (
+        ReferenceEnvCaptureError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        ValueError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+
+    if json_out:
+        print(json.dumps({"ok": True, "ref_env_blob_sha256": sha, "store": str(res.path)}))
+        return
+    print(sha)
 
 
 @parity_app.command(name="lint-store")

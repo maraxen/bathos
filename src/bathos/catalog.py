@@ -179,6 +179,14 @@ SUBMIT_SCHEMA = pa.schema(
     ]
 )
 
+SUBMIT_ENV_SCHEMA = pa.schema(
+    [
+        *SUBMIT_SCHEMA,
+        pa.field("submit_env_blob_sha256", pa.string(), nullable=True),
+        pa.field("submit_env_blob_inline", pa.string(), nullable=True),
+    ]
+)
+
 
 @dataclass
 class SubmitCompactionResult:
@@ -203,6 +211,8 @@ def write_submit_provenance(
     *,
     submit_id: str | None = None,
     cwd: Path | None = None,
+    submit_env_blob_sha256: str | None = None,
+    submit_env_blob_inline: str | None = None,
 ) -> None:
     """Write submit-provenance record atomically.
 
@@ -248,8 +258,10 @@ def write_submit_provenance(
                     "submitted_at": pa.array([ts], type=pa.timestamp("us", tz="UTC")),
                     "myxcel_job_id": [myxcel_job_id or ""],
                     "stage_name": [stage_name or "exploration"],
+                    "submit_env_blob_sha256": [submit_env_blob_sha256],
+                    "submit_env_blob_inline": [submit_env_blob_inline],
                 },
-                schema=SUBMIT_SCHEMA,
+                schema=SUBMIT_ENV_SCHEMA,
             )
             pq.write_table(table, str(tmp_path))
             tmp_path.rename(final_path)  # atomic on POSIX
@@ -276,6 +288,8 @@ def write_submit_provenance(
                 # job id IS the SLURM job id for this cluster backend.
                 "slurm_job_id": myxcel_job_id or "",
                 "stage_name": stage_name or "exploration",
+                "submit_env_blob_sha256": submit_env_blob_sha256,
+                "submit_env_blob_inline": submit_env_blob_inline,
             },
             legacy_write=_legacy_write,
             cwd=cwd,
