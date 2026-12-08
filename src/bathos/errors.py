@@ -268,6 +268,8 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     # Parity WP06 component tree & WP09a RNG checks (spec 261123 §3.5, §3.8).
     PARITY_COMPONENT_ERROR = "parity_component_error"
     PARITY_RNG_ERROR = "parity_rng_error"
+    # Parity WP16 supplementary checks (spec 261123 §3.9).
+    PARITY_SUPPLEMENTARY_ERROR = "parity_supplementary_error"
 
     # Parity WP09b stream bundles/cursors & WP07 torch capture adapter (spec 261123 §3.5.3, §3.8).
     STREAM_BUNDLE_ERROR = "stream_bundle_error"
@@ -475,6 +477,8 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.STREAM_UNUSED: "Ensure every injected RNG draw site is fully consumed (cursor == length) before finalizing the stream injector.",
     BathosErrorCode.STREAM_EXHAUSTED: "Ensure the implementation does not read past the end of an injected RNG stream (re-record the reference stream or align draw counts per site).",
     BathosErrorCode.TORCH_ADAPTER_ERROR: "Install the bathos[torch] extra (`torch>=2.0`) and ensure forward hooks return None without perturbing model outputs.",
+    # Parity WP16 supplementary checks (spec 261123 §3.9).
+    BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR: "Fix the [[check]] supplementary-check registration, positive/negative controls, or G15 no-relax invariant violation.",
 }
 
 
@@ -827,6 +831,9 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "StreamUnusedError": BathosErrorCode.STREAM_UNUSED,
     "StreamExhaustedError": BathosErrorCode.STREAM_EXHAUSTED,
     "TorchAdapterError": BathosErrorCode.TORCH_ADAPTER_ERROR,
+    # Parity WP16 supplementary checks (spec 261123 §3.9)
+    "SupplementaryCheckError": BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR,
+    "SupplementaryNoRelaxError": BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR,
 }
 
 
@@ -1768,3 +1775,15 @@ class TorchAdapterError(BathosError):
     """Raised when bathos[torch] capture adapter fails due to missing torch or invalid hook/model setup (WP07)."""
 
     code: BathosErrorCode = BathosErrorCode.TORCH_ADAPTER_ERROR
+
+
+class SupplementaryCheckError(BathosError):
+    """Raised when [[check]] supplementary-check registration or validation fails (WP16)."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR
+
+
+class SupplementaryNoRelaxError(SupplementaryCheckError):
+    """Raised when a supplementary check attempts to relax required verdicts, metrics, or tolerances (G15)."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR
