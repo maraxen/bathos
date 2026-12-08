@@ -22,15 +22,16 @@ import importlib
 import importlib.util
 import inspect
 import math
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from bathos.errors import SupplementaryCheckError, SupplementaryNoRelaxError
-from bathos.parity.schema import CHECK_KINDS, CHECK_STATUSES, ValidationIssue
+from bathos.parity.schema import CHECK_KINDS, CHECK_STATUSES, ValidationIssue, compute_cell_id
 
 if TYPE_CHECKING:
     from bathos.parity.grader import ContextCellHook
@@ -144,30 +145,50 @@ def validate_supplementary_check(
 
     for req in ("id", "status", "kind", "impl", "targets", "positive_control", "negative_control"):
         if req not in check or check[req] is None:
-            issues.append(ValidationIssue(f"{prefix}.{req}", "CHECK_MISSING_FIELD", f"missing required field '{req}'"))
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.{req}", "CHECK_MISSING_FIELD", f"missing required field '{req}'"
+                )
+            )
     for sfield in ("id", "status", "kind", "impl"):
         val = check.get(sfield)
         if val is not None and not _is_nonempty_str(val):
-            issues.append(ValidationIssue(f"{prefix}.{sfield}", "CHECK_VALUE", f"{sfield} must be a non-empty string"))
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.{sfield}", "CHECK_VALUE", f"{sfield} must be a non-empty string"
+                )
+            )
 
     st = check.get("status")
     if st is not None and st not in CHECK_STATUSES:
-        issues.append(ValidationIssue(f"{prefix}.status", "CHECK_ENUM", f"invalid check status {st!r}"))
+        issues.append(
+            ValidationIssue(f"{prefix}.status", "CHECK_ENUM", f"invalid check status {st!r}")
+        )
     kd = check.get("kind")
     if kd is not None and kd not in CHECK_KINDS:
         issues.append(ValidationIssue(f"{prefix}.kind", "CHECK_ENUM", f"invalid check kind {kd!r}"))
 
     targets = check.get("targets")
     if targets is not None and (
-        not isinstance(targets, (list, tuple)) or not targets or any(not _is_nonempty_str(t) for t in targets)
+        not isinstance(targets, (list, tuple))
+        or not targets
+        or any(not _is_nonempty_str(t) for t in targets)
     ):
-        issues.append(ValidationIssue(f"{prefix}.targets", "CHECK_VALUE", "targets must be a non-empty list of strings"))
+        issues.append(
+            ValidationIssue(
+                f"{prefix}.targets", "CHECK_VALUE", "targets must be a non-empty list of strings"
+            )
+        )
 
     eval_ids_norm = {str(cid).strip() for cid in evaluation_cell_ids if str(cid).strip()}
     pos = check.get("positive_control")
     if pos is not None:
         if not isinstance(pos, Mapping):
-            issues.append(ValidationIssue(f"{prefix}.positive_control", "CHECK_TYPE", "positive_control must be a table"))
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.positive_control", "CHECK_TYPE", "positive_control must be a table"
+                )
+            )
         else:
             for req in ("kind", "impl"):
                 if not _is_nonempty_str(pos.get(req)):
@@ -200,7 +221,11 @@ def validate_supplementary_check(
     neg = check.get("negative_control")
     if neg is not None:
         if not isinstance(neg, Mapping):
-            issues.append(ValidationIssue(f"{prefix}.negative_control", "CHECK_TYPE", "negative_control must be a table"))
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.negative_control", "CHECK_TYPE", "negative_control must be a table"
+                )
+            )
         else:
             for req in ("kind", "impl", "expect"):
                 if not _is_nonempty_str(neg.get(req)):
@@ -221,8 +246,16 @@ def validate_supplementary_check(
                     )
                 )
 
-    if "proposed_by" in check and check["proposed_by"] is not None and not _is_nonempty_str(check["proposed_by"]):
-        issues.append(ValidationIssue(f"{prefix}.proposed_by", "CHECK_VALUE", "proposed_by must be a non-empty string"))
+    if (
+        "proposed_by" in check
+        and check["proposed_by"] is not None
+        and not _is_nonempty_str(check["proposed_by"])
+    ):
+        issues.append(
+            ValidationIssue(
+                f"{prefix}.proposed_by", "CHECK_VALUE", "proposed_by must be a non-empty string"
+            )
+        )
 
     return issues
 
@@ -240,7 +273,10 @@ def _coerce_check_spec(
             "kind": check.kind,
             "impl": check.impl,
             "targets": list(check.targets),
-            "positive_control": {"kind": check.positive_control.kind, "impl": check.positive_control.impl},
+            "positive_control": {
+                "kind": check.positive_control.kind,
+                "impl": check.positive_control.impl,
+            },
             "negative_control": {
                 "kind": check.negative_control.kind,
                 "impl": check.negative_control.impl,
@@ -386,23 +422,49 @@ def _split_impl_spec(impl_spec: str) -> tuple[str, str, str | None]:
     raw = impl_spec.strip()
     if not raw:
         raise SupplementaryCheckError("Empty impl specification")
-    sha_pin: str | None = None
-    if "@" in raw:
-        base_part, _, tag = raw.rpartition("@")
-        if base_part:
-            raw = base_part.strip()
-            sha_pin = tag.strip() or None
     if "::" in raw:
-        mod_or_path, _, attr = raw.partition("::")
+        mod_or_path, _, attr_and_pin = raw.partition("::")
     elif ":" in raw:
-        mod_or_path, _, attr = raw.partition(":")
+        mod_or_path, _, attr_and_pin = raw.rpartition(":")
     else:
         raise SupplementaryCheckError(
             f"impl specification {impl_spec!r} must use '<module_or_path>::<attr>' or '<module>:<attr>'"
         )
-    if not mod_or_path.strip() or not attr.strip():
+    sha_pin: str | None = None
+    attr = attr_and_pin.strip()
+    if "@" in attr:
+        attr_part, _, tag = attr.partition("@")
+        attr = attr_part.strip()
+        sha_pin = tag.strip()
+        if not sha_pin:
+            raise SupplementaryCheckError(
+                f"Malformed empty @sha pin in impl specification {impl_spec!r}"
+            )
+    if not mod_or_path.strip() or not attr:
         raise SupplementaryCheckError(f"Malformed impl specification {impl_spec!r}")
-    return mod_or_path.strip(), attr.strip(), sha_pin
+    return mod_or_path.strip(), attr, sha_pin
+
+
+def _validate_sha_pin(sha_pin: str, impl_spec: str) -> str:
+    norm_pin = sha_pin.strip().lower()
+    if (
+        len(norm_pin) < 6
+        or len(norm_pin) > 64
+        or not all(c in "0123456789abcdef" for c in norm_pin)
+    ):
+        raise SupplementaryCheckError(
+            f"Malformed @sha pin {sha_pin!r} in impl specification {impl_spec!r}: "
+            "must be 6..64 hexadecimal characters"
+        )
+    return norm_pin
+
+
+def _verify_file_sha_pin(target_path: Path, norm_pin: str, label: str) -> None:
+    actual_sha = hashlib.sha256(target_path.read_bytes()).hexdigest()
+    if not actual_sha.startswith(norm_pin):
+        raise SupplementaryCheckError(
+            f"Check impl sha pin mismatch for {label}: expected prefix {norm_pin}, got {actual_sha[:12]}"
+        )
 
 
 def resolve_impl_callable(
@@ -413,6 +475,8 @@ def resolve_impl_callable(
 ) -> Callable[..., Any]:
     """Resolve a ``file.py::attr[@sha]`` or ``pkg.mod:attr[@sha]`` callable."""
     mod_or_path, attr_path, sha_pin = _split_impl_spec(impl_spec)
+    norm_pin = _validate_sha_pin(sha_pin, impl_spec) if sha_pin is not None else None
+
     if mod_or_path.endswith(".py") or "/" in mod_or_path or "\\" in mod_or_path:
         p = Path(mod_or_path)
         if not p.is_absolute() and base_dir is not None:
@@ -420,14 +484,8 @@ def resolve_impl_callable(
         p = p.resolve()
         if not p.is_file():
             raise FileNotFoundError(f"Check impl file not found: {p}")
-        if verify_sha_pin and sha_pin is not None:
-            norm_pin = sha_pin.lower()
-            if all(c in "0123456789abcdef" for c in norm_pin) and len(norm_pin) >= 6:
-                actual_sha = hashlib.sha256(p.read_bytes()).hexdigest()
-                if not actual_sha.startswith(norm_pin):
-                    raise SupplementaryCheckError(
-                        f"Check impl sha pin mismatch for {p}: expected prefix {norm_pin}, got {actual_sha[:12]}"
-                    )
+        if verify_sha_pin and norm_pin is not None:
+            _verify_file_sha_pin(p, norm_pin, str(p))
         mod_name = f"_bathos_supp_{hashlib.sha256(str(p).encode('utf-8')).hexdigest()[:16]}"
         spec = importlib.util.spec_from_file_location(mod_name, p)
         if spec is None or spec.loader is None:
@@ -436,6 +494,13 @@ def resolve_impl_callable(
         spec.loader.exec_module(module)
     else:
         module = importlib.import_module(mod_or_path)
+        if verify_sha_pin and norm_pin is not None:
+            src_file = inspect.getsourcefile(module) or getattr(module, "__file__", None)
+            if not src_file or not Path(src_file).is_file():
+                raise SupplementaryCheckError(
+                    f"Cannot verify @sha pin for module {mod_or_path!r}: source file not resolvable"
+                )
+            _verify_file_sha_pin(Path(src_file).resolve(), norm_pin, f"{mod_or_path} ({src_file})")
 
     target: Any = module
     for part in attr_path.split("."):
@@ -517,7 +582,9 @@ def _outcome_from_raw(raw: Any) -> ControlOutcome:
         return ControlOutcome(passed=passed, n_crashed=crashed, reason=reason, details=dict(raw))
     if _contains_nonfinite(raw):
         return ControlOutcome(passed=False, n_crashed=1, reason="nonfinite_value")
-    return ControlOutcome(passed=False, n_crashed=1, reason=f"invalid_return_type:{type(raw).__name__}")
+    return ControlOutcome(
+        passed=False, n_crashed=1, reason=f"invalid_return_type:{type(raw).__name__}"
+    )
 
 
 def _invoke_check_on_target(
@@ -532,9 +599,12 @@ def _invoke_check_on_target(
         params = [
             p
             for p in sig.parameters.values()
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            if p.kind
+            in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
         ]
-        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+        has_varargs = any(
+            p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()
+        )
         if has_varargs or len(params) >= 3:
             raw = check_fn(target_payload, declaration, context)
         elif len(params) == 2:
@@ -544,7 +614,9 @@ def _invoke_check_on_target(
         else:
             raw = check_fn()
     except Exception as exc:  # noqa: BLE001 -- WP16: exceptions in check/control runs count as crashes
-        return ControlOutcome(passed=False, n_crashed=1, reason=f"exception:{type(exc).__name__}:{exc}")
+        return ControlOutcome(
+            passed=False, n_crashed=1, reason=f"exception:{type(exc).__name__}:{exc}"
+        )
     return _outcome_from_raw(raw)
 
 
@@ -557,7 +629,8 @@ def _run_control(
         params = [
             p
             for p in sig.parameters.values()
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            if p.kind
+            in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
         ]
         required_pos = [p for p in params if p.default is inspect.Parameter.empty]
         if len(params) == 1 and params[0].name in ("check", "check_fn"):
@@ -573,7 +646,9 @@ def _run_control(
         # Control callable is a mutant/implementation taking arguments; hand it to check_fn.
         return _invoke_check_on_target(check_fn, control_fn)
     except Exception as exc:  # noqa: BLE001 -- WP16: any control crash counts toward n_crashed
-        return ControlOutcome(passed=False, n_crashed=1, reason=f"exception:{type(exc).__name__}:{exc}")
+        return ControlOutcome(
+            passed=False, n_crashed=1, reason=f"exception:{type(exc).__name__}:{exc}"
+        )
 
 
 def _resolve_handlers_for_check(
@@ -590,7 +665,11 @@ def _resolve_handlers_for_check(
     ControlOutcome | None,
     str | None,
 ]:
-    reg_h = registry.get_handlers(spec.id) if registry is not None else _DEFAULT_REGISTRY.get_handlers(spec.id)
+    reg_h = (
+        registry.get_handlers(spec.id)
+        if registry is not None
+        else _DEFAULT_REGISTRY.get_handlers(spec.id)
+    )
     eff = handlers or reg_h
     check_fn = eff.check_fn if eff is not None else None
     pos_fn = eff.positive_control_fn if eff is not None else None
@@ -606,7 +685,14 @@ def _resolve_handlers_for_check(
         if neg_out is None and neg_fn is None:
             neg_fn = resolve_impl_callable(spec.negative_control.impl, base_dir=base_dir)
     except Exception as exc:  # noqa: BLE001 -- unresolvable impl marks check inadmissible without crashing grade
-        return check_fn, pos_fn, neg_fn, pos_out, neg_out, f"impl_resolution_failed:{type(exc).__name__}:{exc}"
+        return (
+            check_fn,
+            pos_fn,
+            neg_fn,
+            pos_out,
+            neg_out,
+            f"impl_resolution_failed:{type(exc).__name__}:{exc}",
+        )
     return check_fn, pos_fn, neg_fn, pos_out, neg_out, None
 
 
@@ -631,8 +717,12 @@ def evaluate_check_admissibility(
         cid = str(check.get("id", "")) if isinstance(check, Mapping) else getattr(check, "id", "")
         return AdmissibilityRecord(
             check_id=cid,
-            status=str(check.get("status", "supplementary")) if isinstance(check, Mapping) else getattr(check, "status", "supplementary"),
-            kind=str(check.get("kind", "")) if isinstance(check, Mapping) else getattr(check, "kind", ""),
+            status=str(check.get("status", "supplementary"))
+            if isinstance(check, Mapping)
+            else getattr(check, "status", "supplementary"),
+            kind=str(check.get("kind", ""))
+            if isinstance(check, Mapping)
+            else getattr(check, "kind", ""),
             admissible=False,
             reason=f"invalid_check_spec:{exc}",
             positive_control_passed=False,
@@ -687,7 +777,11 @@ def evaluate_check_admissibility(
         reason = f"positive_control_crashed:{pos_res.reason or 'crash'}"
     elif not pos_passed:
         admissible = False
-        reason = f"positive_control_failed:{pos_res.reason}" if pos_res.reason else "positive_control_failed"
+        reason = (
+            f"positive_control_failed:{pos_res.reason}"
+            if pos_res.reason
+            else "positive_control_failed"
+        )
     elif neg_res.n_crashed > 0:
         admissible = False
         reason = f"negative_control_crashed:{neg_res.reason or 'crash'}"
@@ -756,11 +850,71 @@ def assert_no_relax_invariant(
             raise SupplementaryNoRelaxError(
                 f"Cell {cid}: supplementary check violated no-relax invariant ({b_verdict!r} -> {a_verdict!r})"
             )
-        for frozen_key in ("metric_values", "tolerance_ref", "achieved_kinds", "declared_kind"):
+        for frozen_key in (
+            "metric_values",
+            "tolerance_ref",
+            "achieved_kinds",
+            "declared_kind",
+            "n",
+            "nondegeneracy",
+            "run_verdicts",
+            "input_counts",
+        ):
             if before.get(frozen_key) != after.get(frozen_key):
                 raise SupplementaryNoRelaxError(
                     f"Cell {cid}: supplementary check modified immutable field {frozen_key!r}"
                 )
+        before_flags = set(before.get("flags") or ())
+        after_flags = set(after.get("flags") or ())
+        if not before_flags.issubset(after_flags):
+            dropped = sorted(before_flags - after_flags)
+            raise SupplementaryNoRelaxError(
+                f"Cell {cid}: supplementary check dropped pre-existing flags {dropped}"
+            )
+
+
+def _freeze_readonly(value: Any) -> Any:
+    """Recursively wrap mappings/sequences/sets into read-only views for untrusted checks."""
+    if isinstance(value, MappingProxyType):
+        return value
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_readonly(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_readonly(v) for v in value)
+    if isinstance(value, tuple):
+        return tuple(_freeze_readonly(v) for v in value)
+    if isinstance(value, set):
+        return frozenset(_freeze_readonly(v) for v in value)
+    return value
+
+
+class _ReadOnlyContextView:
+    """Read-only proxy around ``GradeContext`` passed to untrusted supplementary checks."""
+
+    __slots__ = ("_inner",)
+
+    def __init__(self, inner: Any) -> None:
+        object.__setattr__(self, "_inner", inner)
+
+    def __getattr__(self, name: str) -> Any:
+        return _freeze_readonly(getattr(self._inner, name))
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"Read-only context attribute {name!r} cannot be mutated")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"Read-only context attribute {name!r} cannot be deleted")
+
+    def __repr__(self) -> str:
+        return f"_ReadOnlyContextView({self._inner!r})"
+
+
+def _readonly_context_view(context: GradeContext | None) -> Any:
+    if context is None:
+        return None
+    if isinstance(context, Mapping):
+        return _freeze_readonly(context)
+    return _ReadOnlyContextView(context)
 
 
 def _apply_check_to_cell(
@@ -779,9 +933,13 @@ def _apply_check_to_cell(
     if verdict in ("not_run", "waived", "not_covered"):
         return "skipped", {"reason": f"verdict_{verdict}"}
 
-    # Pass a deep copy so a check callable can never mutate required fields in place.
+    # Pass a deep copy of cell and read-only views of declaration/context so checks cannot mutate state.
     cell_snapshot = copy.deepcopy(cell)
-    outcome = _invoke_check_on_target(check_fn, cell_snapshot, declaration=declaration, context=context)
+    ro_declaration = _freeze_readonly(declaration)
+    ro_context = _readonly_context_view(context)
+    outcome = _invoke_check_on_target(
+        check_fn, cell_snapshot, declaration=ro_declaration, context=ro_context
+    )
     if outcome.n_crashed > 0:
         return "error", {"n_crashed": outcome.n_crashed, "reason": outcome.reason}
     if not outcome.passed:
@@ -793,6 +951,87 @@ def _apply_check_to_cell(
             flags.append(flag_name)
         return "fail", {"n_crashed": 0, "reason": outcome.reason or "supplementary_check_failed"}
     return "pass", {"n_crashed": 0, "reason": outcome.reason or "passed"}
+
+
+def _extract_evaluation_cell_ids(
+    declaration: Mapping[str, Any],
+    *,
+    cells: Sequence[Mapping[str, Any]] = (),
+    context: GradeContext | None = None,
+) -> list[str]:
+    """Collect evaluation cell IDs from *declaration* ``cell_plan``, *cells*, and *context*."""
+    ids: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        if isinstance(raw, str):
+            cid = raw.strip()
+            if cid and cid not in seen:
+                seen.add(cid)
+                ids.append(cid)
+
+    for pc in declaration.get("cell_plan", ()) or ():
+        if not isinstance(pc, Mapping):
+            continue
+        _add(pc.get("cell_id"))
+        if all(
+            k in pc
+            for k in (
+                "component_id",
+                "use_id",
+                "knob_setting",
+                "axis_value",
+                "data_tier",
+                "pairing",
+            )
+        ):
+            _add(
+                compute_cell_id(
+                    str(pc["component_id"]),
+                    str(pc["use_id"]),
+                    pc["knob_setting"],
+                    pc["axis_value"],
+                    str(pc["data_tier"]),
+                    str(pc["pairing"]),
+                )
+            )
+    for c in cells:
+        if isinstance(c, Mapping):
+            _add(c.get("cell_id"))
+    if context is not None:
+        ctx_ids = getattr(context, "evaluation_cell_ids", None)
+        if isinstance(ctx_ids, Sequence) and not isinstance(ctx_ids, (str, bytes)):
+            for cid in ctx_ids:
+                _add(cid)
+    return ids
+
+
+def record_supplementary_results(
+    context: GradeContext | Any | None,
+    *,
+    checks_admissibility: Sequence[Mapping[str, Any]],
+    supplementary: Sequence[Mapping[str, Any]],
+    results_out: MutableMapping[str, Any] | None = None,
+) -> None:
+    """Store structured WP16 ``checks_admissibility`` and ``supplementary`` records on *context* / *results_out*."""
+    adm_copy = [dict(entry) for entry in checks_admissibility]
+    supp_copy = [copy.deepcopy(dict(entry)) for entry in supplementary]
+    if results_out is not None:
+        results_out["checks_admissibility"] = copy.deepcopy(adm_copy)
+        results_out["supplementary"] = copy.deepcopy(supp_copy)
+    if context is None:
+        return
+    for attr in ("supplementary_results", "results_out"):
+        acc = getattr(context, attr, None)
+        if isinstance(acc, MutableMapping):
+            acc["checks_admissibility"] = copy.deepcopy(adm_copy)
+            acc["supplementary"] = copy.deepcopy(supp_copy)
+    ctx_adm = getattr(context, "checks_admissibility", None)
+    if isinstance(ctx_adm, list):
+        ctx_adm[:] = copy.deepcopy(adm_copy)
+    ctx_supp = getattr(context, "supplementary", None)
+    if isinstance(ctx_supp, list):
+        ctx_supp[:] = copy.deepcopy(supp_copy)
 
 
 def apply_supplementary_checks(
@@ -809,7 +1048,7 @@ def apply_supplementary_checks(
     specs = parse_supplementary_checks(
         declaration,
         only_supplementary=True,
-        evaluation_cell_ids=[str(c.get("cell_id", "")) for c in cells if c.get("cell_id")],
+        evaluation_cell_ids=_extract_evaluation_cell_ids(declaration, cells=cells, context=context),
     )
     admissibility_entries: list[dict[str, Any]] = []
     supplementary_entries: list[dict[str, Any]] = []
@@ -907,6 +1146,7 @@ class _HookGradeCache:
     adm_by_id: dict[str, AdmissibilityRecord]
     fn_by_id: dict[str, Callable[..., Any] | None]
     supp_by_id: dict[str, dict[str, Any]]
+    eval_cell_ids: set[str]
 
 
 def make_supplementary_context_hook(
@@ -929,7 +1169,12 @@ def make_supplementary_context_hook(
         ctx_key = id(context)
         cached = state_by_context_id.get(ctx_key)
         if cached is None or cached.context is not context:
-            specs = parse_supplementary_checks(declaration, only_supplementary=True)
+            eval_ids = _extract_evaluation_cell_ids(declaration, cells=(cell,), context=context)
+            specs = parse_supplementary_checks(
+                declaration,
+                only_supplementary=True,
+                evaluation_cell_ids=eval_ids,
+            )
             adm_by_id: dict[str, AdmissibilityRecord] = {}
             fn_by_id: dict[str, Callable[..., Any] | None] = {}
             supp_by_id: dict[str, dict[str, Any]] = {}
@@ -972,15 +1217,24 @@ def make_supplementary_context_hook(
                 adm_by_id=adm_by_id,
                 fn_by_id=fn_by_id,
                 supp_by_id=supp_by_id,
+                eval_cell_ids=set(eval_ids),
             )
             state_by_context_id.clear()
             state_by_context_id[ctx_key] = cached
+
+        cid = str(cell.get("cell_id", "")).strip()
+        if cid and cid not in cached.eval_cell_ids:
+            cached.eval_cell_ids.add(cid)
+            for spec in cached.specs:
+                if _extract_cell_id_token(spec.positive_control.impl) == cid:
+                    raise SupplementaryCheckError(
+                        f"positive_control.impl {spec.positive_control.impl!r} references an evaluation cell (§3.9)"
+                    )
 
         before_snapshot = copy.deepcopy(cell)
         for spec in cached.specs:
             if not cell_matches_any_target(cell, spec.targets):
                 continue
-            cid = str(cell.get("cell_id", ""))
             supp = cached.supp_by_id[spec.id]
             if cid not in supp["target_cell_ids"]:
                 supp["target_cell_ids"].append(cid)
@@ -1014,13 +1268,12 @@ def make_supplementary_context_hook(
                 supp["verdict"] = "pass"
 
         assert_no_relax_invariant([before_snapshot], [cell])
-        if results_out is not None:
-            results_out["checks_admissibility"] = [
-                cached.adm_by_id[s.id].to_dict() for s in cached.specs
-            ]
-            results_out["supplementary"] = [
-                copy.deepcopy(cached.supp_by_id[s.id]) for s in cached.specs
-            ]
+        record_supplementary_results(
+            context,
+            checks_admissibility=[cached.adm_by_id[s.id].to_dict() for s in cached.specs],
+            supplementary=[cached.supp_by_id[s.id] for s in cached.specs],
+            results_out=results_out,
+        )
         return []
 
     return supplementary_context_hook
