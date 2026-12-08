@@ -262,6 +262,9 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     # Cluster / child bathos version & capability skew (#6928).
     CAPABILITY_SKEW = "capability_skew"
 
+    # Outcome- & class-aware union gate laundering tripwire (WP18).
+    LAUNDERING_TRIPWIRE = "laundering_tripwire"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -452,6 +455,8 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.EPISTEMIC_SCOPE_BLOCKED: "This target falls inside an open escalation packet's blocked_scope or an active stopped_no_decision_change line. Resolve the escalation packet via interactive CLI `bth escalate resolve`, or revise the hypothesis/sidecar before continuing.",
     # Cluster / child bathos version & capability skew (#6928).
     BathosErrorCode.CAPABILITY_SKEW: "Upgrade bathos so local, cluster, and child environments match the required parity ring, capabilities, and commit (e.g. `uv tool install --force git+https://github.com/maraxen/bathos@<commit>` or `uv tool install --force .`).",
+    # Outcome- & class-aware union gate laundering tripwire (WP18).
+    BathosErrorCode.LAUNDERING_TRIPWIRE: "Confirmatory run matches a prior exploratory run without [holdout] or derived_from_observation. Add a fresh [holdout] or promote via an observation before concluding.",
 }
 
 
@@ -787,6 +792,8 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "EpistemicScopeBlockedError": BathosErrorCode.EPISTEMIC_SCOPE_BLOCKED,
     # Cluster / child bathos version & capability skew (#6928)
     "CapabilitySkewError": BathosErrorCode.CAPABILITY_SKEW,
+    # Outcome- & class-aware union gate laundering tripwire (WP18)
+    "LaunderingTripwireError": BathosErrorCode.LAUNDERING_TRIPWIRE,
 }
 
 
@@ -1638,3 +1645,18 @@ class CapabilitySkewError(BathosError):
     """Raised when local, cluster, or child bathos fails parity ring, capability, or commit checks (#6928)."""
 
     code: BathosErrorCode = BathosErrorCode.CAPABILITY_SKEW
+
+
+class LaunderingTripwireError(BathosError):
+    """Raised when a confirmatory run matches a prior exploratory run without holdout/observation (WP18)."""
+
+    code: BathosErrorCode = BathosErrorCode.LAUNDERING_TRIPWIRE
+
+    def __init__(
+        self,
+        message: str = "Laundering tripwire triggered at union gate",
+        *,
+        tripwires: list[dict[str, Any]] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.tripwires = tripwires or []
