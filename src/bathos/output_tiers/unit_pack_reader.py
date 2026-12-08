@@ -1,9 +1,11 @@
-"""Interim swappable reader for ``xtrax``-packed units (``alynxr.unit_pack/1``, ``idea-003``).
+"""Swappable reader for packed units (``alynxr.unit_pack/1``, ``xtrax.unit_pack/1``, WP52).
 
-All format-specific ``unit.json`` / ``members.idx.json`` / ``alynxr.unit_pack/1``
-verification lives behind :class:`UnitPackReader` so that ``archive.py`` has no
-direct knowledge of the pack format and the reader can later be repointed to a
-dependency-free core in ``cisternal``.
+Delegates pack format parsing and verification (``verify_unit_metadata``,
+``compute_record_digest``, ``record_problem``, ``digest_of_members``) to
+``cisternal_core.pack`` whenever ``cisternal_core`` is importable, while
+preserving an offline stdlib fallback and supporting both ``unit.json``
+(``xtrax.unit/1``) and ``alynxr_unit.json`` (``alynxr.fold_unit/1``) completion
+stamps without unpacking ``members.tar.zst``.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
+import importlib
 import json
 import os
 import stat
@@ -31,9 +34,10 @@ from bathos.output_tiers.reference import (
 OUTPUTS_DRIFTED = "outputs_drifted"
 
 UNIT_RECORD_FILENAME = "unit.json"
+ALYNXR_RECORD_FILENAME = "alynxr_unit.json"
 DEFAULT_PACK_FILE = "members.tar.zst"
 DEFAULT_PACK_INDEX = "members.idx.json"
-STORAGE_SCHEMAS = frozenset({"alynxr.unit_pack/1", "xtrax.unit_pack/1"})
+STORAGE_SCHEMAS = frozenset({"alynxr.unit_pack/1", "xtrax.unit_pack/1", "cisternal_core.unit_pack/1"})
 PACK_FORMATS = frozenset({"tar.zst+frame-index/1", "alynxr.unit_pack/1"})
 
 _CORE_FIELDS = (
@@ -47,6 +51,23 @@ _CORE_FIELDS = (
 )
 _CORE_STR_FIELDS = ("input_digest", "content_digest", "run_id", "committed_at")
 _CORE_DICT_FIELDS = ("input_payload", "meta", "env")
+
+
+def _load_pack_backend() -> tuple[str, Any]:
+    """Return ``('cisternal-core', cisternal_core.pack)`` when importable, else fallback."""
+    try:
+        mod = importlib.import_module("cisternal_core.pack")
+        if hasattr(mod, "verify_unit_metadata") and hasattr(mod, "digest_of_members"):
+            return "cisternal-core", mod
+    except ImportError:
+        pass
+    return "bathos-fallback", None
+
+
+def get_unit_pack_backend_info() -> dict[str, str]:
+    """Return active unit-pack verification provider metadata."""
+    provider, _mod = _load_pack_backend()
+    return {"provider": provider}
 
 
 @dataclass(frozen=True)
@@ -85,7 +106,7 @@ class UnitPackReader(Protocol):
 
 
 def _normalize_unit_value(value: Any) -> Any:
-    """JSON-safe, canonically ordered, NFC-normalized value matching ``xtrax.pack``."""
+    """JSON-safe, canonically ordered, NFC-normalized value matching ``cisternal_core.pack``."""
     if isinstance(value, dict):
         return {str(k): _normalize_unit_value(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -101,6 +122,9 @@ def _normalize_unit_value(value: Any) -> Any:
 
 def compute_unit_record_digest(record: Mapping[str, Any]) -> str:
     """Compute the immutable ``record_digest`` over ``unit.json``'s core fields."""
+    _provider, pack_mod = _load_pack_backend()
+    if pack_mod is not None:
+        return str(pack_mod.compute_record_digest(dict(record)))
     core = _normalize_unit_value({k: record.get(k) for k in _CORE_FIELDS})
     text = json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -108,6 +132,9 @@ def compute_unit_record_digest(record: Mapping[str, Any]) -> str:
 
 def unit_record_problem(record: Mapping[str, Any]) -> str | None:
     """Return why ``record`` is not a well-formed ``unit.json`` whose digest verifies; else ``None``."""
+    _provider, pack_mod = _load_pack_backend()
+    if pack_mod is not None:
+        return pack_mod.record_problem(dict(record))
     for field_name in (*_CORE_STR_FIELDS, "record_digest"):
         value = record.get(field_name)
         if not isinstance(value, str) or (not value and field_name != "run_id"):
@@ -124,7 +151,10 @@ def unit_record_problem(record: Mapping[str, Any]) -> str | None:
 
 
 def digest_of_unit_members(shas: Mapping[str, str]) -> str:
-    """``content_digest`` over uncompressed member sha256 pairs, matching ``xtrax.pack``."""
+    """``content_digest`` over uncompressed member sha256 pairs, matching ``cisternal_core.pack``."""
+    _provider, pack_mod = _load_pack_backend()
+    if pack_mod is not None:
+        return str(pack_mod.digest_of_members(dict(shas)))
     pairs = [[rel, shas[rel]] for rel in sorted(shas)]
     text = json.dumps(pairs, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -160,113 +190,240 @@ def _read_plain_regular_bytes(root: Path, relpath: str) -> bytes:
         raise
 
 
-class InterimUnitPackReader:
-    """Interim local reader for ``xtrax`` / ``alynxr.unit_pack/1`` directories."""
+def _resolve_record_name(unit_dir: Path) -> str:
+    if os.path.lexists(unit_dir / UNIT_RECORD_FILENAME):
+        return UNIT_RECORD_FILENAME
+    if os.path.lexists(unit_dir / ALYNXR_RECORD_FILENAME):
+        return ALYNXR_RECORD_FILENAME
+    return UNIT_RECORD_FILENAME
+
+
+def _validate_storage_header(
+    rel: str, record: Mapping[str, Any], record_name: str
+) -> tuple[str, str, str, str, str | None, str | None]:
+    storage = record.get("storage")
+    if not isinstance(storage, dict) or not storage.get("pack"):
+        raise OutputTierError(OUTPUTS_DRIFTED, f"{rel} (unit has no packed storage metadata)")
+    storage_schema = storage.get("schema")
+    storage_format = storage.get("format")
+    if storage_schema is not None and storage_schema not in STORAGE_SCHEMAS:
+        raise OutputTierError(
+            OUTPUTS_DRIFTED, f"{rel} (unsupported unit storage schema {storage_schema!r})"
+        )
+    if storage_schema is None and storage_format not in PACK_FORMATS:
+        raise OutputTierError(
+            OUTPUTS_DRIFTED,
+            f"{rel} (missing unit storage schema for format {storage_format!r})",
+        )
+    if storage_format is not None and storage_format not in PACK_FORMATS:
+        raise OutputTierError(
+            OUTPUTS_DRIFTED, f"{rel} (unsupported unit pack format {storage_format!r})"
+        )
+
+    pack_name = storage.get("pack", DEFAULT_PACK_FILE)
+    index_name = storage.get("index", DEFAULT_PACK_INDEX)
+    for kind, fname in (("pack", pack_name), ("index", index_name)):
+        if not isinstance(fname, str) or check_root_syntax(fname) is not None or "/" in fname:
+            raise OutputTierError(
+                OUTPUTS_DRIFTED, f"{rel} (invalid storage.{kind} filename {fname!r})"
+            )
+    if pack_name in (record_name, index_name) or index_name == record_name:
+        raise OutputTierError(
+            OUTPUTS_DRIFTED,
+            f"{rel} (conflicting storage filenames pack={pack_name!r}, index={index_name!r})",
+        )
+    pack_sha = storage.get("pack_sha256")
+    index_sha = storage.get("index_sha256")
+    if not isinstance(pack_sha, str) or not pack_sha:
+        raise OutputTierError(OUTPUTS_DRIFTED, f"{rel} (storage lacks pack_sha256)")
+    if not isinstance(index_sha, str) or not index_sha:
+        raise OutputTierError(OUTPUTS_DRIFTED, f"{rel} (storage lacks index_sha256)")
+    return (
+        pack_name,
+        index_name,
+        pack_sha,
+        index_sha,
+        str(storage_schema) if storage_schema is not None else None,
+        str(storage_format) if storage_format is not None else None,
+    )
+
+
+def _read_and_check_index(
+    root_path: Path,
+    rel: str,
+    record: Mapping[str, Any],
+    record_name: str,
+    pack_name: str,
+    index_name: str,
+    index_sha: str,
+    *,
+    pack_mod: Any,
+) -> tuple[dict[str, str], int]:
+    index_rel = f"{rel}/{index_name}"
+    raw_idx = _read_plain_regular_bytes(root_path, index_rel)
+    if hashlib.sha256(raw_idx).hexdigest() != index_sha:
+        raise OutputTierError(
+            OUTPUTS_DRIFTED, f"{rel} ({index_name} differs from index_sha256)"
+        )
+    try:
+        idx_doc = json.loads(raw_idx.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise OutputTierError(
+            OUTPUTS_DRIFTED, f"{rel} (invalid {index_name} JSON: {exc})"
+        ) from None
+    members = idx_doc.get("members") if isinstance(idx_doc, dict) else None
+    if not isinstance(members, dict):
+        raise OutputTierError(OUTPUTS_DRIFTED, f"{rel} ({index_name} missing members mapping)")
+
+    n_members = record["storage"].get("n_members")
+    if n_members is not None and (
+        isinstance(n_members, bool) or not isinstance(n_members, int) or n_members != len(members)
+    ):
+        raise OutputTierError(
+            OUTPUTS_DRIFTED,
+            f"{rel} ({index_name} member count {len(members)} != storage.n_members {n_members})",
+        )
+
+    excluded = {record_name, pack_name, index_name}
+    member_shas: dict[str, str] = {}
+    for mrel, meta in members.items():
+        plain_ok = (
+            pack_mod.is_plain_relpath(mrel)
+            if pack_mod is not None
+            else (isinstance(mrel, str) and check_root_syntax(mrel) is None)
+        )
+        if (
+            not isinstance(mrel, str)
+            or not plain_ok
+            or mrel in excluded
+            or not isinstance(meta, dict)
+            or not isinstance(meta.get("sha256"), str)
+            or not meta["sha256"]
+        ):
+            raise OutputTierError(
+                OUTPUTS_DRIFTED, f"{rel} (bad member entry {mrel!r} in {index_name})"
+            )
+        member_shas[mrel] = meta["sha256"]
+    return member_shas, len(members)
+
+
+class CisternalUnitPackReader:
+    """Reader for ``alynxr.unit_pack/1`` and ``xtrax.unit_pack/1`` directories via ``cisternal_core.pack``."""
 
     def is_unit_dir(self, root_path: Path, rel: str) -> bool:
-        """True if ``root_path / rel`` contains ``unit.json``."""
-        return os.path.lexists(root_path / rel / UNIT_RECORD_FILENAME)
+        """True if ``root_path / rel`` contains ``unit.json`` or ``alynxr_unit.json``."""
+        unit_dir = root_path / rel
+        return os.path.lexists(unit_dir / UNIT_RECORD_FILENAME) or os.path.lexists(
+            unit_dir / ALYNXR_RECORD_FILENAME
+        )
 
     def read_unit(
         self, root_path: Path, rel: str, expected_content_digest: str
     ) -> PackedUnitInfo:
-        """Verify ``unit.json`` and ``members.idx.json`` without unpacking ``members.tar.zst``."""
-        unit_rel = f"{rel}/{UNIT_RECORD_FILENAME}"
+        """Verify packed unit metadata without unpacking inner frames of ``members.tar.zst``."""
+        record_name = _resolve_record_name(root_path / rel)
+        unit_rel = f"{rel}/{record_name}"
         raw_unit = _read_plain_regular_bytes(root_path, unit_rel)
         try:
             record = json.loads(raw_unit.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
             raise OutputTierError(
-                OUTPUTS_DRIFTED, f"{rel} (unreadable {UNIT_RECORD_FILENAME}: {exc})"
+                OUTPUTS_DRIFTED, f"{rel} (unreadable {record_name}: {exc})"
             ) from None
         if not isinstance(record, dict):
             raise OutputTierError(
-                OUTPUTS_DRIFTED, f"{rel} ({UNIT_RECORD_FILENAME} is not a JSON object)"
+                OUTPUTS_DRIFTED, f"{rel} ({record_name} is not a JSON object)"
             )
 
+        _provider, pack_mod = _load_pack_backend()
+        pack_name, index_name, pack_sha, index_sha, storage_schema, storage_format = (
+            _validate_storage_header(rel, record, record_name)
+        )
+        index_rel = f"{rel}/{index_name}"
+        pack_rel = f"{rel}/{pack_name}"
+        unit_sha = hashlib.sha256(raw_unit).hexdigest()
+
+        # Completion stamp (alynxr.fold_unit/1) path: verify stamp + index + optional record_sha256.
+        if record_name == ALYNXR_RECORD_FILENAME or record.get("schema") == "alynxr.fold_unit/1":
+            if record.get("complete") is not True:
+                raise OutputTierError(
+                    OUTPUTS_DRIFTED, f"{rel} ({record_name} completion stamp is not complete)"
+                )
+            member_shas, n_members = _read_and_check_index(
+                root_path,
+                rel,
+                record,
+                record_name,
+                pack_name,
+                index_name,
+                index_sha,
+                pack_mod=pack_mod,
+            )
+            inner_record = record.get("record")
+            inner_record_sha = record.get("record_sha256")
+            if (
+                isinstance(inner_record, str)
+                and inner_record
+                and member_shas.get(inner_record) != inner_record_sha
+            ):
+                raise OutputTierError(
+                    OUTPUTS_DRIFTED,
+                    f"{rel} ({record_name} record_sha256 mismatch for {inner_record!r})",
+                )
+            computed_content_digest = digest_of_unit_members(member_shas)
+            if expected_content_digest != computed_content_digest:
+                raise OutputTierError(OUTPUTS_DRIFTED, f"{rel} (content_digest differs)")
+            return PackedUnitInfo(
+                relpath=rel,
+                content_digest=computed_content_digest,
+                record_digest=str(inner_record_sha or unit_sha),
+                storage_schema=str(storage_schema or storage_format),
+                n_members=n_members,
+                members=(
+                    PackedUnitMember(index_rel, index_sha, None),
+                    PackedUnitMember(pack_rel, pack_sha, None),
+                    PackedUnitMember(unit_rel, unit_sha, len(raw_unit)),
+                ),
+            )
+
+        # Standard unit.json (xtrax.unit/1) path: check symlinks first, then delegate to cisternal_core.pack.
+        _read_plain_regular_bytes(root_path, index_rel)
+        if pack_mod is not None and storage_format == "tar.zst+frame-index/1":
+            try:
+                verified = pack_mod.verify_unit_metadata(
+                    root_path / rel,
+                    record_name=record_name,
+                    expected_content_digest=expected_content_digest,
+                )
+            except pack_mod.UnitPackRefused as exc:
+                raise OutputTierError(OUTPUTS_DRIFTED, f"{rel} ({exc.detail})") from None
+            return PackedUnitInfo(
+                relpath=rel,
+                content_digest=str(verified["content_digest"]),
+                record_digest=str(verified["record_digest"]),
+                storage_schema=str(verified["storage_schema"]),
+                n_members=int(verified["n_members"]),
+                members=(
+                    PackedUnitMember(index_rel, str(verified["index_sha256"]), None),
+                    PackedUnitMember(pack_rel, str(verified["pack_sha256"]), None),
+                    PackedUnitMember(unit_rel, unit_sha, len(raw_unit)),
+                ),
+            )
+
+        # Offline fallback when cisternal_core is unavailable.
         problem = unit_record_problem(record)
         if problem is not None:
             raise OutputTierError(OUTPUTS_DRIFTED, f"{rel} ({problem})")
-
-        storage = record.get("storage")
-        if not isinstance(storage, dict) or not storage.get("pack"):
-            raise OutputTierError(OUTPUTS_DRIFTED, f"{rel} (unit has no packed storage metadata)")
-        storage_schema = storage.get("schema")
-        storage_format = storage.get("format")
-        if storage_schema is not None and storage_schema not in STORAGE_SCHEMAS:
-            raise OutputTierError(
-                OUTPUTS_DRIFTED, f"{rel} (unsupported unit storage schema {storage_schema!r})"
-            )
-        if storage_schema is None and storage_format not in PACK_FORMATS:
-            raise OutputTierError(
-                OUTPUTS_DRIFTED,
-                f"{rel} (missing unit storage schema for format {storage_format!r})",
-            )
-        if storage_format is not None and storage_format not in PACK_FORMATS:
-            raise OutputTierError(
-                OUTPUTS_DRIFTED, f"{rel} (unsupported unit pack format {storage_format!r})"
-            )
-
-        pack_name = storage.get("pack", DEFAULT_PACK_FILE)
-        index_name = storage.get("index", DEFAULT_PACK_INDEX)
-        for kind, fname in (("pack", pack_name), ("index", index_name)):
-            if not isinstance(fname, str) or check_root_syntax(fname) is not None or "/" in fname:
-                raise OutputTierError(
-                    OUTPUTS_DRIFTED, f"{rel} (invalid storage.{kind} filename {fname!r})"
-                )
-        if pack_name in (UNIT_RECORD_FILENAME, index_name) or index_name == UNIT_RECORD_FILENAME:
-            raise OutputTierError(
-                OUTPUTS_DRIFTED,
-                f"{rel} (conflicting storage filenames pack={pack_name!r}, index={index_name!r})",
-            )
-        pack_sha = storage.get("pack_sha256")
-        index_sha = storage.get("index_sha256")
-        if not isinstance(pack_sha, str) or not pack_sha:
-            raise OutputTierError(OUTPUTS_DRIFTED, f"{rel} (storage lacks pack_sha256)")
-        if not isinstance(index_sha, str) or not index_sha:
-            raise OutputTierError(OUTPUTS_DRIFTED, f"{rel} (storage lacks index_sha256)")
-
-        index_rel = f"{rel}/{index_name}"
-        raw_idx = _read_plain_regular_bytes(root_path, index_rel)
-        if hashlib.sha256(raw_idx).hexdigest() != index_sha:
-            raise OutputTierError(
-                OUTPUTS_DRIFTED, f"{rel} ({index_name} differs from index_sha256)"
-            )
-        try:
-            idx_doc = json.loads(raw_idx.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise OutputTierError(
-                OUTPUTS_DRIFTED, f"{rel} (invalid {index_name} JSON: {exc})"
-            ) from None
-        members = idx_doc.get("members") if isinstance(idx_doc, dict) else None
-        if not isinstance(members, dict):
-            raise OutputTierError(OUTPUTS_DRIFTED, f"{rel} ({index_name} missing members mapping)")
-
-        n_members = storage.get("n_members")
-        if n_members is not None and (
-            isinstance(n_members, bool) or not isinstance(n_members, int) or n_members != len(members)
-        ):
-            raise OutputTierError(
-                OUTPUTS_DRIFTED,
-                f"{rel} ({index_name} member count {len(members)} != storage.n_members {n_members})",
-            )
-
-        excluded = {UNIT_RECORD_FILENAME, pack_name, index_name}
-        member_shas: dict[str, str] = {}
-        for mrel, meta in members.items():
-            if (
-                not isinstance(mrel, str)
-                or check_root_syntax(mrel) is not None
-                or mrel in excluded
-                or not isinstance(meta, dict)
-                or not isinstance(meta.get("sha256"), str)
-                or not meta["sha256"]
-            ):
-                raise OutputTierError(
-                    OUTPUTS_DRIFTED, f"{rel} (bad member entry {mrel!r} in {index_name})"
-                )
-            member_shas[mrel] = meta["sha256"]
-
+        member_shas, n_members = _read_and_check_index(
+            root_path,
+            rel,
+            record,
+            record_name,
+            pack_name,
+            index_name,
+            index_sha,
+            pack_mod=pack_mod,
+        )
         computed_content_digest = digest_of_unit_members(member_shas)
         if computed_content_digest != record["content_digest"]:
             raise OutputTierError(
@@ -274,20 +431,19 @@ class InterimUnitPackReader:
             )
         if expected_content_digest != record["content_digest"]:
             raise OutputTierError(OUTPUTS_DRIFTED, f"{rel} (content_digest differs)")
-
-        pack_rel = f"{rel}/{pack_name}"
         return PackedUnitInfo(
             relpath=rel,
             content_digest=record["content_digest"],
             record_digest=record["record_digest"],
             storage_schema=str(storage_schema or storage_format),
-            n_members=len(members),
+            n_members=n_members,
             members=(
                 PackedUnitMember(index_rel, index_sha, None),
                 PackedUnitMember(pack_rel, pack_sha, None),
-                PackedUnitMember(unit_rel, hashlib.sha256(raw_unit).hexdigest(), len(raw_unit)),
+                PackedUnitMember(unit_rel, unit_sha, len(raw_unit)),
             ),
         )
 
 
-DEFAULT_UNIT_PACK_READER: UnitPackReader = InterimUnitPackReader()
+InterimUnitPackReader = CisternalUnitPackReader
+DEFAULT_UNIT_PACK_READER: UnitPackReader = CisternalUnitPackReader()

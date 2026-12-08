@@ -684,6 +684,8 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "ReportLintError": BathosErrorCode.DOCUMENT_INVALID,
     "InputStoreError": BathosErrorCode.CATALOG_ERROR,
     "SealedDumpError": BathosErrorCode.CATALOG_ERROR,
+    "ParityMetricError": BathosErrorCode.INVALID_PARAM,
+    "MissingStatsExtraError": BathosErrorCode.INTERNAL,
     "ParityStoreConfigError": BathosErrorCode.INVALID_PARAM,
     "ParityStoreUnavailableError": BathosErrorCode.CATALOG_ERROR,
     # Parity Ring 1 WP17 gate ladder kit
