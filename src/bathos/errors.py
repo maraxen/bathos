@@ -268,6 +268,8 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     # Parity WP06 component tree & WP09a RNG checks (spec 261123 §3.5, §3.8).
     PARITY_COMPONENT_ERROR = "parity_component_error"
     PARITY_RNG_ERROR = "parity_rng_error"
+    # Parity WP16 supplementary checks (spec 261123 §3.9).
+    PARITY_SUPPLEMENTARY_ERROR = "parity_supplementary_error"
 
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
@@ -464,6 +466,8 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     # Parity WP06 component tree & WP09a RNG checks (spec 261123 §3.5, §3.8).
     BathosErrorCode.PARITY_COMPONENT_ERROR: "Fix the [[component]] tree declaration or execution order (acyclic parents, root with parent='', distinct sibling order, children before composite parent).",
     BathosErrorCode.PARITY_RNG_ERROR: "Declare every RNG draw site under [rng] or remove undeclared random draws/generator constructions from deterministic parity code.",
+    # Parity WP16 supplementary checks (spec 261123 §3.9).
+    BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR: "Fix the [[check]] supplementary-check registration, positive/negative controls, or G15 no-relax invariant violation.",
 }
 
 
@@ -811,6 +815,9 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     # Parity WP06 component tree & WP09a RNG checks (spec 261123 §3.5, §3.8)
     "ComponentTreeError": BathosErrorCode.PARITY_COMPONENT_ERROR,
     "RngCheckError": BathosErrorCode.PARITY_RNG_ERROR,
+    # Parity WP16 supplementary checks (spec 261123 §3.9)
+    "SupplementaryCheckError": BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR,
+    "SupplementaryNoRelaxError": BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR,
 }
 
 
@@ -1689,3 +1696,15 @@ class RngCheckError(BathosError):
     """Raised when parity RNG draw-site tracking or verification encounters an invalid site/state (WP09a)."""
 
     code: BathosErrorCode = BathosErrorCode.PARITY_RNG_ERROR
+
+
+class SupplementaryCheckError(BathosError):
+    """Raised when [[check]] supplementary-check registration or validation fails (WP16)."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR
+
+
+class SupplementaryNoRelaxError(SupplementaryCheckError):
+    """Raised when a supplementary check attempts to relax required verdicts, metrics, or tolerances (G15)."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR
