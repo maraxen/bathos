@@ -755,23 +755,30 @@ def _run_compared_call_in_venv(
     src_root: Path,
     cwd: Path,
 ) -> dict[str, Any]:
-    """Execute a real subprocess in *py_exe* (separate PID) recording one compared_call."""
+    """Execute a real subprocess script in *py_exe* (separate PID) recording one compared_call."""
+    import tempfile
+
     code = (
         "import json, sys\n"
         f"sys.path.insert(0, {str(src_root)!r})\n"
         "from bathos.parity.compared_call import compared_call\n"
+        "def _probe(x):\n"
+        "    return x + 1\n"
         f"with compared_call(side={side!r}, frameworks=['none']) as cc:\n"
-        "    cc.call(lambda x: x + 1, 1)\n"
+        "    cc.call(_probe, 1)\n"
         "print(json.dumps(cc.records[0]))\n"
     )
-    proc = subprocess.run(
-        [str(py_exe), "-c", code],
-        cwd=cwd,
-        env={"PATH": "/usr/bin:/bin", "HOME": str(cwd)},
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    with tempfile.TemporaryDirectory() as td:
+        script_path = Path(td) / f"call_{side}.py"
+        script_path.write_text(code, encoding="utf-8")
+        proc = subprocess.run(
+            [str(py_exe), str(script_path)],
+            cwd=cwd,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(cwd)},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
     return json.loads(proc.stdout.strip())
 
 
