@@ -497,6 +497,30 @@ def _describe_shape_arg(value: Any) -> Any:
     return {"type": type(value).__qualname__}
 
 
+def _invoke_code_key_provider(
+    provider_fn: Callable[..., Any],
+    entry: Any,
+    shapes: dict[str, Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Mapping[str, Any] | None:
+    """Call *provider_fn* with stdlib descriptors, retrying once with live args on failure."""
+    res: Any = None
+    first_failed = False
+    try:
+        res = provider_fn(entry, shapes)
+        if isinstance(res, Mapping) and res.get("status") == "failed":
+            first_failed = True
+    except Exception:
+        first_failed = True
+        if not (args or kwargs):
+            raise
+    if first_failed and (args or kwargs):
+        live_entry = functools.partial(entry, **kwargs) if kwargs else entry
+        res = provider_fn(live_entry, args)
+    return res if isinstance(res, Mapping) else None
+
+
 def _code_key_from_providers(
     entry: Any,
     args: tuple[Any, ...],
@@ -513,15 +537,20 @@ def _code_key_from_providers(
         for ep in eps:
             try:
                 provider_fn = ep.load()
-                res = provider_fn(entry, shapes)
+                res = _invoke_code_key_provider(provider_fn, entry, shapes, args, kwargs)
             except Exception as exc:  # noqa: BLE001 - provider failure falls back to file_hash
                 logger.warning("bathos.code_key provider %r failed: %s", getattr(ep, "name", ep), exc)
                 continue
             if not isinstance(res, Mapping):
                 continue
-            if res.get("status") in ("not_applicable", "absent"):
+            if res.get("status") in ("not_applicable", "absent", "failed"):
                 continue
-            raw_digest = res.get("graph_key") or res.get("code_digest")
+            raw_digest = (
+                res.get("graph_key")
+                or res.get("code_digest")
+                or res.get("key")
+                or res.get("implementation_sha256")
+            )
             if not isinstance(raw_digest, str):
                 continue
             norm_digest = raw_digest.strip().lower()
@@ -547,6 +576,8 @@ def _code_key_from_providers(
                 payload["render_path"] = res["render_path"]
             if res.get("constants_digest") is not None:
                 payload["constants_digest"] = str(res["constants_digest"]).strip().lower()
+            if isinstance(res.get("external_bodies"), list):
+                payload["external_bodies"] = [dict(b) for b in res["external_bodies"] if isinstance(b, Mapping)]
             if package is not None:
                 payload["package"] = package
             return payload

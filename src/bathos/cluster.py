@@ -719,34 +719,9 @@ def _load_blob_json(
 
 def _lookup_submit_records(catalog_dir: Path) -> list[dict[str, Any]]:
     """Read submit provenance records from index.db or submits/*.parquet."""
-    rows: list[dict[str, Any]] = []
-    idx_db = catalog_dir / "index.db"
-    if idx_db.is_file():
-        with contextlib.suppress(Exception):
-            import duckdb
+    from bathos.index import read_submit_records
 
-            con = duckdb.connect(str(idx_db), read_only=True)
-            try:
-                cols = {r[1] for r in con.execute("PRAGMA table_info('submits')").fetchall()}
-                if cols:
-                    has_sha = "submit_env_blob_sha256" in cols
-                    has_inline = "submit_env_blob_inline" in cols
-                    sel_sha = "submit_env_blob_sha256" if has_sha else "NULL AS submit_env_blob_sha256"
-                    sel_inl = "submit_env_blob_inline" if has_inline else "NULL AS submit_env_blob_inline"
-                    fetched = con.execute(
-                        f"SELECT slurm_job_id, myxcel_job_id, {sel_sha}, {sel_inl}, submitted_at FROM submits"
-                    ).fetchall()
-                    for s_id, m_id, sha, inl, ts in fetched:
-                        rows.append(
-                            {
-                                "slurm_job_id": s_id or m_id or "",
-                                "submit_env_blob_sha256": sha,
-                                "submit_env_blob_inline": inl,
-                                "submitted_at": str(ts or ""),
-                            }
-                        )
-            finally:
-                con.close()
+    rows = read_submit_records(catalog_dir)
     if rows:
         return rows
 

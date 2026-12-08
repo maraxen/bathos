@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import contextlib
 from pathlib import Path
+from typing import Any
 
 import duckdb
 
@@ -1018,6 +1019,38 @@ def connect_legacy(
         raise
 
 
+def read_submit_records(catalog_dir: Path) -> list[dict[str, Any]]:
+    """Read submit provenance records from ``catalog_dir / 'index.db'`` safely."""
+    rows: list[dict[str, Any]] = []
+    idx_db = catalog_dir / "index.db"
+    if not idx_db.is_file():
+        return rows
+    with contextlib.suppress(Exception):
+        con = duckdb.connect(str(idx_db), read_only=True)
+        try:
+            cols = {r[1] for r in con.execute("PRAGMA table_info('submits')").fetchall()}
+            if cols:
+                has_sha = "submit_env_blob_sha256" in cols
+                has_inline = "submit_env_blob_inline" in cols
+                sel_sha = "submit_env_blob_sha256" if has_sha else "NULL AS submit_env_blob_sha256"
+                sel_inl = "submit_env_blob_inline" if has_inline else "NULL AS submit_env_blob_inline"
+                fetched = con.execute(
+                    f"SELECT slurm_job_id, myxcel_job_id, {sel_sha}, {sel_inl}, submitted_at FROM submits"  # noqa: S608 -- internal column names
+                ).fetchall()
+                for s_id, m_id, sha, inl, ts in fetched:
+                    rows.append(
+                        {
+                            "slurm_job_id": s_id or m_id or "",
+                            "submit_env_blob_sha256": sha,
+                            "submit_env_blob_inline": inl,
+                            "submitted_at": str(ts or ""),
+                        }
+                    )
+        finally:
+            con.close()
+    return rows
+
+
 __all__ = [
     "ACKNOWLEDGMENT_LEDGER_COLUMNS",
     "ACKNOWLEDGMENT_LEDGER_DDL",
@@ -1067,5 +1100,6 @@ __all__ = [
     "connect_read",
     "index_db_path",
     "init_index_schema",
+    "read_submit_records",
     "record_acknowledgment",
 ]

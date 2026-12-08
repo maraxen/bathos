@@ -1121,16 +1121,23 @@ def our_code_keys(
 
 
 def _row_code_digest(row: Mapping[str, Any]) -> Any:
-    """Read ``code_digest`` (loaded_files/4), ``graph_key``, or legacy ``key`` (loaded_files/3)."""
-    return row.get("code_digest") or row.get("graph_key") or row.get("key")
+    """Read ``code_digest`` (loaded_files/4), ``graph_key``, ``key``, or ``implementation_sha256``."""
+    return (
+        row.get("code_digest")
+        or row.get("graph_key")
+        or row.get("key")
+        or row.get("implementation_sha256")
+    )
 
 
 def _row_flag(row: Mapping[str, Any]) -> str | None:
     """The G06 flag a key row earns, or None when the row satisfies G06."""
     digest = _row_code_digest(row)
-    if row.get("status") != "ok" or not (isinstance(digest, str) and _HEX64.fullmatch(digest)):
+    is_graph = _is_graph_key_row(row)
+    valid_statuses = ("ok", "complete") if is_graph else ("ok",)
+    if row.get("status") not in valid_statuses or not (isinstance(digest, str) and _HEX64.fullmatch(digest)):
         return FLAG_CODE_KEY_ABSENT
-    if _is_graph_key_row(row):
+    if is_graph:
         const_dig = row.get("constants_digest")
         if const_dig is not None and not (isinstance(const_dig, str) and _HEX64.fullmatch(const_dig)):
             return FLAG_CODE_KEY_ABSENT

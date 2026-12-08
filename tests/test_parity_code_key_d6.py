@@ -117,6 +117,44 @@ class TestComparedCallCodeKeyDiscovery:
         assert np.array_equal(res, np.ones(2, dtype=np.float32))
         assert cc2.records[0]["code_key"]["provider"] == "file_hash"
 
+    def test_accepts_xtrax_wp46_complete_payload_and_live_arg_retry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("BTH_SHIM_DIR", "/tmp/fake-shim-dir")
+        calls: list[Any] = []
+
+        def provider(entrypoint: Any, shapes: Any) -> dict[str, Any]:
+            calls.append((entrypoint, shapes))
+            if isinstance(shapes, dict):
+                return {"status": "failed", "reason": "needs live array"}
+            return {
+                "status": "complete",
+                "key": _G2,
+                "implementation_sha256": _G2,
+                "constants_digest": _C2,
+                "external_bodies": [{"primitive": "custom_call", "target": "t1"}],
+                "render_path": "jax_export",
+                "scope": {"jax_version": "0.11.1", "backend": "cpu"},
+            }
+
+        _patch_code_key_eps(monkeypatch, [_FakeEntryPoint("xtrax", provider)])
+        arr = np.ones((2,), dtype=np.float32)
+        with compared_call.compared_call(side="ours", frameworks=["none"]) as cc:
+            out = cc.call(_sample_fn, arr)
+        assert np.array_equal(out, arr + 1.0)
+        assert len(calls) == 2
+        assert isinstance(calls[0][1], dict)
+        assert isinstance(calls[1][1], tuple) and calls[1][1][0] is arr
+
+        ck = cc.records[0]["code_key"]
+        assert ck["status"] == "ok"
+        assert ck["provider"] == "xtrax"
+        assert ck["coverage"] == "graph_key"
+        assert ck["graph_key"] == _G2
+        assert ck["code_digest"] == _G2
+        assert ck["constants_digest"] == _C2
+        assert ck["external_bodies"] == [{"primitive": "custom_call", "target": "t1"}]
+
     def test_falls_back_to_absent_when_no_provider_and_no_shim(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("BTH_SHIM_DIR", raising=False)
         _patch_code_key_eps(monkeypatch, [])
