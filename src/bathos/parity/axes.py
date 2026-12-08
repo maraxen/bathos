@@ -29,8 +29,12 @@ RING1_ACTIVE_G_CODES: frozenset[str] = RING0_ACTIVE_G_CODES | frozenset(
 RING1_PART_A_ACTIVE_G_CODES: frozenset[str] = RING1_ACTIVE_G_CODES
 #: Ring 2 active checks across WP05e (G08, G09, G19) and WP44 (G21) on top of Ring 1 (13 active / 11 pending).
 RING2_ACTIVE_G_CODES: frozenset[str] = RING1_ACTIVE_G_CODES | frozenset({"G08", "G09", "G19", "G21"})
-#: Shared active G-code set for Ring 2 parity grading and badge assurance checks.
-ACTIVE_G_CODES: frozenset[str] = RING2_ACTIVE_G_CODES
+#: Ring 3 Wave 2 active checks (WP05c: G10, G11, G12, G23, G25) on top of Ring 2 (18 active / 6 pending).
+RING3_WAVE2_ACTIVE_G_CODES: frozenset[str] = RING2_ACTIVE_G_CODES | frozenset(
+    {"G10", "G11", "G12", "G23", "G25"}
+)
+#: Shared active G-code set for parity grading and badge assurance checks.
+ACTIVE_G_CODES: frozenset[str] = RING3_WAVE2_ACTIVE_G_CODES
 
 _STAGE_ORDER = {"shadow": 0, "advisory": 1, "enforce": 2}
 _RESULT_ORDER = {
@@ -418,6 +422,28 @@ def compute_axes_and_clauses(
         cell_counts["registry_knobs_excluded"] = knobs_excluded
     if knobs_extension is not None:
         cell_counts["registry_knobs_extension"] = knobs_extension
+    tolerated_failing_keys: set[Any] = set()
+    tolerated_total_keys: set[Any] = set()
+    for c in all_counted:
+        if c.get("verdict") != "pass" or c.get("declared_kind") != "behavioural":
+            continue
+        mv_raw = c.get("metric_values")
+        mv = mv_raw if isinstance(mv_raw, Mapping) else {}
+        thr_raw = mv.get("threshold")
+        if isinstance(thr_raw, Mapping):
+            thr_raw = thr_raw.get("value")
+        if not (isinstance(thr_raw, (int, float)) and not isinstance(thr_raw, bool) and float(thr_raw) < 1.0):
+            continue
+        pir = c.get("per_input_results")
+        if isinstance(pir, Mapping) and pir:
+            for inp_sha, info in pir.items():
+                inp_key: Any = ("inp_sha", str(inp_sha))
+                tolerated_total_keys.add(inp_key)
+                if isinstance(info, Mapping) and info.get("agreed") is False:
+                    tolerated_failing_keys.add(inp_key)
+    cell_counts["tolerated_failing"] = len(tolerated_failing_keys)
+    cell_counts["tolerated_total"] = len(tolerated_total_keys)
+
     if decl_dev_cnt > 0 and any(
         c.get("deviation_category") in ("defect", "policy")
         for c in all_counted
@@ -435,7 +461,7 @@ def compute_axes_and_clauses(
             pir = c.get("per_input_results")
             if isinstance(pir, Mapping) and pir:
                 for inp_sha, info in pir.items():
-                    inp_key: Any = ("inp_sha", str(inp_sha))
+                    inp_key = ("inp_sha", str(inp_sha))
                     total_input_keys.add(inp_key)
                     if v == "declared_deviation" and isinstance(info, Mapping) and not info.get("agreed"):
                         affected_input_keys.add(inp_key)

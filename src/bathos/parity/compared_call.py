@@ -356,9 +356,16 @@ def _entry_identity(entry: Any) -> dict[str, Any]:
             name = _scrub(f"{module}.{qualname}", "entry_name")
         except Exception as exc:  # noqa: BLE001
             name = f"failed:{type(exc).__name__}"
-        try:
-            source = inspect.getsourcefile(entry) or inspect.getfile(entry)
-        except (TypeError, OSError):
+        source: str | None = None
+        candidates = (entry, type(entry)) if not isinstance(entry, type) else (entry,)
+        for target in candidates:
+            try:
+                source = inspect.getsourcefile(target) or inspect.getfile(target)
+                if source:
+                    break
+            except (TypeError, OSError):
+                continue
+        if not source:
             return {"qualname": name, "file": "failed:no_source_file", "file_sha256": "failed:no_source_file"}
         path = path_for_record(str(source))
         return {"qualname": name, "file": path, "file_sha256": _safe(lambda: _file_sha256(Path(source)))}

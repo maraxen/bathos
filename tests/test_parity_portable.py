@@ -45,7 +45,7 @@ from bathos.parity.schema import compute_cell_id
 from bathos.parity.store import ParityStore, atomic_write_bytes
 from bathos.schema import Run
 from tests._parity_clock import freeze_ledger_clock
-from tests._parity_compared_calls import both_sides
+from tests._parity_compared_calls import matching_both_sides, seed_passing_nc
 from tests._parity_env_seed import without_declared_frameworks
 from tests._parity_judgements import (
     TEST_UPSTREAM_COMMIT,
@@ -294,7 +294,8 @@ def _make_graded_record(
             environ={"BTH_PARITY_STORE": str(store_dir)},
         )
 
-        cc_records = both_sides()
+        ours_arr = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+        cc_records = matching_both_sides({"logits": ours_arr})
         for cc_rec in cc_records:
             if cc_rec.get("side") == "ours":
                 cc_rec["code_key"] = {
@@ -302,7 +303,6 @@ def _make_graded_record(
                     "provider": "file_hash",
                     "package": "aminx",
                 }
-        ours_arr = np.array([1.0, 2.0, 3.0], dtype=np.float32)
         m_sha, manifest = write_cell_evidence(
             store=store_dir,
             record_id=record_id,
@@ -315,6 +315,8 @@ def _make_graded_record(
         )
         manifest_shas.append(m_sha)
         ours_bundle_shas.append(str(manifest["ours_bundle_sha256"]))
+
+    seed_passing_nc(store_dir, cat_dir, record_id, str(decl_data["use"][0]["id"]))
 
     res = grade_parity_record(
         decl_path,

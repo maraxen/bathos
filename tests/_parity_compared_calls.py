@@ -7,7 +7,11 @@ fixture stores. G25 (WP05c) compares digests, so fixtures that need a mismatch s
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from bathos.parity.compared_call import compared_call
 
@@ -24,3 +28,100 @@ def both_sides() -> list[dict[str, Any]]:
             cc.call(_entry, 0)
         records.extend(cc.records)
     return records
+
+
+def matching_both_sides(
+    ours_arrays: Mapping[str, Any],
+    ref_arrays: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Real compared-call records whose output_sha256 matches the provided arrays."""
+    records: list[dict[str, Any]] = []
+    with compared_call(side="ours", frameworks=["none"]) as cc_o:
+        arg_o = next(iter(ours_arrays.values())) if len(ours_arrays) == 1 else dict(ours_arrays)
+        cc_o.call(_entry, arg_o)
+    records.extend(cc_o.records)
+    if ref_arrays is not None:
+        with compared_call(side="reference", frameworks=["none"]) as cc_r:
+            arg_r = next(iter(ref_arrays.values())) if len(ref_arrays) == 1 else dict(ref_arrays)
+            cc_r.call(_entry, arg_r)
+        records.extend(cc_r.records)
+    return records
+
+
+def seed_passing_nc(
+    store: Path,
+    cat: Path,
+    record_id: str,
+    use_id: str = "score-main",
+    *,
+    nc_run_id: str | None = None,
+    project_slug: str = "demo",
+    decl_sha: str | None = None,
+    ours_arr: Any | None = None,
+    ref_arr: Any | None = None,
+    per_input: Mapping[str, Any] | None = None,
+) -> None:
+    """Seed a terminal, discriminating negative-control run for G23."""
+    from datetime import UTC, datetime, timedelta
+
+    from bathos.catalog import init_catalog, write_run
+    from bathos.parity.grader_kinds import write_negative_control_evidence
+    from bathos.schema import Run
+
+    if not cat.exists():
+        init_catalog(cat)
+    rid = nc_run_id or f"nc-{record_id}-{use_id}"
+    write_run(
+        Run(
+            id=rid,
+            project_slug=project_slug,
+            command="bth run nc.py",
+            argv=["bth", "run", "nc.py"],
+            git_hash="0" * 40,
+            git_branch="main",
+            git_dirty=False,
+            declaration_blob_sha256=decl_sha,
+            epistemic_class="confirmatory",
+            stage_name="validation",
+            env_completeness="complete",
+            exit_code=0,
+            status="completed",
+            outcome="pass",
+            timestamp=datetime.now(UTC) + timedelta(minutes=2),
+        ),
+        cat,
+    )
+    actor = {
+        "kind": "agent",
+        "name": "nc-runner-independent",
+        "model": "claude-model-x",
+        "session_id": "sess-nc",
+        "dispatch_id": "dsp_0000000000000099",
+        "agent_id": "agt-nc",
+    }
+    if per_input is not None:
+        write_negative_control_evidence(
+            store=store,
+            record_id=record_id,
+            use_id=use_id,
+            run_id=rid,
+            actor=actor,
+            per_input=per_input,
+            n_crashed=0,
+            defect_location="implementation",
+        )
+    else:
+        oa = ours_arr if ours_arr is not None else np.array([1.0, 2.0, 3.0], dtype=np.float32)
+        ra = ref_arr if ref_arr is not None else np.array([10.0, 20.0, 30.0], dtype=np.float32)
+        write_negative_control_evidence(
+            store=store,
+            record_id=record_id,
+            use_id=use_id,
+            run_id=rid,
+            actor=actor,
+            ours_arrays={"scores": oa},
+            reference_arrays={"scores": ra},
+            compared_calls=matching_both_sides({"scores": oa}, {"scores": ra}),
+            n_crashed=0,
+            defect_location="implementation",
+        )

@@ -20,6 +20,7 @@ from bathos.parity.grader_env import FLAG_BASE_RESULT_MISMATCH, FLAG_BASE_RESULT
 from bathos.parity.report import build_parity_report
 from bathos.parity.schema import ParityValidationError, validate_declaration
 from tests._parity_clock import freeze_ledger_clock
+from tests._parity_compared_calls import seed_passing_nc
 from tests._parity_env_seed import (
     install_code_key_seed,
     keyed_both_sides,
@@ -158,17 +159,19 @@ def test_chained_record_g06_floor_and_in_house_badge(tmp_path: Path) -> None:
 
     base_run = _anchored(base_decl_path, "run-base-1")
     write_run(base_run, cat)
+    _b_arr = np.array([1.0, 2.0], dtype=np.float32)
     write_cell_evidence(
         store=store,
         record_id="demo-record-v1",
         cell_id=_cell_id(base_decl, 0),
         run_id="run-base-1",
-        ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
-        compared_calls=keyed_both_sides(store, "run-base-1"),
+        ours_arrays={"scores": _b_arr},
+        reference_arrays={"scores": _b_arr},
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=keyed_both_sides(store, "run-base-1", ours_arrays={"scores": _b_arr}, ref_arrays={"scores": _b_arr}),
         witnesses={"reference_checkout": {"commit": base_decl["reference"][0]["identity"]["commit"], "dirty": False, "status": "ok"}},
     )
+    seed_passing_nc(store, cat, "demo-record-v1", str(base_decl["use"][0]["id"]))
     base_graded = grade_parity_record(base_decl_path, parity_store=store, catalog_dir=cat, track_run=False)
     # In-house badge check on base report
     _, base_rep = build_parity_report(base_graded.result_path, decl_path=base_decl_path, parity_store=store, catalog_dir=cat)
@@ -210,12 +213,13 @@ def test_chained_record_g06_floor_and_in_house_badge(tmp_path: Path) -> None:
         record_id="chain-rec-v1",
         cell_id=_cell_id(chain_decl, 0),
         run_id="run-chain-1",
-        ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
-        compared_calls=keyed_both_sides(store, "run-chain-1"),
+        ours_arrays={"scores": _b_arr},
+        reference_arrays={"scores": _b_arr},
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=keyed_both_sides(store, "run-chain-1", ours_arrays={"scores": _b_arr}, ref_arrays={"scores": _b_arr}),
         witnesses={"reference_checkout": {"commit": chain_commit, "dirty": False, "status": "ok"}},
     )
+    seed_passing_nc(store, cat, "chain-rec-v1", str(chain_decl["use"][0]["id"]))
     unres = grade_parity_record(chain_decl_path, parity_store=store, catalog_dir=cat, track_run=False).result
     assert _cell(unres, chain_decl)["verdict"] == "inconclusive"
     assert FLAG_BASE_RESULT_UNRESOLVED in _cell(unres, chain_decl)["flags"]
@@ -231,10 +235,10 @@ def test_chained_record_g06_floor_and_in_house_badge(tmp_path: Path) -> None:
         record_id="chain-rec-v1",
         cell_id=_cell_id(chain_decl, 0),
         run_id="run-chain-2",
-        ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
-        compared_calls=keyed_both_sides(store, "run-chain-2"),
+        ours_arrays={"scores": _b_arr},
+        reference_arrays={"scores": _b_arr},
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=keyed_both_sides(store, "run-chain-2", ours_arrays={"scores": _b_arr}, ref_arrays={"scores": _b_arr}),
         witnesses={"reference_checkout": {"commit": chain_commit, "dirty": False, "status": "ok"}},
     )
     ok_grade = grade_parity_record(chain_decl_path, parity_store=store, catalog_dir=cat, track_run=False)
@@ -258,10 +262,10 @@ def test_chained_record_g06_floor_and_in_house_badge(tmp_path: Path) -> None:
         record_id="chain-rec-v1",
         cell_id=_cell_id(chain_decl, 0),
         run_id="run-chain-3",
-        ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
-        compared_calls=keyed_both_sides(store, "run-chain-3"),
+        ours_arrays={"scores": _b_arr},
+        reference_arrays={"scores": _b_arr},
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=keyed_both_sides(store, "run-chain-3", ours_arrays={"scores": _b_arr}, ref_arrays={"scores": _b_arr}),
         witnesses={"reference_checkout": {"commit": chain_commit, "dirty": False, "status": "ok"}},
     )
     weak_grade = grade_parity_record(chain_decl_path, parity_store=store, catalog_dir=cat, track_run=False)
@@ -284,10 +288,10 @@ def test_chained_record_g06_floor_and_in_house_badge(tmp_path: Path) -> None:
         record_id="chain-rec-v1",
         cell_id=_cell_id(chain_decl, 0),
         run_id="run-chain-4",
-        ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
-        compared_calls=keyed_both_sides(store, "run-chain-4"),
+        ours_arrays={"scores": _b_arr},
+        reference_arrays={"scores": _b_arr},
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=keyed_both_sides(store, "run-chain-4", ours_arrays={"scores": _b_arr}, ref_arrays={"scores": _b_arr}),
         witnesses={"reference_checkout": {"commit": chain_commit, "dirty": False, "status": "ok"}},
     )
     bad_grade = grade_parity_record(chain_decl_path, parity_store=store, catalog_dir=cat, track_run=False).result

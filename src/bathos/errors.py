@@ -268,6 +268,14 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     # Parity WP06 component tree & WP09a RNG checks (spec 261123 §3.5, §3.8).
     PARITY_COMPONENT_ERROR = "parity_component_error"
     PARITY_RNG_ERROR = "parity_rng_error"
+    # Parity WP16 supplementary checks (spec 261123 §3.9).
+    PARITY_SUPPLEMENTARY_ERROR = "parity_supplementary_error"
+
+    # Parity WP09b stream bundles/cursors & WP07 torch capture adapter (spec 261123 §3.5.3, §3.8).
+    STREAM_BUNDLE_ERROR = "stream_bundle_error"
+    STREAM_UNUSED = "stream_unused"
+    STREAM_EXHAUSTED = "stream_exhausted"
+    TORCH_ADAPTER_ERROR = "torch_adapter_error"
 
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
@@ -464,6 +472,13 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     # Parity WP06 component tree & WP09a RNG checks (spec 261123 §3.5, §3.8).
     BathosErrorCode.PARITY_COMPONENT_ERROR: "Fix the [[component]] tree declaration or execution order (acyclic parents, root with parent='', distinct sibling order, children before composite parent).",
     BathosErrorCode.PARITY_RNG_ERROR: "Declare every RNG draw site under [rng] or remove undeclared random draws/generator constructions from deterministic parity code.",
+    # Parity WP09b stream bundles/cursors & WP07 torch capture adapter (spec 261123 §3.5.3, §3.8).
+    BathosErrorCode.STREAM_BUNDLE_ERROR: "Ensure the sealed stream bundle directory, manifest, .npz archive, and SHA-256 pin file exist, are untampered, and contain every declared draw site stem.",
+    BathosErrorCode.STREAM_UNUSED: "Ensure every injected RNG draw site is fully consumed (cursor == length) before finalizing the stream injector.",
+    BathosErrorCode.STREAM_EXHAUSTED: "Ensure the implementation does not read past the end of an injected RNG stream (re-record the reference stream or align draw counts per site).",
+    BathosErrorCode.TORCH_ADAPTER_ERROR: "Install the bathos[torch] extra (`torch>=2.0`) and ensure forward hooks return None without perturbing model outputs.",
+    # Parity WP16 supplementary checks (spec 261123 §3.9).
+    BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR: "Fix the [[check]] supplementary-check registration, positive/negative controls, or G15 no-relax invariant violation.",
 }
 
 
@@ -811,6 +826,14 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     # Parity WP06 component tree & WP09a RNG checks (spec 261123 §3.5, §3.8)
     "ComponentTreeError": BathosErrorCode.PARITY_COMPONENT_ERROR,
     "RngCheckError": BathosErrorCode.PARITY_RNG_ERROR,
+    # Parity WP09b stream bundles/cursors & WP07 torch capture adapter (spec 261123 §3.5.3, §3.8)
+    "StreamBundleError": BathosErrorCode.STREAM_BUNDLE_ERROR,
+    "StreamUnusedError": BathosErrorCode.STREAM_UNUSED,
+    "StreamExhaustedError": BathosErrorCode.STREAM_EXHAUSTED,
+    "TorchAdapterError": BathosErrorCode.TORCH_ADAPTER_ERROR,
+    # Parity WP16 supplementary checks (spec 261123 §3.9)
+    "SupplementaryCheckError": BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR,
+    "SupplementaryNoRelaxError": BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR,
 }
 
 
@@ -1689,3 +1712,78 @@ class RngCheckError(BathosError):
     """Raised when parity RNG draw-site tracking or verification encounters an invalid site/state (WP09a)."""
 
     code: BathosErrorCode = BathosErrorCode.PARITY_RNG_ERROR
+
+
+class StreamBundleError(RngCheckError):
+    """Raised when a sealed RNG stream bundle is missing a stem or fails SHA-256 pin verification (WP09b)."""
+
+    code: BathosErrorCode = BathosErrorCode.STREAM_BUNDLE_ERROR
+
+    def __init__(
+        self,
+        message: str = "Sealed RNG stream bundle invalid or failed pin verification",
+        *,
+        missing_stems: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.missing_stems = tuple(missing_stems)
+
+
+class StreamUnusedError(RngCheckError):
+    """Raised when an injected RNG stream site is unconsumed or has leftover draws at finalize (WP09b)."""
+
+    code: BathosErrorCode = BathosErrorCode.STREAM_UNUSED
+    error_code: str = "STREAM_UNUSED"
+
+    def __init__(
+        self,
+        message: str = "STREAM_UNUSED: injected draw site has unconsumed draws",
+        *,
+        site_id: str | None = None,
+        cursor: int | None = None,
+        length: int | None = None,
+        unused_sites: dict[str, dict[str, int]] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.site_id = site_id
+        self.cursor = cursor
+        self.length = length
+        self.unused_sites = dict(unused_sites) if unused_sites is not None else {}
+
+
+class StreamExhaustedError(RngCheckError):
+    """Raised when a call reads past the end of an injected RNG stream (never silent clamping) (WP09b)."""
+
+    code: BathosErrorCode = BathosErrorCode.STREAM_EXHAUSTED
+    error_code: str = "STREAM_EXHAUSTED"
+
+    def __init__(
+        self,
+        message: str = "STREAM_EXHAUSTED: read past end of injected draw stream",
+        *,
+        site_id: str | None = None,
+        cursor: int | None = None,
+        length: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.site_id = site_id
+        self.cursor = cursor
+        self.length = length
+
+
+class TorchAdapterError(BathosError):
+    """Raised when bathos[torch] capture adapter fails due to missing torch or invalid hook/model setup (WP07)."""
+
+    code: BathosErrorCode = BathosErrorCode.TORCH_ADAPTER_ERROR
+
+
+class SupplementaryCheckError(BathosError):
+    """Raised when [[check]] supplementary-check registration or validation fails (WP16)."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR
+
+
+class SupplementaryNoRelaxError(SupplementaryCheckError):
+    """Raised when a supplementary check attempts to relax required verdicts, metrics, or tolerances (G15)."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR

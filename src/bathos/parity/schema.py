@@ -817,9 +817,67 @@ def _validate_use_entry(
             issues.append(
                 ValidationIssue(f"{prefix}.multiplicity", "G01_ENUM", f"multiplicity must be holm|none, got {mult!r}")
             )
+        athr = use.get("threshold")
+        if athr is not None:
+            raw_val = athr.get("value") if isinstance(athr, Mapping) else athr
+            if (
+                isinstance(raw_val, bool)
+                or not isinstance(raw_val, (int, float))
+                or not math.isfinite(float(raw_val))
+                or not (-1.0 <= float(raw_val) <= 1.0)
+            ):
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.threshold",
+                        "G10_NON_FINITE_PARAMETER",
+                        f"association threshold must be a finite float in [-1, 1], got {athr!r}",
+                    )
+                )
+        a_alpha = use.get("alpha")
+        if a_alpha is not None and (
+            isinstance(a_alpha, bool)
+            or not isinstance(a_alpha, (int, float))
+            or not math.isfinite(float(a_alpha))
+            or not (0.0 < float(a_alpha) < 1.0)
+        ):
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.alpha",
+                    "G10_NON_FINITE_PARAMETER",
+                    f"association alpha must be a finite float in (0, 1), got {a_alpha!r}",
+                )
+            )
     elif kind == "distributional":
         _require_fields(use, prefix, ("delta", "independent_unit", "procedure", "alpha", "multiplicity"), issues)
         _require_nonempty_str_fields(use, prefix, ("independent_unit", "procedure", "multiplicity"), issues)
+        d_delta = use.get("delta")
+        if d_delta is not None and (
+            isinstance(d_delta, bool)
+            or not isinstance(d_delta, (int, float))
+            or not math.isfinite(float(d_delta))
+            or float(d_delta) <= 0.0
+        ):
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.delta",
+                    "G10_NON_FINITE_PARAMETER",
+                    f"distributional delta must be a finite float > 0, got {d_delta!r}",
+                )
+            )
+        d_alpha = use.get("alpha")
+        if d_alpha is not None and (
+            isinstance(d_alpha, bool)
+            or not isinstance(d_alpha, (int, float))
+            or not math.isfinite(float(d_alpha))
+            or not (0.0 < float(d_alpha) < 1.0)
+        ):
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.alpha",
+                    "G10_NON_FINITE_PARAMETER",
+                    f"distributional alpha must be a finite float in (0, 1), got {d_alpha!r}",
+                )
+            )
         if use.get("procedure") not in DISTRIBUTIONAL_PROCEDURES:
             issues.append(
                 ValidationIssue(

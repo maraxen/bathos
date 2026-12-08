@@ -37,6 +37,9 @@ class GradeContext:
 
     ``ledger_entries`` holds the parity ledger entries at or below ``ledger_high_water_mark``; it is
     empty when the mark is ``None``. ``runs_by_id`` is a read-only view of the runs the grade loaded.
+    ``catalog_dir``, ``portable_context``, ``validity_by_id``, ``nc_run_ids_by_use``, and
+    ``evaluation_cell_ids`` expose grade context cleanly to hooks (WP21b/WP16);
+    ``supplementary_results`` / ``checks_admissibility`` / ``supplementary`` collect hook outputs.
     """
 
     record_id: str
@@ -44,6 +47,14 @@ class GradeContext:
     ledger_high_water_mark: str | None
     ledger_entries: tuple[ParityLedgerEntry, ...]
     runs_by_id: Mapping[str, Run] = field(default_factory=lambda: MappingProxyType({}))
+    catalog_dir: Path | None = None
+    portable_context: Any = None
+    validity_by_id: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    nc_run_ids_by_use: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: MappingProxyType({}))
+    evaluation_cell_ids: tuple[str, ...] | None = None
+    supplementary_results: dict[str, Any] = field(default_factory=dict, compare=False)
+    checks_admissibility: list[dict[str, Any]] = field(default_factory=list, compare=False)
+    supplementary: list[dict[str, Any]] = field(default_factory=list, compare=False)
 
 
 #: G05 (owner ruling 2026-12-01): a run is evidence only if its epistemic class is confirmatory AND its
@@ -292,12 +303,27 @@ def build_grade_context(
     store_root: Path | str,
     ledger_high_water_mark: str | None,
     runs_by_id: Mapping[str, Run],
+    catalog_dir: Path | str | None = None,
+    portable_context: Any = None,
+    validity_by_id: Mapping[str, Any] | None = None,
+    nc_run_ids_by_use: Mapping[str, Sequence[str]] | None = None,
+    evaluation_cell_ids: Sequence[str] | None = None,
 ) -> GradeContext:
     """Assemble the read-only context for one grade."""
+    frozen_nc = (
+        MappingProxyType({str(k): tuple(str(r) for r in v) for k, v in nc_run_ids_by_use.items()})
+        if nc_run_ids_by_use is not None
+        else MappingProxyType({})
+    )
     return GradeContext(
         record_id=record_id,
         store_root=Path(store_root),
         ledger_high_water_mark=ledger_high_water_mark,
         ledger_entries=ledger_entries_upto(store_root, ledger_high_water_mark),
         runs_by_id=MappingProxyType(dict(runs_by_id)),
+        catalog_dir=Path(catalog_dir) if catalog_dir is not None else None,
+        portable_context=portable_context,
+        validity_by_id=MappingProxyType(dict(validity_by_id)) if validity_by_id is not None else MappingProxyType({}),
+        nc_run_ids_by_use=frozen_nc,
+        evaluation_cell_ids=tuple(str(c) for c in evaluation_cell_ids) if evaluation_cell_ids is not None else None,
     )

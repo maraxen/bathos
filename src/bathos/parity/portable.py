@@ -553,6 +553,17 @@ def export_portable_record(
         all_run_ids.add(str(rid))
     for rid in collect_discrepancy_run_ids(disc_doc_for_runs):
         all_run_ids.add(str(rid))
+    from bathos.parity.grader_kinds import collect_nc_run_ids
+
+    for rid in collect_nc_run_ids(store, record_id):
+        all_run_ids.add(str(rid))
+    for tol in declaration.get("tolerance", ()) or ():
+        if isinstance(tol, Mapping) and isinstance(tol.get("basis_evidence"), Mapping):
+            b_rid = tol["basis_evidence"].get("run_id")
+            if isinstance(b_rid, str) and b_rid.strip():
+                safe_brid = validate_safe_store_segment(b_rid.strip(), "basis_run_id")
+                if (store.root / "basis_evidence" / f"{safe_brid}.json").is_file():
+                    all_run_ids.add(safe_brid)
     for ref in declaration.get("reference", ()) or ():
         if isinstance(ref, Mapping) and ref.get("kind") == "published_values":
             ident = ref.get("identity")
@@ -730,6 +741,24 @@ def export_portable_record(
             if p_path.is_file():
                 rel = _validate_store_rel_path(f"proving/{safe_pid}.json")
                 extra_store_files[rel] = (p_path.read_bytes(), "proving_record")
+
+    # Negative controls (G23) and explicit basis_evidence (G11) for replay verification
+    safe_rec = validate_safe_store_segment(record_id, "record_id")
+    nc_dir = store.root / "negative_controls" / safe_rec
+    if nc_dir.is_dir():
+        for nc_file in sorted(nc_dir.iterdir()):
+            if nc_file.is_file():
+                rel = _validate_store_rel_path(f"negative_controls/{safe_rec}/{nc_file.name}")
+                extra_store_files[rel] = (nc_file.read_bytes(), "negative_control")
+    for tol in declaration.get("tolerance", ()):
+        if isinstance(tol, Mapping) and isinstance(tol.get("basis_evidence"), Mapping):
+            b_rid = tol["basis_evidence"].get("run_id")
+            if isinstance(b_rid, str) and b_rid.strip():
+                safe_brid = validate_safe_store_segment(b_rid.strip(), "basis_run_id")
+                b_path = store.root / "basis_evidence" / f"{safe_brid}.json"
+                if b_path.is_file():
+                    rel = _validate_store_rel_path(f"basis_evidence/{safe_brid}.json")
+                    extra_store_files[rel] = (b_path.read_bytes(), "basis_evidence")
 
     # T3 bundle index file
     bundle_rel = _validate_store_rel_path(f"bundles/{record_id}.parity.bundle.json")

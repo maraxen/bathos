@@ -45,6 +45,7 @@ from bathos.parity.sealed_dump_writer import (
 )
 from bathos.parity.store import ParityStore
 from bathos.schema import Run
+from tests._parity_compared_calls import seed_passing_nc
 from tests._parity_judgements import SCAFFOLD_USE_JUDGEMENT, TEST_REGISTRY_ID, install_declare_seed
 
 
@@ -555,7 +556,7 @@ class TestFloorAndEndToEndGrader:
         from bathos.parity.schema import compute_cell_id
 
         with compared_call(side="ours", frameworks=[]) as cc:
-            cc.call(lambda x: x, 0)
+            cc.call(lambda _x: out_64, 0)
         ours_calls = [dict(cc.records[0])]
         ours_calls[0]["code_key"] = {
             "status": "deferred",
@@ -620,8 +621,8 @@ class TestFloorAndEndToEndGrader:
                     "id": "t_floor",
                     "dtype": "float64",
                     "applies_to": ["block_00"],
-                    "atol": 1e-4,
-                    "rtol": 1e-4,
+                    "atol": 5e-7,
+                    "rtol": 3e-7,
                     "basis": "decomposition_floor",
                     "floor_multiple": 4.0,
                     "basis_evidence": {
@@ -700,8 +701,8 @@ class TestFloorAndEndToEndGrader:
                 'id = "t_floor"\n'
                 'dtype = "float64"\n'
                 'applies_to = ["block_00"]\n'
-                "atol = 1e-4\n"
-                "rtol = 1e-4\n"
+                "atol = 5e-7\n"
+                "rtol = 3e-7\n"
                 'basis = "decomposition_floor"\n'
                 "floor_multiple = 4.0\n"
                 "[tolerance.basis_evidence]\n"
@@ -766,13 +767,14 @@ class TestFloorAndEndToEndGrader:
             cat_dir,
         )
         _seed_key(run_id)
+        seed_passing_nc(grade_store.root, cat_dir, "prodit-floor-test-v1", "u1")
         write_cell_evidence(
             store=grade_store,
             record_id="prodit-floor-test-v1",
             cell_id=cell_id,
             run_id=run_id,
             ours_arrays={"block_00_out": out_64},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
             reference_dump_sha256=write_res.dump_sha256,
             reference_dump_keys={"block_00_out": "case_03_denoiser_1ubq/f64_block_00_out"},
             compared_calls=ours_calls,
@@ -816,13 +818,14 @@ class TestFloorAndEndToEndGrader:
             cat_dir,
         )
         _seed_key("run-grade-bad-9c12")
+        seed_passing_nc(grade_store.root, cat_dir, "prodit-floor-bad-v1", "u1")
         write_cell_evidence(
             store=grade_store,
             record_id="prodit-floor-bad-v1",
             cell_id=cell_id,
             run_id="run-grade-bad-9c12",
             ours_arrays={"block_00_out": out_64},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
             reference_dump_sha256=write_res.dump_sha256,
             reference_dump_keys={"block_00_out": "case_03_denoiser_1ubq/f64_block_00_out"},
             compared_calls=ours_calls,
