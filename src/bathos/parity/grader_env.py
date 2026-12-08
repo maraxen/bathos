@@ -54,6 +54,7 @@ G07, pending (Ring 3 / WP12b)
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import json
 import re
 import shlex
@@ -63,7 +64,11 @@ from pathlib import Path
 from typing import Any
 
 from bathos.env_capture import pool_complete
-from bathos.parity.compared_call import DECLARABLE_FRAMEWORKS, RUNTIME_FRAMEWORKS
+from bathos.parity.compared_call import (
+    CODE_KEY_ENTRY_POINT_GROUP,
+    DECLARABLE_FRAMEWORKS,
+    RUNTIME_FRAMEWORKS,
+)
 from bathos.parity.exit_shim import ExitShimError, code_key_for
 from bathos.parity.pin_copy import PinCopyError, load_pin_copy
 from bathos.parity.schema import (
@@ -1003,41 +1008,112 @@ def _index_digest(store_root: Path | str, dirname: str, run_id: str, key: str, c
     return value if isinstance(value, str) else None
 
 
+def discover_code_key_providers() -> dict[str, Any]:
+    """Discover installed ``bathos.code_key`` entry points keyed by entry-point name. Never raises."""
+    try:
+        eps = importlib.metadata.entry_points(group=CODE_KEY_ENTRY_POINT_GROUP)
+        return {
+            str(ep.name): ep
+            for ep in sorted(eps, key=lambda item: (str(getattr(item, "name", "")), str(getattr(item, "value", ""))))
+            if getattr(ep, "name", None)
+        }
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _is_graph_key_row(row: Mapping[str, Any]) -> bool:
+    provider = row.get("provider")
+    return (
+        row.get("coverage") == "graph_key"
+        and isinstance(provider, str)
+        and bool(provider.strip())
+        and provider != "file_hash"
+    )
+
+
+def _graph_key_signature(row: Mapping[str, Any]) -> str:
+    return json.dumps(
+        {
+            "code_digest": _row_code_digest(row),
+            "constants_digest": row.get("constants_digest"),
+            "scope": row.get("scope"),
+            "render_path": row.get("render_path"),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+
+
 def our_code_keys(
     manifests: Sequence[Mapping[str, Any]],
     store_root: Path | str,
     run_id: str,
     cache: dict[Any, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """The code key rows of one run's ``ours`` compared-call records, one per distinct entry package.
+    """The code key rows of one run's ``ours`` compared-call records, one per distinct entry package/key.
 
-    A record whose pointer is not a deferred file-hash pointer, or whose stored row cannot be read,
-    gives an ``absent`` row. Stored rows are read once per (run, package) per *cache*. Never raises for a
-    missing or malformed record; this is the seam tests replace (see ``tests/_parity_env_seed.py``).
+    Prefers canonical ``bathos.code_key`` provider keys (inline ``status == "ok"`` graph keys or
+    registered ``bathos.code_key`` entry points) when available, and falls back seamlessly to WP56
+    ``file_hash`` loaded-files lookup when absent. Stored rows are read once per ``(run, package)``
+    per *cache*. Never raises for a missing or malformed record.
     """
     cache = cache if cache is not None else {}
     rows: dict[str, dict[str, Any]] = {}
     absent = False
+    providers: dict[str, Any] | None = None
     for rec in _records(manifests, "ours"):
         pointer = rec.get("code_key")
-        if not (
-            isinstance(pointer, Mapping)
-            and pointer.get("status") == "deferred"
-            and pointer.get("provider") == "file_hash"
-            and isinstance(pointer.get("package"), str)
-        ):
+        if not isinstance(pointer, Mapping):
             absent = True
             continue
-        package = str(pointer["package"])
-        if package in rows:
+        if _is_graph_key_row(pointer):
+            entry_q = str((rec.get("entry") or {}).get("qualname", "graph")) if isinstance(rec.get("entry"), Mapping) else "graph"
+            row_key = str(pointer.get("package") or f"{pointer['provider']}:{entry_q}")
+            if row_key not in rows:
+                rows[row_key] = dict(pointer)
             continue
-        ck = ("key", run_id, package)
-        if ck not in cache:
-            try:
-                cache[ck] = code_key_for(store_root, run_id, package)
-            except (ExitShimError, ValueError, OSError) as exc:
-                cache[ck] = {"status": "absent", "reason": f"unreadable:{type(exc).__name__}"}
-        rows[package] = cache[ck]
+        if pointer.get("status") == "deferred" and isinstance(pointer.get("provider"), str):
+            provider_name = str(pointer["provider"])
+            if provider_name != "file_hash":
+                if providers is None:
+                    providers = discover_code_key_providers()
+                ep = providers.get(provider_name)
+                if ep is not None:
+                    row_key = str(pointer.get("package") or f"{provider_name}:deferred")
+                    if row_key not in rows:
+                        ck = ("provider_key", run_id, provider_name, row_key)
+                        if ck not in cache:
+                            try:
+                                resolved = ep.load()(store_root=store_root, run_id=run_id, pointer=dict(pointer))
+                                cache[ck] = (
+                                    dict(resolved)
+                                    if isinstance(resolved, Mapping)
+                                    else {"status": "absent", "reason": "invalid_provider_response"}
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                cache[ck] = {"status": "absent", "reason": f"provider_error:{type(exc).__name__}"}
+                        rows[row_key] = cache[ck]
+                    continue
+                fallback = pointer.get("fallback")
+                if isinstance(fallback, Mapping):
+                    pointer = fallback
+                else:
+                    absent = True
+                    continue
+            if provider_name == "file_hash" and isinstance(pointer.get("package"), str):
+                package = str(pointer["package"])
+                if package in rows:
+                    continue
+                ck = ("key", run_id, package)
+                if ck not in cache:
+                    try:
+                        cache[ck] = code_key_for(store_root, run_id, package)
+                    except (ExitShimError, ValueError, OSError) as exc:
+                        cache[ck] = {"status": "absent", "reason": f"unreadable:{type(exc).__name__}"}
+                rows[package] = cache[ck]
+                continue
+        absent = True
     out = [{"package": p, **row} for p, row in sorted(rows.items())]
     if absent or not out:
         out.append({"status": "absent", "reason": "no_code_key_pointer"})
@@ -1045,14 +1121,26 @@ def our_code_keys(
 
 
 def _row_code_digest(row: Mapping[str, Any]) -> Any:
-    """Read ``code_digest`` (loaded_files/4) or legacy ``key`` (loaded_files/3)."""
-    return row.get("code_digest") or row.get("key")
+    """Read ``code_digest`` (loaded_files/4), ``graph_key``, or legacy ``key`` (loaded_files/3)."""
+    return row.get("code_digest") or row.get("graph_key") or row.get("key")
 
 
 def _row_flag(row: Mapping[str, Any]) -> str | None:
     """The G06 flag a key row earns, or None when the row satisfies G06."""
     digest = _row_code_digest(row)
     if row.get("status") != "ok" or not (isinstance(digest, str) and _HEX64.fullmatch(digest)):
+        return FLAG_CODE_KEY_ABSENT
+    if _is_graph_key_row(row):
+        const_dig = row.get("constants_digest")
+        if const_dig is not None and not (isinstance(const_dig, str) and _HEX64.fullmatch(const_dig)):
+            return FLAG_CODE_KEY_ABSENT
+        scope = row.get("scope")
+        if scope == "main_script_only":
+            return FLAG_CODE_KEY_SCRIPT_SCOPE
+        if isinstance(scope, str):
+            return None if scope.strip() else FLAG_CODE_KEY_ABSENT
+        if isinstance(scope, Mapping):
+            return None if len(scope) > 0 else FLAG_CODE_KEY_ABSENT
         return FLAG_CODE_KEY_ABSENT
     if row.get("coverage") != ACCEPTED_KEY_COVERAGE:
         return FLAG_CODE_KEY_ABSENT
@@ -1301,7 +1389,8 @@ def _g06(
         pairs: list[tuple[str, str]] = []
         for row, flag in judged:
             if flag is None or (flag == FLAG_CODE_KEY_SCRIPT_SCOPE and has_package_row):
-                pairs.append((str(row.get("package", "")), str(_row_code_digest(row))))
+                sig = _graph_key_signature(row) if _is_graph_key_row(row) else str(_row_code_digest(row))
+                pairs.append((str(row.get("package", "")), sig))
             else:
                 flags.append(flag)  # absent and invalid rows, or a script row with no package row beside it
         if pairs:
@@ -1558,6 +1647,16 @@ def _evidence(
                 "code_digest": _row_code_digest(row),
                 "scope": row.get("scope"),
                 "coverage": row.get("coverage"),
+                **(
+                    {"provider": row.get("provider")}
+                    if _is_graph_key_row(row)
+                    else {}
+                ),
+                **(
+                    {"constants_digest": row.get("constants_digest")}
+                    if _is_graph_key_row(row) and row.get("constants_digest") is not None
+                    else {}
+                ),
             }
             for row in rows_by_run.get(run_id, ())
         ]

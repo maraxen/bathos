@@ -18,15 +18,17 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import importlib.metadata
 import inspect
 import json
 import logging
 import os
+import re
 import sys
 import sysconfig
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +47,9 @@ MAX_HASHED_FILE_BYTES = 64 * 1024 * 1024
 ENTRY_PACKAGES: set[str] = set()
 #: Env var the exit shim sets in the child (``exit_shim.prepare_shim``) and reads in its exit handler.
 _SHIM_DIR_ENV = "BTH_SHIM_DIR"
+#: Entry-point group for canonical graph/code-key providers (Decision D6; spec §8.2).
+CODE_KEY_ENTRY_POINT_GROUP = "bathos.code_key"
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 
 _RUNTIME_FIELDS: dict[str, tuple[str, ...]] = {
     "jax": (
@@ -466,6 +471,88 @@ def _shim_active() -> bool:
     return bool(os.environ.get(_SHIM_DIR_ENV))
 
 
+def discover_code_key_providers() -> list[Any]:
+    """Return installed ``bathos.code_key`` entry points sorted deterministically by name. Never raises."""
+    try:
+        eps = importlib.metadata.entry_points(group=CODE_KEY_ENTRY_POINT_GROUP)
+        return sorted(eps, key=lambda ep: (str(getattr(ep, "name", "")), str(getattr(ep, "value", ""))))
+    except Exception as exc:  # noqa: BLE001 - discovery must never fail compared_call
+        logger.warning("bathos.code_key entry-point discovery failed: %s", exc)
+        return []
+
+
+def _describe_shape_arg(value: Any) -> Any:
+    """Pure stdlib shape/dtype descriptor for ``bathos.code_key(entrypoint, shapes)``."""
+    if isinstance(value, (list, tuple)):
+        return [_describe_shape_arg(v) for v in value]
+    if isinstance(value, Mapping):
+        return {str(k): _describe_shape_arg(v) for k, v in value.items()}
+    shape = getattr(value, "shape", None)
+    dtype = getattr(value, "dtype", None)
+    if shape is not None and dtype is not None:
+        try:
+            return {"shape": [int(d) for d in shape], "dtype": str(dtype)}
+        except Exception:  # noqa: BLE001
+            pass
+    return {"type": type(value).__qualname__}
+
+
+def _code_key_from_providers(
+    entry: Any,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    package: str | None,
+) -> dict[str, Any]:
+    """Discover ``bathos.code_key`` providers and prefer their key; fall back to WP56 ``file_hash``. Never raises."""
+    eps = discover_code_key_providers()
+    if eps:
+        shapes = {
+            "args": [_describe_shape_arg(a) for a in args],
+            "kwargs": {str(k): _describe_shape_arg(v) for k, v in kwargs.items()},
+        }
+        for ep in eps:
+            try:
+                provider_fn = ep.load()
+                res = provider_fn(entry, shapes)
+            except Exception as exc:  # noqa: BLE001 - provider failure falls back to file_hash
+                logger.warning("bathos.code_key provider %r failed: %s", getattr(ep, "name", ep), exc)
+                continue
+            if not isinstance(res, Mapping):
+                continue
+            if res.get("status") in ("not_applicable", "absent"):
+                continue
+            raw_digest = res.get("graph_key") or res.get("code_digest")
+            if not isinstance(raw_digest, str):
+                continue
+            norm_digest = raw_digest.strip().lower()
+            if not _HEX64_RE.fullmatch(norm_digest):
+                continue
+            ep_name = str(getattr(ep, "name", "") or "code_key")
+            raw_code_digest = res.get("code_digest")
+            norm_code_digest = (
+                raw_code_digest.strip().lower()
+                if isinstance(raw_code_digest, str) and _HEX64_RE.fullmatch(raw_code_digest.strip().lower())
+                else norm_digest
+            )
+            payload: dict[str, Any] = {
+                "status": "ok",
+                "provider": str(res.get("provider") or ep_name),
+                "entry_point": ep_name,
+                "graph_key": norm_digest,
+                "code_digest": norm_code_digest,
+                "scope": res.get("scope", "graph"),
+                "coverage": str(res.get("coverage") or "graph_key"),
+            }
+            if res.get("render_path") is not None:
+                payload["render_path"] = res["render_path"]
+            if res.get("constants_digest") is not None:
+                payload["constants_digest"] = str(res["constants_digest"]).strip().lower()
+            if package is not None:
+                payload["package"] = package
+            return payload
+    return _code_key_pointer(package)
+
+
 def _code_key_pointer(package: str | None) -> dict[str, Any]:
     """The ``code_key`` value written into a compared-call record. Never raises.
 
@@ -512,9 +599,18 @@ def _file_sha256(path: Path) -> str:
 class CompareCallSession:
     """One side's compared calls. Use :func:`compared_call` rather than constructing this."""
 
-    def __init__(self, side: str, frameworks: tuple[str, ...] | None) -> None:
+    def __init__(
+        self,
+        side: str,
+        frameworks: tuple[str, ...] | None,
+        *,
+        rng_strategy: str | None = None,
+        declared_draw_sites: Sequence[Any] = (),
+    ) -> None:
         self.side = side
         self.frameworks = frameworks
+        self.rng_strategy = rng_strategy
+        self.declared_draw_sites = tuple(declared_draw_sites)
         self._records: list[dict[str, Any]] = []
         self._counts: dict[str, int] = {}
 
@@ -544,18 +640,50 @@ class CompareCallSession:
             "input_sha256": _safe(lambda: digest_value({"args": list(args), "kwargs": dict(kwargs)})),
             "call_count": self._counts[key],
             "pid": os.getpid(),
-            "code_key": _code_key_pointer(package),
+            "code_key": _code_key_from_providers(entry, args, kwargs, package),
         }
+        rng_session: Any = None
+        if self.rng_strategy is not None:
+            try:
+                from bathos.parity.rng import rng_monitor
+
+                rng_cm: Any = rng_monitor(
+                    entry,
+                    strategy=self.rng_strategy,
+                    declared_sites=self.declared_draw_sites,
+                )
+            except Exception as exc:  # noqa: BLE001 - recording must not fail the wrapped call
+                logger.warning("rng_monitor setup failed (%s)", exc)
+                rng_cm = nullcontext(None)
+        else:
+            rng_cm = nullcontext(None)
+
         try:
-            result = entry(*args, **kwargs)
+            with rng_cm as rng_session:
+                result = entry(*args, **kwargs)
         except BaseException as exc:
-            self._append(base, outcome="raised", output_sha256=None, exc=exc)
+            rng_payload = (
+                rng_session.result.to_dict()
+                if rng_session is not None and getattr(rng_session, "result", None) is not None
+                else None
+            )
+            self._append(base, outcome="raised", output_sha256=None, exc=exc, rng_check=rng_payload)
             raise
+        rng_payload = (
+            rng_session.result.to_dict()
+            if rng_session is not None and getattr(rng_session, "result", None) is not None
+            else None
+        )
         if _is_deferred(result):
             # A generator or coroutine has no output yet. Documented: outcome "deferred", no digest.
-            self._append(base, outcome="deferred", output_sha256=None)
+            self._append(base, outcome="deferred", output_sha256=None, rng_check=rng_payload)
         else:
-            self._append(base, outcome="returned", output_sha256=_safe(lambda: digest_value(result)))
+            self._append(
+                base,
+                outcome="returned",
+                output_sha256=_safe(lambda: digest_value(result)),
+                rng_check=rng_payload,
+            )
         return result
 
     def record_executable(
@@ -614,6 +742,7 @@ class CompareCallSession:
         output_sha256: Any,
         exc: BaseException | None = None,
         exit_status: int | None = None,
+        rng_check: dict[str, Any] | None = None,
     ) -> None:
         try:
             record = dict(base)
@@ -623,6 +752,8 @@ class CompareCallSession:
                 record["exception"] = _scrub(type(exc).__qualname__, "exception")
             if exit_status is not None:
                 record["exit_status"] = exit_status
+            if rng_check is not None:
+                record["rng_check"] = rng_check
             snapshot = runtime_snapshot(self.frameworks)
             record["runtime"] = snapshot
             record["runtime_complete"] = _runtime_complete(snapshot)
@@ -669,7 +800,11 @@ def torch_default_dtype_guard(torch_mod: Any, dtype: Any) -> Iterator[None]:
 
 @contextmanager
 def compared_call(
-    *, side: str, frameworks: Sequence[str] | None = None
+    *,
+    side: str,
+    frameworks: Sequence[str] | None = None,
+    rng_strategy: str | None = None,
+    declared_draw_sites: Sequence[Any] = (),
 ) -> Iterator[CompareCallSession]:
     """Wrap one side's compared calls.
 
@@ -682,4 +817,9 @@ def compared_call(
     and ``cc.call(...)`` so the snapshot captured at call exit reflects the guarded environment.
     """
     side_name, declared = _validate_declaration(side, frameworks)
-    yield CompareCallSession(side_name, declared)
+    yield CompareCallSession(
+        side_name,
+        declared,
+        rng_strategy=rng_strategy,
+        declared_draw_sites=declared_draw_sites,
+    )
