@@ -164,6 +164,8 @@ def fold_submit(events: list[dict]) -> dict[str, Any] | None:
         "myxcel_job_id": data.get("myxcel_job_id"),
         "slurm_job_id": data.get("slurm_job_id"),
         "stage_name": data.get("stage_name"),
+        "submit_env_blob_sha256": data.get("submit_env_blob_sha256"),
+        "submit_env_blob_inline": data.get("submit_env_blob_inline"),
     }
 
 

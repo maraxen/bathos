@@ -346,7 +346,9 @@ CREATE TABLE IF NOT EXISTS submits (
     submitted_at VARCHAR,
     myxcel_job_id VARCHAR,
     slurm_job_id VARCHAR,
-    stage_name VARCHAR
+    stage_name VARCHAR,
+    submit_env_blob_sha256 VARCHAR,
+    submit_env_blob_inline VARCHAR
 )
 """
 
@@ -623,6 +625,7 @@ def init_index_schema(con: duckdb.DuckDBPyConnection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_supersession_successor ON supersession_edges(superseded_by_type, superseded_by_id)"
     )
     con.execute(SUBMITS_DDL)
+    _add_missing_columns(con, "submits", SUBMITS_DDL)
     con.execute(OUTPUT_COPIES_DDL)
     con.execute(CHARTER_CONFIRMATIONS_DDL)
     con.execute(CHARTER_PIVOTS_DDL)
