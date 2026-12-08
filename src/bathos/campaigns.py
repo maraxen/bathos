@@ -1753,7 +1753,6 @@ def _conclude_campaign_impl(
         is_negative_outcome,
         parse_claim,
         resolve_claim_path,
-        run_union_gate,
         untested_assumptions,
     )
     from bathos.runlog.emit import emit_or_legacy
@@ -2355,12 +2354,22 @@ def _conclude_campaign_impl(
                 )
 
         # Run Union Gate (which may also downgrade if clauses are uncovered)
-        from bathos.claim import format_clause_list
+        from bathos.claim import format_clause_list, run_union_gate_detailed
 
-        verdict, uncovered = run_union_gate(
+        ug_res = run_union_gate_detailed(
             db, full_id, claim, workspace_root=workspace_root, catalog_dir=catalog_dir
         )
+        uncovered = ug_res.uncovered_clauses
         uncovered_display = format_clause_list(claim, uncovered)
+
+        if ug_res.contradicted_clauses:
+            print(
+                f"Union Gate: contradicted clause(s): {format_clause_list(claim, ug_res.contradicted_clauses)}"
+            )
+        if ug_res.laundering_tripwires:
+            print(
+                f"Union Gate: laundering tripwire flagged {len(ug_res.laundering_tripwires)} run(s)"
+            )
 
         # AC-08: Gate behavior by campaign mode
         if uncovered:
@@ -2439,6 +2448,10 @@ def _conclude_campaign_impl(
             uncovered,
             claim,
             bypass_reason=bypass_reason,
+            contradicted_clauses=ug_res.contradicted_clauses,
+            clause_verdicts=ug_res.clause_verdicts,
+            exploratory_excluded_runs=ug_res.exploratory_excluded_runs,
+            laundering_tripwires=ug_res.laundering_tripwires,
         )
     else:
         from bathos.premises import check_campaign_premise_sensitivity
@@ -3470,6 +3483,11 @@ def emit_claim_coverage_report(
     uncovered_clauses: list[str],
     claim,
     bypass_reason: str | None = None,
+    *,
+    contradicted_clauses: list[str] | None = None,
+    clause_verdicts: dict[str, str] | None = None,
+    exploratory_excluded_runs: list[str] | None = None,
+    laundering_tripwires: list[dict] | None = None,
 ) -> None:
     """Emit a claim-coverage JSON report to the catalog sidecar directory.
 
@@ -3514,10 +3532,16 @@ def emit_claim_coverage_report(
         "covered_clauses": covered_clauses,
         "uncovered_clauses": uncovered_clauses,
         "clause_labels": clause_labels,
-        "contradicted_clauses": [],  # AC-12: placeholder for future
+        "contradicted_clauses": list(contradicted_clauses or []),
         "verdict_blocked": verdict_blocked,
         "bypass_reason": bypass_reason,
     }
+    if clause_verdicts is not None:
+        payload["clause_verdicts"] = dict(clause_verdicts)
+    if exploratory_excluded_runs is not None:
+        payload["exploratory_excluded_runs"] = list(exploratory_excluded_runs)
+    if laundering_tripwires is not None:
+        payload["laundering_tripwires"] = list(laundering_tripwires)
 
     # Write to sidecar directory with atomic write-then-rename
     catalog_path = Path(catalog_dir)
