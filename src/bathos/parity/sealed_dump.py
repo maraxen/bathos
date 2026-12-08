@@ -816,6 +816,77 @@ def compute_sealed_dump_floor(
     }
 
 
+def resolve_sealed_reference_sha256(
+    recorded_dump_sha256: str,
+    *,
+    manifest_dump_sha256: str | None = None,
+    manifest: Mapping[str, Any] | None = None,
+) -> str:
+    """Resolve the authoritative ``dump_sha256`` for a sealed reference and refuse manifest mismatches.
+
+    The sealed reference's recorded ``dump_sha256`` always overrides any self-reported
+    manifest ``reference_bundle_sha256``, and if the manifest self-reports a conflicting
+    ``reference_dump_sha256`` / ``dump_sha256``, raises :class:`SealedDumpError`.
+    """
+    authoritative = _validate_sha256_hex(recorded_dump_sha256, label="recorded_dump_sha256")
+    candidates: list[tuple[str, Any]] = []
+    if manifest_dump_sha256 is not None:
+        candidates.append(("manifest_dump_sha256", manifest_dump_sha256))
+    if manifest is not None:
+        if not isinstance(manifest, Mapping):
+            raise SealedDumpError("manifest must be a mapping when provided")
+        for key in ("reference_dump_sha256", "dump_sha256"):
+            if key in manifest and manifest[key] is not None:
+                candidates.append((f"manifest.{key}", manifest[key]))
+    for label, raw_val in candidates:
+        reported = _validate_sha256_hex(raw_val, label=label)
+        if reported != authoritative:
+            raise SealedDumpError(
+                f"Sealed reference digest mismatch ({label}): self-reported {reported} "
+                f"!= recorded authoritative {authoritative}"
+            )
+    return authoritative
+
+
+def load_sealed_reference_arrays(
+    store: ParityStore | Path | str,
+    *,
+    recorded_dump_sha256: str,
+    manifest_dump_sha256: str | None = None,
+    manifest: Mapping[str, Any] | None = None,
+) -> dict[str, np.ndarray]:
+    """Verify sealed reference digest against any manifest hash and load arrays from *store*."""
+    parity_store = store if isinstance(store, ParityStore) else ParityStore(store)
+    authoritative = resolve_sealed_reference_sha256(
+        recorded_dump_sha256,
+        manifest_dump_sha256=manifest_dump_sha256,
+        manifest=manifest,
+    )
+    return load_sealed_dump_arrays(parity_store, authoritative)
+
+
+def load_sealed_reference_array(
+    store: ParityStore | Path | str,
+    key: str,
+    *,
+    recorded_dump_sha256: str,
+    manifest_dump_sha256: str | None = None,
+    manifest: Mapping[str, Any] | None = None,
+) -> np.ndarray:
+    """Verify sealed reference digest and load one array *key* from *store*."""
+    arrays = load_sealed_reference_arrays(
+        store,
+        recorded_dump_sha256=recorded_dump_sha256,
+        manifest_dump_sha256=manifest_dump_sha256,
+        manifest=manifest,
+    )
+    if key not in arrays:
+        raise SealedDumpError(
+            f"Key {key!r} missing from sealed dump {recorded_dump_sha256[:12]}"
+        )
+    return arrays[key]
+
+
 __all__ = [
     "SEALED_DUMP_SCHEMA",
     "SINGLE_CASE_BUNDLE_FILENAME",
@@ -828,5 +899,8 @@ __all__ = [
     "load_sealed_dump_array",
     "load_sealed_dump_arrays",
     "load_sealed_dump_manifest",
+    "load_sealed_reference_array",
+    "load_sealed_reference_arrays",
+    "resolve_sealed_reference_sha256",
     "verify_pinned_dump",
 ]
