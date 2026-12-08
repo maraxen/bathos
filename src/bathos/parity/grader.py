@@ -162,6 +162,7 @@ ContextCellHook = Callable[[dict[str, Any], Mapping[str, Any], GradeContext], Se
 
 _REGISTERED_OVERLAY_HOOKS: list[CellOverlayHook] = []
 _REGISTERED_CONTEXT_HOOKS: list[ContextCellHook] = []
+EXCLUDED_NON_COMPLETED_RUN_STATUSES: frozenset[str] = frozenset({"failed", "crashed", "error", "aborted"})
 
 
 def register_overlay_hook(hook: CellOverlayHook) -> None:
@@ -2177,6 +2178,71 @@ def _build_result_payload(
         allowed_runs = set(evidence_run_ids)
         manifests = [m for m in manifests if m.get("run_id") in allowed_runs]
 
+    for rids in declared_cell_runs.values():
+        for rid in rids:
+            if str(rid) not in results_clock_run_ids:
+                results_clock_run_ids.append(str(rid))
+
+    raw_manifest_run_ids = list(dict.fromkeys(str(m["run_id"]) for m in manifests))
+    clock_runs_by_id = (
+        _load_runs_by_id(
+            catalog_dir,
+            [*raw_manifest_run_ids, *results_clock_run_ids],
+            portable_context=portable_context,
+        )
+        if portable_context is not None
+        else _load_runs_by_id(catalog_dir, [*raw_manifest_run_ids, *results_clock_run_ids])
+    )
+    run_supersession_edges = _load_run_supersession_edges(catalog_dir, portable_context=portable_context)
+
+    excluded_non_completed_by_run: dict[str, tuple[str, set[str]]] = {}
+    if evidence_run_ids is None:
+        pooling_by_cid = {
+            compute_cell_id(
+                str(pc["component_id"]),
+                str(pc["use_id"]),
+                pc["knob_setting"],
+                pc["axis_value"],
+                str(pc["data_tier"]),
+                str(pc["pairing"]),
+            ): str(pc.get("pooling_rule", ""))
+            for pc in declaration.get("cell_plan", [])
+        }
+        all_manifest_rids_by_cid: dict[str, set[str]] = {}
+        for m in manifests:
+            all_manifest_rids_by_cid.setdefault(str(m["cell_id"]), set()).add(str(m["run_id"]))
+        expected_slug_norm = expected_project_slug.strip().lower()
+        superseded_by_cid: dict[str, set[str]] = {}
+        if run_supersession_edges:
+            for cid_key, mrids in all_manifest_rids_by_cid.items():
+                cell_rids = mrids | {str(r) for r in declared_cell_runs.get(cid_key, ())}
+                superseded_by_cid[cid_key] = _qualifying_superseded_runs_for_cell(
+                    cell_all_run_ids=cell_rids,
+                    run_supersession_edges=run_supersession_edges,
+                    runs_by_id=clock_runs_by_id,
+                    validity_by_id={},
+                    expected_slug_norm=expected_slug_norm,
+                )
+        kept_manifests: list[dict[str, Any]] = []
+        for m in manifests:
+            cid = str(m["cell_id"])
+            rid = str(m["run_id"])
+            run = clock_runs_by_id.get(rid)
+            if (
+                pooling_by_cid.get(cid) == "all_runs"
+                and rid not in declared_cell_runs.get(cid, ())
+                and rid not in superseded_by_cid.get(cid, ())
+                and run is not None
+                and run.status in EXCLUDED_NON_COMPLETED_RUN_STATUSES
+                and run.outcome != "invariant_fail"
+            ):
+                entry_st, entry_cids = excluded_non_completed_by_run.get(rid, (run.status, set()))
+                entry_cids.add(cid)
+                excluded_non_completed_by_run[rid] = (entry_st, entry_cids)
+                continue
+            kept_manifests.append(m)
+        manifests = kept_manifests
+
     manifests_by_cell: dict[str, list[dict[str, Any]]] = {}
     referenced_run_ids: list[str] = []
     for m in manifests:
@@ -2190,19 +2256,6 @@ def _build_result_payload(
             if rid not in referenced_run_ids:
                 referenced_run_ids.append(rid)
 
-    for rids in declared_cell_runs.values():
-        for rid in rids:
-            if str(rid) not in results_clock_run_ids:
-                results_clock_run_ids.append(str(rid))
-    clock_runs_by_id = (
-        _load_runs_by_id(
-            catalog_dir,
-            [*referenced_run_ids, *results_clock_run_ids],
-            portable_context=portable_context,
-        )
-        if portable_context is not None
-        else _load_runs_by_id(catalog_dir, [*referenced_run_ids, *results_clock_run_ids])
-    )
     runs_by_id = {rid: clock_runs_by_id[rid] for rid in referenced_run_ids if rid in clock_runs_by_id}
     aux_run_ids = list(collect_discrepancy_run_ids(discrepancy_doc))
     for ref_item in declaration.get("reference", []) or []:
@@ -2254,8 +2307,6 @@ def _build_result_payload(
                         evidence_tier=cur.evidence_tier if cur else "undeclared",
                         is_hidden=True,
                     )
-
-    run_supersession_edges = _load_run_supersession_edges(catalog_dir, portable_context=portable_context)
 
     all_hooks = [*_REGISTERED_OVERLAY_HOOKS, *overlay_hooks]
     all_context_hooks = [*_REGISTERED_CONTEXT_HOOKS, *context_hooks]
@@ -2839,6 +2890,20 @@ def _build_result_payload(
     }
     if all_superseded_runs:
         payload["superseded_run_ids"] = all_superseded_runs
+    if excluded_non_completed_by_run:
+        payload["excluded_non_completed_runs"] = [
+            {
+                "run_id": rid,
+                "status": st,
+                "reason": "excluded_non_completed_status",
+                "cell_ids": sorted(cids),
+            }
+            for rid, (st, cids) in sorted(excluded_non_completed_by_run.items())
+        ]
+        payload["diagnostic_notes"] = [
+            f"Excluded non-completed run {rid} (status={st}) from all_runs pooling on cell(s): {', '.join(sorted(cids))}"
+            for rid, (st, cids) in sorted(excluded_non_completed_by_run.items())
+        ]
     return payload
 
 

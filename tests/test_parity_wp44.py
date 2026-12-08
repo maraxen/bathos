@@ -8,6 +8,7 @@ bundling, T0/T1/T2 rendering & validation, CLI/MCP checklist import, and schemas
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import importlib.resources
 import json
@@ -1393,3 +1394,74 @@ class TestWP44ChecklistRedactionReplayAndPortable:
         assert imp["bundle_sha256"] == rep_c["bundle_sha256"]
         imported_rep = json.loads(Path(imp["report_path"]).read_text(encoding="utf-8"))
         assert len(imported_rep["chained_lineage"]) == 2
+
+    def test_discrepancies_register_cli_and_mcp_3893(self, tmp_path: Path) -> None:
+        from bathos.mcp import app as mcp_server_app
+        from bathos.mcp import mcp_parity_discrepancies_register_tool
+        from bathos.mcp_auth import get_or_create_token
+
+        ws = _setup_two_cell_workspace(tmp_path, record_id="wp44-reg-cli-v1")
+        decl_path: Path = ws["decl_path"]
+        store: Path = ws["store"]
+        pstore = ParityStore(store)
+
+        disc_path = decl_path.parent / "wp44-reg-cli-v1.discrepancies.bth.toml"
+        disc_path.write_text(
+            '[[discrepancy]]\n'
+            'id = "D-CLI-1"\n'
+            'topic = "Minor epsilon difference"\n'
+            'kind = "contradiction"\n'
+            'we_follow = "upstream-ref"\n',
+            encoding="utf-8",
+        )
+
+        # CLI: bth parity discrepancies register <path> --record-id <id> --decl-path <path> --parity-store <path> --json
+        cli_app(
+            [
+                "parity",
+                "discrepancies",
+                "register",
+                str(disc_path),
+                "--record-id",
+                "wp44-reg-cli-v1",
+                "--decl-path",
+                str(decl_path),
+                "--parity-store",
+                str(store),
+                "--json",
+            ],
+            result_action="return_value",
+        )
+        parsed_toml = tomllib.loads(disc_path.read_text(encoding="utf-8"))
+        assert parsed_toml["discrepancy"][0].get("created"), "CLI must stamp 'created' in TOML"
+        cli_sha = hashlib.sha256(disc_path.read_bytes()).hexdigest()
+        assert pstore.has(cli_sha), "CLI must store discrepancies_sha256 blob in ParityStore"
+
+        # MCP: parity_discrepancies_register exposed and functional
+        exposed = {t.name for t in asyncio.run(mcp_server_app.list_tools())}
+        assert "parity_discrepancies_register" in exposed
+        disc_path2 = decl_path.parent / "wp44-reg-mcp-v1.discrepancies.bth.toml"
+        disc_path2.write_text(
+            '[[discrepancy]]\n'
+            'id = "D-MCP-1"\n'
+            'topic = "Omitted clamp"\n'
+            'kind = "omission"\n'
+            'we_follow = "upstream-ref"\n',
+            encoding="utf-8",
+        )
+        mcp_res = asyncio.run(
+            mcp_parity_discrepancies_register_tool(
+                discrepancies_path=str(disc_path2),
+                record_id="wp44-reg-cli-v1",
+                decl_path=str(decl_path),
+                parity_store=str(store),
+                token=get_or_create_token(),
+            )
+        )
+        assert mcp_res["ok"] is True, mcp_res
+        assert mcp_res["entries_registered"] == 1
+        assert mcp_res["created_by_id"]["D-MCP-1"]
+        assert pstore.has(mcp_res["discrepancies_sha256"])
+        parsed_toml2 = tomllib.loads(disc_path2.read_text(encoding="utf-8"))
+        assert parsed_toml2["discrepancy"][0]["created"] == mcp_res["created_by_id"]["D-MCP-1"]
+

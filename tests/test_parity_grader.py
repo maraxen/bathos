@@ -1896,13 +1896,21 @@ class TestMinimalGraderAndNCs:
                 input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
             )
 
-        # 1. Failed run + later passing run with NO supersession edge -> inconclusive (run_failed)
+        # 1. Failed run + later passing run:
+        # - In all_runs auto-pooling (#3894), unsuperseded failed runs are excluded so they don't pollute passing runs.
+        # - When explicitly selected via evidence_run_ids without a supersession edge -> inconclusive (run_failed).
         _r, store1, cat1, decl1, cid1_0, _ = _make_env("no_edge_fail")
         _add_run(cat1, "r-fail-1", 9, status="failed", outcome="fail", exit_code=1)
         _add_run(cat1, "r-pass-1", 10)
         _write_ev(store1, cid1_0, "r-fail-1")
         _write_ev(store1, cid1_0, "r-pass-1")
-        g1 = grade_parity_record(decl1, parity_store=store1, catalog_dir=cat1, track_run=False)
+        g1_auto = grade_parity_record(decl1, parity_store=store1, catalog_dir=cat1, track_run=False)
+        c1_auto = next(c for c in g1_auto.result["cells"] if c["cell_id"] == cid1_0)
+        assert c1_auto["verdict"] == "pass"
+        assert g1_auto.result["excluded_non_completed_runs"][0]["run_id"] == "r-fail-1"
+        g1 = grade_parity_record(
+            decl1, parity_store=store1, catalog_dir=cat1, evidence_run_ids=["r-fail-1", "r-pass-1"], track_run=False
+        )
         c1 = next(c for c in g1.result["cells"] if c["cell_id"] == cid1_0)
         assert c1["verdict"] == "inconclusive"
         assert "run_failed" in c1["flags"]
@@ -1946,7 +1954,7 @@ class TestMinimalGraderAndNCs:
         assert c4["verdict"] == "pass"
         assert g4.result["superseded_run_ids"] == ["r-run-4"]
 
-        # 5. NC: empty reason does NOT supersede -> stays inconclusive (run_failed)
+        # 5. NC: empty reason does NOT supersede -> stays inconclusive (run_failed) when explicitly included
         _r, store5, cat5, decl5, cid5_0, _ = _make_env("empty_reason")
         _add_run(cat5, "r-fail-5", 9, status="failed", outcome="fail", exit_code=1)
         _add_run(cat5, "r-pass-5", 10)
@@ -1954,7 +1962,9 @@ class TestMinimalGraderAndNCs:
         _write_ev(store5, cid5_0, "r-pass-5")
         compact(cat5)
         add_supersession_edge("run", "r-fail-5", "run", "r-pass-5", "   ", catalog_dir=cat5)
-        g5 = grade_parity_record(decl5, parity_store=store5, catalog_dir=cat5, track_run=False)
+        g5 = grade_parity_record(
+            decl5, parity_store=store5, catalog_dir=cat5, evidence_run_ids=["r-fail-5", "r-pass-5"], track_run=False
+        )
         c5 = next(c for c in g5.result["cells"] if c["cell_id"] == cid5_0)
         assert c5["verdict"] == "inconclusive"
         assert "run_failed" in c5["flags"]
@@ -1968,7 +1978,9 @@ class TestMinimalGraderAndNCs:
         _write_ev(store6, cid6_0, "r-fail-6")
         compact(cat6)
         add_supersession_edge("run", "r-fail-6", "run", "r-pass-6", "invalid backward edge", catalog_dir=cat6)
-        g6 = grade_parity_record(decl6, parity_store=store6, catalog_dir=cat6, track_run=False)
+        g6 = grade_parity_record(
+            decl6, parity_store=store6, catalog_dir=cat6, evidence_run_ids=["r-pass-6", "r-fail-6"], track_run=False
+        )
         c6 = next(c for c in g6.result["cells"] if c["cell_id"] == cid6_0)
         assert c6["verdict"] == "inconclusive"
         assert "run_failed" in c6["flags"]
@@ -1980,7 +1992,9 @@ class TestMinimalGraderAndNCs:
         _write_ev(store7, cid7_0, "r-fail-7")
         compact(cat7)
         add_supersession_edge("run", "r-fail-7", "run", "r-c1-cross_cell", "different cell run", catalog_dir=cat7)
-        g7 = grade_parity_record(decl7, parity_store=store7, catalog_dir=cat7, track_run=False)
+        g7 = grade_parity_record(
+            decl7, parity_store=store7, catalog_dir=cat7, evidence_run_ids=["r-fail-7", "r-c1-cross_cell"], track_run=False
+        )
         c7 = next(c for c in g7.result["cells"] if c["cell_id"] == cid7_0)
         assert c7["verdict"] == "inconclusive"
         assert "run_failed" in c7["flags"]
@@ -3761,6 +3775,139 @@ class TestPendingConversionAndPreResultsAntiBypassGate:
 
         with pytest.raises(ParityGradeError, match="pre_results amendment cannot apply after results exist"):
             grade_parity_record(decl_path2, parity_store=store2, catalog_dir=cat2, track_run=False)
+
+
+class TestCrashedPartialRunExclusion3894:
+    """#3894: Crashed/aborted partial runs must not pollute all_runs pooling or dirty_runs."""
+
+    @pytest.mark.parametrize("bad_status", ["failed", "crashed", "error", "aborted"])
+    def test_wp57_crashed_partial_run_excluded_from_all_runs_pooling(
+        self, tmp_path: Path, bad_status: str
+    ) -> None:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _init_git_repo(repo)
+        (repo / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
+        store_dir = tmp_path / "store"
+        cat_dir = tmp_path / "catalog"
+        init_catalog(cat_dir)
+
+        base_toml = render_test_declaration("wp57-partial-v1", impl_name="aminx").replace(
+            'kind = "sealed_dump"\n'
+            'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
+            'kind = "upstream_live"\n'
+            'identity = { repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
+        )
+        base_decl = tomllib.loads(base_toml)
+        c0 = base_decl["cell_plan"][0]
+        two_cell_toml = base_toml + (
+            "\n[[cell_plan]]\n"
+            f'use_id = "{c0["use_id"]}"\n'
+            f'component_id = "{c0["component_id"]}"\n'
+            "knob_setting = { k = 2 }\n"
+            'axis_value = { target = "1ubq", arm = "second" }\n'
+            'data_tier = "toy"\n'
+            'pairing = "fixture"\n'
+            'pooling_rule = "all_runs"\n'
+            f'tolerance_id = "{c0["tolerance_id"]}"\n'
+        )
+        decl_path = repo / "wp57.parity.bth.toml"
+        decl_path.write_text(two_cell_toml, encoding="utf-8")
+        declare_parity_record(decl_path, parity_store=store_dir)
+        decl = tomllib.loads(two_cell_toml)
+        cid0 = _cell_id_from_decl(decl, 0)
+        cid1 = _cell_id_from_decl(decl, 1)
+        decl_sha = _sha_file(decl_path)
+
+        crashed_id = "d135fb4e-0000-4000-8000-000000000001"
+        clean_id = "ddc3b058-0000-4000-8000-000000000002"
+        clean_git = "1" * 40
+
+        # 1. Partial dirty run wrote cell 0 before crashing; never reached cell 1
+        write_run(
+            Run(
+                project_slug="demo",
+                command="bth run ev.py",
+                argv=[],
+                git_hash=clean_git,
+                git_branch="main",
+                git_dirty=True,
+                git_provenance_source="cli",
+                declaration_blob_sha256=decl_sha,
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                env_completeness="complete",
+                id=crashed_id,
+                timestamp=LEDGER_CLOCK + timedelta(minutes=10),
+                exit_code=1,
+                status=bad_status,
+                outcome="error",
+            ),
+            cat_dir,
+        )
+        write_cell_evidence(
+            store=store_dir,
+            record_id="wp57-partial-v1",
+            cell_id=cid0,
+            run_id=crashed_id,
+            ours_arrays={"scores": np.array([99.0], dtype=np.float32)},
+            reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            compared_calls=both_sides(),
+        )
+
+        # 2. Subsequent clean passing run wrote both cell 0 and cell 1
+        write_run(
+            Run(
+                project_slug="demo",
+                command="bth run ev.py",
+                argv=[],
+                git_hash=clean_git,
+                git_branch="main",
+                git_dirty=False,
+                git_provenance_source="cli",
+                declaration_blob_sha256=decl_sha,
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                env_completeness="complete",
+                id=clean_id,
+                timestamp=LEDGER_CLOCK + timedelta(minutes=20),
+                exit_code=0,
+                status="completed",
+                outcome="pass",
+            ),
+            cat_dir,
+        )
+        for cid in (cid0, cid1):
+            write_cell_evidence(
+                store=store_dir,
+                record_id="wp57-partial-v1",
+                cell_id=cid,
+                run_id=clean_id,
+                ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
+                reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
+                input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+                compared_calls=both_sides(),
+            )
+
+        graded = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
+        res = graded.result
+        assert res["has_dirty_evidence_run"] is False
+        assert res["dirty_evidence_run_ids"] == []
+        assert res["cell_counts"]["dirty_runs"] == 0
+        assert all(c["verdict"] == "pass" for c in res["cells"])
+        assert all(c["evidence_run_ids"] == [clean_id] for c in res["cells"])
+        assert [er["run_id"] for er in res["evidence_runs"]] == [clean_id]
+
+        # Diagnostic exclusion metadata records the crashed run rather than silently dropping it
+        excluded = res.get("excluded_non_completed_runs", [])
+        assert len(excluded) == 1
+        assert excluded[0]["run_id"] == crashed_id
+        assert excluded[0]["status"] == bad_status
+        assert excluded[0]["reason"] == "excluded_non_completed_status"
+        assert cid0 in excluded[0]["cell_ids"]
+        assert res.get("diagnostic_notes")
+
 
 
 

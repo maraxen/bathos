@@ -4079,5 +4079,263 @@ def parity_checklist_import_cmd(
             print(f"OURS DEFECT (no comparator): {od.get('element', '')}: {od.get('notice', '')}")
 
 
+parity_discrepancies_app = cyclopts.App(
+    name="discrepancies",
+    help="Discrepancy register commands (WP44).",
+)
+parity_app.command(parity_discrepancies_app)
+
+
+@parity_discrepancies_app.command(name="register")
+def parity_discrepancies_register_cmd(
+    discrepancies_path: str,
+    *,
+    record_id: str,
+    decl_path: str = "",
+    parity_store: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Register ``*.discrepancies.bth.toml`` entries in the parity ledger and stamp ``created``."""
+    from bathos.parity.declare import ParityDeclareError
+    from bathos.parity.discrepancy import DiscrepancyError, register_discrepancies
+    from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    try:
+        res = register_discrepancies(
+            discrepancies_path,
+            record_id=record_id,
+            parity_store=parity_store or None,
+            decl_path=decl_path or None,
+        )
+    except (
+        DiscrepancyError,
+        ParityDeclareError,
+        ParityLedgerError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        FileNotFoundError,
+        OSError,
+        ValueError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+
+    payload = {
+        "ok": True,
+        "discrepancies_path": str(res.discrepancies_path),
+        "discrepancies_sha256": res.discrepancies_sha256,
+        "entries_registered": res.entries_registered,
+        "created_by_id": dict(res.created_by_id),
+    }
+    if json_out:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(
+            f"registered {res.entries_registered} discrepancies "
+            f"(sha256={res.discrepancies_sha256[:12]}) -> {res.discrepancies_path}"
+        )
+
+
+parity_metrics_app = cyclopts.App(
+    name="metrics",
+    help="Metric-choice ledger queries, verification, and OD16 graduation report (WP15).",
+)
+parity_app.command(parity_metrics_app)
+
+
+def _emit_metrics_rows(rows: list[dict[str, object]], *, json_out: bool, label: str) -> None:
+    if json_out:
+        print(json.dumps({"ok": True, "count": len(rows), "entries": rows}, indent=2, sort_keys=True))
+    else:
+        print(f"{label}: {len(rows)} entry(ies)")
+        for row in rows:
+            print(
+                f"  - {row.get('precedent_id', row.get('entry_id', ''))} "
+                f"metric={row.get('metric_id', '')} kind={row.get('parity_kind', '')} "
+                f"output={row.get('output_type', '')} tool={row.get('tool', '')}"
+            )
+
+
+@parity_metrics_app.command(name="list")
+def parity_metrics_list_cmd(
+    *,
+    record_id: str = "",
+    by_kind: Annotated[str, cyclopts.Parameter(name="--by-kind")] = "",
+    overturned: bool = False,
+    include_seeds: bool = True,
+    parity_store: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """List metric-choice ledger entries (optionally filtered by record, kind, or overturned)."""
+    from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.metric_ledger import MetricLedgerError, query_metrics_list
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    try:
+        rows = query_metrics_list(
+            parity_store or None,
+            record_id=record_id or None,
+            kind=by_kind or None,
+            overturned=overturned,
+            include_seeds=include_seeds,
+        )
+    except (MetricLedgerError, ParityLedgerError, ParityStoreConfigError, ParityStoreUnavailableError, OSError, ValueError) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+    _emit_metrics_rows(rows, json_out=json_out, label="metrics")
+
+
+@parity_metrics_app.command(name="by-output")
+def parity_metrics_by_output_cmd(
+    output_type: str,
+    *,
+    purpose: str = "",
+    same_purpose: Annotated[str, cyclopts.Parameter(name="--same-purpose")] = "",
+    by_kind: Annotated[str, cyclopts.Parameter(name="--by-kind")] = "",
+    overturned: bool = False,
+    include_seeds: bool = True,
+    parity_store: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Query metric-choice entries by output type and optional purpose."""
+    from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.metric_ledger import MetricLedgerError, query_metrics_by_output
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    try:
+        rows = query_metrics_by_output(
+            parity_store or None,
+            output_type=output_type,
+            purpose=purpose or None,
+            same_purpose=same_purpose or None,
+            kind=by_kind or None,
+            overturned=overturned,
+            include_seeds=include_seeds,
+        )
+    except (MetricLedgerError, ParityLedgerError, ParityStoreConfigError, ParityStoreUnavailableError, OSError, ValueError) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+    _emit_metrics_rows(rows, json_out=json_out, label=f"metrics(output={output_type})")
+
+
+@parity_metrics_app.command(name="by-tool")
+def parity_metrics_by_tool_cmd(
+    tool: str,
+    *,
+    by_kind: Annotated[str, cyclopts.Parameter(name="--by-kind")] = "",
+    overturned: bool = False,
+    include_seeds: bool = False,
+    parity_store: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Query metric-choice entries by tool / implementation."""
+    from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.metric_ledger import MetricLedgerError, query_metrics_by_tool
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    try:
+        rows = query_metrics_by_tool(
+            parity_store or None,
+            tool=tool,
+            kind=by_kind or None,
+            overturned=overturned,
+            include_seeds=include_seeds,
+        )
+    except (MetricLedgerError, ParityLedgerError, ParityStoreConfigError, ParityStoreUnavailableError, OSError, ValueError) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+    _emit_metrics_rows(rows, json_out=json_out, label=f"metrics(tool={tool})")
+
+
+@parity_metrics_app.command(name="precedents")
+def parity_metrics_precedents_cmd(
+    *,
+    output_type: str = "",
+    purpose: str = "",
+    same_purpose: Annotated[str, cyclopts.Parameter(name="--same-purpose")] = "",
+    by_kind: Annotated[str, cyclopts.Parameter(name="--by-kind")] = "",
+    metric_id: str = "",
+    overturned: bool = False,
+    include_seeds: bool = True,
+    parity_store: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Query metric precedents (including seed agreement measures and derived entries)."""
+    from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.metric_ledger import MetricLedgerError, query_metric_precedents
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    try:
+        rows = query_metric_precedents(
+            parity_store or None,
+            output_type=output_type or None,
+            purpose=purpose or None,
+            same_purpose=same_purpose or None,
+            kind=by_kind or None,
+            metric_id=metric_id or None,
+            overturned=overturned,
+            include_seeds=include_seeds,
+        )
+    except (MetricLedgerError, ParityLedgerError, ParityStoreConfigError, ParityStoreUnavailableError, OSError, ValueError) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+    _emit_metrics_rows(rows, json_out=json_out, label="precedents")
+
+
+@parity_metrics_app.command(name="verify")
+def parity_metrics_verify_cmd(
+    *,
+    parity_store: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Verify the metric-choice ledger hash chain and detect orphan entries."""
+    from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.metric_ledger import MetricLedgerError, verify_metric_ledger
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    try:
+        res = verify_metric_ledger(parity_store or None)
+    except (MetricLedgerError, ParityLedgerError, ParityStoreConfigError, ParityStoreUnavailableError, OSError, ValueError) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+
+    if json_out:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    elif res["ok"]:
+        print(f"OK: metric ledger clean (entries={res['entries_checked']})")
+    else:
+        for f in res["findings"]:
+            print(f"Error: {f['message']}", file=sys.stderr)
+    if not res["ok"]:
+        raise SystemExit(1)
+
+
+@parity_metrics_app.command(name="graduation-report")
+def parity_metrics_graduation_report_cmd(
+    *,
+    parity_store: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Emit OD16 graduation report (proposes only, never writes corpus cards)."""
+    from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.metric_ledger import MetricLedgerError, build_od16_graduation_report
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    try:
+        res = build_od16_graduation_report(parity_store or None)
+    except (MetricLedgerError, ParityLedgerError, ParityStoreConfigError, ParityStoreUnavailableError, OSError, ValueError) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+
+    if json_out:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    else:
+        print(
+            f"OD16 graduation report: {len(res['proposals'])} proposal(s), "
+            f"{len(res['rejected'])} rejected, cards_written={res['cards_written']}"
+        )
+
+
 if __name__ == "__main__":
     app()
