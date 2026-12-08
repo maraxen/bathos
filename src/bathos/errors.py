@@ -262,6 +262,10 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     # Cluster / child bathos version & capability skew (#6928).
     CAPABILITY_SKEW = "capability_skew"
 
+    # Parity WP06 component tree & WP09a RNG checks (spec 261123 §3.5, §3.8).
+    PARITY_COMPONENT_ERROR = "parity_component_error"
+    PARITY_RNG_ERROR = "parity_rng_error"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -452,6 +456,9 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.EPISTEMIC_SCOPE_BLOCKED: "This target falls inside an open escalation packet's blocked_scope or an active stopped_no_decision_change line. Resolve the escalation packet via interactive CLI `bth escalate resolve`, or revise the hypothesis/sidecar before continuing.",
     # Cluster / child bathos version & capability skew (#6928).
     BathosErrorCode.CAPABILITY_SKEW: "Upgrade bathos so local, cluster, and child environments match the required parity ring, capabilities, and commit (e.g. `uv tool install --force git+https://github.com/maraxen/bathos@<commit>` or `uv tool install --force .`).",
+    # Parity WP06 component tree & WP09a RNG checks (spec 261123 §3.5, §3.8).
+    BathosErrorCode.PARITY_COMPONENT_ERROR: "Fix the [[component]] tree declaration or execution order (acyclic parents, root with parent='', distinct sibling order, children before composite parent).",
+    BathosErrorCode.PARITY_RNG_ERROR: "Declare every RNG draw site under [rng] or remove undeclared random draws/generator constructions from deterministic parity code.",
 }
 
 
@@ -785,6 +792,9 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "EpistemicScopeBlockedError": BathosErrorCode.EPISTEMIC_SCOPE_BLOCKED,
     # Cluster / child bathos version & capability skew (#6928)
     "CapabilitySkewError": BathosErrorCode.CAPABILITY_SKEW,
+    # Parity WP06 component tree & WP09a RNG checks (spec 261123 §3.5, §3.8)
+    "ComponentTreeError": BathosErrorCode.PARITY_COMPONENT_ERROR,
+    "RngCheckError": BathosErrorCode.PARITY_RNG_ERROR,
 }
 
 
@@ -1636,3 +1646,15 @@ class CapabilitySkewError(BathosError):
     """Raised when local, cluster, or child bathos fails parity ring, capability, or commit checks (#6928)."""
 
     code: BathosErrorCode = BathosErrorCode.CAPABILITY_SKEW
+
+
+class ComponentTreeError(BathosError):
+    """Raised when a parity [[component]] tree or its execution order is invalid (WP06)."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_COMPONENT_ERROR
+
+
+class RngCheckError(BathosError):
+    """Raised when parity RNG draw-site tracking or verification encounters an invalid site/state (WP09a)."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_RNG_ERROR
