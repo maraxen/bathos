@@ -22,6 +22,7 @@ BUILTIN_EXCEPTIONS = {
     "FileNotFoundError",
     "OSError",
     "LookupError",
+    "ImportError",
 }
 EXCLUDED_FILES = {"cli.py"}
 
