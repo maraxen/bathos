@@ -27,26 +27,112 @@ EXPECTED_PROBE_EXPORTS = (
     "assert_claim_supported",
     "permitted_claims",
     "select_sources",
+    "PROBE_RECORD_JSON_SCHEMA",
+    "CONTRACT_VERSION",
+    "paired_configs",
+    "_decode_fields",
 )
 
 
-def _extract_dynamic_import_targets(node: ast.Call) -> list[str]:
-    """Return string-literal module targets from importlib.import_module / __import__ calls."""
-    if not node.args or not isinstance(node.args[0], ast.Constant):
+def _collect_importlib_bindings(
+    tree: ast.AST,
+) -> tuple[set[str], set[str], set[str], set[str], set[str]]:
+    """Collect local aliases for importlib, importlib.util, import_module, find_spec, and __import__."""
+    importlib_aliases: set[str] = {"importlib"}
+    util_aliases: set[str] = set()
+    import_module_aliases: set[str] = set()
+    find_spec_aliases: set[str] = set()
+    builtin_import_aliases: set[str] = {"__import__"}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                if alias.name == "importlib":
+                    importlib_aliases.add(bound)
+                elif alias.name == "importlib.util":
+                    if alias.asname:
+                        util_aliases.add(alias.asname)
+                    else:
+                        importlib_aliases.add("importlib")
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if node.module == "importlib":
+                for alias in node.names:
+                    bound = alias.asname or alias.name
+                    if alias.name == "import_module":
+                        import_module_aliases.add(bound)
+                    elif alias.name == "util":
+                        util_aliases.add(bound)
+            elif node.module == "importlib.util":
+                for alias in node.names:
+                    bound = alias.asname or alias.name
+                    if alias.name == "find_spec":
+                        find_spec_aliases.add(bound)
+            elif node.module == "builtins":
+                for alias in node.names:
+                    if alias.name == "__import__":
+                        builtin_import_aliases.add(alias.asname or alias.name)
+    return (
+        importlib_aliases,
+        util_aliases,
+        import_module_aliases,
+        find_spec_aliases,
+        builtin_import_aliases,
+    )
+
+
+def _extract_call_module_arg(node: ast.Call) -> str | None:
+    if node.args and isinstance(node.args[0], ast.Constant):
+        first = node.args[0].value
+        if isinstance(first, str) and first:
+            return first
+    for kw in node.keywords:
+        if kw.arg == "name" and isinstance(kw.value, ast.Constant):
+            val = kw.value.value
+            if isinstance(val, str) and val:
+                return val
+    return None
+
+
+def _extract_dynamic_import_targets(
+    node: ast.Call,
+    *,
+    importlib_aliases: set[str] | None = None,
+    util_aliases: set[str] | None = None,
+    import_module_aliases: set[str] | None = None,
+    find_spec_aliases: set[str] | None = None,
+    builtin_import_aliases: set[str] | None = None,
+) -> list[str]:
+    """Return string-literal module targets from importlib/find_spec/__import__ dynamic calls."""
+    first = _extract_call_module_arg(node)
+    if not first:
         return []
-    first = node.args[0].value
-    if not isinstance(first, str) or not first:
-        return []
+    il_names = importlib_aliases or {"importlib"}
+    iu_names = util_aliases or set()
+    im_names = import_module_aliases or set()
+    fs_names = find_spec_aliases or set()
+    bi_names = builtin_import_aliases or {"__import__"}
+
     func = node.func
-    if isinstance(func, ast.Name) and func.id == "__import__":
+    if isinstance(func, ast.Name) and func.id in (bi_names | im_names | fs_names):
         return [first.split(".")[0]]
-    if (
-        isinstance(func, ast.Attribute)
-        and func.attr == "import_module"
-        and isinstance(func.value, ast.Name)
-        and func.value.id == "importlib"
-    ):
-        return [first.split(".")[0]]
+    if isinstance(func, ast.Attribute):
+        if (
+            func.attr in ("import_module", "__import__")
+            and isinstance(func.value, ast.Name)
+            and func.value.id in il_names
+        ):
+            return [first.split(".")[0]]
+        if func.attr == "find_spec":
+            if isinstance(func.value, ast.Name) and func.value.id in iu_names:
+                return [first.split(".")[0]]
+            if (
+                isinstance(func.value, ast.Attribute)
+                and func.value.attr == "util"
+                and isinstance(func.value.value, ast.Name)
+                and func.value.value.id in il_names
+            ):
+                return [first.split(".")[0]]
     return []
 
 
@@ -62,6 +148,7 @@ def find_forbidden_imports(
         rel = py_file.relative_to(pkg_root).as_posix()
         allowed = frozenset({"torch"}) if rel in allow_torch_relpaths else frozenset()
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        il_names, iu_names, im_names, fs_names, bi_names = _collect_importlib_bindings(tree)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -72,11 +159,16 @@ def find_forbidden_imports(
                 if node.level == 0 and node.module:
                     top = node.module.split(".")[0]
                     if top in forbidden_packages and top not in allowed:
-                        violations.append(
-                            f"{rel}:{node.lineno}: from {node.module} import ..."
-                        )
+                        violations.append(f"{rel}:{node.lineno}: from {node.module} import ...")
             elif isinstance(node, ast.Call):
-                for top in _extract_dynamic_import_targets(node):
+                for top in _extract_dynamic_import_targets(
+                    node,
+                    importlib_aliases=il_names,
+                    util_aliases=iu_names,
+                    import_module_aliases=im_names,
+                    find_spec_aliases=fs_names,
+                    builtin_import_aliases=bi_names,
+                ):
                     if top in forbidden_packages and top not in allowed:
                         violations.append(f"{rel}:{node.lineno}: dynamic import {top}")
     return violations
@@ -106,9 +198,7 @@ def find_duplicate_claims_files(repo_root: Path) -> list[Path]:
 def _run_import_linter_cli(config_path: Path, pythonpath: Path) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = (
-        f"{pythonpath}{os.pathsep}{existing_pp}" if existing_pp else str(pythonpath)
-    )
+    env["PYTHONPATH"] = f"{pythonpath}{os.pathsep}{existing_pp}" if existing_pp else str(pythonpath)
     return subprocess.run(
         [
             sys.executable,
@@ -288,10 +378,16 @@ def test_probe_bridge_cross_repo_identity_and_prolix_claim() -> None:
 
     import bathos.probe_bridge as bridge
 
+    cisternal_probe_record = importlib.import_module("cisternal_core.probe.record")
     for name in EXPECTED_PROBE_EXPORTS:
-        assert getattr(bridge, name) is getattr(cisternal_probe, name), (
-            f"Identity mismatch for {name}"
-        )
+        target_mod = cisternal_probe if hasattr(cisternal_probe, name) else cisternal_probe_record
+        assert getattr(bridge, name) is getattr(target_mod, name), f"Identity mismatch for {name}"
+
+    assert isinstance(bridge.PROBE_RECORD_JSON_SCHEMA, dict)
+    assert isinstance(bridge.CONTRACT_VERSION, str) and bridge.CONTRACT_VERSION
+    decoded = bridge._decode_fields({"scopes": {"bonded": [0.1, 2], "empty": None}})
+    assert decoded["scopes"]["bonded"] == (0.1, 2)
+    assert decoded["scopes"]["empty"] is None
 
     sha = "a" * 40
     stage1_rec = bridge.ProbeRecord(
@@ -303,7 +399,12 @@ def test_probe_bridge_cross_repo_identity_and_prolix_claim() -> None:
         x64_enabled=False,
         xla_flags="",
         device_kind=None,
-        metrics={"total_step_seconds": 1.25, "n_executions": 3, "n_compilations": 1, "n_jit_traces": 1},
+        metrics={
+            "total_step_seconds": 1.25,
+            "n_executions": 3,
+            "n_compilations": 1,
+            "n_jit_traces": 1,
+        },
         scopes={"bonded": (0.4, 1), "nonbonded": (0.8, 1)},
         attribution_method={"bonded": "named_scope", "nonbonded": "named_scope"},
     )
@@ -348,3 +449,92 @@ def test_probe_bridge_cross_repo_identity_and_prolix_claim() -> None:
             [stage2_rec, stage2_other_flags],
             bridge.ClaimClass.TERM_RANKING,
         )
+
+    rec_a = bridge.ProbeRecord(
+        probe_id="pair_a",
+        stage=2,
+        n_atoms=1024,
+        platform="gpu",
+        git_sha=sha,
+        x64_enabled=False,
+        xla_flags="",
+        device_kind="NVIDIA H100 80GB HBM3",
+        metrics={"total_step_seconds": 0.012},
+        scopes={"bonded": (0.004, 10), "nonbonded": (0.008, 10)},
+        attribution_method={"bonded": "named_scope", "nonbonded": "named_scope"},
+        config={"backend": "jax", "mode": "fast"},
+    )
+    rec_b = bridge.ProbeRecord(
+        probe_id="pair_b",
+        stage=2,
+        n_atoms=1024,
+        platform="gpu",
+        git_sha=sha,
+        x64_enabled=False,
+        xla_flags="",
+        device_kind="NVIDIA H100 80GB HBM3",
+        metrics={"total_step_seconds": 0.015},
+        scopes={"bonded": (0.005, 10), "nonbonded": (0.010, 10)},
+        attribution_method={"bonded": "named_scope", "nonbonded": "named_scope"},
+        config={"backend": "torch", "mode": "fast"},
+    )
+    pairs = bridge.paired_configs(
+        [rec_a, rec_b], bridge.ClaimClass.TERM_RANKING, axis="backend", hold_fixed=("mode",)
+    )
+    assert len(pairs) == 1
+
+
+def test_liveness_nc4_aliased_importlib_and_find_spec_caught(tmp_path: Path) -> None:
+    """Liveness NC 4 (P1-4): aliased importlib and importlib.util.find_spec probes are caught."""
+    pkg = tmp_path / "src" / "bathos"
+    (pkg / "parity").mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "parity" / "__init__.py").write_text("", encoding="utf-8")
+
+    # Non-forbidden dynamic probes & allowlisted torch_adapter torch probe must pass
+    (pkg / "safe_probe.py").write_text(
+        "import importlib as il\n"
+        "import importlib.util as iu\n"
+        "def ok():\n"
+        "    return il.import_module('json'), iu.find_spec('math')\n",
+        encoding="utf-8",
+    )
+    (pkg / "parity" / "torch_adapter.py").write_text(
+        "import importlib as il\n"
+        "import importlib.util as iu\n"
+        "def probe():\n"
+        "    return iu.find_spec('torch'), il.import_module('torch')\n",
+        encoding="utf-8",
+    )
+    assert find_forbidden_imports(pkg) == []
+
+    # Aliased importlib.import_module('jax.numpy') -> caught
+    (pkg / "aliased_import.py").write_text(
+        "import importlib as il\ndef bad():\n    return il.import_module('jax.numpy')\n",
+        encoding="utf-8",
+    )
+    # Aliased importlib.util.find_spec('torch') -> caught
+    (pkg / "aliased_find_spec.py").write_text(
+        "import importlib.util as iu\ndef bad():\n    return iu.find_spec('torch')\n",
+        encoding="utf-8",
+    )
+    # Direct from-import find_spec('xtrax') & importlib.util.find_spec('torch') -> caught
+    (pkg / "from_find_spec.py").write_text(
+        "from importlib.util import find_spec as fs\n"
+        "import importlib.util\n"
+        "def bad():\n"
+        "    return fs('xtrax'), importlib.util.find_spec(name='torch')\n",
+        encoding="utf-8",
+    )
+    # torch_adapter probing jax -> still caught
+    (pkg / "parity" / "torch_adapter.py").write_text(
+        "import importlib.util as iu\ndef bad():\n    return iu.find_spec('jax')\n",
+        encoding="utf-8",
+    )
+
+    violations = find_forbidden_imports(pkg)
+    assert any("aliased_import.py" in v and "jax" in v for v in violations), violations
+    assert any("aliased_find_spec.py" in v and "torch" in v for v in violations), violations
+    assert any("from_find_spec.py" in v and "xtrax" in v for v in violations), violations
+    assert any("from_find_spec.py" in v and "torch" in v for v in violations), violations
+    assert any("parity/torch_adapter.py" in v and "jax" in v for v in violations), violations

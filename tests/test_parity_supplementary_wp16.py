@@ -11,6 +11,7 @@ import sys
 import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import jsonschema
@@ -24,6 +25,7 @@ from bathos.parity.badge import render_t0, render_t1
 from bathos.parity.declare import declare_parity_record
 from bathos.parity.evidence import write_cell_evidence
 from bathos.parity.grader import grade_parity_record
+from bathos.parity.grader_core import GradeContext
 from bathos.parity.schema import compute_cell_id, validate_declaration, validate_result_structure
 from bathos.parity.supplementary import (
     ControlOutcome,
@@ -37,6 +39,8 @@ from bathos.parity.supplementary import (
     install_supplementary_context_hook,
     make_supplementary_context_hook,
     parse_supplementary_checks,
+    record_supplementary_results,
+    resolve_impl_callable,
     uninstall_supplementary_context_hook,
     validate_supplementary_check,
 )
@@ -78,7 +82,12 @@ def _workspace(tmp_path: Path) -> tuple[Path, Path, Path, Path, dict[str, Any]]:
     subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
     (repo / "f.txt").write_text("x\n", encoding="utf-8")
     subprocess.run(["git", "add", "f.txt"], cwd=str(repo), check=True)
-    subprocess.run(["git", "commit", "--no-verify", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "--no-verify", "-m", "init"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
     (repo / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
     store = tmp_path / "store"
     cat = tmp_path / "catalog"
@@ -139,7 +148,9 @@ def _sample_check(
 def test_supplementary_errors_registered_in_errors_py() -> None:
     assert "SupplementaryCheckError" in EXCEPTION_TO_CODE
     assert "SupplementaryNoRelaxError" in EXCEPTION_TO_CODE
-    assert EXCEPTION_TO_CODE["SupplementaryCheckError"] == BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR
+    assert (
+        EXCEPTION_TO_CODE["SupplementaryCheckError"] == BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR
+    )
     assert RESOLUTION_HINTS[BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR].strip()
 
 
@@ -178,7 +189,9 @@ def test_check_registration_and_validation(tmp_path: Path) -> None:
     parsed = parse_supplementary_checks(decl)
     assert len(parsed) == 1 and parsed[0].id == "sup-sym"
     schema = json.loads(
-        importlib.resources.files("bathos").joinpath("schemas", "parity_declaration.v1.json").read_text(encoding="utf-8")
+        importlib.resources.files("bathos")
+        .joinpath("schemas", "parity_declaration.v1.json")
+        .read_text(encoding="utf-8")
     )
     jsonschema.validate(instance=decl, schema=schema)
     _ = decl_path
@@ -213,7 +226,19 @@ def test_nc1_planted_defect_does_not_fail_is_inadmissible_and_no_effect() -> Non
     assert adm.n_crashed == 0
     assert "negative_control_did_not_fail" in adm.reason
 
-    cells = [{"cell_id": "c1", "component_id": "model", "use_id": "u1", "verdict": "pass", "flags": [], "metric_values": {}, "tolerance_ref": "t1", "achieved_kinds": ["within_tolerance"], "declared_kind": "within_tolerance"}]
+    cells = [
+        {
+            "cell_id": "c1",
+            "component_id": "model",
+            "use_id": "u1",
+            "verdict": "pass",
+            "flags": [],
+            "metric_values": {},
+            "tolerance_ref": "t1",
+            "achieved_kinds": ["within_tolerance"],
+            "declared_kind": "within_tolerance",
+        }
+    ]
     res = apply_supplementary_checks(cells, {"check": [chk]}, handlers_by_id={"sup-sym": handlers})
     assert cells[0]["verdict"] == "pass"
     assert res["checks_admissibility"][0]["admissible"] is False
@@ -254,7 +279,19 @@ def test_nc2_detection_by_crash_is_inadmissible() -> None:
     assert adm_nan.negative_control_failed is False
 
     # Passing cell must remain unaffected
-    cells = [{"cell_id": "c1", "component_id": "model", "use_id": "u1", "verdict": "pass", "flags": [], "metric_values": {}, "tolerance_ref": "t1", "achieved_kinds": ["within_tolerance"], "declared_kind": "within_tolerance"}]
+    cells = [
+        {
+            "cell_id": "c1",
+            "component_id": "model",
+            "use_id": "u1",
+            "verdict": "pass",
+            "flags": [],
+            "metric_values": {},
+            "tolerance_ref": "t1",
+            "achieved_kinds": ["within_tolerance"],
+            "declared_kind": "within_tolerance",
+        }
+    ]
     apply_supplementary_checks(
         cells,
         {"check": [chk_exc]},
@@ -281,7 +318,19 @@ def test_nc3_positive_control_fails_is_inadmissible() -> None:
     assert adm.positive_control_passed is False
     assert "positive_control_failed" in adm.reason
 
-    cells = [{"cell_id": "c1", "component_id": "model", "use_id": "u1", "verdict": "pass", "flags": [], "metric_values": {}, "tolerance_ref": "t1", "achieved_kinds": ["within_tolerance"], "declared_kind": "within_tolerance"}]
+    cells = [
+        {
+            "cell_id": "c1",
+            "component_id": "model",
+            "use_id": "u1",
+            "verdict": "pass",
+            "flags": [],
+            "metric_values": {},
+            "tolerance_ref": "t1",
+            "achieved_kinds": ["within_tolerance"],
+            "declared_kind": "within_tolerance",
+        }
+    ]
     apply_supplementary_checks(cells, {"check": [chk]}, handlers_by_id={"sup-pos-fail": handlers})
     assert cells[0]["verdict"] == "pass"
 
@@ -339,7 +388,9 @@ def test_nc4_supplementary_pass_on_required_fail_stays_fail_and_no_relax_invaria
             "declared_kind": "within_tolerance",
         },
     ]
-    res = apply_supplementary_checks(cells, {"check": [chk]}, handlers_by_id={"sup-pass-on-fail": handlers})
+    res = apply_supplementary_checks(
+        cells, {"check": [chk]}, handlers_by_id={"sup-pass-on-fail": handlers}
+    )
     assert res["checks_admissibility"][0]["admissible"] is True
     assert cells[0]["verdict"] == "fail"
     assert cells[1]["verdict"] == "inconclusive"
@@ -353,7 +404,9 @@ def test_nc4_supplementary_pass_on_required_fail_stays_fail_and_no_relax_invaria
         assert_no_relax_invariant(before, bad_after)
 
 
-def test_admissible_failing_supplementary_check_marks_pass_cells_contested_and_file_impl_e2e(tmp_path: Path) -> None:
+def test_admissible_failing_supplementary_check_marks_pass_cells_contested_and_file_impl_e2e(
+    tmp_path: Path,
+) -> None:
     repo, store, cat, decl_path, decl = _workspace(tmp_path)
     # Write real Python module on disk referenced by file::attr@sha
     sup_file = repo / "sup_impl.py"
@@ -426,7 +479,11 @@ def test_admissible_failing_supplementary_check_marks_pass_cells_contested_and_f
     report_body = {
         "record_id": grade.result["record_id"],
         "record_sha256": grade.result["record_sha256"],
-        "tool": {"name": "demo", "repo": "https://github.com/bathos-tests/impl", "commit": "0" * 40},
+        "tool": {
+            "name": "demo",
+            "repo": "https://github.com/bathos-tests/impl",
+            "commit": "0" * 40,
+        },
         "reference": decl["reference"][0],
         "parity_metadata": {
             "mode": decl["parity"]["mode"],
@@ -471,3 +528,220 @@ def test_admissible_failing_supplementary_check_marks_pass_cells_contested_and_f
             uninstall_supplementary_context_hook(installed)
         grader_mod._REGISTERED_CONTEXT_HOOKS[:] = orig_ctx_hooks
     _ = ControlOutcome(passed=True, n_crashed=0)
+
+
+def test_resolve_impl_callable_sha_pin_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-4: fail closed on malformed @sha pins and enforce @sha on dotted module imports."""
+    mod_file = tmp_path / "wp16_pin_probe_mod.py"
+    mod_file.write_text("def check_fn(x):\n    return True\n", encoding="utf-8")
+    good_sha = hashlib.sha256(mod_file.read_bytes()).hexdigest()
+
+    # Valid file pin works
+    fn = resolve_impl_callable(f"{mod_file.as_posix()}::check_fn@{good_sha[:12]}")
+    assert fn({}) is True
+
+    # Malformed pins on file imports MUST fail closed with SupplementaryCheckError
+    for bad_tag in ("", "12345", "nothex", "12345z", "a" * 65):
+        with pytest.raises(SupplementaryCheckError):
+            resolve_impl_callable(f"{mod_file.as_posix()}::check_fn@{bad_tag}")
+
+    # Dotted module import MUST enforce @sha against inspect.getsourcefile(module)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    fn_mod = resolve_impl_callable(f"wp16_pin_probe_mod:check_fn@{good_sha[:10]}")
+    assert fn_mod({}) is True
+
+    wrong_sha = ("0" if good_sha[0] != "0" else "1") + good_sha[1:12]
+    with pytest.raises(SupplementaryCheckError, match="sha pin mismatch"):
+        resolve_impl_callable(f"wp16_pin_probe_mod:check_fn@{wrong_sha}")
+
+    for bad_tag in ("", "abcde", "zzzzzz"):
+        with pytest.raises(SupplementaryCheckError):
+            resolve_impl_callable(f"wp16_pin_probe_mod:check_fn@{bad_tag}")
+
+
+def test_assert_no_relax_invariant_flags_and_frozen_fields() -> None:
+    """P1-3: dropping pre-existing flags or mutating n/nondegeneracy/run_verdicts/input_counts raises."""
+    base_cell = {
+        "cell_id": "c1",
+        "component_id": "model",
+        "use_id": "u1",
+        "verdict": "fail",
+        "flags": ["kind_shortfall"],
+        "metric_values": {"max_abs_diff": 0.5},
+        "tolerance_ref": "t1",
+        "achieved_kinds": [],
+        "declared_kind": "within_tolerance",
+        "n": 4,
+        "nondegeneracy": {"status": "passed"},
+        "run_verdicts": [{"run_id": "r1", "verdict": "fail"}],
+        "input_counts": {"ours": 4, "reference": 4},
+    }
+    # Adding a flag on contested/fail is fine
+    ok_after = copy.deepcopy(base_cell)
+    ok_after["flags"].append("supplementary_failed:sup-1")
+    assert_no_relax_invariant([base_cell], [ok_after])
+
+    # Dropping a pre-existing flag (e.g. kind_shortfall) MUST raise
+    dropped_flag = copy.deepcopy(base_cell)
+    dropped_flag["flags"] = []
+    with pytest.raises(SupplementaryNoRelaxError, match="dropped"):
+        assert_no_relax_invariant([base_cell], [dropped_flag])
+
+    # Mutating any frozen field MUST raise
+    mutations: dict[str, Any] = {
+        "n": 99,
+        "nondegeneracy": {"status": "failed"},
+        "run_verdicts": [{"run_id": "r1", "verdict": "pass"}],
+        "input_counts": {"ours": 1, "reference": 1},
+    }
+    for key, bad_val in mutations.items():
+        mutated = copy.deepcopy(base_cell)
+        mutated[key] = bad_val
+        with pytest.raises(SupplementaryNoRelaxError, match=key):
+            assert_no_relax_invariant([base_cell], [mutated])
+
+
+def test_untrusted_check_fn_receives_readonly_declaration_and_context() -> None:
+    """P1-3: untrusted check_fn cannot mutate declaration or context accumulators."""
+    seen_types: list[type[Any]] = []
+
+    def _tampering_check(target: Any, decl: Any, ctx: Any) -> bool:
+        if isinstance(target, dict) and "ok" in target:
+            return bool(target["ok"])
+        seen_types.append(type(decl))
+        # Attempt in-place mutations on declaration & context; must raise TypeError
+        with pytest.raises(TypeError):
+            decl["check"][0]["status"] = "required"
+        with pytest.raises(TypeError):
+            decl["extra"] = "tampered"
+        if ctx is not None:
+            with pytest.raises((TypeError, AttributeError)):
+                ctx.supplementary_results["checks_admissibility"] = []
+        return True
+
+    decl: dict[str, Any] = {
+        "check": [_sample_check("sup-ro")],
+        "use": [{"id": "u1"}],
+    }
+    ctx = SimpleNamespace(supplementary_results={})
+    cells = [
+        {
+            "cell_id": "c1",
+            "component_id": "model",
+            "use_id": "u1",
+            "verdict": "pass",
+            "flags": [],
+            "metric_values": {},
+            "tolerance_ref": "t1",
+            "achieved_kinds": ["within_tolerance"],
+            "declared_kind": "within_tolerance",
+            "n": 1,
+            "nondegeneracy": {"status": "ok"},
+            "run_verdicts": [],
+            "input_counts": {},
+        }
+    ]
+    res = apply_supplementary_checks(
+        cells,
+        decl,
+        handlers_by_id={
+            "sup-ro": SupplementaryCheckHandlers(
+                check_fn=_tampering_check,
+                positive_control_fn=lambda: {"ok": True},
+                negative_control_fn=lambda: {"ok": False},
+            )
+        },
+        context=ctx,  # type: ignore[arg-type]
+    )
+    assert seen_types == [MappingProxyType]
+    assert decl["check"][0]["status"] == "supplementary"
+    assert "extra" not in decl
+    assert res["supplementary"][0]["verdict"] == "pass"
+
+
+def test_hook_extracts_evaluation_cell_ids_and_accumulates_to_context(tmp_path: Path) -> None:
+    """P0-4: hook rejects positive_control referencing cell_plan cell_id and writes to context."""
+    _repo, store, _cat, _decl_path, decl = _workspace(tmp_path)
+    planned_cid = _cell_id(decl)
+    bad_decl = copy.deepcopy(decl)
+    bad_decl["check"] = [_sample_check("sup-bad-eval-ref", pos_impl=f"cell:{planned_cid}")]
+
+    hook = make_supplementary_context_hook(
+        handlers_by_id={
+            "sup-bad-eval-ref": SupplementaryCheckHandlers(
+                check_fn=lambda _c: True,
+                positive_control_fn=lambda: True,
+                negative_control_fn=lambda: False,
+            )
+        }
+    )
+    ctx_with_acc = SimpleNamespace(
+        record_id="wp16-demo-v1",
+        store_root=store,
+        ledger_high_water_mark=None,
+        ledger_entries=(),
+        runs_by_id={},
+        supplementary_results={},
+        checks_admissibility=[],
+        supplementary=[],
+    )
+    with pytest.raises(SupplementaryCheckError, match="evaluation cell"):
+        hook({"cell_id": planned_cid, "verdict": "pass", "flags": []}, bad_decl, ctx_with_acc)  # type: ignore[arg-type]
+
+    # Valid check accumulates structured records onto context AND works with plain GradeContext
+    good_decl = copy.deepcopy(decl)
+    good_decl["check"] = [_sample_check("sup-acc")]
+    handlers = {
+        "sup-acc": SupplementaryCheckHandlers(
+            check_fn=lambda p: bool(p["ok"]) if isinstance(p, dict) and "ok" in p else False,
+            positive_control_fn=lambda: {"ok": True},
+            negative_control_fn=lambda: {"ok": False},
+        )
+    }
+    good_hook = make_supplementary_context_hook(handlers_by_id=handlers)
+    cell = {
+        "cell_id": planned_cid,
+        "component_id": "model",
+        "use_id": "score-main",
+        "verdict": "pass",
+        "flags": [],
+        "metric_values": {},
+        "tolerance_ref": "t1",
+        "achieved_kinds": ["within_tolerance"],
+        "declared_kind": "within_tolerance",
+        "n": 1,
+        "nondegeneracy": {},
+        "run_verdicts": [],
+        "input_counts": {},
+    }
+    good_hook(cell, good_decl, ctx_with_acc)  # type: ignore[arg-type]
+    assert cell["verdict"] == "contested"
+    assert ctx_with_acc.supplementary_results["checks_admissibility"][0]["admissible"] is True
+    assert ctx_with_acc.supplementary_results["supplementary"][0]["verdict"] == "fail"
+    assert ctx_with_acc.checks_admissibility[0]["check_id"] == "sup-acc"
+    assert ctx_with_acc.supplementary[0]["failing_cell_ids"] == [planned_cid]
+
+    # Older GradeContext stub without optional accumulator attributes remains compatible
+    plain_ctx = GradeContext(
+        record_id="wp16-demo-v1",
+        store_root=store,
+        ledger_high_water_mark=None,
+        ledger_entries=(),
+    )
+    cell2 = copy.deepcopy(cell)
+    cell2["verdict"] = "pass"
+    cell2["flags"] = []
+    good_hook(cell2, good_decl, plain_ctx)
+    assert cell2["verdict"] == "contested"
+
+    # Direct record_supplementary_results check
+    sink: dict[str, Any] = {}
+    record_supplementary_results(
+        plain_ctx,
+        checks_admissibility=ctx_with_acc.checks_admissibility,
+        supplementary=ctx_with_acc.supplementary,
+        results_out=sink,
+    )
+    assert sink["checks_admissibility"][0]["check_id"] == "sup-acc"
