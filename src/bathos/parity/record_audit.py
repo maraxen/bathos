@@ -1,0 +1,1089 @@
+"""Record-level parity audit core (Spec 261123 §10.4, WP29a, Decision A4).
+
+Walks a single parity record (given by ``record_id`` or ``*.parity.result.json``) across:
+1. Target resolution & report-file rejection (usage error -> exit 2).
+2. Declaration SHA-256 & ledger anchoring (``SHA_MISMATCH``, ``DECLARATION_UNANCHORED``).
+3. Ledger & run ordering (``ORDER_VIOLATION``).
+4. Catalog runs, env blobs, and input blobs (``RUN_MISSING``, ``ENV_BLOB_MISSING``, ``INPUT_SHA_MISMATCH``).
+5. Judgements, actor dispatch resolution, & transcripts
+   (``JUDGEMENT_MISSING``, ``JUDGEMENT_INCOMPLETE``, ``ACTOR_UNRESOLVED``, ``TRANSCRIPT_UNAVAILABLE``).
+6. Amendments & registry drift (``AMENDMENT_WITHOUT_REASON``, ``REGISTRY_UNVERIFIED``).
+7. T0 -> T1 -> T2 -> T3 disclosure chain (``TIER_LINK_BROKEN:T1|T2|T3``, ``BUNDLE_MEMBER_ABSENT``).
+
+Writes an anchored audit record to the parity store and records a tracked ``bth`` run when
+requested (default for CLI).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import re
+import tomllib
+from collections.abc import Collection, Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from bathos.anchor import register_anchor
+from bathos.catalog import write_run
+from bathos.config import default_catalog_dir
+from bathos.errors import ParityVerifyError
+from bathos.git import capture_git_state
+from bathos.parity.declare import load_parsed_declaration
+from bathos.parity.evidence import load_cell_evidence_for_record
+from bathos.parity.grader import _load_runs_by_id, _parse_iso_utc
+from bathos.parity.grader_core import judgement_bearing_blocks
+from bathos.parity.grader_registry import evaluate_registry_drift
+from bathos.parity.judgement import (
+    ALTERNATIVES_REQUIRED_STEPS,
+    AMEND_STEP,
+    WRONG_IF_STEPS,
+    JudgementTranscriptError,
+    _canon,
+    hash_transcript,
+    judgement_root,
+)
+from bathos.parity.ledger import (
+    KIND_DECLARATION,
+    ParityLedgerEntry,
+    ParityLedgerError,
+    read_entries,
+    verify_chain,
+)
+from bathos.parity.register import _find_parity_anchors
+from bathos.parity.report import ParityReportVerifyError, verify_report_tier_chain_in_memory
+from bathos.parity.schema import canonical_json
+from bathos.parity.store import (
+    ParityStore,
+    atomic_write_json,
+    require_parity_store,
+    resolve_start_dir,
+    validate_safe_store_segment,
+)
+from bathos.schema import Run
+from bathos.workspace import resolve_workspace
+
+_DISPATCH_RE = re.compile(r"^dsp_[0-9a-f]{16}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class ParityRecordAuditError(RuntimeError):
+    """Base error for record-level parity audit failures."""
+
+
+class AuditUsageError(ValueError):
+    """Raised when ``bth parity audit <target>`` is given invalid usage (e.g. a report file -> exit 2)."""
+
+
+def record_dispatch_actor(
+    parity_store: Path | str | ParityStore,
+    dispatch_id: str,
+    *,
+    agent_name: str = "",
+    metadata: Mapping[str, Any] | None = None,
+) -> Path:
+    """Record a dispatch entry under ``<store>/dispatches/<dispatch_id>.json``."""
+    store = (
+        parity_store
+        if isinstance(parity_store, ParityStore)
+        else require_parity_store(explicit=parity_store)[0]
+    )
+    did = dispatch_id.strip()
+    if not _DISPATCH_RE.match(did):
+        raise AuditUsageError(f"Invalid dispatch_id {dispatch_id!r}; expected dsp_<16 lowercase hex>")
+    seg = validate_safe_store_segment(did, "dispatch_id")
+    target = store.root / "dispatches" / f"{seg}.json"
+    payload = {
+        "dispatch_id": did,
+        "agent_name": agent_name,
+        "recorded_at": datetime.now(UTC).isoformat(),
+        **({"metadata": dict(metadata)} if metadata else {}),
+    }
+    atomic_write_json(target, payload)
+    return target
+
+
+def _is_report_payload(data: Mapping[str, Any]) -> bool:
+    if data.get("schema_version") == "parity_report.v1":
+        return True
+    return "result_sha256" in data and "badge" in data and "bundle_sha256" in data
+
+
+def _resolve_catalog_dir(catalog_dir: Path | str | None) -> Path:
+    if catalog_dir is not None:
+        return Path(catalog_dir).resolve()
+    env_cat = os.environ.get("BTH_CATALOG_DIR", "").strip()
+    if env_cat:
+        return Path(env_cat).resolve()
+    return default_catalog_dir().resolve()
+
+
+def _load_json_mapping(path: Path, *, label: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AuditUsageError(f"Failed to read {label} JSON {path}: {exc}") from exc
+    if not isinstance(parsed, Mapping):
+        raise AuditUsageError(f"{label} at {path} must be a JSON object")
+    return dict(parsed)
+
+
+def _find_reg_meta(store: ParityStore, record_id: str) -> dict[str, Any] | None:
+    try:
+        seg = validate_safe_store_segment(record_id, "record_id")
+    except ValueError:
+        return None
+    reg_p = store.root / "registrations" / f"{seg}.json"
+    if not reg_p.is_file():
+        return None
+    try:
+        obj = json.loads(reg_p.read_text(encoding="utf-8"))
+        return dict(obj) if isinstance(obj, Mapping) else None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+
+def _resolve_audit_inputs(
+    target: str | Path,
+    *,
+    parity_store: Path | str | None,
+    decl_path: Path | str | None,
+    result_path: Path | str | None,
+    report_path: Path | str | None,
+    start_dir: Path | None,
+) -> tuple[
+    ParityStore,
+    str,
+    dict[str, Any] | None,
+    Path | None,
+    Path | None,
+    Path | None,
+]:
+    raw_target = str(target).strip()
+    if not raw_target:
+        raise AuditUsageError("audit_parity_record requires a non-empty record_id or result file")
+
+    cand = Path(raw_target)
+    if cand.name.endswith(".report.json") or cand.name.endswith(".parity.report.json"):
+        raise AuditUsageError(
+            f"bth parity audit takes a record_id or result file, never a report file: {cand}"
+        )
+
+    res_obj: dict[str, Any] | None = None
+    res_p: Path | None = Path(result_path).resolve() if result_path else None
+    d_p: Path | None = Path(decl_path).resolve() if decl_path else None
+    rep_p: Path | None = Path(report_path).resolve() if report_path else None
+
+    looks_like_path = cand.exists() or raw_target.endswith((".json", ".toml")) or "/" in raw_target or "\\" in raw_target
+    if cand.is_file():
+        resolved_cand = cand.resolve()
+        if resolved_cand.suffix == ".toml":
+            raise AuditUsageError(
+                f"bth parity audit takes a record_id or result file, not a TOML declaration: {resolved_cand}"
+            )
+        parsed = _load_json_mapping(resolved_cand, label="target")
+        if _is_report_payload(parsed):
+            raise AuditUsageError(
+                f"bth parity audit takes a record_id or result file, never a report file: {resolved_cand}"
+            )
+        if "record_id" not in parsed or "cells" not in parsed:
+            raise AuditUsageError(
+                f"Target JSON {resolved_cand} is not a valid parity_result.v1 result file"
+            )
+        res_obj = parsed
+        res_p = resolved_cand
+        record_id = str(parsed["record_id"])
+    elif looks_like_path:
+        raise AuditUsageError(f"Audit target file not found: {cand}")
+    else:
+        try:
+            record_id = validate_safe_store_segment(raw_target, "record_id")
+        except ValueError as exc:
+            raise AuditUsageError(str(exc)) from exc
+
+    anchor_dir = resolve_start_dir(d_p or res_p or start_dir)
+    store, _ = require_parity_store(explicit=parity_store, start_dir=anchor_dir)
+
+    reg_meta = _find_reg_meta(store, record_id)
+    if res_p is None:
+        candidates: list[Path] = []
+        if reg_meta and isinstance(reg_meta.get("result_path"), str):
+            candidates.append(Path(reg_meta["result_path"]))
+        candidates.append(store.root / "results" / f"{record_id}.result.json")
+        candidates.append(store.root / "results" / f"{record_id}.parity.result.json")
+        if d_p is not None:
+            stem = d_p.name[: -len(".parity.bth.toml")] if d_p.name.endswith(".parity.bth.toml") else d_p.stem
+            candidates.append(d_p.parent / f"{stem}.parity.result.json")
+        for rp in candidates:
+            if rp.is_file():
+                res_p = rp.resolve()
+                break
+    if res_obj is None and res_p is not None and res_p.is_file():
+        res_obj = _load_json_mapping(res_p, label="result")
+        if _is_report_payload(res_obj):
+            raise AuditUsageError(f"Result path {res_p} is a report file, not a result file")
+
+    if d_p is None:
+        decl_candidates: list[Path] = []
+        if reg_meta and isinstance(reg_meta.get("decl_path"), str):
+            decl_candidates.append(Path(reg_meta["decl_path"]))
+        if res_p is not None:
+            stem = (
+                res_p.name[: -len(".parity.result.json")]
+                if res_p.name.endswith(".parity.result.json")
+                else res_p.stem
+            )
+            decl_candidates.append(res_p.parent / f"{stem}.parity.bth.toml")
+        for dp in decl_candidates:
+            if dp.is_file():
+                d_p = dp.resolve()
+                break
+
+    if rep_p is None and res_p is not None:
+        stem = (
+            res_p.name[: -len(".parity.result.json")]
+            if res_p.name.endswith(".parity.result.json")
+            else res_p.stem
+        )
+        for cand_rep in (
+            res_p.parent / f"{stem}.parity.report.json",
+            store.root / "reports" / f"{record_id}.report.json",
+        ):
+            if cand_rep.is_file():
+                rep_p = cand_rep.resolve()
+                break
+
+    if res_obj is None and d_p is None and reg_meta is None:
+        decl_dir = store.root / "declarations" / record_id
+        has_ledger = any(e.record_id == record_id for e in read_entries(store.root))
+        if not decl_dir.is_dir() and not has_ledger:
+            raise AuditUsageError(f"No parity record, result, or declaration found for {record_id!r}")
+
+    return store, record_id, res_obj, res_p, d_p, rep_p
+
+
+def _add_break(
+    breaks: list[dict[str, Any]],
+    code: str,
+    message: str,
+    **extra: Any,
+) -> None:
+    item: dict[str, Any] = {"code": code, "severity": "break", "message": message}
+    item.update({k: v for k, v in extra.items() if v is not None})
+    breaks.append(item)
+
+
+def _add_downgrade(
+    downgrades: list[dict[str, Any]],
+    code: str,
+    message: str,
+    **extra: Any,
+) -> None:
+    item: dict[str, Any] = {"code": code, "severity": "downgrade", "message": message}
+    item.update({k: v for k, v in extra.items() if v is not None})
+    downgrades.append(item)
+
+
+def _load_known_dispatches(
+    store: ParityStore,
+    project_root: Path | None,
+    explicit_ids: Collection[str] | None,
+) -> set[str]:
+    ids: set[str] = set()
+    if explicit_ids is not None:
+        ids.update(str(x).strip() for x in explicit_ids if str(x).strip())
+    dsp_dir = store.root / "dispatches"
+    if dsp_dir.is_dir():
+        for jf in dsp_dir.glob("*.json"):
+            ids.add(jf.stem)
+            try:
+                obj = json.loads(jf.read_text(encoding="utf-8"))
+                if isinstance(obj, Mapping) and isinstance(obj.get("dispatch_id"), str):
+                    ids.add(obj["dispatch_id"].strip())
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                pass
+    for jsonl in (
+        store.root / "dispatches.jsonl",
+        *([project_root / ".bth" / "dispatches.jsonl", project_root / ".praxia" / "dispatches.jsonl"] if project_root else []),
+    ):
+        if jsonl.is_file():
+            for line in jsonl.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                    did = obj.get("dispatch_id") or obj.get("id")
+                    if isinstance(did, str) and did.strip():
+                        ids.add(did.strip())
+                except (ValueError, TypeError):
+                    pass
+    return ids
+
+
+def _check_declaration_and_ledger(
+    *,
+    store: ParityStore,
+    cat_dir: Path,
+    record_id: str,
+    decl_path: Path | None,
+    result_obj: Mapping[str, Any] | None,
+    breaks: list[dict[str, Any]],
+) -> tuple[dict[str, Any] | None, str | None, list[ParityLedgerEntry], ParityLedgerEntry | None]:
+    declaration: dict[str, Any] | None = None
+    decl_sha: str | None = None
+    if decl_path is not None and decl_path.is_file():
+        try:
+            raw_bytes, declaration = load_parsed_declaration(decl_path)
+            decl_sha = hashlib.sha256(raw_bytes).hexdigest()
+        except Exception as exc:
+            _add_break(breaks, "SHA_MISMATCH", f"Declaration {decl_path} unreadable or invalid: {exc}", path=str(decl_path))
+
+    try:
+        chain_verdict = verify_chain(store.root)
+    except ParityLedgerError as exc:
+        _add_break(breaks, "DECLARATION_UNANCHORED", f"Parity ledger unreadable: {exc}")
+        return declaration, decl_sha, [], None
+
+    if not chain_verdict.ok:
+        _add_break(
+            breaks,
+            "DECLARATION_UNANCHORED",
+            f"Parity ledger chain broken at {chain_verdict.first_broken}: {chain_verdict.reason}",
+        )
+        return declaration, decl_sha, [], None
+
+    all_entries = read_entries(store.root)
+    decl_entries = [e for e in all_entries if e.kind == KIND_DECLARATION and e.record_id == record_id]
+    if not decl_entries:
+        _add_break(
+            breaks,
+            "DECLARATION_UNANCHORED",
+            f"No declaration ledger entry found for record {record_id!r} in {store.root}",
+        )
+        return declaration, decl_sha, decl_entries, None
+
+    matched_entry: ParityLedgerEntry | None = None
+    if decl_sha is not None:
+        matched_entry = next((e for e in reversed(decl_entries) if e.declaration_sha256 == decl_sha), None)
+        if matched_entry is None:
+            _add_break(
+                breaks,
+                "SHA_MISMATCH",
+                f"Declaration {decl_path} sha256 {decl_sha} has no matching anchored ledger entry for {record_id!r}",
+                expected_sha256=decl_entries[-1].declaration_sha256,
+                actual_sha256=decl_sha,
+            )
+    else:
+        matched_entry = decl_entries[-1]
+
+    expected_sha = result_obj.get("record_sha256") if isinstance(result_obj, Mapping) else None
+    if isinstance(expected_sha, str) and expected_sha and decl_sha is not None and expected_sha != decl_sha:
+        _add_break(
+            breaks,
+            "SHA_MISMATCH",
+            f"Declaration sha256 {decl_sha} disagrees with result record_sha256 {expected_sha}",
+            expected_sha256=expected_sha,
+            actual_sha256=decl_sha,
+        )
+
+    sha_to_verify = (
+        decl_sha
+        or (expected_sha if isinstance(expected_sha, str) else None)
+        or (matched_entry.declaration_sha256 if matched_entry is not None else None)
+    )
+    if sha_to_verify and _HEX64_RE.match(sha_to_verify):
+        if not store.has(sha_to_verify):
+            _add_break(
+                breaks,
+                "SHA_MISMATCH",
+                f"Anchored declaration blob {sha_to_verify} missing from parity store {store.root}",
+            )
+        else:
+            try:
+                blob_bytes = store.get_bytes(sha_to_verify)
+                if declaration is None:
+                    declaration = tomllib.loads(blob_bytes.decode("utf-8"))
+                    decl_sha = sha_to_verify
+            except (FileNotFoundError, ValueError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+                _add_break(
+                    breaks,
+                    "SHA_MISMATCH",
+                    f"Anchored declaration blob {sha_to_verify} failed verification: {exc}",
+                )
+
+    # Also check durable anchor in catalog if present and not superseded by a newer ledgered version
+    anchors = [a for a in _find_parity_anchors(cat_dir) if a.label == record_id]
+    if anchors and decl_sha is not None:
+        latest_anchor = max(anchors, key=lambda a: (a.anchored_at, a.sha256))
+        if latest_anchor.sha256 != decl_sha and matched_entry is None:
+            _add_break(
+                breaks,
+                "SHA_MISMATCH",
+                f"Registered parity_record anchor sha256 {latest_anchor.sha256} != declaration {decl_sha}",
+            )
+
+    return declaration, decl_sha, decl_entries, matched_entry
+
+
+def _check_runs_env_inputs_and_order(
+    *,
+    store: ParityStore,
+    cat_dir: Path,
+    record_id: str,
+    declaration: Mapping[str, Any] | None,
+    decl_sha: str | None,
+    matched_entry: ParityLedgerEntry | None,
+    result_obj: Mapping[str, Any] | None,
+    cell_filter: str | None,
+    breaks: list[dict[str, Any]],
+) -> None:
+    cells = [c for c in (result_obj.get("cells") or ()) if isinstance(c, Mapping)] if isinstance(result_obj, Mapping) else []
+    if cell_filter:
+        cells = [c for c in cells if str(c.get("cell_id", "")) == cell_filter]
+
+    manifests = load_cell_evidence_for_record(store, record_id)
+    if cell_filter:
+        manifests = [m for m in manifests if str(m.get("cell_id", "")) == cell_filter]
+
+    cited_run_ids: list[str] = []
+    for c in cells:
+        for rid in c.get("evidence_run_ids") or ():
+            s = str(rid).strip()
+            if s and s not in cited_run_ids:
+                cited_run_ids.append(s)
+    if isinstance(result_obj, Mapping) and not cell_filter:
+        for er in result_obj.get("evidence_runs") or ():
+            if isinstance(er, Mapping) and er.get("run_id"):
+                s = str(er["run_id"]).strip()
+                if s and s not in cited_run_ids:
+                    cited_run_ids.append(s)
+
+    runs_by_id = _load_runs_by_id(cat_dir, cited_run_ids) if cited_run_ids else {}
+    for rid in cited_run_ids:
+        if rid not in runs_by_id:
+            _add_break(breaks, "RUN_MISSING", f"Evidence run {rid!r} missing from catalog {cat_dir}", run_id=rid)
+
+    # Order verification: declaration ledger entry precedes every evidence run
+    if matched_entry is not None:
+        entry_dt = _parse_iso_utc(matched_entry.appended_at)
+        for rid, run in runs_by_id.items():
+            run_dt = _parse_iso_utc(run.timestamp)
+            if run_dt < entry_dt:
+                _add_break(
+                    breaks,
+                    "ORDER_VIOLATION",
+                    f"Run {rid!r} ({run_dt.isoformat()}) precedes declaration ledger entry {matched_entry.entry_id} ({entry_dt.isoformat()})",
+                    run_id=rid,
+                    entry_id=matched_entry.entry_id,
+                )
+            if (
+                declaration is not None
+                and declaration.get("parity", {}).get("mode") == "confirmatory"
+                and run.declaration_blob_sha256
+                and decl_sha
+                and run.declaration_blob_sha256 != decl_sha
+            ):
+                _add_break(
+                    breaks,
+                    "ORDER_VIOLATION",
+                    f"Run {rid!r} declaration_blob_sha256 {run.declaration_blob_sha256} != {decl_sha}",
+                    run_id=rid,
+                )
+
+    # Env blob verification
+    env_shas: set[str] = set()
+    if isinstance(result_obj, Mapping):
+        for er in result_obj.get("evidence_runs") or ():
+            if isinstance(er, Mapping):
+                if cell_filter and str(er.get("run_id", "")) not in cited_run_ids:
+                    continue
+                eb = er.get("env_blob_sha256")
+                if isinstance(eb, str) and eb.strip():
+                    env_shas.add(eb.strip().lower())
+    for run in runs_by_id.values():
+        eb = getattr(run, "env_blob_sha256", None)
+        if isinstance(eb, str) and eb.strip():
+            env_shas.add(eb.strip().lower())
+    for m in manifests:
+        reb = m.get("ref_env_blob_sha256")
+        if isinstance(reb, str) and reb.strip():
+            env_shas.add(reb.strip().lower())
+    for sha in sorted(env_shas):
+        try:
+            store.get_bytes(sha)
+        except (FileNotFoundError, ValueError) as exc:
+            _add_break(breaks, "ENV_BLOB_MISSING", f"Environment blob {sha} missing or corrupt: {exc}", sha256=sha)
+
+    # Input SHA verification (for any input blob stored in CAS and consistency between manifests and result)
+    manifest_by_cell: dict[str, list[Mapping[str, Any]]] = {}
+    for m in manifests:
+        manifest_by_cell.setdefault(str(m.get("cell_id", "")), []).append(m)
+
+    input_shas: set[str] = set()
+    for c in cells:
+        cid = str(c.get("cell_id", ""))
+        inp = c.get("input_sha256")
+        if isinstance(inp, Mapping):
+            for side in ("ours", "reference"):
+                for sha in inp.get(side, ()) or ():
+                    if isinstance(sha, str) and _HEX64_RE.match(sha.strip().lower()):
+                        input_shas.add(sha.strip().lower())
+        cell_ms = manifest_by_cell.get(cid, [])
+        if cell_ms and isinstance(inp, Mapping):
+            m_ours = {
+                str(s).strip().lower()
+                for m in cell_ms
+                for s in ((m.get("input_sha256") or {}).get("ours") or ())
+                if isinstance(s, str)
+            }
+            c_ours = {str(s).strip().lower() for s in (inp.get("ours") or ()) if isinstance(s, str)}
+            if c_ours and m_ours and not (c_ours <= m_ours):
+                _add_break(
+                    breaks,
+                    "INPUT_SHA_MISMATCH",
+                    f"Result cell {cid} input_sha256.ours {sorted(c_ours)} not in manifests {sorted(m_ours)}",
+                    cell_id=cid,
+                )
+
+    for m in manifests:
+        inp = m.get("input_sha256")
+        if isinstance(inp, Mapping):
+            for side in ("ours", "reference"):
+                for sha in inp.get(side, ()) or ():
+                    if isinstance(sha, str) and _HEX64_RE.match(sha.strip().lower()):
+                        input_shas.add(sha.strip().lower())
+
+    for sha in sorted(input_shas):
+        if store.blob_path(sha).is_file():
+            try:
+                store.get_bytes(sha)
+            except ValueError as exc:
+                _add_break(breaks, "INPUT_SHA_MISMATCH", f"Input blob {sha} failed SHA verification: {exc}", sha256=sha)
+
+
+def _check_judgements_actors_and_transcripts(
+    *,
+    store: ParityStore,
+    declaration: Mapping[str, Any] | None,
+    project_root: Path | None,
+    known_dispatch_ids: Collection[str] | None,
+    breaks: list[dict[str, Any]],
+    downgrades: list[dict[str, Any]],
+) -> None:
+    if declaration is None:
+        return
+    req_blocks = [
+        (f"{kind}:{key}", jid)
+        for (kind, key), jid in sorted(judgement_bearing_blocks(declaration).items())
+    ]
+    j_root = judgement_root(store.root)
+
+    try:
+        j_verdict = verify_chain(j_root)
+    except ParityLedgerError as exc:
+        if req_blocks:
+            _add_break(breaks, "JUDGEMENT_MISSING", f"Judgement chain unreadable: {exc}")
+        return
+
+    if not j_verdict.ok and req_blocks:
+        _add_break(
+            breaks,
+            "JUDGEMENT_INCOMPLETE",
+            f"Judgement chain broken at {j_verdict.first_broken}: {j_verdict.reason}",
+        )
+
+    raw_by_id: dict[str, dict[str, Any]] = {}
+    if (j_root / "ledger").is_dir():
+        try:
+            for e in read_entries(j_root):
+                try:
+                    pl = json.loads(e.payload)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(pl, Mapping) and isinstance(pl.get("id"), str):
+                    raw_by_id[pl["id"].strip()] = dict(pl)
+        except ParityLedgerError:
+            pass
+
+    dispatches = _load_known_dispatches(store, project_root, known_dispatch_ids)
+
+    seen_jids: set[str] = set()
+    for block_path, raw_jid in req_blocks:
+        if not isinstance(raw_jid, str) or not raw_jid.strip():
+            _add_break(breaks, "JUDGEMENT_MISSING", f"{block_path} is missing judgement_id", field=block_path)
+            continue
+        jid = raw_jid.strip()
+        if jid not in raw_by_id:
+            _add_break(
+                breaks,
+                "JUDGEMENT_MISSING",
+                f"Judgement {jid!r} required by {block_path} not found in {j_root}",
+                judgement_id=jid,
+                field=block_path,
+            )
+            continue
+        if jid in seen_jids:
+            continue
+        seen_jids.add(jid)
+
+        jdata = raw_by_id[jid]
+        step = str(jdata.get("step", "")).strip()
+        incomplete_keys: list[str] = []
+        for req_k in ("id", "step", "subject", "choice", "rationale", "created_at"):
+            val = jdata.get(req_k)
+            if not isinstance(val, str) or not val.strip():
+                incomplete_keys.append(req_k)
+        if step in WRONG_IF_STEPS:
+            wif = jdata.get("wrong_if")
+            if not isinstance(wif, str) or not _canon(wif):
+                incomplete_keys.append("wrong_if")
+        if step in ALTERNATIVES_REQUIRED_STEPS:
+            alts = jdata.get("alternatives")
+            if not isinstance(alts, list) or not alts:
+                incomplete_keys.append("alternatives")
+        if (
+            step == AMEND_STEP
+            and (
+                not jdata.get("observed")
+                or not jdata.get("evidence")
+                or not str(jdata.get("why_original_wrong", "")).strip()
+            )
+        ):
+            incomplete_keys.append("amend_fields")
+
+        content_complete = len(incomplete_keys) == 0
+        if not content_complete:
+            _add_break(
+                breaks,
+                "JUDGEMENT_INCOMPLETE",
+                f"Judgement {jid!r} is incomplete (missing/empty: {', '.join(incomplete_keys)})",
+                judgement_id=jid,
+                missing_keys=incomplete_keys,
+            )
+
+        # Actor / dispatch resolution
+        actor = jdata.get("actor")
+        if not isinstance(actor, Mapping):
+            _add_break(breaks, "ACTOR_UNRESOLVED", f"Judgement {jid!r} missing actor object", judgement_id=jid)
+        else:
+            akind = str(actor.get("kind", "")).strip()
+            aname = str(actor.get("name", "")).strip()
+            sess = str(actor.get("session_id", "")).strip()
+            dsp = str(actor.get("dispatch_id", "")).strip()
+            if akind not in ("agent", "person") or not aname:
+                _add_break(
+                    breaks,
+                    "ACTOR_UNRESOLVED",
+                    f"Judgement {jid!r} has invalid actor kind/name",
+                    judgement_id=jid,
+                )
+            elif akind == "agent" and not (sess or dsp):
+                _add_break(
+                    breaks,
+                    "ACTOR_UNRESOLVED",
+                    f"Judgement {jid!r} agent actor has neither session_id nor dispatch_id",
+                    judgement_id=jid,
+                )
+            elif dsp and (not _DISPATCH_RE.match(dsp) or dsp not in dispatches):
+                _add_break(
+                    breaks,
+                    "ACTOR_UNRESOLVED",
+                    f"Judgement {jid!r} actor dispatch_id {dsp!r} could not be resolved",
+                    judgement_id=jid,
+                    dispatch_id=dsp,
+                )
+
+        # Transcript verification
+        trace = jdata.get("trace")
+        if isinstance(trace, Mapping):
+            t_path = trace.get("transcript_source_path")
+            t_sha = trace.get("transcript_archive_sha256")
+            if isinstance(t_path, str) and t_path.strip() and isinstance(t_sha, str) and t_sha.strip():
+                try:
+                    actual_sha, _disp = hash_transcript(t_path)
+                    if actual_sha != t_sha.strip().lower():
+                        _add_break(
+                            breaks,
+                            "SHA_MISMATCH",
+                            f"Judgement {jid!r} transcript {t_path} sha256 {actual_sha} != {t_sha}",
+                            judgement_id=jid,
+                        )
+                except JudgementTranscriptError:
+                    if content_complete:
+                        _add_downgrade(
+                            downgrades,
+                            "TRANSCRIPT_UNAVAILABLE",
+                            f"Judgement {jid!r} transcript unavailable at {t_path} (judgement content complete)",
+                            judgement_id=jid,
+                            transcript_path=t_path,
+                        )
+                    else:
+                        _add_break(
+                            breaks,
+                            "JUDGEMENT_INCOMPLETE",
+                            f"Judgement {jid!r} transcript unavailable and judgement content incomplete",
+                            judgement_id=jid,
+                        )
+
+
+def _check_amendments_and_registry(
+    *,
+    store: ParityStore,
+    declaration: Mapping[str, Any] | None,
+    decl_entries: Sequence[ParityLedgerEntry],
+    result_obj: Mapping[str, Any] | None,
+    breaks: list[dict[str, Any]],
+) -> None:
+    if isinstance(declaration, Mapping):
+        am_sec = declaration.get("amendment")
+        if isinstance(am_sec, Mapping):
+            reason = am_sec.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                _add_break(
+                    breaks,
+                    "AMENDMENT_WITHOUT_REASON",
+                    "Declaration [amendment] block has missing or empty reason",
+                )
+
+    for e in decl_entries:
+        if e.supersedes:
+            try:
+                pl = json.loads(e.payload)
+            except (ValueError, TypeError):
+                pl = {}
+            reason = pl.get("reason") or pl.get("amendment_reason")
+            if "amendment_reason" in pl and (not isinstance(reason, str) or not reason.strip()):
+                _add_break(
+                    breaks,
+                    "AMENDMENT_WITHOUT_REASON",
+                    f"Amendment ledger entry {e.entry_id} has empty amendment reason",
+                    entry_id=e.entry_id,
+                )
+
+    if isinstance(declaration, Mapping) and isinstance(declaration.get("registry"), Mapping):
+        gi = result_obj.get("grade_inputs", {}) if isinstance(result_obj, Mapping) else {}
+        as_of = str(gi.get("as_of") or datetime.now(UTC).isoformat())
+        drift_rid = gi.get("drift_run_id") if isinstance(gi.get("drift_run_id"), str) else None
+        drift_sha = gi.get("drift_result_sha256") if isinstance(gi.get("drift_result_sha256"), str) else None
+        mode = str(declaration.get("parity", {}).get("mode", ""))
+        try:
+            reg_check = evaluate_registry_drift(
+                store,
+                declaration,
+                as_of=as_of,
+                replay=bool(drift_rid),
+                recorded_drift_run_id=drift_rid,
+                recorded_drift_sha256=drift_sha,
+            )
+        except ParityVerifyError as exc:
+            _add_break(
+                breaks,
+                "REGISTRY_UNVERIFIED",
+                f"Registry drift verification failed: {exc}",
+                reason="drift_missing_or_tampered",
+            )
+            return
+        if mode == "confirmatory" and reg_check.reason != "verified" or mode != "confirmatory" and reg_check.drift_record is not None and reg_check.reason != "verified":
+            _add_break(
+                breaks,
+                "REGISTRY_UNVERIFIED",
+                f"Registry drift verification failed ({reg_check.reason}): {reg_check.detail}",
+                reason=reg_check.reason,
+            )
+
+
+def _check_tier_chain(
+    *,
+    store: ParityStore,
+    report_path: Path | None,
+    result_path: Path | None,
+    breaks: list[dict[str, Any]],
+    downgrades: list[dict[str, Any]],
+) -> int:
+    if report_path is None or not report_path.is_file():
+        return 0
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        _add_break(breaks, "TIER_LINK_BROKEN:T2", f"Report JSON unreadable at {report_path}: {exc}")
+        return 0
+    if not isinstance(report, Mapping):
+        _add_break(breaks, "TIER_LINK_BROKEN:T2", f"Report JSON at {report_path} must be an object")
+        return 0
+
+    try:
+        verify_report_tier_chain_in_memory(report)
+    except ParityReportVerifyError as exc:
+        msg = str(exc)
+        code = msg.split(" ", 1)[0] if msg.startswith("TIER_LINK_BROKEN:") else "TIER_LINK_BROKEN:T2"
+        _add_break(breaks, code, msg)
+        return 0
+
+    if result_path is not None and result_path.is_file():
+        actual_res_sha = hashlib.sha256(result_path.read_bytes()).hexdigest()
+        if report.get("result_sha256") != actual_res_sha:
+            _add_break(
+                breaks,
+                "TIER_LINK_BROKEN:T2",
+                f"Report result_sha256 {report.get('result_sha256')!r} != {actual_res_sha!r}",
+            )
+
+    bundle_sha = str(report.get("bundle_sha256", "")).strip().lower()
+    if not _HEX64_RE.match(bundle_sha):
+        _add_break(breaks, "TIER_LINK_BROKEN:T3", f"Invalid report bundle_sha256: {bundle_sha!r}")
+        return 0
+    try:
+        t3_manifest = json.loads(store.get_bytes(bundle_sha).decode("utf-8"))
+    except (FileNotFoundError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        _add_break(breaks, "TIER_LINK_BROKEN:T3", f"T3 bundle manifest {bundle_sha} missing or corrupt: {exc}")
+        return 0
+    if not isinstance(t3_manifest, Mapping):
+        _add_break(breaks, "TIER_LINK_BROKEN:T3", f"T3 bundle manifest {bundle_sha} must be a JSON object")
+        return 0
+
+    absent_count = 0
+    for section, sha_key in (
+        ("declarations", "sha256"),
+        ("inputs", "sha256"),
+        ("arrays", "bundle_sha256"),
+        ("sealed_dumps", "dump_sha256"),
+        ("env_blobs", "sha256"),
+    ):
+        entries = t3_manifest.get(section, [])
+        if not isinstance(entries, list):
+            _add_break(breaks, "TIER_LINK_BROKEN:T3", f"T3 manifest section {section!r} must be a list")
+            continue
+        for idx, item in enumerate(entries):
+            if not isinstance(item, Mapping):
+                _add_break(breaks, "TIER_LINK_BROKEN:T3", f"T3 manifest {section}[{idx}] must be an object")
+                continue
+            status = item.get("status")
+            member_sha = item.get(sha_key)
+            norm_sha = member_sha.strip().lower() if isinstance(member_sha, str) and member_sha.strip() else ""
+            if status == "absent":
+                absent_count += 1
+            elif status == "withheld":
+                if not norm_sha or not isinstance(item.get("reason"), str) or not item["reason"].strip():
+                    _add_break(
+                        breaks,
+                        "TIER_LINK_BROKEN:T3",
+                        f"T3 withheld member {section}[{idx}] missing sha or reason",
+                    )
+            elif status == "present":
+                if not norm_sha:
+                    _add_break(breaks, "TIER_LINK_BROKEN:T3", f"T3 present member {section}[{idx}] missing {sha_key}")
+                    continue
+                try:
+                    store.get_bytes(norm_sha)
+                except (FileNotFoundError, ValueError) as exc:
+                    _add_break(
+                        breaks,
+                        "TIER_LINK_BROKEN:T3",
+                        f"T3 present member {section}[{idx}] ({norm_sha}) missing or corrupt: {exc}",
+                        section=section,
+                        sha256=norm_sha,
+                    )
+            else:
+                _add_break(
+                    breaks,
+                    "TIER_LINK_BROKEN:T3",
+                    f"T3 manifest {section}[{idx}] has invalid status {status!r}",
+                )
+
+    if absent_count > 0:
+        _add_downgrade(
+            downgrades,
+            "BUNDLE_MEMBER_ABSENT",
+            f"BUNDLE_MEMBER_ABSENT: {absent_count} absent bundle member(s) in T3 manifest",
+            absent_count=absent_count,
+        )
+    return absent_count
+
+
+def _anchor_audit_record(
+    *,
+    store: ParityStore,
+    cat_dir: Path,
+    record_id: str,
+    payload: Mapping[str, Any],
+    decl_path: Path | None,
+    track_run: bool,
+    target_arg: str,
+) -> tuple[str, Path, str | None]:
+    raw_bytes = (canonical_json(payload) + "\n").encode("utf-8")
+    audit_sha = store.put_bytes(raw_bytes)
+    seg = validate_safe_store_segment(record_id, "record_id")
+    audit_file = store.root / "audits" / f"{seg}.json"
+    atomic_write_json(audit_file, dict(payload, audit_sha256=audit_sha))
+
+    with contextlib.suppress(Exception):
+        register_anchor(
+            cat_dir,
+            str(audit_file),
+            audit_sha,
+            "parity_audit",
+            label=record_id,
+            content_hash=audit_sha,
+        )
+
+    audit_run_id: str | None = None
+    if track_run:
+        anchor_dir = decl_path.parent if decl_path is not None else store.root
+        ws = resolve_workspace(anchor_dir)
+        try:
+            git_state = capture_git_state(ws.fs_root)
+            git_hash = str(getattr(git_state, "git_hash", None) or getattr(git_state, "commit", "failed:not_a_repo"))
+            git_branch = str(getattr(git_state, "git_branch", None) or getattr(git_state, "branch", "unknown"))
+            git_dirty = bool(getattr(git_state, "git_dirty", getattr(git_state, "dirty", False)))
+        except Exception:
+            git_hash = "failed:not_a_repo"
+            git_branch = "unknown"
+            git_dirty = False
+        slug = ws.slug or "bathos"
+        bth_toml = ws.fs_root / ".bth.toml"
+        if bth_toml.is_file():
+            try:
+                cfg = tomllib.loads(bth_toml.read_text(encoding="utf-8"))
+                slug = str(cfg.get("project", {}).get("slug") or slug)
+            except Exception:
+                pass
+        exit_code = int(payload["exit_code"])
+        run = Run(
+            project_slug=slug,
+            command=f"bth parity audit {target_arg}",
+            argv=["bth", "parity", "audit", str(target_arg)],
+            git_hash=git_hash,
+            git_branch=git_branch,
+            git_dirty=git_dirty,
+            exit_code=exit_code,
+            status="completed" if exit_code == 0 else "failed",
+            outcome="pass" if exit_code == 0 else "fail",
+            output_paths=[str(audit_file)],
+            metadata=json.dumps(
+                {
+                    "record_id": record_id,
+                    "audit_sha256": audit_sha,
+                    "breaks_count": len(payload["breaks"]),
+                    "downgrades_count": len(payload["downgrades"]),
+                },
+                sort_keys=True,
+            ),
+            tags=["parity_audit", f"record:{record_id}"],
+        )
+        write_run(run, cat_dir)
+        audit_run_id = run.id
+    return audit_sha, audit_file, audit_run_id
+
+
+def audit_parity_record(
+    target: str | Path,
+    *,
+    cell: str | None = None,
+    decl_path: Path | str | None = None,
+    result_path: Path | str | None = None,
+    report_path: Path | str | None = None,
+    parity_store: Path | str | None = None,
+    catalog_dir: Path | str | None = None,
+    start_dir: Path | None = None,
+    known_dispatch_ids: Collection[str] | None = None,
+    track_run: bool = True,
+) -> dict[str, Any]:
+    """Audit a single parity record's provenance links and T0-T3 tier chain (WP29a)."""
+    store, record_id, result_obj, resolved_res_p, resolved_decl_p, resolved_rep_p = _resolve_audit_inputs(
+        target,
+        parity_store=parity_store,
+        decl_path=decl_path,
+        result_path=result_path,
+        report_path=report_path,
+        start_dir=start_dir,
+    )
+    cat_dir = _resolve_catalog_dir(catalog_dir)
+
+    breaks: list[dict[str, Any]] = []
+    downgrades: list[dict[str, Any]] = []
+
+    declaration, decl_sha, decl_entries, matched_entry = _check_declaration_and_ledger(
+        store=store,
+        cat_dir=cat_dir,
+        record_id=record_id,
+        decl_path=resolved_decl_p,
+        result_obj=result_obj,
+        breaks=breaks,
+    )
+
+    _check_runs_env_inputs_and_order(
+        store=store,
+        cat_dir=cat_dir,
+        record_id=record_id,
+        declaration=declaration,
+        decl_sha=decl_sha,
+        matched_entry=matched_entry,
+        result_obj=result_obj,
+        cell_filter=cell.strip() if isinstance(cell, str) and cell.strip() else None,
+        breaks=breaks,
+    )
+
+    project_root = resolve_workspace(resolved_decl_p.parent).fs_root if resolved_decl_p is not None else None
+    _check_judgements_actors_and_transcripts(
+        store=store,
+        declaration=declaration,
+        project_root=project_root,
+        known_dispatch_ids=known_dispatch_ids,
+        breaks=breaks,
+        downgrades=downgrades,
+    )
+
+    _check_amendments_and_registry(
+        store=store,
+        declaration=declaration,
+        decl_entries=decl_entries,
+        result_obj=result_obj,
+        breaks=breaks,
+    )
+
+    absent_count = _check_tier_chain(
+        store=store,
+        report_path=resolved_rep_p,
+        result_path=resolved_res_p,
+        breaks=breaks,
+        downgrades=downgrades,
+    )
+
+    ok = len(breaks) == 0
+    exit_code = 0 if ok else 1
+    result_sha = (
+        hashlib.sha256(resolved_res_p.read_bytes()).hexdigest()
+        if resolved_res_p is not None and resolved_res_p.is_file()
+        else None
+    )
+    audit_payload: dict[str, Any] = {
+        "schema_version": "parity_audit_record.v1",
+        "ok": ok,
+        "exit_code": exit_code,
+        "store_root": str(store.root),
+        "record_id": record_id,
+        "declaration_sha256": decl_sha,
+        "result_sha256": result_sha,
+        "cell_filter": cell.strip() if isinstance(cell, str) and cell.strip() else None,
+        "breaks": breaks,
+        "downgrades": downgrades,
+        "absent_member_count": absent_count,
+        "audited_at": datetime.now(UTC).isoformat(),
+    }
+
+    audit_sha, audit_file, audit_run_id = _anchor_audit_record(
+        store=store,
+        cat_dir=cat_dir,
+        record_id=record_id,
+        payload=audit_payload,
+        decl_path=resolved_decl_p,
+        track_run=track_run,
+        target_arg=str(target),
+    )
+    audit_payload["audit_sha256"] = audit_sha
+    audit_payload["audit_path"] = str(audit_file)
+    audit_payload["audit_run_id"] = audit_run_id
+    return audit_payload

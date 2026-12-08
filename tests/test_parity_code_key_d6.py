@@ -1,0 +1,319 @@
+"""Tests for Decision D6: `bathos.code_key` entry-point discovery in compared_call and grader_env."""
+
+from __future__ import annotations
+
+import copy
+import importlib.metadata
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from bathos.catalog import write_run
+from bathos.parity import compared_call, grader_env
+from bathos.parity.declare import declare_parity_record
+from bathos.parity.evidence import write_cell_evidence
+from bathos.parity.exit_shim import MERGED_SCHEMA, file_hash_code_keys, store_loaded_files
+from bathos.parity.grader import grade_parity_record
+from tests._parity_clock import freeze_ledger_clock
+from tests._parity_compared_calls import both_sides
+from tests._parity_env_seed import complete_reference_env_blob, without_declared_frameworks
+from tests._parity_judgements import install_declare_seed
+from tests.test_parity_grader_core import _anchored, _cell, _cell_id, _workspace
+
+_G1 = "1" * 64
+_G2 = "2" * 64
+_C1 = "3" * 64
+_C2 = "4" * 64
+
+
+class _FakeEntryPoint:
+    def __init__(self, name: str, fn: Any) -> None:
+        self.name = name
+        self.value = f"fake.pkg:{name}"
+        self.group = "bathos.code_key"
+        self._fn = fn
+
+    def load(self) -> Any:
+        return self._fn
+
+
+def _patch_code_key_eps(monkeypatch: pytest.MonkeyPatch, eps: list[_FakeEntryPoint]) -> None:
+    real_ep = importlib.metadata.entry_points
+
+    def fake_entry_points(**kwargs: Any) -> Any:
+        if kwargs.get("group") == "bathos.code_key":
+            return list(eps)
+        return real_ep(**kwargs)
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", fake_entry_points)
+
+
+def _sample_fn(x: np.ndarray) -> np.ndarray:
+    return x + 1.0
+
+
+class TestComparedCallCodeKeyDiscovery:
+    def test_prefers_discovered_graph_key_provider_over_file_hash(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen_calls: list[tuple[Any, Any]] = []
+
+        def fake_provider(entrypoint: Any, shapes: Any) -> dict[str, Any]:
+            seen_calls.append((entrypoint, shapes))
+            return {
+                "graph_key": _G1,
+                "constants_digest": _C1,
+                "render_path": "stablehlo_canonical_v1",
+                "scope": {"jax": "0.11.1", "jaxlib": "0.11.1", "backend": "cpu", "device_kind": "cpu"},
+            }
+
+        monkeypatch.setenv("BTH_SHIM_DIR", "/tmp/fake-shim-dir")
+        _patch_code_key_eps(monkeypatch, [_FakeEntryPoint("xtrax", fake_provider)])
+
+        arr = np.ones((2, 3), dtype=np.float32)
+        with compared_call.compared_call(side="ours", frameworks=["none"]) as cc:
+            out = cc.call(_sample_fn, arr)
+        assert np.array_equal(out, arr + 1.0)
+        assert len(seen_calls) == 1
+        assert seen_calls[0][0] is _sample_fn
+        assert seen_calls[0][1]["args"][0] == {"shape": [2, 3], "dtype": "float32"}
+
+        (rec,) = cc.records
+        ck = rec["code_key"]
+        assert ck["status"] == "ok"
+        assert ck["provider"] == "xtrax"
+        assert ck["coverage"] == "graph_key"
+        assert ck["graph_key"] == _G1
+        assert ck["code_digest"] == _G1
+        assert ck["constants_digest"] == _C1
+        assert ck["render_path"] == "stablehlo_canonical_v1"
+        assert ck["scope"]["jax"] == "0.11.1"
+
+    def test_falls_back_to_file_hash_when_provider_returns_not_applicable_or_raises(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("BTH_SHIM_DIR", "/tmp/fake-shim-dir")
+
+        # 1. Provider returns None / not_applicable -> seamless WP56 file_hash deferred pointer
+        _patch_code_key_eps(
+            monkeypatch,
+            [_FakeEntryPoint("xtrax", lambda _e, _s: {"status": "not_applicable"})],
+        )
+        with compared_call.compared_call(side="ours", frameworks=["none"]) as cc:
+            cc.call(_sample_fn, np.zeros(2, dtype=np.float32))
+        ck = cc.records[0]["code_key"]
+        assert ck["status"] == "deferred"
+        assert ck["provider"] == "file_hash"
+        assert ck["source"] == "loaded_files"
+
+        # 2. Provider raises -> wrapped call still succeeds, falls back cleanly
+        def exploding(_entry: Any, _shapes: Any) -> dict[str, Any]:
+            raise RuntimeError("lowering failed")
+
+        _patch_code_key_eps(monkeypatch, [_FakeEntryPoint("xtrax", exploding)])
+        with compared_call.compared_call(side="ours", frameworks=["none"]) as cc2:
+            res = cc2.call(_sample_fn, np.zeros(2, dtype=np.float32))
+        assert np.array_equal(res, np.ones(2, dtype=np.float32))
+        assert cc2.records[0]["code_key"]["provider"] == "file_hash"
+
+    def test_accepts_xtrax_wp46_complete_payload_and_live_arg_retry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("BTH_SHIM_DIR", "/tmp/fake-shim-dir")
+        calls: list[Any] = []
+
+        def provider(entrypoint: Any, shapes: Any) -> dict[str, Any]:
+            calls.append((entrypoint, shapes))
+            if isinstance(shapes, dict):
+                return {"status": "failed", "reason": "needs live array"}
+            return {
+                "status": "complete",
+                "key": _G2,
+                "implementation_sha256": _G2,
+                "constants_digest": _C2,
+                "external_bodies": [{"primitive": "custom_call", "target": "t1"}],
+                "render_path": "jax_export",
+                "scope": {"jax_version": "0.11.1", "backend": "cpu"},
+            }
+
+        _patch_code_key_eps(monkeypatch, [_FakeEntryPoint("xtrax", provider)])
+        arr = np.ones((2,), dtype=np.float32)
+        with compared_call.compared_call(side="ours", frameworks=["none"]) as cc:
+            out = cc.call(_sample_fn, arr)
+        assert np.array_equal(out, arr + 1.0)
+        assert len(calls) == 2
+        assert isinstance(calls[0][1], dict)
+        assert isinstance(calls[1][1], tuple) and calls[1][1][0] is arr
+
+        ck = cc.records[0]["code_key"]
+        assert ck["status"] == "ok"
+        assert ck["provider"] == "xtrax"
+        assert ck["coverage"] == "graph_key"
+        assert ck["graph_key"] == _G2
+        assert ck["code_digest"] == _G2
+        assert ck["constants_digest"] == _C2
+        assert ck["external_bodies"] == [{"primitive": "custom_call", "target": "t1"}]
+
+    def test_falls_back_to_absent_when_no_provider_and_no_shim(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("BTH_SHIM_DIR", raising=False)
+        _patch_code_key_eps(monkeypatch, [])
+        with compared_call.compared_call(side="ours", frameworks=["none"]) as cc:
+            cc.call(_sample_fn, np.zeros(2, dtype=np.float32))
+        assert cc.records[0]["code_key"] == {"status": "absent", "reason": "no_provider"}
+
+
+class TestGraderEnvCodeKeyDiscovery:
+    @pytest.fixture(autouse=True)
+    def _scaffold(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        install_declare_seed(monkeypatch, sys.modules[__name__])
+        freeze_ledger_clock(monkeypatch)
+
+    def _ws(self, tmp_path: Path) -> tuple[Path, Path, Path, dict[str, Any]]:
+        import tomllib
+
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        _repo, store, cat, decl_path, _decl = _workspace(tmp_path)
+        text = without_declared_frameworks(decl_path.read_text(encoding="utf-8")).replace(
+            'pairing = "fixture"', 'pairing = "live"'
+        )
+        decl_path.write_text(text, encoding="utf-8")
+        declare_parity_record(decl_path, parity_store=store)
+        return store, cat, decl_path, tomllib.loads(text)
+
+    def _add_graph_run(
+        self,
+        store: Path,
+        cat: Path,
+        decl: dict[str, Any],
+        decl_path: Path,
+        run_id: str,
+        *,
+        code_key_obj: dict[str, Any],
+    ) -> None:
+        run = _anchored(decl_path, run_id)
+        write_run(run, cat)
+        calls = copy.deepcopy(both_sides())
+        for rec in calls:
+            if rec["side"] == "ours":
+                rec["code_key"] = dict(code_key_obj)
+        refs = decl.get("reference", [])
+        ident = refs[0].get("identity", {}) if refs else {}
+        witnesses = {"reference_checkout": {"commit": str(ident["commit"]), "dirty": False, "status": "ok"}}
+        write_cell_evidence(
+            store=store,
+            record_id="demo-record-v1",
+            cell_id=_cell_id(decl, 0),
+            run_id=run_id,
+            ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
+            reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            compared_calls=calls,
+            witnesses=witnesses,
+            ref_env_blob_sha256=complete_reference_env_blob(store),
+        )
+
+    def test_g06_passes_for_matching_graph_keys_and_flags_mismatches(self, tmp_path: Path) -> None:
+        ws1 = self._ws(tmp_path / "ok")
+        store, cat, decl_path, decl = ws1
+        ck_base = {
+            "status": "ok",
+            "provider": "xtrax",
+            "coverage": "graph_key",
+            "graph_key": _G1,
+            "code_digest": _G1,
+            "constants_digest": _C1,
+            "scope": {"jax": "0.11.1", "jaxlib": "0.11.1", "backend": "cpu", "device_kind": "cpu"},
+        }
+        self._add_graph_run(store, cat, decl, decl_path, "run-g1", code_key_obj=ck_base)
+        self._add_graph_run(store, cat, decl, decl_path, "run-g2", code_key_obj=ck_base)
+        res = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False).result
+        cell = _cell(res, decl)
+        assert cell["verdict"] == "pass"
+        assert "revision_mismatch" not in cell["flags"]
+
+        # Constants digest change with identical graph_key -> code_key_mismatch
+        ws2 = self._ws(tmp_path / "const_diff")
+        store2, cat2, decl_path2, decl2 = ws2
+        self._add_graph_run(store2, cat2, decl2, decl_path2, "run-c1", code_key_obj=ck_base)
+        self._add_graph_run(
+            store2, cat2, decl2, decl_path2, "run-c2", code_key_obj={**ck_base, "constants_digest": _C2}
+        )
+        res2 = grade_parity_record(decl_path2, parity_store=store2, catalog_dir=cat2, track_run=False).result
+        cell2 = _cell(res2, decl2)
+        assert cell2["verdict"] == "inconclusive"
+        assert "code_key_mismatch" in cell2["flags"]
+
+        # Scope (JAX release) change with identical graph_key -> code_key_mismatch
+        ws3 = self._ws(tmp_path / "scope_diff")
+        store3, cat3, decl_path3, decl3 = ws3
+        self._add_graph_run(store3, cat3, decl3, decl_path3, "run-s1", code_key_obj=ck_base)
+        self._add_graph_run(
+            store3,
+            cat3,
+            decl3,
+            decl_path3,
+            "run-s2",
+            code_key_obj={**ck_base, "scope": {**ck_base["scope"], "jax": "0.10.0"}},
+        )
+        res3 = grade_parity_record(decl_path3, parity_store=store3, catalog_dir=cat3, track_run=False).result
+        cell3 = _cell(res3, decl3)
+        assert cell3["verdict"] == "inconclusive"
+        assert "code_key_mismatch" in cell3["flags"]
+
+    def test_grader_env_discovers_deferred_custom_provider_and_falls_back_to_file_hash(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ws = self._ws(tmp_path / "fb")
+        store, cat, decl_path, decl = ws
+        # Fallback to WP56 file_hash with zero code_key providers installed
+        _patch_code_key_eps(monkeypatch, [])
+        ptr = {"status": "deferred", "provider": "file_hash", "source": "loaded_files", "package": "aminx"}
+        self._add_graph_run(store, cat, decl, decl_path, "run-fh", code_key_obj=ptr)
+        rows = [{"module": "aminx", "sha256": "a" * 64}]
+        status = store_loaded_files(
+            run_id="run-fh",
+            merged={"schema": MERGED_SCHEMA, "modules": rows, "code_keys": file_hash_code_keys(rows, ["aminx"])},
+            cwd=store,
+            environ={"BTH_PARITY_STORE": str(store)},
+        )
+        assert status == "stored"
+        res = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False).result
+        cell = _cell(res, decl)
+        assert cell["verdict"] == "pass"
+
+        # Deferred custom provider via entry_points(group="bathos.code_key")
+        _patch_code_key_eps(
+            monkeypatch,
+            [
+                _FakeEntryPoint(
+                    "custom_ck",
+                    lambda **_kw: {
+                        "status": "ok",
+                        "provider": "custom_ck",
+                        "coverage": "graph_key",
+                        "graph_key": _G2,
+                        "code_digest": _G2,
+                        "scope": {"jax": "0.11.1"},
+                    },
+                )
+            ],
+        )
+        discovered = grader_env.discover_code_key_providers()
+        assert "custom_ck" in discovered
+        resolved = grader_env.our_code_keys(
+            [
+                {
+                    "compared_calls": [
+                        {
+                            "side": "ours",
+                            "code_key": {"status": "deferred", "provider": "custom_ck", "package": "aminx"},
+                        }
+                    ]
+                }
+            ],
+            store,
+            "run-custom",
+        )
+        assert resolved[0]["status"] == "ok"
+        assert resolved[0]["code_digest"] == _G2

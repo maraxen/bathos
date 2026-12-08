@@ -638,6 +638,18 @@ def _completeness(blob: Mapping[str, Any]) -> str:
         status = entry.get("status") if isinstance(entry, dict) else None
         if status not in _COMPLETE_STATUSES:
             return PARTIAL
+    editable_siblings = blob.get("editable_siblings")
+    if isinstance(editable_siblings, Mapping):
+        es_status = editable_siblings.get("status")
+        if es_status not in (*_COMPLETE_STATUSES, None):
+            return PARTIAL
+        for sib in editable_siblings.get("siblings") or ():
+            if not isinstance(sib, Mapping):
+                return PARTIAL
+            if sib.get("dirty") is None or not sib.get("commit"):
+                return PARTIAL
+            if sib.get("dirty") is True and sib.get("patch_status") != "stored":
+                return PARTIAL
     return COMPLETE
 
 
@@ -671,9 +683,24 @@ class _StorePlan:
     max_bytes: int | None = None
 
 
-def _plan_store(cwd: Path, environ: Mapping[str, str]) -> _StorePlan:
+_UNSET = object()
+
+
+def _plan_store(cwd: Path, environ: Mapping[str, str], store_override: Any = _UNSET) -> _StorePlan:
     """Resolve the parity store. Never raises: an unreadable configuration is a status."""
-    from bathos.parity.store import ParityStoreConfigError, resolve_parity_store
+    from bathos.parity.store import ParityStore, ParityStoreConfigError, resolve_parity_store
+
+    if store_override is not _UNSET:
+        if store_override is None:
+            return _StorePlan("inline")
+        if isinstance(store_override, ParityStore):
+            return _StorePlan(
+                "parity_store",
+                store_override.root,
+                store_override.max_files,
+                store_override.max_bytes,
+            )
+        return _StorePlan("parity_store", Path(store_override).resolve())
 
     try:
         resolution = resolve_parity_store(start_dir=cwd, env=environ)
@@ -686,6 +713,204 @@ def _plan_store(cwd: Path, environ: Mapping[str, str]) -> _StorePlan:
     if resolution.path is None:
         return _StorePlan("inline")
     return _StorePlan("parity_store", resolution.path, resolution.max_files, resolution.max_bytes)
+
+
+def _resolve_main_git_root(cwd: Path) -> Path | None:
+    if not cwd.exists():
+        return None
+    scrubbed = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.useReplaceRefs=false", "rev-parse", "--show-toplevel"],
+            cwd=str(cwd),
+            env=scrubbed,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        return Path(proc.stdout.strip()).resolve()
+    except OSError:
+        return None
+
+
+def _run_git_bytes(
+    repo_root: Path, args: list[str], *, env: Mapping[str, str], timeout_s: float
+) -> tuple[int, bytes] | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.useReplaceRefs=false", *args],
+            cwd=str(repo_root),
+            env=dict(env),
+            capture_output=True,
+            timeout=max(0.5, min(10.0, timeout_s)),
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return proc.returncode, proc.stdout
+
+
+def _git_dirty_diff_bytes(repo_root: Path, timeout_s: float) -> tuple[bytes | None, str]:
+    """Return ``(unified_diff_bytes, status)`` for *repo_root* without mutating its index."""
+    scrubbed = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    st = _run_git_bytes(
+        repo_root,
+        ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        env=scrubbed,
+        timeout_s=timeout_s,
+    )
+    if st is None:
+        return None, "failed:git_status"
+    rc, status_bytes = st
+    if rc != 0:
+        return None, f"failed:git_status_exit_{rc}"
+    if not status_bytes:
+        return b"", "clean"
+
+    untracked: list[str] = []
+    tokens = status_bytes.split(b"\x00")
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if not entry:
+            continue
+        if entry.startswith(b"?? "):
+            untracked.append(entry[3:].decode("utf-8", errors="surrogateescape"))
+        elif entry[:1] in (b"R", b"C") or entry[1:2] in (b"R", b"C"):
+            idx += 1  # rename/copy carries an extra NUL-terminated original path
+
+    if not untracked:
+        diff_res = _run_git_bytes(repo_root, ["diff", "--binary", "HEAD"], env=scrubbed, timeout_s=timeout_s)
+        if diff_res is None:
+            return None, "failed:git_diff"
+        if diff_res[0] != 0:
+            return None, f"failed:git_diff_exit_{diff_res[0]}"
+        return diff_res[1], "ok"
+
+    # Include untracked files in the unified diff using a throwaway copy of the git index.
+    idx_res = _run_git_bytes(repo_root, ["rev-parse", "--git-path", "index"], env=scrubbed, timeout_s=timeout_s)
+    if idx_res is None or idx_res[0] != 0:
+        return None, "failed:git_index_path"
+    rel_idx = idx_res[1].decode("utf-8", errors="surrogateescape").strip()
+    orig_index = Path(rel_idx) if Path(rel_idx).is_absolute() else repo_root / rel_idx
+    with tempfile.TemporaryDirectory(prefix="bth-sibidx-") as tmp:
+        tmp_index = Path(tmp) / "index"
+        if orig_index.is_file():
+            shutil.copy2(orig_index, tmp_index)
+        idx_env = {**scrubbed, "GIT_INDEX_FILE": str(tmp_index)}
+        add_res = _run_git_bytes(
+            repo_root, ["add", "-N", "--", *untracked], env=idx_env, timeout_s=timeout_s
+        )
+        if add_res is None or add_res[0] != 0:
+            return None, "failed:git_add_intent"
+        diff_res = _run_git_bytes(
+            repo_root, ["diff", "--binary", "HEAD"], env=idx_env, timeout_s=timeout_s
+        )
+        if diff_res is None:
+            return None, "failed:git_diff"
+        if diff_res[0] != 0:
+            return None, f"failed:git_diff_exit_{diff_res[0]}"
+        return diff_res[1], "ok"
+
+
+def _editable_siblings_group(
+    state: dict[str, Any] | None,
+    probe_status: str,
+    cwd: Path,
+    plan: _StorePlan,
+    deadline: float,
+) -> dict[str, Any]:
+    """Build ``editable_siblings`` group and store secret-free patches for dirty siblings."""
+    if state is None:
+        reason = probe_status if probe_status.startswith("failed:") else "failed:no_probe_output"
+        return {"status": reason, "siblings": []}
+    if state.get("editable_packages_done") is not True and state.get("done") is not True:
+        reason = (
+            probe_status
+            if probe_status.startswith("failed:")
+            else "failed:editable_packages_not_scanned"
+        )
+        return {"status": reason, "siblings": []}
+
+    raw_editables = state.get("editable_packages") or []
+    main_git_root = _resolve_main_git_root(cwd)
+    cwd_resolved = cwd.resolve()
+
+    # Cache diff/scan/store outcome per git_root in case multiple editable dists share one repo.
+    repo_outcomes: dict[str, tuple[str, str | None]] = {}
+    siblings: list[dict[str, Any]] = []
+    for item in raw_editables:
+        if not isinstance(item, Mapping):
+            continue
+        git_root_raw = item.get("git_root")
+        if not isinstance(git_root_raw, str) or not git_root_raw.strip():
+            continue
+        try:
+            sib_root = Path(git_root_raw).resolve()
+        except OSError:
+            continue
+        if main_git_root is not None and sib_root == main_git_root:
+            continue
+        if main_git_root is None and sib_root == cwd_resolved:
+            continue
+
+        commit = item.get("commit")
+        dirty = item.get("dirty")
+        root_key = str(sib_root)
+
+        if commit is None or dirty is None:
+            patch_status, patch_sha = "failed:git_unverified", None
+        elif dirty is False:
+            patch_status, patch_sha = "not_applicable", None
+        elif plan.status == "inline":
+            patch_status, patch_sha = "store_off", None
+        elif plan.status != "parity_store":
+            patch_status, patch_sha = plan.status, None
+        elif root_key in repo_outcomes:
+            patch_status, patch_sha = repo_outcomes[root_key]
+        else:
+            remaining = max(0.5, deadline - time.monotonic())
+            diff_bytes, diff_status = _git_dirty_diff_bytes(sib_root, remaining)
+            if diff_bytes is None:
+                patch_status, patch_sha = diff_status, None
+            elif diff_status == "clean" or not diff_bytes:
+                patch_status, patch_sha = "failed:empty_dirty_diff", None
+            elif _is_secret(diff_bytes.decode("utf-8", errors="replace")):
+                # Security invariant: omit patch from the parity store when any secret matches.
+                patch_status, patch_sha = "failed:secret_in_patch", None
+            else:
+                patch_digest = hashlib.sha256(diff_bytes).hexdigest()
+                outcome = _put_bounded(plan, diff_bytes, patch_digest, deadline)
+                if outcome is None:
+                    patch_status, patch_sha = "stored", patch_digest
+                else:
+                    patch_status, patch_sha = outcome, None
+            repo_outcomes[root_key] = (patch_status, patch_sha)
+
+        siblings.append(
+            {
+                "package": str(item.get("package") or ""),
+                "version": item.get("version"),
+                "path": item.get("path"),
+                "git_root": root_key,
+                "commit": commit,
+                "dirty": dirty,
+                "patch_status": patch_status,
+                "patch_sha256": patch_sha,
+            }
+        )
+
+    return {
+        "status": "captured" if siblings else "not_applicable",
+        "siblings": siblings,
+    }
 
 
 def _build(parts: dict[str, Any], storage_status: str) -> tuple[dict[str, Any], bytes, str]:
@@ -833,6 +1058,7 @@ def capture_env(
     allow_off: bool = False,
     plugin_timeout_s: float | None = None,
     tracked_packages: list[str] | None = None,
+    store: Any = _UNSET,
 ) -> EnvCapture | None:
     """Capture, build and store the env blob for one run. Never raises.
 
@@ -883,6 +1109,8 @@ def capture_env(
             if isinstance(state, dict) and "bathos" in state
             else {"status": probe_status}
         )
+        plan = _plan_store(cwd, env, store_override=store)
+        editable_siblings = _editable_siblings_group(state, probe_status, cwd, plan, deadline)
         parts: dict[str, Any] = {
             "capture_settings": {
                 "budget_s": budget,
@@ -892,6 +1120,7 @@ def capture_env(
             "host": _host_group(),
             "python": py,
             "packages": packages_group,
+            "editable_siblings": editable_siblings,
             "accelerators": _accelerator_group(
                 packages_group["packages"] if scanned else None,
                 str(packages_group["status"]),
@@ -920,7 +1149,6 @@ def capture_env(
         # Every stored string is scanned, not only plugin output and allowlisted values: paths
         # (import_path, executable, venv), launcher and foreign-runtime fields, git and host text.
         parts = _redact_tree(parts)
-        plan = _plan_store(cwd, env)
         blob, blob_bytes, digest = _build(parts, plan.status)
         storage, storage_status = "inline", plan.status
         if plan.status == "parity_store":

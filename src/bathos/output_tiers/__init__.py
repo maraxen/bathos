@@ -12,6 +12,7 @@ from bathos.output_tiers.retention import (
 )
 from bathos.output_tiers.unit_pack_reader import (
     DEFAULT_UNIT_PACK_READER,
+    CisternalUnitPackReader,
     InterimUnitPackReader,
     PackedUnitInfo,
     PackedUnitMember,
@@ -24,6 +25,7 @@ __all__ = [
     "UNARCHIVED_GITIGNORED",
     "UNARCHIVED_GITIGNORED_OUTPUTS",
     "UNPINNED_GITIGNORED",
+    "CisternalUnitPackReader",
     "InterimUnitPackReader",
     "PackedUnitInfo",
     "PackedUnitMember",

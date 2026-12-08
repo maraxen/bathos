@@ -316,6 +316,19 @@ def register_parity_record(
     )
     refresh_index(store.root, persist=True, store=store)
 
+    # WP15: derive one metric-choice ledger entry per [[use]] on registration.
+    from bathos.parity.metric_ledger import derive_metric_entries_on_register
+
+    derive_metric_entries_on_register(
+        store,
+        declaration=declaration,
+        result=verified_result,
+        record_id=record_id,
+        declaration_sha256=decl_sha,
+        registration_entry_id=ledger_entry.entry_id if ledger_entry is not None else None,
+        decl_path=dpath,
+    )
+
     return RegisterResult(
         record_id=record_id,
         declaration_sha256=decl_sha,

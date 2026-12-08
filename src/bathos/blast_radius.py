@@ -345,6 +345,16 @@ class BlastRadiusReport:
     #: only partly searched. Does not change what `unaffected_run_ids` means.
     warnings: list[str] = field(default_factory=list)
 
+    @property
+    def unverifiable_run_ids(self) -> list[str]:
+        """IDs of runs classified as unverifiable in this assessment."""
+        return [m.run_id for m in self.unverifiable]
+
+    @property
+    def unverifiable_count(self) -> int:
+        """Number of runs classified as unverifiable in this assessment."""
+        return len(self.unverifiable)
+
 
 def _reject_flag_like(value: str) -> None:
     """Refuse a git revision argument that looks like a flag (starts with '-').
@@ -1412,6 +1422,608 @@ def _assess_instrument_run(
     )
 
 
+def _strip_anchor_prefix(raw: str, prefix: str) -> str:
+    val = raw.strip()
+    if val.lower().startswith(f"{prefix}:"):
+        val = val[len(prefix) + 1 :].strip()
+    return val
+
+
+def _resolve_parity_store_obj(
+    parity_store: Path | str | None, project_root: Path
+) -> Any | None:
+    from bathos.parity.store import ParityStore, ParityStoreConfigError, resolve_parity_store
+
+    explicit = parity_store if parity_store not in (None, "") else None
+    try:
+        res = resolve_parity_store(explicit=explicit, start_dir=project_root)
+    except ParityStoreConfigError:
+        return None
+    if res.path is None:
+        return None
+    return ParityStore(res.path)
+
+
+def _resolve_run_declaration(
+    run: Run,
+    *,
+    store: Any | None,
+    ctx: _MatchContext,
+    catalog_dir: Path,
+    decl_cache: dict[str, tuple[dict[str, Any] | None, str | None]],
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Return ``(declaration_dict, unverifiable_reason)`` for *run*."""
+    decl_sha = (getattr(run, "declaration_blob_sha256", None) or "").strip()
+    meta: dict[str, Any] = {}
+    if run.metadata:
+        with contextlib.suppress(json.JSONDecodeError, TypeError):
+            parsed_meta = json.loads(run.metadata)
+            if isinstance(parsed_meta, dict):
+                meta = parsed_meta
+    if not decl_sha and isinstance(meta.get("declaration_blob_sha256"), str):
+        decl_sha = str(meta["declaration_blob_sha256"]).strip()
+
+    if decl_sha:
+        if decl_sha in decl_cache:
+            return decl_cache[decl_sha]
+        if store is None:
+            res = (
+                None,
+                f"declaration_blob_sha256 {decl_sha[:12]} cannot be verified (parity store not configured)",
+            )
+            decl_cache[decl_sha] = res
+            return res
+        try:
+            raw_bytes = store.get_bytes(decl_sha)
+            parsed = tomllib.loads(raw_bytes.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                res = (None, f"declaration blob {decl_sha[:12]} is not a TOML table")
+            else:
+                res = (parsed, None)
+        except (OSError, ValueError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+            res = (None, f"declaration blob {decl_sha[:12]} missing or unreadable ({exc})")
+        decl_cache[decl_sha] = res
+        return res
+
+    if isinstance(meta.get("declaration"), dict):
+        return meta["declaration"], None
+
+    if run.sidecar_path:
+        text = _resolve_sidecar_text(run, run.sidecar_path, False, ctx, catalog_dir)
+        if text:
+            with contextlib.suppress(tomllib.TOMLDecodeError):
+                parsed = tomllib.loads(text)
+                if isinstance(parsed, dict) and any(
+                    k in parsed for k in ("parity", "reference", "registry", "tolerance")
+                ):
+                    return parsed, None
+
+    if getattr(run, "parity_run_type", None):
+        return None, "parity run has no recorded declaration_blob_sha256"
+
+    return None, None
+
+
+def _assess_declaration_anchor_run(
+    run: Run,
+    *,
+    kind: str,
+    target: str,
+    store: Any | None,
+    ctx: _MatchContext,
+    catalog_dir: Path,
+    campaign_id: str,
+    decl_cache: dict[str, tuple[dict[str, Any] | None, str | None]],
+) -> tuple[str, BlastRadiusMatch | None, bool]:
+    """Classify *run* against a §7.5 declaration anchor (``reference``, ``registry``, ``tolerance_basis``)."""
+    decl, err = _resolve_run_declaration(
+        run, store=store, ctx=ctx, catalog_dir=catalog_dir, decl_cache=decl_cache
+    )
+    if err is not None:
+        return (
+            "unverifiable",
+            BlastRadiusMatch(
+                run_id=run.id,
+                git_hash=run.git_hash,
+                command=run.command,
+                campaign_id=campaign_id,
+                matched_files=[],
+                reason=err,
+            ),
+            True,
+        )
+
+    # Fallback check on run.metadata for proving runs or metadata-annotated registry/reference runs
+    meta: dict[str, Any] = {}
+    if run.metadata:
+        with contextlib.suppress(json.JSONDecodeError, TypeError):
+            parsed_meta = json.loads(run.metadata)
+            if isinstance(parsed_meta, dict):
+                meta = parsed_meta
+
+    if decl is None:
+        if kind == "registry":
+            reg_meta = str(meta.get("registry_id") or "").strip().lower()
+            t_low = target.lower()
+            if reg_meta and (reg_meta == t_low or (len(t_low) >= 4 and reg_meta.startswith(t_low))):
+                return (
+                    "affected",
+                    BlastRadiusMatch(
+                        run_id=run.id,
+                        git_hash=run.git_hash,
+                        command=run.command,
+                        campaign_id=campaign_id,
+                        matched_files=[],
+                        reason=f"metadata registry_id matches {target}",
+                    ),
+                    True,
+                )
+        return "unaffected", None, False
+
+    if kind == "reference":
+        refs = decl.get("reference")
+        matched_ids: list[str] = []
+        if isinstance(refs, list):
+            for entry in refs:
+                if isinstance(entry, Mapping) and str(entry.get("id") or "").strip() == target:
+                    matched_ids.append(target)
+        ref_set = decl.get("reference_set")
+        if (
+            not matched_ids
+            and isinstance(ref_set, Mapping)
+            and str(ref_set.get("authoritative") or "").strip() == target
+        ):
+            matched_ids.append(target)
+        if matched_ids:
+            return (
+                "affected",
+                BlastRadiusMatch(
+                    run_id=run.id,
+                    git_hash=run.git_hash,
+                    command=run.command,
+                    campaign_id=campaign_id,
+                    matched_files=[],
+                    reason=f"declaration cites [[reference]] id={target!r}",
+                ),
+                True,
+            )
+        return "unaffected", None, True
+
+    if kind == "registry":
+        reg_sec = decl.get("registry")
+        reg_id = (
+            str(reg_sec.get("registry_id") or "").strip().lower()
+            if isinstance(reg_sec, Mapping)
+            else ""
+        )
+        t_low = target.lower()
+        if reg_id and (reg_id == t_low or (len(t_low) >= 4 and reg_id.startswith(t_low))):
+            return (
+                "affected",
+                BlastRadiusMatch(
+                    run_id=run.id,
+                    git_hash=run.git_hash,
+                    command=run.command,
+                    campaign_id=campaign_id,
+                    matched_files=[],
+                    reason=f"declaration cites [registry].registry_id={reg_id}",
+                ),
+                True,
+            )
+        return "unaffected", None, True
+
+    # tolerance_basis
+    tols = decl.get("tolerance")
+    if isinstance(tols, list):
+        for tol in tols:
+            if isinstance(tol, Mapping) and str(tol.get("basis") or "").strip() == target:
+                return (
+                    "affected",
+                    BlastRadiusMatch(
+                        run_id=run.id,
+                        git_hash=run.git_hash,
+                        command=run.command,
+                        campaign_id=campaign_id,
+                        matched_files=[],
+                        reason=f"declaration uses [[tolerance]] basis={target!r}",
+                    ),
+                    True,
+                )
+    return "unaffected", None, True
+
+
+def _resolve_package_spec(package: str) -> tuple[str, str | None, SpecifierSet | None]:
+    """Parse ``[package:]<name>[@<version|specifier|commit>]`` or PEP 440 specifier."""
+    from packaging.specifiers import InvalidSpecifier, SpecifierSet
+
+    val = _strip_anchor_prefix(package, "package")
+    if not val:
+        raise ValueError(f"malformed package anchor {package!r}")
+
+    if "@" in val:
+        pkg, _, rhs = val.partition("@")
+        pkg, rhs = pkg.strip(), rhs.strip()
+        if not pkg or not rhs or not _VALID_PKG_NAME_RE.fullmatch(pkg):
+            raise ValueError(f"malformed package anchor {package!r}")
+        if _PEP440_OP_RE.match(rhs):
+            try:
+                spec_obj = SpecifierSet(rhs, prereleases=True)
+            except InvalidSpecifier as exc:
+                raise ValueError(f"malformed package version specifier {package!r}: {exc}") from exc
+            if not len(spec_obj):
+                raise ValueError(f"malformed package version specifier {package!r}")
+            return pkg, None, spec_obj
+        return pkg, rhs, None
+
+    op_match = _PEP440_OP_RE.search(val)
+    if op_match is not None:
+        if op_match.start() == 0:
+            raise ValueError(f"malformed package anchor {package!r}")
+        pkg = val[: op_match.start()].strip()
+        spec_str = val[op_match.start() :].strip()
+        if not _VALID_PKG_NAME_RE.fullmatch(pkg):
+            raise ValueError(f"malformed package name {pkg!r} in {package!r}")
+        try:
+            spec_obj = SpecifierSet(spec_str, prereleases=True)
+        except InvalidSpecifier as exc:
+            raise ValueError(f"malformed package version specifier {package!r}: {exc}") from exc
+        if not len(spec_obj):
+            raise ValueError(f"malformed package version specifier {package!r}")
+        return pkg, None, spec_obj
+
+    if not _VALID_PKG_NAME_RE.fullmatch(val):
+        raise ValueError(f"malformed package anchor {package!r}")
+    return val, None, None
+
+
+def _norm_pkg_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _load_env_blob_for_run(
+    run: Run,
+    *,
+    store: Any | None,
+    env_cache: dict[str, tuple[dict[str, Any] | None, str | None]],
+) -> tuple[dict[str, Any] | None, str | None]:
+    inline = getattr(run, "env_blob_inline", None)
+    if inline:
+        try:
+            parsed = json.loads(inline)
+            if isinstance(parsed, dict):
+                return parsed, None
+            return None, "env_blob_inline is not a JSON object"
+        except (json.JSONDecodeError, TypeError) as exc:
+            return None, f"malformed env_blob_inline ({exc})"
+
+    sha = (getattr(run, "env_blob_sha256", None) or "").strip()
+    if not sha:
+        return None, None
+    if sha in env_cache:
+        return env_cache[sha]
+    if store is None:
+        res = (None, f"env_blob_sha256 {sha[:12]} cannot be verified (parity store not configured)")
+        env_cache[sha] = res
+        return res
+    try:
+        parsed = json.loads(store.get_bytes(sha).decode("utf-8"))
+        if isinstance(parsed, dict):
+            res = (parsed, None)
+        else:
+            res = (None, f"env_blob {sha[:12]} is not a JSON object")
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        res = (None, f"env_blob {sha[:12]} missing or unreadable ({exc})")
+    env_cache[sha] = res
+    return res
+
+
+def _assess_package_run(
+    run: Run,
+    *,
+    pkg: str,
+    target_version: str | None,
+    specifier: SpecifierSet | None,
+    store: Any | None,
+    project_root: Path,
+    catalog_dir: Path,
+    campaign_id: str,
+    env_cache: dict[str, tuple[dict[str, Any] | None, str | None]],
+) -> tuple[str, BlastRadiusMatch | None]:
+    """Classify *run* against a ``--package`` anchor using ``env_blob_sha256`` (fallback ``dependency_provenance``)."""
+    from packaging.version import InvalidVersion, Version
+
+    from bathos.version_resolver import resolve_toolchain_version
+
+    norm_target = _norm_pkg_name(pkg)
+    env_blob, env_err = _load_env_blob_for_run(run, store=store, env_cache=env_cache)
+
+    ver: str | None = None
+    commit: str | None = None
+    source_label = ""
+    env_packages_captured = False
+
+    if env_blob is not None:
+        pkgs_sec = env_blob.get("packages")
+        if isinstance(pkgs_sec, Mapping):
+            pkg_status = str(pkgs_sec.get("status") or "")
+            raw_pkgs = pkgs_sec.get("packages")
+            if pkg_status == "captured" and isinstance(raw_pkgs, Mapping):
+                env_packages_captured = True
+            if isinstance(raw_pkgs, Mapping):
+                for k, v in raw_pkgs.items():
+                    if _norm_pkg_name(str(k)) == norm_target and v is not None:
+                        ver = str(v).strip() or None
+                        source_label = "env_blob"
+                        break
+        pkg_commits = env_blob.get("package_commits")
+        if isinstance(pkg_commits, Mapping):
+            for k, v in pkg_commits.items():
+                if _norm_pkg_name(str(k)) == norm_target and v is not None:
+                    commit = str(v).strip() or None
+                    if not source_label:
+                        source_label = "env_blob"
+                    break
+
+    if not ver or not commit:
+        dp_ver, dp_commit, dp_src = resolve_toolchain_version(
+            run, project_root, pkg, catalog_dir=catalog_dir
+        )
+        if dp_src != "unknown":
+            if not ver and dp_ver:
+                ver = dp_ver
+                source_label = source_label or "dependency_provenance"
+            if not commit and dp_commit:
+                commit = dp_commit
+                source_label = source_label or "dependency_provenance"
+
+    if not ver and not commit:
+        if env_packages_captured:
+            return "unaffected", None
+        reason = env_err or f"no env_blob or dependency_provenance for {pkg} -- cannot verify"
+        return (
+            "unverifiable",
+            BlastRadiusMatch(
+                run_id=run.id,
+                git_hash=run.git_hash,
+                command=run.command,
+                campaign_id=campaign_id,
+                matched_files=[],
+                reason=reason,
+            ),
+        )
+
+    ver_label = ver or commit or "unknown"
+    if specifier is not None:
+        if not ver:
+            return (
+                "unverifiable",
+                BlastRadiusMatch(
+                    run_id=run.id,
+                    git_hash=run.git_hash,
+                    command=run.command,
+                    campaign_id=campaign_id,
+                    matched_files=[],
+                    reason=f"package {pkg} version missing in {source_label} -- cannot evaluate {specifier}",
+                ),
+            )
+        try:
+            parsed_v = Version(ver)
+            is_match = specifier.contains(parsed_v, prereleases=True)
+        except InvalidVersion:
+            if all(s.operator == "===" for s in specifier):
+                is_match = specifier.contains(ver, prereleases=True)
+            else:
+                return (
+                    "unverifiable",
+                    BlastRadiusMatch(
+                        run_id=run.id,
+                        git_hash=run.git_hash,
+                        command=run.command,
+                        campaign_id=campaign_id,
+                        matched_files=[],
+                        reason=f"unparseable {pkg} version {ver!r} in {source_label}",
+                    ),
+                )
+        if not is_match:
+            return "unaffected", None
+        return (
+            "affected",
+            BlastRadiusMatch(
+                run_id=run.id,
+                git_hash=run.git_hash,
+                command=run.command,
+                campaign_id=campaign_id,
+                matched_files=[],
+                reason=f"{source_label} {pkg}=={ver} matches {specifier}",
+            ),
+        )
+
+    if target_version is not None:
+        if commit and (commit == target_version or commit.startswith(target_version)):
+            return (
+                "affected",
+                BlastRadiusMatch(
+                    run_id=run.id,
+                    git_hash=run.git_hash,
+                    command=run.command,
+                    campaign_id=campaign_id,
+                    matched_files=[],
+                    reason=f"{source_label} {pkg}@{commit} matches {target_version}",
+                ),
+            )
+        if ver:
+            try:
+                parsed_v = Version(ver)
+                parsed_t = Version(target_version)
+                if parsed_v == parsed_t:
+                    return (
+                        "affected",
+                        BlastRadiusMatch(
+                            run_id=run.id,
+                            git_hash=run.git_hash,
+                            command=run.command,
+                            campaign_id=campaign_id,
+                            matched_files=[],
+                            reason=f"{source_label} {pkg}=={ver} matches {target_version}",
+                        ),
+                    )
+                return "unaffected", None
+            except InvalidVersion:
+                if ver == target_version or target_version in ver:
+                    return (
+                        "affected",
+                        BlastRadiusMatch(
+                            run_id=run.id,
+                            git_hash=run.git_hash,
+                            command=run.command,
+                            campaign_id=campaign_id,
+                            matched_files=[],
+                            reason=f"{source_label} {pkg}=={ver} matches {target_version}",
+                        ),
+                    )
+                if not commit:
+                    return (
+                        "unverifiable",
+                        BlastRadiusMatch(
+                            run_id=run.id,
+                            git_hash=run.git_hash,
+                            command=run.command,
+                            campaign_id=campaign_id,
+                            matched_files=[],
+                            reason=f"{source_label} {pkg}=={ver} has no recorded commit -- cannot verify {target_version}",
+                        ),
+                    )
+                return "unaffected", None
+        return (
+            "unverifiable",
+            BlastRadiusMatch(
+                run_id=run.id,
+                git_hash=run.git_hash,
+                command=run.command,
+                campaign_id=campaign_id,
+                matched_files=[],
+                reason=f"{source_label} {pkg} missing version -- cannot compare to {target_version}",
+            ),
+        )
+
+    return (
+        "affected",
+        BlastRadiusMatch(
+            run_id=run.id,
+            git_hash=run.git_hash,
+            command=run.command,
+            campaign_id=campaign_id,
+            matched_files=[],
+            reason=f"{source_label} records {pkg}=={ver_label}",
+        ),
+    )
+
+
+def _assess_import_closure_run(
+    run: Run,
+    *,
+    target_module: str,
+    store: Any | None,
+    campaign_id: str,
+) -> tuple[str, BlastRadiusMatch | None]:
+    """Classify *run* against an ``--import-closure`` anchor via exit-shim loaded-files lists.
+
+    Runs with no loaded-files list MUST classify as ``unverifiable``, never ``unaffected``.
+    """
+    from bathos.parity.exit_shim import ExitShimError, load_loaded_files
+
+    if store is None:
+        return (
+            "unverifiable",
+            BlastRadiusMatch(
+                run_id=run.id,
+                git_hash=run.git_hash,
+                command=run.command,
+                campaign_id=campaign_id,
+                matched_files=[],
+                reason="no parity store configured -- cannot inspect exit-shim loaded-files list",
+            ),
+        )
+
+    try:
+        record = load_loaded_files(store.root, run.id)
+    except (ExitShimError, ValueError, OSError) as exc:
+        return (
+            "unverifiable",
+            BlastRadiusMatch(
+                run_id=run.id,
+                git_hash=run.git_hash,
+                command=run.command,
+                campaign_id=campaign_id,
+                matched_files=[],
+                reason=f"no loaded-files list ({exc})",
+            ),
+        )
+
+    coverage = str(record.get("coverage") or "")
+    processes = record.get("processes")
+    modules = record.get("modules")
+    if coverage == "none" or not processes or not isinstance(modules, list):
+        return (
+            "unverifiable",
+            BlastRadiusMatch(
+                run_id=run.id,
+                git_hash=run.git_hash,
+                command=run.command,
+                campaign_id=campaign_id,
+                matched_files=[],
+                reason=f"loaded-files list absent or empty (coverage={coverage or 'missing'})",
+            ),
+        )
+
+    is_path_like = "/" in target_module or target_module.endswith(".py")
+    matched_paths: list[str] = []
+    matched_mods: list[str] = []
+    for entry in modules:
+        if not isinstance(entry, Mapping):
+            continue
+        mod_name = str(entry.get("module") or "").strip()
+        mod_path = str(entry.get("path") or "").strip()
+        hit = (
+            bool(mod_name)
+            and (mod_name == target_module or mod_name.startswith(target_module + "."))
+        ) or (is_path_like and bool(mod_path) and _path_boundary_match(mod_path, target_module))
+        if hit:
+            if mod_path and mod_path not in matched_paths:
+                matched_paths.append(mod_path)
+            if mod_name and mod_name not in matched_mods:
+                matched_mods.append(mod_name)
+
+    if matched_mods or matched_paths:
+        return (
+            "affected",
+            BlastRadiusMatch(
+                run_id=run.id,
+                git_hash=run.git_hash,
+                command=run.command,
+                campaign_id=campaign_id,
+                matched_files=matched_paths,
+                reason=f"import_closure loaded {matched_mods or matched_paths}",
+            ),
+        )
+
+    unreadable = int(record.get("unreadable_records") or 0)
+    if unreadable > 0:
+        return (
+            "unverifiable",
+            BlastRadiusMatch(
+                run_id=run.id,
+                git_hash=run.git_hash,
+                command=run.command,
+                campaign_id=campaign_id,
+                matched_files=[],
+                reason=f"loaded-files list incomplete ({unreadable} unreadable process record(s))",
+            ),
+        )
+
+    return "unaffected", None
+
+
 def assess_blast_radius(
     catalog_dir: Path | str,
     project_root: Path | str,
@@ -1423,6 +2035,12 @@ def assess_blast_radius(
     sidecar: str | None = None,
     input_artifact: str | None = None,
     instrument: str | None = None,
+    reference: str | None = None,
+    registry: str | None = None,
+    tolerance_basis: str | None = None,
+    package: str | None = None,
+    import_closure: str | None = None,
+    parity_store: Path | str | None = None,
     where: str | None = None,
     project: str | None = None,
 ) -> BlastRadiusReport:
@@ -1461,12 +2079,25 @@ def assess_blast_radius(
     """
     n_anchors = sum(
         x is not None
-        for x in (commit, commit_range, files, sidecar, input_artifact, instrument)
+        for x in (
+            commit,
+            commit_range,
+            files,
+            sidecar,
+            input_artifact,
+            instrument,
+            reference,
+            registry,
+            tolerance_basis,
+            package,
+            import_closure,
+        )
     ) + int(dependency)
     if n_anchors != 1:
         raise ValueError(
             "assess_blast_radius requires exactly one of commit, commit_range, files, "
-            f"dependency=True, sidecar, input_artifact, or instrument (got {n_anchors})"
+            "dependency=True, sidecar, input_artifact, instrument, reference, registry, "
+            f"tolerance_basis, package, or import_closure (got {n_anchors})"
         )
 
     where_clean: str | None = None
@@ -1499,6 +2130,12 @@ def assess_blast_radius(
     inst_spec: SpecifierSet | None = None
     inst_defect: Any | None = None
     inst_ver_key = ""
+
+    decl_target = ""
+    pkg_name = ""
+    pkg_ver: str | None = None
+    pkg_spec: SpecifierSet | None = None
+    imp_module = ""
 
     if dependency:
         anchor_kind = "dependency"
@@ -1563,6 +2200,30 @@ def assess_blast_radius(
             art_path = anchor_value
         if art_path:
             changed_files = [art_path]
+    elif reference is not None:
+        decl_target = _strip_anchor_prefix(reference, "reference")
+        if not decl_target:
+            raise ValueError("reference anchor must be non-empty")
+        anchor_kind, anchor_value = "reference", decl_target
+    elif registry is not None:
+        decl_target = _strip_anchor_prefix(registry, "registry")
+        if not decl_target:
+            raise ValueError("registry anchor must be non-empty")
+        anchor_kind, anchor_value = "registry", decl_target
+    elif tolerance_basis is not None:
+        decl_target = _strip_anchor_prefix(tolerance_basis, "tolerance_basis")
+        if not decl_target:
+            raise ValueError("tolerance_basis anchor must be non-empty")
+        anchor_kind, anchor_value = "tolerance_basis", decl_target
+    elif package is not None:
+        anchor_kind = "package"
+        pkg_name, pkg_ver, pkg_spec = _resolve_package_spec(package)
+        anchor_value = _strip_anchor_prefix(package, "package")
+    elif import_closure is not None:
+        imp_module = _strip_anchor_prefix(import_closure, "import_closure")
+        if not imp_module:
+            raise ValueError("import_closure anchor must be non-empty")
+        anchor_kind, anchor_value = "import_closure", imp_module
     else:
         assert instrument is not None
         raw_instrument = instrument.strip()
@@ -1622,6 +2283,14 @@ def assess_blast_radius(
             warnings.append(_campaign_read_warning(exc))
 
     ctx = _MatchContext(project_root)
+    store_obj = (
+        _resolve_parity_store_obj(parity_store, project_root)
+        if anchor_kind in ("reference", "registry", "tolerance_basis", "package", "import_closure")
+        else None
+    )
+    decl_cache: dict[str, tuple[dict[str, Any] | None, str | None]] = {}
+    env_cache: dict[str, tuple[dict[str, Any] | None, str | None]] = {}
+    decl_seen_count = 0
     matched_anywhere: set[str] = set()
     affected: list[BlastRadiusMatch] = []
     unverifiable: list[BlastRadiusMatch] = []
@@ -1701,6 +2370,63 @@ def assess_blast_radius(
             elif bucket == "unverifiable" and match is not None:
                 unverifiable.append(match)
                 matched_anywhere.update(match.matched_files)
+            else:
+                unaffected_run_ids.append(run.id)
+            continue
+
+        if anchor_kind in ("reference", "registry", "tolerance_basis"):
+            bucket, match, had_decl = _assess_declaration_anchor_run(
+                run,
+                kind=anchor_kind,
+                target=decl_target,
+                store=store_obj,
+                ctx=ctx,
+                catalog_dir=Path(catalog_dir),
+                campaign_id=camp_id,
+                decl_cache=decl_cache,
+            )
+            if had_decl:
+                decl_seen_count += 1
+            if bucket == "affected" and match is not None:
+                affected.append(match)
+            elif bucket == "unverifiable" and match is not None:
+                unverifiable.append(match)
+            else:
+                unaffected_run_ids.append(run.id)
+            continue
+
+        if anchor_kind == "package":
+            bucket, match = _assess_package_run(
+                run,
+                pkg=pkg_name,
+                target_version=pkg_ver,
+                specifier=pkg_spec,
+                store=store_obj,
+                project_root=project_root,
+                catalog_dir=Path(catalog_dir),
+                campaign_id=camp_id,
+                env_cache=env_cache,
+            )
+            if bucket == "affected" and match is not None:
+                affected.append(match)
+            elif bucket == "unverifiable" and match is not None:
+                unverifiable.append(match)
+            else:
+                unaffected_run_ids.append(run.id)
+            continue
+
+        if anchor_kind == "import_closure":
+            bucket, match = _assess_import_closure_run(
+                run,
+                target_module=imp_module,
+                store=store_obj,
+                campaign_id=camp_id,
+            )
+            if bucket == "affected" and match is not None:
+                affected.append(match)
+                matched_anywhere.update(match.matched_files)
+            elif bucket == "unverifiable" and match is not None:
+                unverifiable.append(match)
             else:
                 unaffected_run_ids.append(run.id)
             continue
@@ -1826,6 +2552,17 @@ def assess_blast_radius(
             f"no run recorded dependency_provenance for '{inst_pkg}' ({inst_ver_key}); "
             f"if '{inst_pkg}' was not listed in [provenance] track_packages, zero matches "
             "is unverified, not clean."
+        )
+    elif (
+        anchor_kind in ("reference", "registry", "tolerance_basis")
+        and all_runs
+        and decl_seen_count == 0
+        and not affected
+        and not unverifiable
+    ):
+        warnings.append(
+            f"no run recorded declaration_blob_sha256 or parity declaration metadata for {anchor_kind} "
+            f"anchor '{anchor_value}'; zero matches is unverified if runs predated parity declarations."
         )
 
     for key in ctx.truncated:

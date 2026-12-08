@@ -262,6 +262,13 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     # Cluster / child bathos version & capability skew (#6928).
     CAPABILITY_SKEW = "capability_skew"
 
+    # Outcome- & class-aware union gate laundering tripwire (WP18).
+    LAUNDERING_TRIPWIRE = "laundering_tripwire"
+
+    # Parity WP06 component tree & WP09a RNG checks (spec 261123 §3.5, §3.8).
+    PARITY_COMPONENT_ERROR = "parity_component_error"
+    PARITY_RNG_ERROR = "parity_rng_error"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -452,6 +459,11 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.EPISTEMIC_SCOPE_BLOCKED: "This target falls inside an open escalation packet's blocked_scope or an active stopped_no_decision_change line. Resolve the escalation packet via interactive CLI `bth escalate resolve`, or revise the hypothesis/sidecar before continuing.",
     # Cluster / child bathos version & capability skew (#6928).
     BathosErrorCode.CAPABILITY_SKEW: "Upgrade bathos so local, cluster, and child environments match the required parity ring, capabilities, and commit (e.g. `uv tool install --force git+https://github.com/maraxen/bathos@<commit>` or `uv tool install --force .`).",
+    # Outcome- & class-aware union gate laundering tripwire (WP18).
+    BathosErrorCode.LAUNDERING_TRIPWIRE: "Confirmatory run matches a prior exploratory run without [holdout] or derived_from_observation. Add a fresh [holdout] or promote via an observation before concluding.",
+    # Parity WP06 component tree & WP09a RNG checks (spec 261123 §3.5, §3.8).
+    BathosErrorCode.PARITY_COMPONENT_ERROR: "Fix the [[component]] tree declaration or execution order (acyclic parents, root with parent='', distinct sibling order, children before composite parent).",
+    BathosErrorCode.PARITY_RNG_ERROR: "Declare every RNG draw site under [rng] or remove undeclared random draws/generator constructions from deterministic parity code.",
 }
 
 
@@ -684,8 +696,11 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "ReportLintError": BathosErrorCode.DOCUMENT_INVALID,
     "InputStoreError": BathosErrorCode.CATALOG_ERROR,
     "SealedDumpError": BathosErrorCode.CATALOG_ERROR,
+    "ParityMetricError": BathosErrorCode.INVALID_PARAM,
+    "MissingStatsExtraError": BathosErrorCode.INTERNAL,
     "ParityStoreConfigError": BathosErrorCode.INVALID_PARAM,
     "ParityStoreUnavailableError": BathosErrorCode.CATALOG_ERROR,
+    "ReferenceEnvCaptureError": BathosErrorCode.CATALOG_ERROR,
     # Parity Ring 1 WP17 gate ladder kit
     "GateLadderConfigError": BathosErrorCode.GATE_LADDER_CONFIG_INVALID,
     # Parity WP02 ledger (spec 261123), same codes as the parity store and declare errors
@@ -705,6 +720,12 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "JudgementConflictError": BathosErrorCode.INVALID_PARAM,
     "JudgementAppendError": BathosErrorCode.CATALOG_ERROR,
     "JudgementTranscriptError": BathosErrorCode.INVALID_PARAM,
+    # Parity WP15 metric-choice ledger (spec 261123 §3.12)
+    "MetricLedgerError": BathosErrorCode.CATALOG_ERROR,
+    "MetricLedgerUnregisteredError": BathosErrorCode.PARITY_REGISTER_ERROR,
+    # Parity WP29a record-level audit (spec 261123 §10.4)
+    "ParityRecordAuditError": BathosErrorCode.CATALOG_ERROR,
+    "AuditUsageError": BathosErrorCode.INVALID_PARAM,
     # Parity Ring 2 (WP03b, WP10a, WP10b, WP11, WP44, WP58; spec 261123)
     "SchemaVersionError": BathosErrorCode.DOCUMENT_INVALID,
     "PortableRecordError": BathosErrorCode.CATALOG_ERROR,
@@ -785,6 +806,11 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "EpistemicScopeBlockedError": BathosErrorCode.EPISTEMIC_SCOPE_BLOCKED,
     # Cluster / child bathos version & capability skew (#6928)
     "CapabilitySkewError": BathosErrorCode.CAPABILITY_SKEW,
+    # Outcome- & class-aware union gate laundering tripwire (WP18)
+    "LaunderingTripwireError": BathosErrorCode.LAUNDERING_TRIPWIRE,
+    # Parity WP06 component tree & WP09a RNG checks (spec 261123 §3.5, §3.8)
+    "ComponentTreeError": BathosErrorCode.PARITY_COMPONENT_ERROR,
+    "RngCheckError": BathosErrorCode.PARITY_RNG_ERROR,
 }
 
 
@@ -1636,3 +1662,30 @@ class CapabilitySkewError(BathosError):
     """Raised when local, cluster, or child bathos fails parity ring, capability, or commit checks (#6928)."""
 
     code: BathosErrorCode = BathosErrorCode.CAPABILITY_SKEW
+
+
+class LaunderingTripwireError(BathosError):
+    """Raised when a confirmatory run matches a prior exploratory run without holdout/observation (WP18)."""
+
+    code: BathosErrorCode = BathosErrorCode.LAUNDERING_TRIPWIRE
+
+    def __init__(
+        self,
+        message: str = "Laundering tripwire triggered at union gate",
+        *,
+        tripwires: list[dict[str, Any]] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.tripwires = tripwires or []
+
+
+class ComponentTreeError(BathosError):
+    """Raised when a parity [[component]] tree or its execution order is invalid (WP06)."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_COMPONENT_ERROR
+
+
+class RngCheckError(BathosError):
+    """Raised when parity RNG draw-site tracking or verification encounters an invalid site/state (WP09a)."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_RNG_ERROR

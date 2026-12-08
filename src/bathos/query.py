@@ -9,7 +9,7 @@ import re
 import time
 from collections.abc import Iterable
 from contextlib import suppress
-from dataclasses import MISSING
+from dataclasses import MISSING, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -1104,6 +1104,158 @@ def lineage(run_id: str, catalog_dir: Path, depth: int = 50) -> list[Run]:
         return [run for run in runs if run is not None]
     except Exception as e:
         raise CatalogError(f"Failed to query lineage for run {run_id}: {e}") from e
+    finally:
+        db.close()
+
+
+@dataclass(frozen=True)
+class LineageGraph:
+    """Result of a multi-parent ancestor DAG walk for a run (WP20)."""
+
+    root_run_id: str
+    runs: list[Run]
+    edges: list[tuple[str, str]]
+    parent_edges: dict[str, list[str]]
+    cycles: list[list[str]]
+    cycle_detected: bool
+    truncated: bool = False
+
+
+def lineage_graph(run_id: str, catalog_dir: Path, depth: int = 50) -> LineageGraph:
+    """Traverse the full multi-parent ancestor DAG (``run_edges`` + ``parent_run_id``).
+
+    Terminates cleanly and reports any cycle present in storage instead of
+    looping or silently truncating.
+
+    Args:
+        run_id: Starting run ID (full or unambiguous prefix).
+        catalog_dir: Path to catalog directory.
+        depth: Maximum number of ancestor hops to traverse.
+
+    Returns:
+        :class:`LineageGraph` with chronologically ordered runs, edges, and cycle report.
+    """
+    if depth < 0:
+        raise ValueError(f"depth must be >= 0, got {depth}")
+
+    if not catalog_readable(catalog_dir):
+        return LineageGraph(
+            root_run_id=run_id,
+            runs=[],
+            edges=[],
+            parent_edges={},
+            cycles=[],
+            cycle_detected=False,
+        )
+
+    root_run = get_run(run_id, catalog_dir, include_superseded=True)
+    if root_run is None:
+        return LineageGraph(
+            root_run_id=run_id,
+            runs=[],
+            edges=[],
+            parent_edges={},
+            cycles=[],
+            cycle_detected=False,
+        )
+
+    db = connect_read(catalog_dir, read_only=True)
+    db.execute("SET TimeZone='UTC'")
+    try:
+        edge_map: dict[str, set[str]] = {}
+        with suppress(duckdb.Error):
+            for child_id, parent_id in db.execute(
+                "SELECT child_run_id, parent_run_id FROM run_edges"
+            ).fetchall():
+                if child_id and parent_id:
+                    edge_map.setdefault(str(child_id), set()).add(str(parent_id))
+
+        with suppress(Exception):
+            from bathos.campaign_edges import _uningested_edges
+            from bathos.runlog.mode import is_log_mode
+
+            if is_log_mode(catalog_dir):
+                extra = _uningested_edges(db, catalog_dir, "run", "runs")
+                for cid, pids in extra.items():
+                    edge_map.setdefault(str(cid), set()).update(str(p) for p in pids if p)
+
+        fetched: dict[str, Run | None] = {root_run.id: root_run}
+
+        def _fetch(rid: str) -> Run | None:
+            if rid in fetched:
+                return fetched[rid]
+            cur = db.execute("SELECT * FROM runs WHERE id = ?", [rid])
+            row = cur.fetchone()
+            if row is None:
+                fetched[rid] = None
+                return None
+            columns = [d[0] for d in cur.description]
+            run_obj = _row_to_run(row, columns)
+            fetched[rid] = run_obj
+            return run_obj
+
+        def _parents_of(rid: str) -> list[str]:
+            parents: set[str] = set(edge_map.get(rid, ()))
+            robj = _fetch(rid)
+            if robj is not None and robj.parent_run_id:
+                parents.add(robj.parent_run_id)
+            return sorted(parents)
+
+        state: dict[str, int] = {}
+        min_depth: dict[str, int] = {}
+        stack: list[str] = []
+        recorded_edges: set[tuple[str, str]] = set()
+        cycles: list[list[str]] = []
+        seen_cycle_sigs: set[tuple[str, ...]] = set()
+        truncated = False
+
+        def _dfs(cur_id: str, cur_depth: int) -> None:
+            nonlocal truncated
+            state[cur_id] = 1
+            min_depth[cur_id] = min(min_depth.get(cur_id, cur_depth), cur_depth)
+            stack.append(cur_id)
+            for p_id in _parents_of(cur_id):
+                recorded_edges.add((cur_id, p_id))
+                if state.get(p_id) == 1:
+                    idx = stack.index(p_id)
+                    cyc = [*stack[idx:], p_id]
+                    sig = tuple(cyc)
+                    if sig not in seen_cycle_sigs:
+                        seen_cycle_sigs.add(sig)
+                        cycles.append(cyc)
+                    continue
+                if cur_depth >= depth:
+                    truncated = True
+                    continue
+                next_d = cur_depth + 1
+                if state.get(p_id, 0) == 0 or (
+                    state.get(p_id) == 2 and next_d < min_depth.get(p_id, next_d)
+                ):
+                    _dfs(p_id, next_d)
+            stack.pop()
+            state[cur_id] = 2
+
+        _dfs(root_run.id, 0)
+
+        runs = sorted(
+            [r for r in fetched.values() if r is not None],
+            key=lambda r: (r.timestamp, r.id),
+        )
+        edges = sorted(recorded_edges)
+        parent_edges: dict[str, list[str]] = {}
+        for cid, pid in edges:
+            parent_edges.setdefault(cid, []).append(pid)
+        return LineageGraph(
+            root_run_id=root_run.id,
+            runs=runs,
+            edges=edges,
+            parent_edges=parent_edges,
+            cycles=cycles,
+            cycle_detected=bool(cycles),
+            truncated=truncated,
+        )
+    except Exception as e:
+        raise CatalogError(f"Failed to query lineage graph for run {run_id}: {e}") from e
     finally:
         db.close()
 

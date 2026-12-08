@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -148,10 +148,23 @@ def _extract_port_provenance(run: Run) -> dict[str, Any] | None:
     return pp if isinstance(pp, dict) and pp else None
 
 
+def _ancestor_citation_entry(anc: Run) -> dict[str, Any]:
+    return {
+        "run_id": anc.id,
+        "sidecar_sha256": anc.sidecar_sha256 or None,
+        "declaration_blob_sha256": anc.declaration_blob_sha256 or None,
+        "env_blob_sha256": anc.env_blob_sha256 or None,
+    }
+
+
 def format_citation(
     run: Run,
     fmt: str = "markdown",
     supersession_banners: list[dict[str, Any]] | None = None,
+    *,
+    ancestors: Sequence[Run] | None = None,
+    catalog_dir: Path | str | None = None,
+    cycles: list[list[str]] | None = None,
 ) -> str:
     """Format a structured citation for a run.
 
@@ -160,10 +173,22 @@ def format_citation(
         fmt: Output format. Options: "markdown" (default), "json".
         supersession_banners: Optional list of active SupersessionBanner dicts
             retracting claims on parent verdicts linked to this run.
+        ancestors: Optional pre-resolved ancestor runs (excluding *run*).
+        catalog_dir: Optional catalog directory used to walk all ancestors via
+            ``run_edges`` + ``parent_run_id`` when *ancestors* is omitted.
+        cycles: Optional cycle list reported from the ancestor DAG walk.
 
     Returns:
         Formatted citation string.
     """
+    if ancestors is None and catalog_dir is not None:
+        from bathos.query import lineage_graph
+
+        lg = lineage_graph(run.id, Path(catalog_dir))
+        ancestors = [r for r in lg.runs if r.id != run.id]
+        if cycles is None:
+            cycles = lg.cycles
+
     # Handle pre-v0.6 runs with missing manifest fields
     manifest_hash = run.manifest_sha256 if run.manifest_sha256 else "not recorded — pre-v0.6"
     manifest_path_display = run.manifest_path if run.manifest_path else "not recorded — pre-v0.6"
@@ -195,6 +220,15 @@ def format_citation(
             "outcome": run.outcome or "unknown",
             "timestamp": str(run.timestamp),
         }
+        if getattr(run, "declaration_blob_sha256", None):
+            payload["declaration_blob_sha256"] = run.declaration_blob_sha256
+        if getattr(run, "env_blob_sha256", None):
+            payload["env_blob_sha256"] = run.env_blob_sha256
+        if ancestors is not None:
+            payload["ancestors"] = [_ancestor_citation_entry(a) for a in ancestors]
+        if cycles:
+            payload["cycle_detected"] = True
+            payload["cycles"] = cycles
         if imported_host:
             payload["imported_from_host"] = imported_host
             payload["import_method"] = imp_method
@@ -253,6 +287,18 @@ def format_citation(
             parts.append(f"modules={len(mods)}")
         lines.append(f"  Port provenance:  {', '.join(parts) or 'declared'}")
         lines.append("  Provenance note:  parity proves behaviour, never independence")
+    if ancestors:
+        lines.append(f"  Ancestors ({len(ancestors)}):")
+        for anc in ancestors:
+            sc_disp = anc.sidecar_sha256 or "not recorded"
+            decl_disp = anc.declaration_blob_sha256 or "none"
+            env_disp = anc.env_blob_sha256 or "not recorded"
+            lines.append(
+                f"    - {anc.id} | sidecar_sha256={sc_disp} | "
+                f"declaration_blob_sha256={decl_disp} | env_blob_sha256={env_disp}"
+            )
+    if cycles:
+        lines.append(f"  WARNING: cycle detected in lineage: {cycles}")
     return "\n".join(lines)
 
 

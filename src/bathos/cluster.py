@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import shlex
 import subprocess
+import sys
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from bathos.runtime_info import PARITY_CAPABILITIES, PARITY_RING, get_bathos_identity
 
@@ -468,3 +471,387 @@ def pull_path(remote: str, remote_path: str, local_dest: str) -> None:
                 "(~/.local/share/uv/tools/myxcel/lib/python*/site-packages/myxcel/rsync.py)."
             )
         raise RuntimeError(result.stderr)
+
+
+@dataclass(frozen=True)
+class SubmitEnvSnapshot:
+    """Submit-time environment snapshot captured alongside ``bth submit``."""
+
+    blob: dict[str, Any]
+    blob_sha256: str
+    completeness: str
+    storage: str
+    inline_json: str | None
+    pool_critical: dict[str, dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class SubmitRunEnvComparison:
+    """Comparison between submit-time and remote run-time pool-critical env fields."""
+
+    run_id: str
+    slurm_job_id: str
+    matched: bool
+    comparable: bool
+    mismatches: list[dict[str, Any]]
+    submit_sha256: str | None
+    run_sha256: str | None
+    summary: str
+
+
+def _unwrap_command_for_probe(command: Sequence[str] | str) -> list[str]:
+    """Extract the inner command argv from a ``bth submit`` command for env probing."""
+    if isinstance(command, str):
+        try:
+            tokens = shlex.split(command)
+        except ValueError:
+            tokens = command.split()
+    else:
+        tokens = list(command)
+    if not tokens:
+        return [sys.executable, "-m", "site"]
+
+    run_idx: int | None = None
+    if Path(tokens[0]).name == "bth" and len(tokens) >= 2 and tokens[1] == "run":
+        run_idx = 1
+    elif (
+        len(tokens) >= 4
+        and _is_python_token(tokens[0])
+        and tokens[1] == "-m"
+        and tokens[2] == "bathos"
+        and tokens[3] == "run"
+    ):
+        run_idx = 3
+
+    if run_idx is not None:
+        inner = tokens[run_idx + 1 :]
+        if "--" in inner:
+            inner = inner[inner.index("--") + 1 :]
+        else:
+            value_flags = {
+                "--sidecar",
+                "--tags",
+                "--tag",
+                "--derived-from",
+                "--output-paths",
+                "--campaign",
+                "--deciding-check-for",
+                "--from-observation",
+                "--seed",
+            }
+            i = 0
+            while i < len(inner):
+                tok = inner[i]
+                if tok in value_flags:
+                    i += 2
+                    continue
+                if tok.startswith("-"):
+                    i += 1
+                    continue
+                break
+            inner = inner[i:]
+        if inner:
+            tokens = inner
+
+    return tokens
+
+
+def extract_pool_critical_fields(blob: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Extract static pool-critical fields from an ``env_blob/1`` mapping."""
+    from bathos.env_capture import POOL_CRITICAL_STATIC
+
+    if not isinstance(blob, Mapping):
+        return {}
+    groups = blob.get("groups") if isinstance(blob.get("groups"), Mapping) else blob
+    if not isinstance(groups, Mapping):
+        return {}
+    extracted: dict[str, dict[str, Any]] = {}
+    for dotted in POOL_CRITICAL_STATIC:
+        group, _, key = dotted.partition(".")
+        grp_obj = groups.get(group)
+        if not isinstance(grp_obj, Mapping):
+            continue
+        entry = grp_obj.get(key)
+        if isinstance(entry, Mapping):
+            extracted[dotted] = {
+                "status": entry.get("status"),
+                "value": entry.get("value"),
+            }
+        elif entry is not None:
+            extracted[dotted] = {"status": "captured", "value": entry}
+    return extracted
+
+
+def capture_submit_env_snapshot(
+    command: Sequence[str] | str,
+    *,
+    cwd: Path,
+    sidecar_path: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+    git: Any = None,
+) -> SubmitEnvSnapshot:
+    """Capture a submit-time environment snapshot for ``bth submit`` (WP12b)."""
+    from bathos.env_capture import capture_env
+    from bathos.git import capture_run_git_state
+
+    probe_argv = _unwrap_command_for_probe(command)
+    eff_git = git if git is not None else capture_run_git_state(None, cwd)
+    cap = capture_env(
+        argv=probe_argv,
+        cwd=cwd,
+        git=eff_git,
+        lock_sha256=None,
+        sidecar_path=sidecar_path,
+        environ=environ,
+        allow_off=False,
+    )
+    assert cap is not None
+    return SubmitEnvSnapshot(
+        blob=cap.blob,
+        blob_sha256=cap.blob_sha256,
+        completeness=cap.completeness,
+        storage=cap.storage,
+        inline_json=cap.inline_json,
+        pool_critical=extract_pool_critical_fields(cap.blob),
+    )
+
+
+def compare_submit_run_env(
+    submit_blob: Mapping[str, Any] | None,
+    run_blob: Mapping[str, Any] | None,
+    *,
+    run_id: str = "",
+    slurm_job_id: str = "",
+    submit_sha256: str | None = None,
+    run_sha256: str | None = None,
+) -> SubmitRunEnvComparison:
+    """Compare submit-time and run-time pool-critical fields, flagging any mismatch."""
+    from bathos.env_capture import POOL_CRITICAL_STATIC
+
+    if not isinstance(submit_blob, Mapping) or not isinstance(run_blob, Mapping):
+        missing = []
+        if not isinstance(submit_blob, Mapping):
+            missing.append("submit_env_blob")
+        if not isinstance(run_blob, Mapping):
+            missing.append("run_env_blob")
+        return SubmitRunEnvComparison(
+            run_id=run_id,
+            slurm_job_id=slurm_job_id,
+            matched=False,
+            comparable=False,
+            mismatches=[{"field": m, "reason": "missing_env_blob"} for m in missing],
+            submit_sha256=submit_sha256,
+            run_sha256=run_sha256,
+            summary=f"cannot compare submit/run env ({', '.join(missing)} missing)",
+        )
+
+    s_fields = extract_pool_critical_fields(submit_blob)
+    r_fields = extract_pool_critical_fields(run_blob)
+    mismatches: list[dict[str, Any]] = []
+    for dotted in POOL_CRITICAL_STATIC:
+        s_entry = s_fields.get(dotted)
+        r_entry = r_fields.get(dotted)
+        s_status = s_entry.get("status") if isinstance(s_entry, Mapping) else None
+        r_status = r_entry.get("status") if isinstance(r_entry, Mapping) else None
+        s_val = s_entry.get("value") if isinstance(s_entry, Mapping) else None
+        r_val = r_entry.get("value") if isinstance(r_entry, Mapping) else None
+        if s_status != r_status or s_val != r_val:
+            mismatches.append(
+                {
+                    "field": dotted,
+                    "submit_status": s_status,
+                    "submit_value": s_val,
+                    "run_status": r_status,
+                    "run_value": r_val,
+                }
+            )
+
+    matched = len(mismatches) == 0
+    if matched:
+        summary = "submit and run pool-critical environment fields match"
+    else:
+        names = ", ".join(m["field"] for m in mismatches)
+        summary = f"submit/run pool-critical environment mismatch on: {names}"
+    return SubmitRunEnvComparison(
+        run_id=run_id,
+        slurm_job_id=slurm_job_id,
+        matched=matched,
+        comparable=True,
+        mismatches=mismatches,
+        submit_sha256=submit_sha256,
+        run_sha256=run_sha256,
+        summary=summary,
+    )
+
+
+def _load_blob_json(
+    *,
+    inline_json: str | None,
+    blob_sha256: str | None,
+    store_root: Path | None,
+    environ: Mapping[str, str] | None,
+) -> Mapping[str, Any] | None:
+    if isinstance(inline_json, str) and inline_json.strip():
+        try:
+            parsed = json.loads(inline_json)
+            if isinstance(parsed, Mapping):
+                return parsed
+        except (ValueError, TypeError):
+            pass
+    if isinstance(blob_sha256, str) and len(blob_sha256.strip()) == 64:
+        from bathos.parity.store import ParityStore, resolve_parity_store
+
+        target_root = store_root
+        if target_root is None:
+            with contextlib.suppress(Exception):
+                res = resolve_parity_store(
+                    start_dir=Path.cwd(), env=dict(os.environ if environ is None else environ)
+                )
+                target_root = res.path
+        if target_root is not None:
+            with contextlib.suppress(OSError, ValueError, UnicodeDecodeError):
+                raw = ParityStore(target_root).get_bytes(blob_sha256.strip().lower())
+                parsed = json.loads(raw.decode("utf-8"))
+                if isinstance(parsed, Mapping):
+                    return parsed
+    return None
+
+
+def _lookup_submit_records(catalog_dir: Path) -> list[dict[str, Any]]:
+    """Read submit provenance records from index.db or submits/*.parquet."""
+    from bathos.index import read_submit_records
+
+    rows = read_submit_records(catalog_dir)
+    if rows:
+        return rows
+
+    submits_dir = catalog_dir / "submits"
+    if not submits_dir.is_dir():
+        return rows
+    import pyarrow.parquet as pq
+
+    for pq_file in sorted(submits_dir.rglob("*.parquet")):
+        if pq_file.name.endswith(".tmp") or pq_file.name.endswith(".tmp.parquet"):
+            continue
+        with contextlib.suppress(Exception):
+            tbl = pq.read_table(str(pq_file))
+            d = tbl.to_pydict()
+            n = tbl.num_rows
+            for i in range(n):
+                jid = (
+                    (d.get("slurm_job_id", [None] * n)[i] or "")
+                    or (d.get("myxcel_job_id", [None] * n)[i] or "")
+                )
+                rows.append(
+                    {
+                        "slurm_job_id": jid,
+                        "submit_env_blob_sha256": d.get("submit_env_blob_sha256", [None] * n)[i],
+                        "submit_env_blob_inline": d.get("submit_env_blob_inline", [None] * n)[i],
+                        "submitted_at": str(d.get("submitted_at", [""] * n)[i] or ""),
+                    }
+                )
+    return rows
+
+
+def compare_submitted_job_env(
+    catalog_dir: Path,
+    slurm_job_id: str,
+    *,
+    store_root: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> list[SubmitRunEnvComparison]:
+    """Compare a submitted job's submit-time env snapshot against synced runs with *slurm_job_id*."""
+    from bathos.catalog import read_runs
+
+    if not slurm_job_id:
+        return []
+    submits = [
+        r
+        for r in _lookup_submit_records(catalog_dir)
+        if r.get("slurm_job_id") == slurm_job_id
+        and (r.get("submit_env_blob_sha256") or r.get("submit_env_blob_inline"))
+    ]
+    if not submits:
+        return []
+    submits.sort(key=lambda r: str(r.get("submitted_at") or ""))
+    sub = submits[-1]
+    submit_sha = sub.get("submit_env_blob_sha256")
+    submit_blob = _load_blob_json(
+        inline_json=sub.get("submit_env_blob_inline"),
+        blob_sha256=submit_sha,
+        store_root=store_root,
+        environ=environ,
+    )
+    runs = [r for r in read_runs(catalog_dir) if r.slurm_job_id == slurm_job_id]
+    results: list[SubmitRunEnvComparison] = []
+    for run in runs:
+        run_blob = _load_blob_json(
+            inline_json=run.env_blob_inline,
+            blob_sha256=run.env_blob_sha256,
+            store_root=store_root,
+            environ=environ,
+        )
+        results.append(
+            compare_submit_run_env(
+                submit_blob,
+                run_blob,
+                run_id=run.id,
+                slurm_job_id=slurm_job_id,
+                submit_sha256=submit_sha,
+                run_sha256=run.env_blob_sha256,
+            )
+        )
+    return results
+
+
+def compare_synced_runs_env(
+    catalog_dir: Path,
+    *,
+    slurm_job_ids: Sequence[str] | None = None,
+    store_root: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> list[SubmitRunEnvComparison]:
+    """Inspect synced runs with ``slurm_job_id`` against their submit-time env snapshots."""
+    from bathos.catalog import read_runs
+
+    target_ids = set(slurm_job_ids) if slurm_job_ids is not None else None
+    submits_by_job = {
+        str(r["slurm_job_id"]): r
+        for r in _lookup_submit_records(catalog_dir)
+        if r.get("slurm_job_id")
+        and (r.get("submit_env_blob_sha256") or r.get("submit_env_blob_inline"))
+    }
+    if not submits_by_job:
+        return []
+    comparisons: list[SubmitRunEnvComparison] = []
+    for run in read_runs(catalog_dir):
+        jid = run.slurm_job_id
+        if not jid or jid not in submits_by_job:
+            continue
+        if target_ids is not None and jid not in target_ids:
+            continue
+        sub = submits_by_job[jid]
+        submit_sha = sub.get("submit_env_blob_sha256")
+        submit_blob = _load_blob_json(
+            inline_json=sub.get("submit_env_blob_inline"),
+            blob_sha256=submit_sha,
+            store_root=store_root,
+            environ=environ,
+        )
+        run_blob = _load_blob_json(
+            inline_json=run.env_blob_inline,
+            blob_sha256=run.env_blob_sha256,
+            store_root=store_root,
+            environ=environ,
+        )
+        comparisons.append(
+            compare_submit_run_env(
+                submit_blob,
+                run_blob,
+                run_id=run.id,
+                slurm_job_id=jid,
+                submit_sha256=submit_sha,
+                run_sha256=run.env_blob_sha256,
+            )
+        )
+    return comparisons

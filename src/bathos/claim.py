@@ -16,6 +16,7 @@ from typing import Any
 
 import duckdb
 
+from bathos.errors import LaunderingTripwireError
 from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS
 from bathos.telemetry import event
 
@@ -2010,32 +2011,375 @@ def differential_confound_check(
     return {"clauses": results}
 
 
-def run_union_gate(
+@dataclass(frozen=True)
+class UnionGateResult:
+    """Structured result of outcome- and class-aware union gate evaluation (WP18)."""
+
+    verdict: str
+    legacy_verdict: str
+    uncovered_clauses: list[str]
+    legacy_uncovered_clauses: list[str]
+    covered_clauses: list[str]
+    contradicted_clauses: list[str]
+    clause_verdicts: dict[str, str]
+    exploratory_excluded_runs: list[str]
+    laundering_tripwires: list[dict[str, Any]]
+    shadow_emitted: bool = False
+
+
+_EXPLICIT_FAILURE_OUTCOMES = frozenset({"fail", "failed", "marginal", "rejected", "no-go", "unstable"})
+
+
+def _parse_disc_list(raw: Any) -> list[str] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        return [str(x) for x in raw]
+    if isinstance(raw, str) and raw:
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        if isinstance(parsed, list):
+            return [str(x) for x in parsed]
+    return None
+
+
+def _table_columns(db: duckdb.DuckDBPyConnection, table_name: str) -> set[str]:
+    try:
+        return {str(r[0]) for r in db.execute(f"DESCRIBE {table_name}").fetchall()}
+    except Exception:
+        return set()
+
+
+def _fetch_member_run_records(
+    db: duckdb.DuckDBPyConnection,
+    campaign_id: str,
+    runs_tbl: str,
+    cat_dir: Path | None,
+) -> dict[str, dict[str, Any]]:
+    """Collect member run records (warm + cool/log-mode) for union gate evaluation."""
+    from bathos.campaigns import union_campaign_member_ids
+
+    cols = _table_columns(db, runs_tbl)
+    want_cols = [
+        c
+        for c in (
+            "id",
+            "claim_discriminates",
+            "outcome",
+            "epistemic_class",
+            "script_sha256",
+            "sidecar_path",
+            "sidecar_sha256",
+            "timestamp",
+        )
+        if not cols or c in cols
+    ]
+    if "id" not in want_cols:
+        want_cols.insert(0, "id")
+    if "claim_discriminates" not in want_cols:
+        want_cols.append("claim_discriminates")
+
+    select_sql = ", ".join(f"r.{c}" for c in want_cols)
+    records: dict[str, dict[str, Any]] = {}
+    seen_in_raw_runs: set[str] = set()
+    try:
+        for (rid,) in db.execute(
+            "SELECT r.id FROM campaign_runs cr JOIN runs r ON cr.run_id = r.id WHERE cr.campaign_id = ?",
+            [campaign_id],
+        ).fetchall():
+            seen_in_raw_runs.add(str(rid))
+    except Exception:
+        pass
+
+    def _pack_row(col_names: list[str], row: tuple[Any, ...]) -> dict[str, Any]:
+        d = dict(zip(col_names, row, strict=True))
+        return {
+            "id": str(d.get("id") or ""),
+            "claim_discriminates": _parse_disc_list(d.get("claim_discriminates")),
+            "outcome": str(d.get("outcome") or "").strip(),
+            "epistemic_class": str(d.get("epistemic_class") or "").strip(),
+            "script_sha256": str(d.get("script_sha256") or "").strip(),
+            "sidecar_path": str(d.get("sidecar_path") or "").strip(),
+            "sidecar_sha256": str(d.get("sidecar_sha256") or "").strip(),
+            "timestamp": d.get("timestamp"),
+        }
+
+    try:
+        warm_rows = db.execute(
+            f"""
+            SELECT {select_sql} FROM campaign_runs cr
+            JOIN {runs_tbl} r ON cr.run_id = r.id
+            WHERE cr.campaign_id = ?
+              AND r.claim_discriminates IS NOT NULL
+            """,
+            [campaign_id],
+        ).fetchall()
+        for row in warm_rows:
+            rec = _pack_row(want_cols, row)
+            if rec["id"] and rec["claim_discriminates"] is not None:
+                records[rec["id"]] = rec
+    except Exception:
+        try:
+            for rid, disc_raw in db.execute(
+                f"""
+                SELECT r.id, r.claim_discriminates FROM campaign_runs cr
+                JOIN {runs_tbl} r ON cr.run_id = r.id
+                WHERE cr.campaign_id = ?
+                  AND r.claim_discriminates IS NOT NULL
+                """,
+                [campaign_id],
+            ).fetchall():
+                disc = _parse_disc_list(disc_raw)
+                if disc is not None:
+                    records[str(rid)] = {
+                        "id": str(rid),
+                        "claim_discriminates": disc,
+                        "outcome": "",
+                        "epistemic_class": "",
+                        "script_sha256": "",
+                        "sidecar_path": "",
+                        "sidecar_sha256": "",
+                        "timestamp": None,
+                    }
+        except Exception:
+            pass
+
+    member_ids = union_campaign_member_ids(db, campaign_id, cat_dir)
+    missing = [mid for mid in member_ids if mid not in records]
+    if missing:
+        cool_by_id: dict[str, Any] = {}
+        for mid in missing:
+            if mid in seen_in_raw_runs:
+                continue
+            found_warm = False
+            try:
+                rows = db.execute(
+                    f"SELECT {', '.join(want_cols)} FROM {runs_tbl} WHERE id = ?",
+                    [mid],
+                ).fetchall()
+                if rows:
+                    rec = _pack_row(want_cols, rows[0])
+                    if rec["claim_discriminates"] is not None:
+                        records[mid] = rec
+                    found_warm = True
+            except Exception:
+                pass
+            if not found_warm and cat_dir is not None:
+                if not cool_by_id:
+                    try:
+                        from bathos.catalog import read_runs
+
+                        cool_by_id = {r.id: r for r in read_runs(cat_dir)}
+                    except Exception:
+                        cool_by_id = {}
+                r = cool_by_id.get(mid)
+                if r is not None:
+                    disc = _parse_disc_list(getattr(r, "claim_discriminates", None))
+                    if disc is not None:
+                        records[mid] = {
+                            "id": str(r.id),
+                            "claim_discriminates": disc,
+                            "outcome": str(getattr(r, "outcome", "") or "").strip(),
+                            "epistemic_class": str(getattr(r, "epistemic_class", "") or "").strip(),
+                            "script_sha256": str(getattr(r, "script_sha256", "") or "").strip(),
+                            "sidecar_path": str(getattr(r, "sidecar_path", "") or "").strip(),
+                            "sidecar_sha256": str(getattr(r, "sidecar_sha256", "") or "").strip(),
+                            "timestamp": getattr(r, "timestamp", None),
+                        }
+    return records
+
+
+def _is_run_failure_verdict(outcome: str, sidecar: Any | None) -> bool:
+    """Return True if *outcome* represents a failure verdict (§7.1)."""
+    from bathos.sidecar import NEUTRAL_OUTCOME_LABELS, is_failure_outcome
+
+    out = str(outcome or "").strip()
+    if not out or out in NEUTRAL_OUTCOME_LABELS:
+        return False
+    if sidecar is not None and getattr(sidecar, "outcomes", None):
+        return is_failure_outcome(sidecar, out)
+    return out.lower() in _EXPLICIT_FAILURE_OUTCOMES
+
+
+def _detect_gate_laundering_tripwires(
+    db: duckdb.DuckDBPyConnection,
+    member_records: dict[str, dict[str, Any]],
+    *,
+    workspace_root: Path | None,
+    cat_dir: Path | None,
+) -> list[dict[str, Any]]:
+    """Gate-time C3 laundering check: match confirmatory runs against prior exploratory runs by script_sha256 / outcomes."""
+    from bathos.sidecar import canonical_outcomes_signature
+
+    runs_tbl = _runs_table_name(db)
+    cols = _table_columns(db, runs_tbl)
+
+    exp_runs: list[dict[str, Any]] = []
+    if not cols or "epistemic_class" in cols:
+        exp_cols = [
+            c
+            for c in ("id", "script_sha256", "sidecar_path", "sidecar_sha256", "timestamp")
+            if not cols or c in cols
+        ]
+        try:
+            for row in db.execute(
+                f"SELECT {', '.join(exp_cols)} FROM {runs_tbl} WHERE epistemic_class = 'exploratory'"
+            ).fetchall():
+                d = dict(zip(exp_cols, row, strict=True))
+                exp_runs.append(
+                    {
+                        "id": str(d.get("id") or ""),
+                        "script_sha256": str(d.get("script_sha256") or "").strip(),
+                        "sidecar_path": str(d.get("sidecar_path") or "").strip(),
+                        "sidecar_sha256": str(d.get("sidecar_sha256") or "").strip(),
+                        "timestamp": d.get("timestamp"),
+                    }
+                )
+        except Exception:
+            pass
+
+    if cat_dir is not None:
+        seen_exp = {r["id"] for r in exp_runs}
+        try:
+            from bathos.catalog import read_runs
+
+            for r in read_runs(cat_dir):
+                if getattr(r, "epistemic_class", None) == "exploratory" and r.id not in seen_exp:
+                    exp_runs.append(
+                        {
+                            "id": str(r.id),
+                            "script_sha256": str(getattr(r, "script_sha256", "") or "").strip(),
+                            "sidecar_path": str(getattr(r, "sidecar_path", "") or "").strip(),
+                            "sidecar_sha256": str(getattr(r, "sidecar_sha256", "") or "").strip(),
+                            "timestamp": getattr(r, "timestamp", None),
+                        }
+                    )
+                    seen_exp.add(r.id)
+        except Exception:
+            pass
+
+    if not exp_runs:
+        return []
+
+    exp_by_sha: dict[str, list[dict[str, Any]]] = {}
+    exp_by_outcomes: dict[str, list[dict[str, Any]]] = {}
+    for er in exp_runs:
+        if er["script_sha256"]:
+            exp_by_sha.setdefault(er["script_sha256"], []).append(er)
+        if er["sidecar_path"] or er["sidecar_sha256"]:
+            try:
+                sc = _resolve_member_sidecar(
+                    db,
+                    run_id=er["id"],
+                    sidecar_path=er["sidecar_path"],
+                    sidecar_sha256=er["sidecar_sha256"],
+                    workspace_root=workspace_root,
+                    catalog_dir=cat_dir,
+                )
+                if sc is not None and sc.outcomes:
+                    sig = canonical_outcomes_signature(sc.outcomes)
+                    if sig:
+                        exp_by_outcomes.setdefault(sig, []).append(er)
+            except Exception:
+                pass
+
+    if not exp_by_sha and not exp_by_outcomes:
+        return []
+
+    def _is_prior(exp_rec: dict[str, Any], conf_rec: dict[str, Any]) -> bool:
+        if exp_rec["id"] == conf_rec["id"]:
+            return False
+        t_exp = exp_rec.get("timestamp")
+        t_conf = conf_rec.get("timestamp")
+        if t_exp is not None and t_conf is not None:
+            try:
+                return str(t_exp) <= str(t_conf)
+            except Exception:
+                return True
+        return True
+
+    tripwires: list[dict[str, Any]] = []
+    for rid, rec in member_records.items():
+        if rec["epistemic_class"] == "exploratory":
+            continue
+        sc = rec.get("sidecar")
+        if sc is None and (rec["sidecar_path"] or rec["sidecar_sha256"]):
+            try:
+                sc = _resolve_member_sidecar(
+                    db,
+                    run_id=rid,
+                    sidecar_path=rec["sidecar_path"],
+                    sidecar_sha256=rec["sidecar_sha256"],
+                    workspace_root=workspace_root,
+                    catalog_dir=cat_dir,
+                )
+                rec["sidecar"] = sc
+            except Exception:
+                sc = None
+
+        is_confirmatory = rec["epistemic_class"] == "confirmatory"
+        if not is_confirmatory and sc is not None:
+            from bathos.sidecar import resolve_epistemic_class
+
+            if resolve_epistemic_class(sc, stem_has_prior_runs=False) == "confirmatory":
+                is_confirmatory = True
+        if not is_confirmatory:
+            continue
+        if sc is not None and (sc.holdout is not None or sc.derived_from_observation):
+            continue
+
+        reasons: list[str] = []
+        matched_exp: dict[str, Any] | None = None
+        sha = rec["script_sha256"]
+        if sha and sha in exp_by_sha:
+            for cand in exp_by_sha[sha]:
+                if _is_prior(cand, rec):
+                    matched_exp = cand
+                    reasons.append("script_sha256")
+                    break
+        if sc is not None and sc.outcomes:
+            sig = canonical_outcomes_signature(sc.outcomes)
+            if sig and sig in exp_by_outcomes:
+                for cand in exp_by_outcomes[sig]:
+                    if _is_prior(cand, rec):
+                        if matched_exp is None:
+                            matched_exp = cand
+                        reasons.append("canonicalized [outcomes]")
+                        break
+
+        if matched_exp is not None:
+            tripwires.append(
+                {
+                    "run_id": rid,
+                    "prior_exploratory_run_id": matched_exp["id"],
+                    "script_sha256": sha,
+                    "reasons": reasons,
+                    "detail": (
+                        f"confirmatory run {rid[:8]} matches prior exploratory run "
+                        f"{matched_exp['id'][:8]} ({', '.join(reasons)}) without [holdout] "
+                        "or derived_from_observation"
+                    ),
+                }
+            )
+
+    return tripwires
+
+
+def run_union_gate_detailed(
     db: duckdb.DuckDBPyConnection,
     campaign_id: str,
     claim: ClaimFile,
     workspace_root: Path | None = None,
     *,
     catalog_dir: Path | None = None,
-) -> tuple[str, list[str]]:
-    """Run the union gate check for a campaign.
-
-    Args:
-        db: DuckDB connection
-        campaign_id: Campaign ID
-        claim: Parsed claim file
-        workspace_root: Project workspace root, threaded to `differential_confound_check`
-            for clauses tagged `positive_control` (debt #1071); defaults to cwd-resolved
-            workspace when omitted.
-        catalog_dir: Optional catalog directory for cool/log-mode membership and
-            scope premise sensitivity checks (#3711).
-
-    Returns:
-        Tuple of (verdict, uncovered_clause_ids) where verdict is 'covered' or 'confounded'
-        and uncovered_clause_ids is a list of clause IDs that have no covering runs
-    """
-    from bathos.campaigns import union_campaign_member_ids
+    shadow_log_dir: Path | str | None = None,
+    raise_on_laundering: bool = False,
+) -> UnionGateResult:
+    """Run the outcome- and class-aware union gate (§7.1, §7.2, C3 tripwire, D7 shadow)."""
     from bathos.coverage_gate import check_campaign_measure_and_estimand_gates
+    from bathos.parity.gate_ladder import emit_gate_shadow_verdict
     from bathos.premises import check_campaign_premise_sensitivity
 
     cat_dir = _infer_catalog_dir(db, catalog_dir, workspace_root)
@@ -2053,125 +2397,50 @@ def run_union_gate(
         me_audit.disqualified_run_ids
     )
 
-    uncovered_clauses = []
-    positive_control_status: dict[str, str] | None = None
-
-    # Pre-collect claim_discriminates lists across warm/index + cool/log-mode member runs
-    runs_tbl = (
-        "runs_current"
-        if "runs_current"
-        in [
-            r[0]
-            for r in db.execute(
-                "SELECT table_name FROM duckdb_tables() WHERE table_name='runs_current'"
-            ).fetchall()
-        ]
-        else "runs"
-    )
-    disc_by_run: dict[str, list[str]] = {}
-    seen_in_raw_runs: set[str] = set()
-    try:
-        for (rid,) in db.execute(
-            "SELECT r.id FROM campaign_runs cr JOIN runs r ON cr.run_id = r.id WHERE cr.campaign_id = ?",
-            [campaign_id],
-        ).fetchall():
-            seen_in_raw_runs.add(rid)
-    except Exception:
-        pass
+    runs_tbl = _runs_table_name(db)
+    member_records = _fetch_member_run_records(db, campaign_id, runs_tbl, cat_dir)
     non_verdict_explicit = _NON_VERDICT_OUTCOMES - {"", "unknown"}
-    try:
-        try:
-            warm_rows = db.execute(
-                f"""
-                SELECT r.id, r.claim_discriminates, r.outcome FROM campaign_runs cr
-                JOIN {runs_tbl} r ON cr.run_id = r.id
-                WHERE cr.campaign_id = ?
-                  AND r.claim_discriminates IS NOT NULL
-                """,
-                [campaign_id],
-            ).fetchall()
-        except Exception:
-            warm_rows = [
-                (rid, disc_raw, "")
-                for rid, disc_raw in db.execute(
-                    f"""
-                    SELECT r.id, r.claim_discriminates FROM campaign_runs cr
-                    JOIN {runs_tbl} r ON cr.run_id = r.id
-                    WHERE cr.campaign_id = ?
-                      AND r.claim_discriminates IS NOT NULL
-                    """,
-                    [campaign_id],
-                ).fetchall()
-            ]
-        for rid, disc_raw, run_outcome in warm_rows:
-            if run_outcome and str(run_outcome).strip() in non_verdict_explicit:
-                continue
-            try:
-                disc_list = json.loads(disc_raw) if isinstance(disc_raw, str) else disc_raw
-                if isinstance(disc_list, list):
-                    disc_by_run[rid] = [str(x) for x in disc_list]
-            except (json.JSONDecodeError, TypeError):
-                pass
-    except Exception:
-        pass
 
-    # Also include log-mode / cool-tier member runs not yet joined via campaign_runs
-    member_ids = union_campaign_member_ids(db, campaign_id, cat_dir)
-    missing_from_warm = [mid for mid in member_ids if mid not in disc_by_run]
-    if missing_from_warm:
-        for mid in missing_from_warm:
-            if mid in seen_in_raw_runs:
-                continue  # hidden from runs_current or had NULL/non-verdict outcome
+    # Pre-resolve sidecars for failure-label & laundering evaluation when paths/SHAs exist.
+    for rid, rec in member_records.items():
+        if rec["sidecar_path"] or rec["sidecar_sha256"]:
             try:
-                try:
-                    rows = db.execute(
-                        f"SELECT claim_discriminates, outcome FROM {runs_tbl} WHERE id = ?", [mid]
-                    ).fetchall()
-                    row_disc, row_outcome = (rows[0][0], rows[0][1]) if rows else (None, "")
-                except Exception:
-                    rows = db.execute(
-                        f"SELECT claim_discriminates FROM {runs_tbl} WHERE id = ?", [mid]
-                    ).fetchall()
-                    row_disc, row_outcome = (rows[0][0], "") if rows else (None, "")
-                if row_disc:
-                    if row_outcome and str(row_outcome).strip() in non_verdict_explicit:
-                        continue
-                    disc_list = json.loads(row_disc) if isinstance(row_disc, str) else row_disc
-                    if isinstance(disc_list, list):
-                        disc_by_run[mid] = [str(x) for x in disc_list]
-                        continue
+                rec["sidecar"] = _resolve_member_sidecar(
+                    db,
+                    run_id=rid,
+                    sidecar_path=rec["sidecar_path"],
+                    sidecar_sha256=rec["sidecar_sha256"],
+                    workspace_root=workspace_root,
+                    catalog_dir=cat_dir,
+                )
             except Exception:
-                pass
-            if cat_dir is not None:
-                try:
-                    from bathos.catalog import read_runs
+                rec["sidecar"] = None
+        else:
+            rec["sidecar"] = None
 
-                    for r in read_runs(cat_dir):
-                        if r.id == mid:
-                            r_out = str(getattr(r, "outcome", "") or "").strip()
-                            if r_out in non_verdict_explicit:
-                                break
-                            cd = getattr(r, "claim_discriminates", None)
-                            if isinstance(cd, list):
-                                disc_by_run[mid] = [str(x) for x in cd]
-                            elif isinstance(cd, str) and cd:
-                                parsed_cd = json.loads(cd)
-                                if isinstance(parsed_cd, list):
-                                    disc_by_run[mid] = [str(x) for x in parsed_cd]
-                            break
-                except Exception:
-                    pass
+    laundering_tripwires = _detect_gate_laundering_tripwires(
+        db,
+        member_records,
+        workspace_root=workspace_root,
+        cat_dir=cat_dir,
+    )
+    laundered_ids = frozenset(hit["run_id"] for hit in laundering_tripwires)
 
+    # Legacy disc_by_run (pre-WP18 behavior: ignores outcome='fail', epistemic_class='exploratory', laundering)
+    disc_by_run_legacy: dict[str, list[str]] = {
+        rid: rec["claim_discriminates"]
+        for rid, rec in member_records.items()
+        if rec["claim_discriminates"] is not None and rec["outcome"] not in non_verdict_explicit
+    }
+
+    legacy_uncovered: list[str] = []
+    legacy_pos_status: dict[str, str] | None = None
     for clause in claim.union_gate_clauses:
         clause_id = clause.get("id", "?")
         hypothesis_ids = clause.get("hypothesis_ids", [])
-
         if clause.get("positive_control") is True:
-            # Lazily computed once, memoized across however many positive_control clauses
-            # this claim declares (usually one) -- avoids re-running the covering-run query
-            # per clause.
-            if positive_control_status is None:
-                positive_control_status = {
+            if legacy_pos_status is None:
+                legacy_pos_status = {
                     c["id"]: c["status"]
                     for c in differential_confound_check(
                         db,
@@ -2181,23 +2450,197 @@ def run_union_gate(
                         exclude_run_ids=disqualified_ids,
                     )["clauses"]
                 }
-            if positive_control_status.get(clause_id) != "controlled":
+            if legacy_pos_status.get(clause_id) != "controlled":
+                legacy_uncovered.append(clause_id)
+            continue
+        if not any(
+            rid not in disqualified_ids and all(h_id in dlist for h_id in hypothesis_ids)
+            for rid, dlist in disc_by_run_legacy.items()
+        ):
+            legacy_uncovered.append(clause_id)
+    legacy_verdict = "covered" if not legacy_uncovered else "confounded"
+
+    # WP18 outcome- and class-aware evaluation (§7.1 + §7.2 + gate-time laundering tripwire)
+    uncovered_clauses: list[str] = []
+    covered_clauses: list[str] = []
+    contradicted_clauses: list[str] = []
+    clause_verdicts: dict[str, str] = {}
+    exploratory_excluded_runs: list[str] = []
+    exploratory_excluded_seen: set[str] = set()
+    new_pos_status: dict[str, str] | None = None
+
+    for clause in claim.union_gate_clauses:
+        clause_id = clause.get("id", "?")
+        hypothesis_ids = clause.get("hypothesis_ids", [])
+        clause_is_exploratory = (
+            clause.get("epistemic_class") == "exploratory" or clause.get("mode") == "exploration"
+        )
+
+        if clause.get("positive_control") is True:
+            extra_excl = set(disqualified_ids) | set(laundered_ids)
+            pos_contradicted = False
+            for rid, rec in member_records.items():
+                if rid in disqualified_ids or rid in laundered_ids:
+                    continue
+                dlist = rec["claim_discriminates"] or []
+                if not all(h_id in dlist for h_id in hypothesis_ids):
+                    continue
+                if not clause_is_exploratory and rec["epistemic_class"] == "exploratory":
+                    extra_excl.add(rid)
+                    if rid not in exploratory_excluded_seen:
+                        exploratory_excluded_seen.add(rid)
+                        exploratory_excluded_runs.append(rid)
+                    continue
+                if rec["outcome"] in non_verdict_explicit:
+                    extra_excl.add(rid)
+                    continue
+                if _is_run_failure_verdict(rec["outcome"], rec.get("sidecar")):
+                    extra_excl.add(rid)
+                    pos_contradicted = True
+            if new_pos_status is None:
+                new_pos_status = {
+                    c["id"]: c["status"]
+                    for c in differential_confound_check(
+                        db,
+                        campaign_id,
+                        claim,
+                        workspace_root,
+                        exclude_run_ids=frozenset(extra_excl),
+                    )["clauses"]
+                }
+            if pos_contradicted:
+                contradicted_clauses.append(clause_id)
                 uncovered_clauses.append(clause_id)
+                clause_verdicts[clause_id] = "contradicted"
+            elif new_pos_status.get(clause_id) != "controlled":
+                uncovered_clauses.append(clause_id)
+                clause_verdicts[clause_id] = "uncovered"
+            else:
+                covered_clauses.append(clause_id)
+                clause_verdicts[clause_id] = "covered"
             continue
 
-        covered = False
-        for run_id, disc_list in disc_by_run.items():
-            if run_id in disqualified_ids:
+        has_valid_cover = False
+        has_contradiction = False
+        for rid, rec in member_records.items():
+            if rid in disqualified_ids or rid in laundered_ids:
                 continue
-            if all(h_id in disc_list for h_id in hypothesis_ids):
-                covered = True
-                break
+            dlist = rec["claim_discriminates"] or []
+            if not all(h_id in dlist for h_id in hypothesis_ids):
+                continue
+            if not clause_is_exploratory and rec["epistemic_class"] == "exploratory":
+                if rid not in exploratory_excluded_seen:
+                    exploratory_excluded_seen.add(rid)
+                    exploratory_excluded_runs.append(rid)
+                continue
+            if rec["outcome"] in non_verdict_explicit:
+                continue
+            if _is_run_failure_verdict(rec["outcome"], rec.get("sidecar")):
+                has_contradiction = True
+                continue
+            has_valid_cover = True
 
-        if not covered:
+        if has_contradiction:
+            contradicted_clauses.append(clause_id)
             uncovered_clauses.append(clause_id)
+            clause_verdicts[clause_id] = "contradicted"
+        elif has_valid_cover:
+            covered_clauses.append(clause_id)
+            clause_verdicts[clause_id] = "covered"
+        else:
+            uncovered_clauses.append(clause_id)
+            clause_verdicts[clause_id] = "uncovered"
 
     verdict = "covered" if not uncovered_clauses else "confounded"
-    return (verdict, uncovered_clauses)
+
+    shadow_emitted = False
+    try:
+        shadow_emitted = emit_gate_shadow_verdict(
+            feature="claim.union_gate",
+            subject_key=f"campaign:{campaign_id}",
+            verdict={
+                "legacy_verdict": legacy_verdict,
+                "new_verdict": verdict,
+                "legacy_uncovered_clauses": legacy_uncovered,
+                "uncovered_clauses": uncovered_clauses,
+                "covered_clauses": covered_clauses,
+                "contradicted_clauses": contradicted_clauses,
+                "clause_verdicts": clause_verdicts,
+                "exploratory_excluded_runs": exploratory_excluded_runs,
+                "laundering_tripwires": laundering_tripwires,
+            },
+            stage="shadow",
+            inputs_sha256=getattr(claim, "sha256", "") or "",
+            log_dir=shadow_log_dir,
+            legacy_verdict=legacy_verdict,
+            new_verdict=verdict,
+            contradicted_count=len(contradicted_clauses),
+            exploratory_excluded_count=len(exploratory_excluded_runs),
+            laundering_tripwire_count=len(laundering_tripwires),
+        )
+    except Exception:
+        shadow_emitted = False
+
+    if raise_on_laundering and laundering_tripwires:
+        raise LaunderingTripwireError(
+            "; ".join(hit["detail"] for hit in laundering_tripwires),
+            tripwires=laundering_tripwires,
+        )
+
+    return UnionGateResult(
+        verdict=verdict,
+        legacy_verdict=legacy_verdict,
+        uncovered_clauses=uncovered_clauses,
+        legacy_uncovered_clauses=legacy_uncovered,
+        covered_clauses=covered_clauses,
+        contradicted_clauses=contradicted_clauses,
+        clause_verdicts=clause_verdicts,
+        exploratory_excluded_runs=exploratory_excluded_runs,
+        laundering_tripwires=laundering_tripwires,
+        shadow_emitted=shadow_emitted,
+    )
+
+
+def run_union_gate(
+    db: duckdb.DuckDBPyConnection,
+    campaign_id: str,
+    claim: ClaimFile,
+    workspace_root: Path | None = None,
+    *,
+    catalog_dir: Path | None = None,
+    shadow_log_dir: Path | str | None = None,
+    raise_on_laundering: bool = False,
+) -> tuple[str, list[str]]:
+    """Run the union gate check for a campaign.
+
+    Args:
+        db: DuckDB connection
+        campaign_id: Campaign ID
+        claim: Parsed claim file
+        workspace_root: Project workspace root, threaded to `differential_confound_check`
+            for clauses tagged `positive_control` (debt #1071); defaults to cwd-resolved
+            workspace when omitted.
+        catalog_dir: Optional catalog directory for cool/log-mode membership and
+            scope premise sensitivity checks (#3711).
+        shadow_log_dir: Optional shadow telemetry log dir (WP17/D7).
+        raise_on_laundering: If True, raise :class:`LaunderingTripwireError` when a
+            confirmatory run matches a prior exploratory run without holdout.
+
+    Returns:
+        Tuple of (verdict, uncovered_clause_ids) where verdict is 'covered' or 'confounded'
+        and uncovered_clause_ids is a list of clause IDs that have no covering runs
+        (including contradicted clauses).
+    """
+    res = run_union_gate_detailed(
+        db,
+        campaign_id,
+        claim,
+        workspace_root=workspace_root,
+        catalog_dir=catalog_dir,
+        shadow_log_dir=shadow_log_dir,
+        raise_on_laundering=raise_on_laundering,
+    )
+    return (res.verdict, res.uncovered_clauses)
 
 
 def attest_parity(
