@@ -38,6 +38,7 @@ from bathos.parity.store import ParityStore, ParityStoreUnavailableError
 from bathos.schema import Run
 from tests._cyclopts_runner import CyclopticRunner
 from tests._parity_clock import freeze_ledger_clock
+from tests._parity_compared_calls import matching_both_sides, seed_passing_nc
 from tests._parity_env_seed import without_declared_frameworks
 from tests._parity_judgements import install_declare_seed
 from tests.test_parity_grader_core import _anchored, _cell, _cell_id, _workspace
@@ -856,18 +857,23 @@ def test_wp12b_live_comparator_cross_venv_g07_end_to_end(
         )
         == "stored"
     )
+    _scores_arr = np.array([1.0, 2.0], dtype=np.float32)
+    _m_digs = {str(r["side"]): r["output_sha256"] for r in matching_both_sides({"scores": _scores_arr}, {"scores": _scores_arr})}
+    ours_rec["output_sha256"] = _m_digs["ours"]
+    ref_rec["output_sha256"] = _m_digs["reference"]
     write_cell_evidence(
         store=store,
         record_id="demo-record-v1",
         cell_id=_cell_id(decl),
         run_id=run_ok.id,
-        ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+        ours_arrays={"scores": _scores_arr},
+        reference_arrays={"scores": _scores_arr},
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
         compared_calls=[ours_rec, ref_rec],
         witnesses=witnesses,
         ref_env_blob_sha256=ref_sha,
     )
+    seed_passing_nc(store, cat, "demo-record-v1", str(decl["use"][0]["id"]))
     cell_ok = _cell(
         grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False).result,
         decl,
@@ -915,13 +921,14 @@ def test_wp12b_live_comparator_cross_venv_g07_end_to_end(
         record_id="demo-record-v1",
         cell_id=_cell_id(decl),
         run_id=run_no_ref.id,
-        ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+        ours_arrays={"scores": _scores_arr},
+        reference_arrays={"scores": _scores_arr},
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
         compared_calls=[ours_rec, ref_rec],
         witnesses=witnesses,
         ref_env_blob_sha256=None,
     )
+    seed_passing_nc(store_b, cat_b, "demo-record-v1", str(decl["use"][0]["id"]))
     cell_no_ref = _cell(
         grade_parity_record(decl_path_b, parity_store=store_b, catalog_dir=cat_b, track_run=False).result,
         decl,

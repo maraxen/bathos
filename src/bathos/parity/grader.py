@@ -93,6 +93,20 @@ from bathos.parity.grader_core import (
 from bathos.parity.grader_env import PARTIALLY_APPLIED, resolve_chained_base_result
 from bathos.parity.grader_env import check_cell as check_cell_env
 from bathos.parity.grader_env import select_tolerance as _select_tolerance
+from bathos.parity.grader_kinds import (
+    apply_holm_multiplicity_to_cells,
+    check_fallback_declared_after_results,
+    check_g23_use_discrimination,
+    check_g25_manifest,
+    check_stored_metric_mismatch,
+    clopper_pearson_ci,
+    collect_nc_run_ids,
+    evaluate_g11_cell_tolerances,
+    evaluate_non_exact_kind,
+    resolve_precision_amplification,
+    validate_arrays_for_kind,
+    validate_kind_declaration_rules,
+)
 from bathos.parity.grader_registry import (
     FLAG_NOT_EXPOSED,
     FLAG_REGISTRY_UNVERIFIED,
@@ -795,9 +809,34 @@ def _evaluate_per_input_manifest(
     ref_source: str | None,
     manifest_ev_level: str,
     bug_compatible: bool = False,
+    effective_use: Mapping[str, Any] | None = None,
+    g11_floor_cache: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     use_id = str(plan_cell["use_id"])
-    use_obj = next((u for u in declaration.get("use", []) if u.get("id") == use_id), {})
+    use_obj = effective_use or next((u for u in declaration.get("use", []) if u.get("id") == use_id), {})
+    if isinstance(inp, Mapping) and not manifest.get("declared_input_transform") and not use_obj.get("input_transform"):
+        in_o = list(inp.get("ours") or [])
+        in_r = list(inp.get("reference") or [])
+        if in_o and in_r and in_o != in_r:
+            return {
+                "run_id": rid,
+                "manifest_sha256": m_sha,
+                "verdict": "inconclusive",
+                "flags": ["input_mismatch"],
+                "achieved_kinds": [],
+                "max_abs_diff": None,
+                "max_rel_diff": None,
+                "saw_nonfinite_abs": True,
+                "saw_nonfinite_rel": True,
+                "per_array_metrics": {},
+                "tolerance_ref": plan_cell.get("tolerance_id"),
+                "n": 0,
+                "nondegeneracy": {"status": "not_checked_ring0"},
+                "input_key": input_key,
+                "input_sha256": inp,
+                "reference_source": ref_source,
+                "evidence_level": manifest_ev_level,
+            }
     csha = str(plan_cell.get("corpus_sha256", "")).strip()
     try:
         corpus_list = load_corpus_list(store, csha)
@@ -858,6 +897,27 @@ def _evaluate_per_input_manifest(
         }
 
     per_input_map: Mapping[str, Any] = manifest.get("per_input", {})
+    extra_inputs = set(per_input_map.keys()) - set(corpus_list)
+    if extra_inputs:
+        return {
+            "run_id": rid,
+            "manifest_sha256": m_sha,
+            "verdict": "fail",
+            "flags": ["fixture_mismatch"],
+            "achieved_kinds": [],
+            "max_abs_diff": None,
+            "max_rel_diff": None,
+            "saw_nonfinite_abs": True,
+            "saw_nonfinite_rel": True,
+            "per_array_metrics": {},
+            "tolerance_ref": plan_cell.get("tolerance_id"),
+            "n": 0,
+            "nondegeneracy": {"status": "not_checked_ring0"},
+            "input_key": input_key,
+            "input_sha256": inp,
+            "reference_source": ref_source,
+            "evidence_level": manifest_ev_level,
+        }
     decision_fn = (
         _resolve_decision_fn(str(use_obj.get("decision_function", "")))
         if declared_kind == "behavioural"
@@ -875,6 +935,8 @@ def _evaluate_per_input_manifest(
     saw_degenerate = False
     saw_missing_tol = False
     saw_fixture_mismatch = False
+    saw_digest_mismatch = False
+    saw_side_not_invoked = False
     saw_pending_behav = False
     worst_abs: float | None = None
     worst_rel: float | None = None
@@ -882,6 +944,8 @@ def _evaluate_per_input_manifest(
     saw_nonfinite_rel = False
     total_elems = 0
     degenerate_reasons: list[str] = []
+    calls_list = [c for c in (manifest.get("compared_calls") or []) if isinstance(c, Mapping)]
+    calls_have_input_sha = any(bool(c.get("input_sha256")) for c in calls_list)
 
     for inp_sha in corpus_list:
         entry = per_input_map.get(inp_sha)
@@ -897,6 +961,32 @@ def _evaluate_per_input_manifest(
         ours_st = str(ours_side["status"])
         ref_st = str(ref_side["status"]) if isinstance(ref_side, Mapping) else "accepted"
         status_ok, status_reason = compare_per_input_statuses(ours_st, ref_st)
+        if ours_st == "rejected" or ref_st == "rejected":
+            g25_rej = check_g25_manifest(
+                manifest,
+                ours_arrays={},
+                ref_arrays={},
+                dump_arrays=None,
+                ref_dump_keys={},
+                use=use_obj,
+                input_sha=inp_sha,
+                rejection_mode=True,
+                is_sealed_ref=(ref_kind == "sealed_dump"),
+            )
+            if g25_rej.get("verdict") == "inconclusive" and "side_not_invoked" in (g25_rej.get("flags") or []):
+                saw_side_not_invoked = True
+                n_fail += 1
+                all_bitwise = False
+                all_within_tol = False
+                per_input_results[inp_sha] = {"agreed": False, "status": "side_not_invoked"}
+                continue
+            if g25_rej.get("crashed"):
+                n_crashed += 1
+                n_fail += 1
+                all_bitwise = False
+                all_within_tol = False
+                per_input_results[inp_sha] = {"agreed": False, "status": "crashed"}
+                continue
         if not status_ok:
             n_fail += 1
             if status_reason == "crashed":
@@ -941,6 +1031,38 @@ def _evaluate_per_input_manifest(
 
         _reject_non_float_for_kind(declared_kind, use_id, ours_entries)
         _reject_non_float_for_kind(declared_kind, use_id, ref_entries)
+        validate_arrays_for_kind(declared_kind, [ours_entries, ref_entries])
+
+        if calls_have_input_sha:
+            dump_all_pi = (
+                sealed_dump_cache.get(str(ref_entry.get("identity", {}).get("dump_sha256", "")).strip().lower())
+                if ref_kind == "sealed_dump"
+                else None
+            )
+            g25_inp = check_g25_manifest(
+                {**manifest, "input_sha256": {"ours": [inp_sha], "reference": [inp_sha]}},
+                ours_arrays=ours_entries,
+                ref_arrays=ref_entries,
+                dump_arrays=dump_all_pi,
+                ref_dump_keys=dict(manifest.get("reference_dump_keys") or plan_cell.get("reference_members") or {}),
+                use=use_obj,
+                input_sha=inp_sha,
+                is_sealed_ref=(ref_kind == "sealed_dump"),
+            )
+            if g25_inp.get("verdict") == "fail":
+                saw_digest_mismatch = True
+                n_fail += 1
+                all_bitwise = False
+                all_within_tol = False
+                per_input_results[inp_sha] = {"agreed": False, "status": "digest_mismatch"}
+                continue
+            if g25_inp.get("verdict") == "inconclusive":
+                saw_side_not_invoked = True
+                n_fail += 1
+                all_bitwise = False
+                all_within_tol = False
+                per_input_results[inp_sha] = {"agreed": False, "status": "side_not_invoked"}
+                continue
 
         if declared_kind == "behavioural":
             if decision_fn is None:
@@ -993,6 +1115,19 @@ def _evaluate_per_input_manifest(
                 continue
             tol = _select_tolerance(declaration, plan_cell, _array_dtype_str(ref_a))
             if tol is not None:
+                g11_pi = evaluate_g11_cell_tolerances(
+                    store,
+                    use=use_obj,
+                    tol=tol,
+                    cell=plan_cell,
+                    ours_arrays=ours_entries,
+                    floor_cache=g11_floor_cache,
+                )
+                if g11_pi.get("verdict") == "fail":
+                    saw_missing_tol = True
+                    inp_tol_ok = False
+                    all_within_tol = False
+                    continue
                 ew = compare_within_tolerance(
                     ours_a,
                     ref_a,
@@ -1041,32 +1176,75 @@ def _evaluate_per_input_manifest(
     }
     min_n = int(use_obj.get("min_n", 1))
     achieved: list[str] = []
+    metric_values_out: dict[str, Any] = {}
     if declared_kind == "behavioural":
-        if saw_pending_behav or float(use_obj.get("threshold", 1.0)) < 1.0:
+        raw_thr = use_obj.get("threshold", 1.0)
+        if isinstance(raw_thr, Mapping):
+            raw_thr = raw_thr.get("value", 1.0)
+        thr = float(raw_thr)
+        alpha_beh = float(use_obj.get("alpha", 0.05))
+        metric_values_out = {
+            "threshold": thr,
+            "rate": n_agree / max(1, len(corpus_list)),
+            "n": len(corpus_list),
+            "agreeing": n_agree,
+        }
+        if saw_pending_behav:
             verdict = "inconclusive"
             flags = ["kind_grader_not_active_ring0"]
+        elif saw_digest_mismatch:
+            verdict = "fail"
+            flags = ["digest_mismatch"]
+        elif saw_side_not_invoked:
+            verdict = "inconclusive"
+            flags = ["side_not_invoked"]
         elif len(corpus_list) < min_n:
             verdict = "inconclusive"
             flags = ["statistic_undefined"]
-        elif n_agree == len(corpus_list):
-            verdict = "pass"
-            flags = []
-            achieved = ["behavioural"]
+        elif thr >= 1.0:
+            if n_agree == len(corpus_list) and n_missing == 0 and n_crashed == 0:
+                verdict = "pass"
+                flags = []
+                achieved = ["behavioural"]
+            else:
+                verdict = "fail"
+                flags = ["kind_shortfall"]
         else:
-            verdict = "fail"
-            flags = ["kind_shortfall"]
+            ci_lo, ci_hi = clopper_pearson_ci(n_agree, len(corpus_list), alpha=alpha_beh)
+            metric_values_out.update(
+                {"ci_low": ci_lo, "ci_high": ci_hi, "alpha": alpha_beh, "alpha_adjusted": alpha_beh}
+            )
+            if n_crashed > 0:
+                verdict = "fail"
+                flags = ["kind_shortfall"]
+            elif ci_lo > thr:
+                verdict = "pass"
+                flags = []
+                achieved = ["behavioural"]
+            elif ci_hi < thr:
+                verdict = "fail"
+                flags = ["kind_shortfall"]
+            else:
+                verdict = "inconclusive"
+                flags = []
     else:
         if not saw_degenerate and n_agree == len(corpus_list) and n_missing == 0 and n_crashed == 0:
             if all_bitwise:
                 achieved.append("bitwise")
             if all_within_tol and not saw_missing_tol:
                 achieved.append("within_tolerance")
-        if len(corpus_list) < min_n:
-            verdict = "inconclusive"
-            flags = ["statistic_undefined"]
+        if saw_digest_mismatch:
+            verdict = "fail"
+            flags = ["digest_mismatch"]
         elif saw_fixture_mismatch:
             verdict = "fail"
             flags = ["fixture_mismatch"]
+        elif saw_side_not_invoked:
+            verdict = "inconclusive"
+            flags = ["side_not_invoked"]
+        elif len(corpus_list) < min_n:
+            verdict = "inconclusive"
+            flags = ["statistic_undefined"]
         elif saw_degenerate:
             verdict = "inconclusive"
             flags = ["degenerate_capture"]
@@ -1080,7 +1258,7 @@ def _evaluate_per_input_manifest(
             verdict = "fail"
             flags = ["kind_shortfall"]
 
-    return {
+    out_eval = {
         "run_id": rid,
         "manifest_sha256": m_sha,
         "verdict": verdict,
@@ -1105,6 +1283,9 @@ def _evaluate_per_input_manifest(
         "per_input_results": per_input_results,
         "input_counts": input_counts,
     }
+    if metric_values_out:
+        out_eval["_metric_values_extra"] = metric_values_out
+    return out_eval
 
 
 def _evaluate_single_manifest(
@@ -1119,6 +1300,8 @@ def _evaluate_single_manifest(
     sealed_dump_cache: dict[str, dict[str, np.ndarray]],
     floor_cache: dict[tuple[str, str | None], bool] | None = None,
     bug_compatible: bool = False,
+    effective_use: Mapping[str, Any] | None = None,
+    g11_floor_cache: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     rid = str(manifest["run_id"])
     m_sha = manifest.get("manifest_sha256")
@@ -1199,6 +1382,8 @@ def _evaluate_single_manifest(
             ref_source=ref_source,
             manifest_ev_level=manifest_ev_level,
             bug_compatible=bug_compatible,
+            effective_use=effective_use,
+            g11_floor_cache=g11_floor_cache,
         )
 
     ours_arrays: dict[str, np.ndarray | StringArray] = {}
@@ -1325,8 +1510,79 @@ def _evaluate_single_manifest(
         }
 
     use_id = str(plan_cell["use_id"])
+    use_obj = effective_use or next((u for u in declaration.get("use", []) if u.get("id") == use_id), {})
+    dump_all_for_g25 = (
+        sealed_dump_cache.get(str(ref_entry.get("identity", {}).get("dump_sha256", "")).strip().lower())
+        if ref_kind == "sealed_dump"
+        else None
+    )
+    ref_dump_keys = dict(manifest.get("reference_dump_keys") or plan_cell.get("reference_members") or {})
+    g25_res = check_g25_manifest(
+        manifest,
+        ours_arrays=ours_arrays,
+        ref_arrays=ref_arrays,
+        dump_arrays=dump_all_for_g25,
+        ref_dump_keys=ref_dump_keys,
+        use=use_obj,
+        is_sealed_ref=(ref_kind == "sealed_dump"),
+    )
+    if g25_res.get("verdict") is not None:
+        return {
+            "run_id": rid,
+            "manifest_sha256": m_sha,
+            "verdict": str(g25_res["verdict"]),
+            "flags": list(g25_res["flags"]),
+            "achieved_kinds": [],
+            "max_abs_diff": None,
+            "max_rel_diff": None,
+            "saw_nonfinite_abs": True,
+            "saw_nonfinite_rel": True,
+            "per_array_metrics": {},
+            "tolerance_ref": plan_cell.get("tolerance_id"),
+            "n": 0,
+            "nondegeneracy": {"status": "not_checked_ring0"},
+            "input_key": input_key,
+            "input_sha256": inp,
+            "reference_source": ref_source,
+            "evidence_level": manifest_ev_level,
+        }
+
     _reject_non_float_for_kind(declared_kind, use_id, ours_arrays)
     _reject_non_float_for_kind(declared_kind, use_id, ref_arrays)
+    validate_arrays_for_kind(declared_kind, [ours_arrays, ref_arrays])
+
+    if declared_kind in ("association", "distributional"):
+        ev_res = evaluate_non_exact_kind(
+            parity_kind=declared_kind,
+            use=use_obj,
+            ours_arrays=ours_arrays,
+            ref_arrays=ref_arrays,
+        )
+        ev_flags = list(ev_res["flags"])
+        if check_stored_metric_mismatch(manifest.get("witnesses"), ev_res["metric_values"]) and "metric_mismatch" not in ev_flags:
+            ev_flags.append("metric_mismatch")
+        return {
+            "run_id": rid,
+            "manifest_sha256": m_sha,
+            "verdict": ev_res["verdict"],
+            "flags": ev_flags,
+            "achieved_kinds": [declared_kind] if ev_res["verdict"] == "pass" else [],
+            "max_abs_diff": None,
+            "max_rel_diff": None,
+            "saw_nonfinite_abs": True,
+            "saw_nonfinite_rel": True,
+            "per_array_metrics": {},
+            "tolerance_ref": plan_cell.get("tolerance_id"),
+            "n": sum(int(np.asarray(a).size) for a in ours_arrays.values()),
+            "nondegeneracy": {"status": "not_checked_ring0"},
+            "input_key": input_key,
+            "input_sha256": inp,
+            "reference_source": ref_source,
+            "evidence_level": manifest_ev_level,
+            "_metric_values_extra": ev_res["metric_values"],
+            "_raw_pair": (dict(ours_arrays), dict(ref_arrays)),
+            "_p_value": ev_res.get("p_value"),
+        }
 
     if declared_kind not in ("bitwise", "within_tolerance"):
         return {
@@ -1354,6 +1610,7 @@ def _evaluate_single_manifest(
     saw_exact_only = False
     missing_tolerance = False
     floor_confounded = False
+    g11_basis_insufficient = False
     saw_degenerate = False
     degenerate_reasons: list[str] = []
     worst_abs: float | None = None
@@ -1389,6 +1646,16 @@ def _evaluate_single_manifest(
             }
         elif tol is not None:
             tol_used = str(tol["id"])
+            g11_res = evaluate_g11_cell_tolerances(
+                store,
+                use=use_obj,
+                tol=tol,
+                cell=plan_cell,
+                ours_arrays=ours_arrays,
+                floor_cache=g11_floor_cache,
+            )
+            if g11_res.get("verdict") == "fail":
+                g11_basis_insufficient = True
             if tol.get("basis") == "decomposition_floor":
                 cites_dump, floor_dump_sha = _resolve_basis_evidence_dump_sha(
                     tol, declaration, ref_kind, ref_entry
@@ -1493,6 +1760,7 @@ def _evaluate_single_manifest(
         if (
             not saw_exact_only
             and not floor_confounded
+            and not g11_basis_insufficient
             and (all_bitwise or (all_within_tol and not missing_tolerance))
         ):
             achieved.append("within_tolerance")
@@ -1501,6 +1769,10 @@ def _evaluate_single_manifest(
         verdict = "fail"
         flags = ["basis_insufficient", "input_quantization_confounded"]
         nondeg: dict[str, Any] = {"status": "not_checked_ring0"}
+    elif g11_basis_insufficient:
+        verdict = "fail"
+        flags = ["basis_insufficient"]
+        nondeg = {"status": "not_checked_ring0"}
     elif saw_degenerate:
         verdict = "inconclusive"
         flags = ["degenerate_capture"]
@@ -1517,6 +1789,15 @@ def _evaluate_single_manifest(
         verdict = "fail"
         flags = ["kind_shortfall"]
         nondeg = {"status": "not_checked_ring0"}
+
+    if check_stored_metric_mismatch(
+        manifest.get("witnesses"),
+        {
+            "max_abs_diff": None if saw_nonfinite_abs else worst_abs,
+            "max_rel_diff": None if saw_nonfinite_rel else worst_rel,
+        },
+    ) and "metric_mismatch" not in flags:
+        flags.append("metric_mismatch")
 
     return {
         "run_id": rid,
@@ -1612,6 +1893,10 @@ def _evaluate_cell(
     env_cache: dict[Any, Any] | None = None,
     floor_cache: dict[tuple[str, str | None], bool] | None = None,
     registry_check: RegistryDriftCheckResult | None = None,
+    g11_floor_cache: dict[str, dict[str, Any]] | None = None,
+    raw_pairs_out: dict[str, tuple[dict[str, Any], dict[str, Any]]] | None = None,
+    p_values_out: dict[str, float] | None = None,
+    effective_uses_out: dict[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     comp_id = str(plan_cell["component_id"])
     use_id = str(plan_cell["use_id"])
@@ -1628,8 +1913,10 @@ def _evaluate_cell(
     )
 
     incompat = plan_cell.get("incompatibility")
+    effective_use: Mapping[str, Any] = use_obj
     if isinstance(incompat, Mapping) and isinstance(incompat.get("fallback_use"), Mapping):
         fb_use = incompat["fallback_use"]
+        effective_use = fb_use
         declared_kind = str(fb_use["parity_kind"])
         fallback_from: str | None = str(use_obj["parity_kind"])
         incompat_cls: str | None = str(incompat["class"])
@@ -1641,6 +1928,8 @@ def _evaluate_cell(
             if isinstance(incompat, Mapping) and isinstance(incompat.get("class"), str) and incompat["class"].strip()
             else None
         )
+    if effective_uses_out is not None:
+        effective_uses_out[cell_id] = effective_use
     bug_compatible = is_bug_compatible_cell(plan_cell)
 
     ref_entry = resolve_authoritative_reference(declaration) if declaration.get("reference") else {}
@@ -1754,6 +2043,29 @@ def _evaluate_cell(
         extra_flags.append("wrong_project_run")
     extra_flags.extend(sorted(ordering_flags))
 
+    tol_for_pa = next(
+        (
+            t
+            for t in declaration.get("tolerance", ())
+            if isinstance(t, Mapping) and str(t.get("id", "")) == str(plan_cell.get("tolerance_id", ""))
+        ),
+        None,
+    )
+    pa_info = resolve_precision_amplification(
+        store,
+        use=effective_use,
+        tol=tol_for_pa,
+        manifests=usable_manifests,
+        floor_cache=g11_floor_cache,
+    )
+    if pa_info.get("triggered"):
+        effective_use = pa_info["effective_use"]
+        declared_kind = str(effective_use["parity_kind"])
+        fallback_from = str(pa_info.get("fallback_from") or "within_tolerance")
+        incompat_cls = str(pa_info.get("incompatibility_class") or "precision_amplification")
+        if effective_uses_out is not None:
+            effective_uses_out[cell_id] = effective_use
+
     base_row: dict[str, Any] = {
         "cell_id": cell_id,
         "component_id": comp_id,
@@ -1784,6 +2096,12 @@ def _evaluate_cell(
         "flags": [],
         "verdict": "not_run",
     }
+    if use_obj.get("precision_amplification"):
+        base_row["precision_amplification"] = {
+            "triggered": bool(pa_info.get("triggered", False)),
+            "unused_fallback": bool(pa_info.get("unused_fallback", False)),
+            "no_f64_arm": bool(pa_info.get("no_f64_arm", False)),
+        }
     if qualifying_superseded:
         base_row["superseded_run_ids"] = sorted(qualifying_superseded)
 
@@ -1840,6 +2158,8 @@ def _evaluate_cell(
                 sealed_dump_cache=sealed_dump_cache,
                 floor_cache=floor_cache,
                 bug_compatible=bug_compatible,
+                effective_use=effective_use,
+                g11_floor_cache=g11_floor_cache,
             )
             for m in usable_manifests
         ]
@@ -1905,6 +2225,12 @@ def _evaluate_cell(
             "max_rel_diff": agg["max_rel_diff"],
             "arrays": latest_eval["per_array_metrics"],
         }
+        if isinstance(latest_eval.get("_metric_values_extra"), Mapping):
+            base_row["metric_values"].update(dict(latest_eval["_metric_values_extra"]))
+        if raw_pairs_out is not None and isinstance(latest_eval.get("_raw_pair"), tuple):
+            raw_pairs_out[cell_id] = latest_eval["_raw_pair"]
+        if p_values_out is not None and latest_eval.get("_p_value") is not None:
+            p_values_out[cell_id] = float(latest_eval["_p_value"])
         base_row["verdict"] = verdict
         base_row["flags"] = flags
         if "input_counts" in latest_eval:
@@ -2133,6 +2459,18 @@ def _build_result_payload(
                 store.put_bytes(raw_disc_bytes)
             discrepancy_doc = parse_discrepancies_toml(raw_disc_bytes)
     uses_by_id = {str(u["id"]): u for u in declaration.get("use", [])}
+    tols_by_id = {
+        str(t["id"]): t
+        for t in declaration.get("tolerance", ())
+        if isinstance(t, Mapping) and t.get("id") is not None
+    }
+    for u_obj in uses_by_id.values():
+        validate_kind_declaration_rules(declaration, u_obj, None)
+    for pc in declaration.get("cell_plan", ()):
+        u_obj = uses_by_id.get(str(pc.get("use_id", "")))
+        t_obj = tols_by_id.get(str(pc.get("tolerance_id", ""))) if pc.get("tolerance_id") else None
+        if u_obj is not None and t_obj is not None:
+            validate_kind_declaration_rules(declaration, u_obj, t_obj)
     allowed_cell_ids = {
         compute_cell_id(
             str(pc["component_id"]),
@@ -2318,6 +2656,17 @@ def _build_result_payload(
     results_start = first_result_start(
         [clock_runs_by_id[rid] for rid in results_clock_run_ids if rid in clock_runs_by_id]
     )
+    check_fallback_declared_after_results(
+        store,
+        declaration,
+        record_id=record_id,
+        first_result_ts=results_start.isoformat() if results_start is not None else None,
+        result_decl_shas=[
+            str(r.declaration_blob_sha256)
+            for r in clock_runs_by_id.values()
+            if r is not None and r.declaration_blob_sha256
+        ],
+    )
     first_has_prior_runs = bool((first_decl or {}).get("parity", {}).get("prior_runs"))
     am_sec = declaration.get("amendment")
     if (
@@ -2343,6 +2692,10 @@ def _build_result_payload(
     )
     sealed_dump_cache: dict[str, dict[str, np.ndarray]] = {}
     floor_cache: dict[tuple[str, str | None], bool] = {}
+    g11_floor_cache: dict[str, dict[str, Any]] = {}
+    raw_pairs_by_cell_id: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    p_values_by_cell_id: dict[str, float] = {}
+    effective_uses_by_cell_id: dict[str, Mapping[str, Any]] = {}
     registry_check = evaluate_registry_drift(
         store,
         declaration,
@@ -2417,6 +2770,10 @@ def _build_result_payload(
                 env_cache=env_cache,
                 floor_cache=floor_cache,
                 registry_check=registry_check,
+                g11_floor_cache=g11_floor_cache,
+                raw_pairs_out=raw_pairs_by_cell_id,
+                p_values_out=p_values_by_cell_id,
+                effective_uses_out=effective_uses_by_cell_id,
             )
         )
     evaluated_cells.sort(key=lambda c: str(c["cell_id"]))
@@ -2453,6 +2810,37 @@ def _build_result_payload(
                 cell_row["verdict"] = "inconclusive"
                 if "input_mismatch" not in cell_row["flags"]:
                     cell_row["flags"].append("input_mismatch")
+
+    apply_holm_multiplicity_to_cells(
+        evaluated_cells,
+        uses_by_id,
+        raw_pairs_by_cell_id,
+        p_values_by_cell_id=p_values_by_cell_id,
+    )
+    nc_run_ids = collect_nc_run_ids(store, record_id)
+    nc_runs_by_id = (
+        _load_runs_by_id(catalog_dir, nc_run_ids)
+        if (nc_run_ids and catalog_dir is not None and portable_context is None)
+        else {}
+    )
+    terminal_run_ids: set[str] | None = (
+        {
+            rid
+            for rid, r in {**runs_by_id, **nc_runs_by_id}.items()
+            if r is not None and r.status == "completed"
+        }
+        if (catalog_dir is not None and portable_context is None)
+        else None
+    )
+    check_g23_use_discrimination(
+        store,
+        record_id=record_id,
+        cells=evaluated_cells,
+        uses_by_id=uses_by_id,
+        tols_by_id=tols_by_id,
+        terminal_run_ids=terminal_run_ids,
+        effective_uses_by_cell_id=effective_uses_by_cell_id,
+    )
 
     all_superseded_runs = sorted(
         {str(rid) for c in evaluated_cells for rid in c.get("superseded_run_ids", [])}
@@ -2671,6 +3059,14 @@ def _build_result_payload(
             )
             first_missing_keys = missing_judgements(first_decl, judgement_ids_upto(store.root, judgement_mark))
             first_uses = {str(u["id"]): u for u in first_decl.get("use", [])}
+            first_tols = {
+                str(t["id"]): t
+                for t in first_decl.get("tolerance", ())
+                if isinstance(t, Mapping) and t.get("id") is not None
+            }
+            first_raw_pairs: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+            first_p_values: dict[str, float] = {}
+            first_eff_uses: dict[str, Mapping[str, Any]] = {}
             first_cells: list[dict[str, Any]] = []
             for plan_cell in first_decl.get("cell_plan", []):
                 uid = str(plan_cell["use_id"])
@@ -2699,9 +3095,28 @@ def _build_result_payload(
                         env_cache=env_cache,
                         floor_cache=floor_cache,
                         registry_check=first_reg_check,
+                        g11_floor_cache=g11_floor_cache,
+                        raw_pairs_out=first_raw_pairs,
+                        p_values_out=first_p_values,
+                        effective_uses_out=first_eff_uses,
                     )
                 )
             first_cells.sort(key=lambda c: str(c["cell_id"]))
+            apply_holm_multiplicity_to_cells(
+                first_cells,
+                first_uses,
+                first_raw_pairs,
+                p_values_by_cell_id=first_p_values,
+            )
+            check_g23_use_discrimination(
+                store,
+                record_id=record_id,
+                cells=first_cells,
+                uses_by_id=first_uses,
+                tols_by_id=first_tols,
+                terminal_run_ids=terminal_run_ids,
+                effective_uses_by_cell_id=first_eff_uses,
+            )
             evaluate_g21_record(
                 declaration=first_decl,
                 first_decl=first_decl,
