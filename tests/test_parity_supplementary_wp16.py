@@ -42,7 +42,7 @@ from bathos.parity.supplementary import (
 )
 from bathos.schema import Run
 from tests._parity_clock import freeze_ledger_clock
-from tests._parity_compared_calls import both_sides
+from tests._parity_compared_calls import matching_both_sides, seed_passing_nc
 from tests._parity_env_seed import install_code_key_seed
 from tests._parity_judgements import install_declare_seed, render_test_declaration
 
@@ -384,18 +384,21 @@ def test_admissible_failing_supplementary_check_marks_pass_cells_contested_and_f
     decl_path.write_text(decl_path.read_text(encoding="utf-8") + sup_toml, encoding="utf-8")
     decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
     declare_parity_record(decl_path, parity_store=store)
+    seed_passing_nc(store, cat, "wp16-demo-v1", decl_sha=_sha_of(decl_path))
 
     run = _anchored(decl_path, "run-supp-e2e")
     write_run(run, cat)
+    ours_arr = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
+    ref_arr = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
     write_cell_evidence(
         store=store,
         record_id="wp16-demo-v1",
         cell_id=_cell_id(decl),
         run_id=run.id,
-        ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
-        compared_calls=both_sides(),
+        ours_arrays=ours_arr,
+        reference_arrays=ref_arr,
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=matching_both_sides(ours_arr, ref_arr),
     )
 
     sink: dict[str, Any] = {}

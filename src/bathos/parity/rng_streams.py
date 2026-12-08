@@ -763,9 +763,9 @@ class TorchDrawRecorder(_BaseDrawRecorder):
     ) -> None:
         super().__init__(draw_sites=draw_sites, tracker=tracker)
         if torch_mod is None:
-            import importlib
+            from bathos.parity.torch_adapter import _get_torch
 
-            torch_mod = importlib.import_module("torch")
+            torch_mod = _get_torch()
         self._torch = torch_mod
         self.generator = generator
 

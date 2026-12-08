@@ -36,7 +36,7 @@ from bathos.parity.schema import compute_cell_id
 from bathos.schema import Run
 from bathos.supersession import add_supersession_edge
 from tests._parity_clock import freeze_ledger_clock
-from tests._parity_compared_calls import both_sides
+from tests._parity_compared_calls import matching_both_sides, seed_passing_nc
 from tests._parity_env_seed import install_code_key_seed
 from tests._parity_judgements import install_declare_seed, render_test_declaration
 
@@ -108,24 +108,34 @@ def _anchored(decl_path: Path, run_id: str, *, timestamp: datetime | None = None
     )
 
 
-def _write_passing_evidence(store: Path, cat: Path, decl: dict[str, Any], run: Run) -> None:
+def _write_passing_evidence(
+    store: Path,
+    cat: Path,
+    decl: dict[str, Any],
+    run: Run,
+    *,
+    decl_sha: str | None = None,
+) -> None:
+    seed_passing_nc(store, cat, "wp21b-demo-v1", decl_sha=decl_sha)
     write_run(run, cat)
+    ours_arr = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
+    ref_arr = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
     write_cell_evidence(
         store=store,
         record_id="wp21b-demo-v1",
         cell_id=_cell_id(decl),
         run_id=run.id,
-        ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
-        compared_calls=both_sides(),
+        ours_arrays=ours_arr,
+        reference_arrays=ref_arr,
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=matching_both_sides(ours_arr, ref_arr),
     )
 
 
 def test_acceptance_unaffected_record_unchanged_and_verify_passes(tmp_path: Path) -> None:
     _repo, store, cat, decl_path, decl = _workspace(tmp_path)
     declare_parity_record(decl_path, parity_store=store)
-    _write_passing_evidence(store, cat, decl, _anchored(decl_path, "run-clean-1"))
+    _write_passing_evidence(store, cat, decl, _anchored(decl_path, "run-clean-1"), decl_sha=_sha_of(decl_path))
 
     hook = make_blast_radius_overlay_hook(cat)
     grade = grade_parity_record(
@@ -155,7 +165,7 @@ def test_nc_affected_evidence_run_marks_cell_inconclusive_with_anchor_flag(tmp_p
     repo, store, cat, decl_path, decl = _workspace(tmp_path)
     declare_parity_record(decl_path, parity_store=store)
     run = _anchored(decl_path, "run-affected-1")
-    _write_passing_evidence(store, cat, decl, run)
+    _write_passing_evidence(store, cat, decl, run, decl_sha=_sha_of(decl_path))
 
     # Flag via real assess_blast_radius(files=...) + flag_blast_radius
     report = assess_blast_radius(catalog_dir=cat, project_root=repo, files=["model.py"])
@@ -202,7 +212,7 @@ def test_unverifiable_package_anchor_and_context_hook(tmp_path: Path) -> None:
     _repo, store, cat, decl_path, decl = _workspace(tmp_path)
     declare_parity_record(decl_path, parity_store=store)
     run = _anchored(decl_path, "run-unv-1")
-    _write_passing_evidence(store, cat, decl, run)
+    _write_passing_evidence(store, cat, decl, run, decl_sha=_sha_of(decl_path))
 
     append_ledger_record(
         BlastRadiusRecord(
@@ -234,17 +244,20 @@ def test_unverifiable_package_anchor_and_context_hook(tmp_path: Path) -> None:
 def test_fail_precedence_preserved_when_evidence_run_flagged(tmp_path: Path) -> None:
     _repo, store, cat, decl_path, decl = _workspace(tmp_path)
     declare_parity_record(decl_path, parity_store=store)
+    seed_passing_nc(store, cat, "wp21b-demo-v1", decl_sha=_sha_of(decl_path))
     run = _anchored(decl_path, "run-fail-flagged")
     write_run(run, cat)
+    ours_arr = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
+    ref_arr = {"scores": np.array([1.0, 99.0], dtype=np.float32)}
     write_cell_evidence(
         store=store,
         record_id="wp21b-demo-v1",
         cell_id=_cell_id(decl),
         run_id=run.id,
-        ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        reference_arrays={"scores": np.array([1.0, 99.0], dtype=np.float32)},
-        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
-        compared_calls=both_sides(),
+        ours_arrays=ours_arr,
+        reference_arrays=ref_arr,
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=matching_both_sides(ours_arr, ref_arr),
     )
     append_ledger_record(
         BlastRadiusRecord(
@@ -284,8 +297,8 @@ def test_superseded_flagged_run_does_not_taint_successor_and_install_hook(tmp_pa
     declare_parity_record(decl_path, parity_store=store)
     r1 = _anchored(decl_path, "run-old-bad", timestamp=datetime(2026, 12, 1, 12, 0, tzinfo=UTC))
     r2 = _anchored(decl_path, "run-new-good", timestamp=datetime(2026, 12, 1, 12, 5, tzinfo=UTC))
-    _write_passing_evidence(store, cat, decl, r1)
-    _write_passing_evidence(store, cat, decl, r2)
+    _write_passing_evidence(store, cat, decl, r1, decl_sha=_sha_of(decl_path))
+    _write_passing_evidence(store, cat, decl, r2, decl_sha=_sha_of(decl_path))
 
     append_ledger_record(
         BlastRadiusRecord(
