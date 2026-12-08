@@ -60,7 +60,7 @@ from bathos.parity.store import ParityStore
 from bathos.runner import run_script
 from bathos.schema import Run
 from tests._parity_clock import freeze_ledger_clock
-from tests._parity_compared_calls import both_sides
+from tests._parity_compared_calls import both_sides, matching_both_sides, seed_passing_nc
 from tests._parity_env_seed import install_code_key_seed
 from tests._parity_judgements import (
     SCAFFOLD_TOLERANCE_JUDGEMENT,
@@ -494,8 +494,12 @@ class TestMetricsAndG10:
             ours_arrays={"txt": sa_empty_str, "flags": b_arr, "ids": i64_arr},
             reference_arrays={"txt": sa_empty_str, "flags": b_arr, "ids": i64_arr},
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
-            compared_calls=both_sides(),
+            compared_calls=matching_both_sides(
+                {"txt": sa_empty_str, "flags": b_arr, "ids": i64_arr},
+                {"txt": sa_empty_str, "flags": b_arr, "ids": i64_arr},
+            ),
         )
+        seed_passing_nc(store_dir, cat_dir, "bw-nonfloat-v1", "u1")
         g_bw = grade_parity_record(decl_bw, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
         cell_bw = g_bw.result["cells"][0]
         assert cell_bw["verdict"] == "pass", cell_bw
@@ -536,7 +540,7 @@ class TestMetricsAndG10:
             ours_arrays={"ids": i64_arr},
             reference_arrays={"ids": i64_arr},
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
-            compared_calls=both_sides(),
+            compared_calls=matching_both_sides({"ids": i64_arr}, {"ids": i64_arr}),
         )
         with pytest.raises(ParityValidationError, match="G10_NON_FLOAT_KIND"):
             grade_parity_record(decl_wt, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
@@ -661,6 +665,22 @@ class TestCorpusAndPerInput:
         with compared_call(side="reference", frameworks=["none"]) as cc_r:
             cc_r.record_executable("/bin/false", input_sha256=corpus[0], exit_status=2)
 
+        calls_100: list[dict[str, object]] = []
+        for idx, inp_sha in enumerate(corpus):
+            if idx % 10 == 0:
+                co = dict(cc_o.records[0])
+                co["input_sha256"] = inp_sha
+                cr = dict(cc_r.records[0])
+                cr["input_sha256"] = inp_sha
+                calls_100.extend([co, cr])
+            else:
+                sa_c = StringArray.from_sequence([f"RES_{idx}", ""])
+                ids_c = np.array([2**53 + idx], dtype=np.int64)
+                for rec_c in matching_both_sides({"res": sa_c, "ids": ids_c}, {"res": sa_c, "ids": ids_c}):
+                    rc = dict(rec_c)
+                    rc["input_sha256"] = inp_sha
+                    calls_100.append(rc)
+
         files_before = store.usage_stats()[0]
         _msha, manifest = write_cell_evidence(
             store=store,
@@ -670,8 +690,9 @@ class TestCorpusAndPerInput:
             per_input=per_input,
             corpus_sha256=csha,
             input_sha256={"ours": corpus, "reference": corpus},
-            compared_calls=cc_o.records + cc_r.records,
+            compared_calls=calls_100,
         )
+        seed_passing_nc(store_dir, cat_dir, "corpus-100-v1", "u1")
         files_after = store.usage_stats()[0]
         # A103: O(1) store files added (2 packed .npz bundles + 1 manifest blob + 1 index JSON = 4 files)
         assert files_after - files_before <= 5
@@ -806,6 +827,19 @@ class TestCorpusAndPerInput:
             ),
             cat_dir,
         )
+        _sub_x = np.array([1], dtype=np.int64)
+        sub_calls = []
+        for r_s in matching_both_sides({"x": _sub_x}, {"x": _sub_x}):
+            rs = dict(r_s)
+            rs["input_sha256"] = c_list[0]
+            sub_calls.append(rs)
+        for r_s in both_sides():
+            rs = dict(r_s)
+            rs["input_sha256"] = c_list[1]
+            rs["outcome"] = "raised"
+            rs["output_sha256"] = None
+            rs["exception"] = "RuntimeError"
+            sub_calls.append(rs)
         write_cell_evidence(
             store=store,
             record_id="corpus-sub-v1",
@@ -813,8 +847,8 @@ class TestCorpusAndPerInput:
             run_id="run-sub",
             per_input={
                 c_list[0]: {
-                    "ours": {"accepted": True, "arrays": {"x": np.array([1], dtype=np.int64)}},
-                    "reference": {"accepted": True, "arrays": {"x": np.array([1], dtype=np.int64)}},
+                    "ours": {"accepted": True, "arrays": {"x": _sub_x}},
+                    "reference": {"accepted": True, "arrays": {"x": _sub_x}},
                 },
                 c_list[1]: {
                     "ours": {"accepted": False, "crashed": True, "reason": "SIGSEGV"},
@@ -823,8 +857,9 @@ class TestCorpusAndPerInput:
             },
             corpus_sha256=csha,
             input_sha256={"ours": c_list[:2], "reference": c_list[:2]},
-            compared_calls=both_sides(),
+            compared_calls=sub_calls,
         )
+        seed_passing_nc(store_dir, cat_dir, "corpus-sub-v1", "u1")
         g_sub = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
         c_sub = g_sub.result["cells"][0]
         assert c_sub["verdict"] == "fail"

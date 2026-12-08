@@ -63,6 +63,7 @@ from bathos.parity.schema import (
 )
 from bathos.parity.store import ParityStore
 from bathos.schema import Run
+from tests._parity_compared_calls import seed_passing_nc
 from tests._parity_env_seed import (
     complete_reference_env_blob,
     keyed_both_sides,
@@ -298,7 +299,7 @@ def _write_array_evidence(
     ours_arr: np.ndarray,
     ref_arr: np.ndarray,
     input_ours: str,
-    input_ref: str,
+    input_ref: str,  # noqa: ARG001
     timestamp: datetime,
     metadata: dict[str, Any] | None = None,
     agent_session: str | None = None,
@@ -320,11 +321,12 @@ def _write_array_evidence(
         run_id=run_id,
         ours_arrays={"scores": ours_arr},
         reference_arrays={"scores": ref_arr},
-        input_sha256={"ours": [input_ours], "reference": [input_ref]},
-        compared_calls=keyed_both_sides(store, run_id),
+        input_sha256={"ours": [input_ours], "reference": [input_ours]},
+        compared_calls=keyed_both_sides(store, run_id, ours_arrays={"scores": ours_arr}, ref_arrays={"scores": ref_arr}),
         witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
         ref_env_blob_sha256=env_sha,
     )
+    seed_passing_nc(store, cat, record_id, "score-main", nc_run_id=f"nc-{record_id}")
     return run
 
 
@@ -492,17 +494,20 @@ class TestWP44ReferenceSetAndTranscription:
         )
         run = _make_run(decl_path, "r-pub-1", timestamp=t0 + timedelta(seconds=2), env_blob_sha256=env_sha)
         write_run(run, cat)
+        _pub_o = np.array([1.0], dtype=np.float32)
+        _pub_r = np.array([1.0], dtype=np.float32)
         write_cell_evidence(
             store=store,
             record_id="wp44-pub-v1",
             cell_id=cid,
             run_id="r-pub-1",
-            ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["1" * 64], "reference": ["2" * 64]},
-            compared_calls=keyed_both_sides(store, "r-pub-1"),
+            ours_arrays={"scores": _pub_o},
+            reference_arrays={"scores": _pub_r},
+            input_sha256={"ours": ["1" * 64], "reference": ["1" * 64]},
+            compared_calls=keyed_both_sides(store, "r-pub-1", ours_arrays={"scores": _pub_o}, ref_arrays={"scores": _pub_r}),
             ref_env_blob_sha256=env_sha,
         )
+        seed_passing_nc(store, cat, "wp44-pub-v1", "score-main", nc_run_id="nc-wp44-pub-v1")
         g_bad = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
         assert g_bad.result["cells"][0]["verdict"] == "inconclusive"
         assert "transcription_unverified" in g_bad.result["cells"][0]["flags"]
@@ -1251,6 +1256,16 @@ class TestWP44ChecklistRedactionReplayAndPortable:
                 "reference": {"accepted": True, "arrays": {"scores": np.array([6.0], dtype=np.float32)}},
             },
         }
+        pi_calls: list[dict[str, Any]] = []
+        for isha, side_vals in per_input_payload.items():
+            for rec in keyed_both_sides(
+                store,
+                "r-pi-cell",
+                ours_arrays=side_vals["ours"]["arrays"],
+                ref_arrays=side_vals["reference"]["arrays"],
+            ):
+                rec["input_sha256"] = isha
+                pi_calls.append(rec)
         write_cell_evidence(
             store=store,
             record_id="wp44-perinp-v1",
@@ -1259,7 +1274,7 @@ class TestWP44ChecklistRedactionReplayAndPortable:
             per_input=per_input_payload,
             corpus_sha256=corpus_sha,
             input_sha256={"ours": inp_shas, "reference": inp_shas},
-            compared_calls=keyed_both_sides(store, "r-pi-cell"),
+            compared_calls=pi_calls,
             witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
             ref_env_blob_sha256=env_sha,
         )

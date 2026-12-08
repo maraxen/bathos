@@ -43,7 +43,7 @@ from bathos.parity.schema import ALL_G_CODES, compute_cell_id, render_declaratio
 from bathos.parity.store import ParityStore
 from bathos.schema import Run
 from tests._parity_clock import freeze_ledger_clock
-from tests._parity_compared_calls import both_sides
+from tests._parity_compared_calls import both_sides, matching_both_sides, seed_passing_nc
 from tests._parity_env_seed import (
     complete_reference_env_blob,
     install_code_key_seed,
@@ -780,14 +780,17 @@ class TestReportCoreAndDisclosureTiers:
             ),
             cat_dir,
         )
+        _oa_788 = np.array([2.0], dtype=np.float32)
+        _ra_789 = np.array([1.0], dtype=np.float32)
         write_cell_evidence(
             store=store_dir,
             record_id="aminx-demo-v1",
             cell_id=cid,
             run_id="r-fail",
-            ours_arrays={"scores": np.array([2.0], dtype=np.float32)},
-            reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
+            ours_arrays={"scores": _oa_788},
+            reference_arrays={"scores": _ra_789},
+            input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+            compared_calls=matching_both_sides({"scores": _oa_788}, {"scores": _ra_789}),
         )
         graded = grade_parity_record(
             decl_path,
@@ -1356,15 +1359,19 @@ class TestReportCoreAndDisclosureTiers:
             ),
             cat_dir,
         )
+        _oa_dirty = np.array([1.0, 2.0], dtype=np.float32)
+        _ra_dirty = np.array([1.0, 2.0], dtype=np.float32)
         write_cell_evidence(
             store=store_dir,
             record_id="demo-dirty-v1",
             cell_id=cid,
             run_id="r-dirty-1",
-            ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
+            ours_arrays={"scores": _oa_dirty},
+            reference_arrays={"scores": _ra_dirty},
+            input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+            compared_calls=matching_both_sides({"scores": _oa_dirty}, {"scores": _ra_dirty}),
         )
+        seed_passing_nc(store_dir, cat_dir, "demo-dirty-v1", "score-main")
         # G07: a dirty implementation tree needs a pin snapshot (the pin-record copy, WP12c).
         write_pin_copy(store_dir, "r-dirty-1")
         graded = grade_parity_record(
@@ -1997,16 +2004,19 @@ class TestRing1Findings5And6Report:
             )
             if is_dirty:
                 write_pin_copy(store_dir, rid)  # G07: a dirty tree needs a pin snapshot
+            _oa_f6 = np.array([1.0, 2.0, 3.0], dtype=np.float32)
             for cid in cids:
                 write_cell_evidence(
                     store=store,
                     record_id="aminx-frustrampnn-score-v1",
                     cell_id=cid,
                     run_id=rid,
-                    ours_arrays={"scores": np.array([1.0, 2.0, 3.0], dtype=np.float32)},
+                    ours_arrays={"scores": _oa_f6},
                     reference_dump_sha256=dump_sha,
-                    input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
+                    input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+                    compared_calls=matching_both_sides({"scores": _oa_f6}),
                 )
+        seed_passing_nc(store_dir, cat_dir, "aminx-frustrampnn-score-v1", "score-main", project_slug="aminx")
         return repo, store_dir, cat_dir, decl_path
 
     def test_finding6_aminx_multi_run_single_store_badges_and_supersession(
@@ -2185,15 +2195,18 @@ class TestRing1Findings5And6Report:
             )
             if is_dirty:
                 write_pin_copy(store_dir1, rid)  # G07: a dirty tree needs a pin snapshot
+            _oa_p1 = np.array([1.0, 2.0, 3.0], dtype=np.float32)
             write_cell_evidence(
                 store=store1,
                 record_id="aminx-frustrampnn-score-v1",
                 cell_id=cid,
                 run_id=rid,
-                ours_arrays={"scores": np.array([1.0, 2.0, 3.0], dtype=np.float32)},
+                ours_arrays={"scores": _oa_p1},
                 reference_dump_sha256=dsha1,
-                input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
+                input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+                compared_calls=matching_both_sides({"scores": _oa_p1}),
             )
+        seed_passing_nc(store_dir1, cat1, "aminx-frustrampnn-score-v1", "score-main", project_slug="aminx")
         compact(cat1)
         add_supersession_edge("run", r_fail_dirty, "run", r_clean_c0, "retried failed dirty run", catalog_dir=cat1)
         g1 = grade_parity_record(
@@ -2239,16 +2252,19 @@ class TestRing1Findings5And6Report:
             )
             if is_dirty:
                 write_pin_copy(store_dir2, rid)  # G07: a dirty tree needs a pin snapshot
+            _oa_p2 = np.array([1.0, 2.0, 3.0], dtype=np.float32)
             for cid in cids:
                 write_cell_evidence(
                     store=store2,
                     record_id="aminx-frustrampnn-score-v1",
                     cell_id=cid,
                     run_id=rid,
-                    ours_arrays={"scores": np.array([1.0, 2.0, 3.0], dtype=np.float32)},
+                    ours_arrays={"scores": _oa_p2},
                     reference_dump_sha256=dsha2,
-                    input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
+                    input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+                    compared_calls=matching_both_sides({"scores": _oa_p2}),
                 )
+        seed_passing_nc(store_dir2, cat2, "aminx-frustrampnn-score-v1", "score-main", project_slug="aminx")
         compact(cat2)
         add_supersession_edge(
             "run", self.RUN_MID_DIRTY, "run", self.RUN_LATEST_CLEAN, "partial rerun for cell 0", catalog_dir=cat2

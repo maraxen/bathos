@@ -64,7 +64,7 @@ from bathos.runlog.writer import reset_writers_for_test
 from bathos.schema import Run
 from tests._cyclopts_runner import CyclopticRunner
 from tests._parity_clock import freeze_ledger_clock
-from tests._parity_compared_calls import both_sides
+from tests._parity_compared_calls import both_sides, matching_both_sides, seed_passing_nc
 from tests._parity_env_seed import install_code_key_seed, without_declared_frameworks
 from tests._parity_judgements import install_declare_seed, render_test_declaration
 
@@ -954,16 +954,19 @@ class TestWP04PreResultsAmend:
             ),
             cat,
         )
+        _oa_v2 = np.array([1.0, 2.0], dtype=np.float32)
+        _ra_v2 = np.array([1.0, 2.0], dtype=np.float32)
         write_cell_evidence(
             store=store,
             record_id="demo-pre-v1",
             cell_id=cid,
             run_id="r-after-v2",
-            ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            input_sha256={"ours": ["3b7d1f9e" * 8], "reference": ["4f8e2c1a" * 8]},
-            compared_calls=both_sides(),
+            ours_arrays={"scores": _oa_v2},
+            reference_arrays={"scores": _ra_v2},
+            input_sha256={"ours": ["3b7d1f9e" * 8], "reference": ["3b7d1f9e" * 8]},
+            compared_calls=matching_both_sides({"scores": _oa_v2}, {"scores": _ra_v2}),
         )
+        seed_passing_nc(store, cat, "demo-pre-v1", "score-main")
         graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
         assert graded.result["clauses"][0]["axes"]["registration"]["value"] == "prospective"
         assert graded.result["clauses"][0]["axes"]["result"]["value"] == "PASSES"

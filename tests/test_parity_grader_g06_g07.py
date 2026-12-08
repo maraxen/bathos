@@ -28,7 +28,7 @@ from bathos.parity.exit_shim import MERGED_SCHEMA, file_hash_code_keys, store_lo
 from bathos.parity.grader import grade_parity_record
 from bathos.schema import Run
 from tests._parity_clock import freeze_ledger_clock
-from tests._parity_compared_calls import both_sides
+from tests._parity_compared_calls import both_sides, matching_both_sides, seed_passing_nc
 from tests._parity_env_seed import (
     complete_reference_env_blob,
     without_declared_frameworks,
@@ -112,18 +112,31 @@ def _add_run(
             eff_witnesses = None
     else:
         eff_witnesses = witnesses
+    ours_arr = np.array([1.0, ours], dtype=np.float32)
+    ref_arr = np.array([1.0, 2.0], dtype=np.float32)
+    m_calls = matching_both_sides({"scores": ours_arr}, {"scores": ref_arr})
+    digest_by_side = {str(r.get("side")): r.get("output_sha256") for r in m_calls}
+    eff_calls = []
+    for rec in calls:
+        r_copy = copy.deepcopy(rec)
+        side = str(r_copy.get("side", ""))
+        if side in digest_by_side and digest_by_side[side]:
+            r_copy["output_sha256"] = digest_by_side[side]
+        eff_calls.append(r_copy)
     write_cell_evidence(
         store=store,
         record_id="demo-record-v1",
         cell_id=_cell_id(decl, cell_index),
         run_id=run_id,
-        ours_arrays={"scores": np.array([1.0, ours], dtype=np.float32)},
-        reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
-        compared_calls=calls,
+        ours_arrays={"scores": ours_arr},
+        reference_arrays={"scores": ref_arr},
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=eff_calls,
         witnesses=eff_witnesses,
         ref_env_blob_sha256=complete_reference_env_blob(store) if ref_env is True else (ref_env or None),
     )
+    use_id_0 = str(decl["use"][0]["id"]) if decl.get("use") else "score-main"
+    seed_passing_nc(store, cat, str(decl["parity"]["record_id"]), use_id_0)
     return run
 
 

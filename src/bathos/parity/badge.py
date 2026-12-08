@@ -437,6 +437,12 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
     dirty_k = _dirty_runs_count(report_body)
     if dirty_k > 0:
         quals.append(f"dirty runs ({dirty_k})")
+    counts = report_body.get("cell_counts", {})
+    if isinstance(counts, Mapping):
+        tol_f = int(counts.get("tolerated_failing") or 0)
+        tol_t = int(counts.get("tolerated_total") or 0)
+        if tol_f > 0 and tol_t > 0:
+            quals.append(f"tolerated failing inputs ({tol_f} of {tol_t})")
 
     ev_level = str(report_body.get("evidence_level", "self_reported"))
     quals.append(_evidence_token(ev_level))
@@ -757,8 +763,19 @@ def validate_badge(t0: str, t1: str, report_body: Mapping[str, Any]) -> list[str
     if parity_meta.get("legacy") and "legacy" not in t1_segs:
         errors.append("T1 missing 'legacy' qualifier")
 
-    # Deviations split validation on both T0 and T1 when deviations_by_category is provided (§9.3.4)
     cell_counts = report_body.get("cell_counts", {})
+    tol_f = int(cell_counts.get("tolerated_failing") or 0) if isinstance(cell_counts, Mapping) else 0
+    tol_t = int(cell_counts.get("tolerated_total") or 0) if isinstance(cell_counts, Mapping) else 0
+    if any(s.startswith("tolerated failing inputs (") for s in t0_segs):
+        errors.append("T0 must not contain 'tolerated failing inputs (<f> of <T>)' qualifier")
+    if tol_f > 0 and tol_t > 0:
+        expected_tol_tok = f"tolerated failing inputs ({tol_f} of {tol_t})"
+        if expected_tol_tok not in t1_segs:
+            errors.append(f"T1 missing {expected_tol_tok!r} qualifier")
+    elif any(s.startswith("tolerated failing inputs (") for s in t1_segs):
+        errors.append("T1 must not contain 'tolerated failing inputs' when tolerated_failing == 0")
+
+    # Deviations split validation on both T0 and T1 when deviations_by_category is provided (§9.3.4)
     decl_dev_k = int(cell_counts.get("declared_deviations") or 0)
     dev_cats = cell_counts.get("deviations_by_category")
     if dev_cats is not None:

@@ -47,7 +47,7 @@ from bathos.registry.proving import ProvingEntryResult, ProvingRecord
 from bathos.registry.store import save_drift_record, save_proving_record, save_registry
 from bathos.schema import Run
 from tests._parity_clock import freeze_ledger_clock
-from tests._parity_compared_calls import both_sides
+from tests._parity_compared_calls import both_sides, matching_both_sides, seed_passing_nc
 from tests._parity_env_seed import install_code_key_seed, without_declared_frameworks
 from tests._parity_judgements import (
     install_declare_seed,
@@ -143,17 +143,20 @@ def _add_passing_run_and_evidence(
         ),
         cat,
     )
+    _oa = np.array([ours_val], dtype=np.float32)
+    _ra = np.array([ref_val], dtype=np.float32)
     write_cell_evidence(
         store=store,
         record_id=record_id,
         cell_id=cell_id,
         run_id=run_id,
-        ours_arrays={"scores": np.array([ours_val], dtype=np.float32)},
-        reference_arrays={"scores": np.array([ref_val], dtype=np.float32)},
-        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
-        compared_calls=both_sides(),
+        ours_arrays={"scores": _oa},
+        reference_arrays={"scores": _ra},
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=matching_both_sides({"scores": _oa}, {"scores": _ra}),
         input_shapes=input_shapes,
     )
+    seed_passing_nc(store, cat, record_id, "score-main", nc_run_id=f"nc-{record_id}")
 
 
 def _seed_waiver_judgement(store: Path, jid: str) -> None:
@@ -619,7 +622,7 @@ class TestNC3AndNC4G09KnobCoverage:
         _, rep_f = build_parity_report(gf.result_path, decl_path=df, parity_store=st_f, catalog_dir=cat_f)
         assert "knobs 1/4" in rep_f["badge"]["t1"]
         assert "waived (3)" in rep_f["badge"]["t1"]
-        assert "PROVISIONAL (11 checks pending)" in rep_f["badge"]["t1"]
+        assert "PROVISIONAL (6 checks pending)" in rep_f["badge"]["t1"]
 
 
 class TestNC5G19TierBounds:

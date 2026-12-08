@@ -91,7 +91,14 @@ def complete_reference_env_blob(store: Path) -> str:
     return ParityStore(store).put_bytes(b'{"env_completeness":"complete"}')
 
 
-def keyed_both_sides(store: Path, run_id: str, package: str = "aminx") -> list[dict[str, Any]]:
+def keyed_both_sides(
+    store: Path,
+    run_id: str,
+    package: str = "aminx",
+    *,
+    ours_arrays: dict[str, Any] | None = None,
+    ref_arrays: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """Compared-call records whose ``ours`` side points at a real stored WP56 key for *run_id*.
 
     For tests that verify through a subprocess (the in-process seed does not reach it).
@@ -99,7 +106,7 @@ def keyed_both_sides(store: Path, run_id: str, package: str = "aminx") -> list[d
     import copy
 
     from bathos.parity.exit_shim import MERGED_SCHEMA, file_hash_code_keys, store_loaded_files
-    from tests._parity_compared_calls import both_sides
+    from tests._parity_compared_calls import both_sides, matching_both_sides
 
     rows = [{"module": package, "sha256": "a" * 64}]
     status = store_loaded_files(
@@ -109,7 +116,10 @@ def keyed_both_sides(store: Path, run_id: str, package: str = "aminx") -> list[d
         environ={"BTH_PARITY_STORE": str(store)},
     )
     assert status == "stored"
-    records = copy.deepcopy(both_sides())
+    if ours_arrays is not None:
+        records = copy.deepcopy(matching_both_sides(ours_arrays, ref_arrays))
+    else:
+        records = copy.deepcopy(both_sides())
     for rec in records:
         if rec["side"] == "ours":
             rec["code_key"] = {"status": "deferred", "provider": "file_hash", "source": "loaded_files", "package": package}
