@@ -348,3 +348,114 @@ def test_shadow_mode_dual_emission_in_gate_ladder(tmp_path: Path, monkeypatch: p
     assert v_obj["legacy_verdict"] == "covered"
     assert v_obj["new_verdict"] == "confounded"
     assert "C_main" in v_obj["contradicted_clauses"]
+
+
+@pytest.mark.parametrize(
+    ("case_name", "status", "outcome", "epistemic_class"),
+    [
+        ("empty_outcome", "completed", "", "confirmatory"),
+        ("unknown_outcome", "completed", "unknown", "confirmatory"),
+        ("running_status", "running", "pass", "confirmatory"),
+        ("failed_status", "failed", "pass", "confirmatory"),
+        ("spike_class", "completed", "pass", "spike"),
+        ("calibrating_class", "completed", "pass", "calibrating"),
+        ("legacy_class", "completed", "pass", "legacy"),
+        ("empty_class", "completed", "pass", ""),
+    ],
+)
+def test_nc_non_verdict_non_terminal_and_non_confirmatory_do_not_cover_regular_or_pos_ctrl_clauses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_name: str,
+    status: str,
+    outcome: str,
+    epistemic_class: str,
+) -> None:
+    """P0 #4: '', 'unknown', non-completed status, and spike/calibrating/legacy/'' never cover confirmatory clauses."""
+    from bathos.checker import hash_dependency_lock
+    from bathos.claim import run_union_gate_detailed
+
+    case_dir = tmp_path / case_name
+    case_dir.mkdir(parents=True, exist_ok=True)
+    ws, cat, _claim_path = _setup_workspace(case_dir, monkeypatch)
+    (ws / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    lock_hash = hash_dependency_lock(ws)
+
+    claim_path = ws / ".bth" / "claims" / "pos_and_reg.claim.toml"
+    claim_path.write_text(
+        """[claim]
+headline = "Primary beats null"
+kill_condition = "Primary fails"
+kill_condition_satisfiable_by_null = true
+regime = "seed=1..3"
+
+[[hypotheses]]
+id = "H_primary"
+label = "Primary hypothesis"
+predicted_signature = "acc > 0.8"
+
+[[hypotheses]]
+id = "H_null_misspec"
+label = "Misspec null hypothesis"
+predicted_signature = "acc <= 0.5"
+
+[[assumptions]]
+id = "A1"
+label = "Clean data"
+
+[[confounds]]
+id = "C1"
+label = "Seed variance"
+
+[claim.union_gate]
+[[claim.union_gate.clauses]]
+id = "C_reg"
+description = "Regular confirmatory clause"
+hypothesis_ids = ["H_primary", "H_null_misspec"]
+
+[[claim.union_gate.clauses]]
+id = "C_pos"
+description = "Positive control confirmatory clause"
+hypothesis_ids = ["H_primary", "H_null_misspec"]
+positive_control = true
+""",
+        encoding="utf-8",
+    )
+    claim = parse_claim(claim_path)
+
+    run = Run(
+        id=f"run-{case_name}",
+        project_slug="wp18",
+        command="python run.py",
+        argv=["python", "run.py"],
+        git_hash="abc123",
+        git_branch="main",
+        git_dirty=False,
+        status=status,
+        exit_code=0 if status == "completed" else 1,
+        outcome=outcome,
+        epistemic_class=epistemic_class,
+        stage_name="validation",
+        differential_status="passed",
+        dependency_lock_sha256=lock_hash,
+        claim_discriminates=json.dumps(["H_primary", "H_null_misspec"]),
+    )
+    write_run(run, cat)
+    compact(cat)
+
+    db = duckdb.connect(str(cat / "bathos.db"))
+    try:
+        camp = create_campaign(db, project_slug="wp18", name=f"nc_{case_name}", mode="confirmation")
+        db.execute(
+            "INSERT INTO campaign_runs (campaign_id, run_id) VALUES (?, ?)",
+            [camp.id, run.id],
+        )
+        db.commit()
+
+        detail = run_union_gate_detailed(db, camp.id, claim, workspace_root=ws, catalog_dir=cat)
+        assert detail.verdict == "confounded", f"{case_name} unexpectedly covered: {detail}"
+        assert set(detail.uncovered_clauses) == {"C_reg", "C_pos"}
+        assert detail.clause_verdicts["C_reg"] == "uncovered"
+        assert detail.clause_verdicts["C_pos"] == "uncovered"
+    finally:
+        db.close()

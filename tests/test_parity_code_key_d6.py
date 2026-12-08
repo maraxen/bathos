@@ -79,7 +79,7 @@ class TestComparedCallCodeKeyDiscovery:
         _patch_code_key_eps(monkeypatch, [_FakeEntryPoint("xtrax", fake_provider)])
 
         arr = np.ones((2, 3), dtype=np.float32)
-        with compared_call.compared_call(side="ours", frameworks=["none"]) as cc:
+        with compared_call.compared_call(side="ours", frameworks=["jax"]) as cc:
             out = cc.call(_sample_fn, arr)
         assert np.array_equal(out, arr + 1.0)
         assert len(seen_calls) == 1
@@ -96,6 +96,12 @@ class TestComparedCallCodeKeyDiscovery:
         assert ck["constants_digest"] == _C1
         assert ck["render_path"] == "stablehlo_canonical_v1"
         assert ck["scope"]["jax"] == "0.11.1"
+        assert ck["file_hash"] == {
+            "status": "deferred",
+            "provider": "file_hash",
+            "source": "loaded_files",
+            "package": "tests",
+        }
 
     def test_falls_back_to_file_hash_when_provider_returns_not_applicable_or_raises(
         self, monkeypatch: pytest.MonkeyPatch
@@ -107,7 +113,7 @@ class TestComparedCallCodeKeyDiscovery:
             monkeypatch,
             [_FakeEntryPoint("xtrax", lambda _e, _s: {"status": "not_applicable"})],
         )
-        with compared_call.compared_call(side="ours", frameworks=["none"]) as cc:
+        with compared_call.compared_call(side="ours", frameworks=["jax"]) as cc:
             cc.call(_sample_fn, np.zeros(2, dtype=np.float32))
         ck = cc.records[0]["code_key"]
         assert ck["status"] == "deferred"
@@ -119,21 +125,25 @@ class TestComparedCallCodeKeyDiscovery:
             raise RuntimeError("lowering failed")
 
         _patch_code_key_eps(monkeypatch, [_FakeEntryPoint("xtrax", exploding)])
-        with compared_call.compared_call(side="ours", frameworks=["none"]) as cc2:
+        with compared_call.compared_call(side="ours", frameworks=["jax"]) as cc2:
             res = cc2.call(_sample_fn, np.zeros(2, dtype=np.float32))
         assert np.array_equal(res, np.ones(2, dtype=np.float32))
         assert cc2.records[0]["code_key"]["provider"] == "file_hash"
 
-    def test_accepts_xtrax_wp46_complete_payload_and_live_arg_retry(
+    def test_accepts_xtrax_wp46_complete_payload_and_skips_live_arg_retry(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("BTH_SHIM_DIR", "/tmp/fake-shim-dir")
         calls: list[Any] = []
+        side_effects = 0
 
-        def provider(entrypoint: Any, shapes: Any) -> dict[str, Any]:
+        def fn_with_side_effect(x: np.ndarray, *, bias: float = 1.0) -> np.ndarray:
+            nonlocal side_effects
+            side_effects += 1
+            return x + bias
+
+        def complete_provider(entrypoint: Any, shapes: Any) -> dict[str, Any]:
             calls.append((entrypoint, shapes))
-            if isinstance(shapes, dict):
-                return {"status": "failed", "reason": "needs live array"}
             return {
                 "status": "complete",
                 "key": _G2,
@@ -144,14 +154,14 @@ class TestComparedCallCodeKeyDiscovery:
                 "scope": {"jax_version": "0.11.1", "backend": "cpu"},
             }
 
-        _patch_code_key_eps(monkeypatch, [_FakeEntryPoint("xtrax", provider)])
+        _patch_code_key_eps(monkeypatch, [_FakeEntryPoint("xtrax", complete_provider)])
         arr = np.ones((2,), dtype=np.float32)
-        with compared_call.compared_call(side="ours", frameworks=["none"]) as cc:
-            out = cc.call(_sample_fn, arr)
-        assert np.array_equal(out, arr + 1.0)
-        assert len(calls) == 2
+        with compared_call.compared_call(side="ours", frameworks=["jax"]) as cc:
+            out = cc.call(fn_with_side_effect, arr, bias=2.0)
+        assert np.array_equal(out, arr + 2.0)
+        assert side_effects == 1
+        assert len(calls) == 1
         assert isinstance(calls[0][1], dict)
-        assert isinstance(calls[1][1], tuple) and calls[1][1][0] is arr
 
         ck = cc.records[0]["code_key"]
         assert ck["status"] == "ok"
@@ -161,6 +171,48 @@ class TestComparedCallCodeKeyDiscovery:
         assert ck["code_digest"] == _G2
         assert ck["constants_digest"] == _C2
         assert ck["external_bodies"] == [{"primitive": "custom_call", "target": "t1"}]
+        assert ck["file_hash"]["provider"] == "file_hash"
+
+        # NC: when provider returns status="failed" on stdlib shapes, NO live-tensor retry happens
+        # (entry is not re-wrapped with functools.partial or called with live tensors)
+        retry_calls: list[Any] = []
+
+        def failing_provider(entrypoint: Any, shapes: Any) -> dict[str, Any]:
+            retry_calls.append((entrypoint, shapes))
+            return {"status": "failed", "reason": "needs live array"}
+
+        _patch_code_key_eps(monkeypatch, [_FakeEntryPoint("xtrax", failing_provider)])
+        with compared_call.compared_call(side="ours", frameworks=["jax"]) as cc_fail:
+            out2 = cc_fail.call(fn_with_side_effect, arr, bias=3.0)
+        assert np.array_equal(out2, arr + 3.0)
+        assert side_effects == 2
+        assert len(retry_calls) == 1
+        assert isinstance(retry_calls[0][1], dict)
+        assert cc_fail.records[0]["code_key"]["provider"] == "file_hash"
+
+    @pytest.mark.parametrize("frameworks", [["torch"], ["numpy"], ["none"], None])
+    def test_nc_provider_not_invoked_on_non_jax_workers(
+        self, monkeypatch: pytest.MonkeyPatch, frameworks: list[str] | None
+    ) -> None:
+        monkeypatch.delitem(sys.modules, "jax", raising=False)
+        monkeypatch.setenv("BTH_SHIM_DIR", "/tmp/fake-shim-dir")
+        loaded = False
+
+        class _BoomEP:
+            name = "xtrax"
+            value = "xtrax.telemetry.ir:code_key_provider"
+            group = "bathos.code_key"
+
+            def load(self) -> Any:
+                nonlocal loaded
+                loaded = True
+                raise AssertionError("xtrax provider must not be loaded on non-JAX workers")
+
+        _patch_code_key_eps(monkeypatch, [_BoomEP()])  # type: ignore[list-item]
+        with compared_call.compared_call(side="ours", frameworks=frameworks) as cc:
+            cc.call(_sample_fn, np.ones(2, dtype=np.float32))
+        assert loaded is False
+        assert cc.records[0]["code_key"]["provider"] == "file_hash"
 
     def test_falls_back_to_absent_when_no_provider_and_no_shim(
         self, monkeypatch: pytest.MonkeyPatch
@@ -357,3 +409,111 @@ class TestGraderEnvCodeKeyDiscovery:
         )
         assert resolved[0]["status"] == "ok"
         assert resolved[0]["code_digest"] == _G2
+
+    def test_graph_key_paired_with_file_hash_catches_host_closure_drift_and_multiple_keys_per_pkg(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. Host-closure change (file_hash differs) with identical graph_key -> G06 flags code_key_mismatch
+        store, cat, decl_path, decl = self._ws(tmp_path / "host_closure")
+        ck_paired = {
+            "status": "ok",
+            "provider": "xtrax",
+            "coverage": "graph_key",
+            "package": "aminx",
+            "graph_key": _G1,
+            "code_digest": _G1,
+            "constants_digest": _C1,
+            "scope": {"jax": "0.11.1", "jaxlib": "0.11.1", "backend": "cpu", "device_kind": "cpu"},
+            "file_hash": {"status": "deferred", "provider": "file_hash", "source": "loaded_files", "package": "aminx"},
+        }
+        self._add_graph_run(store, cat, decl, decl_path, "run-hc1", code_key_obj=ck_paired)
+        self._add_graph_run(store, cat, decl, decl_path, "run-hc2", code_key_obj=ck_paired)
+        rows1 = [{"module": "aminx", "sha256": "a" * 64}]
+        rows2 = [{"module": "aminx", "sha256": "b" * 64}]
+        assert store_loaded_files(
+            run_id="run-hc1",
+            merged={"schema": MERGED_SCHEMA, "modules": rows1, "code_keys": file_hash_code_keys(rows1, ["aminx"])},
+            cwd=store,
+            environ={"BTH_PARITY_STORE": str(store)},
+        ) == "stored"
+        assert store_loaded_files(
+            run_id="run-hc2",
+            merged={"schema": MERGED_SCHEMA, "modules": rows2, "code_keys": file_hash_code_keys(rows2, ["aminx"])},
+            cwd=store,
+            environ={"BTH_PARITY_STORE": str(store)},
+        ) == "stored"
+        res = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False).result
+        cell = _cell(res, decl)
+        assert cell["verdict"] == "inconclusive"
+        assert "code_key_mismatch" in cell["flags"]
+
+        # 2. Multiple graph_keys in the SAME package are not dropped (2nd key kept and compared)
+        manifests = [
+            {
+                "compared_calls": [
+                    {
+                        "side": "ours",
+                        "entry": {"qualname": "aminx.fn_a"},
+                        "code_key": {
+                            "status": "ok",
+                            "provider": "xtrax",
+                            "coverage": "graph_key",
+                            "package": "aminx",
+                            "graph_key": _G1,
+                            "code_digest": _G1,
+                            "scope": {"jax": "0.11.1"},
+                        },
+                    },
+                    {
+                        "side": "ours",
+                        "entry": {"qualname": "aminx.fn_b"},
+                        "code_key": {
+                            "status": "ok",
+                            "provider": "xtrax",
+                            "coverage": "graph_key",
+                            "package": "aminx",
+                            "graph_key": _G2,
+                            "code_digest": _G2,
+                            "scope": {"jax": "0.11.1"},
+                        },
+                    },
+                ]
+            }
+        ]
+        multi_rows = grader_env.our_code_keys(manifests, store, "run-multi")
+        digests = {r.get("graph_key") for r in multi_rows}
+        assert {_G1, _G2} <= digests
+
+        # 3. Signature-incompatible live provider code_key_provider(entrypoint, shapes) is NOT called with store_root=
+        def live_only_provider(
+            entrypoint: Any, shapes: Any = (), *, include_vjp: bool = False  # noqa: ARG001
+        ) -> dict[str, Any]:
+            raise AssertionError("live-only provider must not be called with store_root=")
+
+        _patch_code_key_eps(monkeypatch, [_FakeEntryPoint("xtrax", live_only_provider)])
+        fb_rows = grader_env.our_code_keys(
+            [
+                {
+                    "compared_calls": [
+                        {
+                            "side": "ours",
+                            "code_key": {
+                                "status": "deferred",
+                                "provider": "xtrax",
+                                "package": "aminx",
+                                "fallback": {
+                                    "status": "deferred",
+                                    "provider": "file_hash",
+                                    "source": "loaded_files",
+                                    "package": "aminx",
+                                },
+                            },
+                        }
+                    ]
+                }
+            ],
+            store,
+            "run-hc1",
+        )
+        assert fb_rows[0]["status"] == "ok"
+        assert fb_rows[0]["provider"] == "file_hash"

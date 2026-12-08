@@ -365,6 +365,13 @@ def _check_declaration_and_ledger(
         )
         return declaration, decl_sha, decl_entries, None
 
+    raw_expected = result_obj.get("record_sha256") if isinstance(result_obj, Mapping) else None
+    expected_sha = (
+        raw_expected.strip().lower()
+        if isinstance(raw_expected, str) and raw_expected.strip()
+        else None
+    )
+
     matched_entry: ParityLedgerEntry | None = None
     if decl_sha is not None:
         matched_entry = next((e for e in reversed(decl_entries) if e.declaration_sha256 == decl_sha), None)
@@ -376,11 +383,20 @@ def _check_declaration_and_ledger(
                 expected_sha256=decl_entries[-1].declaration_sha256,
                 actual_sha256=decl_sha,
             )
+    elif expected_sha is not None:
+        matched_entry = next((e for e in reversed(decl_entries) if e.declaration_sha256 == expected_sha), None)
+        if matched_entry is None:
+            _add_break(
+                breaks,
+                "SHA_MISMATCH",
+                f"Result record_sha256 {expected_sha} has no matching anchored ledger entry for {record_id!r}",
+                expected_sha256=decl_entries[-1].declaration_sha256,
+                actual_sha256=expected_sha,
+            )
     else:
         matched_entry = decl_entries[-1]
 
-    expected_sha = result_obj.get("record_sha256") if isinstance(result_obj, Mapping) else None
-    if isinstance(expected_sha, str) and expected_sha and decl_sha is not None and expected_sha != decl_sha:
+    if expected_sha is not None and decl_sha is not None and expected_sha != decl_sha:
         _add_break(
             breaks,
             "SHA_MISMATCH",
@@ -388,10 +404,22 @@ def _check_declaration_and_ledger(
             expected_sha256=expected_sha,
             actual_sha256=decl_sha,
         )
+    if (
+        expected_sha is not None
+        and matched_entry is not None
+        and matched_entry.declaration_sha256 != expected_sha
+    ):
+        _add_break(
+            breaks,
+            "SHA_MISMATCH",
+            f"Anchored ledger entry {matched_entry.entry_id} sha256 {matched_entry.declaration_sha256} != result record_sha256 {expected_sha}",
+            expected_sha256=expected_sha,
+            actual_sha256=matched_entry.declaration_sha256,
+        )
 
     sha_to_verify = (
         decl_sha
-        or (expected_sha if isinstance(expected_sha, str) else None)
+        or expected_sha
         or (matched_entry.declaration_sha256 if matched_entry is not None else None)
     )
     if sha_to_verify and _HEX64_RE.match(sha_to_verify):
@@ -413,6 +441,40 @@ def _check_declaration_and_ledger(
                     "SHA_MISMATCH",
                     f"Anchored declaration blob {sha_to_verify} failed verification: {exc}",
                 )
+
+    # Ledger high-water mark check across modes when recorded in grade_inputs
+    if isinstance(result_obj, Mapping) and isinstance(result_obj.get("grade_inputs"), Mapping):
+        gi = result_obj["grade_inputs"]
+        hw_mark = gi.get("ledger_high_water_mark")
+        hw_hash = gi.get("ledger_high_water_hash")
+        if isinstance(hw_mark, str) and hw_mark.strip():
+            hw_id = hw_mark.strip()
+            entry_pos = {e.entry_id: (idx, e) for idx, e in enumerate(all_entries)}
+            if hw_id not in entry_pos:
+                _add_break(
+                    breaks,
+                    "ORDER_VIOLATION",
+                    f"grade_inputs.ledger_high_water_mark {hw_id!r} missing from parity ledger",
+                    entry_id=hw_id,
+                )
+            else:
+                hw_idx, hw_entry = entry_pos[hw_id]
+                if isinstance(hw_hash, str) and hw_hash.strip() and hw_entry.entry_hash != hw_hash.strip():
+                    _add_break(
+                        breaks,
+                        "SHA_MISMATCH",
+                        f"Ledger high-water entry {hw_id!r} hash {hw_entry.entry_hash} != {hw_hash}",
+                        entry_id=hw_id,
+                    )
+                if matched_entry is not None and matched_entry.entry_id in entry_pos:
+                    m_idx, _ = entry_pos[matched_entry.entry_id]
+                    if m_idx > hw_idx:
+                        _add_break(
+                            breaks,
+                            "ORDER_VIOLATION",
+                            f"Declaration ledger entry {matched_entry.entry_id} follows result ledger_high_water_mark {hw_id!r}",
+                            entry_id=matched_entry.entry_id,
+                        )
 
     # Also check durable anchor in catalog if present and not superseded by a newer ledgered version
     anchors = [a for a in _find_parity_anchors(cat_dir) if a.label == record_id]
@@ -466,32 +528,120 @@ def _check_runs_env_inputs_and_order(
         if rid not in runs_by_id:
             _add_break(breaks, "RUN_MISSING", f"Evidence run {rid!r} missing from catalog {cat_dir}", run_id=rid)
 
-    # Order verification: declaration ledger entry precedes every evidence run
-    if matched_entry is not None:
-        entry_dt = _parse_iso_utc(matched_entry.appended_at)
-        for rid, run in runs_by_id.items():
-            run_dt = _parse_iso_utc(run.timestamp)
-            if run_dt < entry_dt:
+    # Terminal status, ledger ordering, and declaration_blob_sha256 verification
+    entry_dt = _parse_iso_utc(matched_entry.appended_at) if matched_entry is not None else None
+    decl_mode = str(declaration.get("parity", {}).get("mode", "")) if isinstance(declaration, Mapping) else ""
+    for rid, run in runs_by_id.items():
+        run_status = getattr(run, "status", None)
+        if run_status != "completed":
+            _add_break(
+                breaks,
+                "RUN_NOT_TERMINAL",
+                f"Evidence run {rid!r} has non-terminal status {run_status!r}",
+                run_id=rid,
+                status=run_status,
+            )
+        run_dt = _parse_iso_utc(run.timestamp)
+        if matched_entry is not None and entry_dt is not None and run_dt < entry_dt:
+            _add_break(
+                breaks,
+                "ORDER_VIOLATION",
+                f"Run {rid!r} ({run_dt.isoformat()}) precedes declaration ledger entry {matched_entry.entry_id} ({entry_dt.isoformat()})",
+                run_id=rid,
+                entry_id=matched_entry.entry_id,
+            )
+        run_decl_sha = (getattr(run, "declaration_blob_sha256", None) or "").strip().lower()
+        if decl_sha:
+            norm_decl = decl_sha.strip().lower()
+            if run_decl_sha and run_decl_sha != norm_decl:
                 _add_break(
                     breaks,
                     "ORDER_VIOLATION",
-                    f"Run {rid!r} ({run_dt.isoformat()}) precedes declaration ledger entry {matched_entry.entry_id} ({entry_dt.isoformat()})",
+                    f"Run {rid!r} declaration_blob_sha256 {run_decl_sha} != {norm_decl}",
                     run_id=rid,
-                    entry_id=matched_entry.entry_id,
                 )
-            if (
-                declaration is not None
-                and declaration.get("parity", {}).get("mode") == "confirmatory"
-                and run.declaration_blob_sha256
-                and decl_sha
-                and run.declaration_blob_sha256 != decl_sha
-            ):
+            elif not run_decl_sha and decl_mode == "confirmatory":
                 _add_break(
                     breaks,
                     "ORDER_VIOLATION",
-                    f"Run {rid!r} declaration_blob_sha256 {run.declaration_blob_sha256} != {decl_sha}",
+                    f"Confirmatory run {rid!r} missing declaration_blob_sha256 (expected {norm_decl})",
                     run_id=rid,
                 )
+
+    # Tolerance basis_evidence.run_id ordering against declaration & evidence runs (Spec §10.4)
+    if isinstance(declaration, Mapping):
+        allowed_tol_ids: set[str] | None = None
+        if cell_filter:
+            allowed_tol_ids = set()
+            for c in cells:
+                tid = c.get("tolerance_id")
+                if isinstance(tid, str) and tid.strip():
+                    allowed_tol_ids.add(tid.strip())
+            for pc in declaration.get("cell_plan") or ():
+                if isinstance(pc, Mapping):
+                    tid = pc.get("tolerance_id")
+                    if (
+                        isinstance(tid, str)
+                        and tid.strip()
+                        and str(pc.get("cell_id", "")) == cell_filter
+                    ):
+                        allowed_tol_ids.add(tid.strip())
+        tol_basis_pairs: list[tuple[str, str]] = []
+        for tol in declaration.get("tolerance") or ():
+            if not isinstance(tol, Mapping):
+                continue
+            tid = str(tol.get("id") or "?")
+            if allowed_tol_ids is not None and allowed_tol_ids and tid not in allowed_tol_ids:
+                continue
+            be = tol.get("basis_evidence")
+            if isinstance(be, Mapping):
+                tol_rid = str(be.get("run_id") or "").strip()
+                if tol_rid:
+                    tol_basis_pairs.append((tid, tol_rid))
+        if tol_basis_pairs:
+            tol_runs_by_id = _load_runs_by_id(cat_dir, sorted({tr for _t, tr in tol_basis_pairs}))
+            for tid, tol_rid in tol_basis_pairs:
+                tol_run = tol_runs_by_id.get(tol_rid)
+                if tol_run is None:
+                    _add_break(
+                        breaks,
+                        "RUN_MISSING",
+                        f"Tolerance {tid!r} basis_evidence run {tol_rid!r} missing from catalog {cat_dir}",
+                        run_id=tol_rid,
+                        tolerance_id=tid,
+                    )
+                    continue
+                tol_status = getattr(tol_run, "status", None)
+                if tol_status != "completed":
+                    _add_break(
+                        breaks,
+                        "RUN_NOT_TERMINAL",
+                        f"Tolerance {tid!r} basis_evidence run {tol_rid!r} has non-terminal status {tol_status!r}",
+                        run_id=tol_rid,
+                        tolerance_id=tid,
+                        status=tol_status,
+                    )
+                tol_dt = _parse_iso_utc(tol_run.timestamp)
+                if matched_entry is not None and entry_dt is not None and tol_dt > entry_dt:
+                    _add_break(
+                        breaks,
+                        "ORDER_VIOLATION",
+                        f"Tolerance {tid!r} basis_evidence run {tol_rid!r} ({tol_dt.isoformat()}) follows declaration ledger entry {matched_entry.entry_id} ({entry_dt.isoformat()})",
+                        run_id=tol_rid,
+                        tolerance_id=tid,
+                        entry_id=matched_entry.entry_id,
+                    )
+                for ev_rid, ev_run in runs_by_id.items():
+                    ev_dt = _parse_iso_utc(ev_run.timestamp)
+                    if ev_dt < tol_dt:
+                        _add_break(
+                            breaks,
+                            "ORDER_VIOLATION",
+                            f"Evidence run {ev_rid!r} ({ev_dt.isoformat()}) precedes tolerance {tid!r} basis_evidence run {tol_rid!r} ({tol_dt.isoformat()})",
+                            run_id=ev_rid,
+                            tolerance_id=tid,
+                            basis_run_id=tol_rid,
+                        )
 
     # Env blob verification
     env_shas: set[str] = set()

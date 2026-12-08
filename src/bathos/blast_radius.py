@@ -1612,11 +1612,14 @@ def _assess_declaration_anchor_run(
             )
         return "unaffected", None, True
 
-    # tolerance_basis
+    # tolerance_basis:<run_id> (Spec §3.7, §7.5)
     tols = decl.get("tolerance")
     if isinstance(tols, list):
         for tol in tols:
-            if isinstance(tol, Mapping) and str(tol.get("basis") or "").strip() == target:
+            if not isinstance(tol, Mapping):
+                continue
+            basis_ev = tol.get("basis_evidence")
+            if isinstance(basis_ev, Mapping) and str(basis_ev.get("run_id") or "").strip() == target:
                 return (
                     "affected",
                     BlastRadiusMatch(
@@ -1625,7 +1628,7 @@ def _assess_declaration_anchor_run(
                         command=run.command,
                         campaign_id=campaign_id,
                         matched_files=[],
-                        reason=f"declaration uses [[tolerance]] basis={target!r}",
+                        reason=f"declaration uses [[tolerance]] basis_evidence.run_id={target!r}",
                     ),
                     True,
                 )
@@ -1763,6 +1766,22 @@ def _assess_package_run(
                     if not source_label:
                         source_label = "env_blob"
                     break
+        sib_sec = env_blob.get("editable_siblings")
+        if isinstance(sib_sec, Mapping):
+            raw_sibs = sib_sec.get("siblings")
+            if isinstance(raw_sibs, list):
+                for sib in raw_sibs:
+                    if not isinstance(sib, Mapping):
+                        continue
+                    sib_pkg = str(sib.get("package") or "").strip()
+                    if sib_pkg and _norm_pkg_name(sib_pkg) == norm_target:
+                        if not ver and sib.get("version") is not None:
+                            ver = str(sib["version"]).strip() or None
+                        if not commit and sib.get("commit") is not None:
+                            commit = str(sib["commit"]).strip() or None
+                        if ver or commit:
+                            source_label = source_label or "env_blob"
+                        break
 
     if not ver or not commit:
         dp_ver, dp_commit, dp_src = resolve_toolchain_version(

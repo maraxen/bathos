@@ -10936,12 +10936,28 @@ def parity_discrepancies_register_tool(
     project_root: str = "",
 ) -> dict:
     """Register ``*.discrepancies.bth.toml`` entries in the parity ledger and stamp ``created``."""
-    from bathos.parity.discrepancy import register_discrepancies
+    from bathos.errors import EXCEPTION_TO_CODE
+    from bathos.parity.declare import ParityDeclareError
+    from bathos.parity.discrepancy import DiscrepancyError, register_discrepancies
+    from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
 
     if not discrepancies_path:
-        raise ValueError("discrepancies_path is required")
+        code = BathosErrorCode.INVALID_PARAM
+        return {
+            "ok": False,
+            "error": "discrepancies_path is required",
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+        }
     if not record_id or not record_id.strip():
-        raise ValueError("record_id is required")
+        code = BathosErrorCode.INVALID_PARAM
+        return {
+            "ok": False,
+            "error": "record_id is required",
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+        }
     dpath = Path(discrepancies_path)
     if not dpath.is_absolute() and project_root:
         dpath = (Path(project_root).resolve() / dpath).resolve()
@@ -10949,12 +10965,31 @@ def parity_discrepancies_register_tool(
     if decl_path:
         dp = Path(decl_path)
         resolved_decl = dp if dp.is_absolute() or not project_root else (Path(project_root).resolve() / dp).resolve()
-    res = register_discrepancies(
-        dpath,
-        record_id=record_id.strip(),
-        parity_store=parity_store or None,
-        decl_path=resolved_decl,
-    )
+    try:
+        res = register_discrepancies(
+            dpath,
+            record_id=record_id.strip(),
+            parity_store=parity_store or None,
+            decl_path=resolved_decl,
+        )
+    except (
+        DiscrepancyError,
+        ParityDeclareError,
+        ParityLedgerError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        FileNotFoundError,
+        OSError,
+        ValueError,
+    ) as exc:
+        default_code = BathosErrorCode.INVALID_PARAM if isinstance(exc, ValueError) else BathosErrorCode.CATALOG_ERROR
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__, default_code)
+        return {
+            "ok": False,
+            "error": str(exc),
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+        }
     return {
         "ok": True,
         "discrepancies_path": str(res.discrepancies_path),

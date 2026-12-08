@@ -115,7 +115,9 @@ def temp_db(tmp_path):
             id TEXT PRIMARY KEY,
             campaign_id TEXT,
             claim_discriminates TEXT,
+            status TEXT,
             outcome TEXT,
+            epistemic_class TEXT,
             parity_run_type TEXT,
             metadata TEXT,
             differential_status TEXT,
@@ -421,8 +423,9 @@ class TestUnionGate:
 
         # Insert runs with discriminates covering the clause hypotheses
         temp_db.execute(
-            "INSERT INTO runs (id, campaign_id, claim_discriminates) VALUES (?, ?, ?)",
-            ["run1", campaign_id, json.dumps(["H_primary", "H_null"])],
+            "INSERT INTO runs (id, campaign_id, claim_discriminates, status, outcome, epistemic_class) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ["run1", campaign_id, json.dumps(["H_primary", "H_null"]), "completed", "pass", "confirmatory"],
         )
         # Add to campaign_runs
         temp_db.execute(
@@ -670,9 +673,18 @@ class TestRunUnionGatePositiveControl:
         claim = parse_claim(path)
 
         temp_db.execute(
-            "INSERT INTO runs (id, campaign_id, claim_discriminates, differential_status, "
-            "dependency_lock_sha256) VALUES (?, ?, ?, ?, ?)",
-            ["run1", "camp1", json.dumps(["H_primary", "H_null_misspec"]), "passed", lock_hash],
+            "INSERT INTO runs (id, campaign_id, claim_discriminates, status, outcome, epistemic_class, "
+            "differential_status, dependency_lock_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                "run1",
+                "camp1",
+                json.dumps(["H_primary", "H_null_misspec"]),
+                "completed",
+                "pass",
+                "confirmatory",
+                "passed",
+                lock_hash,
+            ],
         )
         temp_db.execute(
             "INSERT INTO campaign_runs (campaign_id, run_id) VALUES (?, ?)", ["camp1", "run1"]
@@ -2367,6 +2379,8 @@ hypothesis_ids = ["H1"]
         status="completed",
         exit_code=0,
         outcome="pass",
+        epistemic_class="confirmatory",
+        stage_name="validation",
         sidecar_path=str(m_sc),
         sidecar_sha256=m_sha,
         parent_run_id=parent_id,

@@ -655,3 +655,68 @@ def test_wp15_od16_graduation_report_and_ncs(tmp_path: Path) -> None:
     assert rep_ok["proposals"][0]["purpose"] == "OD16 grad ok"
     assert rep_ok["proposals"][0]["severity"] == "info"
     assert rep_ok["proposals"][0]["target_dir"] == "agent_assets/corpus/design/"
+
+
+def test_wp15_derives_layer_under_test_shadow_g23_discriminated_and_metric_basis(tmp_path: Path) -> None:
+    """P1 #5: derives layer_under_test, sets discriminated=True across G23 shadow/advisory/enforce, and reads metric.basis."""
+    import tomllib
+
+    from bathos.parity.metric_ledger import (
+        _extract_use_threshold,
+        derive_metric_entries_on_register,
+    )
+
+    store_dir, _cat, decl_path = _register_clean_record(tmp_path, name="p1_5", record_id="wp15-p15-v1")
+    entries = query_metrics_list(store_dir, record_id="wp15-p15-v1", include_seeds=False)
+    assert len(entries) == 2
+    assert all(e["layer"] == "model" for e in entries), entries
+
+    decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+    for idx, stage in enumerate(("shadow", "advisory", "enforce")):
+        sub_store, _sub_cat, sub_decl_path = _register_clean_record(
+            tmp_path / f"stage_{stage}", name="rec", record_id=f"wp15-g23-{idx}-v1"
+        )
+        sub_decl = tomllib.loads(sub_decl_path.read_text(encoding="utf-8"))
+        # Append a synthetic use id to test derive_metric_entries_on_register directly at this G23 stage
+        use_id = f"use-stage-{stage}"
+        sub_decl["use"].append(
+            {
+                "id": use_id,
+                "purpose": "Stage G23 check",
+                "output_type": "scores",
+                "parity_kind": "association",
+                "threshold": 0.85,
+                "metric": {"id": "spearman", "impl": "bathos.parity.metrics:compare_spearman", "basis": "published_threshold"},
+                "judgement_id": "jdg_1111000000000001",
+                "precedent": {"followed": ["seed_bland_altman_1986"], "departure_reason": ""},
+            }
+        )
+        derived = derive_metric_entries_on_register(
+            sub_store,
+            declaration=sub_decl,
+            result={
+                "cells": [
+                    {"use_id": use_id, "component_id": "comp-encoder", "verdict": "pass", "flags": []}
+                ],
+                "gates": [{"code": "G23", "stage": stage}],
+            },
+            record_id=f"wp15-g23-{idx}-v1",
+            declaration_sha256=hashlib.sha256(sub_decl_path.read_bytes()).hexdigest(),
+        )
+        assert len(derived) == 1
+        row = json.loads(derived[0].payload)
+        assert row["layer"] == "model"
+        assert row["discriminated"] is True
+        assert row["threshold_basis"] == "published_threshold"
+
+    thr, basis = _extract_use_threshold(
+        {
+            "id": "use-assoc",
+            "parity_kind": "association",
+            "threshold": 0.9,
+            "metric": {"id": "spearman", "impl": "bathos.parity.metrics:compare_spearman", "basis": "published_threshold"},
+        },
+        decl,
+    )
+    assert thr == "0.9"
+    assert basis == "published_threshold"

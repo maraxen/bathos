@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import importlib.metadata
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -705,6 +706,28 @@ def compare_within_tolerance(
 
 def get_backend_identity() -> dict[str, str]:
     """Return comparison-backend identity metadata recorded in `grade_inputs`."""
+    provider, mod = _load_stats_backend()
+    if provider == "cisternal-core":
+        if hasattr(mod, "get_backend_identity"):
+            ident = dict(mod.get_backend_identity())
+            return {str(k): str(v) for k, v in ident.items()}
+        mod_file = getattr(mod, "__file__", None)
+        file_sha = (
+            hashlib.sha256(Path(mod_file).resolve().read_bytes()).hexdigest()
+            if isinstance(mod_file, str) and Path(mod_file).is_file()
+            else hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()
+        )
+        try:
+            dist_ver = importlib.metadata.version("cisternal-core")
+        except importlib.metadata.PackageNotFoundError:
+            dist_ver = str(getattr(mod, "__version__", "unknown"))
+        return {
+            "name": "numpy",
+            "distribution": "cisternal-core",
+            "version": dist_ver,
+            "numpy_version": str(np.__version__),
+            "file_sha256": file_sha,
+        }
     file_path = Path(__file__).resolve()
     file_sha = hashlib.sha256(file_path.read_bytes()).hexdigest()
     return {

@@ -811,3 +811,149 @@ def test_wp29a_nc16_bundle_member_absent_exit_0_with_count(tmp_path: Path) -> No
     absent_dgs = [d for d in data["downgrades"] if d["code"] == "BUNDLE_MEMBER_ABSENT"]
     assert len(absent_dgs) == 1
     assert "2" in absent_dgs[0]["message"]
+
+
+def test_wp29a_nc17_run_not_terminal_basis_evidence_ordering_and_omitted_decl_path(tmp_path: Path) -> None:
+    """P1 #9: RUN_NOT_TERMINAL, basis_evidence.run_id ordering, omitted decl_path SHA check, exploratory blob mismatch."""
+    # 1. Non-terminal evidence run -> RUN_NOT_TERMINAL
+    fx1 = _build_clean_fixture(tmp_path / "non_term", with_report=False)
+    for p in (fx1["cat_dir"] / "runs").rglob("*.parquet"):
+        p.unlink()
+    db_f = fx1["cat_dir"] / "bathos.db"
+    if db_f.exists():
+        db_f.unlink()
+    decl_sha1 = hashlib.sha256(fx1["decl_path"].read_bytes()).hexdigest()
+    write_run(
+        Run(
+            project_slug="demo",
+            command="bth run ev.py",
+            argv=[],
+            git_hash="a" * 40,
+            git_branch="main",
+            git_dirty=False,
+            git_provenance_source="cli",
+            env_blob_sha256=fx1["env_sha"],
+            declaration_blob_sha256=decl_sha1,
+            epistemic_class="confirmatory",
+            stage_name="validation",
+            env_completeness="complete",
+            id=fx1["run_id"],
+            timestamp=LEDGER_CLOCK + timedelta(minutes=10),
+            exit_code=0,
+            status="running",
+            outcome="unknown",
+        ),
+        fx1["cat_dir"],
+    )
+    res_nt = audit_parity_record(
+        fx1["result_path"],
+        parity_store=fx1["store_dir"],
+        catalog_dir=fx1["cat_dir"],
+        track_run=False,
+    )
+    assert res_nt["ok"] is False
+    assert any(b["code"] == "RUN_NOT_TERMINAL" for b in res_nt["breaks"])
+
+    # 2. Omitting decl_path when result record_sha256 has no matching ledger entry -> SHA_MISMATCH
+    fx2 = _build_clean_fixture(tmp_path / "omit_decl", with_report=False)
+    res_obj = json.loads(fx2["result_path"].read_text(encoding="utf-8"))
+    res_obj["record_sha256"] = "0" * 64
+    tampered_res = tmp_path / "omit_decl" / "tampered.parity.result.json"
+    tampered_res.write_text(json.dumps(res_obj), encoding="utf-8")
+    res_omit = audit_parity_record(
+        tampered_res,
+        parity_store=fx2["store_dir"],
+        catalog_dir=fx2["cat_dir"],
+        track_run=False,
+    )
+    assert res_omit["ok"] is False
+    assert any(b["code"] == "SHA_MISMATCH" for b in res_omit["breaks"])
+
+    # 3. Exploratory run with mismatched declaration_blob_sha256 -> ORDER_VIOLATION
+    fx3 = _build_clean_fixture(tmp_path / "exp_mismatch", mode="exploratory", with_report=False)
+    for p in (fx3["cat_dir"] / "runs").rglob("*.parquet"):
+        p.unlink()
+    db_f3 = fx3["cat_dir"] / "bathos.db"
+    if db_f3.exists():
+        db_f3.unlink()
+    write_run(
+        Run(
+            project_slug="demo",
+            command="bth run ev.py",
+            argv=[],
+            git_hash="a" * 40,
+            git_branch="main",
+            git_dirty=False,
+            git_provenance_source="cli",
+            env_blob_sha256=fx3["env_sha"],
+            declaration_blob_sha256="9" * 64,
+            epistemic_class="exploratory",
+            stage_name="validation",
+            env_completeness="complete",
+            id=fx3["run_id"],
+            timestamp=LEDGER_CLOCK + timedelta(minutes=10),
+            exit_code=0,
+            status="completed",
+            outcome="pass",
+        ),
+        fx3["cat_dir"],
+    )
+    res_exp = audit_parity_record(
+        fx3["result_path"],
+        parity_store=fx3["store_dir"],
+        catalog_dir=fx3["cat_dir"],
+        track_run=False,
+    )
+    assert res_exp["ok"] is False
+    assert any(b["code"] == "ORDER_VIOLATION" for b in res_exp["breaks"])
+
+    # 4. [[tolerance]].basis_evidence.run_id missing / later than evidence run -> RUN_MISSING / ORDER_VIOLATION
+    fx4 = _build_clean_fixture(tmp_path / "tol_basis", with_report=False)
+    # Inject a tolerance basis_evidence.run_id that ran AFTER the evidence run
+    basis_rid = "run-tol-basis-late"
+    write_run(
+        Run(
+            project_slug="demo",
+            command="bth run tol.py",
+            argv=[],
+            git_hash="a" * 40,
+            git_branch="main",
+            git_dirty=False,
+            git_provenance_source="cli",
+            id=basis_rid,
+            timestamp=LEDGER_CLOCK + timedelta(minutes=60),
+            exit_code=0,
+            status="completed",
+            outcome="pass",
+        ),
+        fx4["cat_dir"],
+    )
+    decl_txt = fx4["decl_path"].read_text(encoding="utf-8").replace(
+        'basis = "owner_stated"\n',
+        f'basis = "owner_stated"\nbasis_evidence = {{ run_id = "{basis_rid}", data_tier = "toy", shapes = ["2"], dtypes = ["float32"] }}\n',
+    )
+    fx4["decl_path"].write_text(decl_txt, encoding="utf-8")
+    new_decl_sha = hashlib.sha256(fx4["decl_path"].read_bytes()).hexdigest()
+    fx4["store"].put_bytes(fx4["decl_path"].read_bytes())
+    # Re-point ledger & result to updated declaration
+    decl_entries = [e for e in read_entries(fx4["store_dir"]) if e.kind == KIND_DECLARATION]
+    append_entry(
+        fx4["store_dir"],
+        kind=KIND_DECLARATION,
+        record_id=fx4["record_id"],
+        declaration_sha256=new_decl_sha,
+        pair_key=decl_entries[-1].pair_key,
+        payload={"record_id": fx4["record_id"], "declaration_sha256": new_decl_sha},
+    )
+    res_obj4 = json.loads(fx4["result_path"].read_text(encoding="utf-8"))
+    res_obj4["record_sha256"] = new_decl_sha
+    fx4["result_path"].write_text(json.dumps(res_obj4), encoding="utf-8")
+    res_tol = audit_parity_record(
+        fx4["result_path"],
+        decl_path=fx4["decl_path"],
+        parity_store=fx4["store_dir"],
+        catalog_dir=fx4["cat_dir"],
+        track_run=False,
+    )
+    assert res_tol["ok"] is False
+    assert any(b["code"] == "ORDER_VIOLATION" and b.get("tolerance_id") == "tol-default" for b in res_tol["breaks"])
