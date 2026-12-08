@@ -41,6 +41,7 @@ from bathos.parity.schema import (
     validate_verifier_only_toml,
 )
 from tests._parity_clock import freeze_ledger_clock
+from tests._parity_compared_calls import seed_passing_nc
 from tests._parity_env_seed import (
     install_code_key_seed,
     keyed_both_sides,
@@ -56,7 +57,11 @@ _SHA_D = hashlib.sha256(b"wp03b-seed-d").hexdigest()
 
 
 def _load_decl_schema() -> dict[str, Any]:
-    raw = importlib.resources.files("bathos").joinpath("schemas", "parity_declaration.v1.json").read_text(encoding="utf-8")
+    raw = (
+        importlib.resources.files("bathos")
+        .joinpath("schemas", "parity_declaration.v1.json")
+        .read_text(encoding="utf-8")
+    )
     return json.loads(raw)
 
 
@@ -108,7 +113,12 @@ class TestWP03bAllSixBlocksRoundTrip:
             "strategy": "injected_stream",
             "stream_bundle_sha256": _SHA_B,
             "draw_sites": [
-                {"id": "dropout_0", "distribution": "bernoulli", "shape": [4, 8], "dtype": "float32"}
+                {
+                    "id": "dropout_0",
+                    "distribution": "bernoulli",
+                    "shape": [4, 8],
+                    "dtype": "float32",
+                }
             ],
             "scheme_mapping": [
                 {"reference_site": "ref_drop", "our_site": "dropout_0", "transform": "identity"}
@@ -121,7 +131,10 @@ class TestWP03bAllSixBlocksRoundTrip:
                 "kind": "invariant",
                 "impl": "tests/parity/sup_sym.py::check_sym@4f8e2c1a9b7d",
                 "targets": ["cell:*", "component:model"],
-                "positive_control": {"kind": "reference_self", "impl": "tests/parity/pos.py::pos@4f8e2c1a9b7d"},
+                "positive_control": {
+                    "kind": "reference_self",
+                    "impl": "tests/parity/pos.py::pos@4f8e2c1a9b7d",
+                },
                 "negative_control": {
                     "kind": "mutant",
                     "impl": "tests/parity/mutants.py::break_sym@4f8e2c1a9b7d",
@@ -162,7 +175,12 @@ class TestWP03bAllSixBlocksRoundTrip:
         jsonschema.validate(instance=decl, schema=_load_decl_schema())
 
     def test_specification_kinds_validated(self) -> None:
-        assert set(SPECIFICATION_KINDS) == {"paper", "supplement", "documentation", "functional_spec"}
+        assert set(SPECIFICATION_KINDS) == {
+            "paper",
+            "supplement",
+            "documentation",
+            "functional_spec",
+        }
         for sk in sorted(SPECIFICATION_KINDS):
             decl = _base_decl()
             decl["reference"] = [
@@ -231,7 +249,10 @@ class TestWP03bNegativeControls:
         decl = _base_decl()
         decl["reference"][0]["authoritative"] = True
         issues = validate_declaration(decl)
-        assert any(i.code == "G01_FORBIDDEN_FIELD" and i.path == "reference[0].authoritative" for i in issues)
+        assert any(
+            i.code == "G01_FORBIDDEN_FIELD" and i.path == "reference[0].authoritative"
+            for i in issues
+        )
 
         dup = _base_decl()
         ref2 = copy.deepcopy(dup["reference"][0])
@@ -281,7 +302,9 @@ class TestWP03bNegativeControls:
             }
         ]
         issues = validate_declaration(decl)
-        assert any(i.code == "G01_MISSING_FIELD" and i.path == "check[0].positive_control" for i in issues)
+        assert any(
+            i.code == "G01_MISSING_FIELD" and i.path == "check[0].positive_control" for i in issues
+        )
         with pytest.raises(jsonschema.ValidationError):
             jsonschema.validate(instance=decl, schema=_load_decl_schema())
 
@@ -316,8 +339,18 @@ class TestWP03bNegativeControls:
     def test_nc_component_cycle_and_empty_rng_rejected(self) -> None:
         decl = _base_decl()
         decl["component"] = [
-            {"id": "a", "parent": "b", "kind": "module", "seam": {"adapter": "torch_module", "locator": "a"}},
-            {"id": "b", "parent": "a", "kind": "module", "seam": {"adapter": "torch_module", "locator": "b"}},
+            {
+                "id": "a",
+                "parent": "b",
+                "kind": "module",
+                "seam": {"adapter": "torch_module", "locator": "a"},
+            },
+            {
+                "id": "b",
+                "parent": "a",
+                "kind": "module",
+                "seam": {"adapter": "torch_module", "locator": "b"},
+            },
         ]
         decl["rng"] = {}
         issues = validate_declaration(decl)
@@ -328,7 +361,9 @@ class TestWP03bNegativeControls:
 
 
 class TestWP03bD3VerifierOnlyToml:
-    def test_nc_d3_inline_verifier_fields_forbidden_and_sha256_validated(self, tmp_path: Path) -> None:
+    def test_nc_d3_inline_verifier_fields_forbidden_and_sha256_validated(
+        self, tmp_path: Path
+    ) -> None:
         # 1. Inline verifier_sessions / live_reference / clean_room reference_seam refused in declaration
         decl = _base_decl()
         decl["component"] = [
@@ -382,11 +417,11 @@ class TestWP03bD3VerifierOnlyToml:
         verifier_toml = tmp_path / "verifier_only.toml"
         v_text = (
             'verifier_sessions = ["verifier-session-1"]\n'
-            '\n'
-            '[live_reference]\n'
+            "\n"
+            "[live_reference]\n"
             'entrypoint = "upstream_pkg.model:score"\n'
-            '\n'
-            '[reference_seam.model]\n'
+            "\n"
+            "[reference_seam.model]\n"
             'adapter = "torch_module"\n'
             'locator = "features.root"\n'
         )
@@ -424,7 +459,9 @@ class TestWP03bD3VerifierOnlyToml:
 
 
 class TestWP03bSchemaVersioning:
-    def test_four_way_check_schema_version_and_upgrader(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_four_way_check_schema_version_and_upgrader(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         from bathos.parity import schema as schema_mod
 
         monkeypatch.setattr(schema_mod, "_SCHEMA_UPGRADERS", {})
@@ -450,14 +487,18 @@ class TestWP03bSchemaVersioning:
             check_schema_version("1.0", own_version="1.0.0")
 
         # Registered upgrader transforms older major (using unused major 99 -> 100 boundary test)
-        register_schema_upgrader(0, lambda d: {**d, "parity": {**d["parity"], "schema_version": "1.0.0"}})
+        register_schema_upgrader(
+            0, lambda d: {**d, "parity": {**d["parity"], "schema_version": "1.0.0"}}
+        )
         old_decl = _base_decl()
         old_decl["parity"]["schema_version"] = "0.1.0"
         upgraded, res = upgrade_declaration(old_decl, own_version="1.0.0")
         assert res.label == "upgrade-needed"
         assert upgraded["parity"]["schema_version"] == "1.0.0"
 
-    def test_nc_unknown_newer_major_refused_everywhere_and_newer_minor_refused_at_grade(self, tmp_path: Path) -> None:
+    def test_nc_unknown_newer_major_refused_everywhere_and_newer_minor_refused_at_grade(
+        self, tmp_path: Path
+    ) -> None:
         # 1. Unknown newer major refused in validate_declaration, load_parsed_declaration, verify_report_tier_chain_in_memory
         decl_maj2 = _base_decl()
         decl_maj2["parity"]["schema_version"] = "2.0.0"
@@ -466,7 +507,9 @@ class TestWP03bSchemaVersioning:
 
         (tmp_path / "maj2").mkdir()
         repo, store, cat, decl_path, _ = _workspace(tmp_path / "maj2")
-        maj2_text = render_test_declaration("maj2-rec-v1").replace('schema_version = "1.0.0"', 'schema_version = "2.0.0"')
+        maj2_text = render_test_declaration("maj2-rec-v1").replace(
+            'schema_version = "1.0.0"', 'schema_version = "2.0.0"'
+        )
         decl_path.write_text(maj2_text, encoding="utf-8")
         with pytest.raises(ParityDeclareError, match="newer major"):
             load_parsed_declaration(decl_path)
@@ -492,19 +535,32 @@ class TestWP03bSchemaVersioning:
             reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
             input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
             compared_calls=keyed_both_sides(store_m, "run-min-1"),
-            witnesses={"reference_checkout": {"commit": decl_m["reference"][0]["identity"]["commit"], "dirty": False, "status": "ok"}},
+            witnesses={
+                "reference_checkout": {
+                    "commit": decl_m["reference"][0]["identity"]["commit"],
+                    "dirty": False,
+                    "status": "ok",
+                }
+            },
         )
-        graded = grade_parity_record(decl_path_m, parity_store=store_m, catalog_dir=cat_m, track_run=False)
+        graded = grade_parity_record(
+            decl_path_m, parity_store=store_m, catalog_dir=cat_m, track_run=False
+        )
 
         # Now bump declaration to 1.1.0: validate_declaration / load_parsed_declaration read WITH warning,
         # while grade_parity_record (both normal and verify=True) refuses re-grade!
-        decl_path_m.write_text(valid_text.replace('schema_version = "1.0.0"', 'schema_version = "1.1.0"'), encoding="utf-8")
+        decl_path_m.write_text(
+            valid_text.replace('schema_version = "1.0.0"', 'schema_version = "1.1.0"'),
+            encoding="utf-8",
+        )
         with pytest.warns(UserWarning, match="newer minor"):
             _raw, parsed_minor = load_parsed_declaration(decl_path_m)
         with pytest.warns(UserWarning, match="newer minor"):
             assert validate_declaration(parsed_minor) == []
         with pytest.raises(ParityGradeError, match="newer minor"):
-            grade_parity_record(decl_path_m, parity_store=store_m, catalog_dir=cat_m, track_run=False)
+            grade_parity_record(
+                decl_path_m, parity_store=store_m, catalog_dir=cat_m, track_run=False
+            )
         with pytest.raises(ParityGradeError, match="newer minor"):
             grade_parity_record(
                 decl_path_m,
@@ -522,7 +578,7 @@ class TestWP03bMultiRefEndToEndAndPlaceholders:
         repo, store, cat, decl_path, _ = _workspace(tmp_path / "multiref")
         base_text = without_declared_frameworks(decl_path.read_text(encoding="utf-8"))
         spec_toml = (
-            '[[reference]]\n'
+            "[[reference]]\n"
             'id = "ligandmpnn-paper"\n'
             'role = "specification"\n'
             'kind = "paper"\n'
@@ -530,12 +586,14 @@ class TestWP03bMultiRefEndToEndAndPlaceholders:
             'licence = "CC-BY-4.0"\n\n'
         )
         auth_set_toml = (
-            '\n[reference_set]\n'
+            "\n[reference_set]\n"
             'authoritative = "upstream-ref"\n'
             'authority_judgement = "jdg_7b8c9d0e1f2a3b4c"\n'
         )
         # Put specification BEFORE the comparator [[reference]]!
-        full_text = base_text.replace("[[reference]]\n", spec_toml + "[[reference]]\n", 1) + auth_set_toml
+        full_text = (
+            base_text.replace("[[reference]]\n", spec_toml + "[[reference]]\n", 1) + auth_set_toml
+        )
         decl_path.write_text(full_text, encoding="utf-8")
         decl = tomllib.loads(full_text)
 
@@ -562,7 +620,12 @@ class TestWP03bMultiRefEndToEndAndPlaceholders:
                 "subject": "record:demo-record-v1/reference_set",
                 "choice": "upstream-ref",
                 "rationale": "Upstream code comparator is executable ground truth for scores; paper specifies background equations.",
-                "alternatives": [{"option": "ligandmpnn-paper", "why_set_aside": "No per-array scores table in paper"}],
+                "alternatives": [
+                    {
+                        "option": "ligandmpnn-paper",
+                        "why_set_aside": "No per-array scores table in paper",
+                    }
+                ],
                 "wrong_if": "upstream-ref diverges from published benchmark table",
                 "actor": {"kind": "person", "name": "verifier-1"},
                 "created_at": "2026-11-30T10:00:00+00:00",
@@ -570,19 +633,37 @@ class TestWP03bMultiRefEndToEndAndPlaceholders:
         )
         run = _anchored(decl_path, "run-multi-1")
         write_run(run, cat)
+        _oa = np.array([1.0, 2.0], dtype=np.float32)
+        _ra = np.array([1.0, 2.0], dtype=np.float32)
         write_cell_evidence(
             store=store,
             record_id="demo-record-v1",
             cell_id=_cell_id(decl, 0),
             run_id="run-multi-1",
-            ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
-            compared_calls=keyed_both_sides(store, "run-multi-1"),
-            witnesses={"reference_checkout": {"commit": auth_ref["identity"]["commit"], "dirty": False, "status": "ok"}},
+            ours_arrays={"scores": _oa},
+            reference_arrays={"scores": _ra},
+            input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+            compared_calls=keyed_both_sides(
+                store,
+                "run-multi-1",
+                ours_arrays={"scores": _oa},
+                ref_arrays={"scores": _ra},
+            ),
+            witnesses={
+                "reference_checkout": {
+                    "commit": auth_ref["identity"]["commit"],
+                    "dirty": False,
+                    "status": "ok",
+                }
+            },
         )
-        graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
-        assert graded.result["grade_inputs"]["target_revisions"]["reference"]["id"] == "upstream-ref"
+        seed_passing_nc(store, cat, "demo-record-v1", "score-main")
+        graded = grade_parity_record(
+            decl_path, parity_store=store, catalog_dir=cat, track_run=False
+        )
+        assert (
+            graded.result["grade_inputs"]["target_revisions"]["reference"]["id"] == "upstream-ref"
+        )
         assert graded.result["cells"][0]["verdict"] == "pass"
 
         rep_path, report = build_parity_report(
@@ -608,7 +689,10 @@ class TestWP03bMultiRefEndToEndAndPlaceholders:
                 "kind": "invariant",
                 "impl": "tests/parity/sup.py::fn@deadbeef",
                 "targets": ["cell:*"],
-                "positive_control": {"kind": "reference_self", "impl": "tests/parity/pos.py::todo_fn"},
+                "positive_control": {
+                    "kind": "reference_self",
+                    "impl": "tests/parity/pos.py::todo_fn",
+                },
                 "negative_control": {"kind": "mutant", "impl": "<mutant_impl>", "expect": "fail"},
                 "proposed_by": "jdg_0000000000000002",
             }

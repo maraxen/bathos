@@ -18,7 +18,7 @@ from bathos.parity.evidence import write_cell_evidence
 from bathos.parity.exit_shim import MERGED_SCHEMA, file_hash_code_keys, store_loaded_files
 from bathos.parity.grader import grade_parity_record
 from tests._parity_clock import freeze_ledger_clock
-from tests._parity_compared_calls import both_sides
+from tests._parity_compared_calls import matching_both_sides, seed_passing_nc
 from tests._parity_env_seed import complete_reference_env_blob, without_declared_frameworks
 from tests._parity_judgements import install_declare_seed
 from tests.test_parity_grader_core import _anchored, _cell, _cell_id, _workspace
@@ -56,7 +56,9 @@ def _sample_fn(x: np.ndarray) -> np.ndarray:
 
 
 class TestComparedCallCodeKeyDiscovery:
-    def test_prefers_discovered_graph_key_provider_over_file_hash(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_prefers_discovered_graph_key_provider_over_file_hash(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         seen_calls: list[tuple[Any, Any]] = []
 
         def fake_provider(entrypoint: Any, shapes: Any) -> dict[str, Any]:
@@ -65,7 +67,12 @@ class TestComparedCallCodeKeyDiscovery:
                 "graph_key": _G1,
                 "constants_digest": _C1,
                 "render_path": "stablehlo_canonical_v1",
-                "scope": {"jax": "0.11.1", "jaxlib": "0.11.1", "backend": "cpu", "device_kind": "cpu"},
+                "scope": {
+                    "jax": "0.11.1",
+                    "jaxlib": "0.11.1",
+                    "backend": "cpu",
+                    "device_kind": "cpu",
+                },
             }
 
         monkeypatch.setenv("BTH_SHIM_DIR", "/tmp/fake-shim-dir")
@@ -155,7 +162,9 @@ class TestComparedCallCodeKeyDiscovery:
         assert ck["constants_digest"] == _C2
         assert ck["external_bodies"] == [{"primitive": "custom_call", "target": "t1"}]
 
-    def test_falls_back_to_absent_when_no_provider_and_no_shim(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_falls_back_to_absent_when_no_provider_and_no_shim(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.delenv("BTH_SHIM_DIR", raising=False)
         _patch_code_key_eps(monkeypatch, [])
         with compared_call.compared_call(side="ours", frameworks=["none"]) as cc:
@@ -179,6 +188,7 @@ class TestGraderEnvCodeKeyDiscovery:
         )
         decl_path.write_text(text, encoding="utf-8")
         declare_parity_record(decl_path, parity_store=store)
+        seed_passing_nc(store, cat, "demo-record-v1", "score-main")
         return store, cat, decl_path, tomllib.loads(text)
 
     def _add_graph_run(
@@ -193,21 +203,25 @@ class TestGraderEnvCodeKeyDiscovery:
     ) -> None:
         run = _anchored(decl_path, run_id)
         write_run(run, cat)
-        calls = copy.deepcopy(both_sides())
+        _oa = np.array([1.0, 2.0], dtype=np.float32)
+        _ra = np.array([1.0, 2.0], dtype=np.float32)
+        calls = copy.deepcopy(matching_both_sides({"scores": _oa}, {"scores": _ra}))
         for rec in calls:
             if rec["side"] == "ours":
                 rec["code_key"] = dict(code_key_obj)
         refs = decl.get("reference", [])
         ident = refs[0].get("identity", {}) if refs else {}
-        witnesses = {"reference_checkout": {"commit": str(ident["commit"]), "dirty": False, "status": "ok"}}
+        witnesses = {
+            "reference_checkout": {"commit": str(ident["commit"]), "dirty": False, "status": "ok"}
+        }
         write_cell_evidence(
             store=store,
             record_id="demo-record-v1",
             cell_id=_cell_id(decl, 0),
             run_id=run_id,
-            ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            ours_arrays={"scores": _oa},
+            reference_arrays={"scores": _ra},
+            input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
             compared_calls=calls,
             witnesses=witnesses,
             ref_env_blob_sha256=complete_reference_env_blob(store),
@@ -227,7 +241,9 @@ class TestGraderEnvCodeKeyDiscovery:
         }
         self._add_graph_run(store, cat, decl, decl_path, "run-g1", code_key_obj=ck_base)
         self._add_graph_run(store, cat, decl, decl_path, "run-g2", code_key_obj=ck_base)
-        res = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False).result
+        res = grade_parity_record(
+            decl_path, parity_store=store, catalog_dir=cat, track_run=False
+        ).result
         cell = _cell(res, decl)
         assert cell["verdict"] == "pass"
         assert "revision_mismatch" not in cell["flags"]
@@ -237,9 +253,16 @@ class TestGraderEnvCodeKeyDiscovery:
         store2, cat2, decl_path2, decl2 = ws2
         self._add_graph_run(store2, cat2, decl2, decl_path2, "run-c1", code_key_obj=ck_base)
         self._add_graph_run(
-            store2, cat2, decl2, decl_path2, "run-c2", code_key_obj={**ck_base, "constants_digest": _C2}
+            store2,
+            cat2,
+            decl2,
+            decl_path2,
+            "run-c2",
+            code_key_obj={**ck_base, "constants_digest": _C2},
         )
-        res2 = grade_parity_record(decl_path2, parity_store=store2, catalog_dir=cat2, track_run=False).result
+        res2 = grade_parity_record(
+            decl_path2, parity_store=store2, catalog_dir=cat2, track_run=False
+        ).result
         cell2 = _cell(res2, decl2)
         assert cell2["verdict"] == "inconclusive"
         assert "code_key_mismatch" in cell2["flags"]
@@ -256,7 +279,9 @@ class TestGraderEnvCodeKeyDiscovery:
             "run-s2",
             code_key_obj={**ck_base, "scope": {**ck_base["scope"], "jax": "0.10.0"}},
         )
-        res3 = grade_parity_record(decl_path3, parity_store=store3, catalog_dir=cat3, track_run=False).result
+        res3 = grade_parity_record(
+            decl_path3, parity_store=store3, catalog_dir=cat3, track_run=False
+        ).result
         cell3 = _cell(res3, decl3)
         assert cell3["verdict"] == "inconclusive"
         assert "code_key_mismatch" in cell3["flags"]
@@ -268,17 +293,28 @@ class TestGraderEnvCodeKeyDiscovery:
         store, cat, decl_path, decl = ws
         # Fallback to WP56 file_hash with zero code_key providers installed
         _patch_code_key_eps(monkeypatch, [])
-        ptr = {"status": "deferred", "provider": "file_hash", "source": "loaded_files", "package": "aminx"}
+        ptr = {
+            "status": "deferred",
+            "provider": "file_hash",
+            "source": "loaded_files",
+            "package": "aminx",
+        }
         self._add_graph_run(store, cat, decl, decl_path, "run-fh", code_key_obj=ptr)
         rows = [{"module": "aminx", "sha256": "a" * 64}]
         status = store_loaded_files(
             run_id="run-fh",
-            merged={"schema": MERGED_SCHEMA, "modules": rows, "code_keys": file_hash_code_keys(rows, ["aminx"])},
+            merged={
+                "schema": MERGED_SCHEMA,
+                "modules": rows,
+                "code_keys": file_hash_code_keys(rows, ["aminx"]),
+            },
             cwd=store,
             environ={"BTH_PARITY_STORE": str(store)},
         )
         assert status == "stored"
-        res = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False).result
+        res = grade_parity_record(
+            decl_path, parity_store=store, catalog_dir=cat, track_run=False
+        ).result
         cell = _cell(res, decl)
         assert cell["verdict"] == "pass"
 
@@ -307,7 +343,11 @@ class TestGraderEnvCodeKeyDiscovery:
                     "compared_calls": [
                         {
                             "side": "ours",
-                            "code_key": {"status": "deferred", "provider": "custom_ck", "package": "aminx"},
+                            "code_key": {
+                                "status": "deferred",
+                                "provider": "custom_ck",
+                                "package": "aminx",
+                            },
                         }
                     ]
                 }
