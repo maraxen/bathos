@@ -2473,7 +2473,6 @@ def run_union_gate_detailed(
     clause_verdicts: dict[str, str] = {}
     exploratory_excluded_runs: list[str] = []
     exploratory_excluded_seen: set[str] = set()
-    new_pos_status: dict[str, str] | None = None
 
     for clause in claim.union_gate_clauses:
         clause_id = clause.get("id", "?")
@@ -2506,22 +2505,21 @@ def run_union_gate_detailed(
                 if _is_run_failure_verdict(rec["outcome"], rec.get("sidecar")):
                     extra_excl.add(rid)
                     pos_contradicted = True
-            if new_pos_status is None:
-                new_pos_status = {
-                    c["id"]: c["status"]
-                    for c in differential_confound_check(
-                        db,
-                        campaign_id,
-                        claim,
-                        workspace_root,
-                        exclude_run_ids=frozenset(extra_excl),
-                    )["clauses"]
-                }
+            clause_pos_status = {
+                c["id"]: c["status"]
+                for c in differential_confound_check(
+                    db,
+                    campaign_id,
+                    claim,
+                    workspace_root,
+                    exclude_run_ids=frozenset(extra_excl),
+                )["clauses"]
+            }
             if pos_contradicted:
                 contradicted_clauses.append(clause_id)
                 uncovered_clauses.append(clause_id)
                 clause_verdicts[clause_id] = "contradicted"
-            elif new_pos_status.get(clause_id) != "controlled":
+            elif clause_pos_status.get(clause_id) != "controlled":
                 uncovered_clauses.append(clause_id)
                 clause_verdicts[clause_id] = "uncovered"
             else:

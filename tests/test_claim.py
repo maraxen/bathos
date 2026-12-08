@@ -695,6 +695,110 @@ class TestRunUnionGatePositiveControl:
         assert verdict == "covered"
         assert uncovered == []
 
+    @pytest.mark.parametrize(
+        ("bad_status", "bad_outcome", "bad_class"),
+        [
+            ("running", "pass", "confirmatory"),
+            ("completed", "pass", "exploratory"),
+            ("completed", "unknown", "confirmatory"),
+        ],
+    )
+    def test_multiple_positive_control_clauses_do_not_leak_exclusions(
+        self,
+        tmp_path: Path,
+        temp_db: duckdb.DuckDBPyConnection,
+        bad_status: str,
+        bad_outcome: str,
+        bad_class: str,
+    ) -> None:
+        """NC: extra_excl from C_pos1 must not leak cached differential_confound_check status onto C_pos2."""
+        from bathos.checker import hash_dependency_lock
+        from bathos.claim import run_union_gate_detailed
+
+        (tmp_path / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+        lock_hash = hash_dependency_lock(tmp_path)
+
+        claim_path = tmp_path / "multi_pos.claim.toml"
+        claim_path.write_text(
+            """[claim]
+headline = "Multi positive control"
+kill_condition = "Either positive control fails"
+kill_condition_satisfiable_by_null = true
+regime = "seed=1..3"
+
+[[hypotheses]]
+id = "H1"
+label = "H1"
+
+[[hypotheses]]
+id = "H2"
+label = "H2"
+
+[[hypotheses]]
+id = "H_null_misspec"
+label = "Null misspec"
+
+[claim.union_gate]
+[[claim.union_gate.clauses]]
+id = "C_pos1"
+description = "First positive control"
+hypothesis_ids = ["H1"]
+positive_control = true
+
+[[claim.union_gate.clauses]]
+id = "C_pos2"
+description = "Second positive control"
+hypothesis_ids = ["H2"]
+positive_control = true
+""",
+            encoding="utf-8",
+        )
+        claim = parse_claim(claim_path)
+
+        temp_db.execute(
+            "INSERT INTO runs (id, campaign_id, claim_discriminates, status, outcome, epistemic_class, "
+            "differential_status, dependency_lock_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                "run_pos1_ok",
+                "camp_multi",
+                json.dumps(["H1"]),
+                "completed",
+                "pass",
+                "confirmatory",
+                "passed",
+                lock_hash,
+            ],
+        )
+        temp_db.execute(
+            "INSERT INTO runs (id, campaign_id, claim_discriminates, status, outcome, epistemic_class, "
+            "differential_status, dependency_lock_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                "run_pos2_bad",
+                "camp_multi",
+                json.dumps(["H2"]),
+                bad_status,
+                bad_outcome,
+                bad_class,
+                "passed",
+                lock_hash,
+            ],
+        )
+        temp_db.execute(
+            "INSERT INTO campaign_runs (campaign_id, run_id) VALUES (?, ?)",
+            ["camp_multi", "run_pos1_ok"],
+        )
+        temp_db.execute(
+            "INSERT INTO campaign_runs (campaign_id, run_id) VALUES (?, ?)",
+            ["camp_multi", "run_pos2_bad"],
+        )
+        temp_db.commit()
+
+        detail = run_union_gate_detailed(temp_db, "camp_multi", claim, workspace_root=tmp_path)
+        assert detail.verdict == "confounded"
+        assert detail.clause_verdicts["C_pos1"] == "covered"
+        assert detail.clause_verdicts["C_pos2"] == "uncovered"
+        assert detail.uncovered_clauses == ["C_pos2"]
+
 
 class TestClaimCoverageReport:
     """Tests for AC-12: claim-coverage JSON report emission."""
