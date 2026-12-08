@@ -443,3 +443,16 @@ def test_real_torch_runtime_snapshot_when_installed() -> None:
     assert fields["tf32_cudnn"]["status"] == "captured"
     assert fields["cuda_initialized"]["status"] == "captured"
     assert rec["runtime_complete"] is True
+
+
+def test_callable_instance_resolves_class_defining_file() -> None:
+    class _CallableInstance:
+        def __call__(self, x: int) -> int:
+            return x + 1
+
+    inst = _CallableInstance()
+    with compared_call(side="ours", frameworks=["none"]) as cc:
+        assert cc.call(inst, 4) == 5
+    (rec,) = cc.records
+    assert rec["entry"]["file_sha256"] == hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    assert rec["entry"]["qualname"].endswith("_CallableInstance")
