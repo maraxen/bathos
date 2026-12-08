@@ -52,8 +52,16 @@ def render_or_exit(result: dict, success_template: str | None = None) -> None:
         if isinstance(report, dict):
             # `bth verify --tier outputs`: a failing run still owes the per-copy JSON on stdout.
             print(json.dumps(report, indent=2, default=str))
+        elif result.get("print_json_on_error"):
+            clean = {
+                k: v
+                for k, v in result.items()
+                if k not in ("print_json_on_error", "exit_code", "error", "error_code", "resolution_hint")
+            }
+            print(json.dumps(clean, indent=2, default=str))
         print(f"Error: {error}", file=sys.stderr)
-        sys.exit(1)
+        raw_code = result.get("exit_code")
+        sys.exit(int(raw_code) if isinstance(raw_code, int) and raw_code > 0 else 1)
 
     if _is_blast_radius_report(result) and result.get("warnings"):
         _print_warning_block(result["warnings"])

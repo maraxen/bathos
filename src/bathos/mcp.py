@@ -10928,20 +10928,372 @@ async def mcp_parity_checklist_import_tool(
     )
 
 
+def parity_discrepancies_register_tool(
+    discrepancies_path: str = "",
+    record_id: str = "",
+    decl_path: str = "",
+    parity_store: str = "",
+    project_root: str = "",
+) -> dict:
+    """Register ``*.discrepancies.bth.toml`` entries in the parity ledger and stamp ``created``."""
+    from bathos.parity.discrepancy import register_discrepancies
+
+    if not discrepancies_path:
+        raise ValueError("discrepancies_path is required")
+    if not record_id or not record_id.strip():
+        raise ValueError("record_id is required")
+    dpath = Path(discrepancies_path)
+    if not dpath.is_absolute() and project_root:
+        dpath = (Path(project_root).resolve() / dpath).resolve()
+    resolved_decl: Path | None = None
+    if decl_path:
+        dp = Path(decl_path)
+        resolved_decl = dp if dp.is_absolute() or not project_root else (Path(project_root).resolve() / dp).resolve()
+    res = register_discrepancies(
+        dpath,
+        record_id=record_id.strip(),
+        parity_store=parity_store or None,
+        decl_path=resolved_decl,
+    )
+    return {
+        "ok": True,
+        "discrepancies_path": str(res.discrepancies_path),
+        "discrepancies_sha256": res.discrepancies_sha256,
+        "entries_registered": res.entries_registered,
+        "created_by_id": dict(res.created_by_id),
+    }
+
+
+@cisternal.tool(registry="bathos", name="parity_discrepancies_register")
+@traced_tool
+@require_write_token
+async def mcp_parity_discrepancies_register_tool(
+    discrepancies_path: str = "",
+    record_id: str = "",
+    decl_path: str = "",
+    parity_store: str = "",
+    project_root: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Register ``*.discrepancies.bth.toml`` entries in the parity ledger and stamp ``created``.
+
+    Requires token= (~/.bth/mcp_token) except over stdio (debt #619, #2841)."""
+    return parity_discrepancies_register_tool(
+        discrepancies_path=discrepancies_path,
+        record_id=record_id,
+        decl_path=decl_path,
+        parity_store=parity_store,
+        project_root=project_root,
+    )
+
+
+def parity_metrics_list_tool(
+    record_id: str = "",
+    by_kind: str = "",
+    overturned: bool = False,
+    include_seeds: bool = True,
+    parity_store: str = "",
+    project_root: str = "",
+) -> dict:
+    """List metric-choice ledger entries (WP15)."""
+    from bathos.parity.metric_ledger import query_metrics_list
+
+    start_dir = Path(project_root).resolve() if project_root else None
+    rows = query_metrics_list(
+        parity_store or None,
+        record_id=record_id or None,
+        kind=by_kind or None,
+        overturned=overturned,
+        include_seeds=include_seeds,
+        start_dir=start_dir,
+    )
+    return {"ok": True, "count": len(rows), "entries": rows}
+
+
+@cisternal.tool(registry="bathos", name="parity_metrics_list")
+@traced_tool
+async def mcp_parity_metrics_list_tool(
+    record_id: str = "",
+    by_kind: str = "",
+    overturned: bool = False,
+    include_seeds: bool = True,
+    parity_store: str = "",
+    project_root: str = "",
+) -> dict:
+    """List metric-choice ledger entries (WP15)."""
+    return parity_metrics_list_tool(
+        record_id=record_id,
+        by_kind=by_kind,
+        overturned=overturned,
+        include_seeds=include_seeds,
+        parity_store=parity_store,
+        project_root=project_root,
+    )
+
+
+def parity_metrics_by_output_tool(
+    output_type: str = "",
+    purpose: str = "",
+    same_purpose: str = "",
+    by_kind: str = "",
+    overturned: bool = False,
+    include_seeds: bool = True,
+    parity_store: str = "",
+    project_root: str = "",
+) -> dict:
+    """Query metric-choice ledger entries by output type and optional purpose (WP15)."""
+    from bathos.parity.metric_ledger import query_metrics_by_output
+
+    start_dir = Path(project_root).resolve() if project_root else None
+    rows = query_metrics_by_output(
+        parity_store or None,
+        output_type=output_type,
+        purpose=purpose or None,
+        same_purpose=same_purpose or None,
+        kind=by_kind or None,
+        overturned=overturned,
+        include_seeds=include_seeds,
+        start_dir=start_dir,
+    )
+    return {"ok": True, "count": len(rows), "entries": rows}
+
+
+@cisternal.tool(registry="bathos", name="parity_metrics_by_output")
+@traced_tool
+async def mcp_parity_metrics_by_output_tool(
+    output_type: str = "",
+    purpose: str = "",
+    same_purpose: str = "",
+    by_kind: str = "",
+    overturned: bool = False,
+    include_seeds: bool = True,
+    parity_store: str = "",
+    project_root: str = "",
+) -> dict:
+    """Query metric-choice ledger entries by output type and optional purpose (WP15)."""
+    return parity_metrics_by_output_tool(
+        output_type=output_type,
+        purpose=purpose,
+        same_purpose=same_purpose,
+        by_kind=by_kind,
+        overturned=overturned,
+        include_seeds=include_seeds,
+        parity_store=parity_store,
+        project_root=project_root,
+    )
+
+
+def parity_metrics_by_tool_tool(
+    tool: str = "",
+    by_kind: str = "",
+    overturned: bool = False,
+    include_seeds: bool = False,
+    parity_store: str = "",
+    project_root: str = "",
+) -> dict:
+    """Query metric-choice ledger entries by tool / implementation (WP15)."""
+    from bathos.parity.metric_ledger import query_metrics_by_tool
+
+    start_dir = Path(project_root).resolve() if project_root else None
+    rows = query_metrics_by_tool(
+        parity_store or None,
+        tool=tool,
+        kind=by_kind or None,
+        overturned=overturned,
+        include_seeds=include_seeds,
+        start_dir=start_dir,
+    )
+    return {"ok": True, "count": len(rows), "entries": rows}
+
+
+@cisternal.tool(registry="bathos", name="parity_metrics_by_tool")
+@traced_tool
+async def mcp_parity_metrics_by_tool_tool(
+    tool: str = "",
+    by_kind: str = "",
+    overturned: bool = False,
+    include_seeds: bool = False,
+    parity_store: str = "",
+    project_root: str = "",
+) -> dict:
+    """Query metric-choice ledger entries by tool / implementation (WP15)."""
+    return parity_metrics_by_tool_tool(
+        tool=tool,
+        by_kind=by_kind,
+        overturned=overturned,
+        include_seeds=include_seeds,
+        parity_store=parity_store,
+        project_root=project_root,
+    )
+
+
+def parity_metric_precedent_tool(
+    output_type: str = "",
+    purpose: str = "",
+    same_purpose: str = "",
+    by_kind: str = "",
+    metric_id: str = "",
+    overturned: bool = False,
+    include_seeds: bool = True,
+    parity_store: str = "",
+    project_root: str = "",
+) -> dict:
+    """Query metric precedents including seed entries and derived record entries (WP15)."""
+    from bathos.parity.metric_ledger import query_metric_precedents
+
+    start_dir = Path(project_root).resolve() if project_root else None
+    rows = query_metric_precedents(
+        parity_store or None,
+        output_type=output_type or None,
+        purpose=purpose or None,
+        same_purpose=same_purpose or None,
+        kind=by_kind or None,
+        metric_id=metric_id or None,
+        overturned=overturned,
+        include_seeds=include_seeds,
+        start_dir=start_dir,
+    )
+    return {"ok": True, "count": len(rows), "entries": rows}
+
+
+@cisternal.tool(registry="bathos", name="parity_metric_precedent")
+@traced_tool
+async def mcp_parity_metric_precedent_tool(
+    output_type: str = "",
+    purpose: str = "",
+    same_purpose: str = "",
+    by_kind: str = "",
+    metric_id: str = "",
+    overturned: bool = False,
+    include_seeds: bool = True,
+    parity_store: str = "",
+    project_root: str = "",
+) -> dict:
+    """Query metric precedents including seed entries and derived record entries (WP15)."""
+    return parity_metric_precedent_tool(
+        output_type=output_type,
+        purpose=purpose,
+        same_purpose=same_purpose,
+        by_kind=by_kind,
+        metric_id=metric_id,
+        overturned=overturned,
+        include_seeds=include_seeds,
+        parity_store=parity_store,
+        project_root=project_root,
+    )
+
+
+@cisternal.tool(registry="bathos", name="parity_metrics_verify")
+@traced_tool
+async def mcp_parity_metrics_verify_tool(
+    parity_store: str = "",
+    project_root: str = "",
+) -> dict:
+    """Verify metric-choice ledger hash chain and detect orphan entries (WP15)."""
+    from bathos.parity.metric_ledger import verify_metric_ledger
+
+    start_dir = Path(project_root).resolve() if project_root else None
+    return verify_metric_ledger(parity_store or None, start_dir=start_dir)
+
+
+@cisternal.tool(registry="bathos", name="parity_metrics_graduation_report")
+@traced_tool
+async def mcp_parity_metrics_graduation_report_tool(
+    parity_store: str = "",
+    project_root: str = "",
+) -> dict:
+    """Evaluate OD16 precedent graduation criteria (proposes only, never writes cards)."""
+    from bathos.parity.metric_ledger import build_od16_graduation_report
+
+    start_dir = Path(project_root).resolve() if project_root else None
+    return build_od16_graduation_report(parity_store or None, start_dir=start_dir)
+
+
 @cisternal.tool(registry="bathos-cli", name="parity_audit", cli_group="parity", cli_name="audit")
 def parity_audit_tool(
+    target: str = "",
     parity_store: str = "",
     project_root: str = "",
     result_paths: list[str] | None = None,
+    cell: str = "",
+    decl_path: str = "",
+    report_path: str = "",
+    catalog_dir: str = "",
     json_output: bool = False,
 ) -> dict:
-    """Audit parity store integrity: chains, blobs, index vs scan, and external tail anchors."""
+    """Audit parity store integrity (no target) or a single parity record (WP02 / WP29a)."""
     from bathos.errors import EXCEPTION_TO_CODE
     from bathos.parity.audit import audit_parity_store
     from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.record_audit import (
+        AuditUsageError,
+        ParityRecordAuditError,
+        audit_parity_record,
+    )
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
 
     start_dir = Path(project_root).resolve() if project_root else None
+    if target.strip():
+        try:
+            verdict = audit_parity_record(
+                target.strip(),
+                cell=cell or None,
+                decl_path=decl_path or None,
+                report_path=report_path or None,
+                parity_store=parity_store or None,
+                catalog_dir=catalog_dir or None,
+                start_dir=start_dir,
+                track_run=True,
+            )
+        except AuditUsageError as exc:
+            code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.INVALID_PARAM)
+            return {
+                "ok": False,
+                "error": str(exc),
+                "error_code": code.value,
+                "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+                "exit_code": 2,
+            }
+        except (
+            ParityRecordAuditError,
+            ParityLedgerError,
+            ParityStoreConfigError,
+            ParityStoreUnavailableError,
+            OSError,
+            ValueError,
+        ) as exc:
+            code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.CATALOG_ERROR)
+            return {
+                "ok": False,
+                "error": str(exc),
+                "error_code": code.value,
+                "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+                "exit_code": 1,
+            }
+
+        if not verdict["ok"]:
+            code = BathosErrorCode.CATALOG_ERROR
+            summary = "; ".join(f["message"] for f in verdict["breaks"]) or "Parity record audit failed"
+            verdict["error_code"] = code.value
+            verdict["error"] = summary
+            verdict["resolution_hint"] = RESOLUTION_HINTS.get(code, "")
+            verdict["exit_code"] = 1
+            if json_output:
+                verdict["print_json_on_error"] = True
+            return verdict
+
+        if not json_output:
+            dg_note = (
+                f", downgrades={len(verdict['downgrades'])}"
+                if verdict.get("downgrades")
+                else ""
+            )
+            verdict["message"] = (
+                f"OK: parity record {verdict['record_id']} clean "
+                f"(breaks=0{dg_note}, audit_sha256={str(verdict.get('audit_sha256', ''))[:12]})"
+            )
+        return verdict
+
     try:
         verdict = audit_parity_store(
             parity_store=parity_store or None,
@@ -10990,16 +11342,26 @@ parity_audit_tool.__annotations__["json_output"] = Annotated[
 @cisternal.tool(registry="bathos", name="parity_audit")
 @traced_tool
 async def mcp_parity_audit_tool(
+    target: str = "",
     parity_store: str = "",
     project_root: str = "",
     result_paths: list[str] | None = None,
+    cell: str = "",
+    decl_path: str = "",
+    report_path: str = "",
+    catalog_dir: str = "",
     json_output: bool = False,
 ) -> dict:
-    """Audit parity store integrity: chains, blobs, index vs scan, and external tail anchors."""
+    """Audit parity store integrity (no target) or a single parity record (WP02 / WP29a)."""
     return parity_audit_tool(
+        target=target,
         parity_store=parity_store,
         project_root=project_root,
         result_paths=result_paths,
+        cell=cell,
+        decl_path=decl_path,
+        report_path=report_path,
+        catalog_dir=catalog_dir,
         json_output=json_output,
     )
 
@@ -12734,6 +13096,13 @@ _WIRED = wire(
         "parity_register",
         "parity_amend",
         "parity_checklist_import",
+        "parity_discrepancies_register",
+        "parity_metrics_list",
+        "parity_metrics_by_output",
+        "parity_metrics_by_tool",
+        "parity_metric_precedent",
+        "parity_metrics_verify",
+        "parity_metrics_graduation_report",
         "parity_audit",
         "parity_ledger_backfill",
         "closing_verify",

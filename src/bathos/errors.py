@@ -712,6 +712,12 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "JudgementConflictError": BathosErrorCode.INVALID_PARAM,
     "JudgementAppendError": BathosErrorCode.CATALOG_ERROR,
     "JudgementTranscriptError": BathosErrorCode.INVALID_PARAM,
+    # Parity WP15 metric-choice ledger (spec 261123 §3.12)
+    "MetricLedgerError": BathosErrorCode.CATALOG_ERROR,
+    "MetricLedgerUnregisteredError": BathosErrorCode.PARITY_REGISTER_ERROR,
+    # Parity WP29a record-level audit (spec 261123 §10.4)
+    "ParityRecordAuditError": BathosErrorCode.CATALOG_ERROR,
+    "AuditUsageError": BathosErrorCode.INVALID_PARAM,
     # Parity Ring 2 (WP03b, WP10a, WP10b, WP11, WP44, WP58; spec 261123)
     "SchemaVersionError": BathosErrorCode.DOCUMENT_INVALID,
     "PortableRecordError": BathosErrorCode.CATALOG_ERROR,
