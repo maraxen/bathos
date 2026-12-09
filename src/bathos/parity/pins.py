@@ -1327,15 +1327,17 @@ def _resolve_record_artifacts(
     result_path: Path | str | None = None,
     parity_store: Path | str | None = None,
     catalog_dir: Path | str | None = None,
+    _result_obj: Mapping[str, Any] | None = None,
+    _declaration: Mapping[str, Any] | None = None,
 ) -> tuple[ParityStore, Path | None, Path | None, Mapping[str, Any] | None, dict[str, Any]]:
     raw_rec = str(record).strip()
-    if not raw_rec:
+    if not raw_rec and _result_obj is None:
         raise ParityStaleError("record identifier or path is required")
-    cand = Path(raw_rec)
+    cand = Path(raw_rec) if raw_rec else None
     res_p: Path | None = Path(result_path).resolve() if result_path is not None else None
     d_p: Path | None = Path(decl_path).resolve() if decl_path is not None else None
 
-    if cand.is_file():
+    if cand is not None and cand.is_file():
         if cand.name.endswith(".parity.result.json") or cand.suffix == ".json":
             res_p = res_p or cand.resolve()
             if d_p is None:
@@ -1353,12 +1355,12 @@ def _resolve_record_artifacts(
     store, _ = require_parity_store(explicit=parity_store, start_dir=anchor)
     _ = catalog_dir
 
-    result_obj: dict[str, Any] | None = None
-    if res_p is not None:
+    result_obj: dict[str, Any] | None = dict(_result_obj) if _result_obj is not None else None
+    if result_obj is None and res_p is not None:
         if not res_p.is_file():
             raise ParityStaleError(f"Result file not found: {res_p}")
         result_obj = json.loads(res_p.read_text(encoding="utf-8"))
-    else:
+    elif result_obj is None:
         seg = validate_safe_store_segment(raw_rec, "record_id")
         store_res_path = store.root / "results" / f"{seg}.json"
         if store_res_path.is_file():
@@ -1380,13 +1382,14 @@ def _resolve_record_artifacts(
     if result_obj is None:
         raise ParityStaleError(f"No graded result found for parity record {raw_rec!r} in {store.root}")
 
-    declaration: Mapping[str, Any] | None = None
-    if d_p is not None and d_p.is_file():
-        _, declaration = load_parsed_declaration(d_p)
-    else:
-        rec_sha = str(result_obj.get("record_sha256", "")).strip().lower()
-        if _HEX64_RE.fullmatch(rec_sha) and store.has(rec_sha):
-            declaration = tomllib.loads(store.get_bytes(rec_sha).decode("utf-8"))
+    declaration: Mapping[str, Any] | None = _declaration
+    if declaration is None:
+        if d_p is not None and d_p.is_file():
+            _, declaration = load_parsed_declaration(d_p)
+        else:
+            rec_sha = str(result_obj.get("record_sha256", "")).strip().lower()
+            if _HEX64_RE.fullmatch(rec_sha) and store.has(rec_sha):
+                declaration = tomllib.loads(store.get_bytes(rec_sha).decode("utf-8"))
     return store, d_p, res_p, declaration, result_obj
 
 
@@ -1421,6 +1424,37 @@ def _match_reference_head(ref_pin: Mapping[str, Any], heads: Mapping[str, str]) 
         if k == "upstream" or (repo and repo.rstrip("/").endswith(f"/{k}")) or not repo:
             return v
     return None
+
+
+def _to_repo_rel(path_str: str, repo_root: Path) -> str | None:
+    p = Path(path_str)
+    if p.is_absolute():
+        try:
+            return p.resolve().relative_to(repo_root.resolve()).as_posix()
+        except ValueError:
+            return None
+    norm = _norm_rel(path_str)
+    if not norm or norm.startswith("../"):
+        return None
+    return norm
+
+
+def _parent_init_paths(rel_paths: Iterable[str], roots: Sequence[str]) -> set[str]:
+    out: set[str] = set()
+    norm_roots = tuple(_norm_rel(r).rstrip("/") for r in roots)
+    for raw in rel_paths:
+        rel = _norm_rel(raw)
+        for root in norm_roots:
+            prefix = f"{root}/" if root else ""
+            if prefix and not rel.startswith(prefix):
+                continue
+            inner = rel[len(prefix) :]
+            parts = inner.split("/")[:-1]
+            cur = prefix.rstrip("/")
+            for part in parts:
+                cur = f"{cur}/{part}" if cur else part
+                out.add(f"{cur}/__init__.py")
+    return out
 
 
 def _check_code_key_staleness(
@@ -1458,36 +1492,128 @@ def _check_code_key_staleness(
     layer = str(ck_pin.get("layer_under_test") or "")
     closure_only_layer = layer in ("pipeline", "api", "cli")
 
+    # Pre-compute AST import closure at against_rev so full reachable repo files can be materialized
+    repo_entry_files: list[str] = []
+    roots: tuple[str, ...] = ("",)
+    lowered_by_file: dict[str, list[str]] = {}
+    ext_by_file: dict[str, list[str]] = {}
+    target_closure: ClosureResult | None = None
+    materialize_files: list[str] = []
+    loaded_mods = ck_pin.get("loaded_modules") or ()
+    loaded_paths = [str(m.get("path") or "") for m in loaded_mods if isinstance(m, Mapping) and m.get("path")]
+
+    if repo_root is not None:
+        for ef in entry_files:
+            rel_ef = _to_repo_rel(ef, repo_root)
+            if rel_ef is not None:
+                repo_entry_files.append(rel_ef)
+
+    if repo_root is not None and repo_entry_files:
+        roots = tuple(r for r in _DEFAULT_ROOTS if (repo_root / r).exists()) or ("",)
+        if not closure_only_layer:
+            for r in rows:
+                ef = r.get("entry_file")
+                qn = r.get("entry_qualname")
+                if isinstance(ef, str) and ef.strip() and isinstance(qn, str) and qn.strip():
+                    rel_ef = _to_repo_rel(ef, repo_root)
+                    if rel_ef is not None:
+                        lowered_by_file.setdefault(rel_ef, []).append(qn.strip())
+            for eb in external_bodies:
+                ef = eb.get("file") or (entry_files[0] if entry_files else None)
+                qn = eb.get("qualname") or eb.get("target")
+                if isinstance(ef, str) and ef.strip() and isinstance(qn, str) and qn.strip():
+                    rel_ef = _to_repo_rel(ef, repo_root)
+                    if rel_ef is not None:
+                        ext_by_file.setdefault(rel_ef, []).append(qn.strip())
+
+        try:
+            target_closure = compute_python_closure(
+                repo_root,
+                entry=repo_entry_files,
+                roots=roots,
+                rev=against_rev,
+                dynamic_ok=dynamic_ok,
+                lowered_qualnames_by_file=lowered_by_file,
+                external_qualnames_by_file=ext_by_file,
+            )
+        except (FileNotFoundError, ValueError, SyntaxError) as exc:
+            overlays.append(format_stale_overlay("code_key:closure", "valid", str(exc)))
+            reasons.append(f"closure_unresolvable:{type(exc).__name__}")
+            return overlays, reasons, incomparable
+
+        loaded_repo_paths = {
+            rel_lp
+            for lp in loaded_paths
+            if (rel_lp := _to_repo_rel(lp, repo_root)) is not None
+        }
+        base_mat = (
+            set(target_closure.files)
+            | set(repo_entry_files)
+            | loaded_repo_paths
+            | set(ext_by_file)
+        )
+        materialize_files = sorted(base_mat | _parent_init_paths(base_mat, roots))
+
     # 1. Explicit or plugin-derived target_code_keys check (graph_key, constants_digest, scope)
     resolved_target_ck = dict(target_code_keys) if isinstance(target_code_keys, Mapping) else None
-    if resolved_target_ck is None and against_rev is not None and repo_root is not None and entry_files and not closure_only_layer:
-        # Check if a bathos.code_key entry point is installed and can run in an isolated subprocess
-        with contextlib.suppress(Exception):
+    if resolved_target_ck is None and against_rev is not None and repo_root is not None and repo_entry_files and not closure_only_layer:
+        eps: list[Any] = []
+        try:
             eps = list(importlib.metadata.entry_points(group="bathos.code_key"))
-            if eps and rows:
-                first_row = rows[0]
-                qn = str(first_row.get("entry_qualname") or "")
-                if qn:
+        except Exception as exc:  # noqa: BLE001
+            overlays.append(format_stale_overlay("code_key:plugin", "ok", f"{type(exc).__name__}: {exc}"))
+            reasons.append("code_key_plugin_failed")
+        if eps and rows:
+            qn_row = next((r for r in rows if str(r.get("entry_qualname") or "").strip()), rows[0])
+            qn = str(qn_row.get("entry_qualname") or "").strip()
+            raw_ep_file = str(qn_row.get("entry_file") or "")
+            entry_rel = (_to_repo_rel(raw_ep_file, repo_root) if raw_ep_file else None) or repo_entry_files[0]
+            if not qn:
+                if ck_pin.get("has_graph_key"):
+                    overlays.append(format_stale_overlay("code_key:plugin", "ok", "missing_entry_qualname"))
+                    reasons.append("code_key_plugin_failed")
+            else:
+                try:
                     with tempfile.TemporaryDirectory() as tmpd:
                         tdir = Path(tmpd)
-                        _materialize_rev_to_temp(repo_root, against_rev, entry_files, tdir)
+                        _materialize_rev_to_temp(repo_root, against_rev, materialize_files or repo_entry_files, tdir)
                         sub_rows = invoke_code_key_plugins_subprocess(
                             target_root=tdir,
-                            entry_file=entry_files[0],
+                            entry_file=entry_rel,
                             entry_qualname=qn,
                         )
-                        if sub_rows:
-                            for sr in sub_rows:
-                                if sr.get("status") in ("ok", "complete"):
-                                    resolved_target_ck = sr
-                                    break
+                except Exception as exc:  # noqa: BLE001
+                    overlays.append(format_stale_overlay("code_key:plugin", "ok", f"{type(exc).__name__}: {exc}"))
+                    reasons.append("code_key_plugin_failed")
+                else:
+                    if sub_rows is None:
+                        overlays.append(format_stale_overlay("code_key:plugin", "ok", "subprocess_failed"))
+                        reasons.append("code_key_plugin_failed")
+                    else:
+                        for sr in sub_rows:
+                            if sr.get("status") in ("ok", "complete"):
+                                resolved_target_ck = sr
+                                break
+                        if resolved_target_ck is None:
+                            fail_detail = next(
+                                (
+                                    str(sr.get("error") or sr.get("status") or "failed")
+                                    for sr in sub_rows
+                                    if isinstance(sr, Mapping)
+                                ),
+                                "no_ok_row",
+                            )
+                            overlays.append(format_stale_overlay("code_key:plugin", "ok", fail_detail))
+                            reasons.append("code_key_plugin_failed")
 
     graph_key_matched = False
     if resolved_target_ck is not None and not closure_only_layer:
         tgt_scope = resolved_target_ck.get("scope")
+        scope_ok = True
         for rsc in recorded_scopes:
             ok, sc_reason = compare_code_key_scopes(rsc, tgt_scope if isinstance(tgt_scope, Mapping) else None)
             if not ok:
+                scope_ok = False
                 incomparable = True
                 overlays.append(format_stale_overlay("code_key", "scope", sc_reason or "incomparable"))
                 reasons.append(sc_reason or "incomparable_scope")
@@ -1509,7 +1635,14 @@ def _check_code_key_staleness(
         elif tgt_const is not None and recorded_consts and tgt_const not in recorded_consts:
             overlays.append(format_stale_overlay("code_key:constants_digest", recorded_consts[0], tgt_const))
             reasons.append("constants_digest_changed")
-        elif tgt_dig is not None and rec_graph_digs and not incomparable:
+        elif (
+            tgt_dig is not None
+            and rec_graph_digs
+            and scope_ok
+            and not incomparable
+            and ck_pin.get("has_graph_key")
+            and resolved_target_ck.get("coverage") in (None, "graph_key")
+        ):
             graph_key_matched = True
 
     # 2. Host-side AST import-closure check (always checks host code, external_bodies, dynamic imports, uv.lock)
@@ -1520,58 +1653,9 @@ def _check_code_key_staleness(
             base_commits.append(str(run.git_hash))
     base_rev = base_commits[0] if base_commits else None
 
-    # Determine closure roots & entry files
-    repo_entry_files: list[str] = []
-    if repo_root is not None:
-        resolved_root = repo_root.resolve()
-        for ef in entry_files:
-            ef_p = Path(ef)
-            if ef_p.is_absolute():
-                try:
-                    repo_entry_files.append(ef_p.resolve().relative_to(resolved_root).as_posix())
-                except ValueError:
-                    continue
-            else:
-                repo_entry_files.append(_norm_rel(ef))
-    if repo_root is not None and repo_entry_files:
-        roots = tuple(r for r in _DEFAULT_ROOTS if (repo_root / r).exists()) or ("",)
-        lowered_by_file: dict[str, list[str]] = {}
-        ext_by_file: dict[str, list[str]] = {}
-        if not closure_only_layer:
-            for r in rows:
-                ef = r.get("entry_file")
-                qn = r.get("entry_qualname")
-                if isinstance(ef, str) and ef.strip() and isinstance(qn, str) and qn.strip():
-                    lowered_by_file.setdefault(_norm_rel(ef), []).append(qn.strip())
-            for eb in external_bodies:
-                ef = eb.get("file") or (entry_files[0] if entry_files else None)
-                qn = eb.get("qualname") or eb.get("target")
-                if isinstance(ef, str) and ef.strip() and isinstance(qn, str) and qn.strip():
-                    ext_by_file.setdefault(_norm_rel(ef), []).append(qn.strip())
-
-        use_graph_clearing = bool(
-            (graph_key_matched or (resolved_target_ck is None and ck_pin.get("has_graph_key")))
-            and not closure_only_layer
-        )
-        # If target_code_keys explicitly omitted, we only clear lowered bodies when graph_key is present & matched
-        if resolved_target_ck is None and against_rev is not None:
-            use_graph_clearing = bool(ck_pin.get("has_graph_key") and not closure_only_layer)
-
-        # Runtime loaded_files validation against static closure
-        try:
-            target_closure = compute_python_closure(
-                repo_p := repo_root,
-                entry=repo_entry_files,
-                roots=roots,
-                rev=against_rev,
-                dynamic_ok=dynamic_ok,
-                lowered_qualnames_by_file=lowered_by_file,
-                external_qualnames_by_file=ext_by_file,
-            )
-        except (FileNotFoundError, ValueError, SyntaxError) as exc:
-            overlays.append(format_stale_overlay("code_key:closure", "valid", str(exc)))
-            reasons.append(f"closure_unresolvable:{type(exc).__name__}")
-            return overlays, reasons, incomparable
+    if repo_root is not None and target_closure is not None:
+        # Lowered-body clearing is ONLY permitted when resolved_target_ck produced a valid, scope-compatible match.
+        use_graph_clearing = bool(graph_key_matched and not closure_only_layer)
 
         if not target_closure.sound:
             overlays.append(
@@ -1580,18 +1664,16 @@ def _check_code_key_staleness(
             reasons.append("dynamic_import_in_closure")
 
         # Validate runtime loaded files against static closure
-        loaded_mods = ck_pin.get("loaded_modules") or ()
-        loaded_paths = [str(m.get("path") or "") for m in loaded_mods if isinstance(m, Mapping) and m.get("path")]
         if loaded_paths:
             outside = loaded_outside_closure(loaded_paths, target_closure, narrowed_py_prefixes=tuple(f"{r}/" for r in roots if r) or ("src/",))
             if outside:
                 overlays.append(format_stale_overlay("code_key:closure", "covered", outside[0]))
                 reasons.append("loaded_outside_closure")
 
-        if base_rev is not None and _file_exists_at_rev(repo_p, repo_entry_files[0], base_rev):
+        if base_rev is not None and _file_exists_at_rev(repo_root, repo_entry_files[0], base_rev):
             try:
                 base_closure = compute_python_closure(
-                    repo_p,
+                    repo_root,
                     entry=repo_entry_files,
                     roots=roots,
                     rev=base_rev,
@@ -1629,7 +1711,7 @@ def _check_code_key_staleness(
                     chg_pkgs = (
                         uv_changed_packages
                         if uv_changed_packages is not None
-                        else changed_packages_in_uv_lock(repo_p, base_rev, against_rev)
+                        else changed_packages_in_uv_lock(repo_root, base_rev, against_rev)
                     )
                     if chg_pkgs and (base_closure.packages & chg_pkgs):
                         hit = sorted(base_closure.packages & chg_pkgs)[0]
@@ -1798,6 +1880,32 @@ def _load_runs_for_result(catalog_dir: Path | None, result_obj: Mapping[str, Any
     return _load_runs_by_id(catalog_dir, run_ids)
 
 
+def _resolve_decl_for_base(
+    store: ParityStore,
+    base_res_obj: Mapping[str, Any],
+    decl_prefix: str | None,
+) -> Mapping[str, Any] | None:
+    rec_sha = str(base_res_obj.get("record_sha256", "")).strip().lower()
+    if _HEX64_RE.fullmatch(rec_sha) and store.has(rec_sha):
+        with contextlib.suppress(OSError, ValueError, tomllib.TOMLDecodeError):
+            return tomllib.loads(store.get_bytes(rec_sha).decode("utf-8"))
+    if decl_prefix:
+        pref = decl_prefix.strip().lower()
+        if _HEX64_RE.fullmatch(pref) and store.has(pref):
+            with contextlib.suppress(OSError, ValueError, tomllib.TOMLDecodeError):
+                return tomllib.loads(store.get_bytes(pref).decode("utf-8"))
+        if len(pref) >= 2 and (store.root / pref[:2]).is_dir():
+            matches = sorted(
+                p
+                for p in (store.root / pref[:2]).iterdir()
+                if p.is_file() and p.name.startswith(pref) and _HEX64_RE.fullmatch(p.name)
+            )
+            if len(matches) == 1:
+                with contextlib.suppress(OSError, ValueError, tomllib.TOMLDecodeError):
+                    return tomllib.loads(store.get_bytes(matches[0].name).decode("utf-8"))
+    return None
+
+
 def _chained_base_is_stale(
     *,
     declaration: Mapping[str, Any] | None,
@@ -1812,6 +1920,8 @@ def _chained_base_is_stale(
     target_registry_id: str | None,
     target_env: Mapping[str, Any] | None,
     target_backend: Mapping[str, Any] | None,
+    producer_script_path: Path | None = None,
+    uv_changed_packages: set[str] | None = None,
     visited: set[str],
 ) -> tuple[bool, str | None]:
     """Return ``(base_stale, base_record_id)`` checking stored axes and recursive base staleness (§9.3.2)."""
@@ -1829,7 +1939,7 @@ def _chained_base_is_stale(
     if not base_rec_raw:
         return False, None
     try:
-        base_id, _ = parse_base_record_ref(base_rec_raw)
+        base_id, decl_prefix = parse_base_record_ref(base_rec_raw)
     except ValueError:
         return False, None
     if base_id in visited:
@@ -1860,23 +1970,28 @@ def _chained_base_is_stale(
                 return True, base_id
 
     # Recursively assess staleness of the base record (A -> B -> C transitive chain!)
-    if base_res_path is not None:
-        sub = assess_record_staleness(
-            base_res_path,
-            parity_store=store.root,
-            catalog_dir=catalog_dir,
-            against_rev=against_rev,
-            reference_heads=reference_heads,
-            repo_root=repo_root,
-            target_code_keys=target_code_keys,
-            target_files=target_files,
-            target_registry_id=target_registry_id,
-            target_env=target_env,
-            target_backend=target_backend,
-            _visited=visited | {base_id},
-        )
-        if sub.get("freshness") == "stale":
-            return True, base_id
+    # Run even when base_res_path is None and base_res_obj came from store.get_bytes(base_sha).
+    base_decl = None if base_res_path is not None else _resolve_decl_for_base(store, base_res_obj, decl_prefix)
+    sub = assess_record_staleness(
+        base_res_path if base_res_path is not None else base_id,
+        parity_store=store.root,
+        catalog_dir=catalog_dir,
+        against_rev=against_rev,
+        reference_heads=reference_heads,
+        repo_root=repo_root,
+        target_code_keys=target_code_keys,
+        target_files=target_files,
+        target_registry_id=target_registry_id,
+        target_env=target_env,
+        target_backend=target_backend,
+        producer_script_path=producer_script_path,
+        uv_changed_packages=uv_changed_packages,
+        _visited=visited | {base_id},
+        _result_obj=base_res_obj if base_res_path is None else None,
+        _declaration=base_decl if base_res_path is None else None,
+    )
+    if sub.get("freshness") == "stale":
+        return True, base_id
     return False, base_id
 
 
@@ -1900,6 +2015,8 @@ def assess_record_staleness(
     producer_script_path: Path | str | None = None,
     uv_changed_packages: set[str] | None = None,
     _visited: set[str] | None = None,
+    _result_obj: Mapping[str, Any] | None = None,
+    _declaration: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute unified per-cell and record-level staleness for *record* against target revisions."""
     ref_heads_map = _parse_reference_heads(reference_heads)
@@ -1909,6 +2026,8 @@ def assess_record_staleness(
         result_path=result_path,
         parity_store=parity_store,
         catalog_dir=catalog_dir,
+        _result_obj=_result_obj,
+        _declaration=_declaration,
     )
     record_id = str(result_obj.get("record_id") or "")
     visited = set(_visited or ()) | {record_id}
@@ -1987,6 +2106,8 @@ def assess_record_staleness(
         target_registry_id=target_registry_id,
         target_env=target_env,
         target_backend=target_backend,
+        producer_script_path=prod_path,
+        uv_changed_packages=uv_changed_packages,
         visited=visited,
     )
     if base_stale and "base_record_stale" not in all_reasons:
@@ -2111,20 +2232,37 @@ def evaluate_g22_record(
 ) -> None:
     """Apply deterministic G22 pin checks during grading over ``R ∪ D`` (never mutates verdicts)."""
     _ = declaration
-    _ = store
     for cell in evaluated_cells:
         if cell.get("verdict") not in R_AND_D_VERDICTS:
             continue
         pin_set = cell.get("pin_set")
         if not isinstance(pin_set, Mapping):
             continue
+        overlays = cell.setdefault("overlays", [])
         incomp = pin_set.get("incomparable_reasons") or ()
         if incomp:
-            overlays = cell.setdefault("overlays", [])
             for reason in incomp:
                 ov = format_stale_overlay("code_key", "pooled", str(reason))
                 if ov not in overlays:
                     overlays.append(ov)
+        if pin_set.get("is_complete") is False:
+            ov = format_stale_overlay("pin_set", "complete", "incomplete")
+            if ov not in overlays:
+                overlays.append(ov)
+        ref_pin = pin_set.get("reference")
+        if isinstance(ref_pin, Mapping) and ref_pin.get("kind") == "chained_record":
+            base_id = str(ref_pin.get("base_record_id") or "").strip()
+            rec_base_sha = _norm_sha(ref_pin.get("base_result_sha256"))
+            if base_id and rec_base_sha is not None:
+                with contextlib.suppress(ValueError):
+                    seg = validate_safe_store_segment(base_id, "base_record_id")
+                    res_file = store.root / "results" / f"{seg}.json"
+                    if res_file.is_file():
+                        cur_base_sha = hashlib.sha256(res_file.read_bytes()).hexdigest()
+                        if cur_base_sha != rec_base_sha:
+                            ov = format_stale_overlay("reference", rec_base_sha, cur_base_sha)
+                            if ov not in overlays:
+                                overlays.append(ov)
 
 
 def make_staleness_overlay_hook(
@@ -2139,25 +2277,64 @@ def make_staleness_overlay_hook(
     target_backend: Mapping[str, Any] | None = None,
     producer_script_path: Path | str | None = None,
     parity_store: Path | str | None = None,
+    catalog_dir: Path | str | None = None,
+    runs_by_id: Mapping[str, Run] | None = None,
+    context: GradeContext | None = None,
 ) -> CellOverlayHook:
     """Return a ``grader.CellOverlayHook`` applying WP45 staleness overlays over ``R ∪ D``."""
     ref_heads_map = _parse_reference_heads(reference_heads)
     resolved_repo = Path(repo_root).resolve() if repo_root is not None else None
     prod_path = Path(producer_script_path).resolve() if producer_script_path is not None else None
+    explicit_cat_dir = Path(catalog_dir).resolve() if catalog_dir is not None else None
 
     def staleness_overlay_hook(cell: dict[str, Any], declaration: Mapping[str, Any]) -> list[str]:
         if cell.get("verdict") not in R_AND_D_VERDICTS:
             return []
+        from bathos.parity.grader import _load_runs_by_id
         from bathos.parity.store import ParityStoreUnavailableError
 
         store_obj: ParityStore | None = None
-        with contextlib.suppress(ParityStoreUnavailableError):
-            store_obj, _ = require_parity_store(explicit=parity_store)
+        if parity_store is not None:
+            with contextlib.suppress(ParityStoreUnavailableError):
+                store_obj, _ = require_parity_store(explicit=parity_store)
+        elif context is not None:
+            store_obj = ParityStore(context.store_root)
+        else:
+            with contextlib.suppress(ParityStoreUnavailableError):
+                store_obj, _ = require_parity_store()
+
+        resolved_runs: dict[str, Run] = {}
+        if runs_by_id is not None:
+            resolved_runs.update(runs_by_id)
+        elif context is not None and context.runs_by_id:
+            resolved_runs.update(context.runs_by_id)
+
+        usable, hidden, aux = collect_cell_run_ids(
+            cell,
+            context=context,
+            verdict=str(cell.get("verdict", "")),
+        )
+        raw_ev_ids = [str(r) for r in (cell.get("evidence_run_ids") or ()) if r]
+        needed_rids = [
+            rid
+            for rid in dict.fromkeys([*usable, *hidden, *aux, *raw_ev_ids])
+            if rid not in resolved_runs
+        ]
+        if needed_rids:
+            cat_dir = (
+                explicit_cat_dir
+                or (context.catalog_dir if context is not None and context.catalog_dir is not None else None)
+                or default_catalog_dir()
+            )
+            portable_ctx = getattr(context, "portable_context", None) if context is not None else None
+            if (cat_dir is not None and cat_dir.exists()) or portable_ctx is not None:
+                resolved_runs.update(_load_runs_by_id(cat_dir, needed_rids, portable_context=portable_ctx))
+
         _ = declaration
         ovs, _reasons, _incomp = _check_cell_pins(
             cell=cell,
             store=store_obj,
-            runs_by_id={},
+            runs_by_id=resolved_runs,
             repo_root=resolved_repo,
             against_rev=against_rev,
             reference_heads=ref_heads_map,

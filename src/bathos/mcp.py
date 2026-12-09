@@ -11467,9 +11467,9 @@ def parity_stale_tool(
     from bathos.parity.pins import assess_record_staleness
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
 
-    if not record:
-        raise ValueError("record is required")
     try:
+        if not record:
+            raise ValueError("record is required")
         res = assess_record_staleness(
             record,
             decl_path=decl_path or None,

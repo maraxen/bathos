@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tomllib
@@ -32,10 +33,12 @@ from bathos.parity.pins import (
     PIN_SET_SCHEMA_VERSION,
     assess_record_staleness,
     compute_python_closure,
+    evaluate_g22_record,
     extract_pool_critical_env,
     install_staleness_overlay,
     invoke_code_key_plugins_subprocess,
     loaded_outside_closure,
+    make_staleness_overlay_hook,
     row_is_stale,
     strip_environment_backend_keys,
     uninstall_staleness_overlay,
@@ -1151,3 +1154,414 @@ def test_subprocess_code_key_invocation_runs_isolated(tmp_path: Path) -> None:
     )
     assert rows is not None
     assert isinstance(rows, list)
+
+
+# ---------------------------------------------------------------------------
+# WP45 Adversarial Remediation Regression & Negative-Control Tests
+# ---------------------------------------------------------------------------
+
+
+def _install_ep_site(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    name: str,
+    plugin_code: str,
+) -> Path:
+    site = tmp_path / f"site_{name}"
+    site.mkdir(parents=True, exist_ok=True)
+    (site / "ep_ck_plugin.py").write_text(plugin_code, encoding="utf-8")
+    dist = site / f"ep_ck_{name}-0.1.dist-info"
+    dist.mkdir(parents=True, exist_ok=True)
+    (dist / "METADATA").write_text(f"Metadata-Version: 2.1\nName: ep-ck-{name}\nVersion: 0.1\n", encoding="utf-8")
+    (dist / "entry_points.txt").write_text("[bathos.code_key]\nep_ck = ep_ck_plugin:provide\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(site))
+    prev_pp = os.environ.get("PYTHONPATH", "")
+    monkeypatch.setenv("PYTHONPATH", f"{site}{os.pathsep}{prev_pp}" if prev_pp else str(site))
+    return site
+
+
+def test_against_rev_lowered_body_edit_without_plugin_fails_closed_as_stale(tmp_path: Path) -> None:
+    """P1 #2 NC: without target_code_keys or plugin, lowered-body edits at --against <rev> must NOT clear AST."""
+    repo = tmp_path / "repo_fail_closed"
+    c1 = _init_repo(
+        repo,
+        files={
+            "src/pkg/__init__.py": "",
+            "src/pkg/helper.py": "def scale():\n    return 1.0\n",
+            "src/pkg/model.py": (
+                "from pkg.helper import scale\n\n"
+                "def forward(x):\n"
+                "    return x + scale()\n"
+            ),
+        },
+    )
+    store = tmp_path / "store_fail_closed"
+    cat = tmp_path / "cat_fail_closed"
+    init_catalog(cat)
+    raw = without_declared_frameworks(render_test_declaration("fc-lowered-v1", impl_name="pkg"))
+    raw = raw.replace(
+        'kind = "sealed_dump"\n'
+        'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", '
+        'producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
+        f'kind = "upstream_live"\nidentity = {{ repo = "https://github.com/bathos-tests/ref", commit = "{_REF_COMMIT}" }}',
+    ).replace('data_tier = "production_shape"', 'data_tier = "toy"').replace(
+        'badge_min_tier = "production_shape"', 'badge_min_tier = "toy"'
+    )
+    decl_path = repo / "fc-lowered-v1.parity.bth.toml"
+    decl_path.write_text(raw, encoding="utf-8")
+    declare_parity_record(decl_path, parity_store=store)
+    seed_default_test_registry(store)
+    decl = tomllib.loads(raw)
+    cid = _cell_id(decl)
+    pstore = ParityStore(store)
+    env_sha = _store_env_blob(pstore, git_sha=c1)
+    ref_env_sha = complete_reference_env_blob(store)
+    _write_run_and_evidence(
+        store=store,
+        cat=cat,
+        decl_path=decl_path,
+        record_id="fc-lowered-v1",
+        cell_id=cid,
+        run_id="run-fc-1",
+        git_hash=c1,
+        env_blob_sha=env_sha,
+        ref_env_sha=ref_env_sha,
+        code_key_override={
+            "status": "ok",
+            "provider": "xtrax",
+            "coverage": "graph_key",
+            "graph_key": "1" * 64,
+            "code_digest": "1" * 64,
+            "constants_digest": "2" * 64,
+            "scope": {"jax": "0.11.1", "jaxlib": "0.11.1", "backend": "cpu", "device_kind": "cpu"},
+            "entry_file": "src/pkg/model.py",
+            "entry_qualname": "forward",
+        },
+    )
+    seed_passing_nc(store, cat, "fc-lowered-v1", "score-main")
+    graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    # Edit lowered function body in model.py (no plugin installed, no target_code_keys supplied)
+    (repo / "src/pkg/model.py").write_text(
+        "from pkg.helper import scale\n\n"
+        "def forward(x):\n"
+        "    return x + 2.0 * scale()\n",
+        encoding="utf-8",
+    )
+    _git(["add", "src/pkg/model.py"], repo)
+    _git(["commit", "--no-verify", "-m", "edit lowered body"], repo)
+    c2 = _git(["rev-parse", "HEAD"], repo)
+
+    res = assess_record_staleness(
+        graded.result_path,
+        decl_path=decl_path,
+        parity_store=store,
+        catalog_dir=cat,
+        against_rev=c2,
+        repo_root=repo,
+    )
+    assert res["freshness"] == "stale"
+    assert res["stale_count"] == 1
+    assert any("closure_changed:src/pkg/model.py" in r for r in res["reasons"])
+
+    # Incompatible scope with matching graph_key hex must also fail closed & still check full AST
+    res_incomp = assess_record_staleness(
+        graded.result_path,
+        decl_path=decl_path,
+        parity_store=store,
+        catalog_dir=cat,
+        against_rev=c2,
+        repo_root=repo,
+        target_code_keys={
+            "graph_key": "1" * 64,
+            "code_digest": "1" * 64,
+            "constants_digest": "2" * 64,
+            "scope": {"jax": "0.12.0", "jaxlib": "0.12.0", "backend": "cpu", "device_kind": "cpu"},
+        },
+    )
+    assert res_incomp["freshness"] == "stale"
+    assert res_incomp["incomparable"] is True
+    assert any("closure_changed:src/pkg/model.py" in r for r in res_incomp["reasons"])
+
+
+def test_against_rev_materializes_full_closure_and_records_plugin_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #2: materialize full closure (helper.py) at against_rev and fail closed when plugin fails."""
+    repo = tmp_path / "repo_plugin"
+    c1 = _init_repo(
+        repo,
+        files={
+            "src/pkg/__init__.py": "",
+            "src/pkg/helper.py": "def factor():\n    return 3\n",
+            "src/pkg/model.py": (
+                "from pkg.helper import factor\n\n"
+                "def forward(x):\n"
+                "    return x + factor()\n"
+            ),
+        },
+    )
+    store = tmp_path / "store_plugin"
+    cat = tmp_path / "cat_plugin"
+    init_catalog(cat)
+    raw = without_declared_frameworks(render_test_declaration("fc-plugin-v1", impl_name="pkg"))
+    raw = raw.replace(
+        'kind = "sealed_dump"\n'
+        'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", '
+        'producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
+        f'kind = "upstream_live"\nidentity = {{ repo = "https://github.com/bathos-tests/ref", commit = "{_REF_COMMIT}" }}',
+    ).replace('data_tier = "production_shape"', 'data_tier = "toy"').replace(
+        'badge_min_tier = "production_shape"', 'badge_min_tier = "toy"'
+    )
+    decl_path = repo / "fc-plugin-v1.parity.bth.toml"
+    decl_path.write_text(raw, encoding="utf-8")
+    declare_parity_record(decl_path, parity_store=store)
+    seed_default_test_registry(store)
+    decl = tomllib.loads(raw)
+    cid = _cell_id(decl)
+    pstore = ParityStore(store)
+    env_sha = _store_env_blob(pstore, git_sha=c1)
+    ref_env_sha = complete_reference_env_blob(store)
+    _write_run_and_evidence(
+        store=store,
+        cat=cat,
+        decl_path=decl_path,
+        record_id="fc-plugin-v1",
+        cell_id=cid,
+        run_id="run-fc-plugin-1",
+        git_hash=c1,
+        env_blob_sha=env_sha,
+        ref_env_sha=ref_env_sha,
+        code_key_override={
+            "status": "ok",
+            "provider": "ep_ck",
+            "coverage": "graph_key",
+            "graph_key": "1" * 64,
+            "code_digest": "1" * 64,
+            "constants_digest": "2" * 64,
+            "scope": {"jax": "0.11.1", "jaxlib": "0.11.1", "backend": "cpu", "device_kind": "cpu"},
+            "entry_file": "src/pkg/model.py",
+            "entry_qualname": "forward",
+        },
+    )
+    seed_passing_nc(store, cat, "fc-plugin-v1", "score-main")
+    graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    # 1. Plugin that exercises helper.py from materialized closure at c1 while working tree deletes helper.py
+    _install_ep_site(
+        tmp_path,
+        monkeypatch,
+        name="ok",
+        plugin_code=(
+            "def provide(fn, shapes):\n"
+            "    val = fn(0)\n"
+            "    assert val == 3, f'expected materialized helper factor=3, got {val}'\n"
+            "    return {\n"
+            "        'status': 'ok',\n"
+            "        'coverage': 'graph_key',\n"
+            "        'graph_key': '1' * 64,\n"
+            "        'code_digest': '1' * 64,\n"
+            "        'constants_digest': '2' * 64,\n"
+            "        'scope': {'jax': '0.11.1', 'jaxlib': '0.11.1', 'backend': 'cpu', 'device_kind': 'cpu'},\n"
+            "    }\n"
+        ),
+    )
+    # Break working tree so only materialized c1 closure can succeed
+    (repo / "src/pkg/helper.py").write_text("def factor():\n    return 999\n", encoding="utf-8")
+    res_ok = assess_record_staleness(
+        graded.result_path,
+        decl_path=decl_path,
+        parity_store=store,
+        catalog_dir=cat,
+        against_rev=c1,
+        repo_root=repo,
+    )
+    assert res_ok["freshness"] == "current", f"unexpected stale with materialized closure: {res_ok}"
+
+    # 2. Failing plugin -> must record explicit plugin failure & fail closed (even at identical rev c1!)
+    _install_ep_site(
+        tmp_path,
+        monkeypatch,
+        name="fail",
+        plugin_code=(
+            "def provide(fn, shapes):\n"
+            "    raise RuntimeError('plugin_exploded')\n"
+        ),
+    )
+    res_fail = assess_record_staleness(
+        graded.result_path,
+        decl_path=decl_path,
+        parity_store=store,
+        catalog_dir=cat,
+        against_rev=c1,
+        repo_root=repo,
+    )
+    assert res_fail["freshness"] == "stale"
+    assert "code_key_plugin_failed" in res_fail["reasons"]
+    assert any("code_key:plugin" in ov for ov in res_fail["cells"][0]["overlays"])
+
+
+def test_transitive_chained_record_via_content_addressed_blob_without_results_file(tmp_path: Path) -> None:
+    """P1 #4a: A -> B -> C where results/<B>.json is missing (only blob exists) still marks C stale (base)."""
+    ctx = _setup_chained_chain(tmp_path, base_stale_at_grade=False)
+    pstore = ParityStore(ctx["store"])
+    b_res_file = pstore.root / "results" / "chain-b-v1.json"
+    assert b_res_file.is_file()
+    b_res_file.unlink()
+    assert not b_res_file.exists()
+
+    res_c = assess_record_staleness(
+        ctx["graded_c"].result_path,
+        decl_path=ctx["decl_c_path"],
+        parity_store=ctx["store"],
+        catalog_dir=ctx["cat"],
+        reference_heads={"upstream": _REF_COMMIT_BUMPED},
+    )
+    assert res_c["freshness"] == "stale"
+    assert res_c["base_stale"] is True
+    assert res_c["freshness_token"] == "stale (base)"
+    assert res_c["cells"][0]["verdict"] == "pass"
+
+
+def test_evaluate_g22_record_checks_is_complete_and_replaced_chained_base(tmp_path: Path) -> None:
+    """P1 #4b: G22 flags is_complete=False and replaced results/<base_id>.json at grade time."""
+    ctx = _setup_chained_chain(tmp_path, base_stale_at_grade=False)
+    pstore = ParityStore(ctx["store"])
+
+    # 1. Direct unit check of evaluate_g22_record on incomplete pin_set
+    inc_cell = {
+        "cell_id": "cell-inc",
+        "verdict": "pass",
+        "overlays": [],
+        "pin_set": {"is_complete": False, "incomparable_reasons": []},
+    }
+    evaluate_g22_record(evaluated_cells=[inc_cell], declaration={}, store=pstore)
+    assert any(ov.startswith("stale(pin_set") for ov in inc_cell["overlays"])
+
+    # 2. Replace results/chain-a-v1.json on disk, then re-grade chain-b-v1 -> G22 must flag stale(reference)
+    new_a_obj = json.loads(ctx["graded_a"].result_path.read_text(encoding="utf-8"))
+    new_a_obj["grade_inputs"]["as_of"] = "2026-12-09T01:00:00+00:00"
+    (pstore.root / "results" / "chain-a-v1.json").write_text(
+        json.dumps(new_a_obj, sort_keys=True), encoding="utf-8"
+    )
+    regraded_b = grade_parity_record(
+        ctx["decl_b_path"],
+        parity_store=ctx["store"],
+        catalog_dir=ctx["cat"],
+        track_run=False,
+    )
+    assert any(ov.startswith("stale(reference") for ov in regraded_b.result["cells"][0]["overlays"])
+    assert regraded_b.result["clauses"][0]["axes"]["freshness"]["value"] == "stale"
+
+
+def test_make_staleness_overlay_hook_resolves_runs_for_closure_and_uv_lock(tmp_path: Path) -> None:
+    """P1 #4c: make_staleness_overlay_hook must resolve runs_by_id so AST closure & uv.lock checks fire."""
+    repo = tmp_path / "repo_ov_hook"
+    c1 = _init_repo(
+        repo,
+        files={
+            "src/pkg/__init__.py": "",
+            "src/pkg/model.py": "import numpy as np\ndef forward(x):\n    return x + 1\n",
+            "uv.lock": (
+                'version = 1\n\n[[package]]\nname = "numpy"\nversion = "2.0.0"\n'
+            ),
+        },
+    )
+    store = tmp_path / "store_ov_hook"
+    cat = tmp_path / "cat_ov_hook"
+    init_catalog(cat)
+    raw = without_declared_frameworks(render_test_declaration("ov-hook-v1", impl_name="pkg"))
+    raw = raw.replace(
+        'kind = "sealed_dump"\n'
+        'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", '
+        'producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
+        f'kind = "upstream_live"\nidentity = {{ repo = "https://github.com/bathos-tests/ref", commit = "{_REF_COMMIT}" }}',
+    ).replace('data_tier = "production_shape"', 'data_tier = "toy"').replace(
+        'badge_min_tier = "production_shape"', 'badge_min_tier = "toy"'
+    )
+    decl_path = repo / "ov-hook-v1.parity.bth.toml"
+    decl_path.write_text(raw, encoding="utf-8")
+    declare_parity_record(decl_path, parity_store=store)
+    seed_default_test_registry(store)
+    decl = tomllib.loads(raw)
+    cid = _cell_id(decl)
+    pstore = ParityStore(store)
+    env_sha = _store_env_blob(pstore, git_sha=c1)
+    ref_env_sha = complete_reference_env_blob(store)
+    _write_run_and_evidence(
+        store=store,
+        cat=cat,
+        decl_path=decl_path,
+        record_id="ov-hook-v1",
+        cell_id=cid,
+        run_id="run-ov-hook-1",
+        git_hash=c1,
+        env_blob_sha=env_sha,
+        ref_env_sha=ref_env_sha,
+        code_key_override={
+            "status": "deferred",
+            "provider": "file_hash",
+            "source": "loaded_files",
+            "package": "pkg",
+            "entry_file": "src/pkg/model.py",
+        },
+    )
+    seed_passing_nc(store, cat, "ov-hook-v1", "score-main")
+
+    # Commit 2: bump numpy in uv.lock + edit model.py
+    (repo / "src/pkg/model.py").write_text("import numpy as np\ndef forward(x):\n    return x + 99\n", encoding="utf-8")
+    (repo / "uv.lock").write_text(
+        'version = 1\n\n[[package]]\nname = "numpy"\nversion = "2.1.0"\n',
+        encoding="utf-8",
+    )
+    _git(["add", "src/pkg/model.py", "uv.lock"], repo)
+    _git(["commit", "--no-verify", "-m", "bump code and lock"], repo)
+    c2 = _git(["rev-parse", "HEAD"], repo)
+
+    hook = make_staleness_overlay_hook(
+        against_rev=c2,
+        repo_root=repo,
+        parity_store=store,
+        catalog_dir=cat,
+    )
+    graded = grade_parity_record(
+        decl_path,
+        parity_store=store,
+        catalog_dir=cat,
+        track_run=False,
+        overlay_hooks=[hook],
+    )
+    ovs = graded.result["cells"][0]["overlays"]
+    assert any(ov.startswith("stale(code_key:closure") for ov in ovs), f"expected closure overlay, got {ovs}"
+    assert any(ov.startswith("stale(code_key:dependency") for ov in ovs), f"expected uv.lock overlay, got {ovs}"
+    assert graded.result["clauses"][0]["axes"]["freshness"]["value"] == "stale"
+
+    # Also verify resolution from GradeContext.catalog_dir without explicit catalog_dir argument
+    from bathos.parity.grader_core import GradeContext
+
+    ctx_obj = GradeContext(
+        record_id="ov-hook-v1",
+        store_root=pstore.root,
+        ledger_high_water_mark=None,
+        ledger_entries=(),
+        catalog_dir=cat,
+    )
+    hook_ctx = make_staleness_overlay_hook(
+        against_rev=c2,
+        repo_root=repo,
+        context=ctx_obj,
+    )
+    ctx_ovs = hook_ctx(dict(graded.result["cells"][0], overlays=[]), decl)
+    assert any(ov.startswith("stale(code_key:closure") for ov in ctx_ovs)
+    assert any(ov.startswith("stale(code_key:dependency") for ov in ctx_ovs)
+
+
+def test_parity_stale_tool_empty_record_returns_error_envelope() -> None:
+    """Lower-severity: direct Python call parity_stale_tool(record='') returns structured envelope."""
+    res = parity_stale_tool(record="")
+    assert res["ok"] is False
+    assert "record is required" in res["error"]
+    assert res["error_code"]
+    assert "resolution_hint" in res
