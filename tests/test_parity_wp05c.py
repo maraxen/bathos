@@ -328,7 +328,7 @@ def test_ring3_wave2_active_g_codes_count() -> None:
     assert RING3_WAVE2_ACTIVE_G_CODES <= ACTIVE_G_CODES
     assert len(RING3_WAVE2_ACTIVE_G_CODES) == 18
     assert "G22" in ACTIVE_G_CODES
-    assert len(ACTIVE_G_CODES) == 19
+    assert len(ACTIVE_G_CODES) == 25
 
 
 # ---------------------------------------------------------------------------
@@ -408,7 +408,7 @@ class TestG10KindChecksAndNCs:
         cell = graded.result["cells"][0]
         assert cell["verdict"] == "pass"
         assert cell["achieved_kinds"] == ["bitwise", "within_tolerance"]
-        assert graded.result["clauses"][0]["axes"]["assurance"]["pending_count"] == 5
+        assert graded.result["clauses"][0]["axes"]["assurance"]["pending_count"] == 1
 
     def test_nc_association_identical_fail_all_tied_and_holm_ten_cells(self, tmp_path: Path) -> None:
         # 1. Identical non-constant outputs -> pass; all-tied -> inconclusive(statistic_undefined); below threshold -> fail
@@ -1169,8 +1169,8 @@ class TestWP05cCorpusCells:
             calls: list[dict[str, Any]] = []
             for inp_sha in inp_lst:
                 ag = inp_sha not in failing_set
-                oa = np.array([1.0], dtype=np.float32)
-                ra = np.array([1.0], dtype=np.float32) if ag else np.array([-1.0], dtype=np.float32)
+                oa = np.array([1.0, 2.0], dtype=np.float32)
+                ra = np.array([1.0, 2.0], dtype=np.float32) if ag else np.array([-1.0, -2.0], dtype=np.float32)
                 pi[inp_sha] = {
                     "ours": {"status": "accepted", "arrays": {"scores": oa}},
                     "reference": {"status": "accepted", "arrays": {"scores": ra}},
@@ -1490,8 +1490,9 @@ class TestG11AndPrecisionAmplification:
         rng = np.random.default_rng(1)
         ours_dist = rng.normal(1.0, 0.05, size=200).astype(np.float32)
         # Note: sealed dump case1/f32_scores has length 3; use same 200-sample dump or 200-elem arrays
-        out32_200 = np.full(200, 1.004, dtype=np.float32)
-        out64_200 = np.full(200, 1.0, dtype=np.float64)
+        base_grid = np.linspace(0.0, 0.5, 200, dtype=np.float64)
+        out32_200 = (base_grid + 1.004).astype(np.float32)
+        out64_200 = base_grid + 1.0
         dump_hi200 = self._make_sealed_f32_f64_dump(tmp_path, store, out_32=out32_200, out_64=out64_200)
         dp_trig = _pa_decl("pa-trig2-v1", dump_hi200, max_atol=1e-3)
         declare_parity_record(dp_trig, parity_store=store_dir)
@@ -1515,7 +1516,7 @@ class TestG11AndPrecisionAmplification:
             "pa-trig2-v1",
             "pa-fb",
             nc_run_id="nc-pa-fb",
-            ours_arr=np.full(200, 10.0, dtype=np.float32),
+            ours_arr=(base_grid + 10.0).astype(np.float32),
             ref_arr=out32_200,
         )
         g_trig = grade_parity_record(dp_trig, parity_store=store_dir, catalog_dir=cat, track_run=False)
@@ -1528,13 +1529,13 @@ class TestG11AndPrecisionAmplification:
         assert "DISTRIBUTIONAL (fallback from WITHIN-TOLERANCE: precision_amplification)" in rep_t["badge"]["t0"]
 
         # 2. Ref floor = 1e-6 <= max_useful_tolerance = 1e-3, even with inflated ours error (5e-3) -> NO trigger, unused fallback reported!
-        out32_lo = np.full(200, 1.000001, dtype=np.float32)
-        out64_lo = np.full(200, 1.0, dtype=np.float64)
+        out32_lo = (base_grid + 1.000001).astype(np.float32)
+        out64_lo = base_grid + 1.0
         dump_lo = self._make_sealed_f32_f64_dump(tmp_path, store, out_32=out32_lo, out_64=out64_lo)
         dp_un = _pa_decl("pa-unused-v1", dump_lo, max_atol=1e-3)
         declare_parity_record(dp_un, parity_store=store_dir)
         decl_u = tomllib.loads(dp_un.read_text(encoding="utf-8"))
-        ours_big = np.full(200, 1.005, dtype=np.float32)  # huge ours error must NOT trigger PA!
+        ours_big = (base_grid + 1.005).astype(np.float32)  # huge ours error must NOT trigger PA!
         _write_terminal_run(cat, dp_un, "r-pa-un")
         write_cell_evidence(
             store=store_dir,
@@ -2802,8 +2803,8 @@ class TestWP05cAdversarialRemediation:
         pi: dict[str, Any] = {}
         calls: list[dict[str, Any]] = []
         for idx, h in enumerate(inp_list):
-            oa = np.array([1.0], dtype=np.float32)
-            ra = np.array([1.0], dtype=np.float32) if idx < n_ok else np.array([-1.0], dtype=np.float32)
+            oa = np.array([1.0, 2.0], dtype=np.float32)
+            ra = np.array([1.0, 2.0], dtype=np.float32) if idx < n_ok else np.array([-1.0, -2.0], dtype=np.float32)
             pi[h] = {"ours": {"status": "accepted", "arrays": {"scores": oa}}, "reference": {"status": "accepted", "arrays": {"scores": ra}}}
             with compared_call(side="ours", frameworks=["none"]) as cco:
                 cco.call(_eo, oa)

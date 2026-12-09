@@ -821,7 +821,7 @@ def _normalize_input_shapes(raw_shapes: Any, *, field_label: str) -> dict[str, i
 
 
 def _validate_witnesses(manifest: Mapping[str, Any], errors: list[str]) -> None:
-    """Validate optional ``witnesses`` (reference_checkout / reference_release) when present."""
+    """Validate optional ``witnesses`` (reference_checkout, reference_release, c_np, rng_streams, g24_dispatch) when present."""
     if "witnesses" not in manifest or manifest["witnesses"] is None:
         return
     witnesses = manifest["witnesses"]
@@ -851,6 +851,133 @@ def _validate_witnesses(manifest: Mapping[str, Any], errors: list[str]) -> None:
                 val = rr.get(sha_key)
                 if val is not None and (not isinstance(val, str) or not _HEX64_RE.match(val)):
                     errors.append(f"witnesses.reference_release.{sha_key} must be 64 lowercase hex or null")
+
+    c_np = witnesses.get("c_np")
+    if c_np is not None:
+        if not isinstance(c_np, Mapping):
+            errors.append("witnesses.c_np must be a mapping")
+        else:
+            status = c_np.get("status")
+            if status not in ("passed", "c_np_within_repro_floor", "inconclusive", "failed"):
+                errors.append(
+                    "witnesses.c_np.status must be one of 'passed', 'c_np_within_repro_floor', 'inconclusive', 'failed'"
+                )
+            if not isinstance(c_np.get("passed"), bool):
+                errors.append("witnesses.c_np.passed must be a boolean")
+            for sha_key in (
+                "off_1_sha256",
+                "off_2_sha256",
+                "on_sha256",
+                "capture_off_1_sha256",
+                "capture_off_2_sha256",
+                "capture_on_sha256",
+            ):
+                val = c_np.get(sha_key)
+                if val is not None and (not isinstance(val, str) or not _HEX64_RE.match(val)):
+                    errors.append(f"witnesses.c_np.{sha_key} must be 64 lowercase hex or null")
+            for bool_key in (
+                "off_bitwise_equal",
+                "on_matches_off",
+                "bitwise_reproducible",
+                "c_np_within_repro_floor",
+                "has_repro_floor",
+            ):
+                if bool_key in c_np and not isinstance(c_np[bool_key], bool):
+                    errors.append(f"witnesses.c_np.{bool_key} must be a boolean")
+            for str_key in ("repro_floor_status", "reason"):
+                if str_key in c_np and c_np[str_key] is not None and not isinstance(c_np[str_key], str):
+                    errors.append(f"witnesses.c_np.{str_key} must be a string or null")
+            if "missing_components" in c_np and c_np["missing_components"] is not None:
+                mc = c_np["missing_components"]
+                if (
+                    not isinstance(mc, Sequence)
+                    or isinstance(mc, (str, bytes))
+                    or any(not isinstance(item, str) for item in mc)
+                ):
+                    errors.append("witnesses.c_np.missing_components must be a list of strings")
+
+    rng_s = witnesses.get("rng_streams")
+    if rng_s is not None:
+        if not isinstance(rng_s, Mapping):
+            errors.append("witnesses.rng_streams must be a mapping")
+        else:
+            if not isinstance(rng_s.get("passed"), bool):
+                errors.append("witnesses.rng_streams.passed must be a boolean")
+            if rng_s.get("status") not in ("pass", "fail"):
+                errors.append("witnesses.rng_streams.status must be 'pass' or 'fail'")
+            if "reason" in rng_s and rng_s["reason"] is not None and not isinstance(rng_s["reason"], str):
+                errors.append("witnesses.rng_streams.reason must be a string or null")
+            sites = rng_s.get("sites")
+            if sites is not None:
+                if not isinstance(sites, Sequence) or isinstance(sites, (str, bytes)):
+                    errors.append("witnesses.rng_streams.sites must be a list")
+                else:
+                    for idx, site in enumerate(sites):
+                        if not isinstance(site, Mapping):
+                            errors.append(f"witnesses.rng_streams.sites[{idx}] must be a mapping")
+                            continue
+                        sid = site.get("site_id")
+                        if not isinstance(sid, str) or not sid.strip():
+                            errors.append(
+                                f"witnesses.rng_streams.sites[{idx}].site_id must be a non-empty string"
+                            )
+                        for int_k in ("cursor", "length"):
+                            iv = site.get(int_k)
+                            if isinstance(iv, bool) or not isinstance(iv, int) or iv < 0:
+                                errors.append(
+                                    f"witnesses.rng_streams.sites[{idx}].{int_k} must be a non-negative integer"
+                                )
+                        if "overflow" in site and not isinstance(site["overflow"], bool):
+                            errors.append(
+                                f"witnesses.rng_streams.sites[{idx}].overflow must be a boolean"
+                            )
+                        if "status" in site and site["status"] not in ("ok", "unused", "exhausted"):
+                            errors.append(
+                                f"witnesses.rng_streams.sites[{idx}].status must be 'ok', 'unused', or 'exhausted'"
+                            )
+            crng = rng_s.get("c_rng0")
+            if crng is not None:
+                if not isinstance(crng, Mapping):
+                    errors.append("witnesses.rng_streams.c_rng0 must be a mapping")
+                else:
+                    if not isinstance(crng.get("passed"), bool):
+                        errors.append("witnesses.rng_streams.c_rng0.passed must be a boolean")
+                    if "reason" in crng and crng["reason"] is not None and not isinstance(crng["reason"], str):
+                        errors.append("witnesses.rng_streams.c_rng0.reason must be a string or null")
+                    for list_k in ("random_primitives", "generator_constructions"):
+                        if list_k in crng and crng[list_k] is not None:
+                            lv = crng[list_k]
+                            if (
+                                not isinstance(lv, Sequence)
+                                or isinstance(lv, (str, bytes))
+                                or any(not isinstance(item, str) for item in lv)
+                            ):
+                                errors.append(
+                                    f"witnesses.rng_streams.c_rng0.{list_k} must be a list of strings"
+                                )
+
+    g24 = witnesses.get("g24_dispatch")
+    if g24 is not None:
+        if not isinstance(g24, Mapping):
+            errors.append("witnesses.g24_dispatch must be a mapping")
+        else:
+            for int_k in ("dispatch_count", "raw_entry_calls", "reference_calls_during_ours"):
+                if int_k in g24 or int_k == "dispatch_count":
+                    iv = g24.get(int_k)
+                    if isinstance(iv, bool) or not isinstance(iv, int) or iv < 0:
+                        errors.append(f"witnesses.g24_dispatch.{int_k} must be a non-negative integer")
+            for bool_k in ("delegated_to_reference", "passed"):
+                if (bool_k in g24 or bool_k == "passed") and not isinstance(g24.get(bool_k), bool):
+                    errors.append(f"witnesses.g24_dispatch.{bool_k} must be a boolean")
+            for str_k in ("reason", "declared_impl", "kind"):
+                if str_k in g24 and g24[str_k] is not None and not isinstance(g24[str_k], str):
+                    errors.append(f"witnesses.g24_dispatch.{str_k} must be a string or null")
+            for opt_bool in ("marker_present_in_lowering", "code_keys_differ"):
+                if opt_bool in g24 and g24[opt_bool] is not None and not isinstance(g24[opt_bool], bool):
+                    errors.append(f"witnesses.g24_dispatch.{opt_bool} must be a boolean or null")
+            for ck_k in ("ours_code_key", "reference_code_key"):
+                if ck_k in g24 and g24[ck_k] is not None and not isinstance(g24[ck_k], (Mapping, str)):
+                    errors.append(f"witnesses.g24_dispatch.{ck_k} must be a mapping, string, or null")
 
 
 #: Reason strings for a compared-call problem (spec 261123 §3.11.1; the G25 row in §5).

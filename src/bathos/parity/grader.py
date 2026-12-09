@@ -33,7 +33,7 @@ import numpy as np
 from bathos.archived_items import read_archived_item_fragments
 from bathos.catalog import write_run
 from bathos.config import default_catalog_dir
-from bathos.errors import ParityVerifyError
+from bathos.errors import ParityReexecuteError, ParityVerifyError
 from bathos.git import capture_git_state
 from bathos.index import connect_read
 from bathos.parity.axes import (
@@ -75,6 +75,17 @@ from bathos.parity.g21 import (
     is_bug_compatible_cell,
 )
 from bathos.parity.gate_ladder import load_parity_gate_stages
+from bathos.parity.grader_checks import (
+    apply_default_supplementary_checks,
+    apply_manifest_checks_to_eval,
+    apply_record_c_np_propagation,
+    evaluate_batches_nondegeneracy,
+    evaluate_g17_components,
+    evaluate_g18_precedents,
+    evaluate_manifest_checks,
+    find_component_seam,
+    run_reexecution,
+)
 from bathos.parity.grader_core import (
     FLAG_JUDGEMENT_MISSING,
     FLAG_OTHER_VERSION,
@@ -922,7 +933,7 @@ def _evaluate_per_input_manifest(
                 "per_array_metrics": {},
                 "tolerance_ref": plan_cell.get("tolerance_id"),
                 "n": 0,
-                "nondegeneracy": {"status": "not_checked_ring0"},
+                "nondegeneracy": {"status": "not_checked"},
                 "input_key": input_key,
                 "input_sha256": inp,
                 "reference_source": ref_source,
@@ -945,7 +956,7 @@ def _evaluate_per_input_manifest(
             "per_array_metrics": {},
             "tolerance_ref": plan_cell.get("tolerance_id"),
             "n": 0,
-            "nondegeneracy": {"status": "not_checked_ring0"},
+            "nondegeneracy": {"status": "not_checked"},
             "input_key": input_key,
             "input_sha256": inp,
             "reference_source": ref_source,
@@ -980,7 +991,7 @@ def _evaluate_per_input_manifest(
             "per_array_metrics": {},
             "tolerance_ref": plan_cell.get("tolerance_id"),
             "n": 0,
-            "nondegeneracy": {"status": "not_checked_ring0"},
+            "nondegeneracy": {"status": "not_checked"},
             "input_key": input_key,
             "input_sha256": inp,
             "reference_source": ref_source,
@@ -1003,7 +1014,7 @@ def _evaluate_per_input_manifest(
             "per_array_metrics": {},
             "tolerance_ref": plan_cell.get("tolerance_id"),
             "n": 0,
-            "nondegeneracy": {"status": "not_checked_ring0"},
+            "nondegeneracy": {"status": "not_checked"},
             "input_key": input_key,
             "input_sha256": inp,
             "reference_source": ref_source,
@@ -1037,6 +1048,10 @@ def _evaluate_per_input_manifest(
     saw_nonfinite_rel = False
     total_elems = 0
     degenerate_reasons: list[str] = []
+    ours_batches_nd: list[dict[str, Any]] = []
+    ref_batches_nd: list[dict[str, Any]] = []
+    input_keys_nd: list[str] = []
+    last_tol_nd: Mapping[str, Any] | None = None
 
     for inp_sha in corpus_list:
         entry = per_input_map.get(inp_sha)
@@ -1134,6 +1149,9 @@ def _evaluate_per_input_manifest(
         _reject_non_float_for_kind(declared_kind, use_id, ours_entries)
         _reject_non_float_for_kind(declared_kind, use_id, ref_entries)
         validate_arrays_for_kind(declared_kind, [ours_entries, ref_entries])
+        ours_batches_nd.append(dict(ours_entries))
+        ref_batches_nd.append(dict(ref_entries))
+        input_keys_nd.append(inp_sha)
 
         dump_all_pi = None
         if ref_kind == "sealed_dump":
@@ -1235,6 +1253,8 @@ def _evaluate_per_input_manifest(
                 all_within_tol = False
                 continue
             tol = _select_tolerance(declaration, plan_cell, _array_dtype_str(ref_a))
+            if tol is not None:
+                last_tol_nd = tol
             if tol is not None:
                 g11_pi = evaluate_g11_cell_tolerances(
                     store,
@@ -1406,7 +1426,7 @@ def _evaluate_per_input_manifest(
         "nondegeneracy": (
             {"status": "degenerate", "reasons": degenerate_reasons}
             if degenerate_reasons
-            else {"status": "not_checked_ring0"}
+            else {"status": "not_checked"}
         ),
         "input_key": input_key,
         "input_sha256": inp,
@@ -1417,6 +1437,19 @@ def _evaluate_per_input_manifest(
     }
     if metric_values_out:
         out_eval["_metric_values_extra"] = metric_values_out
+    checks_pi = evaluate_manifest_checks(
+        manifest=manifest,
+        declaration=declaration,
+        plan_cell=plan_cell,
+        use_obj=use_obj,
+        ref_kind=ref_kind,
+        ours_batches=ours_batches_nd,
+        ref_batches=ref_batches_nd,
+        input_keys=input_keys_nd or None,
+        tol=last_tol_nd,
+        allow_all_nonfinite_matching_masks=bug_compatible,
+    )
+    apply_manifest_checks_to_eval(out_eval, checks_pi)
     return out_eval
 
 
@@ -1496,7 +1529,7 @@ def _evaluate_single_manifest(
             "per_array_metrics": {},
             "tolerance_ref": plan_cell.get("tolerance_id"),
             "n": 0,
-            "nondegeneracy": {"status": "not_checked_ring0"},
+            "nondegeneracy": {"status": "not_checked"},
             "input_key": input_key,
             "input_sha256": inp,
             "reference_source": ref_source,
@@ -1629,7 +1662,7 @@ def _evaluate_single_manifest(
             "per_array_metrics": {},
             "tolerance_ref": plan_cell.get("tolerance_id"),
             "n": 0,
-            "nondegeneracy": {"status": "not_checked_ring0"},
+            "nondegeneracy": {"status": "not_checked"},
             "input_key": input_key,
             "input_sha256": inp,
             "reference_source": ref_source,
@@ -1651,7 +1684,7 @@ def _evaluate_single_manifest(
             "per_array_metrics": {},
             "tolerance_ref": plan_cell.get("tolerance_id"),
             "n": 0,
-            "nondegeneracy": {"status": "not_checked_ring0"},
+            "nondegeneracy": {"status": "not_checked"},
             "input_key": input_key,
             "input_sha256": inp,
             "reference_source": ref_source,
@@ -1691,7 +1724,7 @@ def _evaluate_single_manifest(
             "per_array_metrics": {},
             "tolerance_ref": plan_cell.get("tolerance_id"),
             "n": 0,
-            "nondegeneracy": {"status": "not_checked_ring0"},
+            "nondegeneracy": {"status": "not_checked"},
             "input_key": input_key,
             "input_sha256": inp,
             "reference_source": ref_source,
@@ -1740,7 +1773,7 @@ def _evaluate_single_manifest(
                 "per_array_metrics": {},
                 "tolerance_ref": plan_cell.get("tolerance_id"),
                 "n": sum(int(np.asarray(a).size) for a in ours_arrays.values()),
-                "nondegeneracy": {"status": "not_checked_ring0"},
+                "nondegeneracy": {"status": "not_checked"},
                 "input_key": input_key,
                 "input_sha256": inp,
                 "reference_source": ref_source,
@@ -1764,7 +1797,7 @@ def _evaluate_single_manifest(
         ev_mv = dict(ev_res["metric_values"])
         ev_abs = _finite_or_none(ev_mv.get("max_abs_diff"))
         ev_rel = _finite_or_none(ev_mv.get("max_rel_diff"))
-        return {
+        out_non_exact = {
             "run_id": rid,
             "manifest_sha256": m_sha,
             "verdict": ev_res["verdict"],
@@ -1777,7 +1810,7 @@ def _evaluate_single_manifest(
             "per_array_metrics": {},
             "tolerance_ref": str(tol_for_cell["id"]) if tol_for_cell is not None else plan_cell.get("tolerance_id"),
             "n": sum(int(np.asarray(a).size) for a in ours_arrays.values()),
-            "nondegeneracy": {"status": "not_checked_ring0"},
+            "nondegeneracy": {"status": "not_checked"},
             "input_key": input_key,
             "input_sha256": inp,
             "reference_source": ref_source,
@@ -1788,6 +1821,18 @@ def _evaluate_single_manifest(
             "_evidence_script_paths": ev_paths,
             "_evidence_script_shas": ev_shas,
         }
+        checks_ne = evaluate_manifest_checks(
+            manifest=manifest,
+            declaration=declaration,
+            plan_cell=plan_cell,
+            use_obj=use_obj,
+            ref_kind=ref_kind,
+            ours_batches=[ours_arrays],
+            ref_batches=[ref_arrays],
+            tol=tol_for_cell,
+            allow_all_nonfinite_matching_masks=bug_compatible,
+        )
+        return apply_manifest_checks_to_eval(out_non_exact, checks_ne)
 
     if declared_kind == "behavioural":
         common = sorted(set(ours_arrays) & set(ref_arrays))
@@ -1843,7 +1888,7 @@ def _evaluate_single_manifest(
                 beh_flags = ["kind_shortfall"]
             else:
                 beh_verdict = "inconclusive"
-        return {
+        out_beh = {
             "run_id": rid,
             "manifest_sha256": m_sha,
             "verdict": beh_verdict,
@@ -1856,14 +1901,27 @@ def _evaluate_single_manifest(
             "per_array_metrics": {},
             "tolerance_ref": plan_cell.get("tolerance_id"),
             "n": sum(int(np.asarray(a).size) for a in ours_arrays.values()),
-            "nondegeneracy": {"status": "not_checked_ring0"},
+            "nondegeneracy": {"status": "not_checked"},
             "input_key": input_key,
             "input_sha256": inp,
             "reference_source": ref_source,
             "evidence_level": manifest_ev_level,
             "_metric_values_extra": mv_beh,
+            "_raw_pair": (dict(ours_arrays), dict(ref_arrays)),
             "input_counts": {"total": 1, "agreeing": 1 if agreed else 0, "failing": 0 if agreed else 1, "missing": 0, "crashed": 1 if crashed else 0, "both_rejected": 0},
         }
+        checks_beh = evaluate_manifest_checks(
+            manifest=manifest,
+            declaration=declaration,
+            plan_cell=plan_cell,
+            use_obj=use_obj,
+            ref_kind=ref_kind,
+            ours_batches=[ours_arrays],
+            ref_batches=[ref_arrays],
+            tol=tol_for_cell,
+            allow_all_nonfinite_matching_masks=bug_compatible,
+        )
+        return apply_manifest_checks_to_eval(out_beh, checks_beh)
 
     if declared_kind not in ("bitwise", "within_tolerance"):
         return {
@@ -1879,7 +1937,7 @@ def _evaluate_single_manifest(
             "per_array_metrics": {},
             "tolerance_ref": plan_cell.get("tolerance_id"),
             "n": 0,
-            "nondegeneracy": {"status": "not_checked_ring0"},
+            "nondegeneracy": {"status": "not_checked"},
             "input_key": input_key,
             "input_sha256": inp,
             "reference_source": ref_source,
@@ -2054,11 +2112,11 @@ def _evaluate_single_manifest(
     if floor_confounded:
         verdict = "fail"
         flags = ["basis_insufficient", "input_quantization_confounded"]
-        nondeg: dict[str, Any] = {"status": "not_checked_ring0"}
+        nondeg: dict[str, Any] = {"status": "not_checked"}
     elif g11_basis_insufficient:
         verdict = "fail"
         flags = sorted(g11_extra_flags or {"basis_insufficient"})
-        nondeg = {"status": "not_checked_ring0"}
+        nondeg = {"status": "not_checked"}
     elif saw_degenerate:
         verdict = "inconclusive"
         flags = ["degenerate_capture"]
@@ -2066,15 +2124,15 @@ def _evaluate_single_manifest(
     elif missing_tolerance:
         verdict = "fail"
         flags = ["basis_insufficient"]
-        nondeg = {"status": "not_checked_ring0"}
+        nondeg = {"status": "not_checked"}
     elif declared_kind in achieved:
         verdict = "pass"
         flags = []
-        nondeg = {"status": "not_checked_ring0"}
+        nondeg = {"status": "not_checked"}
     else:
         verdict = "fail"
         flags = ["kind_shortfall"]
-        nondeg = {"status": "not_checked_ring0"}
+        nondeg = {"status": "not_checked"}
 
     if check_stored_metric_mismatch(
         manifest.get("witnesses"),
@@ -2085,7 +2143,7 @@ def _evaluate_single_manifest(
     ) and "metric_mismatch" not in flags:
         flags.append("metric_mismatch")
 
-    return {
+    out_exact = {
         "run_id": rid,
         "manifest_sha256": m_sha,
         "verdict": verdict,
@@ -2103,7 +2161,20 @@ def _evaluate_single_manifest(
         "input_sha256": inp,
         "reference_source": ref_source,
         "evidence_level": manifest_ev_level,
+        "_raw_pair": (dict(ours_arrays), dict(ref_arrays)),
     }
+    checks_ex = evaluate_manifest_checks(
+        manifest=manifest,
+        declaration=declaration,
+        plan_cell=plan_cell,
+        use_obj=use_obj,
+        ref_kind=ref_kind,
+        ours_batches=[ours_arrays],
+        ref_batches=[ref_arrays],
+        tol=tol_for_cell,
+        allow_all_nonfinite_matching_masks=bug_compatible,
+    )
+    return apply_manifest_checks_to_eval(out_exact, checks_ex)
 
 
 def _aggregate_evals(evals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -2144,6 +2215,14 @@ def _aggregate_evals(evals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                 if r not in deg_reasons:
                     deg_reasons.append(r)
 
+    nd_statuses = [str(ev.get("nondegeneracy", {}).get("status", "")) for ev in evals]
+    if deg_reasons:
+        agg_nondeg: dict[str, Any] = {"status": "degenerate", "reasons": deg_reasons}
+    elif nd_statuses and all(s == "nondegenerate" for s in nd_statuses):
+        agg_nondeg = {"status": "nondegenerate", "reasons": []}
+    else:
+        agg_nondeg = {"status": "not_checked"}
+
     return {
         "verdict": agg_verdict,
         "achieved_kinds": agg_kinds,
@@ -2152,7 +2231,7 @@ def _aggregate_evals(evals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "saw_nonfinite_abs": saw_nf_abs,
         "saw_nonfinite_rel": saw_nf_rel,
         "flags": agg_flags,
-        "nondegeneracy": {"status": "degenerate", "reasons": deg_reasons} if deg_reasons else {"status": "not_checked_ring0"},
+        "nondegeneracy": agg_nondeg,
     }
 
 
@@ -2384,7 +2463,7 @@ def _evaluate_cell(
         "run_verdicts": [],
         "input_sha256": {"ours": [], "reference": []},
         "pin_set": {},
-        "nondegeneracy": {"status": "not_checked_ring0"},
+        "nondegeneracy": {"status": "not_checked"},
         "evidence_level": _derive_cell_evidence_level(()),
         "reference_source": "sealed_dump" if ref_kind == "sealed_dump" else None,
         "overlays": list(static_overlays),
@@ -2756,6 +2835,28 @@ def _evaluate_cell(
         elif "input_counts" in latest_eval:
             base_row["input_counts"] = latest_eval["input_counts"]
 
+        if len(raw_evals) > 1:
+            batch_nd = evaluate_batches_nondegeneracy(
+                [ev["_raw_pair"][0] for ev in raw_evals],
+                [ev["_raw_pair"][1] for ev in raw_evals],
+                input_keys=[ev["input_key"] for ev in raw_evals],
+                seam=find_component_seam(declaration, comp_id),
+                tol=tol_for_pa,
+                allow_all_nonfinite_matching_masks=bug_compatible,
+            )
+            if batch_nd["status"] == "degenerate":
+                cur_nd = base_row.get("nondegeneracy")
+                prev_reasons = cur_nd.get("reasons", []) if isinstance(cur_nd, Mapping) else []
+                base_row["nondegeneracy"] = {
+                    "status": "degenerate",
+                    "reasons": list(dict.fromkeys([*prev_reasons, *batch_nd["reasons"]])),
+                }
+                if "degenerate_capture" not in flags:
+                    flags.append("degenerate_capture")
+                if verdict == "pass":
+                    verdict = "inconclusive"
+                    achieved_kinds = []
+
         if (saw_unknown_run or saw_wrong_project) and verdict == "pass":
             verdict = "inconclusive"
 
@@ -3001,6 +3102,7 @@ def _build_result_payload(
     recorded_first_proving_run_id: str | None = None,
     recorded_first_proving_sha256: str | None = None,
     recorded_discrepancies_sha256: str | None = None,
+    reexec_meta_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     record_id = str(declaration["parity"]["record_id"])
     disc_sha: str | None = None
@@ -3509,6 +3611,11 @@ def _build_result_payload(
         manifests=graded_manifests,
         portable_context=portable_context,
     )
+    apply_record_c_np_propagation(
+        evaluated_cells,
+        manifests=graded_manifests,
+        declaration=declaration,
+    )
 
     evidence_runs_summary: list[dict[str, Any]] = []
     # A run that G03 or G05 dropped is not evidence for this version, so it is not counted as cited (k).
@@ -3620,28 +3727,12 @@ def _build_result_payload(
         context_hooks=all_context_hooks,
         cell_ev_levels=cell_ev_levels,
     )
-    sup_meta = getattr(grade_context, "supplementary_results", {}) or {}
-    raw_sup = (
-        sup_meta.get("supplementary")
-        if isinstance(sup_meta, Mapping) and sup_meta.get("supplementary") is not None
-        else getattr(grade_context, "supplementary", None)
+    payload_supplementary, payload_checks_admissibility = apply_default_supplementary_checks(
+        evaluated_cells,
+        declaration=declaration,
+        decl_path=decl_path,
+        grade_context=grade_context,
     )
-    raw_cadm = (
-        sup_meta.get("checks_admissibility")
-        if isinstance(sup_meta, Mapping) and sup_meta.get("checks_admissibility") is not None
-        else getattr(grade_context, "checks_admissibility", None)
-    )
-    payload_supplementary = (
-        list(raw_sup) if isinstance(raw_sup, Sequence) and not isinstance(raw_sup, (str, bytes)) else []
-    )
-    payload_checks_admissibility = (
-        list(raw_cadm) if isinstance(raw_cadm, Sequence) and not isinstance(raw_cadm, (str, bytes)) else []
-    )
-    for c in evaluated_cells:
-        if isinstance(c.get("_supplementary"), list):
-            payload_supplementary.extend(c.pop("_supplementary"))
-        if isinstance(c.get("_checks_admissibility"), list):
-            payload_checks_admissibility.extend(c.pop("_checks_admissibility"))
     knob_cov = evaluate_knob_coverage(
         store,
         declaration,
@@ -3916,6 +4007,25 @@ def _build_result_payload(
     # Sub-rules of codes that are still pending (not in the active set) that this grader applied.
     grade_inputs["partially_applied"] = {code: list(rules) for code, rules in PARTIALLY_APPLIED.items()}
 
+    components_list, consistency_flags, first_divergence = evaluate_g17_components(
+        declaration=declaration,
+        evaluated_cells=evaluated_cells,
+        manifests=graded_manifests,
+    )
+    g18_precedents = evaluate_g18_precedents(store=store, declaration=declaration)
+
+    if reexec_meta_out is not None:
+        reexec_meta_out.update(
+            {
+                "manifests_by_cell": manifests_by_cell,
+                "runs_by_id": runs_by_id,
+                "registered_sha": registered_sha,
+                "knob_cov": knob_cov,
+                "force_amended": registry_check.registry_id_changed,
+                "chained_base": chained_base_axes,
+            }
+        )
+
     payload: dict[str, Any] = {
         "schema_version": "parity_result.v1",
         "standard_version": STANDARD_VERSION,
@@ -3931,7 +4041,10 @@ def _build_result_payload(
         "dirty_evidence_run_ids": dirty_evidence_run_ids,
         **({"implementation_weights": verified_weights} if verified_weights is not None else {}),
         "cells": evaluated_cells,
-        "components": [],
+        "components": components_list,
+        "consistency_flags": consistency_flags,
+        "first_divergence": first_divergence,
+        "precedents": g18_precedents,
         "supplementary": payload_supplementary,
         "checks_admissibility": payload_checks_admissibility,
         "cell_counts": {**cell_counts, "dirty_runs": len(dirty_evidence_run_ids)},
@@ -4240,6 +4353,7 @@ def grade_parity_record(
     as_of: str | None = None,
     output_path: Path | str | None = None,
     verify: bool = False,
+    reexecute: bool = False,
     track_run: bool = True,
     overlay_hooks: Sequence[CellOverlayHook] = (),
     context_hooks: Sequence[ContextCellHook] = (),
@@ -4247,6 +4361,8 @@ def grade_parity_record(
     withheld_shas: Collection[str] | None = None,
 ) -> GradeResult:
     """Grade a parity declaration against stored ``cell_evidence.v1`` (WP05d)."""
+    if reexecute and not verify:
+        raise ParityReexecuteError("--reexecute requires --verify")
     dpath = Path(decl_path).resolve()
     raw_bytes, declaration = load_parsed_declaration(dpath)
     issues = validate_declaration(declaration)
@@ -4411,6 +4527,7 @@ def grade_parity_record(
             eff_withheld_shas = eff_withheld_shas | frozenset(
                 s.strip().lower() for s in portable_context.withheld_shas if isinstance(s, str) and s.strip()
             )
+        reexec_meta: dict[str, Any] = {}
         replayed = _build_result_payload(
             declaration=declaration,
             decl_path=dpath,
@@ -4447,8 +4564,11 @@ def grade_parity_record(
             recorded_first_proving_run_id=replay_first_proving_run_id,
             recorded_first_proving_sha256=replay_first_proving_sha256,
             recorded_discrepancies_sha256=replay_disc_sha,
+            reexec_meta_out=reexec_meta if reexecute else None,
         )
         replayed_bytes = serialize_result(replayed)
+        env_only_note: str | None = None
+        env_only_diffs: list[dict[str, Any]] = []
         if replayed_bytes != existing_bytes:
             # What decided G06/G07 is re-read from the store; name the run and field that changed.
             changed = _env_evidence_differences(replayed, existing_obj)
@@ -4464,25 +4584,61 @@ def grade_parity_record(
                 _strip_environment(existing_obj)
             )
             if env_diffs and same_content and stored_is_canonical:
-                diffs = environment_differs_list(env_diffs)
-                return GradeResult(
-                    record_id=record_id,
-                    result_path=out_p,
-                    result=replayed,
-                    grade_run_id=None,
-                    verified=True,
-                    environment_note=environment_note(diffs),
-                    environment_differs=diffs,
-                    stored_result=existing_obj,
-                    skipped_cells=tuple(sorted(skipped_cells_list)),
-                )
-            # Content differs. The cause is content, so the error is the plain verify error; any
-            # environment difference is named only as a secondary line (spec §3.11, revision 11).
-            message = f"Result verification failed: regenerated bytes differ from {out_p}"
-            if env_diffs:
-                listed = "; ".join(f"{field} {rep} vs {rec}" for field, rep, rec in env_diffs)
-                message += f"\nSecondary, not the cause: environment also differs ({listed})"
-            raise ParityVerifyError(message)
+                env_only_diffs = environment_differs_list(env_diffs)
+                env_only_note = environment_note(env_only_diffs)
+                if not reexecute:
+                    return GradeResult(
+                        record_id=record_id,
+                        result_path=out_p,
+                        result=replayed,
+                        grade_run_id=None,
+                        verified=True,
+                        environment_note=env_only_note,
+                        environment_differs=env_only_diffs,
+                        stored_result=existing_obj,
+                        skipped_cells=tuple(sorted(skipped_cells_list)),
+                    )
+            else:
+                # Content differs. The cause is content, so the error is the plain verify error; any
+                # environment difference is named only as a secondary line (spec §3.11, revision 11).
+                message = f"Result verification failed: regenerated bytes differ from {out_p}"
+                if env_diffs:
+                    listed = "; ".join(f"{field} {rep} vs {rec}" for field, rep, rec in env_diffs)
+                    message += f"\nSecondary, not the cause: environment also differs ({listed})"
+                raise ParityVerifyError(message)
+        if reexecute:
+            reg_sha_re = reexec_meta.get("registered_sha")
+            reexec_payload, all_matched = run_reexecution(
+                declaration=declaration,
+                decl_path=dpath,
+                replayed_payload=replayed,
+                manifests_by_cell=reexec_meta["manifests_by_cell"],
+                runs_by_id=reexec_meta["runs_by_id"],
+                active_g_codes=ACTIVE_G_CODES,
+                gate_stages=replay_gate_stages,
+                baseline_sha=reg_sha_re if reg_sha_re is not None else baseline_sha,
+                decl_sha=decl_sha,
+                has_registered_declaration=reg_sha_re is not None,
+                knobs_uncovered=reexec_meta["knob_cov"].knobs_uncovered,
+                knobs_non_excluded=reexec_meta["knob_cov"].knobs_non_excluded,
+                knobs_covered=reexec_meta["knob_cov"].knobs_covered,
+                knobs_excluded=reexec_meta["knob_cov"].knobs_excluded,
+                knobs_extension=reexec_meta["knob_cov"].knobs_extension,
+                refused_waivers=reexec_meta["knob_cov"].refused_waivers,
+                force_amended=bool(reexec_meta["force_amended"]),
+                chained_base=reexec_meta["chained_base"],
+            )
+            return GradeResult(
+                record_id=record_id,
+                result_path=out_p,
+                result=reexec_payload,
+                grade_run_id=None,
+                verified=all_matched,
+                environment_note=env_only_note,
+                environment_differs=env_only_diffs,
+                stored_result=existing_obj,
+                skipped_cells=tuple(sorted(skipped_cells_list)),
+            )
         return GradeResult(
             record_id=record_id,
             result_path=out_p,

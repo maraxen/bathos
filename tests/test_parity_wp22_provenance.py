@@ -136,6 +136,7 @@ def _cleanroom_decl_toml(
         'threshold = 1e-4\n'
         'negative_control = { kind = "mutant", impl = "tests/nc.py::test_nc", expect = "fail" }\n'
         'judgement_id = "jdg_1234567890abcdef"\n'
+        'precedent = { followed = ["seed_bland_altman_1986"], departure_reason = "" }\n'
         '\n[[tolerance]]\n'
         'id = "tol_fp32"\n'
         'dtype = "float32"\n'

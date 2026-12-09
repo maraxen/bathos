@@ -622,7 +622,7 @@ class TestNC3AndNC4G09KnobCoverage:
         _, rep_f = build_parity_report(gf.result_path, decl_path=df, parity_store=st_f, catalog_dir=cat_f)
         assert "knobs 1/4" in rep_f["badge"]["t1"]
         assert "waived (3)" in rep_f["badge"]["t1"]
-        assert "PROVISIONAL (5 checks pending)" in rep_f["badge"]["t1"]
+        assert "PROVISIONAL (1 checks pending)" in rep_f["badge"]["t1"]
 
 
 class TestNC5G19TierBounds:

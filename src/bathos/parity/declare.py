@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from bathos.parity.corpus import CorpusError, check_corpus_disjointness, load_corpus_list
+from bathos.parity.judgement import load_judgement
 from bathos.parity.ledger import (
     KIND_DECLARATION,
     append_declaration_once,
@@ -377,6 +378,59 @@ def _check_spec_sha256_chain(
             raise ParityValidationError(issues)
 
 
+def _has_nonempty_precedent(prec: Any) -> bool:
+    if not isinstance(prec, Mapping):
+        return False
+    followed = prec.get("followed")
+    has_followed = isinstance(followed, list) and any(isinstance(x, str) and x.strip() for x in followed)
+    dep = prec.get("departure_reason")
+    has_dep = isinstance(dep, str) and bool(dep.strip())
+    return has_followed or has_dep
+
+
+def _check_use_precedents(data: Mapping[str, Any], store: ParityStore) -> None:
+    """Enforce G18 at declare time: every [[use]] (and fallback_use) needs non-empty precedent.followed or departure_reason."""
+    issues: list[ValidationIssue] = []
+
+    def _check_one(use: Mapping[str, Any], prefix: str) -> None:
+        if _has_nonempty_precedent(use.get("precedent")):
+            return
+        jid = str(use.get("judgement_id", "")).strip()
+        if jid:
+            try:
+                rec = load_judgement(store.root, jid)
+                if _has_nonempty_precedent(rec.precedent):
+                    return
+            except Exception:
+                pass
+        issues.append(
+            ValidationIssue(
+                f"{prefix}.precedent",
+                "G18_PRECEDENT_MISSING",
+                "G18: use requires non-empty precedent.followed or precedent.departure_reason "
+                "(inline or on linked judgement record)",
+            )
+        )
+
+    for idx, use in enumerate(data.get("use", []) or []):
+        if not isinstance(use, Mapping):
+            continue
+        _check_one(use, f"use[{idx}]")
+        pa = use.get("precision_amplification")
+        if isinstance(pa, Mapping) and isinstance(pa.get("fallback_use"), Mapping):
+            _check_one(pa["fallback_use"], f"use[{idx}].precision_amplification.fallback_use")
+
+    for idx, cell in enumerate(data.get("cell_plan", []) or []):
+        if not isinstance(cell, Mapping):
+            continue
+        inc = cell.get("incompatibility")
+        if isinstance(inc, Mapping) and isinstance(inc.get("fallback_use"), Mapping):
+            _check_one(inc["fallback_use"], f"cell_plan[{idx}].incompatibility.fallback_use")
+
+    if issues:
+        raise ParityValidationError(issues)
+
+
 def declare_parity_record(
     decl_path: Path | str,
     *,
@@ -404,6 +458,7 @@ def declare_parity_record(
     head_commit = _capture_git_head(head_dir)
 
     store, _res = require_parity_store(explicit=parity_store, start_dir=resolve_start_dir(path))
+    _check_use_precedents(data, store)
     _check_spec_sha256_chain(record_id, data, store)
     _check_chained_record_cycles(record_id, data, store)
     _check_corpus_lists(data, store)

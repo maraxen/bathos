@@ -279,6 +279,9 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     STREAM_EXHAUSTED = "stream_exhausted"
     TORCH_ADAPTER_ERROR = "torch_adapter_error"
 
+    # Parity WP05b --verify --reexecute subprocess re-execution error (spec 261123 §3.11.1).
+    PARITY_REEXECUTE_ERROR = "parity_reexecute_error"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -483,6 +486,8 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR: "Fix the [[check]] supplementary-check registration, positive/negative controls, or G15 no-relax invariant violation.",
     # Parity WP45 pin set & staleness engine (spec 261123 §3.15).
     BathosErrorCode.PARITY_STALE_ERROR: "Re-run affected evidence runs, regenerate stale fixtures, or re-grade the parity record against the target revisions (`bth parity stale`).",
+    # Parity WP05b re-execution (spec 261123 §3.11.1).
+    BathosErrorCode.PARITY_REEXECUTE_ERROR: "Pass --verify alongside --reexecute and ensure stored evidence runs record valid executable argv/command entries that exit cleanly.",
 }
 
 
@@ -840,6 +845,8 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "SupplementaryNoRelaxError": BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR,
     # Parity WP45 pin set & staleness engine (spec 261123 §3.15)
     "ParityStaleError": BathosErrorCode.PARITY_STALE_ERROR,
+    # Parity WP05b re-execution
+    "ParityReexecuteError": BathosErrorCode.PARITY_REEXECUTE_ERROR,
 }
 
 
@@ -1799,3 +1806,9 @@ class ParityStaleError(BathosError):
     """Raised when parity staleness assessment or pin-set resolution encounters a fatal error (WP45)."""
 
     code: BathosErrorCode = BathosErrorCode.PARITY_STALE_ERROR
+
+
+class ParityReexecuteError(BathosError):
+    """Raised when ``bth parity grade --verify --reexecute`` cannot execute stored evidence runs (WP05b)."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_REEXECUTE_ERROR
