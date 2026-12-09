@@ -137,6 +137,7 @@ from bathos.parity.ledger import (
 from bathos.parity.metrics import compare_bitwise, compare_within_tolerance, get_backend_identity
 from bathos.parity.npy_stdlib import STRING_DTYPE, RawArray, StringArray
 from bathos.parity.pathdisplay import display_path
+from bathos.parity.pins import evaluate_g22_record, populate_record_pin_sets
 from bathos.parity.schema import (
     DATA_TIER_RANK,
     ENVIRONMENT_BACKEND_KEYS,
@@ -3596,6 +3597,21 @@ def _build_result_payload(
         results_start=results_start,
         first_has_prior_runs=first_has_prior_runs,
     )
+    populate_record_pin_sets(
+        evaluated_cells=evaluated_cells,
+        declaration=declaration,
+        manifests_by_cell=manifests_by_cell,
+        runs_by_id=runs_by_id,
+        store=store,
+        standard_version=STANDARD_VERSION,
+        grader_version=_package_version(),
+        comparison_backend=comparison_backend,
+        registry_snapshot=registry_check.snapshot if registry_check is not None else None,
+        chained_base=chained_base_axes,
+        cache=env_cache,
+        evaluated_cell_ids=cell_ev_levels,
+    )
+    evaluate_g22_record(evaluated_cells=evaluated_cells, declaration=declaration, store=store)
     _apply_post_cell_hooks(
         evaluated_cells,
         declaration=declaration,

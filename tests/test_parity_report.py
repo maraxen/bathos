@@ -346,11 +346,13 @@ class TestReportGenerationAndNegativeControls:
         assert hashlib.sha256(canonical_report_bytes(body_without_badge)).hexdigest() == badge["t2_sha256"]
         assert hashlib.sha256(badge["t1"].encode("utf-8")).hexdigest() == badge["t1_sha256"]
 
-        # Discrepancies are populated structurally and G21 is active (shadow); remaining optional sections are 'not computed'
+        # Discrepancies and staleness are populated structurally and G21/G22 are active (shadow); remaining optional sections are 'not computed'
         assert isinstance(disk_report["discrepancies"], dict)
         assert disk_report["discrepancies"]["entries"] == []
         assert disk_report["discrepancies"]["summary"]["declared_deviations"] == 0
-        assert disk_report["staleness"] == "not computed"
+        assert isinstance(disk_report["staleness"], dict)
+        assert disk_report["staleness"]["freshness"] == "current"
+        assert disk_report["staleness"]["stale_count"] == 0
         assert disk_report["amendments"] == "not computed"
         assert disk_report["audit"] == "not computed"
         assert disk_report["provenance"] == "not computed"

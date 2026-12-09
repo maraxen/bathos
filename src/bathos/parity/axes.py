@@ -33,8 +33,12 @@ RING2_ACTIVE_G_CODES: frozenset[str] = RING1_ACTIVE_G_CODES | frozenset({"G08", 
 RING3_WAVE2_ACTIVE_G_CODES: frozenset[str] = RING2_ACTIVE_G_CODES | frozenset(
     {"G10", "G11", "G12", "G23", "G25"}
 )
+#: Ring 3 Wave 3 WP45 active check (G22: pin set & staleness engine).
+RING3_WP45_G_CODES: frozenset[str] = frozenset({"G22"})
+#: Ring 3 Wave 3 active checks after WP45 (19 active / 5 pending).
+RING3_WAVE3_WP45_ACTIVE_G_CODES: frozenset[str] = RING3_WAVE2_ACTIVE_G_CODES | RING3_WP45_G_CODES
 #: Shared active G-code set for parity grading and badge assurance checks.
-ACTIVE_G_CODES: frozenset[str] = RING3_WAVE2_ACTIVE_G_CODES
+ACTIVE_G_CODES: frozenset[str] = RING3_WAVE3_WP45_ACTIVE_G_CODES
 
 _STAGE_ORDER = {"shadow": 0, "advisory": 1, "enforce": 2}
 _RESULT_ORDER = {

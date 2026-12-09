@@ -270,6 +270,8 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     PARITY_RNG_ERROR = "parity_rng_error"
     # Parity WP16 supplementary checks (spec 261123 §3.9).
     PARITY_SUPPLEMENTARY_ERROR = "parity_supplementary_error"
+    # Parity WP45 pin set & staleness engine (spec 261123 §3.15).
+    PARITY_STALE_ERROR = "parity_stale_error"
 
     # Parity WP09b stream bundles/cursors & WP07 torch capture adapter (spec 261123 §3.5.3, §3.8).
     STREAM_BUNDLE_ERROR = "stream_bundle_error"
@@ -479,6 +481,8 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.TORCH_ADAPTER_ERROR: "Install the bathos[torch] extra (`torch>=2.0`) and ensure forward hooks return None without perturbing model outputs.",
     # Parity WP16 supplementary checks (spec 261123 §3.9).
     BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR: "Fix the [[check]] supplementary-check registration, positive/negative controls, or G15 no-relax invariant violation.",
+    # Parity WP45 pin set & staleness engine (spec 261123 §3.15).
+    BathosErrorCode.PARITY_STALE_ERROR: "Re-run affected evidence runs, regenerate stale fixtures, or re-grade the parity record against the target revisions (`bth parity stale`).",
 }
 
 
@@ -834,6 +838,8 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     # Parity WP16 supplementary checks (spec 261123 §3.9)
     "SupplementaryCheckError": BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR,
     "SupplementaryNoRelaxError": BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR,
+    # Parity WP45 pin set & staleness engine (spec 261123 §3.15)
+    "ParityStaleError": BathosErrorCode.PARITY_STALE_ERROR,
 }
 
 
@@ -1787,3 +1793,9 @@ class SupplementaryNoRelaxError(SupplementaryCheckError):
     """Raised when a supplementary check attempts to relax required verdicts, metrics, or tolerances (G15)."""
 
     code: BathosErrorCode = BathosErrorCode.PARITY_SUPPLEMENTARY_ERROR
+
+
+class ParityStaleError(BathosError):
+    """Raised when parity staleness assessment or pin-set resolution encounters a fatal error (WP45)."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_STALE_ERROR

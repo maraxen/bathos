@@ -4418,5 +4418,50 @@ def parity_metrics_graduation_report_cmd(
         )
 
 
+@parity_app.command(name="stale")
+def parity_stale_cmd(
+    record: str,
+    *,
+    against: str = "",
+    reference_head: Annotated[tuple[str, ...], cyclopts.Parameter(name="--reference-head")] = (),
+    parity_store: str = "",
+    catalog_dir: str = "",
+    decl_path: str = "",
+    result_path: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Assess unified per-cell pin staleness for a parity record against target revisions (WP45)."""
+    from bathos.errors import ParityStaleError
+    from bathos.parity.pins import assess_record_staleness
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    try:
+        res = assess_record_staleness(
+            record,
+            decl_path=decl_path or None,
+            result_path=result_path or None,
+            parity_store=parity_store or None,
+            catalog_dir=catalog_dir or None,
+            against_rev=against or None,
+            reference_heads=list(reference_head) if reference_head else None,
+        )
+    except (
+        ParityStaleError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+
+    if json_out:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    else:
+        print(f"{res['record_id']}: {res['freshness_token']}")
+        for sc in res.get("stale_cells", []):
+            print(f"  - {sc['cell_id']} ({sc['verdict']}): {', '.join(sc['overlays'])}")
+
+
 if __name__ == "__main__":
     app()

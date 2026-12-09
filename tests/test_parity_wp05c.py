@@ -325,8 +325,10 @@ class TestA102ClopperPearson:
 
 def test_ring3_wave2_active_g_codes_count() -> None:
     assert {"G10", "G11", "G12", "G23", "G25"} <= RING3_WAVE2_ACTIVE_G_CODES
-    assert ACTIVE_G_CODES == RING3_WAVE2_ACTIVE_G_CODES
-    assert len(ACTIVE_G_CODES) == 18
+    assert RING3_WAVE2_ACTIVE_G_CODES <= ACTIVE_G_CODES
+    assert len(RING3_WAVE2_ACTIVE_G_CODES) == 18
+    assert "G22" in ACTIVE_G_CODES
+    assert len(ACTIVE_G_CODES) == 19
 
 
 # ---------------------------------------------------------------------------
@@ -406,7 +408,7 @@ class TestG10KindChecksAndNCs:
         cell = graded.result["cells"][0]
         assert cell["verdict"] == "pass"
         assert cell["achieved_kinds"] == ["bitwise", "within_tolerance"]
-        assert graded.result["clauses"][0]["axes"]["assurance"]["pending_count"] == 6
+        assert graded.result["clauses"][0]["axes"]["assurance"]["pending_count"] == 5
 
     def test_nc_association_identical_fail_all_tied_and_holm_ten_cells(self, tmp_path: Path) -> None:
         # 1. Identical non-constant outputs -> pass; all-tied -> inconclusive(statistic_undefined); below threshold -> fail
