@@ -1074,8 +1074,20 @@ def compute_python_closure(
     """Compute the static Python AST import closure from *entry* over *roots*."""
     repo_p = Path(repo).resolve()
     raw_entries = [entry] if isinstance(entry, str) else list(entry)
-    entries = tuple(_norm_rel(e) for e in raw_entries if str(e).strip())
-    dyn_ok = {_norm_rel(d) for d in dynamic_ok}
+    resolved_entries: list[str] = []
+    for raw_e in raw_entries:
+        s = str(raw_e).strip()
+        if not s:
+            continue
+        rel_e = _to_repo_rel(s, repo_p)
+        if rel_e is None:
+            raise FileNotFoundError(f"Closure entry/module {s!r} not found at rev={rev!r}")
+        resolved_entries.append(rel_e)
+    entries = tuple(resolved_entries)
+    dyn_ok = {
+        rel_d if (rel_d := _to_repo_rel(str(d), repo_p)) is not None else _norm_rel(str(d))
+        for d in dynamic_ok
+    }
     lmap = lowered_qualnames_by_file or {}
     emap = external_qualnames_by_file or {}
 
@@ -1426,14 +1438,37 @@ def _match_reference_head(ref_pin: Mapping[str, Any], heads: Mapping[str, str]) 
     return None
 
 
+def _expand_display_path(path_str: str) -> str:
+    raw = str(path_str).strip()
+    if raw == "~" or raw.startswith(("~/", "~\\")):
+        return os.path.expanduser(raw)
+    return raw
+
+
+def _is_non_repo_display_token(path_str: str) -> bool:
+    raw = str(path_str).strip()
+    return not raw or raw.startswith(("<site-packages>/", "<stdlib>/", "redacted:", "failed:"))
+
+
 def _to_repo_rel(path_str: str, repo_root: Path) -> str | None:
-    p = Path(path_str)
+    raw = str(path_str).strip()
+    if _is_non_repo_display_token(raw):
+        return None
+    expanded = _expand_display_path(raw)
+    if expanded == "~" or expanded.startswith(("~/", "~\\")):
+        return None
+    p = Path(expanded)
     if p.is_absolute():
-        try:
-            return p.resolve().relative_to(repo_root.resolve()).as_posix()
-        except ValueError:
-            return None
-    norm = _norm_rel(path_str)
+        repo_candidates = (repo_root.resolve(), Path(os.path.abspath(repo_root)))
+        path_candidates = (Path(os.path.abspath(expanded)), p.resolve())
+        for cand in path_candidates:
+            for rroot in repo_candidates:
+                try:
+                    return cand.relative_to(rroot).as_posix()
+                except ValueError:
+                    pass
+        return None
+    norm = _norm_rel(expanded)
     if not norm or norm.startswith("../"):
         return None
     return norm
@@ -1501,14 +1536,33 @@ def _check_code_key_staleness(
     materialize_files: list[str] = []
     loaded_mods = ck_pin.get("loaded_modules") or ()
     loaded_paths = [str(m.get("path") or "") for m in loaded_mods if isinstance(m, Mapping) and m.get("path")]
+    loaded_repo_paths: set[str] = set()
+    unresolvable_entries: list[str] = []
 
     if repo_root is not None:
         for ef in entry_files:
+            if _is_non_repo_display_token(ef):
+                continue
             rel_ef = _to_repo_rel(ef, repo_root)
             if rel_ef is not None:
                 repo_entry_files.append(rel_ef)
+            else:
+                expanded_ef = _expand_display_path(ef)
+                ext_p = Path(expanded_ef)
+                if not (ext_p.is_absolute() and ext_p.is_file() and against_rev is None):
+                    unresolvable_entries.append(ef)
 
-    if repo_root is not None and repo_entry_files:
+    if repo_root is not None and unresolvable_entries:
+        overlays.append(
+            format_stale_overlay(
+                "code_key:closure",
+                "valid",
+                f"Closure entry/module {unresolvable_entries[0]!r} not found under repo {repo_root}",
+            )
+        )
+        reasons.append("closure_unresolvable:FileNotFoundError")
+
+    if repo_root is not None and repo_entry_files and not unresolvable_entries:
         roots = tuple(r for r in _DEFAULT_ROOTS if (repo_root / r).exists()) or ("",)
         if not closure_only_layer:
             for r in rows:
@@ -1664,8 +1718,12 @@ def _check_code_key_staleness(
             reasons.append("dynamic_import_in_closure")
 
         # Validate runtime loaded files against static closure
-        if loaded_paths:
-            outside = loaded_outside_closure(loaded_paths, target_closure, narrowed_py_prefixes=tuple(f"{r}/" for r in roots if r) or ("src/",))
+        if loaded_repo_paths:
+            outside = loaded_outside_closure(
+                sorted(loaded_repo_paths),
+                target_closure,
+                narrowed_py_prefixes=tuple(f"{r}/" for r in roots if r) or ("src/",),
+            )
             if outside:
                 overlays.append(format_stale_overlay("code_key:closure", "covered", outside[0]))
                 reasons.append("loaded_outside_closure")
@@ -1721,10 +1779,18 @@ def _check_code_key_staleness(
     # Direct file-hash override map check
     if target_files:
         for fpath, new_sha in sorted(target_files.items()):
+            norm_fpath = (_to_repo_rel(fpath, repo_root) if repo_root is not None else None) or _norm_rel(fpath)
             for r in rows:
-                if r.get("entry_file") == fpath and r.get("entry_file_sha256") and r["entry_file_sha256"] != new_sha:
+                raw_rf = r.get("entry_file")
+                norm_rf = (
+                    (_to_repo_rel(str(raw_rf), repo_root) if repo_root is not None else None)
+                    or _norm_rel(str(raw_rf))
+                    if isinstance(raw_rf, str) and raw_rf.strip()
+                    else None
+                )
+                if norm_rf == norm_fpath and r.get("entry_file_sha256") and r["entry_file_sha256"] != new_sha:
                     overlays.append(format_stale_overlay("code_key:closure", r["entry_file_sha256"], new_sha))
-                    reasons.append(f"closure_file_changed:{fpath}")
+                    reasons.append(f"closure_file_changed:{norm_fpath}")
 
     _ = store
     return overlays, reasons, incomparable

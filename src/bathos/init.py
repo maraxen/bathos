@@ -39,7 +39,17 @@ id = "{project_id}"
 # `outputs/` (spec 261026, user decision): scripts write per-run output under `outputs/<run8>/`,
 # which an unignored tree reports as untracked and the next run's dirty check then counts. Only NEW
 # projects get it; an existing project opts in with `ignore_outputs = true` (-> info/exclude).
-_GITIGNORE_ENTRIES: tuple[str, ...] = ("scripts/scratch/", *MANIFEST_GITIGNORE_LINES, OUTPUTS_IGNORE_LINE)
+_GITIGNORE_ENTRIES: tuple[str, ...] = (
+    "scripts/scratch/",
+    *MANIFEST_GITIGNORE_LINES,
+    OUTPUTS_IGNORE_LINE,
+    "__pycache__/",
+)
+
+_EQUIVALENT_GITIGNORE_ENTRIES: dict[str, frozenset[str]] = {
+    OUTPUTS_IGNORE_LINE: frozenset({OUTPUTS_IGNORE_LINE, "outputs/", "outputs", "/outputs"}),
+    "__pycache__/": frozenset({"__pycache__/", "/__pycache__/", "__pycache__", "**/__pycache__/"}),
+}
 
 
 @dataclass
@@ -75,7 +85,11 @@ def _ensure_gitignore_entries(project_root: Path, entries: tuple[str, ...]) -> l
     existing = gitignore.read_text() if gitignore.exists() else ""
     # Whole-line match: a substring test would treat `outputs/provenance/` as already covering `outputs/`.
     present = {line.strip() for line in existing.splitlines()}
-    missing = [e for e in entries if e not in present]
+    missing = [
+        e
+        for e in entries
+        if not (_EQUIVALENT_GITIGNORE_ENTRIES.get(e, frozenset({e})) & present)
+    ]
     if missing:
         with open(gitignore, "a") as f:
             if existing and not existing.endswith("\n"):

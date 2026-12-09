@@ -212,3 +212,51 @@ def test_clean_repo_gets_no_legacy_warning(tmp_path: Path, capsys):
 
     err = capsys.readouterr().err
     assert "bth lock" not in err
+
+
+def test_run_warns_with_supersession_guidance_when_outputs_unignored(tmp_path: Path, capsys):
+    """#6976: writing outputs/<run8>/ into an unignored git repo emits clear gitignore + supersession guidance."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    script = _repo(repo)
+
+    assert _run(script, repo, tmp_path / "cat") == 0
+
+    err = capsys.readouterr().err
+    assert "outputs/ is not gitignored" in err
+    assert "/outputs/" in err
+    assert "ignore_outputs = true" in err
+    assert "bth supersede add run" in err
+
+
+def test_run_does_not_warn_when_outputs_gitignored_or_ignore_outputs_enabled(
+    tmp_path: Path, monkeypatch, capsys
+):
+    repo = tmp_path / "repo_ignored"
+    repo.mkdir()
+    script = _repo(repo)
+    (repo / ".gitignore").write_text("/outputs/\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-qm", "ignore outputs")
+
+    assert _run(script, repo, tmp_path / "cat1") == 0
+    assert "outputs/ is not gitignored" not in capsys.readouterr().err
+
+    monkeypatch.setenv("BTH_IGNORE_OUTPUTS", "1")
+    repo2 = tmp_path / "repo_optin"
+    repo2.mkdir()
+    script2 = _repo(repo2)
+    assert _run(script2, repo2, tmp_path / "cat2") == 0
+    assert "outputs/ is not gitignored" not in capsys.readouterr().err
+
+
+def test_run_outside_git_repo_emits_no_outputs_gitignore_warning(tmp_path: Path, capsys):
+    work = tmp_path / "plain_dir"
+    exp = work / "scripts" / "experiments"
+    exp.mkdir(parents=True)
+    script = exp / "run_x.py"
+    script.write_text("print('hi')\n")
+    (exp / "run_x.bth.toml").write_text(_SIDECAR)
+
+    assert _run(script, work, tmp_path / "cat") == 0
+    assert "outputs/ is not gitignored" not in capsys.readouterr().err
