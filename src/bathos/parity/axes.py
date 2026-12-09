@@ -43,8 +43,12 @@ RING3_WAVE3_WP05B_ACTIVE_G_CODES: frozenset[str] = RING3_WAVE2_ACTIVE_G_CODES | 
 )
 #: Ring 3 Wave 3 Batch 1 active checks (WP05b + WP45: 23 applicable + 2 informational = 25 active; only G26 pending).
 RING3_WAVE3_BATCH1_ACTIVE_G_CODES: frozenset[str] = RING3_WAVE3_WP05B_ACTIVE_G_CODES | RING3_WP45_G_CODES
+#: Ring 3 Wave 3 WP55 active check (G26: amendments after results, M, routes V/P/R).
+RING3_WP55_G_CODES: frozenset[str] = frozenset({"G26"})
+#: Ring 3 Wave 3 Batch 2 active checks (all 24 applicable + 2 informational = 26 active; 0 pending).
+RING3_WAVE3_BATCH2_ACTIVE_G_CODES: frozenset[str] = RING3_WAVE3_BATCH1_ACTIVE_G_CODES | RING3_WP55_G_CODES
 #: Shared active G-code set for parity grading and badge assurance checks.
-ACTIVE_G_CODES: frozenset[str] = RING3_WAVE3_BATCH1_ACTIVE_G_CODES
+ACTIVE_G_CODES: frozenset[str] = RING3_WAVE3_BATCH2_ACTIVE_G_CODES
 
 _STAGE_ORDER = {"shadow": 0, "advisory": 1, "enforce": 2}
 _RESULT_ORDER = {
@@ -158,6 +162,8 @@ def compute_axes_and_clauses(
     refused_waivers: Sequence[Mapping[str, Any]] = (),
     force_amended: bool = False,
     accounted_differences: bool = False,
+    unaccounted_cell_ids: Iterable[str] | None = None,
+    registered_exploratory_cell_ids: Iterable[str] | None = None,
     chained_base: Mapping[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]], dict[str, Any]]:
     """Compute clauses with five axes, 26 gate records, and cell_counts per §9.3."""
@@ -177,6 +183,7 @@ def compute_axes_and_clauses(
     is_experimental = auth_ref.get("kind") == "experimental_data"
 
     # Registration comparison (§9.3.2 step 5)
+    mode_str = str(parity_cfg.get("mode", "confirmatory")).strip()
     unaccounted_diff = bool(
         force_amended
         or (
@@ -186,10 +193,12 @@ def compute_axes_and_clauses(
             and not accounted_differences
         )
     )
-    if has_registered_declaration:
-        reg_val = "amended" if unaccounted_diff else "prospective"
-    else:
-        reg_val = "amended" if unaccounted_diff else "retrospective"
+    unacc_set = frozenset(str(cid) for cid in unaccounted_cell_ids) if unaccounted_cell_ids is not None else None
+    reg_exp_set = (
+        frozenset(str(cid) for cid in registered_exploratory_cell_ids)
+        if registered_exploratory_cell_ids is not None
+        else None
+    )
     reg_pending = [c for c in ("G03", "G26") if c not in active_set]
 
     # Assurance axis (identical across clauses at std 1.0.0)
@@ -218,7 +227,11 @@ def compute_axes_and_clauses(
         cell = dict(raw_cell)
         cell_tier = str(cell.get("data_tier", "toy"))
         tier_rank = DATA_TIER_RANK.get(cell_tier, 0)
-        is_exp_flag = bool(cell.get("exploratory", False)) and has_registered_declaration
+        is_exp_flag = (
+            str(cell.get("cell_id", "")) in reg_exp_set
+            if reg_exp_set is not None
+            else bool(cell.get("exploratory", False))
+        ) and has_registered_declaration
         if tier_rank < min_rank or is_exp_flag:
             continue
         all_counted.append(cell)
@@ -277,8 +290,18 @@ def compute_axes_and_clauses(
             "axis_basis_pending": [] if "G22" in active_set else ["G22"],
         }
 
+        if unacc_set is not None and mode_str != "exploratory":
+            grp_cids = {str(c.get("cell_id", "")) for c in grp_cells}
+            clause_unacc = bool(force_amended or (grp_cids & unacc_set))
+        else:
+            clause_unacc = unaccounted_diff
+        clause_reg_val = (
+            ("amended" if clause_unacc else "prospective")
+            if has_registered_declaration
+            else ("amended" if clause_unacc else "retrospective")
+        )
         reg_axis = {
-            "value": reg_val,
+            "value": clause_reg_val,
             "has_registered_declaration": has_registered_declaration,
             "axis_basis_pending": list(reg_pending),
         }

@@ -11456,6 +11456,39 @@ parity_ledger_backfill_tool.__annotations__["json_output"] = Annotated[
 ]
 
 
+def parity_report_diff_tool(
+    report_a: str = "",
+    report_b: str = "",
+) -> dict:
+    """Compare two ``parity_report.v1`` JSON reports and return structured cell/metric/kind/overlay diffs (WP30b)."""
+    from bathos.errors import EXCEPTION_TO_CODE
+    from bathos.parity.report_diff import ParityReportDiffError, diff_parity_report_files
+
+    try:
+        if not report_a.strip() or not report_b.strip():
+            raise ParityReportDiffError("report_a and report_b are required")
+        diff = diff_parity_report_files(report_a, report_b)
+    except (ParityReportDiffError, OSError, ValueError) as exc:
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.PARITY_REPORT_DIFF_ERROR)
+        return {
+            "ok": False,
+            "error": str(exc),
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+        }
+    return {"ok": True, **diff}
+
+
+@cisternal.tool(registry="bathos", name="parity_report_diff")
+@traced_tool
+async def mcp_parity_report_diff_tool(
+    report_a: str = "",
+    report_b: str = "",
+) -> dict:
+    """Compare two ``parity_report.v1`` JSON reports and return structured cell/metric/kind/overlay diffs (WP30b)."""
+    return parity_report_diff_tool(report_a=report_a, report_b=report_b)
+
+
 def parity_stale_tool(
     record: str = "",
     against: str = "",
@@ -13210,6 +13243,7 @@ _WIRED = wire(
         "parity_audit",
         "parity_ledger_backfill",
         "parity_stale",
+        "parity_report_diff",
         "closing_verify",
         "closing_dry_run",
         # closure register (#3350)

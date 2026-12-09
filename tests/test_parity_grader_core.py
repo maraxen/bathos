@@ -501,13 +501,21 @@ def test_g03_later_version_run_is_evidence_for_that_version_not_the_registered_o
 ) -> None:
     """NC G03: a run citing v2 and started after v2 is evidence for v2, and not for the first declaration."""
     _repo, store, cat, decl_path, _decl = _workspace(tmp_path)
-    declare_parity_record(decl_path, parity_store=store)  # v1
+    # Declare with prior_runs so no registered declaration exists, then widen atol in v2 so M is non-empty.
     decl_path.write_text(
-        decl_path.read_text(encoding="utf-8") + "\n# revision 2\n", encoding="utf-8"
+        decl_path.read_text(encoding="utf-8").replace("prior_runs = []", 'prior_runs = ["prior-0"]'),
+        encoding="utf-8",
+    )
+    from datetime import timedelta
+
+    declare_parity_record(decl_path, parity_store=store)  # v1
+    set_ledger_clock(LEDGER_CLOCK + timedelta(hours=1))
+    decl_path.write_text(
+        decl_path.read_text(encoding="utf-8").replace("atol = 1e-4", "atol = 1e-2"), encoding="utf-8"
     )
     declare_parity_record(decl_path, parity_store=store)  # v2, graded below
     decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
-    _write_evidence(store, cat, decl, _anchored(decl_path, "run-v2"))  # cites v2, started now
+    _write_evidence(store, cat, decl, _anchored(decl_path, "run-v2", timestamp=LEDGER_CLOCK + timedelta(hours=2)))  # cites v2
 
     grade = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
 
@@ -600,9 +608,9 @@ def test_registration_reads_runs_before_the_evidence_run_filter(tmp_path: Path) 
 
     set_ledger_clock(_at(2))
     decl_path.write_text(
-        decl_path.read_text(encoding="utf-8") + "\n# revision 2\n", encoding="utf-8"
+        decl_path.read_text(encoding="utf-8").replace("atol = 1e-4", "atol = 1e-2"), encoding="utf-8"
     )
-    declare_parity_record(decl_path, parity_store=store)  # v2, after r1
+    declare_parity_record(decl_path, parity_store=store)  # v2, after r1 (widened tolerance -> M non-empty)
     _write_evidence(store, cat, decl, _anchored(decl_path, "run-r2", timestamp=_at(3)))  # cites v2
 
     unfiltered = grade_parity_record(

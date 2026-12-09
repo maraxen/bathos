@@ -260,7 +260,7 @@ def test_g22_active_and_error_code_registered() -> None:
     assert "G22" in RING3_WP45_G_CODES
     assert "G22" in ACTIVE_G_CODES
     assert RING3_WAVE2_ACTIVE_G_CODES < ACTIVE_G_CODES
-    assert len(ACTIVE_G_CODES) == 25
+    assert len(ACTIVE_G_CODES) == 26
     assert BathosErrorCode.PARITY_STALE_ERROR in RESOLUTION_HINTS
     assert EXCEPTION_TO_CODE["ParityStaleError"] == BathosErrorCode.PARITY_STALE_ERROR
     err = ParityStaleError("stale pin")
@@ -308,7 +308,7 @@ def test_pin_set_populated_on_grade_excludes_git_sha_hostname_and_numpy_version(
     fresh_ax = graded.result["clauses"][0]["axes"]["freshness"]
     assert fresh_ax["value"] == "current"
     assert fresh_ax["axis_basis_pending"] == []
-    assert graded.result["clauses"][0]["axes"]["assurance"]["pending_count"] == 1
+    assert graded.result["clauses"][0]["axes"]["assurance"]["pending_count"] == 0
 
     # Verify remains deterministic
     assert grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True).verified is True
