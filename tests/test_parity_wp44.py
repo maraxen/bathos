@@ -1480,3 +1480,31 @@ class TestWP44ChecklistRedactionReplayAndPortable:
         parsed_toml2 = tomllib.loads(disc_path2.read_text(encoding="utf-8"))
         assert parsed_toml2["discrepancy"][0]["created"] == mcp_res["created_by_id"]["D-MCP-1"]
 
+        # P2 #2: structured BathosErrorCode JSON envelopes on invalid params / errors
+        from bathos.mcp import parity_discrepancies_register_tool
+
+        err_missing_path = parity_discrepancies_register_tool(record_id="wp44-reg-cli-v1")
+        assert err_missing_path["ok"] is False
+        assert err_missing_path["error_code"] == "invalid_param"
+        assert "resolution_hint" in err_missing_path
+
+        err_missing_id = parity_discrepancies_register_tool(discrepancies_path=str(disc_path2))
+        assert err_missing_id["ok"] is False
+        assert err_missing_id["error_code"] == "invalid_param"
+        assert "resolution_hint" in err_missing_id
+
+        bad_toml = decl_path.parent / "bad.discrepancies.bth.toml"
+        bad_toml.write_text("[[discrepancy]\nbroken = ", encoding="utf-8")
+        err_bad_toml = asyncio.run(
+            mcp_parity_discrepancies_register_tool(
+                discrepancies_path=str(bad_toml),
+                record_id="wp44-reg-cli-v1",
+                decl_path=str(decl_path),
+                parity_store=str(store),
+                token=get_or_create_token(),
+            )
+        )
+        assert err_bad_toml["ok"] is False
+        assert err_bad_toml["error_code"] == "document_invalid"
+        assert "resolution_hint" in err_bad_toml
+

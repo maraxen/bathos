@@ -846,15 +846,37 @@ def _editable_siblings_group(
     # Cache diff/scan/store outcome per git_root in case multiple editable dists share one repo.
     repo_outcomes: dict[str, tuple[str, str | None]] = {}
     siblings: list[dict[str, Any]] = []
+    has_unverified = False
     for item in raw_editables:
         if not isinstance(item, Mapping):
             continue
+        ed_path_raw = item.get("path")
         git_root_raw = item.get("git_root")
-        if not isinstance(git_root_raw, str) or not git_root_raw.strip():
-            continue
-        try:
-            sib_root = Path(git_root_raw).resolve()
-        except OSError:
+        sib_root: Path | None = None
+        if isinstance(git_root_raw, str) and git_root_raw.strip():
+            with contextlib.suppress(OSError):
+                sib_root = Path(git_root_raw).resolve()
+        if sib_root is None:
+            ed_resolved: Path | None = None
+            if isinstance(ed_path_raw, str) and ed_path_raw.strip():
+                with contextlib.suppress(OSError):
+                    ed_resolved = Path(ed_path_raw).resolve()
+            if main_git_root is None and ed_resolved is not None and ed_resolved == cwd_resolved:
+                continue
+            has_unverified = True
+            siblings.append(
+                {
+                    "package": str(item.get("package") or ""),
+                    "version": item.get("version"),
+                    "path": ed_path_raw,
+                    "git_root": None,
+                    "commit": None,
+                    "dirty": None,
+                    "status": "failed:git_unverified",
+                    "patch_status": "failed:git_unverified",
+                    "patch_sha256": None,
+                }
+            )
             continue
         if main_git_root is not None and sib_root == main_git_root:
             continue
@@ -894,11 +916,13 @@ def _editable_siblings_group(
                     patch_status, patch_sha = outcome, None
             repo_outcomes[root_key] = (patch_status, patch_sha)
 
+        if patch_status == "failed:git_unverified":
+            has_unverified = True
         siblings.append(
             {
                 "package": str(item.get("package") or ""),
                 "version": item.get("version"),
-                "path": item.get("path"),
+                "path": ed_path_raw,
                 "git_root": root_key,
                 "commit": commit,
                 "dirty": dirty,
@@ -908,7 +932,7 @@ def _editable_siblings_group(
         )
 
     return {
-        "status": "captured" if siblings else "not_applicable",
+        "status": "failed:git_unverified" if has_unverified else ("captured" if siblings else "not_applicable"),
         "siblings": siblings,
     }
 

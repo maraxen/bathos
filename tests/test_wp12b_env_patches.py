@@ -972,3 +972,36 @@ def test_wp12b_cli_capture_ref_env_outputs_json(tmp_path: Path) -> None:
     sha = payload["ref_env_blob_sha256"]
     assert isinstance(sha, str) and len(sha) == 64
     assert ParityStore(store).has(sha)
+
+
+def test_wp12b_nc_editable_sibling_without_git_root_marked_git_unverified_and_partial(tmp_path: Path) -> None:
+    """P1 #8: Editable sibling missing git_root is recorded as failed:git_unverified and keeps completeness partial."""
+    venv_py = _clean_venv(tmp_path / "venv")
+    main_repo = tmp_path / "main_proj"
+    sib_dir = tmp_path / "sib_no_git"
+    _init_git_repo(main_repo, {"run.py": "print(1)\n"})
+    (sib_dir / "sib_no_git").mkdir(parents=True)
+    (sib_dir / "sib_no_git" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+
+    site = next((tmp_path / "venv" / "lib").glob("python*/site-packages"))
+    _install_editable_dist(site, "sib-no-git", sib_dir, "sib_no_git")
+
+    store = tmp_path / "store"
+    git_state = capture_run_git_state(main_repo / "run.py", main_repo)
+    cap = capture_env(
+        argv=[str(venv_py), str(main_repo / "run.py")],
+        cwd=main_repo,
+        git=git_state,
+        lock_sha256=None,
+        environ=_isolated_env(tmp_path, store=store),
+        settings=SETTINGS,
+    )
+    assert cap is not None
+    assert cap.completeness == PARTIAL
+    es = cap.blob["editable_siblings"]
+    assert es["status"] == "failed:git_unverified"
+    sibs = {s["package"]: s for s in es["siblings"]}
+    assert "sib-no-git" in sibs
+    assert sibs["sib-no-git"]["status"] == "failed:git_unverified"
+    assert sibs["sib-no-git"]["patch_status"] == "failed:git_unverified"
+    assert sibs["sib-no-git"]["git_root"] is None

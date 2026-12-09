@@ -2067,6 +2067,215 @@ def test_g07_dirty_reference_checkout_and_pooled_static_and_git_sha_unanimity(ws
     assert {"env_partial", FLAG_STATIC_ENV_NOT_UNANIMOUS, FLAG_GIT_SHA_NOT_UNANIMOUS} <= set(cell_pool["flags"])
 
 
+def test_g07_round_trip_real_capture_env_blob_unanimity_and_ref_checkout_fallback(tmp_path: Path) -> None:
+    """P0 #1: Real capture_env() env_blob/1 (no `groups` wrapper, `env` group, `_field` git) works end-to-end."""
+    import os
+    import subprocess
+    import venv
+
+    from bathos.env_capture import capture_env
+    from bathos.git import capture_run_git_state
+    from bathos.parity.grader_env import (
+        FLAG_REF_CHECKOUT_DIRTY,
+        FLAG_REF_COMMIT_MISMATCH,
+        FLAG_STATIC_ENV_NOT_UNANIMOUS,
+    )
+
+    venv_dir = tmp_path / "clean_venv"
+    venv.create(venv_dir, with_pip=False, symlinks=True)
+    venv_py = str(venv_dir / "bin" / "python")
+
+    repo = tmp_path / "real_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.email", "t@b.local"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=str(repo), check=True)
+    script = repo / "ev.py"
+    script.write_text("print('ok')\n", encoding="utf-8")
+    subprocess.run(["git", "add", "ev.py"], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-q", "--no-verify", "-m", "init"], cwd=str(repo), check=True)
+    head_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=str(repo), check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    store, cat, decl_path, decl = _declared_workspace(tmp_path / "ws_real", pairing="live")
+    # Update declaration's reference commit to match our real repo's HEAD
+    decl_text = decl_path.read_text(encoding="utf-8").replace(
+        decl["reference"][0]["identity"]["commit"], head_sha
+    )
+    decl_path.write_text(decl_text, encoding="utf-8")
+    import tomllib
+
+    decl = tomllib.loads(decl_text)
+    from bathos.parity.declare import declare_parity_record
+
+    declare_parity_record(decl_path, parity_store=store)
+
+    git_state = capture_run_git_state(script, repo)
+    base_env = {k: v for k, v in os.environ.items() if k != "OMP_NUM_THREADS"}
+    cap1 = capture_env(
+        argv=[venv_py, str(script)],
+        cwd=repo,
+        git=git_state,
+        lock_sha256=None,
+        environ={**base_env, "OMP_NUM_THREADS": "1", "UNRELATED_PER_RUN_ID": "r1"},
+        store=store,
+    )
+    cap2 = capture_env(
+        argv=[venv_py, str(script)],
+        cwd=repo,
+        git=git_state,
+        lock_sha256=None,
+        environ={**base_env, "OMP_NUM_THREADS": "1", "UNRELATED_PER_RUN_ID": "r2"},
+        store=store,
+    )
+    assert cap1 is not None and cap2 is not None
+    assert "groups" not in cap1.blob
+    assert cap1.completeness == "complete"
+    assert cap2.completeness == "complete"
+
+    # Reference env blob via real capture_env (separate ref repo at matching commit)
+    ref_env_sha = cap1.blob_sha256
+    # Use distinct sha for ref in separate_process mode by capturing with clean ref_repo
+    ref_repo = tmp_path / "ref_repo"
+    subprocess.run(["git", "clone", "-q", str(repo), str(ref_repo)], check=True)
+    subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=str(ref_repo), check=True)
+    ref_git = capture_run_git_state(ref_repo / "ev.py", ref_repo)
+    cap_ref = capture_env(
+        argv=[venv_py, str(ref_repo / "ev.py")],
+        cwd=ref_repo,
+        git=ref_git,
+        lock_sha256=None,
+        environ={**base_env, "OMP_NUM_THREADS": "1"},
+        store=store,
+    )
+    assert cap_ref is not None and cap_ref.blob_sha256 != cap1.blob_sha256
+    ref_env_sha = cap_ref.blob_sha256
+
+    _store_key(store, "run-rt-1", modules=_MODULES)
+    _store_key(store, "run-rt-2", modules=_MODULES)
+    # No witnesses.reference_checkout -> must fall back to ref_env_blob's top-level git group!
+    _add_run(
+        store,
+        cat,
+        decl,
+        decl_path,
+        "run-rt-1",
+        calls=_calls(),
+        git_hash=head_sha,
+        env_blob_sha256=cap1.blob_sha256,
+        ref_env=ref_env_sha,
+        witnesses={},
+    )
+    _add_run(
+        store,
+        cat,
+        decl,
+        decl_path,
+        "run-rt-2",
+        calls=_calls(),
+        git_hash=head_sha,
+        env_blob_sha256=cap2.blob_sha256,
+        ref_env=ref_env_sha,
+        witnesses={},
+    )
+    cell_ok = _grade((store, cat, decl_path, decl))
+    assert cell_ok["verdict"] == "pass", cell_ok
+
+    # NC1: Changing allowlisted OMP_NUM_THREADS in real env_blob triggers FLAG_STATIC_ENV_NOT_UNANIMOUS
+    cap_diff_omp = capture_env(
+        argv=[venv_py, str(script)],
+        cwd=repo,
+        git=git_state,
+        lock_sha256=None,
+        environ={**base_env, "OMP_NUM_THREADS": "4"},
+        store=store,
+    )
+    assert cap_diff_omp is not None
+    store_b, cat_b, decl_path_b, decl_b = _declared_workspace(tmp_path / "ws_omp", pairing="live")
+    decl_b_text = decl_path_b.read_text(encoding="utf-8").replace(
+        decl_b["reference"][0]["identity"]["commit"], head_sha
+    )
+    decl_path_b.write_text(decl_b_text, encoding="utf-8")
+    decl_b = tomllib.loads(decl_b_text)
+    declare_parity_record(decl_path_b, parity_store=store_b)
+    from bathos.parity.store import ParityStore
+
+    ParityStore(store_b).put_bytes(cap1.blob_bytes)
+    ParityStore(store_b).put_bytes(cap_diff_omp.blob_bytes)
+    ParityStore(store_b).put_bytes(cap_ref.blob_bytes)
+    _store_key(store_b, "run-omp-1", modules=_MODULES)
+    _store_key(store_b, "run-omp-2", modules=_MODULES)
+    _add_run(
+        store_b,
+        cat_b,
+        decl_b,
+        decl_path_b,
+        "run-omp-1",
+        calls=_calls(),
+        git_hash=head_sha,
+        env_blob_sha256=cap1.blob_sha256,
+        ref_env=ref_env_sha,
+        witnesses={},
+    )
+    _add_run(
+        store_b,
+        cat_b,
+        decl_b,
+        decl_path_b,
+        "run-omp-2",
+        calls=_calls(),
+        git_hash=head_sha,
+        env_blob_sha256=cap_diff_omp.blob_sha256,
+        ref_env=ref_env_sha,
+        witnesses={},
+    )
+    cell_omp = _grade((store_b, cat_b, decl_path_b, decl_b))
+    assert cell_omp["verdict"] == "inconclusive"
+    assert FLAG_STATIC_ENV_NOT_UNANIMOUS in cell_omp["flags"]
+
+    # NC2: Dirty real capture_env on reference repo triggers FLAG_REF_CHECKOUT_DIRTY & commit mismatch
+    (ref_repo / "ev.py").write_text("print('dirty')\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-am", "new", "--no-verify", "-q"], cwd=str(ref_repo), check=True)
+    (ref_repo / "ev.py").write_text("print('uncommitted')\n", encoding="utf-8")
+    dirty_ref_git = capture_run_git_state(ref_repo / "ev.py", ref_repo)
+    cap_dirty_ref = capture_env(
+        argv=[venv_py, str(ref_repo / "ev.py")],
+        cwd=ref_repo,
+        git=dirty_ref_git,
+        lock_sha256=None,
+        environ={**base_env, "OMP_NUM_THREADS": "1"},
+        store=store,
+    )
+    assert cap_dirty_ref is not None
+    store_c, cat_c, decl_path_c, decl_c = _declared_workspace(tmp_path / "ws_dirty_ref", pairing="live")
+    decl_c_text = decl_path_c.read_text(encoding="utf-8").replace(
+        decl_c["reference"][0]["identity"]["commit"], head_sha
+    )
+    decl_path_c.write_text(decl_c_text, encoding="utf-8")
+    decl_c = tomllib.loads(decl_c_text)
+    declare_parity_record(decl_path_c, parity_store=store_c)
+    ParityStore(store_c).put_bytes(cap1.blob_bytes)
+    ParityStore(store_c).put_bytes(cap_dirty_ref.blob_bytes)
+    _store_key(store_c, "run-dr-1", modules=_MODULES)
+    _add_run(
+        store_c,
+        cat_c,
+        decl_c,
+        decl_path_c,
+        "run-dr-1",
+        calls=_calls(),
+        git_hash=head_sha,
+        env_blob_sha256=cap1.blob_sha256,
+        ref_env=cap_dirty_ref.blob_sha256,
+        witnesses={},
+    )
+    cell_dr = _grade((store_c, cat_c, decl_path_c, decl_c))
+    assert cell_dr["verdict"] == "inconclusive"
+    assert {FLAG_REF_CHECKOUT_DIRTY, FLAG_REF_COMMIT_MISMATCH} <= set(cell_dr["flags"])
+
+
 def test_g06_verify_catches_tampered_reference_evidence(ws) -> None:
     store, cat, decl_path, decl = ws
     _store_key(store, "run-ref-ver", modules=_MODULES)

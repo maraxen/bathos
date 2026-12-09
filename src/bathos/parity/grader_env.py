@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.metadata
+import inspect
 import json
 import re
 import shlex
@@ -1045,33 +1046,97 @@ def _graph_key_signature(row: Mapping[str, Any]) -> str:
     )
 
 
+def _accepts_deferred_store_kwargs(provider_fn: Any) -> bool:
+    """True when *provider_fn* accepts ``(store_root=..., run_id=..., pointer=...)``."""
+    try:
+        sig = inspect.signature(provider_fn)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return all(
+        name in params
+        and params[name].kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        for name in ("store_root", "run_id", "pointer")
+    )
+
+
 def our_code_keys(
     manifests: Sequence[Mapping[str, Any]],
     store_root: Path | str,
     run_id: str,
     cache: dict[Any, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """The code key rows of one run's ``ours`` compared-call records, one per distinct entry package/key.
+    """The code key rows of one run's ``ours`` compared-call records, one per distinct entry/key.
 
     Prefers canonical ``bathos.code_key`` provider keys (inline ``status == "ok"`` graph keys or
-    registered ``bathos.code_key`` entry points) when available, and falls back seamlessly to WP56
-    ``file_hash`` loaded-files lookup when absent. Stored rows are read once per ``(run, package)``
-    per *cache*. Never raises for a missing or malformed record.
+    registered ``bathos.code_key`` entry points) when available, and pairs them with WP56
+    ``file_hash`` loaded-files lookup (Spec §3.15.3) rather than dropping host-closure keys or
+    2nd+ graph keys per package. Stored rows are read once per ``(run, package)`` per *cache*.
+    Never raises for a missing or malformed record.
     """
     cache = cache if cache is not None else {}
-    rows: dict[str, dict[str, Any]] = {}
+    rows: dict[tuple[str, str, str, str, str, str], dict[str, Any]] = {}
     absent = False
     providers: dict[str, Any] | None = None
+
+    def _resolve_file_hash(package: str) -> None:
+        fh_key = (package, "file_hash", "file_hash", "", "", "")
+        if fh_key in rows:
+            return
+        ck = ("key", run_id, package)
+        if ck not in cache:
+            try:
+                cache[ck] = code_key_for(store_root, run_id, package)
+            except (ExitShimError, ValueError, OSError) as exc:
+                cache[ck] = {"status": "absent", "reason": f"unreadable:{type(exc).__name__}"}
+        rows[fh_key] = {"package": package, **cache[ck]}
+
+    def _maybe_pair_file_hash(ptr: Mapping[str, Any]) -> None:
+        fh_ptr = ptr.get("file_hash")
+        if not isinstance(fh_ptr, Mapping):
+            fb = ptr.get("fallback")
+            fh_ptr = fb if isinstance(fb, Mapping) and fb.get("provider") == "file_hash" else None
+        if isinstance(fh_ptr, Mapping):
+            if (
+                fh_ptr.get("status") == "deferred"
+                and fh_ptr.get("provider") == "file_hash"
+                and isinstance(fh_ptr.get("package"), str)
+                and fh_ptr["package"].strip()
+            ):
+                _resolve_file_hash(str(fh_ptr["package"]))
+            return
+        raw_pkg = ptr.get("package")
+        if isinstance(raw_pkg, str) and raw_pkg.strip():
+            loaded_path = Path(store_root) / "loaded" / f"{run_id}.json"
+            if ("key", run_id, raw_pkg) in cache or loaded_path.is_file():
+                _resolve_file_hash(raw_pkg)
+
     for rec in _records(manifests, "ours"):
         pointer = rec.get("code_key")
         if not isinstance(pointer, Mapping):
             absent = True
             continue
+        entry_q = (
+            str((rec.get("entry") or {}).get("qualname", "graph"))
+            if isinstance(rec.get("entry"), Mapping)
+            else "graph"
+        )
         if _is_graph_key_row(pointer):
-            entry_q = str((rec.get("entry") or {}).get("qualname", "graph")) if isinstance(rec.get("entry"), Mapping) else "graph"
-            row_key = str(pointer.get("package") or f"{pointer['provider']}:{entry_q}")
+            prov_name = str(pointer.get("provider") or "")
+            pkg_name = str(pointer.get("package") or "")
+            row_key = (
+                pkg_name,
+                "graph",
+                prov_name,
+                entry_q,
+                str(_row_code_digest(pointer) or ""),
+                str(pointer.get("constants_digest") or ""),
+            )
             if row_key not in rows:
-                rows[row_key] = dict(pointer)
+                rows[row_key] = {"package": pkg_name or f"{prov_name}:{entry_q}", **dict(pointer)}
+            _maybe_pair_file_hash(pointer)
             continue
         if pointer.get("status") == "deferred" and isinstance(pointer.get("provider"), str):
             provider_name = str(pointer["provider"])
@@ -1080,41 +1145,70 @@ def our_code_keys(
                     providers = discover_code_key_providers()
                 ep = providers.get(provider_name)
                 if ep is not None:
-                    row_key = str(pointer.get("package") or f"{provider_name}:deferred")
-                    if row_key not in rows:
-                        ck = ("provider_key", run_id, provider_name, row_key)
-                        if ck not in cache:
-                            try:
-                                resolved = ep.load()(store_root=store_root, run_id=run_id, pointer=dict(pointer))
+                    pkg_name = str(pointer.get("package") or "")
+                    ck_tag = f"{pkg_name}:{entry_q}"
+                    ck = ("provider_key", run_id, provider_name, ck_tag)
+                    if ck not in cache:
+                        try:
+                            provider_fn = ep.load()
+                            if not _accepts_deferred_store_kwargs(provider_fn):
+                                cache[ck] = {"__unsupported_deferred__": True}
+                            else:
+                                resolved = provider_fn(
+                                    store_root=store_root,
+                                    run_id=run_id,
+                                    pointer=dict(pointer),
+                                )
                                 cache[ck] = (
                                     dict(resolved)
                                     if isinstance(resolved, Mapping)
                                     else {"status": "absent", "reason": "invalid_provider_response"}
                                 )
-                            except Exception as exc:  # noqa: BLE001
-                                cache[ck] = {"status": "absent", "reason": f"provider_error:{type(exc).__name__}"}
-                        rows[row_key] = cache[ck]
-                    continue
-                fallback = pointer.get("fallback")
-                if isinstance(fallback, Mapping):
-                    pointer = fallback
+                        except Exception as exc:  # noqa: BLE001
+                            cache[ck] = {"status": "absent", "reason": f"provider_error:{type(exc).__name__}"}
+                    cached_res = cache[ck]
+                    if cached_res.get("__unsupported_deferred__") is True:
+                        fallback = pointer.get("fallback")
+                        if isinstance(fallback, Mapping):
+                            pointer = fallback
+                        else:
+                            row_key = (pkg_name, "deferred", provider_name, entry_q, "", "")
+                            if row_key not in rows:
+                                rows[row_key] = {
+                                    "package": pkg_name or f"{provider_name}:deferred",
+                                    "status": "absent",
+                                    "reason": "provider_deferred_not_supported",
+                                }
+                            continue
+                    else:
+                        row_kind = "graph" if _is_graph_key_row(cached_res) else "deferred"
+                        row_key = (
+                            pkg_name,
+                            row_kind,
+                            provider_name,
+                            entry_q,
+                            str(_row_code_digest(cached_res) or ""),
+                            str(cached_res.get("constants_digest") or ""),
+                        )
+                        if row_key not in rows:
+                            rows[row_key] = {
+                                "package": pkg_name or f"{provider_name}:deferred",
+                                **dict(cached_res),
+                            }
+                        _maybe_pair_file_hash(pointer)
+                        continue
                 else:
-                    absent = True
-                    continue
-            if provider_name == "file_hash" and isinstance(pointer.get("package"), str):
-                package = str(pointer["package"])
-                if package in rows:
-                    continue
-                ck = ("key", run_id, package)
-                if ck not in cache:
-                    try:
-                        cache[ck] = code_key_for(store_root, run_id, package)
-                    except (ExitShimError, ValueError, OSError) as exc:
-                        cache[ck] = {"status": "absent", "reason": f"unreadable:{type(exc).__name__}"}
-                rows[package] = cache[ck]
+                    fallback = pointer.get("fallback")
+                    if isinstance(fallback, Mapping):
+                        pointer = fallback
+                    else:
+                        absent = True
+                        continue
+            if pointer.get("provider") == "file_hash" and isinstance(pointer.get("package"), str):
+                _resolve_file_hash(str(pointer["package"]))
                 continue
         absent = True
-    out = [{"package": p, **row} for p, row in sorted(rows.items())]
+    out = [dict(row) for _k, row in sorted(rows.items())]
     if absent or not out:
         out.append({"status": "absent", "reason": "no_code_key_pointer"})
     return out
@@ -1158,16 +1252,23 @@ def _row_flag(row: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _unwrap_env_field(val: Any) -> Any:
+    """Unwrap an ``env_blob/1`` ``{"status": ..., "value": ...}`` wrapper or return flat value."""
+    if isinstance(val, Mapping) and "status" in val and "value" in val:
+        return val.get("value") if val.get("status") == "captured" else None
+    return val
+
+
 def _static_pool_critical_signature(blob: Mapping[str, Any] | None) -> str | None:
     """Canonical JSON of static pool-critical groups from an ``env_blob/1`` mapping, or None."""
     if not isinstance(blob, Mapping):
         return None
-    groups = blob.get("groups")
-    if not isinstance(groups, Mapping):
-        return None
+    raw_groups = blob.get("groups")
+    groups: Mapping[str, Any] = raw_groups if isinstance(raw_groups, Mapping) else blob
     py_grp = groups.get("python")
     acc_grp = groups.get("accelerators")
-    tp_grp = groups.get("threads_precision")
+    env_grp = groups.get("env")
+    tp_grp = env_grp if isinstance(env_grp, Mapping) else groups.get("threads_precision")
     extracted: dict[str, Any] = {}
     if isinstance(py_grp, Mapping):
         extracted["python_version"] = py_grp.get("version")
@@ -1178,7 +1279,14 @@ def _static_pool_critical_signature(blob: Mapping[str, Any] | None) -> str | Non
             if k in acc_grp
         }
     if isinstance(tp_grp, Mapping):
-        extracted["threads_precision"] = tp_grp
+        if "values" in tp_grp or "redacted" in tp_grp:
+            extracted["threads_precision"] = {
+                "status": tp_grp.get("status"),
+                "values": tp_grp.get("values"),
+                "redacted": tp_grp.get("redacted"),
+            }
+        else:
+            extracted["threads_precision"] = tp_grp
     if not extracted:
         return None
     return json.dumps(extracted, sort_keys=True, separators=(",", ":"), default=str)
@@ -1360,12 +1468,19 @@ def reference_revision_and_checkout(
                     obs_dirty = dval
             if obs_commit is None or obs_dirty is None:
                 ref_blob = _load_blob_by_sha(m.get("ref_env_blob_sha256"), store_root, cache)
-                git_grp = (ref_blob or {}).get("groups", {}).get("git") if isinstance(ref_blob, Mapping) else None
+                ref_groups = (
+                    ref_blob.get("groups")
+                    if isinstance(ref_blob, Mapping) and isinstance(ref_blob.get("groups"), Mapping)
+                    else ref_blob
+                )
+                git_grp = ref_groups.get("git") if isinstance(ref_groups, Mapping) else None
                 if isinstance(git_grp, Mapping):
-                    if obs_commit is None and isinstance(git_grp.get("commit"), str):
-                        obs_commit = str(git_grp["commit"]).strip().lower()
-                    if obs_dirty is None and isinstance(git_grp.get("dirty"), bool):
-                        obs_dirty = bool(git_grp["dirty"])
+                    raw_commit = _unwrap_env_field(git_grp.get("commit"))
+                    if obs_commit is None and isinstance(raw_commit, str) and raw_commit.strip():
+                        obs_commit = raw_commit.strip().lower()
+                    raw_dirty = _unwrap_env_field(git_grp.get("dirty"))
+                    if obs_dirty is None and isinstance(raw_dirty, bool):
+                        obs_dirty = bool(raw_dirty)
             if obs_commit is None:
                 g06_flags.add(FLAG_REF_COMMIT_UNVERIFIED)
             elif exp_commit and not _commits_match(exp_commit, obs_commit):

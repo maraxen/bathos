@@ -2067,6 +2067,7 @@ def _fetch_member_run_records(
         for c in (
             "id",
             "claim_discriminates",
+            "status",
             "outcome",
             "epistemic_class",
             "script_sha256",
@@ -2098,6 +2099,7 @@ def _fetch_member_run_records(
         return {
             "id": str(d.get("id") or ""),
             "claim_discriminates": _parse_disc_list(d.get("claim_discriminates")),
+            "status": str(d.get("status") or "").strip(),
             "outcome": str(d.get("outcome") or "").strip(),
             "epistemic_class": str(d.get("epistemic_class") or "").strip(),
             "script_sha256": str(d.get("script_sha256") or "").strip(),
@@ -2136,6 +2138,7 @@ def _fetch_member_run_records(
                     records[str(rid)] = {
                         "id": str(rid),
                         "claim_discriminates": disc,
+                        "status": "",
                         "outcome": "",
                         "epistemic_class": "",
                         "script_sha256": "",
@@ -2181,6 +2184,7 @@ def _fetch_member_run_records(
                         records[mid] = {
                             "id": str(r.id),
                             "claim_discriminates": disc,
+                            "status": str(getattr(r, "status", "") or "").strip(),
                             "outcome": str(getattr(r, "outcome", "") or "").strip(),
                             "epistemic_class": str(getattr(r, "epistemic_class", "") or "").strip(),
                             "script_sha256": str(getattr(r, "script_sha256", "") or "").strip(),
@@ -2399,7 +2403,7 @@ def run_union_gate_detailed(
 
     runs_tbl = _runs_table_name(db)
     member_records = _fetch_member_run_records(db, campaign_id, runs_tbl, cat_dir)
-    non_verdict_explicit = _NON_VERDICT_OUTCOMES - {"", "unknown"}
+    non_verdict_explicit = _NON_VERDICT_OUTCOMES
 
     # Pre-resolve sidecars for failure-label & laundering evaluation when paths/SHAs exist.
     for rid, rec in member_records.items():
@@ -2430,7 +2434,9 @@ def run_union_gate_detailed(
     disc_by_run_legacy: dict[str, list[str]] = {
         rid: rec["claim_discriminates"]
         for rid, rec in member_records.items()
-        if rec["claim_discriminates"] is not None and rec["outcome"] not in non_verdict_explicit
+        if rec["claim_discriminates"] is not None
+        and rec["outcome"] not in non_verdict_explicit
+        and rec.get("status") == "completed"
     }
 
     legacy_uncovered: list[str] = []
@@ -2467,7 +2473,6 @@ def run_union_gate_detailed(
     clause_verdicts: dict[str, str] = {}
     exploratory_excluded_runs: list[str] = []
     exploratory_excluded_seen: set[str] = set()
-    new_pos_status: dict[str, str] | None = None
 
     for clause in claim.union_gate_clauses:
         clause_id = clause.get("id", "?")
@@ -2485,9 +2490,12 @@ def run_union_gate_detailed(
                 dlist = rec["claim_discriminates"] or []
                 if not all(h_id in dlist for h_id in hypothesis_ids):
                     continue
-                if not clause_is_exploratory and rec["epistemic_class"] == "exploratory":
+                if rec.get("status") != "completed":
                     extra_excl.add(rid)
-                    if rid not in exploratory_excluded_seen:
+                    continue
+                if not clause_is_exploratory and rec["epistemic_class"] != "confirmatory":
+                    extra_excl.add(rid)
+                    if rec["epistemic_class"] == "exploratory" and rid not in exploratory_excluded_seen:
                         exploratory_excluded_seen.add(rid)
                         exploratory_excluded_runs.append(rid)
                     continue
@@ -2497,22 +2505,21 @@ def run_union_gate_detailed(
                 if _is_run_failure_verdict(rec["outcome"], rec.get("sidecar")):
                     extra_excl.add(rid)
                     pos_contradicted = True
-            if new_pos_status is None:
-                new_pos_status = {
-                    c["id"]: c["status"]
-                    for c in differential_confound_check(
-                        db,
-                        campaign_id,
-                        claim,
-                        workspace_root,
-                        exclude_run_ids=frozenset(extra_excl),
-                    )["clauses"]
-                }
+            clause_pos_status = {
+                c["id"]: c["status"]
+                for c in differential_confound_check(
+                    db,
+                    campaign_id,
+                    claim,
+                    workspace_root,
+                    exclude_run_ids=frozenset(extra_excl),
+                )["clauses"]
+            }
             if pos_contradicted:
                 contradicted_clauses.append(clause_id)
                 uncovered_clauses.append(clause_id)
                 clause_verdicts[clause_id] = "contradicted"
-            elif new_pos_status.get(clause_id) != "controlled":
+            elif clause_pos_status.get(clause_id) != "controlled":
                 uncovered_clauses.append(clause_id)
                 clause_verdicts[clause_id] = "uncovered"
             else:
@@ -2528,8 +2535,10 @@ def run_union_gate_detailed(
             dlist = rec["claim_discriminates"] or []
             if not all(h_id in dlist for h_id in hypothesis_ids):
                 continue
-            if not clause_is_exploratory and rec["epistemic_class"] == "exploratory":
-                if rid not in exploratory_excluded_seen:
+            if rec.get("status") != "completed":
+                continue
+            if not clause_is_exploratory and rec["epistemic_class"] != "confirmatory":
+                if rec["epistemic_class"] == "exploratory" and rid not in exploratory_excluded_seen:
                     exploratory_excluded_seen.add(rid)
                     exploratory_excluded_runs.append(rid)
                 continue

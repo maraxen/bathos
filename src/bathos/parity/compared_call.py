@@ -504,27 +504,26 @@ def _describe_shape_arg(value: Any) -> Any:
     return {"type": type(value).__qualname__}
 
 
+def _provider_applicable(ep: Any, frameworks: tuple[str, ...] | None) -> bool:
+    """True when a ``bathos.code_key`` provider applies to this worker's frameworks.
+
+    Prevents PyTorch/NumPy/non-JAX workers from unconditionally invoking JAX graph-key
+    providers (such as ``xtrax.telemetry.ir:code_key_provider``) that import/initialize JAX/CUDA.
+    """
+    ep_fws = getattr(ep, "frameworks", None)
+    if ep_fws is not None:
+        fw_set = {str(f) for f in ep_fws}
+        return bool((set(frameworks or ()) & fw_set) or (fw_set & sys.modules.keys()))
+    return ("jax" in (frameworks or ())) or ("jax" in sys.modules)
+
+
 def _invoke_code_key_provider(
     provider_fn: Callable[..., Any],
     entry: Any,
     shapes: dict[str, Any],
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
 ) -> Mapping[str, Any] | None:
-    """Call *provider_fn* with stdlib descriptors, retrying once with live args on failure."""
-    res: Any = None
-    first_failed = False
-    try:
-        res = provider_fn(entry, shapes)
-        if isinstance(res, Mapping) and res.get("status") == "failed":
-            first_failed = True
-    except Exception:
-        first_failed = True
-        if not (args or kwargs):
-            raise
-    if first_failed and (args or kwargs):
-        live_entry = functools.partial(entry, **kwargs) if kwargs else entry
-        res = provider_fn(live_entry, args)
+    """Call *provider_fn* with pure stdlib shape/dtype descriptors only (never live tensors)."""
+    res = provider_fn(entry, shapes)
     return res if isinstance(res, Mapping) else None
 
 
@@ -533,18 +532,22 @@ def _code_key_from_providers(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
     package: str | None,
+    *,
+    frameworks: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """Discover ``bathos.code_key`` providers and prefer their key; fall back to WP56 ``file_hash``. Never raises."""
+    """Discover ``bathos.code_key`` providers when applicable and pair with WP56 ``file_hash``. Never raises."""
+    file_hash_ptr = _code_key_pointer(package)
     eps = discover_code_key_providers()
-    if eps:
+    applicable_eps = [ep for ep in eps if _provider_applicable(ep, frameworks)]
+    if applicable_eps:
         shapes = {
             "args": [_describe_shape_arg(a) for a in args],
             "kwargs": {str(k): _describe_shape_arg(v) for k, v in kwargs.items()},
         }
-        for ep in eps:
+        for ep in applicable_eps:
             try:
                 provider_fn = ep.load()
-                res = _invoke_code_key_provider(provider_fn, entry, shapes, args, kwargs)
+                res = _invoke_code_key_provider(provider_fn, entry, shapes)
             except Exception as exc:  # noqa: BLE001 - provider failure falls back to file_hash
                 logger.warning("bathos.code_key provider %r failed: %s", getattr(ep, "name", ep), exc)
                 continue
@@ -578,6 +581,7 @@ def _code_key_from_providers(
                 "code_digest": norm_code_digest,
                 "scope": res.get("scope", "graph"),
                 "coverage": str(res.get("coverage") or "graph_key"),
+                "file_hash": file_hash_ptr,
             }
             if res.get("render_path") is not None:
                 payload["render_path"] = res["render_path"]
@@ -588,7 +592,7 @@ def _code_key_from_providers(
             if package is not None:
                 payload["package"] = package
             return payload
-    return _code_key_pointer(package)
+    return file_hash_ptr
 
 
 def _code_key_pointer(package: str | None) -> dict[str, Any]:
@@ -678,7 +682,7 @@ class CompareCallSession:
             "input_sha256": _safe(lambda: digest_value({"args": list(args), "kwargs": dict(kwargs)})),
             "call_count": self._counts[key],
             "pid": os.getpid(),
-            "code_key": _code_key_from_providers(entry, args, kwargs, package),
+            "code_key": _code_key_from_providers(entry, args, kwargs, package, frameworks=self.frameworks),
         }
         rng_session: Any = None
         if self.rng_strategy is not None:

@@ -206,3 +206,85 @@ def test_schemas_byte_for_byte_sync_with_cisternal_core() -> None:
         assert bathos_bytes == cisternal_bytes, (
             f"Schema drift detected for {name} between bathos and cisternal_core.schemas"
         )
+
+
+@pytest.mark.parametrize("mode", ["corrupt", "missing", "symlink"])
+def test_nc_pack_blob_corruption_missing_and_symlink_refused_and_never_certified_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """P1 #6: Corrupted, missing, or symlinked members.tar.zst is detected by read_unit & hash_outputs."""
+    from tests.test_output_tiers_xtrax_unit import _make_xtrax_unit
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    # A. alynxr.fold_unit/1 (alynxr_unit.json) path
+    w = World(tmp_path / f"alynxr_{mode}")
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(w.catalog))
+    unit_rel = "outputs/units/alynxr_cd8e5a9"
+    unit_dir = w.root / unit_rel
+    shutil.copytree(FIXTURE_ALYNXR, unit_dir)
+    digest = _alynxr_content_digest(unit_dir)
+    w.started(RID, declared=True)
+    w.run_end(
+        [
+            {
+                "path": str(unit_dir),
+                "status": "present",
+                "size_bytes": None,
+                "mtime_unix": 1.0,
+                "sha256": digest,
+                "relpath": unit_rel,
+                "phase": "run_end",
+            }
+        ],
+        run_id=RID,
+    )
+    w.finished(RID)
+    w.ingest()
+
+    pack_file = unit_dir / "members.tar.zst"
+    if mode == "corrupt":
+        raw = bytearray(pack_file.read_bytes())
+        raw[0] ^= 0xFF
+        pack_file.write_bytes(bytes(raw))
+        want_code = "outputs_drifted"
+    elif mode == "missing":
+        pack_file.unlink()
+        want_code = "outputs_drifted"
+    else:
+        outside = tmp_path / f"outside_{mode}.tar.zst"
+        outside.write_bytes(pack_file.read_bytes())
+        pack_file.unlink()
+        pack_file.symlink_to(outside)
+        want_code = "symlink_in_outputs"
+
+    with pytest.raises(OutputTierError) as ei:
+        DEFAULT_UNIT_PACK_READER.read_unit(w.root, unit_rel, digest)
+    assert ei.value.error_code == want_code
+
+    hashed = hash_outputs(w.catalog, RID[:8], worktree_root=str(w.root))
+    assert hashed["all_match"] is False
+    assert hashed["files"][0]["status"] == "drift"
+
+    # B. xtrax.unit/1 (unit.json) path: corrupted, missing & symlinked pack detected
+    unit_dir_x = tmp_path / f"xtrax_{mode}" / "u"
+    digest_x, _rec = _make_xtrax_unit(unit_dir_x, {"a.txt": b"hello"})
+    pack_x = unit_dir_x / "members.tar.zst"
+    if mode == "corrupt":
+        pack_x.write_bytes(b"corrupted")
+        want_x = "outputs_drifted"
+    elif mode == "missing":
+        pack_x.unlink()
+        want_x = "outputs_drifted"
+    else:
+        outside_x = tmp_path / "outside_x.tar.zst"
+        outside_x.write_bytes(pack_x.read_bytes())
+        pack_x.unlink()
+        pack_x.symlink_to(outside_x)
+        want_x = "symlink_in_outputs"
+    with pytest.raises(OutputTierError) as ei_x:
+        DEFAULT_UNIT_PACK_READER.read_unit(tmp_path / f"xtrax_{mode}", "u", digest_x)
+    assert ei_x.value.error_code == want_x

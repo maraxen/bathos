@@ -80,6 +80,8 @@ def test_union_gate_reads_claim_discriminates_after_compact(
     run = dataclasses.replace(
         sample_run,
         campaign_id=campaign_id,
+        outcome="pass",
+        epistemic_class="confirmatory",
         claim_discriminates=json.dumps(["H_primary", "H_null"]),
         claim_isolates=json.dumps(["C1"]),
     )

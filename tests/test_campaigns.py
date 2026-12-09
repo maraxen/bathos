@@ -749,10 +749,16 @@ hypothesis_ids = ["H_primary", "H_null"]
         enforced = tmp_path / "scripts" / "experiments"
         enforced.mkdir(parents=True)
         script = enforced / "run_x.py"
-        script.write_text("print('hi')")
+        script.write_text(
+            "import json, os\n"
+            "with open(os.environ['BTH_RESULTS_PATH'], 'w', encoding='utf-8') as f:\n"
+            "    json.dump({'x': 1.0}, f)\n",
+            encoding="utf-8",
+        )
         (enforced / "run_x.bth.toml").write_text(
             textwrap.dedent("""
             [experiment]
+            stage_name = "validation"
             hypothesis = "test hypothesis"
             claim_discriminates = ["H_primary", "H_null"]
             [outcomes.pass]

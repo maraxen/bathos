@@ -159,6 +159,23 @@ class TestBitwiseAndElementwiseMetrics:
         ident = get_backend_identity()
         assert ident["name"] == "numpy"
         assert len(ident["file_sha256"]) == 64
+        try:
+            import cisternal_core.compare as cc_cmp
+
+            assert ident["distribution"] == "cisternal-core"
+            assert ident == cc_cmp.get_backend_identity()
+        except ImportError:
+            assert ident["distribution"] == "bathos"
+
+    def test_backend_identity_offline_fallback(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import sys
+
+        monkeypatch.setitem(sys.modules, "cisternal_core", None)
+        monkeypatch.setitem(sys.modules, "cisternal_core.compare", None)
+        ident = get_backend_identity()
+        assert ident["name"] == "numpy"
+        assert ident["distribution"] == "bathos"
+        assert len(ident["file_sha256"]) == 64
 
 
 class TestSealedDumpAndInputStore:

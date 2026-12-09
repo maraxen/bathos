@@ -169,6 +169,8 @@ def _sha256_impl_if_path(impl: str, *, decl_path: Path | None) -> str:
 
 def _extract_use_threshold(use: Mapping[str, Any], declaration: Mapping[str, Any]) -> tuple[str, str]:
     use_id = str(use.get("id", ""))
+    raw_metric = use.get("metric")
+    metric_tbl: Mapping[str, Any] = raw_metric if isinstance(raw_metric, Mapping) else {}
     tol_ids: list[str] = []
     for cell in declaration.get("cell_plan", ()) or ():
         if isinstance(cell, Mapping) and str(cell.get("use_id", "")) == use_id:
@@ -180,20 +182,31 @@ def _extract_use_threshold(use: Mapping[str, Any], declaration: Mapping[str, Any
         for t in (declaration.get("tolerance", ()) or ())
         if isinstance(t, Mapping) and t.get("id")
     }
+    matched_tol: Mapping[str, Any] | None = None
     if tol_ids and tol_ids[0] in tolerances:
-        tol = tolerances[tol_ids[0]]
-        if "atol" in tol or "rtol" in tol:
-            thr = f"atol={tol.get('atol')}, rtol={tol.get('rtol')}"
-        elif "value" in tol:
-            thr = str(tol.get("value"))
+        matched_tol = tolerances[tol_ids[0]]
+    else:
+        for t in tolerances.values():
+            if str(t.get("use_id", "")) == use_id:
+                matched_tol = t
+                break
+    if matched_tol is not None:
+        if "atol" in matched_tol or "rtol" in matched_tol:
+            thr = f"atol={matched_tol.get('atol')}, rtol={matched_tol.get('rtol')}"
+        elif "value" in matched_tol:
+            thr = str(matched_tol.get("value"))
         else:
-            thr = str(tol.get("id"))
-        return thr, str(tol.get("basis", ""))
-    if "threshold" in use:
-        return str(use.get("threshold")), str(use.get("basis", use.get("parity_kind", "")))
+            thr = str(matched_tol.get("id"))
+        basis = str(matched_tol.get("basis") or metric_tbl.get("basis") or use.get("basis") or "")
+        return thr, basis
+    if "threshold" in use or "threshold" in metric_tbl:
+        thr_val = use["threshold"] if "threshold" in use else metric_tbl["threshold"]
+        basis = str(metric_tbl.get("basis") or use.get("basis") or use.get("parity_kind", ""))
+        return str(thr_val), basis
     if "quality_budget" in use:
-        return str(use.get("quality_budget")), str(use.get("quality_metric", ""))
-    return "", str(use.get("parity_kind", ""))
+        basis = str(metric_tbl.get("basis") or use.get("basis") or use.get("quality_metric", ""))
+        return str(use.get("quality_budget")), basis
+    return "", str(metric_tbl.get("basis") or use.get("basis") or use.get("parity_kind", ""))
 
 
 def _extract_use_precedent(store: ParityStore, use: Mapping[str, Any]) -> dict[str, Any]:
@@ -340,7 +353,12 @@ def derive_metric_entries_on_register(
     impl_sec = declaration.get("implementation", {})
     parity_sec = declaration.get("parity", {})
     tool = str(impl_sec.get("name") or impl_sec.get("repo") or "").strip()
-    layer = str(impl_sec.get("layer") or parity_sec.get("layer") or "").strip()
+    layer = str(
+        parity_sec.get("layer_under_test")
+        or impl_sec.get("layer")
+        or parity_sec.get("layer")
+        or ""
+    ).strip()
 
     cells = [c for c in (result.get("cells") or ()) if isinstance(c, Mapping)]
     created_entries: list[ParityLedgerEntry] = []
@@ -396,10 +414,15 @@ def derive_metric_entries_on_register(
             outcome = verdicts[0]
 
         flags = {str(fl) for c in use_cells for fl in (c.get("flags") or ())}
+        g23_passed = any(
+            g.get("code") == "G23" and g.get("stage") in ("shadow", "advisory", "enforce")
+            for g in (result.get("gates") or ())
+            if isinstance(g, Mapping)
+        )
         discriminated: bool | None
         if "use_not_discriminated" in flags:
             discriminated = False
-        elif any(g.get("code") == "G23" and g.get("stage") == "enforce" for g in (result.get("gates") or ()) if isinstance(g, Mapping)):
+        elif use_cells and g23_passed:
             discriminated = True
         else:
             discriminated = None

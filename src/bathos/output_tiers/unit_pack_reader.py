@@ -238,6 +238,13 @@ def _validate_storage_header(
         raise OutputTierError(OUTPUTS_DRIFTED, f"{rel} (storage lacks pack_sha256)")
     if not isinstance(index_sha, str) or not index_sha:
         raise OutputTierError(OUTPUTS_DRIFTED, f"{rel} (storage lacks index_sha256)")
+    pack_size = storage.get("pack_size")
+    if pack_size is not None and (
+        isinstance(pack_size, bool) or not isinstance(pack_size, int) or pack_size < 0
+    ):
+        raise OutputTierError(
+            OUTPUTS_DRIFTED, f"{rel} (invalid storage.pack_size {pack_size!r})"
+        )
     return (
         pack_name,
         index_name,
@@ -246,6 +253,75 @@ def _validate_storage_header(
         str(storage_schema) if storage_schema is not None else None,
         str(storage_format) if storage_format is not None else None,
     )
+
+
+def _verify_pack_blob(
+    root_path: Path,
+    rel: str,
+    pack_rel: str,
+    pack_sha: str,
+    *,
+    expected_size: int | None = None,
+    pack_mod: Any = None,
+) -> int:
+    """Verify ``pack_rel`` is a regular non-symlink file matching ``pack_sha`` and ``expected_size``."""
+    pack_path = root_path / pack_rel
+    try:
+        st = os.lstat(pack_path)
+    except FileNotFoundError:
+        raise OutputTierError(OUTPUTS_DRIFTED, f"{pack_rel} (missing)") from None
+    except OSError as exc:
+        raise OutputTierError(OUTPUTS_DRIFTED, f"{pack_rel} (unreadable: {exc.strerror})") from None
+    if stat.S_ISLNK(st.st_mode):
+        raise OutputTierError(SYMLINK_IN_OUTPUTS, pack_rel)
+    if not stat.S_ISREG(st.st_mode):
+        raise OutputTierError(SPECIAL_FILE_IN_OUTPUTS, pack_rel)
+    _check_plain_path(root_path, pack_path, pack_rel)
+
+    if pack_mod is not None and hasattr(pack_mod, "verify_pack_blob"):
+        try:
+            info = pack_mod.verify_pack_blob(pack_path, pack_sha, expected_size=expected_size)
+            return int(info["pack_size"])
+        except pack_mod.UnitPackRefused as exc:
+            if "symlink" in exc.detail:
+                raise OutputTierError(SYMLINK_IN_OUTPUTS, pack_rel) from None
+            raise OutputTierError(OUTPUTS_DRIFTED, f"{rel} ({exc.detail})") from None
+
+    try:
+        fd = os.open(pack_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise OutputTierError(SYMLINK_IN_OUTPUTS, pack_rel) from None
+        raise OutputTierError(OUTPUTS_DRIFTED, f"{pack_rel} (unreadable: {exc.strerror})") from None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+            raise OutputTierError(OUTPUTS_DRIFTED, f"{pack_rel} (replaced while verifying)")
+        if expected_size is not None and fst.st_size != expected_size:
+            raise OutputTierError(
+                OUTPUTS_DRIFTED,
+                f"{pack_rel} (size {fst.st_size} does not match pack_size {expected_size})",
+            )
+        digest = hashlib.sha256()
+        total_bytes = 0
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+                total_bytes += len(chunk)
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    if expected_size is not None and total_bytes != expected_size:
+        raise OutputTierError(
+            OUTPUTS_DRIFTED,
+            f"{pack_rel} (size {total_bytes} does not match pack_size {expected_size})",
+        )
+    if digest.hexdigest() != pack_sha:
+        raise OutputTierError(OUTPUTS_DRIFTED, f"{pack_rel} (differs from pack_sha256)")
+    return total_bytes
 
 
 def _read_and_check_index(
@@ -343,7 +419,10 @@ class CisternalUnitPackReader:
         pack_rel = f"{rel}/{pack_name}"
         unit_sha = hashlib.sha256(raw_unit).hexdigest()
 
-        # Completion stamp (alynxr.fold_unit/1) path: verify stamp + index + optional record_sha256.
+        pack_size_raw = record["storage"].get("pack_size")
+        expected_pack_size: int | None = int(pack_size_raw) if isinstance(pack_size_raw, int) and not isinstance(pack_size_raw, bool) else None
+
+        # Completion stamp (alynxr.fold_unit/1) path: verify stamp + index + optional record_sha256 + pack blob.
         if record_name == ALYNXR_RECORD_FILENAME or record.get("schema") == "alynxr.fold_unit/1":
             if record.get("complete") is not True:
                 raise OutputTierError(
@@ -373,6 +452,14 @@ class CisternalUnitPackReader:
             computed_content_digest = digest_of_unit_members(member_shas)
             if expected_content_digest != computed_content_digest:
                 raise OutputTierError(OUTPUTS_DRIFTED, f"{rel} (content_digest differs)")
+            verified_pack_size = _verify_pack_blob(
+                root_path,
+                rel,
+                pack_rel,
+                pack_sha,
+                expected_size=expected_pack_size,
+                pack_mod=pack_mod,
+            )
             return PackedUnitInfo(
                 relpath=rel,
                 content_digest=computed_content_digest,
@@ -381,20 +468,36 @@ class CisternalUnitPackReader:
                 n_members=n_members,
                 members=(
                     PackedUnitMember(index_rel, index_sha, None),
-                    PackedUnitMember(pack_rel, pack_sha, None),
+                    PackedUnitMember(pack_rel, pack_sha, verified_pack_size),
                     PackedUnitMember(unit_rel, unit_sha, len(raw_unit)),
                 ),
             )
 
-        # Standard unit.json (xtrax.unit/1) path: check symlinks first, then delegate to cisternal_core.pack.
+        # Standard unit.json (xtrax.unit/1) path: check symlinks & pack blob, and delegate to cisternal_core.pack.
         _read_plain_regular_bytes(root_path, index_rel)
+        verified_pack_size = _verify_pack_blob(
+            root_path,
+            rel,
+            pack_rel,
+            pack_sha,
+            expected_size=expected_pack_size,
+            pack_mod=pack_mod,
+        )
         if pack_mod is not None and storage_format == "tar.zst+frame-index/1":
             try:
-                verified = pack_mod.verify_unit_metadata(
-                    root_path / rel,
-                    record_name=record_name,
-                    expected_content_digest=expected_content_digest,
-                )
+                try:
+                    verified = pack_mod.verify_unit_metadata(
+                        root_path / rel,
+                        record_name=record_name,
+                        expected_content_digest=expected_content_digest,
+                        verify_pack=True,
+                    )
+                except TypeError:
+                    verified = pack_mod.verify_unit_metadata(
+                        root_path / rel,
+                        record_name=record_name,
+                        expected_content_digest=expected_content_digest,
+                    )
             except pack_mod.UnitPackRefused as exc:
                 raise OutputTierError(OUTPUTS_DRIFTED, f"{rel} ({exc.detail})") from None
             return PackedUnitInfo(
@@ -405,7 +508,7 @@ class CisternalUnitPackReader:
                 n_members=int(verified["n_members"]),
                 members=(
                     PackedUnitMember(index_rel, str(verified["index_sha256"]), None),
-                    PackedUnitMember(pack_rel, str(verified["pack_sha256"]), None),
+                    PackedUnitMember(pack_rel, str(verified["pack_sha256"]), verified_pack_size),
                     PackedUnitMember(unit_rel, unit_sha, len(raw_unit)),
                 ),
             )
@@ -439,7 +542,7 @@ class CisternalUnitPackReader:
             n_members=n_members,
             members=(
                 PackedUnitMember(index_rel, index_sha, None),
-                PackedUnitMember(pack_rel, pack_sha, None),
+                PackedUnitMember(pack_rel, pack_sha, verified_pack_size),
                 PackedUnitMember(unit_rel, unit_sha, len(raw_unit)),
             ),
         )

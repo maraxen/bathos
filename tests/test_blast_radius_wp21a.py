@@ -32,7 +32,13 @@ def _make_decl_toml(
     ref_id: str,
     registry_id: str,
     tolerance_basis: str,
+    tolerance_basis_run_id: str = "",
 ) -> bytes:
+    be_line = (
+        f'basis_evidence = {{ run_id = "{tolerance_basis_run_id}", data_tier = "toy", shapes = ["1"], dtypes = ["float32"] }}\n'
+        if tolerance_basis_run_id
+        else ""
+    )
     text = f"""
 [parity]
 schema_version = 1
@@ -58,7 +64,7 @@ applies_to = ["model"]
 atol = 1e-4
 rtol = 1e-4
 basis = "{tolerance_basis}"
-"""
+{be_line}"""
     return text.encode("utf-8")
 
 
@@ -79,8 +85,18 @@ def test_declaration_anchors_reference_registry_tolerance_basis(wp21a_env):
 
     reg_a = "a" * 64
     reg_b = "b" * 64
-    decl_a = _make_decl_toml(ref_id="paper-ref-2024", registry_id=reg_a, tolerance_basis="owner_stated")
-    decl_b = _make_decl_toml(ref_id="upstream-v2", registry_id=reg_b, tolerance_basis="decomposition_floor")
+    decl_a = _make_decl_toml(
+        ref_id="paper-ref-2024",
+        registry_id=reg_a,
+        tolerance_basis="owner_stated",
+        tolerance_basis_run_id="run-tol-owner-1",
+    )
+    decl_b = _make_decl_toml(
+        ref_id="upstream-v2",
+        registry_id=reg_b,
+        tolerance_basis="decomposition_floor",
+        tolerance_basis_run_id="run-tol-floor-1",
+    )
     sha_a = store.put_bytes(decl_a)
     sha_b = store.put_bytes(decl_b)
 
@@ -142,12 +158,17 @@ def test_declaration_anchors_reference_registry_tolerance_basis(wp21a_env):
     assert r_a.id in rep_reg.unaffected_run_ids
     assert rep_reg.unverifiable_run_ids == [r_missing.id]
 
-    # 3. tolerance_basis:<basis>
-    rep_tol = assess_blast_radius(cat, repo, tolerance_basis="tolerance_basis:decomposition_floor")
+    # 3. tolerance_basis:<run_id> (Spec §3.7, §7.5)
+    rep_tol = assess_blast_radius(cat, repo, tolerance_basis="tolerance_basis:run-tol-floor-1")
     assert rep_tol.anchor_kind == "tolerance_basis"
     assert [m.run_id for m in rep_tol.affected] == [r_b.id]
     assert r_a.id in rep_tol.unaffected_run_ids
     assert rep_tol.unverifiable_run_ids == [r_missing.id]
+
+    # NC: categorical basis ("decomposition_floor") must NOT match --tolerance-basis
+    rep_tol_cat = assess_blast_radius(cat, repo, tolerance_basis="decomposition_floor")
+    assert rep_tol_cat.affected == []
+    assert r_b.id in rep_tol_cat.unaffected_run_ids
 
 
 def test_package_anchor_vs_dependency_lock_comparison_denxity(wp21a_env):
@@ -351,3 +372,50 @@ def test_import_closure_anchor_and_unverifiable_nc(wp21a_env, monkeypatch: pytes
             "--no-flag",
         ]
     )
+
+
+def test_package_anchor_matches_editable_siblings_in_env_blob(wp21a_env):
+    """P1 #7: --package reads env_blob['editable_siblings']['siblings'] (normalized name + commit/version)."""
+    repo, cat, store = wp21a_env["repo"], wp21a_env["cat"], wp21a_env["store"]
+    sha_sib = store.put_bytes(
+        json.dumps(
+            {
+                "schema": "bathos.env_blob/1",
+                "packages": {"status": "captured", "packages": {"demistify": "0.1.0"}},
+                "editable_siblings": {
+                    "status": "captured",
+                    "siblings": [
+                        {
+                            "package": "sib-pkg",
+                            "version": "0.2.3",
+                            "commit": "abcdef1234567890",
+                            "dirty": False,
+                        }
+                    ],
+                },
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    )
+    r_sib = Run(
+        id="run-sib-hit",
+        project_slug="demistify",
+        command="python run.py",
+        argv=["python", "run.py"],
+        git_hash="abc123",
+        git_branch="main",
+        git_dirty=False,
+        env_blob_sha256=sha_sib,
+    )
+    write_run(r_sib, cat)
+    compact(cat)
+
+    rep_commit = assess_blast_radius(cat, repo, package="sib_pkg@abcdef12")
+    assert [m.run_id for m in rep_commit.affected] == [r_sib.id]
+
+    rep_ver = assess_blast_radius(cat, repo, package="sib_pkg<0.3")
+    assert [m.run_id for m in rep_ver.affected] == [r_sib.id]
+
+    rep_miss = assess_blast_radius(cat, repo, package="sib_pkg@99999999")
+    assert rep_miss.affected == []
+    assert r_sib.id in rep_miss.unaffected_run_ids
