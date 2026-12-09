@@ -678,8 +678,14 @@ class TestSectionsAndPerComponentDetailWP30b:
                 "evidence": {},
             },
         ]
+        rep_am["dual_display_result"] = {
+            "basis": "registered",
+            "clauses": copy.deepcopy(rep_am["clauses"]),
+        }
         rep_am["prior_records_on_pair"] = 2
         rep_am = _recompute_badge(rep_am)
+        assert "as registered:" in rep_am["badge"]["t0"]
+        assert "as registered:" in rep_am["badge"]["t1"]
         assert "amendments after results (1)" in rep_am["badge"]["t1"]
         assert "amended, re-run under unchanged criteria (1)" in rep_am["badge"]["t1"]
         md = render_report_markdown(rep_am)

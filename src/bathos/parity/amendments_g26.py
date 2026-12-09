@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import re
 import subprocess
 import tomllib
@@ -94,6 +95,7 @@ _USE_NON_CRITERIA_KEYS = frozenset(
     }
 )
 _SSH_GIT_RE = re.compile(r"^[^@]+@([^:]+):(.+?)(?:\.git)?/?\Z")
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -1724,8 +1726,8 @@ def _evaluate_route_p_entry(
             for r_obj in list_runs(catalog_dir, project=expected_slug_norm, status="completed", limit=10_000):
                 if r_obj is not None and r_obj.id not in candidate_runs:
                     candidate_runs[r_obj.id] = r_obj
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug("Failed to list runs from catalog %s: %s", catalog_dir, exc)
 
     conf_runs: list[Run] = []
     ref_reexec_rids: set[str] = set()

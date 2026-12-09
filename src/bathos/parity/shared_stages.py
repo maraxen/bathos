@@ -11,6 +11,7 @@ Implements Spec 261123 §3.14.5, §9.3.4, §12.2 WP30b, and A112:
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -23,6 +24,7 @@ from bathos.parity.store import ParityStore, validate_safe_store_segment
 SHARED_STAGE_UNCONFIRMED_FLAG = "shared_stage_unconfirmed"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _PKG_NORM_RE = re.compile(r"[-_.]+")
+_LOG = logging.getLogger(__name__)
 
 
 def normalize_package_name(name: str) -> str:
@@ -188,8 +190,8 @@ def _collect_side_env_blobs(
                     dsha = str(auth_ref.get("identity", {}).get("dump_sha256", "")).strip().lower()
                     if dsha:
                         dump_shas.append(dsha)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.debug("Could not resolve authoritative reference for shared_stages: %s", exc)
         for dsha in sorted(set(dump_shas)):
             dump_doc = _load_json_blob(store, dsha, cache)
             if isinstance(dump_doc, Mapping):
