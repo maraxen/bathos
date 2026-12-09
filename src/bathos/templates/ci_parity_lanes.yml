@@ -1,0 +1,97 @@
+# WP48 Evidence-tier CI lanes template (Spec 261123 §3.15.6, §12.2 WP48).
+# Fast lane: smoke and toy tiers on every pull_request (never production_shape).
+# Heavy lane: production_shape tier on schedule or manual workflow_dispatch on the gate host.
+name: Parity Evidence Lanes
+
+on:
+  pull_request:
+    branches:
+      - main
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      lane:
+        description: "Parity lane to run (heavy, fast, or all)"
+        required: false
+        default: "heavy"
+        type: choice
+        options:
+          - heavy
+          - fast
+          - all
+      record:
+        description: "Optional parity record id to grade and check staleness"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  parity-fast:
+    name: Parity Fast Lane (smoke + toy)
+    if: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && (inputs.lane == 'fast' || inputs.lane == 'all')) }}
+    runs-on: ubuntu-latest
+    env:
+      PYTHONDONTWRITEBYTECODE: 1
+      BTH_PARITY_LANE: fast
+      BTH_PARITY_TIERS: smoke,toy
+      BTH_PARITY_BADGE_MIN_TIER: toy
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: uv sync --extra cpu --group dev
+
+      - name: Run fast-lane parity checks (smoke + toy)
+        run: uv run pytest -m "parity_fast" --tb=short -v --junitxml=parity-fast-report.xml
+
+      - name: Upload fast-lane parity report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-fast-report
+          retention-days: 14
+          path: parity-fast-report.xml
+
+  parity-heavy:
+    name: Parity Heavy Lane (production_shape)
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.lane != 'fast') }}
+    # Gate host runner (override via repository variable BTH_PARITY_GATE_HOST_RUNNER, e.g. self-hosted).
+    runs-on: ${{ vars.BTH_PARITY_GATE_HOST_RUNNER || 'ubuntu-latest' }}
+    env:
+      PYTHONDONTWRITEBYTECODE: 1
+      BTH_PARITY_LANE: heavy
+      BTH_PARITY_TIERS: production_shape
+      BTH_PARITY_BADGE_MIN_TIER: production_shape
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: uv sync --extra cpu --group dev
+
+      - name: Run heavy-lane parity checks (production_shape)
+        run: uv run pytest -m "parity_heavy" --tb=short -v --junitxml=parity-heavy-report.xml
+
+      - name: Check production_shape staleness (when record specified)
+        if: ${{ inputs.record != '' }}
+        run: uv run bth parity stale "${{ inputs.record }}"
+
+      - name: Upload heavy-lane parity report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-heavy-report
+          retention-days: 30
+          path: parity-heavy-report.xml
