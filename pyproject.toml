@@ -156,6 +156,7 @@ include = [
   # `bth plugin install` reads this on wheel installs (no .praxia/ on disk).
   "src/bathos/agent_plugin.json",
   "src/bathos/schemas/*.json",
+  "src/bathos/templates/*.yml",
 ]
 
 [tool.hatch.build.targets.wheel.force-include]

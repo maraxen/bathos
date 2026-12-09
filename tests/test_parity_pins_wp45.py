@@ -31,6 +31,7 @@ from bathos.parity.exit_shim import MERGED_SCHEMA, file_hash_code_keys, store_lo
 from bathos.parity.grader import grade_parity_record
 from bathos.parity.pins import (
     PIN_SET_SCHEMA_VERSION,
+    _to_repo_rel,
     assess_record_staleness,
     compute_python_closure,
     evaluate_g22_record,
@@ -1565,3 +1566,186 @@ def test_parity_stale_tool_empty_record_returns_error_envelope() -> None:
     assert "record is required" in res["error"]
     assert res["error_code"]
     assert "resolution_hint" in res
+
+
+def test_tilde_display_path_in_entry_files_resolves_cleanly_and_flags_real_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#7133: '~/...' display_path entries in pin_set.code_key.entry_files expand ~ cleanly."""
+    from bathos.parity.pathdisplay import display_path
+
+    fake_home = tmp_path / "home_user"
+    fake_home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    repo = fake_home / "projects" / "demo_tilde"
+    c1 = _init_repo(
+        repo,
+        files={
+            "src/pkg/__init__.py": "",
+            "src/pkg/model.py": "def forward(x):\n    return x + 1\n",
+        },
+    )
+    store = tmp_path / "store_tilde"
+    cat = tmp_path / "cat_tilde"
+    init_catalog(cat)
+    raw = without_declared_frameworks(render_test_declaration("wp45-tilde-v1", impl_name="pkg"))
+    raw = raw.replace(
+        'kind = "sealed_dump"\n'
+        'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", '
+        'producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
+        f'kind = "upstream_live"\nidentity = {{ repo = "https://github.com/bathos-tests/ref", commit = "{_REF_COMMIT}" }}',
+    ).replace('data_tier = "production_shape"', 'data_tier = "toy"').replace(
+        'badge_min_tier = "production_shape"', 'badge_min_tier = "toy"'
+    )
+    decl_path = repo / "wp45-tilde-v1.parity.bth.toml"
+    decl_path.write_text(raw, encoding="utf-8")
+    declare_parity_record(decl_path, parity_store=store)
+    seed_default_test_registry(store)
+    decl = tomllib.loads(raw)
+    cid = _cell_id(decl)
+    pstore = ParityStore(store)
+    env_sha = _store_env_blob(pstore, git_sha=c1)
+    ref_env_sha = complete_reference_env_blob(store)
+
+    model_display = display_path(str(repo / "src" / "pkg" / "model.py"))
+    assert model_display.startswith("~/projects/demo_tilde/")
+
+    _write_run_and_evidence(
+        store=store,
+        cat=cat,
+        decl_path=decl_path,
+        record_id="wp45-tilde-v1",
+        cell_id=cid,
+        run_id="run-tilde-1",
+        git_hash=c1,
+        env_blob_sha=env_sha,
+        ref_env_sha=ref_env_sha,
+        code_key_override={
+            "status": "deferred",
+            "provider": "file_hash",
+            "source": "loaded_files",
+            "package": "pkg",
+            "entry_file": model_display,
+        },
+    )
+    seed_passing_nc(store, cat, "wp45-tilde-v1", "score-main")
+    graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+    assert model_display in graded.result["cells"][0]["pin_set"]["code_key"]["entry_files"]
+
+    # 1. Existing file referenced via ~/... must NOT falsely report stale
+    res_ok = assess_record_staleness(
+        graded.result_path,
+        decl_path=decl_path,
+        parity_store=store,
+        catalog_dir=cat,
+        repo_root=repo,
+    )
+    assert res_ok["freshness"] == "current", f"unexpected stale for ~/... path: {res_ok}"
+    assert res_ok["stale_count"] == 0
+
+    # 2. Direct compute_python_closure with ~/... also resolves cleanly
+    cl_tilde = compute_python_closure(repo, entry=model_display, roots=("src",))
+    assert "src/pkg/model.py" in cl_tilde.files
+    assert cl_tilde.entry_files == ("src/pkg/model.py",)
+
+    # 3. Genuine missing file under ~/... MUST flag stale
+    (repo / "src" / "pkg" / "model.py").unlink()
+    res_missing = assess_record_staleness(
+        graded.result_path,
+        decl_path=decl_path,
+        parity_store=store,
+        catalog_dir=cat,
+        repo_root=repo,
+    )
+    assert res_missing["freshness"] == "stale"
+    assert res_missing["stale_count"] == 1
+    assert any("closure_unresolvable" in r for r in res_missing["reasons"])
+
+    # 4. Deleted/archived worktree path under ~/... MUST flag stale both from main repo and sibling worktree
+    (repo / "src" / "pkg" / "model.py").write_text("def forward(x):\n    return x + 1\n", encoding="utf-8")
+    wt_active = repo / ".claude" / "worktrees" / "active-wt"
+    (wt_active / "src" / "pkg").mkdir(parents=True)
+    (wt_active / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (wt_active / "src" / "pkg" / "model.py").write_text("def forward(x):\n    return x + 1\n", encoding="utf-8")
+    deleted_wt_display = display_path(
+        str(repo / ".claude" / "worktrees" / "deleted-wt" / "src" / "pkg" / "model.py")
+    )
+    res_obj = json.loads(graded.result_path.read_text(encoding="utf-8"))
+    res_obj["cells"][0]["pin_set"]["code_key"]["entry_files"] = [deleted_wt_display]
+    res_wt_path = tmp_path / "wt_deleted.parity.result.json"
+    res_wt_path.write_text(json.dumps(res_obj), encoding="utf-8")
+
+    # From main repo root
+    res_wt_main = assess_record_staleness(
+        res_wt_path,
+        decl_path=decl_path,
+        parity_store=store,
+        catalog_dir=cat,
+        repo_root=repo,
+    )
+    assert res_wt_main["freshness"] == "stale"
+    assert any("closure_unresolvable" in r for r in res_wt_main["reasons"])
+
+    # From sibling active worktree root (deleted-wt is outside active-wt; must still fail closed as stale!)
+    res_wt_sib = assess_record_staleness(
+        res_wt_path,
+        decl_path=decl_path,
+        parity_store=store,
+        catalog_dir=cat,
+        repo_root=wt_active,
+    )
+    assert res_wt_sib["freshness"] == "stale"
+    assert any("closure_unresolvable" in r for r in res_wt_sib["reasons"])
+
+
+def test_to_repo_rel_and_closure_reject_outbound_symlinks_and_nested_traversal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S172 audit P1: block outbound symlinks and nested '..' traversal while allowing internal symlinks."""
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir(parents=True)
+    outside_file = outside_dir / "outside.py"
+    outside_file.write_text("SECRET = 1\n", encoding="utf-8")
+
+    real_repo = tmp_path / "real_repo"
+    (real_repo / "src" / "pkg").mkdir(parents=True)
+    (real_repo / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    internal_model = real_repo / "src" / "pkg" / "model.py"
+    internal_model.write_text("def forward(x):\n    return x\n", encoding="utf-8")
+
+    # 1. Outbound symlink inside repo pointing outside repo_root
+    escape_link = real_repo / "src" / "pkg" / "escape.py"
+    escape_link.symlink_to(outside_file)
+
+    assert _to_repo_rel(str(escape_link), real_repo) is None
+    assert _to_repo_rel("src/pkg/escape.py", real_repo) is None
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert _to_repo_rel("~/real_repo/src/pkg/escape.py", real_repo) is None
+
+    with pytest.raises(FileNotFoundError):
+        compute_python_closure(real_repo, entry=str(escape_link), roots=("src",))
+    with pytest.raises(FileNotFoundError):
+        compute_python_closure(real_repo, entry="src/pkg/escape.py", roots=("src",))
+
+    # 2. Nested '..' traversal out of repo_root (must not read outside_file)
+    assert _to_repo_rel("src/pkg/../../../outside/outside.py", real_repo) is None
+    with pytest.raises(FileNotFoundError):
+        compute_python_closure(real_repo, entry="src/pkg/../../../outside/outside.py", roots=("src",))
+
+    # 3. Valid internal symlink inside repo_root and symlinked repo_root still work
+    internal_link = real_repo / "src" / "pkg" / "alias.py"
+    internal_link.symlink_to(internal_model)
+    assert _to_repo_rel(str(internal_link), real_repo) == "src/pkg/alias.py"
+    assert _to_repo_rel("src/pkg/alias.py", real_repo) == "src/pkg/alias.py"
+    cl_internal = compute_python_closure(real_repo, entry="src/pkg/alias.py", roots=("src",))
+    assert "src/pkg/alias.py" in cl_internal.files
+
+    link_repo = tmp_path / "link_repo"
+    link_repo.symlink_to(real_repo)
+    assert _to_repo_rel(str(link_repo / "src" / "pkg" / "model.py"), real_repo) == "src/pkg/model.py"
+    assert _to_repo_rel(str(real_repo / "src" / "pkg" / "model.py"), link_repo) == "src/pkg/model.py"
+    assert _to_repo_rel(str(link_repo / "src" / "pkg" / "escape.py"), link_repo) is None

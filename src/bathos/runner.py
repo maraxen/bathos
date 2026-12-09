@@ -3095,6 +3095,42 @@ def _run_script_impl(
     bth_output_dir = cwd / "outputs" / run.id[:8]
     bth_output_dir.mkdir(parents=True, exist_ok=True)
     env["BTH_OUTPUT_DIR"] = str(bth_output_dir)
+    if git_repo_root(cwd) is not None and not lock_settings.ignore_outputs:
+        try:
+            chk_outputs = subprocess.run(
+                ["git", "check-ignore", "-q", "--no-index", f"outputs/{run.id[:8]}/probe"],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+            )
+            outputs_ignored = chk_outputs.returncode == 0
+        except OSError:
+            outputs_ignored = True
+        if not outputs_ignored:
+            event(
+                "run.outputs_unignored_warning",
+                run_uuid=run.id,
+                cwd=str(cwd),
+                path=f"outputs/{run.id[:8]}",
+            )
+            warn_msg = (
+                f"warning: outputs/ is not gitignored in {cwd}; writing outputs/{run.id[:8]}/ "
+                "will leave the working tree dirty for subsequent runs (triggering dirty_runs in "
+                "parity grading). Add `/outputs/` to .gitignore (or set `[lock] ignore_outputs = true` "
+                "in .bth.toml), and supersede any stale/failed runs with "
+                f"`bth supersede add run {run.id} run <clean_run_id> \"<reason>\"`."
+            )
+            collected = run_advisories_var.get(None)
+            if collected is not None:
+                collected.append(
+                    {
+                        "code": "outputs_unignored",
+                        "message": warn_msg,
+                        "path": f"outputs/{run.id[:8]}",
+                    }
+                )
+            else:
+                print(warn_msg, file=sys.stderr)
     # WP12c: the child's own run id under its own name. BTH_RUN_ID is the remote-launch input
     # (runner.py: read when BTH_REMOTE_LAUNCH=1), so a nested `bth run` must not inherit it.
     env["BTH_CHILD_RUN_ID"] = run.id

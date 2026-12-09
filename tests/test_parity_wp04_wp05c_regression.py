@@ -504,9 +504,18 @@ def test_wp05c_pa_confounded_end_to_end_and_per_input_multi_run_pooling(tmp_path
     inps = sorted(["1" * 64, "2" * 64])
     csha_pi = store_corpus_list(ParityStore(st_pi), inps)
     raw_pi = without_declared_frameworks(render_test_declaration("reg-pi-pool-v1", impl_name="aminx"))
-    raw_pi = raw_pi.replace('parity_kind = "within_tolerance"', 'parity_kind = "bitwise"\nmin_n = 1').replace(
-        'pooling_rule = "all_runs"',
-        f'pooling_rule = "per_input"\ncorpus_sha256 = "{csha_pi}"',
+    raw_pi = (
+        raw_pi.replace('kind = "sealed_dump"', 'kind = "upstream_live"')
+        .replace(
+            'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
+            f'identity = {{ repo = "https://github.com/org/ref", commit = "{_REF_COMMIT}" }}',
+        )
+        .replace('pairing = "fixture"', 'pairing = "live"')
+        .replace('parity_kind = "within_tolerance"', 'parity_kind = "bitwise"\nmin_n = 1')
+        .replace(
+            'pooling_rule = "all_runs"',
+            f'pooling_rule = "per_input"\ncorpus_sha256 = "{csha_pi}"',
+        )
     )
     dp_pi = repo_pi / "reg_pi.parity.bth.toml"
     dp_pi.write_text(raw_pi, encoding="utf-8")

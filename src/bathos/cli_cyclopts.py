@@ -4498,5 +4498,91 @@ def parity_stale_cmd(
             print(f"  - {sc['cell_id']} ({sc['verdict']}): {', '.join(sc['overlays'])}")
 
 
+@parity_app.command(name="readiness")
+def parity_readiness_cmd(
+    record: str,
+    *,
+    bar: Annotated[Literal["preprint", "submission"], cyclopts.Parameter(name="--bar")],
+    write_table: Annotated[str, cyclopts.Parameter(name="--write-table")] = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    decl_path: str = "",
+    result_path: str = "",
+    report_path: str = "",
+    mode_state_dir: str = "",
+    ci_status: str = "",
+    gate_nc_status: Annotated[str, cyclopts.Parameter(name="--gate-nc-status")] = "",
+    against: str = "",
+    reference_head: Annotated[tuple[str, ...], cyclopts.Parameter(name="--reference-head")] = (),
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Evaluate C1-C11 case-study readiness at --bar preprint|submission (WP50)."""
+    from bathos.errors import ParityReadinessError, ParityStaleError
+    from bathos.parity.gate_ladder import GateLadderConfigError
+    from bathos.parity.readiness import evaluate_readiness
+    from bathos.parity.record_audit import AuditUsageError
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    try:
+        res = evaluate_readiness(
+            record,
+            bar=bar,
+            write_table=write_table or None,
+            parity_store=parity_store or None,
+            catalog_dir=catalog_dir or None,
+            decl_path=decl_path or None,
+            result_path=result_path or None,
+            report_path=report_path or None,
+            mode_state_dir=mode_state_dir or None,
+            ci_status=ci_status or None,
+            gate_nc_status=gate_nc_status or None,
+            against_rev=against or None,
+            reference_heads=list(reference_head) if reference_head else None,
+        )
+    except (
+        ParityReadinessError,
+        ParityStaleError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        AuditUsageError,
+        GateLadderConfigError,
+        OSError,
+        ValueError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+
+    if json_out:
+        print(json.dumps(res, indent=2, sort_keys=True))
+        if not res["ready"]:
+            raise SystemExit(1)
+        return
+
+    if res["ready"]:
+        print(f"READY ({res['bar']}): {res['record_id']} — C1..C11 met")
+        if res["labels"]:
+            print(f"labels: {', '.join(res['labels'])}")
+        if res["waivers"]:
+            w_desc = ", ".join(f"{w['entry_id']} ({w['detail']})" for w in res["waivers"])
+            print(f"waivers ({len(res['waivers'])}): {w_desc}")
+        if res["table_path"]:
+            print(f"table: {res['table_path']}")
+        return
+
+    unmet = ", ".join(res["unmet_criteria"])
+    print(
+        f"NOT READY ({res['bar']}): {res['record_id']} — unmet: {unmet}",
+        file=sys.stderr,
+    )
+    for cid in res["unmet_criteria"]:
+        print(f"  {cid}: {res['criteria'][cid]['summary']}", file=sys.stderr)
+    if res["labels"]:
+        print(f"  labels: {', '.join(res['labels'])}", file=sys.stderr)
+    if res["waivers"]:
+        w_desc = ", ".join(f"{w['entry_id']} ({w['detail']})" for w in res["waivers"])
+        print(f"  waivers ({len(res['waivers'])}): {w_desc}", file=sys.stderr)
+    raise SystemExit(1)
+
+
 if __name__ == "__main__":
     app()

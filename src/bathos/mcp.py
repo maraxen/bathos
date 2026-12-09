@@ -11275,6 +11275,7 @@ def parity_audit_tool(
         try:
             verdict = audit_parity_record(
                 target.strip(),
+                result_paths=result_paths or None,
                 cell=cell or None,
                 decl_path=decl_path or None,
                 report_path=report_path or None,
@@ -11552,6 +11553,124 @@ async def mcp_parity_stale_tool(
         catalog_dir=catalog_dir,
         decl_path=decl_path,
         result_path=result_path,
+    )
+
+
+def parity_readiness_tool(
+    record: str = "",
+    bar: str = "",
+    write_table: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    decl_path: str = "",
+    result_path: str = "",
+    report_path: str = "",
+    mode_state_dir: str = "",
+    ci_status: str = "",
+    gate_nc_status: str = "",
+    against: str = "",
+    reference_heads: list[str] | None = None,
+) -> dict:
+    """Evaluate C1-C11 case-study readiness at preprint or submission bar (WP50)."""
+    from bathos.errors import EXCEPTION_TO_CODE, ParityReadinessError, ParityStaleError
+    from bathos.parity.gate_ladder import GateLadderConfigError
+    from bathos.parity.readiness import VALID_BARS, evaluate_readiness
+    from bathos.parity.record_audit import AuditUsageError
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    try:
+        if not record.strip():
+            raise ValueError("record is required")
+        if bar not in VALID_BARS:
+            raise ValueError(
+                f"bar is required and must be one of {sorted(VALID_BARS)}, got {bar!r}"
+            )
+        bar_lit: Literal["preprint", "submission"] = "preprint" if bar == "preprint" else "submission"
+        res = evaluate_readiness(
+            record,
+            bar=bar_lit,
+            write_table=write_table or None,
+            parity_store=parity_store or None,
+            catalog_dir=catalog_dir or None,
+            decl_path=decl_path or None,
+            result_path=result_path or None,
+            report_path=report_path or None,
+            mode_state_dir=mode_state_dir or None,
+            ci_status=ci_status or None,
+            gate_nc_status=gate_nc_status or None,
+            against_rev=against or None,
+            reference_heads=reference_heads,
+        )
+    except (
+        ParityReadinessError,
+        ParityStaleError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        AuditUsageError,
+        GateLadderConfigError,
+        OSError,
+        ValueError,
+    ) as exc:
+        default_code = (
+            BathosErrorCode.INVALID_PARAM
+            if isinstance(exc, ValueError)
+            else BathosErrorCode.CATALOG_ERROR
+        )
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__, default_code)
+        return {
+            "ok": False,
+            "error": str(exc),
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+        }
+
+    if not res["ready"]:
+        code = BathosErrorCode.PARITY_READINESS_ERROR
+        return {
+            "ok": False,
+            "error": (
+                f"Parity record {res['record_id']!r} not ready at {res['bar']} bar: "
+                f"unmet {', '.join(res['unmet_criteria'])}"
+            ),
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+            **res,
+        }
+    return {"ok": True, **res}
+
+
+@cisternal.tool(registry="bathos", name="parity_readiness")
+@traced_tool
+async def mcp_parity_readiness_tool(
+    record: str = "",
+    bar: str = "",
+    write_table: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    decl_path: str = "",
+    result_path: str = "",
+    report_path: str = "",
+    mode_state_dir: str = "",
+    ci_status: str = "",
+    gate_nc_status: str = "",
+    against: str = "",
+    reference_heads: list[str] | None = None,
+) -> dict:
+    """Evaluate C1-C11 case-study readiness at preprint or submission bar (WP50)."""
+    return parity_readiness_tool(
+        record=record,
+        bar=bar,
+        write_table=write_table,
+        parity_store=parity_store,
+        catalog_dir=catalog_dir,
+        decl_path=decl_path,
+        result_path=result_path,
+        report_path=report_path,
+        mode_state_dir=mode_state_dir,
+        ci_status=ci_status,
+        gate_nc_status=gate_nc_status,
+        against=against,
+        reference_heads=reference_heads,
     )
 
 
@@ -13243,6 +13362,7 @@ _WIRED = wire(
         "parity_audit",
         "parity_ledger_backfill",
         "parity_stale",
+        "parity_readiness",
         "parity_report_diff",
         "closing_verify",
         "closing_dry_run",

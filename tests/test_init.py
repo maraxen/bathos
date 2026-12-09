@@ -167,3 +167,31 @@ def test_init_outputs_entry_is_not_duplicated_on_rerun(tmp_path: Path):
     init_project(tmp_path, slug="myproj", catalog_dir=catalog)
     init_project(tmp_path, slug="myproj", catalog_dir=catalog)
     assert (tmp_path / ".gitignore").read_text().splitlines().count("/outputs/") == 1
+
+
+def test_new_project_gitignores_pycache(tmp_path: Path):
+    """#6976: fresh `bth init` scaffolds `__pycache__/` alongside `/outputs/` in `.gitignore`."""
+    init_project(tmp_path, slug="myproj", catalog_dir=tmp_path / ".bth" / "catalog")
+    lines = (tmp_path / ".gitignore").read_text().splitlines()
+    assert "__pycache__/" in lines
+    assert "/outputs/" in lines
+
+
+def test_init_respects_existing_equivalent_gitignore_entries(tmp_path: Path):
+    """#6976: existing `outputs/` or `__pycache__` entries are respected without appending duplicates."""
+    (tmp_path / ".gitignore").write_text("outputs/\n__pycache__\n")
+    init_project(tmp_path, slug="myproj", catalog_dir=tmp_path / ".bth" / "catalog")
+    lines = (tmp_path / ".gitignore").read_text().splitlines()
+    assert lines.count("outputs/") == 1
+    assert "/outputs/" not in lines
+    assert lines.count("__pycache__") == 1
+    assert "__pycache__/" not in lines
+
+
+def test_init_appends_outputs_when_only_subpath_ignored(tmp_path: Path):
+    """`outputs/provenance/` does not cover `/outputs/`, so `/outputs/` and `__pycache__/` are still added."""
+    (tmp_path / ".gitignore").write_text("/outputs/provenance/\n")
+    init_project(tmp_path, slug="myproj", catalog_dir=tmp_path / ".bth" / "catalog")
+    lines = (tmp_path / ".gitignore").read_text().splitlines()
+    assert "/outputs/" in lines
+    assert "__pycache__/" in lines

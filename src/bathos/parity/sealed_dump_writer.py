@@ -26,7 +26,9 @@ from bathos.parity.compared_call import (
 )
 from bathos.parity.npy_stdlib import (
     DTYPE_SPECS,
+    STRING_DTYPE,
     RawArray,
+    StringArray,
     canonical_array_digest,
     coerce_to_raw_array,
     encode_npz,
@@ -72,6 +74,7 @@ _ARM_ALIASES: dict[str, str] = {
     "float16": "float16",
     "fp16": "float16",
 }
+_NUMPY_STR_DESCR_RE = re.compile(r"^[<>|=]?([UST])(\d*)\Z")
 
 
 class SealedDumpError(RuntimeError):
@@ -293,10 +296,72 @@ def verify_exact_ieee754_widening(low: Any, high: Any, *, label: str = "") -> No
             )
 
 
-def _coerce_case_arrays(raw_map: Mapping[str, Any], *, context_label: str) -> dict[str, RawArray]:
+def _flatten_nested(obj: Any) -> list[Any]:
+    if not isinstance(obj, (list, tuple)):
+        return [obj]
+    out: list[Any] = []
+    for item in obj:
+        out.extend(_flatten_nested(item))
+    return out
+
+
+def _coerce_dump_array(arr: Any) -> RawArray | StringArray:
+    """Coerce a numeric/bool or string array (``StringArray``, NumPy ``<U``/``|S``) without importing NumPy."""
+    if isinstance(arr, StringArray):
+        return arr
+
+    dtype_obj = getattr(arr, "dtype", None)
+    shape_obj = getattr(arr, "shape", None)
+    tolist_fn = getattr(arr, "tolist", None)
+    if dtype_obj is not None and shape_obj is not None and callable(tolist_fn):
+        kind = getattr(dtype_obj, "kind", None)
+        raw_descr = str(getattr(dtype_obj, "str", None) or dtype_obj)
+        m = _NUMPY_STR_DESCR_RE.match(raw_descr)
+        str_kind = kind if kind in ("U", "S", "T") else (m.group(1) if m is not None else None)
+        if str_kind in ("U", "S", "T"):
+            shape_dims: list[int] = []
+            for d in shape_obj:
+                if isinstance(d, bool) or not isinstance(d, int) or d < 0:
+                    raise ValueError(f"Invalid dimension in shape {shape_obj!r}: {d!r}")
+                shape_dims.append(d)
+            shape = tuple(shape_dims)
+            if math.prod(shape) == 0:
+                return StringArray(shape=shape, values=())
+            if shape == ():
+                raw_items = [tolist_fn()]
+            else:
+                reshape_fn = getattr(arr, "reshape", None)
+                raw_items = (
+                    list(reshape_fn(-1).tolist())
+                    if callable(reshape_fn)
+                    else _flatten_nested(tolist_fn())
+                )
+            if str_kind == "S":
+                decoded_items: list[str] = []
+                for item in raw_items:
+                    if not isinstance(item, bytes):
+                        raise ValueError(
+                            f"Expected bytes elements for byte-string dtype {raw_descr!r}, got {type(item).__name__}"
+                        )
+                    try:
+                        decoded_items.append(item.decode("utf-8", errors="strict"))
+                    except UnicodeDecodeError as exc:
+                        raise ValueError(
+                            f"Invalid UTF-8 bytes in {raw_descr!r} array element: {exc}"
+                        ) from exc
+                return StringArray(shape=shape, values=tuple(decoded_items))
+            return StringArray(shape=shape, values=tuple(raw_items))
+
+    return coerce_to_raw_array(arr)
+
+
+def _coerce_case_arrays(
+    raw_map: Mapping[str, Any], *, context_label: str
+) -> dict[str, RawArray | StringArray]:
     if not isinstance(raw_map, Mapping) or not raw_map:
         raise SealedDumpError(f"{context_label} must be a non-empty mapping of array_key -> array")
-    coerced: dict[str, RawArray] = {}
+    coerced: dict[str, RawArray | StringArray] = {}
+    str_keys: set[str] = set()
     for raw_key, arr in raw_map.items():
         norm_key = _normalize_array_key(raw_key)
         if norm_key in coerced:
@@ -305,9 +370,23 @@ def _coerce_case_arrays(raw_map: Mapping[str, Any], *, context_label: str) -> di
                 f"{raw_key!r} collides with {norm_key!r}"
             )
         try:
-            coerced[norm_key] = coerce_to_raw_array(arr)
+            val = _coerce_dump_array(arr)
         except (TypeError, ValueError) as exc:
             raise SealedDumpError(f"Cannot encode {context_label}[{norm_key!r}]: {exc}") from exc
+        if isinstance(val, StringArray):
+            if norm_key.endswith(".offsets") or norm_key.endswith(".utf8"):
+                raise SealedDumpError(
+                    f"str.utf8 array key {norm_key!r} in {context_label} must not end with '.offsets' or '.utf8'"
+                )
+            str_keys.add(norm_key)
+        coerced[norm_key] = val
+    for sk in sorted(str_keys):
+        for suffix in (".offsets", ".utf8"):
+            coll = f"{sk}{suffix}"
+            if coll in coerced:
+                raise SealedDumpError(
+                    f"{context_label}: array key {coll!r} collides with str.utf8 2-member key {sk!r}"
+                )
     return coerced
 
 
@@ -370,7 +449,7 @@ def _enforce_write_time_float64_torch_guard(arm_runtimes: Mapping[str, Mapping[s
 def _verify_input_quantization(
     *,
     case_mode: str,
-    coerced_by_case: Mapping[str, Mapping[str, RawArray]],
+    coerced_by_case: Mapping[str, Mapping[str, RawArray | StringArray]],
     input_quantization: str | None,
     input_pairs: Sequence[Mapping[str, Any]] | None,
 ) -> dict[str, Any]:
@@ -522,7 +601,7 @@ def write_sealed_dump(
     if metadata is not None and not isinstance(metadata, Mapping):
         raise SealedDumpError("metadata must be a mapping when provided")
 
-    coerced_by_case: dict[str, dict[str, RawArray]] = {}
+    coerced_by_case: dict[str, dict[str, RawArray | StringArray]] = {}
     if arrays is not None:
         case_mode = "single"
         coerced_by_case["arrays"] = _coerce_case_arrays(arrays, context_label="arrays")
@@ -556,13 +635,23 @@ def write_sealed_dump(
         )
         members_meta: dict[str, dict[str, Any]] = {}
         for arr_key in sorted(case_arrays):
-            raw = case_arrays[arr_key]
-            members_meta[arr_key] = {
-                "member_name": f"{arr_key}.npy",
-                "dtype": raw.dtype,
-                "shape": list(raw.shape),
-                "canonical_digest": canonical_array_digest(raw.dtype, raw.shape, raw.data),
-            }
+            arr_val = case_arrays[arr_key]
+            if isinstance(arr_val, StringArray):
+                members_meta[arr_key] = {
+                    "member_names": [f"{arr_key}.offsets.npy", f"{arr_key}.utf8.npy"],
+                    "dtype": STRING_DTYPE,
+                    "shape": list(arr_val.shape),
+                    "canonical_digest": arr_val.canonical_digest(),
+                }
+            else:
+                members_meta[arr_key] = {
+                    "member_name": f"{arr_key}.npy",
+                    "dtype": arr_val.dtype,
+                    "shape": list(arr_val.shape),
+                    "canonical_digest": canonical_array_digest(
+                        arr_val.dtype, arr_val.shape, arr_val.data
+                    ),
+                }
         bundles_to_write[case_key] = (bundle_filename, bundle_bytes, bundle_sha, members_meta)
 
     cases_manifest: dict[str, dict[str, Any]] = {

@@ -149,12 +149,43 @@ def _find_reg_meta(store: ParityStore, record_id: str) -> dict[str, Any] | None:
         return None
 
 
+def _discover_result_from_report(rep_p: Path, record_id: str) -> Path | None:
+    if not rep_p.is_file():
+        return None
+    if rep_p.name.endswith(".parity.report.json"):
+        stem = rep_p.name[: -len(".parity.report.json")]
+        cand_res = rep_p.parent / f"{stem}.parity.result.json"
+        if cand_res.is_file():
+            return cand_res.resolve()
+    expected_sha = ""
+    with contextlib.suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+        rep_data = json.loads(rep_p.read_text(encoding="utf-8"))
+        if isinstance(rep_data, Mapping):
+            expected_sha = str(rep_data.get("result_sha256", "")).strip().lower()
+    id_matches: list[Path] = []
+    for cand in sorted(rep_p.parent.glob("*.parity.result.json")):
+        try:
+            raw = cand.read_bytes()
+        except OSError:
+            continue
+        if expected_sha and hashlib.sha256(raw).hexdigest() == expected_sha:
+            return cand.resolve()
+        with contextlib.suppress(UnicodeDecodeError, json.JSONDecodeError):
+            obj = json.loads(raw.decode("utf-8"))
+            if isinstance(obj, Mapping) and str(obj.get("record_id", "")) == record_id:
+                id_matches.append(cand.resolve())
+    if len(id_matches) == 1:
+        return id_matches[0]
+    return None
+
+
 def _resolve_audit_inputs(
     target: str | Path,
     *,
     parity_store: Path | str | None,
     decl_path: Path | str | None,
     result_path: Path | str | None,
+    result_paths: Sequence[Path | str] | None = None,
     report_path: Path | str | None,
     start_dir: Path | None,
 ) -> tuple[
@@ -207,23 +238,50 @@ def _resolve_audit_inputs(
         except ValueError as exc:
             raise AuditUsageError(str(exc)) from exc
 
-    anchor_dir = resolve_start_dir(d_p or res_p or start_dir)
+    anchor_dir = resolve_start_dir(d_p or res_p or rep_p or start_dir)
     store, _ = require_parity_store(explicit=parity_store, start_dir=anchor_dir)
+
+    if res_p is None and result_paths:
+        explicit_paths = [Path(p).resolve() for p in result_paths if str(p).strip()]
+        if explicit_paths:
+            matched: list[tuple[Path, dict[str, Any]]] = []
+            for ep in explicit_paths:
+                if not ep.is_file():
+                    raise AuditUsageError(f"Result path not found: {ep}")
+                parsed_ep = _load_json_mapping(ep, label="result")
+                if _is_report_payload(parsed_ep):
+                    raise AuditUsageError(f"Result path {ep} is a report file, not a result file")
+                if len(explicit_paths) == 1 or str(parsed_ep.get("record_id", "")) == record_id:
+                    matched.append((ep, parsed_ep))
+            if len(matched) == 1:
+                res_p, res_obj = matched[0]
+            elif not matched:
+                raise AuditUsageError(f"No entry in --result-paths matches parity record {record_id!r}")
+            else:
+                raise AuditUsageError(
+                    f"Multiple entries in --result-paths match parity record {record_id!r}"
+                )
 
     reg_meta = _find_reg_meta(store, record_id)
     if res_p is None:
-        candidates: list[Path] = []
-        if reg_meta and isinstance(reg_meta.get("result_path"), str):
-            candidates.append(Path(reg_meta["result_path"]))
-        candidates.append(store.root / "results" / f"{record_id}.result.json")
-        candidates.append(store.root / "results" / f"{record_id}.parity.result.json")
-        if d_p is not None:
-            stem = d_p.name[: -len(".parity.bth.toml")] if d_p.name.endswith(".parity.bth.toml") else d_p.stem
-            candidates.append(d_p.parent / f"{stem}.parity.result.json")
-        for rp in candidates:
-            if rp.is_file():
-                res_p = rp.resolve()
-                break
+        if rep_p is not None:
+            comp_res = _discover_result_from_report(rep_p, record_id)
+            if comp_res is not None:
+                res_p = comp_res
+        if res_p is None:
+            candidates: list[Path] = []
+            if d_p is not None:
+                stem = d_p.name[: -len(".parity.bth.toml")] if d_p.name.endswith(".parity.bth.toml") else d_p.stem
+                candidates.append(d_p.parent / f"{stem}.parity.result.json")
+            candidates.append(store.root / "results" / f"{record_id}.result.json")
+            candidates.append(store.root / "results" / f"{record_id}.parity.result.json")
+            candidates.append(store.root / "results" / f"{record_id}.json")
+            if reg_meta and isinstance(reg_meta.get("result_path"), str):
+                candidates.append(Path(reg_meta["result_path"]))
+            for rp in candidates:
+                if rp.is_file():
+                    res_p = rp.resolve()
+                    break
     if res_obj is None and res_p is not None and res_p.is_file():
         res_obj = _load_json_mapping(res_p, label="result")
         if _is_report_payload(res_obj):
@@ -231,8 +289,9 @@ def _resolve_audit_inputs(
 
     if d_p is None:
         decl_candidates: list[Path] = []
-        if reg_meta and isinstance(reg_meta.get("decl_path"), str):
-            decl_candidates.append(Path(reg_meta["decl_path"]))
+        if rep_p is not None and rep_p.name.endswith(".parity.report.json"):
+            rep_stem = rep_p.name[: -len(".parity.report.json")]
+            decl_candidates.append(rep_p.parent / f"{rep_stem}.parity.bth.toml")
         if res_p is not None:
             stem = (
                 res_p.name[: -len(".parity.result.json")]
@@ -240,6 +299,8 @@ def _resolve_audit_inputs(
                 else res_p.stem
             )
             decl_candidates.append(res_p.parent / f"{stem}.parity.bth.toml")
+        if reg_meta and isinstance(reg_meta.get("decl_path"), str):
+            decl_candidates.append(Path(reg_meta["decl_path"]))
         for dp in decl_candidates:
             if dp.is_file():
                 d_p = dp.resolve()
@@ -1137,6 +1198,7 @@ def audit_parity_record(
     cell: str | None = None,
     decl_path: Path | str | None = None,
     result_path: Path | str | None = None,
+    result_paths: Sequence[Path | str] | None = None,
     report_path: Path | str | None = None,
     parity_store: Path | str | None = None,
     catalog_dir: Path | str | None = None,
@@ -1150,6 +1212,7 @@ def audit_parity_record(
         parity_store=parity_store,
         decl_path=decl_path,
         result_path=result_path,
+        result_paths=result_paths,
         report_path=report_path,
         start_dir=start_dir,
     )

@@ -957,3 +957,113 @@ def test_wp29a_nc17_run_not_terminal_basis_evidence_ordering_and_omitted_decl_pa
     )
     assert res_tol["ok"] is False
     assert any(b["code"] == "ORDER_VIOLATION" and b.get("tolerance_id") == "tol-default" for b in res_tol["breaks"])
+
+
+def test_wp29a_audit_prefers_report_companion_and_result_paths_over_stale_reg_meta(
+    tmp_path: Path,
+) -> None:
+    """#7134: isolated store audit with --report-path / result_paths must not grab stale reg_meta result."""
+    fx = _build_clean_fixture(tmp_path / "orig", record_id="wp29a-iso-v1", with_report=True)
+    assert fx["report_path"] is not None
+
+    # Simulate an isolated copy where registrations/<record_id>.json still points to an OLD/stale result file
+    iso_dir = tmp_path / "isolated"
+    iso_dir.mkdir()
+    iso_store = tmp_path / "iso_store"
+    shutil.copytree(fx["store_dir"], iso_store)
+    iso_cat = tmp_path / "iso_cat"
+    shutil.copytree(fx["cat_dir"], iso_cat)
+
+    stale_dir = tmp_path / "stale_orig"
+    stale_dir.mkdir()
+    stale_res = stale_dir / "wp29a-iso-v1.parity.result.json"
+    stale_obj = json.loads(fx["result_path"].read_text(encoding="utf-8"))
+    stale_obj["grade_inputs"]["as_of"] = "2020-01-01T00:00:00+00:00"
+    stale_res.write_text(json.dumps(stale_obj), encoding="utf-8")
+    # Also poison store/results/<record_id>.parity.result.json if present and reg_meta
+    reg_file = iso_store / "registrations" / "wp29a-iso-v1.json"
+    reg_file.parent.mkdir(parents=True, exist_ok=True)
+    reg_file.write_text(
+        json.dumps({"record_id": "wp29a-iso-v1", "result_path": str(stale_res), "decl_path": str(fx["decl_path"])}),
+        encoding="utf-8",
+    )
+
+    iso_decl = iso_dir / "wp29a-iso-v1.parity.bth.toml"
+    iso_res = iso_dir / "wp29a-iso-v1.parity.result.json"
+    iso_rep = iso_dir / "wp29a-iso-v1.parity.report.json"
+    shutil.copy2(fx["decl_path"], iso_decl)
+    shutil.copy2(fx["result_path"], iso_res)
+    shutil.copy2(fx["report_path"], iso_rep)
+
+    # 1. Record-id audit with --report-path (even when reg_meta points to stale_res) resolves iso_res!
+    cli_res = runner.invoke(
+        cli_app,
+        [
+            "parity",
+            "audit",
+            "wp29a-iso-v1",
+            "--report-path",
+            str(iso_rep),
+            "--parity-store",
+            str(iso_store),
+            "--catalog-dir",
+            str(iso_cat),
+            "--json",
+        ],
+    )
+    assert cli_res.exit_code == 0, cli_res.output
+    data = json.loads(cli_res.stdout)
+    assert data["ok"] is True
+    assert data["breaks"] == []
+    assert data["result_sha256"] == hashlib.sha256(iso_res.read_bytes()).hexdigest()
+
+    # 2. Direct audit_parity_record(..., result_paths=[...]) honors explicit result_paths even across dirs
+    moved_res = tmp_path / "elsewhere" / "custom_res.json"
+    moved_res.parent.mkdir()
+    shutil.copy2(fx["result_path"], moved_res)
+    res_rp = audit_parity_record(
+        "wp29a-iso-v1",
+        result_paths=[moved_res],
+        report_path=iso_rep,
+        parity_store=iso_store,
+        catalog_dir=iso_cat,
+        track_run=False,
+    )
+    assert res_rp["ok"] is True
+    assert res_rp["result_sha256"] == hashlib.sha256(moved_res.read_bytes()).hexdigest()
+
+    from bathos.mcp import parity_audit_tool
+
+    mcp_rp = parity_audit_tool(
+        target="wp29a-iso-v1",
+        result_paths=[str(moved_res)],
+        report_path=str(iso_rep),
+        parity_store=str(iso_store),
+        catalog_dir=str(iso_cat),
+    )
+    assert mcp_rp["ok"] is True, mcp_rp
+    assert mcp_rp["result_sha256"] == hashlib.sha256(moved_res.read_bytes()).hexdigest()
+
+    # 3. Negative control: mismatched result_paths vs report_path still emits TIER_LINK_BROKEN:T2
+    bad_rp = audit_parity_record(
+        "wp29a-iso-v1",
+        result_paths=[stale_res],
+        report_path=iso_rep,
+        parity_store=iso_store,
+        catalog_dir=iso_cat,
+        track_run=False,
+    )
+    assert bad_rp["ok"] is False
+    assert any(b["code"] == "TIER_LINK_BROKEN:T2" for b in bad_rp["breaks"])
+
+    # 4. Negative control: tampered companion result next to report_path still emits TIER_LINK_BROKEN:T2
+    iso_res.write_bytes(stale_res.read_bytes())
+    bad_comp = audit_parity_record(
+        "wp29a-iso-v1",
+        report_path=iso_rep,
+        parity_store=iso_store,
+        catalog_dir=iso_cat,
+        track_run=False,
+    )
+    assert bad_comp["ok"] is False
+    assert any(b["code"] == "TIER_LINK_BROKEN:T2" for b in bad_comp["breaks"])
