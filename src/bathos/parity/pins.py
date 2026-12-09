@@ -17,6 +17,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -1457,21 +1458,39 @@ def _to_repo_rel(path_str: str, repo_root: Path) -> str | None:
     expanded = _expand_display_path(raw)
     if expanded == "~" or expanded.startswith(("~/", "~\\")):
         return None
+    try:
+        repo_resolved = repo_root.resolve()
+    except (OSError, RuntimeError):
+        return None
+    repo_abs = Path(os.path.abspath(repo_root))
     p = Path(expanded)
     if p.is_absolute():
-        repo_candidates = (repo_root.resolve(), Path(os.path.abspath(repo_root)))
-        path_candidates = (Path(os.path.abspath(expanded)), p.resolve())
-        for cand in path_candidates:
-            for rroot in repo_candidates:
-                try:
-                    return cand.relative_to(rroot).as_posix()
-                except ValueError:
-                    pass
+        try:
+            resolved_p = p.resolve()
+        except (OSError, RuntimeError):
+            return None
+        if not resolved_p.is_relative_to(repo_resolved):
+            return None
+        abs_p = Path(os.path.abspath(expanded))
+        for cand, rroot in ((abs_p, repo_abs), (abs_p, repo_resolved), (resolved_p, repo_resolved)):
+            try:
+                rel = cand.relative_to(rroot).as_posix()
+                if rel and rel != ".":
+                    return rel
+            except ValueError:
+                pass
         return None
     norm = _norm_rel(expanded)
-    if not norm or norm.startswith("../"):
+    lex_norm = posixpath.normpath(norm) if norm else ""
+    if not lex_norm or lex_norm in (".", "..") or lex_norm.startswith("../"):
         return None
-    return norm
+    try:
+        resolved_rel = (repo_resolved / lex_norm).resolve()
+    except (OSError, RuntimeError):
+        return None
+    if not resolved_rel.is_relative_to(repo_resolved):
+        return None
+    return lex_norm
 
 
 def _parent_init_paths(rel_paths: Iterable[str], roots: Sequence[str]) -> set[str]:
@@ -1540,6 +1559,8 @@ def _check_code_key_staleness(
     unresolvable_entries: list[str] = []
 
     if repo_root is not None:
+        repo_abs = Path(os.path.abspath(repo_root))
+        repo_res = repo_root.resolve()
         for ef in entry_files:
             if _is_non_repo_display_token(ef):
                 continue
@@ -1549,7 +1570,11 @@ def _check_code_key_staleness(
             else:
                 expanded_ef = _expand_display_path(ef)
                 ext_p = Path(expanded_ef)
-                if not (ext_p.is_absolute() and ext_p.is_file() and against_rev is None):
+                abs_ef = Path(os.path.abspath(expanded_ef)) if ext_p.is_absolute() else None
+                in_repo_lex = abs_ef is not None and (
+                    abs_ef.is_relative_to(repo_abs) or abs_ef.is_relative_to(repo_res)
+                )
+                if in_repo_lex or not (ext_p.is_absolute() and ext_p.is_file() and against_rev is None):
                     unresolvable_entries.append(ef)
 
     if repo_root is not None and unresolvable_entries:
