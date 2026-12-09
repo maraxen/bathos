@@ -5,7 +5,7 @@ status: draft
 task_id: 261209_clean-room-isolation-evidence
 date: '261209'
 backlog_ids: ''
-adversarial_review: 'round 1: challenger dsp_b1f854c1cccd55d1 (6 blocking), defender dsp_7b0212d6f8714e1d; round 2: challenger dsp_eb9b694b20225c10 (4 blocking), defender dsp_b1668c8122a988e9; round 3: challenger dsp_45e3bf847200b6dd (3 blocking), defender dsp_c52f30e9dd1a5873; r3 applies all concessions'
+adversarial_review: 'round 1: challenger dsp_b1f854c1cccd55d1 (6 blocking), defender dsp_7b0212d6f8714e1d; round 2: challenger dsp_eb9b694b20225c10 (4 blocking), defender dsp_b1668c8122a988e9; round 3: challenger dsp_45e3bf847200b6dd (3 blocking), defender dsp_c52f30e9dd1a5873; round 4: challenger dsp_6a143dcb982a7c44 (5 blocking), defender dsp_459ec5be72da9660; r4 applies all concessions'
 ---
 # Clean-room evidence completion: session binding, spec-review gate, similarity, licence policy, exposure ledger and independence consumption (delta on parity epic 261123 §5)
 
@@ -89,6 +89,8 @@ and its consumption by reports and claims (CR-8); promotion (CR-9).
 | A17 | One authoritative ledger on a filesystem with atomic link | verified as the ledger's own stated requirement, `parity/ledger.py:29,362-410` |
 | A18 | A gate name absent from the project's mode-state can be treated as `shadow` | **unverified**; the mode-state resolution code was not read |
 | A19 | A run record carries `git_hash` and `git_dirty`, taken from the checkout the executed script lives in; `bth run` does not require a clean tree, and `git_hash` may be `"unknown"` | verified by the round-3 defender, `git.py:66-78`, `checker.py:26,98-102` |
+| A20 | `git ls-tree -r --full-tree <commit> -- <paths>` treats each path literally (no wildcard), matches only at directory boundaries, lists entries in tree order whatever the argument order, and prints nothing with exit 0 for a path that does not exist | verified by a throwaway probe on git 2.43.0, 2026-12-09; AC-1.7 makes it a test |
+| A21 | `[implementation]` on a parity record has no path field today (`name`, `repo`, `licence`, `loads_trained_parameters`, `weights`; `revision` is forbidden) and does not reject an unknown key | verified by the round-4 defender, `parity/schema.py:2147-2184` |
 
 ## 4. Architecture: evidence axes
 
@@ -99,7 +101,7 @@ A clean-room record is assessed on five independent axes. Each axis has one of f
 | `verified` | The axis's checks ran on complete inputs and found nothing |
 | `failed` | A check found a violation, or required evidence is missing or does not recompute |
 | `not_evaluated` | The check could not run (gate not built, uncalibrated, input absent for a stated reason) |
-| `waived` | A person's judgement record accepts a named finding; the judgement id is recorded |
+| `waived` | A current `cleanroom_waiver` entry by a person covers the axis's state and every one of its reasons (see Waivers below) |
 
 | Axis | Question | Source |
 |---|---|---|
@@ -128,10 +130,40 @@ Rules that hold everywhere:
   `started` and collector start times are informational. This assumes one authoritative ledger (A17);
   a ledger appended on two hosts breaks the hash chain and `assess` returns `failed`.
 - **R7.** Independence is rendered as `independence: not evidenced` in every report, claim check output
-  and finding unless every required axis is `verified` or `waived` and the level is met. No output
+  and finding unless every required axis is `verified` or `waived`. No output
   uses the word "independent" on any other basis, at any gate stage.
 - **R8.** A value supplied by the session that opens a record is a statement. It becomes evidence only
   when a collector the session does not write agrees with it.
+
+- **R9.** `verified` needs at least one input. An axis whose rule quantifies over implementer
+  segments, module entries or spec revisions, and finds none, is `not_evaluated`, reason `no_inputs`.
+
+**Reasons.** An axis state carries a set of reason codes. `failed` wins over `not_evaluated`: if any
+reason is a failure the state is `failed`, and the set lists every reason of both kinds.
+
+**Waivers.** One ledger kind, `cleanroom_waiver`: `record_id`, `axis`, `judgement_id`, `waived_state`,
+`waived_reasons[]` (sorted reason codes or finding ids), `last_seal_entry_id`. The judgement uses the
+existing step `issue_clean_room` with subject `record:<id>/<axis>`, is made by a person, and states its
+basis. An axis is `waived` when all of these hold:
+
+- `waived_state` and `waived_reasons[]` equal the axis's current state and its full reason set;
+- every reason in the set is waivable (table below);
+- `last_seal_entry_id` is the record's latest implementer `seal` entry.
+
+So a new seal, a new reason or a changed state voids a waiver, and a record with no sealed implementer
+segment cannot be waived on any axis. The person may be one with an exposure entry; the report then
+shows `waiver_by_exposed_person: true` (OD-CR12). "Adjudicated" elsewhere in this spec means waived by
+this mechanism.
+
+| Axis | Waivable | Never waivable |
+|---|---|---|
+| `isolation` | `audit_absent`, `level_l1`, `unsessioned_change`; `scan_match` findings, each named | `level_overclaimed`, `overlapping_segments`, `segment_unsealed` |
+| `spec_review` | `scan_absent`, `prompt_unscanned`, `spec_sha_unverifiable`; `code_like` rows and scan flags, each named | `opened_before_release`, `control_missed`, `spec_sha_mismatch` |
+| `similarity` | flags, each named | `uncalibrated`, `store_readable` |
+| `licence` | none. `needs_basis` is met by a basis judgement (CR-6); a `blocked` row changes only when the owner changes the policy | all |
+| `exposure` | matching entries, each named | `lineage_unknown`, `parent_misreported` |
+
+`evidence_missing` and `no_inputs` are never waivable on any axis.
 
 **Axes and their gates.**
 
@@ -152,7 +184,8 @@ project opts `clean_room_hook` into `enforce` under OD5, nothing here changes.
 Each package lists acceptance criteria (AC) and negative cases (NC, required outcome in brackets).
 
 **Ledger conventions for the new kinds** (`cleanroom_session`, `cleanroom_exposure`,
-`cleanroom_spec_review`, `cleanroom_spec_release`, `cleanroom_scan`, `cleanroom_assessment`):
+`cleanroom_spec_review`, `cleanroom_spec_release`, `cleanroom_scan`, `cleanroom_waiver`,
+`cleanroom_assessment`):
 `declaration_sha256` is the sha256 of the record's current declaration and `pair_key` is the record's
 pair key string, so entries index by record. Exposure entries are per upstream, not per record:
 their `pair_key` is `"cleanroom:exposure:" + sha256(sorted alias set)`, their `record_id` is the causing
@@ -164,36 +197,58 @@ record or `cleanroom:exposure` for manual entries (with `declaration_sha256` of 
 - Ledger kind `cleanroom_session`, events:
   - `open`: `record_id`, `role` (`spec_author` | `spec_reviewer` | `implementer` | `verifier`),
     `segment` (integer, first is 0), `surface`, `session_id`, `dispatch_id`, `agent_id`,
-    `parent_session_id`, `model`, `opened_by` (actor), `prompt_sha256` (implementers),
-    `deny_policy_sha256` (implementers), `spec_sha256` in force (implementers),
-    `refs_snapshot_sha256` (implementers: heads, tags and reflog tips of the implementation repo),
-    `upstream` (verifiers and spec authors: an alias; when omitted it is derived from the record's
-    module entries, and with neither the `open` is refused, `record_has_no_modules`).
-  - `seal`: `segment`, `transcript_sha256`, `retention` (`copied` | `referenced`), `commits[]`.
-- **`seal.commits[]` is derived, not reported.** A verifier-side step computes it as
-  `git rev-list --all --reflog` minus everything reachable from the refs snapshot taken at `open`. A
-  caller-supplied list that differs is a `seal_commits_mismatch` finding and the derived list stands.
-  The CR-2 object scan runs over the derived set. History rewritten outside the repo's reflog is a
-  stated residual.
+    `parent_session_id`, `model`, `opened_by` (actor).
+    - Implementers also: `prompt_sha256`, `deny_policy_sha256`, `spec_sha256` in force,
+      `worktree_head` (commit sha), `paths[]`, `impl_tree_sha256`, `refs_snapshot_sha256` (heads, tags
+      and reflog tips of the implementation repository).
+    - Verifiers and spec authors also: `upstream` (an alias). When omitted it is derived from the
+      record's module entries; with neither, the `open` is refused, `record_has_no_modules`.
+  - `seal`: `segment`, `transcript_sha256`, `retention` (`copied` | `referenced`).
+    - Implementers also: `tip` (commit sha), `paths[]`, `impl_tree_sha256`, `commits[]`.
 - `session_key` = sha256 of the canonical JSON of (`surface`, `session_id`, `dispatch_id`).
-- **Who opens.** The dispatching session or a person, at dispatch time. An implementer does not open
-  its own record.
+- **Who runs `open` and `seal`.** The dispatching session or a person. An implementer session runs
+  neither for its own record. `open --worktree W` (default: cwd) names the implementer's worktree;
+  `seal --tip T` defaults to that worktree's HEAD.
+- **Git-derived values are computed by the command and stored.** `worktree_head`, `tip`,
+  `impl_tree_sha256`, `refs_snapshot_sha256` and `commits[]` are read from the repository by the
+  command, not passed by the caller, and stored in the entry. Every later step reads the stored values
+  and never recomputes them from host-local state such as the reflog.
+- **Implementation paths.** New field `[implementation] paths` on the parity record (OD-CR13, A21): a
+  non-empty list of repo-relative literal file or directory paths. No globs, no `..`, no absolute
+  paths. An implementer `open` is refused without it (`record_has_no_impl_paths`), when a path matches
+  no entry at `worktree_head` (`impl_path_missing`), or when the worktree has uncommitted changes
+  under a path (`worktree_dirty`). `seal` has the same two path checks at `tip`.
+- **`impl_tree_sha256(commit, paths)`** = sha256 of the canonical JSON
+  `{"paths": sorted(paths), "entries": [[mode, type, object_sha, path], ...]}`, with entries from
+  `git ls-tree -r -z --full-tree <commit> -- <paths>` sorted bytewise by path (A20). Mode and type are
+  hashed, so a permission change, a file-to-symlink change and a submodule pointer change all change
+  the value. The path list is inside the hash, so a change to `paths` is a change of value.
+- **Chain rule.** Order implementer `open` and `seal` entries of the record by ledger id, across all
+  implementer sessions.
+  - Each `open`'s `impl_tree_sha256` must equal the nearest preceding `seal`'s. The first `open`'s
+    value is the base. A difference is an isolation reason `unsessioned_change`: code under `paths`
+    changed outside any registered session.
+  - An `open` whose nearest preceding event is another `open` is `overlapping_segments`. Implementer
+    segments are serial.
+  - An implementer `open` with no `seal` is `segment_unsealed`.
+- **`seal.commits[]`** is `git rev-list --all --reflog` minus everything reachable from the refs
+  snapshot taken at `open`. It exists only for the CR-2 object scan. History rewritten outside the
+  repository's reflog is a stated residual.
 - **Two states.**
   - `registered`: an `open` entry exists. This proves a statement was made, not who made it.
   - `bound`: registered **and** a collector the session does not write (WP24 deny log, praxia dispatch
     records, archived transcript) carries the same `session_id`, `dispatch_id` or `agent_id`. Commit
-    trailers are written by the session being checked and are not a collector for this purpose.
-    Praxia dispatch records exist today and count once the A14 probe passes, so a session can be
-    `bound` before WP25.
-  - `bound` feeds the parent and lineage checks. A level above `L1` still comes only from the WP25
-    audit (CR-2). A `registered`-only session contributes `L1`, labelled `self-reported` (epic §5.2).
+    trailers are written by the session being checked and are not a collector. Praxia dispatch
+    records exist today and count once the A14 probe passes, so a session can be `bound` before WP25.
+  - `bound` feeds the parent and lineage checks. A level above `L1` comes only from the WP25 audit
+    (CR-2). A `registered`-only session contributes `L1`, labelled `self-reported` (epic §5.2).
 - **Opener-supplied fields are statements (R8).** For a `bound` session `parent_session_id` is taken
-  from the collector's dispatch record; an opener value that differs is `failed`, reason
-  `parent_misreported`. For a `registered`-only session, or a collector with no parent field, the
-  opener's value is not evidence. An empty parent counts as a root only when a collector shows a root
-  session. The `spec_sha256` in force is checked against the transcript at `assess` (CR-4).
+  from the collector's dispatch record; an opener value that differs makes the exposure axis `failed`,
+  reason `parent_misreported`. For a `registered`-only session, or a collector with no parent field,
+  the opener's value is not evidence. An empty parent counts as a root only when a collector shows a
+  root session. The `spec_sha256` in force is checked against the transcript at `assess` (CR-4).
 - **Segments.** A resumed or compacted session keeps its `session_id`. It opens segment n+1 only after
-  segment n is sealed. Commits or transcript bytes after the last seal with no new segment are a
+  segment n is sealed. Transcript bytes after the last seal with no new segment are a
   `post_seal_activity` finding.
 - **Transcript retention.** For `implementer` sessions `seal` copies the transcript into the
   content-addressed parity store (the archive WP25 reads); other roles hash and reference (OD-CR6).
@@ -201,7 +256,7 @@ record or `cleanroom:exposure` for manual entries (with `declaration_sha256` of 
 - **Role disjointness** uses `same_lineage(a, b)`: `same_actor(a, b)`, or equal `session_id` regardless
   of `dispatch_id`, or one is an ancestor of the other in the `parent_session_id` chain **and that
   ancestor holds a role on the record**. `same_actor` itself is unchanged (epic §10.2).
-  - An orchestrator that holds no role on the record may be the parent of sessions in any role.
+  - A session that holds no role on the record may be the parent of sessions in any role.
   - `spec_author` and `verifier` may share a lineage: both read upstream.
   - `spec_reviewer` and `implementer` must each be lineage-disjoint from every other role.
   - A session that is itself the spec author or a verifier cannot dispatch the reviewer or the
@@ -209,27 +264,37 @@ record or `cleanroom:exposure` for manual entries (with `declaration_sha256` of 
 - Declarations keep string `implementer_sessions[]`. A string equal to a `session_key` is looked up;
   any other string is a legacy value and stays valid.
 
-AC-1.1 `bth cleanroom session open --record R --role implementer ...` appends an `open` entry and prints the `session_key`.
-AC-1.2 `bth cleanroom session seal <key> --segment N --transcript P` appends a `seal` entry; for implementers the transcript is copied and verified by sha256.
+AC-1.1 `bth cleanroom session open --record R --role implementer --worktree W ...` appends an `open` entry with the computed git values and prints the `session_key`.
+AC-1.2 `bth cleanroom session seal <key> --segment N --transcript P` appends a `seal` entry; for implementers the transcript is copied and verified by sha256 and the git values are computed.
 AC-1.3 `bth parity declare` reports `sessions_registered` and `sessions_bound` separately.
 AC-1.4 A declaration with legacy free-string sessions validates unchanged; both flags false.
 AC-1.5 MCP mirror for both commands.
 AC-1.6 Probe (blocks the package): on Claude Code, a bathos command at session start obtains `session_id`, and `dispatch_id` or `agent_id` for a subagent. Where an id is not obtainable, that surface's sessions stay `registered`.
-**NC:** two lineage-related sessions opened as `implementer` and `spec_reviewer` [refused, `CLEANROOM_ACTOR_CONFLICT`]; a role-less orchestrator dispatching spec author, reviewer and implementer [allowed]; a spec-author session dispatching its own reviewer [refused, `CLEANROOM_ACTOR_CONFLICT`]; a caller-supplied commit list that omits a commit found from the refs snapshot [`seal_commits_mismatch`, derived list used]; an `open` under a key no collector sees [`registered`, not `bound`, `L1`]; a collector shows an implementation-path edit by a session with no `open` [finding]; `seal` for an unknown key [refused]; a second `open` for the same key, role and segment [idempotent]; a `seal` whose transcript sha256 differs from a prior `seal` of that segment [refused, `CLEANROOM_SEAL_CONFLICT`]; segment 1 opened before segment 0 is sealed [refused]; a `bound` implementer whose opener gave an empty parent while the dispatch record shows one [`failed`, `parent_misreported`]. The `open`-before-release and exposed-lineage refusals are specified in CR-4 and CR-7, which CR-1 does not depend on.
+AC-1.7 A test fixes `impl_tree_sha256` semantics on a repository holding a directory whose name contains `*`, a sibling directory sharing a name prefix, and nested files: the value is the same for any argument order, a path matches only itself and what lies under it, a path with no entry is refused, and a mode change alone changes the value.
+**NC:** two lineage-related sessions opened as `implementer` and `spec_reviewer` [refused, `CLEANROOM_ACTOR_CONFLICT`]; a role-less orchestrator dispatching spec author, reviewer and implementer [allowed]; a spec-author session dispatching its own reviewer [refused, `CLEANROOM_ACTOR_CONFLICT`]; an implementer `open` on a record with no `[implementation] paths` [refused, `record_has_no_impl_paths`]; a path given as `src/*.py` [declaration invalid]; an implementer `open` whose tree hash differs from the previous `seal`'s [recorded; isolation reason `unsessioned_change`]; two implementer sessions open at once on one record [`overlapping_segments`]; a file under `paths` moved out of `paths` between two sessions [`unsessioned_change`]; an `open` under a key no collector sees [`registered`, not `bound`, `L1`]; `seal` for an unknown key [refused]; a second `open` for the same key, role and segment [idempotent]; a `seal` whose transcript sha256 differs from a prior `seal` of that segment [refused, `CLEANROOM_SEAL_CONFLICT`]; segment 1 opened before segment 0 is sealed [refused]; a `bound` implementer whose opener gave an empty parent while the dispatch record shows one [exposure `failed`, `parent_misreported`]. The `open`-before-release and exposed-lineage refusals are specified in CR-4 and CR-7, which CR-1 does not depend on.
 
-### CR-2 Isolation axis: consuming WP23-25 (G1, G2)
+### CR-2 Isolation axis: state rule, and consuming WP23-25 (G1, G2)
 
-- **Dependency.** The axis is `not_evaluated`, reason `audit_absent`, until WP24 and WP25 exist.
-- **Input.** The WP25 audit record. Minimum fields this spec needs: `level_achieved`
+This package has two parts. The **state rule** needs only CR-1 and is built with CR-8. The **audit
+consumer and workspace scan** need WP24, WP25 and CR-3.
+
+- **State rule.** Collect the reasons that apply, then use §4 (`failed` wins; R9).
+  - Failures: `scan_match` (one per finding of the workspace scan), `level_overclaimed`
+    (`level_claimed` above the level achieved), `overlapping_segments`, `evidence_missing`.
+  - Gaps: `no_inputs` (no implementer segment), `segment_unsealed`, `unsessioned_change`,
+    `audit_absent` (no WP25 audit record, which is every record until WP24 and WP25 exist),
+    `level_l1` (the audit's level is `L1`).
+  - `verified`: no reason applies. That requires an audit level of `L2-hook` or above with no finding,
+    and an unbroken chain of sealed segments.
+  - Epic §5.5: `L1` does not show the implementer did not read upstream, so `L1` is never `verified`.
+- **Level achieved** is `none` with no audit record and no registered implementer session, `L1`
+  (self-reported) with registered sessions and no audit record, and otherwise the audit's value. Order:
+  `none` < `L1` < `L2-hook` < `L2-os`. `level_claimed` is never an input.
+- **Audit input.** The WP25 audit record. Minimum fields this spec needs: `level_achieved`
   (`L1` | `L2-hook` | `L2-os`), `l3` (bool), `findings[]`, `session_ids[]`, and its sha256 (A15).
   No parallel audit record is created.
-- **Derivation.** `level_claimed` is never an input. `level_claimed` above the level achieved is
-  `failed`, reason `level_overclaimed`.
-- **`L1` is not `verified`.** Epic §5.5: `L1` does not show the implementer did not read upstream. The
-  axis is `verified` only at `L2-hook` or above with no finding. At `L1` it is `not_evaluated`, reason
-  `level_l1`; a person may waive it.
 - **Verifier store protection.** At `assess` the deny-policy blob is loaded from the parity store by
-  `deny_policy_sha256` and its root list re-derived; a missing or mismatching blob is `failed`,
+  `deny_policy_sha256` and its root list re-derived; a missing or mismatching blob is
   `evidence_missing`. An implementer session whose policy does not list the verifier store, the
   verifier-only TOML directory and the parity store is capped at `L1`, finding
   `verifier_store_not_denied`. The similarity axis then becomes `not_evaluated`, reason
@@ -239,12 +304,14 @@ AC-1.6 Probe (blocks the package): on Claude Code, a bathos command at session s
   "does not prove". A verifier session, from outside the worktree, compares file hashes against the
   fingerprint (CR-3):
   - when: at implementer `open`, at `seal`, and at `seal` also over every blob in
-    `git rev-list --objects` for commits made in the session, so a committed-then-deleted copy is seen;
+    `git rev-list --objects` for the stored `seal.commits[]`, so a committed-then-deleted copy is seen;
   - scope: tracked, untracked and ignored regular files, and submodules; symlinks are not followed, and
     a link resolving outside the worktree is a `symlink_out` finding;
   - match: raw sha256, or normalised sha256 (CR-3).
-  A match is an isolation finding for that session at any level. Partial copies are left to CR-5. An
-  uncommitted copy deleted before `seal` is not detectable; this is stated in the assessment.
+  A match is a `scan_match` finding for that session at any level, and an exposure entry for it
+  (CR-7). A person may waive a named match, for example an identical licence text or an empty file
+  (§4). Partial copies are left to CR-5. An uncommitted copy deleted before `seal` is not detectable;
+  this is stated in the assessment.
 - **Gates.** `clean_room_hook` stays the PF6 gate for the hook. This spec adds `cleanroom_spec_review`,
   `cleanroom_similarity`, `cleanroom_licence`, `cleanroom_exposure` to PF6. The epic's count in §7.7
   becomes 35 (OD-CR4).
@@ -252,7 +319,7 @@ AC-1.6 Probe (blocks the package): on Claude Code, a bathos command at session s
 AC-2.1 With a WP25 audit record, `bth cleanroom assess R` reports the isolation axis from it, with `level_claimed` beside it.
 AC-2.2 `bth cleanroom scan-workspace --record R --session K` writes detail to the verifier store and a count-only `cleanroom_scan` ledger entry.
 AC-2.3 Re-running the scan on an unchanged worktree and commit set gives the same result sha256.
-**NC:** no audit record [`not_evaluated`, `audit_absent`]; claimed `L2-os`, achieved `L2-hook` [`failed`, `level_overclaimed`]; a byte-identical upstream file under another name [finding]; the same file with whitespace and comments changed [finding via normalised hash]; an upstream file committed then deleted in a later commit [finding from the object scan]; `scan-workspace` with cwd inside a marked worktree [refused]; an unreadable worktree file [scan `failed`, never skipped]; a symlink to a path outside the worktree [`symlink_out`]; a deny policy that omits the store root [isolation capped at `L1`, `verifier_store_not_denied`; similarity `not_evaluated`, `store_readable`]; audit level `L1` with no findings [`not_evaluated`, `level_l1`, never `verified`].
+**NC:** no audit record, one sealed implementer segment [`not_evaluated`, `audit_absent`]; no implementer segment at all [`not_evaluated`, `no_inputs`, not waivable]; claimed `L2-os`, achieved `L2-hook` [`failed`, `level_overclaimed`, not waivable]; a byte-identical upstream file under another name [`scan_match`]; the same file with whitespace and comments changed [`scan_match` via normalised hash]; an upstream file committed then deleted in a later commit [`scan_match` from the object scan]; a `scan_match` on an identical licence text, waived by a person naming it [`waived`]; a waiver that names one of two matches [not `waived`]; `scan-workspace` with cwd inside a marked worktree [refused]; an unreadable worktree file [scan fails, never skipped]; a symlink to a path outside the worktree [`symlink_out`]; a deny policy that omits the store root [isolation capped at `L1`, `verifier_store_not_denied`; similarity `not_evaluated`, `store_readable`]; audit level `L1` with no findings [`not_evaluated`, `level_l1`, never `verified`].
 
 ### CR-3 Upstream fingerprint, verifier-only (supports G1, G5)
 
@@ -270,8 +337,8 @@ set of numeric literals with more than three significant digits.
   reported. A malformed file is an error.
 - Entries are keyed by (upstream identity, revision, parameters), written atomically, validated on read.
 - The fingerprint sha256 is recorded in the verifier-only TOML only.
-- **Running it is exposure.** The command appends a `cleanroom_exposure` entry (`exposure_kind: read`,
-  source `fingerprint_run`) for the actor that runs it (CR-7).
+- **Running it is exposure.** The command appends a `cleanroom_exposure` entry (source
+  `fingerprint_run`) for the actor that runs it (CR-7).
 - **Protection (R4).** Deny-policy generation (WP24) adds the store root, the verifier-only TOML
   directory and the parity store as denied roots, and the WP24 canary check plants a canary under the
   store root. Writing a fingerprint needs no WP24; relying on its secrecy does.
@@ -279,8 +346,8 @@ set of numeric literals with more than three significant digits.
 AC-3.1 The command writes the fingerprint and prints its sha256 and the deciding config layer.
 AC-3.2 Re-running on the same checkout and parameters verifies the stored entry and writes nothing.
 AC-3.3 `project_implementer_view` output contains no fingerprint field (test over the full key set).
-AC-3.5 A fingerprint run leaves one `read` exposure entry for its actor.
 AC-3.4 Once WP24 exists: a generated deny policy lists the three roots; at `L2-os` the store canary is invisible in the session; at `L2-hook` a tool call naming the store is denied.
+AC-3.5 A fingerprint run leaves one exposure entry for its actor.
 **NC:** no store configured [refused, names the four layers]; store inside a worktree that has `.bathos-cleanroom.toml` [refused]; store inside another project's data directory [refused]; checkout HEAD differs from `--revision` [refused]; a stored entry whose bytes do not match its key [`failed` on read, never reused].
 
 ### CR-4 Spec-review gate (G4)
@@ -329,15 +396,24 @@ paired control, and a person's release.
    releases, and that person owns the idea-or-expression call (§2). At `enforce`, release is refused
    when the `spec_derived_use` verdict is `blocked`, or `needs_basis` without a confirmed basis.
 
+5. **Prompt scan.** The prompt is the one channel through which the dispatching session can carry
+   draft content to an implementer. Before an implementer `open`, the same WP25 leak scan is run
+   verifier-side over the prompt text and recorded as a `cleanroom_scan` entry of kind `prompt` whose
+   input sha256 equals the `open`'s `prompt_sha256`. With no such entry the segment has reason
+   `prompt_unscanned`; at `enforce` the `open` is refused. A flag that is not waived is a failure.
+
 - A new `spec_sha256` entry needs its own scan, review pair and release.
 - **Axis state.**
   - `verified`: every `spec_sha256` an implementer segment worked under has a release entry that
     precedes that segment's `open` in ledger order (R6), with a scan output that has no unadjudicated
-    finding, a clean real review, and a paired control with every item found.
-  - `not_evaluated`, reason `scan_absent`: the scan does not exist yet (WP25 unbuilt). At `shadow` a
-    release may be recorded with `scan: not_evaluated`; at `enforce` it is refused.
-  - `failed`: an implementer segment opened before the release; `control_missed`; an unwaived
-    `code_like` row; or `spec_sha_mismatch` (below).
+    finding, a clean real review, and a paired control with every item found; and every
+    implementer segment has a prompt scan with no unadjudicated flag.
+  - `not_evaluated`: `no_inputs` (no implementer segment, R9); `scan_absent` (the scan does not exist
+    yet, WP25 unbuilt; at `shadow` a release may be recorded with `scan: not_evaluated`, at `enforce`
+    it is refused); `prompt_unscanned`; `spec_sha_unverifiable` (below).
+  - `failed`: `opened_before_release` (an implementer segment opened before the release of its
+    `spec_sha256`); `control_missed`; a `code_like` row; a spec-scan or prompt-scan flag; or
+    `spec_sha_mismatch` (below).
   - **Which spec the implementer had.** For a `copied` transcript, `assess` recomputes the sha256 of
     the spec text or marker seen in the transcript (A16) and compares it to the `open` entry's
     `spec_sha256`; a mismatch is `failed`, `spec_sha_mismatch`. For a `referenced` transcript the check
@@ -350,7 +426,7 @@ AC-4.2 `bth cleanroom spec-review validate` checks row classification, citation 
 AC-4.3 `bth cleanroom spec-release --record R --spec-sha S --judgement J` appends the release entry.
 AC-4.4 `bth cleanroom assess` derives the axis from ledger entries and session records only.
 AC-4.5 The template set has at least one template per C1-C3 and a test asserts it holds no identifier from any configured fingerprint.
-**NC:** reviewer lineage shared with the spec author [`CLEANROOM_ACTOR_CONFLICT`]; reviewer with an exposure entry [`CLEANROOM_EXPOSED`]; release judgement by an agent [refused]; a constant row with no source [C3 fails]; control review misses an inserted item [`control_missed`, release refused]; a release naming the control spec's hash [refused]; implementer `open` entry preceding the release entry [axis `failed`]; spec bytes changed after release with no new `spec_sha256` [hash mismatch, `failed`]; a release naming a review of a different `spec_sha256` [refused]; release at `enforce` with no scan [refused]; the same `session_key` on the real and the control review [refused, `CLEANROOM_CONTROL_SHARED`]; transcript shows a spec whose sha256 differs from the `open` entry [`failed`, `spec_sha_mismatch`]; `spec_derived_use` blocked, gate at `enforce` [release refused].
+**NC:** reviewer lineage shared with the spec author [`CLEANROOM_ACTOR_CONFLICT`]; reviewer with an exposure entry [`CLEANROOM_EXPOSED`]; release judgement by an agent [refused]; a constant row with no source [C3 fails]; control review misses an inserted item [`control_missed`, release refused]; a release naming the control spec's hash [refused]; implementer `open` entry preceding the release entry [axis `failed`]; spec bytes changed after release with no new `spec_sha256` [hash mismatch, `failed`]; a release naming a review of a different `spec_sha256` [refused]; release at `enforce` with no scan [refused]; the same `session_key` on the real and the control review [refused, `CLEANROOM_CONTROL_SHARED`]; transcript shows a spec whose sha256 differs from the `open` entry [`failed`, `spec_sha_mismatch`]; `spec_derived_use` blocked, gate at `enforce` [release refused]; an implementer `open` with no prompt scan, gate at `shadow` [`prompt_unscanned` finding]; the same at `enforce` [refused]; a prompt containing a flagged upstream identifier [`failed` until a person waives the named flag]; a record with releases but no implementer segment [`not_evaluated`, `no_inputs`].
 
 ### CR-5 Similarity axis: calibration before use (G5)
 
@@ -375,7 +451,7 @@ WP25 item 4 defines the scan as supplementary. This package decides when it may 
 - **Cross-language** pairs are calibrated separately. With no calibration the axis is `not_evaluated`,
   reason `uncalibrated`. This may be permanent (A11); G5 is then closed for same-language pairs only.
 - **Axis state.** `verified`: the calibrated scan flags nothing. `failed`: an unadjudicated flag.
-  `waived`: a person's judgement accepts each flag. `not_evaluated`: uncalibrated, or reason
+  `waived`: every flag is waived by name (§4). `not_evaluated`: uncalibrated, or reason
   `store_readable` when any implementer session has `verifier_store_not_denied` (CR-2).
 - Detail is verifier-only; implementers see a count (OD7).
 
@@ -395,11 +471,11 @@ this", never "is this lawful".
 - **Relationships evaluated.**
   - The five provenance relationships, for each module entry.
   - `read_for_spec`: the act of reading upstream to write the spec or to verify. Evaluated on each
-    CR-7 entry with `exposure_kind: read` of a `spec_author` or `verifier`. This is where a
+    CR-7 entry whose source is the `open` of a `spec_author` or `verifier` session. This is where a
     source-available licence, EULA or terms of service that restricts reading or reverse engineering
     is caught. An entry is joined to each module entry of the record whose upstream alias set
     intersects the entry's; the row key is (that module's licence or contract id, `read_for_spec`). No
-    matching module: `needs_basis`, reason `no_module_match`. `derived` entries are not evaluated.
+    matching module: `needs_basis`, reason `no_module_match`.
   - `spec_derived_use`: handing a spec derived from upstream to an implementer (share-alike,
     no-derivatives, EULA terms). Evaluated per module at release (CR-4).
 - **Obligations** of every matched row are printed verbatim in the release output and the report,
@@ -420,139 +496,165 @@ this", never "is this lawful".
   `[provenance]` module entries; `permitted_use_basis` is new on run-sidecar `[port_provenance]`.
   `licence_sha256` is required for every relationship except `inspired` once `cleanroom_licence` is at
   `enforce`.
-- **Axis state.** `verified`: every evaluated row is `allowed`, or `needs_basis` with a confirmed basis.
+- **Axis state.** `not_evaluated`, `no_inputs`: the record has no module entry (R9). `verified`: every
+  evaluated row is `allowed`, or `needs_basis` with a confirmed basis.
   `failed`: a `blocked` row (reason `relationship_blocked` or `access_blocked`), a missing basis, an
   unregistered contract id, or a missing `licence_sha256` at `enforce`.
 
 AC-6.1 `bth cleanroom licence check --record R` prints one row per evaluated item: id, relationship, verdict, basis judgement id.
 AC-6.2 The assessment records the policy file sha256.
 AC-6.3 Output for this axis says "policy verdict"; a test asserts "compliant", "cleared" and "legal" appear nowhere in this package's output.
-**NC:** no policy file [every row `needs_basis`]; a `blocked` module pair [`failed`, `relationship_blocked`]; `read_for_spec` blocked for the upstream's contract [`failed`, `access_blocked`]; basis judgement by an agent [not accepted]; a contract id absent from the registry [`failed`, `contract_unregistered`]; licence text sha256 changed at a new revision [`needs_basis` again]; implementer model with no row [`needs_basis`]; a parent's `derived` entry for an upstream whose `read_for_spec` is blocked [no `access_blocked`]; a `read` entry with no matching module [`needs_basis`, `no_module_match`]; an `open` refused for a blocked `read_for_spec` [ledger byte-identical before and after].
+**NC:** no policy file [every row `needs_basis`]; a `blocked` module pair [`failed`, `relationship_blocked`]; `read_for_spec` blocked for the upstream's contract [`failed`, `access_blocked`]; basis judgement by an agent [not accepted]; a contract id absent from the registry [`failed`, `contract_unregistered`]; licence text sha256 changed at a new revision [`needs_basis` again]; implementer model with no row [`needs_basis`]; a session-open entry with no matching module [`needs_basis`, `no_module_match`]; an `open` refused for a blocked `read_for_spec` [ledger byte-identical before and after].
 
 ### CR-7 Exposure ledger (G7)
 
-- Ledger kind `cleanroom_exposure`: `actor`, `upstream_identity`, `revision`, `source`,
-  `exposure_kind` (`read`: the actor read upstream; `derived`: parent or consumer of a reader).
+- Ledger kind `cleanroom_exposure`: `actor`, `upstream_identity`, `revision`, `source`. An entry
+  records that the actor read upstream. There is no second kind of entry.
 - **Upstream identity is an alias set**: normalised repository URLs (lowercase host; scheme, userinfo,
   `.git` suffix and trailing slash removed), PEP 503 normalised package names, mirrors from the
   verifier-generated deny policy, and owner-added aliases for forks and vendored names. Two identities
   match when their alias sets intersect. Exposure is per identity, not per revision. A fork nobody has
   listed is a stated residual.
 - **Sources.**
-  - Opening a `verifier` or `spec_author` session: a `read` entry for that session only. Its parent
-    is not exposed by opening it.
-  - A `bth cleanroom fingerprint` run: a `read` entry for its actor.
-  - A WP25 derived read-log hit; a CR-2 scan finding; a manual entry by the owner.
-  - `derived` entries are written for sessions recorded as receiving a spec revision whose scan has an
-    unadjudicated finding or whose review has an unwaived `code_like` row.
-- **The sanctioned channel.** A released spec revision (a `spec_sha256` with a release entry) and the
-  redacted discrepancy view are what crosses the wall. Receiving them is not exposure. Verifier output
-  is verifier-only (R4): an orchestrator receives counts. So a clean released spec exposes nobody, and
-  a draft that leaks exposes whoever received it.
+  - The `open` of a `verifier` or `spec_author` session: an entry for that session.
+  - A `bth cleanroom fingerprint` run: an entry for its actor.
+  - A WP25 derived read-log hit; a CR-2 `scan_match`; a manual entry by the owner.
   - `fingerprint_store_readable` (CR-2) is recorded as a finding on this axis, not as an entry:
     readable is not read.
   - `spec_reviewer` is not a source: the reviewer does not read upstream (CR-4).
+- **What crosses the wall.** Two artifacts: the functional spec and the redacted discrepancy view.
+  The reviewer receives a spec revision before its release, because review precedes release. An
+  implementer receives it only after release (CR-4). Verifier output is verifier-only (R4): a
+  dispatching session receives counts. Receiving a spec revision is not recorded as exposure.
 - **Lineage rule (conservative).** A session with an exposed session in its `parent_session_id` chain
-  is exposed. A dispatched implementer therefore needs an orchestrating session with no exposure to
-  that upstream. The session that read upstream cannot dispatch the implementer. The chain is taken
-  from collectors only (R8, CR-1). A role-less orchestrator that only dispatched the spec author and
-  received the released spec is not exposed and may dispatch the implementer.
-- **Persons.** A person with an entry for the upstream who edits implementation paths (the WP25 item 2
-  judgement) or authors an implementer prompt (`prompt_sha256`, `opened_by` in CR-1) makes the axis
-  `failed` unless waived. The owner may be both the exposed person and the waiver actor; the waiver is
-  allowed and the report shows `waiver_by_exposed_person: true` (OD-CR12).
+  is exposed. So the session that read upstream, or ran `fingerprint`, cannot dispatch the
+  implementer; a session with no entry for that upstream must. The chain is taken from collectors
+  only (R8, CR-1). A role-less orchestrator that dispatched the spec author has no entry and may
+  dispatch the implementer.
+- **Residual: drafts (stated in every assessment).** The dispatching session may have received a spec
+  draft that was later flagged and revised. No tool can show what it retained. The control is the
+  prompt scan (CR-4 step 5), which checks the one channel that session has to the implementer, for
+  content the scan can recognise.
+- **Persons.** A person with an entry for the upstream who authors an implementer prompt
+  (`opened_by` with `prompt_sha256` in CR-1), or whom the WP25 audit shows editing files under the
+  record's `paths`, is a matching entry.
 - **Not tracked (residual, stated in every assessment).** Shared memory files, knowledge bases and
   always-loaded instruction files; model weights. Mitigation available to the owner: list project
   memory and knowledge paths in the WP24 deny policy.
 - **Tamper evidence.** `verify_chain` catches a deleted middle entry. Each assessment's ledger entry
-  payload stores the global `ledger_head_entry_id` and its hash (outside the assessment sha256, CR-8); a later head below a stored head is `failed`. A truncated tail
-  with no later assessment is undetected; the write-deny on the parity store (R4) is the control.
-- **Axis state.** `verified`: no implementer lineage or prompt author has a matching entry. `failed`:
-  one does. `waived`: a person's judgement names the entry. `not_evaluated`, reason `lineage_unknown`:
-  any implementer segment whose parent chain is not collector-corroborated, which includes every
-  `registered`-only session. Such a record is never `verified` on this axis.
+  payload stores the global `ledger_head_entry_id` and its hash, outside the assessment sha256
+  (CR-8); a later head below a stored head makes `assess` fail. A truncated tail with no later
+  assessment is undetected; the write-deny on the parity store (R4) is the control.
+- **Axis state.**
+  - `not_evaluated`: `no_inputs` (no implementer segment, R9); `lineage_unknown` (an implementer
+    segment whose parent chain is not collector-corroborated, which includes every `registered`-only
+    session). Such a record is never `verified` on this axis.
+  - `failed`: a matching entry for an implementer session, a member of its parent chain, or a
+    person as defined above; or `parent_misreported` (CR-1).
+  - `verified`: neither.
+  - `waived`: every matching entry is waived by name (§4).
 
-AC-7.1 `bth cleanroom exposure add|list`; an automatic `read` entry from `session open` for `verifier` and `spec_author`; `derived` entries for recipients of a flagged spec revision.
+AC-7.1 `bth cleanroom exposure add|list`, and an automatic entry from `session open` for `verifier` and `spec_author`.
 AC-7.2 Implementer `session open` checks the ledger over the lineage and `opened_by`.
 AC-7.3 `assess` re-checks, so exposure recorded after `open` still fails the axis.
-**NC:** implementer whose parent is a `verifier` or `spec_author` session for the same upstream [refused in `enforce`, `CLEANROOM_EXPOSED`]; implementer whose role-less parent also dispatched the spec author and received only the released spec [allowed]; a session that received a draft spec later flagged by the scan [`derived` entry; refused as implementer]; same upstream under a mirror URL or an owner-added alias [same identity]; an unrelated upstream [allowed]; implementer prompt authored by an exposed person, no waiver [`failed`]; the same with a waiver by that person [`waived`, `waiver_by_exposed_person: true`]; a `registered`-only implementer [`not_evaluated`, `lineage_unknown`]; a verifier that dispatches an implementer and registers it with an empty parent while the dispatch record shows the parent [`failed`, `parent_misreported`]; deleted middle ledger entry [`verify_chain` fails, `failed`]; ledger head below a stored head [`failed`].
+**NC:** implementer whose parent is a `verifier` or `spec_author` session for the same upstream [refused in `enforce`, `CLEANROOM_EXPOSED`]; implementer whose role-less parent also dispatched the spec author [allowed]; implementer whose parent ran `fingerprint` for the same upstream [refused in `enforce`, `CLEANROOM_EXPOSED`]; same upstream under a mirror URL or an owner-added alias [same identity]; an unrelated upstream [allowed]; implementer prompt authored by an exposed person, no waiver [`failed`]; the same with a waiver by that person naming the entry [`waived`, `waiver_by_exposed_person: true`]; a `registered`-only implementer [`not_evaluated`, `lineage_unknown`]; a verifier that dispatches an implementer and registers it with an empty parent while the dispatch record shows the parent [`failed`, `parent_misreported`]; deleted middle ledger entry [`verify_chain` fails; `assess` fails]; ledger head below a stored head [`assess` fails].
 
 ### CR-8 Assessment record and consumption (G8)
 
-- `bth cleanroom assess <record>` writes `cleanroom_assessment.v1`, keyed by `record_id`, to the parity
-  store and the ledger.
-  - Content: five axis states with reasons; level achieved and `l3`; input sha256s (audit record,
-    session records, review pair and release, fingerprint, policy file, deny-policy blob); gate
-    stages; `scope_head_entry_id`; `implementation_scope`; the fixed residual statement (memorisation,
-    untracked channels, reviewer did not compare against upstream, control measures synthetic shapes,
-    uncommitted-copy limit).
-  - **`implementation_scope`**: `repo_identity` (alias set, CR-7 normalisation), `covered_commits[]`
-    (the base commit plus the union of derived `seal.commits[]` over implementer segments),
-    `covered_commits_sha256`, and `implementation_paths[]` with its sha256 (the record's declared
-    implementation paths; sidecars, scripts and test harnesses lie outside them).
-  - **`scope_head_entry_id`**: the highest ledger id among the record's `cleanroom_session`,
-    `cleanroom_spec_review`, `cleanroom_spec_release` and `cleanroom_scan` entries, and
-    `cleanroom_exposure` entries whose alias set intersects the record's module upstreams.
-    `cleanroom_assessment` entries are excluded. The global ledger head and its hash are stored in the
-    ledger entry payload for the tamper check (CR-7) and are not part of the assessment sha256.
-  - **Determinism.** The assessment sha256 is over canonical JSON (sorted keys and lists) of exactly
-    those fields. `appended_at`, the assessment id and dispatch ordering are excluded.
-- **Report.** The provenance section shows the five states and the level achieved beside
-  `level_claimed`. The implementer view shows states and counts.
-- **Claims.**
-  - The predicate at `claim.py:491-497` becomes one function `claims_independence(confound)` over
-    `reference_parity.independent`, `reference_parity.clean_room`,
-    `reference_parity.claims_independence`, `confound.independent` and `confound.clean_room`.
-  - **Run-to-record mapping.** New optional field `cleanroom_record_id` on run-sidecar
-    `[port_provenance]` and on each of its module entries. It is required when a claim citing the run
-    asserts independence.
-  - **Store access.** `_check_port_provenance_for_claim` gains a keyword argument
-    `project_root: Path | None`, threaded from its call sites (`claim.py:1113, 2828, 3122`), and calls
-    `resolve_parity_store(start_dir=project_root)` as `blast_radius.py:1439` does. It resolves only
-    when `claims_independence` is true, so other claims are untouched.
-  - **Refused at every gate stage (R5, OD-CR9):**
-    - the cited run has no `port_provenance` (the early return at `claim.py:476-478`), no
-      `cleanroom_record_id`, or one that does not resolve [`no_assessment`];
-    - no assessment exists for the record [`no_assessment`];
-    - the isolation axis is neither `verified` nor `waived` [`isolation_not_evidenced`]. A waiver is
-      a person's judgement with its basis stated; the report then reads
-      `isolation: waived, no audit evidence` when there is no audit record;
-    - scope mismatch [`assessment_scope_mismatch`]. A run is covered when all of these hold: its
-      `git_dirty` is false (else reason `run_dirty`); its `git_hash` is a 40-hex sha (else
-      `run_sha_unknown`); some commit C in `covered_commits` is an ancestor of `git_hash`
-      (`git merge-base --is-ancestor`); `git diff --name-status --no-renames C git_hash` touches no
-      path in `implementation_paths`; the run's repo identity equals `repo_identity`; and the run's
-      upstream alias set intersects the record's. If the repository is unreachable at check time the
-      claim is refused, `assessment_scope_unverifiable`;
-    - staleness [`assessment_stale`]: an entry of the kinds listed for `scope_head_entry_id` exists
-      above it, or a read-only re-run of `assess` gives a different sha256;
-    - `min_clean_room_level` is omitted [`min_level_unset`];
-    - the store or ledger is unreachable, disabled, misconfigured or fails `verify_chain`
-      [`cleanroom_store_unavailable`].
-  - **The requirement** is declared in `[confounds.reference_parity]`: `min_clean_room_level` (no
-    default) and `required_axes` (omitted means all five; `isolation` is always required and cannot be
-    removed). At claim-check time, when the assessment's isolation state is not `waived`, a
-    `min_clean_room_level` below `L2-hook` is rejected (`min_level_below_hook`, OD-CR11).
-  - **Stage-gated, as axis verdicts:** for `spec_review`, `similarity`, `licence` and `exposure`, a
-    required axis that is `failed` or `not_evaluated` refuses the claim when that axis's gate (§4
-    table) is at `enforce`, and emits a finding at `shadow` or `advisory`. In both cases the output
-    reads `independence: not evidenced` (R7).
-  - **Existing claims.** `bth claim validate` applies the same checks to already-registered claims and
-    reports `legacy_claim_unassessed`; the claim file is not rewritten (OD-CR10).
-- **Before WP24 and WP25 exist.** Isolation is `not_evaluated` (`audit_absent`) for every record, so
-  every independence claim is refused, unless a person waives isolation on that record. A waived
-  claim still shows every axis that is not `verified`, and R7's wording applies. This is the intended
-  behaviour during the build, not a gap.
-- **Legacy.** A `clean_room` record with no assessment is shown as `L1 (legacy, declared)` per OD15.
-- **PRTY-005** becomes `error` for `clean_room` records when `cleanroom_licence` reaches `enforce`.
+**The assessment.** `bth cleanroom assess <record>` writes `cleanroom_assessment.v1`, keyed by
+`record_id`, to the parity store and the ledger.
 
-AC-8.1 Same inputs give the same assessment sha256 across two runs and two hosts.
-AC-8.2 The report shows achieved beside claimed and all five axis states.
-AC-8.3 An independence claim passes when the assessment is current and in scope, every required axis is `verified` or `waived`, and the achieved level is at or above the stated minimum.
-AC-8.6 Every output for a claim that does not meet AC-8.3 contains `independence: not evidenced` and does not contain the word "independent" elsewhere (test at each gate stage).
-AC-8.4 MCP mirror of `assess`.
-AC-8.5 `claims_independence` is the single predicate used by the existing loop and the new check (test over all five keys).
-**NC:** independence claim over a run with no `port_provenance` [refused, any stage]; run with `port_provenance` but no `cleanroom_record_id` [refused, any stage]; `cleanroom_record_id` not in the store [refused]; legacy record, no assessment [refused, any stage]; no `min_clean_room_level` [refused, any stage, `min_level_unset`]; required axis `not_evaluated`, gate at `enforce` [refused]; the same at `shadow` with other axes evidenced [finding, not refused, `independence: not evidenced`]; isolation `not_evaluated`, every other axis `verified`, gates at `shadow` [refused, `isolation_not_evidenced`]; the same with a person's isolation waiver [passes the isolation rule; report shows `isolation: waived, no audit evidence`]; a sidecar-only commit after the last seal, clean tree [covered]; an implementation-path edit after the last seal [not covered, `post_seal_activity`]; a dirty run [refused, `run_dirty`]; a run with `git_hash = "unknown"` [refused, `run_sha_unknown`]; an exposure entry for an unrelated upstream after the assessment [not stale]; an unrelated ledger append [assessment sha256 unchanged]; run git sha outside `covered_commits` [refused, `assessment_scope_mismatch`]; a commit made after the last seal [`post_seal_activity`, not covered]; a new exposure entry for an intersecting upstream after `scope_head_entry_id` [refused, `assessment_stale`]; `cleanroom_record_id` naming a verified record of another repo [refused, `assessment_scope_mismatch`]; store unreachable [refused, `cleanroom_store_unavailable`]; `min_clean_room_level = "L1"` with isolation not waived [rejected, `min_level_below_hook`]; an already-registered independence claim with no assessment, on `claim validate` [`legacy_claim_unassessed`]; stored input sha256 no longer matches [`failed`, `evidence_missing`]; `required_axes` omitted [all five required].
+- **Content.**
+  - The five axis states, each with its reason set and the ids of the waiver entries applied.
+  - Level achieved and `l3` (CR-2).
+  - Input sha256s: audit record, session entries, review pair and release, scans, fingerprint, policy
+    file, deny-policy blob.
+  - `declaration_sha256` of the record declaration assessed.
+  - `sealed_tree`: the latest implementer seal's ledger id, its `paths[]` and its `impl_tree_sha256`.
+    Absent when no implementer segment is sealed.
+  - `scope_head_entry_id` (below).
+  - The fixed residual statement: memorisation; untracked channels; reviewer did not compare against
+    upstream; the control measures synthetic shapes; the uncommitted-copy limit; drafts; only code
+    under `paths` is attested, and submodule contents are not.
+- **Not in the content:** gate stages (read at claim-check time), `appended_at`, the assessment id,
+  dispatch ordering, and the global ledger head (stored in the ledger entry payload for the CR-7
+  tamper check).
+- **`scope_head_entry_id`**: the highest ledger id among the record's `cleanroom_session`,
+  `cleanroom_spec_review`, `cleanroom_spec_release`, `cleanroom_scan` and `cleanroom_waiver` entries,
+  and `cleanroom_exposure` entries whose alias set intersects the record's module upstreams.
+  `cleanroom_assessment` entries are excluded.
+- **Determinism.** The assessment sha256 is over canonical JSON (sorted keys and lists) of the
+  content. Every git-derived value in it was stored at `open` or `seal` (CR-1), so the same ledger
+  and store give the same sha256 on any host.
+- `assess` recomputes every input by sha256 (R3). The claim check does not re-run `assess`.
+
+**Report.** The provenance section shows the five states with reasons, the level achieved beside
+`level_claimed`, and the attested `paths`. The implementer view shows states and counts.
+
+**Claims.**
+
+- **One predicate.** The test at `claim.py:491-497` becomes one function `claims_independence(confound)`
+  over `reference_parity.independent`, `reference_parity.clean_room`,
+  `reference_parity.claims_independence`, `confound.independent` and `confound.clean_room`.
+- **Run-to-record mapping.** New optional field `cleanroom_record_id` on run-sidecar
+  `[port_provenance]` and on each of its module entries. It is required when a claim citing the run
+  asserts independence.
+- **Requirement.** `[confounds.reference_parity] required_axes` (omitted means all five). `isolation`
+  is always required and cannot be removed. There is no minimum-level field: isolation `verified`
+  already means `L2-hook` or above, and the report prints the level achieved.
+- **Store access.** `_check_port_provenance_for_claim` gains a keyword argument
+  `project_root: Path | None`, threaded from its call sites (`claim.py:1113, 2828, 3122`), and calls
+  `resolve_parity_store(start_dir=project_root)` as `blast_radius.py:1439` does. It resolves only when
+  `claims_independence` is true, so other claims are untouched.
+- **What the claim check reads.** The ledger (one `verify_chain` per process, cached by head id); the
+  stored assessment, whose sha256 it recomputes from the stored JSON; the record's current
+  declaration; the project's gate stages; and the git repository at `project_root`, to compute
+  `impl_tree_sha256(run.git_hash, sealed_tree.paths)`. It needs no transcript, fingerprint or verifier
+  store.
+- **Refused at every gate stage (R5, OD-CR9).**
+  - `no_assessment`: the cited run has no `port_provenance` (the early return at `claim.py:476-478`),
+    or no `cleanroom_record_id`, or one that does not resolve, or the record has no assessment.
+  - `cleanroom_store_unavailable`: the store or ledger is unreachable, disabled, misconfigured, fails
+    `verify_chain`, or holds an assessment that does not match its sha256.
+  - `assessment_stale`: an entry of the kinds listed for `scope_head_entry_id` exists above it, or the
+    record's current declaration sha256 differs from the assessment's `declaration_sha256`.
+    The remedy is to run `assess` again.
+  - `assessment_scope_mismatch`: the run is not the code the record attests. Reasons: `run_dirty`
+    (`git_dirty` is true); `run_sha_unknown` (`git_hash` is not a 40-hex sha); `no_sealed_tree`;
+    `tree_not_sealed` (`impl_tree_sha256(run.git_hash, sealed_tree.paths)` differs from the sealed
+    value); `upstream_mismatch` (the run's upstream alias set does not intersect the record's).
+  - `assessment_scope_unverifiable`: the commit is not in the repository at `project_root`.
+  - `isolation_not_evidenced`: the isolation axis is neither `verified` nor `waived`.
+- **Coverage is by content, not history.** A run is covered when the tree under the attested `paths`
+  at the run's commit is identical to the last sealed tree. Rebase, squash, merge and commits that
+  touch only other paths (a sidecar, a script) do not matter. Any later change under `paths` does,
+  until a new implementer segment seals it.
+  - Limit: a run whose script lives in a different repository from the implementation has no matching
+    tree and is refused. Coverage of an installed package is future work.
+- **Stage-gated, as axis verdicts.** For `spec_review`, `similarity`, `licence` and `exposure`, a
+  required axis that is `failed` or `not_evaluated` refuses the claim when that axis's gate (§4 table)
+  is at `enforce`, and emits a finding at `shadow` or `advisory`. In both cases the output reads
+  `independence: not evidenced` (R7).
+- **Existing claims.** `bth claim validate` applies the same checks to already-registered claims and
+  reports `legacy_claim_unassessed`; the claim file is not rewritten (OD-CR10).
+
+**Before WP24 and WP25 exist.** Isolation is `not_evaluated` (`audit_absent`) for every record with a
+sealed implementer segment, so every independence claim is refused unless a person waives isolation on
+that record (§4). The report then reads `isolation: waived (audit_absent), achieved L1`. A record with
+no sealed implementer segment cannot be waived and cannot support a claim. This is the intended
+behaviour during the build, not a gap.
+
+**Legacy.** A `clean_room` record with no assessment is shown as `L1 (legacy, declared)` per OD15.
+
+**PRTY-005** becomes `error` for `clean_room` records when `cleanroom_licence` reaches `enforce`.
+
+AC-8.1 The same ledger and store give the same assessment sha256 across two runs and two hosts; an unrelated ledger append leaves it unchanged.
+AC-8.2 The report shows achieved beside claimed, all five axis states with reasons, and the attested `paths`.
+AC-8.3 An independence claim is not refused when the assessment is current, covers the run, and has isolation `verified` or `waived`, and no required axis fails a gate at `enforce`. Its output still reads `independence: not evidenced` unless every required axis is `verified` or `waived`.
+AC-8.4 Every output for a claim in which some required axis is neither `verified` nor `waived` contains `independence: not evidenced` and does not contain the word "independent" elsewhere (test at each gate stage).
+AC-8.5 MCP mirror of `assess`.
+AC-8.6 `claims_independence` is the single predicate used by the existing loop and the new check (test over all five keys).
+**NC:** independence claim over a run with no `port_provenance` [refused, any stage, `no_assessment`]; run with `port_provenance` but no `cleanroom_record_id` [refused, any stage]; `cleanroom_record_id` not in the store [refused]; legacy record, no assessment [refused, any stage]; isolation `not_evaluated`, every other axis `verified`, all gates at `shadow` [refused, `isolation_not_evidenced`]; the same with a person's waiver naming `audit_absent` [not refused; report shows `isolation: waived (audit_absent), achieved L1`]; that waiver, then a new implementer segment sealed [waiver void; refused]; a record with no implementer session and a waiver entry [waiver void, `no_inputs`; refused]; a required axis other than isolation `not_evaluated`, its gate at `enforce` [refused]; the same at `shadow` [finding, not refused, `independence: not evidenced`]; a sidecar-only commit after the last seal, clean tree [covered]; the sealed branch squash-merged, tree under `paths` identical [covered]; an edit under `paths` after the last seal [refused, `tree_not_sealed`]; a dirty run [refused, `run_dirty`]; a run with `git_hash = "unknown"` [refused, `run_sha_unknown`]; a run from a repository that lacks the commit [refused, `assessment_scope_unverifiable`]; `cleanroom_record_id` naming a verified record whose sealed tree differs [refused, `tree_not_sealed`]; a run citing a record for a different upstream [refused, `upstream_mismatch`]; an exposure entry for an unrelated upstream after the assessment [not stale]; a new exposure entry for an intersecting upstream [refused, `assessment_stale`]; a waiver recorded after the assessment [refused, `assessment_stale`, until `assess` is re-run]; `[implementation] paths` edited after the assessment [refused, `assessment_stale`]; a gate promoted from `shadow` to `enforce` [assessment sha256 unchanged, not stale]; store unreachable [refused, `cleanroom_store_unavailable`]; an already-registered independence claim with no assessment, on `claim validate` [`legacy_claim_unassessed`]; at `assess`, a stored input whose sha256 no longer matches [`failed`, `evidence_missing`]; `required_axes` omitted [all five required]; `required_axes` without `isolation` [claim invalid].
 
 ### CR-9 Promotion
 
@@ -567,22 +669,26 @@ AC-9.1 One pre-registered promotion experiment per gate; its run record evaluate
 
 | Order | Package | Depends on |
 |---|---|---|
-| 1 | CR-1 session records | WP22 (done); probe AC-1.6; OD-CR6 |
+| 1 | CR-1 session records | WP22 (done); probe AC-1.6; OD-CR6, OD-CR13 |
 | 1 | CR-6 licence policy | WP22 (done) |
 | 2 | CR-7 exposure ledger | CR-1 |
 | 2 | CR-3 fingerprint (writing) | CR-7 (exposure entry for the runner) |
-| 3 | CR-8 assessment and claim consumption | CR-1, CR-6, CR-7; OD-CR9 |
-| 3 | CR-4 spec-review gate | CR-1, CR-6, CR-7; WP25 leak scan for step 1; A16 probe |
+| 3 | CR-4 spec-review gate | CR-1, CR-6, CR-7; A16 probe. The WP25 leak scan feeds steps 1 and 5; without it the reasons are `scan_absent` and `prompt_unscanned` |
+| 3 | CR-2 state rule, and CR-8 assessment and claim consumption | CR-1, CR-4, CR-6, CR-7; OD-CR9 |
 | 4 | CR-3 protection (AC-3.4) | WP24 |
-| 4 | CR-2 isolation consumer and workspace scan | WP24, WP25, CR-3 |
+| 4 | CR-2 audit consumer and workspace scan | WP24, WP25, CR-3 |
 | 4 | CR-5 similarity calibration | WP25 item 4, CR-3 |
 | 5 | CR-9 promotion | each gate built |
 
+At order 3 the packages of order 4 are absent. Their axes then read: isolation `not_evaluated`
+(`audit_absent`), similarity `not_evaluated` (`uncalibrated`).
+
 After order 3, with nothing from the unbuilt epic packages, G8 is closed: an independence claim is
-refused unless it has a current, in-scope assessment whose isolation axis is `verified` or waived by a
-person. Until WP24 and WP25 exist no record can have isolation `verified`, so every independence claim
-needs that waiver. The other four axes report findings until their gates are promoted (CR-9, which for
-similarity may never happen, A11), and such a claim is rendered `independence: not evidenced` (R7).
+refused unless it has a current assessment that covers the run and whose isolation axis is `verified`
+or waived by a person. Until WP24 and WP25 exist no record can have isolation `verified`, so every
+independence claim needs that waiver. The other four axes report findings until their gates are
+promoted (CR-9, which for similarity may never happen, A11), and such a claim is rendered
+`independence: not evidenced` (R7).
 
 ## 7. Owner decisions requested
 
@@ -592,13 +698,15 @@ similarity may never happen, A11), and such a claim is rendered `independence: n
 | OD-CR4 | Epic revision for the PF6 gate count (31 to 35) | Yes |
 | OD-CR5 | The conservative lineage rule | Yes |
 | OD-CR6 | Copy implementer transcripts into the parity store at `seal`; hash and reference for other roles (the OD14 question the epic defers to WP25) | Copy for implementers |
-| OD-CR9 | Carve isolation out of shadow-first: an independence claim is refused at every gate stage unless it has a current, in-scope assessment with isolation `verified` or waived by a person (replaces OD-CR7) | Yes |
+| OD-CR9 | Carve isolation out of shadow-first: an independence claim is refused at every gate stage unless it has a current assessment covering the run, with isolation `verified` or waived by a person | Yes |
 | OD-CR10 | `claim validate` reports already-registered independence claims with no assessment; no grandfathering | Yes |
-| OD-CR11 | Reject `min_clean_room_level` below `L2-hook` when isolation is not waived | Yes |
-| OD-CR12 | Allow the exposed person to waive their own exposure finding, shown as `waiver_by_exposed_person: true` | Yes; a single researcher has no one else to waive it |
+| OD-CR12 | Allow a person with an exposure entry to give waivers, including for their own exposure, shown as `waiver_by_exposed_person: true` | Yes; a single researcher has no one else to waive |
+| OD-CR13 | Add `[implementation] paths` to the parity record schema; independence is attested only for code under those paths | Yes |
+| OD-CR14 | Allow a person to waive a named workspace-scan match (`scan_match`), for example an identical licence text | Yes; otherwise one shared boilerplate file ends the record |
 
-(OD-CR1 is decided by CR-8: there is no default level. OD-CR7 is merged into OD-CR9. OD-CR8 is a note
-for the WP25 spec, not an owner decision. OD-CR3 from r0 is withdrawn: the existing `issue_clean_room` step is reused.)
+Closed without an owner decision: OD-CR1 and OD-CR11 (there is no minimum-level field; the floor is
+`L2-hook` by the definition of `verified`); OD-CR7 (merged into OD-CR9); OD-CR8 (a note for the WP25
+spec); OD-CR3 (withdrawn: the existing `issue_clean_room` step is reused).
 
 ## 8. Pre-mortem carried from the brainstorm
 
@@ -611,7 +719,8 @@ for the WP25 spec, not an owner decision. OD-CR3 from r0 is withdrawn: the exist
 | Fingerprint leaks into an implementer session | R4; CR-3 deny roots and canary; `verifier_store_not_denied` caps isolation at `L1` and sets similarity `not_evaluated` |
 | Policy defaults read as legal clearance | CR-6 ships no verdicts; AC-6.3 wording test |
 | Exposure keyed on strings, new session passes | R8: lineage from collectors only; `registered`-only is `lineage_unknown`, never `verified` |
-| A run cites someone else's verified record | CR-8 `implementation_scope` and `assessment_scope_mismatch` |
+| A run cites someone else's verified record | CR-8 coverage by content: the run's tree under the attested `paths` must equal the sealed tree |
+| A waiver outlives the evidence it covered | §4: a waiver is bound to the latest seal and to the full reason set, and a new one makes the assessment stale |
 
 ## 9. What an assessment proves, and does not
 
@@ -620,7 +729,8 @@ It proves what each axis's inputs show and what epic §5.5 states for the level 
 It does not prove: independence in fact; absence of memorisation; that no copy was held and deleted
 uncommitted; that no exposure passed through memory files, knowledge bases or a person's own recall;
 that the spec is free of protected expression (the reviewer did not compare against upstream, and the
-control measures synthetic shapes only); or
+control measures synthetic shapes only); anything about code outside the declared `paths` or inside
+a submodule; what a dispatching session retained from a spec draft; or
 compliance with any licence, contract, patent or trade-secret obligation. The report never uses
 "untainted", "compliant" or "cleared".
 
@@ -663,3 +773,17 @@ compliance with any licence, contract, patent or trade-secret obligation. The re
   policy-before-write order (C3-06); claim check on the `spec_review` gate row (C3-07);
   `min_level_unset` at any stage (C3-08); `seal.commits[]` derived from a refs snapshot (C3-09);
   owner-decision cleanup, A15 order, R5 list (C3-10).
+- r4 (2026-12-09): round 4. Challenger `dsp_6a143dcb982a7c44` confirmed the single isolation rule is
+  stated consistently and raised C4-01 to C4-10 (5 blocking), all in mechanisms added in r3. Defender
+  `dsp_459ec5be72da9660` conceded all (two in part) and was asked to prefer removing mechanism.
+  Sections CR-1, CR-2, CR-7, CR-8, 6 and 7 were rewritten whole. Applied: one waiver mechanism
+  (`cleanroom_waiver`, bound to the latest seal and the full reason set, with a table of what is
+  waivable) replaces per-axis waiver wording (C4-01); R9 `no_inputs` so no axis is `verified` on an
+  empty record (C4-02); `derived` exposure and `exposure_kind` deleted, with a prompt scan as the one
+  added control (C4-03, C4-04); coverage by content equality of the tree under `[implementation] paths`
+  replaces commit ancestry, `covered_commits` and repo identity (C4-05, C4-06, A20 probed, A21);
+  gate stages removed from the hashed content and the claim check no longer re-runs `assess` (C4-07);
+  `min_clean_room_level` removed (C4-08); CR-2 split into a state rule built with CR-8 and a consumer
+  built later (C4-09); AC renumbering and AC-8.3 wording (C4-10).
+  One departure from the defender: a workspace-scan match is waivable by name (OD-CR14) instead of
+  never waivable with a token floor, because an identical licence text would otherwise end a record.
