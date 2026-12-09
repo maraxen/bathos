@@ -1,0 +1,91 @@
+{
+  "family": "PF5",
+  "gates": [
+    "G08",
+    "G09",
+    "alias_review"
+  ],
+  "author_session_id": "wp35g-non-implementer-261209",
+  "candidates": [
+    {
+      "case_id": "pf5_pos_006_g08_alias_blob_sha_mismatch",
+      "expected_positive": true,
+      "exercised_gates": [
+        "G08"
+      ],
+      "summary": "Tampered CAS alias_map blob fails canonical SHA-256 verification (G08)."
+    },
+    {
+      "case_id": "pf5_pos_011_g08_replay_drift_sha_tampered",
+      "expected_positive": true,
+      "exercised_gates": [
+        "G08"
+      ],
+      "summary": "Replay verification rejects tampered recorded_drift_sha256 digest (G08)."
+    },
+    {
+      "case_id": "pf5_pos_014_g09_unplanned_registry_knob",
+      "expected_positive": true,
+      "exercised_gates": [
+        "G09"
+      ],
+      "summary": "Spec-required NC: upstream mapped knob u__lr_warmup is unplanned in evaluated cells (G09)."
+    },
+    {
+      "case_id": "pf5_pos_019_g09_ast_extraction_added_knob",
+      "expected_positive": true,
+      "exercised_gates": [
+        "G09"
+      ],
+      "summary": "AST surface extraction detects unrecorded parameter hidden_beta in upstream Python code (G09)."
+    },
+    {
+      "case_id": "pf5_pos_029_ar_same_actor_dispatch_id",
+      "expected_positive": true,
+      "exercised_gates": [
+        "alias_review"
+      ],
+      "summary": "Direct ledger review sharing proposer dispatch_id violates D5 independence (alias_review)."
+    },
+    {
+      "case_id": "pf5_neg_001_g08_upstream_moved_verified",
+      "expected_positive": false,
+      "exercised_gates": [
+        "G08"
+      ],
+      "summary": "Fresh upstream_moved drift record passes G08 VERIFIED_DRIFT_STATUSES verification."
+    },
+    {
+      "case_id": "pf5_neg_008_g08_replay_pinned_drift_verified",
+      "expected_positive": false,
+      "exercised_gates": [
+        "G08"
+      ],
+      "summary": "Replay mode verifies pinned pass drift SHA despite a newer drift(pinned) record."
+    },
+    {
+      "case_id": "pf5_neg_017_g09_proved_inert_knob",
+      "expected_positive": false,
+      "exercised_gates": [
+        "G09"
+      ],
+      "summary": "Inert knob u__k_inert_17 satisfies G09 via ProvingRecord status='proved_inert'."
+    },
+    {
+      "case_id": "pf5_neg_023_g09_black_box_not_exposed",
+      "expected_positive": false,
+      "exercised_gates": [
+        "G09"
+      ],
+      "summary": "Black-box not_exposed cell satisfies G09 Branch (e) with zero uncovered knobs."
+    },
+    {
+      "case_id": "pf5_neg_025_ar_incremental_baseline_diff",
+      "expected_positive": false,
+      "exercised_gates": [
+        "alias_review"
+      ],
+      "summary": "Incremental baseline_registry_id review skips unchanged row u__stable_25 cleanly."
+    }
+  ]
+}

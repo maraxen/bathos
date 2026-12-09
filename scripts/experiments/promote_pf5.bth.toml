@@ -1,0 +1,30 @@
+[experiment]
+hypothesis = "The PF5 registry gate family (G08, G09, alias_review) detects registry snapshot corruption, drift unverification, unplanned upstream knobs, AST extraction drift, and alias-map lint/D5 review violations with pooled 95% Clopper-Pearson precision and recall lower bounds >= 0.90, mutation_score == 1.0, zero misses, and full per-gate exercise (>= 3 positive, >= 1 negative per gate) over >= 30 positive and >= 30 negative cases."
+
+[outcomes.pass]
+condition = "pooled_cleared AND mutation_score == 1.0 AND precision_cp_lower >= 0.90 AND recall_cp_lower >= 0.90 AND n_eligible_gates == 3"
+decision = "PF5 family clears §7.7 promotion thresholds and all three gates (G08, G09, alias_review) qualify for shadow -> advisory promotion."
+reasoning = "All pooled Clopper-Pearson bounds, cisternal 2-sided Wilson checks, write-isolation checks, owner-confirmed label floors, and per-gate disable-one-gate attributions passed."
+
+[outcomes.fail]
+condition = "NOT (pooled_cleared AND mutation_score == 1.0 AND precision_cp_lower >= 0.90 AND recall_cp_lower >= 0.90 AND n_eligible_gates == 3)"
+decision = "Hold PF5 gates at shadow; resolve owner-confirmation or gate attribution deficits before promotion."
+reasoning = "Either owner-confirmed labels are incomplete, pooled bounds fell below 0.90, or one or more gates had misses or insufficient exercise."
+is_residual = true
+
+[result_schema]
+n_positives = "int"
+n_negatives = "int"
+owner_confirmed_positives = "int"
+owner_confirmed_negatives = "int"
+tp = "int"
+fp = "int"
+tn = "int"
+fn = "int"
+precision = "float"
+recall = "float"
+precision_cp_lower = "float"
+recall_cp_lower = "float"
+mutation_score = "float"
+pooled_cleared = "bool"
+n_eligible_gates = "int"
