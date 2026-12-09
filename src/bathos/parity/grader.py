@@ -13,7 +13,6 @@ Implements Spec 261123 §3.2, §3.4, §3.11, §3.17.1-§3.17.3, §9.3.1-§9.3.2,
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import hashlib
 import io
@@ -895,6 +894,88 @@ def _resolve_decision_fn(spec: str) -> Callable[[Any], Any] | None:
     return resolve_decision_fn(spec)
 
 
+def _has_unknown_input_prefix(raw_map: Mapping[str, Any], corpus_set: set[str]) -> bool:
+    if any(isinstance(v, Mapping) for v in raw_map.values()):
+        return any(not is_sha256_hex(str(k)) or str(k) not in corpus_set for k in raw_map)
+    for raw_k in raw_map:
+        key_s = str(raw_k)
+        if "/" in key_s:
+            prefix = key_s.split("/", 1)[0]
+            if is_sha256_hex(prefix) and prefix not in corpus_set:
+                return True
+    return False
+
+
+def _expand_per_input_member_map(
+    raw_map: Mapping[str, Any],
+    inp_sha: str,
+) -> tuple[dict[str, str], bool]:
+    has_nested = any(isinstance(v, Mapping) for v in raw_map.values())
+    if has_nested:
+        for k, v in raw_map.items():
+            if not is_sha256_hex(str(k)) or not isinstance(v, Mapping):
+                return {}, False
+        sub = raw_map.get(inp_sha)
+        if sub is None:
+            return {}, True
+        out: dict[str, str] = {}
+        for ok, rk in sub.items():
+            if not isinstance(ok, str) or not isinstance(rk, str):
+                return {}, False
+            out[ok] = rk.replace("{input_sha256}", inp_sha)
+        return out, True
+
+    sha_prefixed: list[tuple[str, str]] = []
+    unscoped: list[tuple[str, str]] = []
+    for raw_k, raw_v in raw_map.items():
+        ks = str(raw_k)
+        vs = str(raw_v).replace("{input_sha256}", inp_sha)
+        if "/" in ks and is_sha256_hex(ks.split("/", 1)[0]):
+            sha_prefixed.append((ks, vs))
+        else:
+            unscoped.append((ks, vs))
+    if sha_prefixed:
+        out = dict(unscoped)
+        prefix = f"{inp_sha}/"
+        for ks, vs in sha_prefixed:
+            if ks.startswith(prefix):
+                out[ks[len(prefix) :]] = vs
+        return out, True
+    return dict(unscoped), True
+
+
+def _resolve_per_input_sealed_dump_members(
+    *,
+    inp_sha: str,
+    dump_all: Mapping[str, Any],
+    decl_ref_members: Any,
+    manifest_map_raw: Any,
+) -> tuple[dict[str, str], bool]:
+    if isinstance(decl_ref_members, Mapping) and decl_ref_members:
+        required_map, ok_decl = _expand_per_input_member_map(decl_ref_members, inp_sha)
+        if not ok_decl:
+            return {}, False
+    else:
+        has_sha_prefixed_dump = any(
+            "/" in k and is_sha256_hex(k.split("/", 1)[0]) for k in dump_all
+        )
+        if has_sha_prefixed_dump:
+            prefix = f"{inp_sha}/"
+            required_map = {
+                k[len(prefix) :]: k for k in sorted(dump_all) if k.startswith(prefix)
+            }
+        else:
+            required_map = {k: k for k in sorted(dump_all)}
+
+    if manifest_map_raw is not None:
+        if not isinstance(manifest_map_raw, Mapping):
+            return {}, False
+        manifest_map, ok_man = _expand_per_input_member_map(manifest_map_raw, inp_sha)
+        if not ok_man or manifest_map != required_map:
+            return {}, False
+    return required_map, True
+
+
 def _evaluate_per_input_manifest(
     *,
     manifest: Mapping[str, Any],
@@ -904,7 +985,7 @@ def _evaluate_per_input_manifest(
     ref_kind: str,
     ref_entry: Mapping[str, Any],
     store: ParityStore,
-    sealed_dump_cache: dict[str, dict[str, np.ndarray]],
+    sealed_dump_cache: dict[str, dict[str, np.ndarray | StringArray]],
     rid: str,
     m_sha: Any,
     input_key: tuple[tuple[str, ...], tuple[str, ...]],
@@ -1025,6 +1106,101 @@ def _evaluate_per_input_manifest(
             "reference_source": ref_source,
             "evidence_level": manifest_ev_level,
         }
+
+    corpus_set = set(corpus_list)
+    decl_ref_members = plan_cell.get("reference_members")
+    manifest_map_raw = manifest.get("reference_dump_keys")
+    dump_all_pi: dict[str, Any] | None = None
+    if ref_kind == "sealed_dump":
+        authoritative_dump_sha = str(
+            ref_entry.get("identity", {}).get("dump_sha256", "")
+        ).strip().lower()
+        manifest_dump_sha = manifest.get("reference_dump_sha256")
+        if not authoritative_dump_sha or (
+            manifest_dump_sha is not None
+            and str(manifest_dump_sha).strip().lower() != authoritative_dump_sha
+        ):
+            return {
+                "run_id": rid,
+                "manifest_sha256": m_sha,
+                "verdict": "fail",
+                "flags": ["fixture_mismatch"],
+                "achieved_kinds": [],
+                "max_abs_diff": None,
+                "max_rel_diff": None,
+                "saw_nonfinite_abs": True,
+                "saw_nonfinite_rel": True,
+                "per_array_metrics": {},
+                "tolerance_ref": plan_cell.get("tolerance_id"),
+                "n": 0,
+                "nondegeneracy": {"status": "not_checked"},
+                "input_key": input_key,
+                "input_sha256": inp,
+                "reference_source": ref_source,
+                "evidence_level": manifest_ev_level,
+            }
+        try:
+            if authoritative_dump_sha not in sealed_dump_cache:
+                sealed_dump_cache[authoritative_dump_sha] = load_sealed_dump_arrays(
+                    store, authoritative_dump_sha
+                )
+            dump_all_pi = sealed_dump_cache[authoritative_dump_sha]
+        except (
+            SealedDumpError,
+            FileNotFoundError,
+            ValueError,
+            zipfile.BadZipFile,
+            EOFError,
+            OSError,
+        ):
+            return {
+                "run_id": rid,
+                "manifest_sha256": m_sha,
+                "verdict": "fail",
+                "flags": ["digest_mismatch"],
+                "achieved_kinds": [],
+                "max_abs_diff": None,
+                "max_rel_diff": None,
+                "saw_nonfinite_abs": True,
+                "saw_nonfinite_rel": True,
+                "per_array_metrics": {},
+                "tolerance_ref": plan_cell.get("tolerance_id"),
+                "n": 0,
+                "nondegeneracy": {"status": "not_checked"},
+                "input_key": input_key,
+                "input_sha256": inp,
+                "reference_source": ref_source,
+                "evidence_level": manifest_ev_level,
+            }
+        bad_decl_prefix = (
+            isinstance(decl_ref_members, Mapping)
+            and bool(decl_ref_members)
+            and _has_unknown_input_prefix(decl_ref_members, corpus_set)
+        )
+        bad_man_map = manifest_map_raw is not None and (
+            not isinstance(manifest_map_raw, Mapping)
+            or _has_unknown_input_prefix(manifest_map_raw, corpus_set)
+        )
+        if bad_decl_prefix or bad_man_map:
+            return {
+                "run_id": rid,
+                "manifest_sha256": m_sha,
+                "verdict": "fail",
+                "flags": ["fixture_mismatch"],
+                "achieved_kinds": [],
+                "max_abs_diff": None,
+                "max_rel_diff": None,
+                "saw_nonfinite_abs": True,
+                "saw_nonfinite_rel": True,
+                "per_array_metrics": {},
+                "tolerance_ref": plan_cell.get("tolerance_id"),
+                "n": 0,
+                "nondegeneracy": {"status": "not_checked"},
+                "input_key": input_key,
+                "input_sha256": inp,
+                "reference_source": ref_source,
+                "evidence_level": manifest_ev_level,
+            }
     decision_fn = (
         resolve_decision_fn(use_obj.get("decision_function"))
         if declared_kind == "behavioural"
@@ -1126,15 +1302,11 @@ def _evaluate_per_input_manifest(
         # both_accepted
         try:
             ours_entries = _extract_entries_from_npz(ours_npz, ours_side.get("arrays"))
-            if isinstance(ref_side, Mapping):
-                ref_entries = _extract_entries_from_npz(ref_npz, ref_side.get("arrays"))
-            elif ref_kind == "sealed_dump":
-                dump_sha = str(ref_entry.get("identity", {}).get("dump_sha256", "")).strip().lower()
-                if dump_sha not in sealed_dump_cache:
-                    sealed_dump_cache[dump_sha] = load_sealed_dump_arrays(store, dump_sha)
-                ref_entries = dict(sealed_dump_cache[dump_sha])
-            else:
-                ref_entries = {}
+            ref_entries_bundle = (
+                _extract_entries_from_npz(ref_npz, ref_side.get("arrays"))
+                if (ref_kind != "sealed_dump" and isinstance(ref_side, Mapping))
+                else {}
+            )
         except (ValueError, KeyError):
             saw_fixture_mismatch = True
             n_fail += 1
@@ -1142,6 +1314,37 @@ def _evaluate_per_input_manifest(
             all_within_tol = False
             per_input_results[inp_sha] = {"agreed": False, "status": "digest_mismatch"}
             continue
+
+        ref_dump_keys_pi: dict[str, str] = {}
+        if ref_kind == "sealed_dump":
+            assert dump_all_pi is not None
+            required_map, map_ok = _resolve_per_input_sealed_dump_members(
+                inp_sha=inp_sha,
+                dump_all=dump_all_pi,
+                decl_ref_members=decl_ref_members,
+                manifest_map_raw=manifest_map_raw,
+            )
+            missing_dump_members = [
+                rk for rk in required_map.values() if rk not in dump_all_pi
+            ]
+            if (
+                not map_ok
+                or missing_dump_members
+                or set(ours_entries.keys()) != set(required_map.keys())
+            ):
+                saw_fixture_mismatch = True
+                n_fail += 1
+                all_bitwise = False
+                all_within_tol = False
+                per_input_results[inp_sha] = {"agreed": False, "status": "fixture_mismatch"}
+                continue
+            ref_entries = {
+                out_name: dump_all_pi[ref_key]
+                for out_name, ref_key in required_map.items()
+            }
+            ref_dump_keys_pi = required_map
+        else:
+            ref_entries = ref_entries_bundle
 
         if set(ours_entries.keys()) != set(ref_entries.keys()):
             saw_fixture_mismatch = True
@@ -1158,19 +1361,12 @@ def _evaluate_per_input_manifest(
         ref_batches_nd.append(dict(ref_entries))
         input_keys_nd.append(inp_sha)
 
-        dump_all_pi = None
-        if ref_kind == "sealed_dump":
-            d_sha = str(ref_entry.get("identity", {}).get("dump_sha256", "")).strip().lower()
-            if d_sha and d_sha not in sealed_dump_cache:
-                with contextlib.suppress(SealedDumpError):
-                    sealed_dump_cache[d_sha] = load_sealed_dump_arrays(store, d_sha)
-            dump_all_pi = sealed_dump_cache.get(d_sha)
         g25_inp = check_g25_manifest(
             {**manifest, "input_sha256": {"ours": [inp_sha], "reference": [inp_sha]}},
             ours_arrays=ours_entries,
             ref_arrays=ref_entries,
             dump_arrays=dump_all_pi,
-            ref_dump_keys=dict(manifest.get("reference_dump_keys") or plan_cell.get("reference_members") or {}),
+            ref_dump_keys=ref_dump_keys_pi,
             use=use_obj,
             input_sha=inp_sha,
             is_sealed_ref=(ref_kind == "sealed_dump"),
@@ -1467,7 +1663,7 @@ def _evaluate_single_manifest(
     ref_kind: str,
     ref_entry: Mapping[str, Any],
     store: ParityStore,
-    sealed_dump_cache: dict[str, dict[str, np.ndarray]],
+    sealed_dump_cache: dict[str, dict[str, np.ndarray | StringArray]],
     floor_cache: dict[tuple[str, str | None], bool] | None = None,
     bug_compatible: bool = False,
     effective_use: Mapping[str, Any] | None = None,
@@ -2252,7 +2448,7 @@ def _evaluate_cell(
     run_supersession_edges: Sequence[tuple[str, str, str]],
     declared_cell_runs: Mapping[str, Sequence[str]],
     expected_project_slug: str,
-    sealed_dump_cache: dict[str, dict[str, np.ndarray]],
+    sealed_dump_cache: dict[str, dict[str, np.ndarray | StringArray]],
     hooks: Sequence[CellOverlayHook],
     context: GradeContext | None = None,
     context_hooks: Sequence[ContextCellHook] = (),
@@ -3411,7 +3607,7 @@ def _build_result_payload(
                 registered_decl = tomllib.loads(store.get_bytes(registered_sha).decode("utf-8"))
             except (tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
                 registered_decl = None
-    sealed_dump_cache: dict[str, dict[str, np.ndarray]] = {}
+    sealed_dump_cache: dict[str, dict[str, np.ndarray | StringArray]] = {}
     floor_cache: dict[tuple[str, str | None], bool] = {}
     g11_floor_cache: dict[str, dict[str, Any]] = {}
     raw_pairs_by_cell_id: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
