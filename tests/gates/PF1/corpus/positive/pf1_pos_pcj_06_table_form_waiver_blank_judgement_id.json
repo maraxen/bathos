@@ -1,0 +1,17 @@
+{
+  "case_id": "pf1_pos_pcj_06_table_form_waiver_blank_judgement_id",
+  "family": "PF1",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35c-non-implementer-261209",
+  "description": "pre_commit_judgement: table-form [waiver] has blank judgement_id.",
+  "payload": {
+    "staged_declaration": {
+      "waiver": {
+        "reason_code": "visualization",
+        "reason_text": "Plot only",
+        "judgement_id": "  "
+      }
+    }
+  }
+}
