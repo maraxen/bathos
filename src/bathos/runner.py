@@ -3113,14 +3113,24 @@ def _run_script_impl(
                 cwd=str(cwd),
                 path=f"outputs/{run.id[:8]}",
             )
-            print(
+            warn_msg = (
                 f"warning: outputs/ is not gitignored in {cwd}; writing outputs/{run.id[:8]}/ "
                 "will leave the working tree dirty for subsequent runs (triggering dirty_runs in "
                 "parity grading). Add `/outputs/` to .gitignore (or set `[lock] ignore_outputs = true` "
                 "in .bth.toml), and supersede any stale/failed runs with "
-                f"`bth supersede add run {run.id} run <clean_run_id> \"<reason>\"`.",
-                file=sys.stderr,
+                f"`bth supersede add run {run.id} run <clean_run_id> \"<reason>\"`."
             )
+            collected = run_advisories_var.get(None)
+            if collected is not None:
+                collected.append(
+                    {
+                        "code": "outputs_unignored",
+                        "message": warn_msg,
+                        "path": f"outputs/{run.id[:8]}",
+                    }
+                )
+            else:
+                print(warn_msg, file=sys.stderr)
     # WP12c: the child's own run id under its own name. BTH_RUN_ID is the remote-launch input
     # (runner.py: read when BTH_REMOTE_LAUNCH=1), so a nested `bth run` must not inherit it.
     env["BTH_CHILD_RUN_ID"] = run.id

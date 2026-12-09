@@ -260,3 +260,22 @@ def test_run_outside_git_repo_emits_no_outputs_gitignore_warning(tmp_path: Path,
 
     assert _run(script, work, tmp_path / "cat") == 0
     assert "outputs/ is not gitignored" not in capsys.readouterr().err
+
+
+def test_run_routes_unignored_outputs_warning_via_run_advisories_var(tmp_path: Path, capsys):
+    """MCP/CLI JSON callers using run_advisories_var receive the warning without corrupting stdout/stderr JSON."""
+    from bathos.telemetry import run_advisories_var
+
+    repo = tmp_path / "repo_adv"
+    repo.mkdir()
+    script = _repo(repo)
+    advisories: list[dict] = []
+    token = run_advisories_var.set(advisories)
+    try:
+        assert _run(script, repo, tmp_path / "cat") == 0
+    finally:
+        run_advisories_var.reset(token)
+
+    err = capsys.readouterr().err
+    assert "outputs/ is not gitignored" not in err
+    assert any(a.get("code") == "outputs_unignored" for a in advisories)
