@@ -1,4 +1,4 @@
-# bathos Internal Docs
+# clean-room-isolation-evidence-spec Internal Docs
 
 Superseded and archived docs: [HISTORY.md](HISTORY.md).
 
@@ -15,9 +15,9 @@ Superseded and archived docs: [HISTORY.md](HISTORY.md).
 - [260601_v061-sprint-close](handoffs/260601_v061-sprint-close.md)
 
 ## Plans
+- [261123_v016-sprint-charter](plans/261123_v016-sprint-charter.md) — Locked sprint scope, sequencing, deferrals, and mechanized process controls derived from 2026-11-23 praxia backlog/debt/lessons audit and ground-truth repo verification.
 - [261111_bearings-slice3-shadow](plans/261111_bearings-slice3-shadow.md) — Plan for wiring Bearings into cisternal shadow mode: at-work labels from bth run, expanded binary subjects, mode-state TOMLs, isolation test, shadow log location.
 - [261104_bearings-slice1-charter](plans/261104_bearings-slice1-charter.md) — Build plan for Bearings slice 1 (AC-1, AC-2, AC-3 ext half): charter file, human-only hash-bound confirmation, purpose-ledger pivot, folds; dispatch brief for agy.
-- [261104_bearings-slice2-packet-reading](plans/261104_bearings-slice2-packet-reading.md) — Build plan for Bearings slice 2 (AC-4, AC-5, AC-3 atom half): deterministic blind packet read from a git ref, citation-checked reading record, separate mapper step that produces mapped/unmapped/silent items (superseded; Bearings v1 shipped in v0.15.0 PR #161).
 - [260828_cyclopts-migration-milestone-2-scope](plans/260828_cyclopts-migration-milestone-2-scope.md) — Cyclopts CLI migration — Milestone 2 scope (backlog
 - [260805_deferred-item-triage-reconcile-the-handoff-backlog](plans/260805_deferred-item-triage-reconcile-the-handoff-backlog.md) — Scope for a one-time sweep of 42 deferred handoff entries plus a session-close reconciliation step, after Postgres evidence showed the defect is stale handoffs rather than untracked work
 - [260710_asr-rigor-ports-sprint-composition](plans/260710_asr-rigor-ports-sprint-composition.md) — port asr's C1–C5 rigor mechanisms into bathos core: BP-1 C3 concentration lint (`linter.py`), BP-2 C1 `[confounds.synthetic_recovery]` gate (`claim.py` AC-13 + `parity.py` submit-gate templates), BP-3 C5 negative-claim check (`validate_claim`); C2 needs a schema field (Appendix A), C4 stays in asr (Appendix B)
@@ -29,7 +29,19 @@ Superseded and archived docs: [HISTORY.md](HISTORY.md).
 - [260515_v02-sprint-plan](plans/260515_v02-sprint-plan.md)
 
 ## Specs
-- [261106_result-validity-supersession-archive-design](specs/261106_result-validity-supersession-archive-design.md) — Design (pre-spec) for task 261106_archive-supersession: instrument defect ranges with version backfill from uv.lock, hidden-by-default reads/cites for void/affected/superseded/archived results, evidence tiers incl. spike, distance-from-present annotations, a lightweight findings register with supersession edges, session-start current-beliefs view, and a batch archive sweep with a self-contained doc store that can be pointed at .praxia/docs. Phased: P1 stop the leak, P2 findings + tiers, P3 archive sweep.
+- [261209_clean-room-evidence-completion](specs/261209_clean-room-evidence-completion.md) — Delta spec on the parity-evidence epic: binds bathos to WP23-25 for isolation and adds the evidence axes the epic leaves open, so a clean_room label cannot attest independence without evidence.
+- [261209_design-the-architecture-that-makes-batho](specs/261209_design-the-architecture-that-makes-batho.md)
+- [261203_parity-operational-gaps-6924-6929](specs/261203_parity-operational-gaps-6924-6929.md)
+- [261203_regime-parity-blast-radius-3831-3833](specs/261203_regime-parity-blast-radius-3831-3833.md)
+- [261201_epistemic-outcomes-and-escalation-packet](specs/261201_epistemic-outcomes-and-escalation-packet.md) — Specification for bathos #3097: reserved epistemic outcome labels (undecidable_with_this_data, escalated, stopped_no_decision_change) with fail-closed structural metadata, git-tracked .bth/escalations/*.toml decision packets with human/chair resolution reusing bathos.stepback.escalation, downstream non-building enforcement across bth run/submit/claim/campaign/lint with blocked_scope isolation, missing S3/S8 step-back triggers in src/bathos/stepback/triggers.py, CLI/MCP parity, error taxonomy, and corpus rule cards.
+- [261130_closure-register-and-branch-aware-records](specs/261130_closure-register-and-branch-aware-records.md) — Specification for bathos #3350 (P1 Closure Register: bth avenue + .bth/closures.toml with fixed 7-state vocabulary, structured scope, limiting mechanism, reopen guard, and read-time validity integration) and #3351 (P1 Branch-Aware Records: git-object and catalog ancestry checks in bth session-start and bth check, offline/cluster-safe), with clean composition seams for bth finding and future #3352, #3353, #3284.
+- [261130_direction-checks-headroom-and-unrun-arms](specs/261130_direction-checks-headroom-and-unrun-arms.md) — Specification for bathos direction checks (asr #3353): intermediate-vs-end-metric headroom gating at sidecar validation, campaign creation, and step-back review; deterministic built-but-unrun-arm and stale-open-campaign detection before negative conclusion; per-avenue circling rollup integrating with .bth/closures.toml and avenue_id; DSGN-009 and DSGN-010 rule cards; and CLI/MCP surfaces.
+- [261130_human-campaign-approval-cli](specs/261130_human-campaign-approval-cli.md)
+- [261130_measure-provenance-calibration-probes-and-estimands](specs/261130_measure-provenance-calibration-probes-and-estimands.md) — Specification for bathos idea-004 (dynamic-range and calibration exploratory probes with intuition-building summaries and confirmatory gating), #3096 (per-metric measure provenance on result_schema_meta and borrowed-threshold convention alignment), and #2677 (machine-checkable [estimand], [[nulls]], [[assumptions]], and catalog-backed coverage-vs-power validation per Principles P1-P6).
+- [261130_sidecar-scope-premises](specs/261130_sidecar-scope-premises.md)
+- [261130_verdict-scope-strength-and-failure-taxonomy](specs/261130_verdict-scope-strength-and-failure-taxonomy.md) — Specification for asr #3352 (structured verdict scope, mechanism, closure_strength, reopen_condition, variables_never_varied; addendum supersedes_claim banners across all read/cite/review/export surfaces; negative-claim lint gate) and asr #3354 (negative-outcome failure_class taxonomy + establishing_control on postmortems and verdicts, undetermined weak-closure reporting in src/bathos/closures.py, and HYG-011 / HYG-012 corpus cards + small-instance enumeration diagnostic reference).
+- [261125_cross-host-run-sync-and-import](specs/261125_cross-host-run-sync-and-import.md) — Closes the cross-host runlog gap exposed by remote run e88aa486 on titanix: defines canonical verifiable run bundles (bathos.bundle.v1), durable import receipts, selective pull (bth sync --pull --run), offline export/import (bth bundle export/import, bth import), local worktree/sidecar resolution, equivocation detection, remote reap protection, launch-time remote execution (bth run --on), and runtime output binding.
+- [261113_stoichiometry-stage-graph-and-strict-citation-coords](specs/261113_stoichiometry-stage-graph-and-strict-citation-coords.md)
 - [261106_result-validity-supersession-archive](specs/261106_result-validity-supersession-archive.md) — Comprehensive production specification for task 261106_archive-supersession: instrument defect ranges with version backfill from uv.lock and metadata, read-time validity filtering & refusal gates across 13 surfaces, evidence tiers including spike, distance-from-present annotations, a lightweight findings register with supersession edges, session-start current beliefs view, batch archive sweeps, praxia-compatible document store, and backfill migration for asr and tev_design.
 - [261104_bearings-multiscale-goal-awareness](specs/261104_bearings-multiscale-goal-awareness.md) — Owner-confirmed project charter, purpose ledger and blind cold reader over runs and docs, observe-only, with pre-registered shadow exit
 - [261027_step-back-reviews-advisor-committee-escalation](specs/261027_step-back-reviews-advisor-committee-escalation.md) — Exhaustive architectural specification for Task 261027_step-back-reviews: automated event triggers with mathematical guard clauses, 5-dimension scored rubric with hierarchical gap-free evaluation and hard-floor veto, 5 qualitative cognitive modes with campaign domain evidence citations, authenticated reviewer independence constraints, 4-tier escalation ladder terminating at the human chair with unconditional FastMCP refusal and TTY/chair-token enforcement, meta-signals 15-18 with dispatch-telemetry guards, Cyclopts CLI/FastMCP tooling parity, DuckDB schema v19 migration, and advisor brief matrix integration.
@@ -63,10 +75,11 @@ Superseded and archived docs: [HISTORY.md](HISTORY.md).
 - [260515_bathos-design](specs/260515_bathos-design.md)
 - [260515_bathos-v01-plan](specs/260515_bathos-v01-plan.md)
 
+## Manifests
+
 ## Actuation Surfaces
 
 ## Audits
-- [261022_locked-worktrees-uncommitted](audits/261022_locked-worktrees-uncommitted.md) — Locked worktrees in this repo found holding modified tracked files during the 261022 disk audit; nothing touched, owner to commit or discard
 - [261111_bearings-slice3-two-surface-review](audits/261111_bearings-slice3-two-surface-review.md) — Cursor (correctness, merge) and Antigravity (measurement) review of slice 3 shadow gates and the main merge; verified findings and verdicts
 - [261110_bearings-ac9-two-surface-review](audits/261110_bearings-ac9-two-surface-review.md) — Two-surface review of the AC-9 commits on wt/261104_bearings-ac7; slug leaks and two scoring defects confirmed
 - [261106_p1-dryrun-counts](audits/261106_p1-dryrun-counts.md)
@@ -76,8 +89,6 @@ Superseded and archived docs: [HISTORY.md](HISTORY.md).
 - [261015_exploratory-mode-contract-adversarial-review](audits/261015_exploratory-mode-contract-adversarial-review.md) — Spec-challenger findings C1-C25 and spec-defender rulings for specs/261015_exploratory-mode-contract.md, run sequentially
 
 ## Research
-- [261028_success-modes-catalog](research/261028_success-modes-catalog.md) — Fourteen success modes paired with failure modes from protein-science sessions (abstain, escalate, step back, pilot, pooling unit, batch confound, ...), with triggers, performed imitations, scoring and bathos coverage gaps
-- [261027_advisor-checkpoints-step-back-research](research/261027_advisor-checkpoints-step-back-research.md) — Notebook-grounded findings and lessons from praxia/bathos history on advisor-style step-back checkpoints, checks satisfied without their intent, mutation-style check evaluation, and forecast scoring of hypotheses
 - [261106_bearings-ac7d-literature-notes](research/261106_bearings-ac7d-literature-notes.md) — Pre-score notes on planted-partition detectability limits, framing how an AC-7d pass or fail will be read
 - [261106_validity-prior-art](research/261106_validity-prior-art.md) — Phase 2 Prior Art Research for bathos task 261106_archive-supersession: external invalidation and supersession patterns across 9 domains (MLOps, DataLad, W3C PROV, Bazel/Nix, Retraction Watch, GRADE, 21 CFR Part 11, OSV, ADR), in-depth evaluation of in-house prototypes in tev_design, asr, and praxia, empirical count verifications, and architectural recommendations for the Phase 3 specification.
 - [261106_validity-surfaces-recon](research/261106_validity-surfaces-recon.md) — Comprehensive code reconnaissance verifying Section 3 evidence rows, mapping all D3 read/write surfaces to exact path:line insertion points, root-causing null dependency_provenance, and inventorying reusable machinery in bathos.
@@ -103,14 +114,11 @@ Superseded and archived docs: [HISTORY.md](HISTORY.md).
 - [260520_prereg-nonrepudiation-design](preregistration/260520_prereg-nonrepudiation-design.md)
 
 ## Reference
-- [261013_duckdb-storage-version-split](reference/261013_duckdb-storage-version-split.md) — Why bth sql/show/get_run can fail with "version number 69" on a machine where nothing is wrong, how to diagnose it in one command, and why bathos now declares prerelease = "allow"
 
 ## Roadmaps
 
 ## Archive
 - [handoffs_migrated_260828_001](archive/handoffs_migrated_260828_001.md)
-
-## Residue cards
 
 ## Misc
 - [260515_mission](misc/260515_mission.md)

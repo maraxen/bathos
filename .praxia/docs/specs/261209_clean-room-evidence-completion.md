@@ -5,7 +5,7 @@ status: draft
 task_id: 261209_clean-room-isolation-evidence
 date: '261209'
 backlog_ids: ''
-adversarial_review: 'round 1: challenger dsp_b1f854c1cccd55d1 (6 blocking), defender dsp_7b0212d6f8714e1d; round 2: challenger dsp_eb9b694b20225c10 (4 blocking), defender dsp_b1668c8122a988e9; round 3: challenger dsp_45e3bf847200b6dd (3 blocking), defender dsp_c52f30e9dd1a5873; round 4: challenger dsp_6a143dcb982a7c44 (5 blocking), defender dsp_459ec5be72da9660; r4 applies all concessions'
+adversarial_review: 'round 1: challenger dsp_b1f854c1cccd55d1 (6 blocking), defender dsp_7b0212d6f8714e1d; round 2: challenger dsp_eb9b694b20225c10 (4 blocking), defender dsp_b1668c8122a988e9; round 3: challenger dsp_45e3bf847200b6dd (3 blocking), defender dsp_c52f30e9dd1a5873; round 4: challenger dsp_6a143dcb982a7c44 (5 blocking), defender dsp_459ec5be72da9660; round 5: challenger dsp_80335600869484c2 (2 blocking, 15 warning), no defender; r5 applies the 2 blocking fixes without re-review and lists the warnings as open (section 10). NOT CONVERGED'
 ---
 # Clean-room evidence completion: session binding, spec-review gate, similarity, licence policy, exposure ledger and independence consumption (delta on parity epic 261123 §5)
 
@@ -157,7 +157,7 @@ this mechanism.
 
 | Axis | Waivable | Never waivable |
 |---|---|---|
-| `isolation` | `audit_absent`, `level_l1`, `unsessioned_change`; `scan_match` findings, each named | `level_overclaimed`, `overlapping_segments`, `segment_unsealed` |
+| `isolation` | `audit_absent`, `audit_incomplete`, `level_l1`, `unsessioned_change`; `scan_match`, `symlink_out` and `audit_finding` findings, each named | `level_overclaimed`, `overlapping_segments`, `segment_unsealed`, `post_seal_activity` |
 | `spec_review` | `scan_absent`, `prompt_unscanned`, `spec_sha_unverifiable`; `code_like` rows and scan flags, each named | `opened_before_release`, `control_missed`, `spec_sha_mismatch` |
 | `similarity` | flags, each named | `uncalibrated`, `store_readable` |
 | `licence` | none. `needs_basis` is met by a basis judgement (CR-6); a `blocked` row changes only when the owner changes the policy | all |
@@ -279,16 +279,21 @@ This package has two parts. The **state rule** needs only CR-1 and is built with
 consumer and workspace scan** need WP24, WP25 and CR-3.
 
 - **State rule.** Collect the reasons that apply, then use §4 (`failed` wins; R9).
-  - Failures: `scan_match` (one per finding of the workspace scan), `level_overclaimed`
-    (`level_claimed` above the level achieved), `overlapping_segments`, `evidence_missing`.
+  - Failures: `scan_match` (one per finding of the workspace scan), `symlink_out`, `audit_finding`
+    (one per entry of the audit's `findings[]`), `level_overclaimed` (`level_claimed` above the level
+    achieved), `overlapping_segments`, `evidence_missing`.
   - Gaps: `no_inputs` (no implementer segment), `segment_unsealed`, `unsessioned_change`,
-    `audit_absent` (no WP25 audit record, which is every record until WP24 and WP25 exist),
-    `level_l1` (the audit's level is `L1`).
-  - `verified`: no reason applies. That requires an audit level of `L2-hook` or above with no finding,
+    `post_seal_activity` (CR-1), `audit_absent` (no WP25 audit record, which is every record until
+    WP24 and WP25 exist), `audit_incomplete` (the audit's `session_ids[]` does not include every
+    implementer segment's session), `level_l1` (the level achieved is `L1`).
+  - `verified`: no reason applies. That requires a level achieved of `L2-hook` or above, an audit that covers every implementer segment and has no
+    finding,
     and an unbroken chain of sealed segments.
   - Epic §5.5: `L1` does not show the implementer did not read upstream, so `L1` is never `verified`.
 - **Level achieved** is `none` with no audit record and no registered implementer session, `L1`
-  (self-reported) with registered sessions and no audit record, and otherwise the audit's value. Order:
+  (self-reported) with registered sessions and no audit record, and otherwise the lowest of the
+  audit's value and every cap. Caps, each to `L1`: a `referenced` implementer seal (CR-1), and
+  `verifier_store_not_denied` (below). A capped level therefore yields `level_l1`. Order:
   `none` < `L1` < `L2-hook` < `L2-os`. `level_claimed` is never an input.
 - **Audit input.** The WP25 audit record. Minimum fields this spec needs: `level_achieved`
   (`L1` | `L2-hook` | `L2-os`), `l3` (bool), `findings[]`, `session_ids[]`, and its sha256 (A15).
@@ -319,7 +324,7 @@ consumer and workspace scan** need WP24, WP25 and CR-3.
 AC-2.1 With a WP25 audit record, `bth cleanroom assess R` reports the isolation axis from it, with `level_claimed` beside it.
 AC-2.2 `bth cleanroom scan-workspace --record R --session K` writes detail to the verifier store and a count-only `cleanroom_scan` ledger entry.
 AC-2.3 Re-running the scan on an unchanged worktree and commit set gives the same result sha256.
-**NC:** no audit record, one sealed implementer segment [`not_evaluated`, `audit_absent`]; no implementer segment at all [`not_evaluated`, `no_inputs`, not waivable]; claimed `L2-os`, achieved `L2-hook` [`failed`, `level_overclaimed`, not waivable]; a byte-identical upstream file under another name [`scan_match`]; the same file with whitespace and comments changed [`scan_match` via normalised hash]; an upstream file committed then deleted in a later commit [`scan_match` from the object scan]; a `scan_match` on an identical licence text, waived by a person naming it [`waived`]; a waiver that names one of two matches [not `waived`]; `scan-workspace` with cwd inside a marked worktree [refused]; an unreadable worktree file [scan fails, never skipped]; a symlink to a path outside the worktree [`symlink_out`]; a deny policy that omits the store root [isolation capped at `L1`, `verifier_store_not_denied`; similarity `not_evaluated`, `store_readable`]; audit level `L1` with no findings [`not_evaluated`, `level_l1`, never `verified`].
+**NC:** no audit record, one sealed implementer segment [`not_evaluated`, `audit_absent`]; no implementer segment at all [`not_evaluated`, `no_inputs`, not waivable]; claimed `L2-os`, achieved `L2-hook` [`failed`, `level_overclaimed`, not waivable]; a byte-identical upstream file under another name [`scan_match`]; the same file with whitespace and comments changed [`scan_match` via normalised hash]; an upstream file committed then deleted in a later commit [`scan_match` from the object scan]; a `scan_match` on an identical licence text, waived by a person naming it [isolation `waived`; the exposure entry the match caused needs its own waiver on the exposure axis]; a waiver that names one of two matches [not `waived`]; `scan-workspace` with cwd inside a marked worktree [refused]; an unreadable worktree file [scan fails, never skipped]; a symlink to a path outside the worktree [`symlink_out`]; a deny policy that omits the store root [isolation capped at `L1`, `verifier_store_not_denied`; similarity `not_evaluated`, `store_readable`]; audit level `L1` with no findings [`not_evaluated`, `level_l1`, never `verified`].
 
 ### CR-3 Upstream fingerprint, verifier-only (supports G1, G5)
 
@@ -519,7 +524,7 @@ AC-6.3 Output for this axis says "policy verdict"; a test asserts "compliant", "
   - The `open` of a `verifier` or `spec_author` session: an entry for that session.
   - A `bth cleanroom fingerprint` run: an entry for its actor.
   - A WP25 derived read-log hit; a CR-2 `scan_match`; a manual entry by the owner.
-  - `fingerprint_store_readable` (CR-2) is recorded as a finding on this axis, not as an entry:
+  - `verifier_store_not_denied` (CR-2) is recorded as a finding on this axis, not as an entry:
     readable is not read.
   - `spec_reviewer` is not a source: the reviewer does not read upstream (CR-4).
 - **What crosses the wall.** Two artifacts: the functional spec and the redacted discrepancy view.
@@ -608,7 +613,8 @@ AC-7.3 `assess` re-checks, so exposure recorded after `open` still fails the axi
   `claims_independence` is true, so other claims are untouched.
 - **What the claim check reads.** The ledger (one `verify_chain` per process, cached by head id); the
   stored assessment, whose sha256 it recomputes from the stored JSON; the record's current
-  declaration; the project's gate stages; and the git repository at `project_root`, to compute
+  declaration; the licence policy file and the store's audit records for the record, by sha256;
+  the project's gate stages; and the git repository at `project_root`, to compute
   `impl_tree_sha256(run.git_hash, sealed_tree.paths)`. It needs no transcript, fingerprint or verifier
   store.
 - **Refused at every gate stage (R5, OD-CR9).**
@@ -617,8 +623,11 @@ AC-7.3 `assess` re-checks, so exposure recorded after `open` still fails the axi
   - `cleanroom_store_unavailable`: the store or ledger is unreachable, disabled, misconfigured, fails
     `verify_chain`, or holds an assessment that does not match its sha256.
   - `assessment_stale`: an entry of the kinds listed for `scope_head_entry_id` exists above it, or the
-    record's current declaration sha256 differs from the assessment's `declaration_sha256`.
-    The remedy is to run `assess` again.
+    record's current declaration sha256 differs from the assessment's `declaration_sha256`, or the
+    licence policy file's current sha256 differs from the one the assessment stores, or the parity
+    store holds a WP25 audit record for the record other than the one whose sha256 the assessment
+    stores. The deny-policy blob is content-addressed by the `open` entry and cannot change. The
+    remedy is to run `assess` again.
   - `assessment_scope_mismatch`: the run is not the code the record attests. Reasons: `run_dirty`
     (`git_dirty` is true); `run_sha_unknown` (`git_hash` is not a 40-hex sha); `no_sealed_tree`;
     `tree_not_sealed` (`impl_tree_sha256(run.git_hash, sealed_tree.paths)` differs from the sealed
@@ -641,7 +650,9 @@ AC-7.3 `assess` re-checks, so exposure recorded after `open` still fails the axi
 **Before WP24 and WP25 exist.** Isolation is `not_evaluated` (`audit_absent`) for every record with a
 sealed implementer segment, so every independence claim is refused unless a person waives isolation on
 that record (§4). The report then reads `isolation: waived (audit_absent), achieved L1`. A record with
-no sealed implementer segment cannot be waived and cannot support a claim. This is the intended
+no sealed implementer segment cannot be waived and cannot support a claim. Neither can a record whose
+declaration claims `L2-hook` or `L2-os` today: that is `level_overclaimed`, which is never waivable, so
+the declaration must first claim `L1`. This is the intended
 behaviour during the build, not a gap.
 
 **Legacy.** A `clean_room` record with no assessment is shown as `L1 (legacy, declared)` per OD15.
@@ -734,6 +745,30 @@ a submodule; what a dispatching session retained from a spec draft; or
 compliance with any licence, contract, patent or trade-secret obligation. The report never uses
 "untainted", "compliant" or "cleared".
 
+## 10. Open review items (round 5, not resolved)
+
+The adversarial review was stopped after round 5 without converging. Blocking counts by round were
+6, 4, 3, 5, 2. The two round-5 blocking objections (C5-01, C5-02) are applied in r5 and have **not**
+been re-reviewed. The warnings below are open. Each needs a decision before the package it names is
+planned.
+
+| Id | Package | Open item |
+|---|---|---|
+| C5-04 | §4, CR-4 | A waiver needs a sealed implementer segment, but CR-4 needs spec-scan flags adjudicated before release, which precedes the first implementer `open`. Spec-review waivers need a binding that exists before any seal (for example the `spec_sha256`) |
+| C5-06 | CR-1, CR-8 | The record's declared `[implementation] paths` is never compared with the `paths[]` stored at `seal`. The declaration-sha staleness check catches an edit after the assessment, but not a declaration that differed from the seal when assessed |
+| C5-07 | CR-1 | `--worktree` and `--tip` are caller statements, and `open` and `seal` have no refusal when run from inside a marked clean-room worktree |
+| C5-08 | CR-1 | Only the sha256 of the refs snapshot is stored, so `seal.commits[]` cannot be rebuilt from the entry. The snapshot itself must be stored (parity store, content-addressed) |
+| C5-09 | CR-4 step 5 | The prompt scan has no command, AC, named runner, ordering check against the `open` entry, or stated behaviour at `enforce` when a flag exists; `prompt_sha256` is not checked against the transcript |
+| C5-10 | §4, CR-5, CR-6, CR-7 | Reason-code gaps: similarity has no `no_inputs` case; the exposure "matching entry" failure and the licence missing-basis failure have no reason codes |
+| C5-11 | CR-1, CR-4, §4 | The A14, A16 and A18 probes have no acceptance criterion (A10 has AC-1.6, A20 has AC-1.7) |
+| C5-12 | §4, CR-4 | The gate table lists "implementer `open` before release" as a stage-dependent consumer, but CR-4 states no refusal of such an `open`; `CLEANROOM_EXPOSED` is refused "in `enforce`" in CR-7 and unconditionally in CR-4 |
+| C5-13 | CR-1, CR-7 | `open` takes one `upstream` alias while a record may have modules with several upstreams; where owner-added aliases are stored is unspecified |
+| C5-14 | CR-1, CR-7 | `opened_by` is the actor who ran `open`, which need not be the author of the prompt. The exposure rule for persons needs a prompt-author field or must say `opened_by` |
+| C5-15 | CR-8 | `cleanroom_record_id` may appear on `[port_provenance]` and on each module entry with different values; which assessment the claim check uses, or whether all must pass, is unstated |
+| C5-16 | CR-8 | Coverage shows the tree under `paths` is the sealed tree. Nothing ties the modules the run's `[port_provenance]` cites to those paths |
+| C5-17 | CR-3, CR-6 | A `fingerprint` run reads upstream but is not subject to the `read_for_spec` policy check |
+| C5-18 | CR-8 | How a claim that does meet R7 is rendered is undefined, and the AC-8.4 ban on the word "independent" conflicts with output that echoes the claim's own text |
+
 ## Revision log
 
 - r0 (2026-12-09): first draft from brainstorm `588a4b48` and a read of epic §5 at revision 11.
@@ -787,3 +822,11 @@ compliance with any licence, contract, patent or trade-secret obligation. The re
   built later (C4-09); AC renumbering and AC-8.3 wording (C4-10).
   One departure from the defender: a workspace-scan match is waivable by name (OD-CR14) instead of
   never waivable with a token floor, because an identical licence text would otherwise end a record.
+- r5 (2026-12-09): round 5. Challenger `dsp_80335600869484c2` raised C5-01 to C5-18 (2 blocking, 15
+  warning, 1 suggestion). No defender round was run and the review was stopped here. Applied without
+  re-review: level achieved is the lowest of the audit value and every cap, and audit findings,
+  `symlink_out` and `post_seal_activity` have reason codes and waiver-table entries (C5-01); the audit
+  must cover every implementer segment (`audit_incomplete`), and a changed licence policy file or a
+  newer audit record makes the assessment stale (C5-02). Also: `level_overclaimed` stated in the
+  pre-WP24 paragraph (C5-03); the `scan_match` NC corrected (C5-05); a dangling finding name fixed
+  (C5-11, first half). Everything else is listed in section 10.
