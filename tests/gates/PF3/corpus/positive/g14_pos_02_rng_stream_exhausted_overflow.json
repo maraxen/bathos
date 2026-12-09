@@ -1,0 +1,34 @@
+{
+  "case_id": "g14_pos_02_rng_stream_exhausted_overflow",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G14 defect: RNG draw site overflowed stream length (cursor > length, overflow=True).",
+  "payload": {
+    "g14_rng": {
+      "manifest": {
+        "witnesses": {
+          "rng_streams": {
+            "passed": true,
+            "status": "pass",
+            "sites": [
+              {
+                "site_id": "dropout",
+                "cursor": 6,
+                "length": 4,
+                "overflow": true,
+                "status": "exhausted"
+              }
+            ],
+            "c_rng0": {
+              "passed": true,
+              "random_primitives": [],
+              "generator_constructions": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

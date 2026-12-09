@@ -1,0 +1,66 @@
+{
+  "case_id": "g06_neg_03_chained_record_verified",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G06 clean: chained_record base result resolves in store and matches base_result_sha256.",
+  "payload": {
+    "g06_env": {
+      "runs": [
+        {
+          "id": "r-g06-ok3",
+          "project_slug": "demo-proj"
+        }
+      ],
+      "loaded_files": {
+        "r-g06-ok3": {
+          "code_keys": [
+            {
+              "package": "demo_pkg",
+              "status": "ok",
+              "coverage": "exit_hook_only",
+              "scope": "package",
+              "code_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ]
+        }
+      },
+      "manifests": [
+        {
+          "run_id": "r-g06-ok3",
+          "compared_calls": [
+            {
+              "side": "ours",
+              "outcome": "returned",
+              "code_key": {
+                "status": "deferred",
+                "provider": "file_hash",
+                "package": "demo_pkg"
+              }
+            }
+          ]
+        }
+      ],
+      "chained_base_result": {
+        "record_id": "base-rec-v1",
+        "record_sha256": "1111111111110000000000000000000000000000000000000000000000000000",
+        "clauses": [
+          {
+            "id": "c1",
+            "axes": {}
+          }
+        ]
+      },
+      "bind_chained_sha": true,
+      "ref_entry": {
+        "kind": "chained_record",
+        "identity": {
+          "base_record": "base-rec-v1@111111111111",
+          "base_result_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        }
+      },
+      "pairing": "fixture"
+    }
+  }
+}

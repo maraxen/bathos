@@ -1,0 +1,90 @@
+{
+  "case_id": "g25_pos_01_ours_equals_reference_self_comparison",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G25 spec-required NC: stored 'ours' array equals reference array while compared_calls recorded ours output (digest_mismatch).",
+  "payload": {
+    "g25_calls": {
+      "use_write_cell_evidence": true,
+      "auto_fill_digests": true,
+      "ours_arrays": {
+        "scores": {
+          "values": [
+            9.0,
+            8.0
+          ],
+          "dtype": "float32"
+        }
+      },
+      "ref_arrays": {
+        "scores": {
+          "values": [
+            9.0,
+            8.0
+          ],
+          "dtype": "float32"
+        }
+      },
+      "actual_ours_arrays": {
+        "scores": {
+          "values": [
+            1.0,
+            2.0
+          ],
+          "dtype": "float32"
+        }
+      },
+      "use": {
+        "id": "u1",
+        "parity_kind": "within_tolerance"
+      },
+      "manifest": {
+        "record_id": "rec-g25-spoof",
+        "cell_id": "0000000000000000",
+        "run_id": "r-g25-spoof",
+        "input_sha256": {
+          "ours": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "reference": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ]
+        },
+        "compared_calls": [
+          {
+            "schema": "bathos.compared_call/1",
+            "side": "ours",
+            "entry": {
+              "qualname": "demo_pkg.score",
+              "file_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "input_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "outcome": "returned",
+            "output_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "exit_status": 0,
+            "call_count": 1,
+            "pid": 4242,
+            "auto_digest": "actual_ours"
+          },
+          {
+            "schema": "bathos.compared_call/1",
+            "side": "reference",
+            "entry": {
+              "qualname": "demo_pkg.score",
+              "file_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "input_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "outcome": "returned",
+            "output_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "exit_status": 0,
+            "call_count": 1,
+            "pid": 4242,
+            "auto_digest": "reference"
+          }
+        ]
+      }
+    }
+  }
+}

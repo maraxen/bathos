@@ -1,0 +1,33 @@
+{
+  "case_id": "g24_neg_01_own_path_dispatch_verified",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G24 clean: g24_dispatch proves non-zero own dispatches, zero delegation, and distinct code keys.",
+  "payload": {
+    "g24_dispatch": {
+      "ref_kind": "reference_implementation",
+      "manifest": {
+        "witnesses": {
+          "g24_dispatch": {
+            "dispatch_count": 3,
+            "raw_entry_calls": 1,
+            "delegated_to_reference": false,
+            "reference_calls_during_ours": 0,
+            "passed": true,
+            "code_keys_differ": true,
+            "ours_code_key": {
+              "status": "ok",
+              "code_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "reference_code_key": {
+              "status": "ok",
+              "code_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          }
+        }
+      }
+    }
+  }
+}

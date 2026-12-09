@@ -1,0 +1,52 @@
+{
+  "case_id": "g13_neg_02_cnp_within_repro_floor_with_tol",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G13 clean: C-NP within repro floor cleared with a declared tolerance and valid witness.",
+  "payload": {
+    "g13_cnp": {
+      "has_tolerance": true,
+      "manifest": {
+        "witnesses": {
+          "c_np": {
+            "status": "c_np_within_repro_floor",
+            "passed": true,
+            "off_1_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "off_2_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "on_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "c_np_within_repro_floor": true,
+            "repro_floor_status": "c_np_within_repro_floor"
+          }
+        }
+      },
+      "ours_batches": [
+        {
+          "scores": {
+            "values": [
+              1.0,
+              2.5,
+              3.5,
+              4.5
+            ],
+            "dtype": "float32"
+          }
+        }
+      ],
+      "ref_batches": [
+        {
+          "scores": {
+            "values": [
+              1.0,
+              2.5,
+              3.5,
+              4.5
+            ],
+            "dtype": "float32"
+          }
+        }
+      ]
+    }
+  }
+}

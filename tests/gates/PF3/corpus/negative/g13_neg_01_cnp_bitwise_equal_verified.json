@@ -1,0 +1,51 @@
+{
+  "case_id": "g13_neg_01_cnp_bitwise_equal_verified",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G13 clean: C-NP witness shows capture-on digest equals bitwise-reproducible capture-off digests.",
+  "payload": {
+    "g13_cnp": {
+      "has_tolerance": true,
+      "manifest": {
+        "witnesses": {
+          "c_np": {
+            "status": "passed",
+            "passed": true,
+            "off_1_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "off_2_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "on_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "repro_floor_status": "bitwise_reproducible"
+          }
+        }
+      },
+      "ours_batches": [
+        {
+          "scores": {
+            "values": [
+              1.0,
+              2.0,
+              3.0,
+              4.0
+            ],
+            "dtype": "float32"
+          }
+        }
+      ],
+      "ref_batches": [
+        {
+          "scores": {
+            "values": [
+              1.0,
+              2.0,
+              3.0,
+              4.0
+            ],
+            "dtype": "float32"
+          }
+        }
+      ]
+    }
+  }
+}

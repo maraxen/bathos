@@ -1,0 +1,87 @@
+{
+  "family": "PF3",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "selection_note": "5 representative positives (including spec-named G25 and G10 NCs) + 5 representative negatives for owner_confirmed review.",
+  "candidates": [
+    {
+      "case_id": "g25_pos_01_ours_equals_reference_self_comparison",
+      "expected_positive": true,
+      "exercised_gates": [
+        "G25"
+      ],
+      "summary": "Spec-named G25 negative control: stored 'ours' array equals the reference array while compared_calls recorded distinct 'ours' output, caught as digest_mismatch."
+    },
+    {
+      "case_id": "g10_pos_01_spearman_under_behavioural",
+      "expected_positive": true,
+      "exercised_gates": [
+        "G10"
+      ],
+      "summary": "Spec-named G10 negative control: Spearman rank correlation declared under parity_kind='behavioural' instead of 'association'."
+    },
+    {
+      "case_id": "g04_pos_01_invariant_fail",
+      "expected_positive": true,
+      "exercised_gates": [
+        "G04"
+      ],
+      "summary": "G04 run-validity defect: cited evidence run ended with outcome='invariant_fail' and must fail closed."
+    },
+    {
+      "case_id": "g06_pos_03_ref_commit_mismatch",
+      "expected_positive": true,
+      "exercised_gates": [
+        "G06"
+      ],
+      "summary": "G06 revision defect: upstream_live reference checkout commit disagrees with the declared target commit."
+    },
+    {
+      "case_id": "g21_pos_03_post_results_deviation_no_route_p",
+      "expected_positive": true,
+      "exercised_gates": [
+        "G21"
+      ],
+      "summary": "G21 lineage defect: corrected code_defect discrepancy registered after results_start without \u00a73.17.6 route-P clearing."
+    },
+    {
+      "case_id": "g04_neg_01_superseded_failed_run",
+      "expected_positive": false,
+      "exercised_gates": [
+        "G04"
+      ],
+      "summary": "G04 clean pass: earlier failed run is validly superseded by a strictly later completed run with a non-empty reason."
+    },
+    {
+      "case_id": "g11_neg_02_decomposition_floor_verified",
+      "expected_positive": false,
+      "exercised_gates": [
+        "G11"
+      ],
+      "summary": "G11 clean pass: decomposition_floor tolerance fits within 4x the measured float64 reference floor."
+    },
+    {
+      "case_id": "g15_neg_01_admissible_check_passes",
+      "expected_positive": false,
+      "exercised_gates": [
+        "G15"
+      ],
+      "summary": "G15 clean pass: admissible supplementary [[check]] runs positive/negative controls cleanly and preserves verdict='pass'."
+    },
+    {
+      "case_id": "g21_neg_04_route_p_holdout_clearing",
+      "expected_positive": false,
+      "exercised_gates": [
+        "G21"
+      ],
+      "summary": "G21 clean pass: post-results corrected code_defect discrepancy is cleared by complete \u00a73.17.6 route-P holdout confirmation."
+    },
+    {
+      "case_id": "g24_neg_01_own_path_dispatch_verified",
+      "expected_positive": false,
+      "exercised_gates": [
+        "G24"
+      ],
+      "summary": "G24 clean pass: g24_dispatch witness verifies non-zero own-path dispatches, zero delegation, and distinct code keys."
+    }
+  ]
+}

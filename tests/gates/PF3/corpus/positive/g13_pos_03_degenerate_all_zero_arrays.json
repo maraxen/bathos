@@ -1,0 +1,32 @@
+{
+  "case_id": "g13_pos_03_degenerate_all_zero_arrays",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G13 defect: both ours and reference outputs are all zeros with no seam.allow_constant.",
+  "payload": {
+    "g13_cnp": {
+      "ours_batches": [
+        {
+          "scores": {
+            "zeros": [
+              8
+            ],
+            "dtype": "float32"
+          }
+        }
+      ],
+      "ref_batches": [
+        {
+          "scores": {
+            "zeros": [
+              8
+            ],
+            "dtype": "float32"
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "case_id": "g13_pos_01_cnp_capture_perturbs_output",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G13 defect: capture-off runs matched bitwise while capture-on diverged (c_np_failed).",
+  "payload": {
+    "g13_cnp": {
+      "has_tolerance": true,
+      "manifest": {
+        "witnesses": {
+          "c_np": {
+            "status": "passed",
+            "passed": true,
+            "off_1_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "off_2_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "on_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "repro_floor_status": "bitwise_reproducible"
+          }
+        }
+      }
+    }
+  }
+}

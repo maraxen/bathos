@@ -1,0 +1,42 @@
+{
+  "case_id": "g06_pos_01_code_key_absent",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G06 defect: ours compared_call has no code_key pointer (code_key_absent).",
+  "payload": {
+    "g06_env": {
+      "runs": [
+        {
+          "id": "r-g06-1",
+          "project_slug": "demo-proj"
+        }
+      ],
+      "manifests": [
+        {
+          "run_id": "r-g06-1",
+          "compared_calls": [
+            {
+              "side": "ours",
+              "outcome": "returned"
+            }
+          ],
+          "witnesses": {
+            "reference_checkout": {
+              "commit": "1234567890abcdef1234567890abcdef12345678",
+              "dirty": false
+            }
+          }
+        }
+      ],
+      "ref_entry": {
+        "kind": "upstream_live",
+        "identity": {
+          "commit": "1234567890abcdef1234567890abcdef12345678"
+        }
+      },
+      "pairing": "live"
+    }
+  }
+}

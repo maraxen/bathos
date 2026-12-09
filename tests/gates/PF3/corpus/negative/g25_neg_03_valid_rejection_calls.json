@@ -1,0 +1,89 @@
+{
+  "case_id": "g25_neg_03_valid_rejection_calls",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G25 clean: rejection-mode cell verifies both sides raised ValueError in rejects_with.",
+  "payload": {
+    "g25_calls": {
+      "use_write_cell_evidence": false,
+      "validate_ingest": false,
+      "rejection_mode": true,
+      "rejection_sides": [
+        "ours",
+        "reference"
+      ],
+      "ours_arrays": {
+        "scores": {
+          "values": [
+            1.0,
+            2.0
+          ],
+          "dtype": "float32"
+        }
+      },
+      "ref_arrays": {
+        "scores": {
+          "values": [
+            1.0,
+            2.0
+          ],
+          "dtype": "float32"
+        }
+      },
+      "use": {
+        "id": "u-rej",
+        "parity_kind": "bitwise",
+        "rejects_with": [
+          "ValueError"
+        ]
+      },
+      "manifest": {
+        "record_id": "rec-g25-ok3",
+        "cell_id": "5555555555555555",
+        "run_id": "r-g25-ok3",
+        "input_sha256": {
+          "ours": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "reference": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ]
+        },
+        "compared_calls": [
+          {
+            "schema": "bathos.compared_call/1",
+            "side": "ours",
+            "entry": {
+              "qualname": "demo_pkg.score",
+              "file_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "input_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "outcome": "raised",
+            "output_sha256": null,
+            "exit_status": 1,
+            "call_count": 1,
+            "pid": 4242,
+            "exception": "ValueError"
+          },
+          {
+            "schema": "bathos.compared_call/1",
+            "side": "reference",
+            "entry": {
+              "qualname": "demo_pkg.score",
+              "file_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "input_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "outcome": "raised",
+            "output_sha256": null,
+            "exit_status": 1,
+            "call_count": 1,
+            "pid": 4242,
+            "exception": "ValueError"
+          }
+        ]
+      }
+    }
+  }
+}

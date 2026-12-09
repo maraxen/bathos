@@ -1,0 +1,35 @@
+{
+  "case_id": "g12_pos_01_stored_metric_mismatch",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G12 defect: stored witnesses.metric_values.max_abs_diff=0.0 disagrees with recomputed 0.05.",
+  "payload": {
+    "g12_metric": {
+      "ours_arrays": {
+        "scores": {
+          "values": [
+            1.0,
+            2.0
+          ],
+          "dtype": "float32"
+        }
+      },
+      "ref_arrays": {
+        "scores": {
+          "values": [
+            1.05,
+            2.0
+          ],
+          "dtype": "float32"
+        }
+      },
+      "witnesses": {
+        "metric_values": {
+          "max_abs_diff": 0.0
+        }
+      }
+    }
+  }
+}

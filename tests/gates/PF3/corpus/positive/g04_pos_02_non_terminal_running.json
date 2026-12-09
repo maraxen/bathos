@@ -1,0 +1,24 @@
+{
+  "case_id": "g04_pos_02_non_terminal_running",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G04 defect: evidence run is non-terminal (status='running').",
+  "payload": {
+    "g04_run_validity": {
+      "expected_project_slug": "demo-proj",
+      "manifest_run_ids": [
+        "r-g04-run"
+      ],
+      "runs": [
+        {
+          "id": "r-g04-run",
+          "project_slug": "demo-proj",
+          "status": "running",
+          "outcome": ""
+        }
+      ]
+    }
+  }
+}

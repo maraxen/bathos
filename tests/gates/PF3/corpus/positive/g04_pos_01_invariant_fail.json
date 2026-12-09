@@ -1,0 +1,24 @@
+{
+  "case_id": "g04_pos_01_invariant_fail",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G04 defect: evidence run ended with outcome='invariant_fail'.",
+  "payload": {
+    "g04_run_validity": {
+      "expected_project_slug": "demo-proj",
+      "manifest_run_ids": [
+        "r-g04-inv"
+      ],
+      "runs": [
+        {
+          "id": "r-g04-inv",
+          "project_slug": "demo-proj",
+          "status": "completed",
+          "outcome": "invariant_fail"
+        }
+      ]
+    }
+  }
+}

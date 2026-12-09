@@ -1,0 +1,24 @@
+{
+  "case_id": "g04_pos_03_wrong_project_slug",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G04 defect: evidence run belongs to a different bathos project slug.",
+  "payload": {
+    "g04_run_validity": {
+      "expected_project_slug": "demo-proj",
+      "manifest_run_ids": [
+        "r-g04-otherproj"
+      ],
+      "runs": [
+        {
+          "id": "r-g04-otherproj",
+          "project_slug": "unrelated-proj",
+          "status": "completed",
+          "outcome": "pass"
+        }
+      ]
+    }
+  }
+}

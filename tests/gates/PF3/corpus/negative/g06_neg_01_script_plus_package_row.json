@@ -1,0 +1,76 @@
+{
+  "case_id": "g06_neg_01_script_plus_package_row",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G06 clean: main_script_only entry coexists with a valid package-scope file_hash code key.",
+  "payload": {
+    "g06_env": {
+      "runs": [
+        {
+          "id": "r-g06-ok1",
+          "project_slug": "demo-proj"
+        }
+      ],
+      "loaded_files": {
+        "r-g06-ok1": {
+          "code_keys": [
+            {
+              "package": "__main__",
+              "status": "ok",
+              "coverage": "exit_hook_only",
+              "scope": "main_script_only",
+              "code_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            },
+            {
+              "package": "demo_pkg",
+              "status": "ok",
+              "coverage": "exit_hook_only",
+              "scope": "package",
+              "code_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ]
+        }
+      },
+      "manifests": [
+        {
+          "run_id": "r-g06-ok1",
+          "compared_calls": [
+            {
+              "side": "ours",
+              "outcome": "returned",
+              "code_key": {
+                "status": "deferred",
+                "provider": "file_hash",
+                "package": "__main__"
+              }
+            },
+            {
+              "side": "ours",
+              "outcome": "returned",
+              "code_key": {
+                "status": "deferred",
+                "provider": "file_hash",
+                "package": "demo_pkg"
+              }
+            }
+          ],
+          "witnesses": {
+            "reference_checkout": {
+              "commit": "1234567890abcdef1234567890abcdef12345678",
+              "dirty": false
+            }
+          }
+        }
+      ],
+      "ref_entry": {
+        "kind": "upstream_live",
+        "identity": {
+          "commit": "1234567890abcdef1234567890abcdef12345678"
+        }
+      },
+      "pairing": "live"
+    }
+  }
+}

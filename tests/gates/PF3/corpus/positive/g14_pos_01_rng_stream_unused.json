@@ -1,0 +1,34 @@
+{
+  "case_id": "g14_pos_01_rng_stream_unused",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G14 defect: RNG draw site consumed fewer entries than stream length (cursor < length).",
+  "payload": {
+    "g14_rng": {
+      "manifest": {
+        "witnesses": {
+          "rng_streams": {
+            "passed": true,
+            "status": "pass",
+            "sites": [
+              {
+                "site_id": "init_noise",
+                "cursor": 2,
+                "length": 5,
+                "overflow": false,
+                "status": "ok"
+              }
+            ],
+            "c_rng0": {
+              "passed": true,
+              "random_primitives": [],
+              "generator_constructions": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

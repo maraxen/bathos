@@ -1,0 +1,42 @@
+{
+  "case_id": "g13_neg_03_constant_guarded_by_seam",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G13 clean: constant output explicitly allowed by declared component seam.allow_constant=True.",
+  "payload": {
+    "g13_cnp": {
+      "seam": {
+        "allow_constant": true,
+        "expected_value": 1.0
+      },
+      "tol": {
+        "atol": 1e-05,
+        "rtol": 1e-05
+      },
+      "ours_batches": [
+        {
+          "mask": {
+            "constant": 1.0,
+            "shape": [
+              6
+            ],
+            "dtype": "float32"
+          }
+        }
+      ],
+      "ref_batches": [
+        {
+          "mask": {
+            "constant": 1.0,
+            "shape": [
+              6
+            ],
+            "dtype": "float32"
+          }
+        }
+      ]
+    }
+  }
+}

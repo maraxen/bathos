@@ -1,0 +1,73 @@
+{
+  "case_id": "g11_neg_02_decomposition_floor_verified",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G11 clean: decomposition_floor tolerance fits within 4x measured float64 reference floor.",
+  "payload": {
+    "g11_tolerance": {
+      "use": {
+        "id": "u-wt",
+        "parity_kind": "within_tolerance",
+        "floor_multiple": 4.0
+      },
+      "tol": {
+        "id": "t-df-ok",
+        "basis": "decomposition_floor",
+        "dtype": "float32",
+        "atol": 2e-05,
+        "rtol": 1e-05,
+        "basis_evidence": {
+          "run_id": "r-basis-ok",
+          "data_tier": "production_shape",
+          "shapes": {
+            "scores": [
+              4
+            ]
+          },
+          "dtypes": {
+            "scores": "float32"
+          }
+        }
+      },
+      "cell": {
+        "data_tier": "production_shape"
+      },
+      "ours_arrays": {
+        "scores": {
+          "values": [
+            1.0,
+            2.0,
+            3.0,
+            4.0
+          ],
+          "dtype": "float32"
+        }
+      },
+      "basis_evidence_doc": {
+        "run_id": "r-basis-ok",
+        "has_f64_arm": true,
+        "data_tier": "production_shape",
+        "shapes": {
+          "scores": [
+            4
+          ]
+        },
+        "dtypes": {
+          "scores": "float32"
+        },
+        "floor_atol": 1e-05,
+        "floor_rtol": 1e-05
+      },
+      "runs": [
+        {
+          "id": "r-basis-ok",
+          "status": "completed",
+          "timestamp": "2026-12-01T09:00:00+00:00"
+        }
+      ],
+      "cell_earliest_ts": "2026-12-01T10:00:00+00:00"
+    }
+  }
+}

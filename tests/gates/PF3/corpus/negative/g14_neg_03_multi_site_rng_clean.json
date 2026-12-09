@@ -1,0 +1,41 @@
+{
+  "case_id": "g14_neg_03_multi_site_rng_clean",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G14 clean: multiple RNG draw sites all show exact cursor==length consumption.",
+  "payload": {
+    "g14_rng": {
+      "manifest": {
+        "witnesses": {
+          "rng_streams": {
+            "passed": true,
+            "status": "pass",
+            "sites": [
+              {
+                "site_id": "s1",
+                "cursor": 3,
+                "length": 3,
+                "overflow": false,
+                "status": "ok"
+              },
+              {
+                "site_id": "s2",
+                "cursor": 5,
+                "length": 5,
+                "overflow": false,
+                "status": "ok"
+              }
+            ],
+            "c_rng0": {
+              "passed": true,
+              "random_primitives": [],
+              "generator_constructions": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

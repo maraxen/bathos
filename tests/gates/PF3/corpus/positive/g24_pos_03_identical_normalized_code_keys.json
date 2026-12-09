@@ -1,0 +1,32 @@
+{
+  "case_id": "g24_pos_03_identical_normalized_code_keys",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G24 defect: normalized ours_code_key equals reference_code_key despite code_keys_differ=True.",
+  "payload": {
+    "g24_dispatch": {
+      "ref_kind": "reference_implementation",
+      "manifest": {
+        "witnesses": {
+          "g24_dispatch": {
+            "dispatch_count": 2,
+            "delegated_to_reference": false,
+            "reference_calls_during_ours": 0,
+            "passed": true,
+            "code_keys_differ": true,
+            "ours_code_key": {
+              "status": "ok",
+              "graph_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "reference_code_key": {
+              "status": "ok",
+              "code_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          }
+        }
+      }
+    }
+  }
+}

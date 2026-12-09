@@ -1,0 +1,57 @@
+{
+  "case_id": "g19_neg_02_pooled_manifests_all_in_bounds",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G19 clean: all pooled manifests at boundary sizes 128 and 512 satisfy production_shape AxisBounds.",
+  "payload": {
+    "g19_tier_bounds": {
+      "plan_cell": {
+        "data_tier": "production_shape",
+        "axis_value": {
+          "input": "example"
+        }
+      },
+      "manifests": [
+        {
+          "input_shapes": {
+            "n_res": 128,
+            "batch_size": 1
+          },
+          "dataset_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "input_shapes": {
+            "n_res": 512,
+            "batch_size": 4
+          },
+          "dataset_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ],
+      "axes": [
+        {
+          "name": "input",
+          "kind": "sequence_length",
+          "tier": "production_shape",
+          "values": [
+            "example"
+          ],
+          "bounds": {
+            "shapes": {
+              "n_res": [
+                128,
+                512
+              ]
+            },
+            "batch_sizes": [
+              1,
+              4
+            ],
+            "dataset_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      ]
+    }
+  }
+}

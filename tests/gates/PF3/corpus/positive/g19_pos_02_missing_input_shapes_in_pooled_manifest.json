@@ -1,0 +1,53 @@
+{
+  "case_id": "g19_pos_02_missing_input_shapes_in_pooled_manifest",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G19 defect: one pooled manifest in a production_shape cell omits input_shapes.",
+  "payload": {
+    "g19_tier_bounds": {
+      "plan_cell": {
+        "data_tier": "production_shape",
+        "axis_value": {
+          "input": "example"
+        }
+      },
+      "manifests": [
+        {
+          "dataset_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "input_shapes": {
+            "n_res": 256,
+            "batch_size": 1
+          },
+          "dataset_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ],
+      "axes": [
+        {
+          "name": "input",
+          "kind": "sequence_length",
+          "tier": "production_shape",
+          "values": [
+            "example"
+          ],
+          "bounds": {
+            "shapes": {
+              "n_res": [
+                128,
+                512
+              ]
+            },
+            "batch_sizes": [
+              1,
+              4
+            ],
+            "dataset_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      ]
+    }
+  }
+}

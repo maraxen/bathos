@@ -1,0 +1,160 @@
+{
+  "case_id": "g21_neg_04_route_p_holdout_clearing",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G21 clean: post-results corrected code_defect cleared via complete \u00a73.17.6 route-P holdout confirmation.",
+  "payload": {
+    "g21_discrepancy": {
+      "declaration": {
+        "parity": {
+          "record_id": "rec-g21-ok4",
+          "mode": "confirmatory"
+        },
+        "reference": [
+          {
+            "id": "ref_a",
+            "role": "specification"
+          }
+        ],
+        "amendment": {
+          "judgement_id": "jdg_9999aaaabbbbcccc"
+        },
+        "cell_plan": [
+          {
+            "component_id": "model",
+            "use_id": "u1",
+            "knob_setting": {},
+            "axis_value": "norm",
+            "data_tier": "toy",
+            "pairing": "fixture"
+          },
+          {
+            "component_id": "model",
+            "use_id": "u1",
+            "knob_setting": {},
+            "axis_value": "dev",
+            "data_tier": "toy",
+            "pairing": "fixture",
+            "discrepancy_id": "D-RP",
+            "incompatibility": {
+              "class": "reference_defect",
+              "behaviour": "corrected"
+            }
+          }
+        ]
+      },
+      "first_decl": {
+        "holdout": {
+          "pool": [
+            "h1",
+            "h2",
+            "h3"
+          ],
+          "floor": 2
+        }
+      },
+      "cells": [
+        {
+          "verdict": "pass",
+          "flags": [],
+          "evidence_run_ids": [
+            "r-norm"
+          ]
+        },
+        {
+          "verdict": "fail",
+          "flags": [
+            "kind_shortfall"
+          ],
+          "evidence_run_ids": [
+            "r-test"
+          ]
+        }
+      ],
+      "runs": [
+        {
+          "id": "r-norm",
+          "project_slug": "demo-proj",
+          "status": "completed",
+          "timestamp": "2026-12-01T10:00:00+00:00"
+        },
+        {
+          "id": "r-repro",
+          "project_slug": "demo-proj",
+          "status": "completed",
+          "timestamp": "2026-12-01T10:00:00+00:00"
+        },
+        {
+          "id": "r-test",
+          "project_slug": "demo-proj",
+          "status": "completed",
+          "timestamp": "2026-12-01T10:00:00+00:00"
+        },
+        {
+          "id": "r-conf",
+          "project_slug": "demo-proj",
+          "status": "completed",
+          "timestamp": "2026-12-01T13:00:00+00:00",
+          "metadata": {
+            "confirmation_of": "D-RP",
+            "heldout_inputs_count": 3
+          }
+        }
+      ],
+      "judgements": [
+        {
+          "id": "jdg_9999aaaabbbbcccc",
+          "step": "amend",
+          "subject": "record:rec-g21-ok4",
+          "choice": "add_discrepancy",
+          "rationale": "Selected add_discrepancy for record:rec-g21-ok4 based on parity specification evidence.",
+          "alternatives": [
+            {
+              "option": "alt_option",
+              "why_set_aside": "Less direct match to specification requirements."
+            }
+          ],
+          "wrong_if": "Independent reference comparison falsifies this selection.",
+          "actor": {
+            "kind": "person",
+            "name": "metric-decider"
+          },
+          "trace": {},
+          "precedent": {
+            "followed": [],
+            "departure_reason": "First record for this benchmark."
+          },
+          "supersedes": "",
+          "created_at": "2026-12-01T10:00:00+00:00",
+          "observed": [
+            "obs-1"
+          ],
+          "evidence": [
+            {
+              "observation_id": "obs-1",
+              "bears_on": [
+                "discrepancy:D-RP"
+              ]
+            }
+          ],
+          "why_original_wrong": "Upstream bug discovered after initial test run."
+        }
+      ],
+      "results_start": "2026-12-01T09:00:00+00:00",
+      "discrepancy_doc": {
+        "discrepancy": [
+          {
+            "id": "D-RP",
+            "kind": "code_defect",
+            "we_follow": "ref_a",
+            "reproduction_run_id": "r-repro",
+            "our_test_run_id": "r-test",
+            "ledger_appended_at": "2026-12-01T12:00:00+00:00"
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "case_id": "g10_pos_01_spearman_under_behavioural",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G10 spec-required NC: Spearman correlation metric declared under parity_kind='behavioural'.",
+  "payload": {
+    "g10_kind": {
+      "use": {
+        "id": "u-spearman-behav",
+        "parity_kind": "behavioural",
+        "threshold": 1.0,
+        "metric": {
+          "id": "spearman",
+          "impl": "bathos.parity.metrics:compare_spearman"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "case_id": "g12_pos_02_plugin_invalid_impl_pin",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G12 defect: plugin metric impl carries malformed non-hex @sha256 pin.",
+  "payload": {
+    "g12_metric": {
+      "plugin": {
+        "impl": "custom_plugin:metric_fn@not-a-valid-sha256",
+        "metric_id": "custom_assoc",
+        "ours_arrays": {
+          "scores": {
+            "values": [
+              1.0,
+              2.0,
+              3.0
+            ],
+            "dtype": "float32"
+          }
+        },
+        "ref_arrays": {
+          "scores": {
+            "values": [
+              1.0,
+              2.0,
+              3.0
+            ],
+            "dtype": "float32"
+          }
+        }
+      }
+    }
+  }
+}

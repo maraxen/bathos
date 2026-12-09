@@ -1,0 +1,50 @@
+{
+  "case_id": "g19_neg_01_production_shape_within_bounds",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G19 clean: production_shape manifest satisfies AxisBounds shapes, batch_sizes, and dataset_sha256.",
+  "payload": {
+    "g19_tier_bounds": {
+      "plan_cell": {
+        "data_tier": "production_shape",
+        "axis_value": {
+          "input": "example"
+        }
+      },
+      "manifests": [
+        {
+          "input_shapes": {
+            "n_res": 256,
+            "batch_size": 1
+          },
+          "dataset_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ],
+      "axes": [
+        {
+          "name": "input",
+          "kind": "sequence_length",
+          "tier": "production_shape",
+          "values": [
+            "example"
+          ],
+          "bounds": {
+            "shapes": {
+              "n_res": [
+                128,
+                512
+              ]
+            },
+            "batch_sizes": [
+              1,
+              4
+            ],
+            "dataset_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      ]
+    }
+  }
+}

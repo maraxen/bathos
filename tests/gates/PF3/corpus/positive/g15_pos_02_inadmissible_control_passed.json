@@ -1,0 +1,29 @@
+{
+  "case_id": "g15_pos_02_inadmissible_control_passed",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G15 defect: supplementary evaluation drops pre-existing flag 'kind_shortfall' (assert_no_relax_invariant).",
+  "payload": {
+    "g15_supplementary": {
+      "record_id": "rec-g15-2",
+      "before_cells": [
+        {
+          "cell_id": "c1",
+          "verdict": "fail",
+          "flags": [
+            "kind_shortfall"
+          ]
+        }
+      ],
+      "after_cells": [
+        {
+          "cell_id": "c1",
+          "verdict": "fail",
+          "flags": []
+        }
+      ]
+    }
+  }
+}

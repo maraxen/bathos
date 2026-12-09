@@ -1,0 +1,22 @@
+{
+  "case_id": "g10_pos_04_behavioural_missing_multiplicity",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G10 defect: behavioural use with threshold < 1.0 omits multiplicity ('holm' or 'none').",
+  "payload": {
+    "g10_kind": {
+      "use": {
+        "id": "u-behav-nomult",
+        "parity_kind": "behavioural",
+        "threshold": 0.9,
+        "alpha": 0.05,
+        "metric": {
+          "id": "bw",
+          "impl": "bathos.parity.metrics:compare_bitwise"
+        }
+      }
+    }
+  }
+}

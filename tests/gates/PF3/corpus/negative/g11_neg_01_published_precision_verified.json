@@ -1,0 +1,30 @@
+{
+  "case_id": "g11_neg_01_published_precision_verified",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G11 clean: published_precision tolerance fits within 3-decimal-place citation bound.",
+  "payload": {
+    "g11_tolerance": {
+      "use": {
+        "id": "u-wt",
+        "parity_kind": "within_tolerance"
+      },
+      "tol": {
+        "id": "t-pub-ok",
+        "basis": "published_precision",
+        "atol": 0.0001,
+        "rtol": 0.0,
+        "basis_evidence": {
+          "citation": "SI Table S1",
+          "decimal_places": 3,
+          "data_tier": "toy"
+        }
+      },
+      "cell": {
+        "data_tier": "toy"
+      }
+    }
+  }
+}
