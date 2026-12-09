@@ -463,7 +463,7 @@ class TestWP44ReferenceSetAndTranscription:
         )
         g_ok = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
         assert all(c["verdict"] == "pass" for c in g_ok.result["cells"])
-        assert next(g["stage"] for g in g_ok.result["gates"] if g["code"] == "G21") == "shadow"
+        assert next(g["stage"] for g in g_ok.result["gates"] if g["code"] == "G21") == "advisory"
 
     def test_nc3_published_values_transcription_gate(self, tmp_path: Path) -> None:
         repo = _init_repo(tmp_path)

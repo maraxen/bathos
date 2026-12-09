@@ -153,7 +153,7 @@ def test_clopper_pearson_lower_bound_exact_values() -> None:
         clopper_pearson_lower_bound(10, 20, confidence=1.0)
 
 
-def test_all_30_pf1_pf5_mode_state_files_valid_shadow_and_exclude_g17_g18() -> None:
+def test_all_30_pf1_pf5_mode_state_files_valid_advisory_and_exclude_g17_g18() -> None:
     expected = {
         gate
         for fam in ("PF1", "PF2", "PF3", "PF4", "PF5")
@@ -164,22 +164,41 @@ def test_all_30_pf1_pf5_mode_state_files_valid_shadow_and_exclude_g17_g18() -> N
     assert "G18" not in expected
 
     stages = load_all_parity_gate_stages(REPO_MODE_STATE_DIR)
-    assert stages == {g: "shadow" for g in expected}
+    assert stages == {g: "advisory" for g in expected}
     for gate in sorted(expected):
         data = load_gate_mode_state(REPO_MODE_STATE_DIR / f"{gate_feature_name(gate)}.toml")
-        assert data["ladder"]["current_stage"] == "shadow"
-        assert data["promotion"]["target_stage"] == "advisory"
+        assert data["ladder"]["current_stage"] == "advisory"
+        assert data["promotion"]["target_stage"] == "enforce"
         assert data["shadow"]["writes_isolated"] is True
 
 
+def _seed_pf1_shadow_mode_states(ms_dir: Path) -> Path:
+    from bathos.parity.gate_ladder import render_gate_mode_state_template
+
+    ms_dir.mkdir(parents=True, exist_ok=True)
+    for gate in GATE_FAMILIES["PF1"]:
+        feat = gate_feature_name(gate)
+        text = render_gate_mode_state_template(
+            feat,
+            description=f"{gate} shadow promotion test",
+            enforcer_symbol="tests/test_parity_gate_ladder.py::test_parity_gate_shadow_writes_isolated",
+            threshold_basis="§7.7 D2 WP35c NC test",
+            current_stage="shadow",
+            target_stage="advisory",
+        )
+        (ms_dir / f"{feat}.toml").write_text(text, encoding="utf-8")
+    return ms_dir
+
+
 def test_wp35c_ncs_and_end_to_end_cisternal_shadow_check(tmp_path: Path) -> None:
+    shadow_ms_dir = _seed_pf1_shadow_mode_states(tmp_path / "shadow_mode_state")
     # NC 1: 29 positives -> insufficient_labels
     cases_29 = _build_balanced_pf1_cases(n_pos=29, n_neg=30, owner_pos=5, owner_neg=5)
     rep_29 = evaluate_family_promotion(
         "PF1",
         cases_29,
         _pf1_eval,
-        mode_state_dir=REPO_MODE_STATE_DIR,
+        mode_state_dir=shadow_ms_dir,
         shadow_log_dir=tmp_path / "shadow_29",
         repo_root=REPO_ROOT,
     )
@@ -193,7 +212,7 @@ def test_wp35c_ncs_and_end_to_end_cisternal_shadow_check(tmp_path: Path) -> None
         "PF1",
         cases_4neg,
         _pf1_eval,
-        mode_state_dir=REPO_MODE_STATE_DIR,
+        mode_state_dir=shadow_ms_dir,
         shadow_log_dir=tmp_path / "shadow_4neg",
         repo_root=REPO_ROOT,
     )
@@ -214,7 +233,7 @@ def test_wp35c_ncs_and_end_to_end_cisternal_shadow_check(tmp_path: Path) -> None
         "PF1",
         cases_impl,
         _pf1_eval,
-        mode_state_dir=REPO_MODE_STATE_DIR,
+        mode_state_dir=shadow_ms_dir,
         shadow_log_dir=tmp_path / "shadow_impl",
         repo_root=REPO_ROOT,
         implementer_session_ids={"implementer-g01-session"},
@@ -237,7 +256,7 @@ def test_wp35c_ncs_and_end_to_end_cisternal_shadow_check(tmp_path: Path) -> None
         "PF1",
         cases_lb,
         _pf1_eval,
-        mode_state_dir=REPO_MODE_STATE_DIR,
+        mode_state_dir=shadow_ms_dir,
         shadow_log_dir=tmp_path / "shadow_lb",
         repo_root=REPO_ROOT,
     )
@@ -261,7 +280,7 @@ def test_wp35c_ncs_and_end_to_end_cisternal_shadow_check(tmp_path: Path) -> None
         "PF1",
         cases_g02_miss,
         _pf1_eval,
-        mode_state_dir=REPO_MODE_STATE_DIR,
+        mode_state_dir=shadow_ms_dir,
         shadow_log_dir=tmp_path / "shadow_g02_miss",
         repo_root=REPO_ROOT,
     )
@@ -289,7 +308,7 @@ def test_wp35c_ncs_and_end_to_end_cisternal_shadow_check(tmp_path: Path) -> None
         "PF1",
         cases_2pos,
         _pf1_eval,
-        mode_state_dir=REPO_MODE_STATE_DIR,
+        mode_state_dir=shadow_ms_dir,
         shadow_log_dir=tmp_path / "shadow_2pos",
         repo_root=REPO_ROOT,
     )
@@ -311,7 +330,7 @@ def test_wp35c_ncs_and_end_to_end_cisternal_shadow_check(tmp_path: Path) -> None
         "PF1",
         cases_0neg,
         _pf1_eval,
-        mode_state_dir=REPO_MODE_STATE_DIR,
+        mode_state_dir=shadow_ms_dir,
         shadow_log_dir=tmp_path / "shadow_0neg",
         repo_root=REPO_ROOT,
     )
@@ -333,7 +352,7 @@ def test_wp35c_ncs_and_end_to_end_cisternal_shadow_check(tmp_path: Path) -> None
             "PF1",
             cases_0neg,
             _pf1_eval,
-            mode_state_dir=REPO_MODE_STATE_DIR,
+            mode_state_dir=shadow_ms_dir,
             shadow_log_dir=tmp_path / "shadow_0neg",
             repo_root=REPO_ROOT,
         )
@@ -344,7 +363,7 @@ def test_wp35c_ncs_and_end_to_end_cisternal_shadow_check(tmp_path: Path) -> None
         "PF1",
         cases_ok,
         _pf1_eval,
-        mode_state_dir=REPO_MODE_STATE_DIR,
+        mode_state_dir=shadow_ms_dir,
         shadow_log_dir=tmp_path / "shadow_ok",
         repo_root=REPO_ROOT,
     )

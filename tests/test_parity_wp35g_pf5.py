@@ -16,8 +16,10 @@ from bathos.parity.gate_evaluators.pf5 import (
 )
 from bathos.parity.gate_ladder import (
     GATE_FAMILIES,
+    gate_feature_name,
     load_all_parity_gate_stages,
     load_gate_mode_state,
+    render_gate_mode_state_template,
 )
 from bathos.parity.gate_promotion import (
     attribute_exercised_gates,
@@ -39,9 +41,11 @@ def test_pf5_corpus_metadata_hitl_manifest_and_sidecar() -> None:
 
     assert len(positives) >= 36
     assert len(negatives) >= 36
+    assert sum(1 for c in positives if c.label_source == "owner_confirmed") == 5
+    assert sum(1 for c in negatives if c.label_source == "owner_confirmed") == 5
     for case in cases:
         assert case.family == PF5_FAMILY
-        assert case.label_source == "at_work"
+        assert case.label_source in ("at_work", "owner_confirmed")
         assert case.author_session_id == EXPECTED_AUTHOR
         assert case.description.strip() != ""
 
@@ -80,11 +84,28 @@ def test_pf5_spec_named_unplanned_registry_knob_detected() -> None:
     assert attr.per_gate["G09"].exercised_positives == 1
 
 
+def _seed_shadow_ms_dir(tmp_dir: Path) -> Path:
+    ms_dir = tmp_dir / "shadow_ms"
+    ms_dir.mkdir(parents=True, exist_ok=True)
+    for gate in PF5_GATES:
+        feat = gate_feature_name(gate)
+        text = render_gate_mode_state_template(
+            feat,
+            description=f"{gate} shadow gate",
+            enforcer_symbol="tests/test_parity_gate_ladder.py::test_parity_gate_shadow_writes_isolated",
+            threshold_basis="§7.7 D2 PF5 test",
+            current_stage="shadow",
+            target_stage="advisory",
+        )
+        (ms_dir / f"{feat}.toml").write_text(text, encoding="utf-8")
+    return ms_dir
+
+
 def test_pf5_dry_run_clears_clopper_pearson_and_per_gate_attribution(tmp_path: Path) -> None:
     cases = load_family_corpus(REPO_ROOT, PF5_FAMILY)
     rep = run_pf5_promotion(
         repo_root=REPO_ROOT,
-        mode_state_dir=REPO_MODE_STATE_DIR,
+        mode_state_dir=_seed_shadow_ms_dir(tmp_path),
         shadow_log_dir=tmp_path / "pf5_dry_shadow",
         cases=cases,
         dry_run=True,
@@ -110,10 +131,15 @@ def test_pf5_dry_run_clears_clopper_pearson_and_per_gate_attribution(tmp_path: P
         assert g.cisternal_promotion_permitted is True
 
 
-def test_pf5_live_corpus_fails_closed_without_owner_confirmed(tmp_path: Path) -> None:
+def test_pf5_demoted_at_work_corpus_fails_closed(tmp_path: Path) -> None:
+    demoted = [
+        replace(c, label_source="at_work") if c.label_source == "owner_confirmed" else c
+        for c in load_family_corpus(REPO_ROOT, PF5_FAMILY)
+    ]
     rep = run_pf5_promotion(
         repo_root=REPO_ROOT,
-        mode_state_dir=REPO_MODE_STATE_DIR,
+        cases=demoted,
+        mode_state_dir=_seed_shadow_ms_dir(tmp_path),
         shadow_log_dir=tmp_path / "pf5_live_shadow",
         dry_run=False,
     )
@@ -124,26 +150,17 @@ def test_pf5_live_corpus_fails_closed_without_owner_confirmed(tmp_path: Path) ->
     assert all(not g.eligible_to_promote for g in rep.gate_results)
 
 
-def test_pf5_isolated_owner_confirmed_5_plus_5_passes_full_promotion_and_cisternal(tmp_path: Path) -> None:
+def test_pf5_owner_confirmed_5_plus_5_passes_full_promotion_and_cisternal(tmp_path: Path) -> None:
     cases = load_family_corpus(REPO_ROOT, PF5_FAMILY)
-    pos_flipped = 0
-    neg_flipped = 0
-    promoted_cases = []
-    for case in cases:
-        if case.expected_positive and pos_flipped < 5:
-            promoted_cases.append(replace(case, label_source="owner_confirmed"))
-            pos_flipped += 1
-        elif not case.expected_positive and neg_flipped < 5:
-            promoted_cases.append(replace(case, label_source="owner_confirmed"))
-            neg_flipped += 1
-        else:
-            promoted_cases.append(case)
+    hitl = json.loads((REPO_ROOT / "tests" / "gates" / "PF5" / "hitl_candidates.json").read_text(encoding="utf-8"))
+    hitl_ids = {item["case_id"] for item in hitl["candidates"]}
+    assert {c.case_id for c in cases if c.label_source == "owner_confirmed"} == hitl_ids
 
     rep = evaluate_family_promotion(
         PF5_FAMILY,
-        promoted_cases,
+        cases,
         eval_pf5_case,
-        mode_state_dir=REPO_MODE_STATE_DIR,
+        mode_state_dir=_seed_shadow_ms_dir(tmp_path),
         shadow_log_dir=tmp_path / "pf5_owner_shadow",
         repo_root=REPO_ROOT,
         implementer_session_ids=(),
@@ -172,26 +189,18 @@ def test_pf5_isolated_owner_confirmed_5_plus_5_passes_full_promotion_and_cistern
         assert g.cisternal_metrics["recall_ci_lower"] >= 0.90
 
 
-def test_all_mode_state_files_remain_untouched_at_shadow() -> None:
+def test_all_mode_state_files_promoted_to_advisory() -> None:
     expected = {
         gate
         for fam in ("PF1", "PF2", "PF3", "PF4", "PF5")
         for gate in GATE_FAMILIES[fam]
     }
     stages = load_all_parity_gate_stages(REPO_MODE_STATE_DIR)
-    assert stages == {g: "shadow" for g in expected}
+    assert stages == {g: "advisory" for g in expected}
     for gate in PF5_GATES:
         data = load_gate_mode_state(REPO_MODE_STATE_DIR / f"parity.{gate.lower()}.toml")
-        assert data["ladder"]["current_stage"] == "shadow"
-
-    diff = subprocess.run(
-        ["git", "diff", "--name-only", "--", ".praxia/mode_state"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert diff.stdout.strip() == ""
+        assert data["ladder"]["current_stage"] == "advisory"
+        assert data["promotion"]["target_stage"] == "enforce"
 
 
 def test_promote_pf5_experiment_script_imports_cleanly() -> None:

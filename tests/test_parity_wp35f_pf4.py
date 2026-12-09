@@ -16,7 +16,10 @@ from bathos.parity.gate_evaluators.pf4 import (
 )
 from bathos.parity.gate_ladder import (
     GATE_FAMILIES,
+    gate_feature_name,
     load_all_parity_gate_stages,
+    load_gate_mode_state,
+    render_gate_mode_state_template,
 )
 from bathos.parity.gate_promotion import (
     FamilyCase,
@@ -43,9 +46,11 @@ def test_pf4_corpus_loading_authorship_and_hitl_manifest(pf4_cases: list[FamilyC
     negatives = [c for c in pf4_cases if not c.expected_positive]
     assert len(positives) >= 36
     assert len(negatives) >= 36
+    assert sum(1 for c in positives if c.label_source == "owner_confirmed") == 5
+    assert sum(1 for c in negatives if c.label_source == "owner_confirmed") == 5
     assert all(c.family == "PF4" for c in pf4_cases)
     assert all(c.author_session_id == PF4_AUTHOR_SESSION_ID for c in pf4_cases)
-    assert all(c.label_source == "at_work" for c in pf4_cases)
+    assert all(c.label_source in ("at_work", "owner_confirmed") for c in pf4_cases)
 
     raw_hitl = json.loads(HITL_PATH.read_text(encoding="utf-8"))
     assert raw_hitl["family"] == "PF4"
@@ -77,6 +82,23 @@ def test_pf4_spec_nc_declared_torch_never_loaded(pf4_cases: list[FamilyCase]) ->
     assert eval_pf4_case(nc_case, frozenset({"G07"})) is False
 
 
+def _seed_shadow_ms_dir(tmp_dir: Path) -> Path:
+    ms_dir = tmp_dir / "shadow_ms"
+    ms_dir.mkdir(parents=True, exist_ok=True)
+    for gate in PF4_GATES:
+        feat = gate_feature_name(gate)
+        text = render_gate_mode_state_template(
+            feat,
+            description=f"{gate} shadow gate",
+            enforcer_symbol="tests/test_parity_gate_ladder.py::test_parity_gate_shadow_writes_isolated",
+            threshold_basis="§7.7 D2 PF4 test",
+            current_stage="shadow",
+            target_stage="advisory",
+        )
+        (ms_dir / f"{feat}.toml").write_text(text, encoding="utf-8")
+    return ms_dir
+
+
 def test_pf4_dry_run_promotion_clears_statistical_and_attribution_gates(
     pf4_cases: list[FamilyCase],
     tmp_path: Path,
@@ -88,7 +110,7 @@ def test_pf4_dry_run_promotion_clears_statistical_and_attribution_gates(
         "PF4",
         pf4_cases,
         eval_pf4_case,
-        mode_state_dir=REPO_MODE_STATE_DIR,
+        mode_state_dir=_seed_shadow_ms_dir(tmp_path),
         shadow_log_dir=tmp_path / "pf4_dry_run_shadow",
         repo_root=REPO_ROOT,
         min_owner_confirmed_pos=0,
@@ -118,15 +140,19 @@ def test_pf4_dry_run_promotion_clears_statistical_and_attribution_gates(
         assert g.eligible_to_promote is True
 
 
-def test_pf4_live_corpus_fails_closed_without_owner_confirmed(
+def test_pf4_demoted_at_work_corpus_fails_closed(
     pf4_cases: list[FamilyCase],
     tmp_path: Path,
 ) -> None:
+    demoted = [
+        replace(c, label_source="at_work") if c.label_source == "owner_confirmed" else c
+        for c in pf4_cases
+    ]
     rep = evaluate_family_promotion(
         "PF4",
-        pf4_cases,
+        demoted,
         eval_pf4_case,
-        mode_state_dir=REPO_MODE_STATE_DIR,
+        mode_state_dir=_seed_shadow_ms_dir(tmp_path),
         shadow_log_dir=tmp_path / "pf4_live_shadow",
         repo_root=REPO_ROOT,
         dry_run=False,
@@ -136,22 +162,19 @@ def test_pf4_live_corpus_fails_closed_without_owner_confirmed(
     assert all(not g.eligible_to_promote for g in rep.gate_results)
 
 
-def test_pf4_owner_confirmed_temp_promotion_passes_full_and_cisternal(
+def test_pf4_owner_confirmed_promotion_passes_full_and_cisternal(
     pf4_cases: list[FamilyCase],
     tmp_path: Path,
 ) -> None:
     raw_hitl = json.loads(HITL_PATH.read_text(encoding="utf-8"))
-    promoted_ids = {item["case_id"] for item in raw_hitl["candidates"]}
-    promoted_cases = [
-        replace(c, label_source="owner_confirmed") if c.case_id in promoted_ids else c
-        for c in pf4_cases
-    ]
+    hitl_ids = {item["case_id"] for item in raw_hitl["candidates"]}
+    assert {c.case_id for c in pf4_cases if c.label_source == "owner_confirmed"} == hitl_ids
 
     rep = evaluate_family_promotion(
         "PF4",
-        promoted_cases,
+        pf4_cases,
         eval_pf4_case,
-        mode_state_dir=REPO_MODE_STATE_DIR,
+        mode_state_dir=_seed_shadow_ms_dir(tmp_path),
         shadow_log_dir=tmp_path / "pf4_owner_confirmed_shadow",
         repo_root=REPO_ROOT,
         dry_run=False,
@@ -170,14 +193,18 @@ def test_pf4_owner_confirmed_temp_promotion_passes_full_and_cisternal(
         assert g.cisternal_metrics["recall_ci_lower"] >= 0.90
 
 
-def test_pf4_mode_state_files_untouched_and_experiment_sidecar_valid() -> None:
+def test_pf4_mode_state_files_promoted_to_advisory_and_experiment_sidecar_valid() -> None:
     expected = {
         gate
         for fam in ("PF1", "PF2", "PF3", "PF4", "PF5")
         for gate in GATE_FAMILIES[fam]
     }
     stages = load_all_parity_gate_stages(REPO_MODE_STATE_DIR)
-    assert stages == {g: "shadow" for g in expected}
+    assert stages == {g: "advisory" for g in expected}
+    for gate in PF4_GATES:
+        data = load_gate_mode_state(REPO_MODE_STATE_DIR / f"{gate_feature_name(gate)}.toml")
+        assert data["ladder"]["current_stage"] == "advisory"
+        assert data["promotion"]["target_stage"] == "enforce"
 
     sidecar = parse_sidecar(SIDECAR_PATH)
     assert sidecar.kind == "experiment"

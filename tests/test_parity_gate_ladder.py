@@ -155,13 +155,14 @@ def test_repo_parity_mode_states_valid_and_enforcers_resolve() -> None:
     assert "G17" not in expected_pf1_5 and "G18" not in expected_pf1_5
 
     g_stages = load_parity_gate_stages(REPO_MODE_STATE_DIR)
-    assert g_stages == {g: "shadow" for g in expected_g_codes}
+    assert g_stages == {g: "advisory" for g in expected_g_codes}
 
     all_stages = load_all_parity_gate_stages(REPO_MODE_STATE_DIR)
-    assert all_stages == {g: "shadow" for g in expected_pf1_5}
+    assert all_stages == {g: "advisory" for g in expected_pf1_5}
 
     for gate in sorted(expected_pf1_5):
         data = load_gate_mode_state(REPO_MODE_STATE_DIR / f"{gate_feature_name(gate)}.toml")
+        assert data["promotion"]["target_stage"] == "enforce"
         sym = data["shadow"]["writes_isolated_enforced_by"]
         fn = resolve_enforcer_symbol(sym, repo_root=REPO_ROOT)
         assert callable(fn)
