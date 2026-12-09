@@ -33,6 +33,7 @@ from bathos.parity.grader_env import resolve_chained_base_result
 from bathos.parity.judgement import JudgementError, load_judgement
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.pins import build_staleness_report_section
+from bathos.parity.provenance import _is_clean_room_decl, project_implementer_view
 from bathos.parity.schema import (
     ENVIRONMENT_STORE_KEYS,
     WEIGHTS_CHECKPOINT_STATUSES_GRADABLE,
@@ -46,6 +47,7 @@ from bathos.parity.schema import (
     revision11_missing_fields,
     split_store_environment,
 )
+from bathos.parity.shared_stages import evaluate_shared_stages
 from bathos.parity.store import (
     ParityStore,
     atomic_write_bytes,
@@ -518,6 +520,42 @@ def build_parity_report(
         if "staleness" in opt
         else build_staleness_report_section(result=result, declaration=declaration, store=store)
     )
+    components_t2 = list(result.get("components", [])) or [{"id": "model", "parent": "", "kind": "model"}]
+    consistency_flags_t2 = list(result.get("consistency_flags") or [])
+    first_divergence_t2: Any = (
+        "not computed" if result.get("first_divergence") is None else result["first_divergence"]
+    )
+    component_details_t2 = _build_component_details(
+        components=components_t2,
+        cells=cells_sorted,
+        consistency_flags=consistency_flags_t2,
+        first_divergence=first_divergence_t2,
+    )
+    shared_stages_t2 = (
+        opt["shared_stages"]
+        if "shared_stages" in opt
+        else evaluate_shared_stages(declaration=declaration, result=result, store=store)
+    )
+    metric_ledger_t2 = (
+        opt["metric_ledger"]
+        if "metric_ledger" in opt
+        else _build_metric_ledger_section(declaration=declaration, result=result)
+    )
+    provenance_t2 = (
+        opt["provenance"]
+        if "provenance" in opt
+        else _build_provenance_section(declaration=declaration, result=result)
+    )
+    audit_t2 = (
+        opt["audit"]
+        if "audit" in opt
+        else _build_audit_section(record_id=str(result["record_id"]), store=store)
+    )
+    amendments_t2 = (
+        opt["amendments"]
+        if "amendments" in opt
+        else _build_amendments_section(result=result)
+    )
     # Report body WITHOUT badge (§9.3.3 no hash cycle)
     report_body: dict[str, Any] = {
         "schema_version": REPORT_SCHEMA_VERSION,
@@ -573,19 +611,22 @@ def build_parity_report(
         "uses": list(declaration.get("use", [])),
         "tolerances": list(tolerances),
         "waivers": list(declaration.get("waiver", [])),
-        "components": list(result.get("components", [])) or [{"id": "model", "parent": "", "kind": "model"}],
+        "components": components_t2,
+        "component_details": component_details_t2,
         "cells": cells_sorted,
         "waived_cells": [c for c in cells_sorted if c.get("verdict") == "waived"],
         "not_covered_cells": [c for c in cells_sorted if c.get("verdict") == "not_covered"],
         "supplementary": list(result.get("supplementary", [])),
         "checks_admissibility": list(result.get("checks_admissibility", [])),
-        "consistency_flags": list(result.get("consistency_flags") or []),
-        "first_divergence": "not computed" if result.get("first_divergence") is None else result["first_divergence"],
+        "consistency_flags": consistency_flags_t2,
+        "first_divergence": first_divergence_t2,
+        "shared_stages": shared_stages_t2,
+        "metric_ledger": metric_ledger_t2,
         "discrepancies": discrepancies_t2,
         "staleness": staleness_t2,
-        "amendments": opt.get("amendments", "not computed"),
-        "audit": opt.get("audit", "not computed"),
-        "provenance": opt.get("provenance", "not computed"),
+        "amendments": amendments_t2,
+        "audit": audit_t2,
+        "provenance": provenance_t2,
         "cell_counts": result["cell_counts"],
         "clauses": result["clauses"],
         "dual_display_result": result.get("dual_display_result"),
@@ -978,6 +1019,7 @@ def verify_parity_report(
             )
 
         try:
+            rebuild_opt = {"audit": "not computed"} if report.get("audit") == "not computed" else None
             _rebuilt_path, rebuilt_report = build_parity_report(
                 res_p,
                 decl_path=dpath,
@@ -987,6 +1029,7 @@ def verify_parity_report(
                 evidence_run_ids=evidence_run_ids,
                 cell_runs=cell_runs,
                 overlay_hooks=overlay_hooks,
+                optional_sections=rebuild_opt,
                 write=False,
                 pinned_store_meta=recorded_env,
                 portable_context=portable_context,
@@ -1229,6 +1272,229 @@ def _build_discrepancies_section(
     }
 
 
+def _build_component_details(
+    *,
+    components: Sequence[Mapping[str, Any]],
+    cells: Sequence[Mapping[str, Any]],
+    consistency_flags: Sequence[Mapping[str, Any]],
+    first_divergence: Any,
+) -> list[dict[str, Any]]:
+    """Build deterministic per-component summary rows for T2 and renderers (§9.2, WP30b)."""
+    verdict_order = (
+        "pass",
+        "fail",
+        "not_run",
+        "not_covered",
+        "waived",
+        "inconclusive",
+        "contested",
+        "declared_deviation",
+    )
+    first_cid = (
+        first_divergence.get("component_id")
+        if isinstance(first_divergence, Mapping) and first_divergence.get("status") == "located"
+        else None
+    )
+    details: list[dict[str, Any]] = []
+    for comp in components:
+        if not isinstance(comp, Mapping):
+            continue
+        cid = str(comp.get("id", ""))
+        comp_cells = [c for c in cells if isinstance(c, Mapping) and str(c.get("component_id", "")) == cid]
+        vcounts: dict[str, int] = {v: 0 for v in verdict_order}
+        max_diffs: list[float] = []
+        for c in comp_cells:
+            v = str(c.get("verdict", ""))
+            vcounts[v] = vcounts.get(v, 0) + 1
+            mv = c.get("metric_values")
+            if isinstance(mv, Mapping):
+                mad = mv.get("max_abs_diff")
+                if isinstance(mad, (int, float)) and not isinstance(mad, bool):
+                    max_diffs.append(float(mad))
+        comp_flags = [
+            dict(f)
+            for f in consistency_flags
+            if isinstance(f, Mapping)
+            and (
+                str(f.get("component_id", "")) == cid
+                or cid in [str(r) for r in (f.get("related_components") or ())]
+            )
+        ]
+        details.append(
+            {
+                "id": cid,
+                "parent": str(comp.get("parent", "")),
+                "kind": str(comp.get("kind", "model")),
+                "role": str(comp.get("role") or ("composite" if comp.get("children") else "leaf")),
+                "order": int(comp.get("order") or 0),
+                "children": [str(ch) for ch in (comp.get("children") or ())],
+                "cell_count": len(comp_cells),
+                "cell_ids": [str(c.get("cell_id", "")) for c in comp_cells],
+                "verdict_counts": vcounts,
+                "consistency_flags": comp_flags,
+                "is_first_divergence": bool(first_cid is not None and cid == first_cid),
+                "worst_max_abs_diff": max(max_diffs) if max_diffs else None,
+            }
+        )
+    return details
+
+
+def _build_metric_ledger_section(
+    *,
+    declaration: Mapping[str, Any],
+    result: Mapping[str, Any],
+) -> Any:
+    """Build T2 ``metric_ledger`` section from graded precedents and ``[[use]]`` entries."""
+    prec = result.get("precedents")
+    if not isinstance(prec, Mapping):
+        return "not computed"
+    prec_uses = prec.get("uses") if isinstance(prec.get("uses"), Mapping) else {}
+    uses_out: list[dict[str, Any]] = []
+    for use in declaration.get("use", ()) or ():
+        if not isinstance(use, Mapping):
+            continue
+        uid = str(use.get("id", "")).strip()
+        if not uid:
+            continue
+        metric_tbl = use.get("metric") if isinstance(use.get("metric"), Mapping) else {}
+        pinfo_raw = prec_uses.get(uid)
+        pinfo: Mapping[str, Any] = pinfo_raw if isinstance(pinfo_raw, Mapping) else {}
+        uses_out.append(
+            {
+                "use_id": uid,
+                "purpose": str(use.get("purpose", "")),
+                "output_type": str(use.get("output_type", "")),
+                "parity_kind": str(use.get("parity_kind", "")),
+                "metric_id": str(metric_tbl.get("id", "")),
+                "metric_impl": str(metric_tbl.get("impl", "")),
+                "judgement_id": str(use.get("judgement_id", "")),
+                "precedent_valid": pinfo.get("valid"),
+                "followed": list(pinfo.get("followed") or ()),
+                "followed_resolved": list(pinfo.get("followed_resolved") or ()),
+                "followed_unresolved": list(pinfo.get("followed_unresolved") or ()),
+                "overturned_citations": list(pinfo.get("overturned_citations") or ()),
+                "departure_reason": str(pinfo.get("departure_reason") or ""),
+                "reason": str(pinfo.get("reason") or ""),
+            }
+        )
+    return {
+        "all_valid": bool(prec.get("all_valid", False)),
+        "uses": uses_out,
+    }
+
+
+def _build_provenance_section(
+    *,
+    declaration: Mapping[str, Any],
+    result: Mapping[str, Any],
+) -> Any:
+    """Build T2 ``provenance`` section using implementer-safe D3 projection (WP22/WP30b)."""
+    raw_prov = declaration.get("provenance")
+    if not isinstance(raw_prov, Mapping) or not raw_prov:
+        return "not computed"
+    projected = project_implementer_view(declaration)
+    prov = projected.get("provenance")
+    if not isinstance(prov, Mapping):
+        return "not computed"
+
+    modules_out: list[dict[str, Any]] = []
+    raw_mods = prov.get("modules")
+    if isinstance(raw_mods, list):
+        for entry in raw_mods:
+            if isinstance(entry, Mapping):
+                modules_out.append(dict(entry))
+    elif isinstance(raw_mods, Mapping):
+        for mod_name in sorted(raw_mods):
+            entry = raw_mods[mod_name]
+            if isinstance(entry, Mapping):
+                modules_out.append({"module": mod_name, **dict(entry)})
+    for key in sorted(prov):
+        if key != "modules" and isinstance(prov[key], Mapping):
+            modules_out.append({"module": key, **dict(prov[key])})
+
+    res_prov = result.get("provenance")
+    level_achieved = (
+        str(res_prov.get("level_achieved"))
+        if isinstance(res_prov, Mapping) and res_prov.get("level_achieved")
+        else "not computed"
+    )
+    return {
+        "clean_room": _is_clean_room_decl(declaration),
+        "level_claimed": prov.get("level_claimed"),
+        "level_achieved": level_achieved,
+        "spec_sha256": list(prov.get("spec_sha256", [])) if isinstance(prov.get("spec_sha256"), list) else [],
+        "spec_author": prov.get("spec_author"),
+        "deny_policy_sha256": prov.get("deny_policy_sha256"),
+        "verifier_only_toml_sha256": prov.get("verifier_only_toml_sha256"),
+        "implementer_sessions": (
+            list(prov.get("implementer_sessions", []))
+            if isinstance(prov.get("implementer_sessions"), list)
+            else []
+        ),
+        "modules": modules_out,
+    }
+
+
+def _build_audit_section(*, record_id: str, store: ParityStore) -> Any:
+    """Read anchored WP29a audit record from ``<store>/audits/<record_id>.json`` when present."""
+    try:
+        seg = validate_safe_store_segment(record_id, "record_id")
+    except ValueError:
+        return "not computed"
+    audit_file = store.root / "audits" / f"{seg}.json"
+    if not audit_file.is_file():
+        return "not computed"
+    try:
+        obj = json.loads(audit_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return "not computed"
+    if not isinstance(obj, Mapping) or obj.get("schema_version") != "parity_audit_record.v1":
+        return "not computed"
+    if str(obj.get("record_id", "")) != record_id:
+        return "not computed"
+    return {
+        "schema_version": str(obj.get("schema_version")),
+        "audit_sha256": obj.get("audit_sha256"),
+        "ok": bool(obj.get("ok")),
+        "exit_code": int(obj.get("exit_code", 0)),
+        "declaration_sha256": obj.get("declaration_sha256"),
+        "result_sha256": obj.get("result_sha256"),
+        "breaks_count": len(obj.get("breaks") or ()),
+        "downgrades_count": len(obj.get("downgrades") or ()),
+        "absent_member_count": int(obj.get("absent_member_count") or 0),
+        "audited_at": obj.get("audited_at"),
+    }
+
+
+def _build_amendments_section(*, result: Mapping[str, Any]) -> Any:
+    """Surface WP55 amendment records defensively when present/active, else ``not computed``."""
+    raw_am = result.get("amendments")
+    g26_active = any(
+        isinstance(g, Mapping) and g.get("code") == "G26" and g.get("stage") not in (None, "not_active")
+        for g in (result.get("gates") or ())
+    )
+    if not g26_active and not raw_am:
+        return "not computed"
+    if isinstance(raw_am, list):
+        return [
+            {
+                "amendment_id": item.get("amendment_id") or item.get("id"),
+                "judgement_id": item.get("judgement_id"),
+                "evidence_class": item.get("evidence_class") or item.get("classification"),
+                "clearing_state": item.get("clearing_state") or item.get("status"),
+                "scope": item.get("scope"),
+                "held_out_set": item.get("held_out_set"),
+                "rationale": item.get("rationale"),
+            }
+            if isinstance(item, Mapping)
+            else item
+            for item in raw_am
+        ]
+    if isinstance(raw_am, Mapping):
+        return dict(raw_am)
+    return []
+
+
 def _format_discrepancies_summary(val: Any) -> str:
     """Format T2 ``discrepancies`` field (dict or legacy string) safely for MD/HTML."""
     if isinstance(val, Mapping):
@@ -1256,6 +1522,75 @@ def _format_staleness_summary(val: Any) -> str:
             return f"{tok} ({', '.join(reasons[:4])})"
         return tok
     return str(val)
+
+
+def _format_amendments_summary(val: Any) -> str:
+    if isinstance(val, list):
+        if not val:
+            return "0 amendments"
+        parts = []
+        for item in val:
+            if isinstance(item, Mapping):
+                aid = item.get("amendment_id") or item.get("id") or "amendment"
+                cls = item.get("evidence_class") or "unspecified"
+                clr = item.get("clearing_state") or "unspecified"
+                parts.append(f"{aid} ({cls}, {clr})")
+            else:
+                parts.append(str(item))
+        return f"{len(val)} amendments: " + "; ".join(parts)
+    if isinstance(val, Mapping):
+        return json.dumps(dict(val), sort_keys=True)
+    return str(val)
+
+
+def _format_audit_summary(val: Any) -> str:
+    if isinstance(val, Mapping):
+        sha = str(val.get("audit_sha256") or "")[:12] or "none"
+        return (
+            f"ok={val.get('ok')} (breaks={val.get('breaks_count', 0)}, "
+            f"downgrades={val.get('downgrades_count', 0)}, sha256={sha})"
+        )
+    return str(val)
+
+
+def _format_provenance_summary(val: Any) -> str:
+    if isinstance(val, Mapping):
+        mods = val.get("modules") or []
+        return (
+            f"clean_room={val.get('clean_room')}, level_claimed={val.get('level_claimed')}, "
+            f"level_achieved={val.get('level_achieved', 'not computed')}, modules={len(mods)}"
+        )
+    return str(val)
+
+
+def _format_metric_ledger_summary(val: Any) -> str:
+    if isinstance(val, Mapping):
+        uses = val.get("uses") or []
+        return f"all_valid={val.get('all_valid')}, uses={len(uses)}"
+    return str(val)
+
+
+def _format_first_divergence_summary(val: Any) -> str:
+    if isinstance(val, Mapping):
+        st = val.get("status", "not_defined")
+        cid = val.get("component_id")
+        reason = val.get("reason", "")
+        if cid:
+            return f"{st}: {cid} ({reason})"
+        return f"{st} ({reason})"
+    return str(val)
+
+
+def _resolved_component_details(report: Mapping[str, Any]) -> list[dict[str, Any]]:
+    raw = report.get("component_details")
+    if isinstance(raw, list) and raw:
+        return [dict(item) for item in raw if isinstance(item, Mapping)]
+    return _build_component_details(
+        components=report.get("components") or (),
+        cells=report.get("cells") or (),
+        consistency_flags=report.get("consistency_flags") or (),
+        first_divergence=report.get("first_divergence"),
+    )
 
 
 def _worst_cells(cells: list[Mapping[str, Any]], limit: int = 5) -> list[Mapping[str, Any]]:
@@ -1326,9 +1661,10 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
         f"- **Prior records on pair:** {report['prior_records_on_pair']}",
         f"- **Discrepancies:** {_format_discrepancies_summary(report['discrepancies'])}",
         f"- **Staleness:** {_format_staleness_summary(report['staleness'])}",
-        f"- **Amendments:** {report['amendments']}",
-        f"- **Audit:** {report['audit']}",
-        f"- **Provenance:** {report['provenance']}",
+        f"- **Amendments:** {_format_amendments_summary(report.get('amendments', 'not computed'))}",
+        f"- **Audit:** {_format_audit_summary(report.get('audit', 'not computed'))}",
+        f"- **Provenance:** {_format_provenance_summary(report.get('provenance', 'not computed'))}",
+        f"- **Metric Ledger:** {_format_metric_ledger_summary(report.get('metric_ledger', 'not computed'))}",
         *([f"- **Weights provenance:** {weights_prov}"] if weights_prov is not None else []),
         "",
         "## Uses",
@@ -1360,6 +1696,75 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
         max_abs = c.get("metric_values", {}).get("max_abs_diff")
         abs_s = f"{max_abs:.3e}" if isinstance(max_abs, (int, float)) else "n/a"
         lines.append(f"- `{c['cell_id']}` (`{c['use_id']}`): **{c['verdict']}** (max_abs_diff={abs_s})")
+
+    comp_details = _resolved_component_details(report)
+    lines.extend(
+        [
+            "",
+            "## Per-Component Detail",
+            "",
+            f"- **First divergence:** {_format_first_divergence_summary(report.get('first_divergence', 'not computed'))}",
+            f"- **Consistency flags:** {len(report.get('consistency_flags') or ())}",
+            "",
+        ]
+    )
+    for cd in comp_details:
+        vcounts = cd.get("verdict_counts") or {}
+        flags_txt = ", ".join(str(f.get("flag")) for f in (cd.get("consistency_flags") or ()) if isinstance(f, Mapping)) or "none"
+        fd_note = " [first_divergence]" if cd.get("is_first_divergence") else ""
+        lines.append(
+            f"- `{cd['id']}` (role={cd.get('role')}, kind={cd.get('kind')}, parent={cd.get('parent') or 'root'}){fd_note}: "
+            f"cells={cd.get('cell_count', 0)}, pass={vcounts.get('pass', 0)}, fail={vcounts.get('fail', 0)}, "
+            f"consistency_flags={flags_txt}"
+        )
+
+    ss_obj = report.get("shared_stages")
+    lines.extend(["", "## Shared Stages", ""])
+    if isinstance(ss_obj, Mapping):
+        if int(ss_obj.get("declared_count") or 0) == 0:
+            lines.append(f"- {ss_obj.get('statement') or 'No shared stages declared (this is not a claim that none exists).'}")
+        else:
+            for st in ss_obj.get("stages") or ():
+                if not isinstance(st, Mapping):
+                    continue
+                fl = ", ".join(str(x) for x in (st.get("flags") or ())) or "none"
+                lines.append(
+                    f"- `{st.get('id')}` (`{st.get('name')}`): library `{st.get('library')}` "
+                    f"version `{st.get('version')}`, env_match=`{st.get('environment_match')}`, flags={fl}"
+                )
+                lines.append(f"  - {st.get('statement')}")
+    else:
+        lines.append("- No shared stages declared (this is not a claim that none exists).")
+
+    ml_obj = report.get("metric_ledger", "not computed")
+    lines.extend(["", "## Metric Ledger", ""])
+    if isinstance(ml_obj, Mapping):
+        lines.append(f"- **All valid:** {ml_obj.get('all_valid')}")
+        for u_item in ml_obj.get("uses") or ():
+            if isinstance(u_item, Mapping):
+                lines.append(
+                    f"- `{u_item.get('use_id')}`: metric=`{u_item.get('metric_id')}` "
+                    f"(valid={u_item.get('precedent_valid')}, followed={u_item.get('followed')})"
+                )
+    else:
+        lines.append(f"- {ml_obj}")
+
+    prov_obj = report.get("provenance", "not computed")
+    lines.extend(["", "## Provenance", ""])
+    if isinstance(prov_obj, Mapping):
+        lines.append(
+            f"- **Clean-room:** {prov_obj.get('clean_room')}, "
+            f"level_claimed={prov_obj.get('level_claimed')}, "
+            f"level_achieved={prov_obj.get('level_achieved', 'not computed')}"
+        )
+        for mod in prov_obj.get("modules") or ():
+            if isinstance(mod, Mapping):
+                lines.append(
+                    f"- `{mod.get('module')}`: relationship={mod.get('relationship')}, "
+                    f"upstream=`{mod.get('upstream')}`"
+                )
+    else:
+        lines.append(f"- {prov_obj}")
 
     lineage = report.get("chained_lineage")
     if isinstance(lineage, list) and lineage:
@@ -1443,6 +1848,60 @@ def render_report_html(report: Mapping[str, Any]) -> str:
         f"<strong>{_e(c['verdict'])}</strong></li>"
         for c in _worst_cells(cells)
     )
+    comp_details_html = "".join(
+        f"<li><code>{_e(cd['id'])}</code> (role={_e(cd.get('role'))}, kind={_e(cd.get('kind'))}, "
+        f"parent={_e(cd.get('parent') or 'root')})"
+        f"{' <strong>[first_divergence]</strong>' if cd.get('is_first_divergence') else ''}: "
+        f"cells={_e(cd.get('cell_count', 0))}, pass={_e((cd.get('verdict_counts') or {}).get('pass', 0))}, "
+        f"fail={_e((cd.get('verdict_counts') or {}).get('fail', 0))}</li>"
+        for cd in _resolved_component_details(report)
+    )
+    ss_obj = report.get("shared_stages")
+    if isinstance(ss_obj, Mapping):
+        if int(ss_obj.get("declared_count") or 0) == 0:
+            ss_html = f"<p>{_e(ss_obj.get('statement') or 'No shared stages declared (this is not a claim that none exists).')}</p>"
+        else:
+            ss_items = "".join(
+                f"<li><code>{_e(st.get('id'))}</code> (<code>{_e(st.get('name'))}</code>): "
+                f"library <code>{_e(st.get('library'))}</code> version <code>{_e(st.get('version'))}</code>, "
+                f"env_match=<code>{_e(st.get('environment_match'))}</code>, "
+                f"flags={_e(', '.join(str(x) for x in (st.get('flags') or ())) or 'none')}<br>"
+                f"{_e(st.get('statement'))}</li>"
+                for st in (ss_obj.get("stages") or ())
+                if isinstance(st, Mapping)
+            )
+            ss_html = f"<ul>{ss_items}</ul>"
+    else:
+        ss_html = "<p>No shared stages declared (this is not a claim that none exists).</p>"
+
+    ml_obj = report.get("metric_ledger", "not computed")
+    if isinstance(ml_obj, Mapping):
+        ml_items = "".join(
+            f"<li><code>{_e(u.get('use_id'))}</code>: metric=<code>{_e(u.get('metric_id'))}</code> "
+            f"(valid={_e(u.get('precedent_valid'))}, followed={_e(u.get('followed'))})</li>"
+            for u in (ml_obj.get("uses") or ())
+            if isinstance(u, Mapping)
+        )
+        ml_html = f"<p>All valid: {_e(ml_obj.get('all_valid'))}</p><ul>{ml_items}</ul>"
+    else:
+        ml_html = f"<p>{_e(ml_obj)}</p>"
+
+    prov_obj = report.get("provenance", "not computed")
+    if isinstance(prov_obj, Mapping):
+        prov_items = "".join(
+            f"<li><code>{_e(m.get('module'))}</code>: relationship={_e(m.get('relationship'))}, "
+            f"upstream=<code>{_e(m.get('upstream'))}</code></li>"
+            for m in (prov_obj.get("modules") or ())
+            if isinstance(m, Mapping)
+        )
+        prov_html = (
+            f"<p>Clean-room={_e(prov_obj.get('clean_room'))}, "
+            f"level_claimed={_e(prov_obj.get('level_claimed'))}, "
+            f"level_achieved={_e(prov_obj.get('level_achieved', 'not computed'))}</p>"
+            f"<ul>{prov_items}</ul>"
+        )
+    else:
+        prov_html = f"<p>{_e(prov_obj)}</p>"
 
     doc = f"""<!doctype html>
 <html lang="en">
@@ -1472,9 +1931,10 @@ th {{ background: #f6f8fa; }}
   <li><strong>Prior records on pair:</strong> {_e(report['prior_records_on_pair'])}</li>
   <li><strong>Discrepancies:</strong> {_e(_format_discrepancies_summary(report['discrepancies']))}</li>
   <li><strong>Staleness:</strong> {_e(_format_staleness_summary(report['staleness']))}</li>
-  <li><strong>Amendments:</strong> {_e(report['amendments'])}</li>
-  <li><strong>Audit:</strong> {_e(report['audit'])}</li>
-  <li><strong>Provenance:</strong> {_e(report['provenance'])}</li>
+  <li><strong>Amendments:</strong> {_e(_format_amendments_summary(report.get('amendments', 'not computed')))}</li>
+  <li><strong>Audit:</strong> {_e(_format_audit_summary(report.get('audit', 'not computed')))}</li>
+  <li><strong>Provenance:</strong> {_e(_format_provenance_summary(report.get('provenance', 'not computed')))}</li>
+  <li><strong>Metric Ledger:</strong> {_e(_format_metric_ledger_summary(report.get('metric_ledger', 'not computed')))}</li>
   {weights_prov_html}
 </ul>
 <h2>Cell Verdict Matrix</h2>
@@ -1486,6 +1946,15 @@ th {{ background: #f6f8fa; }}
 </table>
 <h2>Five Worst Cells</h2>
 <ul>{worst_html}</ul>
+<h2>Per-Component Detail</h2>
+<p><strong>First divergence:</strong> {_e(_format_first_divergence_summary(report.get('first_divergence', 'not computed')))} | <strong>Consistency flags:</strong> {_e(len(report.get('consistency_flags') or ()))}</p>
+<ul>{comp_details_html}</ul>
+<h2>Shared Stages</h2>
+{ss_html}
+<h2>Metric Ledger</h2>
+{ml_html}
+<h2>Provenance</h2>
+{prov_html}
 {"".join(["<h2>Chained Lineage</h2><ul>", *[f"<li><code>{_e(h.get('base_record', 'unknown'))}</code> status={_e(h.get('status', 'unknown'))} ({_e(h.get('repo_commit_agreement', 'unknown'))}: {_e(h.get('note', ''))})</li>" for h in report.get("chained_lineage", []) if isinstance(h, Mapping)], "</ul>"]) if isinstance(report.get("chained_lineage"), list) and report.get("chained_lineage") else ""}
 </body>
 </html>
