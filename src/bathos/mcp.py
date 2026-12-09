@@ -11567,6 +11567,7 @@ def parity_readiness_tool(
     report_path: str = "",
     mode_state_dir: str = "",
     ci_status: str = "",
+    gate_nc_status: str = "",
     against: str = "",
     reference_heads: list[str] | None = None,
 ) -> dict:
@@ -11596,6 +11597,7 @@ def parity_readiness_tool(
             report_path=report_path or None,
             mode_state_dir=mode_state_dir or None,
             ci_status=ci_status or None,
+            gate_nc_status=gate_nc_status or None,
             against_rev=against or None,
             reference_heads=reference_heads,
         )
@@ -11650,6 +11652,7 @@ async def mcp_parity_readiness_tool(
     report_path: str = "",
     mode_state_dir: str = "",
     ci_status: str = "",
+    gate_nc_status: str = "",
     against: str = "",
     reference_heads: list[str] | None = None,
 ) -> dict:
@@ -11665,6 +11668,7 @@ async def mcp_parity_readiness_tool(
         report_path=report_path,
         mode_state_dir=mode_state_dir,
         ci_status=ci_status,
+        gate_nc_status=gate_nc_status,
         against=against,
         reference_heads=reference_heads,
     )

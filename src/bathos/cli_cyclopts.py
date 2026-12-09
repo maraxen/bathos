@@ -4511,6 +4511,7 @@ def parity_readiness_cmd(
     report_path: str = "",
     mode_state_dir: str = "",
     ci_status: str = "",
+    gate_nc_status: Annotated[str, cyclopts.Parameter(name="--gate-nc-status")] = "",
     against: str = "",
     reference_head: Annotated[tuple[str, ...], cyclopts.Parameter(name="--reference-head")] = (),
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
@@ -4534,6 +4535,7 @@ def parity_readiness_cmd(
             report_path=report_path or None,
             mode_state_dir=mode_state_dir or None,
             ci_status=ci_status or None,
+            gate_nc_status=gate_nc_status or None,
             against_rev=against or None,
             reference_heads=list(reference_head) if reference_head else None,
         )

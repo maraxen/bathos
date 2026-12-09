@@ -451,6 +451,8 @@ def test_acceptance_ready_fixture_both_bars_and_writes_table(
                 str(fx["rep_path"]),
                 "--mode-state-dir",
                 str(fx["msd"]),
+                "--ci-status",
+                "green",
                 "--json",
             ]
         )
@@ -480,6 +482,7 @@ def test_acceptance_ready_fixture_both_bars_and_writes_table(
         result_path=fx["res_path"],
         report_path=fx["rep_path"],
         mode_state_dir=fx["msd"],
+        ci_status="green",
     )
     assert again["ready"] is True
     assert again["criteria"]["C9"]["met"] is True
@@ -509,6 +512,7 @@ def test_nc1_one_gate_at_shadow_preprint_met_submission_unmet(
         result_path=fx["res_path"],
         report_path=fx["rep_path"],
         mode_state_dir=fx["msd"],
+        ci_status="green",
     )
     assert pre["criteria"]["C1"]["met"] is True
     assert pre["ready"] is True
@@ -522,6 +526,7 @@ def test_nc1_one_gate_at_shadow_preprint_met_submission_unmet(
         result_path=fx["res_path"],
         report_path=fx["rep_path"],
         mode_state_dir=fx["msd"],
+        ci_status="green",
     )
     assert sub["criteria"]["C1"]["met"] is False
     assert "C1" in sub["unmet_criteria"]
@@ -631,6 +636,8 @@ def test_nc4_in_house_only_preprint_met_with_label_submission_unmet(
             str(fx["rep_path"]),
             "--mode-state-dir",
             str(fx["msd"]),
+            "--ci-status",
+            "green",
         ]
     )
     stdout = capsys.readouterr().out
@@ -645,6 +652,7 @@ def test_nc4_in_house_only_preprint_met_with_label_submission_unmet(
         result_path=fx["res_path"],
         report_path=fx["rep_path"],
         mode_state_dir=fx["msd"],
+        ci_status="green",
     )
     assert pre["criteria"]["C10"]["met"] is True
     assert "in-house reference" in pre["labels"]
@@ -885,6 +893,8 @@ def test_nc10_retrospective_with_first_declaration_waivers_only_c11_met_both_bar
                 str(fx["rep_path"]),
                 "--mode-state-dir",
                 str(fx["msd"]),
+                "--ci-status",
+                "green",
             ]
         )
         stdout = capsys.readouterr().out
@@ -899,6 +909,7 @@ def test_nc10_retrospective_with_first_declaration_waivers_only_c11_met_both_bar
             result_path=fx["res_path"],
             report_path=fx["rep_path"],
             mode_state_dir=fx["msd"],
+            ci_status="green",
         )
         assert ev["criteria"]["C11"]["met"] is True
         assert ev["ready"] is True
@@ -950,6 +961,8 @@ def test_nc11_retrospective_waivers_plus_labelled_owner_stated_tolerance(
             str(fx["rep_path"]),
             "--mode-state-dir",
             str(fx["msd"]),
+            "--ci-status",
+            "green",
         ]
     )
     stdout = capsys.readouterr().out
@@ -964,6 +977,7 @@ def test_nc11_retrospective_waivers_plus_labelled_owner_stated_tolerance(
         result_path=fx["res_path"],
         report_path=fx["rep_path"],
         mode_state_dir=fx["msd"],
+        ci_status="green",
     )
     assert pre["criteria"]["C11"]["met"] is True
     assert "owner-stated tolerance" in pre["labels"]
@@ -1047,6 +1061,7 @@ def test_nc7_hand_edited_table_row_c9_unmet(
         result_path=fx["res_path"],
         report_path=fx["rep_path"],
         mode_state_dir=fx["msd"],
+        ci_status="green",
     )
     assert first["ready"] is True
 
@@ -1239,7 +1254,9 @@ def test_c2_allows_transcript_unavailable_and_bundle_absent_with_counts_stated(
         result_path=fx["res_path"],
         report_path=fx["rep_path"],
         mode_state_dir=fx["msd"],
+        ci_status="green",
     )
+    assert ev["ready"] is True
     assert ev["criteria"]["C2"]["met"] is True
     assert ev["criteria"]["C2"]["details"]["bundle_member_absent_count"] >= 1
     assert "BUNDLE_MEMBER_ABSENT" in ev["criteria"]["C2"]["summary"]
@@ -1261,6 +1278,7 @@ def test_c4_c5_c6_c7_c8_c10_unmet_paths(
         result_path=fx4["res_path"],
         report_path=fx4["rep_path"],
         mode_state_dir=fx4["msd"],
+        ci_status="green",
     )
     assert ev4["criteria"]["C4"]["met"] is False
 
@@ -1277,6 +1295,7 @@ def test_c4_c5_c6_c7_c8_c10_unmet_paths(
         result_path=fx5["res_path"],
         report_path=fx5["rep_path"],
         mode_state_dir=fx5["msd"],
+        ci_status="green",
     )
     assert ev5["criteria"]["C5"]["met"] is False
 
@@ -1293,6 +1312,7 @@ def test_c4_c5_c6_c7_c8_c10_unmet_paths(
         result_path=fx6["res_path"],
         report_path=fx6["rep_path"],
         mode_state_dir=fx6["msd"],
+        ci_status="green",
     )
     assert ev6["criteria"]["C6"]["met"] is False
 
@@ -1337,6 +1357,7 @@ def test_c4_c5_c6_c7_c8_c10_unmet_paths(
         result_path=fx10["res_path"],
         report_path=fx10["rep_path"],
         mode_state_dir=fx10["msd"],
+        ci_status="green",
     )
     assert ev10["criteria"]["C10"]["met"] is False
 
@@ -1365,6 +1386,7 @@ def test_mcp_parity_readiness_tool_success_unmet_and_usage(
         result_path=str(fx["res_path"]),
         report_path=str(fx["rep_path"]),
         mode_state_dir=str(fx["msd"]),
+        ci_status="green",
     )
     assert ok_res["ok"] is True
     assert ok_res["ready"] is True
@@ -1378,6 +1400,7 @@ def test_mcp_parity_readiness_tool_success_unmet_and_usage(
         result_path=str(fx["res_path"]),
         report_path=str(fx["rep_path"]),
         mode_state_dir=str(fx["msd"]),
+        ci_status="green",
     )
     assert unmet_res["ok"] is False
     assert unmet_res["ready"] is False
@@ -1396,9 +1419,253 @@ def test_mcp_parity_readiness_tool_success_unmet_and_usage(
             result_path=str(fx["res_path"]),
             report_path=str(fx["rep_path"]),
             mode_state_dir=str(fx["msd"]),
+            ci_status="green",
         )
     )
     assert async_res["ok"] is True
+
+    gate_nc_bad = asyncio.run(
+        mcp_parity_readiness_tool(
+            record=fx["record_id"],
+            bar="preprint",
+            parity_store=str(fx["store"]),
+            catalog_dir=str(fx["cat"]),
+            decl_path=str(fx["decl_path"]),
+            result_path=str(fx["res_path"]),
+            report_path=str(fx["rep_path"]),
+            mode_state_dir=str(fx["msd"]),
+            ci_status="green",
+            gate_nc_status="failing",
+        )
+    )
+    assert gate_nc_bad["ok"] is False
+    assert "C4" in gate_nc_bad["unmet_criteria"]
+
+
+def test_c8_fails_closed_when_ci_status_unrecorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_code_key_seed(monkeypatch)
+    fx = _build_ready_fixture(tmp_path / "c8_closed", record_id="wp50-c8closed-v1")
+
+    for bar in ("preprint", "submission"):
+        ev = evaluate_readiness(
+            fx["record_id"],
+            bar=bar,
+            parity_store=fx["store"],
+            catalog_dir=fx["cat"],
+            decl_path=fx["decl_path"],
+            result_path=fx["res_path"],
+            report_path=fx["rep_path"],
+            mode_state_dir=fx["msd"],
+        )
+        assert ev["ready"] is False
+        assert ev["criteria"]["C8"]["met"] is False
+        assert "C8" in ev["unmet_criteria"]
+        assert ev["criteria"]["C8"]["details"]["reason"] == "ci_status_unverified"
+        assert ev["criteria"]["C8"]["details"]["observed_status"] is None
+
+    # Probe callback and <store>/ci/<record_id>.json both satisfy C8 cleanly
+    via_probe = evaluate_readiness(
+        fx["record_id"],
+        bar="preprint",
+        parity_store=fx["store"],
+        catalog_dir=fx["cat"],
+        decl_path=fx["decl_path"],
+        result_path=fx["res_path"],
+        report_path=fx["rep_path"],
+        mode_state_dir=fx["msd"],
+        ci_probe=lambda _repo, rev: {"status": "green", "revision": rev},
+    )
+    assert via_probe["ready"] is True
+    assert via_probe["criteria"]["C8"]["met"] is True
+
+    ci_dir = fx["store"] / "ci"
+    ci_dir.mkdir(parents=True, exist_ok=True)
+    (ci_dir / f"{fx['record_id']}.json").write_text(
+        json.dumps({"status": "green", "revision": fx["commit"]}),
+        encoding="utf-8",
+    )
+    via_store = evaluate_readiness(
+        fx["record_id"],
+        bar="submission",
+        parity_store=fx["store"],
+        catalog_dir=fx["cat"],
+        decl_path=fx["decl_path"],
+        result_path=fx["res_path"],
+        report_path=fx["rep_path"],
+        mode_state_dir=fx["msd"],
+    )
+    assert via_store["ready"] is True
+    assert via_store["criteria"]["C8"]["met"] is True
+
+
+def test_c4_rejects_non_failing_nc_and_cli_gate_nc_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_code_key_seed(monkeypatch)
+    fx = _build_ready_fixture(tmp_path / "c4_nc", record_id="wp50-c4nc-v1")
+    nc_json = fx["store"] / "negative_controls" / fx["record_id"] / "score-main.json"
+    orig_nc = json.loads(nc_json.read_text(encoding="utf-8"))
+
+    # Case 1: n_failed == 0
+    nc_json.write_text(json.dumps({**orig_nc, "n_failed": 0}), encoding="utf-8")
+    ev_nf = evaluate_readiness(
+        fx["record_id"],
+        bar="preprint",
+        parity_store=fx["store"],
+        catalog_dir=fx["cat"],
+        decl_path=fx["decl_path"],
+        result_path=fx["res_path"],
+        report_path=fx["rep_path"],
+        mode_state_dir=fx["msd"],
+        ci_status="green",
+    )
+    assert ev_nf["criteria"]["C4"]["met"] is False
+    assert "n_failed=0" in ev_nf["criteria"]["C4"]["summary"]
+
+    # Case 2: passed == False
+    nc_json.write_text(json.dumps({**orig_nc, "passed": False}), encoding="utf-8")
+    ev_pf = evaluate_readiness(
+        fx["record_id"],
+        bar="preprint",
+        parity_store=fx["store"],
+        catalog_dir=fx["cat"],
+        decl_path=fx["decl_path"],
+        result_path=fx["res_path"],
+        report_path=fx["rep_path"],
+        mode_state_dir=fx["msd"],
+        ci_status="green",
+    )
+    assert ev_pf["criteria"]["C4"]["met"] is False
+    assert "passed=False" in ev_pf["criteria"]["C4"]["summary"]
+
+    # Case 3: discriminated == False
+    nc_json.write_text(json.dumps({**orig_nc, "discriminated": False}), encoding="utf-8")
+    ev_df = evaluate_readiness(
+        fx["record_id"],
+        bar="preprint",
+        parity_store=fx["store"],
+        catalog_dir=fx["cat"],
+        decl_path=fx["decl_path"],
+        result_path=fx["res_path"],
+        report_path=fx["rep_path"],
+        mode_state_dir=fx["msd"],
+        ci_status="green",
+    )
+    assert ev_df["criteria"]["C4"]["met"] is False
+    assert "discriminated=False" in ev_df["criteria"]["C4"]["summary"]
+
+    # Case 4: matching arrays in NC evidence (fails gating metric check)
+    nc_json.write_text(json.dumps(orig_nc), encoding="utf-8")
+    from bathos.parity.grader_kinds import write_negative_control_evidence
+
+    same_arr = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    write_negative_control_evidence(
+        store=fx["store"],
+        record_id=fx["record_id"],
+        use_id="score-main",
+        run_id=orig_nc["run_id"],
+        actor=orig_nc["actor"],
+        ours_arrays={"scores": same_arr},
+        reference_arrays={"scores": same_arr},
+        n_crashed=0,
+        defect_location="implementation",
+    )
+    ev_same = evaluate_readiness(
+        fx["record_id"],
+        bar="preprint",
+        parity_store=fx["store"],
+        catalog_dir=fx["cat"],
+        decl_path=fx["decl_path"],
+        result_path=fx["res_path"],
+        report_path=fx["rep_path"],
+        mode_state_dir=fx["msd"],
+        ci_status="green",
+    )
+    assert ev_same["criteria"]["C4"]["met"] is False
+
+    # Case 5: restore valid NC and refuse via CLI --gate-nc-status failing
+    write_negative_control_evidence(
+        store=fx["store"],
+        record_id=fx["record_id"],
+        use_id="score-main",
+        run_id=orig_nc["run_id"],
+        actor=orig_nc["actor"],
+        ours_arrays={"scores": np.array([1.0, 2.0, 3.0], dtype=np.float32)},
+        reference_arrays={"scores": np.array([10.0, 20.0, 30.0], dtype=np.float32)},
+        n_crashed=0,
+        defect_location="implementation",
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        app(
+            [
+                "parity",
+                "readiness",
+                fx["record_id"],
+                "--bar",
+                "preprint",
+                "--parity-store",
+                str(fx["store"]),
+                "--catalog-dir",
+                str(fx["cat"]),
+                "--decl-path",
+                str(fx["decl_path"]),
+                "--result-path",
+                str(fx["res_path"]),
+                "--report-path",
+                str(fx["rep_path"]),
+                "--mode-state-dir",
+                str(fx["msd"]),
+                "--ci-status",
+                "green",
+                "--gate-nc-status",
+                "failing",
+            ]
+        )
+    assert excinfo.value.code != 0
+    assert "C4" in capsys.readouterr().err
+
+
+def test_c10_toy_declared_deviation_still_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_code_key_seed(monkeypatch)
+    fx = _build_ready_fixture(tmp_path / "c10_toy_dev", record_id="wp50-c10toydev-v1")
+
+    res_obj = json.loads(fx["res_path"].read_text(encoding="utf-8"))
+    # Append an uncounted toy-tier declared_deviation cell lacking §3.17.6 evidence
+    res_obj["cells"].append(
+        {
+            "cell_id": "toy-dev-cell-1",
+            "component_id": "model",
+            "use_id": "score-main",
+            "data_tier": "toy",
+            "pairing": "fixture",
+            "declared_kind": "within_tolerance",
+            "verdict": "declared_deviation",
+            "flags": ["deviation_unevidenced"],
+            "overlays": [],
+            "discrepancy_ids": [],
+        }
+    )
+    fx["res_path"].write_text(json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    for bar in ("preprint", "submission"):
+        ev = evaluate_readiness(
+            fx["record_id"],
+            bar=bar,
+            parity_store=fx["store"],
+            catalog_dir=fx["cat"],
+            decl_path=fx["decl_path"],
+            result_path=fx["res_path"],
+            report_path=fx["rep_path"],
+            mode_state_dir=fx["msd"],
+            ci_status="green",
+        )
+        assert ev["criteria"]["C10"]["met"] is False
+        assert "C10" in ev["unmet_criteria"]
+        assert "toy-dev-cell-1" in ev["criteria"]["C10"]["summary"]
 
 
 def test_table_roundtrip_helper() -> None:

@@ -40,6 +40,7 @@ from bathos.parity.grader_env import (
     FLAG_STATIC_ENV_NOT_UNANIMOUS,
     PIN_FLAG_PREFIX,
 )
+from bathos.parity.grader_kinds import _nc_failed_gating_metric, _nc_path
 from bathos.parity.grader_registry import VERIFIED_DRIFT_STATUSES, evaluate_registry_drift
 from bathos.parity.ledger import KIND_DECLARATION, read_entries
 from bathos.parity.pins import assess_record_staleness
@@ -700,8 +701,6 @@ def _evaluate_c4(
     gate_nc_status: str | None = None,
 ) -> dict[str, Any]:
     issues: list[str] = []
-    safe_rid = validate_safe_store_segment(record_id, "record_id")
-    nc_dir = store.root / "negative_controls" / safe_rid
 
     counted_uses: set[str] = set()
     for cell in result_obj.get("cells", ()) or ():
@@ -722,9 +721,27 @@ def _evaluate_c4(
             if isinstance(u, Mapping) and u.get("id"):
                 counted_uses.add(str(u["id"]).strip())
 
+    uses_by_id: dict[str, Mapping[str, Any]] = {
+        str(u["id"]).strip(): u
+        for u in (declaration.get("use", ()) or ())
+        if isinstance(u, Mapping) and u.get("id")
+    }
+    tols_by_id: dict[str, Mapping[str, Any]] = {
+        str(t["id"]).strip(): t
+        for t in (declaration.get("tolerance", ()) or ())
+        if isinstance(t, Mapping) and t.get("id")
+    }
+    tol_by_use: dict[str, Mapping[str, Any] | None] = {}
+    for cell in result_obj.get("cells", ()) or ():
+        if not isinstance(cell, Mapping):
+            continue
+        uid = str(cell.get("use_id", "")).strip()
+        tid = cell.get("tolerance_ref") or cell.get("tolerance_id")
+        if uid and tid and str(tid).strip() in tols_by_id:
+            tol_by_use.setdefault(uid, tols_by_id[str(tid).strip()])
+
     for uid in sorted(counted_uses):
-        safe_uid = validate_safe_store_segment(uid, "use_id")
-        nc_json = nc_dir / f"{safe_uid}.json"
+        nc_json, nc_npz = _nc_path(store, record_id, uid)
         if not nc_json.is_file():
             issues.append(f"missing negative-control evidence for use {uid!r} at {nc_json}")
             continue
@@ -735,8 +752,37 @@ def _evaluate_c4(
             continue
         if not isinstance(nc_data, Mapping) or not str(nc_data.get("run_id") or "").strip():
             issues.append(f"negative-control evidence for use {uid!r} missing run_id")
-        elif int(nc_data.get("n_crashed") or 0) != 0:
+            continue
+        if int(nc_data.get("n_crashed") or 0) != 0:
             issues.append(f"negative-control run for use {uid!r} crashed (n_crashed={nc_data.get('n_crashed')})")
+            continue
+        if "n_failed" in nc_data and int(nc_data.get("n_failed") or 0) == 0:
+            issues.append(f"negative-control run for use {uid!r} did not fail (n_failed=0)")
+            continue
+        if nc_data.get("passed") is False:
+            issues.append(f"negative-control run for use {uid!r} failed discrimination check (passed=False)")
+            continue
+        if nc_data.get("discriminated") is False:
+            issues.append(f"negative-control run for use {uid!r} has discriminated=False")
+            continue
+        if nc_data.get("verdict") == "pass":
+            issues.append(f"negative-control run for use {uid!r} passed gating metric instead of failing")
+            continue
+        has_raw_evidence = nc_npz.is_file() or isinstance(nc_data.get("per_input"), Mapping)
+        if uid in uses_by_id and has_raw_evidence:
+            if not _nc_failed_gating_metric(
+                nc_data,
+                nc_npz,
+                use=uses_by_id[uid],
+                tol=tol_by_use.get(uid),
+            ):
+                issues.append(f"negative-control run for use {uid!r} did not fail gating metric as expected")
+        elif not (
+            (isinstance(nc_data.get("n_failed"), int) and nc_data["n_failed"] > 0)
+            or nc_data.get("discriminated") is True
+            or nc_data.get("verdict") == "fail"
+        ):
+            issues.append(f"negative-control run for use {uid!r} lacks array/per_input failure evidence")
 
     for supp in result_obj.get("supplementary", ()) or ():
         if isinstance(supp, Mapping) and supp.get("ran") is True and supp.get("negative_control_failed") is not True:
@@ -993,10 +1039,19 @@ def _evaluate_c8(
                 status_source = "result"
 
     issues: list[str] = []
-    if observed_status is not None:
+    reason = "verified"
+    if observed_status is None:
+        reason = "ci_status_unverified"
+        issues.append(
+            f"C8 ci_status_unverified: main CI status not recorded at revision {impl_rev[:12] or 'unknown'}; "
+            f"supply --ci-status green, record <store>/ci/{record_id}.json, or pass ci_probe"
+        )
+    else:
         if observed_status not in _CI_GREEN_VALUES:
+            reason = "ci_failed"
             issues.append(f"main CI status is {observed_status!r} at revision {impl_rev[:12]!r} ({status_source})")
         if observed_rev and impl_rev and not (impl_rev.startswith(observed_rev) or observed_rev.startswith(impl_rev)):
+            reason = "ci_revision_mismatch"
             issues.append(f"CI status revision {observed_rev!r} != implementation revision {impl_rev!r}")
 
     met = len(issues) == 0
@@ -1013,7 +1068,8 @@ def _evaluate_c8(
             "repo": repo,
             "implementation_revision": impl_rev,
             "status_source": status_source,
-            "observed_status": observed_status or "assumed_green_fixture",
+            "observed_status": observed_status,
+            "reason": reason,
             "issues": issues,
         },
     )
@@ -1073,16 +1129,19 @@ def _evaluate_c10(
         if not isinstance(cell, Mapping):
             continue
         cell_rank = DATA_TIER_RANK.get(str(cell.get("data_tier", "toy")), 0)
-        if cell_rank < badge_min_rank:
-            continue
         overlays = [str(o) for o in (cell.get("overlays") or ())]
-        if any(ov.startswith("stale") for ov in overlays):
+        is_decl_dev = cell.get("verdict") == "declared_deviation"
+        if (cell_rank >= badge_min_rank or is_decl_dev) and any(
+            ov.startswith("stale") for ov in overlays
+        ):
             issues.append(f"cell {cell.get('cell_id')} ({cell.get('verdict')}) is stale: {overlays}")
-        if cell.get("verdict") == "declared_deviation":
+        if is_decl_dev:
             flags = {str(f) for f in (cell.get("flags") or ())}
             bad_dev = flags & _DEVIATION_BAD_FLAGS
             if bad_dev:
-                issues.append(f"declared_deviation cell {cell.get('cell_id')} failed §3.17.6/evidence: {sorted(bad_dev)}")
+                issues.append(
+                    f"declared_deviation cell {cell.get('cell_id')} failed §3.17.6/evidence: {sorted(bad_dev)}"
+                )
             dids = cell.get("discrepancy_ids")
             if not isinstance(dids, Sequence) or isinstance(dids, (str, bytes)) or len(dids) != 1:
                 issues.append(f"declared_deviation cell {cell.get('cell_id')} missing single discrepancy_id")
