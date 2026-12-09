@@ -695,3 +695,81 @@ class TestSectionsAndPerComponentDetailWP30b:
         assert callable(evaluate_shared_stages)
         assert callable(format_shared_stage_statement)
         assert callable(mcp_parity_report_diff_tool)
+
+    def test_diff_clauses_matches_semantically_when_result_rank_swaps_positions(self, tmp_path: Path) -> None:
+        _, _, _, _, _, base_rep = _build_basic_report(tmp_path / "swap")
+
+        def _make_clause(
+            clause_id: str,
+            kind: str,
+            result_val: str,
+            passing: int,
+            required: int,
+            *,
+            fallback_from: str | None = None,
+            incompat: str | None = None,
+        ) -> dict[str, Any]:
+            return {
+                "clause_id": clause_id,
+                "kinds": [kind],
+                "fallback_from": fallback_from,
+                "incompatibility_class": incompat,
+                "passing": passing,
+                "required": required,
+                "axes": {
+                    "result": {"value": result_val},
+                    "coverage": {"value": "full"},
+                    "assurance": {"value": "PROVISIONAL"},
+                    "freshness": {"value": "current"},
+                    "registration": {"value": "prospective"},
+                },
+            }
+
+        # Report A: bitwise FAILS (sorted to clause_0), within_tolerance PASSES (clause_1)
+        rep_a = copy.deepcopy(base_rep)
+        rep_a["clauses"] = [
+            _make_clause("clause_0", "bitwise", "FAILS", 0, 2),
+            _make_clause("clause_1", "within_tolerance", "PASSES", 3, 3),
+        ]
+
+        # Report B: bitwise PASSES (now clause_1), within_tolerance FAILS (now clause_0)
+        rep_b = copy.deepcopy(base_rep)
+        rep_b["clauses"] = [
+            _make_clause("clause_0", "within_tolerance", "FAILS", 2, 3),
+            _make_clause("clause_1", "bitwise", "PASSES", 2, 2),
+        ]
+
+        diff = diff_parity_reports(rep_a, rep_b)
+        by_key = {entry["clause_id"]: entry for entry in diff["clause_axis_changes"]}
+        assert set(by_key) == {"bitwise", "within_tolerance"}
+        assert by_key["bitwise"]["axes"] == {"result": {"from": "FAILS", "to": "PASSES"}}
+        assert by_key["bitwise"]["counts"] == {
+            "from": {"passing": 0, "required": 2},
+            "to": {"passing": 2, "required": 2},
+        }
+        assert by_key["within_tolerance"]["axes"] == {"result": {"from": "PASSES", "to": "FAILS"}}
+        assert by_key["within_tolerance"]["counts"] == {
+            "from": {"passing": 3, "required": 3},
+            "to": {"passing": 2, "required": 3},
+        }
+
+        # Fallback clauses of the same target kind stay distinct from direct clauses via fallback_from/incompat
+        rep_c = copy.deepcopy(base_rep)
+        rep_c["clauses"] = [
+            _make_clause("clause_0", "within_tolerance", "PASSES", 2, 2),
+            _make_clause(
+                "clause_1",
+                "within_tolerance",
+                "PASSES",
+                1,
+                1,
+                fallback_from="bitwise",
+                incompat="rng_scheme",
+            ),
+        ]
+        rep_d = copy.deepcopy(rep_c)
+        rep_d["clauses"][1]["axes"]["result"]["value"] = "FAILS"
+        rep_d["clauses"][1]["passing"] = 0
+        diff_cd = diff_parity_reports(rep_c, rep_d)
+        assert len(diff_cd["clause_axis_changes"]) == 1
+        assert "fallback_from=bitwise" in diff_cd["clause_axis_changes"][0]["clause_id"]
