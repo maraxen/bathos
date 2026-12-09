@@ -144,22 +144,62 @@ def _diff_metric_values(
     return deltas
 
 
-def _clause_key(clause: Mapping[str, Any], idx: int) -> str:
+def _clause_base_key(clause: Mapping[str, Any], idx: int) -> str:
+    """Build a semantic clause key independent of positional ``clause_id`` sorting."""
+    parts: list[str] = []
+    raw_kinds = clause.get("kinds")
+    if isinstance(raw_kinds, Sequence) and not isinstance(raw_kinds, (str, bytes)):
+        kinds_norm = sorted({str(k).strip() for k in raw_kinds if str(k).strip()})
+        if kinds_norm:
+            parts.append("+".join(kinds_norm))
+    fb = clause.get("fallback_from")
+    if isinstance(fb, str) and fb.strip():
+        parts.append(f"fallback_from={fb.strip()}")
+    ic = clause.get("incompatibility_class")
+    if isinstance(ic, str) and ic.strip():
+        parts.append(f"incompat={ic.strip()}")
+    raw_uses = clause.get("use_ids")
+    if isinstance(raw_uses, Sequence) and not isinstance(raw_uses, (str, bytes)):
+        uses_norm = sorted({str(u).strip() for u in raw_uses if str(u).strip()})
+        if uses_norm:
+            parts.append(f"uses={','.join(uses_norm)}")
+    if parts:
+        return "|".join(parts)
     cid = clause.get("clause_id")
     if isinstance(cid, str) and cid.strip():
         return cid.strip()
-    kinds = clause.get("kinds")
-    if isinstance(kinds, Sequence) and not isinstance(kinds, (str, bytes)):
-        return "+".join(str(k) for k in kinds)
     return f"clause[{idx}]"
+
+
+def _index_clauses(clauses: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
+    """Index clauses by semantic key, disambiguating duplicate keys deterministically."""
+    pairs: list[tuple[str, Mapping[str, Any]]] = []
+    counts: dict[str, int] = {}
+    for idx, c in enumerate(clauses):
+        if not isinstance(c, Mapping):
+            continue
+        base = _clause_base_key(c, idx)
+        counts[base] = counts.get(base, 0) + 1
+        pairs.append((base, c))
+
+    seen: dict[str, int] = {}
+    indexed: dict[str, Mapping[str, Any]] = {}
+    for base, c in pairs:
+        if counts[base] == 1:
+            indexed[base] = c
+        else:
+            occ = seen.get(base, 0)
+            seen[base] = occ + 1
+            indexed[f"{base}#{occ}"] = c
+    return indexed
 
 
 def _diff_clauses(
     clauses_a: Sequence[Mapping[str, Any]],
     clauses_b: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    map_a = {_clause_key(c, i): c for i, c in enumerate(clauses_a) if isinstance(c, Mapping)}
-    map_b = {_clause_key(c, i): c for i, c in enumerate(clauses_b) if isinstance(c, Mapping)}
+    map_a = _index_clauses(clauses_a)
+    map_b = _index_clauses(clauses_b)
     changes: list[dict[str, Any]] = []
     for key in sorted(set(map_a) | set(map_b)):
         ca = map_a.get(key)
