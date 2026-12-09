@@ -20,6 +20,7 @@ from bathos.parity.badge import (
     ReportLintError,
     format_impl_revision,
     format_kind_set,
+    format_prior_records_on_pair,
     lint_rendered_text,
     render_t0,
     render_t1,
@@ -1476,20 +1477,27 @@ def _build_amendments_section(*, result: Mapping[str, Any]) -> Any:
     if not g26_active and not raw_am:
         return "not computed"
     if isinstance(raw_am, list):
-        return [
-            {
-                "amendment_id": item.get("amendment_id") or item.get("id"),
-                "judgement_id": item.get("judgement_id"),
-                "evidence_class": item.get("evidence_class") or item.get("classification"),
-                "clearing_state": item.get("clearing_state") or item.get("status"),
-                "scope": item.get("scope"),
-                "held_out_set": item.get("held_out_set"),
-                "rationale": item.get("rationale"),
-            }
-            if isinstance(item, Mapping)
-            else item
-            for item in raw_am
-        ]
+        normalized: list[Any] = []
+        for item in raw_am:
+            if not isinstance(item, Mapping):
+                normalized.append(item)
+                continue
+            entry = dict(item)
+            aid = item.get("entry_id") or item.get("amendment_id") or item.get("id")
+            if aid is not None and "amendment_id" not in entry:
+                entry["amendment_id"] = aid
+            cls = item.get("kind") or item.get("evidence_class") or item.get("classification")
+            if cls is not None and "evidence_class" not in entry:
+                entry["evidence_class"] = cls
+            clr = item.get("status") or item.get("clearing_state")
+            if clr is not None and "clearing_state" not in entry:
+                entry["clearing_state"] = clr
+            if "scope_cell_ids" in item and "scope" not in entry:
+                entry["scope"] = list(item["scope_cell_ids"]) if isinstance(item["scope_cell_ids"], Sequence) else item["scope_cell_ids"]
+            if "detail" in item and "rationale" not in entry:
+                entry["rationale"] = item["detail"]
+            normalized.append(entry)
+        return normalized
     if isinstance(raw_am, Mapping):
         return dict(raw_am)
     return []
@@ -1524,6 +1532,12 @@ def _format_staleness_summary(val: Any) -> str:
     return str(val)
 
 
+def _format_prior_records_summary(val: Any) -> str:
+    cnt = int(val) if isinstance(val, int) and not isinstance(val, bool) else 0
+    phrase = format_prior_records_on_pair(cnt)
+    return f"{cnt} ({phrase})" if phrase else str(val)
+
+
 def _format_amendments_summary(val: Any) -> str:
     if isinstance(val, list):
         if not val:
@@ -1531,10 +1545,12 @@ def _format_amendments_summary(val: Any) -> str:
         parts = []
         for item in val:
             if isinstance(item, Mapping):
-                aid = item.get("amendment_id") or item.get("id") or "amendment"
-                cls = item.get("evidence_class") or "unspecified"
-                clr = item.get("clearing_state") or "unspecified"
-                parts.append(f"{aid} ({cls}, {clr})")
+                aid = item.get("entry_id") or item.get("amendment_id") or item.get("id") or "amendment"
+                cls = item.get("kind") or item.get("evidence_class") or "unspecified"
+                clr = item.get("status") or item.get("clearing_state") or "unspecified"
+                route = item.get("route")
+                suffix = f"{cls}, {clr}, route={route}" if route else f"{cls}, {clr}"
+                parts.append(f"{aid} ({suffix})")
             else:
                 parts.append(str(item))
         return f"{len(val)} amendments: " + "; ".join(parts)
@@ -1658,7 +1674,7 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
         f"- **Coverage:** {counts['passing']}/{counts['required']} passing "
         f"(not_run={counts['not_run']}, not_covered={counts['not_covered']}, waived={counts['waived']})",
         f"- **Gates:** {_render_gates_summary(report['gates'])}",
-        f"- **Prior records on pair:** {report['prior_records_on_pair']}",
+        f"- **Prior records on pair:** {_format_prior_records_summary(report['prior_records_on_pair'])}",
         f"- **Discrepancies:** {_format_discrepancies_summary(report['discrepancies'])}",
         f"- **Staleness:** {_format_staleness_summary(report['staleness'])}",
         f"- **Amendments:** {_format_amendments_summary(report.get('amendments', 'not computed'))}",
@@ -1928,7 +1944,7 @@ th {{ background: #f6f8fa; }}
   <li><strong>Implementation:</strong> <code>{_e(tool['name'])}@{_e(impl_rev_disp)}</code></li>
   <li><strong>Coverage:</strong> {_e(counts['passing'])}/{_e(counts['required'])} passing (not_run={_e(counts['not_run'])}, not_covered={_e(counts['not_covered'])}, waived={_e(counts['waived'])})</li>
   <li><strong>Gates:</strong> {_e(_render_gates_summary(report['gates']))}</li>
-  <li><strong>Prior records on pair:</strong> {_e(report['prior_records_on_pair'])}</li>
+  <li><strong>Prior records on pair:</strong> {_e(_format_prior_records_summary(report['prior_records_on_pair']))}</li>
   <li><strong>Discrepancies:</strong> {_e(_format_discrepancies_summary(report['discrepancies']))}</li>
   <li><strong>Staleness:</strong> {_e(_format_staleness_summary(report['staleness']))}</li>
   <li><strong>Amendments:</strong> {_e(_format_amendments_summary(report.get('amendments', 'not computed')))}</li>

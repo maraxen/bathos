@@ -648,25 +648,48 @@ class TestSectionsAndPerComponentDetailWP30b:
 
     def test_defensive_amendments_and_synthetic_render_compatibility(self, tmp_path: Path) -> None:
         _, _, _, _, _, rep = _build_basic_report(tmp_path)
-        assert rep["amendments"] == "not computed"
+        assert rep["amendments"] == []
 
-        # Simulate a WP55-populated report with amendments dict/list fields
+        # Exercise WP55-populated report with both uncleared and route-cleared amendment entries
         rep_am = copy.deepcopy(rep)
         rep_am["amendments"] = [
             {
-                "amendment_id": "amd-1",
-                "judgement_id": "jdg_a1b2c3d4e5f60001",
-                "evidence_class": "unchanged_criteria",
-                "clearing_state": "cleared",
-                "scope": ["cell:1"],
-            }
+                "entry_id": "amd-1",
+                "kind": "threshold_widened",
+                "route": None,
+                "status": "uncleared",
+                "cleared": False,
+                "from_baseline_diff": False,
+                "scope_cell_ids": ["cell:1"],
+                "record_level": False,
+                "detail": "widened atol after results",
+                "evidence": {},
+            },
+            {
+                "entry_id": "amd-2",
+                "kind": "post_change_rerun",
+                "route": "R",
+                "status": "cleared",
+                "cleared": True,
+                "from_baseline_diff": True,
+                "scope_cell_ids": ["cell:2"],
+                "record_level": False,
+                "detail": "re-run under unchanged criteria",
+                "evidence": {},
+            },
         ]
+        rep_am["prior_records_on_pair"] = 2
         rep_am = _recompute_badge(rep_am)
         assert "amendments after results (1)" in rep_am["badge"]["t1"]
+        assert "amended, re-run under unchanged criteria (1)" in rep_am["badge"]["t1"]
         md = render_report_markdown(rep_am)
         html_doc = render_report_html(rep_am)
         assert "amd-1" in md
+        assert "amd-2" in md
+        assert "prior records on this pair (2)" in md
         assert "amd-1" in html_doc
+        assert "amd-2" in html_doc
+        assert "prior records on this pair (2)" in html_doc
 
         # Unused import guard check
         assert callable(evaluate_shared_stages)
