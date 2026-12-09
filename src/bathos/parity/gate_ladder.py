@@ -65,6 +65,21 @@ MANDATORY_PROMOTION_KEYS: tuple[str, ...] = (
 )
 
 _G_CODE_FEATURE_RE = re.compile(r"^parity\.(g\d{2}[a-z]?)$", re.IGNORECASE)
+_ALL_KNOWN_GATES: dict[str, str] = {
+    gate.lower(): gate
+    for gates in GATE_FAMILIES.values()
+    for gate in gates
+}
+
+
+def gate_feature_name(gate_id: str) -> str:
+    """Return the canonical ``cisternal.shadow`` feature name (``parity.<gate>``) for *gate_id*."""
+    canonical = _ALL_KNOWN_GATES.get(str(gate_id).strip().lower())
+    if canonical is None:
+        raise GateLadderConfigError(
+            f"Unknown gate id {gate_id!r}; expected one of {sorted(_ALL_KNOWN_GATES.values())}"
+        )
+    return f"parity.{canonical.lower()}"
 
 
 class GateLadderConfigError(ValueError):
@@ -318,26 +333,37 @@ def _default_repo_mode_state_dir(start_dir: Path | None) -> Path | None:
     return None
 
 
+def _resolve_mdir(
+    mode_state_dir: Path | str | None,
+    *,
+    start_dir: Path | None,
+) -> Path | None:
+    if mode_state_dir is not None:
+        mdir = Path(mode_state_dir).resolve()
+        if not mdir.is_dir():
+            raise GateLadderConfigError(f"Mode-state directory not found: {mdir}")
+        return mdir
+    try:
+        res = resolve_mode_state_dir(repo_root=start_dir)
+        mdir = res.path
+    except ResolutionError as exc:
+        if "Layer 5 (off)" not in str(exc):
+            raise GateLadderConfigError(str(exc)) from exc
+        mdir = _default_repo_mode_state_dir(start_dir)
+    if mdir is None or not mdir.is_dir():
+        return None
+    return mdir
+
+
 def load_parity_gate_stages(
     mode_state_dir: Path | str | None = None,
     *,
     start_dir: Path | None = None,
 ) -> dict[str, str]:
     """Load validated per-gate ``current_stage`` records from ``parity.g*.toml`` files."""
-    if mode_state_dir is not None:
-        mdir: Path | None = Path(mode_state_dir).resolve()
-        if not mdir.is_dir():
-            raise GateLadderConfigError(f"Mode-state directory not found: {mdir}")
-    else:
-        try:
-            res = resolve_mode_state_dir(repo_root=start_dir)
-            mdir = res.path
-        except ResolutionError as exc:
-            if "Layer 5 (off)" not in str(exc):
-                raise GateLadderConfigError(str(exc)) from exc
-            mdir = _default_repo_mode_state_dir(start_dir)
-        if mdir is None or not mdir.is_dir():
-            return {}
+    mdir = _resolve_mdir(mode_state_dir, start_dir=start_dir)
+    if mdir is None:
+        return {}
 
     stages: dict[str, str] = {}
     for toml_path in sorted(mdir.glob("parity.*.toml")):
@@ -348,6 +374,30 @@ def load_parity_gate_stages(
             continue
         code = match.group(1).upper()
         stages[code] = str(data["ladder"]["current_stage"])
+    return stages
+
+
+def load_all_parity_gate_stages(
+    mode_state_dir: Path | str | None = None,
+    *,
+    start_dir: Path | None = None,
+) -> dict[str, str]:
+    """Load validated ``current_stage`` records for all known parity gates (G-codes and named gates)."""
+    mdir = _resolve_mdir(mode_state_dir, start_dir=start_dir)
+    if mdir is None:
+        return {}
+
+    stages: dict[str, str] = {}
+    for toml_path in sorted(mdir.glob("parity.*.toml")):
+        data = load_gate_mode_state(toml_path)
+        feat_name = str(data["feature"]["name"]).strip()
+        if not feat_name.lower().startswith("parity."):
+            continue
+        suffix = feat_name.split(".", 1)[1].strip().lower()
+        canonical = _ALL_KNOWN_GATES.get(suffix)
+        if canonical is None:
+            continue
+        stages[canonical] = str(data["ladder"]["current_stage"])
     return stages
 
 
