@@ -973,6 +973,40 @@ def _validate_use_entry(
                 )
             )
 
+    if "precedent" in use and use["precedent"] is not None:
+        prec = use["precedent"]
+        if not isinstance(prec, Mapping):
+            issues.append(ValidationIssue(f"{prefix}.precedent", "G01_TYPE", "precedent must be a table"))
+        else:
+            unknown_p = sorted(set(prec) - {"followed", "departure_reason"})
+            if unknown_p:
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.precedent",
+                        "G01_VALUE",
+                        f"precedent has unknown field(s): {', '.join(unknown_p)}",
+                    )
+                )
+            if "followed" in prec and (
+                not isinstance(prec["followed"], list)
+                or any(not isinstance(item, str) or not item.strip() for item in prec["followed"])
+            ):
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.precedent.followed",
+                        "G01_TYPE",
+                        "precedent.followed must be a list of non-empty strings",
+                    )
+                )
+            if "departure_reason" in prec and not isinstance(prec["departure_reason"], str):
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.precedent.departure_reason",
+                        "G01_TYPE",
+                        "precedent.departure_reason must be a string",
+                    )
+                )
+
     if "precision_amplification" in use:
         pa = use["precision_amplification"]
         if kind not in ("bitwise", "within_tolerance"):
@@ -3211,6 +3245,7 @@ parity_kind = "within_tolerance"
 metric = {{ id = "max_abs_diff", impl = "bathos.parity.metrics:within_tolerance@builtin" }}
 negative_control = {{ kind = "mutant", impl = "tests/parity/mutants.py::example_mutant@deadbeef", expect = "fail" }}
 judgement_id = "jdg_0000000000000001"
+precedent = {{ followed = ["seed_bland_altman_1986"], departure_reason = "" }}
 
 [[tolerance]]
 id = "f32-owner"

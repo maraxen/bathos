@@ -3538,10 +3538,12 @@ def parity_grade_cmd(
     out: str = "",
     as_of: str = "",
     verify: bool = False,
+    reexecute: bool = False,
     no_track: bool = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Grade a parity record declaration against stored ``cell_evidence.v1`` (WP05d)."""
+    from bathos.errors import ParityReexecuteError
     from bathos.parity.badge import format_kind_set
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
@@ -3559,12 +3561,14 @@ def parity_grade_cmd(
             as_of=as_of or None,
             output_path=out or None,
             verify=verify,
+            reexecute=reexecute,
             track_run=not no_track,
         )
     except (
         ParityDeclareError,
         ParityLedgerError,
         ParityGradeError,
+        ParityReexecuteError,
         ParityValidationError,
         ParityVerifyError,
         CellEvidenceError,
@@ -3578,24 +3582,30 @@ def parity_grade_cmd(
 
     if verify and json_out:
         # The stored result, not the replayed one: the replay carries the verifier's numpy and store.
-        # Print the object parsed from the bytes that were verified; the file is not read again.
-        stored = res.stored_result
+        # Under --reexecute, emit the re-executed result payload with updated evidence levels/verdicts.
+        result_obj = res.result if reexecute else res.stored_result
         verify_payload = {
-            "verified": True,
-            "result_verified": True,
+            "verified": bool(res.verified),
+            "result_verified": bool(res.verified),
             "environment_note": res.environment_note,
             "environment_differs": res.environment_differs,
             "result_path": str(res.result_path),
-            "result": stored,
+            "result": result_obj,
         }
+        if reexecute:
+            verify_payload["reexecuted"] = True
         print(json.dumps(verify_payload, indent=2, sort_keys=True))
     elif json_out:
         print(json.dumps(res.result, indent=2, sort_keys=True))
     elif verify:
         if res.environment_note:
             print(res.environment_note)
-        print(f"VERIFIED: {res.result_path}")
-        print("result_verified: true")
+        if reexecute and not res.verified:
+            print(f"REEXECUTION MISMATCH: {res.result_path}")
+            print("result_verified: false")
+        else:
+            print(f"VERIFIED: {res.result_path}")
+            print("result_verified: true")
     else:
         clauses = res.result.get("clauses", [])
         clause_parts: list[str] = []

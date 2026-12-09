@@ -48,6 +48,7 @@ _USE_RECORD: dict[str, Any] = {
     "rationale": "The comparison is elementwise, so the maximum absolute difference is what the tolerance bounds.",
     "alternatives": [{"option": "spearman_rho >= 0.98", "why_set_aside": "rank only; values are compared"}],
     "wrong_if": "the tolerance hides a systematic offset that the maximum does not show",
+    "precedent": {"followed": ["seed_bland_altman_1986"], "departure_reason": ""},
     "actor": _ACTOR,
     "created_at": "2026-11-30T10:00:00+00:00",
 }
@@ -119,6 +120,13 @@ def install_declare_seed(monkeypatch: pytest.MonkeyPatch, module: ModuleType) ->
     real = module.declare_parity_record
 
     def declare_and_seed(decl_path: Any, *, parity_store: Any = None, **kwargs: Any) -> Any:
+        if parity_store is not None:
+            try:
+                raw_text = Path(decl_path).read_text(encoding="utf-8")
+            except OSError:
+                raw_text = ""
+            if SCAFFOLD_USE_JUDGEMENT in raw_text or SCAFFOLD_TOLERANCE_JUDGEMENT in raw_text:
+                seed_scaffold_judgements(parity_store)
         result = real(decl_path, parity_store=parity_store, **kwargs)
         if parity_store is not None:
             seed_scaffold_judgements(parity_store)
