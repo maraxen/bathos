@@ -2,7 +2,7 @@
   "case_id": "pf5_pos_011_g08_replay_drift_sha_tampered",
   "family": "PF5",
   "expected_positive": true,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35g-non-implementer-261209",
   "description": "G08: Replay verification detects tampered recorded_drift_sha256 vs stored drift record.",
   "payload": {

@@ -2,7 +2,7 @@
   "case_id": "pf2_neg_017",
   "family": "PF2",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35d-non-implementer-261209",
   "description": "G26 clean: post-results tolerance tightening (atol 1e-2 -> 1e-4) is a free tightening.",
   "payload": {

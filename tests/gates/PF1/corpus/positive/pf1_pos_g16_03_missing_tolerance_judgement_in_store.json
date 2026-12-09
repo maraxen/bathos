@@ -2,7 +2,7 @@
   "case_id": "pf1_pos_g16_03_missing_tolerance_judgement_in_store",
   "family": "PF1",
   "expected_positive": true,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35c-non-implementer-261209",
   "description": "G16: [[use]] judgement exists in store, but owner_stated [[tolerance]] judgement is missing.",
   "payload": {

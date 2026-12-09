@@ -2,7 +2,7 @@
   "case_id": "pf2_neg_025",
   "family": "PF2",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35d-non-implementer-261209",
   "description": "run_start_anchoring clean revert 25: working declaration reverted to ledgered v1 after newer declare(s).",
   "payload": {

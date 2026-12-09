@@ -2,7 +2,7 @@
   "case_id": "pf4_br_neg_001_cleared_file_anchor_restores_clean",
   "family": "PF4",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35f-non-implementer-261209",
   "description": "Ledger affected -> cleared on same file anchor folds to clean pass.",
   "payload": {

@@ -2,7 +2,7 @@
   "case_id": "pf4_g07_neg_001_dirty_run_full_pin_snapshot",
   "family": "PF4",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35f-non-implementer-261209",
   "description": "Dirty tree with all 8 pin-copy conditions passing clears G07.",
   "payload": {

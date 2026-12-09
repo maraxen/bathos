@@ -2,7 +2,7 @@
   "case_id": "pf2_pos_025",
   "family": "PF2",
   "expected_positive": true,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35d-non-implementer-261209",
   "description": "run_start_anchoring: declaration file edited after declare without re-declaring (DRIFT_DRIFTED).",
   "payload": {

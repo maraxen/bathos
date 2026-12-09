@@ -2,7 +2,7 @@
   "case_id": "pf4_g07_neg_003_declared_torch_captured_clean",
   "family": "PF4",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35f-non-implementer-261209",
   "description": "Declared torch on ours side has full captured torch runtime block with torch.float64.",
   "payload": {

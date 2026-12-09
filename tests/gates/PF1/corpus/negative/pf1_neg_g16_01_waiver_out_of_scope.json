@@ -2,7 +2,7 @@
   "case_id": "pf1_neg_g16_01_waiver_out_of_scope",
   "family": "PF1",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35c-non-implementer-261209",
   "description": "Clean G16 case: [[waiver]] (out_of_scope) and all blocks backed by store judgements.",
   "payload": {

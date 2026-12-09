@@ -2,7 +2,7 @@
   "case_id": "pf5_neg_017_g09_proved_inert_knob",
   "family": "PF5",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35g-non-implementer-261209",
   "description": "G09 clean #17: Inert knob u__k_inert_17 is covered via ProvingRecord status='proved_inert'.",
   "payload": {

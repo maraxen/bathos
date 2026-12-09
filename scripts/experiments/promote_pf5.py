@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -29,6 +30,11 @@ def main(argv: list[str] | None = None) -> int:
         "--dry-run",
         action="store_true",
         help="Run evaluation in dry-run diagnostic mode (refusal codes still reported).",
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Run live owner_confirmed check (default behavior).",
     )
     parser.add_argument(
         "--shadow-log-dir",
@@ -79,6 +85,29 @@ def main(argv: list[str] | None = None) -> int:
             for g in report.gate_results
         ],
     }
+    bth_results_path = os.environ.get("BTH_RESULTS_PATH")
+    if bth_results_path:
+        schema_keys = (
+            "n_positives",
+            "n_negatives",
+            "owner_confirmed_positives",
+            "owner_confirmed_negatives",
+            "tp",
+            "fp",
+            "tn",
+            "fn",
+            "precision",
+            "recall",
+            "precision_cp_lower",
+            "recall_cp_lower",
+            "mutation_score",
+            "pooled_cleared",
+            "n_eligible_gates",
+        )
+        Path(bth_results_path).write_text(
+            json.dumps({k: summary[k] for k in schema_keys}, indent=2) + "\n",
+            encoding="utf-8",
+        )
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0 if (report.pooled_cleared and eligible_count == len(report.gate_results)) else 1
 

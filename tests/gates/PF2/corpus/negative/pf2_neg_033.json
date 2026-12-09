@@ -2,7 +2,7 @@
   "case_id": "pf2_neg_033",
   "family": "PF2",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35d-non-implementer-261209",
   "description": "union_gate clean [holdout] exemption 1: confirmatory run shares script_sha256 with prior exploratory run but carries [holdout].",
   "payload": {

@@ -2,7 +2,7 @@
   "case_id": "pf5_pos_014_g09_unplanned_registry_knob",
   "family": "PF5",
   "expected_positive": true,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35g-non-implementer-261209",
   "description": "G09 spec NC: Upstream registry knob u__lr_warmup is mapped in alias_map but unplanned in evaluated cells.",
   "payload": {

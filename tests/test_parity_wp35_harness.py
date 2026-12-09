@@ -20,6 +20,7 @@ from bathos.parity.gate_promotion import (
     clopper_pearson_lower_bound,
     evaluate_family_promotion,
     load_family_corpus,
+    promote_gate_mode_state,
     regularized_incomplete_beta,
 )
 
@@ -366,3 +367,69 @@ def test_load_family_corpus_rejects_bad_metadata(tmp_path: Path) -> None:
         load_family_corpus(tmp_path, "PF5")
 
     shutil.rmtree(tmp_path / "tests")
+
+
+def test_promote_gate_mode_state_enforces_eligibility_and_rewrites_cleanly(tmp_path: Path) -> None:
+    """promote_gate_mode_state refuses ineligible decisions and promotes shadow->advisory cleanly."""
+    from bathos.parity.gate_ladder import render_gate_mode_state_template
+
+    ms_dir = tmp_path / "mode_state"
+    ms_dir.mkdir()
+    for gate in GATE_FAMILIES["PF5"]:
+        feat = gate_feature_name(gate)
+        text = render_gate_mode_state_template(
+            feat,
+            description=f"{gate} test gate",
+            enforcer_symbol="tests/test_parity_gate_ladder.py::test_parity_gate_shadow_writes_isolated",
+            threshold_basis="§7.7 D2 test",
+            current_stage="shadow",
+            target_stage="advisory",
+        )
+        (ms_dir / f"{feat}.toml").write_text(f"# header comment\n{text}", encoding="utf-8")
+
+    # Build a minimal eligible vs ineligible decision pair
+    cases = [
+        FamilyCase(
+            case_id=f"pf5_{'pos' if i < 36 else 'neg'}_{i}",
+            family="PF5",
+            expected_positive=(i < 36),
+            label_source="owner_confirmed" if (i < 5 or 36 <= i < 41) else "at_work",
+            author_session_id="non-impl",
+            description="c",
+            payload={"gate": GATE_FAMILIES["PF5"][i % 3]},
+        )
+        for i in range(72)
+    ]
+
+    def _pf5_synth_eval(c: FamilyCase, disabled: frozenset[str]) -> bool:
+        g = c.payload["gate"]
+        if c.expected_positive:
+            return g not in disabled
+        return g in disabled
+
+    rep = evaluate_family_promotion(
+        "PF5",
+        cases,
+        _pf5_synth_eval,
+        mode_state_dir=ms_dir,
+        shadow_log_dir=tmp_path / "shadow_pf5",
+        repo_root=REPO_ROOT,
+    )
+    assert rep.pooled_cleared is True
+    for dec in rep.gate_results:
+        promoted = promote_gate_mode_state(dec, ms_dir, expected_current_stage="shadow")
+        loaded = load_gate_mode_state(promoted)
+        assert loaded["ladder"]["current_stage"] == "advisory"
+        assert loaded["promotion"]["target_stage"] == "enforce"
+        assert "# header comment" in promoted.read_text(encoding="utf-8")
+
+    # Re-promoting an already-advisory gate under expected_current_stage='shadow' fails closed
+    with pytest.raises(GateLadderConfigError, match="expected 'shadow'"):
+        promote_gate_mode_state(rep.gate_results[0], ms_dir, expected_current_stage="shadow")
+
+    # Ineligible decision is refused
+    import dataclasses
+
+    bad_dec = dataclasses.replace(rep.gate_results[0], eligible_to_promote=False, blocking_reasons=["gate_misses:1"])
+    with pytest.raises(GateLadderConfigError, match="Refusing to promote"):
+        promote_gate_mode_state(bad_dec, ms_dir, expected_current_stage="advisory")

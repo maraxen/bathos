@@ -2,7 +2,7 @@
   "case_id": "g15_neg_01_admissible_check_passes",
   "family": "PF3",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35e-non-implementer-261209",
   "description": "G15 clean: admissible supplementary [[check]] runs via default wiring and passes without relaxing.",
   "payload": {

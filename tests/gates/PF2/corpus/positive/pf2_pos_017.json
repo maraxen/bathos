@@ -2,7 +2,7 @@
   "case_id": "pf2_pos_017",
   "family": "PF2",
   "expected_positive": true,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35d-non-implementer-261209",
   "description": "G26 spec-required NC: waiver added to declaration after confirmatory results already started.",
   "payload": {

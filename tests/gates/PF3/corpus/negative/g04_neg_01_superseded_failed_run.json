@@ -2,7 +2,7 @@
   "case_id": "g04_neg_01_superseded_failed_run",
   "family": "PF3",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35e-non-implementer-261209",
   "description": "G04 clean: earlier failed run is validly superseded by a strictly later completed run with non-empty reason.",
   "payload": {

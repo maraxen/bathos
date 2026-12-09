@@ -773,6 +773,66 @@ def evaluate_family_promotion(
     )
 
 
+def promote_gate_mode_state(
+    decision: GatePromotionDecision,
+    mode_state_dir: Path | str,
+    *,
+    expected_current_stage: str = "shadow",
+) -> Path:
+    """Promote one eligible gate mode-state TOML from ``shadow`` to ``advisory`` (target ``enforce``)."""
+    import re
+
+    if not decision.eligible_to_promote:
+        raise GateLadderConfigError(
+            f"Refusing to promote {decision.gate_id}: eligible_to_promote is False "
+            f"(blocking_reasons={decision.blocking_reasons})"
+        )
+    if not decision.cisternal_promotion_permitted or decision.cisternal_exit_code != 0:
+        raise GateLadderConfigError(
+            f"Refusing to promote {decision.gate_id}: cisternal shadow check did not pass "
+            f"(exit_code={decision.cisternal_exit_code}, reasons={decision.cisternal_blocking_reasons})"
+        )
+    if decision.misses != 0:
+        raise GateLadderConfigError(
+            f"Refusing to promote {decision.gate_id}: misses={decision.misses} != 0"
+        )
+
+    ms_path = Path(mode_state_dir).resolve() / f"{decision.feature_name}.toml"
+    data = load_gate_mode_state(ms_path)
+    cur_stage = str(data["ladder"]["current_stage"])
+    if cur_stage != expected_current_stage:
+        raise GateLadderConfigError(
+            f"Refusing to promote {decision.gate_id} at {ms_path}: current_stage={cur_stage!r}, "
+            f"expected {expected_current_stage!r}"
+        )
+
+    next_stage = "advisory" if cur_stage == "shadow" else str(data["promotion"]["target_stage"])
+    next_target = "enforce" if next_stage == "advisory" else "enforce"
+
+    text = ms_path.read_text(encoding="utf-8")
+    new_text, n_cur = re.subn(
+        r'(?m)^(\s*current_stage\s*=\s*)"[^"]*"',
+        rf'\1"{next_stage}"',
+        text,
+        count=1,
+    )
+    new_text, n_tgt = re.subn(
+        r'(?m)^(\s*target_stage\s*=\s*)"[^"]*"',
+        rf'\1"{next_target}"',
+        new_text,
+        count=1,
+    )
+    if n_cur != 1 or n_tgt != 1:
+        raise GateLadderConfigError(
+            f"Failed to rewrite current_stage/target_stage cleanly in {ms_path} "
+            f"(matches: current={n_cur}, target={n_tgt})"
+        )
+
+    ms_path.write_text(new_text, encoding="utf-8")
+    load_gate_mode_state(ms_path)
+    return ms_path
+
+
 __all__ = [
     "ALLOWED_PROMOTION_LABEL_SOURCES",
     "DEFAULT_MIN_EXERCISED_NEGATIVES",
@@ -792,6 +852,7 @@ __all__ = [
     "clopper_pearson_lower_bound",
     "evaluate_family_promotion",
     "load_family_corpus",
+    "promote_gate_mode_state",
     "regularized_incomplete_beta",
     "validate_family_corpus_counts",
 ]

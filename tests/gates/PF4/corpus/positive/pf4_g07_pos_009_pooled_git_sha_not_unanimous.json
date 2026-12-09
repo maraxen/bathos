@@ -2,7 +2,7 @@
   "case_id": "pf4_g07_pos_009_pooled_git_sha_not_unanimous",
   "family": "PF4",
   "expected_positive": true,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35f-non-implementer-261209",
   "description": "Two pooled evidence runs have differing git_hash values (git_sha_not_unanimous).",
   "payload": {

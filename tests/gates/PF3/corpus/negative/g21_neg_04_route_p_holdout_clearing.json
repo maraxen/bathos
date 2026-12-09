@@ -2,7 +2,7 @@
   "case_id": "g21_neg_04_route_p_holdout_clearing",
   "family": "PF3",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35e-non-implementer-261209",
   "description": "G21 clean: post-results corrected code_defect cleared via complete \u00a73.17.6 route-P holdout confirmation.",
   "payload": {

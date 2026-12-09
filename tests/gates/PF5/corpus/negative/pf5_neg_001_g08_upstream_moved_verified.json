@@ -2,7 +2,7 @@
   "case_id": "pf5_neg_001_g08_upstream_moved_verified",
   "family": "PF5",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35g-non-implementer-261209",
   "description": "G08 clean #1: Drift record reports 'upstream_moved' within max_age_days and passes verification.",
   "payload": {

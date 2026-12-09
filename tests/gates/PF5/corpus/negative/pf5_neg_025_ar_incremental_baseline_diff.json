@@ -2,7 +2,7 @@
   "case_id": "pf5_neg_025_ar_incremental_baseline_diff",
   "family": "PF5",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35g-non-implementer-261209",
   "description": "alias_review clean #25: Incremental review against baseline_registry_id skips unchanged row u__stable_25.",
   "payload": {

@@ -2,7 +2,7 @@
   "case_id": "g24_neg_01_own_path_dispatch_verified",
   "family": "PF3",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35e-non-implementer-261209",
   "description": "G24 clean: g24_dispatch proves non-zero own dispatches, zero delegation, and distinct code keys.",
   "payload": {

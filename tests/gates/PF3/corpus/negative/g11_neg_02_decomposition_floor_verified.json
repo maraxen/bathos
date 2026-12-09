@@ -2,7 +2,7 @@
   "case_id": "g11_neg_02_decomposition_floor_verified",
   "family": "PF3",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35e-non-implementer-261209",
   "description": "G11 clean: decomposition_floor tolerance fits within 4x measured float64 reference floor.",
   "payload": {

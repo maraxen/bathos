@@ -2,7 +2,7 @@
   "case_id": "pf4_g07_pos_001_declared_torch_never_loaded",
   "family": "PF4",
   "expected_positive": true,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35f-non-implementer-261209",
   "description": "Spec NC: declaration names torch on ours side, but live compared_call never loaded torch.",
   "payload": {

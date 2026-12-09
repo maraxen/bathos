@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -28,6 +29,11 @@ def main(argv: list[str] | None = None) -> int:
         "--dry-run",
         action="store_true",
         help="Allow at_work labels without >=5+5 owner_confirmed labels to verify technical thresholds.",
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Run live owner_confirmed promotion check (default behavior).",
     )
     parser.add_argument(
         "--shadow-log-dir",
@@ -58,17 +64,19 @@ def main(argv: list[str] | None = None) -> int:
             "fp": report.fp,
             "tn": report.tn,
             "fn": report.fn,
-            "precision_cp_lower": report.precision_cp_lower,
-            "recall_cp_lower": report.recall_cp_lower,
-            "mutation_score": report.mutation_score,
+            "precision_cp_lower": float(report.precision_cp_lower or 0.0),
+            "recall_cp_lower": float(report.recall_cp_lower or 0.0),
+            "mutation_score": float(report.mutation_score or 0.0),
             "min_exercised_positives": min_ex_pos,
             "min_exercised_negatives": min_ex_neg,
             "pooled_cleared": report.pooled_cleared,
             "all_gates_eligible": all_eligible,
-            "refusal_codes": report.refusal_codes,
         }
+        bth_results_path = os.environ.get("BTH_RESULTS_PATH")
+        if bth_results_path:
+            Path(bth_results_path).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         if args.json:
-            print(json.dumps({"summary": summary, "report": report.to_dict()}, indent=2, sort_keys=True))
+            print(json.dumps({"summary": {**summary, "refusal_codes": report.refusal_codes}, "report": report.to_dict()}, indent=2, sort_keys=True))
         else:
             print(
                 f"PF4 ({'dry_run' if args.dry_run else 'live'}): "

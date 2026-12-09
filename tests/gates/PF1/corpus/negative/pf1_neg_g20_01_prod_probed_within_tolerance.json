@@ -2,7 +2,7 @@
   "case_id": "pf1_neg_g20_01_prod_probed_within_tolerance",
   "family": "PF1",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35c-non-implementer-261209",
   "description": "Clean G20 case: confirmatory production_shape (within_tolerance) with probed assumptions.",
   "payload": {

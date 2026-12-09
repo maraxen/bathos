@@ -2,7 +2,7 @@
   "case_id": "pf1_neg_pcj_01_analytic_bound_no_judgement_id",
   "family": "PF1",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35c-non-implementer-261209",
   "description": "Clean pre_commit_judgement case: analytic_bound tolerance exempt from judgement_id.",
   "payload": {

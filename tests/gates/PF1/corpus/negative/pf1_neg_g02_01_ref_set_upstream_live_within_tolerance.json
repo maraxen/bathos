@@ -2,7 +2,7 @@
   "case_id": "pf1_neg_g02_01_ref_set_upstream_live_within_tolerance",
   "family": "PF1",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35c-non-implementer-261209",
   "description": "Clean G02 case: [reference_set] selecting upstream_live (within_tolerance, live).",
   "payload": {

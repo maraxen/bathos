@@ -2,7 +2,7 @@
   "case_id": "pf5_neg_008_g08_replay_pinned_drift_verified",
   "family": "PF5",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35g-non-implementer-261209",
   "description": "G08 clean #8: Replay mode verifies pinned pass drift SHA even with a newer drift(pinned) record <= as_of.",
   "payload": {

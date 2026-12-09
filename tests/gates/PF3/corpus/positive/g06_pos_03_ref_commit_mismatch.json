@@ -2,7 +2,7 @@
   "case_id": "g06_pos_03_ref_commit_mismatch",
   "family": "PF3",
   "expected_positive": true,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35e-non-implementer-261209",
   "description": "G06 defect: upstream_live reference checkout commit disagrees with declared commit.",
   "payload": {

@@ -2,7 +2,7 @@
   "case_id": "pf4_env_neg_001_same_process_shared_env_blob",
   "family": "PF4",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35f-non-implementer-261209",
   "description": "Same-process live run legitimately shares ours env_blob_sha256 with ref_env_blob_sha256.",
   "payload": {

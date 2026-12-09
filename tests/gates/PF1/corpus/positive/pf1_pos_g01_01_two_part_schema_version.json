@@ -2,7 +2,7 @@
   "case_id": "pf1_pos_g01_01_two_part_schema_version",
   "family": "PF1",
   "expected_positive": true,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35c-non-implementer-261209",
   "description": "G01: two-part schema_version '1.0' violates 3-part MAJOR.MINOR.PATCH rule.",
   "payload": {

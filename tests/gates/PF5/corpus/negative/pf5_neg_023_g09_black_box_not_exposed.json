@@ -2,7 +2,7 @@
   "case_id": "pf5_neg_023_g09_black_box_not_exposed",
   "family": "PF5",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35g-non-implementer-261209",
   "description": "G09 clean #23: Black-box not_exposed knob satisfies D4 Branch (e) without uncovered knobs.",
   "payload": {

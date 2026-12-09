@@ -30,6 +30,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Run dry-run evaluation without requiring owner_confirmed >= 5+5.",
     )
     parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Run live owner_confirmed check (default behavior).",
+    )
+    parser.add_argument(
         "--shadow-log-dir",
         type=Path,
         default=None,

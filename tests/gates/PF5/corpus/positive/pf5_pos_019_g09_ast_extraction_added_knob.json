@@ -2,7 +2,7 @@
   "case_id": "pf5_pos_019_g09_ast_extraction_added_knob",
   "family": "PF5",
   "expected_positive": true,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35g-non-implementer-261209",
   "description": "G09: AST surface extraction discovers an unrecorded parameter 'hidden_beta' in upstream Python source.",
   "payload": {

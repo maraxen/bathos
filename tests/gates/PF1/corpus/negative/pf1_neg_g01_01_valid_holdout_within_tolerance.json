@@ -2,7 +2,7 @@
   "case_id": "pf1_neg_g01_01_valid_holdout_within_tolerance",
   "family": "PF1",
   "expected_positive": false,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35c-non-implementer-261209",
   "description": "Clean G01 case: valid [holdout] section with within_tolerance parity and full judgements.",
   "payload": {

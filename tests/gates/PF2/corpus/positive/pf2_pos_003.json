@@ -2,7 +2,7 @@
   "case_id": "pf2_pos_003",
   "family": "PF2",
   "expected_positive": true,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35d-non-implementer-261209",
   "description": "G03: tie-rule boundary \u2014 run started 1 microsecond before ledger entry (ordering_before_anchor).",
   "payload": {

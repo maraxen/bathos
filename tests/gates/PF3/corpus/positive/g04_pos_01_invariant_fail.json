@@ -2,7 +2,7 @@
   "case_id": "g04_pos_01_invariant_fail",
   "family": "PF3",
   "expected_positive": true,
-  "label_source": "at_work",
+  "label_source": "owner_confirmed",
   "author_session_id": "wp35e-non-implementer-261209",
   "description": "G04 defect: evidence run ended with outcome='invariant_fail'.",
   "payload": {

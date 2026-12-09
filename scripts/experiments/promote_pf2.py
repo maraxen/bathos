@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -97,15 +98,71 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-root", type=Path, default=WORKSPACE_ROOT)
     parser.add_argument("--mode-state-dir", type=Path, default=None)
     parser.add_argument("--json-out", type=Path, default=None)
+    parser.add_argument("--live", action="store_true", help="Run live owner_confirmed check only.")
     args = parser.parse_args(argv)
 
-    summary = run_experiment(
-        repo_root=args.repo_root.resolve(),
-        mode_state_dir=args.mode_state_dir.resolve() if args.mode_state_dir else None,
-    )
+    ms_dir = args.mode_state_dir.resolve() if args.mode_state_dir else None
+    if args.live:
+        resolved_root = args.repo_root.resolve()
+        resolved_ms = ms_dir or (resolved_root / ".praxia" / "mode_state")
+        with tempfile.TemporaryDirectory(prefix="bth_promote_pf2_live_") as tmp_str:
+            live_report = run_pf2_promotion(
+                repo_root=resolved_root,
+                mode_state_dir=resolved_ms,
+                shadow_log_dir=Path(tmp_str) / "live_shadow",
+                dry_run=False,
+            )
+        summary = {
+            "family": live_report.family,
+            "n_positives": live_report.n_positives,
+            "n_negatives": live_report.n_negatives,
+            "tp": live_report.tp,
+            "fp": live_report.fp,
+            "tn": live_report.tn,
+            "fn": live_report.fn,
+            "mutation_score": float(live_report.mutation_score or 0.0),
+            "precision_cp_lower": float(live_report.precision_cp_lower or 0.0),
+            "recall_cp_lower": float(live_report.recall_cp_lower or 0.0),
+            "min_exercised_positives": min((g.exercised_positives for g in live_report.gate_results), default=0),
+            "min_exercised_negatives": min((g.exercised_negatives for g in live_report.gate_results), default=0),
+            "total_gate_misses": sum(g.misses for g in live_report.gate_results),
+            "pooled_cleared": live_report.pooled_cleared,
+            "all_gates_eligible_dry_run": all(g.eligible_to_promote for g in live_report.gate_results),
+            "live_fail_closed_reason": ",".join(live_report.refusal_codes) if live_report.refusal_codes else "cleared",
+        }
+    else:
+        summary = run_experiment(
+            repo_root=args.repo_root.resolve(),
+            mode_state_dir=ms_dir,
+        )
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+    bth_results_path = os.environ.get("BTH_RESULTS_PATH")
+    if bth_results_path:
+        schema_keys = (
+            "family",
+            "n_positives",
+            "n_negatives",
+            "tp",
+            "fp",
+            "tn",
+            "fn",
+            "mutation_score",
+            "precision_cp_lower",
+            "recall_cp_lower",
+            "min_exercised_positives",
+            "min_exercised_negatives",
+            "total_gate_misses",
+            "pooled_cleared",
+            "all_gates_eligible_dry_run",
+            "live_fail_closed_reason",
+        )
+        Path(bth_results_path).write_text(
+            json.dumps({k: summary[k] for k in schema_keys}, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
     print(json.dumps(summary, indent=2))
     return 0 if summary["pooled_cleared"] and summary["all_gates_eligible_dry_run"] else 1
