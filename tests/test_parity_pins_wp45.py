@@ -31,6 +31,7 @@ from bathos.parity.exit_shim import MERGED_SCHEMA, file_hash_code_keys, store_lo
 from bathos.parity.grader import grade_parity_record
 from bathos.parity.pins import (
     PIN_SET_SCHEMA_VERSION,
+    _to_repo_rel,
     assess_record_staleness,
     compute_python_closure,
     evaluate_g22_record,
@@ -1697,3 +1698,54 @@ def test_tilde_display_path_in_entry_files_resolves_cleanly_and_flags_real_missi
     )
     assert res_wt_sib["freshness"] == "stale"
     assert any("closure_unresolvable" in r for r in res_wt_sib["reasons"])
+
+
+def test_to_repo_rel_and_closure_reject_outbound_symlinks_and_nested_traversal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S172 audit P1: block outbound symlinks and nested '..' traversal while allowing internal symlinks."""
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir(parents=True)
+    outside_file = outside_dir / "outside.py"
+    outside_file.write_text("SECRET = 1\n", encoding="utf-8")
+
+    real_repo = tmp_path / "real_repo"
+    (real_repo / "src" / "pkg").mkdir(parents=True)
+    (real_repo / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    internal_model = real_repo / "src" / "pkg" / "model.py"
+    internal_model.write_text("def forward(x):\n    return x\n", encoding="utf-8")
+
+    # 1. Outbound symlink inside repo pointing outside repo_root
+    escape_link = real_repo / "src" / "pkg" / "escape.py"
+    escape_link.symlink_to(outside_file)
+
+    assert _to_repo_rel(str(escape_link), real_repo) is None
+    assert _to_repo_rel("src/pkg/escape.py", real_repo) is None
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert _to_repo_rel("~/real_repo/src/pkg/escape.py", real_repo) is None
+
+    with pytest.raises(FileNotFoundError):
+        compute_python_closure(real_repo, entry=str(escape_link), roots=("src",))
+    with pytest.raises(FileNotFoundError):
+        compute_python_closure(real_repo, entry="src/pkg/escape.py", roots=("src",))
+
+    # 2. Nested '..' traversal out of repo_root (must not read outside_file)
+    assert _to_repo_rel("src/pkg/../../../outside/outside.py", real_repo) is None
+    with pytest.raises(FileNotFoundError):
+        compute_python_closure(real_repo, entry="src/pkg/../../../outside/outside.py", roots=("src",))
+
+    # 3. Valid internal symlink inside repo_root and symlinked repo_root still work
+    internal_link = real_repo / "src" / "pkg" / "alias.py"
+    internal_link.symlink_to(internal_model)
+    assert _to_repo_rel(str(internal_link), real_repo) == "src/pkg/alias.py"
+    assert _to_repo_rel("src/pkg/alias.py", real_repo) == "src/pkg/alias.py"
+    cl_internal = compute_python_closure(real_repo, entry="src/pkg/alias.py", roots=("src",))
+    assert "src/pkg/alias.py" in cl_internal.files
+
+    link_repo = tmp_path / "link_repo"
+    link_repo.symlink_to(real_repo)
+    assert _to_repo_rel(str(link_repo / "src" / "pkg" / "model.py"), real_repo) == "src/pkg/model.py"
+    assert _to_repo_rel(str(real_repo / "src" / "pkg" / "model.py"), link_repo) == "src/pkg/model.py"
+    assert _to_repo_rel(str(link_repo / "src" / "pkg" / "escape.py"), link_repo) is None

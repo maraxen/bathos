@@ -1247,6 +1247,24 @@ def _evaluate_per_input_manifest(
         ref_side = entry.get("reference")
         ours_st = str(ours_side["status"])
         ref_st = str(ref_side["status"]) if isinstance(ref_side, Mapping) else "accepted"
+        if ref_kind == "sealed_dump" and isinstance(ref_side, Mapping):
+            assert dump_all_pi is not None
+            req_map_st, map_ok_st = _resolve_per_input_sealed_dump_members(
+                inp_sha=inp_sha,
+                dump_all=dump_all_pi,
+                decl_ref_members=decl_ref_members,
+                manifest_map_raw=manifest_map_raw,
+            )
+            has_dump_outputs = bool(req_map_st) and all(
+                rk in dump_all_pi for rk in req_map_st.values()
+            )
+            if not map_ok_st or (ref_st != "accepted" and has_dump_outputs):
+                saw_fixture_mismatch = True
+                n_fail += 1
+                all_bitwise = False
+                all_within_tol = False
+                per_input_results[inp_sha] = {"agreed": False, "status": "fixture_mismatch"}
+                continue
         status_ok, status_reason = compare_per_input_statuses(ours_st, ref_st)
         if ours_st == "rejected" or ref_st == "rejected":
             rej_sides = {side for side, st in (("ours", ours_st), ("reference", ref_st)) if st == "rejected"}
@@ -1329,6 +1347,7 @@ def _evaluate_per_input_manifest(
             ]
             if (
                 not map_ok
+                or not required_map
                 or missing_dump_members
                 or set(ours_entries.keys()) != set(required_map.keys())
             ):

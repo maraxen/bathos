@@ -18,7 +18,7 @@ from bathos.parity.compared_call import compared_call
 from bathos.parity.corpus import store_corpus_list
 from bathos.parity.declare import declare_parity_record
 from bathos.parity.evidence import write_cell_evidence
-from bathos.parity.grader import grade_parity_record
+from bathos.parity.grader import _evaluate_per_input_manifest, grade_parity_record
 from bathos.parity.npy_stdlib import STRING_DTYPE, RawArray, StringArray
 from bathos.parity.schema import ParityValidationError, compute_cell_id
 from bathos.parity.sealed_dump import (
@@ -930,3 +930,180 @@ class TestPerInputSealedDumpScoping:
         seed_passing_nc(store_dir, cat_dir, "nc-wt-g10-v1", "u1")
         with pytest.raises(ParityValidationError, match="G10_NON_FLOAT_KIND"):
             grade_parity_record(decl_wt, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
+
+    def test_nc_per_input_both_rejected_contradicting_sealed_dump_and_empty_required_map(
+        self, tmp_path: Path
+    ) -> None:
+        """P2 fix: self-reported reference.status='rejected' contradicting sealed_dump and empty required_map both fail with fixture_mismatch."""
+        repo, store_dir, cat_dir, csha, corpus, dump_sha, sa_by_inp = self._build_corpus_and_dump(
+            tmp_path, key_by_sha=True
+        )
+        inp_1, inp_2 = corpus[0], corpus[1]
+        store = ParityStore(store_dir)
+        cid = compute_cell_id("root", "u1", {"k": 1}, {"len": 4}, "smoke", "fixture")
+
+        # 1. Self-reported reference.status='rejected' while sealed_dump has accepted outputs for inp_2 -> fixture_mismatch
+        decl_path = repo / "nc_fake_both_rej.parity.bth.toml"
+        decl_text = _sealed_per_input_decl_toml(
+            record_id="nc-fake-both-rej-v1",
+            dump_sha=dump_sha,
+            corpus_sha=csha,
+            reference_members={"atom_types": "{input_sha256}/atom_types"},
+        ).replace(
+            'precedent = { followed = ["seed_bland_altman_1986"], departure_reason = "" }',
+            'rejects_with = ["ValueError"]\nprecedent = { followed = ["seed_bland_altman_1986"], departure_reason = "" }',
+        )
+        decl_path.write_text(decl_text, encoding="utf-8")
+        declare_parity_record(decl_path, parity_store=store_dir)
+        _write_terminal_run(cat_dir, decl_path, "r-fake-rej")
+
+        with compared_call(side="ours", frameworks=["none"]) as cc_ok:
+            cc_ok.call(lambda x: x, sa_by_inp[inp_1])
+        call_1 = dict(cc_ok.records[0])
+        call_1["input_sha256"] = inp_1
+        with compared_call(side="reference", frameworks=["none"]) as cc_ref_ok:
+            cc_ref_ok.call(lambda x: x, sa_by_inp[inp_1])
+        call_1_ref = dict(cc_ref_ok.records[0])
+        call_1_ref["input_sha256"] = inp_1
+
+        def _boom(_x: Any) -> Any:
+            raise ValueError("rejected input")
+
+        with (
+            compared_call(side="ours", frameworks=["none"]) as cc_rej,
+            pytest.raises(ValueError),
+        ):
+            cc_rej.call(_boom, "bad")
+        call_2 = dict(cc_rej.records[0])
+        call_2["input_sha256"] = inp_2
+        with (
+            compared_call(side="reference", frameworks=["none"]) as cc_ref_rej,
+            pytest.raises(ValueError),
+        ):
+            cc_ref_rej.call(_boom, "bad")
+        call_2_ref = dict(cc_ref_rej.records[0])
+        call_2_ref["input_sha256"] = inp_2
+
+        write_cell_evidence(
+            store=store,
+            record_id="nc-fake-both-rej-v1",
+            cell_id=cid,
+            run_id="r-fake-rej",
+            per_input={
+                inp_1: {
+                    "ours": {"status": "accepted", "arrays": {"atom_types": sa_by_inp[inp_1]}},
+                    "reference": {"status": "accepted", "arrays": {"atom_types": sa_by_inp[inp_1]}},
+                },
+                inp_2: {
+                    "ours": {"status": "rejected", "reason": "ValueError: bad"},
+                    "reference": {"status": "rejected", "reason": "ValueError: spoofed"},
+                },
+            },
+            corpus_sha256=csha,
+            input_sha256={"ours": corpus, "reference": corpus},
+            reference_dump_sha256=dump_sha,
+            reference_dump_keys={"atom_types": "{input_sha256}/atom_types"},
+            compared_calls=[call_1, call_1_ref, call_2, call_2_ref],
+        )
+        seed_passing_nc(store_dir, cat_dir, "nc-fake-both-rej-v1", "u1")
+        graded = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
+        cell = graded.result["cells"][0]
+        assert cell["verdict"] == "fail", cell
+        assert cell["flags"] == ["fixture_mismatch"], cell
+        assert cell["per_input_results"][inp_2] == {"agreed": False, "status": "fixture_mismatch"}
+
+        # 2. Positive control: when SHA-keyed sealed_dump genuinely lacks inp_2, both_rejected passes
+        script = tmp_path / "only_inp1.py"
+        script.write_text("# only inp1\n", encoding="utf-8")
+        partial_dump = write_sealed_dump(
+            store=store,
+            upstream_repo="org/ambertools-gaff2",
+            upstream_commit="2de7036f1a9c4b8e7d5a3f2190c8b7a6e5d4c3b2",
+            producer_script=script,
+            cases={inp_1: {"atom_types": sa_by_inp[inp_1]}},
+        )
+        decl_ok_rej = repo / "ok_both_rej.parity.bth.toml"
+        decl_ok_rej.write_text(
+            _sealed_per_input_decl_toml(
+                record_id="ok-both-rej-v1",
+                dump_sha=partial_dump.dump_sha256,
+                corpus_sha=csha,
+                reference_members=None,
+            ).replace(
+                'precedent = { followed = ["seed_bland_altman_1986"], departure_reason = "" }',
+                'rejects_with = ["ValueError"]\nprecedent = { followed = ["seed_bland_altman_1986"], departure_reason = "" }',
+            ),
+            encoding="utf-8",
+        )
+        declare_parity_record(decl_ok_rej, parity_store=store_dir)
+        _write_terminal_run(cat_dir, decl_ok_rej, "r-ok-rej")
+        _msha_ok, manifest_ok = write_cell_evidence(
+            store=store,
+            record_id="ok-both-rej-v1",
+            cell_id=cid,
+            run_id="r-ok-rej",
+            per_input={
+                inp_1: {
+                    "ours": {"status": "accepted", "arrays": {"atom_types": sa_by_inp[inp_1]}},
+                    "reference": {"status": "accepted", "arrays": {"atom_types": sa_by_inp[inp_1]}},
+                },
+                inp_2: {
+                    "ours": {"status": "rejected", "reason": "ValueError: bad"},
+                    "reference": {"status": "rejected", "reason": "ValueError: ref rejected"},
+                },
+            },
+            corpus_sha256=csha,
+            input_sha256={"ours": corpus, "reference": corpus},
+            reference_dump_sha256=partial_dump.dump_sha256,
+            compared_calls=[call_1, call_1_ref, call_2, call_2_ref],
+        )
+        seed_passing_nc(store_dir, cat_dir, "ok-both-rej-v1", "u1")
+        graded_ok = grade_parity_record(
+            decl_ok_rej, parity_store=store_dir, catalog_dir=cat_dir, track_run=False
+        )
+        assert graded_ok.result["cells"][0]["verdict"] == "pass", graded_ok.result["cells"][0]
+        assert graded_ok.result["cells"][0]["per_input_results"][inp_2] == {
+            "agreed": True,
+            "status": "both_rejected",
+        }
+
+        # 3. Direct raw-tampered manifest with empty ours_arrays and empty required_map -> fixture_mismatch
+        tampered_res = _evaluate_per_input_manifest(
+            manifest={
+                "run_id": "r-tamper",
+                "manifest_sha256": "a" * 64,
+                "ours_bundle_sha256": manifest_ok["ours_bundle_sha256"],
+                "reference_dump_sha256": partial_dump.dump_sha256,
+                "per_input": {
+                    inp_1: manifest_ok["per_input"][inp_1],
+                    inp_2: {"ours": {"status": "accepted", "arrays": {}}},
+                },
+                "compared_calls": [call_1, call_1_ref, call_2, call_2_ref],
+            },
+            declaration={
+                "use": [{"id": "u1", "parity_kind": "bitwise", "min_n": 1}],
+                "component": [{"id": "root", "seam": {"adapter": "gaff2", "locator": "atom_types"}}],
+            },
+            plan_cell={
+                "use_id": "u1",
+                "component_id": "root",
+                "corpus_sha256": csha,
+            },
+            declared_kind="bitwise",
+            ref_kind="sealed_dump",
+            ref_entry={"identity": {"dump_sha256": partial_dump.dump_sha256}},
+            store=store,
+            sealed_dump_cache={},
+            rid="r-tamper",
+            m_sha="a" * 64,
+            input_key=((inp_1, inp_2), (inp_1, inp_2)),
+            inp={"ours": corpus, "reference": corpus},
+            ref_source="sealed_dump",
+            manifest_ev_level="self_reported",
+        )
+        assert tampered_res["verdict"] == "fail"
+        assert tampered_res["flags"] == ["fixture_mismatch"]
+        assert tampered_res["per_input_results"][inp_2] == {
+            "agreed": False,
+            "status": "fixture_mismatch",
+        }
