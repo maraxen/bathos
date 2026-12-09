@@ -1,0 +1,25 @@
+{
+  "case_id": "pf2_pos_034",
+  "family": "PF2",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35d-non-implementer-261209",
+  "description": "union_gate: exploratory passing run excluded from covering confirmatory clause C_main.",
+  "payload": {
+    "union_gate_scenario": {
+      "claim_toml": "[claim]\nheadline = \"Primary beats null\"\nkill_condition = \"Primary fails\"\nkill_condition_satisfiable_by_null = false\nregime = \"seed=1..3\"\n\n[[hypotheses]]\nid = \"H_primary\"\nlabel = \"Primary hypothesis\"\npredicted_signature = \"acc > 0.8\"\n\n[[hypotheses]]\nid = \"H_secondary\"\nlabel = \"Secondary hypothesis\"\npredicted_signature = \"loss < 0.2\"\n\n[[hypotheses]]\nid = \"H_null\"\nlabel = \"Null hypothesis\"\npredicted_signature = \"acc <= 0.5\"\n\n[[assumptions]]\nid = \"A1\"\nlabel = \"Clean data\"\n\n[[confounds]]\nid = \"C1\"\nlabel = \"Seed variance\"\n\n[claim.union_gate]\n[[claim.union_gate.clauses]]\nid = \"C_main\"\ndescription = \"Main clause\"\nhypothesis_ids = [\"H_primary\", \"H_null\"]\n",
+      "runs": [
+        {
+          "run_id": "run-ug-p34",
+          "outcome": "pass",
+          "epistemic_class": "exploratory",
+          "stage_name": "exploration",
+          "claim_discriminates": [
+            "H_primary",
+            "H_null"
+          ]
+        }
+      ]
+    }
+  }
+}

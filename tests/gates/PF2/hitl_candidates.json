@@ -1,0 +1,93 @@
+{
+  "family": "PF2",
+  "gates": [
+    "G03",
+    "G05",
+    "G26",
+    "run_start_anchoring",
+    "union_gate"
+  ],
+  "selection_note": "5 representative positive + 5 representative negative PF2 fixtures for owner HITL confirmation (all currently label_source=at_work on disk).",
+  "candidates": [
+    {
+      "case_id": "pf2_pos_003",
+      "expected_positive": true,
+      "exercised_gates": [
+        "G03"
+      ],
+      "summary": "Confirmatory run started 1 microsecond before its cited declaration was appended to the parity ledger; G03 flags ordering_before_anchor."
+    },
+    {
+      "case_id": "pf2_pos_011",
+      "expected_positive": true,
+      "exercised_gates": [
+        "G05"
+      ],
+      "summary": "Confirmatory parity run recorded stage_name=\"pilot\" instead of validation/ablation/production; G05 rejects it as non-confirmatory stage."
+    },
+    {
+      "case_id": "pf2_pos_017",
+      "expected_positive": true,
+      "exercised_gates": [
+        "G26"
+      ],
+      "summary": "Spec-required G26 defect: [[waiver]] added to the declaration after confirmatory results already started; remains uncleared with route=None."
+    },
+    {
+      "case_id": "pf2_pos_025",
+      "expected_positive": true,
+      "exercised_gates": [
+        "run_start_anchoring"
+      ],
+      "summary": "Working declaration tolerances were widened on disk after declare without re-declaring to the ledger; run_start_anchoring detects DRIFT_DRIFTED."
+    },
+    {
+      "case_id": "pf2_pos_035",
+      "expected_positive": true,
+      "exercised_gates": [
+        "union_gate"
+      ],
+      "summary": "Confirmatory campaign run reuses a prior exploratory run script_sha256 without [holdout] or derived_from_observation; union_gate triggers laundering tripwire."
+    },
+    {
+      "case_id": "pf2_neg_001",
+      "expected_positive": false,
+      "exercised_gates": [
+        "G03"
+      ],
+      "summary": "Clean confirmatory run whose timestamp equals the exact instant its cited declaration was appended to the ledger; G03 tie rule accepts it."
+    },
+    {
+      "case_id": "pf2_neg_009",
+      "expected_positive": false,
+      "exercised_gates": [
+        "G05"
+      ],
+      "summary": "Clean confirmatory run with stage_name=\"ablation\" and epistemic_class=\"confirmatory\"; accepted by G05 CONFIRMATORY_STAGES."
+    },
+    {
+      "case_id": "pf2_neg_017",
+      "expected_positive": false,
+      "exercised_gates": [
+        "G26"
+      ],
+      "summary": "Clean post-results amendment tightening owner_stated atol from 1e-2 to 1e-4; G26 classifies tightenings as non-substantive and leaves M empty."
+    },
+    {
+      "case_id": "pf2_neg_025",
+      "expected_positive": false,
+      "exercised_gates": [
+        "run_start_anchoring"
+      ],
+      "summary": "Clean launch where v1 and v2 are ledgered and working declaration is reverted to v1; run_start_anchoring matches v1 in ledger history."
+    },
+    {
+      "case_id": "pf2_neg_033",
+      "expected_positive": false,
+      "exercised_gates": [
+        "union_gate"
+      ],
+      "summary": "Clean confirmatory run sharing script_sha256 with a prior exploratory run while declaring [holdout]; union_gate exempts it and passes C_main."
+    }
+  ]
+}

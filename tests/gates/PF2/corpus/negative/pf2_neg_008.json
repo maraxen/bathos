@@ -1,0 +1,33 @@
+{
+  "case_id": "pf2_neg_008",
+  "family": "PF2",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35d-non-implementer-261209",
+  "description": "G03 clean multi-version case 8: run cites ledgered v1 at T >= v1.appended_at after v2 exists.",
+  "payload": {
+    "ledger_timeline": {
+      "record_id": "pf2-g03-n08",
+      "mode": "confirmatory",
+      "ledger_entries": [
+        {
+          "version_id": "v1",
+          "appended_at": "2026-12-01T10:00:00+00:00",
+          "declaration_toml": "[parity]\nrecord_id = \"pf2-g03-n08\"\nschema_version = \"1.0.0\"\nmode = \"confirmatory\"\nbadge_min_tier = \"production_shape\"\nprior_runs = []\n\n[implementation]\nname = \"my-tool\"\nrepo = \"https://github.com/bathos-tests/my-tool\"\nlicence = \"MIT\"\n\n[registry]\nregistry_id = \"1111111111111111111111111111111111111111111111111111111111111111\"\ndrift_status_max_age_days = 30\n\n[environment]\npool_critical = [\"bathos_version\", \"python_version\", \"platform\", \"framework_versions\", \"git_commit\", \"git_dirty\"]\n\n[[tolerance]]\nid = \"f32-owner\"\natol = 1e-4\nrtol = 1e-4\nbasis = \"owner_stated\"\nfloor_multiple = 4.0\njudgement_id = \"jdg_a1b2c3d4e5f60002\"\n"
+        },
+        {
+          "version_id": "v2",
+          "appended_at": "2026-12-01T11:00:00+00:00",
+          "declaration_toml": "[parity]\nrecord_id = \"pf2-g03-n08\"\nschema_version = \"1.0.0\"\nmode = \"confirmatory\"\nbadge_min_tier = \"production_shape\"\nprior_runs = []\n\n[implementation]\nname = \"my-tool\"\nrepo = \"https://github.com/bathos-tests/my-tool\"\nlicence = \"MIT\"\n\n[registry]\nregistry_id = \"1111111111111111111111111111111111111111111111111111111111111111\"\ndrift_status_max_age_days = 30\n\n[environment]\npool_critical = [\"bathos_version\", \"python_version\", \"platform\", \"framework_versions\", \"git_commit\", \"git_dirty\"]\n\n[[tolerance]]\nid = \"f32-owner\"\natol = 1e-5\nrtol = 1e-4\nbasis = \"owner_stated\"\nfloor_multiple = 4.0\njudgement_id = \"jdg_a1b2c3d4e5f60002\"\n"
+        }
+      ],
+      "run": {
+        "run_id": "run-g03-n08",
+        "timestamp": "2026-12-01T10:18:00+00:00",
+        "cited_version": "v1",
+        "epistemic_class": "confirmatory",
+        "stage_name": "validation"
+      }
+    }
+  }
+}
