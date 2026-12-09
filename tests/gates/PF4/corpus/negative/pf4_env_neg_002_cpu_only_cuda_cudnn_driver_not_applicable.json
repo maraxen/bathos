@@ -1,0 +1,103 @@
+{
+  "case_id": "pf4_env_neg_002_cpu_only_cuda_cudnn_driver_not_applicable",
+  "family": "PF4",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "CPU-only run has cuda/cudnn/driver/jax/jaxlib marked not_applicable; _completeness returns complete.",
+  "payload": {
+    "pairing": "fixture",
+    "ref_kind": "sealed_dump",
+    "declaration": {
+      "environment": {
+        "frameworks": {
+          "ours": [
+            "none"
+          ],
+          "reference": [
+            "none"
+          ]
+        }
+      }
+    },
+    "runs": [
+      {
+        "id": "run-env-n2",
+        "git_hash": "1111111111111111111111111111111111111111",
+        "git_dirty": false,
+        "env_completeness": "complete",
+        "env_blob": {
+          "schema": "bathos.env_blob/1",
+          "completeness_scope": "static",
+          "hostname": "node-a100-01",
+          "python": {
+            "version": {
+              "status": "captured",
+              "value": "3.13.1"
+            }
+          },
+          "accelerators": {
+            "jax": {
+              "status": "not_applicable"
+            },
+            "jaxlib": {
+              "status": "not_applicable"
+            },
+            "torch": {
+              "status": "captured",
+              "value": "2.5.0"
+            },
+            "cuda": {
+              "status": "not_applicable"
+            },
+            "cudnn": {
+              "status": "not_applicable"
+            },
+            "driver": {
+              "status": "not_applicable"
+            }
+          },
+          "git": {
+            "commit": {
+              "status": "captured",
+              "value": "1111111111111111111111111111111111111111"
+            },
+            "dirty": {
+              "status": "captured",
+              "value": false
+            }
+          },
+          "env": {
+            "status": "captured",
+            "values": {},
+            "redacted": []
+          },
+          "env_completeness": "complete"
+        }
+      }
+    ],
+    "manifests": [
+      {
+        "run_id": "run-env-n2",
+        "compared_calls": [
+          {
+            "side": "ours",
+            "pid": 402,
+            "runtime": {
+              "numpy": {
+                "status": "not_applicable"
+              },
+              "jax": {
+                "status": "not_applicable"
+              },
+              "torch": {
+                "status": "not_applicable"
+              }
+            },
+            "runtime_complete": true
+          }
+        ]
+      }
+    ]
+  }
+}

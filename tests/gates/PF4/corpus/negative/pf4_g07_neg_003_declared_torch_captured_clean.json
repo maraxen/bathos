@@ -1,0 +1,90 @@
+{
+  "case_id": "pf4_g07_neg_003_declared_torch_captured_clean",
+  "family": "PF4",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "Declared torch on ours side has full captured torch runtime block with torch.float64.",
+  "payload": {
+    "pairing": "fixture",
+    "ref_kind": "sealed_dump",
+    "plan_cell": {
+      "knob_setting": {
+        "dtype": "float64"
+      }
+    },
+    "declaration": {
+      "environment": {
+        "frameworks": {
+          "ours": [
+            "torch"
+          ],
+          "reference": [
+            "none"
+          ]
+        }
+      }
+    },
+    "runs": [
+      {
+        "id": "run-g07-n3",
+        "git_hash": "1111111111111111111111111111111111111111",
+        "git_dirty": false,
+        "env_completeness": "complete"
+      }
+    ],
+    "manifests": [
+      {
+        "run_id": "run-g07-n3",
+        "compared_calls": [
+          {
+            "side": "ours",
+            "pid": 204,
+            "runtime": {
+              "numpy": {
+                "status": "not_applicable"
+              },
+              "jax": {
+                "status": "not_applicable"
+              },
+              "torch": {
+                "status": "captured",
+                "fields": {
+                  "default_dtype": {
+                    "status": "captured",
+                    "value": "torch.float64"
+                  },
+                  "cuda_initialized": {
+                    "status": "captured",
+                    "value": false
+                  },
+                  "device_kind": {
+                    "status": "captured",
+                    "value": "cpu"
+                  },
+                  "deterministic_algorithms": {
+                    "status": "captured",
+                    "value": true
+                  },
+                  "deterministic_algorithms_warn_only": {
+                    "status": "captured",
+                    "value": false
+                  },
+                  "tf32_matmul": {
+                    "status": "captured",
+                    "value": false
+                  },
+                  "tf32_cudnn": {
+                    "status": "captured",
+                    "value": false
+                  }
+                }
+              }
+            },
+            "runtime_complete": true
+          }
+        ]
+      }
+    ]
+  }
+}

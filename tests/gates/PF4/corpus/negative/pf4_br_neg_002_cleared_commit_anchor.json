@@ -1,0 +1,38 @@
+{
+  "case_id": "pf4_br_neg_002_cleared_commit_anchor",
+  "family": "PF4",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "Ledger affected -> cleared on commit anchor folds to clean pass.",
+  "payload": {
+    "blast_radius_case": {
+      "cell": {
+        "cell_id": "c-br-n2",
+        "verdict": "pass",
+        "run_verdicts": [
+          {
+            "run_id": "run-br-n2"
+          }
+        ],
+        "flags": []
+      },
+      "ledger_records": [
+        {
+          "entity_id": "run-br-n2",
+          "to_state": "affected",
+          "anchor_kind": "commit",
+          "anchor_value": "1111111111111111111111111111111111111111",
+          "amended_at": "2026-12-01T10:00:00Z"
+        },
+        {
+          "entity_id": "run-br-n2",
+          "to_state": "cleared",
+          "anchor_kind": "commit",
+          "anchor_value": "1111111111111111111111111111111111111111",
+          "amended_at": "2026-12-01T11:00:00Z"
+        }
+      ]
+    }
+  }
+}

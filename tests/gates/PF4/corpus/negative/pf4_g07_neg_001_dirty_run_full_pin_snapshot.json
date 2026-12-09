@@ -1,0 +1,65 @@
+{
+  "case_id": "pf4_g07_neg_001_dirty_run_full_pin_snapshot",
+  "family": "PF4",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "Dirty tree with all 8 pin-copy conditions passing clears G07.",
+  "payload": {
+    "pairing": "fixture",
+    "ref_kind": "sealed_dump",
+    "declaration": {
+      "environment": {
+        "frameworks": {
+          "ours": [
+            "none"
+          ],
+          "reference": [
+            "none"
+          ]
+        }
+      }
+    },
+    "runs": [
+      {
+        "id": "run-g07-n1",
+        "git_hash": "1111111111111111111111111111111111111111",
+        "git_dirty": true,
+        "env_completeness": "complete",
+        "pin_copy": {
+          "dirty": true,
+          "snapshot_mode": "full",
+          "wip_commit": "dddddddddddddddddddddddddddddddddddddddd",
+          "wip_ref_ok": true,
+          "run_ref_ok": true,
+          "skipped_paths": [],
+          "ignored_declared_paths": [],
+          "unpinned_reason": ""
+        }
+      }
+    ],
+    "manifests": [
+      {
+        "run_id": "run-g07-n1",
+        "compared_calls": [
+          {
+            "side": "ours",
+            "pid": 201,
+            "runtime": {
+              "numpy": {
+                "status": "not_applicable"
+              },
+              "jax": {
+                "status": "not_applicable"
+              },
+              "torch": {
+                "status": "not_applicable"
+              }
+            },
+            "runtime_complete": true
+          }
+        ]
+      }
+    ]
+  }
+}

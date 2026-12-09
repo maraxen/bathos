@@ -1,0 +1,50 @@
+{
+  "case_id": "pf4_g07_pos_003_declared_jax_status_absent",
+  "family": "PF4",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "Declaration names jax on ours side, but runtime snapshot records jax status='absent'.",
+  "payload": {
+    "pairing": "fixture",
+    "ref_kind": "sealed_dump",
+    "declaration": {
+      "environment": {
+        "frameworks": {
+          "ours": [
+            "jax"
+          ],
+          "reference": [
+            "none"
+          ]
+        }
+      }
+    },
+    "runs": [
+      {
+        "id": "run-g07-p3",
+        "git_hash": "1111111111111111111111111111111111111111",
+        "git_dirty": false,
+        "env_completeness": "complete"
+      }
+    ],
+    "manifests": [
+      {
+        "run_id": "run-g07-p3",
+        "compared_calls": [
+          {
+            "side": "ours",
+            "pid": 101,
+            "runtime": {
+              "jax": {
+                "status": "absent",
+                "fields": {}
+              }
+            },
+            "runtime_complete": true
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "case_id": "pf4_br_pos_005_hidden_evidence_run_affected",
+  "family": "PF4",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "Hidden evidence run on a not_run cell with to_state='affected' flips verdict to inconclusive.",
+  "payload": {
+    "blast_radius_case": {
+      "cell": {
+        "cell_id": "c-br-p5",
+        "verdict": "not_run",
+        "run_verdicts": [],
+        "evidence_run_ids": [
+          "run-br-p5"
+        ],
+        "flags": []
+      },
+      "ledger_records": [
+        {
+          "entity_id": "run-br-p5",
+          "to_state": "affected",
+          "anchor_kind": "file",
+          "anchor_value": "src/kernel.py"
+        }
+      ]
+    }
+  }
+}

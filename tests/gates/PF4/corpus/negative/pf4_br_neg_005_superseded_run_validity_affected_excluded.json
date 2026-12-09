@@ -1,0 +1,33 @@
+{
+  "case_id": "pf4_br_neg_005_superseded_run_validity_affected_excluded",
+  "family": "PF4",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "Superseded run marked affected in validity_map is excluded when active run is current.",
+  "payload": {
+    "blast_radius_case": {
+      "cell": {
+        "cell_id": "c-br-n5",
+        "verdict": "pass",
+        "run_verdicts": [
+          {
+            "run_id": "run-br-n5-new"
+          }
+        ],
+        "superseded_run_ids": [
+          "run-br-n5-old"
+        ],
+        "flags": []
+      },
+      "validity_map": {
+        "run-br-n5-old": {
+          "state": "affected"
+        },
+        "run-br-n5-new": {
+          "state": "current"
+        }
+      }
+    }
+  }
+}
