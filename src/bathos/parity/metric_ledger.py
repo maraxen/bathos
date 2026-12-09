@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,8 @@ from bathos.parity.ledger import (
     verify_chain,
 )
 from bathos.parity.store import ParityStore, require_parity_store
+
+logger = logging.getLogger(__name__)
 
 METRIC_LEDGER_DIRNAME = "metric_ledger"
 KIND_METRIC_CHOICE = "metric_choice"
@@ -219,8 +222,8 @@ def _extract_use_precedent(store: ParityStore, use: Mapping[str, Any]) -> dict[s
                     "followed": list(rec.precedent.get("followed", [])),
                     "departure_reason": str(rec.precedent.get("departure_reason", "")),
                 }
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not load judgement %s for precedent extraction: %s", jid, exc)
     raw_prec = use.get("precedent")
     if isinstance(raw_prec, Mapping):
         return {
@@ -247,8 +250,8 @@ def _extract_session_for_use(
                 return rec.actor.session_id.strip()
             if rec.actor.dispatch_id.strip():
                 return rec.actor.dispatch_id.strip()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not load judgement %s for actor session extraction: %s", jid, exc)
     return registration_entry_id or ""
 
 

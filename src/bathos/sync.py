@@ -41,8 +41,8 @@ def _popen_rsync_watchdog(cmd: list[str]) -> tuple[subprocess.Popen, threading.E
         except subprocess.TimeoutExpired:
             fired.set()
             proc.kill()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("rsync watchdog wait failed: %s", exc)
 
     threading.Thread(target=watchdog, daemon=True).start()
     return proc, fired

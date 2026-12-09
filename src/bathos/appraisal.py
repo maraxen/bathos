@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import time
@@ -30,6 +31,8 @@ from bathos.index import connect_read
 from bathos.runlog.emit import emit_or_legacy, unit_of_work
 from bathos.runlog.mode import is_log_mode
 from bathos.workspace import resolve_workspace
+
+logger = logging.getLogger(__name__)
 
 # ── Ordinals (total, ascending; spec §3.3.2) ─────────────────────────────────
 
@@ -370,8 +373,8 @@ def _resolve_project_slug(root: Path) -> str:
     if cfg_path and cfg_path.is_file():
         try:
             return load_project_config(cfg_path).slug
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not load project config %s: %s", cfg_path, exc)
     return "default"
 
 

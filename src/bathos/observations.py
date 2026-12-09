@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import subprocess
 import time
@@ -43,6 +44,8 @@ from bathos.runlog.envelope import uuid7
 from bathos.runlog.mode import is_log_mode
 from bathos.stepback.escalation import AGENT_ENV_VARS
 from bathos.workspace import resolve_workspace
+
+logger = logging.getLogger(__name__)
 
 OBSERVATION_STATUSES: frozenset[str] = frozenset(
     {"open", "refuted", "survived-seed-check", "promoted"}
@@ -255,8 +258,8 @@ def _resolve_project_slug(root: Path) -> str:
     if cfg_path and cfg_path.is_file():
         try:
             return load_project_config(cfg_path).slug
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not load project config %s: %s", cfg_path, exc)
     return "default"
 
 
@@ -1116,8 +1119,8 @@ def resolve_split_manifest_time(
                     ts = _parse_iso_utc(r.timestamp)
                     if ts is not None:
                         candidates.append((ts, f"run:{r.id[:8]}"))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not scan catalog %s for split_manifest timing: %s", cd, exc)
 
     # 2. Check first git commit timestamp for the split manifest file.
     probe_root = project_root or Path.cwd()
@@ -1156,8 +1159,8 @@ def resolve_split_manifest_time(
                         ts = _parse_iso_utc(lines[0])
                         if ts is not None:
                             candidates.append((ts, "git"))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not inspect git log for split_manifest %s: %s", manifest, exc)
 
     if not candidates:
         return None, ""

@@ -34,6 +34,7 @@ Spec: `.praxia/docs/specs/260729_post-mortem-obligations-targeted-review-schema-
 from __future__ import annotations
 
 import importlib.resources
+import logging
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -44,6 +45,8 @@ import duckdb
 import bathos
 from bathos.index import catalog_readable, connect_read
 from bathos.sidecar import single_row_projection
+
+logger = logging.getLogger(__name__)
 
 FRONTMATTER_DELIM = "+++"
 
@@ -137,8 +140,8 @@ def get_corpus_root() -> Path:
         with importlib.resources.as_file(ref) as p:
             if p.is_dir():
                 return p
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Package resource lookup for agent_assets/corpus failed: %s", exc)
     raise CorpusError(
         "Could not locate agent_assets/corpus. Ensure bathos is installed in editable mode "
         "or that package data is complete."
@@ -500,8 +503,8 @@ def build_context(script: Path, catalog_dir: Path | None = None) -> dict:
                 ctx["has_source_batch_confound_risk"] = bool(
                     assess_source_batch_confound_sidecar(raw_toml, sp)
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not assess sidecar risk flags for %s: %s", sidecar_path, exc)
 
     if catalog_dir is not None:
         ctx.update(_catalog_counts(script, Path(catalog_dir)))

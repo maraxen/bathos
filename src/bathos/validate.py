@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import logging
 import math
 import re
 import tomllib
@@ -42,6 +43,8 @@ from bathos.sidecar import (
     uncovered_aggregates,
 )
 from bathos.telemetry import event
+
+logger = logging.getLogger(__name__)
 
 _schema_type_to_sql = schema_type_to_sql
 
@@ -2941,8 +2944,8 @@ def validate_assumptions_block(
                                         f"(validity={vres.state!r})",
                                     )
                                 )
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug("Could not resolve validity for probe run %s: %s", p_run.id, exc)
         elif assump.status == "unverified":
             if assump.probe:
                 errors.append(
@@ -3285,8 +3288,8 @@ def read_run_result_metadata(
                 finally:
                     if owns_con:
                         con.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not read result metadata from events db for %s: %s", run_id, exc)
     return {}
 
 
@@ -3345,8 +3348,8 @@ def check_calibration_source_ref(
                 run_obj,
                 {},
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not resolve validity for calibration run %s: %s", run_obj.id, exc)
 
     try:
         from bathos.calibration_probe import _parse_ts, _resolve_run_and_sidecar
@@ -3376,8 +3379,8 @@ def check_calibration_source_ref(
                             run_obj,
                             {},
                         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not check calibration sidecar expiry for %s: %s", run_obj.id, exc)
 
     result_dict = read_run_result_metadata(run_obj, catalog_dir, db=db)
     found, val = _extract_result_field(result_dict, src.field)
@@ -3618,8 +3621,8 @@ def _resolve_static_workspace_root(
                 data = tomllib.loads(cfg.read_text(encoding="utf-8"))
                 if "project" in data:
                     return candidate
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not inspect .bth.toml at %s: %s", cfg, exc)
     return start
 
 

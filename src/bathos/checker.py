@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,8 @@ import duckdb
 from bathos.git import capture_git_state
 from bathos.query import list_runs
 from bathos.schema import Run
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -320,8 +323,8 @@ def _resolve_run_outputs_filter(
                             )
                 finally:
                     con.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not read sidecar outputs from events db for %s: %s", run.id, exc)
     sc_path_raw = getattr(run, "sidecar_path", "") or ""
     if sc_path_raw:
         from bathos.sidecar import SidecarError, parse_sidecar
@@ -337,8 +340,8 @@ def _resolve_run_outputs_filter(
                 from bathos.workspace import resolve_workspace
 
                 candidates.append(resolve_workspace(Path.cwd()).fs_root / p)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not resolve workspace for sidecar path %s: %s", p, exc)
             candidates.append(Path.cwd() / p)
         for cand in candidates:
             if cand.is_file():
@@ -376,8 +379,8 @@ def _entry_relpath_for_filter(
         from bathos.workspace import resolve_workspace
 
         roots.append(resolve_workspace(Path.cwd()).fs_root)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not resolve workspace for relpath %s: %s", raw, exc)
     for root in roots:
         norm = normalize_relpath(p, root)
         if norm is not None:

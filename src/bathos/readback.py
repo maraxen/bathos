@@ -69,6 +69,7 @@ themselves) and run output hashes for a campaign, filtered to those without a
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -80,6 +81,8 @@ from bathos.figure_manifest import FigureManifest
 from bathos.index import catalog_readable, connect_read
 from bathos.query import CatalogError, get_run
 from bathos.schema import Run
+
+logger = logging.getLogger(__name__)
 
 
 class ProductTrustState(StrEnum):
@@ -285,10 +288,10 @@ def _find_run_with_output_sha256(
                     for entry in entries:
                         if isinstance(entry, dict) and entry.get("sha256") == content_hash:
                             return r.id, entry.get("path", "")
-                except Exception:
-                    pass
-    except Exception:
-        pass
+                except Exception as exc:
+                    logger.debug("Could not parse cool run output_metadata for %s: %s", r.id, exc)
+    except Exception as exc:
+        logger.debug("Cool run scan failed while resolving output hash %s: %s", content_hash, exc)
     return None
 
 
@@ -321,8 +324,8 @@ def _find_all_runs_with_output_sha256(
                         if isinstance(e, dict) and e.get("sha256") == content_hash:
                             run_ids.add(r_id)
                             break
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Could not parse warm output_metadata for run %s: %s", r_id, exc)
         if "trust_ledger" in tables:
             tl_rows = con.execute(
                 "SELECT run_id FROM trust_ledger WHERE content_hash = ? AND run_id IS NOT NULL",
@@ -331,8 +334,8 @@ def _find_all_runs_with_output_sha256(
             for (r_id,) in tl_rows:
                 if r_id:
                     run_ids.add(r_id)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Warm output_sha256 scan failed for %s: %s", content_hash, exc)
     finally:
         con.close()
 
@@ -347,10 +350,10 @@ def _find_all_runs_with_output_sha256(
                         if isinstance(e, dict) and e.get("sha256") == content_hash:
                             run_ids.add(r.id)
                             break
-                except Exception:
-                    pass
-    except Exception:
-        pass
+                except Exception as exc:
+                    logger.debug("Could not parse cool output_metadata for run %s: %s", r.id, exc)
+    except Exception as exc:
+        logger.debug("Cool output_sha256 scan failed for %s: %s", content_hash, exc)
 
     return sorted(run_ids)
 

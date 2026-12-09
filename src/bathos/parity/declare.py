@@ -11,6 +11,7 @@ modified by the append. A version already in the ledger is not appended again.
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import tomllib
 import warnings
@@ -48,6 +49,8 @@ from bathos.parity.store import (
     resolve_start_dir,
     validate_safe_store_segment,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class ParityDeclareError(RuntimeError):
@@ -401,8 +404,8 @@ def _check_use_precedents(data: Mapping[str, Any], store: ParityStore) -> None:
                 rec = load_judgement(store.root, jid)
                 if _has_nonempty_precedent(rec.precedent):
                     return
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not load judgement %s for precedent check: %s", jid, exc)
         issues.append(
             ValidationIssue(
                 f"{prefix}.precedent",

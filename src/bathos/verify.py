@@ -976,8 +976,8 @@ def _load_legacy_verify_cache(catalog_dir: Path) -> dict:
             and isinstance(data.get("files"), dict)
         ):
             return data
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not load legacy verify cache %s: %s", cache_path, exc)
     return {"version": _LEGACY_CACHE_VERSION, "warm": {}, "files": {}}
 
 

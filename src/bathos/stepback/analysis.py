@@ -11,6 +11,7 @@ Implements:
 from __future__ import annotations
 
 import contextlib
+import logging
 import secrets
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,6 +29,8 @@ from bathos.stepback.schema import (
     Recommendation,
     StepBackEvaluation,
 )
+
+logger = logging.getLogger(__name__)
 
 # Required sections per cognitive mode
 MODE_REQUIRED_SECTIONS: dict[OpenAnalysisMode, list[str]] = {
@@ -512,8 +515,8 @@ def check_reviewer_independence(
                     forbidden_authors.add(name_part)
                 if email_part:
                     forbidden_authors.add(email_part)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not split author angle-bracket format %r: %s", s, exc)
         with contextlib.suppress(Exception):
             import email.utils
             p_name, p_email = email.utils.parseaddr(str(val))

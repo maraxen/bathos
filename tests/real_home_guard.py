@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import pwd
 import re
@@ -42,6 +43,7 @@ from typing import Any
 
 REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 REAL_BTH = REAL_HOME / ".bth"
+logger = logging.getLogger(__name__)
 
 # Real ~/.bth paths the run-log work writes. The legacy catalog (bathos.db) is excluded
 # on purpose; `log`, `log-mirror`, `catalog/index.db`, and `projects.toml` are checked
@@ -628,8 +630,8 @@ def _inspect_index_db_ownership(db_path: Path, before_val: Any = None) -> list[s
                     ):
                         reasons.append(f"test watermark {wm_path}")
                         break
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not inspect real-home index.db %s: %s", db_path, exc)
         finally:
             if con is not None:
                 with contextlib.suppress(Exception):

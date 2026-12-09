@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import math
 import re
 from dataclasses import dataclass, field
@@ -28,6 +29,8 @@ from bathos.sidecar import (
     parse_source,
     resolve_epistemic_class,
 )
+
+logger = logging.getLogger(__name__)
 
 _LOWER_IS_BETTER_RE = re.compile(
     r"(?:^|_)(?:rmsd|rmse|mae|mse|loss|err|error|fdr|fpr|fnr|pval|p_value|perplexity|latency|runtime|cost)(?:$|_)",
@@ -283,8 +286,8 @@ def lookup_run_with_db(
                     return None, "calibration_run_ambiguous"
                 if len(rows2) == 1:
                     return _row_to_run(rows2[0], cols2), None
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Warm calibration run lookup failed for %r: %s", ref, exc)
         if catalog_dir is not None:
             from bathos.catalog import read_runs
 
@@ -299,8 +302,8 @@ def lookup_run_with_db(
                         return None, "calibration_run_ambiguous"
                     if len(matches) == 1:
                         return matches[0], None
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Cool calibration run lookup failed for %r: %s", ref, exc)
         return None, "calibration_run_not_found"
 
     if catalog_dir is None:
@@ -509,8 +512,8 @@ def summarize_calibration_probe(
             if vres is not None:
                 validity_state = vres.state
                 is_hidden = bool(vres.is_hidden)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not resolve validity for calibration run %s: %s", run_obj.id, exc)
 
     now_dt = now if now is not None else datetime.now(UTC)
     if now_dt.tzinfo is None:

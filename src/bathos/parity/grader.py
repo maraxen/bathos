@@ -17,6 +17,7 @@ import contextlib
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import tomllib
@@ -185,6 +186,8 @@ from bathos.query import AmbiguousRunId, _fold_once, _resolve_backend, get_run
 from bathos.schema import Run
 from bathos.validity import ValidityResult, resolve_validity
 from bathos.workspace import resolve_workspace
+
+logger = logging.getLogger(__name__)
 
 CellOverlayHook = Callable[[dict[str, Any], Mapping[str, Any]], Sequence[str]]
 #: A hook that also receives the read-only :class:`GradeContext` (WP05a). Old hooks keep the
@@ -4708,8 +4711,8 @@ def grade_parity_record(
             try:
                 cfg = tomllib.loads(bth_toml.read_text(encoding="utf-8"))
                 slug = str(cfg.get("project", {}).get("slug") or slug)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not read project slug from %s: %s", bth_toml, exc)
         store_meta = {"path": display_path(str(store.root)), "layer": store_res.source}
         run = Run(
             project_slug=slug,

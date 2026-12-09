@@ -21,6 +21,8 @@ from bathos.index import connect_read
 from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS, NEUTRAL_OUTCOME_LABELS, compute_evalue
 from bathos.telemetry import event
 
+logger = logging.getLogger(__name__)
+
 
 class CampaignError(Exception):
     pass
@@ -3103,8 +3105,8 @@ def review_campaign(
             validity_summary["estimand_epochs"] = {
                 k: sorted(v) for k, v in validity_summary["estimand_epochs"].items()
             }
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not summarize campaign validity for %s: %s", campaign_id, exc)
 
     from bathos.coverage_gate import check_campaign_measure_and_estimand_gates
     from bathos.premises import summarize_campaign_premises

@@ -227,8 +227,8 @@ def _infer_decision_relevance(
             tag = f"campaign:{cid}"
             if cid and tag not in reasons:
                 reasons.append(tag)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not query campaign_runs for run %s: %s", run_id, exc)
     for ev in events:
         data = ev.get("data") or {}
         if ev.get("kind") == "run.started":

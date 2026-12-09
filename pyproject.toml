@@ -173,7 +173,7 @@ line-length = 100
 target-version = "py313"
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "UP", "ARG", "SIM"]
+select = ["E", "F", "W", "I", "UP", "ARG", "SIM", "S110"]
 ignore = ["E501"]
 
 # ty runs at full error strength across src/**/*.py (all rule families enabled as errors;

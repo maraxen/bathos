@@ -14,6 +14,7 @@ Implements:
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -36,6 +37,8 @@ from bathos.errors import (
 from bathos.index import catalog_readable, connect_read, default_catalog_dir
 from bathos.runlog.emit import emit_event, unit_of_work
 from bathos.stepback.escalation import require_human_chair
+
+logger = logging.getLogger(__name__)
 
 SCAFFOLD_TOML = """# Project Charter Draft
 # The owner must fill in the mandate verbatim below.
@@ -166,8 +169,8 @@ def _resolve_project_slug(project_root: Path | str) -> str:
             from bathos.config import load_project_config
 
             return load_project_config(cfg_path).slug
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not load project config %s: %s", cfg_path, exc)
     return p.name
 
 

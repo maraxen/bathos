@@ -499,8 +499,8 @@ def _describe_shape_arg(value: Any) -> Any:
     if shape is not None and dtype is not None:
         try:
             return {"shape": [int(d) for d in shape], "dtype": str(dtype)}
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Could not describe shape arg %s: %s", type(value).__qualname__, exc)
     return {"type": type(value).__qualname__}
 
 

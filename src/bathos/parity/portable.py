@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import os
 import posixpath
 import tarfile
@@ -64,6 +65,8 @@ from bathos.parity.store import (
 )
 from bathos.schema import Run
 from bathos.validity import ValidityResult, resolve_validity
+
+logger = logging.getLogger(__name__)
 
 PORTABLE_MANIFEST_FILENAME = "portable_manifest.json"
 PORTABLE_SCHEMA_VERSION = "portable_record.v1"
@@ -700,8 +703,8 @@ def export_portable_record(
                     d_reg_id = (dual_decl.get("registry") or {}).get("registry_id")
                     if isinstance(d_reg_id, str) and is_sha256_hex(d_reg_id.strip().lower()):
                         reg_ids.add(d_reg_id.strip().lower())
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Could not inspect dual declaration %s for registry_id: %s", d_sha_norm, exc)
     for reg_id in sorted(reg_ids):
         reg_manifest_path = store.root / "registries" / reg_id / "manifest.json"
         if not reg_manifest_path.is_file():

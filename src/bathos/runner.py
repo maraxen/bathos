@@ -1203,8 +1203,8 @@ def _has_cached_sanity_pass(catalog_dir: Path, script_sha256: str, sidecar_sha25
         for r in read_runs(catalog_dir):
             if r.script_sha256 == script_sha256 and _meta_passed(r.metadata, r.outcome):
                 return True
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Cool sanity preflight cache check failed: %s", exc)
 
     try:
         from bathos.index import catalog_readable, connect_read
@@ -1221,8 +1221,8 @@ def _has_cached_sanity_pass(catalog_dir: Path, script_sha256: str, sidecar_sha25
                         return True
             finally:
                 db.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Warm sanity preflight cache check failed: %s", exc)
     return False
 
 
@@ -1407,8 +1407,8 @@ def _stream_redirect_targets(stream: object, fd_num: int) -> list[str]:
             stream_fd = fileno_fn()
             if isinstance(stream_fd, int) and stream_fd >= 0 and stream_fd not in fds:
                 fds.append(stream_fd)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not inspect stream fileno for fd %d: %s", fd_num, exc)
     for fd in fds:
         try:
             st = os.fstat(fd)
@@ -1510,8 +1510,8 @@ def _is_remote_launch_context(cwd: Path) -> bool:
         ws_root = resolve_workspace(cwd).fs_root
         if (ws_root / ".bth" / "remote_launch").exists():
             return True
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not resolve workspace for remote launch check: %s", exc)
     return False
 
 
@@ -1881,8 +1881,8 @@ def _run_script_impl(
         if bth_config_path.exists():
             project_config = tomllib.loads(bth_config_path.read_text()).get("defaults", {})
             project_config_mode = project_config.get("agent_mode", "")
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not read agent_mode from project .bth.toml: %s", exc)
 
     global_config_mode = ""
     try:
@@ -1890,8 +1890,8 @@ def _run_script_impl(
         if global_config_path.exists():
             global_config = tomllib.loads(global_config_path.read_text()).get("defaults", {})
             global_config_mode = global_config.get("agent_mode", "")
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not read agent_mode from global config.toml: %s", exc)
 
     resolved_mode = resolve_agent_mode(
         cli_flag=agent_mode,
@@ -2168,8 +2168,8 @@ def _run_script_impl(
                     )
                     print(warn_msg, file=sys.stderr)
                     _advise("holdout_same_argv", warn_msg)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not compare argv against observation source run %s: %s", linked_obs.run_id, exc)
 
     # Option E (spec 261125 §8.1): remote launches refuse to start without declared outputs unless
     # --bth-allow-unbound-outputs is explicitly passed.

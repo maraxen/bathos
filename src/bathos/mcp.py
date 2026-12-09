@@ -11,6 +11,7 @@ import dataclasses
 import errno
 import functools
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -103,6 +104,8 @@ from bathos.sync import sync_catalog
 # Telemetry imports
 from bathos.telemetry import event, mcp_request_id_var, run_advisories_var, run_uuid_var
 from bathos.telemetry_bridge import init_server_telemetry
+
+logger = logging.getLogger(__name__)
 
 app = FastMCP("bathos")
 mcp = app  # Alias for import compatibility
@@ -387,8 +390,8 @@ def _get_project_slug(project_slug: str = "") -> str:
         if config_path:
             config = load_project_config(config_path)
             return config.slug
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not resolve project slug from .bth.toml: %s", exc)
     return "default"
 
 
@@ -415,8 +418,8 @@ def _get_hidden_count(cat_dir: Path) -> int:
             con.close()
             return int(row[0]) if row else 0
         con.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not count hidden runs in %s: %s", cat_dir, exc)
     return 0
 
 
@@ -737,8 +740,8 @@ def get_run_tool(
             run_dict["calibration_probe"] = summarize_calibration_probe(
                 run, cat_dir, workspace_root=ws_root
             ).to_dict()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not summarize calibration probe for run %s: %s", run.id, exc)
     return run_dict
 
 
@@ -7008,8 +7011,8 @@ def postmortem_scaffold_tool(
             full_id = resolved.id
     except AmbiguousRunId as e:
         return {"error": str(e)}
-    except Exception:  # noqa: BLE001 -- an unreadable lookup keeps the id as given
-        pass
+    except Exception as exc:  # noqa: BLE001 -- an unreadable lookup keeps the id as given
+        logger.debug("Could not resolve run prefix %r; keeping as given: %s", run_id, exc)
     run_row = find_run_for_scaffold(full_id, cat_dir)
     if not run_row:
         return {"error": f"Run '{run_id}' not found"}
@@ -7435,8 +7438,8 @@ def claim_validate_tool(
             )
             if catalog_readable(cat_dir):
                 db = connect_read(cat_dir, read_only=True)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not open catalog DB for validate_claim: %s", exc)
 
     from bathos.workspace import resolve_workspace
 

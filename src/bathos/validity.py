@@ -182,16 +182,16 @@ def compute_validity_inputs_hash(
         ws_ctx = resolve_workspace(cwd)
         if ws_ctx.fs_root.is_dir():
             candidate_roots.append(ws_ctx.fs_root.resolve())
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not resolve workspace root for instrument registries: %s", exc)
 
     # 1f. Registered project roots
     try:
         for r in list_registered_roots():
             if r.is_dir():
                 candidate_roots.append(r.resolve())
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not list registered roots for instrument registries: %s", exc)
 
     # 1g. Filter out ~/.bth (OD-4: Never use ~/.bth/instruments/)
     bth_home = (Path.home() / ".bth").resolve()
@@ -337,8 +337,8 @@ def ensure_validity_cache(
             read_con.close()
             if meta and meta[0] == inputs_hash:
                 return  # Cache is up to date
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Fast validity cache read check failed: %s", exc)
 
     # Shared-FS safety (#2297): under SLURM (or BTH_NO_INGEST=1), cluster nodes must
     # never acquire shared-FS locks or mutate validity_cache.db while concurrent jobs
@@ -360,8 +360,8 @@ def ensure_validity_cache(
                 read_con.close()
                 if meta and meta[0] == inputs_hash:
                     return
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Locked validity cache read check failed: %s", exc)
 
         # Re-resolve and populate validity cache
         # 1. Fetch runs
@@ -507,8 +507,8 @@ def _find_run_main_root(
                 ).fetchone()
                 if slug_row and slug_row[0]:
                     proj_slug = slug_row[0]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not infer main_root/project_slug for run %s: %s", run_id, exc)
         finally:
             if should_close:
                 con.close()
@@ -523,8 +523,8 @@ def _find_run_main_root(
                     doc = tomllib.loads((root / ".bth.toml").read_text())
                     if doc.get("project", {}).get("slug") == proj_slug:
                         return root
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Could not read .bth.toml in %s: %s", root, exc)
 
     # Check catalog_dir hierarchy for project root with instruments (excluding ~/.bth per OD-4)
     bth_home = (Path.home() / ".bth").resolve()
@@ -917,8 +917,8 @@ def resolve_validity(
                             "dependency_lock_sha256": r.dependency_lock_sha256,
                             "toolchain_version_source": getattr(r, "toolchain_version_source", None),
                         }
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not read cool runs in resolve_validity: %s", exc)
 
         # 2. Fetch archived items
         archived_items: list[dict[str, Any]] = []
@@ -948,8 +948,8 @@ def resolve_validity(
                     ).fetchall()
                 for f_id, t_id in rows:
                     superseded_map[f_id] = t_id
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not query supersession_edges in resolve_validity: %s", exc)
 
         # 4. Fetch blast radius records for these runs
         blast_records: dict[str, list[dict[str, Any]]] = {}
@@ -965,8 +965,8 @@ def resolve_validity(
                 for row in cur.fetchall():
                     d = dict(zip(br_cols, row))
                     blast_records.setdefault(d["entity_id"], []).append(d)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not query blast_radius_ledger in resolve_validity: %s", exc)
 
         # 5. Load instrument registries
         # Map main_roots (batched)
@@ -1066,8 +1066,8 @@ def resolve_validity(
                     if r_id in rids:
                         archived_match = item
                         break
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Could not parse archived item run_ids for %s: %s", r_id, exc)
             # Check script_sha256
             s_sha = run.get("script_sha256")
             if s_sha and s_sha in (item.get("script_sha256"), item.get("pre_archive_sha")):
@@ -1116,8 +1116,8 @@ def resolve_validity(
                         if cand_paths & paths:
                             archived_match = item
                             break
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("Could not match archived item paths for %s: %s", r_id, exc)
 
         if archived_match is not None:
             results[r_id] = ValidityResult(
@@ -1226,8 +1226,8 @@ def resolve_validity(
                                         else:
                                             estimand_marker = f"{pkg}:pre-{entry.id}"
                                         break
-                                    except Exception:
-                                        pass
+                                    except Exception as exc:
+                                        logger.debug("Could not compare ECOSYSTEM version %r vs %r: %s", version, r.introduced, exc)
                             elif r.type == "GIT":
                                 target_commit = commit or (run.get("git_hash") if self_pkg else None)
                                 repo_root = _resolve_pkg_git_repo(
@@ -1388,7 +1388,7 @@ def resolve_validity(
                 hidden_count=hidden_cnt,
                 total_count=len(run_ids),
             )
-    except Exception:
+    except Exception:  # noqa: S110  # fail-open telemetry emission; logging may recurse via root handler
         pass
 
     return results
@@ -1411,7 +1411,7 @@ def emit_validity_filter_applied(
             total_count=total_count,
             **extra,
         )
-    except Exception:
+    except Exception:  # noqa: S110  # fail-open telemetry emission; logging may recurse via root handler
         pass
 
 
@@ -1432,7 +1432,7 @@ def emit_validity_override_used(
             reason=reason,
             **extra,
         )
-    except Exception:
+    except Exception:  # noqa: S110  # fail-open telemetry emission; logging may recurse via root handler
         pass
 
 
@@ -1465,8 +1465,8 @@ def compute_distance_from_present(
             try:
                 dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
                 age_days = round((datetime.now(UTC) - dt).total_seconds() / 86400.0, 1)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not parse run timestamp %r: %s", ts, exc)
         elif isinstance(ts, datetime):
             if ts.tzinfo is None:
                 ts = ts.replace(tzinfo=UTC)
@@ -1502,8 +1502,8 @@ def compute_distance_from_present(
             )
             if res_all.returncode == 0 and res_all.stdout.strip().isdigit():
                 versions_behind = int(res_all.stdout.strip())
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not compute git distance-from-present for %s: %s", git_hash, exc)
 
     # Reproduction count: count of runs with same sidecar_sha256 whose outcome not in NEUTRAL_OUTCOME_LABELS
     sidecar_sha = run.get("sidecar_sha256") if isinstance(run, dict) else getattr(run, "sidecar_sha256", None)
@@ -1598,8 +1598,8 @@ def compute_distance_from_present(
                                 reproduction_count = len([cid for cid in cand_ids if cid not in bad_ids])
                             except Exception:
                                 reproduction_count = len(cand_ids)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not compute reproduction_count for %s: %s", run_id, exc)
             finally:
                 if close_con:
                     with contextlib.suppress(Exception):

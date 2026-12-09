@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import re
 import time
 import tomllib
@@ -45,6 +46,8 @@ from bathos.sidecar import find_sidecar, parse_sidecar
 from bathos.validity import resolve_validity
 from bathos.walk import iter_project_files
 from bathos.workspace import resolve_workspace
+
+logger = logging.getLogger(__name__)
 
 _RUN_ID_RE = re.compile(r"\b(?:run_[a-zA-Z0-9_-]+|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\b")
 _RUN_PREFIX_OR_ID_RE = re.compile(
@@ -179,8 +182,8 @@ def _collect_findings_cited_runs(project_root: Path) -> set[str]:
                         val = data.get(field_k)
                         if isinstance(val, str):
                             cited.update(_extract_run_tokens_from_obj(val))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not scan finding %s for cited runs: %s", f, exc)
 
     # Legacy/companion ledgers: scripts/audit/claims_ledger.toml
     claims_ledger = project_root / "scripts" / "audit" / "claims_ledger.toml"
@@ -261,8 +264,8 @@ def _collect_claims_cited_runs(
                                 campaign_ids.add(item.strip())
                 for sec_k in ("assumptions", "confounds", "controls", "reproduction"):
                     cited.update(_extract_run_tokens_from_obj(data.get(sec_k)))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not scan claim %s for cited runs: %s", f, exc)
 
         for jf in claims_dir.glob("claim_coverage_*.json"):
             with contextlib.suppress(Exception):

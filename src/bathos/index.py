@@ -40,12 +40,15 @@ make in step 4 -- this wave adds the function; step 4 wires its callers.
 from __future__ import annotations
 
 import contextlib
+import logging
 from pathlib import Path
 from typing import Any
 
 import duckdb
 
 from bathos.config import default_catalog_dir
+
+logger = logging.getLogger(__name__)
 
 EVENTS_DDL = """
 CREATE TABLE IF NOT EXISTS events (
@@ -747,8 +750,8 @@ def _wire_validity_cache_and_views(con: duckdb.DuckDBPyConnection, catalog_dir: 
                 """
             )
             return
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not attach validity cache %s: %s", vcache_path, exc)
 
     # Fallback if vcache not attached or error
     with contextlib.suppress(Exception):

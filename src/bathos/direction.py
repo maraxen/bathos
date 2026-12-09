@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import fnmatch
 import json
+import logging
 import os
 import re
 import tempfile
@@ -32,6 +33,8 @@ from bathos.errors import (
 )
 from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS
 from bathos.telemetry import event
+
+logger = logging.getLogger(__name__)
 
 AVENUE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,79}$")
 _UNBOUNDED_SCAN_LIMIT = 100_000
@@ -520,8 +523,8 @@ def verify_headroom_run(
                 f"headroom_run_id {run.id[:8]} is hidden ({v.state}: {v.reason})",
                 {},
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not resolve validity for headroom_run_id %s: %s", run.id, exc)
 
     results = _extract_run_results_dict(run)
     if not _metric_present_in_results(results, end_metric):
@@ -571,8 +574,8 @@ def _load_all_project_campaigns(
                     project_slug=project_slug or None,
                     catalog_dir=Path(catalog_dir) if catalog_dir is not None else None,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Warm list_campaigns failed for project %r: %s", project_slug, exc)
         if catalog_dir is not None:
             cool = read_cool_campaigns(Path(catalog_dir))
             if project_slug:
@@ -1724,8 +1727,8 @@ def _read_closures_records(project_root: Path) -> list[dict[str, Any]]:
         return [r.to_dict() for r in recs]
     except ImportError:
         pass
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("parse_closures_file failed for %s; falling back to tomllib: %s", closures_path, exc)
 
     try:
         raw = tomllib.loads(closures_path.read_text(encoding="utf-8"))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import importlib.resources
 import json
+import logging
 import sys
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,8 @@ from bathos.campaigns import Campaign
 from bathos.index import catalog_readable
 from bathos.schema import Run
 from bathos.viz.data import CampaignDisplay, RunDisplay, project_campaign, project_run
+
+logger = logging.getLogger(__name__)
 
 
 def _load_static_asset(filename: str) -> str:
@@ -151,9 +154,9 @@ def _project_campaigns(
                     "stopping_threshold": stopping_threshold,
                     "evalue_trajectory": evalue_trajectory,
                 }
-            except Exception:
+            except Exception as exc:
                 # If DuckDB query fails, use zeroed aggregates
-                pass
+                logger.debug("Could not query campaign aggregates for %s: %s", campaign.id, exc)
 
         c_banners: list[dict[str, Any]] = []
         c_verdicts: list[dict[str, Any]] = []

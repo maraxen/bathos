@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
@@ -262,8 +265,8 @@ def _build_observation_promotion_blocks(
                 res = read_run_result_metadata(src_run, cd)
                 if res:
                     lines.append(f"# Observed exploratory metrics: {json.dumps(res, sort_keys=True)}")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not read exploratory source run %s metadata: %s", obs.run_id, exc)
 
     lines.extend(
         [
@@ -410,8 +413,8 @@ def scaffold_experiment(
                             )
                 except FindingReopenReasonRequiredError:
                     raise
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Skipping unreadable finding file %s: %s", p, exc)
 
     warning = ""
     if not _NAME_RE.match(name):
