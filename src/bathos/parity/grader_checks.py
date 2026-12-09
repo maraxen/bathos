@@ -26,6 +26,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from bathos.catalog import init_catalog
 from bathos.errors import ParityReexecuteError
 from bathos.parity.axes import compute_axes_and_clauses
 from bathos.parity.components import (
@@ -108,7 +109,7 @@ def evaluate_c_np_witness(
     digests_ok = True
     if isinstance(off1, str) and isinstance(off2, str):
         if off1 == off2:
-            if isinstance(on_sha, str) and on_sha != off1:
+            if not (isinstance(on_sha, str) and bool(on_sha) and on_sha == off1):
                 digests_ok = False
         else:
             if not (within_floor_flag and has_tolerance and passed is True and repro_status != "no_repro_floor"):
@@ -388,10 +389,10 @@ def evaluate_g24_witness(
     ck_differ = g24.get("code_keys_differ")
     if ck_differ is False:
         reasons.append("code_keys_equal")
-    elif ck_differ is None and g24.get("ours_code_key") is not None and g24.get("reference_code_key") is not None:
+    if g24.get("ours_code_key") is not None and g24.get("reference_code_key") is not None:
         nk_o = _normalize_code_key_value(g24.get("ours_code_key"))
         nk_r = _normalize_code_key_value(g24.get("reference_code_key"))
-        if nk_o is not None and nk_r is not None and nk_o == nk_r:
+        if nk_o is not None and nk_r is not None and nk_o == nk_r and "code_keys_equal" not in reasons:
             reasons.append("code_keys_equal")
 
     if reasons:
@@ -793,6 +794,33 @@ def _resolve_run_cwd(run: Run, decl_path: Path) -> Path:
     return decl_path.parent
 
 
+def _extract_call_outcomes(manifest: Mapping[str, Any]) -> dict[str, list[tuple[Any, ...]]]:
+    """Extract ordered call signatures (returned digests or rejection outcomes) per side."""
+    out: dict[str, list[tuple[Any, ...]]] = {}
+    for rec in manifest.get("compared_calls") or ():
+        if not isinstance(rec, Mapping):
+            continue
+        side = str(rec.get("side", ""))
+        if not side:
+            continue
+        outcome = rec.get("outcome")
+        if outcome == "returned":
+            osha = rec.get("output_sha256")
+            if isinstance(osha, str) and osha and not osha.startswith("failed:"):
+                out.setdefault(side, []).append(("returned", osha))
+            else:
+                out.setdefault(side, []).append(("invalid_returned", osha))
+        elif outcome == "raised":
+            exc = rec.get("exception") or rec.get("exception_type")
+            exc_norm = str(exc).strip() if isinstance(exc, str) and exc.strip() else None
+            es = rec.get("exit_status")
+            es_norm = es if isinstance(es, int) and not isinstance(es, bool) else None
+            out.setdefault(side, []).append(("raised", exc_norm, es_norm))
+        elif outcome is not None:
+            out.setdefault(side, []).append((str(outcome),))
+    return out
+
+
 def _extract_returned_digests(manifest: Mapping[str, Any]) -> dict[str, list[str]]:
     """Extract ordered ``output_sha256`` digests per running side from ``compared_calls``."""
     out: dict[str, list[str]] = {}
@@ -814,14 +842,43 @@ def _manifest_digests_match(
 ) -> bool:
     if reexec_manifest is None:
         return False
-    stored_ret = _extract_returned_digests(stored_manifest)
-    reexec_ret = _extract_returned_digests(reexec_manifest)
-    if not stored_ret:
+    stored_outcomes = _extract_call_outcomes(stored_manifest)
+    reexec_outcomes = _extract_call_outcomes(reexec_manifest)
+    if not stored_outcomes:
         return False
-    for side, expected_digests in stored_ret.items():
-        if reexec_ret.get(side) != expected_digests:
+    for side, expected_sigs in stored_outcomes.items():
+        if not expected_sigs:
+            return False
+        has_concrete = any(sig[0] in ("returned", "raised") for sig in expected_sigs)
+        has_invalid = any(sig[0] == "invalid_returned" for sig in expected_sigs)
+        if not has_concrete or has_invalid:
+            return False
+        if reexec_outcomes.get(side) != expected_sigs:
             return False
     return True
+
+
+def _active_cell_manifests(
+    cell: Mapping[str, Any],
+    manifests: Sequence[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """Return non-superseded active manifests for *cell*, respecting ``evidence_run_ids``."""
+    superseded = {str(r) for r in (cell.get("superseded_run_ids") or ()) if str(r)}
+    ev_raw = cell.get("evidence_run_ids")
+    ev_set = (
+        {str(r) for r in ev_raw if str(r)}
+        if isinstance(ev_raw, Sequence) and not isinstance(ev_raw, (str, bytes))
+        else None
+    )
+    active: list[Mapping[str, Any]] = []
+    for m in manifests:
+        rid = str(m.get("run_id", ""))
+        if not rid or rid in superseded:
+            continue
+        if ev_set is not None and rid not in ev_set:
+            continue
+        active.append(m)
+    return active
 
 
 def _run_subprocess_for_evidence(
@@ -916,19 +973,21 @@ def run_reexecution(
     updated_payload = copy.deepcopy(dict(replayed_payload))
     cells: list[dict[str, Any]] = list(updated_payload.get("cells") or [])
 
-    # Execute each unique evidence run once in its own clean temporary ParityStore
+    # Execute each unique active (non-superseded) evidence run once in its own clean temporary ParityStore
     reexec_by_run_id: dict[str, list[dict[str, Any]]] = {}
-    active_cell_ids = {
-        str(c["cell_id"])
-        for c in cells
-        if c.get("verdict") not in ("waived", "not_covered", "not_run")
-    }
+    active_manifests_by_cell: dict[str, list[Mapping[str, Any]]] = {}
     runs_to_execute: list[str] = []
-    for cid in sorted(active_cell_ids):
-        for m in manifests_by_cell.get(cid, ()):
-            rid = str(m.get("run_id", ""))
-            if rid and rid not in runs_to_execute:
-                runs_to_execute.append(rid)
+    for cell in sorted(cells, key=lambda c: str(c.get("cell_id", ""))):
+        if cell.get("verdict") in ("waived", "not_covered", "not_run"):
+            continue
+        cid = str(cell["cell_id"])
+        active_ms = _active_cell_manifests(cell, manifests_by_cell.get(cid, ()))
+        if active_ms:
+            active_manifests_by_cell[cid] = active_ms
+            for m in active_ms:
+                rid = str(m.get("run_id", ""))
+                if rid and rid not in runs_to_execute:
+                    runs_to_execute.append(rid)
 
     tmp_root = Path(tempfile.mkdtemp(prefix="bth_reexec_"))
     try:
@@ -943,6 +1002,7 @@ def run_reexecution(
             tmp_cat = run_tmp / "catalog"
             tmp_store.mkdir(parents=True, exist_ok=True)
             tmp_cat.mkdir(parents=True, exist_ok=True)
+            init_catalog(tmp_cat)
             reexec_by_run_id[rid] = _run_subprocess_for_evidence(
                 run=run,
                 run_id=rid,
@@ -959,7 +1019,7 @@ def run_reexecution(
         cid = str(cell["cell_id"])
         if cell.get("verdict") in ("waived", "not_covered", "not_run"):
             continue
-        cell_manifests = list(manifests_by_cell.get(cid, ()))
+        cell_manifests = active_manifests_by_cell.get(cid, [])
         if not cell_manifests:
             continue
 

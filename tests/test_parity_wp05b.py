@@ -1323,3 +1323,459 @@ def test_verify_reexecute_match_and_mismatch_nc(tmp_path: Path, monkeypatch: pyt
     assert cell_d["verdict"] == "inconclusive"
     assert "side_not_invoked" in cell_d["flags"]
     assert cell_d["evidence_level"] == "self_reported"
+
+
+def test_g13_nc_cnp_on_sha_none_or_empty_fails() -> None:
+    """C-NP must fail when off1 == off2 and on_sha is None or empty."""
+    ok_none, flag_none, details_none = evaluate_c_np_witness(
+        {
+            "witnesses": {
+                "c_np": {
+                    "status": "passed",
+                    "passed": True,
+                    "off_1_sha256": "1" * 64,
+                    "off_2_sha256": "1" * 64,
+                    "on_sha256": None,
+                    "repro_floor_status": "bitwise_reproducible",
+                    "reason": None,
+                }
+            }
+        },
+        has_tolerance=True,
+    )
+    assert ok_none is False
+    assert flag_none == "c_np_failed"
+    assert details_none["status"] == "passed"
+
+    ok_empty, flag_empty, _ = evaluate_c_np_witness(
+        {
+            "witnesses": {
+                "c_np": {
+                    "status": "passed",
+                    "passed": True,
+                    "capture_off_1_sha256": "1" * 64,
+                    "capture_off_2_sha256": "1" * 64,
+                    "capture_on_sha256": "",
+                    "repro_floor_status": "bitwise_reproducible",
+                    "reason": None,
+                }
+            }
+        },
+        has_tolerance=True,
+    )
+    assert ok_empty is False
+    assert flag_empty == "c_np_failed"
+
+
+def test_g24_nc_identical_normalized_code_keys_fail_even_when_code_keys_differ_true(tmp_path: Path) -> None:
+    """G24 must ignore self-reported code_keys_differ=True when normalized code keys match."""
+    same_key = "a" * 64
+    ok, flags, details = evaluate_g24_witness(
+        {
+            "witnesses": {
+                "g24_dispatch": {
+                    "dispatch_count": 2,
+                    "raw_entry_calls": 1,
+                    "reference_calls_during_ours": 0,
+                    "delegated_to_reference": False,
+                    "passed": True,
+                    "code_keys_differ": True,
+                    "ours_code_key": {"status": "ok", "graph_key": same_key},
+                    "reference_code_key": {"status": "ok", "code_digest": same_key},
+                }
+            }
+        },
+        ref_kind="reference_implementation",
+    )
+    assert ok is False
+    assert "own_path_not_shown" in flags
+    assert "code_keys_equal" in details["reasons"]
+
+    repo = tmp_path / "repo"
+    git_hash = _init_git_repo(repo)
+    store = tmp_path / "store"
+    cat = tmp_path / "cat"
+    init_catalog(cat)
+    dp = _make_live_ref_decl(repo, store, "g24-forged-ck-v1", ref_kind="reference_implementation")
+    declare_parity_record(dp, parity_store=store)
+    seed_default_test_registry(store)
+    decl = tomllib.loads(dp.read_text(encoding="utf-8"))
+    cid = _cell_id(decl)
+    arr = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    _make_manifest_for_cell(
+        store=store,
+        cat=cat,
+        decl_path=dp,
+        record_id="g24-forged-ck-v1",
+        cell_id=cid,
+        run_id="r-g24-forged",
+        ours_arr=arr,
+        ref_arr=arr.copy(),
+        git_hash=git_hash,
+        witnesses={
+            "g24_dispatch": {
+                "dispatch_count": 3,
+                "raw_entry_calls": 1,
+                "reference_calls_during_ours": 0,
+                "delegated_to_reference": False,
+                "passed": True,
+                "reason": None,
+                "declared_impl": "ours.kernel",
+                "kind": "dispatch_counter",
+                "ours_code_key": {"status": "ok", "graph_key": same_key},
+                "reference_code_key": {"status": "ok", "code_digest": same_key},
+                "code_keys_differ": True,
+            }
+        },
+    )
+    seed_passing_nc(store, cat, "g24-forged-ck-v1", "score-main", decl_sha=_sha_file(dp))
+    g = grade_parity_record(dp, parity_store=store, catalog_dir=cat, track_run=False)
+    cell = g.result["cells"][0]
+    assert cell["verdict"] == "fail"
+    assert "own_path_not_shown" in cell["flags"]
+
+
+def test_g18_nc_amend_parity_record_rejects_added_use_with_empty_precedent(tmp_path: Path) -> None:
+    """amend_parity_record must enforce G18 precedent checks on newly added or edited [[use]] entries."""
+    from bathos.parity.amend import amend_parity_record
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    store = tmp_path / "store"
+    cat = tmp_path / "cat"
+    init_catalog(cat)
+
+    dp = _make_live_ref_decl(repo, store, "g18-amend-v1")
+    declare_parity_record(dp, parity_store=store)
+
+    # Append a new [[use]] with an empty precedent (and a judgement without precedent)
+    bare_jdg_id = "jdg_cccccccccccc0001"
+    append_judgement(
+        store,
+        {
+            "id": bare_jdg_id,
+            "step": "choose_metric",
+            "subject": "use:score-added",
+            "choice": "max_abs_diff",
+            "rationale": "Added use without precedent.",
+            "alternatives": [{"option": "spearman_rho", "why_set_aside": "elementwise needed"}],
+            "wrong_if": "tolerance masks systematic shift",
+            "actor": _ACTOR,
+            "created_at": "2026-12-01T10:00:00+00:00",
+        },
+        mirror=None,
+    )
+    added_use = (
+        "\n[[use]]\n"
+        'id = "score-added"\n'
+        'purpose = "Secondary score"\n'
+        'output_type = "scores"\n'
+        'quantity = "Secondary score tensor"\n'
+        'parity_kind = "within_tolerance"\n'
+        'metric = { id = "max_abs_diff", impl = "bathos.parity.metrics:within_tolerance@builtin" }\n'
+        'negative_control = { kind = "mutant", impl = "tests/parity/mutants.py::example_mutant@c4e8a1b93f27", expect = "fail" }\n'
+        f'judgement_id = "{bare_jdg_id}"\n'
+        'precedent = { followed = [], departure_reason = "" }\n'
+    )
+    dp.write_text(dp.read_text(encoding="utf-8") + added_use, encoding="utf-8")
+
+    with pytest.raises(ParityValidationError, match="G18_PRECEDENT_MISSING"):
+        amend_parity_record(
+            dp,
+            reason="Add secondary use without precedent",
+            phase="pre_results",
+            parity_store=store,
+            catalog_dir=cat,
+        )
+
+
+def test_verify_reexecute_skips_superseded_broken_runs_and_initializes_tmp_cat(tmp_path: Path) -> None:
+    """--verify --reexecute must skip superseded runs and initialize tmp_cat before subprocess launch."""
+    from bathos.supersession import add_supersession_edge
+
+    repo = tmp_path / "repo"
+    git_hash = _init_git_repo(repo)
+    store = tmp_path / "store"
+    cat = tmp_path / "cat"
+    init_catalog(cat)
+
+    dp = _make_live_ref_decl(repo, store, "reexec-sup-v1")
+    declare_parity_record(dp, parity_store=store)
+    seed_default_test_registry(store)
+    decl = tomllib.loads(dp.read_text(encoding="utf-8"))
+    cid = _cell_id(decl)
+
+    # Broken superseded script: fails hard if ever re-executed!
+    broken_script = repo / "run_broken.py"
+    broken_script.write_text("import sys; sys.stderr.write('should not run superseded'); sys.exit(99)\n", encoding="utf-8")
+    arr = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    _write_run(
+        cat,
+        dp,
+        "r-sup-old",
+        argv=[sys.executable, str(broken_script)],
+        command=f"{sys.executable} {broken_script}",
+        git_hash=git_hash,
+    )
+    env_sha = complete_reference_env_blob(store)
+    write_cell_evidence(
+        store=store,
+        record_id="reexec-sup-v1",
+        cell_id=cid,
+        run_id="r-sup-old",
+        ours_arrays={"scores": arr + 9.0},
+        reference_arrays={"scores": arr.copy()},
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=keyed_both_sides(store, "r-sup-old", ours_arrays={"scores": arr + 9.0}, ref_arrays={"scores": arr.copy()}),
+        witnesses={"reference_checkout": {"commit": "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f", "dirty": False, "status": "ok"}},
+        ref_env_blob_sha256=env_sha,
+    )
+
+    # Active replacement script: also verifies tmp_cat was initialized via init_catalog(tmp_cat)
+    active_script = repo / "run_active.py"
+    active_script.write_text(
+        f'''import os
+from pathlib import Path
+import numpy as np
+from bathos.catalog import read_runs
+from bathos.parity.compared_call import compared_call
+from bathos.parity.evidence import write_cell_evidence
+
+cat_dir = Path(os.environ["BTH_CATALOG_DIR"])
+if not (cat_dir / "runs").is_dir():
+    raise RuntimeError(f"tmp_cat not initialized: {{cat_dir}}")
+_ = read_runs(cat_dir)
+
+store = Path(os.environ["BTH_PARITY_STORE"])
+x = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+def ours_fn(v):
+    return v.copy()
+def ref_fn(v):
+    return v.copy()
+
+with compared_call(side="ours", frameworks=["none"]) as cco:
+    out_o = cco.call(ours_fn, x)
+with compared_call(side="reference", frameworks=["none"]) as ccr:
+    out_r = ccr.call(ref_fn, x)
+
+write_cell_evidence(
+    store=store,
+    record_id="reexec-sup-v1",
+    cell_id={cid!r},
+    run_id="r-sup-new",
+    ours_arrays={{"scores": out_o}},
+    reference_arrays={{"scores": out_r}},
+    input_sha256={{"ours": ["a" * 64], "reference": ["a" * 64]}},
+    compared_calls=[dict(cco.records[0]), dict(ccr.records[0])],
+)
+''',
+        encoding="utf-8",
+    )
+    _write_run(
+        cat,
+        dp,
+        "r-sup-new",
+        argv=[sys.executable, str(active_script)],
+        command=f"{sys.executable} {active_script}",
+        git_hash=git_hash,
+    )
+    cc_new = keyed_both_sides(store, "r-sup-new", ours_arrays={"scores": arr}, ref_arrays={"scores": arr})
+    with compared_call(side="ours", frameworks=["none"]) as cco:
+        cco.call(lambda v: v.copy(), arr)
+    with compared_call(side="reference", frameworks=["none"]) as ccr:
+        ccr.call(lambda v: v.copy(), arr)
+    cc_new[0]["output_sha256"] = cco.records[0]["output_sha256"]
+    cc_new[1]["output_sha256"] = ccr.records[0]["output_sha256"]
+    write_cell_evidence(
+        store=store,
+        record_id="reexec-sup-v1",
+        cell_id=cid,
+        run_id="r-sup-new",
+        ours_arrays={"scores": arr},
+        reference_arrays={"scores": arr.copy()},
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=cc_new,
+        witnesses={"reference_checkout": {"commit": "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f", "dirty": False, "status": "ok"}},
+        ref_env_blob_sha256=env_sha,
+    )
+    add_supersession_edge("run", "r-sup-old", "run", "r-sup-new", "replaced broken run", catalog_dir=cat)
+    seed_passing_nc(store, cat, "reexec-sup-v1", "score-main", decl_sha=_sha_file(dp))
+
+    g_init = grade_parity_record(dp, parity_store=store, catalog_dir=cat, track_run=False)
+    assert g_init.result["cells"][0]["verdict"] == "pass"
+
+    g_re = grade_parity_record(dp, parity_store=store, catalog_dir=cat, verify=True, reexecute=True)
+    assert g_re.verified is True
+    assert g_re.result["cells"][0]["verdict"] == "pass"
+    assert g_re.result["cells"][0]["evidence_level"] == "reexecuted"
+
+
+def test_verify_reexecute_rejects_with_raised_outcome_match_and_divergence_nc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--verify --reexecute compares rejection outcomes (raised) and fails if re-execution stops rejecting."""
+    from bathos.parity.corpus import store_corpus_list
+
+    repo = tmp_path / "repo"
+    git_hash = _init_git_repo(repo)
+    store = tmp_path / "store"
+    cat = tmp_path / "cat"
+    init_catalog(cat)
+
+    inp_bad = "e" * 64
+    csha = store_corpus_list(ParityStore(store), [inp_bad])
+    extra_use = (
+        "[[use]]\n"
+        'id = "reject-main"\n'
+        'purpose = "Reject malformed inputs cleanly"\n'
+        'output_type = "scores"\n'
+        'quantity = "Per-residue model score tensor"\n'
+        'parity_kind = "bitwise"\n'
+        "min_n = 1\n"
+        'rejects_with = ["ValueError"]\n'
+        'metric = { id = "bw", impl = "bathos.parity.metrics:compare_bitwise" }\n'
+        'negative_control = { kind = "mutant", impl = "tests/parity/mutants.py::example_mutant@c4e8a1b93f27", expect = "fail" }\n'
+        f'judgement_id = "{SCAFFOLD_USE_JUDGEMENT}"\n'
+        'precedent = { followed = ["seed_bland_altman_1986"], departure_reason = "" }\n'
+    )
+    cells_toml = (
+        "[[cell_plan]]\n"
+        'use_id = "reject-main"\ncomponent_id = "model"\nknob_setting = {}\n'
+        'axis_value = { input = "bad" }\ndata_tier = "toy"\npairing = "live"\n'
+        f'pooling_rule = "per_input"\ncorpus_sha256 = "{csha}"\n'
+    )
+    dp = _make_live_ref_decl(
+        repo,
+        store,
+        "reexec-rej-v1",
+        parity_kind="bitwise",
+        tol_block="",
+        cell_plan_toml=cells_toml,
+        extra_blocks=extra_use,
+    )
+    # Remove the default score-main [[use]] so only reject-main is present
+    txt = dp.read_text(encoding="utf-8")
+    s_idx = txt.index('[[use]]\nid = "score-main"')
+    c_idx = txt.index("[[cell_plan]]")
+    dp.write_text(txt[:s_idx] + txt[c_idx:], encoding="utf-8")
+
+    declare_parity_record(dp, parity_store=store)
+    seed_default_test_registry(store)
+    decl = tomllib.loads(dp.read_text(encoding="utf-8"))
+    cid = _cell_id(decl)
+    env_sha = complete_reference_env_blob(store)
+
+    script = repo / "run_reject.py"
+    script.write_text(
+        f'''import os
+from pathlib import Path
+import numpy as np
+from bathos.parity.compared_call import compared_call
+from bathos.parity.corpus import store_corpus_list
+from bathos.parity.evidence import write_cell_evidence
+from bathos.parity.store import ParityStore
+
+store = Path(os.environ["BTH_PARITY_STORE"])
+store_corpus_list(ParityStore(store), [{inp_bad!r}])
+mode = os.environ.get("TEST_REJECT_MODE", "value_error")
+x = np.array([1.0, 2.0], dtype=np.float32)
+
+def run_side(v):
+    if mode == "value_error":
+        raise ValueError("rejected bad input")
+    if mode == "type_error":
+        raise TypeError("wrong exception")
+    return v.copy()
+
+calls = []
+per_entry = {{}}
+for side in ("ours", "reference"):
+    with compared_call(side=side, frameworks=["none"]) as cc:
+        try:
+            out = cc.call(run_side, x)
+            per_entry[side] = {{"status": "accepted", "arrays": {{"scores": out}}}}
+        except Exception as exc:
+            per_entry[side] = {{"status": "rejected", "reason": str(exc)}}
+    rec = dict(cc.records[0])
+    rec["input_sha256"] = {inp_bad!r}
+    calls.append(rec)
+
+write_cell_evidence(
+    store=store,
+    record_id="reexec-rej-v1",
+    cell_id={cid!r},
+    run_id="r-rej-1",
+    input_sha256={{"ours": [{inp_bad!r}], "reference": [{inp_bad!r}]}},
+    per_input={{{inp_bad!r}: per_entry}},
+    compared_calls=calls,
+    corpus_sha256={csha!r},
+)
+''',
+        encoding="utf-8",
+    )
+
+    _write_run(
+        cat,
+        dp,
+        "r-rej-1",
+        argv=[sys.executable, str(script)],
+        command=f"{sys.executable} {script}",
+        git_hash=git_hash,
+    )
+    # Seed initial stored evidence with ValueError raised on both sides + code keys
+    import contextlib
+
+    stored_calls = []
+    for side in ("ours", "reference"):
+        with compared_call(side=side, frameworks=["none"]) as cc, contextlib.suppress(ValueError):
+            cc.call(
+                lambda _v: (_ for _ in ()).throw(ValueError("rejected bad input")),
+                np.array([1.0, 2.0], dtype=np.float32),
+            )
+        rec = dict(cc.records[0])
+        rec["input_sha256"] = inp_bad
+        stored_calls.append(rec)
+    write_cell_evidence(
+        store=store,
+        record_id="reexec-rej-v1",
+        cell_id=cid,
+        run_id="r-rej-1",
+        input_sha256={"ours": [inp_bad], "reference": [inp_bad]},
+        per_input={
+            inp_bad: {
+                "ours": {"status": "rejected", "reason": "rejected bad input"},
+                "reference": {"status": "rejected", "reason": "rejected bad input"},
+            }
+        },
+        compared_calls=stored_calls,
+        corpus_sha256=csha,
+        witnesses={"reference_checkout": {"commit": "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f", "dirty": False, "status": "ok"}},
+        ref_env_blob_sha256=env_sha,
+    )
+    seed_passing_nc(store, cat, "reexec-rej-v1", "reject-main", decl_sha=_sha_file(dp))
+
+    g_init = grade_parity_record(dp, parity_store=store, catalog_dir=cat, track_run=False)
+    assert g_init.result["cells"][0]["verdict"] == "pass"
+
+    # Matching rejection outcome -> verified=True, evidence_level="reexecuted"
+    monkeypatch.setenv("TEST_REJECT_MODE", "value_error")
+    g_ok = grade_parity_record(dp, parity_store=store, catalog_dir=cat, verify=True, reexecute=True)
+    assert g_ok.verified is True
+    assert g_ok.result["cells"][0]["verdict"] == "pass"
+    assert g_ok.result["cells"][0]["evidence_level"] == "reexecuted"
+
+    # NC 1: Re-execution returns instead of raising -> fails!
+    monkeypatch.setenv("TEST_REJECT_MODE", "return")
+    g_ret = grade_parity_record(dp, parity_store=store, catalog_dir=cat, verify=True, reexecute=True)
+    assert g_ret.verified is False
+    assert g_ret.result["cells"][0]["verdict"] == "inconclusive"
+    assert "side_not_invoked" in g_ret.result["cells"][0]["flags"]
+    assert g_ret.result["cells"][0]["evidence_level"] == "self_reported"
+
+    # NC 2: Re-execution raises a different exception -> fails!
+    monkeypatch.setenv("TEST_REJECT_MODE", "type_error")
+    g_exc = grade_parity_record(dp, parity_store=store, catalog_dir=cat, verify=True, reexecute=True)
+    assert g_exc.verified is False
+    assert g_exc.result["cells"][0]["verdict"] == "inconclusive"
+    assert "side_not_invoked" in g_exc.result["cells"][0]["flags"]
+    assert g_exc.result["cells"][0]["evidence_level"] == "self_reported"
