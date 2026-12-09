@@ -59,6 +59,7 @@ import inspect
 import json
 import re
 import shlex
+import subprocess
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1374,6 +1375,154 @@ def resolve_chained_base_result(
     return out
 
 
+def _normalize_repo_url(url: str) -> str:
+    """Normalize git repository URLs for same-repository comparison."""
+    cleaned = url.strip().rstrip("/")
+    if cleaned.lower().endswith(".git"):
+        cleaned = cleaned[:-4]
+    return cleaned.rstrip("/").lower()
+
+
+def _resolve_git_toplevel(start_dir: Path, cache: dict[Any, Any]) -> Path | None:
+    """Return the git repository root containing *start_dir*, or ``None`` if unavailable."""
+    resolved_dir = str(start_dir.resolve())
+    ck = ("git_toplevel", resolved_dir)
+    if ck in cache:
+        return cache[ck]
+    try:
+        proc = subprocess.run(
+            ["git", "-C", resolved_dir, "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        cache[ck] = None
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        cache[ck] = None
+        return None
+    top = Path(proc.stdout.strip()).resolve()
+    cache[ck] = top
+    return top
+
+
+def _verify_in_house_same_repo_reference(
+    *,
+    declaration: Mapping[str, Any] | None,
+    ref_entry: Mapping[str, Any],
+    exp_commit: str,
+    obs_commit: str,
+    obs_dirty: bool | None,
+    decl_path: Path | None,
+    cache: dict[Any, Any],
+) -> dict[str, Any] | None:
+    """Verify fail-closed whether a same-repo in-house reference entrypoint is unchanged at *obs_commit*.
+
+    When a declaration cites an in-house ``reference_implementation`` living in the same
+    repository as the implementation under test, subsequent commits cleanly advance ``HEAD``.
+    This helper accepts *obs_commit* in place of exact commit equality only when the checkout is
+    clean, ``implementation.repo`` matches ``reference.identity.repo``, *exp_commit* is an
+    ancestor of *obs_commit*, and ``git diff --quiet <exp_commit> <obs_commit> -- <paths>``
+    confirms the entrypoint module is byte-identical.
+    """
+    if str(ref_entry.get("kind", "")) != "reference_implementation" or ref_entry.get("in_house") is not True:
+        return None
+    if obs_dirty is not False:
+        return None
+    if not isinstance(declaration, Mapping) or decl_path is None:
+        return None
+
+    impl = declaration.get("implementation")
+    ident = ref_entry.get("identity")
+    if not isinstance(impl, Mapping) or not isinstance(ident, Mapping):
+        return None
+    impl_repo = _normalize_repo_url(str(impl.get("repo", "")))
+    ref_repo = _normalize_repo_url(str(ident.get("repo", "")))
+    if not impl_repo or impl_repo != ref_repo:
+        return None
+
+    entrypoint = str(ident.get("entrypoint", "")).strip()
+    mod = entrypoint.split(":", 1)[0].strip()
+    if not mod or not all(part.isidentifier() for part in mod.split(".")):
+        return None
+
+    repo_root = _resolve_git_toplevel(decl_path.resolve().parent, cache)
+    if repo_root is None:
+        return None
+
+    ck = ("in_house_same_repo_ref", str(repo_root), exp_commit, obs_commit, entrypoint)
+    if ck in cache:
+        return cache[ck]
+
+    def _run_git(args: Sequence[str]) -> subprocess.CompletedProcess[str] | None:
+        try:
+            return subprocess.run(
+                ["git", "-C", str(repo_root), *args],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    for sha in (exp_commit, obs_commit):
+        rev_proc = _run_git(["rev-parse", "--verify", f"{sha}^{{commit}}"])
+        if rev_proc is None or rev_proc.returncode != 0:
+            cache[ck] = None
+            return None
+
+    anc_proc = _run_git(["merge-base", "--is-ancestor", exp_commit, obs_commit])
+    if anc_proc is None or anc_proc.returncode != 0:
+        cache[ck] = None
+        return None
+
+    rel_stem = "/".join(mod.split("."))
+    candidates = [
+        f"src/{rel_stem}.py",
+        f"src/{rel_stem}/__init__.py",
+        f"{rel_stem}.py",
+        f"{rel_stem}/__init__.py",
+    ]
+    exp_tree = _run_git(["ls-tree", "--name-only", exp_commit, "--", *candidates])
+    if exp_tree is None or exp_tree.returncode != 0:
+        cache[ck] = None
+        return None
+    matched = sorted(ln.strip() for ln in exp_tree.stdout.splitlines() if ln.strip())
+    if not matched:
+        cache[ck] = None
+        return None
+
+    obs_tree = _run_git(["ls-tree", "--name-only", obs_commit, "--", *matched])
+    if obs_tree is None or obs_tree.returncode != 0:
+        cache[ck] = None
+        return None
+    obs_matched = sorted(ln.strip() for ln in obs_tree.stdout.splitlines() if ln.strip())
+    if obs_matched != matched:
+        cache[ck] = None
+        return None
+
+    diff_targets = sorted(
+        {p.rsplit("/__init__.py", 1)[0] if p.endswith("/__init__.py") else p for p in matched}
+    )
+    diff_proc = _run_git(["diff", "--quiet", exp_commit, obs_commit, "--", *diff_targets])
+    if diff_proc is None or diff_proc.returncode != 0:
+        cache[ck] = None
+        return None
+
+    result = {
+        "exp_commit": exp_commit,
+        "obs_commit": obs_commit,
+        "entrypoint": entrypoint,
+        "verified_paths": diff_targets,
+        "git_diff_empty": True,
+    }
+    cache[ck] = result
+    return result
+
+
 def reference_revision_and_checkout(
     manifests: Sequence[Mapping[str, Any]],
     ref_entry: Mapping[str, Any] | None,
@@ -1381,6 +1530,8 @@ def reference_revision_and_checkout(
     cache: dict[Any, Any],
     *,
     reference_runs_code: bool,
+    declaration: Mapping[str, Any] | None = None,
+    decl_path: Path | None = None,
 ) -> tuple[list[str], list[str], dict[str, Any]]:
     """G06 reference-revision and G07 clean-reference-checkout checks for one cell's manifests.
 
@@ -1484,7 +1635,19 @@ def reference_revision_and_checkout(
             if obs_commit is None:
                 g06_flags.add(FLAG_REF_COMMIT_UNVERIFIED)
             elif exp_commit and not _commits_match(exp_commit, obs_commit):
-                g06_flags.add(FLAG_REF_COMMIT_MISMATCH)
+                verified_in_house = _verify_in_house_same_repo_reference(
+                    declaration=declaration,
+                    ref_entry=ref_entry,
+                    exp_commit=exp_commit,
+                    obs_commit=obs_commit,
+                    obs_dirty=obs_dirty,
+                    decl_path=decl_path,
+                    cache=cache,
+                )
+                if verified_in_house is not None:
+                    ref_evidence["in_house_same_repo_verified"] = verified_in_house
+                else:
+                    g06_flags.add(FLAG_REF_COMMIT_MISMATCH)
             if obs_dirty is True:
                 g07_flags.add(FLAG_REF_CHECKOUT_DIRTY)
             observed_checkouts.append({"commit": obs_commit, "dirty": obs_dirty})
@@ -1816,6 +1979,7 @@ def check_cell(
     declared_kind: str | None = None,
     dump_sha256: str | None = None,
     ref_entry: Mapping[str, Any] | None = None,
+    decl_path: Path | None = None,
 ) -> CellEnvFindings:
     """G06 and G07 over the runs that survived G03/G05 and G04 for this cell (dropped runs are not pooled).
 
@@ -1864,6 +2028,8 @@ def check_cell(
             store_root,
             cache,
             reference_runs_code=reference_runs_code,
+            declaration=declaration,
+            decl_path=decl_path,
         )
         g06_ref_all.update(g06_r)
         g07_ref_all.update(g07_r)

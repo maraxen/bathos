@@ -2271,6 +2271,7 @@ def _evaluate_cell(
     evidence_script_refs_out: dict[str, tuple[list[Path], list[str]]] | None = None,
     cell_ev_levels_out: dict[str, tuple[str, ...]] | None = None,
     run_hooks: bool = True,
+    decl_path: Path | None = None,
 ) -> dict[str, Any]:
     comp_id = str(plan_cell["component_id"])
     use_id = str(plan_cell["use_id"])
@@ -2893,6 +2894,7 @@ def _evaluate_cell(
             declared_kind=declared_kind,
             dump_sha256=dump_sha256,
             ref_entry=ref_entry,
+            decl_path=decl_path,
         )
         base_row["env_evidence"] = env_findings.evidence
         for fl in env_findings.flags:
@@ -3488,6 +3490,7 @@ def _build_result_payload(
                 evidence_script_refs_out=evidence_script_refs_by_cell,
                 cell_ev_levels_out=cell_ev_levels,
                 run_hooks=False,
+                decl_path=decl_path,
             )
         )
     evaluated_cells.sort(key=lambda c: str(c["cell_id"]))
