@@ -4015,9 +4015,24 @@ def _build_result_payload(
     g18_precedents = evaluate_g18_precedents(store=store, declaration=declaration)
 
     if reexec_meta_out is not None:
+        active_manifests_by_cell: dict[str, list[dict[str, Any]]] = {}
+        for cid_key, m_list in manifests_by_cell.items():
+            c_sup = cell_superseded_by_cell.get(str(cid_key), set())
+            active_list = [
+                m
+                for m in m_list
+                if str(m.get("run_id", "")) not in c_sup
+                and not (
+                    (val := validity_by_id.get(str(m.get("run_id", "")))) is not None
+                    and val.is_hidden
+                    and val.state != "superseded"
+                )
+            ]
+            if active_list:
+                active_manifests_by_cell[str(cid_key)] = active_list
         reexec_meta_out.update(
             {
-                "manifests_by_cell": manifests_by_cell,
+                "manifests_by_cell": active_manifests_by_cell,
                 "runs_by_id": runs_by_id,
                 "registered_sha": registered_sha,
                 "knob_cov": knob_cov,

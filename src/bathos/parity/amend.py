@@ -32,6 +32,7 @@ from bathos.errors import ParityAmendError
 from bathos.parity.declare import (
     ParityDeclareError,
     _capture_git_head,
+    _check_use_precedents,
     load_declaration_baseline,
     load_parsed_declaration,
 )
@@ -444,6 +445,7 @@ def amend_parity_record(
     issues = validate_declaration(updated_data, allow_draft=False)
     if issues:
         raise ParityValidationError(issues)
+    _check_use_precedents(updated_data, store)
 
     target_path = Path(output_path).resolve() if output_path is not None else dpath
     head_dir = Path(repo_root).resolve() if repo_root is not None else target_path.parent

@@ -2340,3 +2340,155 @@ def test_report_and_badge_refuse_pending_conversion_weights(
     rep_ok["parity_metadata"]["weights_status"] = "pending_conversion"
     rep_issues = validate_report_structure(rep_ok)
     assert any(i.code == "REPORT_ENUM" and "weights_status" in i.path for i in rep_issues), rep_issues
+
+
+def test_report_forwards_g17_consistency_flags_and_first_divergence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """build_parity_report forwards G17 consistency_flags and first_divergence and preserves legacy fallback."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git_hash = _init_git_repo(repo)
+    (repo / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
+    store_dir = tmp_path / "store"
+    cat_dir = tmp_path / "catalog"
+    init_catalog(cat_dir)
+
+    decl_path = repo / "g17-rep.parity.bth.toml"
+    base_toml = without_declared_frameworks(
+        render_test_declaration("g17-rep-v1", impl_name="aminx").replace(
+            'kind = "sealed_dump"\n'
+            'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
+            'kind = "upstream_live"\n'
+            'identity = { repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
+        )
+    )
+    # Insert a 3-node component tree before [[use]] and replace [[cell_plan]] so G17 detects masked_divergence
+    use_start = base_toml.index("[[use]]")
+    cell_start = base_toml.index("[[cell_plan]]")
+    env_start = base_toml.index("[environment]")
+    comp_block = (
+        "[[component]]\n"
+        'id = "model"\nparent = ""\nkind = "model"\norder = 0\n'
+        'seam = { adapter = "torch_module", locator = "" }\n'
+        "[[component]]\n"
+        'id = "stage1"\nparent = "model"\nkind = "module"\norder = 1\n'
+        'seam = { adapter = "torch_module", locator = "stage1" }\n'
+        "[[component]]\n"
+        'id = "stage2"\nparent = "model"\nkind = "module"\norder = 2\n'
+        'seam = { adapter = "torch_module", locator = "stage2" }\n\n'
+    )
+    cells_block = (
+        "[[cell_plan]]\n"
+        'use_id = "score-main"\ncomponent_id = "model"\nknob_setting = {}\n'
+        'axis_value = { input = "example" }\ndata_tier = "toy"\npairing = "live"\n'
+        'pooling_rule = "all_runs"\ntolerance_id = "f32-owner"\n'
+        "[[cell_plan]]\n"
+        'use_id = "score-main"\ncomponent_id = "stage1"\nknob_setting = {}\n'
+        'axis_value = { input = "example" }\ndata_tier = "toy"\npairing = "live"\n'
+        'pooling_rule = "all_runs"\ntolerance_id = "f32-owner"\n'
+        "[[cell_plan]]\n"
+        'use_id = "score-main"\ncomponent_id = "stage2"\nknob_setting = {}\n'
+        'axis_value = { input = "example" }\ndata_tier = "toy"\npairing = "live"\n'
+        'pooling_rule = "all_runs"\ntolerance_id = "f32-owner"\n\n'
+    )
+    # Also ensure f32-owner applies to model, stage1, stage2
+    middle = base_toml[use_start:cell_start].replace(
+        'applies_to = ["model"]', 'applies_to = ["model", "stage1", "stage2"]'
+    )
+    decl_path.write_text(base_toml[:use_start] + comp_block + middle + cells_block + base_toml[env_start:], encoding="utf-8")
+
+    declare_parity_record(decl_path, parity_store=store_dir)
+    decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+    env_sha = complete_reference_env_blob(store_dir)
+    arr = np.array([1.0, 2.0], dtype=np.float32)
+
+    for idx, (rid, o_arr) in enumerate([("r-m", arr), ("r-s1", arr + 5.0), ("r-s2", arr)]):
+        cid = compute_cell_id(
+            str(decl["cell_plan"][idx]["component_id"]),
+            str(decl["cell_plan"][idx]["use_id"]),
+            decl["cell_plan"][idx]["knob_setting"],
+            decl["cell_plan"][idx]["axis_value"],
+            str(decl["cell_plan"][idx]["data_tier"]),
+            str(decl["cell_plan"][idx]["pairing"]),
+        )
+        write_run(
+            Run(
+                project_slug="demo",
+                command="bth run ev.py",
+                argv=[],
+                git_hash=git_hash,
+                git_branch="main",
+                git_dirty=False,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                env_completeness="complete",
+                id=rid,
+                exit_code=0,
+                status="completed",
+                outcome="pass",
+            ),
+            cat_dir,
+        )
+        write_cell_evidence(
+            store=store_dir,
+            record_id="g17-rep-v1",
+            cell_id=cid,
+            run_id=rid,
+            ours_arrays={"scores": o_arr},
+            reference_arrays={"scores": arr.copy()},
+            input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+            compared_calls=keyed_both_sides(store_dir, rid, ours_arrays={"scores": o_arr}, ref_arrays={"scores": arr.copy()}),
+            witnesses={"reference_checkout": {"commit": "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f", "dirty": False, "status": "ok"}},
+            ref_env_blob_sha256=env_sha,
+        )
+    seed_passing_nc(store_dir, cat_dir, "g17-rep-v1", "score-main", decl_sha=_sha_file(decl_path))
+
+    graded = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
+    assert any(f["flag"] == "masked_divergence" for f in graded.result["consistency_flags"]), [
+        (c["component_id"], c["verdict"], c["flags"]) for c in graded.result["cells"]
+    ]
+    assert isinstance(graded.result["first_divergence"], dict)
+    assert graded.result["first_divergence"]["status"] == "not_defined"
+
+    rep_path, rep = build_parity_report(
+        graded.result_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+    )
+    assert rep["consistency_flags"] == graded.result["consistency_flags"]
+    assert any(f["flag"] == "masked_divergence" for f in rep["consistency_flags"])
+    assert rep["first_divergence"] == graded.result["first_divergence"]
+    assert isinstance(rep["first_divergence"], dict)
+    assert validate_report_structure(rep) == []
+
+    schema_obj = json.loads(
+        importlib.resources.files("bathos").joinpath("schemas", "parity_report.v1.json").read_text(encoding="utf-8")
+    )
+    jsonschema.validate(instance=rep, schema=schema_obj)
+    assert verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)["verified"] is True
+
+    # Legacy/un-checked result missing G17 keys (or with None) falls back cleanly to [] / "not computed"
+    from types import SimpleNamespace
+
+    from bathos.parity import report as report_mod
+
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    leg_decl, leg_res, leg_store, leg_cat = _build_graded_fixture(legacy_dir, run_evidence=False)
+    leg_obj = json.loads(leg_res.read_text(encoding="utf-8"))
+    leg_obj.pop("consistency_flags", None)
+    leg_obj["first_divergence"] = None
+    leg_res.write_text(json.dumps(leg_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            report_mod,
+            "grade_parity_record",
+            lambda *_a, **_k: SimpleNamespace(environment_note=None, environment_differs=[]),
+        )
+        _, leg_rep = build_parity_report(
+            leg_res, decl_path=leg_decl, parity_store=leg_store, catalog_dir=leg_cat
+        )
+    assert leg_rep["consistency_flags"] == []
+    assert leg_rep["first_divergence"] == "not computed"
+    assert validate_report_structure(leg_rep) == []
+    jsonschema.validate(instance=leg_rep, schema=schema_obj)
