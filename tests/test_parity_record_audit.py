@@ -1032,6 +1032,18 @@ def test_wp29a_audit_prefers_report_companion_and_result_paths_over_stale_reg_me
     assert res_rp["ok"] is True
     assert res_rp["result_sha256"] == hashlib.sha256(moved_res.read_bytes()).hexdigest()
 
+    from bathos.mcp import parity_audit_tool
+
+    mcp_rp = parity_audit_tool(
+        target="wp29a-iso-v1",
+        result_paths=[str(moved_res)],
+        report_path=str(iso_rep),
+        parity_store=str(iso_store),
+        catalog_dir=str(iso_cat),
+    )
+    assert mcp_rp["ok"] is True, mcp_rp
+    assert mcp_rp["result_sha256"] == hashlib.sha256(moved_res.read_bytes()).hexdigest()
+
     # 3. Negative control: mismatched result_paths vs report_path still emits TIER_LINK_BROKEN:T2
     bad_rp = audit_parity_record(
         "wp29a-iso-v1",

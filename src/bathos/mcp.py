@@ -11275,6 +11275,7 @@ def parity_audit_tool(
         try:
             verdict = audit_parity_record(
                 target.strip(),
+                result_paths=result_paths or None,
                 cell=cell or None,
                 decl_path=decl_path or None,
                 report_path=report_path or None,
