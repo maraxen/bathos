@@ -215,7 +215,21 @@ def test_union_gate_covers_the_clause_after_backfill(project) -> None:
         ).id
     finally:
         db.close()
-    _start(repo, "run-1", str(path), _sha(SIDECAR))  # after the campaign, as confirmation requires
+    _start(
+        repo,
+        "run-1",
+        str(path),
+        _sha(SIDECAR),
+        outcome="pass",
+        epistemic_class="confirmatory",
+    )  # after the campaign, as confirmation requires
+    emit_event(
+        kind="run.finished",
+        entity=["run-1"],
+        data={"status": "completed", "outcome": "pass", "exit_code": 0},
+        cwd=repo,
+        hard_fail=True,
+    )
     run_ingest(catalog_dir)
     db = connect_read(catalog_dir)
     try:
