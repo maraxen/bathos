@@ -89,6 +89,18 @@ def _scrub(text: str, field: str) -> str:
     return text
 
 
+def _secret_name_status(field: str) -> str | None:
+    """Fail-closed check whether *field* looks like a secret variable name."""
+    try:
+        from bathos.env_capture import _SECRET_NAME_RE
+    except Exception as exc:  # noqa: BLE001 - recording must not fail the run
+        logger.warning("secret name scan unavailable (%s); refusing to store %s", exc, field)
+        return "failed:secret_scan_unavailable"
+    if _SECRET_NAME_RE.search(field):
+        return f"failed:secret_in_{field}"
+    return None
+
+
 def _canonical_bytes(tag: Any) -> bytes:
     return json.dumps(tag, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
 
@@ -638,6 +650,16 @@ def _file_sha256(path: Path) -> str:
     return cached
 
 
+_RESERVED_RUNTIME_BLOCKS = frozenset(_RUNTIME_FIELDS.keys())
+_EXE_DIGEST_KEYS: tuple[str, ...] = (
+    "code_digest",
+    "executable_sha256",
+    "binary_sha256",
+    "key",
+    "implementation_sha256",
+)
+
+
 def _normalize_executable_code_key(
     raw: Any,
     *,
@@ -645,23 +667,25 @@ def _normalize_executable_code_key(
 ) -> dict[str, Any]:
     if raw is None:
         return _code_key_pointer(None)
+    if not (isinstance(file_sha, str) and _HEX64_RE.fullmatch(file_sha)):
+        reason = file_sha if isinstance(file_sha, str) and file_sha.startswith("failed:") else "no_source_file"
+        return {"status": "absent", "reason": reason}
     if raw is True or (
         isinstance(raw, str) and raw.strip().lower() in ("auto", "binary_hash", "executable_sha256")
     ):
-        if _HEX64_RE.fullmatch(file_sha):
-            return {
-                "status": "ok",
-                "provider": "executable_sha256",
-                "code_digest": file_sha,
-                "executable_sha256": file_sha,
-                "scope": "executable",
-                "coverage": "binary_hash",
-            }
-        reason = file_sha if isinstance(file_sha, str) and file_sha.startswith("failed:") else "no_source_file"
-        return {"status": "absent", "reason": reason}
+        return {
+            "status": "ok",
+            "provider": "executable_sha256",
+            "code_digest": file_sha,
+            "executable_sha256": file_sha,
+            "scope": "executable",
+            "coverage": "binary_hash",
+        }
     if isinstance(raw, str):
         norm = raw.strip().lower()
         if _HEX64_RE.fullmatch(norm):
+            if norm != file_sha:
+                return {"status": "absent", "reason": "executable_digest_mismatch"}
             return {
                 "status": "ok",
                 "provider": "executable_sha256",
@@ -674,22 +698,27 @@ def _normalize_executable_code_key(
     if isinstance(raw, Mapping):
         payload = dict(raw)
         if payload.get("status") == "ok":
-            raw_digest = (
-                payload.get("code_digest")
-                or payload.get("executable_sha256")
-                or payload.get("binary_sha256")
-                or payload.get("key")
-                or payload.get("implementation_sha256")
-            )
-            if isinstance(raw_digest, str) and _HEX64_RE.fullmatch(raw_digest.strip().lower()):
-                norm_digest = raw_digest.strip().lower()
-                payload.setdefault("provider", "executable_sha256")
-                payload.setdefault("scope", "executable")
-                payload.setdefault("coverage", "binary_hash")
-                payload["code_digest"] = norm_digest
-                payload.setdefault("executable_sha256", norm_digest)
-                return payload
-            return {"status": "absent", "reason": "invalid_code_key"}
+            if str(payload.get("provider") or "").strip() == "file_hash":
+                return {"status": "absent", "reason": "invalid_code_key"}
+            provided_digests: list[str] = []
+            for dkey in _EXE_DIGEST_KEYS:
+                if dkey in payload and payload[dkey] is not None:
+                    dval = payload[dkey]
+                    if not isinstance(dval, str) or not _HEX64_RE.fullmatch(dval.strip().lower()):
+                        return {"status": "absent", "reason": "invalid_code_key"}
+                    provided_digests.append(dval.strip().lower())
+            if not provided_digests:
+                return {"status": "absent", "reason": "invalid_code_key"}
+            unique_digests = set(provided_digests)
+            if len(unique_digests) != 1 or next(iter(unique_digests)) != file_sha:
+                return {"status": "absent", "reason": "executable_digest_mismatch"}
+            norm_digest = file_sha
+            payload.setdefault("provider", "executable_sha256")
+            payload.setdefault("scope", "executable")
+            payload.setdefault("coverage", "binary_hash")
+            payload["code_digest"] = norm_digest
+            payload["executable_sha256"] = norm_digest
+            return payload
         return payload
     return {"status": "absent", "reason": "invalid_code_key"}
 
@@ -709,8 +738,28 @@ def _build_executable_code_key(
 
 
 def _sanitize_runtime_field_value(value: Any, field: str) -> Any:
+    bad_name = _secret_name_status(field)
+    if bad_name is not None:
+        return bad_name
     if isinstance(value, str):
         return _scrub(value, field)
+    if isinstance(value, Mapping):
+        clean_map: dict[Any, Any] = {}
+        for sub_k, sub_v in value.items():
+            sub_field = str(sub_k)
+            sanitized = _sanitize_runtime_field_value(sub_v, sub_field)
+            if isinstance(sanitized, str) and sanitized.startswith("failed:"):
+                return sanitized
+            clean_map[sub_k] = sanitized
+        return clean_map
+    if isinstance(value, (list, tuple)):
+        clean_items: list[Any] = []
+        for item in value:
+            sanitized = _sanitize_runtime_field_value(item, field)
+            if isinstance(sanitized, str) and sanitized.startswith("failed:"):
+                return sanitized
+            clean_items.append(sanitized)
+        return tuple(clean_items) if isinstance(value, tuple) else clean_items
     return value
 
 
@@ -757,7 +806,12 @@ def _merge_runtime_witness(snapshot: dict[str, Any], witness: Any) -> dict[str, 
     out = dict(snapshot)
     if all(isinstance(v, Mapping) for v in resolved.values()):
         for block_name, block_val in sorted(resolved.items()):
-            out[str(block_name)] = _normalize_runtime_witness_block(block_val)
+            bname = str(block_name)
+            if bname.strip().lower() in _RESERVED_RUNTIME_BLOCKS:
+                coll = out.setdefault("witness_collision", {"status": "captured", "fields": {}})
+                coll["fields"][bname] = {"status": "failed:reserved_runtime_block"}
+                continue
+            out[bname] = _normalize_runtime_witness_block(block_val)
     else:
         out["rust_kernel"] = _normalize_runtime_witness_block(resolved)
     return out

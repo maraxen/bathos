@@ -232,7 +232,7 @@ def compare_per_input_statuses(ours_status: str, ref_status: str) -> tuple[bool,
     return True, "both_accepted"
 
 
-_EXIT_STATUS_RE = re.compile(r"\bexit_status\s*=\s*(-?\d+)\b")
+_EXIT_STATUS_RE = re.compile(r"^exit_status\s*=\s*(-?\d+)(?:\b|$)")
 
 
 def is_typed_refusal_in_rejects_with(

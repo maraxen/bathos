@@ -614,6 +614,30 @@ def parse_rust_provenance(
             # Continuation line inside a /*! ... */ block is only handled below.
             idx += 1
             continue
+        if (
+            is_inner
+            and not cleaned
+            and raw_text.lstrip().startswith("/*!")
+            and not raw_text.rstrip().endswith("*/")
+        ):
+            prev_line = lineno
+            probe = idx + 1
+            while probe < len(comments):
+                p_line, p_raw = comments[probe]
+                if p_line != prev_line + 1:
+                    break
+                _, p_cleaned = _strip_rust_comment_line(p_raw)
+                prev_line = p_line
+                if p_cleaned and re.match(r"^@provenance(?:\b|$)", p_cleaned):
+                    is_inner = True
+                    cleaned = p_cleaned
+                    lineno = p_line
+                    raw_text = "/*! " + p_raw.lstrip()
+                    idx = probe
+                    break
+                if p_raw.rstrip().endswith("*/") or p_cleaned:
+                    break
+                probe += 1
         if is_inner and re.match(r"^@provenance(?:\b|$)", cleaned):
             tail = cleaned[len("@provenance") :].lstrip(" :\t")
             parts: list[str] = [tail] if tail else []
@@ -718,7 +742,7 @@ def _is_excluded_scan_path(project_root: Path, path: Path, *, exclude_tests: boo
         rel_parts = path.parts
     if not rel_parts:
         return False
-    if rel_parts[0] in ("build", "dist", ".eggs"):
+    if rel_parts[0] in ("build", "dist", ".eggs", "target"):
         return True
     return bool(
         exclude_tests

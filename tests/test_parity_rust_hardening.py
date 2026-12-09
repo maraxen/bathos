@@ -7,6 +7,7 @@ import copy
 import hashlib
 import importlib.resources
 import json
+import re
 import sys
 import tokenize
 from datetime import UTC, datetime, timedelta
@@ -30,7 +31,9 @@ from bathos.parity.declare import declare_parity_record
 from bathos.parity.evidence import validate_cell_evidence, write_cell_evidence
 from bathos.parity.grader import grade_parity_record
 from bathos.parity.grader_env import (
+    FLAG_CODE_KEY_ABSENT,
     FLAG_CODE_KEY_MISMATCH,
+    FLAG_ENV_INCOMPLETE,
     FLAG_RUNTIME_NOT_UNANIMOUS,
     FLAG_STATIC_ENV_NOT_UNANIMOUS,
     REASON_ENV_PARTIAL,
@@ -77,10 +80,14 @@ def _setup_live_ws(
         'pairing = "fixture"', 'pairing = "live"'
     )
     if pool_critical is not None:
-        text = text.replace(
-            'pool_critical = ["platform"]',
+        text, replaced = re.subn(
+            r"^pool_critical\s*=.*$",
             f"pool_critical = {json.dumps(pool_critical)}",
+            text,
+            count=1,
+            flags=re.MULTILINE,
         )
+        assert replaced == 1, "expected pool_critical line in rendered test declaration"
     decl_path.write_text(text, encoding="utf-8")
     declare_parity_record(decl_path, parity_store=store)
     return store, cat, decl_path, tomllib.loads(text)
@@ -755,3 +762,368 @@ def test_t32c_rust_lexer_never_calls_python_ast_or_tokenize_and_catches_leaks(
     assert ("leaky.rs", "clean_room_contradiction") in by_pair
     assert ("undeclared.rs", "port_provenance_missing") in by_pair
     assert by_pair[("leaky.rs", "clean_room_contradiction")].severity == IssueSeverity.ERROR
+
+
+def test_p1_multirun_pooling_preserves_in_scope_refused_and_bad_order(tmp_path: Path) -> None:
+    corpus = sorted(hashlib.sha256(f"pool-cad-{i}".encode()).hexdigest() for i in range(3))
+    arr_ok = np.array([1, 2], dtype=np.int64)
+    arr_wrong = np.array([1, 9], dtype=np.int64)
+    store_dir, cat_dir, decl_path, csha, cid = _setup_corpus_ws(
+        tmp_path,
+        record_id="opt-pooled-v1",
+        corpus=corpus,
+        rejects_with=["RefusalNotBuilt", "RefusalInconclusive", "RefusalEmpty"],
+        report_in_scope_refused=True,
+        compare_refusal_codes=True,
+    )
+    # Explicit None on cell_plan entry falls back to use_obj settings
+    decl_text = decl_path.read_text(encoding="utf-8")
+    assert decl_text
+    write_run(
+        Run(
+            id="run-opt-pooled-v1-2",
+            project_slug="repo",
+            command="bth run ev.py",
+            argv=[],
+            git_hash="0" * 40,
+            git_branch="main",
+            git_dirty=False,
+            declaration_blob_sha256=declare_parity_record(decl_path, parity_store=store_dir).declaration_sha256,
+            epistemic_class="confirmatory",
+            stage_name="validation",
+            env_completeness="complete",
+            timestamp=datetime.now(UTC) + timedelta(minutes=6),
+            exit_code=0,
+            status="completed",
+            outcome="pass",
+        ),
+        cat_dir,
+    )
+    # Run 1: all 3 inputs in_scope_refused
+    calls_r1 = [
+        _make_rejected_side_call("ours", corpus[0], exception_name="RefusalInconclusive"),
+        _make_accepted_side_call("reference", corpus[0], {"x": arr_ok}),
+        _make_rejected_side_call("ours", corpus[1], exception_name="RefusalInconclusive"),
+        _make_accepted_side_call("reference", corpus[1], {"x": arr_ok}),
+        _make_rejected_side_call("ours", corpus[2], exception_name="RefusalInconclusive"),
+        _make_accepted_side_call("reference", corpus[2], {"x": arr_ok}),
+    ]
+    write_cell_evidence(
+        store=store_dir,
+        record_id="opt-pooled-v1",
+        cell_id=cid,
+        run_id="run-opt-pooled-v1",
+        per_input={
+            ik: {
+                "ours": {
+                    "accepted": False,
+                    "crashed": False,
+                    "reason": "RefusalInconclusive: r1",
+                    "refusal_code": "RefusalInconclusive",
+                },
+                "reference": {"accepted": True, "arrays": {"x": arr_ok}},
+            }
+            for ik in corpus
+        },
+        corpus_sha256=csha,
+        input_sha256={"ours": corpus, "reference": corpus},
+        compared_calls=calls_r1,
+    )
+    # Run 2: [0]=in_scope_refused, [1]=refusal_code_mismatch, [2]=disagree
+    calls_r2 = [
+        _make_rejected_side_call("ours", corpus[0], exception_name="RefusalInconclusive"),
+        _make_accepted_side_call("reference", corpus[0], {"x": arr_ok}),
+        _make_rejected_side_call("ours", corpus[1], exception_name="RefusalNotBuilt"),
+        _make_rejected_side_call("reference", corpus[1], exception_name="RefusalEmpty"),
+        _make_accepted_side_call("ours", corpus[2], {"x": arr_wrong}),
+        _make_accepted_side_call("reference", corpus[2], {"x": arr_ok}),
+    ]
+    write_cell_evidence(
+        store=store_dir,
+        record_id="opt-pooled-v1",
+        cell_id=cid,
+        run_id="run-opt-pooled-v1-2",
+        per_input={
+            corpus[0]: {
+                "ours": {
+                    "accepted": False,
+                    "crashed": False,
+                    "reason": "RefusalInconclusive: r2",
+                    "refusal_code": "RefusalInconclusive",
+                },
+                "reference": {"accepted": True, "arrays": {"x": arr_ok}},
+            },
+            corpus[1]: {
+                "ours": {"accepted": False, "crashed": False, "reason": "RefusalNotBuilt", "refusal_code": "RefusalNotBuilt"},
+                "reference": {"accepted": False, "crashed": False, "reason": "RefusalEmpty", "refusal_code": "RefusalEmpty"},
+            },
+            corpus[2]: {
+                "ours": {"accepted": True, "arrays": {"x": arr_wrong}},
+                "reference": {"accepted": True, "arrays": {"x": arr_ok}},
+            },
+        },
+        corpus_sha256=csha,
+        input_sha256={"ours": corpus, "reference": corpus},
+        compared_calls=calls_r2,
+    )
+    seed_passing_nc(store_dir, cat_dir, "opt-pooled-v1", "u1")
+    graded = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
+    cell = graded.result["cells"][0]
+    assert cell["input_counts"] == {
+        "total": 3,
+        "agreeing": 0,
+        "failing": 2,
+        "missing": 0,
+        "crashed": 0,
+        "both_rejected": 0,
+        "in_scope_refused": 1,
+    }
+    assert cell["per_input_results"][corpus[0]]["status"] == "in_scope_refused"
+    assert cell["per_input_results"][corpus[1]]["status"] == "refusal_code_mismatch"
+    assert cell["per_input_results"][corpus[2]]["status"] == "disagree"
+
+
+def test_p1_runtime_witness_protection_and_nested_secret_scrubbing() -> None:
+    # Reserved framework blocks ('jax', 'torch', 'numpy') cannot be overwritten
+    with compared_call(
+        side="ours",
+        frameworks=["numpy"],
+        runtime_witness={"jax": {"x64_enabled": True}, "rust_kernel": {"profile": "release"}},
+    ) as cc_reserved:
+        cc_reserved.call(lambda x: x, 1)
+    rec_res = cc_reserved.records[0]
+    assert rec_res["runtime"]["jax"] == {"status": "not_applicable"}
+    assert rec_res["runtime"]["rust_kernel"]["fields"]["profile"]["value"] == "release"
+    assert rec_res["runtime"]["witness_collision"]["fields"]["jax"]["status"] == "failed:reserved_runtime_block"
+    assert rec_res["runtime_complete"] is False
+
+    # Nested list/dict secrets and secret field names are scrubbed fail-closed
+    secret_val = "password=" + "synthetic_test_val"
+    with compared_call(
+        side="ours",
+        frameworks=["none"],
+        runtime_witness={
+            "args": [f"--{secret_val}"],
+            "nested": {"inner": secret_val},
+            "api_token": "plainvalue",
+        },
+    ) as cc_sec:
+        cc_sec.call(lambda x: x, 1)
+    fields = cc_sec.records[0]["runtime"]["rust_kernel"]["fields"]
+    assert fields["args"]["status"] == "failed:secret_in_args"
+    assert fields["nested"]["status"] == "failed:secret_in_inner"
+    assert fields["api_token"]["status"] == "failed:secret_in_api_token"
+    assert cc_sec.records[0]["runtime_complete"] is False
+    assert secret_val not in json.dumps(fields)
+
+
+def test_p1_executable_code_key_binding_and_g06_forged_digest_rejected(tmp_path: Path) -> None:
+    exe1 = tmp_path / "kernel_bin"
+    exe1.write_bytes(b"ELF-kernel-v1")
+    sha1 = hashlib.sha256(b"ELF-kernel-v1").hexdigest()
+    sha2 = hashlib.sha256(b"ELF-kernel-v2").hexdigest()
+    inp_sha = hashlib.sha256(b"inp-exe").hexdigest()
+
+    # Missing binary cannot pass even with hex digest or dict
+    missing_exe = tmp_path / "does_not_exist"
+    with compared_call(side="ours", frameworks=["other"]) as cc_miss:
+        cc_miss.record_executable(missing_exe, input_sha256=inp_sha, exit_status=0, output_sha256="1" * 64, code_key=sha1)
+        cc_miss.record_executable(
+            missing_exe,
+            input_sha256=inp_sha,
+            exit_status=0,
+            output_sha256="1" * 64,
+            code_key={"status": "ok", "code_digest": sha1},
+        )
+    assert cc_miss.records[0]["code_key"] == {"status": "absent", "reason": "failed:no_source_file"}
+    assert cc_miss.records[1]["code_key"] == {"status": "absent", "reason": "failed:no_source_file"}
+
+    # Mismatched hex, conflicting digest fields, and file_hash spoofing are refused
+    with compared_call(side="ours", frameworks=["other"]) as cc_bad_ck:
+        cc_bad_ck.record_executable(exe1, input_sha256=inp_sha, exit_status=0, output_sha256="1" * 64, code_key=sha2)
+        cc_bad_ck.record_executable(
+            exe1,
+            input_sha256=inp_sha,
+            exit_status=0,
+            output_sha256="1" * 64,
+            code_key={"status": "ok", "code_digest": sha1, "executable_sha256": sha2},
+        )
+        cc_bad_ck.record_executable(
+            exe1,
+            input_sha256=inp_sha,
+            exit_status=0,
+            output_sha256="1" * 64,
+            code_key={"status": "ok", "provider": "file_hash", "code_digest": sha1},
+        )
+    assert cc_bad_ck.records[0]["code_key"] == {"status": "absent", "reason": "executable_digest_mismatch"}
+    assert cc_bad_ck.records[1]["code_key"] == {"status": "absent", "reason": "executable_digest_mismatch"}
+    assert cc_bad_ck.records[2]["code_key"] == {"status": "absent", "reason": "invalid_code_key"}
+
+    # Forged manifest row where code_digest != entry.file_sha256 fails G06
+    store, cat, decl_path, decl = _setup_live_ws(tmp_path / "ws_forged", pool_critical=[])
+    env_ok = _store_env_blob(store, {"env_completeness": "complete", "groups": {}})
+    scores = np.array([1.0, 2.0], dtype=np.float32)
+    scores_sha = digest_value(scores)
+    ref_call = [
+        dict(r, input_sha256=inp_sha)
+        for r in matching_both_sides({"scores": scores}, {"scores": scores})
+        if r["side"] == "reference"
+    ]
+    with compared_call(side="ours", frameworks=["other"]) as cc_forged:
+        cc_forged.record_executable(exe1, input_sha256=inp_sha, exit_status=0, output_sha256=scores_sha, code_key=True)
+    forged_ours = dict(cc_forged.records[0])
+    forged_ck = dict(forged_ours["code_key"])
+    forged_ck["code_digest"] = sha2
+    forged_ck["executable_sha256"] = sha2
+    forged_ours["code_key"] = forged_ck
+    _add_exe_run(
+        store,
+        cat,
+        decl,
+        decl_path,
+        "run-forged-1",
+        calls=[forged_ours] + ref_call,
+        env_blob_sha256=env_ok,
+        input_sha=inp_sha,
+        scores=scores,
+    )
+    seed_passing_nc(store, cat, "demo-record-v1", decl["use"][0]["id"])
+    graded_forged = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+    cell_forged = graded_forged.result["cells"][0]
+    assert cell_forged["verdict"] == "inconclusive"
+    assert FLAG_CODE_KEY_ABSENT in cell_forged["flags"]
+
+    # Valid executable row includes provider in _evidence runs output
+    store_p, cat_p, decl_path_p, decl_p = _setup_live_ws(tmp_path / "ws_prov", pool_critical=[])
+    env_p = _store_env_blob(store_p, {"env_completeness": "complete", "groups": {}})
+    with compared_call(side="ours", frameworks=["other"]) as cc_ok:
+        cc_ok.record_executable(exe1, input_sha256=inp_sha, exit_status=0, output_sha256=scores_sha, code_key=True)
+    _add_exe_run(
+        store_p,
+        cat_p,
+        decl_p,
+        decl_path_p,
+        "run-prov-1",
+        calls=cc_ok.records + ref_call,
+        env_blob_sha256=env_p,
+        input_sha=inp_sha,
+        scores=scores,
+    )
+    seed_passing_nc(store_p, cat_p, "demo-record-v1", decl_p["use"][0]["id"])
+    graded_p = grade_parity_record(decl_path_p, parity_store=store_p, catalog_dir=cat_p, track_run=False)
+    cell_p = graded_p.result["cells"][0]
+    assert cell_p["verdict"] == "pass"
+    code_keys = cell_p["env_evidence"][0]["code_keys"]
+    assert any(k.get("provider") == "executable_sha256" and k.get("scope") == "executable" for k in code_keys)
+
+
+def test_p1_plugins_status_empty_missing_pool_critical_and_p2_rust_fixes(tmp_path: Path) -> None:
+    # _static_pool_critical_signature preserves plugins status/probe_error when plugins == {}
+    sig_failed = _static_pool_critical_signature(
+        {"groups": {"plugins": {"status": "failed:probe_incomplete", "plugins": {}}}}
+    )
+    sig_ok = _static_pool_critical_signature(
+        {"groups": {"plugins": {"status": "captured", "plugins": {}}}}
+    )
+    assert sig_failed is not None and sig_ok is not None and sig_failed != sig_ok
+
+    # _lookup_dotted_in_mapping resolves env.<VAR>
+    sig_env1 = _static_pool_critical_signature(
+        {"groups": {"env": {"values": {"LOOK_SURVEY": "1"}}}},
+        pool_critical=["env.LOOK_SURVEY"],
+    )
+    sig_env2 = _static_pool_critical_signature(
+        {"groups": {"env": {"values": {"LOOK_SURVEY": "0"}}}},
+        pool_critical=["env.LOOK_SURVEY"],
+    )
+    assert sig_env1 is not None and sig_env2 is not None and sig_env1 != sig_env2
+
+    # Single run omitting declared custom pool_critical OR with failed plugins -> FLAG_ENV_INCOMPLETE
+    scores = np.array([1.0, 2.0], dtype=np.float32)
+    scores_sha = digest_value(scores)
+    inp_sha = hashlib.sha256(b"inp-pc").hexdigest()
+    exe1 = tmp_path / "pc_exe"
+    exe1.write_bytes(b"ELF-pc")
+    ref_call = [
+        dict(r, input_sha256=inp_sha)
+        for r in matching_both_sides({"scores": scores}, {"scores": scores})
+        if r["side"] == "reference"
+    ]
+    for case_name, pc_keys, blob_payload in (
+        ("missing_custom_pc", ["rustc_version"], {"env_completeness": "complete", "groups": {}}),
+        (
+            "failed_plugin_status",
+            ["rustc_version"],
+            {
+                "env_completeness": "complete",
+                "groups": {
+                    "plugins": {
+                        "status": "failed:probe_incomplete",
+                        "plugins": {"rust_kernel": {"status": "captured", "fields": {"rustc_version": "1.100"}}},
+                    }
+                },
+            },
+        ),
+    ):
+        store, cat, decl_path, decl = _setup_live_ws(tmp_path / case_name, pool_critical=pc_keys)
+        env_sha = _store_env_blob(store, blob_payload)
+        with compared_call(side="ours", frameworks=["other"]) as cc:
+            cc.record_executable(exe1, input_sha256=inp_sha, exit_status=0, output_sha256=scores_sha, code_key=True)
+        _add_exe_run(
+            store,
+            cat,
+            decl,
+            decl_path,
+            f"run-{case_name}",
+            calls=cc.records + ref_call,
+            env_blob_sha256=env_sha,
+            input_sha=inp_sha,
+            scores=scores,
+        )
+        seed_passing_nc(store, cat, "demo-record-v1", decl["use"][0]["id"])
+        res = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+        cell = res.result["cells"][0]
+        assert cell["verdict"] == "inconclusive"
+        assert FLAG_ENV_INCOMPLETE in cell["flags"]
+
+    # P2: anchored exit_status in is_typed_refusal_in_rejects_with
+    assert not is_typed_refusal_in_rejects_with({"status": "rejected", "reason": "note: exit_status=2"}, [2])
+    assert is_typed_refusal_in_rejects_with({"status": "rejected", "reason": "exit_status=2: refused"}, [2])
+
+    # P2: /*! \n * @provenance ... \n */ parsed while /* \n * @provenance ... \n */ ignored
+    inner_block = (
+        "/*!\n"
+        ' * @provenance upstream="https://github.com/org/up"\n'
+        ' * relationship="clean_room"\n'
+        ' * waiver_reason="published paper"\n'
+        " */\n"
+        "pub fn ok() {}\n"
+    )
+    rec_inner = parse_rust_provenance(inner_block, path="src/inner_block.rs", module_name="inner_block")
+    assert rec_inner is not None
+    assert rec_inner.lineno == 2
+    assert rec_inner.relationship == "clean_room"
+
+    outer_block = (
+        "/*\n"
+        ' * @provenance upstream="https://github.com/org/up"\n'
+        ' * relationship="clean_room"\n'
+        ' * waiver_reason="published paper"\n'
+        " */\n"
+        "pub fn ignored() {}\n"
+    )
+    assert parse_rust_provenance(outer_block, path="src/outer_block.rs", module_name="outer_block") is None
+
+    # P2: Cargo target/ directory excluded from provenance scan
+    cargo_root = tmp_path / "cargo_proj"
+    (cargo_root / "src").mkdir(parents=True)
+    (cargo_root / "target").mkdir(parents=True)
+    (cargo_root / "src" / "lib.rs").write_text(inner_block, encoding="utf-8")
+    (cargo_root / "target" / "gen.rs").write_text("// Adapted from upstream foo.cpp\n", encoding="utf-8")
+    recs_c, errs_c = scan_repo_provenance(cargo_root, extensions=(".py", ".rs"))
+    assert errs_c == []
+    assert [r.module_name for r in recs_c] == ["lib"]
+    assert check_port_provenance(cargo_root, extensions=(".py", ".rs")) == [
+        issue for issue in check_port_provenance(cargo_root, extensions=(".py", ".rs")) if "target" not in issue.path.parts
+    ]
+    assert not any("target" in issue.path.parts for issue in check_port_provenance(cargo_root, extensions=(".py", ".rs")))

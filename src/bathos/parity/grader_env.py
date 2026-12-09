@@ -1039,6 +1039,7 @@ def _is_executable_key_row(row: Mapping[str, Any]) -> bool:
         and row.get("scope") == "executable"
         and isinstance(provider, str)
         and bool(provider.strip())
+        and provider != "file_hash"
     )
 
 
@@ -1136,17 +1137,26 @@ def our_code_keys(
         if _is_graph_key_row(pointer) or _is_executable_key_row(pointer):
             prov_name = str(pointer.get("provider") or "")
             pkg_name = str(pointer.get("package") or "")
-            kind_tag = "graph" if _is_graph_key_row(pointer) else "executable"
+            is_exe_row = _is_executable_key_row(pointer) and not _is_graph_key_row(pointer)
+            kind_tag = "executable" if is_exe_row else "graph"
+            entry_file_sha = (
+                (rec.get("entry") or {}).get("file_sha256")
+                if is_exe_row and isinstance(rec.get("entry"), Mapping)
+                else None
+            )
             row_key = (
                 pkg_name,
                 kind_tag,
                 prov_name,
                 entry_q,
                 str(_row_code_digest(pointer) or ""),
-                str(pointer.get("constants_digest") or ""),
+                str(entry_file_sha or "") if is_exe_row else str(pointer.get("constants_digest") or ""),
             )
             if row_key not in rows:
-                rows[row_key] = {"package": pkg_name or f"{prov_name}:{entry_q}", **dict(pointer)}
+                row_obj = {"package": pkg_name or f"{prov_name}:{entry_q}", **dict(pointer)}
+                if is_exe_row:
+                    row_obj["entry_file_sha256"] = entry_file_sha
+                rows[row_key] = row_obj
             _maybe_pair_file_hash(pointer)
             continue
         if pointer.get("status") == "deferred" and isinstance(pointer.get("provider"), str):
@@ -1192,10 +1202,12 @@ def our_code_keys(
                                 }
                             continue
                     else:
-                        row_kind = (
-                            "graph"
-                            if _is_graph_key_row(cached_res)
-                            else ("executable" if _is_executable_key_row(cached_res) else "deferred")
+                        is_exe_cached = _is_executable_key_row(cached_res) and not _is_graph_key_row(cached_res)
+                        row_kind = "graph" if _is_graph_key_row(cached_res) else ("executable" if is_exe_cached else "deferred")
+                        entry_file_sha_cached = (
+                            (rec.get("entry") or {}).get("file_sha256")
+                            if is_exe_cached and isinstance(rec.get("entry"), Mapping)
+                            else None
                         )
                         row_key = (
                             pkg_name,
@@ -1203,13 +1215,18 @@ def our_code_keys(
                             provider_name,
                             entry_q,
                             str(_row_code_digest(cached_res) or ""),
-                            str(cached_res.get("constants_digest") or ""),
+                            str(entry_file_sha_cached or "")
+                            if is_exe_cached
+                            else str(cached_res.get("constants_digest") or ""),
                         )
                         if row_key not in rows:
-                            rows[row_key] = {
+                            row_obj = {
                                 "package": pkg_name or f"{provider_name}:deferred",
                                 **dict(cached_res),
                             }
+                            if is_exe_cached:
+                                row_obj["entry_file_sha256"] = entry_file_sha_cached
+                            rows[row_key] = row_obj
                         _maybe_pair_file_hash(pointer)
                         continue
                 else:
@@ -1249,6 +1266,12 @@ def _row_flag(row: Mapping[str, Any]) -> str | None:
     if row.get("status") not in valid_statuses or not (isinstance(digest, str) and _HEX64.fullmatch(digest)):
         return FLAG_CODE_KEY_ABSENT
     if is_exe:
+        entry_sha = row.get("entry_file_sha256")
+        if not isinstance(entry_sha, str):
+            return FLAG_CODE_KEY_ABSENT
+        norm_entry = entry_sha.strip().lower()
+        if not _HEX64.fullmatch(norm_entry) or str(digest).lower() != norm_entry:
+            return FLAG_CODE_KEY_ABSENT
         return None
     if is_graph:
         const_dig = row.get("constants_digest")
@@ -1299,6 +1322,8 @@ def _lookup_dotted_in_mapping(root: Mapping[str, Any], parts: Sequence[str]) -> 
             cur = cur[part]
         elif idx == 1 and parts[0] == "plugins" and isinstance(cur.get("plugins"), Mapping) and part in cur["plugins"]:
             cur = cur["plugins"][part]
+        elif idx == 1 and parts[0] == "env" and isinstance(cur.get("values"), Mapping) and part in cur["values"]:
+            cur = cur["values"][part]
         elif isinstance(cur.get("fields"), Mapping) and part in cur["fields"]:
             cur = cur["fields"][part]
         else:
@@ -1364,6 +1389,90 @@ def _lookup_pool_critical_value(
     return False, None
 
 
+_BUILTIN_POOL_CRITICAL_KEYS: frozenset[str] = frozenset(
+    {
+        "platform",
+        "python_version",
+        "python.version",
+        "git_sha",
+        "git.commit",
+        "x64_enabled",
+        "xla_flags",
+        "device_kind",
+        "jax_version",
+        "jaxlib_version",
+        "torch_version",
+        "cuda_version",
+        "cudnn_version",
+        "driver_version",
+        "accelerators.jax",
+        "accelerators.jaxlib",
+        "accelerators.torch",
+        "accelerators.cuda",
+        "accelerators.cudnn",
+        "accelerators.driver",
+        "torch_deterministic_algorithms",
+        "torch_tf32",
+        "torch_default_dtype",
+        "default_matmul_precision",
+        "default_device",
+        "cuda_initialized",
+        "deterministic_algorithms",
+        "deterministic_algorithms_warn_only",
+        "tf32_matmul",
+        "tf32_cudnn",
+        "default_dtype",
+    }
+)
+
+
+def _custom_pool_critical_missing(
+    env_blob: Mapping[str, Any] | None,
+    records: Sequence[Mapping[str, Any]],
+    custom_keys: Sequence[str],
+) -> bool:
+    """True when any declared custom static/plugin pool_critical key is absent or its plugin failed."""
+    groups: Mapping[str, Any] = {}
+    if isinstance(env_blob, Mapping):
+        raw_groups = env_blob.get("groups")
+        groups = raw_groups if isinstance(raw_groups, Mapping) else env_blob
+        plugins_grp = _lookup_blob_group(env_blob, groups, "plugins")
+        if isinstance(plugins_grp, Mapping):
+            p_status = plugins_grp.get("status")
+            if isinstance(p_status, str) and p_status.startswith("failed:"):
+                return True
+    for key in custom_keys:
+        if isinstance(env_blob, Mapping):
+            found, val = _lookup_pool_critical_value(env_blob, groups, key)
+            if found:
+                if isinstance(val, Mapping):
+                    st = val.get("status")
+                    if isinstance(st, str) and st.startswith("failed:"):
+                        return True
+                elif isinstance(val, str) and val.startswith("failed:"):
+                    return True
+                continue
+        rt_found = False
+        for rec in records:
+            rt = rec.get("runtime")
+            if not isinstance(rt, Mapping):
+                continue
+            for block in rt.values():
+                if not isinstance(block, Mapping):
+                    continue
+                fields = block.get("fields")
+                if isinstance(fields, Mapping) and key in fields:
+                    fentry = fields[key]
+                    if isinstance(fentry, Mapping) and fentry.get("status") == "captured":
+                        rt_found = True
+                        break
+            if rt_found:
+                break
+        if not rt_found:
+            return True
+    return False
+
+
 def _static_pool_critical_signature(
     blob: Mapping[str, Any] | None,
     *,
@@ -1401,8 +1510,13 @@ def _static_pool_critical_signature(
     if isinstance(plugins_grp, Mapping):
         inner_plugins = plugins_grp.get("plugins")
         if isinstance(inner_plugins, Mapping):
-            if inner_plugins or "status" in plugins_grp:
-                extracted["plugins"] = inner_plugins
+            if inner_plugins or "status" in plugins_grp or "probe_error" in plugins_grp:
+                plugin_sig: dict[str, Any] = {"plugins": inner_plugins}
+                if "status" in plugins_grp:
+                    plugin_sig["status"] = plugins_grp.get("status")
+                if "probe_error" in plugins_grp:
+                    plugin_sig["probe_error"] = plugins_grp.get("probe_error")
+                extracted["plugins"] = plugin_sig
         elif plugins_grp:
             extracted["plugins"] = plugins_grp
     if isinstance(rust_grp, Mapping):
@@ -1795,6 +1909,11 @@ def _g07(
         if isinstance(raw_pc, Sequence) and not isinstance(raw_pc, (str, bytes))
         else ()
     )
+    custom_pc = tuple(
+        k.strip()
+        for k in declared_pc
+        if k.strip() and k.strip() not in _BUILTIN_POOL_CRITICAL_KEYS
+    )
 
     runtime_by_side: dict[str, set[frozenset[str]]] = {side: set() for side in sides}
     static_by_side: dict[str, set[str]] = {side: set() for side in sides}
@@ -1816,8 +1935,20 @@ def _g07(
             for m in manifests:
                 flags.update(reference_env_complete(m, store_root, own))
         ours_env_blob = _load_run_env_blob(run, store_root, cache)
+        if isinstance(ours_env_blob, Mapping):
+            ours_raw_groups = ours_env_blob.get("groups")
+            ours_groups: Mapping[str, Any] = (
+                ours_raw_groups if isinstance(ours_raw_groups, Mapping) else ours_env_blob
+            )
+            ours_plugins_grp = _lookup_blob_group(ours_env_blob, ours_groups, "plugins")
+            if isinstance(ours_plugins_grp, Mapping):
+                p_status = ours_plugins_grp.get("status")
+                if isinstance(p_status, str) and p_status.startswith("failed:"):
+                    flags.add(FLAG_ENV_INCOMPLETE)
         for side in sides:
             records = _records(manifests, side)
+            if side == "ours" and custom_pc and _custom_pool_critical_missing(ours_env_blob, records, custom_pc):
+                flags.add(FLAG_ENV_INCOMPLETE)
             side_fws = declared.get(side, ())
             flags.update(_side_runtime_flags(records, side_fws))
             runtime_by_side[side].add(_runtime_signature(records))
@@ -1910,7 +2041,7 @@ def _evidence(
                 "coverage": row.get("coverage"),
                 **(
                     {"provider": row.get("provider")}
-                    if _is_graph_key_row(row)
+                    if (_is_graph_key_row(row) or _is_executable_key_row(row))
                     else {}
                 ),
                 **(
