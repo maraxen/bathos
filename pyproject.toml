@@ -176,6 +176,10 @@ target-version = "py313"
 select = ["E", "F", "W", "I", "UP", "ARG", "SIM", "S110"]
 ignore = ["E501"]
 
+[tool.ruff.lint.per-file-ignores]
+# NC-7 (`tests/test_remote_run.py`) enforces that `export.py` stays byte-identical to main.
+"src/bathos/export.py" = ["S110"]
+
 # ty runs at full error strength across src/**/*.py (all rule families enabled as errors;
 # backlog #4122).
 [tool.ty.environment]

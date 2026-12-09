@@ -1056,8 +1056,9 @@ def sprint_audit(hours: int = 24) -> dict:
                         f"Confirmation campaign '{cname}' ({cid[:8]}) has no registered claim — "
                         "Union Gate will not fire at conclude."
                     )
-            except Exception as exc:
-                logger.debug("Could not query confirmation campaigns claim_path: %s", exc)
+            except Exception:
+                # claim_path column absent on pre-v8 catalogs
+                logger.debug("Could not query confirmation campaigns claim_path", exc_info=True)
 
             # Signal 13: uncontrolled reference_parity on confirmation campaigns
             # AC-14: flag confirmation campaigns with a published-method baseline

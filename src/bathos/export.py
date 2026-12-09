@@ -1,14 +1,11 @@
 from __future__ import annotations
 
 import importlib.resources
-import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 import bathos
-
-logger = logging.getLogger(__name__)
 
 
 class ExportError(Exception):
@@ -62,8 +59,8 @@ def get_skill_source_path() -> Path:
         with importlib.resources.as_file(ref) as p:
             if p.exists():
                 return p
-    except Exception as exc:
-        logger.debug("Package resource lookup for SKILL.md failed: %s", exc)
+    except Exception:
+        pass
     raise ExportError(
         "Could not locate agent_assets/using_bathos/SKILL.md. "
         "Ensure bathos is installed in editable mode or package data is complete."
