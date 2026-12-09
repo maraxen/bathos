@@ -3178,6 +3178,9 @@ def _build_result_payload(
         rid = str(m["run_id"])
         if rid not in results_clock_run_ids:
             results_clock_run_ids.append(rid)
+    unfiltered_manifest_run_ids = frozenset(
+        str(m["run_id"]) for m in manifests if m.get("run_id")
+    )
     if evidence_run_ids is not None:
         allowed_runs = set(evidence_run_ids)
         manifests = [m for m in manifests if m.get("run_id") in allowed_runs]
@@ -3758,6 +3761,23 @@ def _build_result_payload(
         recorded_proving_sha256=recorded_proving_sha256,
     )
 
+    registered_exp_cids = (
+        frozenset(
+            compute_cell_id(
+                str(pc["component_id"]),
+                str(pc["use_id"]),
+                pc["knob_setting"],
+                pc["axis_value"],
+                str(pc["data_tier"]),
+                str(pc["pairing"]),
+            )
+            for pc in registered_decl.get("cell_plan", ()) or ()
+            if isinstance(pc, Mapping) and bool(pc.get("exploratory", False))
+        )
+        if registered_decl is not None
+        else frozenset()
+    )
+
     g26 = evaluate_g26_record(
         declaration=declaration,
         decl_sha=decl_sha,
@@ -3773,6 +3793,8 @@ def _build_result_payload(
         all_runs_by_id=all_runs_by_id,
         clock_runs_by_id=clock_runs_by_id,
         manifests_by_cell=manifests_by_cell,
+        unfiltered_manifest_run_ids=unfiltered_manifest_run_ids,
+        registered_exploratory_cell_ids=registered_exp_cids,
         expected_project_slug=expected_project_slug,
         catalog_dir=catalog_dir,
         judgement_mark=judgement_mark,
@@ -3808,6 +3830,7 @@ def _build_result_payload(
         force_amended=registry_check.registry_id_changed or g26.record_level_unaccounted,
         accounted_differences=g26.accounted_differences,
         unaccounted_cell_ids=g26.unaccounted_cell_ids,
+        registered_exploratory_cell_ids=registered_exp_cids,
         chained_base=chained_base_axes,
     )
     if all_superseded_runs:
@@ -3880,7 +3903,7 @@ def _build_result_payload(
             elif dual_basis == "registered":
                 has_reg_runs = any(
                     getattr(r, "declaration_blob_sha256", None) == registered_sha
-                    for r in runs_by_id.values()
+                    for r in clock_runs_by_id.values()
                     if r is not None
                 )
                 dual_version_sha = registered_sha if has_reg_runs else None
@@ -4091,6 +4114,8 @@ def _build_result_payload(
         grade_inputs["discrepancies_sha256"] = disc_sha
     if g26.route_p_observation_states:
         grade_inputs["route_p_observation_states"] = dict(sorted(g26.route_p_observation_states.items()))
+    if g26.route_p_ref_reexec_states:
+        grade_inputs["route_p_ref_reexec_states"] = dict(sorted(g26.route_p_ref_reexec_states.items()))
     # Sub-rules of codes that are still pending (not in the active set) that this grader applied.
     grade_inputs["partially_applied"] = {code: list(rules) for code, rules in PARTIALLY_APPLIED.items()}
 
@@ -4123,7 +4148,10 @@ def _build_result_payload(
                 "runs_by_id": runs_by_id,
                 "registered_sha": registered_sha,
                 "knob_cov": knob_cov,
-                "force_amended": registry_check.registry_id_changed,
+                "force_amended": bool(registry_check.registry_id_changed or g26.record_level_unaccounted),
+                "accounted_differences": g26.accounted_differences,
+                "unaccounted_cell_ids": g26.unaccounted_cell_ids,
+                "registered_exploratory_cell_ids": registered_exp_cids,
                 "chained_base": chained_base_axes,
             }
         )
@@ -4728,6 +4756,9 @@ def grade_parity_record(
                 knobs_extension=reexec_meta["knob_cov"].knobs_extension,
                 refused_waivers=reexec_meta["knob_cov"].refused_waivers,
                 force_amended=bool(reexec_meta["force_amended"]),
+                accounted_differences=bool(reexec_meta.get("accounted_differences", False)),
+                unaccounted_cell_ids=reexec_meta.get("unaccounted_cell_ids"),
+                registered_exploratory_cell_ids=reexec_meta.get("registered_exploratory_cell_ids"),
                 chained_base=reexec_meta["chained_base"],
             )
             return GradeResult(

@@ -449,10 +449,7 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
         "EXCEPT DECLARED DEVIATIONS" in str(cl["axes"]["result"]["value"]) for cl in clauses
     )
     dev_cnt = int(counts.get("declared_deviations") or 0)
-    dev_tok = _deviation_summary_token(report_body)
-    if dev_tok is not None:
-        quals.append(dev_tok)
-    elif dev_cnt > 0 and not any_step5:
+    if dev_cnt > 0 and not any_step5:
         quals.append(f"declared deviations ({dev_cnt})")
 
     late_dev_cnt = sum(
@@ -499,6 +496,9 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
     dirty_k = _dirty_runs_count(report_body)
     if dirty_k > 0:
         quals.append(f"dirty runs ({dirty_k})")
+    dev_tok = _deviation_summary_token(report_body)
+    if dev_tok is not None:
+        quals.append(dev_tok)
     counts = report_body.get("cell_counts", {})
     if isinstance(counts, Mapping):
         tol_f = int(counts.get("tolerated_failing") or 0)
@@ -1064,9 +1064,48 @@ def validate_badge(t0: str, t1: str, report_body: Mapping[str, Any]) -> list[str
             elif cnt == 0 and any(s.startswith(prefix) for s in t1_segs):
                 errors.append(f"T1 must not contain {prefix}...) when count is 0")
 
+    # §9.3.4 revision 11 T1 qualifier order:
+    # in-house reference -> dirty runs -> deviations: -> tolerated failing inputs -> shared stages
+    r11_checks: list[tuple[str, int]] = []
+    for idx, seg in enumerate(t1_segs):
+        if seg == "in-house reference":
+            r11_checks.append(("in-house reference", idx))
+        elif re.fullmatch(r"dirty runs \(\d+\)", seg):
+            r11_checks.append(("dirty runs", idx))
+        elif seg.startswith("deviations:"):
+            r11_checks.append(("deviations:", idx))
+        elif seg.startswith("tolerated failing inputs ("):
+            r11_checks.append(("tolerated failing inputs", idx))
+        elif re.fullmatch(r"shared stages \(\d+\)", seg):
+            r11_checks.append(("shared stages", idx))
+    r11_order = {
+        "in-house reference": 0,
+        "dirty runs": 1,
+        "deviations:": 2,
+        "tolerated failing inputs": 3,
+        "shared stages": 4,
+    }
+    for pos in range(len(r11_checks) - 1):
+        name_a, idx_a = r11_checks[pos]
+        name_b, idx_b = r11_checks[pos + 1]
+        if r11_order[name_a] > r11_order[name_b] and idx_a < idx_b:
+            errors.append(
+                f"T1 revision-11 qualifiers out of order ({name_a!r} before {name_b!r}; expected §9.3.4 order)"
+            )
+
     dual = report_body.get("dual_display_result")
-    if saw_amended and dual is None:
-        errors.append("registration is 'amended' but dual_display_result is missing")
+    am_obj = report_body.get("amendments")
+    has_post_baseline_amendments = False
+    if isinstance(am_obj, Sequence) and not isinstance(am_obj, str):
+        has_post_baseline_amendments = any(
+            isinstance(it, Mapping) and it.get("from_baseline_diff") is True for it in am_obj
+        )
+    elif isinstance(am_obj, Mapping) and isinstance(am_obj.get("entries"), list):
+        has_post_baseline_amendments = any(
+            isinstance(it, Mapping) and it.get("from_baseline_diff") is True for it in am_obj["entries"]
+        )
+    if (saw_amended or has_post_baseline_amendments) and dual is None:
+        errors.append("registration is 'amended' or has post-baseline amendments but dual_display_result is missing")
     if (
         clauses
         and all(cl["axes"]["assurance"]["value"] == "gated" for cl in clauses)

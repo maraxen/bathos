@@ -1333,7 +1333,38 @@ def test_acceptance_and_nc26_route_p_clearing_and_refuted_withdrawal(
     c1_before = next(c for c in g_before.result["cells"] if c["cell_id"] == cid1)
     assert "deviation_declared_after_results" in c1_before["flags"]
 
-    # Run confirmation on held-out pool slice (2 inputs from pool) alongside union
+    # Add reference-only re-execution helper input for held-out confirmation (§3.17.5 bullet 4)
+    def _write_ref_reexec(run_id: str, *, reproduced: bool = True, heldout: list[str] | None = None) -> None:
+        write_run(
+            Run(
+                id=run_id,
+                project_slug="demo",
+                command="bth run ref_reexec.py",
+                argv=["bth", "run", "ref_reexec.py"],
+                git_hash=_REF_COMMIT_1,
+                git_branch="main",
+                git_dirty=False,
+                epistemic_class="exploratory",
+                stage_name="exploration",
+                env_completeness="complete",
+                exit_code=0,
+                status="completed",
+                outcome="pass",
+                timestamp=t_v2 + timedelta(seconds=3),
+                metadata=json.dumps(
+                    {
+                        "reproduces_observation": obs_id,
+                        "confirmation_of": "D-LATE",
+                        "heldout_inputs": heldout if heldout is not None else h_pool[:2],
+                        "reproduced": reproduced,
+                    }
+                ),
+            ),
+            cat,
+        )
+        _store_ref_only_loaded_files(store, run_id)
+
+    # Run confirmation on held-out pool slice (2 inputs from pool) + reference-only re-execution alongside union
     _write_ev_run(
         store=store, cat=cat, decl_path=decl_path, record_id="wp55-rp-v1", cell_id=cid1,
         run_id="r-v2-1-conf", ours=np.array([1.0], dtype=np.float32), ref=np.array([9.0], dtype=np.float32),
@@ -1341,6 +1372,7 @@ def test_acceptance_and_nc26_route_p_clearing_and_refuted_withdrawal(
         input_ours=h_pool[0], input_ref=h_pool[0],
         metadata={"confirmation_of": "D-LATE", "heldout_inputs_count": 2, "heldout_inputs": h_pool[:2]},
     )
+    _write_ref_reexec("r-ref-reexec-p", reproduced=True)
 
     # NC11: Grading on held-out confirmation runs ONLY -> refused (union required)!
     with pytest.raises(ParityGradeError, match="union"):
@@ -1937,3 +1969,535 @@ def test_nc24_nc25_confirmatory_to_exploratory_and_missing_dual_segment_validati
     }
     errs_fd = validate_badge(t0_missing, t1_exp, body_fd)
     assert any("as first declared:" in e for e in errs_fd)
+
+
+# ---------------------------------------------------------------------------
+# P1 & P2 Regression Tests (Audit Fix Round)
+# ---------------------------------------------------------------------------
+
+
+def _write_ref_reexec_run(
+    *,
+    cat: Path,
+    store: Path,
+    run_id: str,
+    obs_id: str,
+    confirmation_of: str,
+    heldout_inputs: list[str],
+    timestamp: datetime,
+    reproduced: bool = True,
+    modules: list[dict[str, str]] | None = None,
+    with_loaded_files: bool = True,
+    parent_run_id: str | None = None,
+) -> None:
+    write_run(
+        Run(
+            id=run_id,
+            project_slug="demo",
+            command="bth run ref_reexec.py",
+            argv=["bth", "run", "ref_reexec.py"],
+            git_hash=_REF_COMMIT_1,
+            git_branch="main",
+            git_dirty=False,
+            epistemic_class="exploratory",
+            stage_name="exploration",
+            env_completeness="complete",
+            exit_code=0,
+            status="completed",
+            outcome="pass",
+            timestamp=timestamp,
+            parent_run_id=parent_run_id,
+            metadata=json.dumps(
+                {
+                    "reproduces_observation": obs_id,
+                    "confirmation_of": confirmation_of,
+                    "heldout_inputs": heldout_inputs,
+                    "reproduced": reproduced,
+                }
+            ),
+        ),
+        cat,
+    )
+    if with_loaded_files:
+        _store_ref_only_loaded_files(store, run_id, modules=modules)
+
+
+def test_p1_1_nc11_single_cell_metric_change_union_check_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-1: 1-cell Route P metric change cannot bypass union check via evidence_run_ids=[r-conf]."""
+    install_code_key_seed(monkeypatch)
+    h_pool = [f"{i:064x}" for i in range(100, 104)]
+    holdout_toml = (
+        f"\n[holdout]\npool = {json.dumps(h_pool)}\npermutation = \"perm_v1\"\nfloor = 2\n"
+    )
+    ws = _setup_upstream_workspace(
+        tmp_path / "p1_1", record_id="wp55-p11-v1", atol="1e-6", extra_toml=holdout_toml
+    )
+    store, cat, decl_path, env_sha, cid = ws["store"], ws["cat"], ws["decl_path"], ws["env_sha"], ws["cid"]
+
+    t0_ts = LEDGER_CLOCK + timedelta(minutes=1)
+    _write_ev_run(
+        store=store, cat=cat, decl_path=decl_path, record_id="wp55-p11-v1", cell_id=cid,
+        run_id="r-early", ours=np.array([1.01], dtype=np.float32), ref=np.array([1.0], dtype=np.float32),
+        timestamp=t0_ts, env_sha=env_sha,
+    )
+    obs_id = _make_ref_observation(
+        cat=cat, store=store, repo=ws["repo"], run_id="r-obs", bears_on="use:score-main", timestamp=t0_ts + timedelta(seconds=5)
+    )
+    _append_amend_judgement(
+        store, "jdg_9999000000000001", obs_id=obs_id, bears_on=["use:score-main.metric", "use:score-main"]
+    )
+    # Change metric post-results (Route P)
+    raw2 = decl_path.read_text(encoding="utf-8").replace(
+        'impl = "bathos.parity.metrics:compare_within_tolerance"',
+        'impl = "bathos.parity.metrics:compare_within_tolerance"\n# metric changed',
+    )
+    raw2 = raw2.replace(
+        'id = "max_abs_diff"', 'id = "max_abs_diff_v2"'
+    )
+    decl_path.write_text(raw2, encoding="utf-8")
+    set_ledger_clock(LEDGER_CLOCK + timedelta(minutes=2))
+    amend_parity_record(decl_path, judgement_id="jdg_9999000000000001", parity_store=store, catalog_dir=cat)
+
+    t_conf = LEDGER_CLOCK + timedelta(minutes=4)
+    _write_ev_run(
+        store=store, cat=cat, decl_path=decl_path, record_id="wp55-p11-v1", cell_id=cid,
+        run_id="r-conf", ours=np.array([1.0], dtype=np.float32), ref=np.array([1.0], dtype=np.float32),
+        timestamp=t_conf, env_sha=env_sha,
+        input_ours=h_pool[0], input_ref=h_pool[0],
+        metadata={"confirmation_of": "use:score-main", "heldout_inputs": h_pool[:2]},
+    )
+    _write_ref_reexec_run(
+        cat=cat, store=store, run_id="r-ref-reexec", obs_id=obs_id,
+        confirmation_of="use:score-main", heldout_inputs=h_pool[:2], timestamp=t_conf + timedelta(seconds=1),
+    )
+
+    with pytest.raises(ParityGradeError, match="union"):
+        grade_parity_record(
+            decl_path, parity_store=store, catalog_dir=cat, evidence_run_ids=["r-conf"], track_run=False
+        )
+
+
+def test_p1_2_post_results_exploratory_decoupling_does_not_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-2: Setting exploratory=true on a failing cell post-results keeps it counted (FAILS) and amended."""
+    install_code_key_seed(monkeypatch)
+    extra_cell = (
+        "\n[[cell_plan]]\n"
+        'component_id = "model"\n'
+        'use_id = "score-main"\n'
+        "knob_setting = {}\n"
+        'axis_value = "cell_b"\n'
+        'data_tier = "toy"\n'
+        'pairing = "fixture"\n'
+        'pooling_rule = "all_runs"\n'
+        'tolerance_id = "f32-owner"\n'
+    )
+    ws = _setup_upstream_workspace(
+        tmp_path / "p1_2", record_id="wp55-p12-v1", atol="1e-6", extra_toml=extra_cell
+    )
+    store, cat, decl_path, env_sha = ws["store"], ws["cat"], ws["decl_path"], ws["env_sha"]
+    decl_v1 = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+    cid0 = _cell_id(decl_v1, 0)
+    cid1 = _cell_id(decl_v1, 1)
+
+    t0_ts = LEDGER_CLOCK + timedelta(minutes=1)
+    _write_ev_run(
+        store=store, cat=cat, decl_path=decl_path, record_id="wp55-p12-v1", cell_id=cid0,
+        run_id="r-c0", ours=np.array([1.0], dtype=np.float32), ref=np.array([1.0], dtype=np.float32),
+        timestamp=t0_ts, env_sha=env_sha,
+    )
+    _write_ev_run(
+        store=store, cat=cat, decl_path=decl_path, record_id="wp55-p12-v1", cell_id=cid1,
+        run_id="r-c1", ours=np.array([1.0], dtype=np.float32), ref=np.array([9.0], dtype=np.float32),
+        timestamp=t0_ts + timedelta(seconds=1), env_sha=env_sha,
+    )
+    g0 = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+    assert g0.result["clauses"][0]["axes"]["result"]["value"] == "FAILS"
+
+    # Flip cell_b to exploratory = true post-results
+    obs_id = _make_ref_observation(
+        cat=cat, store=store, repo=ws["repo"], run_id="r-obs", bears_on=f"cell_decoupled:{cid1}", timestamp=t0_ts + timedelta(seconds=5)
+    )
+    _append_amend_judgement(store, "jdg_9999000000000002", obs_id=obs_id, bears_on=[f"cell_decoupled:{cid1}"])
+    decl_path.write_text(
+        decl_path.read_text(encoding="utf-8").replace('axis_value = "cell_b"', 'axis_value = "cell_b"\nexploratory = true'),
+        encoding="utf-8",
+    )
+    set_ledger_clock(LEDGER_CLOCK + timedelta(minutes=2))
+    amend_parity_record(decl_path, judgement_id="jdg_9999000000000002", parity_store=store, catalog_dir=cat)
+    t_v2 = LEDGER_CLOCK + timedelta(minutes=3)
+    _write_ev_run(
+        store=store, cat=cat, decl_path=decl_path, record_id="wp55-p12-v1", cell_id=cid0,
+        run_id="r-v2-c0", ours=np.array([1.0], dtype=np.float32), ref=np.array([1.0], dtype=np.float32),
+        timestamp=t_v2, env_sha=env_sha,
+    )
+    _write_ev_run(
+        store=store, cat=cat, decl_path=decl_path, record_id="wp55-p12-v1", cell_id=cid1,
+        run_id="r-v2-c1", ours=np.array([1.0], dtype=np.float32), ref=np.array([9.0], dtype=np.float32),
+        timestamp=t_v2 + timedelta(seconds=1), env_sha=env_sha,
+    )
+
+    g1 = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+    assert g1.result["clauses"][0]["axes"]["result"]["value"] == "FAILS"
+    assert g1.result["clauses"][0]["axes"]["registration"]["value"] == "amended"
+    assert any(a["kind"] == "cell_decoupled" and a["status"] == "uncleared" for a in g1.result["amendments"])
+
+
+def test_p1_3_heldout_pool_floor_bitwise_and_ref_reexec_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-3(a)(b)(c): real pool inputs required, bitwise honors floor>1, ref-only re-exec required."""
+    install_code_key_seed(monkeypatch)
+
+    # P1-3(a): heldout_inputs_count without actual pool inputs never clears
+    fx_a = _setup_route_p_fixture(tmp_path / "p1_3a", anchor_holdout=True)
+    obs_a = _make_ref_observation(
+        cat=fx_a["cat"], store=fx_a["store"], repo=fx_a["repo"], run_id="r-obs-a", bears_on="D-LATE", timestamp=fx_a["t0_ts"] + timedelta(seconds=10)
+    )
+    _append_amend_judgement(fx_a["store"], "jdg_9999000000000003", obs_id=obs_a, bears_on=["D-LATE", fx_a["created_id"]])
+    set_ledger_clock(LEDGER_CLOCK + timedelta(minutes=3))
+    amend_parity_record(fx_a["decl_path"], judgement_id="jdg_9999000000000003", parity_store=fx_a["store"], catalog_dir=fx_a["cat"])
+    t_a = LEDGER_CLOCK + timedelta(minutes=4)
+    _write_ev_run(
+        store=fx_a["store"], cat=fx_a["cat"], decl_path=fx_a["decl_path"], record_id="wp55-rp-v1", cell_id=fx_a["cid0"],
+        run_id="ra-0", ours=np.array([1.0], dtype=np.float32), ref=np.array([1.0], dtype=np.float32),
+        timestamp=t_a, env_sha=fx_a["env_sha"],
+    )
+    fake_inp = "f" * 64
+    _write_ev_run(
+        store=fx_a["store"], cat=fx_a["cat"], decl_path=fx_a["decl_path"], record_id="wp55-rp-v1", cell_id=fx_a["cid1"],
+        run_id="ra-1", ours=np.array([1.0], dtype=np.float32), ref=np.array([9.0], dtype=np.float32),
+        timestamp=t_a + timedelta(seconds=1), env_sha=fx_a["env_sha"],
+        input_ours=fake_inp, input_ref=fake_inp,
+        metadata={"confirmation_of": "D-LATE", "heldout_inputs_count": 2},
+    )
+    _write_ref_reexec_run(
+        cat=fx_a["cat"], store=fx_a["store"], run_id="ra-reexec", obs_id=obs_a,
+        confirmation_of="D-LATE", heldout_inputs=fx_a["h_pool"][:2], timestamp=t_a + timedelta(seconds=2),
+    )
+    g_a = grade_parity_record(fx_a["decl_path"], parity_store=fx_a["store"], catalog_dir=fx_a["cat"], track_run=False)
+    assert g_a.result["clauses"][0]["axes"]["registration"]["value"] == "amended"
+    assert next(c for c in g_a.result["cells"] if c["cell_id"] == fx_a["cid1"])["verdict"] == "fail"
+
+    # P1-3(c): non-reproducing reference-only re-exec (reproduced=False) or missing re-exec never clears
+    fx_c = _setup_route_p_fixture(tmp_path / "p1_3c", anchor_holdout=True)
+    obs_c = _make_ref_observation(
+        cat=fx_c["cat"], store=fx_c["store"], repo=fx_c["repo"], run_id="r-obs-c", bears_on="D-LATE", timestamp=fx_c["t0_ts"] + timedelta(seconds=10)
+    )
+    _append_amend_judgement(fx_c["store"], "jdg_9999000000000004", obs_id=obs_c, bears_on=["D-LATE", fx_c["created_id"]])
+    set_ledger_clock(LEDGER_CLOCK + timedelta(minutes=3))
+    amend_parity_record(fx_c["decl_path"], judgement_id="jdg_9999000000000004", parity_store=fx_c["store"], catalog_dir=fx_c["cat"])
+    t_c = LEDGER_CLOCK + timedelta(minutes=4)
+    _write_ev_run(
+        store=fx_c["store"], cat=fx_c["cat"], decl_path=fx_c["decl_path"], record_id="wp55-rp-v1", cell_id=fx_c["cid0"],
+        run_id="rc-0", ours=np.array([1.0], dtype=np.float32), ref=np.array([1.0], dtype=np.float32),
+        timestamp=t_c, env_sha=fx_c["env_sha"],
+    )
+    _write_ev_run(
+        store=fx_c["store"], cat=fx_c["cat"], decl_path=fx_c["decl_path"], record_id="wp55-rp-v1", cell_id=fx_c["cid1"],
+        run_id="rc-1", ours=np.array([1.0], dtype=np.float32), ref=np.array([9.0], dtype=np.float32),
+        timestamp=t_c + timedelta(seconds=1), env_sha=fx_c["env_sha"],
+        input_ours=fx_c["h_pool"][0], input_ref=fx_c["h_pool"][0],
+        metadata={"confirmation_of": "D-LATE", "heldout_inputs": fx_c["h_pool"][:2]},
+    )
+    # Missing re-exec -> stays amended
+    g_c_missing = grade_parity_record(fx_c["decl_path"], parity_store=fx_c["store"], catalog_dir=fx_c["cat"], track_run=False)
+    assert g_c_missing.result["clauses"][0]["axes"]["registration"]["value"] == "amended"
+    # Re-exec with reproduced=False -> stays amended
+    _write_ref_reexec_run(
+        cat=fx_c["cat"], store=fx_c["store"], run_id="rc-reexec-false", obs_id=obs_c,
+        confirmation_of="D-LATE", heldout_inputs=fx_c["h_pool"][:2], timestamp=t_c + timedelta(seconds=2), reproduced=False,
+    )
+    g_c_false = grade_parity_record(fx_c["decl_path"], parity_store=fx_c["store"], catalog_dir=fx_c["cat"], track_run=False)
+    assert g_c_false.result["clauses"][0]["axes"]["registration"]["value"] == "amended"
+
+    # P1-3(b): bitwise cell with holdout.floor = 3 requires 3 inputs (2 fails to clear, 3 clears)
+    sub_b = tmp_path / "p1_3b"
+    repo_b = sub_b / "repo"
+    _init_repo(repo_b, files={"src/my_tool/core.py": "def run(x):\n    return x\n"})
+    st_b = sub_b / "store"
+    cat_b = sub_b / "cat"
+    init_catalog(cat_b)
+    env_b = complete_reference_env_blob(st_b)
+    seed_scaffold_judgements(st_b)
+    seed_default_test_registry(st_b)
+    bw_pool = [f"{i:064x}" for i in range(200, 204)]
+    decl_bw = (
+        '[parity]\nschema_version = "1.0.0"\nrecord_id = "wp55-bw-p13b-v1"\n'
+        'prong = "reimplementation"\nlayer_under_test = "model"\n'
+        'instrumentation = "instrumented"\nmode = "confirmatory"\n'
+        'strictness = "inconclusive_blocks"\nprior_runs = []\nbadge_min_tier = "toy"\n\n'
+        '[implementation]\nname = "my-tool"\nrepo = "https://github.com/bathos-tests/my-tool"\n'
+        'licence = "MIT"\nloads_trained_parameters = false\n\n'
+        '[[reference]]\nid = "upstream-ref"\nrole = "comparator"\nkind = "upstream_live"\n'
+        f'identity = {{ repo = "https://github.com/bathos-tests/ref", commit = "{_REF_COMMIT_1}" }}\nlicence = "MIT"\n\n'
+        f'[registry]\nregistry_id = "{TEST_REGISTRY_ID}"\ndrift_status_max_age_days = 30\n\n'
+        '[[use]]\nid = "bw-main"\npurpose = "Bitwise"\noutput_type = "scores"\nquantity = "scores"\n'
+        f'parity_kind = "bitwise"\nthreshold = 1.0\njudgement_id = "{SCAFFOLD_USE_JUDGEMENT}"\n'
+        'metric = { id = "bitwise", impl = "bathos.parity.metrics:compare_bitwise" }\n'
+        'negative_control = { kind = "mutant", impl = "tests/parity/mutants.py::example_mutant@c4e8a1b93f27", expect = "fail" }\n'
+        'precedent = { followed = [], departure_reason = "first" }\n\n'
+        '[[cell_plan]]\ncomponent_id = "model"\nuse_id = "bw-main"\nknob_setting = {}\n'
+        'axis_value = "a"\ndata_tier = "toy"\npairing = "fixture"\npooling_rule = "all_runs"\n\n'
+        f'[holdout]\npool = {json.dumps(bw_pool)}\npermutation = "perm_bw"\nfloor = 3\n\n'
+        '[environment]\npool_critical = ["x64_enabled", "xla_flags", "device_kind", "platform", "git_sha", "torch_deterministic_algorithms", "torch_tf32", "torch_default_dtype", "python_version", "jax_version"]\n'
+        'frameworks = { ours = ["none"], reference = ["none"] }\n'
+    )
+    dp_b = repo_b / "bw.parity.bth.toml"
+    dp_b.write_text(decl_bw, encoding="utf-8")
+    set_ledger_clock(LEDGER_CLOCK)
+    declare_parity_record(dp_b, parity_store=st_b)
+    seed_passing_nc(st_b, cat_b, "wp55-bw-p13b-v1", "bw-main")
+    cid_b = _cell_id(tomllib.loads(decl_bw))
+    t_b0 = LEDGER_CLOCK + timedelta(minutes=1)
+    _write_ev_run(
+        store=st_b, cat=cat_b, decl_path=dp_b, record_id="wp55-bw-p13b-v1", cell_id=cid_b,
+        run_id="rb-0", ours=np.array([1.0, 2.0, 3.0], dtype=np.float32), ref=np.array([1.0, 2.0, 3.0], dtype=np.float32),
+        timestamp=t_b0, env_sha=env_b,
+    )
+    obs_b = _make_ref_observation(
+        cat=cat_b, store=st_b, repo=repo_b, run_id="rb-obs", bears_on="use:bw-main", timestamp=t_b0 + timedelta(seconds=5)
+    )
+    _append_amend_judgement(st_b, "jdg_9999000000000005", obs_id=obs_b, bears_on=["use:bw-main", "use:bw-main.metric"])
+    dp_b.write_text(decl_bw.replace('id = "bitwise"', 'id = "bitwise_v2"'), encoding="utf-8")
+    set_ledger_clock(LEDGER_CLOCK + timedelta(minutes=2))
+    amend_parity_record(dp_b, judgement_id="jdg_9999000000000005", parity_store=st_b, catalog_dir=cat_b)
+    t_b1 = LEDGER_CLOCK + timedelta(minutes=4)
+    _write_ev_run(
+        store=st_b, cat=cat_b, decl_path=dp_b, record_id="wp55-bw-p13b-v1", cell_id=cid_b,
+        run_id="rb-norm", ours=np.array([1.0, 2.0, 3.0], dtype=np.float32), ref=np.array([1.0, 2.0, 3.0], dtype=np.float32),
+        timestamp=t_b1, env_sha=env_b,
+    )
+    _write_ev_run(
+        store=st_b, cat=cat_b, decl_path=dp_b, record_id="wp55-bw-p13b-v1", cell_id=cid_b,
+        run_id="rb-conf-2", ours=np.array([1.0, 2.0, 3.0], dtype=np.float32), ref=np.array([1.0, 2.0, 3.0], dtype=np.float32),
+        timestamp=t_b1 + timedelta(seconds=1), env_sha=env_b,
+        input_ours=bw_pool[0], input_ref=bw_pool[0],
+        metadata={"confirmation_of": "use:bw-main", "heldout_inputs": bw_pool[:2]},
+    )
+    _write_ref_reexec_run(
+        cat=cat_b, store=st_b, run_id="rb-reexec", obs_id=obs_b,
+        confirmation_of="use:bw-main", heldout_inputs=bw_pool[:3], timestamp=t_b1 + timedelta(seconds=2),
+    )
+    g_b2 = grade_parity_record(dp_b, parity_store=st_b, catalog_dir=cat_b, track_run=False)
+    assert g_b2.result["clauses"][0]["axes"]["registration"]["value"] == "amended"
+    _write_ev_run(
+        store=st_b, cat=cat_b, decl_path=dp_b, record_id="wp55-bw-p13b-v1", cell_id=cid_b,
+        run_id="rb-conf-3", ours=np.array([1.0, 2.0, 3.0], dtype=np.float32), ref=np.array([1.0, 2.0, 3.0], dtype=np.float32),
+        timestamp=t_b1 + timedelta(seconds=3), env_sha=env_b,
+        input_ours=bw_pool[2], input_ref=bw_pool[2],
+        metadata={"confirmation_of": "use:bw-main", "heldout_inputs": [bw_pool[2]]},
+    )
+    g_b3 = grade_parity_record(dp_b, parity_store=st_b, catalog_dir=cat_b, track_run=False)
+    assert g_b3.result["clauses"][0]["axes"]["registration"]["value"] == "prospective"
+
+
+def test_p2_1_to_p2_6_hardening_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-1..P2-6 regression tests covering parent_run_id, reg_u.floor_multiple, _entry_anchor_time,
+    dual_version_sha G03 check, run_reexecution accounted_differences, and badge validation."""
+    from bathos.parity.amendments_g26 import (
+        AmendmentEntry,
+        _entry_anchor_time,
+        _evaluate_route_v_tolerance,
+        _is_reference_only_run,
+    )
+    from bathos.parity.grader_checks import run_reexecution
+    from bathos.parity.grader_core import build_grade_context
+
+    install_code_key_seed(monkeypatch)
+
+    # P2-1: _is_reference_only_run rejects parent_run_id pointing to an impl run
+    p1_store = ParityStore(tmp_path / "p21_store")
+    _store_ref_only_loaded_files(tmp_path / "p21_store", "r-obs-p21")
+    bad_parent_run = Run(
+        id="r-obs-p21", project_slug="demo", command="bth run", argv=[], git_hash=_REF_COMMIT_1,
+        git_branch="main", git_dirty=False, epistemic_class="exploratory", stage_name="exploration",
+        env_completeness="complete", exit_code=0, status="completed", outcome="pass",
+        timestamp=LEDGER_CLOCK, parent_run_id="r-impl-1",
+    )
+    ok_p21, reason_p21 = _is_reference_only_run(
+        run=bad_parent_run, store=p1_store, impl_file_hashes=set(), impl_output_shas=set(),
+        impl_run_ids=frozenset({"r-impl-1"}),
+    )
+    assert ok_p21 is False and reason_p21 == "parent_is_impl_run"
+
+    # P2-2: Removing registered use.floor_multiple=2.0 in amended decl still enforces 2.0
+    ws22 = _setup_upstream_workspace(tmp_path / "p22", record_id="wp55-p22-v1", atol="1e-6")
+    reg_d = tomllib.loads(ws22["raw"])
+    reg_d["use"][0]["floor_multiple"] = 2.0
+    amd_d = tomllib.loads(ws22["raw"].replace("atol = 1e-6", "atol = 1e-3"))
+    # Amended decl removes use[0].floor_multiple (effectively defaulting to 4.0 > registered 2.0)
+    ent22 = AmendmentEntry(
+        entry_id="tolerance:f32-owner", kind="tolerance", route="V", status="uncleared",
+        from_baseline_diff=True, scope_cell_ids=(ws22["cid"],), record_level=False,
+        detail="widened", evidence={"tol_id": "f32-owner"},
+    )
+    amd_d["tolerance"][0]["basis"] = "decomposition_floor"
+    res22 = _evaluate_route_v_tolerance(
+        ent22, declaration=amd_d, registered_decl=reg_d, store=ParityStore(ws22["store"]),
+        all_runs_by_id={}, catalog_dir=ws22["cat"], impl_file_hashes=set(), impl_output_shas=set(),
+        impl_run_ids=frozenset(), entry_ts=None,
+    )
+    assert res22.status == "uncleared"
+    assert res22.evidence["allowed_floor_multiple"] == 2.0
+
+    # P2-3: _entry_anchor_time for first:* returns baseline anchor timestamp even after later decls
+    from bathos.parity.ledger import read_entries
+
+    ws23 = _setup_upstream_workspace(tmp_path / "p23", record_id="wp55-p23-v1", prior_runs='["prior_1"]')
+    base_sha = hashlib.sha256(ws23["decl_path"].read_bytes()).hexdigest()
+    set_ledger_clock(LEDGER_CLOCK + timedelta(hours=3))
+    ws23["decl_path"].write_text(ws23["raw"].replace(_REF_COMMIT_1, _REF_COMMIT_2), encoding="utf-8")
+    later_sha = hashlib.sha256(ws23["decl_path"].read_bytes()).hexdigest()
+    declare_parity_record(ws23["decl_path"], parity_store=ws23["store"])
+    hwm23 = read_entries(ws23["store"])[-1].entry_id
+    ctx23 = build_grade_context(
+        record_id="wp55-p23-v1", store_root=ws23["store"], ledger_high_water_mark=hwm23,
+        runs_by_id={}, catalog_dir=ws23["cat"],
+    )
+    anc_ts = _entry_anchor_time(
+        "first:parity.badge_min_tier", grade_context=ctx23, baseline_sha=base_sha,
+        baseline_decl=tomllib.loads(ws23["raw"]), decl_sha=later_sha, store=ParityStore(ws23["store"]),
+    )
+    assert anc_ts == LEDGER_CLOCK
+
+    # P2-4: evidence_run_ids=[r-v2] still sets dual_version_sha=registered_sha so r-v2 doesn't spoof registered result
+    ws24 = _setup_upstream_workspace(tmp_path / "p24", record_id="wp55-p24-v1", atol="1e-6")
+    t24 = LEDGER_CLOCK + timedelta(minutes=1)
+    _write_ev_run(
+        store=ws24["store"], cat=ws24["cat"], decl_path=ws24["decl_path"], record_id="wp55-p24-v1",
+        cell_id=ws24["cid"], run_id="r-reg", ours=np.array([1.0001], dtype=np.float32), ref=np.array([1.0], dtype=np.float32),
+        timestamp=t24, env_sha=ws24["env_sha"],
+    )
+    obs24 = _make_ref_observation(
+        cat=ws24["cat"], store=ws24["store"], repo=ws24["repo"], run_id="r-obs-24", bears_on="tolerance:f32-owner",
+        timestamp=t24 + timedelta(seconds=5),
+    )
+    _append_amend_judgement(ws24["store"], "jdg_9999000000000024", obs_id=obs24, bears_on=["tolerance:f32-owner"])
+    ws24["decl_path"].write_text(ws24["decl_path"].read_text(encoding="utf-8").replace("atol = 1e-6", "atol = 1e-2"), encoding="utf-8")
+    set_ledger_clock(LEDGER_CLOCK + timedelta(minutes=2))
+    amend_parity_record(ws24["decl_path"], judgement_id="jdg_9999000000000024", parity_store=ws24["store"], catalog_dir=ws24["cat"])
+    _write_ev_run(
+        store=ws24["store"], cat=ws24["cat"], decl_path=ws24["decl_path"], record_id="wp55-p24-v1",
+        cell_id=ws24["cid"], run_id="r-v2", ours=np.array([1.0], dtype=np.float32), ref=np.array([1.0], dtype=np.float32),
+        timestamp=LEDGER_CLOCK + timedelta(minutes=5), env_sha=ws24["env_sha"],
+    )
+    g24_filt = grade_parity_record(
+        ws24["decl_path"], parity_store=ws24["store"], catalog_dir=ws24["cat"],
+        evidence_run_ids=["r-v2"], track_run=False,
+    )
+    assert g24_filt.result["dual_display_result"]["basis"] == "registered"
+    assert g24_filt.result["dual_display_result"]["clauses"][0]["axes"]["result"]["value"] == "NO RESULT"
+
+    # P2-5: run_reexecution honors accounted_differences=True -> stays prospective
+    re_payload, _ = run_reexecution(
+        declaration=tomllib.loads(ws24["decl_path"].read_text(encoding="utf-8")),
+        decl_path=ws24["decl_path"],
+        replayed_payload=g24_filt.result,
+        manifests_by_cell={},
+        runs_by_id={},
+        active_g_codes=ACTIVE_G_CODES,
+        gate_stages=g24_filt.result["grade_inputs"]["gate_stages"],
+        baseline_sha=base_sha,
+        decl_sha=g24_filt.result["record_sha256"],
+        has_registered_declaration=True,
+        knobs_uncovered=0,
+        knobs_non_excluded=0,
+        knobs_covered=0,
+        knobs_excluded=0,
+        knobs_extension=0,
+        refused_waivers=(),
+        force_amended=False,
+        accounted_differences=True,
+        unaccounted_cell_ids=(),
+        registered_exploratory_cell_ids=(),
+        chained_base=None,
+    )
+    assert re_payload["clauses"][0]["axes"]["registration"]["value"] == "prospective"
+
+    # P2-6(a): validate_badge requires dual_display_result when cleared post-baseline amendment exists
+    body_p26 = _build_report_body(g24_filt.result, tomllib.loads(ws24["decl_path"].read_text(encoding="utf-8")))
+    t0_p26, t1_p26, _ = _render_and_validate_badge(g24_filt.result, tomllib.loads(ws24["decl_path"].read_text(encoding="utf-8")))
+    body_no_dual = dict(body_p26)
+    body_no_dual["dual_display_result"] = None
+    body_no_dual["amendments"] = [
+        {"entry_id": "tolerance:f32-owner", "kind": "tolerance", "route": "V", "status": "cleared", "cleared": True, "from_baseline_diff": True}
+    ]
+    assert any("dual_display_result is missing" in e for e in validate_badge(t0_p26, t1_p26, body_no_dual))
+
+    # P2-6(b): validate_badge enforces §9.3.4 revision-11 T1 qualifier ordering
+    t1_bad_order = t1_p26.replace(" · self-reported", " · deviations: defect 1 (1 of 2 inputs) · dirty runs (1) · self-reported")
+    body_ord = dict(body_p26)
+    body_ord["cell_counts"] = {
+        **body_p26["cell_counts"],
+        "dirty_runs": 1,
+        "declared_deviations": 1,
+        "deviations_by_category": {"defect": 1, "policy": 0},
+        "deviation_inputs_affected": 1,
+        "deviation_inputs_total": 2,
+    }
+    errs_ord = validate_badge(t0_p26, t1_bad_order, body_ord)
+    assert any("revision-11 qualifiers out of order" in e for e in errs_ord)
+
+
+def test_p2_8_end_to_end_report_schema_and_verify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-8: End-to-end build_parity_report + jsonschema.validate + verify_parity_report + grade verify=True."""
+    import importlib.resources
+
+    import jsonschema
+
+    from bathos.parity.report import build_parity_report, verify_parity_report
+
+    install_code_key_seed(monkeypatch)
+    fx = _setup_route_p_fixture(tmp_path / "p2_8", anchor_holdout=True)
+    store, cat, decl_path, env_sha = fx["store"], fx["cat"], fx["decl_path"], fx["env_sha"]
+    cid0, cid1, created_id, h_pool, t0_ts = fx["cid0"], fx["cid1"], fx["created_id"], fx["h_pool"], fx["t0_ts"]
+
+    obs_id = _make_ref_observation(
+        cat=cat, store=store, repo=fx["repo"], run_id="r-ref-obs-p28", bears_on="D-LATE", timestamp=t0_ts + timedelta(seconds=10)
+    )
+    _append_amend_judgement(store, "jdg_9999000000000028", obs_id=obs_id, bears_on=["D-LATE", created_id])
+    set_ledger_clock(LEDGER_CLOCK + timedelta(minutes=3))
+    amend_parity_record(decl_path, judgement_id="jdg_9999000000000028", parity_store=store, catalog_dir=cat)
+    t_v2 = LEDGER_CLOCK + timedelta(minutes=4)
+    _write_ev_run(
+        store=store, cat=cat, decl_path=decl_path, record_id="wp55-rp-v1", cell_id=cid0,
+        run_id="r-v2-0", ours=np.array([1.0], dtype=np.float32), ref=np.array([1.0], dtype=np.float32),
+        timestamp=t_v2, env_sha=env_sha, input_ours="1" * 64, input_ref="1" * 64,
+    )
+    _write_ev_run(
+        store=store, cat=cat, decl_path=decl_path, record_id="wp55-rp-v1", cell_id=cid1,
+        run_id="r-v2-1-conf", ours=np.array([1.0], dtype=np.float32), ref=np.array([9.0], dtype=np.float32),
+        timestamp=t_v2 + timedelta(seconds=2), env_sha=env_sha,
+        input_ours=h_pool[0], input_ref=h_pool[0],
+        metadata={"confirmation_of": "D-LATE", "heldout_inputs": h_pool[:2]},
+    )
+    _write_ref_reexec_run(
+        cat=cat, store=store, run_id="r-ref-reexec-p28", obs_id=obs_id,
+        confirmation_of="D-LATE", heldout_inputs=h_pool[:2], timestamp=t_v2 + timedelta(seconds=3),
+    )
+
+    graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+    assert graded.result["clauses"][0]["axes"]["registration"]["value"] == "prospective"
+    assert graded.result["dual_display_result"] is not None
+    assert grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True).verified is True
+
+    rep_path, rep = build_parity_report(
+        graded.result_path, decl_path=decl_path, parity_store=store, catalog_dir=cat
+    )
+    rep_schema = json.loads(
+        importlib.resources.files("bathos").joinpath("schemas", "parity_report.v1.json").read_text(encoding="utf-8")
+    )
+    jsonschema.validate(instance=rep, schema=rep_schema)
+    assert validate_badge(rep["badge"]["t0"], rep["badge"]["t1"], rep) == []
+    ver_res = verify_parity_report(rep_path, parity_store=store, catalog_dir=cat)
+    assert ver_res["verified"] is True
+    assert ver_res["result_verified"] is True
+    assert ver_res["t0_verified"] is True

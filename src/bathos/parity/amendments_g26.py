@@ -23,7 +23,7 @@ import re
 import subprocess
 import tomllib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, TypeIs
@@ -142,6 +142,7 @@ class G26Evaluation:
     withdrawn_deviations: frozenset[str]
     cleared_deviations: frozenset[str]
     route_p_observation_states: dict[str, str]
+    route_p_ref_reexec_states: dict[str, str] = field(default_factory=dict)
     union_violation_reason: str | None = None
 
 
@@ -829,7 +830,7 @@ def classify_declaration_diff(
                     status="uncleared",
                     from_baseline_diff=True,
                     scope_cell_ids=(cid,),
-                    record_level=False,
+                    record_level=True,
                     detail=f"cell {cid} flagged exploratory=true after baseline",
                     evidence={},
                 )
@@ -1163,6 +1164,7 @@ def _is_reference_only_run(
     store: ParityStore,
     impl_file_hashes: set[str],
     impl_output_shas: set[str],
+    impl_run_ids: frozenset[str] | set[str] = frozenset(),
 ) -> tuple[bool, str]:
     if run is None:
         return False, "run_missing"
@@ -1202,7 +1204,7 @@ def _is_reference_only_run(
     if inp_shas & impl_output_shas:
         return False, "input_from_impl_output"
     parent_id = getattr(run, "parent_run_id", None)
-    if parent_id and str(parent_id) in {str(r.id) for r in ()}:
+    if parent_id and str(parent_id) in impl_run_ids:
         return False, "parent_is_impl_run"
     return True, "ok"
 
@@ -1247,7 +1249,7 @@ def _entry_anchor_time(
     decl_sha: str,
     store: ParityStore,
 ) -> datetime | None:
-    """Earliest ledger declaration timestamp where *entry_id* appeared after baseline."""
+    """Earliest ledger declaration timestamp where *entry_id* appeared."""
     decl_entries = [
         e
         for e in grade_context.ledger_entries
@@ -1255,6 +1257,12 @@ def _entry_anchor_time(
     ]
     if not decl_entries:
         return None
+    if entry_id.startswith("first:"):
+        if baseline_sha is not None:
+            for e in decl_entries:
+                if e.declaration_sha256 == baseline_sha:
+                    return _aware(e.appended_at)
+        return _aware(decl_entries[0].appended_at)
     seen_baseline = baseline_sha is None
     for e in decl_entries:
         if e.declaration_sha256 == baseline_sha:
@@ -1289,6 +1297,7 @@ def _evaluate_route_v_tolerance(
     catalog_dir: Path | None,
     impl_file_hashes: set[str],
     impl_output_shas: set[str],
+    impl_run_ids: frozenset[str],
     entry_ts: datetime | None,
 ) -> AmendmentEntry:
     tol_id = str(entry.evidence.get("tol_id") or "")
@@ -1299,40 +1308,52 @@ def _evaluate_route_v_tolerance(
     if tol is None or str(tol.get("basis", "")) != "decomposition_floor":
         return entry
 
-    # Determine allowed floor_multiple: registered value or standard 4.0
-    allowed_fm = STANDARD_FLOOR_MULTIPLE
+    # Determine base allowed floor_multiple: registered value or standard 4.0
+    base_allowed_fm = STANDARD_FLOOR_MULTIPLE
     if registered_decl is not None:
         reg_tol = next(
             (t for t in registered_decl.get("tolerance", ()) or () if isinstance(t, Mapping) and str(t.get("id", "")) == tol_id),
             None,
         )
         if reg_tol is not None and _is_num(reg_tol.get("floor_multiple")):
-            allowed_fm = float(reg_tol["floor_multiple"])
+            base_allowed_fm = float(reg_tol["floor_multiple"])
 
     tol_fm = float(tol["floor_multiple"]) if _is_num(tol.get("floor_multiple")) else STANDARD_FLOOR_MULTIPLE
-    # Also check per-use floor_multiple on citing uses
+    # Check per-use floor_multiple per scope cell; never allow removing registered use.floor_multiple
+    # or mismatching across multiple uses in scope (P2-2).
     eff_fm = tol_fm
+    violated_fm: tuple[float, float] | None = None
     for cid in entry.scope_cell_ids:
         pc = next(
             (p for p in declaration.get("cell_plan", ()) or () if isinstance(p, Mapping) and _cell_id_for_plan(p) == cid),
             None,
         )
-        if pc is not None:
-            u = next(
-                (uu for uu in declaration.get("use", ()) or () if isinstance(uu, Mapping) and str(uu.get("id", "")) == str(pc.get("use_id", ""))),
+        if pc is None:
+            continue
+        use_id_s = str(pc.get("use_id", ""))
+        u = next(
+            (uu for uu in declaration.get("use", ()) or () if isinstance(uu, Mapping) and str(uu.get("id", "")) == use_id_s),
+            None,
+        )
+        cell_eff_fm = max(tol_fm, float(u["floor_multiple"])) if u is not None and _is_num(u.get("floor_multiple")) else tol_fm
+        eff_fm = max(eff_fm, cell_eff_fm)
+        cell_allowed_fm = base_allowed_fm
+        if registered_decl is not None:
+            reg_u = next(
+                (ru for ru in registered_decl.get("use", ()) or () if isinstance(ru, Mapping) and str(ru.get("id", "")) == use_id_s),
                 None,
             )
-            if u is not None and _is_num(u.get("floor_multiple")):
-                eff_fm = max(eff_fm, float(u["floor_multiple"]))
-                if registered_decl is not None:
-                    reg_u = next(
-                        (ru for ru in registered_decl.get("use", ()) or () if isinstance(ru, Mapping) and str(ru.get("id", "")) == str(u["id"])),
-                        None,
-                    )
-                    if reg_u is not None and _is_num(reg_u.get("floor_multiple")):
-                        allowed_fm = float(reg_u["floor_multiple"])
+            if reg_u is not None and _is_num(reg_u.get("floor_multiple")):
+                cell_allowed_fm = float(reg_u["floor_multiple"])
+        if cell_eff_fm > cell_allowed_fm + 1e-12:
+            violated_fm = (cell_eff_fm, cell_allowed_fm)
+            break
 
-    if eff_fm > allowed_fm + 1e-12:
+    if violated_fm is None and eff_fm > base_allowed_fm + 1e-12:
+        violated_fm = (eff_fm, base_allowed_fm)
+
+    if violated_fm is not None:
+        bad_eff, bad_allowed = violated_fm
         return AmendmentEntry(
             entry_id=entry.entry_id,
             kind=entry.kind,
@@ -1341,8 +1362,8 @@ def _evaluate_route_v_tolerance(
             from_baseline_diff=entry.from_baseline_diff,
             scope_cell_ids=entry.scope_cell_ids,
             record_level=entry.record_level,
-            detail=f"{entry.detail}; floor_multiple {eff_fm} exceeds allowed {allowed_fm}",
-            evidence={**entry.evidence, "floor_multiple": eff_fm, "allowed_floor_multiple": allowed_fm},
+            detail=f"{entry.detail}; floor_multiple {bad_eff} exceeds allowed {bad_allowed}",
+            evidence={**entry.evidence, "floor_multiple": bad_eff, "allowed_floor_multiple": bad_allowed},
         )
 
     be = tol.get("basis_evidence")
@@ -1364,6 +1385,7 @@ def _evaluate_route_v_tolerance(
             store=store,
             impl_file_hashes=impl_file_hashes,
             impl_output_shas=impl_output_shas,
+            impl_run_ids=impl_run_ids,
         )
         if not ok_ref:
             return AmendmentEntry(
@@ -1429,6 +1451,7 @@ def _evaluate_route_v_repro_floor(
     catalog_dir: Path | None,
     impl_file_hashes: set[str],
     impl_output_shas: set[str],
+    impl_run_ids: frozenset[str],
 ) -> AmendmentEntry:
     """Recompute ``reference_repro_floor`` between two independent reference-only runs on registered inputs."""
     use_id = str(entry.evidence.get("use_id") or "")
@@ -1458,6 +1481,7 @@ def _evaluate_route_v_repro_floor(
             store=store,
             impl_file_hashes=impl_file_hashes,
             impl_output_shas=impl_output_shas,
+            impl_run_ids=impl_run_ids,
         )
         if not ok_ref:
             return entry
@@ -1549,6 +1573,20 @@ def _bears_on_matches(bears_on: Sequence[Any], candidates: set[str]) -> bool:
     return any(isinstance(b, str) and b.strip() in candidates for b in bears_on)
 
 
+def _meta_pool_inputs(meta: Mapping[str, Any], pool_set: set[str]) -> set[str]:
+    """Return all held-out pool item digests present in *meta*."""
+    found: set[str] = set()
+    for key in ("heldout_inputs", "input_sha256", "inputs"):
+        raw = meta.get(key)
+        if isinstance(raw, list):
+            for x in raw:
+                if str(x) in pool_set:
+                    found.add(str(x))
+        elif isinstance(raw, str) and raw in pool_set:
+            found.add(raw)
+    return found
+
+
 def _evaluate_route_p_entry(
     entry: AmendmentEntry,
     *,
@@ -1561,31 +1599,38 @@ def _evaluate_route_p_entry(
     all_runs_by_id: Mapping[str, Run],
     clock_runs_by_id: Mapping[str, Run],
     manifests_by_cell: Mapping[str, Sequence[Mapping[str, Any]]],
+    unfiltered_manifest_run_ids: frozenset[str],
+    registered_exploratory_cell_ids: frozenset[str] | None,
     expected_slug_norm: str,
     catalog_dir: Path | None,
     judgement_mark: str | None,
     impl_file_hashes: set[str],
     impl_output_shas: set[str],
+    impl_run_ids: frozenset[str],
     evidence_run_ids: Sequence[str] | None,
     portable_context: Any = None,
     stored_result: Mapping[str, Any] | None = None,
     replay: bool = False,
-) -> tuple[AmendmentEntry, dict[str, str], str | None]:
-    """Evaluate Route P for one entry (§3.17.5). Returns ``(updated_entry, obs_states, union_error)``."""
+) -> tuple[AmendmentEntry, dict[str, str], dict[str, str], str | None]:
+    """Evaluate Route P for one entry (§3.17.5).
+
+    Returns ``(updated_entry, obs_states, ref_reexec_states, union_error)``.
+    """
     obs_states: dict[str, str] = {}
+    reexec_states: dict[str, str] = {}
     if str((declaration.get("parity") or {}).get("mode", "")) != "confirmatory":
-        return entry, obs_states, None
+        return entry, obs_states, reexec_states, None
 
     am = declaration.get("amendment")
     if not isinstance(am, Mapping) or not str(am.get("judgement_id", "")).strip() or judgement_mark is None:
-        return entry, obs_states, None
+        return entry, obs_states, reexec_states, None
     am_jid = str(am["judgement_id"]).strip()
     try:
         am_rec = validate_recorded_judgement_without_actor_check(
             store.root, am_jid, "amend", up_to=judgement_mark
         )
     except JudgementError:
-        return entry, obs_states, None
+        return entry, obs_states, reexec_states, None
 
     # 1. Bound reference-only observation(s) in amend.evidence
     ev_items = am_rec.amend.get("evidence", ()) or ()
@@ -1599,9 +1644,10 @@ def _evaluate_route_p_entry(
             if oid:
                 matched_obs_ids.append(oid)
     if not matched_obs_ids:
-        return entry, obs_states, None
+        return entry, obs_states, reexec_states, None
 
-    valid_obs_found = False
+    valid_obs_runs: dict[str, str] = {}
+    replay_obs_valid = False
     for oid in matched_obs_ids:
         obs = None
         if catalog_dir is not None:
@@ -1615,7 +1661,7 @@ def _evaluate_route_p_entry(
                 st = str(saved_states[oid])
                 obs_states[oid] = st
                 if st != "refuted":
-                    valid_obs_found = True
+                    replay_obs_valid = True
                 continue
         if obs is None:
             obs_states[oid] = "missing"
@@ -1632,17 +1678,18 @@ def _evaluate_route_p_entry(
             store=store,
             impl_file_hashes=impl_file_hashes,
             impl_output_shas=impl_output_shas,
+            impl_run_ids=impl_run_ids,
         )
         if ok_ref:
-            valid_obs_found = True
+            valid_obs_runs[oid] = obs.run_id
 
-    if not valid_obs_found:
-        return entry, obs_states, None
+    if not valid_obs_runs and not replay_obs_valid:
+        return entry, obs_states, reexec_states, None
 
     # 2. Anchored [holdout] block (NC10b)
     holdout = (anchor_decl or {}).get("holdout")
     if not isinstance(holdout, Mapping):
-        return entry, obs_states, None
+        return entry, obs_states, reexec_states, None
     pool = holdout.get("pool")
     permutation = holdout.get("permutation")
     floor = holdout.get("floor")
@@ -1655,61 +1702,125 @@ def _evaluate_route_p_entry(
         or not isinstance(floor, int)
         or floor < 1
     ):
-        return entry, obs_states, None
+        return entry, obs_states, reexec_states, None
     pool_set = {str(x) for x in pool}
 
-    # 3. Confirmation runs actually run on held-out slice (NC10)
+    # 3. Confirmation runs & reference-only held-out re-executions (NC10, §3.17.5 bullet 4)
+    in_scope_cells = [c for c in evaluated_cells if str(c.get("cell_id", "")) in entry.scope_cell_ids]
+    if not in_scope_cells:
+        in_scope_cells = [c for c in evaluated_cells]
+    is_bitwise_only = bool(in_scope_cells) and all(c.get("declared_kind") == "bitwise" for c in in_scope_cells)
+    min_floor = max(1, floor) if is_bitwise_only else max(2, floor)
+
+    candidate_runs: dict[str, Run] = {}
+    for src_map in (clock_runs_by_id, all_runs_by_id):
+        for rid_k, r_obj in src_map.items():
+            if r_obj is not None:
+                candidate_runs[str(rid_k)] = r_obj
+    if catalog_dir is not None and catalog_dir.exists():
+        try:
+            from bathos.query import list_runs
+
+            for r_obj in list_runs(catalog_dir, project=expected_slug_norm, status="completed", limit=10_000):
+                if r_obj is not None and r_obj.id not in candidate_runs:
+                    candidate_runs[r_obj.id] = r_obj
+        except Exception:
+            pass
+
     conf_runs: list[Run] = []
-    for run in all_runs_by_id.values():
-        if run is None or run.project_slug.strip().lower() != expected_slug_norm or run.status != "completed":
+    ref_reexec_rids: set[str] = set()
+    valid_ref_reexec = False
+    for run in candidate_runs.values():
+        if run.project_slug.strip().lower() != expected_slug_norm or run.status != "completed":
             continue
         meta = _parse_meta(getattr(run, "metadata", None))
         conf_of = str(meta.get("confirmation_of", "")).strip()
-        if conf_of in candidates and (entry_ts is None or _aware(run.timestamp) >= entry_ts):
+        repro_obs = str(meta.get("reproduces_observation", "")).strip()
+        is_post_entry = entry_ts is None or _aware(run.timestamp) >= entry_ts
+        if conf_of in candidates and is_post_entry and "reproduced" not in meta and not repro_obs:
             conf_runs.append(run)
+
+        if is_post_entry and (repro_obs in valid_obs_runs or conf_of in candidates) and (
+            "reproduced" in meta or repro_obs in valid_obs_runs
+        ):
+            ok_reexec_ref, why_re = _is_reference_only_run(
+                run=run,
+                store=store,
+                impl_file_hashes=impl_file_hashes,
+                impl_output_shas=impl_output_shas,
+                impl_run_ids=impl_run_ids,
+            )
+            if not ok_reexec_ref:
+                if repro_obs in valid_obs_runs:
+                    reexec_states[run.id] = f"invalid_ref:{why_re}"
+                continue
+            src_obs_rid = valid_obs_runs.get(repro_obs)
+            if src_obs_rid and run.id == src_obs_rid:
+                reexec_states[run.id] = "same_run_as_observation"
+                continue
+            ref_reexec_rids.add(run.id)
+            rr_pool = _meta_pool_inputs(meta, pool_set)
+            if meta.get("reproduced") is True and len(rr_pool) >= min_floor:
+                reexec_states[run.id] = "reproduced"
+                valid_ref_reexec = True
+            elif meta.get("reproduced") is False:
+                reexec_states[run.id] = "not_reproduced"
+            elif len(rr_pool) < min_floor:
+                reexec_states[run.id] = "insufficient_heldout_inputs"
+            else:
+                reexec_states[run.id] = "reproduced_unverified"
+
+    if replay and portable_context is not None and isinstance(stored_result, Mapping):
+        saved_reexec = (stored_result.get("grade_inputs") or {}).get("route_p_ref_reexec_states", {})
+        if isinstance(saved_reexec, Mapping):
+            for rr_id, rr_st in saved_reexec.items():
+                reexec_states[str(rr_id)] = str(rr_st)
+                if str(rr_st) == "reproduced":
+                    valid_ref_reexec = True
+
     conf_rids = {r.id for r in conf_runs}
+    exempt_pool_rids = conf_rids | ref_reexec_rids
 
     # Verify no pool input appeared among any non-confirmation recorded run
     for cid_m, mlist in manifests_by_cell.items():
         _ = cid_m
         for m in mlist:
             m_rid = str(m.get("run_id", ""))
-            if m_rid in conf_rids:
+            if m_rid in exempt_pool_rids:
                 continue
             inp = m.get("input_sha256")
             if isinstance(inp, Mapping):
                 for side in ("ours", "reference"):
                     for s in inp.get(side, ()) or ():
                         if str(s) in pool_set:
-                            return entry, obs_states, None
+                            return entry, obs_states, reexec_states, None
     for run in clock_runs_by_id.values():
-        if run is None or run.id in conf_rids:
+        if run is None or run.id in exempt_pool_rids:
             continue
         rmeta = _parse_meta(getattr(run, "metadata", None))
-        for k in ("input_sha256", "heldout_inputs"):
-            raw_v = rmeta.get(k)
-            if isinstance(raw_v, list) and any(str(x) in pool_set for x in raw_v):
-                return entry, obs_states, None
+        if _meta_pool_inputs(rmeta, pool_set):
+            return entry, obs_states, reexec_states, None
 
     if not conf_runs:
-        return entry, obs_states, None
+        return entry, obs_states, reexec_states, None
 
     # 4. Union check (NC11): confirmation cannot be graded on held-out inputs only!
-    in_scope_cells = [c for c in evaluated_cells if str(c.get("cell_id", "")) in entry.scope_cell_ids]
-    if not in_scope_cells:
-        in_scope_cells = [c for c in evaluated_cells]
-
     if evidence_run_ids is not None:
         ev_set = {str(r) for r in evidence_run_ids}
         has_conf_in_filter = bool(ev_set & conf_rids)
         non_conf_in_filter = ev_set - conf_rids
         if has_conf_in_filter:
-            # Check if any non-confirmation evidence exists in manifests/store that was excluded leaving cells not_run or heldout-only
-            all_record_manifests = [m for mlist in manifests_by_cell.values() for m in mlist]
-            if not non_conf_in_filter and any(str(m.get("run_id", "")) not in conf_rids for m in all_record_manifests):
+            # Check unfiltered manifest runs so single-cell confirmation-only filters fail loudly (P1-1)
+            filtered_manifest_rids = {
+                str(m.get("run_id", "")) for mlist in manifests_by_cell.values() for m in mlist
+            }
+            all_manifest_rids = unfiltered_manifest_run_ids or filtered_manifest_rids
+            existing_non_conf = all_manifest_rids - conf_rids
+            if not non_conf_in_filter and existing_non_conf:
                 return (
                     entry,
                     obs_states,
+                    reexec_states,
                     "Route P confirmation cannot be graded on held-out inputs only: union of registered and held-out inputs is required",
                 )
             for c in evaluated_cells:
@@ -1717,8 +1828,12 @@ def _evaluate_route_p_entry(
                     return (
                         entry,
                         obs_states,
+                        reexec_states,
                         "Route P confirmation cannot be graded on held-out inputs only: union of registered and held-out inputs is required",
                     )
+
+    if not valid_ref_reexec:
+        return entry, obs_states, reexec_states, None
 
     # Every in-scope counted cell must have confirmation manifests run & >= min_floor held-out inputs
     badge_min = str((declaration.get("parity") or {}).get("badge_min_tier", STANDARD_BADGE_MIN_TIER))
@@ -1727,13 +1842,14 @@ def _evaluate_route_p_entry(
         c
         for c in evaluated_cells
         if DATA_TIER_RANK.get(str(c.get("data_tier", "toy")), 0) >= min_rank
-        and not bool(c.get("exploratory", False))
+        and not (
+            (str(c.get("cell_id", "")) in registered_exploratory_cell_ids)
+            if registered_exploratory_cell_ids is not None
+            else (bool(c.get("exploratory", False)) and anchor_decl is not None)
+        )
     ]
     if any(c.get("verdict") in ("fail", "not_run", "inconclusive", "contested") for c in counted_cells if str(c.get("cell_id")) not in entry.scope_cell_ids):
-        return entry, obs_states, None
-
-    is_bitwise_only = bool(in_scope_cells) and all(c.get("declared_kind") == "bitwise" for c in in_scope_cells)
-    min_floor = 1 if is_bitwise_only else max(2, floor)
+        return entry, obs_states, reexec_states, None
 
     for sc in in_scope_cells:
         sc_cid = str(sc.get("cell_id", ""))
@@ -1753,13 +1869,12 @@ def _evaluate_route_p_entry(
                 if str(m.get("run_id", "")) in conf_rids
             ]
         if not sc_manifests:
-            return entry, obs_states, None
-        # Count distinct held-out inputs actually run in confirmation manifests / metadata
+            return entry, obs_states, reexec_states, None
+        # Count distinct verified held-out pool inputs actually run in confirmation manifests / metadata (P1-3a)
         run_pool_items: set[str] = set()
-        explicit_count = 0
         for m in sc_manifests:
             m_rid = str(m.get("run_id", ""))
-            r_obj = all_runs_by_id.get(m_rid)
+            r_obj = candidate_runs.get(m_rid)
             rmeta = _parse_meta(getattr(r_obj, "metadata", None)) if r_obj is not None else {}
             hi_list = rmeta.get("heldout_inputs")
             if isinstance(hi_list, list) and hi_list:
@@ -1773,19 +1888,22 @@ def _evaluate_route_p_entry(
                         for s in inp.get(side, ()) or ():
                             if str(s) in pool_set:
                                 run_pool_items.add(str(s))
-            hi_cnt = rmeta.get("heldout_inputs_count")
-            if isinstance(hi_cnt, int) and not isinstance(hi_cnt, bool) and hi_cnt > 0:
-                explicit_count += hi_cnt
-        effective_run = max(len(run_pool_items), explicit_count)
-        if effective_run < min_floor:
-            return entry, obs_states, None
+                pi_map = m.get("per_input")
+                if isinstance(pi_map, Mapping):
+                    for pk in pi_map:
+                        if str(pk) in pool_set:
+                            run_pool_items.add(str(pk))
+        if len(run_pool_items) < min_floor:
+            return entry, obs_states, reexec_states, None
         # Also verify non-confirmation failure didn't occur on an unrelated flaw (unless it's a deviation cell whose only fail flag is deviation_declared_after_results)
         flags = set(sc.get("flags", ()))
-        bad_flags = flags - {"deviation_declared_after_results"}
+        bad_flags = flags - {"deviation_declared_after_results", "ordering_other_version"}
+        if entry.kind == "deviation":
+            bad_flags.discard("kind_shortfall")
         if sc.get("verdict") in ("inconclusive", "contested", "not_run") or (
             sc.get("verdict") == "fail" and "deviation_declared_after_results" not in flags
         ) or (bad_flags & {"digest_mismatch", "fixture_mismatch", "invariant_fail", "kind_shortfall"}):
-            return entry, obs_states, None
+            return entry, obs_states, reexec_states, None
 
     return (
         AmendmentEntry(
@@ -1797,9 +1915,14 @@ def _evaluate_route_p_entry(
             scope_cell_ids=entry.scope_cell_ids,
             record_level=entry.record_level,
             detail=f"confirmed on held-out inputs with reference-only observation(s) {sorted(obs_states)}",
-            evidence={"observation_ids": sorted(obs_states), "confirmation_run_ids": sorted(conf_rids)},
+            evidence={
+                "observation_ids": sorted(obs_states),
+                "confirmation_run_ids": sorted(conf_rids),
+                "ref_reexec_run_ids": sorted(k for k, v in reexec_states.items() if v == "reproduced"),
+            },
         ),
         obs_states,
+        reexec_states,
         None,
     )
 
@@ -1962,6 +2085,8 @@ def evaluate_g26_record(
     all_runs_by_id: Mapping[str, Run],
     clock_runs_by_id: Mapping[str, Run],
     manifests_by_cell: Mapping[str, Sequence[Mapping[str, Any]]],
+    unfiltered_manifest_run_ids: frozenset[str] = frozenset(),
+    registered_exploratory_cell_ids: frozenset[str] | None = None,
     expected_project_slug: str,
     catalog_dir: Path | None,
     judgement_mark: str | None,
@@ -2099,6 +2224,12 @@ def evaluate_g26_record(
         if meta.get("confirmation_of"):
             conf_run_ids.add(r.id)
 
+    impl_run_ids: frozenset[str] = frozenset(
+        rid
+        for rid, r in {**clock_runs_by_id, **all_runs_by_id}.items()
+        if r is not None and rid not in conf_run_ids and r.epistemic_class == "confirmatory"
+    ) | frozenset(rid for rid in runs_by_id if rid not in conf_run_ids)
+
     impl_file_hashes = _collect_impl_file_hashes(
         declaration=declaration,
         decl_path=decl_path,
@@ -2116,6 +2247,7 @@ def evaluate_g26_record(
     expected_slug_norm = expected_project_slug.strip().lower()
     anchor_decl = registered_decl if registered_decl is not None else first_decl
     obs_states_all: dict[str, str] = {}
+    reexec_states_all: dict[str, str] = {}
     union_error: str | None = None
 
     evaluated_entries: list[AmendmentEntry] = []
@@ -2141,6 +2273,7 @@ def evaluate_g26_record(
                     catalog_dir=catalog_dir,
                     impl_file_hashes=impl_file_hashes,
                     impl_output_shas=impl_output_shas,
+                    impl_run_ids=impl_run_ids,
                     entry_ts=e_ts,
                 )
             elif ent.kind == "threshold":
@@ -2153,6 +2286,7 @@ def evaluate_g26_record(
                     catalog_dir=catalog_dir,
                     impl_file_hashes=impl_file_hashes,
                     impl_output_shas=impl_output_shas,
+                    impl_run_ids=impl_run_ids,
                 )
         elif ent.route == ROUTE_P:
             if eid in disc_meta:
@@ -2171,7 +2305,7 @@ def evaluate_g26_record(
                     decl_sha=decl_sha,
                     store=store,
                 )
-            ent, obs_st, u_err = _evaluate_route_p_entry(
+            ent, obs_st, rx_st, u_err = _evaluate_route_p_entry(
                 ent,
                 candidates=cands,
                 entry_ts=e_ts,
@@ -2182,17 +2316,21 @@ def evaluate_g26_record(
                 all_runs_by_id=all_runs_by_id,
                 clock_runs_by_id=clock_runs_by_id,
                 manifests_by_cell=manifests_by_cell,
+                unfiltered_manifest_run_ids=unfiltered_manifest_run_ids,
+                registered_exploratory_cell_ids=registered_exploratory_cell_ids,
                 expected_slug_norm=expected_slug_norm,
                 catalog_dir=catalog_dir,
                 judgement_mark=judgement_mark,
                 impl_file_hashes=impl_file_hashes,
                 impl_output_shas=impl_output_shas,
+                impl_run_ids=impl_run_ids,
                 evidence_run_ids=evidence_run_ids,
                 portable_context=portable_context,
                 stored_result=stored_result,
                 replay=replay,
             )
             obs_states_all.update(obs_st)
+            reexec_states_all.update(rx_st)
             if u_err is not None and union_error is None:
                 union_error = u_err
         evaluated_entries.append(ent)
@@ -2257,8 +2395,13 @@ def evaluate_g26_record(
                 and isinstance(flags, list)
                 and "deviation_declared_after_results" in flags
             ):
-                flags[:] = [f for f in flags if f != "deviation_declared_after_results"]
-                if not flags:
+                flags[:] = [
+                    f
+                    for f in flags
+                    if f not in ("deviation_declared_after_results", "kind_shortfall")
+                ]
+                non_diag = [f for f in flags if f != "ordering_other_version"]
+                if not non_diag:
                     cell["verdict"] = "declared_deviation"
 
     uncleared = tuple(e for e in final_entries if e.status != "cleared")
@@ -2290,5 +2433,6 @@ def evaluate_g26_record(
         withdrawn_deviations=frozenset(withdrawn_devs),
         cleared_deviations=frozenset(cleared_devs),
         route_p_observation_states=obs_states_all,
+        route_p_ref_reexec_states=reexec_states_all,
         union_violation_reason=union_error,
     )

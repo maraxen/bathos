@@ -997,6 +997,35 @@ class TestWP44CodeDefectBugCompatibleAndPolicy:
         )
 
         t_fresh = datetime.now(UTC) + timedelta(minutes=10)
+        write_run(
+            _make_run(
+                decl_path,
+                "r-ref-late-reexec",
+                epistemic_class="exploratory",
+                timestamp=t_fresh,
+                metadata={
+                    "reproduces_observation": obs_late.id,
+                    "confirmation_of": "D-LATE",
+                    "heldout_inputs": ["a" * 64, "b" * 64],
+                    "reproduced": True,
+                },
+            ),
+            cat,
+        )
+        store_loaded_files(
+            run_id="r-ref-late-reexec",
+            merged={
+                "schema": MERGED_SCHEMA,
+                "coverage": "exit_hook_only",
+                "seed_reads": "not_counted",
+                "processes": [{"pid": 3334, "token": "def", "chain": "absent", "module_count": 1}],
+                "unreadable_records": 0,
+                "modules": ref_rows,
+                "code_keys": file_hash_code_keys(ref_rows, ["upstream_ref"]),
+            },
+            cwd=store,
+            environ={"BTH_PARITY_STORE": str(store)},
+        )
         _write_array_evidence(
             store=store, cat=cat, decl_path=decl_path, record_id="wp44-late-v1",
             cell_id=cid_norm, run_id="r-fresh-norm",

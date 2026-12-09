@@ -163,6 +163,7 @@ def compute_axes_and_clauses(
     force_amended: bool = False,
     accounted_differences: bool = False,
     unaccounted_cell_ids: Iterable[str] | None = None,
+    registered_exploratory_cell_ids: Iterable[str] | None = None,
     chained_base: Mapping[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]], dict[str, Any]]:
     """Compute clauses with five axes, 26 gate records, and cell_counts per §9.3."""
@@ -193,6 +194,11 @@ def compute_axes_and_clauses(
         )
     )
     unacc_set = frozenset(str(cid) for cid in unaccounted_cell_ids) if unaccounted_cell_ids is not None else None
+    reg_exp_set = (
+        frozenset(str(cid) for cid in registered_exploratory_cell_ids)
+        if registered_exploratory_cell_ids is not None
+        else None
+    )
     reg_pending = [c for c in ("G03", "G26") if c not in active_set]
 
     # Assurance axis (identical across clauses at std 1.0.0)
@@ -221,7 +227,11 @@ def compute_axes_and_clauses(
         cell = dict(raw_cell)
         cell_tier = str(cell.get("data_tier", "toy"))
         tier_rank = DATA_TIER_RANK.get(cell_tier, 0)
-        is_exp_flag = bool(cell.get("exploratory", False)) and has_registered_declaration
+        is_exp_flag = (
+            str(cell.get("cell_id", "")) in reg_exp_set
+            if reg_exp_set is not None
+            else bool(cell.get("exploratory", False))
+        ) and has_registered_declaration
         if tier_rank < min_rank or is_exp_flag:
             continue
         all_counted.append(cell)
