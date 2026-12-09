@@ -43,7 +43,7 @@ def _find_cache_file(start_dir: Path) -> Path | None:
                         cand = commondir.parent / ".bth" / "cache" / "session_start.json"
                         if cand.is_file():
                             return cand
-            except Exception:
+            except Exception:  # noqa: S110  # fail-open stdlib hook; avoid logging overhead/stderr noise
                 pass
     return None
 
@@ -56,7 +56,7 @@ def main() -> None:
                 raw = sys.stdin.read()
                 if raw.strip():
                     payload = json.loads(raw)
-            except Exception:
+            except Exception:  # noqa: S110  # fail-open stdlib hook; avoid logging overhead/stderr noise
                 pass
 
         cwd_str = payload.get("cwd") if isinstance(payload, dict) else None

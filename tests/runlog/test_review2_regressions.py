@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 
 import duckdb
@@ -65,9 +66,7 @@ def test_add_run_to_campaign_skips_legacy_ingest_with_flag_on(tmp_path: Path, mo
             monkeypatch.setenv("BTH_CATALOG_DIR", str(cat))
         else:
             monkeypatch.delenv("BTH_LOG_MODE", raising=False)
-        try:
-            with emit_mod.unit_of_work(cat):
-                campaigns._add_run_to_campaign_impl(db, "c1", "r1", catalog_dir=cat)
-        except Exception:
-            pass  # only the ingest decision is under test; the missing campaign row is expected
+        # Only the ingest decision is under test; the missing campaign row is expected.
+        with contextlib.suppress(campaigns.CampaignError), emit_mod.unit_of_work(cat):
+            campaigns._add_run_to_campaign_impl(db, "c1", "r1", catalog_dir=cat)
         assert calls == expected, f"flag={flag}"

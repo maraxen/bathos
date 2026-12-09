@@ -1,5 +1,6 @@
 """Rich console formatters for runs, campaigns, and reviews."""
 
+import logging
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,8 @@ from rich.text import Text
 
 from bathos.campaigns import Campaign
 from bathos.schema import Run
+
+logger = logging.getLogger(__name__)
 
 
 def render_runs_table(runs: list[Run], console: Console | None = None) -> None:
@@ -287,8 +290,8 @@ def render_run_detail(
                 workspace_root=workspace_root,
             )
             render_calibration_probe_summary(cal_sum, console=console)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not render calibration probe summary for run %s: %s", run.id, exc)
 
 
 def render_calibration_probe_summary(

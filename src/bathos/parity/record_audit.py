@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import tomllib
@@ -65,6 +66,8 @@ from bathos.parity.store import (
 )
 from bathos.schema import Run
 from bathos.workspace import resolve_workspace
+
+logger = logging.getLogger(__name__)
 
 _DISPATCH_RE = re.compile(r"^dsp_[0-9a-f]{16}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -1098,8 +1101,8 @@ def _anchor_audit_record(
             try:
                 cfg = tomllib.loads(bth_toml.read_text(encoding="utf-8"))
                 slug = str(cfg.get("project", {}).get("slug") or slug)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not read project slug from %s: %s", bth_toml, exc)
         exit_code = int(payload["exit_code"])
         run = Run(
             project_slug=slug,

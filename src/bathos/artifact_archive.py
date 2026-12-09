@@ -28,6 +28,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import subprocess
 import uuid
 from dataclasses import dataclass, field
@@ -43,6 +44,8 @@ from bathos.errors import RestoreConflictError
 from bathos.git import capture_git_state
 from bathos.sidecar import find_sidecar
 from bathos.telemetry import event
+
+logger = logging.getLogger(__name__)
 
 _STUB_MARKER = "ARCHIVED by bathos artifact_archive"
 _BUNDLES_SUBDIR = "archive_bundles"
@@ -627,8 +630,8 @@ def restore_archived_item(
                                         manifest_candidate.read_text(encoding="utf-8")
                                     )
                                     target_path = m_meta.get("source")
-                                except Exception:
-                                    pass
+                                except Exception as exc:
+                                    logger.debug("Could not parse manifest frontmatter %s: %s", manifest_candidate, exc)
                         if target_path and (rel_str == Path(target_path).name or rel_str == Path(rel_str).name):
                             rel_str = target_path
                     bundle_items_bytes[rel_str] = item.read_bytes()

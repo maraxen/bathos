@@ -10,6 +10,7 @@ Spec 261106 Phase 2 (D5):
 
 from __future__ import annotations
 
+import logging
 import os
 import uuid
 from dataclasses import dataclass
@@ -24,6 +25,8 @@ from bathos.config import default_catalog_dir
 from bathos.errors import SupersededTargetNotFoundError
 from bathos.index import SUPERSESSION_EDGES_DDL, connect_read
 from bathos.runlog.emit import emit_or_legacy, unit_of_work
+
+logger = logging.getLogger(__name__)
 
 VALID_ENTITY_TYPES = frozenset({"run", "finding", "sidecar", "doc"})
 
@@ -67,14 +70,14 @@ def _entity_exists(
             r = get_run(entity_id, catalog_dir, allow_cool_fallback=True, include_superseded=True)
             if r is not None:
                 return True
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("get_run lookup failed in _entity_exists for %s: %s", entity_id, exc)
         try:
             for run in read_runs(catalog_dir):
                 if run.id == entity_id or run.id.startswith(entity_id):
                     return True
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("read_runs lookup failed in _entity_exists for %s: %s", entity_id, exc)
         return False
     elif entity_type == "finding":
         from bathos.findings import get_findings_dir
@@ -91,8 +94,8 @@ def _entity_exists(
                 data = tomllib.loads(toml_path.read_text())
                 if data.get("id") == entity_id or data.get("question_slug") == entity_id:
                     return True
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Skipping unreadable finding file %s: %s", toml_path, exc)
         return False
     elif entity_type in ("sidecar", "doc"):
         root = workspace_root or Path.cwd()
@@ -178,8 +181,8 @@ def add_supersession_edge(
 
             f_target = get_finding(entity_id, catalog_dir=cd, workspace_root=ws_root)
             entity_id = f_target.id
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not resolve finding id for target %s: %s", entity_id, exc)
 
     if superseded_by_type == "finding" and isinstance(superseded_by_id, str):
         try:
@@ -187,8 +190,8 @@ def add_supersession_edge(
 
             f_succ = get_finding(superseded_by_id, catalog_dir=cd, workspace_root=ws_root)
             superseded_by_id = f_succ.id
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not resolve finding id for successor %s: %s", superseded_by_id, exc)
 
     # Target existence check
     if not _entity_exists(entity_type, entity_id, cd, ws_root):

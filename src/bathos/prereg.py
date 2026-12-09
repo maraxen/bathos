@@ -1015,8 +1015,8 @@ def gate_check(
                                 BathosErrorCode.FINDING_REOPEN_REASON_REQUIRED
                             ]
                             return GateResult(ok=False, mode=mode, bundle=bundle, error_payload=payload)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Skipping unreadable finding file %s: %s", p, exc)
 
     # Stale-script gate: block in BOTH collaborative and autonomous mode, unlike the
     # autonomous-only checks below -- a human re-running a script with a known-wrong

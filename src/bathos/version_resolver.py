@@ -122,8 +122,8 @@ def _should_use_user_registry(main_root: Path | None = None) -> bool:
                 data = tomllib.loads(bth_toml.read_text(encoding="utf-8"))
                 if data.get("instruments", {}).get("use_user_registry") is True:
                     return True
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not read [instruments] from %s: %s", bth_toml, exc)
         pyproj = main_root / "pyproject.toml"
         if pyproj.is_file():
             try:
@@ -136,8 +136,8 @@ def _should_use_user_registry(main_root: Path | None = None) -> bool:
                     is True
                 ):
                     return True
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not read [tool.bathos.instruments] from %s: %s", pyproj, exc)
     return False
 
 
@@ -685,8 +685,8 @@ def _read_version_cache(
                 }
                 if calc_sha is not None:
                     return calc_sha, pkgs
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not read JSON version_cache for %s: %s", git_hash, exc)
 
     # 2. Check validity_cache.db:version_cache
     try:
@@ -708,8 +708,8 @@ def _read_version_cache(
                         calc_sha = rows[0][0]
                         pkgs = {r[1]: (r[2], r[3]) for r in rows}
                         return calc_sha, pkgs
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not read DuckDB version_cache for %s: %s", git_hash, exc)
 
     return None
 
@@ -759,8 +759,8 @@ def _write_version_cache(
                 new_mtime = json_path.stat().st_mtime_ns
                 _JSON_DOC_CACHE.clear()
                 _JSON_DOC_CACHE[(str(json_path), new_mtime)] = doc
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not write JSON version_cache for %s: %s", git_hash, exc)
 
     # 2. Update validity_cache.db:version_cache via single vectorized Arrow table insert
     # Skip per-commit DuckDB open/WAL/close when version_cache.json has already persisted the entry
@@ -790,8 +790,8 @@ def _write_version_cache(
                         con.execute(VERSION_CACHE_DDL)
                         con.register("_vc_batch", tbl)
                         con.execute("INSERT OR REPLACE INTO version_cache SELECT * FROM _vc_batch")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not write DuckDB version_cache for %s: %s", git_hash, exc)
 
 
 @functools.lru_cache(maxsize=1024)
@@ -833,8 +833,8 @@ def _get_uv_lock_packages(
             # 3. Populate persistent caches
             _write_version_cache(main_root_str, git_hash, calc_sha, pkgs, catalog_dir=catalog_dir)
             return calc_sha, pkgs
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not resolve uv.lock packages for %s: %s", git_hash, exc)
     return None, {}
 
 

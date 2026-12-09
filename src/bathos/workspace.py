@@ -16,10 +16,13 @@ See `.praxia/docs/specs/260611_worktree-workspace-resolution.md`.
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -84,9 +87,9 @@ def resolve_workspace(cwd: Path | None = None) -> WorkspaceContext:
             identity_root = pc.root
             if slug is None:
                 slug = pc.slug
-        except Exception:
+        except Exception as exc:
             # A malformed .bth.toml must not crash resolution; identity stays partial.
-            pass
+            logger.debug("Could not load project config %s: %s", cfg_path, exc)
 
     # --- Worktree detection (single git call, independent of which rung wins) ---
     git = _git_anchors(cwd)

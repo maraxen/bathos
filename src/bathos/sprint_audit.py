@@ -15,6 +15,8 @@ from bathos.index import catalog_readable, connect_read
 from bathos.runlog.mode import is_log_mode
 from bathos.schema import CURRENT_SCHEMA_VERSION
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass
 class SignalResult:
@@ -241,9 +243,8 @@ def _load_submitted_job_ids_from_parquet(catalog_dir: Path, project_slug: str) -
                     for jid in combined.column(col).to_pylist():
                         if jid:
                             submitted_job_ids.add(str(jid))
-    except Exception:
-        # Silently continue if provenance read fails
-        pass
+    except Exception as exc:
+        logger.debug("Could not read submit provenance files: %s", exc)
     return submitted_job_ids
 
 
@@ -492,8 +493,8 @@ def signal_stepback_low_evidence_rate(
                     kind, ref = parse_citation(c)
                     if kind != "unknown" and bool(ref.strip()):
                         valid_citations += 1
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Could not parse citation %r in low-evidence check: %s", c, exc)
             if valid_citations < 2:
                 low_ev_count += 1
 
@@ -711,8 +712,8 @@ def signal_stepback_turnaround_anomalies(
                         kind, ref = parse_citation(c)
                         if kind != "unknown" and bool(ref.strip()):
                             valid_cit += 1
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("Could not parse citation %r in turnaround check: %s", c, exc)
                 if valid_cit < 2:
                     reads = _count_telemetry_catalog_reads(catalog_dir, t_disp, t_creat)
                     if reads == 0:
@@ -968,8 +969,8 @@ def sprint_audit(hours: int = 24) -> dict:
                 for camp_id, camp_threshold in seq_rows:
                     if not _campaign_threshold_met(db, camp_id, camp_threshold):
                         n_premature += 1
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not compute premature_stopping_rate: %s", exc)
             signals["premature_stopping_rate"] = (
                 n_premature / max(n_sequential_concluded, 1) if n_sequential_concluded > 0 else 0.0
             )
@@ -1056,7 +1057,8 @@ def sprint_audit(hours: int = 24) -> dict:
                         "Union Gate will not fire at conclude."
                     )
             except Exception:
-                pass  # claim_path column absent on pre-v8 catalogs
+                # claim_path column absent on pre-v8 catalogs
+                logger.debug("Could not query confirmation campaigns claim_path", exc_info=True)
 
             # Signal 13: uncontrolled reference_parity on confirmation campaigns
             # AC-14: flag confirmation campaigns with a published-method baseline

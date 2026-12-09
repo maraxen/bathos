@@ -21,6 +21,7 @@ Spec §5.3:
 from __future__ import annotations
 
 import io
+import logging
 import os
 import re
 import tarfile
@@ -34,6 +35,8 @@ import yaml
 import zstandard
 
 from bathos.errors import DocStoreUnavailableError
+
+logger = logging.getLogger(__name__)
 
 PRAXIA_STATUSES = frozenset({"draft", "active", "complete", "superseded", "archived"})
 
@@ -87,8 +90,8 @@ def resolve_doc_store(
                     if not p.is_absolute():
                         p = (curr / p).resolve()
                     return p, True
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not read doc_store setting from %s: %s", pyproj, exc)
         if curr.parent == curr:
             break
         curr = curr.parent
@@ -107,8 +110,8 @@ def resolve_doc_store(
                     return root / ".bth" / "docs", False
                 p = Path(os.path.expanduser(clean)).resolve()
                 return p, True
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not read doc_store setting from %s: %s", cfg_path, exc)
 
     # Layer 5: Default fallback
     return root / ".bth" / "docs", False
@@ -185,8 +188,8 @@ def parse_doc_frontmatter(content: str) -> tuple[dict[str, Any], str, str]:
                     if not isinstance(meta, dict):
                         meta = {}
                     return meta, body_text, delimiter
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Could not parse YAML doc frontmatter: %s", exc)
                 break
 
     return {}, content, "---"
@@ -591,8 +594,8 @@ def find_overridden_decision_docs(
                             finding_runs_by_key[f.question_slug.lower()] = list(f.supporting_runs)
                 except Exception:
                     continue
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not index findings for doc cross-references: %s", exc)
 
     flagged: list[FlaggedDecisionDoc] = []
     seen_md: set[Path] = set()

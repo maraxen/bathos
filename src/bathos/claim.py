@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -19,6 +20,8 @@ import duckdb
 from bathos.errors import LaunderingTripwireError
 from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS
 from bathos.telemetry import event
+
+logger = logging.getLogger(__name__)
 
 
 class ValidationError:
@@ -820,8 +823,8 @@ def _query_parity_run_rows(
                 f"SELECT id, outcome, metadata, parity_run_type, output_metadata FROM runs WHERE {where_clause}",
                 params,
             ).fetchall()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Parity run query with output_metadata failed; retrying without it: %s", exc)
     rows = db.execute(
         f"SELECT id, outcome, metadata, parity_run_type FROM runs WHERE {where_clause}",
         params,
@@ -2091,8 +2094,8 @@ def _fetch_member_run_records(
             [campaign_id],
         ).fetchall():
             seen_in_raw_runs.add(str(rid))
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not scan raw runs for campaign %s: %s", campaign_id, exc)
 
     def _pack_row(col_names: list[str], row: tuple[Any, ...]) -> dict[str, Any]:
         d = dict(zip(col_names, row, strict=True))
@@ -2146,8 +2149,8 @@ def _fetch_member_run_records(
                         "sidecar_sha256": "",
                         "timestamp": None,
                     }
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Fallback campaign_runs discriminates query failed for %s: %s", campaign_id, exc)
 
     member_ids = union_campaign_member_ids(db, campaign_id, cat_dir)
     missing = [mid for mid in member_ids if mid not in records]
@@ -2167,8 +2170,8 @@ def _fetch_member_run_records(
                     if rec["claim_discriminates"] is not None:
                         records[mid] = rec
                     found_warm = True
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Warm lookup failed for member run %s: %s", mid, exc)
             if not found_warm and cat_dir is not None:
                 if not cool_by_id:
                     try:
@@ -2241,8 +2244,8 @@ def _detect_gate_laundering_tripwires(
                         "timestamp": d.get("timestamp"),
                     }
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Warm exploratory runs query failed: %s", exc)
 
     if cat_dir is not None:
         seen_exp = {r["id"] for r in exp_runs}
@@ -2261,8 +2264,8 @@ def _detect_gate_laundering_tripwires(
                         }
                     )
                     seen_exp.add(r.id)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Cool exploratory runs read failed: %s", exc)
 
     if not exp_runs:
         return []
@@ -2286,8 +2289,8 @@ def _detect_gate_laundering_tripwires(
                     sig = canonical_outcomes_signature(sc.outcomes)
                     if sig:
                         exp_by_outcomes.setdefault(sig, []).append(er)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not resolve exploratory member sidecar for %s: %s", er["id"], exc)
 
     if not exp_by_sha and not exp_by_outcomes:
         return []
@@ -3192,8 +3195,8 @@ def _infer_catalog_dir(db, catalog_dir: Path | None, workspace_root) -> Path | N
             for _seq, _name, db_file in db.execute("PRAGMA database_list").fetchall():
                 if db_file and db_file != ":memory:":
                     return Path(db_file).parent
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not infer catalog_dir from PRAGMA database_list: %s", exc)
     env_cat = os.environ.get("BTH_CATALOG_DIR")
     if env_cat:
         return Path(env_cat)
@@ -3875,8 +3878,8 @@ def factor_coverage_check(
                 if sc is not None:
                     declared = sc.declared_levels
                     excluded = sc.excluded_levels
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not resolve member sidecar for run %s: %s", run_id, exc)
 
         cov_errors, cov_warnings = check_factor_coverage(declared, meta, excluded)
         for err in cov_errors:

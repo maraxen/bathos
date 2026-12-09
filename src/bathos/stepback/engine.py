@@ -69,6 +69,8 @@ from bathos.stepback.schema import (
 )
 from bathos.stepback.triggers import evaluate_all_triggers
 
+logger = logging.getLogger(__name__)
+
 
 def resolve_catalog_and_db(
     catalog_dir: Path | str | None = None,
@@ -357,8 +359,8 @@ def compute_input_snapshot(
                         git_head = ref_path.read_text().strip()
                 else:
                     git_head = content
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not resolve git HEAD from %s: %s", git_dir, exc)
 
     snapshot_data = {
         "campaign_id": getattr(campaign, "id", getattr(campaign, "campaign_id", str(campaign))),
@@ -558,8 +560,8 @@ def _resolve_snooze_caps(
                     max_runs = int(sb_cfg["max_snooze_runs"])
                 if "max_snooze_hours" in sb_cfg:
                     max_hours = float(sb_cfg["max_snooze_hours"])
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not read [stepback] snooze caps from %s: %s", bth_toml, exc)
 
     return max(1, min(max_runs, 10)), max(0.1, min(max_hours, 72.0))
 
@@ -672,8 +674,8 @@ def snooze_stepback_trigger(
                         metadata_json,
                     ],
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not record snooze escalation row for %s: %s", full_id, exc)
 
         # Emit telemetry event
         try:
@@ -688,7 +690,7 @@ def snooze_stepback_trigger(
                 rationale=rationale.strip(),
                 reviewer_id=reviewer_id,
             )
-        except Exception:
+        except Exception:  # noqa: S110  # fail-open telemetry emission; logging may recurse via root handler
             pass
 
         return {

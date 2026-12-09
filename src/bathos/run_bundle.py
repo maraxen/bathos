@@ -21,6 +21,7 @@ import hashlib
 import importlib.metadata
 import io
 import json
+import logging
 import os
 import re
 import stat
@@ -74,6 +75,8 @@ from bathos.runlog.project_id import (
     register_main_root,
 )
 from bathos.runlog.resolve import resolve_log_root
+
+logger = logging.getLogger(__name__)
 
 BUNDLE_FORMAT = "bathos.bundle.v1"
 BUNDLE_VERSION = 1
@@ -260,8 +263,8 @@ def _probe_sidecar_bytes(
             lookup = locate_lock_bytes(manifest_path, run_id=run_id, sidecar_path=sidecar_path)
             if lookup.data is not None and _sha256_bytes(lookup.data) == sidecar_sha256:
                 return lookup.data, None
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not resolve sidecar bytes from lock_ref for run %s: %s", run_id, exc)
 
     return None, None
 

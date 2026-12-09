@@ -17,6 +17,7 @@ Provides:
 
 from __future__ import annotations
 
+import logging
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,8 @@ from bathos.runlog.mode import is_log_mode
 from bathos.stepback.catalog import get_escalation_state, list_escalations, list_reviews
 from bathos.stepback.engine import member_runs_chronological, member_sidecar, resolve_catalog_and_db
 from bathos.stepback.triggers import _get_item_attr, evaluate_all_triggers
+
+logger = logging.getLogger(__name__)
 
 
 def format_project_status_entry(
@@ -190,8 +193,8 @@ def render_advisor_brief(
                 ).fetchone()
                 if dur_row and dur_row[0] is not None:
                     total_duration_s = float(dur_row[0])
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not sum run durations for campaign %s: %s", full_id, exc)
         duration_hours = total_duration_s / 3600.0
 
         # Status matrix entry
@@ -254,8 +257,8 @@ def render_advisor_brief(
                 for s in blk["active_stopped_runs"]
                 if scope_matches_target(s["blocked_scope"], campaign_id=full_id, run_ids=members)
             ]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not discover epistemic blockers for campaign %s: %s", full_id, exc)
 
         # Section 2: Trajectory & Outcomes
         lines.append("## 2. Trajectory & Outcomes")

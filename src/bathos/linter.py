@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fnmatch
+import logging
 import math
 import re
 import tomllib
@@ -16,6 +17,8 @@ import duckdb
 from bathos.index import catalog_readable, connect_read
 from bathos.sidecar import columns_referenced, find_sidecar, is_parity_or_discrepancy_toml
 from bathos.walk import iter_project_files
+
+logger = logging.getLogger(__name__)
 
 
 class IssueSeverity(str, Enum):  # noqa: UP042 - inheriting str preserves str(Enum) returning Enum member value for serialization
@@ -1130,8 +1133,8 @@ def check_outputs_write_isolation(project_root: Path) -> list[LintIssue]:
             slurm_cfg = cfg.get("slurm")
             if isinstance(slurm_cfg, dict) and isinstance(slurm_cfg.get("log_dir"), str):
                 project_slurm_log_dir = slurm_cfg["log_dir"].strip() or None
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not read [slurm] log_dir from %s: %s", bth_toml, exc)
 
     for sidecar_path in iter_project_sidecars(project_root):
         try:
@@ -2404,8 +2407,8 @@ def check_archival_candidates(
                 except (TypeError, ValueError):
                     paths = []
                 archived_rel_paths.update(paths)
-        except Exception:
-            pass  # no archived_items table yet -- every stale sidecar is a candidate
+        except Exception as exc:
+            logger.debug("Could not query archived_items table: %s", exc)
 
     for sidecar_path in iter_project_sidecars(project_root):
         try:
@@ -3201,8 +3204,8 @@ def _resolve_lint_catalog_dir(project_root: Path) -> Path | None:
             proj = raw.get("project")
             if isinstance(proj, dict) and proj.get("catalog_dir"):
                 return Path(str(proj["catalog_dir"])).expanduser()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not read catalog_dir from %s: %s", cfg, exc)
     local_cat = project_root / ".bth" / "catalog"
     if local_cat.is_dir():
         return local_cat
@@ -3408,8 +3411,8 @@ def check_direction_checks(
                             detail=rollup.get("circling_diagnostic") or "Avenue circling detected",
                         )
                     )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not compute direction catalog checks: %s", exc)
 
     return issues
 

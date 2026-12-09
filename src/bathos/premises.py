@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import tempfile
 from collections import deque
 from collections.abc import Sequence
@@ -23,6 +24,8 @@ from bathos.sidecar import (
     sidecar_snapshot_path,
     unbacked_excluded_levels,
 )
+
+logger = logging.getLogger(__name__)
 
 OWNER_AUTHORIZED_STATUSES: frozenset[str] = frozenset(
     {"owner_ruling", "inherited_owner_ruling"}
@@ -179,8 +182,8 @@ def _infer_catalog_dir(
             for _seq, _name, db_file in db.execute("PRAGMA database_list").fetchall():
                 if db_file and db_file != ":memory:":
                     return Path(db_file).parent
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not infer catalog_dir from PRAGMA database_list: %s", exc)
     import os
 
     env_cat = os.environ.get("BTH_CATALOG_DIR")
@@ -193,8 +196,8 @@ def _infer_catalog_dir(
         if cfg is not None:
             try:
                 return load_project_config(cfg).catalog_dir
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not load project config %s: %s", cfg, exc)
     return None
 
 
@@ -225,8 +228,8 @@ def _fetch_run_meta(
                     status=str(row[5] or ""),
                     outcome=str(row[6] or ""),
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Warm run metadata lookup failed for %s: %s", run_id, exc)
 
     if catalog_dir is not None:
         from bathos.catalog import read_runs
@@ -251,8 +254,8 @@ def _fetch_run_meta(
                 )
         except AmbiguousRunId:
             return None
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Catalog get_run metadata lookup failed for %s: %s", run_id, exc)
 
         try:
             for r in read_runs(Path(catalog_dir)):
@@ -266,8 +269,8 @@ def _fetch_run_meta(
                         status=getattr(r, "status", "") or "",
                         outcome=getattr(r, "outcome", "") or "",
                     )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Cool read_runs metadata lookup failed for %s: %s", run_id, exc)
 
     # Prefix match fallback inside standalone `db` (e.g. in-memory test DB)
     if db is not None and len(run_id) >= 4:
@@ -288,8 +291,8 @@ def _fetch_run_meta(
                     status=str(row[5] or ""),
                     outcome=str(row[6] or ""),
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Prefix run metadata lookup failed for %s: %s", run_id, exc)
     return None
 
 
@@ -433,8 +436,8 @@ def _get_direct_parents(
                 for (pid,) in rows:
                     if pid:
                         parents.add(pid)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Fallback run_edges parent lookup failed for %s: %s", run_id, exc)
         if catalog_dir is not None:
             try:
                 from bathos.campaign_edges import _uningested_edges
@@ -443,8 +446,8 @@ def _get_direct_parents(
                 if db is not None and is_log_mode(Path(catalog_dir)):
                     extra = _uningested_edges(db, Path(catalog_dir), "run", "runs")
                     parents |= extra.get(run_id, set())
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Uningested run edge lookup failed for %s: %s", run_id, exc)
 
     parents.discard(run_id)
     return sorted(parents)
@@ -1341,8 +1344,8 @@ def _validate_sensitivity_run(
                         f"({v.state}: {v.reason or ''})"
                     ),
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not check validity of sensitivity run %s: %s", sens_meta.id, exc)
 
     if sens_meta.id in visited_sens_runs:
         return SensitivityFailure(
@@ -1487,8 +1490,8 @@ def check_campaign_premise_sensitivity(
             active_ids = [
                 mid for mid in member_ids if not (v_map.get(mid) and v_map[mid].is_hidden)
             ]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not filter campaign member runs by validity: %s", exc)
 
     all_failures: list[SensitivityFailure] = []
     disqualified: set[str] = set()

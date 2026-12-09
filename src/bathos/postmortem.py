@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import logging
 import re
 import tomllib
 from collections.abc import Callable
@@ -12,6 +13,8 @@ from bathos.git import capture_git_state
 from bathos.schema import Run
 from bathos.telemetry import event
 from bathos.walk import PRUNE_DIRS, iter_project_files
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -779,8 +782,8 @@ def find_run_for_scaffold(run_id: str, catalog_dir: Path) -> tuple[str, str] | N
             ).fetchone()
             if row:
                 return row[0], row[1]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Warm lookup failed in find_run_for_scaffold for %s: %s", run_id, exc)
         finally:
             con.close()
 
@@ -1255,8 +1258,8 @@ def collect_postmortem_overrides(
                                 )
                 finally:
                     con.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Warm postmortem override query failed: %s", exc)
 
     if workspace_root is not None:
         root = Path(workspace_root)

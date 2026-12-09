@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import tomllib
 from collections.abc import Mapping, Sequence
@@ -66,6 +67,8 @@ from bathos.parity.store import (
     validate_safe_store_segment,
 )
 from bathos.query import list_runs
+
+logger = logging.getLogger(__name__)
 
 PARITY_ANCHOR_KIND = "parity_record"
 
@@ -183,14 +186,14 @@ def _find_grade_run_id(
     try:
         for run in list_runs(catalog_dir, limit=10_000, include_superseded=True):
             _consider_run(run)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Warm list_runs scan failed for parity record %s: %s", record_id, exc)
 
     try:
         for run in read_runs(catalog_dir):
             _consider_run(run)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Cool read_runs scan failed for parity record %s: %s", record_id, exc)
 
     if candidates:
         candidates.sort()

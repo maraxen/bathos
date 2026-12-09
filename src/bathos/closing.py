@@ -17,6 +17,7 @@ Implements verification of closing TOML specs (matching the ``aminx-ensemble``
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import os
 import posixpath
@@ -51,6 +52,8 @@ from bathos.runlog.mode import is_log_mode
 from bathos.runner import run_script, run_uuid_var
 from bathos.schema import Run
 from bathos.workspace import resolve_workspace
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -543,8 +546,8 @@ def _resolve_campaign_ids(
                     ids.add(camp.id)
             finally:
                 db.close()
-    except Exception:  # noqa: BLE001 -- campaign table may not exist in cool-only catalogs
-        pass
+    except Exception as exc:  # noqa: BLE001 -- campaign table may not exist in cool-only catalogs
+        logger.debug("Could not resolve campaign id %r from warm catalog: %s", campaign_spec, exc)
 
     return ids
 

@@ -1006,8 +1006,8 @@ def run_sql(
                         file=sys.stderr,
                     )
             chk_con.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not check validity_cache notice before SQL query: %s", exc)
 
     # Open read-only first: a read-write connection holds an EXCLUSIVE file
     # lock and shuts out every concurrent reader, and `bth sql` is almost

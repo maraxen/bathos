@@ -6,11 +6,14 @@ based on filename patterns, with optional conflict detection and sidecar scaffol
 
 from __future__ import annotations
 
+import logging
 import re
 import subprocess
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 class ClassificationConfidence(str, Enum):  # noqa: UP042 - inheriting str preserves str(Enum) returning Enum member value for serialization
@@ -216,8 +219,8 @@ def _infer_date_prefix(script_path: Path) -> str:
                 # Take last 2 digits of year
                 yy = year[-2:]
                 return f"{yy}{month}{day}"
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not read git commit date for %s: %s", script_path, exc)
 
     # Fallback: use file mtime
     try:
@@ -226,8 +229,8 @@ def _infer_date_prefix(script_path: Path) -> str:
         mtime = script_path.stat().st_mtime
         dt = datetime.fromtimestamp(mtime)
         return dt.strftime("%y%m%d")
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not stat mtime for %s: %s", script_path, exc)
 
     return "000000"
 

@@ -10,6 +10,7 @@ for `register_claim`, `run_union_gate`, `conclude_campaign`, and `review_campaig
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,8 @@ from bathos.errors import (
     MeasureProvenanceMismatchError,
 )
 from bathos.sidecar import Sidecar, SidecarKind
+
+logger = logging.getLogger(__name__)
 
 
 def _finite_float(val: Any) -> float | None:
@@ -111,8 +114,8 @@ def _common_validation_run_checks(
             errors.append(
                 f"run {run_obj.id[:8]} has hidden validity state={vres.state!r}"
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not resolve validity for run %s: %s", run_obj.id, exc)
 
     if (
         sidecar is not None
@@ -320,8 +323,8 @@ def _infer_catalog_dir(
             for _seq, _name, db_file in db.execute("PRAGMA database_list").fetchall():
                 if db_file and db_file != ":memory:":
                     return Path(db_file).parent
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not infer catalog_dir from PRAGMA database_list: %s", exc)
     import os
 
     env_cat = os.environ.get("BTH_CATALOG_DIR")
@@ -334,8 +337,8 @@ def _infer_catalog_dir(
         if cfg is not None:
             try:
                 return load_project_config(cfg).catalog_dir
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not load project config %s: %s", cfg, exc)
     return None
 
 
@@ -388,8 +391,8 @@ def check_campaign_measure_and_estimand_gates(
             active_ids = [
                 mid for mid in member_ids if not (v_map.get(mid) and v_map[mid].is_hidden)
             ]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not filter campaign member runs by validity: %s", exc)
 
     log_mode = is_log_mode(cat_dir) if cat_dir is not None else False
     audit = GateAuditResult(ok=True)

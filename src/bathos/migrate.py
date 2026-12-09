@@ -205,8 +205,8 @@ def _read_project_slug(parquet: Path) -> str | None:
         tbl = pq.read_table(parquet, columns=["project_slug"])
         if tbl.num_rows > 0:
             return tbl["project_slug"][0].as_py()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not read project_slug from %s: %s", parquet, exc)
     return None
 
 

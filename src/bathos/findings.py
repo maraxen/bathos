@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import tomllib
 import uuid
@@ -42,6 +43,8 @@ from bathos.index import record_acknowledgment
 from bathos.supersession import _entity_exists, add_supersession_edge
 from bathos.validity import resolve_validity
 from bathos.workspace import resolve_workspace
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -227,8 +230,8 @@ def resolve_finding_status(
         if succs:
             finding.superseded_by = succs[0]["superseded_by_id"]
             return "superseded"
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not resolve supersession for finding %s: %s", finding.id, exc)
 
     if finding.status == "superseded":
         return "superseded"
@@ -282,8 +285,8 @@ def create_finding(
                     if active_st == "settled":
                         existing_settled = f
                         break
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Skipping unreadable finding file %s: %s", p, exc)
 
     if existing_settled is not None:
         if not reopen_reason.strip():
@@ -615,8 +618,8 @@ def get_finding(
                 if f.id == slug_or_id or f.question_slug == slug_or_id:
                     matched_path = p
                     break
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Skipping unreadable finding file %s: %s", p, exc)
 
     if matched_path is None:
         raise FindingNotFoundError(f"Finding '{slug_or_id}' not found.", slug_or_id=slug_or_id)
