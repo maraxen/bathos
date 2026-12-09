@@ -365,6 +365,68 @@ def _deviation_summary_token(report_body: Mapping[str, Any]) -> str | None:
     return f"deviations: {', '.join(split_parts)} ({n_aff} of {n_tot} inputs)"
 
 
+def format_prior_records_on_pair(count: int) -> str | None:
+    """Render the informational ``prior records on this pair (k)`` report line (§3.17.1)."""
+    if count > 0:
+        return f"prior records on this pair ({int(count)})"
+    return None
+
+
+def _amendment_qualifier_counts(am_obj: Any) -> tuple[int, int, int, int] | None:
+    """Return ``(m_count, v_count, p_count, r_count)`` from ``amendments``, or ``None`` if uncomputed."""
+    if am_obj is None or isinstance(am_obj, str):
+        return None
+    if isinstance(am_obj, Mapping):
+        if isinstance(am_obj.get("entries"), list):
+            items: Sequence[Any] = am_obj["entries"]
+        else:
+            return (
+                int(am_obj.get("m_count") or len(am_obj.get("m", ()) or ())),
+                int(am_obj.get("v_count") or 0),
+                int(am_obj.get("p_count") or 0),
+                int(am_obj.get("r_count") or 0),
+            )
+    elif isinstance(am_obj, Sequence):
+        items = am_obj
+    else:
+        return None
+
+    m_cnt = v_cnt = p_cnt = r_cnt = 0
+    for item in items:
+        if not isinstance(item, Mapping):
+            m_cnt += 1
+            continue
+        is_cleared = item.get("status") == "cleared" or item.get("cleared") is True
+        if not is_cleared:
+            m_cnt += 1
+            continue
+        route = str(item.get("route") or "").strip().upper()
+        if route == "V":
+            v_cnt += 1
+        elif route == "P":
+            p_cnt += 1
+        elif route == "R":
+            r_cnt += 1
+    return m_cnt, v_cnt, p_cnt, r_cnt
+
+
+def _amendment_qualifiers(report_body: Mapping[str, Any]) -> list[str]:
+    counts = _amendment_qualifier_counts(report_body.get("amendments"))
+    if counts is None:
+        return []
+    m_cnt, v_cnt, p_cnt, r_cnt = counts
+    out: list[str] = []
+    if m_cnt > 0:
+        out.append(f"amendments after results ({m_cnt})")
+    if v_cnt > 0:
+        out.append(f"amended, re-derived from reference ({v_cnt})")
+    if p_cnt > 0:
+        out.append(f"amended, confirmed on held-out inputs ({p_cnt})")
+    if r_cnt > 0:
+        out.append(f"amended, re-run under unchanged criteria ({r_cnt})")
+    return out
+
+
 def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
     quals: list[str] = []
     parity_meta = report_body.get("parity_metadata", {})
@@ -407,9 +469,7 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
     if incompat_cnt > 0:
         quals.append(f"incompatibility declared ({incompat_cnt})")
 
-    am_obj = report_body.get("amendments")
-    if isinstance(am_obj, list) and am_obj:
-        quals.append(f"amendments after results ({len(am_obj)})")
+    quals.extend(_amendment_qualifiers(report_body))
 
     if parity_meta.get("has_owner_stated_tolerance"):
         quals.append("owner-stated tolerance")
@@ -491,14 +551,18 @@ def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
     assur = (
         clauses[0]["axes"]["assurance"]
         if clauses
-        else {"value": "PROVISIONAL", "pending_count": no_clause_pending}
+        else (
+            {"value": "PROVISIONAL", "pending_count": no_clause_pending}
+            if no_clause_pending > 0
+            else {"value": "gated", "pending_count": 0}
+        )
     )
     if assur.get("value") == "PROVISIONAL":
         k_pend = int(assur.get("pending_count") or 0)
         base_pend = assur.get("base_pending_count")
         if base_pend is not None:
             parts.append(f"PROVISIONAL ({k_pend} checks pending, base {int(base_pend)})")
-        else:
+        elif k_pend > 0:
             parts.append(f"PROVISIONAL ({k_pend} checks pending)")
 
     clauses_txt, shared_tokens = _render_clauses_and_shared_tokens(
@@ -554,7 +618,12 @@ def render_t0(report_body: Mapping[str, Any], h1_full: str) -> str:
     if parity_meta.get("mode") == "exploratory":
         parts.append("EXPLORATORY")
 
-    assur = clauses[0]["axes"]["assurance"] if clauses else {"value": "PROVISIONAL"}
+    no_clause_pending = len([c for c in APPLICABLE_G_CODES if c not in ACTIVE_G_CODES])
+    assur = (
+        clauses[0]["axes"]["assurance"]
+        if clauses
+        else {"value": "PROVISIONAL" if no_clause_pending > 0 else "gated"}
+    )
     if assur.get("value") == "PROVISIONAL":
         parts.append("PROVISIONAL")
 
@@ -671,6 +740,11 @@ def validate_badge(t0: str, t1: str, report_body: Mapping[str, Any]) -> list[str
             errors.append("T0 missing leading EXPLORATORY when mode is exploratory")
         if not t1_segs or t1_segs[0] != "EXPLORATORY":
             errors.append("T1 missing leading EXPLORATORY when mode is exploratory")
+    elif parity_meta.get("mode") == "confirmatory":
+        if "EXPLORATORY" in t0_segs:
+            errors.append("T0 must not contain EXPLORATORY when mode is confirmatory")
+        if "EXPLORATORY" in t1_segs:
+            errors.append("T1 must not contain EXPLORATORY when mode is confirmatory")
 
     if parity_meta.get("has_owner_stated_tolerance"):
         if "owner-stated tolerance" not in t0_segs:
@@ -922,11 +996,41 @@ def validate_badge(t0: str, t1: str, report_body: Mapping[str, Any]) -> list[str
             if not _segment_has_token(t0_segs, reg_tok) or not _segment_has_token(t1_segs, reg_tok):
                 errors.append(f"badge missing non-default registration token {reg_tok!r}")
 
+    am_counts = _amendment_qualifier_counts(report_body.get("amendments"))
+    if am_counts is not None:
+        m_cnt, v_cnt, p_cnt, r_cnt = am_counts
+        for cnt, prefix in (
+            (m_cnt, "amendments after results ("),
+            (v_cnt, "amended, re-derived from reference ("),
+            (p_cnt, "amended, confirmed on held-out inputs ("),
+            (r_cnt, "amended, re-run under unchanged criteria ("),
+        ):
+            expected_tok = f"{prefix}{cnt})"
+            if cnt > 0 and expected_tok not in t1_segs:
+                errors.append(f"T1 missing {expected_tok!r} qualifier")
+            elif cnt == 0 and any(s.startswith(prefix) for s in t1_segs):
+                errors.append(f"T1 must not contain {prefix}...) when count is 0")
+
     dual = report_body.get("dual_display_result")
     if saw_amended and dual is None:
         errors.append("registration is 'amended' but dual_display_result is missing")
+    if (
+        clauses
+        and all(cl["axes"]["assurance"]["value"] == "gated" for cl in clauses)
+        and ("PROVISIONAL" in t0_segs or any(s.startswith("PROVISIONAL") for s in t1_segs))
+    ):
+        errors.append("badge must not contain PROVISIONAL when assurance is gated")
     if dual is not None:
         basis = dual.get("basis", "first_declared")
+        has_reg_flags = {
+            cl["axes"]["registration"].get("has_registered_declaration")
+            for cl in clauses
+            if "has_registered_declaration" in cl.get("axes", {}).get("registration", {})
+        }
+        if has_reg_flags == {True} and basis != "registered":
+            errors.append("dual_display_result.basis must be 'registered' when a registered declaration exists")
+        elif has_reg_flags == {False} and basis != "first_declared":
+            errors.append("dual_display_result.basis must be 'first_declared' when no registered declaration exists")
         seg = "as registered:" if basis == "registered" else "as first declared:"
         if not any(s.startswith(seg) for s in t0_segs) or not any(s.startswith(seg) for s in t1_segs):
             errors.append(f"badge missing required dual-display segment {seg!r}")

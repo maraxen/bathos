@@ -285,10 +285,10 @@ def _make_manifest_for_cell(
 def test_wp05b_gate_activation_and_error_registration() -> None:
     expected_new = {"G13", "G14", "G15", "G17", "G18", "G24"}
     assert expected_new <= RING3_WAVE3_WP05B_ACTIVE_G_CODES <= ACTIVE_G_CODES
-    assert ACTIVE_G_CODES == RING3_WAVE3_BATCH1_ACTIVE_G_CODES
-    assert len(ACTIVE_G_CODES) == 25
+    assert RING3_WAVE3_BATCH1_ACTIVE_G_CODES < ACTIVE_G_CODES
+    assert len(ACTIVE_G_CODES) == 26
     assert "G22" in ACTIVE_G_CODES
-    assert "G26" not in ACTIVE_G_CODES
+    assert "G26" in ACTIVE_G_CODES
     assert BathosErrorCode.PARITY_REEXECUTE_ERROR.value == "parity_reexecute_error"
     assert EXCEPTION_TO_CODE["ParityReexecuteError"] == BathosErrorCode.PARITY_REEXECUTE_ERROR
     assert RESOLUTION_HINTS[BathosErrorCode.PARITY_REEXECUTE_ERROR].strip()

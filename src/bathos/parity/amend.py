@@ -29,6 +29,7 @@ import tomlkit
 
 from bathos.config import default_catalog_dir
 from bathos.errors import ParityAmendError
+from bathos.parity.amendments_g26 import classify_declaration_diff
 from bathos.parity.declare import (
     ParityDeclareError,
     _capture_git_head,
@@ -91,6 +92,7 @@ class AmendResult:
     reason: str
     derived_from_observation: str
     phase: str = "post_results"
+    classified_changes: tuple[dict[str, Any], ...] = ()
 
 
 def _resolve_catalog_dir(catalog_dir: Path | str | None) -> Path:
@@ -506,6 +508,14 @@ def amend_parity_record(
         ledger_entry = refreshed[-1]
     refresh_index(store.root, persist=True, store=store)
 
+    classified: tuple[dict[str, Any], ...] = ()
+    if store.has(prev_decl_sha):
+        try:
+            prev_data = tomllib.loads(store.get_bytes(prev_decl_sha).decode("utf-8"))
+            classified = tuple(ent.to_dict() for ent in classify_declaration_diff(prev_data, updated_data))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
+            classified = ()
+
     return AmendResult(
         record_id=record_id,
         declaration_sha256=new_sha,
@@ -520,4 +530,5 @@ def amend_parity_record(
         reason=eff_reason,
         derived_from_observation=eff_obs,
         phase=eff_phase,
+        classified_changes=classified,
     )

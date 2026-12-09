@@ -486,8 +486,8 @@ class TestReportGenerationAndNegativeControls:
         d20.write_text(d20.read_text(encoding="utf-8").replace("atol = 1e-6", "atol = 1e-2"), encoding="utf-8")
         graded = grade_parity_record(d20, parity_store=store_dir, catalog_dir=cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False)
         _, rep = build_parity_report(graded.result_path, decl_path=d20, parity_store=store_dir, catalog_dir=cat_dir)
-        assert "as first declared: FAILS WITHIN-TOLERANCE 0/1" in rep["badge"]["t0"]
-        assert "as first declared: FAILS WITHIN-TOLERANCE 0/1" in rep["badge"]["t1"]
+        assert "as registered: FAILS WITHIN-TOLERANCE 0/1" in rep["badge"]["t0"]
+        assert "as registered: FAILS WITHIN-TOLERANCE 0/1" in rep["badge"]["t1"]
 
         # Hyphenated aminx-parity-v1 must NOT false-trigger bare-parity lint in MD/HTML
         md = render_report_markdown(rep)

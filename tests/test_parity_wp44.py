@@ -868,7 +868,7 @@ class TestWP44CodeDefectBugCompatibleAndPolicy:
             'authoritative = "upstream-ref"\n'
             f'authority_judgement = "{_JDG_AUTH_LATE}"\n'
             '\n[holdout]\n'
-            'pool = ["heldout_1", "heldout_2"]\n'
+            f'pool = ["{"a" * 64}", "{"b" * 64}"]\n'
             'permutation = "permuted_order_v1"\n'
             'floor = 2\n'
         )
@@ -936,7 +936,40 @@ class TestWP44CodeDefectBugCompatibleAndPolicy:
         assert late_cell["verdict"] == "fail"
         assert "deviation_declared_after_results" in late_cell["flags"]
 
-        # NC13: Complete Route-P clearing: amend judgement + post-results amendment + confirmation runs on heldout >= floor
+        # NC13: Complete Route-P clearing: real reference-only observation + amend judgement + heldout confirmation
+        from bathos.observations import create_observation
+        from bathos.parity.exit_shim import MERGED_SCHEMA, file_hash_code_keys, store_loaded_files
+
+        write_run(_make_run(decl_path, "r-ref-late", epistemic_class="exploratory", timestamp=t_early + timedelta(milliseconds=4)), cat)
+        ref_rows = [
+            {
+                "module": "upstream_ref.policy",
+                "path": "/opt/upstream_ref/policy.py",
+                "origin": "site-packages",
+                "sha256": hashlib.sha256(b"upstream-ref-policy").hexdigest(),
+            }
+        ]
+        store_loaded_files(
+            run_id="r-ref-late",
+            merged={
+                "schema": MERGED_SCHEMA,
+                "coverage": "exit_hook_only",
+                "seed_reads": "not_counted",
+                "processes": [{"pid": 3333, "token": "def", "chain": "absent", "module_count": 1}],
+                "unreadable_records": 0,
+                "modules": ref_rows,
+                "code_keys": file_hash_code_keys(ref_rows, ["upstream_ref"]),
+            },
+            cwd=store,
+            environ={"BTH_PARITY_STORE": str(store)},
+        )
+        obs_late = create_observation(
+            run_id="r-ref-late",
+            text="Upstream policy differs from convention on this input regime.",
+            bears_on="D-LATE",
+            catalog_dir=cat,
+            project_root=ws["repo"],
+        )
         append_judgement(
             store,
             {
@@ -947,8 +980,8 @@ class TestWP44CodeDefectBugCompatibleAndPolicy:
                 "rationale": "Accept Route-P clearing and rerun affected cells.",
                 "alternatives": [{"option": "reject", "why_set_aside": "valid late discrepancy"}],
                 "wrong_if": "fresh runs still disagree",
-                "observed": ["obs-late-001"],
-                "evidence": [{"observation_id": "obs-late-001", "bears_on": ["D-LATE", created_id]}],
+                "observed": [obs_late.id],
+                "evidence": [{"observation_id": obs_late.id, "bears_on": ["D-LATE", created_id]}],
                 "why_original_wrong": "Late policy discrepancy discovered after initial runs.",
                 "actor": _JUDGE_ACTOR,
                 "created_at": "2026-12-07T08:01:00+00:00",
@@ -968,14 +1001,14 @@ class TestWP44CodeDefectBugCompatibleAndPolicy:
             store=store, cat=cat, decl_path=decl_path, record_id="wp44-late-v1",
             cell_id=cid_norm, run_id="r-fresh-norm",
             ours_arr=np.array([1.0], dtype=np.float32), ref_arr=np.array([1.0], dtype=np.float32),
-            input_ours="1" * 64, input_ref="2" * 64, timestamp=t_fresh,
+            input_ours="1" * 64, input_ref="1" * 64, timestamp=t_fresh,
         )
         _write_array_evidence(
             store=store, cat=cat, decl_path=decl_path, record_id="wp44-late-v1",
             cell_id=cid_late, run_id="r-fresh-late",
             ours_arr=np.array([1.0], dtype=np.float32), ref_arr=np.array([9.0], dtype=np.float32),
-            input_ours="3" * 64, input_ref="4" * 64, timestamp=t_fresh + timedelta(seconds=1),
-            metadata={"confirmation_of": "D-LATE", "heldout_inputs_count": 2},
+            input_ours="a" * 64, input_ref="a" * 64, timestamp=t_fresh + timedelta(seconds=1),
+            metadata={"confirmation_of": "D-LATE", "heldout_inputs_count": 2, "heldout_inputs": ["a" * 64, "b" * 64]},
         )
         g_nc13 = grade_parity_record(
             decl_path,
