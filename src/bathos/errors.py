@@ -282,6 +282,9 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     # Parity WP05b --verify --reexecute subprocess re-execution error (spec 261123 §3.11.1).
     PARITY_REEXECUTE_ERROR = "parity_reexecute_error"
 
+    # Parity WP30b report diff error (spec 261123 §9.1, §12.2 WP30b).
+    PARITY_REPORT_DIFF_ERROR = "parity_report_diff_error"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -488,6 +491,8 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.PARITY_STALE_ERROR: "Re-run affected evidence runs, regenerate stale fixtures, or re-grade the parity record against the target revisions (`bth parity stale`).",
     # Parity WP05b re-execution (spec 261123 §3.11.1).
     BathosErrorCode.PARITY_REEXECUTE_ERROR: "Pass --verify alongside --reexecute and ensure stored evidence runs record valid executable argv/command entries that exit cleanly.",
+    # Parity WP30b report diff (spec 261123 §9.1, §12.2 WP30b).
+    BathosErrorCode.PARITY_REPORT_DIFF_ERROR: "Pass two valid parity_report.v1 JSON files to `bth parity report diff <report_a> <report_b>`.",
 }
 
 
@@ -713,6 +718,7 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "ParityVerifyError": BathosErrorCode.CATALOG_ERROR,
     "ParityBackendVersionMismatchError": BathosErrorCode.PARITY_BACKEND_VERSION_MISMATCH,
     "ParityReportVerifyError": BathosErrorCode.DOCUMENT_INVALID,
+    "ParityReportDiffError": BathosErrorCode.PARITY_REPORT_DIFF_ERROR,
     "CellEvidenceError": BathosErrorCode.DOCUMENT_INVALID,
     "PinCopyError": BathosErrorCode.DOCUMENT_INVALID,
     "ExitShimError": BathosErrorCode.DOCUMENT_INVALID,

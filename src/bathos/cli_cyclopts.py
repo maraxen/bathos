@@ -3967,6 +3967,31 @@ def parity_report_render_cmd(
         raise SystemExit(1) from None
 
 
+@parity_report_app.command(name="diff")
+def parity_report_diff_cmd(
+    report_a: str,
+    report_b: str,
+    *,
+    out: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Compare two ``parity_report.v1`` JSON files and emit cell/verdict/overlay/kind/metric diffs as JSON (WP30b)."""
+    from bathos.parity.report_diff import ParityReportDiffError, diff_parity_report_files
+
+    try:
+        diff = diff_parity_report_files(report_a, report_b)
+    except (ParityReportDiffError, OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+
+    rendered = json.dumps(diff, indent=2, sort_keys=True) + "\n"
+    if out:
+        Path(out).write_text(rendered, encoding="utf-8")
+        if not json_out:
+            print(f"wrote {out}")
+            return
+    print(rendered, end="")
+
+
 @parity_app.command(name="export")
 def parity_export_cmd(
     report_path: str,

@@ -446,6 +446,10 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
         if tol_f > 0 and tol_t > 0:
             quals.append(f"tolerated failing inputs ({tol_f} of {tol_t})")
 
+    shared_k = _shared_stages_count(report_body)
+    if shared_k > 0:
+        quals.append(f"shared stages ({shared_k})")
+
     ev_level = str(report_body.get("evidence_level", "self_reported"))
     quals.append(_evidence_token(ev_level))
     if parity_meta.get("reference_self_reported"):
@@ -459,6 +463,24 @@ def _has_in_house_reference(report_body: Mapping[str, Any]) -> bool:
         isinstance(r, Mapping) and r.get("in_house") is True and r.get("role", "comparator") == "comparator"
         for r in report_body.get("references", [])
     )
+
+
+def _shared_stages_count(report_body: Mapping[str, Any]) -> int:
+    ss = report_body.get("shared_stages")
+    if isinstance(ss, Mapping):
+        stages = ss.get("stages")
+        if isinstance(stages, Sequence) and not isinstance(stages, (str, bytes)):
+            return len(stages)
+        cnt = ss.get("declared_count")
+        if isinstance(cnt, int) and not isinstance(cnt, bool) and cnt >= 0:
+            return cnt
+        return 0
+    if isinstance(ss, Sequence) and not isinstance(ss, (str, bytes)):
+        return len(ss)
+    raw = report_body.get("shared_stage")
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        return len(raw)
+    return 0
 
 
 def _has_plugin_metric(report_body: Mapping[str, Any]) -> bool:
@@ -790,6 +812,37 @@ def validate_badge(t0: str, t1: str, report_body: Mapping[str, Any]) -> list[str
             errors.append(f"T1 missing {expected_tol_tok!r} qualifier")
     elif any(s.startswith("tolerated failing inputs (") for s in t1_segs):
         errors.append("T1 must not contain 'tolerated failing inputs' when tolerated_failing == 0")
+
+    shared_k = _shared_stages_count(report_body)
+    ss_obj = report_body.get("shared_stages")
+    if isinstance(ss_obj, Mapping):
+        dc = ss_obj.get("declared_count")
+        st_list = ss_obj.get("stages")
+        if (
+            isinstance(dc, int)
+            and not isinstance(dc, bool)
+            and isinstance(st_list, Sequence)
+            and not isinstance(st_list, (str, bytes))
+            and dc != len(st_list)
+        ):
+            errors.append(
+                f"shared_stages.declared_count ({dc}) disagrees with len(shared_stages.stages) ({len(st_list)})"
+            )
+    if any("shared stages" in s for s in t0_segs):
+        errors.append("T0 must not contain 'shared stages (k)' qualifier")
+    ss_claims = [s for s in t1_segs if "shared stages" in s]
+    ss_exact = [s for s in ss_claims if re.fullmatch(r"shared stages \((\d+)\)", s)]
+    for s in ss_claims:
+        if s not in ss_exact:
+            errors.append(f"T1 has a shared-stages segment that is not exactly 'shared stages (<k>)': {s!r}")
+    if len(ss_exact) > 1:
+        errors.append(f"T1 has {len(ss_exact)} 'shared stages (k)' tokens; expected one")
+    if shared_k > 0:
+        expected_ss_tok = f"shared stages ({shared_k})"
+        if expected_ss_tok not in t1_segs:
+            errors.append(f"T1 missing {expected_ss_tok!r} qualifier")
+    elif ss_exact:
+        errors.append("T1 must not contain 'shared stages (k)' when k = 0")
 
     # Deviations split validation on both T0 and T1 when deviations_by_category is provided (§9.3.4)
     decl_dev_k = int(cell_counts.get("declared_deviations") or 0)
