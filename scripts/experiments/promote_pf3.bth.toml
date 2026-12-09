@@ -4,10 +4,12 @@ hypothesis = "The PF3 gate family (G04, G06, G10, G11, G12, G13, G14, G15, G19, 
 [outcomes.pass]
 condition = "precision_cp_lower >= 0.90 AND recall_cp_lower >= 0.90 AND mutation_score >= 1.0 AND gates_cisternal_permitted == 13"
 decision = "PF3 corpus and live evaluator satisfy Spec 261123 §7.7 D2 calibration criteria; proceed to owner HITL confirmation of tests/gates/PF3/hitl_candidates.json."
+reasoning = "All 13 PF3 gates cleared 95% Clopper-Pearson bounds >= 0.90, 1.0 mutation score, zero misses, and cisternal shadow check."
 
 [outcomes.fail]
-condition = "precision_cp_lower < 0.90 OR recall_cp_lower < 0.90 OR mutation_score < 1.0 OR gates_cisternal_permitted < 13"
+condition = "NOT (precision_cp_lower >= 0.90 AND recall_cp_lower >= 0.90 AND mutation_score >= 1.0 AND gates_cisternal_permitted == 13)"
 decision = "PF3 gates remain at shadow; inspect per-gate misses, coverage deficits, or cisternal shadow check refusals."
+reasoning = "One or more PF3 pooled thresholds, per-gate exercise counts, or cisternal shadow checks failed."
 is_residual = true
 
 [result_schema]
