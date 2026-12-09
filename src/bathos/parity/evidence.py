@@ -179,6 +179,10 @@ def _normalize_per_input_side(
     arrays_in = raw_entry.get("arrays")
     reason_in = raw_entry.get("reason")
     if status == "accepted":
+        if raw_entry.get("refusal_code") is not None:
+            raise CellEvidenceError(
+                f"per_input[{inp_sha}].{side} with status='accepted' must not store 'refusal_code'"
+            )
         if not isinstance(arrays_in, Mapping) or not arrays_in:
             raise CellEvidenceError(
                 f"per_input[{inp_sha}].{side} with status='accepted' requires non-empty 'arrays'"
@@ -214,12 +218,20 @@ def _normalize_per_input_side(
         raise CellEvidenceError(
             f"per_input[{inp_sha}].{side} with status={status!r} requires a non-empty 'reason'"
         )
-    return {
+    out: dict[str, Any] = {
         "status": status,
         "accepted": False,
         "crashed": status == "crashed",
         "reason": reason_in.strip(),
     }
+    if "refusal_code" in raw_entry and raw_entry["refusal_code"] is not None:
+        rc = raw_entry["refusal_code"]
+        if not isinstance(rc, str) or not rc.strip():
+            raise CellEvidenceError(
+                f"per_input[{inp_sha}].{side}.refusal_code must be a non-empty string"
+            )
+        out["refusal_code"] = rc.strip()
+    return out
 
 
 def write_cell_evidence(
@@ -617,6 +629,8 @@ def _validate_per_input_records(
                 errors.append(f"{label}.crashed conflicts with status={status!r}")
             arrays_map = side_obj.get("arrays")
             if status == "accepted":
+                if side_obj.get("refusal_code") is not None:
+                    errors.append(f"{label}.refusal_code must be absent when status='accepted'")
                 if not isinstance(arrays_map, Mapping) or not arrays_map:
                     errors.append(f"{label}.arrays must be a non-empty mapping when accepted")
                     continue
@@ -647,6 +661,10 @@ def _validate_per_input_records(
                 reason = side_obj.get("reason")
                 if not isinstance(reason, str) or not reason.strip():
                     errors.append(f"{label}.reason must be a non-empty string when status={status!r}")
+                if "refusal_code" in side_obj and side_obj["refusal_code"] is not None:
+                    rc = side_obj["refusal_code"]
+                    if not isinstance(rc, str) or not rc.strip():
+                        errors.append(f"{label}.refusal_code must be a non-empty string when present")
 
     if len(set(saw_ref_values)) > 1:
         errors.append("per_input entries must consistently include or omit 'reference'")

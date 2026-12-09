@@ -232,6 +232,52 @@ def compare_per_input_statuses(ours_status: str, ref_status: str) -> tuple[bool,
     return True, "both_accepted"
 
 
+_EXIT_STATUS_RE = re.compile(r"\bexit_status\s*=\s*(-?\d+)\b")
+
+
+def is_typed_refusal_in_rejects_with(
+    side_entry: Mapping[str, Any],
+    rejects_with: Sequence[str | int] | None,
+) -> bool:
+    """True when a rejected per-input *side_entry* emitted a typed refusal listed in *rejects_with*."""
+    if not isinstance(side_entry, Mapping) or side_entry.get("status") != "rejected":
+        return False
+    allowed_excs, allowed_codes = validate_rejects_with(rejects_with)
+    if not allowed_excs and not allowed_codes:
+        return False
+    raw_code = side_entry.get("refusal_code")
+    if isinstance(raw_code, str) and raw_code.strip():
+        code = raw_code.strip()
+        if code in allowed_excs:
+            return True
+        return code.isdigit() and int(code) in allowed_codes
+    if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+        return raw_code in allowed_codes
+    reason = str(side_entry.get("reason") or "").strip()
+    if not reason:
+        return False
+    if reason in allowed_excs:
+        return True
+    head = reason.split(":", 1)[0].split("(", 1)[0].strip()
+    if head in allowed_excs:
+        return True
+    m = _EXIT_STATUS_RE.search(reason)
+    return m is not None and int(m.group(1)) in allowed_codes
+
+
+def compare_per_input_refusal_codes(
+    ours_side: Mapping[str, Any],
+    ref_side: Mapping[str, Any] | None,
+) -> tuple[bool, str | None, str | None]:
+    """Compare optional per-input ``refusal_code`` values on ``both_rejected`` (opt-in)."""
+    ours_raw = ours_side.get("refusal_code") if isinstance(ours_side, Mapping) else None
+    ref_raw = ref_side.get("refusal_code") if isinstance(ref_side, Mapping) else None
+    ours_code = ours_raw.strip() if isinstance(ours_raw, str) and ours_raw.strip() else None
+    ref_code = ref_raw.strip() if isinstance(ref_raw, str) and ref_raw.strip() else None
+    agreed = ours_code is not None and ref_code is not None and ours_code == ref_code
+    return agreed, ours_code, ref_code
+
+
 def canonical_input_digests_json(digests: Iterable[str]) -> str | None:
     """Return canonical sorted unique 64-hex JSON array, or ``None`` when empty (never ``'[]'``)."""
     unique = sorted({d.strip().lower() for d in digests if isinstance(d, str) and d.strip()})

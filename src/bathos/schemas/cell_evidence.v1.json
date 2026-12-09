@@ -179,6 +179,7 @@
         "accepted": { "type": "boolean" },
         "crashed": { "type": "boolean" },
         "reason": { "type": "string", "minLength": 1 },
+        "refusal_code": { "type": "string", "minLength": 1 },
         "arrays": {
           "type": "object",
           "additionalProperties": {

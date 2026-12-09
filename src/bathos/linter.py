@@ -5431,7 +5431,7 @@ def _matching_declared_entries(
 ) -> list[tuple[Path, dict[str, Any]]]:
     if module_name in declared:
         return declared[module_name]
-    rel_no_ext = rel_posix.removesuffix(".py")
+    rel_no_ext = rel_posix.removesuffix(".py").removesuffix(".rs")
     if rel_no_ext in declared:
         return declared[rel_no_ext]
     for key, entries in declared.items():
@@ -5440,7 +5440,11 @@ def _matching_declared_entries(
     return []
 
 
-def check_port_provenance(project_root: Path) -> list[LintIssue]:
+def check_port_provenance(
+    project_root: Path,
+    *,
+    extensions: Sequence[str] = (".py",),
+) -> list[LintIssue]:
     """Audit ``__provenance__``, ``[port_provenance]``, and clean-room consistency (WP22, #2314)."""
     from bathos.parity.provenance import (
         _is_excluded_scan_path,
@@ -5558,7 +5562,10 @@ def check_port_provenance(project_root: Path) -> list[LintIssue]:
                                         )
                                     )
 
-    scanned_records, scan_errors = scan_repo_provenance(project_root, exclude_tests=True)
+    ext_tuple = tuple(extensions)
+    scanned_records, scan_errors = scan_repo_provenance(
+        project_root, exclude_tests=True, extensions=ext_tuple
+    )
     for bad_path, msg in scan_errors:
         issues.append(
             LintIssue(
@@ -5651,7 +5658,7 @@ def check_port_provenance(project_root: Path) -> list[LintIssue]:
                 source = rec.path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 source = ""
-            for lineno, cue in find_cleanroom_source_contradictions(source):
+            for lineno, cue in find_cleanroom_source_contradictions(source, path=rec.path):
                 issues.append(
                     LintIssue(
                         path=rec.path,
@@ -5662,32 +5669,36 @@ def check_port_provenance(project_root: Path) -> list[LintIssue]:
                     )
                 )
 
-    for py_path in iter_project_files(project_root, ".py", event_name="lint.boundary_pruned"):
-        if _is_excluded_scan_path(project_root, py_path, exclude_tests=True):
+    for src_path in (
+        iter_project_files(project_root, ext_tuple, event_name="lint.boundary_pruned")
+        if ext_tuple
+        else ()
+    ):
+        if _is_excluded_scan_path(project_root, src_path, exclude_tests=True):
             continue
-        resolved_py = py_path.resolve()
-        if resolved_py in scanned_paths or resolved_py in sidecar_by_script:
+        resolved_src = src_path.resolve()
+        if resolved_src in scanned_paths or resolved_src in sidecar_by_script:
             continue
-        mod_name = _module_name_for_path(project_root, py_path)
+        mod_name = _module_name_for_path(project_root, src_path)
         try:
-            rel_posix = py_path.relative_to(project_root).as_posix()
+            rel_posix = src_path.relative_to(project_root).as_posix()
         except ValueError:
-            rel_posix = py_path.name
+            rel_posix = src_path.name
         if _matching_declared_entries(mod_name, rel_posix, declared_by_module) or (
             mod_name in sidecar_by_module
         ):
             continue
         try:
-            source = py_path.read_text(encoding="utf-8")
+            source = src_path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        cues = detect_undeclared_port_cues(source)
+        cues = detect_undeclared_port_cues(source, path=src_path)
         if cues:
             lineno, cue_desc = cues[0]
             issues.append(
                 LintIssue(
-                    path=py_path,
-                    directory=py_path.parent.name or "src",
+                    path=src_path,
+                    directory=src_path.parent.name or "src",
                     issue="port_provenance_missing",
                     severity=IssueSeverity.WARNING,
                     detail=(

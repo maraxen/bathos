@@ -100,7 +100,7 @@ _CLEANROOM_UPSTREAM_REF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-Form = Literal["call", "dict"]
+Form = Literal["call", "dict", "header"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,6 +360,319 @@ def _module_name_for_path(project_root: Path, path: Path) -> str:
     return ".".join(parts) if parts else path.stem
 
 
+def _scan_rust_raw_string(source: str, idx: int) -> tuple[int, int] | None:
+    """If *source* at *idx* starts a Rust raw string (`r#"..."#`, `br#"..."#`, `cr#"..."#`), return ``(end_idx, newlines)``."""
+    n = len(source)
+    if idx > 0 and (source[idx - 1].isalnum() or source[idx - 1] == "_"):
+        return None
+    if source.startswith(("br", "cr"), idx):
+        pos = idx + 2
+    elif source[idx] == "r":
+        pos = idx + 1
+    else:
+        return None
+    hashes = 0
+    while pos < n and source[pos] == "#":
+        hashes += 1
+        pos += 1
+    if pos >= n or source[pos] != '"':
+        return None
+    pos += 1
+    newlines = 0
+    closing = '"' + ("#" * hashes)
+    while pos < n:
+        if source[pos] == "\n":
+            newlines += 1
+            pos += 1
+            continue
+        if source.startswith(closing, pos):
+            return pos + len(closing), newlines
+        pos += 1
+    return n, newlines
+
+
+def _scan_rust_quoted_string(source: str, idx: int) -> tuple[int, int] | None:
+    """If *source* at *idx* starts a Rust ``"..."``, ``b"..."``, or ``c"..."`` string, return ``(end_idx, newlines)``."""
+    n = len(source)
+    if source[idx] == '"':
+        pos = idx + 1
+    elif source.startswith(('b"', 'c"'), idx) and (idx == 0 or not (source[idx - 1].isalnum() or source[idx - 1] == "_")):
+        pos = idx + 2
+    else:
+        return None
+    newlines = 0
+    while pos < n:
+        ch = source[pos]
+        if ch == "\\":
+            if pos + 1 < n and source[pos + 1] == "\n":
+                newlines += 1
+            pos += 2
+            continue
+        if ch == "\n":
+            newlines += 1
+        if ch == '"':
+            return pos + 1, newlines
+        pos += 1
+    return n, newlines
+
+
+def _scan_rust_char_literal(source: str, idx: int) -> int | None:
+    """If *source* at *idx* starts a Rust char literal (not a lifetime `'a`), return end index."""
+    n = len(source)
+    if source[idx] != "'":
+        return None
+    if idx + 1 >= n:
+        return None
+    if source[idx + 1] == "\\":
+        pos = idx + 2
+        if pos >= n or source[pos] == "\n":
+            return None
+        pos += 1
+        limit = min(n, pos + 16)
+        while pos < limit:
+            if source[pos] == "\n":
+                return None
+            if source[pos] == "'":
+                return pos + 1
+            pos += 1
+        return None
+    if idx + 2 < n and source[idx + 1] != "'" and source[idx + 1] != "\n" and source[idx + 2] == "'":
+        return idx + 3
+    return None
+
+
+def _iter_rust_comments(source: str) -> list[tuple[int, str]]:
+    """Lex Rust comments (`//`, `//!`, `///`, nested `/* ... */`), ignoring string/char literals."""
+    chunks: list[tuple[int, str]] = []
+    n = len(source)
+    i = 0
+    lineno = 1
+    while i < n:
+        raw_res = _scan_rust_raw_string(source, i)
+        if raw_res is not None:
+            i, nl = raw_res
+            lineno += nl
+            continue
+        str_res = _scan_rust_quoted_string(source, i)
+        if str_res is not None:
+            i, nl = str_res
+            lineno += nl
+            continue
+        char_end = _scan_rust_char_literal(source, i)
+        if char_end is not None:
+            i = char_end
+            continue
+        if source.startswith("//", i):
+            end = source.find("\n", i)
+            if end == -1:
+                end = n
+            chunks.append((lineno, source[i:end]))
+            i = end
+            continue
+        if source.startswith("/*", i):
+            depth = 1
+            cur_line = lineno
+            line_start = i
+            i += 2
+            while i < n and depth > 0:
+                if source.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif source.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                elif source[i] == "\n":
+                    chunks.append((cur_line, source[line_start:i]))
+                    i += 1
+                    lineno += 1
+                    cur_line = lineno
+                    line_start = i
+                else:
+                    i += 1
+            if line_start < i:
+                chunks.append((cur_line, source[line_start:i]))
+            continue
+        if source[i] == "\n":
+            lineno += 1
+        i += 1
+    return chunks
+
+
+_RUST_KV_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*([:=])\s*")
+
+
+def _parse_rust_kv_fields(text: str) -> dict[str, str | None]:
+    import json
+
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        parsed = json.loads(stripped)
+        if not isinstance(parsed, dict):
+            raise ValueError("expected JSON object in @provenance header")
+        fields: dict[str, str | None] = {}
+        for k, v in parsed.items():
+            if not isinstance(k, str) or (v is not None and not isinstance(v, str)):
+                raise ValueError("provenance fields must be string literals or None")
+            fields[k] = v
+        unknown = sorted(set(fields) - _PROVENANCE_FIELD_NAMES)
+        if unknown:
+            raise ValueError(f"unknown provenance fields: {unknown}")
+        return fields
+
+    fields = {}
+    pos = 0
+    n = len(stripped)
+    while pos < n:
+        while pos < n and (stripped[pos].isspace() or stripped[pos] in (",", ";")):
+            pos += 1
+        if pos >= n:
+            break
+        m = _RUST_KV_KEY_RE.match(stripped[pos:])
+        if m is None:
+            raise ValueError(f"unexpected token in @provenance header near {stripped[pos:pos + 24]!r}")
+        key = m.group(1)
+        pos += m.end()
+        if pos >= n:
+            raise ValueError(f"missing value for provenance field {key!r}")
+        ch = stripped[pos]
+        if ch in ('"', "'"):
+            quote = ch
+            pos += 1
+            buf: list[str] = []
+            closed = False
+            while pos < n:
+                c = stripped[pos]
+                if c == "\\" and pos + 1 < n:
+                    buf.append(stripped[pos + 1])
+                    pos += 2
+                    continue
+                if c == quote:
+                    pos += 1
+                    closed = True
+                    break
+                buf.append(c)
+                pos += 1
+            if not closed:
+                raise ValueError(f"unterminated string in @provenance field {key!r}")
+            val: str | None = "".join(buf)
+        else:
+            end = pos
+            while end < n and not stripped[end].isspace() and stripped[end] not in (",", ";"):
+                end += 1
+            token = stripped[pos:end]
+            val = None if token in ("None", "null") else token
+            pos = end
+        fields[key] = val
+
+    unknown = sorted(set(fields) - _PROVENANCE_FIELD_NAMES)
+    if unknown:
+        raise ValueError(f"unknown provenance fields: {unknown}")
+    return fields
+
+
+def _strip_rust_comment_line(raw: str) -> tuple[bool, str]:
+    """Return ``(is_inner_doc, cleaned_text)`` for one Rust comment chunk line."""
+    s = raw.lstrip()
+    if s.startswith("//!"):
+        return True, s[3:].strip()
+    if s.startswith("/*!"):
+        body = s[3:]
+        if body.endswith("*/"):
+            body = body[:-2]
+        return True, body.strip()
+    if s.startswith("///"):
+        return False, s[3:].strip()
+    if s.startswith("//"):
+        return False, s[2:].strip()
+    if s.startswith("/*"):
+        body = s[2:]
+        if body.endswith("*/"):
+            body = body[:-2]
+        return False, body.strip()
+    if s.endswith("*/"):
+        s = s[:-2].rstrip()
+    if s.startswith("*"):
+        s = s[1:].strip()
+    return False, s.strip()
+
+
+def parse_rust_provenance(
+    source: str,
+    *,
+    path: Path | str = "<memory>",
+    module_name: str = "",
+) -> ScannedProvenance | None:
+    """Parse ``//! @provenance`` headers from Rust *source* via dedicated comment lexer (never Python AST)."""
+    fpath = Path(path)
+    comments = _iter_rust_comments(source)
+    headers: list[tuple[int, str]] = []
+    idx = 0
+    while idx < len(comments):
+        lineno, raw_text = comments[idx]
+        is_inner, cleaned = _strip_rust_comment_line(raw_text)
+        if not is_inner and raw_text.lstrip().startswith("*") and headers:
+            # Continuation line inside a /*! ... */ block is only handled below.
+            idx += 1
+            continue
+        if is_inner and re.match(r"^@provenance(?:\b|$)", cleaned):
+            tail = cleaned[len("@provenance") :].lstrip(" :\t")
+            parts: list[str] = [tail] if tail else []
+            prev_line = lineno
+            in_block = raw_text.lstrip().startswith("/*!") and not raw_text.rstrip().endswith("*/")
+            j = idx + 1
+            while j < len(comments):
+                next_line, next_raw = comments[j]
+                if next_line != prev_line + 1:
+                    break
+                next_inner, next_cleaned = _strip_rust_comment_line(next_raw)
+                if not in_block and not next_inner:
+                    break
+                if in_block and next_raw.rstrip().endswith("*/"):
+                    if (
+                        next_cleaned
+                        and not re.match(r"^@provenance(?:\b|$)", next_cleaned)
+                        and (_RUST_KV_KEY_RE.match(next_cleaned) or (parts and parts[0].lstrip().startswith("{")))
+                    ):
+                        parts.append(next_cleaned)
+                    j += 1
+                    break
+                if not next_cleaned:
+                    break
+                if re.match(r"^@provenance(?:\b|$)", next_cleaned):
+                    break
+                if _RUST_KV_KEY_RE.match(next_cleaned) or (
+                    parts and parts[0].lstrip().startswith("{")
+                ) or (not parts and next_cleaned.startswith("{")):
+                    parts.append(next_cleaned)
+                    prev_line = next_line
+                    j += 1
+                    continue
+                break
+            headers.append((lineno, " ".join(parts)))
+            idx = j
+            continue
+        idx += 1
+
+    if not headers:
+        return None
+    if len(headers) > 1:
+        raise ValueError("multiple @provenance headers")
+    header_lineno, body_text = headers[0]
+    raw_fields = _parse_rust_kv_fields(body_text)
+    clean = _validate_scanned_fields(raw_fields)
+    return ScannedProvenance(
+        path=fpath,
+        module_name=module_name or fpath.stem,
+        upstream=str(clean["upstream"]),
+        relationship=str(clean["relationship"]),
+        revision=clean["revision"],
+        licence=clean["licence"],
+        waiver_reason=clean["waiver_reason"],
+        form="header",
+        lineno=header_lineno,
+    )
+
+
 def parse_module_provenance(
     source: str,
     *,
@@ -420,23 +733,27 @@ def scan_repo_provenance(
     project_root: Path,
     *,
     exclude_tests: bool = False,
+    extensions: Sequence[str] = (".py",),
 ) -> tuple[list[ScannedProvenance], list[tuple[Path, str]]]:
-    """Scan all Python modules under *project_root* for ``__provenance__`` without importing."""
+    """Scan modules under *project_root* for provenance declarations without importing or executing code."""
     root = Path(project_root)
     records: list[ScannedProvenance] = []
     errors: list[tuple[Path, str]] = []
-    for py_path in iter_project_files(root, ".py", event_name="lint.provenance_boundary_pruned"):
-        if _is_excluded_scan_path(root, py_path, exclude_tests=exclude_tests):
+    ext_tuple = tuple(extensions)
+    if not ext_tuple:
+        return records, errors
+    for src_path in iter_project_files(root, ext_tuple, event_name="lint.provenance_boundary_pruned"):
+        if _is_excluded_scan_path(root, src_path, exclude_tests=exclude_tests):
             continue
         try:
-            source = py_path.read_text(encoding="utf-8")
-            rec = parse_module_provenance(
-                source,
-                path=py_path,
-                module_name=_module_name_for_path(root, py_path),
-            )
+            source = src_path.read_text(encoding="utf-8")
+            mod_name = _module_name_for_path(root, src_path)
+            if src_path.suffix == ".rs":
+                rec = parse_rust_provenance(source, path=src_path, module_name=mod_name)
+            else:
+                rec = parse_module_provenance(source, path=src_path, module_name=mod_name)
         except (OSError, UnicodeDecodeError, SyntaxError, ValueError) as exc:
-            errors.append((py_path, str(exc)))
+            errors.append((src_path, str(exc)))
             continue
         if rec is not None:
             records.append(rec)
@@ -447,8 +764,13 @@ def _iter_docstrings_and_comments(
     source: str,
     *,
     tree: ast.Module | None = None,
+    path: Path | str | None = None,
+    language: str | None = None,
 ) -> list[tuple[int, str]]:
-    """Collect ``(lineno, text)`` for module/class/function docstrings and ``#`` comments."""
+    """Collect ``(lineno, text)`` for docstrings and comments (routing `.rs` to Rust lexer, never Python AST)."""
+    if language == "rust" or (path is not None and str(path).endswith(".rs")):
+        return _iter_rust_comments(source)
+
     chunks: list[tuple[int, str]] = []
     parsed_tree = tree
     if parsed_tree is None:
@@ -489,11 +811,13 @@ def detect_undeclared_port_cues(
     source: str,
     *,
     tree: ast.Module | None = None,
+    path: Path | str | None = None,
+    language: str | None = None,
 ) -> list[tuple[int, str]]:
-    """Detect port-origin phrasing in docstrings and comments (zero-import AST/tokenizer scan)."""
+    """Detect port-origin phrasing in docstrings and comments (zero-import AST/tokenizer or Rust comment scan)."""
     hits: list[tuple[int, str]] = []
     seen_lines: set[int] = set()
-    for lineno, text in _iter_docstrings_and_comments(source, tree=tree):
+    for lineno, text in _iter_docstrings_and_comments(source, tree=tree, path=path, language=language):
         for cue_name, pattern in _PORT_CUE_PATTERNS:
             m = pattern.search(text)
             if m is not None and lineno not in seen_lines:
@@ -507,10 +831,12 @@ def find_cleanroom_source_contradictions(
     source: str,
     *,
     tree: ast.Module | None = None,
+    path: Path | str | None = None,
+    language: str | None = None,
 ) -> list[tuple[int, str]]:
     """Find upstream implementation leaks (file:line refs, copied/ported cues) in clean-room code."""
     hits: list[tuple[int, str]] = []
-    for lineno, text in _iter_docstrings_and_comments(source, tree=tree):
+    for lineno, text in _iter_docstrings_and_comments(source, tree=tree, path=path, language=language):
         for cue_name, pattern in _CLEANROOM_UPSTREAM_REF_PATTERNS:
             m = pattern.search(text)
             if m is not None:
@@ -526,6 +852,7 @@ __all__ = [
     "extract_spec_sha256_chain",
     "find_cleanroom_source_contradictions",
     "parse_module_provenance",
+    "parse_rust_provenance",
     "project_implementer_result",
     "project_implementer_view",
     "scan_repo_provenance",
