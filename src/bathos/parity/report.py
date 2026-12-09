@@ -32,6 +32,7 @@ from bathos.parity.grader import CellOverlayHook, environment_note, grade_parity
 from bathos.parity.grader_env import resolve_chained_base_result
 from bathos.parity.judgement import JudgementError, load_judgement
 from bathos.parity.pathdisplay import display_path
+from bathos.parity.pins import build_staleness_report_section
 from bathos.parity.schema import (
     ENVIRONMENT_STORE_KEYS,
     WEIGHTS_CHECKPOINT_STATUSES_GRADABLE,
@@ -512,6 +513,11 @@ def build_parity_report(
         if "discrepancies" in opt
         else _build_discrepancies_section(result=result, store=store)
     )
+    staleness_t2 = (
+        opt["staleness"]
+        if "staleness" in opt
+        else build_staleness_report_section(result=result, declaration=declaration, store=store)
+    )
     # Report body WITHOUT badge (§9.3.3 no hash cycle)
     report_body: dict[str, Any] = {
         "schema_version": REPORT_SCHEMA_VERSION,
@@ -573,10 +579,10 @@ def build_parity_report(
         "not_covered_cells": [c for c in cells_sorted if c.get("verdict") == "not_covered"],
         "supplementary": list(result.get("supplementary", [])),
         "checks_admissibility": list(result.get("checks_admissibility", [])),
-        "consistency_flags": [],
-        "first_divergence": "not computed",
+        "consistency_flags": list(result.get("consistency_flags") or []),
+        "first_divergence": "not computed" if result.get("first_divergence") is None else result["first_divergence"],
         "discrepancies": discrepancies_t2,
-        "staleness": opt.get("staleness", "not computed"),
+        "staleness": staleness_t2,
         "amendments": opt.get("amendments", "not computed"),
         "audit": opt.get("audit", "not computed"),
         "provenance": opt.get("provenance", "not computed"),
@@ -1241,6 +1247,17 @@ def _format_discrepancies_summary(val: Any) -> str:
     return str(val)
 
 
+def _format_staleness_summary(val: Any) -> str:
+    """Format T2 ``staleness`` field (dict or legacy string) safely for MD/HTML."""
+    if isinstance(val, Mapping):
+        tok = str(val.get("freshness_token") or val.get("freshness") or "current")
+        reasons = [str(r) for r in (val.get("reasons") or ()) if str(r).strip()]
+        if reasons:
+            return f"{tok} ({', '.join(reasons[:4])})"
+        return tok
+    return str(val)
+
+
 def _worst_cells(cells: list[Mapping[str, Any]], limit: int = 5) -> list[Mapping[str, Any]]:
     def _score(cell: Mapping[str, Any]) -> tuple[int, float]:
         verdict = str(cell.get("verdict"))
@@ -1308,7 +1325,7 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
         f"- **Gates:** {_render_gates_summary(report['gates'])}",
         f"- **Prior records on pair:** {report['prior_records_on_pair']}",
         f"- **Discrepancies:** {_format_discrepancies_summary(report['discrepancies'])}",
-        f"- **Staleness:** {report['staleness']}",
+        f"- **Staleness:** {_format_staleness_summary(report['staleness'])}",
         f"- **Amendments:** {report['amendments']}",
         f"- **Audit:** {report['audit']}",
         f"- **Provenance:** {report['provenance']}",
@@ -1454,7 +1471,7 @@ th {{ background: #f6f8fa; }}
   <li><strong>Gates:</strong> {_e(_render_gates_summary(report['gates']))}</li>
   <li><strong>Prior records on pair:</strong> {_e(report['prior_records_on_pair'])}</li>
   <li><strong>Discrepancies:</strong> {_e(_format_discrepancies_summary(report['discrepancies']))}</li>
-  <li><strong>Staleness:</strong> {_e(report['staleness'])}</li>
+  <li><strong>Staleness:</strong> {_e(_format_staleness_summary(report['staleness']))}</li>
   <li><strong>Amendments:</strong> {_e(report['amendments'])}</li>
   <li><strong>Audit:</strong> {_e(report['audit'])}</li>
   <li><strong>Provenance:</strong> {_e(report['provenance'])}</li>

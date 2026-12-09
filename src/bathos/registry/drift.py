@@ -20,6 +20,7 @@ from typing import Any
 from bathos.catalog import write_run
 from bathos.config import default_catalog_dir
 from bathos.git import capture_git_state
+from bathos.parity.pins import diff_registry_surfaces, infer_registry_repo_and_pin
 from bathos.parity.store import require_parity_store, resolve_start_dir
 from bathos.registry.extractors import load_extractor
 from bathos.registry.extractors.python_ast import (
@@ -29,7 +30,7 @@ from bathos.registry.extractors.python_ast import (
     resolve_explicit_checkout,
     verify_checkout,
 )
-from bathos.registry.models import DriftRecord, KnobEntry, ReferenceSurface
+from bathos.registry.models import DriftRecord, ReferenceSurface
 from bathos.registry.store import (
     load_extraction_config,
     load_registry,
@@ -69,17 +70,6 @@ class DriftResult:
         }
 
 
-def _knob_signature(knob: KnobEntry) -> tuple[Any, ...]:
-    return (
-        knob.type,
-        knob.default_repr,
-        knob.resolved,
-        knob.unresolved_reason,
-        knob.source,
-        knob.line,
-    )
-
-
 def diff_surfaces(
     committed: ReferenceSurface,
     fresh: ReferenceSurface,
@@ -88,30 +78,12 @@ def diff_surfaces(
     ignore_manual: bool = True,
 ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """Return ``(added_refs, removed_refs, changed_refs)`` from *committed* to *fresh*."""
-    expected_map = {
-        k.ref: k
-        for k in committed.knobs
-        if (repo is None or k.repo == repo) and (not ignore_manual or not k.is_manual)
-    }
-    fresh_map = {
-        k.ref: k
-        for k in fresh.knobs
-        if (repo is None or k.repo == repo) and (not ignore_manual or not k.is_manual)
-    }
-
-    expected_refs = set(expected_map)
-    fresh_refs = set(fresh_map)
-
-    added = tuple(sorted(fresh_refs - expected_refs))
-    removed = tuple(sorted(expected_refs - fresh_refs))
-    changed = tuple(
-        sorted(
-            ref
-            for ref in (expected_refs & fresh_refs)
-            if _knob_signature(expected_map[ref]) != _knob_signature(fresh_map[ref])
-        )
+    return diff_registry_surfaces(
+        committed,
+        fresh,
+        repo=repo,
+        ignore_manual=ignore_manual,
     )
-    return added, removed, changed
 
 
 def _infer_repo_and_pin(
@@ -119,21 +91,7 @@ def _infer_repo_and_pin(
     config: Mapping[str, Any] | None,
     family: str,
 ) -> tuple[str, str]:
-    if config and config.get("repo"):
-        repo = str(config["repo"])
-    elif family and family in surface.commits:
-        repo = family
-    elif len(surface.commits) == 1:
-        repo = next(iter(surface.commits))
-    elif surface.knobs:
-        repo = surface.knobs[0].repo
-    else:
-        raise ValueError("Cannot infer target repo/commit from registry snapshot or config")
-
-    pin = surface.commits.get(repo, "")
-    if not pin:
-        raise ValueError(f"Registry snapshot has no pinned commit for repo {repo!r}")
-    return repo, pin
+    return infer_registry_repo_and_pin(surface, config, family)
 
 
 def _record_tracked_drift_run(

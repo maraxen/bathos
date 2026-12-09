@@ -3538,10 +3538,12 @@ def parity_grade_cmd(
     out: str = "",
     as_of: str = "",
     verify: bool = False,
+    reexecute: bool = False,
     no_track: bool = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Grade a parity record declaration against stored ``cell_evidence.v1`` (WP05d)."""
+    from bathos.errors import ParityReexecuteError
     from bathos.parity.badge import format_kind_set
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
@@ -3559,12 +3561,14 @@ def parity_grade_cmd(
             as_of=as_of or None,
             output_path=out or None,
             verify=verify,
+            reexecute=reexecute,
             track_run=not no_track,
         )
     except (
         ParityDeclareError,
         ParityLedgerError,
         ParityGradeError,
+        ParityReexecuteError,
         ParityValidationError,
         ParityVerifyError,
         CellEvidenceError,
@@ -3578,24 +3582,30 @@ def parity_grade_cmd(
 
     if verify and json_out:
         # The stored result, not the replayed one: the replay carries the verifier's numpy and store.
-        # Print the object parsed from the bytes that were verified; the file is not read again.
-        stored = res.stored_result
+        # Under --reexecute, emit the re-executed result payload with updated evidence levels/verdicts.
+        result_obj = res.result if reexecute else res.stored_result
         verify_payload = {
-            "verified": True,
-            "result_verified": True,
+            "verified": bool(res.verified),
+            "result_verified": bool(res.verified),
             "environment_note": res.environment_note,
             "environment_differs": res.environment_differs,
             "result_path": str(res.result_path),
-            "result": stored,
+            "result": result_obj,
         }
+        if reexecute:
+            verify_payload["reexecuted"] = True
         print(json.dumps(verify_payload, indent=2, sort_keys=True))
     elif json_out:
         print(json.dumps(res.result, indent=2, sort_keys=True))
     elif verify:
         if res.environment_note:
             print(res.environment_note)
-        print(f"VERIFIED: {res.result_path}")
-        print("result_verified: true")
+        if reexecute and not res.verified:
+            print(f"REEXECUTION MISMATCH: {res.result_path}")
+            print("result_verified: false")
+        else:
+            print(f"VERIFIED: {res.result_path}")
+            print("result_verified: true")
     else:
         clauses = res.result.get("clauses", [])
         clause_parts: list[str] = []
@@ -4416,6 +4426,51 @@ def parity_metrics_graduation_report_cmd(
             f"OD16 graduation report: {len(res['proposals'])} proposal(s), "
             f"{len(res['rejected'])} rejected, cards_written={res['cards_written']}"
         )
+
+
+@parity_app.command(name="stale")
+def parity_stale_cmd(
+    record: str,
+    *,
+    against: str = "",
+    reference_head: Annotated[tuple[str, ...], cyclopts.Parameter(name="--reference-head")] = (),
+    parity_store: str = "",
+    catalog_dir: str = "",
+    decl_path: str = "",
+    result_path: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Assess unified per-cell pin staleness for a parity record against target revisions (WP45)."""
+    from bathos.errors import ParityStaleError
+    from bathos.parity.pins import assess_record_staleness
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    try:
+        res = assess_record_staleness(
+            record,
+            decl_path=decl_path or None,
+            result_path=result_path or None,
+            parity_store=parity_store or None,
+            catalog_dir=catalog_dir or None,
+            against_rev=against or None,
+            reference_heads=list(reference_head) if reference_head else None,
+        )
+    except (
+        ParityStaleError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+
+    if json_out:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    else:
+        print(f"{res['record_id']}: {res['freshness_token']}")
+        for sc in res.get("stale_cells", []):
+            print(f"  - {sc['cell_id']} ({sc['verdict']}): {', '.join(sc['overlays'])}")
 
 
 if __name__ == "__main__":

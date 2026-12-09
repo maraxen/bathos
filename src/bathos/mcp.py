@@ -11453,6 +11453,72 @@ parity_ledger_backfill_tool.__annotations__["json_output"] = Annotated[
 ]
 
 
+def parity_stale_tool(
+    record: str = "",
+    against: str = "",
+    reference_heads: list[str] | None = None,
+    parity_store: str = "",
+    catalog_dir: str = "",
+    decl_path: str = "",
+    result_path: str = "",
+) -> dict:
+    """Assess unified per-cell pin staleness for a parity record (WP45)."""
+    from bathos.errors import EXCEPTION_TO_CODE, ParityStaleError
+    from bathos.parity.pins import assess_record_staleness
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    try:
+        if not record:
+            raise ValueError("record is required")
+        res = assess_record_staleness(
+            record,
+            decl_path=decl_path or None,
+            result_path=result_path or None,
+            parity_store=parity_store or None,
+            catalog_dir=catalog_dir or None,
+            against_rev=against or None,
+            reference_heads=reference_heads,
+        )
+    except (
+        ParityStaleError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.CATALOG_ERROR)
+        return {
+            "ok": False,
+            "error": str(exc),
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+        }
+    return {"ok": True, **res}
+
+
+@cisternal.tool(registry="bathos", name="parity_stale")
+@traced_tool
+async def mcp_parity_stale_tool(
+    record: str = "",
+    against: str = "",
+    reference_heads: list[str] | None = None,
+    parity_store: str = "",
+    catalog_dir: str = "",
+    decl_path: str = "",
+    result_path: str = "",
+) -> dict:
+    """Assess unified per-cell pin staleness for a parity record (WP45)."""
+    return parity_stale_tool(
+        record=record,
+        against=against,
+        reference_heads=reference_heads,
+        parity_store=parity_store,
+        catalog_dir=catalog_dir,
+        decl_path=decl_path,
+        result_path=result_path,
+    )
+
+
 @cisternal.tool(registry="bathos", name="parity_ledger_backfill")
 @traced_tool
 @require_write_token
@@ -13140,6 +13206,7 @@ _WIRED = wire(
         "parity_metrics_graduation_report",
         "parity_audit",
         "parity_ledger_backfill",
+        "parity_stale",
         "closing_verify",
         "closing_dry_run",
         # closure register (#3350)
