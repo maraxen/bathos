@@ -19,7 +19,7 @@ import pytest
 
 from bathos.catalog import write_run
 from bathos.linter import IssueSeverity, check_port_provenance
-from bathos.parity.compared_call import compared_call
+from bathos.parity.compared_call import compared_call, digest_value
 from bathos.parity.corpus import (
     compare_per_input_refusal_codes,
     compare_per_input_statuses,
@@ -46,7 +46,7 @@ from bathos.parity.provenance import (
 from bathos.parity.store import ParityStore
 from bathos.schema import Run
 from tests._parity_clock import freeze_ledger_clock
-from tests._parity_compared_calls import both_sides
+from tests._parity_compared_calls import matching_both_sides, seed_passing_nc
 from tests._parity_env_seed import complete_reference_env_blob, without_declared_frameworks
 from tests._parity_judgements import install_declare_seed
 from tests.test_parity_grader_core import _anchored, _cell_id, _workspace
@@ -95,6 +95,8 @@ def _add_exe_run(
     *,
     calls: list[dict[str, Any]],
     env_blob_sha256: str,
+    input_sha: str,
+    scores: np.ndarray,
 ) -> None:
     run = _anchored(decl_path, run_id)
     run.env_blob_sha256 = env_blob_sha256
@@ -106,9 +108,9 @@ def _add_exe_run(
         record_id="demo-record-v1",
         cell_id=_cell_id(decl, 0),
         run_id=run_id,
-        ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+        ours_arrays={"scores": scores},
+        reference_arrays={"scores": scores},
+        input_sha256={"ours": [input_sha], "reference": [input_sha]},
         compared_calls=calls,
         witnesses={
             "reference_checkout": {
@@ -254,21 +256,48 @@ def test_t32a_record_executable_code_key_and_g06_g07_flags(tmp_path: Path) -> No
             },
         },
     )
-    ref_call = [r for r in copy.deepcopy(both_sides()) if r["side"] == "reference"]
+    scores = np.array([1.0, 2.0], dtype=np.float32)
+    scores_sha = digest_value(scores)
+    ref_call = [
+        dict(r, input_sha256=inp_sha)
+        for r in matching_both_sides({"scores": scores}, {"scores": scores})
+        if r["side"] == "reference"
+    ]
     with compared_call(
         side="ours",
         frameworks=["other"],
         runtime_witness={"LOOK_SURVEY": "0", "surface_tol": 1e-6, "elf_sha256": sha1},
     ) as cc_ok1:
-        cc_ok1.record_executable(exe1, input_sha256=inp_sha, exit_status=0, output_sha256="1" * 64, code_key=True)
+        cc_ok1.record_executable(exe1, input_sha256=inp_sha, exit_status=0, output_sha256=scores_sha, code_key=True)
     with compared_call(
         side="ours",
         frameworks=["other"],
         runtime_witness={"LOOK_SURVEY": "0", "surface_tol": 1e-6, "elf_sha256": sha1},
     ) as cc_ok2:
-        cc_ok2.record_executable(exe1, input_sha256=inp_sha, exit_status=0, output_sha256="1" * 64, code_key="binary_hash")
-    _add_exe_run(store_ok, cat_ok, decl_ok, decl_path_ok, "run-ok-1", calls=cc_ok1.records + ref_call, env_blob_sha256=env_ok)
-    _add_exe_run(store_ok, cat_ok, decl_ok, decl_path_ok, "run-ok-2", calls=cc_ok2.records + ref_call, env_blob_sha256=env_ok)
+        cc_ok2.record_executable(exe1, input_sha256=inp_sha, exit_status=0, output_sha256=scores_sha, code_key="binary_hash")
+    _add_exe_run(
+        store_ok,
+        cat_ok,
+        decl_ok,
+        decl_path_ok,
+        "run-ok-1",
+        calls=cc_ok1.records + ref_call,
+        env_blob_sha256=env_ok,
+        input_sha=inp_sha,
+        scores=scores,
+    )
+    _add_exe_run(
+        store_ok,
+        cat_ok,
+        decl_ok,
+        decl_path_ok,
+        "run-ok-2",
+        calls=cc_ok2.records + ref_call,
+        env_blob_sha256=env_ok,
+        input_sha=inp_sha,
+        scores=scores,
+    )
+    seed_passing_nc(store_ok, cat_ok, "demo-record-v1", decl_ok["use"][0]["id"])
     res_ok = grade_parity_record(decl_path_ok, parity_store=store_ok, catalog_dir=cat_ok, track_run=False)
     assert res_ok.result["cells"][0]["verdict"] == "pass"
 
@@ -326,15 +355,36 @@ def test_t32a_record_executable_code_key_and_g06_g07_flags(tmp_path: Path) -> No
         frameworks=["other"],
         runtime_witness={"LOOK_SURVEY": "0", "surface_tol": 1e-6, "elf_sha256": sha1},
     ) as cc_b1:
-        cc_b1.record_executable(exe1, input_sha256=inp_sha, exit_status=0, output_sha256="1" * 64, code_key=True)
+        cc_b1.record_executable(exe1, input_sha256=inp_sha, exit_status=0, output_sha256=scores_sha, code_key=True)
     with compared_call(
         side="ours",
         frameworks=["other"],
         runtime_witness={"LOOK_SURVEY": "1", "surface_tol": 1e-6, "elf_sha256": sha2},
     ) as cc_b2:
-        cc_b2.record_executable(exe2, input_sha256=inp_sha, exit_status=0, output_sha256="1" * 64, code_key=sha2)
-    _add_exe_run(store_bad, cat_bad, decl_bad, decl_path_bad, "run-b1", calls=cc_b1.records + ref_call, env_blob_sha256=env_rel)
-    _add_exe_run(store_bad, cat_bad, decl_bad, decl_path_bad, "run-b2", calls=cc_b2.records + ref_call, env_blob_sha256=env_quick)
+        cc_b2.record_executable(exe2, input_sha256=inp_sha, exit_status=0, output_sha256=scores_sha, code_key=sha2)
+    _add_exe_run(
+        store_bad,
+        cat_bad,
+        decl_bad,
+        decl_path_bad,
+        "run-b1",
+        calls=cc_b1.records + ref_call,
+        env_blob_sha256=env_rel,
+        input_sha=inp_sha,
+        scores=scores,
+    )
+    _add_exe_run(
+        store_bad,
+        cat_bad,
+        decl_bad,
+        decl_path_bad,
+        "run-b2",
+        calls=cc_b2.records + ref_call,
+        env_blob_sha256=env_quick,
+        input_sha=inp_sha,
+        scores=scores,
+    )
+    seed_passing_nc(store_bad, cat_bad, "demo-record-v1", decl_bad["use"][0]["id"])
     res_bad = grade_parity_record(decl_path_bad, parity_store=store_bad, catalog_dir=cat_bad, track_run=False)
     cell_bad = res_bad.result["cells"][0]
     assert cell_bad["verdict"] == "inconclusive"
@@ -429,6 +479,40 @@ def _setup_corpus_ws(
     return store_dir, cat_dir, decl_path, csha, cid
 
 
+def _make_accepted_side_call(side: str, inp_sha: str, arrays: dict[str, Any]) -> dict[str, Any]:
+    for rec in matching_both_sides(arrays, arrays):
+        if rec["side"] == side:
+            out = dict(rec)
+            out["input_sha256"] = inp_sha
+            return out
+    raise AssertionError(f"missing {side} record")
+
+
+def _make_rejected_side_call(
+    side: str,
+    inp_sha: str,
+    *,
+    exception_name: str | None = None,
+    exit_status: int | None = None,
+) -> dict[str, Any]:
+    if exit_status is not None:
+        with compared_call(side=side, frameworks=["none"]) as cc:
+            cc.record_executable("/bin/false", input_sha256=inp_sha, exit_status=exit_status)
+        out = dict(cc.records[0])
+        out["input_sha256"] = inp_sha
+        return out
+    exc_cls = type(str(exception_name or "RefusalError"), (Exception,), {})
+
+    def _raise_refusal(x: Any) -> Any:
+        raise exc_cls(x)
+
+    with compared_call(side=side, frameworks=["none"]) as cc, pytest.raises(exc_cls):
+        cc.call(_raise_refusal, inp_sha)
+    out = dict(cc.records[0])
+    out["input_sha256"] = inp_sha
+    return out
+
+
 def test_t32b_paper1_compat_default_and_opt_in_in_scope_refused_and_refusal_codes(tmp_path: Path) -> None:
     corpus = sorted(hashlib.sha256(f"cad-{i}".encode()).hexdigest() for i in range(4))
     arr_ok = np.array([1, 2], dtype=np.int64)
@@ -461,6 +545,12 @@ def test_t32b_paper1_compat_default_and_opt_in_in_scope_refused_and_refusal_code
         corpus=corpus[:2],
         rejects_with=["RefusalNotBuilt", 2],
     )
+    calls_p1 = [
+        _make_rejected_side_call("ours", corpus[0], exception_name="RefusalNotBuilt"),
+        _make_rejected_side_call("reference", corpus[0], exit_status=2),
+        _make_rejected_side_call("ours", corpus[1], exception_name="RefusalNotBuilt"),
+        _make_accepted_side_call("reference", corpus[1], {"x": arr_ok}),
+    ]
     _, man_p1 = write_cell_evidence(
         store=store_p1,
         record_id="p1-compat-v1",
@@ -478,8 +568,9 @@ def test_t32b_paper1_compat_default_and_opt_in_in_scope_refused_and_refusal_code
         },
         corpus_sha256=csha_p1,
         input_sha256={"ours": corpus[:2], "reference": corpus[:2]},
-        compared_calls=both_sides(),
+        compared_calls=calls_p1,
     )
+    seed_passing_nc(store_p1, cat_p1, "p1-compat-v1", "u1")
     assert "refusal_code" not in man_p1["per_input"][corpus[0]]["ours"]
     ce_schema = json.loads(
         importlib.resources.files("bathos").joinpath("schemas", "cell_evidence.v1.json").read_text(encoding="utf-8")
@@ -503,10 +594,20 @@ def test_t32b_paper1_compat_default_and_opt_in_in_scope_refused_and_refusal_code
         tmp_path / "opt",
         record_id="opt-refusal-v1",
         corpus=corpus,
-        rejects_with=["RefusalNotBuilt", "RefusalInconclusive"],
+        rejects_with=["RefusalNotBuilt", "RefusalInconclusive", "RefusalEmpty"],
         report_in_scope_refused=True,
         compare_refusal_codes=True,
     )
+    calls_opt = [
+        _make_rejected_side_call("ours", corpus[0], exception_name="RefusalNotBuilt"),
+        _make_rejected_side_call("reference", corpus[0], exception_name="RefusalNotBuilt"),
+        _make_rejected_side_call("ours", corpus[1], exception_name="RefusalNotBuilt"),
+        _make_rejected_side_call("reference", corpus[1], exception_name="RefusalEmpty"),
+        _make_rejected_side_call("ours", corpus[2], exception_name="RefusalInconclusive"),
+        _make_accepted_side_call("reference", corpus[2], {"x": arr_ok}),
+        _make_accepted_side_call("ours", corpus[3], {"x": arr_wrong}),
+        _make_accepted_side_call("reference", corpus[3], {"x": arr_ok}),
+    ]
     _, man_opt = write_cell_evidence(
         store=store_opt,
         record_id="opt-refusal-v1",
@@ -536,8 +637,9 @@ def test_t32b_paper1_compat_default_and_opt_in_in_scope_refused_and_refusal_code
         },
         corpus_sha256=csha_opt,
         input_sha256={"ours": corpus, "reference": corpus},
-        compared_calls=both_sides(),
+        compared_calls=calls_opt,
     )
+    seed_passing_nc(store_opt, cat_opt, "opt-refusal-v1", "u1")
     assert validate_cell_evidence(man_opt, store=ParityStore(store_opt), corpus_sha256=csha_opt) == []
     jsonschema.validate(instance=man_opt, schema=ce_schema)
     g_opt = grade_parity_record(decl_opt, parity_store=store_opt, catalog_dir=cat_opt, track_run=False)
