@@ -5,7 +5,7 @@ status: draft
 task_id: 261209_clean-room-isolation-evidence
 date: '261209'
 backlog_ids: ''
-adversarial_review: 'round 1: challenger dsp_b1f854c1cccd55d1 (6 blocking), defender dsp_7b0212d6f8714e1d; round 2: challenger dsp_eb9b694b20225c10 (4 blocking), defender dsp_b1668c8122a988e9; round 3: challenger dsp_45e3bf847200b6dd (3 blocking), defender dsp_c52f30e9dd1a5873; round 4: challenger dsp_6a143dcb982a7c44 (5 blocking), defender dsp_459ec5be72da9660; round 5: challenger dsp_80335600869484c2 (2 blocking, 15 warning), no defender; r5 applies the 2 blocking fixes without re-review and listed the warnings as open; r6 resolves those 14 items (section 10); round 6 (targeted at r5 and r6): challenger dsp_ff32b5221f43ccb9 (1 blocking, 12 warning, 2 suggestion), defender dsp_ef3ea01368359378 conceded all 15 (4 in part); r7 applies them (section 11). round 7 (targeted at r7): challenger dsp_4ce52e20dfc1742b (1 blocking, 9 warning, 2 suggestion), defender dsp_c3f5e5bc97d7ae45 conceded all 12 (3 in part); r8 applies them (section 12). round 8 (targeted at r8): challenger dsp_93851762f2f77304, verdict CONVERGED (0 blocking, 2 warning, 3 suggestion); r9 applies those five by direct edit, with no defender round (section 13). CONVERGED at round 8. round 9 (targeted at r9, r10 and r11): challenger dsp_e68fdc5d60759eb7, verdict NEEDS_WORK (4 blocking, 6 warning, 1 suggestion), every blocking objection in the r11 actor-identity change; defender dsp_9691e50831c1c30d conceded 10 (7 in part), rebutted none, and C9-11 needed no change; r12 applies them (section 15). round 10 (targeted at the CR-1 identity rules of r12): challenger dsp_62e87e4ca342918f, verdict NEEDS_WORK (2 blocking, 8 warning, 1 suggestion); defender dsp_e13dfd303f62a622 conceded all 11 (5 in part); r13 applies them (section 16) and removes the parent fields, the chain walk and one reason code. r13 is not re-reviewed'
+adversarial_review: 'round 1: challenger dsp_b1f854c1cccd55d1 (6 blocking), defender dsp_7b0212d6f8714e1d; round 2: challenger dsp_eb9b694b20225c10 (4 blocking), defender dsp_b1668c8122a988e9; round 3: challenger dsp_45e3bf847200b6dd (3 blocking), defender dsp_c52f30e9dd1a5873; round 4: challenger dsp_6a143dcb982a7c44 (5 blocking), defender dsp_459ec5be72da9660; round 5: challenger dsp_80335600869484c2 (2 blocking, 15 warning), no defender; r5 applies the 2 blocking fixes without re-review and listed the warnings as open; r6 resolves those 14 items (section 10); round 6 (targeted at r5 and r6): challenger dsp_ff32b5221f43ccb9 (1 blocking, 12 warning, 2 suggestion), defender dsp_ef3ea01368359378 conceded all 15 (4 in part); r7 applies them (section 11). round 7 (targeted at r7): challenger dsp_4ce52e20dfc1742b (1 blocking, 9 warning, 2 suggestion), defender dsp_c3f5e5bc97d7ae45 conceded all 12 (3 in part); r8 applies them (section 12). round 8 (targeted at r8): challenger dsp_93851762f2f77304, verdict CONVERGED (0 blocking, 2 warning, 3 suggestion); r9 applies those five by direct edit, with no defender round (section 13). CONVERGED at round 8. round 9 (targeted at r9, r10 and r11): challenger dsp_e68fdc5d60759eb7, verdict NEEDS_WORK (4 blocking, 6 warning, 1 suggestion), every blocking objection in the r11 actor-identity change; defender dsp_9691e50831c1c30d conceded 10 (7 in part), rebutted none, and C9-11 needed no change; r12 applies them (section 15). round 10 (targeted at the CR-1 identity rules of r12): challenger dsp_62e87e4ca342918f, verdict NEEDS_WORK (2 blocking, 8 warning, 1 suggestion); defender dsp_e13dfd303f62a622 conceded all 11 (5 in part); r13 applies them (section 16) and removes the parent fields, the chain walk and one reason code. round 11 (short check of r13's identity rules): challenger dsp_a01a2dafb82b25bb, verdict NEEDS_WORK (1 blocking, 1 warning, 1 suggestion), all three applied by direct edit as r14 with no defender round (section 17); its checks A to G otherwise held. r14 is not re-reviewed'
 ---
 # Clean-room evidence completion: session binding, spec-review gate, similarity, licence policy, exposure ledger and independence consumption (delta on parity epic 261123 §5)
 
@@ -358,9 +358,14 @@ equal to the record.
     of true. Keys nested inside a record do not count. Only `root_seen` is stored; the seal's
     `transcript_sha256` identifies the file. For roles other than implementer the transcript is
     hashed, not copied (OD-CR6), so the value is computed once and cannot be recomputed from the
-    ledger or the store. A person holding the file can repeat the check.
+    ledger or the store. A person holding the file can repeat the check. A transcript that
+    also holds records of another `sessionId` (a session resumed under a new id) fails the
+    check; that is fail-safe, and the remedy is to register a new session.
+  - **Complete evidence.** Evidence is complete when it makes the session `bound` and, for a
+    subagent, `spawn_depth` and `parent_agent_id_present` are not null.
   - **Repeat `seal`.** A repeat `seal` with the same `transcript_sha256` writes nothing when the
-    stored evidence already makes the session `bound`. Otherwise it appends a `seal` entry
+    stored evidence is complete, and nothing when what it reads now is not complete. So a
+    segment gains at most one further entry, and stored evidence never gets worse. Otherwise it appends a `seal` entry
     holding only `segment`, `transcript_sha256` and freshly read `collector_evidence`. This
     exists because a `seal` may run where the dispatch records or the meta file cannot be read.
     The chain rule and every other reader use the segment's first `seal` entry; only
@@ -437,7 +442,7 @@ AC-1.2 `bth cleanroom session seal <key> --segment N --transcript P` appends a `
 AC-1.3 `bth parity declare` reports `sessions_registered` and `sessions_bound` separately; `sessions_bound` is computed from the `open` and `seal` entries, and an unsealed segment is registered.
 AC-1.4 A declaration with legacy free-string sessions validates unchanged; both flags false.
 AC-1.5 MCP mirror for both commands.
-AC-1.6 Probe, run 2026-12-10 (result in A10): a top-level session's `session_id` is readable; a subagent's own id is not. The package is not blocked, because the dispatcher supplies a subagent's ids at `open` and the dispatch record corroborates them. A test fixes the identity rule: two subagents of one session are different actors; a subagent whose `join` record's meta fixture reads `spawnDepth` 1 with no `parentAgentId` has its session's top-level actor as known parent; and the same subagent with a fixture reading `spawnDepth` 2 and a `parentAgentId` reads `lineage_unknown` (A25). Further fixtures: two `join` records for one dispatch id, and no `mint` record (neither is `bound`); a top-level transcript whose only `agentId` is nested inside a launch result (`root_seen` true); a subagent transcript (`root_seen` false); a repeat `seal` that fills evidence that was not `bound`, and one that leaves `bound` evidence unchanged. On a surface with no readable id and no dispatch record, sessions stay `registered`.
+AC-1.6 Probe, run 2026-12-10 (result in A10): a top-level session's `session_id` is readable; a subagent's own id is not. The package is not blocked, because the dispatcher supplies a subagent's ids at `open` and the dispatch record corroborates them. A test fixes the identity rule: two subagents of one session are different actors; a subagent whose `join` record's meta fixture reads `spawnDepth` 1 with no `parentAgentId` has its session's top-level actor as known parent; and the same subagent with a fixture reading `spawnDepth` 2 and a `parentAgentId` reads `lineage_unknown` (A25). Further fixtures: two `join` records for one dispatch id, and no `mint` record (neither is `bound`); a top-level transcript whose only `agentId` is nested inside a launch result (`root_seen` true); a subagent transcript (`root_seen` false); a `seal` with `mint` and `join` readable and the meta file unreadable, then a repeat `seal` with it readable (known parent after the repeat); a repeat `seal` that reads incomplete evidence (writes nothing); and one over complete evidence (writes nothing). On a surface with no readable id and no dispatch record, sessions stay `registered`.
 AC-1.7 A test fixes `impl_tree_sha256` semantics on a repository holding a directory whose name contains `*`, a sibling directory sharing a name prefix, and nested files: the value is the same for any argument order, a path matches only itself and what lies under it, a path with no entry is refused, and a mode change alone changes the value.
 AC-1.8 Probe, run 2026-12-10 (result in A14): dispatch records and transcripts are not writable from a sandboxed session and are forgeable outside the sandbox. `bound` is therefore corroboration, and the states that rest on it carry the `(corroborated)` label at every level (CR-8, AC-8.10). A collector on another surface is probed the same way before it counts.
 AC-1.9 In each of the two detectable cases (cwd inside a marked worktree; caller id equal to the session being registered) `open` and `seal` are refused and leave the ledger byte-identical.
@@ -664,7 +669,8 @@ paired control, and a person's release.
     unbuilt; at `shadow` a release may be recorded with `scan: not_evaluated`, at `enforce` it is
     refused); `prompt_unscanned`; `spec_sha_unverifiable`; `prompt_sha_unverifiable`;
     `lineage_unknown` (a reviewer session that wrote a relied-on review has no known lineage,
-    CR-1: unsealed, `registered` only, nested, or not a top-level session). The remedy is a new
+    CR-1: unsealed, `registered` only, a nested subagent, or registered as top-level and failing
+    the root check). A `bound` direct subagent has known lineage. The remedy is a new
     review by a reviewer dispatched directly by a role-less top-level session or a person, sealed,
     with a new release. A reviewer session that no relied-on release names does not count. A
     reviewer whose parent holds a role is refused at `open` (`CLEANROOM_ACTOR_CONFLICT`). Spec
@@ -830,8 +836,9 @@ AC-6.3 Output for this axis says "policy verdict"; a test asserts "compliant", "
   assessment is undetected; the write-deny on the parity store (R4) is the control.
 - **Axis state.**
   - `not_evaluated`: `no_inputs` (no implementer segment, R9); `lineage_unknown` (an implementer
-    segment whose session has no known lineage, CR-1: `registered` only, unsealed, nested, or not
-    a top-level session). Such a record is never `verified` on this axis.
+    segment whose session has no known lineage, CR-1: `registered` only, unsealed, a nested
+    subagent, or registered as top-level and failing the root check). A `bound` direct subagent
+    has known lineage. Such a record is never `verified` on this axis.
   - `failed`: `exposed_session` (one per matching entry for a pair in the lineage of an
     implementer segment); or `exposed_person` (one per matching entry for a person as defined
     above).
@@ -1318,6 +1325,27 @@ spec author or verifier; forged collector files.
 
 Blocking objections by round: 6, 4, 3, 5, 2, 1, 1, 0, 4, 2.
 
+## 17. Round 11 (short check of r13's identity rules) and its disposition
+
+Challenger `dsp_a01a2dafb82b25bb`: NEEDS_WORK, 1 blocking, 1 warning, 1 suggestion. No defender
+round; all three applied by direct edit in r14, on the challenger's own recommendation.
+
+| Id | Severity | Finding | Change in r14 |
+|---|---|---|---|
+| C11-01 | blocking | A repeat `seal` stopped once the session was `bound`, so a session whose meta file was unreadable could never gain a known parent, while the remedy line told the user to repeat the `seal` | A repeat `seal` writes when the stored evidence is not complete and the new reading is; "complete" is defined once (CR-1, AC-1.6) |
+| C11-02 | warning | "Nested, or not a top-level session" read as making a `bound` direct subagent `lineage_unknown` | Reworded in CR-4 and CR-7 |
+| C11-03 | suggestion | A transcript holding another `sessionId` fails the root check | Stated as fail-safe, with its remedy (CR-1) |
+
+Checks that held: every datum `bound`, the parent and known lineage read is stored; a repeat
+`seal` cannot import another session's evidence; the root check separates the two transcript
+kinds; the round 9 and round 10 attack sequences are each stopped by a named sentence;
+`same_lineage` refuses and allows as intended; no leftover of the removed mechanisms.
+
+One addition beyond the challenger's fix: a repeat `seal` also writes nothing when its own
+reading is not complete, so stored evidence cannot get worse.
+
+Blocking objections by round: 6, 4, 3, 5, 2, 1, 1, 0, 4, 2, 1.
+
 ## Revision log
 
 - r0 (2026-12-09): first draft from brainstorm `588a4b48` and a read of epic §5 at revision 11.
@@ -1424,4 +1452,8 @@ Blocking objections by round: 6, 4, 3, 5, 2, 1, 1, 0, 4, 2.
   `parent_dispatch_id` on `open`, the parent-chain walk, the `parent_misreported` reason, and the
   level condition on the `(corroborated)` label. Added: `collector_evidence` for every role, the
   root check, repeat `seal`, `fingerprint --session-key`, remedy lines. A25 now verified for the
-  nested case (one sample); new A27 and A28. Not reviewed.
+  nested case (one sample); new A27 and A28. Its identity rules were checked in round 11.
+- r14 (2026-12-10): round 11, a short check of r13's identity rules. Challenger
+  `dsp_a01a2dafb82b25bb` raised C11-01 to C11-03 (1 blocking, 1 warning, 1 suggestion); applied by
+  direct edit as in section 17. "Complete evidence" defined; a repeat `seal` fills evidence that
+  is not complete. Not reviewed.
