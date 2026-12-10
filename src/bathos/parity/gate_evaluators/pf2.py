@@ -56,12 +56,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import duckdb
-
-from bathos.campaigns import create_campaign
+from bathos.campaigns import connect_catalog_db, create_campaign
 from bathos.catalog import init_catalog, write_run
 from bathos.claim import ClaimFile, parse_claim, run_union_gate_detailed
 from bathos.compact import compact
+from bathos.index import connect_read
 from bathos.parity.amendments_g26 import (
     classify_declaration_diff,
     evaluate_g26_record,
@@ -708,7 +707,9 @@ def _materialize_union_gate_scenario(
             member_run_ids.append(run.id)
 
     compact(cat)
-    db = duckdb.connect(str(cat / "bathos.db"))
+    db = connect_catalog_db(cat, read_only=False)
+    if db is None:
+        raise RuntimeError(f"Failed to open catalog DB at {cat}")
     try:
         camp = create_campaign(
             db,
@@ -740,7 +741,7 @@ def _eval_union_gate_scenario(
 ) -> bool:
     _ = tmp_dir
     ws, cat, claim, camp_id, member_run_ids, all_runs = _materialize_union_gate_scenario(scenario)
-    db = duckdb.connect(str(cat / "bathos.db"), read_only=True)
+    db = connect_read(cat, read_only=True, wire_validity=False)
     try:
         if "union_gate" not in disabled_gates:
             detail = run_union_gate_detailed(
