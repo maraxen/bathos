@@ -53,6 +53,7 @@ _OR_SPLIT_RE = re.compile(r"\bOR\b", re.IGNORECASE)
 _SIDECAR_SUFFIX = ".bth.toml"
 _LOCK_FILE_SUFFIX = ".bth.lock.toml"
 
+
 def iter_project_sidecars(root: Path) -> list[Path]:
     """Find every "*.bth.toml" sidecar at or below `root`, in sorted order.
 
@@ -326,8 +327,8 @@ def lint_project(
     project_root: Path, *, strict: bool = False, strict_measures: bool = False
 ) -> list[LintIssue]:
     scripts_dir = project_root / "scripts"
-    effective_rules, global_exempt, dir_exempt, exempt_dirs, config_issues = (
-        _resolve_naming_config(project_root)
+    effective_rules, global_exempt, dir_exempt, exempt_dirs, config_issues = _resolve_naming_config(
+        project_root
     )
     issues: list[LintIssue] = list(config_issues)
 
@@ -442,6 +443,11 @@ def lint_project(
 
     # Scope premises & decision provenance (#3711)
     issues.extend(check_scope_premises(project_root))
+
+    # Outcomes derived negation, DuckDB 3VL NULL fail-closed dry-run, & plan-file literal lint (#3989)
+    issues.extend(check_outcome_derived_negation(project_root))
+    issues.extend(check_outcome_fail_closed_nulls(project_root))
+    issues.extend(check_outcome_plan_literals(project_root))
 
     # Measure provenance & threshold-convention alignment (#3096, PREREG-010)
     issues.extend(check_measure_provenance(project_root, strict_measures=strict_measures))
@@ -892,10 +898,9 @@ def check_novel_or_reproduces_declared(project_root: Path) -> list[LintIssue]:
                 continue
 
             # Skip non-sidecar files
-            if (
-                not (script.suffix == ".toml" and script.name.endswith(".bth.toml"))
-                or is_parity_or_discrepancy_toml(script)
-            ):
+            if not (
+                script.suffix == ".toml" and script.name.endswith(".bth.toml")
+            ) or is_parity_or_discrepancy_toml(script):
                 continue
 
             # Parse sidecar
@@ -963,10 +968,9 @@ def check_positive_control_missing(project_root: Path) -> list[LintIssue]:
             if script.name.startswith(".") or script.name.startswith("_") or script.is_dir():
                 continue
 
-            if (
-                not (script.suffix == ".toml" and script.name.endswith(".bth.toml"))
-                or is_parity_or_discrepancy_toml(script)
-            ):
+            if not (
+                script.suffix == ".toml" and script.name.endswith(".bth.toml")
+            ) or is_parity_or_discrepancy_toml(script):
                 continue
 
             try:
@@ -1095,11 +1099,7 @@ def check_outcome_schema_columns(project_root: Path) -> list[LintIssue]:
                     continue
                 sql_err = _validate_sql_condition(expr, sidecar.result_schema)
                 if sql_err is not None:
-                    sev = (
-                        IssueSeverity.ERROR
-                        if sql_field == "condition"
-                        else IssueSeverity.WARNING
-                    )
+                    sev = IssueSeverity.ERROR if sql_field == "condition" else IssueSeverity.WARNING
                     issues.append(
                         LintIssue(
                             path=sidecar_path,
@@ -1107,6 +1107,1005 @@ def check_outcome_schema_columns(project_root: Path) -> list[LintIssue]:
                             issue="OUTCOME_UNDECLARED_COLUMN",
                             severity=sev,
                             detail=f"outcomes.{label}.{sql_field}: {sql_err}",
+                        )
+                    )
+    return issues
+
+
+_SQL_NORM_KEYWORDS = frozenset(
+    {
+        "AND",
+        "OR",
+        "NOT",
+        "IS",
+        "NULL",
+        "TRUE",
+        "FALSE",
+        "COALESCE",
+        "IN",
+        "BETWEEN",
+        "CASE",
+        "WHEN",
+        "THEN",
+        "ELSE",
+        "END",
+        "LIKE",
+        "ILIKE",
+    }
+)
+_SQL_TAUTOLOGY_RE = re.compile(r"^(?:true|1\s*==?\s*1|0\s*==?\s*0)$", re.IGNORECASE)
+_NON_PASS_OUTCOME_LABELS = frozenset(
+    {
+        "invalid",
+        "fail",
+        "failed",
+        "marginal",
+        "error",
+        "unknown",
+        "rejected",
+        "falsified",
+        "no_go",
+        "no-go",
+    }
+)
+_NON_PASS_OUTCOME_SUFFIXES = ("_invalid", "_fail", "_failed", "_rejected")
+_MAX_NULL_ABLATION_WITNESS_PROBES = 128
+
+
+def _unwrap_sql_parens(expr: str) -> str:
+    """Strip balanced outer parentheses from a SQL expression, respecting quoted literals."""
+    s = expr.strip()
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        in_single = False
+        in_double = False
+        balanced = True
+        i = 0
+        n = len(s)
+        while i < n:
+            ch = s[i]
+            if in_single:
+                if ch == "'":
+                    if i + 1 < n and s[i + 1] == "'":
+                        i += 2
+                        continue
+                    in_single = False
+                i += 1
+                continue
+            if in_double:
+                if ch == '"':
+                    if i + 1 < n and s[i + 1] == '"':
+                        i += 2
+                        continue
+                    in_double = False
+                i += 1
+                continue
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < n - 1:
+                    balanced = False
+                    break
+            i += 1
+        if balanced and depth == 0 and not in_single and not in_double:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _split_sql_call_args(inner: str) -> list[str]:
+    """Split top-level comma-separated SQL function arguments outside parens/quotes."""
+    args: list[str] = []
+    depth = 0
+    in_single = False
+    in_double = False
+    start = 0
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and inner[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == '"':
+                if i + 1 < n and inner[i + 1] == '"':
+                    i += 2
+                    continue
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            args.append(inner[start:i].strip())
+            start = i + 1
+        i += 1
+    args.append(inner[start:].strip())
+    return args
+
+
+def _has_top_level_boolean_connective(expr: str) -> bool:
+    """Return True if `expr` has a top-level AND/OR keyword outside parens and quotes."""
+    depth = 0
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and expr[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == '"':
+                if i + 1 < n and expr[i + 1] == '"':
+                    i += 2
+                    continue
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            prev_ok = i == 0 or not (expr[i - 1].isalnum() or expr[i - 1] == "_")
+            if prev_ok and re.match(r"(?:AND|OR)(?![A-Za-z0-9_])", expr[i:], re.IGNORECASE):
+                return True
+        i += 1
+    return False
+
+
+def _strip_leading_not(expr: str) -> str | None:
+    """If `expr` is a whole-expression unary `NOT <operand>`, return `<operand>`, else None."""
+    s = _unwrap_sql_parens(expr)
+    m = re.match(r"^NOT(?=(?:\s|\())", s, re.IGNORECASE)
+    if not m:
+        return None
+    rest = s[m.end() :].strip()
+    if not rest or _has_top_level_boolean_connective(rest):
+        return None
+    return rest
+
+
+def _extract_sql_call(expr: str, func_name: str) -> list[str] | None:
+    """If `expr` is `<func_name>(arg1, arg2, ...)`, return the top-level arg list, else None."""
+    s = _unwrap_sql_parens(expr)
+    m = re.match(rf"^{re.escape(func_name)}\s*\(", s, re.IGNORECASE)
+    if not m or not s.endswith(")"):
+        return None
+    open_idx = m.end() - 1
+    depth = 0
+    in_single = False
+    in_double = False
+    i = open_idx
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == '"':
+                if i + 1 < n and s[i + 1] == '"':
+                    i += 2
+                    continue
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                if i != n - 1:
+                    return None
+                return _split_sql_call_args(s[open_idx + 1 : i])
+        i += 1
+    return None
+
+
+def _normalize_sql_expr(expr: str) -> str:
+    """Canonicalize SQL whitespace, outer parens, keyword casing, and `==`/`<>` aliases."""
+    s = _unwrap_sql_parens(expr)
+    tokens: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if s[j] == "'":
+                    if j + 1 < n and s[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            tokens.append(s[i:j])
+            i = j
+            continue
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if s[j] == '"':
+                    if j + 1 < n and s[j + 1] == '"':
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            tokens.append(s[i:j])
+            i = j
+            continue
+        two = s[i : i + 2]
+        if two in ("<=", ">=", "!=", "<>", "==", "::"):
+            if two == "==":
+                tokens.append("=")
+            elif two == "<>":
+                tokens.append("!=")
+            else:
+                tokens.append(two)
+            i += 2
+            continue
+        if ch in "(),=<>+-*/.":
+            tokens.append(ch)
+            i += 1
+            continue
+        j = i
+        while j < n and (s[j].isalnum() or s[j] == "_"):
+            j += 1
+        if j == i:
+            tokens.append(ch)
+            i += 1
+            continue
+        word = s[i:j]
+        upper = word.upper()
+        tokens.append(upper if upper in _SQL_NORM_KEYWORDS else word)
+        i = j
+    return " ".join(tokens)
+
+
+def _is_sql_tautology(expr: str) -> bool:
+    """Return True for unconditional catch-all SQL conditions (`true`, `1 = 1`, `1 == 1`, `0 = 0`)."""
+    return bool(_SQL_TAUTOLOGY_RE.match(_unwrap_sql_parens(expr)))
+
+
+def _is_safe_derived_negation(valid_cond: str, invalid_cond: str) -> bool:
+    """Return True if `invalid_cond` is a DuckDB 3VL-safe negation of `valid_cond`.
+
+    Accepts:
+      - `NOT COALESCE(<valid_cond>, FALSE)`
+      - `COALESCE(NOT (<valid_cond>), TRUE)` (or `COALESCE(NOT <valid_cond>, TRUE)`)
+    """
+    norm_valid = _normalize_sql_expr(valid_cond)
+    if not norm_valid:
+        return False
+
+    # Form 1: NOT COALESCE(<valid_cond>, FALSE)
+    neg_body = _strip_leading_not(invalid_cond)
+    if neg_body is not None:
+        args = _extract_sql_call(neg_body, "COALESCE")
+        if (
+            args is not None
+            and len(args) == 2
+            and _normalize_sql_expr(args[1]) == "FALSE"
+            and _normalize_sql_expr(args[0]) == norm_valid
+        ):
+            return True
+
+    # Form 2: COALESCE(NOT (<valid_cond>), TRUE)
+    args = _extract_sql_call(invalid_cond, "COALESCE")
+    if args is not None and len(args) == 2 and _normalize_sql_expr(args[1]) == "TRUE":
+        inner_neg = _strip_leading_not(args[0])
+        if inner_neg is not None and _normalize_sql_expr(inner_neg) == norm_valid:
+            return True
+
+    return False
+
+
+def _matching_valid_invalid_pairs(
+    outcomes: dict[str, Any],
+) -> list[tuple[str, int, str, int]]:
+    """Return `(valid_label, valid_idx, invalid_label, invalid_idx)` pairs in declaration order."""
+    labels = list(outcomes.keys())
+    idx_by_label = {lbl: idx for idx, lbl in enumerate(labels)}
+    pairs: list[tuple[str, int, str, int]] = []
+    for inv_idx, inv_label in enumerate(labels):
+        if inv_label == "invalid":
+            val_label = "valid"
+        elif inv_label.endswith("_invalid") and len(inv_label) > len("_invalid"):
+            val_label = f"{inv_label[: -len('_invalid')]}_valid"
+        else:
+            continue
+        if val_label in idx_by_label:
+            pairs.append((val_label, idx_by_label[val_label], inv_label, inv_idx))
+    return pairs
+
+
+def check_outcome_derived_negation(project_root: Path) -> list[LintIssue]:
+    """Enforce DuckDB 3VL-safe derived negation on paired `valid`/`_invalid` outcomes (#3989).
+
+    When a sidecar defines `valid` (or `<prefix>_valid`) alongside `invalid` (or
+    `<prefix>_invalid`), refuses `_invalid` unless it is either:
+      (a) an unconditional residual catch-all (`is_residual = true`, e.g. `condition = "true"`)
+          placed after `valid`, OR
+      (b) `NOT COALESCE(<valid_condition>, FALSE)` or `COALESCE(NOT (<valid_condition>), TRUE)`.
+
+    Actively refuses bare `NOT (<valid_condition>)` because in DuckDB SQL `NOT (NULL)` evaluates
+    to `NULL` (falsy), causing absent fields to fall through to `"unknown"` instead of failing
+    closed. Skips unfilled `${...}` scaffold placeholders.
+    """
+    from bathos.sidecar import parse_sidecar
+
+    issues: list[LintIssue] = []
+    for sidecar_path in iter_project_sidecars(project_root):
+        try:
+            sidecar = parse_sidecar(sidecar_path)
+        except Exception:
+            continue
+        if not sidecar.outcomes:
+            continue
+
+        dir_name = sidecar_path.parent.name
+        for valid_label, valid_idx, invalid_label, invalid_idx in _matching_valid_invalid_pairs(
+            sidecar.outcomes
+        ):
+            valid_spec = sidecar.outcomes[valid_label]
+            invalid_spec = sidecar.outcomes[invalid_label]
+            valid_cond = (valid_spec.condition or "").strip()
+            invalid_cond = (invalid_spec.condition or "").strip()
+            if not valid_cond or not invalid_cond or "${" in valid_cond or "${" in invalid_cond:
+                continue
+
+            if _is_safe_derived_negation(valid_cond, invalid_cond):
+                continue
+
+            if (
+                invalid_spec.is_residual
+                and invalid_idx > valid_idx
+                and _is_sql_tautology(invalid_cond)
+            ):
+                continue
+
+            if _strip_leading_not(invalid_cond) is not None:
+                detail = (
+                    f"outcomes.{invalid_label}.condition uses DuckDB 3VL-unsafe negation "
+                    f"({invalid_cond!r}): in DuckDB SQL, NOT (NULL) evaluates to NULL (falsy) "
+                    "so absent fields fall through to 'unknown' instead of failing closed; "
+                    f"use NOT COALESCE({valid_cond}, FALSE), "
+                    f"COALESCE(NOT ({valid_cond}), TRUE), or a residual catch-all "
+                    f'(condition = "true", is_residual = true) placed after {valid_label!r}'
+                )
+            elif (
+                invalid_spec.is_residual
+                and _is_sql_tautology(invalid_cond)
+                and invalid_idx < valid_idx
+            ):
+                detail = (
+                    f"outcomes.{invalid_label} is a residual catch-all placed before "
+                    f"outcomes.{valid_label}; move {invalid_label!r} after {valid_label!r} "
+                    "or use NOT COALESCE(<valid>, FALSE)"
+                )
+            else:
+                detail = (
+                    f"outcomes.{invalid_label} paired with outcomes.{valid_label} must be either "
+                    f'a residual catch-all (condition = "true", is_residual = true) placed after '
+                    f"{valid_label!r}, or a 3VL-safe negation NOT COALESCE({valid_cond}, FALSE) / "
+                    f"COALESCE(NOT ({valid_cond}), TRUE)"
+                )
+
+            issues.append(
+                LintIssue(
+                    path=sidecar_path,
+                    directory=dir_name,
+                    issue="OUTCOME_DERIVED_NEGATION",
+                    severity=IssueSeverity.ERROR,
+                    detail=detail,
+                )
+            )
+    return issues
+
+
+def _is_pass_direction_outcome(sidecar: Any, label: str, spec: Any) -> bool:
+    """Return True if `label` is a pass-direction outcome for NULL fail-closed analysis."""
+    from bathos.sidecar import RESERVED_OUTCOME_LABELS
+
+    if spec.is_residual:
+        return False
+    low = label.lower()
+    if low in _NON_PASS_OUTCOME_LABELS or low.endswith(_NON_PASS_OUTCOME_SUFFIXES):
+        return False
+    if label in RESERVED_OUTCOME_LABELS:
+        return False
+    controls = getattr(sidecar, "controls", None)
+    return not (controls is not None and label in (controls.negative_outcome or ()))
+
+
+def _non_null_default_for_type(field_type: str) -> Any:
+    return {
+        "int": 1,
+        "float": 1.0,
+        "bool": True,
+        "str": "ok",
+        "dict": {},
+        "list": [],
+    }.get(field_type, "ok")
+
+
+def _delete_dotted(target: dict[str, Any], dotted_key: str) -> None:
+    parts = dotted_key.split(".")
+    cur: Any = target
+    for part in parts[:-1]:
+        if not isinstance(cur, dict) or part not in cur:
+            return
+        cur = cur[part]
+    if isinstance(cur, dict):
+        cur.pop(parts[-1], None)
+
+
+def _copy_nested_row(row: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in row.items():
+        if isinstance(v, dict):
+            out[k] = _copy_nested_row(v)
+        elif isinstance(v, list):
+            out[k] = list(v)
+        else:
+            out[k] = v
+    return out
+
+
+def _preferred_value_from_constraint(
+    field_type: str,
+    col: str,
+    parsed_conj: Any,
+    str_literals: set[str],
+) -> Any:
+    """Pick a single constraint-guided non-NULL value likely to satisfy `parsed_conj`."""
+    if parsed_conj is not None:
+        if field_type == "bool":
+            eqs = parsed_conj.eq.get(col, set())
+            for kind, val in eqs:
+                if kind == "eq" and isinstance(val, bool):
+                    return val
+                if kind == "neq" and isinstance(val, bool):
+                    return not val
+            return True
+        if field_type == "str":
+            eqs = parsed_conj.eq.get(col, set())
+            for kind, val in eqs:
+                if kind == "eq" and isinstance(val, str):
+                    return val
+            neqs = {val for kind, val in eqs if kind == "neq" and isinstance(val, str)}
+            for cand in [*sorted(str_literals), "ok", "__other__"]:
+                if cand not in neqs:
+                    return cand
+            return "ok"
+        if field_type in ("int", "float"):
+            nc = parsed_conj.num.get(col)
+            if nc is not None and not nc.is_empty():
+                if nc.lo is not None and nc.hi is not None:
+                    val_f = (nc.lo + nc.hi) / 2.0
+                    if field_type == "int":
+                        lo_i = math.ceil(nc.lo) if nc.lo_inc else math.floor(nc.lo) + 1
+                        hi_i = math.floor(nc.hi) if nc.hi_inc else math.ceil(nc.hi) - 1
+                        if lo_i <= hi_i:
+                            for cand_i in (lo_i, (lo_i + hi_i) // 2, hi_i):
+                                if float(cand_i) not in nc.neq:
+                                    return cand_i
+                    elif val_f not in nc.neq:
+                        return val_f
+                elif nc.lo is not None:
+                    if field_type == "int":
+                        cand_i = math.ceil(nc.lo) if nc.lo_inc else math.floor(nc.lo) + 1
+                        while float(cand_i) in nc.neq:
+                            cand_i += 1
+                        return cand_i
+                    cand_f = nc.lo if nc.lo_inc else nc.lo + max(1.0, abs(nc.lo) * 0.1)
+                    if cand_f in nc.neq:
+                        cand_f += 1.0
+                    return cand_f
+                elif nc.hi is not None:
+                    if field_type == "int":
+                        cand_i = math.floor(nc.hi) if nc.hi_inc else math.ceil(nc.hi) - 1
+                        while float(cand_i) in nc.neq:
+                            cand_i -= 1
+                        return cand_i
+                    cand_f = nc.hi if nc.hi_inc else nc.hi - max(1.0, abs(nc.hi) * 0.1)
+                    if cand_f in nc.neq:
+                        cand_f -= 1.0
+                    return cand_f
+    return _non_null_default_for_type(field_type)
+
+
+def _find_satisfying_witness_row(
+    condition: str,
+    ref_cols: list[str],
+    leaf_types: dict[str, str],
+    result_schema: dict[str, Any],
+    con: duckdb.DuckDBPyConnection,
+) -> tuple[dict[str, Any], bool]:
+    """Find a non-NULL row satisfying `condition`, or return `(default_row, False)`."""
+    import itertools
+
+    from bathos.sidecar import _condition_value
+    from bathos.validate import (
+        _assign_dotted,
+        _extract_condition_literals,
+        _parse_conjunction,
+    )
+
+    per_field_nums, global_nums, str_literals, _ = _extract_condition_literals(
+        [condition], leaf_types
+    )
+    parsed_conj = _parse_conjunction(condition)
+
+    base_row: dict[str, Any] = {}
+    for col, ftype in leaf_types.items():
+        _assign_dotted(
+            base_row,
+            col,
+            _preferred_value_from_constraint(ftype, col, parsed_conj, str_literals),
+        )
+
+    try:
+        if bool(_condition_value(condition, base_row, con=con, result_schema=result_schema)):
+            return base_row, True
+    except Exception:
+        return base_row, False
+
+    # Build compact non-NULL candidate sets per referenced column
+    candidates: dict[str, list[Any]] = {}
+    for col in ref_cols:
+        ftype = leaf_types[col]
+        pref = _preferred_value_from_constraint(ftype, col, parsed_conj, str_literals)
+        if ftype == "bool":
+            cands: list[Any] = [pref, not pref]
+        elif ftype == "str":
+            cands = list(dict.fromkeys([pref, *sorted(str_literals)[:3], "ok", ""]))[:5]
+        elif ftype == "int":
+            nums = per_field_nums.get(col) or global_nums
+            extra: list[int] = [pref] if parsed_conj is not None else []
+            for c in sorted(nums)[:3]:
+                extra.extend([math.floor(c), math.ceil(c) + 1, math.floor(c) - 1])
+            extra.extend([1, 2, 0, 3, -1])
+            cands = list(dict.fromkeys(extra))[:7]
+        elif ftype == "float":
+            nums = per_field_nums.get(col) or global_nums
+            extra_f: list[float] = [pref] if parsed_conj is not None else []
+            for c in sorted(nums)[:3]:
+                eps = max(1e-3, abs(c) * 1e-3)
+                extra_f.extend([float(c), float(c) + eps, float(c) - eps])
+            extra_f.extend([1.0, 2.0, 0.0, 0.5, -1.0])
+            cands = list(dict.fromkeys(extra_f))[:7]
+        else:
+            cands = [pref]
+        candidates[col] = cands
+
+    # Try bounded Cartesian product when small, else coordinate & relational sweeps
+    total = 1
+    for col in ref_cols:
+        total *= max(len(candidates[col]), 1)
+
+    probes: list[dict[str, Any]] = []
+    if total <= _MAX_NULL_ABLATION_WITNESS_PROBES:
+        for combo in itertools.product(*(candidates[c] for c in ref_cols)):
+            probes.append(dict(zip(ref_cols, combo, strict=True)))
+    else:
+        seen: set[tuple[Any, ...]] = set()
+
+        def _add_probe(vals: list[Any]) -> None:
+            key = tuple(vals)
+            if key not in seen and len(probes) < _MAX_NULL_ABLATION_WITNESS_PROBES:
+                seen.add(key)
+                probes.append(dict(zip(ref_cols, vals, strict=True)))
+
+        anchors = [candidates[c][0] for c in ref_cols]
+        for idx, col in enumerate(ref_cols):
+            for val in candidates[col]:
+                row_vals = list(anchors)
+                row_vals[idx] = val
+                _add_probe(row_vals)
+        max_len = max(len(candidates[c]) for c in ref_cols)
+        for k in range(max_len):
+            _add_probe([candidates[c][min(k, len(candidates[c]) - 1)] for c in ref_cols])
+        # Increasing / decreasing ordinal assignments for relational predicates (e.g. a < b < c)
+        inc_vals = [
+            (
+                idx + 1
+                if leaf_types[c] == "int"
+                else float(idx + 1)
+                if leaf_types[c] == "float"
+                else candidates[c][0]
+            )
+            for idx, c in enumerate(ref_cols)
+        ]
+        dec_vals = [
+            (
+                len(ref_cols) - idx
+                if leaf_types[c] == "int"
+                else float(len(ref_cols) - idx)
+                if leaf_types[c] == "float"
+                else candidates[c][0]
+            )
+            for idx, c in enumerate(ref_cols)
+        ]
+        _add_probe(inc_vals)
+        _add_probe(dec_vals)
+
+    for assignment in probes:
+        probe = _copy_nested_row(base_row)
+        for col, val in assignment.items():
+            _assign_dotted(probe, col, val)
+        try:
+            if bool(_condition_value(condition, probe, con=con, result_schema=result_schema)):
+                return probe, True
+        except Exception:
+            continue
+
+    return base_row, False
+
+
+def check_outcome_fail_closed_nulls(project_root: Path) -> list[LintIssue]:
+    """Dry-run `[outcomes]` via DuckDB with schema columns bound to `NULL::<type>` (#3989).
+
+    Tests both:
+      1. All-NULL dry-run (every `[result_schema]` column bound to `NULL::<type>`).
+      2. Single-column NULL ablation on every column referenced in pass-direction outcomes.
+
+    Verifies:
+      - No pass-direction outcome evaluates truthy when any referenced column is NULL
+        (`OUTCOME_NULL_PASS_FAIL_OPEN`, ERROR).
+      - When an `_invalid` or `is_residual = true` branch exists, the all-NULL and ablated-field
+        rows are caught instead of falling through to `'unknown'`
+        (`OUTCOME_NULL_FALLTHROUGH_UNKNOWN`, ERROR when an `_invalid` branch is declared,
+        WARNING for legacy non-`_invalid` residual branches).
+
+    Skips unfilled `${...}` scaffold placeholders and conditions with SQL/binder errors
+    (reported by `check_outcome_schema_columns`).
+    """
+    from bathos.sidecar import _condition_value, parse_sidecar
+    from bathos.validate import _flatten_schema_types, _strip_sql_string_literals
+
+    issues: list[LintIssue] = []
+    for sidecar_path in iter_project_sidecars(project_root):
+        try:
+            sidecar = parse_sidecar(sidecar_path)
+        except Exception:
+            continue
+        if not sidecar.outcomes or not sidecar.result_schema:
+            continue
+
+        conditions = [
+            (label, (spec.condition or "").strip(), spec)
+            for label, spec in sidecar.outcomes.items()
+            if (spec.condition or "").strip()
+        ]
+        if not conditions or any("${" in cond for _, cond, _ in conditions):
+            continue
+
+        leaf_types = _flatten_schema_types(sidecar.result_schema)
+        if not leaf_types:
+            continue
+
+        dir_name = sidecar_path.parent.name
+        pass_labels = {
+            label
+            for label, _, spec in conditions
+            if _is_pass_direction_outcome(sidecar, label, spec)
+        }
+        has_invalid_branch = any(
+            label == "invalid" or label.endswith("_invalid") for label, _, _ in conditions
+        )
+        has_residual_branch = any(spec.is_residual for _, _, spec in conditions)
+        expect_catch = has_invalid_branch or has_residual_branch
+
+        con = duckdb.connect(":memory:")
+        try:
+            # 1. All-NULL dry-run
+            fail_open_triggers: dict[str, list[str]] = {}
+            all_null_matched: str | None = None
+            sql_broken = False
+            for label, cond, _ in conditions:
+                try:
+                    val = _condition_value(cond, {}, con=con, result_schema=sidecar.result_schema)
+                except Exception:
+                    sql_broken = True
+                    break
+                if bool(val):
+                    if all_null_matched is None:
+                        all_null_matched = label
+                    if label in pass_labels:
+                        fail_open_triggers.setdefault(label, []).append("all-NULL")
+
+            if sql_broken:
+                continue
+
+            all_null_fell_through = expect_catch and all_null_matched is None
+
+            # 2. Single-column NULL ablation on columns referenced by pass-direction outcomes
+            leaf_keys = set(leaf_types)
+            ablated_fallthrough_cols: list[str] = []
+            for label, cond, _ in conditions:
+                if label not in pass_labels:
+                    continue
+                ref_cols = sorted(columns_referenced(_strip_sql_string_literals(cond), leaf_keys))
+                if not ref_cols:
+                    continue
+                witness, _ = _find_satisfying_witness_row(
+                    cond, ref_cols, leaf_types, sidecar.result_schema, con
+                )
+                for col in ref_cols:
+                    ablated = _copy_nested_row(witness)
+                    _delete_dotted(ablated, col)
+                    try:
+                        pass_val = _condition_value(
+                            cond, ablated, con=con, result_schema=sidecar.result_schema
+                        )
+                    except Exception:
+                        continue
+                    if bool(pass_val):
+                        triggers = fail_open_triggers.setdefault(label, [])
+                        tag = f"{col}=NULL"
+                        if tag not in triggers:
+                            triggers.append(tag)
+                    elif expect_catch:
+                        matched_any = False
+                        eval_err = False
+                        for _, o_cond, _ in conditions:
+                            try:
+                                if bool(
+                                    _condition_value(
+                                        o_cond,
+                                        ablated,
+                                        con=con,
+                                        result_schema=sidecar.result_schema,
+                                    )
+                                ):
+                                    matched_any = True
+                                    break
+                            except Exception:
+                                eval_err = True
+                                break
+                        if not eval_err and not matched_any and col not in ablated_fallthrough_cols:
+                            ablated_fallthrough_cols.append(col)
+        finally:
+            con.close()
+
+        for pass_label, triggers in fail_open_triggers.items():
+            issues.append(
+                LintIssue(
+                    path=sidecar_path,
+                    directory=dir_name,
+                    issue="OUTCOME_NULL_PASS_FAIL_OPEN",
+                    severity=IssueSeverity.ERROR,
+                    detail=(
+                        f"outcomes.{pass_label} evaluated truthy when absent schema field(s) "
+                        f"bound to NULL ({', '.join(triggers)}); pass-direction outcomes must "
+                        "fail closed on NULL"
+                    ),
+                )
+            )
+
+        if all_null_fell_through or ablated_fallthrough_cols:
+            reasons: list[str] = []
+            if all_null_fell_through:
+                reasons.append("all-NULL row")
+            if ablated_fallthrough_cols:
+                reasons.append(
+                    f"single-column NULL ablation ({', '.join(ablated_fallthrough_cols)})"
+                )
+            sev = IssueSeverity.ERROR if has_invalid_branch else IssueSeverity.WARNING
+            issues.append(
+                LintIssue(
+                    path=sidecar_path,
+                    directory=dir_name,
+                    issue="OUTCOME_NULL_FALLTHROUGH_UNKNOWN",
+                    severity=sev,
+                    detail=(
+                        f"DuckDB NULL dry-run fell through to 'unknown' on {' and '.join(reasons)} "
+                        "despite declared _invalid/residual branch; use NOT COALESCE(<valid>, FALSE) "
+                        'or an unconditional residual catch-all (condition = "true", is_residual = true)'
+                    ),
+                )
+            )
+
+    return issues
+
+
+def _planned_counter_target_columns(
+    leaf_types: dict[str, str], planned_cols: list[str]
+) -> list[str]:
+    """Identify schema columns (always including `units_checked`) that track `planned_*` counts."""
+    target_leaves: set[str] = {"units_checked"}
+    for pcol in planned_cols:
+        leaf = pcol.rsplit(".", 1)[-1]
+        stem = leaf.removeprefix("planned_")
+        for suffix in ("_min", "_max", "_count"):
+            if stem.endswith(suffix) and len(stem) > len(suffix):
+                stem = stem[: -len(suffix)]
+                break
+        if stem:
+            target_leaves.update(
+                {
+                    f"{stem}_checked",
+                    f"actual_{stem}",
+                    f"observed_{stem}",
+                    f"n_{stem}",
+                    stem,
+                }
+            )
+
+    targets: list[str] = []
+    for col in sorted(leaf_types):
+        leaf = col.rsplit(".", 1)[-1]
+        if leaf.startswith("planned_"):
+            continue
+        if leaf in target_leaves:
+            targets.append(col)
+    if "units_checked" not in targets and not any(c.endswith(".units_checked") for c in targets):
+        targets.append("units_checked")
+    return targets
+
+
+def _find_bare_plan_literal_comparisons(
+    stripped_expr: str,
+    target_cols: list[str],
+    *,
+    refs_planned: bool,
+) -> list[str]:
+    """Find bare integer literal comparisons against plan-tracked columns (e.g. `units_checked == 72`)."""
+    hits: list[str] = []
+    if not target_cols:
+        return hits
+
+    col_alt = "|".join(re.escape(c) for c in sorted(target_cols, key=len, reverse=True))
+    left_re = re.compile(
+        rf"(?<![A-Za-z0-9_.])({col_alt})\s*(==|=|!=|<>|<=|>=|<|>)\s*(\d+)(?![.\dA-Za-z_eE])"
+    )
+    right_re = re.compile(
+        rf"(?<![.\dA-Za-z_eE])(\d+)\s*(==|=|!=|<>|<=|>=|<|>)\s*({col_alt})(?![A-Za-z0-9_.])"
+    )
+    between_re = re.compile(
+        rf"(?<![A-Za-z0-9_.])({col_alt})\s+(?:NOT\s+)?BETWEEN\s+([A-Za-z0-9_.]+)\s+AND\s+([A-Za-z0-9_.]+)",
+        re.IGNORECASE,
+    )
+    in_re = re.compile(
+        rf"(?<![A-Za-z0-9_.])({col_alt})\s+(?:NOT\s+)?IN\s*\(([^)]+)\)",
+        re.IGNORECASE,
+    )
+
+    def _is_exempt_int(val: int, op: str, *, reversed_side: bool) -> bool:
+        if val == 0:
+            return True
+        if val == 1 and refs_planned:
+            if not reversed_side and op in (">=", "<"):
+                return True
+            if reversed_side and op in ("<=", ">"):
+                return True
+        return False
+
+    for m in left_re.finditer(stripped_expr):
+        op, num_s = m.group(2), m.group(3)
+        if not _is_exempt_int(int(num_s), op, reversed_side=False):
+            hits.append(m.group(0).strip())
+
+    for m in right_re.finditer(stripped_expr):
+        num_s, op = m.group(1), m.group(2)
+        if not _is_exempt_int(int(num_s), op, reversed_side=True):
+            hits.append(m.group(0).strip())
+
+    for m in between_re.finditer(stripped_expr):
+        lo_s, hi_s = m.group(2), m.group(3)
+        if (lo_s.isdigit() and int(lo_s) != 0) or (hi_s.isdigit() and int(hi_s) != 0):
+            hits.append(m.group(0).strip())
+
+    for m in in_re.finditer(stripped_expr):
+        items = [part.strip() for part in m.group(2).split(",")]
+        if any(item.isdigit() and int(item) != 0 for item in items):
+            hits.append(m.group(0).strip())
+
+    return list(dict.fromkeys(hits))
+
+
+def check_outcome_plan_literals(project_root: Path) -> list[LintIssue]:
+    """Flag bare integer literals on `units_checked` when `[result_schema]` declares `planned_*` (#3989).
+
+    When a script emits `planned_*` columns (e.g. `planned_units`, `planned_units_min`,
+    `planned_units_max` read from a planner-written `plan.json` bound via `inputs_sha256`),
+    outcome conditions must reference those schema columns rather than hardcoding bare integer
+    literals like `units_checked == 72`. Skips unfilled `${...}` scaffold placeholders.
+    """
+    from bathos.sidecar import parse_sidecar
+    from bathos.validate import _flatten_schema_types, _strip_sql_string_literals
+
+    issues: list[LintIssue] = []
+    for sidecar_path in iter_project_sidecars(project_root):
+        try:
+            sidecar = parse_sidecar(sidecar_path)
+        except Exception:
+            continue
+        if not sidecar.outcomes or not sidecar.result_schema:
+            continue
+
+        leaf_types = _flatten_schema_types(sidecar.result_schema)
+        planned_cols = sorted(
+            col for col in leaf_types if col.rsplit(".", 1)[-1].startswith("planned_")
+        )
+        if not planned_cols:
+            continue
+
+        target_cols = _planned_counter_target_columns(leaf_types, planned_cols)
+        dir_name = sidecar_path.parent.name
+        planned_set = set(planned_cols)
+
+        for label, spec in sidecar.outcomes.items():
+            for sql_field, expr in (
+                ("condition", spec.condition),
+                ("adversarial_check", spec.adversarial_check),
+            ):
+                if not expr or "${" in expr:
+                    continue
+                stripped = _strip_sql_string_literals(expr)
+                refs_planned = bool(columns_referenced(stripped, planned_set))
+                hits = _find_bare_plan_literal_comparisons(
+                    stripped, target_cols, refs_planned=refs_planned
+                )
+                if hits:
+                    sev = IssueSeverity.ERROR if sql_field == "condition" else IssueSeverity.WARNING
+                    issues.append(
+                        LintIssue(
+                            path=sidecar_path,
+                            directory=dir_name,
+                            issue="OUTCOME_PLAN_LITERAL",
+                            severity=sev,
+                            detail=(
+                                f"outcomes.{label}.{sql_field} compares against bare integer "
+                                f"literal(s) ({', '.join(hits)}) while [result_schema] declares "
+                                f"planned column(s) ({', '.join(planned_cols)}); reference the "
+                                "declared planned_* column instead of hardcoding a cell count"
+                            ),
                         )
                     )
     return issues
@@ -1250,10 +2249,9 @@ def check_multiple_comparisons(project_root: Path, min_tests: int = 3) -> list[L
         for script in sorted(dir_path.iterdir()):
             if script.name.startswith(".") or script.name.startswith("_") or script.is_dir():
                 continue
-            if (
-                not (script.suffix == ".toml" and script.name.endswith(".bth.toml"))
-                or is_parity_or_discrepancy_toml(script)
-            ):
+            if not (
+                script.suffix == ".toml" and script.name.endswith(".bth.toml")
+            ) or is_parity_or_discrepancy_toml(script):
                 continue
 
             try:
@@ -1366,7 +2364,6 @@ def check_bypass_trend(catalog_dir: Path) -> list[LintIssue]:
         List of LintIssue objects with severity WARNING.
     """
     from datetime import UTC, datetime, timedelta
-
 
     if not catalog_readable(catalog_dir):
         return []
@@ -2050,7 +3047,9 @@ def check_calibration_sources(
                     and run_obj is not None
                     and run_obj.id == obs_run_id
                 ):
-                    issue_msg += " — exploratory observation source run cannot source a threshold (§3.4)"
+                    issue_msg += (
+                        " — exploratory observation source run cannot source a threshold (§3.4)"
+                    )
                 issues.append(
                     LintIssue(
                         path=sidecar_path,
@@ -2171,7 +3170,11 @@ def check_holdout_and_observation_lint(
             # Skip unfilled scaffold placeholders and run: self-sourcing (reported by check_calibration_sources).
             if "${" in err.message:
                 continue
-            if cd is not None and err.field.startswith("outcomes.") and err.field.endswith(".source"):
+            if (
+                cd is not None
+                and err.field.startswith("outcomes.")
+                and err.field.endswith(".source")
+            ):
                 continue
             issues.append(
                 LintIssue(
@@ -2586,7 +3589,6 @@ def check_ephemeral_output_paths(catalog_dir: Path) -> list[LintIssue]:
     """
     import tempfile
 
-
     if not catalog_readable(catalog_dir):
         return []
 
@@ -2699,14 +3701,19 @@ def check_undeclared_resume_dirs(catalog_dir: Path, project_slug: str = "") -> l
     except Exception:
         return []
     try:
-        where = "(" + " OR ".join(f"CAST(argv AS VARCHAR) LIKE '%{flag}%'" for flag in RESUME_DIR_FLAGS) + ")"
+        where = (
+            "("
+            + " OR ".join(f"CAST(argv AS VARCHAR) LIKE '%{flag}%'" for flag in RESUME_DIR_FLAGS)
+            + ")"
+        )
         params: list[str] = []
         if project_slug:
             where += " AND project_slug = ?"
             params.append(project_slug)
         try:
             rows = db.execute(
-                f"SELECT id, command, argv, adopted_outputs FROM runs WHERE {where} ORDER BY id", params
+                f"SELECT id, command, argv, adopted_outputs FROM runs WHERE {where} ORDER BY id",
+                params,
             ).fetchall()
         except duckdb.Error:  # a legacy warm catalog has no adopted_outputs column
             rows = [
@@ -2731,10 +3738,14 @@ def check_undeclared_resume_dirs(catalog_dir: Path, project_slug: str = "") -> l
     for run_id, command, argv, adopted in rows:
         wroot, roots = started.get(run_id, (None, []))
         declared = [_as_relpath(str(r), wroot) for r in roots]
-        adopted_rels = [str(e.get("relpath", "")) for e in _json_list(adopted) if isinstance(e, dict)]
+        adopted_rels = [
+            str(e.get("relpath", "")) for e in _json_list(adopted) if isinstance(e, dict)
+        ]
         for flag, value in _flag_values([str(t) for t in _json_list(argv)]):
             rel = _as_relpath(value, wroot)
-            if any(_under(rel, r) for r in declared) or any(_under(a, rel) for a in adopted_rels if a):
+            if any(_under(rel, r) for r in declared) or any(
+                _under(a, rel) for a in adopted_rels if a
+            ):
                 continue
             issues.append(
                 LintIssue(
@@ -3171,7 +4182,10 @@ def check_factor_coverage_lint(project_root: Path) -> list[LintIssue]:
                     f"per_{factor}",
                 }
                 all_excluded = all(
-                    (f"{factor}.{lv}" in sidecar.excluded_levels and sidecar.excluded_levels[f"{factor}.{lv}"].strip())
+                    (
+                        f"{factor}.{lv}" in sidecar.excluded_levels
+                        and sidecar.excluded_levels[f"{factor}.{lv}"].strip()
+                    )
                     or (lv in sidecar.excluded_levels and sidecar.excluded_levels[lv].strip())
                     for lv in levels
                 )
@@ -3212,9 +4226,7 @@ def _resolve_lint_catalog_dir(project_root: Path) -> Path | None:
     return None
 
 
-def check_direction_checks(
-    project_root: Path, catalog_dir: Path | None = None
-) -> list[LintIssue]:
+def check_direction_checks(project_root: Path, catalog_dir: Path | None = None) -> list[LintIssue]:
     """Lint `.bth.toml [direction]`, sidecar `[direction]` blocks, and catalog direction health (#3353)."""
     from bathos.artifact_archive import parse_stub
     from bathos.config import parse_direction_config
@@ -3502,9 +4514,7 @@ def check_scope_premises(project_root: Path) -> list[LintIssue]:
             # Still check if outcome/invariant references unknown premise IDs
             has_outcome_inv_refs = any(
                 getattr(s, "premises", ()) for s in sidecar.outcomes.values()
-            ) or any(
-                getattr(i, "premises", ()) for i in sidecar.invariants.values()
-            )
+            ) or any(getattr(i, "premises", ()) for i in sidecar.invariants.values())
             if not has_outcome_inv_refs:
                 continue
 
@@ -4028,7 +5038,9 @@ def _has_unnegated_prose_match(prose: str, pattern: re.Pattern[str]) -> bool:
     return False
 
 
-def _extract_unit_of_independence(data: dict[str, Any], schema_keys: set[str], prose: str) -> tuple[str, bool]:
+def _extract_unit_of_independence(
+    data: dict[str, Any], schema_keys: set[str], prose: str
+) -> tuple[str, bool]:
     """Return ``(declared_unit, explicitly_waived)`` from sidecar tables."""
     for tbl_name in ("independence", "pooling", "units"):
         tbl = data.get(tbl_name)
@@ -4058,7 +5070,9 @@ def _extract_unit_of_independence(data: dict[str, Any], schema_keys: set[str], p
                 return val.strip(), False
 
     schema_lower = {k.lower() for k in schema_keys}
-    if any("block_bootstrap" in k or "bootstrap_unit" in k or "pooling_unit" in k for k in schema_lower):
+    if any(
+        "block_bootstrap" in k or "bootstrap_unit" in k or "pooling_unit" in k for k in schema_lower
+    ):
         return "block_bootstrap", False
     if re.search(r"\bblock[- ]bootstrap\b", prose, re.IGNORECASE):
         return "block_bootstrap", False
@@ -4079,7 +5093,9 @@ def _non_exchangeable_justified(data: dict[str, Any], prose: str) -> bool:
     )
 
 
-def assess_unit_of_independence_sidecar(data: dict[str, Any], sidecar_path: Path) -> list[LintIssue]:
+def assess_unit_of_independence_sidecar(
+    data: dict[str, Any], sidecar_path: Path
+) -> list[LintIssue]:
     """Evaluate one parsed sidecar dict for STAT-007 unit-of-independence risks (#3094)."""
     schema_keys = _collect_schema_keys(data.get("result_schema"))
     exprs = _collect_sidecar_expressions(data)
@@ -4100,9 +5116,9 @@ def assess_unit_of_independence_sidecar(data: dict[str, Any], sidecar_path: Path
     issues: list[LintIssue] = []
 
     # 1. Per-replica convergence gates
-    conv_hit = _PER_REPLICA_CONVERGENCE_RE.search(schema_joined) or _PER_REPLICA_CONVERGENCE_RE.search(
-        expr_joined
-    )
+    conv_hit = _PER_REPLICA_CONVERGENCE_RE.search(
+        schema_joined
+    ) or _PER_REPLICA_CONVERGENCE_RE.search(expr_joined)
     has_pooled_unit = bool(declared_unit) and declared_unit.lower() not in {
         "replica",
         "replicas",
@@ -4123,7 +5139,11 @@ def assess_unit_of_independence_sidecar(data: dict[str, Any], sidecar_path: Path
     generic_conv_hit = bool(
         has_replica_context and (expr_generic_conv_hit or schema_generic_conv_hit)
     )
-    if conv_hit or generic_conv_hit or _has_unnegated_prose_match(prose, _PER_REPLICA_CONVERGENCE_PROSE_RE):
+    if (
+        conv_hit
+        or generic_conv_hit
+        or _has_unnegated_prose_match(prose, _PER_REPLICA_CONVERGENCE_PROSE_RE)
+    ):
         issues.append(
             LintIssue(
                 path=sidecar_path,
@@ -4616,7 +5636,10 @@ def check_epistemic_outcomes(
                 )
             )
             continue
-        if out == "escalated" and str(ep_meta.get("escalation_packet_id") or "").strip() in resolved_ids:
+        if (
+            out == "escalated"
+            and str(ep_meta.get("escalation_packet_id") or "").strip() in resolved_ids
+        ):
             continue
         try:
             validate_epistemic_outcome_payload(out, ep_meta, workspace_root=project_root)
@@ -4762,7 +5785,9 @@ def check_epistemic_outcomes(
                 v_rids = [str(r) for r in (vdata.get("run_ids") or []) if str(r).strip()]
                 for pkt in blockers.get("open_escalation_packets", []):
                     for cid in v_cids:
-                        if scope_matches_target(pkt["effective_blocked_scope"], campaign_id=cid, run_ids=v_rids):
+                        if scope_matches_target(
+                            pkt["effective_blocked_scope"], campaign_id=cid, run_ids=v_rids
+                        ):
                             issues.append(
                                 LintIssue(
                                     path=vp,
@@ -4775,7 +5800,9 @@ def check_epistemic_outcomes(
                             break
                 for undec in blockers.get("unresolved_undecidable_runs", []):
                     if any(
-                        scope_matches_target(undec["blocked_scope"], campaign_id=cid, run_ids=v_rids)
+                        scope_matches_target(
+                            undec["blocked_scope"], campaign_id=cid, run_ids=v_rids
+                        )
                         for cid in (v_cids or [""])
                     ):
                         issues.append(
@@ -4854,9 +5881,7 @@ def check_escalation_packets(
     return issues
 
 
-def check_stepback_drift(
-    project_root: Path, catalog_dir: Path | None = None
-) -> list[LintIssue]:
+def check_stepback_drift(project_root: Path, catalog_dir: Path | None = None) -> list[LintIssue]:
     """Detect unaddressed S3/S8 step-back drift across open campaigns (#3097)."""
     from bathos.campaigns import connect_catalog_db, list_campaigns, union_campaign_member_ids
     from bathos.direction import _has_catalog_content
@@ -4959,7 +5984,9 @@ def _iter_parity_and_sidecar_tomls(project_root: Path) -> Iterator[tuple[Path, d
         seen.add(path.resolve())
         yield path, data
 
-    for path in iter_project_files(project_root, _SIDECAR_SUFFIX, event_name="lint.boundary_pruned"):
+    for path in iter_project_files(
+        project_root, _SIDECAR_SUFFIX, event_name="lint.boundary_pruned"
+    ):
         resolved = path.resolve()
         if resolved in seen or path.name == ".bth.toml":
             continue
@@ -4980,8 +6007,7 @@ def _toml_has_parity_tag(obj: object) -> bool:
         if "parity" in obj:
             return True
         return any(
-            (isinstance(k, str) and "literature_parity" in k.lower())
-            or _toml_has_parity_tag(v)
+            (isinstance(k, str) and "literature_parity" in k.lower()) or _toml_has_parity_tag(v)
             for k, v in obj.items()
         )
     if isinstance(obj, list):
@@ -5020,7 +6046,15 @@ def _collect_parity_text(data: dict[str, Any]) -> str:
     for _, expr in _collect_sidecar_expressions(data):
         parts.append(expr)
 
-    for key in ("notes", "verification", "description", "assumptions", "invariants", "params", "parity"):
+    for key in (
+        "notes",
+        "verification",
+        "description",
+        "assumptions",
+        "invariants",
+        "params",
+        "parity",
+    ):
         val = data.get(key)
         if val is not None:
             parts.extend(_collect_string_fragments(val))
@@ -5028,7 +6062,15 @@ def _collect_parity_text(data: dict[str, Any]) -> str:
     for sec_name in ("experiment", "validation", "benchmark", "debug"):
         sec = data.get(sec_name)
         if isinstance(sec, dict):
-            for f_name in ("notes", "verification", "description", "target", "tags", "run_type", "parity_run_type"):
+            for f_name in (
+                "notes",
+                "verification",
+                "description",
+                "target",
+                "tags",
+                "run_type",
+                "parity_run_type",
+            ):
                 val = sec.get(f_name)
                 if val is not None:
                     parts.extend(_collect_string_fragments(val))
@@ -5070,7 +6112,9 @@ def _has_explicit_decoding_order(regime: dict[str, Any]) -> bool:
         tok = raw.strip().lower()
         return tok in _EXPLICIT_DECODING_ORDERS
     if isinstance(raw, list) and raw:
-        tokens = [str(item).strip().lower() for item in raw if isinstance(item, str) and item.strip()]
+        tokens = [
+            str(item).strip().lower() for item in raw if isinstance(item, str) and item.strip()
+        ]
         if not tokens:
             return False
         return any(t in _EXPLICIT_DECODING_ORDERS for t in tokens) and not all(
@@ -5116,7 +6160,11 @@ def check_parity_full_support_regime(project_root: Path) -> list[LintIssue]:
 
     for toml_path, data in _iter_parity_and_sidecar_tomls(project_root):
         parity_tbl = data.get("parity")
-        regime = parity_tbl.get("regime") if isinstance(parity_tbl, dict) and isinstance(parity_tbl.get("regime"), dict) else None
+        regime = (
+            parity_tbl.get("regime")
+            if isinstance(parity_tbl, dict) and isinstance(parity_tbl.get("regime"), dict)
+            else None
+        )
         full_text = _collect_parity_text(data)
         schema_keys = _collect_schema_keys(data.get("result_schema"))
         is_parity = _toml_has_parity_tag(data) or "parity" in toml_path.stem.lower()
@@ -5167,9 +6215,9 @@ def check_parity_full_support_regime(project_root: Path) -> list[LintIssue]:
                         ),
                     )
                 )
-        elif (is_parity and (has_full_seq_signal or has_designable_or_sampling or has_scoring_keys)) or (
-            has_full_seq_signal and (has_scoring_keys or has_designable_or_sampling)
-        ):
+        elif (
+            is_parity and (has_full_seq_signal or has_designable_or_sampling or has_scoring_keys)
+        ) or (has_full_seq_signal and (has_scoring_keys or has_designable_or_sampling)):
             issues.append(
                 LintIssue(
                     path=toml_path,
@@ -5189,7 +6237,9 @@ def check_parity_full_support_regime(project_root: Path) -> list[LintIssue]:
         if not isinstance(confounds, list):
             continue
         claim_tbl = data.get("claim")
-        claim_prose = " ".join(_collect_string_fragments(claim_tbl)) if isinstance(claim_tbl, dict) else ""
+        claim_prose = (
+            " ".join(_collect_string_fragments(claim_tbl)) if isinstance(claim_tbl, dict) else ""
+        )
         for confound in confounds:
             if not isinstance(confound, dict):
                 continue
@@ -5228,7 +6278,9 @@ def check_parity_full_support_regime(project_root: Path) -> list[LintIssue]:
                             ),
                         )
                     )
-            elif _FULL_SEQ_SCORING_RE.search(rp_text) or _DESIGNABLE_OR_SAMPLING_ONLY_RE.search(rp_text):
+            elif _FULL_SEQ_SCORING_RE.search(rp_text) or _DESIGNABLE_OR_SAMPLING_ONLY_RE.search(
+                rp_text
+            ):
                 issues.append(
                     LintIssue(
                         path=claim_path,
@@ -5370,7 +6422,8 @@ def check_parity_layer_scope(project_root: Path) -> list[LintIssue]:
         for claim_path, data in _iter_claim_tomls(project_root):
             confounds = data.get("confounds")
             has_ref_parity = isinstance(confounds, list) and any(
-                isinstance(c, dict) and isinstance(c.get("reference_parity"), dict) for c in confounds
+                isinstance(c, dict) and isinstance(c.get("reference_parity"), dict)
+                for c in confounds
             )
             if not has_ref_parity:
                 continue
@@ -5525,7 +6578,9 @@ def check_port_provenance(
 
                 decl_prov = decl_data.get("provenance")
                 if isinstance(decl_prov, dict):
-                    decl_entries = [e for _p, e in _iter_provenance_modules(decl_prov) if isinstance(e, dict)]
+                    decl_entries = [
+                        e for _p, e in _iter_provenance_modules(decl_prov) if isinstance(e, dict)
+                    ]
                     for pp_e in entries:
                         for d_e in decl_entries:
                             if pp_e.get("upstream") and d_e.get("upstream") == pp_e.get("upstream"):
