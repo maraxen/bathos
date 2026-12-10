@@ -371,7 +371,9 @@
             }
           },
           "min_n": { "type": "integer", "minimum": 1 },
-          "multiplicity": { "type": "string", "enum": ["holm", "none"] }
+          "multiplicity": { "type": "string", "enum": ["holm", "none"] },
+          "report_in_scope_refused": { "type": "boolean" },
+          "compare_refusal_codes": { "type": "boolean" }
         }
       }
     },
@@ -419,6 +421,8 @@
             "type": "array",
             "items": { "type": "string", "minLength": 1 }
           },
+          "report_in_scope_refused": { "type": "boolean" },
+          "compare_refusal_codes": { "type": "boolean" },
           "incompatibility": {
             "type": "object",
             "required": ["class"],

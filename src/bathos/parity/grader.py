@@ -46,7 +46,9 @@ from bathos.parity.axes import (
 from bathos.parity.corpus import (
     CorpusError,
     check_corpus_disjointness,
+    compare_per_input_refusal_codes,
     compare_per_input_statuses,
+    is_typed_refusal_in_rejects_with,
     load_corpus_list,
 )
 from bathos.parity.declare import (
@@ -1207,12 +1209,24 @@ def _evaluate_per_input_manifest(
         else None
     )
 
+    report_in_scope_refused = (
+        bool(plan_cell["report_in_scope_refused"])
+        if plan_cell.get("report_in_scope_refused") is not None
+        else bool(use_obj.get("report_in_scope_refused", False))
+    )
+    compare_refusal_codes = (
+        bool(plan_cell["compare_refusal_codes"])
+        if plan_cell.get("compare_refusal_codes") is not None
+        else bool(use_obj.get("compare_refusal_codes", False))
+    )
+
     per_input_results: dict[str, dict[str, Any]] = {}
     n_agree = 0
     n_fail = 0
     n_missing = 0
     n_crashed = 0
     n_both_rejected = 0
+    n_in_scope_refused = 0
     all_bitwise = True
     all_within_tol = True
     saw_degenerate = False
@@ -1304,6 +1318,22 @@ def _evaluate_per_input_manifest(
                 per_input_results[inp_sha] = {"agreed": False, "status": "side_not_invoked"}
                 continue
         if not status_ok:
+            if (
+                report_in_scope_refused
+                and status_reason == "rejection_mismatch"
+                and ours_st == "rejected"
+                and ref_st == "accepted"
+                and is_typed_refusal_in_rejects_with(ours_side, use_obj.get("rejects_with"))
+            ):
+                n_in_scope_refused += 1
+                all_bitwise = False
+                all_within_tol = False
+                rc_raw = ours_side.get("refusal_code")
+                entry_res: dict[str, Any] = {"agreed": False, "status": "in_scope_refused"}
+                if isinstance(rc_raw, str) and rc_raw.strip():
+                    entry_res["refusal_code"] = rc_raw.strip()
+                per_input_results[inp_sha] = entry_res
+                continue
             n_fail += 1
             if status_reason == "crashed":
                 n_crashed += 1
@@ -1312,6 +1342,27 @@ def _evaluate_per_input_manifest(
             per_input_results[inp_sha] = {"agreed": False, "status": status_reason}
             continue
         if status_reason == "both_rejected":
+            if compare_refusal_codes:
+                codes_match, ours_rc, ref_rc = compare_per_input_refusal_codes(ours_side, ref_side)
+                if codes_match:
+                    n_agree += 1
+                    n_both_rejected += 1
+                    per_input_results[inp_sha] = {
+                        "agreed": True,
+                        "status": "both_rejected",
+                        "refusal_code": ours_rc,
+                    }
+                else:
+                    n_fail += 1
+                    all_bitwise = False
+                    all_within_tol = False
+                    per_input_results[inp_sha] = {
+                        "agreed": False,
+                        "status": "refusal_code_mismatch",
+                        "ours_refusal_code": ours_rc,
+                        "reference_refusal_code": ref_rc,
+                    }
+                continue
             n_agree += 1
             n_both_rejected += 1
             per_input_results[inp_sha] = {"agreed": True, "status": "both_rejected"}
@@ -1540,6 +1591,8 @@ def _evaluate_per_input_manifest(
         "crashed": n_crashed,
         "both_rejected": n_both_rejected,
     }
+    if report_in_scope_refused:
+        input_counts["in_scope_refused"] = n_in_scope_refused
     min_n = int(use_obj.get("min_n", 1))
     achieved: list[str] = []
     metric_values_out: dict[str, Any] = {}
@@ -2958,8 +3011,10 @@ def _evaluate_cell(
                 "crashed": 3,
                 "input_mismatch": 4,
                 "rejection_mismatch": 5,
-                "decision_undefined": 6,
-                "disagree": 7,
+                "refusal_code_mismatch": 6,
+                "decision_undefined": 7,
+                "disagree": 8,
+                "in_scope_refused": 9,
             }
             pooled_pi: dict[str, dict[str, Any]] = {}
             for ik in all_inp_keys:
@@ -2977,12 +3032,24 @@ def _evaluate_cell(
                     pooled_pi[ik] = failed_entries[0]
                 else:
                     pooled_pi[ik] = non_missing[-1]
+            report_in_scope_refused_pooled = (
+                bool(plan_cell["report_in_scope_refused"])
+                if plan_cell.get("report_in_scope_refused") is not None
+                else bool(effective_use.get("report_in_scope_refused", False))
+            )
             p_total = len(pooled_pi)
             p_agree = sum(1 for v in pooled_pi.values() if v.get("agreed") is True)
             p_missing = sum(1 for v in pooled_pi.values() if v.get("status") == "missing")
             p_crashed = sum(1 for v in pooled_pi.values() if v.get("status") == "crashed")
             p_both_rej = sum(1 for v in pooled_pi.values() if v.get("status") == "both_rejected")
-            p_fail = p_total - p_agree
+            p_in_scope_refused = sum(
+                1 for v in pooled_pi.values() if v.get("status") == "in_scope_refused"
+            )
+            p_fail = (
+                p_total - p_agree - p_in_scope_refused
+                if report_in_scope_refused_pooled
+                else p_total - p_agree
+            )
             pooled_counts = {
                 "total": p_total,
                 "agreeing": p_agree,
@@ -2991,6 +3058,8 @@ def _evaluate_cell(
                 "crashed": p_crashed,
                 "both_rejected": p_both_rej,
             }
+            if report_in_scope_refused_pooled:
+                pooled_counts["in_scope_refused"] = p_in_scope_refused
             base_row["input_counts"] = pooled_counts
             base_row["per_input_results"] = pooled_pi
             blocking_pi = {

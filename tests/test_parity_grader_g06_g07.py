@@ -287,10 +287,13 @@ def test_g07_environment_not_complete_is_env_partial(ws, completeness: str | Non
     assert "env_partial" in cell["flags"] and "env_incomplete" in cell["flags"]
 
 
-def test_g07_declared_framework_never_loaded_is_env_partial(ws) -> None:
+def test_g07_declared_framework_never_loaded_is_env_partial(
+    ws, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A real compared_call with a declared torch that this process never loaded: runtime is absent."""
     from bathos.parity.compared_call import compared_call
 
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
     assert "torch" not in sys.modules
     _redeclare_frameworks(ws, "torch", "torch")
     store, cat, decl_path, decl = ws

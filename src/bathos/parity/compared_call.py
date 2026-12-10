@@ -89,6 +89,18 @@ def _scrub(text: str, field: str) -> str:
     return text
 
 
+def _secret_name_status(field: str) -> str | None:
+    """Fail-closed check whether *field* looks like a secret variable name."""
+    try:
+        from bathos.env_capture import _SECRET_NAME_RE
+    except Exception as exc:  # noqa: BLE001 - recording must not fail the run
+        logger.warning("secret name scan unavailable (%s); refusing to store %s", exc, field)
+        return "failed:secret_scan_unavailable"
+    if _SECRET_NAME_RE.search(field):
+        return f"failed:secret_in_{field}"
+    return None
+
+
 def _canonical_bytes(tag: Any) -> bytes:
     return json.dumps(tag, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
 
@@ -638,6 +650,173 @@ def _file_sha256(path: Path) -> str:
     return cached
 
 
+_RESERVED_RUNTIME_BLOCKS = frozenset(_RUNTIME_FIELDS.keys())
+_EXE_DIGEST_KEYS: tuple[str, ...] = (
+    "code_digest",
+    "executable_sha256",
+    "binary_sha256",
+    "key",
+    "implementation_sha256",
+)
+
+
+def _normalize_executable_code_key(
+    raw: Any,
+    *,
+    file_sha: str,
+) -> dict[str, Any]:
+    if raw is None:
+        return _code_key_pointer(None)
+    if not (isinstance(file_sha, str) and _HEX64_RE.fullmatch(file_sha)):
+        reason = file_sha if isinstance(file_sha, str) and file_sha.startswith("failed:") else "no_source_file"
+        return {"status": "absent", "reason": reason}
+    if raw is True or (
+        isinstance(raw, str) and raw.strip().lower() in ("auto", "binary_hash", "executable_sha256")
+    ):
+        return {
+            "status": "ok",
+            "provider": "executable_sha256",
+            "code_digest": file_sha,
+            "executable_sha256": file_sha,
+            "scope": "executable",
+            "coverage": "binary_hash",
+        }
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if _HEX64_RE.fullmatch(norm):
+            if norm != file_sha:
+                return {"status": "absent", "reason": "executable_digest_mismatch"}
+            return {
+                "status": "ok",
+                "provider": "executable_sha256",
+                "code_digest": norm,
+                "executable_sha256": norm,
+                "scope": "executable",
+                "coverage": "binary_hash",
+            }
+        return {"status": "absent", "reason": "invalid_code_key"}
+    if isinstance(raw, Mapping):
+        payload = dict(raw)
+        if payload.get("status") == "ok":
+            if str(payload.get("provider") or "").strip() == "file_hash":
+                return {"status": "absent", "reason": "invalid_code_key"}
+            provided_digests: list[str] = []
+            for dkey in _EXE_DIGEST_KEYS:
+                if dkey in payload and payload[dkey] is not None:
+                    dval = payload[dkey]
+                    if not isinstance(dval, str) or not _HEX64_RE.fullmatch(dval.strip().lower()):
+                        return {"status": "absent", "reason": "invalid_code_key"}
+                    provided_digests.append(dval.strip().lower())
+            if not provided_digests:
+                return {"status": "absent", "reason": "invalid_code_key"}
+            unique_digests = set(provided_digests)
+            if len(unique_digests) != 1 or next(iter(unique_digests)) != file_sha:
+                return {"status": "absent", "reason": "executable_digest_mismatch"}
+            norm_digest = file_sha
+            payload.setdefault("provider", "executable_sha256")
+            payload.setdefault("scope", "executable")
+            payload.setdefault("coverage", "binary_hash")
+            payload["code_digest"] = norm_digest
+            payload["executable_sha256"] = norm_digest
+            return payload
+        return payload
+    return {"status": "absent", "reason": "invalid_code_key"}
+
+
+def _build_executable_code_key(
+    exe_path: Path,
+    file_sha: str,
+    code_key: Any,
+) -> dict[str, Any]:
+    try:
+        if callable(code_key):
+            resolved = code_key(exe_path, file_sha)
+            return _normalize_executable_code_key(resolved, file_sha=file_sha)
+        return _normalize_executable_code_key(code_key, file_sha=file_sha)
+    except Exception as exc:  # noqa: BLE001 - recording never fails the wrapped call
+        return {"status": "absent", "reason": f"provider_error:{type(exc).__name__}"}
+
+
+def _sanitize_runtime_field_value(value: Any, field: str) -> Any:
+    bad_name = _secret_name_status(field)
+    if bad_name is not None:
+        return bad_name
+    if isinstance(value, str):
+        return _scrub(value, field)
+    if isinstance(value, Mapping):
+        clean_map: dict[Any, Any] = {}
+        for sub_k, sub_v in value.items():
+            sub_field = str(sub_k)
+            sanitized = _sanitize_runtime_field_value(sub_v, sub_field)
+            if isinstance(sanitized, str) and sanitized.startswith("failed:"):
+                return sanitized
+            clean_map[sub_k] = sanitized
+        return clean_map
+    if isinstance(value, (list, tuple)):
+        clean_items: list[Any] = []
+        for item in value:
+            sanitized = _sanitize_runtime_field_value(item, field)
+            if isinstance(sanitized, str) and sanitized.startswith("failed:"):
+                return sanitized
+            clean_items.append(sanitized)
+        return tuple(clean_items) if isinstance(value, tuple) else clean_items
+    return value
+
+
+def _normalize_runtime_witness_block(block: Mapping[str, Any]) -> dict[str, Any]:
+    if "status" in block and "fields" in block and isinstance(block["fields"], Mapping):
+        fields: dict[str, Any] = {}
+        for k, entry in sorted(block["fields"].items()):
+            key = str(k)
+            if isinstance(entry, Mapping) and "status" in entry:
+                cleaned = dict(entry)
+                if "value" in cleaned:
+                    val = _sanitize_runtime_field_value(cleaned["value"], key)
+                    if isinstance(val, str) and val.startswith("failed:"):
+                        cleaned = {"status": val}
+                    else:
+                        cleaned["value"] = val
+                fields[key] = cleaned
+            else:
+                val = _sanitize_runtime_field_value(entry, key)
+                fields[key] = {"status": val} if isinstance(val, str) and val.startswith("failed:") else _captured(val)
+        return {"status": str(block["status"]), "fields": fields}
+    fields = {}
+    for k, raw_val in sorted(block.items()):
+        key = str(k)
+        val = _sanitize_runtime_field_value(raw_val, key)
+        fields[key] = {"status": val} if isinstance(val, str) and val.startswith("failed:") else _captured(val)
+    return {"status": "captured", "fields": fields}
+
+
+def _merge_runtime_witness(snapshot: dict[str, Any], witness: Any) -> dict[str, Any]:
+    if witness is None:
+        return snapshot
+    try:
+        resolved = witness() if callable(witness) else witness
+    except Exception as exc:  # noqa: BLE001 - recording never fails the wrapped call
+        out = dict(snapshot)
+        out["rust_kernel"] = {
+            "status": "captured",
+            "fields": {"witness": {"status": f"failed:{type(exc).__name__}"}},
+        }
+        return out
+    if not isinstance(resolved, Mapping) or not resolved:
+        return snapshot
+    out = dict(snapshot)
+    if all(isinstance(v, Mapping) for v in resolved.values()):
+        for block_name, block_val in sorted(resolved.items()):
+            bname = str(block_name)
+            if bname.strip().lower() in _RESERVED_RUNTIME_BLOCKS:
+                coll = out.setdefault("witness_collision", {"status": "captured", "fields": {}})
+                coll["fields"][bname] = {"status": "failed:reserved_runtime_block"}
+                continue
+            out[bname] = _normalize_runtime_witness_block(block_val)
+    else:
+        out["rust_kernel"] = _normalize_runtime_witness_block(resolved)
+    return out
+
+
 class CompareCallSession:
     """One side's compared calls. Use :func:`compared_call` rather than constructing this."""
 
@@ -648,11 +827,13 @@ class CompareCallSession:
         *,
         rng_strategy: str | None = None,
         declared_draw_sites: Sequence[Any] = (),
+        runtime_witness: Mapping[str, Any] | Callable[[], Mapping[str, Any]] | None = None,
     ) -> None:
         self.side = side
         self.frameworks = frameworks
         self.rng_strategy = rng_strategy
         self.declared_draw_sites = tuple(declared_draw_sites)
+        self.runtime_witness = runtime_witness
         self._records: list[dict[str, Any]] = []
         self._counts: dict[str, int] = {}
 
@@ -735,6 +916,8 @@ class CompareCallSession:
         input_sha256: str,
         exit_status: int,
         output_sha256: str | None = None,
+        code_key: Mapping[str, Any] | Callable[[Path, str], Mapping[str, Any] | str | None] | str | bool | None = None,
+        runtime_witness: Mapping[str, Any] | Callable[[], Mapping[str, Any]] | None = None,
     ) -> None:
         """Append a compared-call record for an external executable invocation (§3.11.1)."""
         if isinstance(exit_status, bool) or not isinstance(exit_status, int):
@@ -759,7 +942,7 @@ class CompareCallSession:
             "input_sha256": input_sha256,
             "call_count": self._counts[name],
             "pid": os.getpid(),
-            "code_key": _code_key_pointer(None),
+            "code_key": _build_executable_code_key(exe_path, file_sha, code_key),
         }
         if exit_status == 0:
             self._append(
@@ -767,6 +950,7 @@ class CompareCallSession:
                 outcome="returned",
                 output_sha256=output_sha256,
                 exit_status=0,
+                runtime_witness=runtime_witness,
             )
         else:
             self._append(
@@ -774,6 +958,7 @@ class CompareCallSession:
                 outcome="raised",
                 output_sha256=None,
                 exit_status=exit_status,
+                runtime_witness=runtime_witness,
             )
 
     def _append(
@@ -785,6 +970,7 @@ class CompareCallSession:
         exc: BaseException | None = None,
         exit_status: int | None = None,
         rng_check: dict[str, Any] | None = None,
+        runtime_witness: Mapping[str, Any] | Callable[[], Mapping[str, Any]] | None = None,
     ) -> None:
         try:
             record = dict(base)
@@ -797,6 +983,8 @@ class CompareCallSession:
             if rng_check is not None:
                 record["rng_check"] = rng_check
             snapshot = runtime_snapshot(self.frameworks)
+            eff_witness = runtime_witness if runtime_witness is not None else self.runtime_witness
+            snapshot = _merge_runtime_witness(snapshot, eff_witness)
             record["runtime"] = snapshot
             record["runtime_complete"] = _runtime_complete(snapshot)
             self._records.append(record)
@@ -847,6 +1035,7 @@ def compared_call(
     frameworks: Sequence[str] | None = None,
     rng_strategy: str | None = None,
     declared_draw_sites: Sequence[Any] = (),
+    runtime_witness: Mapping[str, Any] | Callable[[], Mapping[str, Any]] | None = None,
 ) -> Iterator[CompareCallSession]:
     """Wrap one side's compared calls.
 
@@ -864,4 +1053,5 @@ def compared_call(
         declared,
         rng_strategy=rng_strategy,
         declared_draw_sites=declared_draw_sites,
+        runtime_witness=runtime_witness,
     )
