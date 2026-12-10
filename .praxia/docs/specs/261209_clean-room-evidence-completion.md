@@ -5,7 +5,7 @@ status: draft
 task_id: 261209_clean-room-isolation-evidence
 date: '261209'
 backlog_ids: ''
-adversarial_review: 'round 1: challenger dsp_b1f854c1cccd55d1 (6 blocking), defender dsp_7b0212d6f8714e1d; round 2: challenger dsp_eb9b694b20225c10 (4 blocking), defender dsp_b1668c8122a988e9; round 3: challenger dsp_45e3bf847200b6dd (3 blocking), defender dsp_c52f30e9dd1a5873; round 4: challenger dsp_6a143dcb982a7c44 (5 blocking), defender dsp_459ec5be72da9660; round 5: challenger dsp_80335600869484c2 (2 blocking, 15 warning), no defender; r5 applies the 2 blocking fixes without re-review and listed the warnings as open; r6 resolves those 14 items (section 10); round 6 (targeted at r5 and r6): challenger dsp_ff32b5221f43ccb9 (1 blocking, 12 warning, 2 suggestion), defender dsp_ef3ea01368359378 conceded all 15 (4 in part); r7 applies them (section 11). round 7 (targeted at r7): challenger dsp_4ce52e20dfc1742b (1 blocking, 9 warning, 2 suggestion), defender dsp_c3f5e5bc97d7ae45 conceded all 12 (3 in part); r8 applies them (section 12). No blocking objection is open; the r8 edits themselves are not re-reviewed'
+adversarial_review: 'round 1: challenger dsp_b1f854c1cccd55d1 (6 blocking), defender dsp_7b0212d6f8714e1d; round 2: challenger dsp_eb9b694b20225c10 (4 blocking), defender dsp_b1668c8122a988e9; round 3: challenger dsp_45e3bf847200b6dd (3 blocking), defender dsp_c52f30e9dd1a5873; round 4: challenger dsp_6a143dcb982a7c44 (5 blocking), defender dsp_459ec5be72da9660; round 5: challenger dsp_80335600869484c2 (2 blocking, 15 warning), no defender; r5 applies the 2 blocking fixes without re-review and listed the warnings as open; r6 resolves those 14 items (section 10); round 6 (targeted at r5 and r6): challenger dsp_ff32b5221f43ccb9 (1 blocking, 12 warning, 2 suggestion), defender dsp_ef3ea01368359378 conceded all 15 (4 in part); r7 applies them (section 11). round 7 (targeted at r7): challenger dsp_4ce52e20dfc1742b (1 blocking, 9 warning, 2 suggestion), defender dsp_c3f5e5bc97d7ae45 conceded all 12 (3 in part); r8 applies them (section 12). round 8 (targeted at r8): challenger dsp_93851762f2f77304, verdict CONVERGED (0 blocking, 2 warning, 3 suggestion); r9 applies those five by direct edit, with no defender round (section 13). CONVERGED at round 8; the r9 edits are small and not re-reviewed'
 ---
 # Clean-room evidence completion: session binding, spec-review gate, similarity, licence policy, exposure ledger and independence consumption (delta on parity epic 261123 §5)
 
@@ -378,10 +378,13 @@ consumer and workspace scan** need WP24, WP25 and CR-3.
   sessions.
 - **Verifier store protection.** At `assess` the deny-policy blob is loaded from the parity store by
   `deny_policy_sha256` and its root list re-derived; an empty `deny_policy_sha256`, which is
-  every `open` before WP24 exists, loads no blob and caps the level at `L1`. When the record has a
-  module entry with a fingerprint, such an `open` also carries `verifier_store_not_denied`, because
-  a store exists that the session could read. The test uses the stored fingerprint input, never
-  host configuration, so the assessment is the same on any host. `evidence_missing`
+  every `open` before WP24 exists, loads no blob and caps the level at `L1`. A record **has a fingerprint**
+  when the ledger holds a `cleanroom_exposure` entry with source `fingerprint_run` whose `record_id`
+  is the record (CR-3 requires `--record`). When the record has a fingerprint, such an `open` also
+  carries `verifier_store_not_denied`, because a store exists that the session could read. The
+  test reads the ledger, never the host's store, so the assessment is the same on any host. A
+  fingerprint of the same upstream made under another record is not seen by this test; that is a
+  stated residual. `evidence_missing`
   applies only to a non-empty sha256 whose blob is missing or does not match. An implementer session whose policy does not list the verifier store, the
   verifier-only TOML directory and the parity store is capped at `L1`, gap reason
   `verifier_store_not_denied`. The similarity axis then becomes `not_evaluated`, reason
@@ -406,7 +409,7 @@ consumer and workspace scan** need WP24, WP25 and CR-3.
 AC-2.1 With a WP25 audit record, `bth cleanroom assess R` reports the isolation axis from it, with `level_claimed` beside it.
 AC-2.2 `bth cleanroom scan-workspace --record R --session K` writes detail to the verifier store and a count-only `cleanroom_scan` ledger entry.
 AC-2.3 Re-running the scan on an unchanged worktree and commit set gives the same result sha256.
-**NC:** no audit record, one sealed implementer segment [`not_evaluated`, `audit_absent` and `level_l1`]; no implementer segment at all [`not_evaluated`, `no_inputs`, not waivable]; claimed `L2-os`, achieved `L2-hook` [`failed`, `level_overclaimed`, not waivable]; a byte-identical upstream file under another name [`scan_match`]; the same file with whitespace and comments changed [`scan_match` via normalised hash]; an upstream file committed then deleted in a later commit [`scan_match` from the object scan]; a `scan_match` on an identical licence text, waived by a person naming it [isolation `waived`; the exposure entry the match caused needs its own waiver on the exposure axis]; a waiver that names one of two matches [not `waived`]; `scan-workspace` with cwd inside a marked worktree [refused]; an unreadable worktree file [scan fails, never skipped]; a symlink to a path outside the worktree [`symlink_out`]; a deny policy that omits the store root [isolation capped at `L1`, `verifier_store_not_denied`; similarity `not_evaluated`, `store_readable`]; audit level `L1` with no findings [`not_evaluated`, `level_l1`, never `verified`]; an audit at `L2-os` covering one of two implementer segments [`not_evaluated`, `audit_incomplete` and `level_l1`; level achieved `L1`]; an `open` with an empty `deny_policy_sha256` [level `L1`, not `evidence_missing`]; a non-empty `deny_policy_sha256` with no blob in the store [`failed`, `evidence_missing`]; two audits for one record, `L2-os` and `L2-hook` [audit value `L2-hook`]; an `open` with an empty `deny_policy_sha256` on a record whose module entry has a fingerprint [isolation reasons `audit_absent`, `level_l1`, `verifier_store_not_denied`; similarity `not_evaluated`, `store_readable`]; two audits, `l3` true in one only [`l3` false].
+**NC:** no audit record, one sealed implementer segment [`not_evaluated`, `audit_absent` and `level_l1`]; no implementer segment at all [`not_evaluated`, `no_inputs`, not waivable]; claimed `L2-os`, achieved `L2-hook` [`failed`, `level_overclaimed`, not waivable]; a byte-identical upstream file under another name [`scan_match`]; the same file with whitespace and comments changed [`scan_match` via normalised hash]; an upstream file committed then deleted in a later commit [`scan_match` from the object scan]; a `scan_match` on an identical licence text, waived by a person naming it [isolation `waived`; the exposure entry the match caused needs its own waiver on the exposure axis]; a waiver that names one of two matches [not `waived`]; `scan-workspace` with cwd inside a marked worktree [refused]; an unreadable worktree file [scan fails, never skipped]; a symlink to a path outside the worktree [`symlink_out`]; a deny policy that omits the store root [isolation capped at `L1`, `verifier_store_not_denied`; similarity `not_evaluated`, `store_readable`]; audit level `L1` with no findings [`not_evaluated`, `level_l1`, never `verified`]; an audit at `L2-os` covering one of two implementer segments [`not_evaluated`, `audit_incomplete` and `level_l1`; level achieved `L1`]; an `open` with an empty `deny_policy_sha256` [level `L1`, not `evidence_missing`]; a non-empty `deny_policy_sha256` with no blob in the store [`failed`, `evidence_missing`]; two audits for one record, `L2-os` and `L2-hook` [audit value `L2-hook`]; an `open` with an empty `deny_policy_sha256` on a record that has a fingerprint [isolation reasons `audit_absent`, `level_l1`, `verifier_store_not_denied`; similarity `not_evaluated`, `store_readable`]; two audits, `l3` true in one only [`l3` false].
 
 ### CR-3 Upstream fingerprint, verifier-only (supports G1, G5)
 
@@ -460,7 +463,8 @@ paired control, and a person's release.
      never waivable. The review therefore judges the spec on its face plus
      the scan's flags. The assessment states: "reviewer did not compare against upstream".
    - **Element table, authored by the reviewer.** The scaffold is empty. Every equation, algorithm
-     step, constant, data layout and interface in the spec is one row, classified `public_source`
+     step, constant, data layout and interface in the spec is one row with a `kind` (`equation` | `algorithm_step` | `constant` |
+     `data_layout` | `interface`), classified `public_source`
      (citation with locator), `independent_derivation` (derivation present in the spec),
      `functional_requirement` (observable behaviour, no method), or `code_like` (reads as transcribed
      code structure, naming or ordering). Scan flags are separate from rows: a flag is adjudicated by its flag id and
@@ -471,7 +475,11 @@ paired control, and a person's release.
      row; C6 any row whose source the spec itself describes as restricted is flagged. The verdict on
      such material is CR-6's, not the reviewer's. The reviewer marks C1, C2, C5 and C6. C3 and C4 are
      computed by the command: C3 from the element table, C4 from the table and the `adjudications[]`
-     of the release being written.
+     of the release being written. C3 passes when every row of kind `constant` is `public_source`
+     or `independent_derivation`. A `code_like` constant therefore fails C3, cannot be adjudicated
+     and is not releasable: the spec is revised. Both are computed over the real review's table,
+     not the control's. Whether the table lists every element of the spec is the reviewer's
+     statement, and C3 and C4 inherit that limit.
    - An agent reviewing a person-authored spec is disjoint by `same_actor`. That is intended: the
      person's release is the human check.
 3. **Paired control review.** For each spec revision the harness builds a control spec: the real spec
@@ -499,8 +507,10 @@ paired control, and a person's release.
    statements, and the person's release is the check on them. With no release, an
    implementer segment that names the spec carries `opened_before_release`. At `enforce`, release is refused
    when the `spec_derived_use` verdict is `blocked`, or `needs_basis` without a confirmed basis, or
-   while any scan flag is not adjudicated; at `shadow` or `advisory` such a release is recorded and
-   the axis carries `scan_flag`.
+   while any scan flag is not adjudicated; at `shadow` or `advisory` each of the
+   three is recorded with its own reason: an unadjudicated flag as `scan_flag` on this axis, and a
+   `blocked` or unconfirmed `spec_derived_use` verdict as `relationship_blocked` or `basis_missing`
+   on the licence axis.
 
 5. **Prompt scan.** The prompt is the opening channel through which the dispatching session can carry
    draft content to an implementer.
@@ -534,7 +544,7 @@ paired control, and a person's release.
 - **Axis state** (reasons as in the §4 registry).
   - `verified`: no reason applies and no release relied on holds an adjudication. That requires, for
     every `spec_sha256` an implementer segment worked under, a release entry that precedes that
-    segment's `open` in ledger order (R6), with a scan, a real review whose checklist recomputes as all `pass` (C4 per adjudicated row) and
+    segment's `open` in ledger order (R6), with a scan, a real review whose checklist recomputes as all `pass` and
     a paired control with every item found; and, for every implementer segment, a prompt scan with no flag, and a prompt
     and a spec sha256 that recompute from the transcript.
   - `waived`: as `verified`, but resting on a release adjudication or a `cleanroom_waiver` (§4).
@@ -555,12 +565,12 @@ paired control, and a person's release.
 
 AC-4.1 `bth cleanroom spec-review scaffold --record R --spec P` writes an empty element table and the checklist, and the paired control spec with its stored seed.
 AC-4.2 `bth cleanroom spec-review validate` checks row classification, citation presence, reviewer lineage and exposure, and the control result.
-AC-4.3 `bth cleanroom spec-release --record R --spec-sha S --judgement J` appends the release entry.
+AC-4.3 `bth cleanroom spec-release --record R --spec-sha S --judgement J [--adjudicate <flag or row id>=<basis> ...]` appends the release entry with its `adjudications[]`; an id that names no flag of the bound scan and no row of the bound review is refused.
 AC-4.4 `bth cleanroom assess` derives the axis from ledger entries and session records only.
 AC-4.5 The template set has at least one template per C1-C3 and a test asserts it holds no identifier from any configured fingerprint.
 AC-4.6 Probe (blocks the `verified` state): on each supported surface, the prompt text and the spec text or marker are recovered from an archived implementer transcript and their sha256s recompute. A surface where they do not stays at `prompt_sha_unverifiable` and `spec_sha_unverifiable`.
 AC-4.7 `bth cleanroom scan-prompt` appends the count-only `prompt` scan entry and prints a count and flag ids only; MCP mirror.
-**NC:** reviewer lineage shared with the spec author [`CLEANROOM_ACTOR_CONFLICT`]; reviewer with an exposure entry [at `enforce`: `open` refused, `CLEANROOM_EXPOSED`; at `shadow`: recorded, axis `failed`, `reviewer_exposed`]; release judgement by an agent [refused]; a constant row with no source [C3 fails; `spec-release` refused at every stage, `CLEANROOM_REVIEW_UNCLEAN`; an implementer `open` naming that spec is `opened_before_release`]; control review misses an inserted item [`spec-release` refused at every stage, `CLEANROOM_REVIEW_UNCLEAN`]; a release naming the control spec's hash [refused]; implementer `open` entry preceding the release entry [at `shadow`: axis `failed`, `opened_before_release`; at `enforce`: `open` refused, `CLEANROOM_SPEC_UNRELEASED`]; spec bytes changed after release with no new `spec_sha256` [hash mismatch, `failed`]; a release naming a review of a different `spec_sha256` [refused]; release at `enforce` with no scan [refused]; the same `session_key` on the real and the control review [refused, `CLEANROOM_CONTROL_SHARED`]; transcript shows a spec whose sha256 differs from the `open` entry [`failed`, `spec_sha_mismatch`]; `spec_derived_use` blocked, gate at `enforce` [release refused]; an implementer `open` with no prompt scan, gate at `shadow` [`prompt_unscanned` finding]; the same at `enforce` [refused]; a prompt containing a flagged upstream identifier [at `shadow`: `failed`, `prompt_flag`, until a person waives the named flag after the seal; at `enforce`: `open` refused, `CLEANROOM_PROMPT_FLAGGED`]; a prompt scan entry appended after the `open` [`prompt_unscanned`]; a transcript whose prompt differs from `prompt_sha256` [`failed`, `prompt_sha_mismatch`]; a release that adjudicates one scan flag by id [axis `waived`, the id listed]; a release with a `code_like` row not adjudicated [refused at every stage, `CLEANROOM_REVIEW_UNCLEAN`]; a release at `enforce` with a scan flag not adjudicated [refused]; the same at `shadow` [recorded; axis `failed`, `scan_flag`]; a release adjudicating a `code_like` row by its row id [C4 passes; axis `waived`]; `scan-prompt` run by a session holding the implementer role [refused]; a prompt that inlines spec text containing a flagged element [flag; at `enforce` the `open` is refused, `CLEANROOM_PROMPT_FLAGGED`; the remedy is to name the spec by path or marker]; a record with releases but no implementer segment [`not_evaluated`, `no_inputs`].
+**NC:** reviewer lineage shared with the spec author [`CLEANROOM_ACTOR_CONFLICT`]; reviewer with an exposure entry [at `enforce`: `open` refused, `CLEANROOM_EXPOSED`; at `shadow`: recorded, axis `failed`, `reviewer_exposed`]; release judgement by an agent [refused]; a constant row with no source [C3 fails; `spec-release` refused at every stage, `CLEANROOM_REVIEW_UNCLEAN`; an implementer `open` naming that spec is `opened_before_release`]; control review misses an inserted item [`spec-release` refused at every stage, `CLEANROOM_REVIEW_UNCLEAN`]; a release naming the control spec's hash [refused]; implementer `open` entry preceding the release entry [at `shadow`: axis `failed`, `opened_before_release`; at `enforce`: `open` refused, `CLEANROOM_SPEC_UNRELEASED`]; spec bytes changed after release with no new `spec_sha256` [hash mismatch, `failed`]; a release naming a review of a different `spec_sha256` [refused]; release at `enforce` with no scan [refused]; the same `session_key` on the real and the control review [refused, `CLEANROOM_CONTROL_SHARED`]; transcript shows a spec whose sha256 differs from the `open` entry [`failed`, `spec_sha_mismatch`]; `spec_derived_use` blocked, gate at `enforce` [release refused]; an implementer `open` with no prompt scan, gate at `shadow` [`prompt_unscanned` finding]; the same at `enforce` [refused]; a prompt containing a flagged upstream identifier [at `shadow`: `failed`, `prompt_flag`, until a person waives the named flag after the seal; at `enforce`: `open` refused, `CLEANROOM_PROMPT_FLAGGED`]; a prompt scan entry appended after the `open` [`prompt_unscanned`]; a transcript whose prompt differs from `prompt_sha256` [`failed`, `prompt_sha_mismatch`]; a release that adjudicates one scan flag by id [axis `waived`, the id listed]; a release with a `code_like` row not adjudicated [refused at every stage, `CLEANROOM_REVIEW_UNCLEAN`]; a release at `enforce` with a scan flag not adjudicated [refused]; the same at `shadow` [recorded; axis `failed`, `scan_flag`]; a release adjudicating a `code_like` row of kind `algorithm_step` by its row id [C4 passes; axis `waived`]; a `code_like` row of kind `constant`, adjudicated [C3 fails; release refused, `CLEANROOM_REVIEW_UNCLEAN`]; `scan-prompt` run by a session holding the implementer role [refused]; a prompt that inlines spec text containing a flagged element [flag; at `enforce` the `open` is refused, `CLEANROOM_PROMPT_FLAGGED`; the remedy is to name the spec by path or marker]; a record with releases but no implementer segment [`not_evaluated`, `no_inputs`].
 
 ### CR-5 Similarity axis: calibration before use (G5)
 
@@ -586,8 +596,8 @@ WP25 item 4 defines the scan as supplementary. This package decides when it may 
   reason `uncalibrated`. This may be permanent (A11); G5 is then closed for same-language pairs only.
 - **Axis state.** `verified`: the calibrated scan ran over the latest sealed tree and flags nothing.
   `failed`: `similarity_flag`, one per flag. `waived`: every flag is waived by name (§4).
-  `not_evaluated`: `no_inputs` (no sealed implementer segment, or no module entry with a
-  fingerprint, R9); `uncalibrated`; or `store_readable` when any implementer session has
+  `not_evaluated`: `no_inputs` (no sealed implementer segment, or the record has no fingerprint as
+  defined in CR-2, R9); `uncalibrated`; or `store_readable` when any implementer session has
   `verifier_store_not_denied` (CR-2).
 - Detail is verifier-only; implementers see a count (OD7).
 
@@ -729,7 +739,8 @@ AC-7.3 `assess` re-checks, so exposure recorded after `open` still fails the axi
     marker and id checks can register itself; messages after `open` are not scanned; a run entry
     with no `module` is not matched to a module of the record; history rewritten outside the
     repository's reflog; a fork nobody listed in `upstreams.toml`; an audit attaches to every record
-    whose sessions it names, and an older, lower audit is never superseded.
+    whose sessions it names, and an older, lower audit is never superseded; a fingerprint made under
+    another record does not count as this record's.
 - **Not in the content:** gate stages (read at claim-check time), `appended_at`, the assessment id,
   dispatch ordering, and the global ledger head (stored in the ledger entry payload for the CR-7
   tamper check).
@@ -946,7 +957,9 @@ control measures synthetic shapes only); anything about code outside the declare
 a submodule; what a dispatching session retained from a spec draft; what was sent to a session after its
 opening prompt; that an implementer did not register itself; who wrote a prompt or which worktree a session used
 (the opener's statements); anything about a run entry whose `module` is empty; history rewritten
-outside the reflog; a fork that is not in `upstreams.toml`; or
+outside the reflog; a fork that is not in `upstreams.toml`; that an audit attached to the record concerns that record
+alone, or that an older audit has been superseded; that no fingerprint of the upstream exists
+under another record; or
 compliance with any licence, contract, patent or trade-secret obligation. The report never uses
 "untainted", "compliant" or "cleared".
 
@@ -1036,6 +1049,29 @@ unless `similarity` is left out of `required_axes`.
 
 The row for C6-05 in section 11 is superseded by C7-03 and C7-04.
 
+## 13. Round 8 (targeted): converged
+
+Round 8 reviewed only the r8 edits, under a stricter test for `blocking`: a concrete state in which
+an independence claim passes without the evidence the spec requires, or two rules that demand
+opposite outcomes. The challenger found none and returned CONVERGED. It judged 9 of the 12 round-7
+fixes closed and 3 closed with a small defect, and it recommended fixing those by direct edit with no
+further round. r9 does that; no defender round was run.
+
+| Id | Severity | Fix in r9 | Where |
+|---|---|---|---|
+| C8-01 | warning | The element table has a `kind` column, so C3 is computable. A `code_like` constant is not releasable. C3 and C4 inherit the table's completeness, which is the reviewer's statement | CR-4 |
+| C8-02 | warning | "The record has a fingerprint" is defined once, from the ledger, and the same phrase is used in CR-2, CR-5 and CR-8 | CR-2, CR-5, CR-8 |
+| C8-03 | suggestion | The audit residuals are in section 9 as well as CR-8 | §9 |
+| C8-04 | suggestion | Each of the three release refusals has its own reason below `enforce`; `spec-release` takes `--adjudicate` | CR-4 step 4, AC-4.3 |
+| C8-05 | suggestion | The `verified` bullet no longer mentions adjudicated rows | CR-4 |
+
+Attacks that found nothing: the per-entry upstream check against every negative case; all four
+judgement kinds when a judgement is no longer effective; the exposure lookup rule in its three
+places; the no-claim line against R7 and the acceptance criteria; dangling references to anything
+r8 removed.
+
+Blocking objections by round: 6, 4, 3, 5, 2, 1, 1, 0.
+
 ## Revision log
 
 - r0 (2026-12-09): first draft from brainstorm `588a4b48` and a read of epic §5 at revision 11.
@@ -1115,3 +1151,6 @@ The row for C6-05 in section 11 is superseded by C7-03 and C7-04.
   All applied as in section 12. Removed: `scan-prompt --release`, content-hash flag ids, the
   `code_like` and `control_missed` reasons, and the fingerprint run without a record. A23 and A24
   narrowed; both stay unverified.
+- r9 (2026-12-10): round 8, targeted at r8. Challenger `dsp_93851762f2f77304` returned CONVERGED with
+  C8-01 to C8-05 (0 blocking, 2 warning, 3 suggestion). All five applied by direct edit as in section
+  13, with no defender round, on the challenger's own recommendation. The review ends here.
