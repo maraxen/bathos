@@ -1135,6 +1135,12 @@ Device mismatches and silent CPU fallbacks invalidate benchmarks and cause hard-
 2. **Run a CPU-vs-GPU sanity check before scaling up** — Before submitting large GPU jobs (`bth submit --preset gpu`), compare forward outputs, loss values, and gradients on a small synthetic batch between CPU and GPU (within expected fp32/bf16 tolerance) and assert every parameter, buffer, and batch tensor resides on the target device (`next(model.parameters()).device == batch.device`).
 3. **Fail fast on unexpected device fallback and record device provenance** — If a run requires GPU, assert `torch.cuda.is_available()` explicitly instead of silently falling back to CPU, and record the resolved device, dtype, and AMP precision in `[result_schema]` so a CPU-fallback run cannot be misread as a GPU benchmark.
 
+## Clean-room sessions and independence claims (spec 261209)
+
+- A claim that asserts independence (`independent`, `clean_room` or `claims_independence` on a confound or its `reference_parity`) is refused with `no_assessment` until a clean-room assessment exists. `bth cleanroom assess` is not built yet, so do not write such a claim; parity proves behaviour, never independence.
+- Register each clean-room session: run `bth cleanroom session open --record R --role ROLE --session-id S [--dispatch-id D] ...` **before** dispatching the session (an implementer `open` reads the worktree and must precede its first change), and `bth cleanroom session seal <key> --record R --role ROLE --segment N --transcript P` after it ends. `seal` prints nothing new on a repeat unless it fills missing evidence.
+- If a sealed session is not `bound`, repeat `seal` with `--dispatch-records <project>/.praxia/dispatches.jsonl`.
+
 ## Related
 
 - **bathos-cluster** — SLURM submission (`bth submit`), catalog sync (`bth sync`), remote profiles
