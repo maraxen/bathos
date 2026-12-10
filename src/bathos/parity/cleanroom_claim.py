@@ -31,6 +31,8 @@ FINDING_LABEL_NOT_CLAIMED = "cleanroom_label_not_claimed"
 LINE_NOT_EVIDENCED = "independence: not evidenced"
 LINE_NOT_CLAIMED = "independence: not evidenced (not claimed)"
 
+_CLEANROOM_PREFIXES = (LINE_NOT_EVIDENCED, "independence:", "refusal:", "finding:")
+
 _REFERENCE_PARITY_KEYS = ("independent", "clean_room", "claims_independence")
 _CONFOUND_KEYS = ("independent", "clean_room")
 
@@ -61,8 +63,12 @@ def _scrub(text: str) -> str:
     return _WHOLE_WORD.sub("[word]", text)
 
 
-def refusal_error(check: IndependenceCheck, run_id: str) -> str:
-    """The error text for a refused check; no whole-word hit outside quoted claim text."""
+def refusal_error(check: IndependenceCheck, run_id: str | None) -> str:
+    """The error text for a refused check; no whole-word hit outside quoted claim text.
+
+    Always begins with the fixed line, so a path that drops the notes still shows it.
+    `run_id` is None for a confound that cites no parity run.
+    """
     if check.code == CODE_LEGACY_UNASSESSED:
         why = (
             "legacy_claim_unassessed: this registered claim has no clean-room assessment; "
@@ -74,7 +80,27 @@ def refusal_error(check: IndependenceCheck, run_id: str) -> str:
         )
     else:
         why = "no_assessment: no clean-room assessment is recorded for the record this run cites"
-    return f"independence claim refused for run '{run_id}': {why}"
+    target = f"run '{run_id}'" if run_id else "a confound that cites no parity run"
+    return f"{LINE_NOT_EVIDENCED}; independence claim refused for {target}: {why}"
+
+
+def check_claim_without_parity_run(*, registered: bool = False) -> IndependenceCheck:
+    """Refusal for a confound that asserts independence but cites no parity run.
+
+    There is no run, so there can be no assessment. The parity store is never resolved.
+    """
+    return _refused(CODE_LEGACY_UNASSESSED if registered else CODE_NO_ASSESSMENT)
+
+
+def is_cleanroom_text(text: str) -> bool:
+    """True for a line or error that the clean-room check produced."""
+    return text.startswith(_CLEANROOM_PREFIXES)
+
+
+def with_claim_text(text: str, label: str) -> str:
+    """Append the claim author's label as a delimited `claim_text="..."` field."""
+    esc = label.replace("\\", "\\\\").replace('"', '\\"')
+    return f'{text} claim_text="{esc}"'
 
 
 def port_provenance_entries(meta: Mapping[str, Any]) -> list[tuple[Mapping[str, Any], str]]:

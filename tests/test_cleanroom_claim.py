@@ -25,6 +25,14 @@ from bathos.sidecar import parse_sidecar
 
 # AC-8.4: whole-word regex over every output line and error outside a quoted claim_text field.
 WORD = re.compile(r"(?<![A-Za-z0-9_])independent(?![A-Za-z0-9_])")
+CLAIM_TEXT = re.compile(r'claim_text="(?:[^"\\]|\\.)*"')
+
+
+def _has_word(text: str) -> bool:
+    """AC-8.4 test: the whole-word regex outside delimited claim_text fields."""
+    return WORD.search(CLAIM_TEXT.sub("", text)) is not None
+
+
 SHA = "0" * 64
 EXISTING_NOTE = "parity proves behaviour, never independence"
 
@@ -74,6 +82,130 @@ def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _all_text(errs: list[str], notes: list[str]) -> list[str]:
     return [*errs, *notes]
+
+
+def _write_mode_state(directory: Path, feature: str, stage: str) -> None:
+    from bathos.parity.gate_ladder import render_gate_mode_state_template
+
+    text = render_gate_mode_state_template(
+        feature,
+        description=f"{feature} test record",
+        enforcer_symbol="tests/test_cleanroom_claim.py::test_refusal_is_the_same_at_shadow_advisory_enforce",
+        threshold_basis="test basis",
+        current_stage=stage,
+        target_stage="advisory",
+    )
+    (directory / f"{feature}.toml").write_text(text, encoding="utf-8")
+
+
+def _claim_file(confounds: list[dict[str, Any]], tmp_path: Path, sha: str = "a" * 64) -> Any:
+    return claim_mod.ClaimFile(
+        headline="h",
+        kill_condition="k",
+        kill_condition_satisfiable_by_null=False,
+        regime=None,
+        hypotheses=[{"id": "H1", "label": "one"}, {"id": "H2", "label": "two"}],
+        assumptions=[],
+        confounds=confounds,
+        discriminability=[],
+        union_gate_clauses=[],
+        path=tmp_path / "claim.bth.toml",
+        sha256=sha,
+    )
+
+
+def _campaign_db(claim_sha: str | None) -> duckdb.DuckDBPyConnection:
+    db = duckdb.connect(":memory:")
+    db.execute("CREATE TABLE campaigns (id VARCHAR, claim_path VARCHAR, claim_sha256 VARCHAR)")
+    db.execute("INSERT INTO campaigns VALUES ('camp1', 'claim.bth.toml', ?)", [claim_sha])
+    return db
+
+
+def _cr_lines(res: Any) -> list[str]:
+    return [e.message for e in res.errors] + [str(i) for i in res.infos]
+
+
+@pytest.mark.parametrize("confound", [c for c in FIVE_MAPPINGS if "reference_parity" not in c])
+def test_validate_claim_refuses_confound_level_assertion_without_reference_parity(
+    confound: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bathos.parity.store as store_mod
+
+    def boom(*a: Any, **k: Any) -> None:
+        raise AssertionError("no parity run is cited, so the store must not be resolved")
+
+    monkeypatch.setattr(store_mod, "resolve_parity_store", boom)
+    res = claim_mod.validate_claim(_claim_file([{"id": "C", **confound}], tmp_path))
+    errs = [e.message for e in res.errors if "no_assessment" in e.message]
+    assert errs, _cr_lines(res)
+    assert errs[0].startswith(cc.LINE_NOT_EVIDENCED)
+    assert any(cc.LINE_NOT_EVIDENCED in str(i) for i in res.infos), _cr_lines(res)
+    assert res.ok is False
+
+
+def test_validate_claim_refuses_reference_parity_assertion_without_run_id(tmp_path: Path) -> None:
+    res = claim_mod.validate_claim(
+        _claim_file([{"id": "C", "reference_parity": {"independent": True}}], tmp_path)
+    )
+    assert any("no_assessment" in str(e) for e in res.errors), _cr_lines(res)
+
+
+def test_validate_claim_refuses_assertion_when_db_is_none(tmp_path: Path) -> None:
+    res = claim_mod.validate_claim(
+        _claim_file(
+            [{"id": "C", "reference_parity": {"independent": True, "parity_run_id": "abc"}}],
+            tmp_path,
+        )
+    )
+    assert any("no_assessment" in str(e) for e in res.errors), _cr_lines(res)
+
+
+def test_validate_claim_registered_means_this_claim(tmp_path: Path) -> None:
+    confound = [{"id": "C", "independent": True}]
+    same = claim_mod.validate_claim(
+        _claim_file(confound, tmp_path, sha="a" * 64),
+        db=_campaign_db("a" * 64),
+        campaign_id="camp1",
+    )
+    assert any("legacy_claim_unassessed" in str(e) for e in same.errors), _cr_lines(same)
+    other = claim_mod.validate_claim(
+        _claim_file(confound, tmp_path, sha="b" * 64),
+        db=_campaign_db("a" * 64),
+        campaign_id="camp1",
+    )
+    assert any("no_assessment" in str(e) for e in other.errors), _cr_lines(other)
+    assert not any("legacy_claim_unassessed" in str(e) for e in other.errors)
+    fresh = claim_mod.validate_claim(
+        _claim_file(confound, tmp_path, sha="b" * 64), db=_campaign_db(None), campaign_id="camp1"
+    )
+    assert any("no_assessment" in str(e) for e in fresh.errors)
+
+
+def test_validate_claim_renders_author_label_as_claim_text_field(tmp_path: Path) -> None:
+    label = 'an independent "check"'
+    res = claim_mod.validate_claim(
+        _claim_file([{"id": "C", "label": label, "clean_room": True}], tmp_path)
+    )
+    cr = [
+        t
+        for t in _cr_lines(res)
+        if t.startswith(("independence:", "refusal:", "finding:")) or "no_assessment" in t
+    ]
+    assert cr
+    for t in cr:
+        assert not _has_word(t), t
+    assert any('claim_text="an independent \\"check\\""' in t for t in cr), cr
+
+
+def test_every_refusal_error_starts_with_the_fixed_line(store: Path) -> None:
+    for meta in ({}, _meta(), _meta(record_id="")):
+        errs, _notes = _check_port_provenance_for_claim(meta, _claim(), "run1")
+        assert errs and all(e.startswith(cc.LINE_NOT_EVIDENCED) for e in errs), errs
+    for registered in (False, True):
+        chk = check_independence_claim(_meta(), "r", project_root=None, registered=registered)
+        assert cc.refusal_error(chk, "r").startswith(cc.LINE_NOT_EVIDENCED)
+    unavailable = cc.IndependenceCheck(True, "cleanroom_store_unavailable", (), (), "x")
+    assert cc.refusal_error(unavailable, "r").startswith(cc.LINE_NOT_EVIDENCED)
 
 
 @pytest.mark.parametrize("confound", FIVE_MAPPINGS)
@@ -193,13 +325,13 @@ def test_output_has_no_whole_word_independent(store: Path, monkeypatch: pytest.M
     texts += list(registered.lines) + [cc.refusal_error(registered, "r")]
     assert texts
     for t in texts:
-        assert WORD.search(t) is None, t
+        assert not _has_word(t), t
     # the scrub covers store detail text that is not ours
     scrubbed = cc.refusal_error(
         cc.IndependenceCheck(True, "cleanroom_store_unavailable", (), (), "an independent path"),
         "r",
     )
-    assert WORD.search(scrubbed) is None
+    assert not _has_word(scrubbed)
 
 
 def test_first_line_is_not_evidenced(store: Path) -> None:
@@ -276,20 +408,35 @@ def test_existing_note_stays_first(store: Path) -> None:
 
 @pytest.mark.parametrize("stage", ["shadow", "advisory", "enforce"])
 def test_refusal_is_the_same_at_shadow_advisory_enforce(
-    store: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+    store: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stage: str
 ) -> None:
+    """The check has no mode-state argument, so identity is asserted across three project roots.
+
+    Each root holds a `parity.clean_room_hook` mode-state file at a different stage. The loaders
+    are patched to raise, which proves the check does not read the stage at all.
+    """
     import bathos.parity.gate_ladder as gl
 
-    calls: list[Any] = []
+    root = tmp_path / f"root_{stage}"
+    root.mkdir()
+    _write_mode_state(root, "parity.clean_room_hook", stage)
+    stages, unconfigured = gl.load_cleanroom_gate_stages(root)
+    assert stages["clean_room_hook"] == stage and "clean_room_hook" not in unconfigured
 
-    def fake(*a: Any, **k: Any) -> dict[str, str]:
-        calls.append(1)
-        return {"clean_room_hook": stage}
+    def boom(*a: Any, **k: Any) -> None:
+        raise AssertionError("the clean-room claim check must not read the gate stage")
 
-    monkeypatch.setattr(gl, "load_parity_gate_stages", fake)
-    chk = check_independence_claim(_meta(), "run1", project_root=None)
+    monkeypatch.setattr(gl, "load_parity_gate_stages", boom)
+    monkeypatch.setattr(gl, "load_cleanroom_gate_stages", boom)
+    results = {
+        stage: check_independence_claim(_meta(), "run1", project_root=root),
+        "errs": _check_port_provenance_for_claim(_meta(), _claim(), "run1", project_root=root),
+    }
+    chk = results[stage]
     assert (chk.refused, chk.code) == (True, "no_assessment")
-    assert calls == []  # the stage is never consulted in this slice
+    assert chk == check_independence_claim(_meta(), "run1", project_root=None)
+    assert results["errs"] == _check_port_provenance_for_claim(_meta(), _claim(), "run1")
+    assert any("no_assessment" in e for e in results["errs"][0])
 
 
 def test_existing_independence_errors_unchanged(store: Path) -> None:
@@ -316,12 +463,13 @@ def test_claim_is_registered_reads_the_campaign_register() -> None:
     db.execute(
         "INSERT INTO campaigns VALUES ('c1', '.bth/claims/a.toml', 'abc'), ('c2', NULL, NULL), ('c3', '', '')"
     )
-    assert _claim_is_registered(db, "c1") is True
-    assert _claim_is_registered(db, "c2") is False
-    assert _claim_is_registered(db, "c3") is False
-    assert _claim_is_registered(db, "missing") is False
-    assert _claim_is_registered(db, None) is False
-    assert _claim_is_registered(None, "c1") is False
+    assert _claim_is_registered(db, "c1", "abc") is True
+    assert _claim_is_registered(db, "c1", "other") is False
+    assert _claim_is_registered(db, "c2", "abc") is False
+    assert _claim_is_registered(db, "c3", "") is False
+    assert _claim_is_registered(db, "missing", "abc") is False
+    assert _claim_is_registered(db, None, "abc") is False
+    assert _claim_is_registered(None, "c1", "abc") is False
 
 
 def test_sidecar_parses_cleanroom_record_id(tmp_path: Path) -> None:
@@ -339,3 +487,34 @@ def test_sidecar_parses_cleanroom_record_id(tmp_path: Path) -> None:
     assert pp.cleanroom_record_id == "top"
     assert pp.modules[0].cleanroom_record_id == "own"
     assert pp.unknown_keys == ()
+
+
+def test_parity_confound_check_reports_confound_without_reference_parity(tmp_path: Path) -> None:
+    path = tmp_path / "claim.bth.toml"
+    path.write_text(
+        '[claim]\nheadline = "h"\nkill_condition = "k"\nkill_condition_satisfiable_by_null = false\n'
+        '[[hypotheses]]\nid = "H_null"\nlabel = "n"\n[[hypotheses]]\nid = "H2"\nlabel = "m"\n'
+        '[[confounds]]\nid = "C"\nlabel = "plain"\nindependent = true\n'
+        '[[confounds]]\nid = "D"\nlabel = "quiet"\n',
+        encoding="utf-8",
+    )
+    got = claim_mod.parity_confound_check(path, db=None)["confounds"]
+    assert [c["id"] for c in got] == ["C"]
+    assert got[0]["status"] == "uncontrolled"
+    assert got[0]["clean_room_lines"][0] == cc.LINE_NOT_EVIDENCED
+    assert got[0]["port_provenance_errors"][0].startswith(cc.LINE_NOT_EVIDENCED)
+    assert all(not _has_word(t) for t in got[0]["port_provenance_errors"])
+
+
+def test_parity_confound_check_refuses_asserting_confound_when_no_run_is_checked(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "claim.bth.toml"
+    path.write_text(
+        '[claim]\nheadline = "h"\nkill_condition = "k"\nkill_condition_satisfiable_by_null = false\n'
+        '[[hypotheses]]\nid = "H_null"\nlabel = "n"\n[[hypotheses]]\nid = "H2"\nlabel = "m"\n'
+        '[[confounds]]\nid = "C"\nlabel = "plain"\n[confounds.reference_parity]\nclean_room = true\n',
+        encoding="utf-8",
+    )
+    got = claim_mod.parity_confound_check(path, db=None)["confounds"][0]
+    assert got["port_provenance_errors"][0].startswith(cc.LINE_NOT_EVIDENCED)
