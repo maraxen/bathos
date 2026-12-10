@@ -201,6 +201,23 @@ def test_module_entry_record_id_overrides_top_level() -> None:
     assert got == ["top", "own", "top"]
 
 
+def test_run_metadata_carries_cleanroom_record_id() -> None:
+    """The runner copies the id from the sidecar into run metadata (CR-8 run-to-record mapping)."""
+    from types import SimpleNamespace
+
+    from bathos.runner import _sidecar_port_provenance_dict
+
+    module = SimpleNamespace(module="pkg.a", upstream="up", relationship="clean_room", cleanroom_record_id="own")
+    pp = SimpleNamespace(
+        module="", upstream="up", relationship="clean_room", cleanroom_record_id="top", modules=(module,)
+    )
+    out = _sidecar_port_provenance_dict(SimpleNamespace(port_provenance=pp))  # type: ignore[arg-type]
+    assert out is not None
+    assert out["cleanroom_record_id"] == "top"
+    assert out["modules"][0]["cleanroom_record_id"] == "own"
+    assert [rid for _e, rid in cc.port_provenance_entries({"port_provenance": out})] == ["top", "own"]
+
+
 def test_top_level_record_id_alone_applies_without_module_entries() -> None:
     assert [rid for _e, rid in cc.port_provenance_entries(_meta(record_id="top"))] == ["top"]
     # a block with only a record id and no upstream/relationship yields no entry
