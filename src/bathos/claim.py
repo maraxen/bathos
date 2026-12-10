@@ -1072,7 +1072,7 @@ def validate_claim(
         chk = check_claim_without_parity_run(
             registered=_claim_is_registered(db, eff_campaign_id, claim.sha256)
         )
-        label = display_label(confound)
+        label = display_label(dict(confound))
         errors.append(ValidationError(with_claim_text(refusal_error(chk, None), label)))
         infos.extend(with_claim_text(line, label) for line in chk.lines)
 
