@@ -1733,10 +1733,10 @@ def _find_satisfying_witness_row(
         for combo in itertools.product(*(candidates[c] for c in ref_cols)):
             probes.append(dict(zip(ref_cols, combo, strict=True)))
     else:
-        seen: set[tuple[Any, ...]] = set()
+        seen: set[tuple[tuple[str, str], ...]] = set()
 
         def _add_probe(vals: list[Any]) -> None:
-            key = tuple(vals)
+            key = tuple((type(v).__name__, repr(v)) for v in vals)
             if key not in seen and len(probes) < _MAX_NULL_ABLATION_WITNESS_PROBES:
                 seen.add(key)
                 probes.append(dict(zip(ref_cols, vals, strict=True)))
@@ -1989,6 +1989,79 @@ def _planned_counter_target_columns(
     return targets
 
 
+_ARITH_STOP_KW_RE = re.compile(
+    r"^(?:AND|OR|THEN|ELSE|END|WHEN|WHERE)(?![A-Za-z0-9_])", re.IGNORECASE
+)
+_ARITH_IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
+_ARITH_NON_COL_KW = frozenset({"AND", "OR", "NOT", "TRUE", "FALSE", "NULL"})
+
+
+def _has_adjacent_column_arithmetic(expr: str, pos: int, *, side: str) -> bool:
+    """Return True if an integer literal at `pos` is part of arithmetic with a column identifier.
+
+    Exempts column-derived expressions like `units_checked == 2 * planned_units` or
+    `planned_units - 2 <= units_checked`, while keeping pure constant literals like
+    `units_checked == 72` or `units_checked == 36 * 2` flagged.
+    """
+    if side == "after":
+        tail = expr[pos:]
+        if not re.match(r"^\s*[+\-*/%]", tail):
+            return False
+        depth = 0
+        i = 0
+        n = len(tail)
+        while i < n:
+            ch = tail[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0:
+                if ch in ",;=!<>":
+                    break
+                prev_ok = i == 0 or not (tail[i - 1].isalnum() or tail[i - 1] == "_")
+                if prev_ok and _ARITH_STOP_KW_RE.match(tail[i:]):
+                    break
+            i += 1
+        arith_slice = tail[:i]
+    else:
+        head = expr[:pos]
+        if not re.search(r"[+\-*/%]\s*$", head):
+            return False
+        depth = 0
+        i = len(head) - 1
+        while i >= 0:
+            ch = head[i]
+            if ch == ")":
+                depth += 1
+            elif ch == "(":
+                if depth == 0:
+                    i += 1
+                    break
+                depth -= 1
+            elif depth == 0:
+                if ch in ",;=!<>":
+                    i += 1
+                    break
+                if ch.isalnum() or ch == "_":
+                    j = i
+                    while j >= 0 and (head[j].isalnum() or head[j] == "_"):
+                        j -= 1
+                    word = head[j + 1 : i + 1]
+                    if _ARITH_STOP_KW_RE.match(word):
+                        i += 1
+                        break
+                    i = j + 1
+            i -= 1
+        arith_slice = head[max(0, i) :]
+
+    return any(
+        m.group(1).upper() not in _ARITH_NON_COL_KW for m in _ARITH_IDENT_RE.finditer(arith_slice)
+    )
+
+
 def _find_bare_plan_literal_comparisons(
     stripped_expr: str,
     target_cols: list[str],
@@ -2028,17 +2101,31 @@ def _find_bare_plan_literal_comparisons(
 
     for m in left_re.finditer(stripped_expr):
         op, num_s = m.group(2), m.group(3)
+        if _has_adjacent_column_arithmetic(stripped_expr, m.end(3), side="after"):
+            continue
         if not _is_exempt_int(int(num_s), op, reversed_side=False):
             hits.append(m.group(0).strip())
 
     for m in right_re.finditer(stripped_expr):
         num_s, op = m.group(1), m.group(2)
+        if _has_adjacent_column_arithmetic(stripped_expr, m.start(1), side="before"):
+            continue
         if not _is_exempt_int(int(num_s), op, reversed_side=True):
             hits.append(m.group(0).strip())
 
     for m in between_re.finditer(stripped_expr):
         lo_s, hi_s = m.group(2), m.group(3)
-        if (lo_s.isdigit() and int(lo_s) != 0) or (hi_s.isdigit() and int(hi_s) != 0):
+        lo_bare = (
+            lo_s.isdigit()
+            and int(lo_s) != 0
+            and not _has_adjacent_column_arithmetic(stripped_expr, m.end(2), side="after")
+        )
+        hi_bare = (
+            hi_s.isdigit()
+            and int(hi_s) != 0
+            and not _has_adjacent_column_arithmetic(stripped_expr, m.end(3), side="after")
+        )
+        if lo_bare or hi_bare:
             hits.append(m.group(0).strip())
 
     for m in in_re.finditer(stripped_expr):

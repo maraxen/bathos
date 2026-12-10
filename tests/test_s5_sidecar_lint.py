@@ -606,6 +606,42 @@ class TestFailClosedAbsentFields:
         assert len(ft) == 1
         assert ft[0].severity == IssueSeverity.WARNING
 
+    def test_witness_search_large_cartesian_with_list_and_dict_columns_no_typeerror(
+        self, tmp_path: Path
+    ) -> None:
+        """Regression (#108): >128 witness sweep with list/dict schema columns must not raise TypeError."""
+        _write_sidecar(
+            tmp_path,
+            "experiments",
+            "large_sweep_list_dict",
+            """
+            [experiment]
+            hypothesis = "Many int columns plus list/dict columns trigger bounded sweep"
+
+            [outcomes.valid]
+            condition = "a > 10 AND b > 20 AND c > 30 AND d > 40 AND len(tags) > 0 AND meta != ''"
+            decision = "accept"
+            reasoning = "all thresholds met"
+            is_residual = false
+
+            [outcomes.invalid]
+            condition = "true"
+            decision = "reject"
+            reasoning = "fallback"
+            is_residual = true
+
+            [result_schema]
+            a = "int"
+            b = "int"
+            c = "int"
+            d = "int"
+            tags = "list"
+            meta = "dict"
+            """,
+        )
+        assert check_outcome_fail_closed_nulls(tmp_path) == []
+        assert [i for i in lint_project(tmp_path) if i.severity == IssueSeverity.ERROR] == []
+
 
 # ---------------------------------------------------------------------------
 # Rule 3 — Plan-file literal lint (planned_* columns)
@@ -624,6 +660,8 @@ class TestPlanFileLiteralLint:
             "units_checked IN (36, 72)",
             "units_checked >= planned_units_min AND units_checked <= 72",
             "NOT COALESCE(units_checked == 72 AND ok = true, FALSE)",
+            "units_checked == 36 * 2",
+            "36 * 2 == units_checked",
         ],
     )
     def test_planted_refined_cell_bare_literals_flagged(
@@ -672,6 +710,11 @@ class TestPlanFileLiteralLint:
             "units_checked > 0 AND units_checked >= planned_units_min AND units_checked <= planned_units_max",
             "units_checked >= 1 AND units_checked <= planned_units_max",
             "units_checked >= planned_units - 2 AND auroc >= 0.8",
+            "units_checked == 2 * planned_units",
+            "units_checked <= 2 * planned_units",
+            "planned_units - 2 <= units_checked",
+            "units_checked == 2 * (planned_units + 1)",
+            "units_checked BETWEEN planned_units_min AND 2 * planned_units_max",
             "units_checked == planned_units AND note != 'units_checked == 72'",
         ],
     )
