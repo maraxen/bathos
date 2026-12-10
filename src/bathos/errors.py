@@ -738,6 +738,7 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "ParityAnchorShaMismatchError": BathosErrorCode.PARITY_ANCHOR_SHA_MISMATCH,
     # Clean-room evidence (spec 261209 CR-1): git state a session command cannot read
     "CleanroomGitError": BathosErrorCode.INVALID_PARAM,
+    "CleanroomSessionError": BathosErrorCode.INVALID_PARAM,
     # Parity WP14 judgement records (spec 261123 §10.2)
     "JudgementError": BathosErrorCode.CATALOG_ERROR,
     "JudgementInvalidError": BathosErrorCode.DOCUMENT_INVALID,
