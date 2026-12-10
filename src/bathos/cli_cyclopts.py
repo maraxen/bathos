@@ -3492,6 +3492,8 @@ def parity_declare_cmd(
         "is_first_declaration": res.is_first_declaration,
         "first_declaration_sha256": res.first_declaration_sha256,
         "verifier_toml_verified": res.verifier_toml_verified,
+        "sessions_registered": res.sessions_registered,
+        "sessions_bound": res.sessions_bound,
     }
     if json_out:
         print(json.dumps(payload, indent=2, sort_keys=True))
@@ -3499,6 +3501,10 @@ def parity_declare_cmd(
         print(
             f"declared {res.record_id}: sha256={res.declaration_sha256[:12]} "
             f"head={res.head_commit[:12]} blob={res.blob_path}"
+        )
+        print(
+            f"implementer sessions: registered={str(res.sessions_registered).lower()} "
+            f"bound={str(res.sessions_bound).lower()}"
         )
 
 

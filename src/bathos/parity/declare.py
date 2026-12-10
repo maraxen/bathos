@@ -25,6 +25,7 @@ from bathos.parity.corpus import CorpusError, check_corpus_disjointness, load_co
 from bathos.parity.judgement import load_judgement
 from bathos.parity.ledger import (
     KIND_DECLARATION,
+    ParityLedgerError,
     append_declaration_once,
     pair_identity_key,
     pair_key_string,
@@ -527,7 +528,14 @@ def _session_report(store: ParityStore, record_id: str, data: Mapping[str, Any])
     listed = [s for s in (prov.get("implementer_sessions") or ()) if isinstance(s, str)] if isinstance(prov, Mapping) else []
     if not listed:
         return False, False
-    statuses = [key_status(store, record_id, s) for s in listed]
+    try:
+        statuses = [key_status(store, record_id, s) for s in listed]
+    except (ParityLedgerError, OSError, ValueError) as exc:
+        # The declaration is already written; a ledger read error here must not undo that report.
+        logger.warning(
+            "session report for %s skipped, ledger could not be read: %s", record_id, exc
+        )
+        return False, False
     return all(st.registered for st in statuses), all(st.bound for st in statuses)
 
 

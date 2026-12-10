@@ -9,12 +9,19 @@ says so.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from typing import Annotated, Any
 
 import cyclopts
 
-from bathos.parity.cleanroom_mcp import SESSION_ERRORS, open_payload, seal_payload
+from bathos.parity.cleanroom_mcp import (
+    SESSION_ENV,
+    SESSION_ERRORS,
+    error_envelope,
+    open_payload,
+    seal_payload,
+)
 
 cleanroom_app = cyclopts.App(
     name="cleanroom",
@@ -26,10 +33,20 @@ cleanroom_app.command(session_app)
 
 def _fail(exc: Exception, *, json_out: bool) -> None:
     if json_out:
-        print(json.dumps({"ok": False, "error": str(exc)}))
+        print(json.dumps({"ok": False, **error_envelope(exc)}, sort_keys=True))
     else:
         print(f"Error: {exc}", file=sys.stderr)
     raise SystemExit(1) from None
+
+
+def _warn_unguarded(role: str) -> None:
+    """The self-registration guard reads the caller from the environment; say so when it cannot fire."""
+    if role == "implementer" and not os.environ.get(SESSION_ENV):
+        print(
+            f"warning: {SESSION_ENV} is not set, so the check that an implementer session does not "
+            "register or seal itself cannot run",
+            file=sys.stderr,
+        )
 
 
 def _emit(payload: dict[str, Any], *, json_out: bool, text: str) -> None:
@@ -50,6 +67,8 @@ def session_open_cmd(
     worktree: str = "",
     prompt_file: str = "",
     prompt_author: str = "",
+    prompt_author_session: str = "",
+    prompt_author_dispatch: str = "",
     deny_policy_sha256: str = "",
     spec_sha256: str = "",
     upstream: Annotated[list[str] | None, cyclopts.Parameter(name="--upstream")] = None,
@@ -61,7 +80,11 @@ def session_open_cmd(
 
     Without --opened-by-person, opened_by is the session in CLAUDE_CODE_SESSION_ID. Derived git
     values are computed here, never passed. --prompt-file is hashed (sha256 of its bytes).
+    The prompt author is a person (--prompt-author) or the session that wrote the prompt
+    (--prompt-author-session, with --prompt-author-dispatch when it is a dispatch); give one.
     """
+    if not opened_by_person:
+        _warn_unguarded(role)
     try:
         payload = open_payload(
             record=record,
@@ -75,6 +98,8 @@ def session_open_cmd(
             worktree=worktree,
             prompt_file=prompt_file,
             prompt_author=prompt_author,
+            prompt_author_session=prompt_author_session,
+            prompt_author_dispatch=prompt_author_dispatch,
             deny_policy_sha256=deny_policy_sha256,
             spec_sha256=spec_sha256,
             upstream=tuple(upstream or ()),
@@ -103,6 +128,7 @@ def session_seal_cmd(
 
     A repeat seal that adds nothing writes nothing, says so, and exits 0.
     """
+    _warn_unguarded(role)
     try:
         payload = seal_payload(
             key=key,

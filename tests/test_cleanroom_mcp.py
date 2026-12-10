@@ -100,3 +100,26 @@ def test_open_with_neither_person_nor_session_is_refused(
 def test_seal_unknown_key_returns_error_envelope(env: Env) -> None:
     out = cleanroom_session_seal(**_seal_kwargs(env, "0" * 64))
     assert "error" in out and "error_code" in out
+
+
+def test_session_refusal_envelope_keeps_registry_code_and_adds_refusal_code(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", S_A)
+    out = cleanroom_session_open(**_open_kwargs(env, S_A, opened_by_person=""))
+    assert out["error_code"] == "invalid_param"
+    assert out["refusal_code"] == "CLEANROOM_SELF_REGISTRATION"
+    ok = cleanroom_session_open(**_open_kwargs(env, S_FIX))
+    assert ok["ok"] is True and "refusal_code" not in ok
+
+
+def test_open_accepts_session_prompt_author_and_refuses_both_forms(env: Env) -> None:
+    both = cleanroom_session_open(**_open_kwargs(env, S_A, prompt_author_session=S_FIX))
+    assert both["refusal_code"] == "invalid_input"
+    assert session_entries(env.store, RECORD) == []
+    out = cleanroom_session_open(
+        **_open_kwargs(env, S_A, prompt_author="", prompt_author_session=S_FIX)
+    )
+    assert out["ok"] is True
+    author = json.loads(session_entries(env.store, RECORD)[0].payload)["prompt_author"]
+    assert author == {"kind": "session", "session_id": S_FIX, "dispatch_id": ""}

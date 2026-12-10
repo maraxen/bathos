@@ -76,6 +76,31 @@ def _opened_by(person: str, caller: str) -> JudgementActor:
     )
 
 
+def _prompt_author(person: str, session: str, dispatch: str) -> JudgementActor | None:
+    """The prompt author as an actor: a person, or the session (and dispatch) that wrote the prompt.
+
+    Exactly one form may be given. Neither gives ``None`` (``open_session`` refuses that for an
+    implementer).
+    """
+    if person and (session or dispatch):
+        raise CleanroomSessionError(
+            "invalid_input",
+            "prompt author: give a person (--prompt-author) or a session "
+            "(--prompt-author-session), not both",
+        )
+    if dispatch and not session:
+        raise CleanroomSessionError(
+            "invalid_input", "--prompt-author-dispatch needs --prompt-author-session"
+        )
+    if person:
+        return JudgementActor(kind="person", name=person)
+    if session:
+        return JudgementActor(
+            kind="agent", name="session", session_id=session, dispatch_id=dispatch
+        )
+    return None
+
+
 def open_payload(
     *,
     record: str,
@@ -89,6 +114,8 @@ def open_payload(
     worktree: str = "",
     prompt_file: str = "",
     prompt_author: str = "",
+    prompt_author_session: str = "",
+    prompt_author_dispatch: str = "",
     deny_policy_sha256: str = "",
     spec_sha256: str = "",
     upstream: Sequence[str] = (),
@@ -96,10 +123,14 @@ def open_payload(
     caller_session_id: str = "",
     parity_store: str = "",
 ) -> dict[str, Any]:
-    """Run ``open`` and return ``{"ok", "event", "session_key", "record_id", "role", "segment"}``."""
+    """Run ``open`` and return ``{"ok", "event", "session_key", "record_id", "role", "segment"}``.
+
+    ``prompt_author`` is a person's name; ``prompt_author_session`` (with an optional
+    ``prompt_author_dispatch``) names the session that wrote the prompt. Give one form, not both.
+    """
     caller = caller_session(caller_session_id)
     opened_by = _opened_by(opened_by_person, caller)
-    author = JudgementActor(kind="person", name=prompt_author) if prompt_author else None
+    author = _prompt_author(prompt_author, prompt_author_session, prompt_author_dispatch)
     prompt_sha = _file_sha256(prompt_file) if prompt_file else ""
     store, _res = require_parity_store(explicit=parity_store or None)
     pair = SessionPair(session_id, dispatch_id)
@@ -165,9 +196,18 @@ def seal_payload(
     }
 
 
-def _envelope(exc: Exception) -> dict[str, Any]:
+def error_envelope(exc: Exception) -> dict[str, Any]:
+    """``{"error", "error_code"}``, plus ``refusal_code`` for a session refusal.
+
+    ``error_code`` is the registry's code for the exception class (``invalid_param`` for every
+    ``CleanroomSessionError``); ``refusal_code`` is the refusal's own code, such as
+    ``CLEANROOM_ACTOR_CONFLICT``, so a caller can branch on it.
+    """
     code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.INVALID_PARAM)
-    return {"error": str(exc), "error_code": code.value}
+    envelope: dict[str, Any] = {"error": str(exc), "error_code": code.value}
+    if isinstance(exc, CleanroomSessionError):
+        envelope["refusal_code"] = exc.code
+    return envelope
 
 
 def cleanroom_session_open(**kwargs: Any) -> dict[str, Any]:
@@ -175,7 +215,7 @@ def cleanroom_session_open(**kwargs: Any) -> dict[str, Any]:
     try:
         return open_payload(**kwargs)
     except SESSION_ERRORS as exc:
-        return _envelope(exc)
+        return error_envelope(exc)
 
 
 def cleanroom_session_seal(**kwargs: Any) -> dict[str, Any]:
@@ -183,4 +223,4 @@ def cleanroom_session_seal(**kwargs: Any) -> dict[str, Any]:
     try:
         return seal_payload(**kwargs)
     except SESSION_ERRORS as exc:
-        return _envelope(exc)
+        return error_envelope(exc)
