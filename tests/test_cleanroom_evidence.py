@@ -351,6 +351,40 @@ def test_evidence_carries_version_and_transcript_versions(fx):
     assert top["evidence_version"] == 1 and tuple(top["transcript_versions"]) == ("2.1.341",)
 
 
+def test_no_transcript_version_is_unverified():
+    assert ce.version_findings({"transcript_versions": []}) == ("collector_version_unverified",)
+    assert ce.version_findings({}) == ("collector_version_unverified",)
+
+
+def test_hashed_read_digests_the_bytes_it_scanned(fx):
+    import hashlib
+
+    path = fx / "transcript_top_level.jsonl"
+    path.write_bytes(path.read_bytes() + b"\n\n")  # trailing blank lines are bytes too
+    sha, ev = ce.read_collector_evidence_hashed(
+        SessionPair(S, ""), transcript=path, dispatch_records=None
+    )
+    assert sha == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert ev["root_seen"] is True
+
+
+def test_resolve_prefers_cwd_primary_checkout_then_worktree(monkeypatch, tmp_path):
+    import subprocess
+
+    monkeypatch.delenv(ce.DISPATCH_RECORDS_ENV, raising=False)
+    for name in ("proj", "other"):
+        (tmp_path / name / ".praxia").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(tmp_path / name)], check=True)
+    proj_records = tmp_path / "proj" / ".praxia" / "dispatches.jsonl"
+    other_records = tmp_path / "other" / ".praxia" / "dispatches.jsonl"
+    proj, other = tmp_path / "proj", tmp_path / "other"
+    assert ce.resolve_dispatch_records(None, worktree=other, cwd=proj) is None
+    other_records.write_text("")
+    assert ce.resolve_dispatch_records(None, worktree=other, cwd=proj) == other_records.resolve()
+    proj_records.write_text("")
+    assert ce.resolve_dispatch_records(None, worktree=other, cwd=proj) == proj_records.resolve()
+
+
 def test_unlisted_transcript_version_gives_finding(fx):
     recs = _lines(fx / "transcript_subagent.jsonl")
     recs[-1]["version"] = "9.9.9"

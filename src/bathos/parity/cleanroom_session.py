@@ -28,7 +28,7 @@ from bathos.parity.cleanroom_evidence import (
     SessionPair,
     is_bound,
     is_complete,
-    read_collector_evidence,
+    read_collector_evidence_hashed,
     resolve_dispatch_records,
 )
 from bathos.parity.judgement import JudgementActor, JudgementInvalidError, parse_actor
@@ -321,6 +321,26 @@ def _check_role_disjointness(
             )
 
 
+def _check_same_inputs(
+    existing: ParityLedgerEntry, stated: Mapping[str, Any], *, role: str
+) -> ParityLedgerEntry:
+    """Return *existing* when the stated inputs equal the stored ones; otherwise refuse
+    ``CLEANROOM_OPEN_CONFLICT`` naming the fields that differ."""
+    stored = _payload(existing)
+    differ = sorted(
+        name
+        for name, value in stated.items()
+        if (name != "worktree" or role == "implementer") and stored.get(name) != value
+    )
+    if differ:
+        raise CleanroomSessionError(
+            "CLEANROOM_OPEN_CONFLICT",
+            "this session is already open for the record, role and segment with different "
+            f"inputs; fields that differ: {', '.join(differ)}",
+        )
+    return existing
+
+
 def _check_segment_order(
     entries: Sequence[ParityLedgerEntry], *, role: str, key: str, segment: int
 ) -> None:
@@ -360,7 +380,8 @@ def open_session(
 ) -> ParityLedgerEntry:
     """Append an ``open`` entry and return it; an identical ``open`` returns the existing entry.
 
-    Identity of an ``open``: (``record_id``, ``role``, ``session_key``, ``segment``). Every refusal
+    Identity of an ``open``: (``record_id``, ``role``, ``session_key``, ``segment``). The same identity
+    with different stated inputs is refused ``CLEANROOM_OPEN_CONFLICT``. Every refusal
     raises :class:`CleanroomSessionError` before anything is written.
     """
     # --- input validation (every gate stage)
@@ -400,9 +421,20 @@ def open_session(
         )
 
     key = session_key(surface, pair)
+    stated: dict[str, Any] = {
+        "prompt_sha256": prompt_sha256,
+        "worktree": str((Path(worktree) if worktree is not None else Path.cwd()).resolve()),
+        "opened_by": opened_by_entry,
+        "prompt_author": prompt_author_entry,
+        "agent_id": agent_id,
+        "model": model,
+        "deny_policy_sha256": deny_policy_sha256,
+        "spec_sha256": spec_sha256,
+        "upstreams": sorted({u.strip() for u in upstreams if u and u.strip()}),
+    }
     existing = find_open(store, record_id=record_id, role=role, key=key, segment=segment)
     if existing is not None:
-        return existing
+        return _check_same_inputs(existing, stated, role=role)
 
     declaration, declaration_sha256, pair_key = current_declaration(store, record_id)
 
@@ -475,7 +507,7 @@ def open_session(
         mine = session_entries(store, record_id)
         existing = _find_open_in(mine, role=role, key=key, segment=segment)
         if existing is not None:
-            return existing
+            return _check_same_inputs(existing, stated, role=role)
         _check_segment_order(mine, role=role, key=key, segment=segment)
         _check_role_disjointness(mine, role=role, pair=pair)
         if snapshot is not None:
@@ -496,7 +528,7 @@ def open_session(
     if entry is None:  # another writer appended the same open first
         found = find_open(store, record_id=record_id, role=role, key=key, segment=segment)
         assert found is not None
-        return found
+        return _check_same_inputs(found, stated, role=role)
     _record_exposure_at_open(
         store,
         record_id=record_id,
@@ -508,14 +540,6 @@ def open_session(
 
 
 # --------------------------------------------------------------------------- seal
-
-
-def _file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def _first_seal(
@@ -583,9 +607,16 @@ def seal_session(
         )
 
     transcript = Path(transcript)
+    wt = Path(open_payload["worktree"]) if role == "implementer" else Path.cwd()
+    # Dispatch records: the hooks write them in the primary checkout of the project the command runs
+    # from, which may be another repository than the implementer's worktree.
+    records = resolve_dispatch_records(dispatch_records, worktree=wt, cwd=Path.cwd())
     try:
-        transcript_sha = _file_sha256(transcript)
-    except OSError as exc:
+        # One streaming pass: the digest and the scan facts come from the same bytes.
+        transcript_sha, evidence = read_collector_evidence_hashed(
+            pair, transcript=transcript, dispatch_records=records
+        )
+    except (ValueError, OSError) as exc:
         raise CleanroomSessionError(
             "transcript_invalid", f"transcript {transcript}: {exc}"
         ) from exc
@@ -597,15 +628,6 @@ def seal_session(
             f"segment {segment} of this session was sealed with transcript {first.get('transcript_sha256')}; "
             f"this transcript is {transcript_sha}",
         )
-
-    wt = Path(open_payload["worktree"]) if role == "implementer" else Path.cwd()
-    records = resolve_dispatch_records(dispatch_records, worktree=wt)
-    try:
-        evidence = read_collector_evidence(pair, transcript=transcript, dispatch_records=records)
-    except (ValueError, OSError) as exc:
-        raise CleanroomSessionError(
-            "transcript_invalid", f"transcript {transcript}: {exc}"
-        ) from exc
 
     payload: dict[str, Any] = {
         "event": "seal",
@@ -723,7 +745,15 @@ def implementer_chain_findings(entries: Sequence[ParityLedgerEntry]) -> tuple[st
     ``seal``'s. ``overlapping_segments``: an ``open`` whose nearest preceding event is another ``open``.
     ``segment_unsealed``: an implementer ``open`` with no ``seal``. Seals read are first seals; an
     ``evidence_only`` entry carries no git values and is skipped. Returns a sorted subset.
+
+    The caller passes the entries of one record: the chain is per record, and this function does not
+    filter by record. Entries spanning more than one ``record_id`` raise ``ValueError``.
     """
+    record_ids = {e.record_id for e in entries if e.kind == KIND_CLEANROOM_SESSION}
+    if len(record_ids) > 1:
+        raise ValueError(
+            f"implementer_chain_findings takes one record's entries, got {sorted(record_ids)}"
+        )
     events: list[tuple[str, dict[str, Any]]] = []
     for e in sorted(entries, key=lambda x: x.entry_id):
         if e.kind != KIND_CLEANROOM_SESSION:

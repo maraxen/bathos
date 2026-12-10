@@ -416,6 +416,21 @@ def test_second_open_same_key_role_segment_is_idempotent(env: Env) -> None:
     assert len(session_entries(env.store, RECORD)) == 1
 
 
+def test_open_with_different_stated_inputs_is_a_conflict_naming_the_fields(env: Env) -> None:
+    env.open("implementer", S_A, model="model-a", agent_id="x")
+    before = env.snapshot()
+    with pytest.raises(CleanroomSessionError) as exc:
+        env.open("implementer", S_A, model="model-b", agent_id="y", prompt_sha256="f" * 64)
+    assert exc.value.code == "CLEANROOM_OPEN_CONFLICT"
+    for name in ("model", "agent_id", "prompt_sha256"):
+        assert name in str(exc.value)
+    assert "spec_sha256" not in str(exc.value)
+    assert env.snapshot() == before
+    # Identical inputs stay idempotent.
+    env.open("implementer", S_A, model="model-a", agent_id="x")
+    assert len(session_entries(env.store, RECORD)) == 1
+
+
 def test_same_key_in_another_role_is_a_different_open(env: Env) -> None:
     first = env.open("spec_author", S_A)
     other = env.open("verifier", S_A)  # spec author and verifier may share a lineage
@@ -597,6 +612,63 @@ def test_two_open_implementer_sessions_is_overlapping_segments(env: Env) -> None
     findings = implementer_chain_findings(session_entries(env.store, RECORD))
     assert "overlapping_segments" in findings
     assert "segment_unsealed" in findings
+
+
+def test_chain_findings_refuses_entries_of_more_than_one_record(env: Env) -> None:
+    env.declare("rec-2")
+    env.open("implementer", S_A)
+    env.open("implementer", S_B, record_id="rec-2")
+    both = [e for e in read_entries(env.store.root) if e.kind == KIND_CLEANROOM_SESSION]
+    with pytest.raises(ValueError):
+        implementer_chain_findings(both)
+    implementer_chain_findings(session_entries(env.store, RECORD))  # one record is fine
+
+
+def test_seal_reads_dispatch_records_from_cwd_primary_checkout(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bathos.parity.cleanroom_evidence import DISPATCH_RECORDS_ENV
+
+    fx, key = _subagent_setup(env, hide_meta=False)
+    project = _init_repo(env.tmp / "project", {"README.md": "p\n"})
+    (project / ".praxia").mkdir()
+    shutil.copy(fx / "dispatches.jsonl", project / ".praxia" / "dispatches.jsonl")
+    assert not (env.repo / ".praxia").exists()  # the implementer's worktree has no records
+    monkeypatch.delenv(DISPATCH_RECORDS_ENV, raising=False)
+    monkeypatch.chdir(project)
+    entry = seal_session(
+        env.store,
+        record_id=RECORD,
+        role="implementer",
+        key=key,
+        segment=0,
+        transcript=fx / "transcript_subagent.jsonl",
+    )
+    assert entry is not None
+    evidence = _payload(entry)["collector_evidence"]
+    assert (evidence["mint_count"], evidence["join_count"]) == (1, 1)
+
+
+def test_seal_opens_the_transcript_once(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    import bathos.parity.cleanroom_evidence as ce
+
+    transcript = FIX / "transcript_top_level.jsonl"
+    key = _payload(env.open("verifier", S_FIX))["session_key"]
+    opened: list[object] = []
+    real_open = open
+
+    def spy(file: Any, *args: Any, **kwargs: Any):
+        if str(file) == str(transcript):
+            opened.append(file)
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(ce, "open", spy, raising=False)
+    entry = _seal_top(env, key, role="verifier")
+    assert entry is not None
+    assert len(opened) == 1
+    assert (
+        _payload(entry)["transcript_sha256"] == hashlib.sha256(transcript.read_bytes()).hexdigest()
+    )
 
 
 # --------------------------------------------------------------------------- git and concurrency
@@ -813,6 +885,39 @@ _REFUSALS = {
     "seal_impl_path_missing": _case_seal_impl_path_missing,
     "seal_worktree_dirty": _case_seal_dirty,
 }
+
+
+def _case_open_conflict(env: Env) -> tuple[Callable[[], Any], str]:
+    env.open("implementer", S_A, model="model-a")
+    return lambda: env.open("implementer", S_A, model="model-b"), "CLEANROOM_OPEN_CONFLICT"
+
+
+def _case_seal_snapshot_content_mismatch(env: Env) -> tuple[Callable[[], Any], str]:
+    p = _payload(env.open("implementer", S_FIX))
+    env.store.blob_path(p["refs_snapshot_sha256"]).write_bytes(
+        b"refs/heads/main " + b"0" * 40 + b"\n"
+    )
+    return _seal_case(env, p["session_key"]), "refs_snapshot_missing"
+
+
+def _case_verifier_dispatches_implementer(env: Env) -> tuple[Callable[[], Any], str]:
+    env.open("verifier", S_A)
+    return lambda: env.open("implementer", S_A, D1), "CLEANROOM_ACTOR_CONFLICT"
+
+
+def _case_spec_author_dispatches_implementer(env: Env) -> tuple[Callable[[], Any], str]:
+    env.open("spec_author", S_A)
+    return lambda: env.open("implementer", S_A, D1), "CLEANROOM_ACTOR_CONFLICT"
+
+
+_REFUSALS.update(
+    {
+        "open_conflict": _case_open_conflict,
+        "seal_snapshot_content_mismatch": _case_seal_snapshot_content_mismatch,
+        "verifier_dispatches_implementer": _case_verifier_dispatches_implementer,
+        "spec_author_dispatches_implementer": _case_spec_author_dispatches_implementer,
+    }
+)
 
 
 @pytest.mark.parametrize("case", list(_REFUSALS), ids=list(_REFUSALS))

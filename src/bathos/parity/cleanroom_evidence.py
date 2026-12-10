@@ -22,7 +22,7 @@ import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, BinaryIO, cast
 
 logger = logging.getLogger(__name__)
 
@@ -52,39 +52,46 @@ class _TranscriptFacts:
     agent_ids: set[Any] = field(default_factory=set)
 
 
-def _scan_transcript(transcript: Path) -> _TranscriptFacts:
-    """Stream *transcript* line by line; never hold it whole.
+def _scan_stream(fh: BinaryIO, label: object) -> tuple[str, _TranscriptFacts]:
+    """Stream *fh* line by line, never holding it whole, and return ``(sha256, facts)`` of the same
+    bytes: the digest covers every byte read, including blank lines.
 
-    Raises ``ValueError`` for a file with no record, a line that is not JSON, or a line that is not a
+    Raises ``ValueError`` for a stream with no record, a line that is not JSON, or a line that is not a
     JSON object (a truncated last line is one such line).
     """
     facts = _TranscriptFacts()
-    with open(transcript, "rb") as fh:
-        for lineno, raw in enumerate(fh, start=1):
-            if not raw.strip():
-                continue
-            try:
-                rec = json.loads(raw)
-            except ValueError as exc:
-                raise ValueError(f"{transcript}: line {lineno} is not valid JSON ({exc})") from exc
-            if not isinstance(rec, dict):
-                raise ValueError(f"{transcript}: line {lineno} is not a JSON object")
-            facts.n_records += 1
-            if "sessionId" in rec:
-                sid = rec["sessionId"]
-                facts.session_ids.add(sid if isinstance(sid, str) else repr(sid))
-            if "agentId" in rec:
-                facts.has_top_agent_id = True
-                aid = rec["agentId"]
-                facts.agent_ids.add(aid if isinstance(aid, str) else repr(aid))
-            if rec.get("isSidechain") is True:
-                facts.has_sidechain_true = True
-            ver = rec.get("version")
-            if ver is not None:
-                facts.versions.add(ver if isinstance(ver, str) else repr(ver))
+    digest = hashlib.sha256()
+    for lineno, raw in enumerate(fh, start=1):
+        digest.update(raw)
+        if not raw.strip():
+            continue
+        try:
+            rec = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError(f"{label}: line {lineno} is not valid JSON ({exc})") from exc
+        if not isinstance(rec, dict):
+            raise ValueError(f"{label}: line {lineno} is not a JSON object")
+        facts.n_records += 1
+        if "sessionId" in rec:
+            sid = rec["sessionId"]
+            facts.session_ids.add(sid if isinstance(sid, str) else repr(sid))
+        if "agentId" in rec:
+            facts.has_top_agent_id = True
+            aid = rec["agentId"]
+            facts.agent_ids.add(aid if isinstance(aid, str) else repr(aid))
+        if rec.get("isSidechain") is True:
+            facts.has_sidechain_true = True
+        ver = rec.get("version")
+        if ver is not None:
+            facts.versions.add(ver if isinstance(ver, str) else repr(ver))
     if facts.n_records == 0:
-        raise ValueError(f"{transcript}: transcript holds no record")
-    return facts
+        raise ValueError(f"{label}: transcript holds no record")
+    return digest.hexdigest(), facts
+
+
+def _scan_transcript(transcript: Path) -> _TranscriptFacts:
+    with open(transcript, "rb") as fh:
+        return _scan_stream(fh, transcript)[1]
 
 
 def _root_seen(facts: _TranscriptFacts, session_id: str) -> bool:
@@ -120,9 +127,10 @@ def transcript_agent_match(transcript: Path, join_agent_id: str) -> bool:
 
 def version_findings(evidence: Mapping[str, Any]) -> tuple[str, ...]:
     """``("collector_version_unverified",)`` when a stored transcript version is outside
-    :data:`VERIFIED_TRANSCRIPT_VERSIONS`; changes no state."""
+    :data:`VERIFIED_TRANSCRIPT_VERSIONS`, or when no version was seen at all (no version is not a
+    verified version, and this finding is the root check's only guard); changes no state."""
     versions = evidence.get("transcript_versions") or ()
-    if any(v not in VERIFIED_TRANSCRIPT_VERSIONS for v in versions):
+    if not versions or any(v not in VERIFIED_TRANSCRIPT_VERSIONS for v in versions):
         return ("collector_version_unverified",)
     return ()
 
@@ -130,39 +138,58 @@ def version_findings(evidence: Mapping[str, Any]) -> tuple[str, ...]:
 # --------------------------------------------------------------------------- dispatch records
 
 
-def resolve_dispatch_records(explicit: Path | None, *, worktree: Path) -> Path | None:
-    """Locate the praxia dispatch records. Explicit argument, else env ``BTH_PRAXIA_DISPATCH_RECORDS``
-    (empty or ``none`` disables), else ``<primary checkout>/.praxia/dispatches.jsonl`` where the primary
-    checkout is the parent of ``git rev-parse --git-common-dir`` (A28). ``None`` when disabled or the
-    file is absent."""
+def _primary_dispatch_path(directory: Path) -> Path | None:
+    """``<primary checkout>/.praxia/dispatches.jsonl`` for the repository containing *directory*,
+    where the primary checkout is the parent of ``git rev-parse --git-common-dir`` (A28)."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+            env=env,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("cannot locate the primary checkout from %s: %s", directory, exc)
+        return None
+    if not out:
+        return None
+    common = Path(out)
+    if not common.is_absolute():
+        common = Path(directory) / common
+    return common.resolve().parent / ".praxia" / "dispatches.jsonl"
+
+
+def resolve_dispatch_records(
+    explicit: Path | None, *, worktree: Path, cwd: Path | None = None
+) -> Path | None:
+    """Locate the praxia dispatch records. Order: explicit argument; env ``BTH_PRAXIA_DISPATCH_RECORDS``
+    (empty or ``none`` disables); the primary checkout of *cwd* (the hooks write there, and it may be
+    another repository than the worktree); then the primary checkout of *worktree*. The primary
+    checkout is the parent of ``git rev-parse --git-common-dir`` (A28). ``None`` when disabled or no
+    file exists."""
     if explicit is not None:
         path = Path(explicit)
-    else:
-        env = os.environ.get(DISPATCH_RECORDS_ENV)
-        if env is not None:
-            if env.strip() == "" or env.strip().lower() == "none":
-                return None
-            path = Path(env)
-        else:
-            try:
-                out = subprocess.run(
-                    ["git", "rev-parse", "--git-common-dir"],
-                    cwd=worktree,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                    timeout=30,
-                ).stdout.strip()
-            except (OSError, subprocess.SubprocessError) as exc:
-                logger.warning("cannot locate the primary checkout from %s: %s", worktree, exc)
-                return None
-            if not out:
-                return None
-            common = Path(out)
-            if not common.is_absolute():
-                common = Path(worktree) / common
-            path = common.resolve().parent / ".praxia" / "dispatches.jsonl"
-    return path if path.is_file() else None
+        return path if path.is_file() else None
+    env = os.environ.get(DISPATCH_RECORDS_ENV)
+    if env is not None:
+        if env.strip() == "" or env.strip().lower() == "none":
+            return None
+        path = Path(env)
+        return path if path.is_file() else None
+    candidates: list[Path] = []
+    if cwd is not None:
+        candidates.append(Path(cwd))
+    if Path(worktree) not in candidates:
+        candidates.append(Path(worktree))
+    for directory in candidates:
+        found = _primary_dispatch_path(directory)
+        if found is not None and found.is_file():
+            return found
+    return None
 
 
 def _sha256(data: bytes) -> str:
@@ -232,7 +259,22 @@ def read_collector_evidence(
 ) -> dict[str, Any]:
     """Build the ``collector_evidence`` object (CR-1). Raises ``ValueError`` for an empty or unparsable
     transcript. The transcript is streamed once."""
-    facts = _scan_transcript(transcript)
+    return _evidence_from_facts(pair, _scan_transcript(transcript), dispatch_records)
+
+
+def read_collector_evidence_hashed(
+    pair: SessionPair, *, transcript: Path, dispatch_records: Path | None
+) -> tuple[str, dict[str, Any]]:
+    """``(transcript_sha256, collector_evidence)`` from one streaming pass: the digest and the scan
+    facts come from the same bytes, so a transcript that grows meanwhile cannot split them."""
+    with open(transcript, "rb") as fh:
+        sha, facts = _scan_stream(fh, transcript)
+    return sha, _evidence_from_facts(pair, facts, dispatch_records)
+
+
+def _evidence_from_facts(
+    pair: SessionPair, facts: _TranscriptFacts, dispatch_records: Path | None
+) -> dict[str, Any]:
     evidence: dict[str, Any] = {
         "evidence_version": EVIDENCE_VERSION,
         "transcript_versions": sorted(facts.versions),
