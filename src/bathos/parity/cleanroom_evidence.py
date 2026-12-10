@@ -20,9 +20,9 @@ import logging
 import os
 import subprocess
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 logger = logging.getLogger(__name__)
 
@@ -45,16 +45,11 @@ class SessionPair:
 @dataclass
 class _TranscriptFacts:
     n_records: int = 0
-    session_ids: set[Any] = None  # type: ignore[assignment]
+    session_ids: set[Any] = field(default_factory=set)
     has_top_agent_id: bool = False
     has_sidechain_true: bool = False
-    versions: set[str] = None  # type: ignore[assignment]
-    agent_ids: set[Any] = None  # type: ignore[assignment]
-
-    def __post_init__(self) -> None:
-        self.session_ids = set()
-        self.versions = set()
-        self.agent_ids = set()
+    versions: set[str] = field(default_factory=set)
+    agent_ids: set[Any] = field(default_factory=set)
 
 
 def _scan_transcript(transcript: Path) -> _TranscriptFacts:
@@ -267,7 +262,7 @@ def read_collector_evidence(
     if mint_count == 1 and join_count == 1:
         mint_rec, mint_line = mints[0]
         join_rec, join_line = joins[0]
-        depth, parent_present, meta_sha = _read_meta(Path(dispatch_records), join_rec)  # type: ignore[arg-type]
+        depth, parent_present, meta_sha = _read_meta(Path(cast(Path, dispatch_records)), join_rec)
         evidence.update(
             mint_session_id=mint_rec.get("session_id"),
             mint_prompt_sha256=mint_rec.get("prompt_sha256"),

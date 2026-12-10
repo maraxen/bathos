@@ -45,9 +45,7 @@ def _run(repo: Path, args: Sequence[str], *, stdin: bytes | None = None) -> byte
     )
     if proc.returncode != 0:
         detail = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise CleanroomGitError(
-            "bad_commit", f"git {args[0]} failed in {repo}: {detail}"
-        )
+        raise CleanroomGitError("bad_commit", f"git {args[0]} failed in {repo}: {detail}")
     return proc.stdout
 
 

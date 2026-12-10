@@ -60,7 +60,9 @@ def _file_sha256(path: str) -> str:
     try:
         return hashlib.sha256(Path(path).read_bytes()).hexdigest()
     except OSError as exc:
-        raise CleanroomSessionError("invalid_input", f"cannot read prompt file {path}: {exc}") from exc
+        raise CleanroomSessionError(
+            "invalid_input", f"cannot read prompt file {path}: {exc}"
+        ) from exc
 
 
 def _opened_by(person: str, caller: str) -> JudgementActor:

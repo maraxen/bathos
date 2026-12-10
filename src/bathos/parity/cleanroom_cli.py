@@ -116,5 +116,9 @@ def session_seal_cmd(
     except SESSION_ERRORS as exc:
         _fail(exc, json_out=json_out)
         return
-    text = f"sealed {key}" if payload["written"] else f"nothing written: {key} already sealed with this transcript"
+    text = (
+        f"sealed {key}"
+        if payload["written"]
+        else f"nothing written: {key} already sealed with this transcript"
+    )
     _emit(payload, json_out=json_out, text=text)

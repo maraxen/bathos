@@ -99,7 +99,9 @@ def _commit_change(repo: Path, rel: str, text: str) -> None:
 
 def _snapshot(root: Path) -> dict[str, bytes]:
     """Every file under *root* with its bytes, so a refusal can be shown to change nothing."""
-    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+    return {
+        str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()
+    }
 
 
 @dataclass
@@ -200,9 +202,10 @@ def test_open_implementer_appends_entry_with_computed_git_values(env: Env) -> No
     assert p["refs_snapshot_sha256"] == hashlib.sha256(snapshot).hexdigest()
     assert env.store.get_bytes(p["refs_snapshot_sha256"]) == snapshot
     assert session_entries(env.store, RECORD) == [entry]
-    assert find_open(
-        env.store, record_id=RECORD, role="implementer", key=p["session_key"], segment=0
-    ) == entry
+    assert (
+        find_open(env.store, record_id=RECORD, role="implementer", key=p["session_key"], segment=0)
+        == entry
+    )
 
 
 def test_open_implementer_computes_values_without_caller_supplying_them() -> None:
@@ -210,7 +213,14 @@ def test_open_implementer_computes_values_without_caller_supplying_them() -> Non
     import inspect
 
     params = set(inspect.signature(open_session).parameters)
-    for derived in ("worktree_head", "tip", "impl_tree_sha256", "refs_snapshot_sha256", "commits", "paths"):
+    for derived in (
+        "worktree_head",
+        "tip",
+        "impl_tree_sha256",
+        "refs_snapshot_sha256",
+        "commits",
+        "paths",
+    ):
         assert derived not in params
 
 
@@ -433,7 +443,10 @@ def test_seal_different_transcript_sha_is_seal_conflict(env: Env) -> None:
     key = _payload(env.open("implementer", S_FIX))["session_key"]
     _seal_top(env, key)
     changed = env.tmp / "changed.jsonl"
-    changed.write_bytes((FIX / "transcript_top_level.jsonl").read_bytes() + (FIX / "transcript_top_level.jsonl").read_bytes())
+    changed.write_bytes(
+        (FIX / "transcript_top_level.jsonl").read_bytes()
+        + (FIX / "transcript_top_level.jsonl").read_bytes()
+    )
     with pytest.raises(CleanroomSessionError) as exc:
         _seal_top(env, key, transcript=changed)
     assert exc.value.code == "CLEANROOM_SEAL_CONFLICT"
@@ -645,7 +658,9 @@ def _case_no_modules(env: Env) -> tuple[Callable[[], Any], str]:
 
 
 def _case_self_registration(env: Env) -> tuple[Callable[[], Any], str]:
-    return lambda: env.open("implementer", S_A, caller_session_id=S_A), "CLEANROOM_SELF_REGISTRATION"
+    return lambda: env.open(
+        "implementer", S_A, caller_session_id=S_A
+    ), "CLEANROOM_SELF_REGISTRATION"
 
 
 def _case_actor_conflict(env: Env) -> tuple[Callable[[], Any], str]:

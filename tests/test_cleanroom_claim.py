@@ -1,3 +1,4 @@
+# ruff: noqa: ARG001
 """Task 7 (clean-room evidence, first slice): claim refusal without an assessment (AC-8.6, AC-8.4)."""
 
 from __future__ import annotations
@@ -46,15 +47,21 @@ def _meta(*, record_id: str = "rec-a", module_ids: list[str] | None = None) -> d
         pp["cleanroom_record_id"] = record_id
     if module_ids is not None:
         pp["modules"] = [
-            {"module": f"m{i}", "upstream": "upstream/x", "relationship": "clean_room",
-             **({"cleanroom_record_id": rid} if rid else {})}
+            {
+                "module": f"m{i}",
+                "upstream": "upstream/x",
+                "relationship": "clean_room",
+                **({"cleanroom_record_id": rid} if rid else {}),
+            }
             for i, rid in enumerate(module_ids)
         ]
     return {"port_provenance": pp}
 
 
 def _add(store: Path, kind: str = "declaration", record_id: str = "rec-other") -> None:
-    append_entry(store, kind=kind, record_id=record_id, declaration_sha256=SHA, pair_key="[]", payload={})
+    append_entry(
+        store, kind=kind, record_id=record_id, declaration_sha256=SHA, pair_key="[]", payload={}
+    )
 
 
 @pytest.fixture
@@ -113,7 +120,9 @@ def test_run_without_port_provenance_refused_no_assessment(store: Path) -> None:
 
 
 def test_port_provenance_with_no_entry_refused(store: Path) -> None:
-    errs, _ = _check_port_provenance_for_claim({"port_provenance": {"cleanroom_record_id": "r"}}, _claim(), "run1")
+    errs, _ = _check_port_provenance_for_claim(
+        {"port_provenance": {"cleanroom_record_id": "r"}}, _claim(), "run1"
+    )
     assert any("no_assessment" in e for e in errs)
 
 
@@ -186,7 +195,10 @@ def test_output_has_no_whole_word_independent(store: Path, monkeypatch: pytest.M
     for t in texts:
         assert WORD.search(t) is None, t
     # the scrub covers store detail text that is not ours
-    scrubbed = cc.refusal_error(cc.IndependenceCheck(True, "cleanroom_store_unavailable", (), (), "an independent path"), "r")
+    scrubbed = cc.refusal_error(
+        cc.IndependenceCheck(True, "cleanroom_store_unavailable", (), (), "an independent path"),
+        "r",
+    )
     assert WORD.search(scrubbed) is None
 
 
@@ -207,15 +219,24 @@ def test_run_metadata_carries_cleanroom_record_id() -> None:
 
     from bathos.runner import _sidecar_port_provenance_dict
 
-    module = SimpleNamespace(module="pkg.a", upstream="up", relationship="clean_room", cleanroom_record_id="own")
+    module = SimpleNamespace(
+        module="pkg.a", upstream="up", relationship="clean_room", cleanroom_record_id="own"
+    )
     pp = SimpleNamespace(
-        module="", upstream="up", relationship="clean_room", cleanroom_record_id="top", modules=(module,)
+        module="",
+        upstream="up",
+        relationship="clean_room",
+        cleanroom_record_id="top",
+        modules=(module,),
     )
     out = _sidecar_port_provenance_dict(SimpleNamespace(port_provenance=pp))  # type: ignore[arg-type]
     assert out is not None
     assert out["cleanroom_record_id"] == "top"
     assert out["modules"][0]["cleanroom_record_id"] == "own"
-    assert [rid for _e, rid in cc.port_provenance_entries({"port_provenance": out})] == ["top", "own"]
+    assert [rid for _e, rid in cc.port_provenance_entries({"port_provenance": out})] == [
+        "top",
+        "own",
+    ]
 
 
 def test_top_level_record_id_alone_applies_without_module_entries() -> None:
@@ -272,7 +293,9 @@ def test_refusal_is_the_same_at_shadow_advisory_enforce(
 
 
 def test_existing_independence_errors_unchanged(store: Path) -> None:
-    meta = {"port_provenance": {"upstream": "u", "relationship": "ported", "read_upstream_source": True}}
+    meta = {
+        "port_provenance": {"upstream": "u", "relationship": "ported", "read_upstream_source": True}
+    }
     errs, notes = _check_port_provenance_for_claim(meta, _claim(), "run1")
     assert any("parity proves behaviour, never independence" in e for e in errs)
     assert notes[0] == EXISTING_NOTE
@@ -290,7 +313,9 @@ def test_non_independence_claim_unchanged_without_label() -> None:
 def test_claim_is_registered_reads_the_campaign_register() -> None:
     db = duckdb.connect(":memory:")
     db.execute("CREATE TABLE campaigns (id VARCHAR, claim_path VARCHAR, claim_sha256 VARCHAR)")
-    db.execute("INSERT INTO campaigns VALUES ('c1', '.bth/claims/a.toml', 'abc'), ('c2', NULL, NULL), ('c3', '', '')")
+    db.execute(
+        "INSERT INTO campaigns VALUES ('c1', '.bth/claims/a.toml', 'abc'), ('c2', NULL, NULL), ('c3', '', '')"
+    )
     assert _claim_is_registered(db, "c1") is True
     assert _claim_is_registered(db, "c2") is False
     assert _claim_is_registered(db, "c3") is False

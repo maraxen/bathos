@@ -101,7 +101,9 @@ def test_refusal_exits_nonzero_with_code_and_writes_nothing(env: Env) -> None:
     assert env.snapshot() == before
 
 
-def test_self_registration_refusal_names_its_code(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_self_registration_refusal_names_its_code(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", S_A)
     res = runner.invoke(cleanroom_app, _open_args(env, S_A))
     assert res.exit_code != 0 and "CLEANROOM_SELF_REGISTRATION" in res.output
@@ -136,7 +138,11 @@ def _cr_declare(env: Env, sessions: list[str], supersedes: str = ""):
         impl_sessions=sessions,
         verifier_only_toml_path=None,
         supersedes=supersedes,
-    ).replace('licence = "MIT"\n\n[[reference]]', 'licence = "MIT"\npaths = ["src/impl"]\n\n[[reference]]', 1)
+    ).replace(
+        'licence = "MIT"\n\n[[reference]]',
+        'licence = "MIT"\npaths = ["src/impl"]\n\n[[reference]]',
+        1,
+    )
     path = env.tmp / "cr.parity.bth.toml"
     path.write_text(text, encoding="utf-8")
     return declare_parity_record(path, parity_store=env.store.root, repo_root=env.repo)
@@ -172,7 +178,10 @@ def test_declare_reports_legacy_registered_and_bound_sessions(env: Env) -> None:
     assert opened.exit_code == 0, opened.output
     assert opened.stdout.strip() == key
     registered = _cr_declare(env, [key, "impl-session-2"], supersedes=_sup(unregistered))
-    assert (registered.sessions_registered, registered.sessions_bound) == (False, False)  # one legacy string
+    assert (registered.sessions_registered, registered.sessions_bound) == (
+        False,
+        False,
+    )  # one legacy string
 
     registered = _cr_declare(env, [key], supersedes=_sup(registered))
     assert (registered.sessions_registered, registered.sessions_bound) == (True, False)
@@ -188,6 +197,3 @@ def test_declare_without_listed_sessions_reports_false_false(env: Env) -> None:
     path.write_text(render_test_declaration("rec-plain"), encoding="utf-8")  # no [provenance] table
     res = declare_parity_record(path, parity_store=env.store.root, repo_root=env.repo)
     assert (res.sessions_registered, res.sessions_bound) == (False, False)
-
-
-

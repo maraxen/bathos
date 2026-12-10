@@ -119,7 +119,9 @@ def current_declaration(store: ParityStore, record_id: str) -> tuple[Mapping[str
     """(declaration, declaration_sha256, pair_key string) of the record's latest declaration entry."""
     entry = latest_per_record(read_entries(store.root)).get(record_id)
     if entry is None:
-        raise CleanroomSessionError("record_not_found", f"no declaration entry for record {record_id!r}")
+        raise CleanroomSessionError(
+            "record_not_found", f"no declaration entry for record {record_id!r}"
+        )
     try:
         declaration = tomllib.loads(store.get_bytes(entry.declaration_sha256).decode("utf-8"))
     except (OSError, ValueError) as exc:
@@ -178,7 +180,9 @@ def _latest_evidence(
     """The ``collector_evidence`` of the segment's latest ``seal`` entry, or ``None`` when unsealed."""
     latest: Mapping[str, Any] | None = None
     for _e, p in _seals(entries):
-        if _segment_id(p) == (role, key, segment) and isinstance(p.get("collector_evidence"), Mapping):
+        if _segment_id(p) == (role, key, segment) and isinstance(
+            p.get("collector_evidence"), Mapping
+        ):
             latest = p["collector_evidence"]
     return latest
 
@@ -262,7 +266,12 @@ def _marked_worktree_cwd() -> bool:
 
 
 def _record_exposure_at_open(
-    store: ParityStore, *, record_id: str, role: str, pair: SessionPair, upstream_identities: Sequence[str]
+    store: ParityStore,
+    *,
+    record_id: str,
+    role: str,
+    pair: SessionPair,
+    upstream_identities: Sequence[str],
 ) -> None:
     """CR-7: one exposure entry per upstream identity at a verifier or spec-author ``open``.
 
@@ -282,7 +291,8 @@ def _parents_at_open(pairs: Collection[SessionPair]) -> dict[SessionPair, Sessio
     """No collector evidence exists at ``open``, so the parent of a session with a ``dispatch_id`` is
     taken to be (``session_id``, empty). Conservative: ``assess`` reads stored evidence instead."""
     return {
-        p: (SessionPair(p.session_id, "") if p.dispatch_id and p.session_id else None) for p in pairs
+        p: (SessionPair(p.session_id, "") if p.dispatch_id and p.session_id else None)
+        for p in pairs
     }
 
 
@@ -290,7 +300,10 @@ def _check_role_disjointness(
     entries: Sequence[ParityLedgerEntry], *, role: str, pair: SessionPair
 ) -> None:
     existing = [
-        (SessionPair(str(p.get("session_id", "")), str(p.get("dispatch_id", ""))), str(p.get("role")))
+        (
+            SessionPair(str(p.get("session_id", "")), str(p.get("dispatch_id", ""))),
+            str(p.get("role")),
+        )
         for _e, p in _opens(entries)
     ]
     holders = {pr for pr, _r in existing} | {pair}
@@ -356,13 +369,19 @@ def open_session(
     if not isinstance(surface, str) or not surface.strip():
         raise CleanroomSessionError("invalid_input", "surface must be a non-empty string")
     if not pair.session_id and not pair.dispatch_id:
-        raise CleanroomSessionError("invalid_input", "a session needs a session_id or a dispatch_id")
+        raise CleanroomSessionError(
+            "invalid_input", "a session needs a session_id or a dispatch_id"
+        )
     if isinstance(segment, bool) or not isinstance(segment, int) or segment < 0:
-        raise CleanroomSessionError("invalid_input", f"segment must be an integer >= 0, got {segment!r}")
+        raise CleanroomSessionError(
+            "invalid_input", f"segment must be an integer >= 0, got {segment!r}"
+        )
     opened_by_entry = _actor_entry(opened_by, "opened_by")
     prompt_author_entry = _actor_entry(prompt_author, "prompt_author") if prompt_author else None
     if role == "implementer" and prompt_author_entry is None:
-        raise CleanroomSessionError("prompt_author_missing", "an implementer open requires prompt_author")
+        raise CleanroomSessionError(
+            "prompt_author_missing", "an implementer open requires prompt_author"
+        )
 
     # --- structural: an implementer session does not register itself
     if (
@@ -411,7 +430,8 @@ def open_session(
         paths = implementation_paths(declaration)
         if not paths:
             raise CleanroomSessionError(
-                "record_has_no_impl_paths", f"record {record_id!r} declares no [implementation] paths"
+                "record_has_no_impl_paths",
+                f"record {record_id!r} declares no [implementation] paths",
             )
         wt = Path(worktree) if worktree is not None else Path.cwd()
         try:
@@ -461,7 +481,9 @@ def open_session(
         if snapshot is not None:
             stored = store.put_bytes(snapshot)
             if stored != payload["refs_snapshot_sha256"]:
-                raise CleanroomSessionError("refs_snapshot_unstored", "refs snapshot hash changed on write")
+                raise CleanroomSessionError(
+                    "refs_snapshot_unstored", "refs snapshot hash changed on write"
+                )
         entry = append_entry(
             store,
             kind=KIND_CLEANROOM_SESSION,
@@ -529,7 +551,9 @@ def seal_session(
     if role not in ROLES:
         raise CleanroomSessionError("invalid_input", f"role must be one of {ROLES}, got {role!r}")
     if isinstance(segment, bool) or not isinstance(segment, int) or segment < 0:
-        raise CleanroomSessionError("invalid_input", f"segment must be an integer >= 0, got {segment!r}")
+        raise CleanroomSessionError(
+            "invalid_input", f"segment must be an integer >= 0, got {segment!r}"
+        )
 
     entries = session_entries(store, record_id)
     open_entry = _find_open_in(entries, role=role, key=key, segment=segment)
@@ -539,7 +563,9 @@ def seal_session(
             f"no open entry for record {record_id!r}, role {role!r}, key {key!r}, segment {segment}",
         )
     open_payload = _payload(open_entry)
-    pair = SessionPair(str(open_payload.get("session_id", "")), str(open_payload.get("dispatch_id", "")))
+    pair = SessionPair(
+        str(open_payload.get("session_id", "")), str(open_payload.get("dispatch_id", ""))
+    )
 
     if (
         role == "implementer"
@@ -560,7 +586,9 @@ def seal_session(
     try:
         transcript_sha = _file_sha256(transcript)
     except OSError as exc:
-        raise CleanroomSessionError("transcript_invalid", f"transcript {transcript}: {exc}") from exc
+        raise CleanroomSessionError(
+            "transcript_invalid", f"transcript {transcript}: {exc}"
+        ) from exc
 
     first = _first_seal(entries, role, key, segment)
     if first is not None and first.get("transcript_sha256") != transcript_sha:
@@ -575,7 +603,9 @@ def seal_session(
     try:
         evidence = read_collector_evidence(pair, transcript=transcript, dispatch_records=records)
     except (ValueError, OSError) as exc:
-        raise CleanroomSessionError("transcript_invalid", f"transcript {transcript}: {exc}") from exc
+        raise CleanroomSessionError(
+            "transcript_invalid", f"transcript {transcript}: {exc}"
+        ) from exc
 
     payload: dict[str, Any] = {
         "event": "seal",
@@ -602,7 +632,8 @@ def seal_session(
         paths = implementation_paths(declaration)
         if not paths:
             raise CleanroomSessionError(
-                "record_has_no_impl_paths", f"record {record_id!r} declares no [implementation] paths"
+                "record_has_no_impl_paths",
+                f"record {record_id!r} declares no [implementation] paths",
             )
         try:
             tip = cg.head_commit(wt)
@@ -632,13 +663,19 @@ def seal_session(
         try:
             transcript_bytes = transcript.read_bytes()
         except OSError as exc:
-            raise CleanroomSessionError("transcript_invalid", f"transcript {transcript}: {exc}") from exc
+            raise CleanroomSessionError(
+                "transcript_invalid", f"transcript {transcript}: {exc}"
+            ) from exc
         if hashlib.sha256(transcript_bytes).hexdigest() != transcript_sha:
             raise CleanroomSessionError(
                 "transcript_invalid", f"transcript {transcript} changed while being read"
             )
         payload.update(
-            retention="copied", tip=tip, paths=list(paths), impl_tree_sha256=tree, commits=list(commits)
+            retention="copied",
+            tip=tip,
+            paths=list(paths),
+            impl_tree_sha256=tree,
+            commits=list(commits),
         )
     else:
         payload["retention"] = "referenced"
@@ -654,7 +691,9 @@ def seal_session(
             retry = True
         else:
             if transcript_bytes is not None and store.put_bytes(transcript_bytes) != transcript_sha:
-                raise CleanroomSessionError("transcript_invalid", "transcript hash changed on write")
+                raise CleanroomSessionError(
+                    "transcript_invalid", "transcript hash changed on write"
+                )
             entry = append_entry(
                 store,
                 kind=KIND_CLEANROOM_SESSION,

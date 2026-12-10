@@ -9,6 +9,7 @@ import pytest
 
 from bathos.parity.cleanroom_git import (
     CleanroomGitError,
+    _ls_tree_entries,
     commits_since,
     dirty_paths,
     empty_tree_sha256,
@@ -16,14 +17,11 @@ from bathos.parity.cleanroom_git import (
     impl_tree_sha256,
     missing_paths,
     refs_snapshot,
-    _ls_tree_entries,
 )
 
 
 def _git(cwd: Path, *args: str) -> str:
-    out = subprocess.run(
-        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
-    )
+    out = subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
     return out.stdout.strip()
 
 
@@ -69,9 +67,7 @@ def test_path_matches_itself_and_below_only(tmp_path: Path, repo: Path) -> None:
     )
     entries = _ls_tree_entries(repo, "HEAD", ["src/a"])
     assert sorted(e[-1] for e in entries) == ["src/a/deep/z.py", "src/a/x.py"]
-    assert impl_tree_sha256(repo, "HEAD", ["src/a"]) == impl_tree_sha256(
-        only_a, "HEAD", ["src/a"]
-    )
+    assert impl_tree_sha256(repo, "HEAD", ["src/a"]) == impl_tree_sha256(only_a, "HEAD", ["src/a"])
 
 
 def test_star_in_name_is_literal(tmp_path: Path, repo: Path) -> None:

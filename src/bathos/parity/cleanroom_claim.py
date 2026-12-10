@@ -69,11 +69,11 @@ def refusal_error(check: IndependenceCheck, run_id: str) -> str:
             "the claim file is not rewritten"
         )
     elif check.code == CODE_STORE_UNAVAILABLE:
-        why = f"{CODE_STORE_UNAVAILABLE}: {_scrub(check.detail) or 'the parity store cannot be read'}"
-    else:
         why = (
-            "no_assessment: no clean-room assessment is recorded for the record this run cites"
+            f"{CODE_STORE_UNAVAILABLE}: {_scrub(check.detail) or 'the parity store cannot be read'}"
         )
+    else:
+        why = "no_assessment: no clean-room assessment is recorded for the record this run cites"
     return f"independence claim refused for run '{run_id}': {why}"
 
 

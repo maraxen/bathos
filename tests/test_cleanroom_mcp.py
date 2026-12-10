@@ -88,7 +88,9 @@ def test_open_refusal_returns_error_envelope_and_writes_nothing(env: Env) -> Non
     assert env.snapshot() == before
 
 
-def test_open_with_neither_person_nor_session_is_refused(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_open_with_neither_person_nor_session_is_refused(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
     out = cleanroom_session_open(**_open_kwargs(env, S_A, opened_by_person=""))
     assert "invalid_input" in out["error"] and "error_code" in out
