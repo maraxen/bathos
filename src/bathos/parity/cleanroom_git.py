@@ -7,6 +7,7 @@ a value; none of them write to the repository.
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
@@ -36,13 +37,42 @@ class CleanroomGitError(RuntimeError):
         self.reason = reason
 
 
-def _run(repo: Path, args: Sequence[str], *, stdin: bytes | None = None) -> bytes:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        input=stdin,
-        capture_output=True,
-        check=False,
-    )
+_GIT_TIMEOUT_SECONDS = 60
+
+
+def _git_env() -> dict[str, str]:
+    """The process environment without any ``GIT_*`` variable, so no inherited value redirects git."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
+def _git(
+    repo: Path,
+    args: Sequence[str],
+    *,
+    stdin: bytes | None = None,
+    pre: Sequence[str] = (),
+) -> subprocess.CompletedProcess[bytes]:
+    """Run git in ``repo`` with a clean environment and a timeout; a timeout is a CleanroomGitError."""
+    cmd = ["git", *pre, "-C", str(repo), *args]
+    try:
+        return subprocess.run(
+            cmd,
+            input=stdin,
+            capture_output=True,
+            check=False,
+            env=_git_env(),
+            timeout=_GIT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise CleanroomGitError(
+            "bad_commit", f"git {args[0]} timed out after {_GIT_TIMEOUT_SECONDS}s in {repo}"
+        ) from exc
+
+
+def _run(
+    repo: Path, args: Sequence[str], *, stdin: bytes | None = None, pre: Sequence[str] = ()
+) -> bytes:
+    proc = _git(repo, args, stdin=stdin, pre=pre)
     if proc.returncode != 0:
         detail = proc.stderr.decode("utf-8", errors="replace").strip()
         raise CleanroomGitError("bad_commit", f"git {args[0]} failed in {repo}: {detail}")
@@ -50,30 +80,28 @@ def _run(repo: Path, args: Sequence[str], *, stdin: bytes | None = None) -> byte
 
 
 def _require_repo(repo: Path) -> Path:
+    """The top level of the working tree containing ``repo`` (which may be a subdirectory)."""
     repo = Path(repo)
     if not repo.is_dir():
         raise CleanroomGitError("worktree_missing", f"no such directory: {repo}")
-    proc = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--git-dir"],
-        capture_output=True,
-        check=False,
-    )
+    proc = _git(repo, ["rev-parse", "--show-toplevel"])
     if proc.returncode != 0:
-        raise CleanroomGitError("not_a_worktree", f"not a git repository: {repo}")
-    return repo
+        raise CleanroomGitError("not_a_worktree", f"not a git working tree: {repo}")
+    return Path(os.fsdecode(proc.stdout).rstrip("\n"))
 
 
 def _resolve(repo: Path, commit: str) -> str:
     if not commit or commit.startswith("-"):
         raise CleanroomGitError("bad_commit", f"not a commit: {commit!r}")
-    out = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}"],
-        capture_output=True,
-        check=False,
-    )
+    out = _git(repo, ["rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}"])
     if out.returncode != 0:
         raise CleanroomGitError("bad_commit", f"not a commit in {repo}: {commit!r}")
     return out.stdout.decode("ascii").strip()
+
+
+def _path_str(raw: bytes) -> str:
+    """A git path as ``str``; bytes that are not UTF-8 survive as surrogate escapes."""
+    return raw.decode("utf-8", errors="surrogateescape")
 
 
 def _under(path: str, paths: Sequence[str]) -> bool:
@@ -101,8 +129,8 @@ def _ls_tree_entries(
             continue
         meta, _, path = record.partition(b"\t")
         mode, obj_type, obj_sha = meta.decode("ascii").split(" ")
-        entries.append((mode, obj_type, obj_sha, path.decode("utf-8")))
-    entries.sort(key=lambda entry: entry[3].encode("utf-8"))
+        entries.append((mode, obj_type, obj_sha, _path_str(path)))
+    entries.sort(key=lambda entry: entry[3].encode("utf-8", errors="surrogateescape"))
     return entries
 
 
@@ -143,6 +171,7 @@ def dirty_paths(worktree: Path, paths: Sequence[str]) -> tuple[str, ...]:
     out = _run(
         worktree,
         [
+            "--no-optional-locks",
             "--literal-pathspecs",
             "status",
             "--porcelain=v1",
@@ -151,6 +180,7 @@ def dirty_paths(worktree: Path, paths: Sequence[str]) -> tuple[str, ...]:
             "--",
             *paths,
         ],
+        pre=("-c", "core.fsmonitor=false"),
     )
     changed: set[str] = set()
     tokens = out.split(b"\0")
@@ -160,11 +190,11 @@ def dirty_paths(worktree: Path, paths: Sequence[str]) -> tuple[str, ...]:
         i += 1
         if len(record) < 4:
             continue
-        status, path = record[:2].decode("ascii"), record[3:].decode("utf-8")
+        status, path = record[:2].decode("ascii"), _path_str(record[3:])
         changed.add(path)
         if status[0] in "RC" and i < len(tokens):
             # Rename or copy: the next NUL-separated token is the original path.
-            origin = tokens[i].decode("utf-8")
+            origin = _path_str(tokens[i])
             i += 1
             if _under(origin, paths):
                 changed.add(origin)
@@ -193,6 +223,18 @@ def commits_since(repo: Path, snapshot: bytes) -> tuple[str, ...]:
         parts = line.split()
         if parts:
             shas.add(parts[-1])
-    stdin = "".join(f"^{sha}\n" for sha in sorted(shas)).encode("ascii")
+    # A sha that no longer exists (pruned after a reflog expiry) cannot be excluded and makes
+    # rev-list fail; its history is gone, so dropping it loses nothing.
+    check = _run(
+        repo,
+        ["cat-file", "--batch-check"],
+        stdin="".join(f"{sha}\n" for sha in sorted(shas)).encode("ascii"),
+    )
+    present = {
+        line.split()[0]
+        for line in check.decode("ascii").splitlines()
+        if not line.endswith(" missing")
+    }
+    stdin = "".join(f"^{sha}\n" for sha in sorted(present)).encode("ascii")
     out = _run(repo, ["rev-list", "--all", "--reflog", "--stdin"], stdin=stdin)
     return tuple(sorted({line for line in out.decode("ascii").split() if line}))
