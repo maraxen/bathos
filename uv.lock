@@ -93,10 +93,11 @@ wheels = [
 
 [[package]]
 name = "bathos"
-version = "0.20.0"
+version = "0.21.0"
 source = { editable = "." }
 dependencies = [
     { name = "cisternal" },
+    { name = "cisternal-core" },
     { name = "cyclopts" },
     { name = "duckdb" },
     { name = "fastmcp" },
@@ -150,6 +151,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "cisternal", specifier = ">=0.1.7" },
+    { name = "cisternal-core", specifier = ">=0.1.0" },
     { name = "cyclopts", specifier = ">=4.18.0" },
     { name = "duckdb", specifier = ">=2.0.0.dev2610011535" },
     { name = "fastapi", marker = "extra == 'viz'", specifier = ">=0.110" },
@@ -348,6 +350,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/df/0d/b897a6d4a9c234f38a3ee375787c5bef5d7d5e469ede4c891436593a12c9/cisternal-0.1.7.tar.gz", hash = "sha256:a34308cc5c4ccf97d14e708f1983eab8ba3013d3f8c049b8047bd8369573ced8", size = 590045, upload-time = "2026-11-10T22:31:46.342Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ce/f9/e14f5fe0251cd40f171b70f11f233bff6d443c90bd34b5a63e7e541edd4a/cisternal-0.1.7-py3-none-any.whl", hash = "sha256:50bcd8adbf95d71acb2ece7ac4f870e8f0fc7155daa752918ce0274502482c34", size = 365653, upload-time = "2026-11-10T22:31:44.922Z" },
+]
+
+[[package]]
+name = "cisternal-core"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/49/20/89895f4403efd42568d3424a2d73def42148fee99bcbd289c5463d226035/cisternal_core-0.1.0.tar.gz", hash = "sha256:082ef4c665f770a2b3fad9feb179403bbe937c9d7f7876f3a5dd5c3cf5ba7e82", size = 80088, upload-time = "2026-12-10T19:39:13.183Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1f/cc/fede1c49a95ed0cd3edf8a33e4524e2773f2b802cd3ba0f22f5807fb9a4a/cisternal_core-0.1.0-py3-none-any.whl", hash = "sha256:baf49f8f2d0f0c93e92f98a6de6fd55400d75c1a39312ac95dcfb6123b95f7fc", size = 65928, upload-time = "2026-12-10T19:39:12.422Z" },
 ]
 
 [[package]]
