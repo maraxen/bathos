@@ -1088,6 +1088,8 @@ The owner confirmed every row below as recommended on 2026-12-10. They are settl
 | OD-CR12 | Allow a person with an exposure entry to give waivers, including for their own exposure, shown as `waiver_by_exposed_person: true` | Yes; a single researcher has no one else to waive |
 | OD-CR13 | Add `[implementation] paths` to the parity record schema; independence is attested only for code under those paths | Yes |
 | OD-CR14 | Allow a person to waive a named workspace-scan match (`scan_match`), for example an identical licence text | Yes; otherwise one shared boilerplate file ends the record |
+| OD-CR15 | A repeat `seal` with the same transcript sha256 may append `collector_evidence` once, when the stored evidence is not complete and the new reading is (CR-1) | Yes; otherwise a `seal` run where the dispatch records cannot be read ends the record |
+| OD-CR16 | Build the claim refusal `no_assessment` in the first slice, before `assess` exists | Yes. Until order 3 of section 6 is built, no claim that asserts independence can be registered; none exists today (OD-CR10 count) |
 
 Closed without an owner decision: OD-CR1 and OD-CR11 (there is no minimum-level field; the floor is
 `L2-hook` by the definition of `verified`); OD-CR7 (merged into OD-CR9); OD-CR8 (a note for the WP25
@@ -1316,8 +1318,8 @@ the spec-author half of row C9-02 by C10-01.
 
 Corrections to the defender's text, from my own read of four transcripts: `isSidechain` is true on
 most records of a subagent transcript, not all, so A27 rests on the top-level `agentId` and the
-root check uses both keys. One choice of the defender's is kept as proposed and is not an owner
-decision yet: a repeat `seal` may fill evidence that was not `bound`.
+root check uses both keys. One choice of the defender's was kept as proposed: a repeat `seal` may fill
+evidence that was not complete. The owner confirmed it on 2026-12-10 (OD-CR15).
 
 Not closed, all in the residual statement: a real top-level transcript sealed under an `open` that
 names a different actor's work; a session launched from a shell; a reviewer that dispatched a
@@ -1456,4 +1458,5 @@ Blocking objections by round: 6, 4, 3, 5, 2, 1, 1, 0, 4, 2, 1.
 - r14 (2026-12-10): round 11, a short check of r13's identity rules. Challenger
   `dsp_a01a2dafb82b25bb` raised C11-01 to C11-03 (1 blocking, 1 warning, 1 suggestion); applied by
   direct edit as in section 17. "Complete evidence" defined; a repeat `seal` fills evidence that
-  is not complete. Not reviewed.
+  is not complete. Not reviewed; the owner chose on 2026-12-10 to stop review rounds here and
+  confirmed OD-CR15 and OD-CR16.
