@@ -6,9 +6,150 @@ task_id: 261209_clean-room-isolation-evidence
 date: '261209'
 artifact_url: https://claude.ai/artifact/8LuM7kUBhyq7b95mpXSK8y
 backlog_ids: ''
-adversarial_review: 'round 1: challenger dsp_b1f854c1cccd55d1 (6 blocking), defender dsp_7b0212d6f8714e1d; round 2: challenger dsp_eb9b694b20225c10 (4 blocking), defender dsp_b1668c8122a988e9; round 3: challenger dsp_45e3bf847200b6dd (3 blocking), defender dsp_c52f30e9dd1a5873; round 4: challenger dsp_6a143dcb982a7c44 (5 blocking), defender dsp_459ec5be72da9660; round 5: challenger dsp_80335600869484c2 (2 blocking, 15 warning), no defender; r5 applies the 2 blocking fixes without re-review and listed the warnings as open; r6 resolves those 14 items (section 10); round 6 (targeted at r5 and r6): challenger dsp_ff32b5221f43ccb9 (1 blocking, 12 warning, 2 suggestion), defender dsp_ef3ea01368359378 conceded all 15 (4 in part); r7 applies them (section 11). round 7 (targeted at r7): challenger dsp_4ce52e20dfc1742b (1 blocking, 9 warning, 2 suggestion), defender dsp_c3f5e5bc97d7ae45 conceded all 12 (3 in part); r8 applies them (section 12). round 8 (targeted at r8): challenger dsp_93851762f2f77304, verdict CONVERGED (0 blocking, 2 warning, 3 suggestion); r9 applies those five by direct edit, with no defender round (section 13). CONVERGED at round 8. round 9 (targeted at r9, r10 and r11): challenger dsp_e68fdc5d60759eb7, verdict NEEDS_WORK (4 blocking, 6 warning, 1 suggestion), every blocking objection in the r11 actor-identity change; defender dsp_9691e50831c1c30d conceded 10 (7 in part), rebutted none, and C9-11 needed no change; r12 applies them (section 15). round 10 (targeted at the CR-1 identity rules of r12): challenger dsp_62e87e4ca342918f, verdict NEEDS_WORK (2 blocking, 8 warning, 1 suggestion); defender dsp_e13dfd303f62a622 conceded all 11 (5 in part); r13 applies them (section 16) and removes the parent fields, the chain walk and one reason code. round 11 (short check of r13's identity rules): challenger dsp_a01a2dafb82b25bb, verdict NEEDS_WORK (1 blocking, 1 warning, 1 suggestion), all three applied by direct edit as r14 with no defender round (section 17); its checks A to G otherwise held. r14 is not re-reviewed'
+adversarial_review: 'round 1: challenger dsp_b1f854c1cccd55d1 (6 blocking), defender dsp_7b0212d6f8714e1d; round 2: challenger dsp_eb9b694b20225c10 (4 blocking), defender dsp_b1668c8122a988e9; round 3: challenger dsp_45e3bf847200b6dd (3 blocking), defender dsp_c52f30e9dd1a5873; round 4: challenger dsp_6a143dcb982a7c44 (5 blocking), defender dsp_459ec5be72da9660; round 5: challenger dsp_80335600869484c2 (2 blocking, 15 warning), no defender; r5 applies the 2 blocking fixes without re-review and listed the warnings as open; r6 resolves those 14 items (section 10); round 6 (targeted at r5 and r6): challenger dsp_ff32b5221f43ccb9 (1 blocking, 12 warning, 2 suggestion), defender dsp_ef3ea01368359378 conceded all 15 (4 in part); r7 applies them (section 11). round 7 (targeted at r7): challenger dsp_4ce52e20dfc1742b (1 blocking, 9 warning, 2 suggestion), defender dsp_c3f5e5bc97d7ae45 conceded all 12 (3 in part); r8 applies them (section 12). round 8 (targeted at r8): challenger dsp_93851762f2f77304, verdict CONVERGED (0 blocking, 2 warning, 3 suggestion); r9 applies those five by direct edit, with no defender round (section 13). CONVERGED at round 8. round 9 (targeted at r9, r10 and r11): challenger dsp_e68fdc5d60759eb7, verdict NEEDS_WORK (4 blocking, 6 warning, 1 suggestion), every blocking objection in the r11 actor-identity change; defender dsp_9691e50831c1c30d conceded 10 (7 in part), rebutted none, and C9-11 needed no change; r12 applies them (section 15). round 10 (targeted at the CR-1 identity rules of r12): challenger dsp_62e87e4ca342918f, verdict NEEDS_WORK (2 blocking, 8 warning, 1 suggestion); defender dsp_e13dfd303f62a622 conceded all 11 (5 in part); r13 applies them (section 16) and removes the parent fields, the chain walk and one reason code. round 11 (short check of r13's identity rules): challenger dsp_a01a2dafb82b25bb, verdict NEEDS_WORK (1 blocking, 1 warning, 1 suggestion), all three applied by direct edit as r14 with no defender round (section 17); its checks A to G otherwise held. r14 is not re-reviewed. r15 reformats the document to spec template v1 and changes no rule'
 ---
 # Clean-room evidence completion: session binding, spec-review gate, similarity, licence policy, exposure ledger and independence consumption (delta on parity epic 261123 §5)
+
+## Goal
+
+bathos today checks a `clean_room` provenance label for shape and then trusts it. This spec makes the
+label carry evidence on five axes (isolation, spec review, similarity, licence policy and exposure), so
+that a claim of independence from an upstream implementation cannot rest on the label alone. It serves
+a researcher who reimplements published methods and must show, to themselves and to a reader, what
+was and was not done to keep the reimplementation separate from the original code. It is a delta on
+parity epic 261123 section 5 and consumes that epic's isolation packages without changing them.
+
+## Non-goals
+
+- Re-specifying the hook, deny policy, OS layer, canary or collectors (epic §5.3-5.4).
+- Any legal determination. Every output is evidence or a verdict under a policy the owner wrote, never
+  a statement of compliance (epic §2.4).
+- Patents and trade secrets.
+- Whether an extracted equation or algorithm is idea or protected expression. CR-4 records a reviewer's
+  classification and a person's release. The releasing person owns that call. CR-6 gives only the
+  owner's policy verdict for handing the spec to an implementer (`spec_derived_use`).
+- Checking that `obligations` in the licence policy are met. They are the owner's notes, printed and
+  labelled "not checked".
+- The reuse terms of the papers and documents cited in `public_source` rows.
+- Absence of model memorisation (epic §5.5): disclosed, never graded.
+
+## Functional requirements
+
+Each requirement is one work package of section 5, which holds its rules, acceptance criteria (AC)
+and negative cases (NC).
+
+- FR-1: bathos records each clean-room session in the parity ledger, with its role, its git state and the collector evidence that ties it to a real session (CR-1).
+- FR-2: bathos computes the isolation state and the level achieved for a record from its session chain and, when they exist, the WP25 audit records and a workspace scan (CR-2).
+- FR-3: `bth cleanroom fingerprint` writes a fingerprint of an upstream checkout that only a verifier may read (CR-3).
+- FR-4: An implementer may be given a functional spec only after a machine scan, a review by a reviewer who has not read upstream, a paired control review and a release by a person (CR-4).
+- FR-5: The similarity axis counts only for a language pair whose scan was calibrated by a pre-registered experiment (CR-5).
+- FR-6: bathos applies the owner's licence and use-contract policy file to each upstream of a record and reports the verdict as policy, never as law (CR-6).
+- FR-7: bathos keeps a ledger of which sessions and persons were exposed to which upstream, and treats an implementer whose lineage holds a matching entry as exposed (CR-7).
+- FR-8: `bth cleanroom assess` writes one reproducible assessment per record, and a claim of independence is refused at every gate stage unless a current assessment covers the run with isolation verified or waived by a person (CR-8).
+- FR-9: Each new clean-room gate is promoted from shadow by a pre-registered experiment on planted cases (CR-9).
+- FR-10: The gate stage loader reads the five clean-room gate names, and a gate with no mode-state file reads as `shadow` with finding `gate_unconfigured` (AC-8.7).
+
+## Acceptance
+
+One test file per requirement. Its tests are that work package's AC and NC lists in section 5. None
+of these files exists at the base commit, so each command fails there.
+
+- [FR-1] `uv run pytest tests/test_cleanroom_session.py -q`
+- [FR-2] `uv run pytest tests/test_cleanroom_isolation.py -q`
+- [FR-3] `uv run pytest tests/test_cleanroom_fingerprint.py -q`
+- [FR-4] `uv run pytest tests/test_cleanroom_spec_review.py -q`
+- [FR-5] `uv run pytest tests/test_cleanroom_similarity.py -q`
+- [FR-6] `uv run pytest tests/test_cleanroom_licence.py -q`
+- [FR-7] `uv run pytest tests/test_cleanroom_exposure.py -q`
+- [FR-8] `uv run pytest tests/test_cleanroom_claim.py -q`
+- [FR-9] `uv run pytest tests/test_cleanroom_promotion.py -q`
+- [FR-10] `uv run pytest tests/test_cleanroom_gate_stages.py -q`
+
+## Assumptions
+
+Every row is something the design builds on, so each is marked load-bearing. The evidence cell
+holds what was read or probed, and where. None is yet a spike record in the evidence ledger, so
+`praxia spec lint --check-evidence` reports these rows; the default lint does not read them.
+
+| id | text | load_bearing | status | evidence |
+|----|------|--------------|--------|----------|
+| A1 | `GATE_FAMILIES` values may hold non-G gate names | yes | verified | verified, `parity/gate_ladder.py:35-56` |
+| A2 | `same_actor`: shared `dispatch_id`, else shared `session_id`; persons by normalised name; agent ≠ person. An orchestrator with no `dispatch_id` and its dispatched child are different actors | yes | verified | verified, `parity/judgement.py:340-358` |
+| A3 | `issue_clean_room` is an existing judgement step usable for release; `JUDGEMENT_STEPS` is not extended | yes | verified | verified, `parity/judgement.py:69-82`; epic line 3367 |
+| A4 | The parity ledger is an append-only hash chain; `kind` is a free string; `append_entry` requires `kind`, `record_id`, `declaration_sha256`, `pair_key`, `payload`; `verify_chain` detects gaps and hash breaks but not a truncated tail | yes | verified | verified by the round-1 reviewers, `parity/ledger.py:319-359,481-492` |
+| A5 | `permitted_use_basis` exists on `[[reference]]` only; `licence_sha256` exists on run-sidecar `[port_provenance]` only (`sidecar.py:508`, `validate.py:4340`), not on record `[provenance]` module entries | yes | verified | verified, `parity/schema.py:2241-2248` |
+| A6 | Implementer projections and `implementer_view_sha256` exist | yes | verified | verified, `parity/provenance.py:139,178`, `parity/discrepancy.py:82` |
+| A7 | WP23, WP24, WP25, WP29b, WP35b are unimplemented | yes | verified | verified for bathos and cisternal `src/` by grep on 2026-12-09; other branches **unverified** |
+| A8 | Gate stages are `shadow`, `advisory`, `enforce` | yes | verified | verified, `parity/gate_ladder.py:28`, `parity/axes.py:49` |
+| A9 | The Claude Code sandbox read-deny qualifies as the OS layer when the canary check passes | yes | not re-probed | taken from epic §5.3 (S5, S19); not re-probed |
+| A10 | A bathos command can read the running session's `session_id`, and `dispatch_id` or `agent_id`, on Claude Code | yes | probed, true in part | probed 2026-12-10 on Claude Code 2.1.341, **true in part**. A shell command in a top-level session reads its `session_id` from `CLAUDE_CODE_SESSION_ID`. A shell command in a subagent reads the same variable and gets its **parent's** `session_id`; no variable carries an `agent_id` or `dispatch_id`. A subagent's transcript records carry the parent's `sessionId` and its own `agentId`. Other surfaces not probed |
+| A11 | A token k-gram and AST-shape scan separates ported from independent code at a usable error rate | yes | unverified | **unverified**; CR-5 is the experiment; cross-language may never calibrate |
+| A12 | An implementer session cannot read the verifier store or write the ledger | yes | unverified | **unverified**, and false at `L1`; true only where WP24's deny policy lists those roots and the canary passes (CR-3) |
+| A13 | All roles run as the same OS user, so file permissions separate nothing | yes | stated | stated; this is why R4 relies on the deny policy, not on modes |
+| A14 | A session cannot forge another session's ids in a collector record | yes | probed, true in part | probed 2026-12-10, **true only under the sandbox**. Praxia dispatch records (`.praxia/dispatches.jsonl`) are written by a hook outside the session, as plain JSONL with no hash chain. From a sandboxed worktree session and from its subagent, that file, the subagent report directory and the transcript directory are not writable (`test -w`). A session whose working directory is the main checkout, or one allowed to run unsandboxed shell commands, could write them; that was not attempted. So these collectors are forgeable at `L1` and protected only where the deny policy lists them (R4). Record fields, read 2026-12-10: a `mint` record holds the dispatching `session_id`, the `dispatch_id` and the prompt's sha256; a `join` record holds the `dispatch_id`, the `agent_id` and `meta_path`, the path of the harness's meta file for that agent. Neither holds a spawn depth or a parent agent |
+| A15 | The WP25 audit record will expose at least `level_achieved`, `l3`, `findings[]`, `sessions[]` (each a (`session_id`, `agent_id`) pair, with an empty `agent_id` for a top-level session), each session's working directory, and its own sha256 | yes | unverified | **unverified**, WP25 is unbuilt; the field names are to be fixed in WP25's own spec |
+| A16 | An archived implementer transcript contains the prompt text, and the spec text or a marker from which the spec sha256 can be recomputed | yes | probed, true in part | probed 2026-12-10 on one subagent transcript, **true for the prompt, false for the spec text**. The first transcript record holds the prompt as one string, and its sha256 equals the `prompt_sha256` the dispatch hook wrote in its own record. The spec reaches the session through file-read results that carry line-number prefixes and paging, so its sha256 cannot be recomputed. CR-4 therefore uses a marker line in the prompt. Top-level implementer transcripts and other surfaces not probed |
+| A17 | One authoritative ledger on a filesystem with atomic link | yes | verified | verified as the ledger's own stated requirement, `parity/ledger.py:29,362-410` |
+| A18 | A gate with no mode-state file can be treated as `shadow` | yes | verified in part | verified in part, read 2026-12-10: a missing stage defaults to `shadow` for G codes (`parity/axes.py:71`), but the loader keeps only feature names that match the G-code pattern (`parity/gate_ladder.py:345-349`), so the five clean-room gate names are not loaded today. AC-8.7 is the loader extension |
+| A19 | A run record carries `git_hash` and `git_dirty`, taken from the checkout the executed script lives in; `bth run` does not require a clean tree, and `git_hash` may be `"unknown"` | yes | verified | verified by the round-3 defender, `git.py:66-78`, `checker.py:26,98-102` |
+| A20 | `git ls-tree -r --full-tree <commit> -- <paths>` treats each path literally (no wildcard), matches only at directory boundaries, lists entries in tree order whatever the argument order, and prints nothing with exit 0 for a path that does not exist | yes | verified | verified by a throwaway probe on git 2.43.0, 2026-12-09; AC-1.7 makes it a test |
+| A21 | `[implementation]` on a parity record has no path field today (`name`, `repo`, `licence`, `loads_trained_parameters`, `weights`; `revision` is forbidden) and does not reject an unknown key | yes | verified | verified by the round-4 defender, `parity/schema.py:2147-2184` |
+| A22 | A run-sidecar `[port_provenance]` entry names its module by a string (`module`) and has no path field | yes | verified | verified, read 2026-12-10, `sidecar.py:499-511`; both `module` and `upstream` default to the empty string, and the top-level block counts as an entry only when `upstream` or `relationship` is set (`claim.py:483`) |
+| A23 | The judgement store can report whether a judgement id is still effective | yes | verified | verified, read 2026-12-10, with one correction. Judgements are an append-only hash chain of their own at `<store>/judgements`, separate from the parity ledger (`parity/judgement.py:812-814, 1014-1053`), so a new judgement adds no entry of a kind `scope_head_entry_id` tracks. `superseded_by(store, id)` returns the id of the record that supersedes a judgement, or `None` (`:871-881`). A superseding record must have the same step and subject, and a record can be superseded once (`:971-986`). `validate_recorded_judgement` refuses a superseded judgement by default (`:884-909`). **There is no void or retraction**: the only way a judgement stops being effective is supersession |
+| A24 | The WP25 leak scan output is deterministic and lists its flags in a fixed order | yes | unverified | **unverified**, WP25 is unbuilt; to be fixed in WP25's own spec. Blocks adjudication of spec-scan flags (CR-4 step 4) |
+| A25 | The harness's meta file for a subagent (`agent-<id>.meta.json`, beside its transcript) tells a subagent dispatched by a top-level session from one dispatched by another subagent | yes | verified | verified on Claude Code 2.1.341, 2026-12-10. One session holds 212 depth-1 and 16 depth-2 meta files, and no depth-1 file has `parentAgentId`. A nested dispatch was then probed once: the inner subagent gets its own `mint` and `join` record; its `mint` carries the **top-level** `session_id`, exactly as a depth-1 dispatch does, so a `mint` record alone cannot tell depth 1 from depth 2; its meta file reads `spawnDepth` 2 and a `parentAgentId` equal to the outer subagent's `agent_id`. **Unverified:** other Claude Code versions, other surfaces, and that a depth-1 meta file always carries `spawnDepth`. CR-1 trusts only `spawnDepth` 1 with no `parentAgentId`. `parentAgentId` is deliberately not used to corroborate a nested parent: that needs the outer's `join` record, which exists only if the outer was dispatched with a header, and then the outer must itself be corroborated, which brings chain walking back. A gap is fail-safe; a wrong corroboration is not |
+| A26 | A new judgement with the same step and subject as an earlier one can be recorded without `supersedes` | yes | verified | verified, read 2026-12-10, `parity/judgement.py:971-975`: `_check_append` returns before any step or subject check when `supersedes` is empty. So a waiver can be granted again after a withdrawal (§4) |
+| A27 | A top-level transcript is told from a subagent's by its records | yes | verified | verified, read 2026-12-10 on two top-level and two subagent transcripts (one of them nested). Every record of a subagent transcript has a top-level `agentId`, and most have a top-level `isSidechain` of true. A top-level transcript has no record with a top-level `agentId` and none with `isSidechain` true; `agentId` does appear nested, inside the result of an agent launch, so a search for the bare key is wrong. Each file carries one `sessionId`. **Unverified:** other versions and surfaces |
+| A28 | A `join` record's `agent_id` is the `agentId` in the subagent's transcript records and in its meta file name; dispatch records for a worktree session are in the primary checkout's `.praxia/` | yes | verified | verified by read, 2026-12-10: `dispatches.jsonl:306` against the transcript it names, and this worktree session's own records. Observed at `dispatches.jsonl:304-306`: a dispatch id with a `mint` record and no `join`, the real `join` standing under a second `mint`; CR-1 treats that as not `bound`. **Unverified:** that WP25's `sessions[]` will use the same `agent_id` (A15) |
+
+## Prior art
+
+- `~/projects/agentic-parity-paper/.praxia/docs/specs/261123_parity-evidence-standard-epic.md` section 5: the isolation levels, the policy hook, the deny policy, the trace audit and the promotion package (WP23, WP24, WP25, WP29b, WP35b). Designed there, not built; this spec consumes them (section 0).
+- `src/bathos/parity/provenance.py`: the WP22 clean-room declaration, `check_spec_sha256_append_only` and the comment scan `find_cleanroom_source_contradictions`.
+- `src/bathos/parity/schema.py:1700-1794`: format checks on `deny_policy_sha256`, `level_claimed` and `implementer_sessions`.
+- `src/bathos/parity/judgement.py`: `same_actor`, the `issue_clean_room` step and the append-only judgement chain, all reused.
+- `src/bathos/parity/ledger.py`: the hash-chained parity ledger that the new entry kinds are appended to.
+- `src/bathos/parity/gate_ladder.py`: `GATE_FAMILIES["PF6"]` and the stage loader that FR-10 extends.
+- `src/bathos/claim.py:466-534`: `_check_port_provenance_for_claim`, the check that FR-8 changes.
+- `.praxia/docs/specs/261209_design-the-architecture-that-makes-batho.md`: the brainstorm record this spec was derived from.
+
+Queries:
+- `rg -n 'clean_room|cleanroom' src/bathos` and the same in cisternal's `src/` (2026-12-09; A7).
+- `rg -n 'port_provenance|claims_independence|reference_parity' src/bathos/claim.py`
+- `rg -n 'implementer_sessions' src/bathos/parity`
+- `rg -n 'load_parity_gate_stages' src/bathos`
+- A read-only count of claim files under `~/projects` that assert independence (2026-12-10; D6).
+
+## Risks
+
+Carried from the brainstorm's pre-mortem. Each line is a way this could fail, then what the spec does about it.
+
+- Gates stay in shadow; label keeps flowing. Countermeasure: R5 and CR-8: isolation `verified` or person-waived at every stage, or no claim; R7 wording otherwise.
+- Spec review becomes a rubber stamp. Countermeasure: CR-4 control review in a separate session; person-only release; lineage disjointness; limit stated.
+- Similarity never calibrated, read as passing. Countermeasure: R1; CR-5 `not_evaluated` with reason.
+- Implementer reaches upstream through an allowed channel. Countermeasure: WP24 deny policy; CR-2 scan as a floor; residual stated.
+- Fingerprint leaks into an implementer session. Countermeasure: R4; CR-3 deny roots and canary; `verifier_store_not_denied` caps isolation at `L1` and sets similarity `not_evaluated`.
+- Policy defaults read as legal clearance. Countermeasure: CR-6 ships no verdicts; AC-6.3 wording test.
+- Exposure keyed on strings, new session passes. Countermeasure: R8: lineage from collectors only; `registered`-only is `lineage_unknown`, never `verified`.
+- A run cites someone else's verified record. Countermeasure: CR-8 coverage by content: the run's tree under the attested `paths` must equal the sealed tree.
+- A waiver outlives the evidence it covered. Countermeasure: §4: a waiver is bound to the latest seal and to the full reason set, and a new one makes the assessment stale.
+
+## Design decisions
+
+The owner confirmed each of these on 2026-12-10. The `OD-CR` id in each title is the name the
+rest of the spec uses.
+
+- **D1. OD-CR2: Whether the fingerprint may hold the upstream identifier set, given R4.** Decided: Yes; the spec scan needs it.
+- **D2. OD-CR4: Epic revision for the PF6 gate count (31 to 35).** Decided: Yes.
+- **D3. OD-CR5: The conservative lineage rule.** Decided: Yes.
+- **D4. OD-CR6: Copy implementer transcripts into the parity store at `seal`; hash and reference for other roles (the OD14 question the epic defers to WP25).** Decided: Copy for implementers.
+- **D5. OD-CR9: Carve isolation out of shadow-first: an independence claim is refused at every gate stage unless it has a current assessment covering the run, with isolation `verified` or waived by a person.** Decided: Yes.
+- **D6. OD-CR10: `claim validate` reports already-registered independence claims with no assessment; no grandfathering.** Decided: Yes. A read-only scan on 2026-12-10 found 157 claim files in 23 projects under `~/projects`, none asserting independence, so nothing is flagged today.
+- **D7. OD-CR12: Allow a person with an exposure entry to give waivers, including for their own exposure, shown as `waiver_by_exposed_person: true`.** Decided: Yes; a single researcher has no one else to waive.
+- **D8. OD-CR13: Add `[implementation] paths` to the parity record schema; independence is attested only for code under those paths.** Decided: Yes.
+- **D9. OD-CR14: Allow a person to waive a named workspace-scan match (`scan_match`), for example an identical licence text.** Decided: Yes; otherwise one shared boilerplate file ends the record.
+- **D10. OD-CR15: A repeat `seal` with the same transcript sha256 may append `collector_evidence` once, when the stored evidence is not complete and the new reading is (CR-1).** Decided: Yes; otherwise a `seal` run where the dispatch records cannot be read ends the record.
+- **D11. OD-CR16: Build the claim refusal `no_assessment` in the first slice, before `assess` exists.** Decided: Yes. Until order 3 of section 6 is built, no claim that asserts independence can be registered; none exists today (OD-CR10 count).
 
 ## 0. Relation to the parity epic
 
@@ -53,52 +194,11 @@ verifier-only upstream fingerprint (CR-3); the spec-review gate (CR-4); calibrat
 axis (CR-5); the licence and use-contract policy (CR-6); the exposure ledger (CR-7); the assessment record
 and its consumption by reports and claims (CR-8); promotion (CR-9).
 
-**Out of scope.**
-
-- Re-specifying the hook, deny policy, OS layer, canary or collectors (epic §5.3-5.4).
-- Any legal determination. Every output is evidence or a verdict under a policy the owner wrote, never
-  a statement of compliance (epic §2.4).
-- Patents and trade secrets.
-- Whether an extracted equation or algorithm is idea or protected expression. CR-4 records a reviewer's
-  classification and a person's release. The releasing person owns that call. CR-6 gives only the
-  owner's policy verdict for handing the spec to an implementer (`spec_derived_use`).
-- Checking that `obligations` in the licence policy are met. They are the owner's notes, printed and
-  labelled "not checked".
-- The reuse terms of the papers and documents cited in `public_source` rows.
-- Absence of model memorisation (epic §5.5): disclosed, never graded.
+**Out of scope.** Listed under `## Non-goals` above.
 
 ## 3. Assumptions
 
-| # | Assumption | Status |
-|---|---|---|
-| A1 | `GATE_FAMILIES` values may hold non-G gate names | verified, `parity/gate_ladder.py:35-56` |
-| A2 | `same_actor`: shared `dispatch_id`, else shared `session_id`; persons by normalised name; agent ≠ person. An orchestrator with no `dispatch_id` and its dispatched child are different actors | verified, `parity/judgement.py:340-358` |
-| A3 | `issue_clean_room` is an existing judgement step usable for release; `JUDGEMENT_STEPS` is not extended | verified, `parity/judgement.py:69-82`; epic line 3367 |
-| A4 | The parity ledger is an append-only hash chain; `kind` is a free string; `append_entry` requires `kind`, `record_id`, `declaration_sha256`, `pair_key`, `payload`; `verify_chain` detects gaps and hash breaks but not a truncated tail | verified by the round-1 reviewers, `parity/ledger.py:319-359,481-492` |
-| A5 | `permitted_use_basis` exists on `[[reference]]` only; `licence_sha256` exists on run-sidecar `[port_provenance]` only (`sidecar.py:508`, `validate.py:4340`), not on record `[provenance]` module entries | verified, `parity/schema.py:2241-2248` |
-| A6 | Implementer projections and `implementer_view_sha256` exist | verified, `parity/provenance.py:139,178`, `parity/discrepancy.py:82` |
-| A7 | WP23, WP24, WP25, WP29b, WP35b are unimplemented | verified for bathos and cisternal `src/` by grep on 2026-12-09; other branches **unverified** |
-| A8 | Gate stages are `shadow`, `advisory`, `enforce` | verified, `parity/gate_ladder.py:28`, `parity/axes.py:49` |
-| A9 | The Claude Code sandbox read-deny qualifies as the OS layer when the canary check passes | taken from epic §5.3 (S5, S19); not re-probed |
-| A10 | A bathos command can read the running session's `session_id`, and `dispatch_id` or `agent_id`, on Claude Code | probed 2026-12-10 on Claude Code 2.1.341, **true in part**. A shell command in a top-level session reads its `session_id` from `CLAUDE_CODE_SESSION_ID`. A shell command in a subagent reads the same variable and gets its **parent's** `session_id`; no variable carries an `agent_id` or `dispatch_id`. A subagent's transcript records carry the parent's `sessionId` and its own `agentId`. Other surfaces not probed |
-| A11 | A token k-gram and AST-shape scan separates ported from independent code at a usable error rate | **unverified**; CR-5 is the experiment; cross-language may never calibrate |
-| A12 | An implementer session cannot read the verifier store or write the ledger | **unverified**, and false at `L1`; true only where WP24's deny policy lists those roots and the canary passes (CR-3) |
-| A13 | All roles run as the same OS user, so file permissions separate nothing | stated; this is why R4 relies on the deny policy, not on modes |
-| A14 | A session cannot forge another session's ids in a collector record | probed 2026-12-10, **true only under the sandbox**. Praxia dispatch records (`.praxia/dispatches.jsonl`) are written by a hook outside the session, as plain JSONL with no hash chain. From a sandboxed worktree session and from its subagent, that file, the subagent report directory and the transcript directory are not writable (`test -w`). A session whose working directory is the main checkout, or one allowed to run unsandboxed shell commands, could write them; that was not attempted. So these collectors are forgeable at `L1` and protected only where the deny policy lists them (R4). Record fields, read 2026-12-10: a `mint` record holds the dispatching `session_id`, the `dispatch_id` and the prompt's sha256; a `join` record holds the `dispatch_id`, the `agent_id` and `meta_path`, the path of the harness's meta file for that agent. Neither holds a spawn depth or a parent agent |
-| A15 | The WP25 audit record will expose at least `level_achieved`, `l3`, `findings[]`, `sessions[]` (each a (`session_id`, `agent_id`) pair, with an empty `agent_id` for a top-level session), each session's working directory, and its own sha256 | **unverified**, WP25 is unbuilt; the field names are to be fixed in WP25's own spec |
-| A16 | An archived implementer transcript contains the prompt text, and the spec text or a marker from which the spec sha256 can be recomputed | probed 2026-12-10 on one subagent transcript, **true for the prompt, false for the spec text**. The first transcript record holds the prompt as one string, and its sha256 equals the `prompt_sha256` the dispatch hook wrote in its own record. The spec reaches the session through file-read results that carry line-number prefixes and paging, so its sha256 cannot be recomputed. CR-4 therefore uses a marker line in the prompt. Top-level implementer transcripts and other surfaces not probed |
-| A17 | One authoritative ledger on a filesystem with atomic link | verified as the ledger's own stated requirement, `parity/ledger.py:29,362-410` |
-| A18 | A gate with no mode-state file can be treated as `shadow` | verified in part, read 2026-12-10: a missing stage defaults to `shadow` for G codes (`parity/axes.py:71`), but the loader keeps only feature names that match the G-code pattern (`parity/gate_ladder.py:345-349`), so the five clean-room gate names are not loaded today. AC-8.7 is the loader extension |
-| A19 | A run record carries `git_hash` and `git_dirty`, taken from the checkout the executed script lives in; `bth run` does not require a clean tree, and `git_hash` may be `"unknown"` | verified by the round-3 defender, `git.py:66-78`, `checker.py:26,98-102` |
-| A20 | `git ls-tree -r --full-tree <commit> -- <paths>` treats each path literally (no wildcard), matches only at directory boundaries, lists entries in tree order whatever the argument order, and prints nothing with exit 0 for a path that does not exist | verified by a throwaway probe on git 2.43.0, 2026-12-09; AC-1.7 makes it a test |
-| A21 | `[implementation]` on a parity record has no path field today (`name`, `repo`, `licence`, `loads_trained_parameters`, `weights`; `revision` is forbidden) and does not reject an unknown key | verified by the round-4 defender, `parity/schema.py:2147-2184` |
-| A22 | A run-sidecar `[port_provenance]` entry names its module by a string (`module`) and has no path field | verified, read 2026-12-10, `sidecar.py:499-511`; both `module` and `upstream` default to the empty string, and the top-level block counts as an entry only when `upstream` or `relationship` is set (`claim.py:483`) |
-| A23 | The judgement store can report whether a judgement id is still effective | verified, read 2026-12-10, with one correction. Judgements are an append-only hash chain of their own at `<store>/judgements`, separate from the parity ledger (`parity/judgement.py:812-814, 1014-1053`), so a new judgement adds no entry of a kind `scope_head_entry_id` tracks. `superseded_by(store, id)` returns the id of the record that supersedes a judgement, or `None` (`:871-881`). A superseding record must have the same step and subject, and a record can be superseded once (`:971-986`). `validate_recorded_judgement` refuses a superseded judgement by default (`:884-909`). **There is no void or retraction**: the only way a judgement stops being effective is supersession |
-| A24 | The WP25 leak scan output is deterministic and lists its flags in a fixed order | **unverified**, WP25 is unbuilt; to be fixed in WP25's own spec. Blocks adjudication of spec-scan flags (CR-4 step 4) |
-| A25 | The harness's meta file for a subagent (`agent-<id>.meta.json`, beside its transcript) tells a subagent dispatched by a top-level session from one dispatched by another subagent | verified on Claude Code 2.1.341, 2026-12-10. One session holds 212 depth-1 and 16 depth-2 meta files, and no depth-1 file has `parentAgentId`. A nested dispatch was then probed once: the inner subagent gets its own `mint` and `join` record; its `mint` carries the **top-level** `session_id`, exactly as a depth-1 dispatch does, so a `mint` record alone cannot tell depth 1 from depth 2; its meta file reads `spawnDepth` 2 and a `parentAgentId` equal to the outer subagent's `agent_id`. **Unverified:** other Claude Code versions, other surfaces, and that a depth-1 meta file always carries `spawnDepth`. CR-1 trusts only `spawnDepth` 1 with no `parentAgentId`. `parentAgentId` is deliberately not used to corroborate a nested parent: that needs the outer's `join` record, which exists only if the outer was dispatched with a header, and then the outer must itself be corroborated, which brings chain walking back. A gap is fail-safe; a wrong corroboration is not |
-| A26 | A new judgement with the same step and subject as an earlier one can be recorded without `supersedes` | verified, read 2026-12-10, `parity/judgement.py:971-975`: `_check_append` returns before any step or subject check when `supersedes` is empty. So a waiver can be granted again after a withdrawal (§4) |
-| A27 | A top-level transcript is told from a subagent's by its records | verified, read 2026-12-10 on two top-level and two subagent transcripts (one of them nested). Every record of a subagent transcript has a top-level `agentId`, and most have a top-level `isSidechain` of true. A top-level transcript has no record with a top-level `agentId` and none with `isSidechain` true; `agentId` does appear nested, inside the result of an agent launch, so a search for the bare key is wrong. Each file carries one `sessionId`. **Unverified:** other versions and surfaces |
-| A28 | A `join` record's `agent_id` is the `agentId` in the subagent's transcript records and in its meta file name; dispatch records for a worktree session are in the primary checkout's `.praxia/` | verified by read, 2026-12-10: `dispatches.jsonl:306` against the transcript it names, and this worktree session's own records. Observed at `dispatches.jsonl:304-306`: a dispatch id with a `mint` record and no `join`, the real `join` standing under a second `mint`; CR-1 treats that as not `bound`. **Unverified:** that WP25's `sessions[]` will use the same `agent_id` (A15) |
+The table is under `## Assumptions` above (A1 to A28). The ids are unchanged.
 
 ## 4. Architecture: evidence axes
 
@@ -1078,19 +1178,7 @@ promoted (CR-9, which for similarity may never happen, A11), and such a claim is
 
 The owner confirmed every row below as recommended on 2026-12-10. They are settled.
 
-| Id | Decision | Decided |
-|---|---|---|
-| OD-CR2 | Whether the fingerprint may hold the upstream identifier set, given R4 | Yes; the spec scan needs it |
-| OD-CR4 | Epic revision for the PF6 gate count (31 to 35) | Yes |
-| OD-CR5 | The conservative lineage rule | Yes |
-| OD-CR6 | Copy implementer transcripts into the parity store at `seal`; hash and reference for other roles (the OD14 question the epic defers to WP25) | Copy for implementers |
-| OD-CR9 | Carve isolation out of shadow-first: an independence claim is refused at every gate stage unless it has a current assessment covering the run, with isolation `verified` or waived by a person | Yes |
-| OD-CR10 | `claim validate` reports already-registered independence claims with no assessment; no grandfathering | Yes. A read-only scan on 2026-12-10 found 157 claim files in 23 projects under `~/projects`, none asserting independence, so nothing is flagged today |
-| OD-CR12 | Allow a person with an exposure entry to give waivers, including for their own exposure, shown as `waiver_by_exposed_person: true` | Yes; a single researcher has no one else to waive |
-| OD-CR13 | Add `[implementation] paths` to the parity record schema; independence is attested only for code under those paths | Yes |
-| OD-CR14 | Allow a person to waive a named workspace-scan match (`scan_match`), for example an identical licence text | Yes; otherwise one shared boilerplate file ends the record |
-| OD-CR15 | A repeat `seal` with the same transcript sha256 may append `collector_evidence` once, when the stored evidence is not complete and the new reading is (CR-1) | Yes; otherwise a `seal` run where the dispatch records cannot be read ends the record |
-| OD-CR16 | Build the claim refusal `no_assessment` in the first slice, before `assess` exists | Yes. Until order 3 of section 6 is built, no claim that asserts independence can be registered; none exists today (OD-CR10 count) |
+The decisions are listed under `## Design decisions` above (D1 to D11), each with its `OD-CR` id.
 
 Closed without an owner decision: OD-CR1 and OD-CR11 (there is no minimum-level field; the floor is
 `L2-hook` by the definition of `verified`); OD-CR7 (merged into OD-CR9); OD-CR8 (a note for the WP25
@@ -1098,17 +1186,7 @@ spec); OD-CR3 (withdrawn: the existing `issue_clean_room` step is reused).
 
 ## 8. Pre-mortem carried from the brainstorm
 
-| Failure | Countermeasure here |
-|---|---|
-| Gates stay in shadow; label keeps flowing | R5 and CR-8: isolation `verified` or person-waived at every stage, or no claim; R7 wording otherwise |
-| Spec review becomes a rubber stamp | CR-4 control review in a separate session; person-only release; lineage disjointness; limit stated |
-| Similarity never calibrated, read as passing | R1; CR-5 `not_evaluated` with reason |
-| Implementer reaches upstream through an allowed channel | WP24 deny policy; CR-2 scan as a floor; residual stated |
-| Fingerprint leaks into an implementer session | R4; CR-3 deny roots and canary; `verifier_store_not_denied` caps isolation at `L1` and sets similarity `not_evaluated` |
-| Policy defaults read as legal clearance | CR-6 ships no verdicts; AC-6.3 wording test |
-| Exposure keyed on strings, new session passes | R8: lineage from collectors only; `registered`-only is `lineage_unknown`, never `verified` |
-| A run cites someone else's verified record | CR-8 coverage by content: the run's tree under the attested `paths` must equal the sealed tree |
-| A waiver outlives the evidence it covered | §4: a waiver is bound to the latest seal and to the full reason set, and a new one makes the assessment stale |
+The failures and their countermeasures are listed under `## Risks` above.
 
 ## 9. What an assessment proves, and does not
 
@@ -1461,3 +1539,9 @@ Blocking objections by round: 6, 4, 3, 5, 2, 1, 1, 0, 4, 2, 1.
   direct edit as in section 17. "Complete evidence" defined; a repeat `seal` fills evidence that
   is not complete. Not reviewed; the owner chose on 2026-12-10 to stop review rounds here and
   confirmed OD-CR15 and OD-CR16.
+- r15 (2026-12-10): reformatted to praxia spec template v1 so that `praxia spec lint` and the
+  review page read it. Added `## Goal`, `## Non-goals`, `## Functional requirements` (FR-1 to
+  FR-10, one per work package), `## Acceptance`, `## Prior art` and `## Risks`. Moved, without
+  changing their content: the out-of-scope list (from section 2), the assumptions table (from
+  section 3, now five columns), the owner decisions (from section 7, now D1 to D11) and the
+  pre-mortem (from section 8). No rule, reason code or acceptance criterion changed.
