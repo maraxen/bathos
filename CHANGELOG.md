@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-10
+
+### Added
+- **Parity Evidence Standard — Ring 3 Waves 1–3 (`#221`, `#222`, `#223`, `#224`, `#226`):**
+  - **Ring 3 Wave 1 (`#221`) & Audit Remediation (`#223`):** `WP06`/`WP09a`/`WP12b`/`WP15`/`WP18`/`WP20`/`WP21a`/`WP29a`/`WP49c`/`WP52` (`UnitPackReader` delegation seam to `cisternal_core.pack`, `cisternal_core.compare` metrics delegation, D6, `#3893`) plus retrospective Ring 3 Wave 1 audit fixes.
+  - **Ring 3 Wave 2 (`#222`):** `WP05c`/`WP07`/`WP09b`/`WP16`/`WP21b`/`WP27`/`WP04` registration and `probe_bridge` delegation to `cisternal_core.probe`.
+  - **Ring 3 Wave 3 (`#224`, `#226`):** `WP45` pin/staleness engine + `WP05b` (`G13`–`G18`, `G24`, `--reexecute`), `WP55` (`G26` amendments), and `WP30b` report diff & shared stages.
+- **Ring 4 Wave 1 (`#227`):** Ring 3 fishfood fixes, `StringArray` sealed dumps, `WP48` evidence-tier CI lanes, and `WP50` readiness checks.
+- **PF1–PF5 Shadow → Advisory Promotions (`WP35c`–`g`, `#229`):** Promoted 30 parity gates across `PF1`–`PF5` from `shadow` to `advisory` with positive/negative fixtures and corpus integration.
+- **Rust Parity Hardening (`T3.2`, `#228`):** Executable `code_key` G06 binding, opt-in multi-run `per_input` refusal buckets (`in_scope_refused`/`refusal_code_mismatch`), `runtime_witness` reserved-block protection & recursive secret scrubbing, static `pool_critical`/`plugins.status` completeness checks, and Rust `@provenance` lexer.
+
+### Changed
+- **Packaging & Lint Baseline (`#225`, `#7143`):** Declared `"cisternal-core>=0.1.0"` as a direct runtime dependency in `pyproject.toml`; enabled Ruff `S110` across the lint baseline (`#1533`).
+
+### Fixed
+- **Stage Enforcement & Catalog Discipline (`#229`):** Fixed `registry/review.py` so alias review strictness defaults to `True` only when `stage == "enforce"` (not `advisory`), and replaced direct `duckdb.connect()` calls in `parity/gate_evaluators/pf2.py` with AC-18-compliant `connect_catalog_db` / `connect_read`.
+
 ## [0.20.0] - 2026-12-07
 
 ### Added
