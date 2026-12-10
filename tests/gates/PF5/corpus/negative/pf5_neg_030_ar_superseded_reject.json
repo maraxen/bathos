@@ -1,0 +1,121 @@
+{
+  "case_id": "pf5_neg_030_ar_superseded_reject",
+  "family": "PF5",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35g-non-implementer-261209",
+  "description": "alias_review clean #30: Prior 'reject' judgement on u__sup_30 is cleanly superseded by 'accept'.",
+  "payload": {
+    "as_of": "2026-12-01T12:00:00+00:00",
+    "family": "demo",
+    "surface": {
+      "commits": {
+        "upstream_pkg": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "knobs": [
+        {
+          "repo": "upstream_pkg",
+          "ref": "u__sup_30",
+          "type": "float",
+          "default_repr": "1.0",
+          "source": "src/model.py",
+          "line": 10,
+          "resolved": true,
+          "slug": "u",
+          "dest": "sup_30"
+        }
+      ],
+      "extractor": "manual"
+    },
+    "alias_map": [
+      {
+        "ref": "u__sup_30",
+        "targets": [
+          "sup_30"
+        ],
+        "equivalence": "identical",
+        "reason": "",
+        "parity_test_ids": [
+          "tests/test_knobs.py::test_knob_semantics_u__sup_30"
+        ],
+        "note": "src/model.py:10 verified against reference",
+        "upstream": true,
+        "kind": "semantics"
+      }
+    ],
+    "axes": [],
+    "drift_records": [
+      {
+        "drift_run_id": "drift-001",
+        "status": "pass",
+        "status_detail": "pass",
+        "n_added": 0,
+        "n_removed": 0,
+        "n_changed": 0,
+        "reason": "",
+        "timestamp": "2026-11-30T10:00:00+00:00"
+      }
+    ],
+    "proving_records": [],
+    "declaration": {
+      "parity": {
+        "instrumentation": "instrumented",
+        "badge_min_tier": "toy"
+      },
+      "registry": {
+        "drift_status_max_age_days": 30
+      }
+    },
+    "evaluated_cells": [
+      {
+        "cell_id": "c30",
+        "data_tier": "toy",
+        "verdict": "pass",
+        "knob_setting": {
+          "sup_30": 1.0
+        },
+        "flags": [],
+        "not_exposed": false,
+        "exploratory": false
+      }
+    ],
+    "review_setup": {
+      "proposer": {
+        "kind": "agent",
+        "name": "mapper-agent",
+        "model": "claude-x",
+        "session_id": "sess-prop-1",
+        "dispatch_id": "dsp_0000000000001001"
+      },
+      "reviewer": {
+        "kind": "agent",
+        "name": "reviewer-agent",
+        "model": "claude-y",
+        "session_id": "sess-rev-1",
+        "dispatch_id": "dsp_0000000000002002"
+      },
+      "review_batches": [
+        {
+          "reviews": [
+            {
+              "ref": "u__sup_30",
+              "choice": "reject",
+              "rationale": "Initial objection raised.",
+              "judgement_id": "jdg_0000000000000030"
+            }
+          ]
+        },
+        {
+          "reviews": [
+            {
+              "ref": "u__sup_30",
+              "choice": "accept",
+              "rationale": "Objection resolved and verified.",
+              "supersedes": "jdg_0000000000000030"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

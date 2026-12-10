@@ -1,0 +1,156 @@
+{
+  "case_id": "pf5_pos_039_ar_lint_inert_not_in_allowlist",
+  "family": "PF5",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35g-non-implementer-261209",
+  "description": "alias_review: Proved inert row targets k_inert which is missing from not_plumbed allowlist.",
+  "payload": {
+    "as_of": "2026-12-01T12:00:00+00:00",
+    "family": "demo",
+    "surface": {
+      "commits": {
+        "upstream_pkg": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "knobs": [
+        {
+          "repo": "upstream_pkg",
+          "ref": "u__lr",
+          "type": "float",
+          "default_repr": "1.0",
+          "source": "src/model.py",
+          "line": 10,
+          "resolved": true,
+          "slug": "u",
+          "dest": "lr"
+        },
+        {
+          "repo": "upstream_pkg",
+          "ref": "u__k_inert",
+          "type": "bool",
+          "default_repr": "False",
+          "source": "src/model.py",
+          "line": 10,
+          "resolved": true,
+          "slug": "u",
+          "dest": "k_inert"
+        }
+      ],
+      "extractor": "manual"
+    },
+    "alias_map": [
+      {
+        "ref": "u__lr",
+        "targets": [
+          "lr"
+        ],
+        "equivalence": "identical",
+        "reason": "",
+        "parity_test_ids": [
+          "tests/test_knobs.py::test_knob_semantics_u__lr"
+        ],
+        "note": "src/model.py:10 verified against reference",
+        "upstream": true,
+        "kind": "semantics"
+      },
+      {
+        "ref": "u__k_inert",
+        "targets": [
+          "k_inert"
+        ],
+        "equivalence": "divergence",
+        "reason": "",
+        "parity_test_ids": [
+          "tests/test_knobs.py::test_knob_inert_u__k_inert"
+        ],
+        "note": "src/model.py:10 verified against reference",
+        "upstream": true,
+        "kind": "inert"
+      }
+    ],
+    "axes": [],
+    "drift_records": [
+      {
+        "drift_run_id": "drift-001",
+        "status": "pass",
+        "status_detail": "pass",
+        "n_added": 0,
+        "n_removed": 0,
+        "n_changed": 0,
+        "reason": "",
+        "timestamp": "2026-11-30T10:00:00+00:00"
+      }
+    ],
+    "proving_records": [
+      {
+        "proving_run_id": "prov-inert-ok",
+        "alias_map_sha256": "__ACTUAL__",
+        "status": "pass",
+        "rows": [
+          {
+            "ref": "u__k_inert",
+            "kind": "inert",
+            "targets": [
+              "k_inert"
+            ],
+            "parity_test_ids": [
+              "tests/test_knobs.py::test_knob_inert_u__k_inert"
+            ],
+            "status": "proved_inert",
+            "passed_tests": [
+              "tests/test_knobs.py::test_knob_inert_u__k_inert"
+            ]
+          }
+        ],
+        "waivers": [],
+        "not_covered": [],
+        "timestamp": "2026-11-30T11:00:00+00:00"
+      }
+    ],
+    "declaration": {
+      "parity": {
+        "instrumentation": "instrumented",
+        "badge_min_tier": "toy"
+      },
+      "registry": {
+        "drift_status_max_age_days": 30
+      }
+    },
+    "evaluated_cells": [
+      {
+        "cell_id": "c1",
+        "data_tier": "toy",
+        "verdict": "pass",
+        "knob_setting": {
+          "lr": 1.0
+        },
+        "flags": [],
+        "not_exposed": false,
+        "exploratory": false
+      }
+    ],
+    "review_setup": {
+      "proposer": {
+        "kind": "agent",
+        "name": "mapper-agent",
+        "model": "claude-x",
+        "session_id": "sess-prop-1",
+        "dispatch_id": "dsp_0000000000001001"
+      },
+      "reviewer": {
+        "kind": "agent",
+        "name": "reviewer-agent",
+        "model": "claude-y",
+        "session_id": "sess-rev-1",
+        "dispatch_id": "dsp_0000000000002002"
+      },
+      "default_accept_all": false,
+      "check_kwargs": {
+        "allowlist_scoped_targets": [
+          "k_inert"
+        ],
+        "not_plumbed": []
+      }
+    }
+  }
+}

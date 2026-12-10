@@ -1,0 +1,17 @@
+{
+  "case_id": "g04_pos_04_uncatalogued_run",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G04 defect: manifest references a run_id absent from the catalog.",
+  "payload": {
+    "g04_run_validity": {
+      "expected_project_slug": "demo-proj",
+      "manifest_run_ids": [
+        "r-g04-missing"
+      ],
+      "runs": []
+    }
+  }
+}

@@ -1,0 +1,33 @@
+[experiment]
+hypothesis = "The PF2 gate-family evaluator (G03, G05, G26, run_start_anchoring, union_gate) accurately separates planted ordering, amendment, launch-anchoring, and union-gate defects from clean borderline cases with >= 0.90 95% Clopper-Pearson lower bounds on precision and recall, mutation score 1.0, and >= 3 exercised positives / >= 1 exercised negative per gate under disable-one-gate attribution."
+stage_name = "validation"
+novel = true
+
+[outcomes.pass]
+condition = "pooled_cleared AND mutation_score == 1.0 AND precision_cp_lower >= 0.90 AND recall_cp_lower >= 0.90 AND min_exercised_positives >= 3 AND min_exercised_negatives >= 1 AND total_gate_misses == 0"
+decision = "PF2 dry-run parity gate evaluation passed; emit hitl_candidates.json for owner confirmation before shadow->advisory promotion."
+reasoning = "All 5 PF2 gates achieved zero misses and satisfied Spec 261123 §7.7 statistical and per-gate exercise thresholds."
+
+[outcomes.fail]
+condition = "NOT pooled_cleared OR mutation_score < 1.0 OR precision_cp_lower < 0.90 OR recall_cp_lower < 0.90 OR min_exercised_positives < 3 OR min_exercised_negatives < 1 OR total_gate_misses > 0"
+decision = "PF2 promotion blocked; inspect failing gate attribution or corpus coverage before retrying."
+reasoning = "PF2 evaluation failed Spec 261123 §7.7 thresholds or live gate wiring."
+is_residual = true
+
+[result_schema]
+family = "str"
+n_positives = "int"
+n_negatives = "int"
+tp = "int"
+fp = "int"
+tn = "int"
+fn = "int"
+mutation_score = "float"
+precision_cp_lower = "float"
+recall_cp_lower = "float"
+min_exercised_positives = "int"
+min_exercised_negatives = "int"
+total_gate_misses = "int"
+pooled_cleared = "bool"
+all_gates_eligible_dry_run = "bool"
+live_fail_closed_reason = "str"

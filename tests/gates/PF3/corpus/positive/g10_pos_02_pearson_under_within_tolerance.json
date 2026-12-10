@@ -1,0 +1,25 @@
+{
+  "case_id": "g10_pos_02_pearson_under_within_tolerance",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G10 defect: Pearson correlation metric declared under parity_kind='within_tolerance'.",
+  "payload": {
+    "g10_kind": {
+      "use": {
+        "id": "u-pearson-tol",
+        "parity_kind": "within_tolerance",
+        "metric": {
+          "id": "pearson",
+          "impl": "bathos.parity.metrics:compare_pearson"
+        }
+      },
+      "tol": {
+        "id": "t1",
+        "atol": 1e-05,
+        "rtol": 1e-05
+      }
+    }
+  }
+}

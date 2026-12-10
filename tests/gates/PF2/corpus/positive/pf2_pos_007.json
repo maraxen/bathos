@@ -1,0 +1,22 @@
+{
+  "case_id": "pf2_pos_007",
+  "family": "PF2",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35d-non-implementer-261209",
+  "description": "G03: empty parity ledger while run claims a local declaration SHA (ordering_unanchored).",
+  "payload": {
+    "ledger_timeline": {
+      "record_id": "pf2-g03-p07",
+      "mode": "confirmatory",
+      "ledger_entries": [],
+      "run": {
+        "run_id": "run-g03-p07",
+        "timestamp": "2026-12-01T10:05:00+00:00",
+        "cited_sha_override": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "epistemic_class": "confirmatory",
+        "stage_name": "validation"
+      }
+    }
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "case_id": "g24_pos_02_delegated_or_zero_dispatch",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G24 defect: g24_dispatch records dispatch_count=0 and delegated_to_reference=True.",
+  "payload": {
+    "g24_dispatch": {
+      "ref_kind": "reference_implementation",
+      "manifest": {
+        "witnesses": {
+          "g24_dispatch": {
+            "dispatch_count": 0,
+            "delegated_to_reference": true,
+            "reference_calls_during_ours": 1,
+            "passed": false
+          }
+        }
+      }
+    }
+  }
+}

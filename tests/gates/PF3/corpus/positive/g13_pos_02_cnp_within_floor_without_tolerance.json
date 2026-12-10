@@ -1,0 +1,26 @@
+{
+  "case_id": "g13_pos_02_cnp_within_floor_without_tolerance",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G13 defect: c_np_within_repro_floor claimed on a cell with no declared tolerance.",
+  "payload": {
+    "g13_cnp": {
+      "has_tolerance": false,
+      "manifest": {
+        "witnesses": {
+          "c_np": {
+            "status": "c_np_within_repro_floor",
+            "passed": true,
+            "off_1_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "off_2_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "on_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "c_np_within_repro_floor": true,
+            "repro_floor_status": "c_np_within_repro_floor"
+          }
+        }
+      }
+    }
+  }
+}

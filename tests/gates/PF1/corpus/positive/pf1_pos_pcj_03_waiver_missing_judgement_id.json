@@ -1,0 +1,19 @@
+{
+  "case_id": "pf1_pos_pcj_03_waiver_missing_judgement_id",
+  "family": "PF1",
+  "expected_positive": true,
+  "label_source": "owner_confirmed",
+  "author_session_id": "wp35c-non-implementer-261209",
+  "description": "pre_commit_judgement: staged [[waiver]] block omits judgement_id.",
+  "payload": {
+    "staged_declaration": {
+      "waiver": [
+        {
+          "cell_selector": "viz_*",
+          "reason_code": "out_of_scope",
+          "reason_text": "Plotting helper outside scope"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "case_id": "pf2_pos_036",
+  "family": "PF2",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35d-non-implementer-261209",
+  "description": "union_gate: confirmatory run matches prior exploratory canonical [outcomes] signature without holdout/observation (laundering tripwire).",
+  "payload": {
+    "union_gate_scenario": {
+      "claim_toml": "[claim]\nheadline = \"Primary beats null\"\nkill_condition = \"Primary fails\"\nkill_condition_satisfiable_by_null = false\nregime = \"seed=1..3\"\n\n[[hypotheses]]\nid = \"H_primary\"\nlabel = \"Primary hypothesis\"\npredicted_signature = \"acc > 0.8\"\n\n[[hypotheses]]\nid = \"H_secondary\"\nlabel = \"Secondary hypothesis\"\npredicted_signature = \"loss < 0.2\"\n\n[[hypotheses]]\nid = \"H_null\"\nlabel = \"Null hypothesis\"\npredicted_signature = \"acc <= 0.5\"\n\n[[assumptions]]\nid = \"A1\"\nlabel = \"Clean data\"\n\n[[confounds]]\nid = \"C1\"\nlabel = \"Seed variance\"\n\n[claim.union_gate]\n[[claim.union_gate.clauses]]\nid = \"C_main\"\ndescription = \"Main clause\"\nhypothesis_ids = [\"H_primary\", \"H_null\"]\n",
+      "sidecars": [
+        {
+          "id": "exp",
+          "filename": "exp_36.bth.toml",
+          "toml": "[experiment]\nstage_name = \"exploration\"\nhypothesis = \"Primary hypothesis outperforms null\"\n\n[outcomes.pass]\ncondition = \"x > 0.8\"\ndecision = \"accept\"\n\n[result_schema]\nx = \"float\"\n"
+        },
+        {
+          "id": "conf",
+          "filename": "conf_36.bth.toml",
+          "toml": "[experiment]\nstage_name = \"validation\"\nhypothesis = \"Primary hypothesis outperforms null\"\nnovel = true\n\n[outcomes.pass]\ncondition = \"x > 0.8\"\ndecision = \"accept\"\n\n[result_schema]\nx = \"float\"\n"
+        }
+      ],
+      "runs": [
+        {
+          "run_id": "run-ug-p36-exp",
+          "in_campaign": false,
+          "timestamp": "2026-12-01T10:00:00+00:00",
+          "outcome": "observed",
+          "epistemic_class": "exploratory",
+          "stage_name": "exploration",
+          "script_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+          "sidecar_id": "exp"
+        },
+        {
+          "run_id": "run-ug-p36-conf",
+          "in_campaign": true,
+          "timestamp": "2026-12-01T10:10:00+00:00",
+          "outcome": "pass",
+          "epistemic_class": "confirmatory",
+          "stage_name": "validation",
+          "script_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+          "sidecar_id": "conf",
+          "claim_discriminates": [
+            "H_primary",
+            "H_null"
+          ]
+        }
+      ]
+    }
+  }
+}

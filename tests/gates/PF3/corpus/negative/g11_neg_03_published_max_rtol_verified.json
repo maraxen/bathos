@@ -1,0 +1,30 @@
+{
+  "case_id": "g11_neg_03_published_max_rtol_verified",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G11 clean: published_precision tolerance fits within declared max_rtol bound.",
+  "payload": {
+    "g11_tolerance": {
+      "use": {
+        "id": "u-wt",
+        "parity_kind": "within_tolerance"
+      },
+      "tol": {
+        "id": "t-pub-rtol",
+        "basis": "published_precision",
+        "atol": 0.0,
+        "rtol": 0.0005,
+        "basis_evidence": {
+          "source": "reference_errata",
+          "max_rtol": 0.001,
+          "data_tier": "toy"
+        }
+      },
+      "cell": {
+        "data_tier": "toy"
+      }
+    }
+  }
+}

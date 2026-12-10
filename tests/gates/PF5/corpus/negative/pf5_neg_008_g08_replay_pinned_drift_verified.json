@@ -1,0 +1,98 @@
+{
+  "case_id": "pf5_neg_008_g08_replay_pinned_drift_verified",
+  "family": "PF5",
+  "expected_positive": false,
+  "label_source": "owner_confirmed",
+  "author_session_id": "wp35g-non-implementer-261209",
+  "description": "G08 clean #8: Replay mode verifies pinned pass drift SHA even with a newer drift(pinned) record <= as_of.",
+  "payload": {
+    "as_of": "2026-12-01T12:00:00+00:00",
+    "family": "demo",
+    "surface": {
+      "commits": {
+        "upstream_pkg": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "knobs": [
+        {
+          "repo": "upstream_pkg",
+          "ref": "u__r_8",
+          "type": "float",
+          "default_repr": "1.0",
+          "source": "src/model.py",
+          "line": 10,
+          "resolved": true,
+          "slug": "u",
+          "dest": "r_8"
+        }
+      ],
+      "extractor": "manual"
+    },
+    "alias_map": [
+      {
+        "ref": "u__r_8",
+        "targets": [
+          "r_8"
+        ],
+        "equivalence": "identical",
+        "reason": "",
+        "parity_test_ids": [
+          "tests/test_knobs.py::test_knob_semantics_u__r_8"
+        ],
+        "note": "src/model.py:10 verified against reference",
+        "upstream": true,
+        "kind": "semantics"
+      }
+    ],
+    "axes": [],
+    "drift_records": [
+      {
+        "drift_run_id": "drift-pinned-ok-8",
+        "status": "pass",
+        "status_detail": "pass",
+        "n_added": 0,
+        "n_removed": 0,
+        "n_changed": 0,
+        "reason": "",
+        "timestamp": "2026-11-25T10:00:00+00:00"
+      },
+      {
+        "drift_run_id": "drift-later-bad-8",
+        "status": "drift(pinned)",
+        "status_detail": "drift(pinned)",
+        "n_added": 0,
+        "n_removed": 0,
+        "n_changed": 0,
+        "reason": "",
+        "timestamp": "2026-12-01T10:00:00+00:00"
+      }
+    ],
+    "proving_records": [],
+    "declaration": {
+      "parity": {
+        "instrumentation": "instrumented",
+        "badge_min_tier": "toy"
+      },
+      "registry": {
+        "drift_status_max_age_days": 30
+      }
+    },
+    "evaluated_cells": [
+      {
+        "cell_id": "c8",
+        "data_tier": "toy",
+        "verdict": "pass",
+        "knob_setting": {
+          "r_8": 1.0
+        },
+        "flags": [],
+        "not_exposed": false,
+        "exploratory": false
+      }
+    ],
+    "replay": {
+      "enabled": true,
+      "recorded_drift_run_id": "drift-pinned-ok-8",
+      "recorded_drift_sha256": "__ACTUAL__"
+    }
+  }
+}

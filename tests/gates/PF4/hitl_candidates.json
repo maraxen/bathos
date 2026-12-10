@@ -1,0 +1,85 @@
+{
+  "family": "PF4",
+  "candidates": [
+    {
+      "case_id": "pf4_g07_pos_001_declared_torch_never_loaded",
+      "expected_positive": true,
+      "exercised_gates": [
+        "G07"
+      ],
+      "summary": "Spec NC: declaration names torch on ours side, but live compared_call never loaded torch (runtime_partial)."
+    },
+    {
+      "case_id": "pf4_g07_pos_009_pooled_git_sha_not_unanimous",
+      "expected_positive": true,
+      "exercised_gates": [
+        "G07"
+      ],
+      "summary": "Two pooled evidence runs disagree on git_hash, failing G07 cross-run git SHA unanimity."
+    },
+    {
+      "case_id": "pf4_g22_pos_003_target_registry_id_changed",
+      "expected_positive": true,
+      "exercised_gates": [
+        "G22"
+      ],
+      "summary": "Target registry_id differs from the cell's pinned registry_id, flagged stale by G22 assess_record_staleness."
+    },
+    {
+      "case_id": "pf4_env_pos_001_run_env_completeness_partial",
+      "expected_positive": true,
+      "exercised_gates": [
+        "env_completeness"
+      ],
+      "summary": "Evidence run records env_completeness='partial', rejected by WP12a pool_complete."
+    },
+    {
+      "case_id": "pf4_br_pos_001_active_file_anchor_marks_pass_inconclusive",
+      "expected_positive": true,
+      "exercised_gates": [
+        "blast_radius_propagation"
+      ],
+      "summary": "Active file blast-radius anchor in ledger turns a passing cell inconclusive with blast_radius flag."
+    },
+    {
+      "case_id": "pf4_g07_neg_001_dirty_run_full_pin_snapshot",
+      "expected_positive": false,
+      "exercised_gates": [
+        "G07"
+      ],
+      "summary": "Dirty git tree backed by a full 8-condition pin snapshot passes G07 cleanly."
+    },
+    {
+      "case_id": "pf4_g07_neg_003_declared_torch_captured_clean",
+      "expected_positive": false,
+      "exercised_gates": [
+        "G07"
+      ],
+      "summary": "Declared torch runtime is fully captured with torch.float64 for a float64 cell, clearing G07."
+    },
+    {
+      "case_id": "pf4_g22_neg_003_target_backend_numpy_version_differs_only",
+      "expected_positive": false,
+      "exercised_gates": [
+        "G22"
+      ],
+      "summary": "Comparison backend differs only in excluded numpy_version while file_sha256 matches, remaining current under G22."
+    },
+    {
+      "case_id": "pf4_env_neg_001_same_process_shared_env_blob",
+      "expected_positive": false,
+      "exercised_gates": [
+        "env_completeness"
+      ],
+      "summary": "Same-process live run sharing a complete env_blob_sha256 across ours and reference passes env_completeness."
+    },
+    {
+      "case_id": "pf4_br_neg_001_cleared_file_anchor_restores_clean",
+      "expected_positive": false,
+      "exercised_gates": [
+        "blast_radius_propagation"
+      ],
+      "summary": "File blast-radius anchor flagged then cleared in ledger folds cleanly back to pass."
+    }
+  ]
+}

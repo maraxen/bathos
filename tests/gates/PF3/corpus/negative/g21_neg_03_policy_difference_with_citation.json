@@ -1,0 +1,135 @@
+{
+  "case_id": "g21_neg_03_policy_difference_with_citation",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G21 clean: policy_difference with format_citation, 3 evidence items, independent actor, pre-results anchor clears.",
+  "payload": {
+    "g21_discrepancy": {
+      "declaration": {
+        "parity": {
+          "record_id": "rec-g21-ok3",
+          "mode": "confirmatory"
+        },
+        "reference": [
+          {
+            "id": "spec_paper",
+            "role": "specification"
+          }
+        ],
+        "cell_plan": [
+          {
+            "component_id": "model",
+            "use_id": "u1",
+            "knob_setting": {},
+            "axis_value": "norm",
+            "data_tier": "toy",
+            "pairing": "fixture"
+          },
+          {
+            "component_id": "model",
+            "use_id": "u1",
+            "knob_setting": {},
+            "axis_value": "pol",
+            "data_tier": "toy",
+            "pairing": "fixture",
+            "discrepancy_id": "D-POL"
+          }
+        ]
+      },
+      "cells": [
+        {
+          "verdict": "pass",
+          "flags": [],
+          "evidence_run_ids": [
+            "r-norm"
+          ]
+        },
+        {
+          "verdict": "fail",
+          "flags": [
+            "kind_shortfall"
+          ],
+          "evidence_run_ids": [
+            "r-test"
+          ]
+        }
+      ],
+      "runs": [
+        {
+          "id": "r-norm",
+          "project_slug": "demo-proj",
+          "status": "completed",
+          "timestamp": "2026-12-01T12:00:00+00:00"
+        },
+        {
+          "id": "r-repro",
+          "project_slug": "demo-proj",
+          "status": "completed",
+          "timestamp": "2026-12-01T12:00:00+00:00"
+        },
+        {
+          "id": "r-test",
+          "project_slug": "demo-proj",
+          "status": "completed",
+          "timestamp": "2026-12-01T12:00:00+00:00",
+          "metadata": {
+            "actor": {
+              "kind": "person",
+              "name": "test-runner"
+            }
+          }
+        }
+      ],
+      "judgements": [
+        {
+          "id": "jdg_5555666677778888",
+          "step": "resolve_discrepancy",
+          "subject": "discrepancy:D-POL",
+          "choice": "neither",
+          "rationale": "Selected neither for discrepancy:D-POL based on parity specification evidence.",
+          "alternatives": [
+            {
+              "option": "alt_option",
+              "why_set_aside": "Less direct match to specification requirements."
+            }
+          ],
+          "wrong_if": "Independent reference comparison falsifies this selection.",
+          "actor": {
+            "kind": "person",
+            "name": "independent-reviewer"
+          },
+          "trace": {},
+          "precedent": {
+            "followed": [],
+            "departure_reason": "First record for this benchmark."
+          },
+          "supersedes": "",
+          "created_at": "2026-12-01T10:00:00+00:00"
+        }
+      ],
+      "results_start": "2026-12-01T12:00:00+00:00",
+      "discrepancy_doc": {
+        "discrepancy": [
+          {
+            "id": "D-POL",
+            "kind": "policy_difference",
+            "we_follow": "neither",
+            "reason": "Strict IEEE rounding prevents underflow in batch mode.",
+            "format_citation": {
+              "source": "spec_paper",
+              "version": "v1",
+              "section": "\u00a74.2",
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "reproduction_run_id": "r-repro",
+            "our_test_run_id": "r-test",
+            "judgement_id": "jdg_5555666677778888",
+            "ledger_appended_at": "2026-12-01T10:00:00+00:00"
+          }
+        ]
+      }
+    }
+  }
+}

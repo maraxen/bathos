@@ -1,0 +1,21 @@
+{
+  "case_id": "pf1_pos_pcj_04_owner_stated_tolerance_empty_judgement_id",
+  "family": "PF1",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35c-non-implementer-261209",
+  "description": "pre_commit_judgement: staged owner_stated [[tolerance]] has empty judgement_id.",
+  "payload": {
+    "staged_declaration": {
+      "tolerance": [
+        {
+          "id": "f32-owner",
+          "basis": "owner_stated",
+          "atol": 0.0001,
+          "rtol": 0.0001,
+          "judgement_id": ""
+        }
+      ]
+    }
+  }
+}

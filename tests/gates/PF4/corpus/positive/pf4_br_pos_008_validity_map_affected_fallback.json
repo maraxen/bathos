@@ -1,0 +1,28 @@
+{
+  "case_id": "pf4_br_pos_008_validity_map_affected_fallback",
+  "family": "PF4",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "ValidityResult fallback marks usable run state='affected' -> inconclusive + blast_radius:affected.",
+  "payload": {
+    "blast_radius_case": {
+      "cell": {
+        "cell_id": "c-br-p8",
+        "verdict": "pass",
+        "run_verdicts": [
+          {
+            "run_id": "run-br-p8"
+          }
+        ],
+        "flags": []
+      },
+      "validity_map": {
+        "run-br-p8": {
+          "state": "affected",
+          "reason": "upstream defect"
+        }
+      }
+    }
+  }
+}

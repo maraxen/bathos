@@ -1,0 +1,42 @@
+{
+  "case_id": "g15_neg_02_check_with_targeted_cell_id",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G15 clean: admissible supplementary [[check]] targeting explicit cell:<id> passes cleanly.",
+  "payload": {
+    "g15_supplementary": {
+      "record_id": "rec-g15-ok2",
+      "cells": [
+        {
+          "cell_id": "cell-target-1",
+          "verdict": "pass",
+          "flags": []
+        }
+      ],
+      "module_code": "def check_fn(target):\n    if isinstance(target, dict) and 'mutant' in target:\n        return not bool(target['mutant'])\n    return True\ndef pos_ctrl():\n    return {'mutant': False}\ndef neg_ctrl():\n    return {'mutant': True}\n",
+      "checks": [
+        {
+          "id": "sup-ok-2",
+          "status": "supplementary",
+          "kind": "probe",
+          "impl": "{SUPP_PY}::check_fn@{SHA}",
+          "targets": [
+            "cell:cell-target-1"
+          ],
+          "positive_control": {
+            "kind": "reference_self",
+            "impl": "{SUPP_PY}::pos_ctrl@{SHA}"
+          },
+          "negative_control": {
+            "kind": "mutant",
+            "impl": "{SUPP_PY}::neg_ctrl@{SHA}",
+            "expect": "fail"
+          },
+          "proposed_by": "jdg_1122334455667788"
+        }
+      ]
+    }
+  }
+}

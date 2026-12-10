@@ -1,0 +1,40 @@
+{
+  "case_id": "g04_neg_01_superseded_failed_run",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "owner_confirmed",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G04 clean: earlier failed run is validly superseded by a strictly later completed run with non-empty reason.",
+  "payload": {
+    "g04_run_validity": {
+      "expected_project_slug": "demo-proj",
+      "manifest_run_ids": [
+        "r-old-fail",
+        "r-new-ok"
+      ],
+      "runs": [
+        {
+          "id": "r-old-fail",
+          "project_slug": "demo-proj",
+          "status": "failed",
+          "outcome": "fail",
+          "timestamp": "2026-12-01T10:00:00+00:00"
+        },
+        {
+          "id": "r-new-ok",
+          "project_slug": "demo-proj",
+          "status": "completed",
+          "outcome": "pass",
+          "timestamp": "2026-12-01T11:00:00+00:00"
+        }
+      ],
+      "supersession_edges": [
+        [
+          "r-old-fail",
+          "r-new-ok",
+          "re-run after fixing data loader"
+        ]
+      ]
+    }
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "case_id": "pf4_br_pos_001_active_file_anchor_marks_pass_inconclusive",
+  "family": "PF4",
+  "expected_positive": true,
+  "label_source": "owner_confirmed",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "Active file blast-radius anchor on usable run turns passing cell inconclusive.",
+  "payload": {
+    "blast_radius_case": {
+      "cell": {
+        "cell_id": "c-br-p1",
+        "verdict": "pass",
+        "run_verdicts": [
+          {
+            "run_id": "run-br-p1"
+          }
+        ],
+        "flags": []
+      },
+      "ledger_records": [
+        {
+          "entity_id": "run-br-p1",
+          "to_state": "affected",
+          "anchor_kind": "file",
+          "anchor_value": "src/model.py"
+        }
+      ]
+    }
+  }
+}

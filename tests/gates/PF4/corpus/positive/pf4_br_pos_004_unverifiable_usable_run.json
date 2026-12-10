@@ -1,0 +1,30 @@
+{
+  "case_id": "pf4_br_pos_004_unverifiable_usable_run",
+  "family": "PF4",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "Usable run in run_verdicts with to_state='unverifiable' marks cell inconclusive.",
+  "payload": {
+    "blast_radius_case": {
+      "cell": {
+        "cell_id": "c-br-p4",
+        "verdict": "pass",
+        "run_verdicts": [
+          {
+            "run_id": "run-br-p4"
+          }
+        ],
+        "flags": []
+      },
+      "ledger_records": [
+        {
+          "entity_id": "run-br-p4",
+          "to_state": "unverifiable",
+          "anchor_kind": "file",
+          "anchor_value": "src/missing.py"
+        }
+      ]
+    }
+  }
+}

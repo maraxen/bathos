@@ -1,0 +1,190 @@
+{
+  "case_id": "pf4_g22_neg_001_target_env_hostname_differs_only",
+  "family": "PF4",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "G22 excludes hostname in extract_pool_critical_env so re-grading on node-b is current.",
+  "payload": {
+    "staleness_case": {
+      "runs": [
+        {
+          "id": "run-g22-001",
+          "git_hash": "1111111111111111111111111111111111111111",
+          "git_dirty": false,
+          "env_completeness": "complete",
+          "env_blob": {
+            "schema": "env_blob/1",
+            "hostname": "node-a",
+            "git": {
+              "status": "ok",
+              "commit": "1111111111111111111111111111111111111111",
+              "dirty": false
+            },
+            "groups": {
+              "python": {
+                "version": "3.13.1"
+              },
+              "accelerators": {
+                "jax": "0.11.1",
+                "jaxlib": "0.11.1",
+                "cuda": "12.4"
+              },
+              "env": {
+                "status": "captured",
+                "values": {
+                  "XLA_FLAGS": "--xla_gpu_deterministic_ops=true"
+                },
+                "redacted": []
+              }
+            }
+          }
+        }
+      ],
+      "result_obj": {
+        "record_id": "rec-g22-pf4",
+        "evidence_runs": [
+          {
+            "run_id": "run-g22-001"
+          }
+        ],
+        "cells": [
+          {
+            "cell_id": "cell-001",
+            "verdict": "pass",
+            "evidence_run_ids": [
+              "run-g22-001"
+            ],
+            "overlays": [],
+            "pin_set": {
+              "schema_version": "pin_set/1",
+              "standard_version": "261123",
+              "grader_version": "0.20.0",
+              "comparison_backend": {
+                "module": "bathos.parity.metrics",
+                "file_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "registry_id": "reg-pf4-v1",
+              "reference": {
+                "kind": "upstream_live",
+                "form": "commit",
+                "repo": "https://github.com/bathos-tests/upstream",
+                "commit": "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f"
+              },
+              "weights": {
+                "ours": {
+                  "artifact_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                },
+                "reference": null
+              },
+              "inputs": {
+                "ours": [
+                  "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                ],
+                "reference": [
+                  "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                ]
+              },
+              "pool_critical_env": {
+                "ours": [
+                  {
+                    "accelerators": {
+                      "cuda": "12.4",
+                      "jax": "0.11.1",
+                      "jaxlib": "0.11.1"
+                    },
+                    "python_version": "3.13.1",
+                    "threads_precision": {
+                      "redacted": [],
+                      "status": "captured",
+                      "values": {
+                        "XLA_FLAGS": "--xla_gpu_deterministic_ops=true"
+                      }
+                    }
+                  }
+                ],
+                "reference": []
+              },
+              "code_key": {
+                "rows": [
+                  {
+                    "status": "ok",
+                    "coverage": "exit_hook_only",
+                    "package": "pkg",
+                    "code_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "entry_file": "src/pkg/model.py",
+                    "entry_file_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "entry_qualname": "forward"
+                  }
+                ],
+                "entry_files": [
+                  "src/pkg/model.py"
+                ],
+                "scopes": [],
+                "constants_digests": [],
+                "external_bodies": [],
+                "loaded_modules": [],
+                "has_graph_key": false,
+                "layer_under_test": "unit"
+              },
+              "adapters_and_extractors": {
+                "adapters": [
+                  {
+                    "name": "numpy",
+                    "version": "1.0"
+                  }
+                ],
+                "extractor": null
+              },
+              "declaration_entries": [],
+              "incomparable_reasons": [],
+              "is_complete": true
+            }
+          }
+        ]
+      },
+      "declaration": {
+        "parity": {
+          "record_id": "rec-g22-pf4",
+          "layer_under_test": "unit"
+        },
+        "reference": [
+          {
+            "kind": "upstream_live",
+            "authoritative": true,
+            "identity": {
+              "repo": "https://github.com/bathos-tests/upstream",
+              "commit": "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f"
+            }
+          }
+        ]
+      },
+      "target_env": {
+        "schema": "env_blob/1",
+        "hostname": "node-b",
+        "git": {
+          "status": "ok",
+          "commit": "1111111111111111111111111111111111111111",
+          "dirty": false
+        },
+        "groups": {
+          "python": {
+            "version": "3.13.1"
+          },
+          "accelerators": {
+            "jax": "0.11.1",
+            "jaxlib": "0.11.1",
+            "cuda": "12.4"
+          },
+          "env": {
+            "status": "captured",
+            "values": {
+              "XLA_FLAGS": "--xla_gpu_deterministic_ops=true"
+            },
+            "redacted": []
+          }
+        }
+      }
+    }
+  }
+}

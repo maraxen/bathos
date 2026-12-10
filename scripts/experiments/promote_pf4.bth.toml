@@ -1,0 +1,28 @@
+[experiment]
+hypothesis = "WP35f PF4 parity gates (G07, G22, env_completeness, blast_radius_propagation) achieve 95% Clopper-Pearson precision and recall lower bounds >= 0.90, 1.0 mutation score, zero per-gate misses, and >= 3 exercised positives and >= 1 exercised negative per gate over the >= 36+36 non-implementer corpus."
+
+[outcomes.pass]
+condition = "pooled_cleared AND precision_cp_lower >= 0.90 AND recall_cp_lower >= 0.90 AND mutation_score == 1.0 AND min_exercised_positives >= 3 AND min_exercised_negatives >= 1"
+decision = "PF4 gates clear §7.7 shadow-to-advisory statistical and coverage thresholds; ready for owner HITL confirmation before mode-state promotion."
+reasoning = "All 4 PF4 gates demonstrate zero misses, >= 0.90 lower bounds, and per-gate disable-one-gate exercise credit."
+
+[outcomes.fail]
+condition = "true"
+decision = "Keep PF4 gates at shadow stage; resolve corpus gaps, owner confirmation, or gate misses."
+reasoning = "PF4 family failed one or more §7.7 promotion thresholds or owner-confirmation preconditions."
+is_residual = true
+
+[result_schema]
+n_positives = "int"
+n_negatives = "int"
+tp = "int"
+fp = "int"
+tn = "int"
+fn = "int"
+precision_cp_lower = "float"
+recall_cp_lower = "float"
+mutation_score = "float"
+min_exercised_positives = "int"
+min_exercised_negatives = "int"
+pooled_cleared = "bool"
+all_gates_eligible = "bool"

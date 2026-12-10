@@ -6,7 +6,7 @@ description = "PF5 alias_review: independent peer review of alias-map rows and l
 version = "0.1.0"
 
 [ladder]
-current_stage = "shadow"
+current_stage = "advisory"
 
 [shadow]
 traffic_fraction = 1.0
@@ -17,7 +17,7 @@ writes_isolated_enforced_by = "tests/test_registry_review.py::test_alias_review_
 positive_label = true
 
 [promotion]
-target_stage = "advisory"
+target_stage = "enforce"
 min_verdicts = 60
 min_labels = 60
 allowed_label_sources = ["frozen_gold", "owner_confirmed", "at_work"]

@@ -1,0 +1,57 @@
+{
+  "case_id": "g15_neg_03_apply_supplementary_checks_direct",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G15 clean: apply_supplementary_checks executes and satisfies assert_no_relax_invariant.",
+  "payload": {
+    "g15_supplementary": {
+      "record_id": "rec-g15-ok3",
+      "use_default_wiring": false,
+      "before_cells": [
+        {
+          "cell_id": "c-direct",
+          "verdict": "pass",
+          "flags": []
+        }
+      ],
+      "after_cells": [
+        {
+          "cell_id": "c-direct",
+          "verdict": "pass",
+          "flags": []
+        }
+      ],
+      "cells": [
+        {
+          "cell_id": "c-direct",
+          "verdict": "pass",
+          "flags": []
+        }
+      ],
+      "module_code": "def check_fn(target):\n    if isinstance(target, dict) and 'bad' in target:\n        return not bool(target['bad'])\n    return True\ndef pos_ctrl():\n    return {'bad': False}\ndef neg_ctrl():\n    return {'bad': True}\n",
+      "checks": [
+        {
+          "id": "sup-ok-3",
+          "status": "supplementary",
+          "kind": "invariant",
+          "impl": "{SUPP_PY}::check_fn@{SHA}",
+          "targets": [
+            "cell:*"
+          ],
+          "positive_control": {
+            "kind": "reference_self",
+            "impl": "{SUPP_PY}::pos_ctrl@{SHA}"
+          },
+          "negative_control": {
+            "kind": "mutant",
+            "impl": "{SUPP_PY}::neg_ctrl@{SHA}",
+            "expect": "fail"
+          },
+          "proposed_by": "jdg_1122334455667788"
+        }
+      ]
+    }
+  }
+}

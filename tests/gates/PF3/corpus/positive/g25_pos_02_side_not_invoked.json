@@ -1,0 +1,66 @@
+{
+  "case_id": "g25_pos_02_side_not_invoked",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G25 defect: reference side has no compared_call record (side_not_invoked).",
+  "payload": {
+    "g25_calls": {
+      "use_write_cell_evidence": true,
+      "auto_fill_digests": true,
+      "ours_arrays": {
+        "scores": {
+          "values": [
+            1.0,
+            2.0
+          ],
+          "dtype": "float32"
+        }
+      },
+      "ref_arrays": {
+        "scores": {
+          "values": [
+            1.0,
+            2.0
+          ],
+          "dtype": "float32"
+        }
+      },
+      "use": {
+        "id": "u1",
+        "parity_kind": "bitwise"
+      },
+      "manifest": {
+        "record_id": "rec-g25-noinv",
+        "cell_id": "1111111111111111",
+        "run_id": "r-g25-noinv",
+        "input_sha256": {
+          "ours": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "reference": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ]
+        },
+        "compared_calls": [
+          {
+            "schema": "bathos.compared_call/1",
+            "side": "ours",
+            "entry": {
+              "qualname": "demo_pkg.score",
+              "file_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "input_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "outcome": "returned",
+            "output_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "exit_status": 0,
+            "call_count": 1,
+            "pid": 4242,
+            "auto_digest": "ours"
+          }
+        ]
+      }
+    }
+  }
+}

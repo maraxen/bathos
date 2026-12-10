@@ -1,0 +1,36 @@
+{
+  "case_id": "g14_pos_03_crng0_uncontrolled_primitive",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G14 defect: deterministic use invoked uncontrolled random primitive in c_rng0.",
+  "payload": {
+    "g14_rng": {
+      "use_obj": {
+        "id": "u-det"
+      },
+      "declaration": {
+        "parity": {
+          "record_id": "rec-g14"
+        }
+      },
+      "manifest": {
+        "witnesses": {
+          "rng_streams": {
+            "passed": true,
+            "status": "pass",
+            "sites": [],
+            "c_rng0": {
+              "passed": true,
+              "random_primitives": [
+                "numpy.random.rand"
+              ],
+              "generator_constructions": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

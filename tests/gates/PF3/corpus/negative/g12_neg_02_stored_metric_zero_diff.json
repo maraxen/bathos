@@ -1,0 +1,38 @@
+{
+  "case_id": "g12_neg_02_stored_metric_zero_diff",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G12 clean: stored witnesses.metric_values matches exact zero max_abs_diff and max_rel_diff.",
+  "payload": {
+    "g12_metric": {
+      "ours_arrays": {
+        "scores": {
+          "values": [
+            1.5,
+            2.5,
+            3.5
+          ],
+          "dtype": "float32"
+        }
+      },
+      "ref_arrays": {
+        "scores": {
+          "values": [
+            1.5,
+            2.5,
+            3.5
+          ],
+          "dtype": "float32"
+        }
+      },
+      "witnesses": {
+        "metric_values": {
+          "max_abs_diff": 0.0,
+          "max_rel_diff": 0.0
+        }
+      }
+    }
+  }
+}

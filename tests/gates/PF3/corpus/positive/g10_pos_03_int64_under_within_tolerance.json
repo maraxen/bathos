@@ -1,0 +1,45 @@
+{
+  "case_id": "g10_pos_03_int64_under_within_tolerance",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G10 defect: int64 array graded under parity_kind='within_tolerance' (no silent float cast).",
+  "payload": {
+    "g10_kind": {
+      "use": {
+        "id": "u-int64-tol",
+        "parity_kind": "within_tolerance",
+        "metric": {
+          "id": "wt",
+          "impl": "bathos.parity.metrics:compare_within_tolerance"
+        }
+      },
+      "tol": {
+        "id": "t1",
+        "atol": 1e-05,
+        "rtol": 1e-05
+      },
+      "ours_arrays": {
+        "labels": {
+          "values": [
+            1,
+            2,
+            3
+          ],
+          "dtype": "int64"
+        }
+      },
+      "ref_arrays": {
+        "labels": {
+          "values": [
+            1,
+            2,
+            3
+          ],
+          "dtype": "int64"
+        }
+      }
+    }
+  }
+}

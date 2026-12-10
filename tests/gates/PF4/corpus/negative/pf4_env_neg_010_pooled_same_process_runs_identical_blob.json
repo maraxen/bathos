@@ -1,0 +1,216 @@
+{
+  "case_id": "pf4_env_neg_010_pooled_same_process_runs_identical_blob",
+  "family": "PF4",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "Two pooled same-process live runs sharing CPU-only complete env blobs pass env_completeness.",
+  "payload": {
+    "pairing": "live",
+    "ref_kind": "upstream_live",
+    "declaration": {
+      "environment": {
+        "frameworks": {
+          "ours": [
+            "none"
+          ],
+          "reference": [
+            "none"
+          ]
+        }
+      }
+    },
+    "runs": [
+      {
+        "id": "run-env-n10a",
+        "git_hash": "1111111111111111111111111111111111111111",
+        "git_dirty": false,
+        "env_completeness": "complete",
+        "env_blob": {
+          "schema": "bathos.env_blob/1",
+          "completeness_scope": "static",
+          "hostname": "node-a100-01",
+          "python": {
+            "version": {
+              "status": "captured",
+              "value": "3.13.1"
+            }
+          },
+          "accelerators": {
+            "jax": {
+              "status": "captured",
+              "value": "0.11.1"
+            },
+            "jaxlib": {
+              "status": "captured",
+              "value": "0.11.1"
+            },
+            "torch": {
+              "status": "captured",
+              "value": "2.5.0"
+            },
+            "cuda": {
+              "status": "not_applicable"
+            },
+            "cudnn": {
+              "status": "not_applicable"
+            },
+            "driver": {
+              "status": "not_applicable"
+            }
+          },
+          "git": {
+            "commit": {
+              "status": "captured",
+              "value": "1111111111111111111111111111111111111111"
+            },
+            "dirty": {
+              "status": "captured",
+              "value": false
+            }
+          },
+          "env": {
+            "status": "captured",
+            "values": {},
+            "redacted": []
+          },
+          "env_completeness": "complete"
+        }
+      },
+      {
+        "id": "run-env-n10b",
+        "git_hash": "1111111111111111111111111111111111111111",
+        "git_dirty": false,
+        "env_completeness": "complete",
+        "env_blob": {
+          "schema": "bathos.env_blob/1",
+          "completeness_scope": "static",
+          "hostname": "node-a100-01",
+          "python": {
+            "version": {
+              "status": "captured",
+              "value": "3.13.1"
+            }
+          },
+          "accelerators": {
+            "jax": {
+              "status": "captured",
+              "value": "0.11.1"
+            },
+            "jaxlib": {
+              "status": "captured",
+              "value": "0.11.1"
+            },
+            "torch": {
+              "status": "captured",
+              "value": "2.5.0"
+            },
+            "cuda": {
+              "status": "not_applicable"
+            },
+            "cudnn": {
+              "status": "not_applicable"
+            },
+            "driver": {
+              "status": "not_applicable"
+            }
+          },
+          "git": {
+            "commit": {
+              "status": "captured",
+              "value": "1111111111111111111111111111111111111111"
+            },
+            "dirty": {
+              "status": "captured",
+              "value": false
+            }
+          },
+          "env": {
+            "status": "captured",
+            "values": {},
+            "redacted": []
+          },
+          "env_completeness": "complete"
+        }
+      }
+    ],
+    "manifests": [
+      {
+        "run_id": "run-env-n10a",
+        "ref_env_same_as_ours": true,
+        "compared_calls": [
+          {
+            "side": "ours",
+            "pid": 410,
+            "runtime": {
+              "numpy": {
+                "status": "not_applicable"
+              },
+              "jax": {
+                "status": "not_applicable"
+              },
+              "torch": {
+                "status": "not_applicable"
+              }
+            },
+            "runtime_complete": true
+          },
+          {
+            "side": "reference",
+            "pid": 410,
+            "runtime": {
+              "numpy": {
+                "status": "not_applicable"
+              },
+              "jax": {
+                "status": "not_applicable"
+              },
+              "torch": {
+                "status": "not_applicable"
+              }
+            },
+            "runtime_complete": true
+          }
+        ]
+      },
+      {
+        "run_id": "run-env-n10b",
+        "ref_env_same_as_ours": true,
+        "compared_calls": [
+          {
+            "side": "ours",
+            "pid": 411,
+            "runtime": {
+              "numpy": {
+                "status": "not_applicable"
+              },
+              "jax": {
+                "status": "not_applicable"
+              },
+              "torch": {
+                "status": "not_applicable"
+              }
+            },
+            "runtime_complete": true
+          },
+          {
+            "side": "reference",
+            "pid": 411,
+            "runtime": {
+              "numpy": {
+                "status": "not_applicable"
+              },
+              "jax": {
+                "status": "not_applicable"
+              },
+              "torch": {
+                "status": "not_applicable"
+              }
+            },
+            "runtime_complete": true
+          }
+        ]
+      }
+    ]
+  }
+}

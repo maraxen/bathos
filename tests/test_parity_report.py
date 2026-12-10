@@ -356,8 +356,8 @@ class TestReportGenerationAndNegativeControls:
         assert disk_report["amendments"] == []
         assert disk_report["audit"] == "not computed"
         assert disk_report["provenance"] == "not computed"
-        assert next(g["stage"] for g in disk_report["gates"] if g["code"] == "G21") == "shadow"
-        assert next(g["stage"] for g in disk_report["gates"] if g["code"] == "G26") == "shadow"
+        assert next(g["stage"] for g in disk_report["gates"] if g["code"] == "G21") == "advisory"
+        assert next(g["stage"] for g in disk_report["gates"] if g["code"] == "G26") == "advisory"
 
         # T3 bundle manifest written with absent markers for un-stored inputs
         store = ParityStore(store_dir)

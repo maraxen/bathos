@@ -1,0 +1,199 @@
+{
+  "case_id": "pf4_g07_neg_010_dirty_run_with_clean_live_checkout",
+  "family": "PF4",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "Dirty ours run with full pin copy + live upstream clean reference checkout passes G07.",
+  "payload": {
+    "pairing": "live",
+    "ref_kind": "upstream_live",
+    "ref_entry": {
+      "kind": "upstream_live",
+      "identity": {
+        "commit": "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f"
+      }
+    },
+    "declaration": {
+      "environment": {
+        "frameworks": {
+          "ours": [
+            "none"
+          ],
+          "reference": [
+            "none"
+          ]
+        }
+      }
+    },
+    "runs": [
+      {
+        "id": "run-g07-n10",
+        "git_hash": "1111111111111111111111111111111111111111",
+        "git_dirty": true,
+        "env_completeness": "complete",
+        "env_blob": {
+          "schema": "bathos.env_blob/1",
+          "completeness_scope": "static",
+          "hostname": "node-a100-01",
+          "python": {
+            "version": {
+              "status": "captured",
+              "value": "3.13.1"
+            }
+          },
+          "accelerators": {
+            "jax": {
+              "status": "captured",
+              "value": "0.11.1"
+            },
+            "jaxlib": {
+              "status": "captured",
+              "value": "0.11.1"
+            },
+            "torch": {
+              "status": "captured",
+              "value": "2.5.0"
+            },
+            "cuda": {
+              "status": "captured",
+              "value": "12.4"
+            },
+            "cudnn": {
+              "status": "captured",
+              "value": "9.1"
+            },
+            "driver": {
+              "status": "captured",
+              "value": "550.54.15"
+            }
+          },
+          "git": {
+            "commit": {
+              "status": "captured",
+              "value": "1111111111111111111111111111111111111111"
+            },
+            "dirty": {
+              "status": "captured",
+              "value": false
+            }
+          },
+          "env": {
+            "status": "captured",
+            "values": {},
+            "redacted": []
+          },
+          "env_completeness": "complete"
+        },
+        "pin_copy": {
+          "dirty": true,
+          "snapshot_mode": "full",
+          "wip_commit": "dddddddddddddddddddddddddddddddddddddddd",
+          "wip_ref_ok": true,
+          "run_ref_ok": true,
+          "skipped_paths": [],
+          "ignored_declared_paths": [],
+          "unpinned_reason": ""
+        }
+      }
+    ],
+    "manifests": [
+      {
+        "run_id": "run-g07-n10",
+        "ref_env_blob": {
+          "schema": "bathos.env_blob/1",
+          "completeness_scope": "static",
+          "hostname": "ref-node",
+          "python": {
+            "version": {
+              "status": "captured",
+              "value": "3.13.1"
+            }
+          },
+          "accelerators": {
+            "jax": {
+              "status": "captured",
+              "value": "0.11.1"
+            },
+            "jaxlib": {
+              "status": "captured",
+              "value": "0.11.1"
+            },
+            "torch": {
+              "status": "captured",
+              "value": "2.5.0"
+            },
+            "cuda": {
+              "status": "captured",
+              "value": "12.4"
+            },
+            "cudnn": {
+              "status": "captured",
+              "value": "9.1"
+            },
+            "driver": {
+              "status": "captured",
+              "value": "550.54.15"
+            }
+          },
+          "git": {
+            "commit": {
+              "status": "captured",
+              "value": "1111111111111111111111111111111111111111"
+            },
+            "dirty": {
+              "status": "captured",
+              "value": false
+            }
+          },
+          "env": {
+            "status": "captured",
+            "values": {},
+            "redacted": []
+          },
+          "env_completeness": "complete"
+        },
+        "witnesses": {
+          "reference_checkout": {
+            "commit": "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f",
+            "dirty": false
+          }
+        },
+        "compared_calls": [
+          {
+            "side": "ours",
+            "pid": 213,
+            "runtime": {
+              "numpy": {
+                "status": "not_applicable"
+              },
+              "jax": {
+                "status": "not_applicable"
+              },
+              "torch": {
+                "status": "not_applicable"
+              }
+            },
+            "runtime_complete": true
+          },
+          {
+            "side": "reference",
+            "pid": 214,
+            "runtime": {
+              "numpy": {
+                "status": "not_applicable"
+              },
+              "jax": {
+                "status": "not_applicable"
+              },
+              "torch": {
+                "status": "not_applicable"
+              }
+            },
+            "runtime_complete": true
+          }
+        ]
+      }
+    ]
+  }
+}

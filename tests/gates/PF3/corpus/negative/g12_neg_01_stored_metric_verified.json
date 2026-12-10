@@ -1,0 +1,36 @@
+{
+  "case_id": "g12_neg_01_stored_metric_verified",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G12 clean: stored witnesses.metric_values matches grader-recomputed max_abs_diff.",
+  "payload": {
+    "g12_metric": {
+      "ours_arrays": {
+        "scores": {
+          "values": [
+            1.0,
+            2.0
+          ],
+          "dtype": "float32"
+        }
+      },
+      "ref_arrays": {
+        "scores": {
+          "values": [
+            1.0,
+            2.05
+          ],
+          "dtype": "float32"
+        }
+      },
+      "witnesses": {
+        "metric_values": {
+          "max_abs_diff": 0.04999995231628418,
+          "max_rel_diff": 0.024390221209414906
+        }
+      }
+    }
+  }
+}

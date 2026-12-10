@@ -1,0 +1,34 @@
+{
+  "case_id": "pf4_br_neg_006_hidden_evidence_run_unverifiable_ignored",
+  "family": "PF4",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "Hidden evidence run marked unverifiable is ignored when usable run_verdicts is clean.",
+  "payload": {
+    "blast_radius_case": {
+      "cell": {
+        "cell_id": "c-br-n6",
+        "verdict": "pass",
+        "run_verdicts": [
+          {
+            "run_id": "run-br-n6-good"
+          }
+        ],
+        "evidence_run_ids": [
+          "run-br-n6-good",
+          "run-br-n6-hidden"
+        ],
+        "flags": []
+      },
+      "ledger_records": [
+        {
+          "entity_id": "run-br-n6-hidden",
+          "to_state": "unverifiable",
+          "anchor_kind": "file",
+          "anchor_value": "src/h.py"
+        }
+      ]
+    }
+  }
+}
