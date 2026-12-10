@@ -68,6 +68,10 @@ class DeclareResult:
     is_first_declaration: bool
     first_declaration_sha256: str
     verifier_toml_verified: bool = False
+    #: Every ``provenance.implementer_sessions`` string is a ``session_key`` opened on this record (AC-1.4).
+    sessions_registered: bool = False
+    #: ... and every one is also ``bound`` over its stored collector evidence. Legacy strings give False.
+    sessions_bound: bool = False
 
 
 def _capture_git_head(repo_dir: Path) -> str:
@@ -499,6 +503,8 @@ def declare_parity_record(
 
     _append_declaration_entry(store.root, record_id, decl_sha, data, ledger_payload, store=store)
 
+    sessions_registered, sessions_bound = _session_report(store, record_id, data)
+
     return DeclareResult(
         record_id=record_id,
         declaration_sha256=decl_sha,
@@ -507,7 +513,22 @@ def declare_parity_record(
         is_first_declaration=is_first,
         first_declaration_sha256=first_sha,
         verifier_toml_verified=verifier_verified,
+        sessions_registered=sessions_registered,
+        sessions_bound=sessions_bound,
     )
+
+
+def _session_report(store: ParityStore, record_id: str, data: Mapping[str, Any]) -> tuple[bool, bool]:
+    """(registered, bound) for ``provenance.implementer_sessions``: a string equal to a ``session_key`` of
+    the record is looked up with ``key_status``; any other string is legacy and gives (False, False)."""
+    from bathos.parity.cleanroom_session import key_status
+
+    prov = data.get("provenance")
+    listed = [s for s in (prov.get("implementer_sessions") or ()) if isinstance(s, str)] if isinstance(prov, Mapping) else []
+    if not listed:
+        return False, False
+    statuses = [key_status(store, record_id, s) for s in listed]
+    return all(st.registered for st in statuses), all(st.bound for st in statuses)
 
 
 def load_declaration_baseline(
