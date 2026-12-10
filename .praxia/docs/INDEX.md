@@ -15,6 +15,7 @@ Superseded and archived docs: [HISTORY.md](HISTORY.md).
 - [260601_v061-sprint-close](handoffs/260601_v061-sprint-close.md)
 
 ## Plans
+- [261210_clean-room-evidence-first-slice](plans/261210_clean-room-evidence-first-slice.md) — Implementation plan for the first slice of spec 261209_clean-room-evidence-completion (r14): AC-8.7 stage loader, CR-1 session records, and the CR-8 claim refusal that needs no assessment.
 - [261123_v016-sprint-charter](plans/261123_v016-sprint-charter.md) — Locked sprint scope, sequencing, deferrals, and mechanized process controls derived from 2026-11-23 praxia backlog/debt/lessons audit and ground-truth repo verification.
 - [261111_bearings-slice3-shadow](plans/261111_bearings-slice3-shadow.md) — Plan for wiring Bearings into cisternal shadow mode: at-work labels from bth run, expanded binary subjects, mode-state TOMLs, isolation test, shadow log location.
 - [261104_bearings-slice1-charter](plans/261104_bearings-slice1-charter.md) — Build plan for Bearings slice 1 (AC-1, AC-2, AC-3 ext half): charter file, human-only hash-bound confirmation, purpose-ledger pivot, folds; dispatch brief for agy.
