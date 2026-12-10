@@ -5,7 +5,7 @@ status: draft
 task_id: 261209_clean-room-isolation-evidence
 date: '261209'
 backlog_ids: ''
-adversarial_review: 'round 1: challenger dsp_b1f854c1cccd55d1 (6 blocking), defender dsp_7b0212d6f8714e1d; round 2: challenger dsp_eb9b694b20225c10 (4 blocking), defender dsp_b1668c8122a988e9; round 3: challenger dsp_45e3bf847200b6dd (3 blocking), defender dsp_c52f30e9dd1a5873; round 4: challenger dsp_6a143dcb982a7c44 (5 blocking), defender dsp_459ec5be72da9660; round 5: challenger dsp_80335600869484c2 (2 blocking, 15 warning), no defender; r5 applies the 2 blocking fixes without re-review and listed the warnings as open; r6 resolves those 14 items (section 10); round 6 (targeted at r5 and r6): challenger dsp_ff32b5221f43ccb9 (1 blocking, 12 warning, 2 suggestion), defender dsp_ef3ea01368359378 conceded all 15 (4 in part); r7 applies them (section 11). round 7 (targeted at r7): challenger dsp_4ce52e20dfc1742b (1 blocking, 9 warning, 2 suggestion), defender dsp_c3f5e5bc97d7ae45 conceded all 12 (3 in part); r8 applies them (section 12). round 8 (targeted at r8): challenger dsp_93851762f2f77304, verdict CONVERGED (0 blocking, 2 warning, 3 suggestion); r9 applies those five by direct edit, with no defender round (section 13). CONVERGED at round 8. round 9 (targeted at r9, r10 and r11): challenger dsp_e68fdc5d60759eb7, verdict NEEDS_WORK (4 blocking, 6 warning, 1 suggestion), every blocking objection in the r11 actor-identity change; defender dsp_9691e50831c1c30d conceded 10 (7 in part), rebutted none, and C9-11 needed no change; r12 applies them (section 15). r12 is not re-reviewed'
+adversarial_review: 'round 1: challenger dsp_b1f854c1cccd55d1 (6 blocking), defender dsp_7b0212d6f8714e1d; round 2: challenger dsp_eb9b694b20225c10 (4 blocking), defender dsp_b1668c8122a988e9; round 3: challenger dsp_45e3bf847200b6dd (3 blocking), defender dsp_c52f30e9dd1a5873; round 4: challenger dsp_6a143dcb982a7c44 (5 blocking), defender dsp_459ec5be72da9660; round 5: challenger dsp_80335600869484c2 (2 blocking, 15 warning), no defender; r5 applies the 2 blocking fixes without re-review and listed the warnings as open; r6 resolves those 14 items (section 10); round 6 (targeted at r5 and r6): challenger dsp_ff32b5221f43ccb9 (1 blocking, 12 warning, 2 suggestion), defender dsp_ef3ea01368359378 conceded all 15 (4 in part); r7 applies them (section 11). round 7 (targeted at r7): challenger dsp_4ce52e20dfc1742b (1 blocking, 9 warning, 2 suggestion), defender dsp_c3f5e5bc97d7ae45 conceded all 12 (3 in part); r8 applies them (section 12). round 8 (targeted at r8): challenger dsp_93851762f2f77304, verdict CONVERGED (0 blocking, 2 warning, 3 suggestion); r9 applies those five by direct edit, with no defender round (section 13). CONVERGED at round 8. round 9 (targeted at r9, r10 and r11): challenger dsp_e68fdc5d60759eb7, verdict NEEDS_WORK (4 blocking, 6 warning, 1 suggestion), every blocking objection in the r11 actor-identity change; defender dsp_9691e50831c1c30d conceded 10 (7 in part), rebutted none, and C9-11 needed no change; r12 applies them (section 15). round 10 (targeted at the CR-1 identity rules of r12): challenger dsp_62e87e4ca342918f, verdict NEEDS_WORK (2 blocking, 8 warning, 1 suggestion); defender dsp_e13dfd303f62a622 conceded all 11 (5 in part); r13 applies them (section 16) and removes the parent fields, the chain walk and one reason code. r13 is not re-reviewed'
 ---
 # Clean-room evidence completion: session binding, spec-review gate, similarity, licence policy, exposure ledger and independence consumption (delta on parity epic 261123 §5)
 
@@ -94,8 +94,10 @@ and its consumption by reports and claims (CR-8); promotion (CR-9).
 | A22 | A run-sidecar `[port_provenance]` entry names its module by a string (`module`) and has no path field | verified, read 2026-12-10, `sidecar.py:499-511`; both `module` and `upstream` default to the empty string, and the top-level block counts as an entry only when `upstream` or `relationship` is set (`claim.py:483`) |
 | A23 | The judgement store can report whether a judgement id is still effective | verified, read 2026-12-10, with one correction. Judgements are an append-only hash chain of their own at `<store>/judgements`, separate from the parity ledger (`parity/judgement.py:812-814, 1014-1053`), so a new judgement adds no entry of a kind `scope_head_entry_id` tracks. `superseded_by(store, id)` returns the id of the record that supersedes a judgement, or `None` (`:871-881`). A superseding record must have the same step and subject, and a record can be superseded once (`:971-986`). `validate_recorded_judgement` refuses a superseded judgement by default (`:884-909`). **There is no void or retraction**: the only way a judgement stops being effective is supersession |
 | A24 | The WP25 leak scan output is deterministic and lists its flags in a fixed order | **unverified**, WP25 is unbuilt; to be fixed in WP25's own spec. Blocks adjudication of spec-scan flags (CR-4 step 4) |
-| A25 | The harness's meta file for a subagent (`agent-<id>.meta.json`, beside its transcript) reads `spawnDepth` 1 with no `parentAgentId` for a subagent dispatched by a top-level session, and `spawnDepth` 2 with a `parentAgentId` for one dispatched by another subagent | verified, read 2026-12-10 on Claude Code, in one session holding 212 depth-1 and 16 depth-2 meta files: no depth-1 file has `parentAgentId`. **Unverified:** whether a nested spawn gets a praxia `mint` and `join` record, and with which `session_id`; stability across Claude Code versions; other surfaces. The rule in CR-1 therefore trusts only `spawnDepth` 1 with no `parentAgentId`, and everything else reads `lineage_unknown`, so a failure of this assumption makes nothing falsely `verified` |
+| A25 | The harness's meta file for a subagent (`agent-<id>.meta.json`, beside its transcript) tells a subagent dispatched by a top-level session from one dispatched by another subagent | verified on Claude Code 2.1.341, 2026-12-10. One session holds 212 depth-1 and 16 depth-2 meta files, and no depth-1 file has `parentAgentId`. A nested dispatch was then probed once: the inner subagent gets its own `mint` and `join` record; its `mint` carries the **top-level** `session_id`, exactly as a depth-1 dispatch does, so a `mint` record alone cannot tell depth 1 from depth 2; its meta file reads `spawnDepth` 2 and a `parentAgentId` equal to the outer subagent's `agent_id`. **Unverified:** other Claude Code versions, other surfaces, and that a depth-1 meta file always carries `spawnDepth`. CR-1 trusts only `spawnDepth` 1 with no `parentAgentId`. `parentAgentId` is deliberately not used to corroborate a nested parent: that needs the outer's `join` record, which exists only if the outer was dispatched with a header, and then the outer must itself be corroborated, which brings chain walking back. A gap is fail-safe; a wrong corroboration is not |
 | A26 | A new judgement with the same step and subject as an earlier one can be recorded without `supersedes` | verified, read 2026-12-10, `parity/judgement.py:971-975`: `_check_append` returns before any step or subject check when `supersedes` is empty. So a waiver can be granted again after a withdrawal (§4) |
+| A27 | A top-level transcript is told from a subagent's by its records | verified, read 2026-12-10 on two top-level and two subagent transcripts (one of them nested). Every record of a subagent transcript has a top-level `agentId`, and most have a top-level `isSidechain` of true. A top-level transcript has no record with a top-level `agentId` and none with `isSidechain` true; `agentId` does appear nested, inside the result of an agent launch, so a search for the bare key is wrong. Each file carries one `sessionId`. **Unverified:** other versions and surfaces |
+| A28 | A `join` record's `agent_id` is the `agentId` in the subagent's transcript records and in its meta file name; dispatch records for a worktree session are in the primary checkout's `.praxia/` | verified by read, 2026-12-10: `dispatches.jsonl:306` against the transcript it names, and this worktree session's own records. Observed at `dispatches.jsonl:304-306`: a dispatch id with a `mint` record and no `join`, the real `join` standing under a second `mint`; CR-1 treats that as not `bound`. **Unverified:** that WP25's `sessions[]` will use the same `agent_id` (A15) |
 
 ## 4. Architecture: evidence axes
 
@@ -207,7 +209,6 @@ flag, row or entry, named by its id.
 | `licence` | `basis_missing` (each row) | failure | no; met by a basis judgement (CR-6) |
 | `licence` | `no_inputs`, `licence_sha_missing` | gap | no |
 | `exposure` | `exposed_session` (each), `exposed_person` (each) | failure | yes, by name |
-| `exposure` | `parent_misreported` | failure | no |
 | `exposure` | `no_inputs`, `lineage_unknown` | gap | no |
 | any | `evidence_missing` | failure | no |
 
@@ -256,7 +257,12 @@ equal to the record.
 - Ledger kind `cleanroom_session`, events:
   - `open`: `record_id`, `role` (`spec_author` | `spec_reviewer` | `implementer` | `verifier`),
     `segment` (integer, first is 0), `surface`, `session_id`, `dispatch_id`, `agent_id`,
-    `parent_session_id`, `parent_dispatch_id`, `model`, `opened_by` (actor).
+    `model`, `opened_by` (actor).
+    - `opened_by` is a person, or a session: its `session_id` read from its own environment,
+      with an empty `dispatch_id`. A subagent that runs the command therefore reads as its
+      parent's session.
+    - There is no parent field. A parent is derived from `collector_evidence` (below), never
+      stated.
     - Implementers also: `prompt_sha256`, `prompt_author` (actor: who wrote the prompt; required; a
       statement, R8), `deny_policy_sha256`, `spec_sha256` in force, `worktree` (absolute path),
       `worktree_head` (commit sha), `paths[]`, `impl_tree_sha256`, `refs_snapshot_sha256`. The refs
@@ -266,22 +272,26 @@ equal to the record.
       are always the union of `upstreams[]` and every upstream of the record's module entries, so
       naming one upstream cannot hide another. When both are empty the `open` is refused,
       `record_has_no_modules`. One exposure entry is written per upstream identity (CR-7).
-  - `seal`: `segment`, `transcript_sha256`, `retention` (`copied` | `referenced`).
-    - Subagent sessions (non-empty `dispatch_id`) also: `collector_evidence` (see "Actor identity").
+  - `seal`: `segment`, `transcript_sha256`, `retention` (`copied` | `referenced`),
+    `collector_evidence` (every role; see "Actor identity").
     - Implementers also: `tip` (commit sha), `paths[]`, `impl_tree_sha256`, `commits[]`.
 - `session_key` = sha256 of the canonical JSON of (`surface`, `session_id`, `dispatch_id`).
 - **Who runs `open` and `seal`.** The dispatching session or a person. An implementer session runs
   neither for its own record. Both commands are refused (`CLEANROOM_SELF_REGISTRATION`, nothing
   written) in the two cases the tool can detect: cwd inside a worktree that carries the WP24 marker
   file, or a top-level caller whose `session_id` (A10) equals that of the top-level session being
-  opened or sealed. The id check applies to `role = implementer` only: a top-level spec author or
-  verifier may register itself. The marker check is inert until WP24 exists. The id check cannot cover a
-  subagent: its shell sees only its parent's `session_id`, which is also the id of the session
-  that legitimately dispatches it (A10), and its own `dispatch_id` is in its prompt header. When
-  the caller is a subagent, `opened_by` therefore reads as its parent's identity and cannot be
-  told from the parent. Neither check
-  stops an implementer that changes directory or supplies other ids. That is a residual under A12 and
-  A13 and is in the residual statement (CR-8).
+  opened or sealed. The id check applies to `role = implementer` only: any other role's top-level
+  session may register itself. The marker check is inert until WP24 exists. The id check cannot
+  cover a subagent: its shell sees only its parent's `session_id`, which is also the id of the
+  session that legitimately dispatches it (A10), and its own `dispatch_id` is in its prompt
+  header. When the caller is a subagent, `opened_by` therefore reads as its parent's identity and
+  cannot be told from the parent. Neither check stops an implementer that changes directory or
+  supplies other ids. That is a residual under A12 and A13 and is in the residual statement (CR-8).
+  - **Order.** `open` is run before the dispatch: the dispatcher mints the `dispatch_id` and
+    writes it in the prompt header, so the refusals that act at `open` are preventive. Run after
+    the dispatch it is equally valid, because `open` reads no collector.
+  - **Every role seals.** Lineage is read only from a sealed segment, so a spec author, reviewer
+    or verifier segment that is never sealed stays `registered`.
 - **The worktree is named once.** `open --worktree W` (default: cwd) must be a worktree of a git
   repository in which every declared path resolves. Its absolute path is stored. `seal` takes no
   worktree or tip argument: it reads HEAD of the stored worktree, and is refused when that worktree
@@ -325,91 +335,113 @@ equal to the record.
   the CR-2 object scan. History rewritten outside the
   repository's reflog is a stated residual.
 - **Actor identity on Claude Code (A10).** A subagent has its parent's `session_id` and its own
-  `agent_id`, and the dispatch record ties its `dispatch_id` to that `agent_id` and to the
-  dispatching `session_id`. An actor is therefore the pair (`session_id`, `dispatch_id`), with an
-  empty `dispatch_id` for a top-level session. The dispatcher supplies the ids at `open`; the
-  subagent cannot read its own.
-  - **Every reference to an actor is a pair.** That covers a parent, a role held on the record, an
-    exposure entry (CR-7) and audit coverage (CR-2). `open` stores the parent as
-    (`parent_session_id`, `parent_dispatch_id`); an empty `parent_dispatch_id` names the
-    top-level actor of `parent_session_id`. A top-level actor's own parent is empty. Nothing is
-    looked up by `session_id` alone.
-  - **The parent chain** of an actor is its parent, that actor's parent, and so on. It ends at
-    the first actor whose parent is empty or not corroborated. A pair met twice ends the walk as
-    `lineage_unknown`.
-  - **When a subagent's parent is corroborated.** The parent of subagent (S, D) is corroborated
-    as (S, empty) only when the command reads from collectors both (i) a `mint` record for D
-    whose `session_id` is S, and (ii) a `join` record for D whose meta file reads `spawnDepth` 1
-    and has no `parentAgentId` (A14, A25). Any other result reads `lineage_unknown`: a depth above
-    1, a `parentAgentId`, a missing record or a missing meta file. It applies on the exposure axis
-    for an implementer (CR-7) and on the spec-review axis for a reviewer or spec author (CR-4).
-    A nested subagent's parent is not corroborated through `parentAgentId` here; that needs the
-    unverified half of A25.
-  - **`collector_evidence`.** At `seal` the command reads the collectors again, because the
-    `join` record exists by then, and stores what it found: `dispatching_session_id`, `agent_id`,
-    `spawn_depth`, `parent_agent_id_present`, and the sha256 of the `mint` record, the `join`
-    record and the meta file. It is a derived value like `worktree_head`: computed by the
-    command, never passed by the caller. `assess` reads the stored values and never the live
-    collector, so an assessment stays reproducible. The meta file is hashed, not copied, so
-    OD-CR6 is unchanged. If the collector cannot be read at `seal`, the field is absent and the
-    session stays `registered`. The check at `open` (AC-7.2) is a best-effort live read.
+  `agent_id`; praxia's dispatch records tie its `dispatch_id` to that `agent_id` and to the
+  dispatching `session_id`. An actor is the pair (`session_id`, `dispatch_id`), with an empty
+  `dispatch_id` for a top-level session. The dispatcher supplies the ids at `open`; the subagent
+  cannot read its own. Every reference to an actor is a pair: a role held on the record, an
+  exposure entry (CR-7), audit coverage (CR-2). Nothing is looked up by `session_id` alone.
+  - **`collector_evidence`** is the one stored evidence object. It is in the `seal` entry of
+    every role and of both session kinds. `seal` computes it and the caller never passes it.
+    `assess` reads the stored value and never a live collector, so an assessment stays
+    reproducible. Fields:
+    - Subagent (non-empty `dispatch_id`): `mint_count` and `join_count`, the number of praxia
+      `mint` and `join` records with that `dispatch_id`, read from the primary checkout's
+      dispatch records (A28). Only when both are 1, also: `mint_session_id`,
+      `mint_prompt_sha256`, `join_agent_id`; `spawn_depth` and `parent_agent_id_present`, both
+      from the meta file the `join` record names, null when it cannot be read; and the sha256 of
+      the `mint` record, the `join` record and the meta file. The three hashes let a person
+      compare against the collector files. No rule reads them.
+    - Top-level (empty `dispatch_id`): `root_seen`, from the root check.
+  - **Root check (A27).** `seal` reads the transcript it is given and sets `root_seen` true only
+    if at least one record has a top-level `sessionId`, every record that has one carries the
+    `open`'s `session_id`, and no record has a top-level `agentId` or a top-level `isSidechain`
+    of true. Keys nested inside a record do not count. Only `root_seen` is stored; the seal's
+    `transcript_sha256` identifies the file. For roles other than implementer the transcript is
+    hashed, not copied (OD-CR6), so the value is computed once and cannot be recomputed from the
+    ledger or the store. A person holding the file can repeat the check.
+  - **Repeat `seal`.** A repeat `seal` with the same `transcript_sha256` writes nothing when the
+    stored evidence already makes the session `bound`. Otherwise it appends a `seal` entry
+    holding only `segment`, `transcript_sha256` and freshly read `collector_evidence`. This
+    exists because a `seal` may run where the dispatch records or the meta file cannot be read.
+    The chain rule and every other reader use the segment's first `seal` entry; only
+    `collector_evidence` is read from the latest. A different `transcript_sha256` is
+    `CLEANROOM_SEAL_CONFLICT`, as before.
+  - **`assess` is authoritative.** No evidence exists at `open`, so the refusals at `open`
+    (CR-4, CR-7) take the parent of a session with a non-empty `dispatch_id` to be
+    (`session_id`, empty). That can refuse an `open` that `assess` would not fail, and `assess`
+    can fail a record whose `open` was accepted.
 - **Two states.**
-  - `registered`: an `open` entry exists. This proves a statement was made, not who made it.
-  - `bound`: registered **and** a collector the session does not write holds a record carrying
-    the `open`'s full identity. A match on `session_id` alone, or on `dispatch_id` alone, is
-    `registered`.
-    - A subagent (non-empty `dispatch_id`): a praxia `mint` record with the same `dispatch_id`
-      and `session_id`, and a `join` record for that `dispatch_id`. Its `agent_id` is the `join`
-      record's; an opener-supplied `agent_id` that differs leaves it `registered`. When the
-      opener is a session, the `mint` record's `session_id` must also equal the opener's own
-      `session_id`, so one dispatcher cannot name another's dispatch. For an implementer, the
-      `mint` record's prompt sha256 must equal the `open`'s `prompt_sha256`.
-    - A top-level actor (empty `dispatch_id`): a WP24 deny-log record or an archived transcript
-      with the same `session_id` and no `agent_id`. A dispatch record never binds a top-level
-      actor, because every subagent of that session is dispatched under the same `session_id`.
-    - Commit trailers are written by the session being checked and are not a collector. Praxia
-      dispatch records exist today, so a subagent can be `bound` before WP25. The probe (A14) shows
-    they are not writable from a sandboxed session but are forgeable outside the sandbox, so
-    `bound` is corroboration, not proof, at `L1`. It becomes evidence where the deny policy lists
-    the collector files (R4) and the level achieved is above `L1`.
-  - `bound` feeds the parent and lineage checks. A level above `L1` comes only from the WP25 audit
-    (CR-2). A `registered`-only session contributes `L1`, labelled `self-reported` (epic §5.2).
-- **Opener-supplied fields are statements (R8).** For a `bound` subagent whose parent is
-  corroborated, the parent is (its `session_id`, empty), taken from the collectors; an opener
-  parent pair that differs makes the exposure axis `failed`,
-  reason `parent_misreported`. For a `registered`-only session, or a parent that is not corroborated,
-  the opener's value is not evidence. An empty parent counts as a root only when a collector shows a
-  root session. The `spec_sha256` in force is checked against the transcript at `assess` (CR-4).
+  - `registered`: an `open` entry exists. This proves a statement was made, not who made it. A
+    segment with no `seal` is `registered`.
+  - `bound`: registered, and the segment's latest `collector_evidence` satisfies the clause for
+    the session's kind. It is computed from the `open` and `seal` entries and is not stored. A
+    match on `session_id` alone, or on `dispatch_id` alone, is `registered`.
+    - Subagent: `mint_count` and `join_count` are both 1; `mint_session_id` equals the `open`'s
+      `session_id`; the `open`'s `agent_id`, if given, equals `join_agent_id`; when `opened_by`
+      is a session, `mint_session_id` equals its `session_id`, so one dispatcher cannot name
+      another's dispatch; and for an implementer, `mint_prompt_sha256` equals the `open`'s
+      `prompt_sha256`. Zero or several records is not `bound`, whatever the cause: no header, a
+      resumed agent, a dispatch id the hook rewrote.
+    - Top-level: `root_seen` is true. A dispatch record never binds a top-level actor, because
+      every subagent of that session is dispatched under the same `session_id`.
+    - Commit trailers are written by the session being checked and are not a collector. The
+      dispatch records and transcripts are not writable from a sandboxed session but are
+      forgeable outside it (A14), so `bound` is corroboration, not proof, at every level (CR-8,
+      "Corroborated states").
+  - **Parent.** A subagent's parent is (`session_id`, empty) when it is `bound`, `spawn_depth`
+    is 1 and `parent_agent_id_present` is false (A25). In every other case it has no known
+    parent: a depth above 1, a `parentAgentId`, an unreadable meta file, zero or several
+    records, a `registered` session. A top-level session has no parent. There is no chain to
+    walk: a known parent is always a top-level session.
+  - **Known lineage.** A session has known lineage when it is a `bound` top-level session or a
+    subagent with a known parent. Any other session is `lineage_unknown` on the axis that needs
+    it: spec review for a reviewer (CR-4), exposure for an implementer (CR-7).
+  - A level above `L1` comes only from the WP25 audit (CR-2). A `registered`-only session
+    contributes `L1`, labelled `self-reported` (epic §5.2).
+- **Opener-supplied fields are statements (R8).** Nothing in `open` states a parent, so an opener
+  cannot misreport one. `session_id` and `dispatch_id` count as evidence only through `bound`. A
+  subagent registered with an empty `dispatch_id` fails the root check, because its transcript
+  is a subagent's, and stays `registered`; a subagent dispatched without a praxia header has no
+  `dispatch_id` and can only be registered that way. `prompt_author` and the worktree are
+  statements. The `spec_sha256` in force is checked against the transcript at `assess` (CR-4).
 - **Segments.** A resumed or compacted session keeps its `session_id`. It opens segment n+1 only after
   segment n is sealed. Transcript bytes after the last seal with no new segment are a
   `post_seal_activity` finding.
 - **Transcript retention.** For `implementer` sessions `seal` copies the transcript into the
   content-addressed parity store (the archive WP25 reads); other roles hash and reference (OD-CR6).
   A `referenced` implementer seal cannot exceed `L1`.
-- **Role disjointness** uses `same_lineage(a, b)`: `same_actor(a, b)`, or one is in the other's parent chain **and that
-  chain member holds a role on the record**, meaning a `cleanroom_session` `open` of the record
-  whose pair equals the member's pair. `same_actor` itself is unchanged (epic §10.2). Equal
-  `session_id` alone is not shared lineage: two subagents of one top-level session share it and are
-  different actors (A2, A10). So an orchestrator (S, empty) holds no role unless it has its own
-  `open`; a sibling subagent's role does not make it role-holding.
-  - A session that holds no role on the record may be the parent of sessions in any role.
+- **Role disjointness** uses `same_lineage(a, b)`: true when `same_actor(a, b)`; or the parent of
+  `a` is the pair of `b` and `b` holds a role on the record; or the same with `a` and `b`
+  exchanged. The parent is the known parent above, or none. "Holds a role" means a
+  `cleanroom_session` `open` of the record whose pair equals that pair. `same_actor` is unchanged
+  (epic §10.2). Equal `session_id` alone is not shared lineage: two subagents of one top-level
+  session share it and are different actors (A2, A10). An orchestrator (S, empty) holds no role
+  unless it has its own `open`; a sibling's role does not make it role-holding. `open` tests the
+  new session against the existing role holders, and `assess` tests every pair of role holders
+  with stored evidence, so the order of `open`s does not matter.
+  - A top-level session that holds no role on the record may dispatch sessions in any role.
   - `spec_author` and `verifier` may share a lineage: both read upstream.
   - `spec_reviewer` and `implementer` must each be lineage-disjoint from every other role.
   - A session that is itself the spec author or a verifier cannot dispatch the reviewer or the
     implementer. A role-less session or a person must.
+  - **Intended orchestration.** A role-less top-level session, or a person, dispatches every
+    role as a direct subagent, with a praxia header, and registers it. Three setups leave a
+    reviewer or implementer without known lineage, which is not waivable: a lead subagent that
+    dispatches the roles below itself, a dispatch with no header, and a surface with no praxia
+    records. The report prints the remedy (CR-8).
 - Declarations keep string `implementer_sessions[]`. A string equal to a `session_key` is looked up;
   any other string is a legacy value and stays valid.
 
 AC-1.1 `bth cleanroom session open --record R --role implementer --worktree W ...` appends an `open` entry with the computed git values and prints the `session_key`.
 AC-1.2 `bth cleanroom session seal <key> --segment N --transcript P` appends a `seal` entry; for implementers the transcript is copied and verified by sha256 and the git values are computed.
-AC-1.3 `bth parity declare` reports `sessions_registered` and `sessions_bound` separately.
+AC-1.3 `bth parity declare` reports `sessions_registered` and `sessions_bound` separately; `sessions_bound` is computed from the `open` and `seal` entries, and an unsealed segment is registered.
 AC-1.4 A declaration with legacy free-string sessions validates unchanged; both flags false.
 AC-1.5 MCP mirror for both commands.
-AC-1.6 Probe, run 2026-12-10 (result in A10): a top-level session's `session_id` is readable; a subagent's own id is not. The package is not blocked, because the dispatcher supplies a subagent's ids at `open` and the dispatch record corroborates them. A test fixes the identity rule: two subagents of one session are different actors; a subagent whose `join` record's meta fixture reads `spawnDepth` 1 with no `parentAgentId` has its session's top-level actor as corroborated parent; and the same subagent with a fixture reading `spawnDepth` 2 and a `parentAgentId` reads `lineage_unknown` (A25). On a surface with no readable id and no dispatch record, sessions stay `registered`.
+AC-1.6 Probe, run 2026-12-10 (result in A10): a top-level session's `session_id` is readable; a subagent's own id is not. The package is not blocked, because the dispatcher supplies a subagent's ids at `open` and the dispatch record corroborates them. A test fixes the identity rule: two subagents of one session are different actors; a subagent whose `join` record's meta fixture reads `spawnDepth` 1 with no `parentAgentId` has its session's top-level actor as known parent; and the same subagent with a fixture reading `spawnDepth` 2 and a `parentAgentId` reads `lineage_unknown` (A25). Further fixtures: two `join` records for one dispatch id, and no `mint` record (neither is `bound`); a top-level transcript whose only `agentId` is nested inside a launch result (`root_seen` true); a subagent transcript (`root_seen` false); a repeat `seal` that fills evidence that was not `bound`, and one that leaves `bound` evidence unchanged. On a surface with no readable id and no dispatch record, sessions stay `registered`.
 AC-1.7 A test fixes `impl_tree_sha256` semantics on a repository holding a directory whose name contains `*`, a sibling directory sharing a name prefix, and nested files: the value is the same for any argument order, a path matches only itself and what lies under it, a path with no entry is refused, and a mode change alone changes the value.
-AC-1.8 Probe, run 2026-12-10 (result in A14): dispatch records and transcripts are not writable from a sandboxed session and are forgeable outside the sandbox. `bound` is therefore labelled `corroborated` at `L1` in the report, and a test asserts that label. A collector on another surface is probed the same way before it counts.
+AC-1.8 Probe, run 2026-12-10 (result in A14): dispatch records and transcripts are not writable from a sandboxed session and are forgeable outside the sandbox. `bound` is therefore corroboration, and the states that rest on it carry the `(corroborated)` label at every level (CR-8, AC-8.10). A collector on another surface is probed the same way before it counts.
 AC-1.9 In each of the two detectable cases (cwd inside a marked worktree; caller id equal to the session being registered) `open` and `seal` are refused and leave the ledger byte-identical.
-**NC:** two lineage-related sessions opened as `implementer` and `spec_reviewer` [refused, `CLEANROOM_ACTOR_CONFLICT`]; a role-less orchestrator dispatching spec author, reviewer and implementer as three subagents that share its `session_id` [allowed]; a subagent dispatched by another subagent [`lineage_unknown`]; an `open` naming a real `session_id` with an invented `dispatch_id` [`registered`, not `bound`]; an `open` by one session naming a dispatch that another session made [`registered`]; an implementer `open` whose `prompt_sha256` differs from the `mint` record's [`registered`]; a subagent spec author that dispatches its reviewer as a nested subagent [spec-review `not_evaluated`, `lineage_unknown`]; a spec-author session dispatching its own reviewer [refused, `CLEANROOM_ACTOR_CONFLICT`]; an implementer `open` on a record with no `[implementation] paths` [refused, `record_has_no_impl_paths`]; a path given as `src/*.py` [declaration invalid]; an implementer `open` whose tree hash differs from the previous `seal`'s [recorded; isolation reason `unsessioned_change`]; two implementer sessions open at once on one record [`overlapping_segments`]; a file under `paths` moved out of `paths` between two sessions [`unsessioned_change`]; an `open` under a key no collector sees [`registered`, not `bound`, `L1`]; `seal` for an unknown key [refused]; a second `open` for the same key, role and segment [idempotent]; a `seal` whose transcript sha256 differs from a prior `seal` of that segment [refused, `CLEANROOM_SEAL_CONFLICT`]; segment 1 opened before segment 0 is sealed [refused]; a `bound` implementer whose opener gave an empty parent while the dispatch record shows one [exposure `failed`, `parent_misreported`].; `open` run from inside a marked worktree [refused, `CLEANROOM_SELF_REGISTRATION`]; `seal` after the stored worktree was removed [refused, `worktree_missing`]; `seal` when the refs snapshot blob is missing [refused]; declared `paths` widened after the last seal [`paths_mismatch` at `assess`]; an implementer `open` with no `prompt_author` [refused]. The `open`-before-release and exposed-lineage refusals are specified in CR-4 and CR-7, which CR-1 does not depend on.
+**NC:** two lineage-related sessions opened as `implementer` and `spec_reviewer` [refused, `CLEANROOM_ACTOR_CONFLICT`]; a role-less orchestrator dispatching spec author, reviewer and implementer as three subagents that share its `session_id` [allowed]; a subagent dispatched by another subagent [`lineage_unknown`]; an `open` naming a real `session_id` with an invented `dispatch_id` [`registered`, not `bound`]; an `open` by one session naming a dispatch that another session made [`registered`]; an implementer `open` whose `prompt_sha256` differs from the `mint` record's [`registered`]; a subagent spec author that dispatches its reviewer as a nested subagent [spec-review `not_evaluated`, `lineage_unknown`]; a spec-author session dispatching its own reviewer [refused, `CLEANROOM_ACTOR_CONFLICT`]; an implementer `open` on a record with no `[implementation] paths` [refused, `record_has_no_impl_paths`]; a path given as `src/*.py` [declaration invalid]; an implementer `open` whose tree hash differs from the previous `seal`'s [recorded; isolation reason `unsessioned_change`]; two implementer sessions open at once on one record [`overlapping_segments`]; a file under `paths` moved out of `paths` between two sessions [`unsessioned_change`]; an `open` under a key no collector sees [`registered`, not `bound`, `L1`]; `seal` for an unknown key [refused]; a second `open` for the same key, role and segment [idempotent]; a `seal` whose transcript sha256 differs from a prior `seal` of that segment [refused, `CLEANROOM_SEAL_CONFLICT`]; segment 1 opened before segment 0 is sealed [refused]; a subagent implementer registered with an empty `dispatch_id` [`registered`; exposure `lineage_unknown`]; a reviewer registered with an invented top-level `session_id` [`registered`; spec-review `lineage_unknown`]; a dispatch with two `join` records [`registered`]; a `seal` run where the dispatch records cannot be read, then a repeat `seal` where they can [a second `collector_evidence`; `bound`]; `open` run from inside a marked worktree [refused, `CLEANROOM_SELF_REGISTRATION`]; `seal` after the stored worktree was removed [refused, `worktree_missing`]; `seal` when the refs snapshot blob is missing [refused]; declared `paths` widened after the last seal [`paths_mismatch` at `assess`]; an implementer `open` with no `prompt_author` [refused]. The `open`-before-release and exposed-lineage refusals are specified in CR-4 and CR-7, which CR-1 does not depend on.
 
 ### CR-2 Isolation axis: state rule, and consuming WP23-25 (G1, G2)
 
@@ -438,8 +470,8 @@ consumer and workspace scan** need WP24, WP25 and CR-3.
   (`L1` | `L2-hook` | `L2-os`), `l3` (bool), `findings[]`, `sessions[]` (pairs, A15), and its sha256.
   No parallel audit record is created. The audit record carries no record id (A15), so an audit
   belongs to a record when one of its `sessions[]` pairs equals the (`session_id`, `agent_id`) of
-  one of the record's implementer segments. A subagent segment's `agent_id` is the one in its
-  `collector_evidence` (CR-1); a subagent segment without one is never covered, so it cannot be
+  one of the record's implementer segments. A subagent segment's `agent_id` is the `join_agent_id` in its
+  `collector_evidence` (CR-1); a subagent segment whose evidence has none is never covered, so it cannot be
   matched by an audit of its parent. Matching by pair is a requirement on WP25's spec (A15). With several such audits, the audit value is the lowest `level_achieved`
   among them, `findings[]` is their union, and coverage is the union of their `sessions[]`, by pair. `l3` is true only when it is true in every
   associated audit. Over-association is a conservative residual: an audit whose `sessions[]`
@@ -502,8 +534,13 @@ set of numeric literals with more than three significant digits.
   `verifier` `open` (CR-6), in the same order: the check runs first, and a run refused at `enforce`
   writes nothing. `--record R` names the record whose module entries supply the licence or contract
   id. `--record` is required, so every fingerprint run is tied to a record that can show its verdict. The command
-  then appends a `cleanroom_exposure` entry (source `fingerprint_run`) for the actor that runs it
-  (CR-7).
+  then appends a `cleanroom_exposure` entry (source `fingerprint_run`). `--session-key K` is required
+  when the caller is a session: K names a `verifier` `open` of record R, and the entry is for K's
+  pair. The caller cannot be derived, because a subagent reads as its parent (CR-1); without the
+  key a verifier subagent's run would be recorded against its orchestrator and expose every
+  implementer that orchestrator dispatches. A person may omit the key; the entry is then for the
+  person. A session caller with no key, or a key that is not a verifier `open` of R, is refused,
+  nothing written (CR-7).
 - **Protection (R4).** Deny-policy generation (WP24) adds the store root, the verifier-only TOML
   directory and the parity store as denied roots, and the WP24 canary check plants a canary under the
   store root. Writing a fingerprint needs no WP24; relying on its secrecy does.
@@ -512,8 +549,8 @@ AC-3.1 The command writes the fingerprint and prints its sha256 and the deciding
 AC-3.2 Re-running on the same checkout and parameters verifies the stored entry and writes nothing.
 AC-3.3 `project_implementer_view` output contains no fingerprint field (test over the full key set).
 AC-3.4 Once WP24 exists: a generated deny policy lists the three roots; at `L2-os` the store canary is invisible in the session; at `L2-hook` a tool call naming the store is denied.
-AC-3.5 A fingerprint run leaves one exposure entry for its actor.
-**NC:** no store configured [refused, names the four layers]; store inside a worktree that has `.bathos-cleanroom.toml` [refused]; store inside another project's data directory [refused]; checkout HEAD differs from `--revision` [refused]; a stored entry whose bytes do not match its key [`failed` on read, never reused]; `read_for_spec` blocked for the record's upstream, gate at `enforce` [refused, no fingerprint and no ledger entry written]; the same at `shadow` [runs; licence axis `access_blocked`]; no `--record` [refused].
+AC-3.5 A fingerprint run leaves one exposure entry, for the pair its `--session-key` names or for the person who ran it.
+**NC:** no store configured [refused, names the four layers]; store inside a worktree that has `.bathos-cleanroom.toml` [refused]; store inside another project's data directory [refused]; checkout HEAD differs from `--revision` [refused]; a stored entry whose bytes do not match its key [`failed` on read, never reused]; `read_for_spec` blocked for the record's upstream, gate at `enforce` [refused, no fingerprint and no ledger entry written]; the same at `shadow` [runs; licence axis `access_blocked`]; no `--record` [refused]; a session caller with no `--session-key` [refused]; a key naming an implementer `open` [refused].
 
 ### CR-4 Spec-review gate (G4)
 
@@ -618,18 +655,22 @@ paired control, and a person's release.
     every `spec_sha256` an implementer segment worked under, a release entry that precedes that
     segment's `open` in ledger order (R6), with a scan, a real review whose checklist recomputes as all `pass` and
     a paired control with every item found; and, for every implementer segment, a prompt scan with no flag, and a prompt
-    and a spec sha256 that recompute from the transcript; and the reviewer and every spec author
-    of the record are top-level sessions or subagents whose parent is corroborated (CR-1).
+    and a spec sha256 that recompute from the transcript; and every reviewer session that wrote a
+    review a relied-on release names, the real one and the control, has known lineage (CR-1).
   - `waived`: as `verified`, but resting on a release adjudication or a `cleanroom_waiver` (§4).
   - A release entry whose named review or control does not recompute as clean cannot be written by
     the command. One found in the ledger is `evidence_missing` (R3).
   - Gaps: `no_inputs` (no implementer segment, R9); `scan_absent` (the scan does not exist yet, WP25
     unbuilt; at `shadow` a release may be recorded with `scan: not_evaluated`, at `enforce` it is
     refused); `prompt_unscanned`; `spec_sha_unverifiable`; `prompt_sha_unverifiable`;
-    `lineage_unknown` (the reviewer, or any spec author session of the record, is a subagent
-    whose parent is not corroborated, CR-1). The remedy is a new review by a reviewer dispatched
-    directly by a role-less top-level session. A reviewer whose corroborated parent holds a
-    role is still refused at `open` (`CLEANROOM_ACTOR_CONFLICT`).
+    `lineage_unknown` (a reviewer session that wrote a relied-on review has no known lineage,
+    CR-1: unsealed, `registered` only, nested, or not a top-level session). The remedy is a new
+    review by a reviewer dispatched directly by a role-less top-level session or a person, sealed,
+    with a new release. A reviewer session that no relied-on release names does not count. A
+    reviewer whose parent holds a role is refused at `open` (`CLEANROOM_ACTOR_CONFLICT`). Spec
+    author sessions are not in this clause: a reviewer that itself dispatched a spec author or a
+    verifier is not detected, which is part of the residual on what a dispatching session
+    received (CR-7).
   - Failures: `opened_before_release`; `reviewer_exposed`; `scan_flag` (a flag the release did not
     adjudicate); `prompt_flag`; `spec_sha_mismatch`;
     `prompt_sha_mismatch`.
@@ -651,7 +692,7 @@ AC-4.4 `bth cleanroom assess` derives the axis from ledger entries and session r
 AC-4.5 The template set has at least one template per C1-C3 and a test asserts it holds no identifier from any configured fingerprint.
 AC-4.6 Probe, run 2026-12-10 (result in A16): on a Claude Code subagent transcript the prompt recomputes and the spec text does not, so the spec is identified by the prompt's marker line. A test recovers the prompt and marker from a fixture transcript, and fixtures with no marker, two markers, and a marker not at the start of a line each give `spec_sha_unverifiable`. A surface or session kind where the prompt does not recompute stays at `prompt_sha_unverifiable` and `spec_sha_unverifiable`; top-level implementer sessions are probed before they are relied on.
 AC-4.7 `bth cleanroom scan-prompt` appends the count-only `prompt` scan entry and prints a count and flag ids only; MCP mirror.
-**NC:** reviewer lineage shared with the spec author [`CLEANROOM_ACTOR_CONFLICT`]; reviewer with an exposure entry [at `enforce`: `open` refused, `CLEANROOM_EXPOSED`; at `shadow`: recorded, axis `failed`, `reviewer_exposed`]; release judgement by an agent [refused]; a constant row with no source [C3 fails; `spec-release` refused at every stage, `CLEANROOM_REVIEW_UNCLEAN`; an implementer `open` naming that spec is `opened_before_release`]; control review misses an inserted item [`spec-release` refused at every stage, `CLEANROOM_REVIEW_UNCLEAN`]; a release naming the control spec's hash [refused]; implementer `open` entry preceding the release entry [at `shadow`: axis `failed`, `opened_before_release`; at `enforce`: `open` refused, `CLEANROOM_SPEC_UNRELEASED`]; spec bytes changed after release with no new `spec_sha256` [hash mismatch, `failed`]; a release naming a review of a different `spec_sha256` [refused]; release at `enforce` with no scan [refused]; the same `session_key` on the real and the control review [refused, `CLEANROOM_CONTROL_SHARED`]; prompt marker names a spec sha256 that differs from the `open` entry [`failed`, `spec_sha_mismatch`]; a prompt with no marker line [`not_evaluated`, `spec_sha_unverifiable`]; a prompt with two marker lines [the same]; a reviewer that is a nested subagent, or whose dispatch has no `join` record [`not_evaluated`, `lineage_unknown`]; `spec_derived_use` blocked, gate at `enforce` [release refused]; an implementer `open` with no prompt scan, gate at `shadow` [`prompt_unscanned` finding]; the same at `enforce` [refused]; a prompt containing a flagged upstream identifier [at `shadow`: `failed`, `prompt_flag`, until a person waives the named flag after the seal; at `enforce`: `open` refused, `CLEANROOM_PROMPT_FLAGGED`]; a prompt scan entry appended after the `open` [`prompt_unscanned`]; a transcript whose prompt differs from `prompt_sha256` [`failed`, `prompt_sha_mismatch`]; a release that adjudicates one scan flag by id [axis `waived`, the id listed]; a release with a `code_like` row not adjudicated [refused at every stage, `CLEANROOM_REVIEW_UNCLEAN`]; a release at `enforce` with a scan flag not adjudicated [refused]; the same at `shadow` [recorded; axis `failed`, `scan_flag`]; a release adjudicating a `code_like` row of kind `algorithm_step` by its row id [C4 passes; axis `waived`]; a `code_like` row of kind `constant`, adjudicated [C3 fails; release refused, `CLEANROOM_REVIEW_UNCLEAN`]; `scan-prompt` run by a session holding the implementer role [refused]; a prompt that inlines spec text containing a flagged element [flag; at `enforce` the `open` is refused, `CLEANROOM_PROMPT_FLAGGED`; the remedy is to name the spec by path or marker]; a record with releases but no implementer segment [`not_evaluated`, `no_inputs`].
+**NC:** reviewer lineage shared with the spec author [`CLEANROOM_ACTOR_CONFLICT`]; reviewer with an exposure entry [at `enforce`: `open` refused, `CLEANROOM_EXPOSED`; at `shadow`: recorded, axis `failed`, `reviewer_exposed`]; release judgement by an agent [refused]; a constant row with no source [C3 fails; `spec-release` refused at every stage, `CLEANROOM_REVIEW_UNCLEAN`; an implementer `open` naming that spec is `opened_before_release`]; control review misses an inserted item [`spec-release` refused at every stage, `CLEANROOM_REVIEW_UNCLEAN`]; a release naming the control spec's hash [refused]; implementer `open` entry preceding the release entry [at `shadow`: axis `failed`, `opened_before_release`; at `enforce`: `open` refused, `CLEANROOM_SPEC_UNRELEASED`]; spec bytes changed after release with no new `spec_sha256` [hash mismatch, `failed`]; a release naming a review of a different `spec_sha256` [refused]; release at `enforce` with no scan [refused]; the same `session_key` on the real and the control review [refused, `CLEANROOM_CONTROL_SHARED`]; prompt marker names a spec sha256 that differs from the `open` entry [`failed`, `spec_sha_mismatch`]; a prompt with no marker line [`not_evaluated`, `spec_sha_unverifiable`]; a prompt with two marker lines [the same]; a relied-on reviewer that is a nested subagent, or whose dispatch has not exactly one `mint` and one `join` record, or that is unsealed, or that was registered with an invented top-level `session_id` [`not_evaluated`, `lineage_unknown`]; `spec_derived_use` blocked, gate at `enforce` [release refused]; an implementer `open` with no prompt scan, gate at `shadow` [`prompt_unscanned` finding]; the same at `enforce` [refused]; a prompt containing a flagged upstream identifier [at `shadow`: `failed`, `prompt_flag`, until a person waives the named flag after the seal; at `enforce`: `open` refused, `CLEANROOM_PROMPT_FLAGGED`]; a prompt scan entry appended after the `open` [`prompt_unscanned`]; a transcript whose prompt differs from `prompt_sha256` [`failed`, `prompt_sha_mismatch`]; a release that adjudicates one scan flag by id [axis `waived`, the id listed]; a release with a `code_like` row not adjudicated [refused at every stage, `CLEANROOM_REVIEW_UNCLEAN`]; a release at `enforce` with a scan flag not adjudicated [refused]; the same at `shadow` [recorded; axis `failed`, `scan_flag`]; a release adjudicating a `code_like` row of kind `algorithm_step` by its row id [C4 passes; axis `waived`]; a `code_like` row of kind `constant`, adjudicated [C3 fails; release refused, `CLEANROOM_REVIEW_UNCLEAN`]; `scan-prompt` run by a session holding the implementer role [refused]; a prompt that inlines spec text containing a flagged element [flag; at `enforce` the `open` is refused, `CLEANROOM_PROMPT_FLAGGED`; the remedy is to name the spec by path or marker]; a record with releases but no implementer segment [`not_evaluated`, `no_inputs`].
 
 ### CR-5 Similarity axis: calibration before use (G5)
 
@@ -761,12 +802,13 @@ AC-6.3 Output for this axis says "policy verdict"; a test asserts "compliant", "
   The reviewer receives a spec revision before its release, because review precedes release. An
   implementer receives it only after release (CR-4). Verifier output is verifier-only (R4): a
   dispatching session receives counts. Receiving a spec revision is not recorded as exposure.
-- **Lineage rule (conservative).** A session with an actor in its parent chain (CR-1) that has a
-  matching exposure entry is exposed. Entries are matched by pair, so a subagent verifier's entry
-  does not expose its orchestrator or its siblings. So the session that read upstream, or ran `fingerprint`, cannot dispatch the
-  implementer; a session with no entry for that upstream must. The chain is taken from collectors
-  only (R8, CR-1). A role-less orchestrator that dispatched the spec author has no entry and may
-  dispatch the implementer.
+- **Lineage rule (conservative).** The lineage of an implementer session is its own pair and, when
+  it has a known parent (CR-1), that parent. A session whose lineage holds a pair with a matching
+  exposure entry is exposed. Entries are matched by pair, so a subagent verifier's entry does not
+  expose its orchestrator or its siblings. So the session that read upstream, or ran
+  `fingerprint` under its key (CR-3), cannot dispatch the implementer; a session with no entry for
+  that upstream must. Lineage comes from stored `collector_evidence` only (R8, CR-1). A role-less
+  orchestrator that dispatched the spec author has no entry and may dispatch the implementer.
 - **Residual: what the dispatching session received (stated in every assessment).** The
   dispatching session may have received a spec draft that was later flagged and revised, and it
   receives whatever a spec author or verifier session returns to it. R4 limits what the verifier
@@ -788,18 +830,18 @@ AC-6.3 Output for this axis says "policy verdict"; a test asserts "compliant", "
   assessment is undetected; the write-deny on the parity store (R4) is the control.
 - **Axis state.**
   - `not_evaluated`: `no_inputs` (no implementer segment, R9); `lineage_unknown` (an implementer
-    segment whose parent chain is not collector-corroborated, which includes every `registered`-only
-    session). Such a record is never `verified` on this axis.
-  - `failed`: `exposed_session` (one per matching entry for an implementer session or a member of
-    its parent chain); `exposed_person` (one per matching entry for a person as defined above); or
-    `parent_misreported` (CR-1).
+    segment whose session has no known lineage, CR-1: `registered` only, unsealed, nested, or not
+    a top-level session). Such a record is never `verified` on this axis.
+  - `failed`: `exposed_session` (one per matching entry for a pair in the lineage of an
+    implementer segment); or `exposed_person` (one per matching entry for a person as defined
+    above).
   - `verified`: neither.
   - `waived`: every matching entry is waived by name (§4).
 
 AC-7.1 `bth cleanroom exposure add|list`, and an automatic entry from `session open` for `verifier` and `spec_author`.
-AC-7.2 Implementer `session open` checks the ledger over the lineage, `opened_by` and `prompt_author`. A match refuses the `open` (`CLEANROOM_EXPOSED`) when `cleanroom_exposure` is at `enforce`; otherwise the `open` is recorded and the axis fails.
+AC-7.2 Implementer `session open` checks the ledger over the lineage (its own pair, with the parent taken as (`session_id`, empty)), `opened_by` and `prompt_author`; `assess` is authoritative. A match refuses the `open` (`CLEANROOM_EXPOSED`) when `cleanroom_exposure` is at `enforce`; otherwise the `open` is recorded and the axis fails.
 AC-7.3 `assess` re-checks, so exposure recorded after `open` still fails the axis.
-**NC:** implementer whose parent is a `verifier` or `spec_author` session for the same upstream [refused in `enforce`, `CLEANROOM_EXPOSED`]; implementer whose role-less parent also dispatched the spec author [allowed]; implementer whose parent ran `fingerprint` for the same upstream [refused in `enforce`, `CLEANROOM_EXPOSED`]; same upstream under a mirror URL or an owner-added alias [same identity]; an unrelated upstream [allowed]; implementer prompt authored by an exposed person, no waiver [`failed`, `exposed_person`]; an exposed person runs `open` for a prompt someone else wrote [`failed`, `exposed_person`]; a verifier `open` on a record with modules from two upstreams [two exposure entries]; the same with a waiver by that person naming the entry [`waived`, `waiver_by_exposed_person: true`]; a `registered`-only implementer [`not_evaluated`, `lineage_unknown`]; a verifier that dispatches an implementer and registers it with an empty parent while the dispatch record shows the parent [`failed`, `parent_misreported`]; deleted middle ledger entry [`verify_chain` fails; `assess` fails]; ledger head below a stored head [`assess` fails].
+**NC:** implementer whose parent is a `verifier` or `spec_author` session for the same upstream [refused in `enforce`, `CLEANROOM_EXPOSED`]; implementer whose role-less parent also dispatched the spec author [allowed]; implementer whose parent ran `fingerprint` for the same upstream [refused in `enforce`, `CLEANROOM_EXPOSED`]; same upstream under a mirror URL or an owner-added alias [same identity]; an unrelated upstream [allowed]; implementer prompt authored by an exposed person, no waiver [`failed`, `exposed_person`]; an exposed person runs `open` for a prompt someone else wrote [`failed`, `exposed_person`]; a verifier `open` on a record with modules from two upstreams [two exposure entries]; the same with a waiver by that person naming the entry [`waived`, `waiver_by_exposed_person: true`]; a `registered`-only implementer [`not_evaluated`, `lineage_unknown`]; a verifier that dispatches an implementer and registers it with an empty `dispatch_id` [`registered`; `not_evaluated`, `lineage_unknown`]; a verifier subagent's nested implementer, registered with its real ids [`not_evaluated`, `lineage_unknown`]; deleted middle ledger entry [`verify_chain` fails; `assess` fails]; ledger head below a stored head [`assess` fails].
 
 ### CR-8 Assessment record and consumption (G8)
 
@@ -828,9 +870,12 @@ AC-7.3 `assess` re-checks, so exposure recorded after `open` still fails the axi
     whose sessions it names, and an older, lower audit is never superseded; a fingerprint made under
     another record does not count as this record's; the marker shows which spec revision the prompt
     named, not what the file at that path held when it was read; collector records are forgeable
-    outside the sandbox, so a state that rests on them is corroborated, not proven, at `L1`; a
-    subagent that ran its own `open` is recorded as its parent; a process a top-level session
-    started outside the dispatch tool is in no parent chain.
+    outside the sandbox, so a state that rests on them is corroborated, not proven, at every level; a
+    subagent that ran its own `open` is recorded as its parent; a session started outside the
+    dispatch tool (a shell-launched `claude`) is a top-level session with no recorded parent;
+    which real top-level session, or which real dispatch, an `open` names is the opener's
+    statement, tied only to a transcript or dispatch record that exists; a reviewer that itself
+    dispatched a spec author or verifier is not detected.
 - **Not in the content:** gate stages (read at claim-check time), `appended_at`, the assessment id,
   dispatch ordering, and the global ledger head (stored in the ledger entry payload for the CR-7
   tamper check).
@@ -935,12 +980,22 @@ AC-7.3 `assess` re-checks, so exposure recorded after `open` still fails the axi
     and by `unmet: <axis>:<state>` for every axis that is neither `verified` nor `waived`, required
     or not. A non-required axis never changes the form.
   - The claim's own wording is echoed only inside a delimited `claim_text` field.
-  - **Corroborated states.** An axis state that rests on a `bound` session or on a corroborated
-    parent (exposure, and the lineage part of spec review) prints as `<state> (corroborated)`
-    unless the condition in CR-1 holds: the deny policy lists the collector files and the level
-    achieved is above `L1`. The state itself and the three line forms are unchanged. Example:
+  - **Corroborated states.** `exposure verified` and `spec_review verified` rest on
+    `collector_evidence` (CR-1). They print as `exposure verified (corroborated)` and
+    `spec_review verified (corroborated)` at every level achieved. The label depends on the
+    state alone: the verifier, the spec author and the dispatcher are under no deny policy and
+    could forge the collector records (A14), so no isolation level removes it. The three line
+    forms are unchanged. Example:
     `isolation waived (audit_absent, level_l1), exposure verified (corroborated), achieved L1`.
-    At `L1` isolation is never `verified`, so such a line is never the plain `evidenced` form.
+  - **Remedy lines.** Every `lineage_unknown` is followed by the remedy for its cause: no
+    `mint` record, or not exactly one `mint` and one `join` ("dispatch again with a complete
+    praxia header and register that dispatch"); a nested subagent ("dispatch it from a
+    role-less top-level session or a person, not from a subagent"); dispatch records or meta
+    file unreadable ("repeat `seal` where they can be read"); a top-level `open` whose
+    transcript fails the root check, or ids that do not match the dispatch record ("register a
+    new session"); an unsealed reviewer ("seal it"). For a reviewer the remedy is completed by
+    a new review pair and release. For an implementer segment it needs a new record, as
+    `segment_unsealed` does: an earlier bad segment keeps the gap.
 - **Existing claims.** `bth claim validate` applies the same checks to already-registered claims and
   reports `legacy_claim_unassessed`; the claim file is not rewritten (OD-CR10).
 
@@ -970,7 +1025,7 @@ AC-8.6 `claims_independence` is the single predicate used by the existing loop a
 AC-8.7 The stage loader accepts `clean_room_hook` and the four new gate names beside G codes, and a gate with no mode-state file resolves to `shadow` with finding `gate_unconfigured` (test; today the loader drops non-G names, `parity/gate_ladder.py:345-349`).
 AC-8.8 A run whose entries cite two records is refused unless both pass (test: one current, one stale).
 AC-8.9 The three forms of the independence line are produced for their cases, including a claim refused as stale whose stored axes are all `verified`, a claim with no assessment, and a claim citing two records; a report with no claim prints the `(no run checked)` line (test).
-AC-8.10 A record at `L1` with exposure `verified` prints `exposure verified (corroborated)` in the report and in every claim-check line; the same record with the collector files in the deny policy and a level above `L1` prints `exposure verified` (test).
+AC-8.10 A record whose exposure is `verified` prints `exposure verified (corroborated)`, and one whose spec review is `verified` prints `spec_review verified (corroborated)`, in the report and in every claim-check line, at `L1` and at `L2-hook`; a record whose relied-on reviewer is nested prints `spec_review not_evaluated (lineage_unknown)` followed by its remedy line (test).
 **NC:** independence claim over a run with no `port_provenance` [refused, any stage, `no_assessment`]; run with `port_provenance` but no `cleanroom_record_id` [refused, any stage]; `cleanroom_record_id` not in the store [refused]; legacy record, no assessment [refused, any stage]; isolation `not_evaluated`, every other axis `verified`, all gates at `shadow` [refused, `isolation_not_evidenced`]; the same with a person's waiver naming `audit_absent` and `level_l1` [not refused; report shows `isolation: waived (audit_absent, level_l1), achieved L1`]; a waiver naming `audit_absent` only [not `waived`; refused]; that waiver, then a new implementer segment sealed [waiver void; refused]; a record with no implementer session and a waiver entry [waiver void, `no_inputs`; refused]; a required axis other than isolation `not_evaluated`, its gate at `enforce` [refused]; the same at `shadow` [finding, not refused, `independence: not evidenced`]; a sidecar-only commit after the last seal, clean tree [covered]; the sealed branch squash-merged, tree under `paths` identical [covered]; an edit under `paths` after the last seal [refused, `tree_not_sealed`]; a dirty run [refused, `run_dirty`]; a run with `git_hash = "unknown"` [refused, `run_sha_unknown`]; a run from a repository that lacks the commit [refused, `assessment_scope_unverifiable`]; `cleanroom_record_id` naming a verified record whose sealed tree differs [refused, `tree_not_sealed`]; a run citing a record for a different upstream [refused, `upstream_mismatch`]; an exposure entry for an unrelated upstream after the assessment [not stale]; a new exposure entry for an intersecting upstream [refused, `assessment_stale`]; a waiver recorded after the assessment [refused, `assessment_stale`, until `assess` is re-run]; `[implementation] paths` edited after the assessment [refused, `assessment_stale`]; a gate promoted from `shadow` to `enforce` [assessment sha256 unchanged, not stale]; store unreachable [refused, `cleanroom_store_unavailable`]; an already-registered independence claim with no assessment, on `claim validate` [`legacy_claim_unassessed`]; at `assess`, a stored input whose sha256 no longer matches [`failed`, `evidence_missing`]; `required_axes` omitted [all five required]; `required_axes` without `isolation` [claim invalid]; a run entry naming a module the cited record lacks [refused, `module_not_on_record`]; two module entries citing two records, one stale [refused, `assessment_stale` for that record]; every required axis `verified` [`independence: evidenced`]; isolation `waived`, the others `verified` [`independence: evidenced with waivers (isolation)`]; an alias added to `upstreams.toml` after the assessment [refused, `assessment_stale`]; a claim whose own text says "independent" [echoed inside `claim_text` only]; a claim refused `assessment_stale` whose stored axes are all `verified` [`independence: not evidenced`]; `required_axes = ["isolation"]`, isolation `waived`, exposure `failed` [`evidenced with waivers`, followed by `unmet: exposure:failed`]; a `port_provenance` block with only a top-level `cleanroom_record_id` [refused, `no_assessment`]; an entry with an empty `upstream`, whatever the other entries [refused, `upstream_mismatch`]; one entry for upstream X and one for upstream Z, both citing a record that attests only X [refused, `upstream_mismatch`]; one entry for X on record A and one with empty `module` and empty `upstream` on record A [refused, `upstream_mismatch`]; two entries whose upstreams each intersect their own record [passes this check]; a basis judgement superseded after the assessment [refused, `assessment_stale`]; a waiver judgement superseded after the assessment [refused, `assessment_stale`; on re-`assess` the waiver does not apply]; a calibration recorded for an unrelated language pair after the assessment [not stale]; a second audit record appearing for the record after the assessment [refused, `assessment_stale`].
 
 ### CR-9 Promotion
@@ -1062,7 +1117,9 @@ alone, or that an older audit has been superseded; that no fingerprint of the up
 under another record; that the file an implementer read held the spec revision its prompt named; that
 a dispatch record or transcript was not written by the session it describes, at `L1`, so exposure
 `verified` at `L1` is corroboration; that a subagent's `open` was run by its dispatcher and not by
-itself; that a top-level session did not start another process outside the dispatch tool; or
+itself; that no session started another outside the dispatch tool; that an `open` names the session that
+did the work; that the transcript hashed for a spec author, reviewer or verifier is that session's
+own, beyond the root check; that a reviewer did not itself dispatch a spec author or verifier; or
 compliance with any licence, contract, patent or trade-secret obligation. The report never uses
 "untainted", "compliant" or "cleared".
 
@@ -1186,8 +1243,14 @@ Claude Code 2.1.341. Nothing was written to any collector.
 | AC-1.8 collector forgery (A14) | Dispatch records and transcripts are not writable from a sandboxed session or its subagent. They are plain JSONL with no hash chain, so a session outside the sandbox could write them | `bound` is labelled corroboration at `L1`. The collector files become deny-policy roots (R4) |
 | AC-4.6 transcript recovery (A16) | The prompt recomputes, and its sha256 equals the one the dispatch hook recorded independently. The spec text does not recompute | The prompt carries a `spec_sha256:` marker line; `assess` reads the marker from the hash-checked prompt. What the file held when read is a stated residual |
 
-Not probed: other surfaces (Cursor, Antigravity); a top-level implementer session's transcript;
-the dispatch records of a nested spawn (A25); and
+Two further read-only probes were run for round 10:
+
+| Probe | Result | Change in r13 |
+|---|---|---|
+| Dispatch records of a nested subagent (A25) | One sample. The inner subagent has its own `mint` and `join` record; the `mint` carries the top-level `session_id`; the meta file reads `spawnDepth` 2 and a `parentAgentId` | The depth-1 rule needs the meta file, because a `mint` record alone is not enough. `parentAgentId` is not used to corroborate a nested parent; that upgrade is deferred |
+| Top-level against subagent transcript (A27) | Two of each. Subagent records all carry a top-level `agentId`; top-level records never do, though the key appears nested | The root check in CR-1 |
+
+Not probed: other surfaces (Cursor, Antigravity); a top-level implementer session's transcript; and
 writing to a collector from outside the sandbox, which was reasoned from the sandbox configuration
 and deliberately not attempted.
 
@@ -1221,6 +1284,39 @@ C9-10 is known to leave a way to grant again.
 
 Blocking objections by round: 6, 4, 3, 5, 2, 1, 1, 0, 4. Round 9 followed a design change (r11),
 not an earlier round's edits.
+
+## 16. Round 10 (targeted at the CR-1 identity rules of r12) and its disposition
+
+Challenger `dsp_62e87e4ca342918f`: NEEDS_WORK, 2 blocking, 8 warning, 1 suggestion. Defender
+`dsp_e13dfd303f62a622` conceded all eleven (five in part) and supplied one replacement block for
+the CR-1 identity bullets, which r13 applies. The direction given to the defender was a smaller
+model. Rows C9-03, C9-06 and C9-08 of section 15 are superseded by C10-05, C10-06 and C10-07, and
+the spec-author half of row C9-02 by C10-01.
+
+| Id | Severity | Finding | Change in r13 |
+|---|---|---|---|
+| C10-01 | blocking | A reviewer registered under an invented top-level session id read spec review `verified`; nothing stored showed a top-level session was real | `collector_evidence` for every role and both session kinds, with a root check on the transcript; spec review needs known lineage for every relied-on reviewer (CR-1, CR-4) |
+| C10-02 | blocking | `bound` could not be recomputed at `assess`: the stored evidence lacked the fields its definition used | `collector_evidence` holds every datum; `bound` is a function of the `open` and `seal` entries (CR-1) |
+| C10-03 | warning | A fingerprint run by a verifier subagent was recorded against its orchestrator | `fingerprint --session-key`, required for a session caller (CR-3) |
+| C10-04 | warning | Order of `open` and dispatch unstated; no rule said which reading wins | `open` before dispatch; `assess` on stored evidence is authoritative (CR-1) |
+| C10-05 | warning | The parent-chain walk could never exceed one step | Deleted. A known parent is always a top-level session (CR-1, CR-7) |
+| C10-06 | warning | Opener-supplied parent fields carried no information, and `parent_misreported` punished a typo | Fields removed; reason code retired (§4, CR-1, CR-7) |
+| C10-07 | warning | The condition for dropping `(corroborated)` was prose, undefined for spec review, and ignored who can forge | The label is constant at every level (CR-8, AC-8.10) |
+| C10-08 | warning | Zero or several dispatch records; headerless dispatch; a shell-launched session | Exactly one `mint` and one `join`, else not `bound`; residual widened to any session (CR-1, CR-8, §9) |
+| C10-09 | warning | Lead-subagent setups and other surfaces land permanently on a non-waivable gap | Intended orchestration stated; remedy lines printed (CR-1, CR-8) |
+| C10-10 | warning | Evidence absent at `seal` had no retry; other roles were not required to seal | Repeat `seal` fills evidence that is not `bound`; every role seals (CR-1) |
+| C10-11 | suggestion | The `join` record's `agent_id` was an unstated assumption | A28 |
+
+Corrections to the defender's text, from my own read of four transcripts: `isSidechain` is true on
+most records of a subagent transcript, not all, so A27 rests on the top-level `agentId` and the
+root check uses both keys. One choice of the defender's is kept as proposed and is not an owner
+decision yet: a repeat `seal` may fill evidence that was not `bound`.
+
+Not closed, all in the residual statement: a real top-level transcript sealed under an `open` that
+names a different actor's work; a session launched from a shell; a reviewer that dispatched a
+spec author or verifier; forged collector files.
+
+Blocking objections by round: 6, 4, 3, 5, 2, 1, 1, 0, 4, 2.
 
 ## Revision log
 
@@ -1320,4 +1416,12 @@ not an earlier round's edits.
   actor references are pairs; a subagent's parent is corroborated only at spawn depth 1;
   `collector_evidence` at `seal`; `bound` by full pair; `lineage_unknown` on the spec-review axis;
   audit coverage by pair; one marker line; `(corroborated)` label; withdrawal rules in §4. New
-  assumptions A25 (verified in part) and A26 (verified). Not reviewed.
+  assumptions A25 (verified in part) and A26 (verified). Its CR-1 identity rules were reviewed in
+  round 10; the rest of r12 was not.
+- r13 (2026-12-10): round 10, targeted at r12's identity rules. Challenger `dsp_62e87e4ca342918f`
+  raised C10-01 to C10-11 (2 blocking, 8 warning, 1 suggestion); defender `dsp_e13dfd303f62a622`
+  conceded all (five in part). Applied as in section 16. Removed: `parent_session_id` and
+  `parent_dispatch_id` on `open`, the parent-chain walk, the `parent_misreported` reason, and the
+  level condition on the `(corroborated)` label. Added: `collector_evidence` for every role, the
+  root check, repeat `seal`, `fingerprint --session-key`, remedy lines. A25 now verified for the
+  nested case (one sample); new A27 and A28. Not reviewed.
