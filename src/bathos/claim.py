@@ -463,21 +463,66 @@ def _check_parity_scope_comparison_kind(
     return None
 
 
+def _claim_is_registered(db: duckdb.DuckDBPyConnection | None, campaign_id: str | None) -> bool:
+    """True when the campaign already has a claim in the claim register (`claim_sha256` set)."""
+    if db is None or not campaign_id:
+        return False
+    try:
+        row = db.execute(
+            "SELECT claim_sha256 FROM campaigns WHERE id = ?", [campaign_id]
+        ).fetchone()
+    except Exception:
+        return False
+    return bool(row and row[0])
+
+
 def _check_port_provenance_for_claim(
     meta: Mapping[str, Any],
     confound: Mapping[str, Any],
     run_id: str,
+    *,
+    project_root: Path | None = None,
+    registered: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Verify `#2314` `[port_provenance]` metadata on a cited parity run.
 
     Enforces 'parity proves behaviour, never independence' and checks upstream revision
-    against `[confounds.reference_parity]` declarations when present.
+    against `[confounds.reference_parity]` declarations when present. A claim that asserts
+    independence is also refused unless a clean-room assessment backs it (CR-8); that check
+    runs before the early return below and resolves the parity store only for such claims.
+    The existing note stays first in the returned notes; the clean-room lines follow it.
     """
+    from bathos.parity.cleanroom_claim import (
+        check_independence_claim,
+        check_label_without_claim,
+        claims_independence,
+        refusal_error,
+    )
+
+    claims_independent = claims_independence(confound)
+    extra_errors: list[str] = []
+    extra_lines: list[str] = []
+    if claims_independent:
+        indep = check_independence_claim(
+            meta, run_id, project_root=project_root, registered=registered
+        )
+        if indep.refused:
+            extra_errors.append(refusal_error(indep, run_id))
+        extra_lines.extend(indep.lines)
+        extra_lines.extend(f"finding: {f}" for f in indep.findings)
+    else:
+        label = check_label_without_claim(meta)
+        extra_lines.extend(label.lines)
+        extra_lines.extend(f"finding: {f}" for f in label.findings)
+
     raw_pp = meta.get("port_provenance")
     if raw_pp is None:
-        return [], []
+        return extra_errors, extra_lines
     if not isinstance(raw_pp, Mapping):
-        return [f"parity run '{run_id}' has malformed port_provenance metadata"], []
+        return [
+            f"parity run '{run_id}' has malformed port_provenance metadata",
+            *extra_errors,
+        ], extra_lines
 
     entries: list[Mapping[str, Any]] = []
     if raw_pp.get("upstream") or raw_pp.get("relationship"):
@@ -488,13 +533,6 @@ def _check_port_provenance_for_claim(
 
     ref_par_raw = confound.get("reference_parity")
     ref_par: Mapping[str, Any] = ref_par_raw if isinstance(ref_par_raw, Mapping) else {}
-    claims_independent = bool(
-        ref_par.get("independent")
-        or ref_par.get("clean_room")
-        or ref_par.get("claims_independence")
-        or confound.get("independent")
-        or confound.get("clean_room")
-    )
     expected_rev = str(
         ref_par.get("upstream_revision")
         or ref_par.get("expected_revision")
@@ -530,8 +568,8 @@ def _check_port_provenance_for_claim(
                 f"expected {expected_upstream!r}, got {up!r}"
             )
 
-    notes = ["parity proves behaviour, never independence"]
-    return errors, notes
+    notes = ["parity proves behaviour, never independence", *extra_lines]
+    return [*errors, *extra_errors], notes
 
 
 def check_regime_compatibility(
@@ -1111,7 +1149,11 @@ def validate_claim(
                     )
                     continue
                 pp_errs, pp_notes = _check_port_provenance_for_claim(
-                    meta, confound, str(resolved_run_id)
+                    meta,
+                    confound,
+                    str(resolved_run_id),
+                    project_root=workspace_root,
+                    registered=_claim_is_registered(db, eff_campaign_id),
                 )
                 for pp_err in pp_errs:
                     errors.append(
@@ -2826,7 +2868,7 @@ def _attest_parity_impl(
     if scope_err is not None:
         raise ValueError(scope_err)
     pp_errs, _pp_notes = _check_port_provenance_for_claim(
-        meta_dict, target_confound, str(resolved_run_id)
+        meta_dict, target_confound, str(resolved_run_id), project_root=workspace_root
     )
     if pp_errs:
         raise ValueError("; ".join(pp_errs))
@@ -3120,7 +3162,7 @@ def parity_confound_check(
                 meta_dict = _parse_metadata_dict(metadata_json)
                 scope_err = _check_parity_scope_comparison_kind(meta_dict, str(resolved_run_id))
                 pp_errs, pp_notes = _check_port_provenance_for_claim(
-                    meta_dict, confound, str(resolved_run_id)
+                    meta_dict, confound, str(resolved_run_id), project_root=ws_root
                 )
                 if isinstance(meta_dict.get("port_provenance"), Mapping):
                     confound_info["port_provenance"] = dict(meta_dict["port_provenance"])

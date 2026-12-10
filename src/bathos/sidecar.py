@@ -509,6 +509,7 @@ class PortProvenanceEntry:
     waiver_reason: str = ""
     read_upstream_source: bool | None = None
     module: str = ""
+    cleanroom_record_id: str = ""
     parse_errors: tuple[str, ...] = ()
 
 
@@ -524,6 +525,7 @@ class PortProvenanceBlock:
     waiver_reason: str = ""
     read_upstream_source: bool | None = None
     module: str = ""
+    cleanroom_record_id: str = ""
     modules: tuple[PortProvenanceEntry, ...] = ()
     unknown_keys: tuple[str, ...] = ()
     parse_errors: tuple[str, ...] = ()
@@ -1015,6 +1017,7 @@ PORT_PROVENANCE_ENTRY_KEYS: frozenset[str] = frozenset(
         "waiver_reason",
         "read_upstream_source",
         "module",
+        "cleanroom_record_id",
     }
 )
 PORT_PROVENANCE_KEYS: frozenset[str] = PORT_PROVENANCE_ENTRY_KEYS | frozenset({"modules"})
@@ -1353,6 +1356,7 @@ def _parse_port_provenance_entry(
             waiver_reason=_opt_str("waiver_reason"),
             read_upstream_source=read_upstream,
             module=_opt_str("module"),
+            cleanroom_record_id=_opt_str("cleanroom_record_id"),
             parse_errors=tuple(errors),
         ),
         unknown,
@@ -1425,6 +1429,7 @@ def _parse_port_provenance_block(raw: Any, path: Path) -> PortProvenanceBlock:
         waiver_reason=top_entry.waiver_reason,
         read_upstream_source=top_entry.read_upstream_source,
         module=top_entry.module,
+        cleanroom_record_id=top_entry.cleanroom_record_id,
         modules=tuple(modules),
         unknown_keys=unknown,
         parse_errors=tuple(errors),
