@@ -1,8 +1,7 @@
 """Clean-room session records (spec 261209, CR-1; AC-1.1, AC-1.9).
 
-Task 5a covers ``open``, the structural refusals and the lookups. Tests that need ``seal`` are marked
-``xfail(strict=True)`` until Task 5b; their bodies are written against the 5b interface and are
-unverified until then.
+Task 5a covers ``open``, the structural refusals and the lookups; Task 5b covers ``seal``, repeat
+``seal`` and the chain findings.
 
 Everything runs against a store and git repositories under ``tmp_path``; nothing reads the real
 ``~/.bth``.
@@ -65,7 +64,6 @@ SURFACE = "claude-code"
 RECORD = "rec-1"
 
 PERSON = JudgementActor(kind="person", name="Test Owner")
-needs_seal = pytest.mark.xfail(strict=True, reason="Task 5b")
 
 
 # --------------------------------------------------------------------------- helpers
@@ -216,7 +214,6 @@ def test_open_implementer_computes_values_without_caller_supplying_them() -> Non
         assert derived not in params
 
 
-@needs_seal
 def test_seal_implementer_copies_and_verifies_transcript(env: Env) -> None:
     key = _payload(env.open("implementer", S_FIX)).get("session_key")
     transcript = FIX / "transcript_top_level.jsonl"
@@ -306,7 +303,6 @@ def test_open_with_empty_declared_path_is_allowed(env: Env) -> None:
     assert _payload(entry)["impl_tree_sha256"] == cg.empty_tree_sha256(["src/not_there_yet"])
 
 
-@needs_seal
 def test_seal_with_empty_declared_path_refused(env: Env) -> None:
     env.declare("rec-empty", paths=("src/not_there_yet",))
     key = _payload(env.open("implementer", S_FIX, record_id="rec-empty"))["session_key"]
@@ -323,7 +319,6 @@ def test_seal_with_empty_declared_path_refused(env: Env) -> None:
     assert exc.value.code == "impl_path_missing"
 
 
-@needs_seal
 def test_one_session_two_roles_seal_names_the_right_open(env: Env) -> None:
     key = _payload(env.open("spec_author", S_FIX))["session_key"]
     assert _payload(env.open("verifier", S_FIX))["session_key"] == key
@@ -377,7 +372,6 @@ def test_key_status_registered_only(env: Env) -> None:
     assert session_counts(env.store, RECORD) == (1, 0)
 
 
-@needs_seal
 def test_key_status_registered_sealed_bound(env: Env) -> None:
     key = _payload(env.open("implementer", S_FIX))["session_key"]
     assert not key_status(env.store, RECORD, key).sealed
@@ -429,14 +423,12 @@ def test_segment_1_before_segment_0_sealed_refused(env: Env) -> None:
         env.open("implementer", S_B, segment=1)  # no segment 0 at all
 
 
-@needs_seal
 def test_seal_unknown_key_refused(env: Env) -> None:
     env.open("implementer", S_FIX)
     with pytest.raises(CleanroomSessionError):
         _seal_top(env, "0" * 64)
 
 
-@needs_seal
 def test_seal_different_transcript_sha_is_seal_conflict(env: Env) -> None:
     key = _payload(env.open("implementer", S_FIX))["session_key"]
     _seal_top(env, key)
@@ -447,7 +439,6 @@ def test_seal_different_transcript_sha_is_seal_conflict(env: Env) -> None:
     assert exc.value.code == "CLEANROOM_SEAL_CONFLICT"
 
 
-@needs_seal
 def test_seal_after_worktree_removed_refused(env: Env) -> None:
     key = _payload(env.open("implementer", S_FIX))["session_key"]
     shutil.rmtree(env.repo)
@@ -456,7 +447,6 @@ def test_seal_after_worktree_removed_refused(env: Env) -> None:
     assert exc.value.code == "worktree_missing"
 
 
-@needs_seal
 def test_seal_with_refs_snapshot_missing_refused(env: Env) -> None:
     p = _payload(env.open("implementer", S_FIX))
     env.store.blob_path(p["refs_snapshot_sha256"]).unlink()
@@ -499,7 +489,6 @@ def test_self_registration_applies_to_top_level_implementers_only(env: Env) -> N
     env.open("implementer", S_FIX, caller_session_id=S_A)
 
 
-@needs_seal
 def test_self_registration_seal_refused_and_ledger_byte_identical(env: Env) -> None:
     key = _payload(env.open("implementer", S_FIX))["session_key"]
     before = env.snapshot()
@@ -544,7 +533,6 @@ def _seal_count(env: Env) -> int:
     return sum(1 for e in session_entries(env.store, RECORD) if _payload(e)["event"] == "seal")
 
 
-@needs_seal
 def test_repeat_seal_fills_incomplete_evidence_once(env: Env) -> None:
     fx, key = _subagent_setup(env, hide_meta=True)
     first = _seal_sub(env, fx, key)
@@ -562,7 +550,6 @@ def test_repeat_seal_fills_incomplete_evidence_once(env: Env) -> None:
     assert _seal_count(env) == 2
 
 
-@needs_seal
 def test_repeat_seal_over_complete_evidence_writes_nothing(env: Env) -> None:
     fx, key = _subagent_setup(env, hide_meta=False)
     assert _seal_sub(env, fx, key) is not None
@@ -571,7 +558,6 @@ def test_repeat_seal_over_complete_evidence_writes_nothing(env: Env) -> None:
     assert env.snapshot() == before
 
 
-@needs_seal
 def test_repeat_seal_reading_incomplete_evidence_writes_nothing(env: Env) -> None:
     fx, key = _subagent_setup(env, hide_meta=True)
     assert _seal_sub(env, fx, key) is not None
@@ -583,7 +569,6 @@ def test_repeat_seal_reading_incomplete_evidence_writes_nothing(env: Env) -> Non
 # --------------------------------------------------------------------------- chain findings (5b)
 
 
-@needs_seal
 def test_tree_hash_differs_from_previous_seal_is_unsessioned_change(env: Env) -> None:
     first = _payload(env.open("implementer", S_FIX))["session_key"]
     _seal_top(env, first)
@@ -593,7 +578,6 @@ def test_tree_hash_differs_from_previous_seal_is_unsessioned_change(env: Env) ->
     assert "unsessioned_change" in findings
 
 
-@needs_seal
 def test_two_open_implementer_sessions_is_overlapping_segments(env: Env) -> None:
     env.open("implementer", S_A)
     env.open("implementer", S_B)
@@ -701,6 +685,92 @@ def _case_empty_pair(env: Env) -> tuple[Callable[[], Any], str]:
     return lambda: env.open("spec_reviewer", "", ""), "invalid_input"
 
 
+def _seal_case(env: Env, key: str, role: str = "implementer", **kw: Any) -> Callable[[], Any]:
+    return lambda: _seal_top(env, key, role=role, **kw)
+
+
+def _case_seal_unknown_key(env: Env) -> tuple[Callable[[], Any], str]:
+    env.open("implementer", S_FIX)
+    return _seal_case(env, "0" * 64), "open_not_found"
+
+
+def _case_seal_wrong_role(env: Env) -> tuple[Callable[[], Any], str]:
+    key = _payload(env.open("implementer", S_FIX))["session_key"]
+    return _seal_case(env, key, role="verifier"), "open_not_found"
+
+
+def _case_seal_invalid_role(env: Env) -> tuple[Callable[[], Any], str]:
+    key = _payload(env.open("implementer", S_FIX))["session_key"]
+    return _seal_case(env, key, role="auditor"), "invalid_input"
+
+
+def _case_seal_self_registration(env: Env) -> tuple[Callable[[], Any], str]:
+    key = _payload(env.open("implementer", S_FIX))["session_key"]
+    return _seal_case(env, key, caller_session_id=S_FIX), "CLEANROOM_SELF_REGISTRATION"
+
+
+def _case_seal_conflict(env: Env) -> tuple[Callable[[], Any], str]:
+    key = _payload(env.open("implementer", S_FIX))["session_key"]
+    _seal_top(env, key)
+    changed = env.tmp / "changed.jsonl"
+    changed.write_bytes((FIX / "transcript_top_level.jsonl").read_bytes() * 2)
+    return _seal_case(env, key, transcript=changed), "CLEANROOM_SEAL_CONFLICT"
+
+
+def _case_seal_transcript_missing(env: Env) -> tuple[Callable[[], Any], str]:
+    key = _payload(env.open("implementer", S_FIX))["session_key"]
+    return _seal_case(env, key, transcript=env.tmp / "nope.jsonl"), "transcript_invalid"
+
+
+def _case_seal_transcript_empty(env: Env) -> tuple[Callable[[], Any], str]:
+    key = _payload(env.open("implementer", S_FIX))["session_key"]
+    empty = env.tmp / "empty.jsonl"
+    empty.write_bytes(b"")
+    return _seal_case(env, key, transcript=empty), "transcript_invalid"
+
+
+def _case_seal_transcript_truncated(env: Env) -> tuple[Callable[[], Any], str]:
+    key = _payload(env.open("implementer", S_FIX))["session_key"]
+    cut = env.tmp / "cut.jsonl"
+    cut.write_bytes((FIX / "transcript_top_level.jsonl").read_bytes() + b'{"type": "user", "sess')
+    return _seal_case(env, key, transcript=cut), "transcript_invalid"
+
+
+def _case_seal_worktree_missing(env: Env) -> tuple[Callable[[], Any], str]:
+    key = _payload(env.open("implementer", S_FIX))["session_key"]
+    shutil.rmtree(env.repo)
+    return _seal_case(env, key), "worktree_missing"
+
+
+def _case_seal_refs_missing(env: Env) -> tuple[Callable[[], Any], str]:
+    p = _payload(env.open("implementer", S_FIX))
+    env.store.blob_path(p["refs_snapshot_sha256"]).unlink()
+    return _seal_case(env, p["session_key"]), "refs_snapshot_missing"
+
+
+def _case_seal_impl_path_missing(env: Env) -> tuple[Callable[[], Any], str]:
+    env.declare("rec-empty", paths=("src/not_there_yet",))
+    key = _payload(env.open("implementer", S_FIX, record_id="rec-empty"))["session_key"]
+    return (
+        lambda: seal_session(
+            env.store,
+            record_id="rec-empty",
+            role="implementer",
+            key=key,
+            segment=0,
+            transcript=FIX / "transcript_top_level.jsonl",
+            dispatch_records=FIX / "dispatches.jsonl",
+        ),
+        "impl_path_missing",
+    )
+
+
+def _case_seal_dirty(env: Env) -> tuple[Callable[[], Any], str]:
+    key = _payload(env.open("implementer", S_FIX))["session_key"]
+    (env.repo / "src/impl/untracked.py").write_text("x\n")
+    return _seal_case(env, key), "worktree_dirty"
+
+
 _REFUSALS = {
     "record_has_no_impl_paths": _case_no_impl_paths,
     "worktree_dirty": _case_dirty,
@@ -715,6 +785,18 @@ _REFUSALS = {
     "record_not_found": _case_record_not_found,
     "invalid_role": _case_invalid_role,
     "empty_pair": _case_empty_pair,
+    "seal_open_not_found": _case_seal_unknown_key,
+    "seal_wrong_role": _case_seal_wrong_role,
+    "seal_invalid_role": _case_seal_invalid_role,
+    "seal_self_registration": _case_seal_self_registration,
+    "seal_conflict": _case_seal_conflict,
+    "seal_transcript_missing": _case_seal_transcript_missing,
+    "seal_transcript_empty": _case_seal_transcript_empty,
+    "seal_transcript_truncated": _case_seal_transcript_truncated,
+    "seal_worktree_missing": _case_seal_worktree_missing,
+    "seal_refs_snapshot_missing": _case_seal_refs_missing,
+    "seal_impl_path_missing": _case_seal_impl_path_missing,
+    "seal_worktree_dirty": _case_seal_dirty,
 }
 
 

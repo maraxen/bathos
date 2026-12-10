@@ -1,8 +1,7 @@
 """Clean-room session records: ``open`` entries, structural refusals and lookups (spec 261209, CR-1).
 
 Ledger kind ``cleanroom_session``. This module holds the ``open`` event, the refusals that act at
-``open`` and the read-side lookups. ``seal_session`` and ``implementer_chain_findings`` belong to
-Task 5b and raise ``NotImplementedError`` here.
+``open`` and the read-side lookups. ``seal_session`` and ``implementer_chain_findings`` (Task 5b) follow.
 
 What an entry proves. An ``open`` entry records a statement by the opener (R8). Whether the session
 was what the opener said is ``bound`` (see ``cleanroom_evidence``), computed from stored evidence.
@@ -25,7 +24,13 @@ from pathlib import Path
 from typing import Any
 
 from bathos.parity import cleanroom_git as cg
-from bathos.parity.cleanroom_evidence import SessionPair, is_bound
+from bathos.parity.cleanroom_evidence import (
+    SessionPair,
+    is_bound,
+    is_complete,
+    read_collector_evidence,
+    resolve_dispatch_records,
+)
 from bathos.parity.judgement import JudgementActor, JudgementInvalidError, parse_actor
 from bathos.parity.ledger import (
     KIND_CLEANROOM_SESSION,
@@ -480,7 +485,25 @@ def open_session(
     return entry
 
 
-# --------------------------------------------------------------------------- Task 5b
+# --------------------------------------------------------------------------- seal
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _first_seal(
+    entries: Sequence[ParityLedgerEntry], role: str, key: str, segment: int
+) -> dict[str, Any] | None:
+    """Payload of the segment's first ``seal`` entry: the one every reader but the repeat-seal rule uses."""
+    for _e, p in _seals(entries):
+        if _segment_id(p) == (role, key, segment) and not p.get("evidence_only"):
+            return p
+    return None
 
 
 def seal_session(
@@ -494,13 +517,201 @@ def seal_session(
     dispatch_records: Path | None = None,
     caller_session_id: str = "",
 ) -> ParityLedgerEntry | None:
-    """Append a ``seal`` entry (Task 5b). ``None`` when nothing is written."""
-    raise NotImplementedError("seal_session is Task 5b")
+    """Append a ``seal`` entry for the ``open`` named by (record, role, key, segment).
+
+    The first seal of a segment stores the git values of an implementer (``tip``, ``paths``,
+    ``impl_tree_sha256``, ``commits``) and ``collector_evidence`` for every role. A repeat seal with the
+    same ``transcript_sha256`` writes an ``evidence_only`` entry only when the stored evidence is not
+    complete and the freshly read evidence is; otherwise it returns ``None`` and writes nothing. A
+    different ``transcript_sha256`` is ``CLEANROOM_SEAL_CONFLICT``. Every refusal is raised before the
+    first write; the writes are the implementer transcript blob and one ``append_entry``.
+    """
+    if role not in ROLES:
+        raise CleanroomSessionError("invalid_input", f"role must be one of {ROLES}, got {role!r}")
+    if isinstance(segment, bool) or not isinstance(segment, int) or segment < 0:
+        raise CleanroomSessionError("invalid_input", f"segment must be an integer >= 0, got {segment!r}")
+
+    entries = session_entries(store, record_id)
+    open_entry = _find_open_in(entries, role=role, key=key, segment=segment)
+    if open_entry is None:
+        raise CleanroomSessionError(
+            "open_not_found",
+            f"no open entry for record {record_id!r}, role {role!r}, key {key!r}, segment {segment}",
+        )
+    open_payload = _payload(open_entry)
+    pair = SessionPair(str(open_payload.get("session_id", "")), str(open_payload.get("dispatch_id", "")))
+
+    if (
+        role == "implementer"
+        and not pair.dispatch_id
+        and caller_session_id
+        and caller_session_id == pair.session_id
+    ):
+        raise CleanroomSessionError(
+            "CLEANROOM_SELF_REGISTRATION",
+            "an implementer session cannot run seal for itself: its dispatcher or a person must",
+        )
+    if _marked_worktree_cwd():
+        raise CleanroomSessionError(
+            "CLEANROOM_SELF_REGISTRATION", "seal was run from inside a marked implementer worktree"
+        )
+
+    transcript = Path(transcript)
+    try:
+        transcript_sha = _file_sha256(transcript)
+    except OSError as exc:
+        raise CleanroomSessionError("transcript_invalid", f"transcript {transcript}: {exc}") from exc
+
+    first = _first_seal(entries, role, key, segment)
+    if first is not None and first.get("transcript_sha256") != transcript_sha:
+        raise CleanroomSessionError(
+            "CLEANROOM_SEAL_CONFLICT",
+            f"segment {segment} of this session was sealed with transcript {first.get('transcript_sha256')}; "
+            f"this transcript is {transcript_sha}",
+        )
+
+    wt = Path(open_payload["worktree"]) if role == "implementer" else Path.cwd()
+    records = resolve_dispatch_records(dispatch_records, worktree=wt)
+    try:
+        evidence = read_collector_evidence(pair, transcript=transcript, dispatch_records=records)
+    except (ValueError, OSError) as exc:
+        raise CleanroomSessionError("transcript_invalid", f"transcript {transcript}: {exc}") from exc
+
+    payload: dict[str, Any] = {
+        "event": "seal",
+        "session_key": key,
+        "role": role,
+        "segment": segment,
+        "surface": open_payload.get("surface", ""),
+        "session_id": pair.session_id,
+        "dispatch_id": pair.dispatch_id,
+        "transcript_sha256": transcript_sha,
+        "collector_evidence": evidence,
+    }
+    transcript_bytes: bytes | None = None
+
+    if first is not None:  # repeat seal: no git values
+        stored = _latest_evidence(entries, role, key, segment)
+        if stored is not None and is_complete(open_payload, stored):
+            return None
+        if not is_complete(open_payload, evidence):
+            return None
+        payload["evidence_only"] = True
+    elif role == "implementer":
+        declaration, _sha, _pk = current_declaration(store, record_id)
+        paths = implementation_paths(declaration)
+        if not paths:
+            raise CleanroomSessionError(
+                "record_has_no_impl_paths", f"record {record_id!r} declares no [implementation] paths"
+            )
+        try:
+            tip = cg.head_commit(wt)
+            absent = cg.missing_paths(wt, tip, paths)
+            if absent:
+                raise CleanroomSessionError(
+                    "impl_path_missing",
+                    f"declared paths with no entry at tip {tip}: {', '.join(absent)}",
+                )
+            dirty = cg.dirty_paths(wt, paths)
+            if dirty:
+                raise CleanroomSessionError(
+                    "worktree_dirty",
+                    f"worktree {wt} has uncommitted changes under the declared paths: {', '.join(dirty)}",
+                )
+            tree = cg.impl_tree_sha256(wt, tip, paths)
+            snap_sha = str(open_payload.get("refs_snapshot_sha256", ""))
+            try:
+                snapshot = store.get_bytes(snap_sha)
+            except (OSError, ValueError) as exc:
+                raise CleanroomSessionError(
+                    "refs_snapshot_missing", f"refs snapshot {snap_sha!r} is unreadable: {exc}"
+                ) from exc
+            commits = cg.commits_since(wt, snapshot)
+        except cg.CleanroomGitError as exc:
+            raise CleanroomSessionError(*_git_failure(wt, exc)) from exc
+        try:
+            transcript_bytes = transcript.read_bytes()
+        except OSError as exc:
+            raise CleanroomSessionError("transcript_invalid", f"transcript {transcript}: {exc}") from exc
+        if hashlib.sha256(transcript_bytes).hexdigest() != transcript_sha:
+            raise CleanroomSessionError(
+                "transcript_invalid", f"transcript {transcript} changed while being read"
+            )
+        payload.update(
+            retention="copied", tip=tip, paths=list(paths), impl_tree_sha256=tree, commits=list(commits)
+        )
+    else:
+        payload["retention"] = "referenced"
+
+    _decl, declaration_sha256, pair_key = current_declaration(store, record_id)
+    prepared = "repeat" if first is not None else "first"
+    entry: ParityLedgerEntry | None = None
+    retry = False
+    with ledger_lock(store.root):
+        mine = session_entries(store, record_id)
+        now = "repeat" if _first_seal(mine, role, key, segment) is not None else "first"
+        if now != prepared:
+            retry = True
+        else:
+            if transcript_bytes is not None and store.put_bytes(transcript_bytes) != transcript_sha:
+                raise CleanroomSessionError("transcript_invalid", "transcript hash changed on write")
+            entry = append_entry(
+                store,
+                kind=KIND_CLEANROOM_SESSION,
+                record_id=record_id,
+                declaration_sha256=declaration_sha256,
+                pair_key=pair_key,
+                payload=payload,
+            )
+    if retry:  # another writer sealed the segment between our read and the lock; decide again
+        return seal_session(
+            store,
+            record_id=record_id,
+            role=role,
+            key=key,
+            segment=segment,
+            transcript=transcript,
+            dispatch_records=dispatch_records,
+            caller_session_id=caller_session_id,
+        )
+    return entry
 
 
 def implementer_chain_findings(entries: Sequence[ParityLedgerEntry]) -> tuple[str, ...]:
-    """Subset of ``unsessioned_change``, ``overlapping_segments``, ``segment_unsealed`` (Task 5b)."""
-    raise NotImplementedError("implementer_chain_findings is Task 5b")
+    """Chain rule over the implementer ``open`` and ``seal`` entries, ordered by ledger id.
+
+    ``unsessioned_change``: an ``open`` whose ``impl_tree_sha256`` differs from the nearest preceding
+    ``seal``'s. ``overlapping_segments``: an ``open`` whose nearest preceding event is another ``open``.
+    ``segment_unsealed``: an implementer ``open`` with no ``seal``. Seals read are first seals; an
+    ``evidence_only`` entry carries no git values and is skipped. Returns a sorted subset.
+    """
+    events: list[tuple[str, dict[str, Any]]] = []
+    for e in sorted(entries, key=lambda x: x.entry_id):
+        if e.kind != KIND_CLEANROOM_SESSION:
+            continue
+        p = _payload(e)
+        if p.get("role") != "implementer" or p.get("event") not in ("open", "seal"):
+            continue
+        if p["event"] == "seal" and p.get("evidence_only"):
+            continue
+        events.append((p["event"], p))
+
+    findings: set[str] = set()
+    sealed = {_segment_id(p) for ev, p in events if ev == "seal"}
+    prev: str | None = None
+    last_seal_tree: str | None = None
+    for ev, p in events:
+        if ev == "open":
+            if prev == "open":
+                findings.add("overlapping_segments")
+            if last_seal_tree is not None and p.get("impl_tree_sha256") != last_seal_tree:
+                findings.add("unsessioned_change")
+            if _segment_id(p) not in sealed:
+                findings.add("segment_unsealed")
+        else:
+            last_seal_tree = p.get("impl_tree_sha256")
+        prev = ev
+    return tuple(sorted(findings))
 
 
 __all__ = [
