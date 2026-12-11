@@ -200,6 +200,21 @@ def test_validate_claim_regime_error_does_not_leak_label(tmp_path: Path) -> None
     assert all(not _has_word(t) for t in texts), texts
 
 
+@pytest.mark.parametrize(
+    "synth",
+    [{"guards": ["src/x.py"]}, {"gate_name": "g"}, {"gate_name": "g", "guards": ["src/x.py"]}],
+)
+def test_validate_claim_synthetic_recovery_messages_do_not_leak_label(
+    synth: dict[str, Any], tmp_path: Path
+) -> None:
+    confound = {"id": "C", "label": "independent baseline", "synthetic_recovery": synth}
+    res = claim_mod.validate_claim(_claim_file([confound], tmp_path))
+    texts = [e.message for e in res.errors] + list(res.warnings) + list(res.infos)
+    hits = [t for t in texts if "synthetic_recovery" in t]
+    assert hits
+    assert all(not _has_word(t) for t in hits), hits
+
+
 # ---------------------------------------------------------------- A3
 
 

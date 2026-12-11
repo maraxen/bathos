@@ -1400,15 +1400,20 @@ def validate_claim(
         if not gate_name:
             errors.append(
                 ValidationError(
-                    f"synthetic_recovery block for '{confound_label}' missing required 'gate_name'"
+                    with_claim_text(
+                        "synthetic_recovery block missing required 'gate_name'", confound_label
+                    )
                 )
             )
             continue
         if not guards:
             errors.append(
                 ValidationError(
-                    f"synthetic_recovery block for '{confound_label}' (gate '{gate_name}') "
-                    "missing required 'guards' (list of guarded source paths)"
+                    with_claim_text(
+                        f"synthetic_recovery block (gate '{gate_name}') "
+                        "missing required 'guards' (list of guarded source paths)",
+                        confound_label,
+                    )
                 )
             )
             continue
@@ -1418,26 +1423,38 @@ def validate_claim(
 
             state = gate_state(workspace_root, gate_name, guards)
             if state == "GREEN":
-                infos.append(f"synthetic_recovery gate '{gate_name}' GREEN for '{confound_label}'")
+                infos.append(
+                    with_claim_text(f"synthetic_recovery gate '{gate_name}' GREEN", confound_label)
+                )
             elif state == "STALE":
                 warnings.append(
-                    f"synthetic_recovery gate '{gate_name}' STALE for '{confound_label}' — "
-                    "a guarded source path changed since the last recorded pass; re-stamp with "
-                    "`bth gate stamp` after re-verifying"
+                    with_claim_text(
+                        f"synthetic_recovery gate '{gate_name}' STALE — "
+                        "a guarded source path changed since the last recorded pass; re-stamp with "
+                        "`bth gate stamp` after re-verifying",
+                        confound_label,
+                    )
                 )
             elif state == "RED":
                 warnings.append(
-                    f"synthetic_recovery gate '{gate_name}' RED for '{confound_label}' — "
-                    "last recorded result was a failure"
+                    with_claim_text(
+                        f"synthetic_recovery gate '{gate_name}' RED — last recorded result was a failure",
+                        confound_label,
+                    )
                 )
             else:
                 warnings.append(
-                    f"synthetic_recovery gate '{gate_name}' UNKNOWN for '{confound_label}' — "
-                    "never stamped; run `bth gate stamp` after verifying the pipeline component"
+                    with_claim_text(
+                        f"synthetic_recovery gate '{gate_name}' UNKNOWN — "
+                        "never stamped; run `bth gate stamp` after verifying the pipeline component",
+                        confound_label,
+                    )
                 )
         else:
             infos.append(
-                f"skipping synthetic_recovery gate-state check for '{confound_label}' — no workspace root"
+                with_claim_text(
+                    "skipping synthetic_recovery gate-state check — no workspace root", confound_label
+                )
             )
 
     # AC-04: zero-power lint — planned_run_label where all hypothesis pairs predict identical outcome
