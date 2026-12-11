@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import types
 from dataclasses import replace
 from pathlib import Path
 
@@ -80,6 +82,18 @@ def test_pf4_spec_nc_declared_torch_never_loaded(pf4_cases: list[FamilyCase]) ->
     assert nc_case.expected_positive is True
     assert eval_pf4_case(nc_case, frozenset()) is True
     assert eval_pf4_case(nc_case, frozenset({"G07"})) is False
+
+
+def test_pf4_declared_torch_never_loaded_isolated_from_preloaded_sys_modules(
+    pf4_cases: list[FamilyCase],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    by_id = {c.case_id: c for c in pf4_cases}
+    nc_case = by_id["pf4_g07_pos_001_declared_torch_never_loaded"]
+    stub = types.ModuleType("torch")
+    monkeypatch.setitem(sys.modules, "torch", stub)
+    assert eval_pf4_case(nc_case, frozenset()) is True
+    assert sys.modules["torch"] is stub
 
 
 def _seed_shadow_ms_dir(tmp_dir: Path) -> Path:
