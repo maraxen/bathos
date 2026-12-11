@@ -40,13 +40,25 @@ _CONFOUND_KEYS = ("independent", "clean_room")
 _WHOLE_WORD = re.compile(r"(?<![A-Za-z0-9_])independent(?![A-Za-z0-9_])")
 
 
+_FALSE_STRINGS = frozenset({"", "false", "no", "0"})
+
+
+def _asserts(value: Any) -> bool:
+    """Truthiness of one key; a string that spells false (or is empty) does not assert.
+
+    Every other truthy value asserts, so an unrecognised spelling fails closed.
+    """
+    if isinstance(value, str):
+        return value.strip().lower() not in _FALSE_STRINGS
+    return bool(value)
+
+
 def claims_independence(confound: Mapping[str, Any]) -> bool:
     """True when the confound asserts independence under any of the five accepted keys."""
     raw = confound.get("reference_parity")
     ref_par: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
-    return bool(
-        any(ref_par.get(k) for k in _REFERENCE_PARITY_KEYS)
-        or any(confound.get(k) for k in _CONFOUND_KEYS)
+    return any(_asserts(ref_par.get(k)) for k in _REFERENCE_PARITY_KEYS) or any(
+        _asserts(confound.get(k)) for k in _CONFOUND_KEYS
     )
 
 
@@ -99,7 +111,7 @@ def is_cleanroom_text(text: str) -> bool:
 
 def with_claim_text(text: str, label: str) -> str:
     """Append the claim author's label as a delimited `claim_text="..."` field."""
-    esc = label.replace("\\", "\\\\").replace('"', '\\"')
+    esc = label.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
     return f'{text} claim_text="{esc}"'
 
 
