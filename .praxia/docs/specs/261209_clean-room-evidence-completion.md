@@ -474,7 +474,10 @@ equal to the record.
     reproducible. Fields:
     - Subagent (non-empty `dispatch_id`): `mint_count` and `join_count`, the number of praxia
       `mint` and `join` records with that `dispatch_id`, read from the primary checkout's
-      dispatch records (A28). Only when both are 1, also: `mint_session_id`,
+      dispatch records (A28). The file is found in this order: the explicit argument; the
+      environment variable; the primary checkout of the directory the command is run from; the
+      primary checkout of the implementer's worktree. The hooks write in the dispatching
+      session's project, which need not be the implementation's repository. Only when both are 1, also: `mint_session_id`,
       `mint_prompt_sha256`, `join_agent_id`; `spawn_depth` and `parent_agent_id_present`, both
       from the meta file the `join` record names, null when it cannot be read; and the sha256 of
       the `mint` record, the `join` record and the meta file. The three hashes let a person
@@ -484,7 +487,7 @@ equal to the record.
       `transcript_versions`, the sorted distinct top-level `version` values of the transcript's
       records. Stored evidence is never rewritten once complete, so both are stored from the
       first build. A transcript version outside the tool's list of versions on which the shapes
-      were checked (first entry: `2.1.341`) adds the finding `collector_version_unverified`,
+      were checked (first entry: `2.1.341`) or a transcript with no version at all, adds the finding `collector_version_unverified`,
       printed beside `(corroborated)`. It changes no state.
     - Subagent, also: `transcript_agent_match`, true when at least one record of the transcript
       has a top-level `agentId` and every such value equals `join_agent_id`; null when
@@ -1503,6 +1506,34 @@ Checked by me before applying: dispatch records carry an explicit `kind` field (
 `tests/test_parity_gate_ladder.py:186`; one test sets an independence key
 (`tests/test_parity_wp22_provenance.py:785`).
 
+## 19. First slice built: what the build and its review changed
+
+The first slice (FR-1 in part, FR-10, and the claim refusal of FR-8) was built on branch
+`feat/clean-room-evidence-slice1`, then reviewed by two reviewers with different lenses (spec
+adherence: NEEDS_WORK, no critical; failure modes: FAIL, one critical). All findings were fixed.
+
+- **Hole closed.** A confound that asserts independence without a `reference_parity` block was
+  skipped before the check. It is now refused at each such exit, with no parity store access.
+- **`registered` is per claim:** the campaign's stored `claim_sha256` equals this claim file's sha256.
+- **Readings where this spec was loose, now fixed in code:**
+  - a repeat `open` with the same identity and different stated inputs is refused
+    `CLEANROOM_OPEN_CONFLICT` (identical inputs stay idempotent);
+  - a transcript with no version also gets `collector_version_unverified`;
+  - the dispatch-records file is looked for first where the command is run (CR-1);
+  - refusals the spec did not name have codes `open_not_found`, `transcript_invalid`,
+    `refs_snapshot_missing`, `segment_out_of_order`, `prompt_author_missing`, `record_not_found`;
+  - `prompt_author` may be a person or a session;
+  - the refs snapshot records every ref and every reflog entry, not only tips, so history that
+    predates the snapshot is never listed as new; snapshot objects since pruned are skipped.
+- **End to end on a real dispatch (n = 1, Claude Code 2.1.341):** `open` before the dispatch on an
+  empty starting tree; the hook's `prompt_sha256` equalled the registered prompt file's sha256;
+  after `seal` the session was `bound` with complete evidence, a known top-level parent and one
+  commit. The first `seal` read no dispatch records because the scratch repository was not the
+  dispatching project; a repeat `seal` naming the file filled the evidence. That is why the
+  lookup order changed.
+- **Not done in this slice:** the WP24 marker check is a no-op (WP24 is unbuilt), so AC-1.9's
+  marked-worktree case has no failing test.
+
 ## Revision log
 
 - r0 (2026-12-09): first draft from brainstorm `588a4b48` and a read of epic §5 at revision 11.
@@ -1625,3 +1656,5 @@ Checked by me before applying: dispatch records carry an explicit `kind` field (
   decisions (OD-CR17 to OD-CR19). New: the `preexisting_code` gap, an empty starting tree at
   `open`, version and agent-match fields in `collector_evidence`, `seal` naming one `open`, the
   `cleanroom_label_not_claimed` finding, and a Deferred table. Not reviewed.
+- r17 (2026-12-10): notes from building and reviewing the first slice (section 19). No owner
+  decision changed.

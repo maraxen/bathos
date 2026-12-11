@@ -12171,6 +12171,86 @@ async def mcp_judgement_record_tool(
     return record_judgement(judgement, transcript_path=transcript_path, parity_store=parity_store)
 
 
+@cisternal.tool(registry="bathos", name="cleanroom_session_open")
+@traced_tool
+@require_write_token
+async def mcp_cleanroom_session_open_tool(
+    record: str,
+    role: str,
+    surface: str = "claude_code",
+    session_id: str = "",
+    dispatch_id: str = "",
+    agent_id: str = "",
+    model: str = "",
+    segment: int = 0,
+    worktree: str = "",
+    prompt_file: str = "",
+    prompt_author: str = "",
+    prompt_author_session: str = "",
+    prompt_author_dispatch: str = "",
+    deny_policy_sha256: str = "",
+    spec_sha256: str = "",
+    upstream: list[str] | None = None,
+    opened_by_person: str = "",
+    caller_session_id: str = "",
+    parity_store: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Open a clean-room session on a parity record (spec 261209, CR-1); returns its session_key."""
+    from bathos.parity.cleanroom_mcp import cleanroom_session_open
+
+    return cleanroom_session_open(
+        record=record,
+        role=role,
+        surface=surface,
+        session_id=session_id,
+        dispatch_id=dispatch_id,
+        agent_id=agent_id,
+        model=model,
+        segment=segment,
+        worktree=worktree,
+        prompt_file=prompt_file,
+        prompt_author=prompt_author,
+        prompt_author_session=prompt_author_session,
+        prompt_author_dispatch=prompt_author_dispatch,
+        deny_policy_sha256=deny_policy_sha256,
+        spec_sha256=spec_sha256,
+        upstream=tuple(upstream or ()),
+        opened_by_person=opened_by_person,
+        caller_session_id=caller_session_id,
+        parity_store=parity_store,
+    )
+
+
+@cisternal.tool(registry="bathos", name="cleanroom_session_seal")
+@traced_tool
+@require_write_token
+async def mcp_cleanroom_session_seal_tool(
+    key: str,
+    record: str,
+    role: str,
+    segment: int,
+    transcript: str,
+    dispatch_records: str = "",
+    caller_session_id: str = "",
+    parity_store: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Seal a clean-room session segment (spec 261209, CR-1); a repeat seal that adds nothing writes nothing."""
+    from bathos.parity.cleanroom_mcp import cleanroom_session_seal
+
+    return cleanroom_session_seal(
+        key=key,
+        record=record,
+        role=role,
+        segment=segment,
+        transcript=transcript,
+        dispatch_records=dispatch_records,
+        caller_session_id=caller_session_id,
+        parity_store=parity_store,
+    )
+
+
 @cisternal.tool(registry="bathos", name="registry_show")
 @traced_tool
 async def mcp_registry_show_tool(
@@ -13075,6 +13155,8 @@ _WIRED = wire(
     expected=[
         "list_runs",
         "judgement_record",
+        "cleanroom_session_open",
+        "cleanroom_session_seal",
         "registry_show",
         "registry_drift",
         "registry_lint",

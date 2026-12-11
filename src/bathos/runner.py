@@ -541,6 +541,7 @@ def _sidecar_port_provenance_dict(sidecar: Sidecar | None) -> dict[str, Any] | N
             "licence",
             "licence_sha256",
             "waiver_reason",
+            "cleanroom_record_id",
         ):
             val = str(getattr(entry, key, "") or "").strip()
             if val:

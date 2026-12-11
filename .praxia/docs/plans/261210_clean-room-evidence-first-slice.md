@@ -60,7 +60,7 @@ Orders 2 and 3 read these, so the keys are fixed here. Where CR-1 names a field,
 | `agent_id`, `model`, `prompt_sha256`, `deny_policy_sha256`, `spec_sha256` | open | strings, `""` when not given |
 | `upstreams`, `upstream_identities` | open | lists; the second is the full identity set the session was opened with |
 | `worktree`, `worktree_head`, `paths`, `impl_tree_sha256`, `refs_snapshot_sha256` | open, implementer only | computed by the command |
-| `transcript_sha256`, `retention`, `collector_evidence` | seal | `retention` is `"stored"` or `"referenced"` |
+| `transcript_sha256`, `retention`, `collector_evidence` | seal | `retention` is `"copied"` or `"referenced"` (the spec's values) |
 | `tip`, `paths`, `impl_tree_sha256`, `commits` | first seal of a segment, implementer only | computed |
 | `evidence_only` | seal | `true` on a repeat seal, which carries no git values; absent otherwise |
 
