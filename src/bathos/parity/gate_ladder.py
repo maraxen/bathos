@@ -338,16 +338,23 @@ def check_gate_writes_isolated(
     )
 
 
+def _has_parity_mode_state_files(path: Path) -> bool:
+    return path.is_dir() and any(path.glob("parity.*.toml"))
+
+
 def _default_repo_mode_state_dir(start_dir: Path | None) -> Path | None:
     if start_dir is not None:
         cur = Path(start_dir).resolve()
         for parent in (cur, *cur.parents):
             cand = parent / ".praxia" / "mode_state"
-            if cand.is_dir():
+            if _has_parity_mode_state_files(cand):
                 return cand
     pkg_repo_cand = Path(__file__).resolve().parents[3] / ".praxia" / "mode_state"
-    if pkg_repo_cand.is_dir():
+    if _has_parity_mode_state_files(pkg_repo_cand):
         return pkg_repo_cand
+    wheel_cand = Path(__file__).resolve().parent / "_mode_state"
+    if _has_parity_mode_state_files(wheel_cand):
+        return wheel_cand
     return None
 
 
@@ -363,11 +370,16 @@ def _resolve_mdir(
         return mdir
     try:
         res = resolve_mode_state_dir(repo_root=start_dir)
-        mdir = res.path
     except ResolutionError as exc:
         if "Layer 5 (off)" not in str(exc):
             raise GateLadderConfigError(str(exc)) from exc
         mdir = _default_repo_mode_state_dir(start_dir)
+    else:
+        mdir = (
+            res.path
+            if _has_parity_mode_state_files(res.path)
+            else _default_repo_mode_state_dir(start_dir)
+        )
     if mdir is None or not mdir.is_dir():
         return None
     return mdir

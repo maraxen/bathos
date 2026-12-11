@@ -154,10 +154,16 @@ def _materialize_compared_calls(
     if live_torch_side is None:
         return records
     # Exercise real bathos.parity.compared_call when the spec NC asks for declared torch never loaded.
-    if "torch" in sys.modules:
-        return records
-    with compared_call(side=live_torch_side, frameworks=["torch"]) as cc:
-        cc.call(lambda x: x, 0)
+    # Temporarily hide an already-imported torch module so earlier tests/callers in the same process
+    # cannot mask the declared-but-unloaded runtime path; compared_call only inspects sys.modules
+    # and never imports torch, so restoring the original module object is safe.
+    saved_torch = sys.modules.pop("torch", None)
+    try:
+        with compared_call(side=live_torch_side, frameworks=["torch"]) as cc:
+            cc.call(lambda x: x, 0)
+    finally:
+        if saved_torch is not None:
+            sys.modules["torch"] = saved_torch
     live_recs = copy.deepcopy(cc.records)
     kept = [r for r in records if r.get("side") != live_torch_side]
     kept.extend(live_recs)

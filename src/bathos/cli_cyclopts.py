@@ -3543,6 +3543,7 @@ def parity_grade_cmd(
     *,
     parity_store: str = "",
     catalog_dir: str = "",
+    mode_state_dir: str = "",
     out: str = "",
     as_of: str = "",
     verify: bool = False,
@@ -3555,6 +3556,7 @@ def parity_grade_cmd(
     from bathos.parity.badge import format_kind_set
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
+    from bathos.parity.gate_ladder import GateLadderConfigError
     from bathos.parity.grader import ParityGradeError, ParityVerifyError, grade_parity_record
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.schema import ParityValidationError
@@ -3566,6 +3568,7 @@ def parity_grade_cmd(
             declaration_path,
             parity_store=parity_store or None,
             catalog_dir=catalog_dir or None,
+            mode_state_dir=mode_state_dir or None,
             as_of=as_of or None,
             output_path=out or None,
             verify=verify,
@@ -3580,6 +3583,7 @@ def parity_grade_cmd(
         ParityValidationError,
         ParityVerifyError,
         CellEvidenceError,
+        GateLadderConfigError,
         SealedDumpError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
@@ -3801,6 +3805,7 @@ def parity_report_build_cmd(
     decl_path: str = "",
     parity_store: str = "",
     catalog_dir: str = "",
+    mode_state_dir: str = "",
     out: str = "",
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
@@ -3808,6 +3813,7 @@ def parity_report_build_cmd(
     from bathos.parity.badge import BadgeValidationError, ReportLintError
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
+    from bathos.parity.gate_ladder import GateLadderConfigError
     from bathos.parity.grader import ParityGradeError, ParityVerifyError
     from bathos.parity.report import ParityReportVerifyError, build_parity_report
     from bathos.parity.schema import ParityValidationError
@@ -3823,6 +3829,7 @@ def parity_report_build_cmd(
             decl_path=decl_path or None,
             parity_store=parity_store or None,
             catalog_dir=catalog_dir or None,
+            mode_state_dir=mode_state_dir or None,
             output_path=out or None,
             on_verified=_on_verified,
         )
@@ -3839,6 +3846,7 @@ def parity_report_build_cmd(
         ParityVerifyError,
         ParityReportVerifyError,
         CellEvidenceError,
+        GateLadderConfigError,
         BadgeValidationError,
         ReportLintError,
         ParityStoreConfigError,
@@ -3862,12 +3870,14 @@ def parity_report_verify_cmd(
     decl_path: str = "",
     parity_store: str = "",
     catalog_dir: str = "",
+    mode_state_dir: str = "",
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Verify full T0 -> T1 -> T2 -> T3 parity report chain and optional result/declaration replay."""
     from bathos.parity.badge import BadgeValidationError
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
+    from bathos.parity.gate_ladder import GateLadderConfigError
     from bathos.parity.grader import ParityGradeError, ParityVerifyError
     from bathos.parity.report import ParityReportVerifyError, verify_parity_report
     from bathos.parity.schema import ParityValidationError
@@ -3880,6 +3890,7 @@ def parity_report_verify_cmd(
             decl_path=decl_path or None,
             parity_store=parity_store or None,
             catalog_dir=catalog_dir or None,
+            mode_state_dir=mode_state_dir or None,
         )
     except (
         FileNotFoundError,
@@ -3894,6 +3905,7 @@ def parity_report_verify_cmd(
         ParityVerifyError,
         ParityReportVerifyError,
         CellEvidenceError,
+        GateLadderConfigError,
         BadgeValidationError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
