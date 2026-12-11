@@ -51,6 +51,7 @@ def install_code_key_seed(monkeypatch: pytest.MonkeyPatch) -> None:
         cache: Any,
         *,
         reference_runs_code: bool,
+        **extra: Any,
     ) -> tuple[list[str], list[str], dict[str, Any]]:
         has_witnesses = any(isinstance(m, dict) and m.get("witnesses") is not None for m in manifests)
         rkind = ref_entry.get("kind") if isinstance(ref_entry, dict) else None
@@ -64,6 +65,7 @@ def install_code_key_seed(monkeypatch: pytest.MonkeyPatch) -> None:
                 store_root,
                 cache,
                 reference_runs_code=reference_runs_code,
+                **extra,
             )
         return [], [], {}
 

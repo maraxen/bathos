@@ -31,7 +31,25 @@ from cisternal.shadow.resolution import ResolutionError, resolve_mode_state_dir
 if TYPE_CHECKING:
     from bathos.schema import Run
 
-# Spec 261123 §7.7: the 6 gate families (31 gates; PF1-PF5 + PF6 clean-room).
+# Clean-room gates (spec 261209 AC-8.7). They sit in PF6 beside the G codes and are
+# loaded by ``load_cleanroom_gate_stages``, not ``load_parity_gate_stages``.
+CLEANROOM_GATE_NAMES: tuple[str, ...] = (
+    "clean_room_hook",
+    "cleanroom_spec_review",
+    "cleanroom_similarity",
+    "cleanroom_licence",
+    "cleanroom_exposure",
+)
+CLEANROOM_AXIS_GATE: dict[str, str] = {
+    "isolation": "clean_room_hook",
+    "spec_review": "cleanroom_spec_review",
+    "similarity": "cleanroom_similarity",
+    "licence": "cleanroom_licence",
+    "exposure": "cleanroom_exposure",
+}
+
+# Spec 261123 §7.7: the 6 gate families (31 gates before 261209; PF6 now lists the five
+# clean-room gates, so 35 in total).
 GATE_FAMILIES: dict[str, tuple[str, ...]] = {
     "PF1": ("G01", "G02", "G16", "G20", "pre_commit_judgement"),
     "PF2": ("G03", "G05", "G26", "run_start_anchoring", "union_gate"),
@@ -52,7 +70,7 @@ GATE_FAMILIES: dict[str, tuple[str, ...]] = {
     ),
     "PF4": ("G07", "G22", "env_completeness", "blast_radius_propagation"),
     "PF5": ("G08", "G09", "alias_review"),
-    "PF6": ("clean_room_hook",),
+    "PF6": CLEANROOM_GATE_NAMES,
 }
 
 DEFAULT_MIN_LABELS = 60
@@ -399,6 +417,30 @@ def load_all_parity_gate_stages(
             continue
         stages[canonical] = str(data["ladder"]["current_stage"])
     return stages
+
+
+def load_cleanroom_gate_stages(
+    mode_state_dir: Path | str | None = None,
+    *,
+    start_dir: Path | None = None,
+) -> tuple[dict[str, str], tuple[str, ...]]:
+    """Return ``(stage per clean-room gate, names with no mode-state file)``.
+
+    A gate with no ``parity.<gate name>`` record resolves to ``shadow`` and is listed in
+    the second element, so the caller can raise the ``gate_unconfigured`` finding.
+    """
+    mdir = _resolve_mdir(mode_state_dir, start_dir=start_dir)
+    found: dict[str, str] = {}
+    if mdir is not None:
+        for toml_path in sorted(mdir.glob("parity.*.toml")):
+            data = load_gate_mode_state(toml_path)
+            feat_name = str(data["feature"]["name"]).strip()
+            gate = feat_name.removeprefix("parity.")
+            if feat_name.startswith("parity.") and gate in CLEANROOM_GATE_NAMES:
+                found[gate] = str(data["ladder"]["current_stage"])
+    stages = {name: found.get(name, "shadow") for name in CLEANROOM_GATE_NAMES}
+    unconfigured = tuple(name for name in CLEANROOM_GATE_NAMES if name not in found)
+    return stages, unconfigured
 
 
 def verdict_column_hash(runs: Sequence[Run]) -> str:

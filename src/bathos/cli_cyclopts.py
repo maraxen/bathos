@@ -27,6 +27,7 @@ from cisternal.registration.wired import wire
 
 from bathos.cli_render import cyclopts_result_action
 from bathos.mcp_auth import get_or_create_token
+from bathos.parity.cleanroom_cli import cleanroom_app
 from bathos.parity.judgement_cli import judgement_app
 from bathos.registry.cli import registry_app
 from bathos.telemetry import init_telemetry
@@ -3283,6 +3284,7 @@ def bearings_shadow_check_cmd(
 
 
 app.command(judgement_app)
+app.command(cleanroom_app)
 app.command(registry_app)
 
 
@@ -3490,6 +3492,8 @@ def parity_declare_cmd(
         "is_first_declaration": res.is_first_declaration,
         "first_declaration_sha256": res.first_declaration_sha256,
         "verifier_toml_verified": res.verifier_toml_verified,
+        "sessions_registered": res.sessions_registered,
+        "sessions_bound": res.sessions_bound,
     }
     if json_out:
         print(json.dumps(payload, indent=2, sort_keys=True))
@@ -3497,6 +3501,10 @@ def parity_declare_cmd(
         print(
             f"declared {res.record_id}: sha256={res.declaration_sha256[:12]} "
             f"head={res.head_commit[:12]} blob={res.blob_path}"
+        )
+        print(
+            f"implementer sessions: registered={str(res.sessions_registered).lower()} "
+            f"bound={str(res.sessions_bound).lower()}"
         )
 
 

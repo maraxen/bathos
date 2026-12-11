@@ -1,0 +1,1 @@
+{"agentType": "fixture", "isBuiltIn": true, "launchedOnNamedModel": true, "description": "fixture", "toolUseId": "fixture", "parentAgentId": "a0000000000000000", "spawnDepth": 2, "requestShape": "fixture", "requestNonInteractive": true, "model": "fixture", "pickedEffortModel": "fixture", "finished": true}

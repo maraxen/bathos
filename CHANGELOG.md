@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Clean-room evidence, first slice (spec `261209_clean-room-evidence-completion`, CR-1 and part of CR-8):**
+  - `bth cleanroom session open` and `bth cleanroom session seal` (MCP: `cleanroom_session_open`, `cleanroom_session_seal`) record each clean-room session in the parity ledger (kind `cleanroom_session`) with computed git values (`impl_tree_sha256`, refs snapshot, commits) and stored `collector_evidence` that ties a session to its dispatch records and transcript.
+  - `[implementation] paths` on parity records (`G01_IMPL_PATHS`); `bth parity declare` reports `sessions_registered` and `sessions_bound`.
+  - Five clean-room gate names in `GATE_FAMILIES["PF6"]` and `load_cleanroom_gate_stages` (a gate with no mode-state file reads as `shadow`).
+  - `cleanroom_record_id` on `[port_provenance]` entries, carried into run metadata.
+
+### Changed
+- **A claim that asserts independence is now refused at every gate stage** (`no_assessment`, or `legacy_claim_unassessed` for a claim already registered) until a clean-room assessment backs it. No assessment command exists yet, so no such claim can be registered or validated in this release. This includes a confound that sets `independent` or `clean_room` without a `reference_parity` block, which was previously not checked.
+- A claim that cites a run labelled `clean_room` without asserting independence gets the finding `cleanroom_label_not_claimed` (not a refusal).
+
 ## [0.21.0] - 2026-12-10
 
 ### Added

@@ -2293,3 +2293,172 @@ def test_g06_verify_catches_tampered_reference_evidence(ws) -> None:
         grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, output_path=graded.result_path, verify=True, track_run=False)
 
 
+def test_g06_in_house_same_repo_reference_implementation_ancestor_diff(tmp_path: Path) -> None:
+    import subprocess
+
+    from bathos.parity.grader_env import (
+        FLAG_REF_CHECKOUT_DIRTY,
+        FLAG_REF_COMMIT_MISMATCH,
+        REASON_REVISION_MISMATCH,
+        check_cell,
+    )
+
+    repo = tmp_path / "repo"
+    (repo / "src" / "pkg").mkdir(parents=True)
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    ref_file = repo / "src" / "pkg" / "ref_mod.py"
+    ref_file.write_text("def ref_fn(x):\n    return x\n", encoding="utf-8")
+    (repo / "README.md").write_text("v1\n", encoding="utf-8")
+    decl_path = repo / "scripts" / "rec.parity.bth.toml"
+    decl_path.write_text("", encoding="utf-8")
+
+    for cmd in (
+        ["git", "init"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "config", "user.name", "Test"],
+        ["git", "add", "."],
+        ["git", "commit", "--no-gpg-sign", "-m", "c1"],
+    ):
+        subprocess.run(cmd, cwd=repo, check=True, capture_output=True, text=True)
+    c1 = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    # Unrelated commit C2 leaves src/pkg/ref_mod.py byte-identical.
+    (repo / "README.md").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, capture_output=True, text=True)
+    subprocess.run(
+        ["git", "commit", "--no-gpg-sign", "-m", "c2"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    c2 = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    # Commit C3 modifies the entrypoint module itself.
+    ref_file.write_text("def ref_fn(x):\n    return x + 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "src/pkg/ref_mod.py"], cwd=repo, check=True, capture_output=True, text=True)
+    subprocess.run(
+        ["git", "commit", "--no-gpg-sign", "-m", "c3"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    c3 = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    store = tmp_path / "store"
+    _store_key(store, "r1", modules=_MODULES)
+    ref_env_sha = complete_reference_env_blob(store)
+
+    def _run_findings(
+        *,
+        in_house: bool,
+        ref_repo: str,
+        obs_commit: str,
+        obs_dirty: bool,
+    ):
+        decl_obj = {
+            "implementation": {"repo": "https://github.com/maraxen/demo.git"},
+            "reference": [
+                {
+                    "id": "demo-ref",
+                    "role": "comparator",
+                    "kind": "reference_implementation",
+                    "in_house": in_house,
+                    "identity": {
+                        "repo": ref_repo,
+                        "commit": c1,
+                        "entrypoint": "pkg.ref_mod:ref_fn",
+                    },
+                }
+            ],
+            "environment": {"frameworks": {"ours": [], "reference": []}},
+        }
+        run_obj = Run(
+            id="r1",
+            project_slug="demo",
+            command="echo",
+            argv=["echo"],
+            git_hash=obs_commit,
+            git_branch="main",
+            git_dirty=False,
+            git_provenance_source="git",
+            env_completeness="complete",
+        )
+        manifest = {
+            "run_id": "r1",
+            "compared_calls": [
+                {"side": "ours", "pid": 1, "runtime": _NA, "runtime_complete": True, "code_key": _POINTER},
+                {"side": "reference", "pid": 1, "runtime": _NA, "runtime_complete": True},
+            ],
+            "ref_env_blob_sha256": ref_env_sha,
+            "witnesses": {"reference_checkout": {"commit": obs_commit, "dirty": obs_dirty}},
+        }
+        return check_cell(
+            usable_manifests=[manifest],
+            runs_by_id={"r1": run_obj},
+            store_root=store,
+            declaration=decl_obj,
+            ref_kind="reference_implementation",
+            pairing="live",
+            decl_path=decl_path,
+        )
+
+    # Positive: in_house=True, same repo, ancestor C1 -> C2 with zero diff on entrypoint
+    pos = _run_findings(
+        in_house=True,
+        ref_repo="https://github.com/maraxen/demo",
+        obs_commit=c2,
+        obs_dirty=False,
+    )
+    assert FLAG_REF_COMMIT_MISMATCH not in pos.flags
+    assert REASON_REVISION_MISMATCH not in pos.flags
+    verified = pos.evidence[0]["reference_evidence"]["in_house_same_repo_verified"]
+    assert verified["git_diff_empty"] is True
+    assert verified["verified_paths"] == ["src/pkg/ref_mod.py"]
+
+    # Negative 1: entrypoint modified at C3
+    nc1 = _run_findings(
+        in_house=True,
+        ref_repo="https://github.com/maraxen/demo.git",
+        obs_commit=c3,
+        obs_dirty=False,
+    )
+    assert FLAG_REF_COMMIT_MISMATCH in nc1.flags
+    assert REASON_REVISION_MISMATCH in nc1.flags
+
+    # Negative 2: not in_house
+    nc2 = _run_findings(
+        in_house=False,
+        ref_repo="https://github.com/maraxen/demo.git",
+        obs_commit=c2,
+        obs_dirty=False,
+    )
+    assert FLAG_REF_COMMIT_MISMATCH in nc2.flags
+
+    # Negative 3: different repo URL
+    nc3 = _run_findings(
+        in_house=True,
+        ref_repo="https://github.com/other/demo.git",
+        obs_commit=c2,
+        obs_dirty=False,
+    )
+    assert FLAG_REF_COMMIT_MISMATCH in nc3.flags
+
+    # Negative 4: dirty checkout
+    nc4 = _run_findings(
+        in_house=True,
+        ref_repo="https://github.com/maraxen/demo.git",
+        obs_commit=c2,
+        obs_dirty=True,
+    )
+    assert {FLAG_REF_COMMIT_MISMATCH, FLAG_REF_CHECKOUT_DIRTY} <= set(nc4.flags)
+
+

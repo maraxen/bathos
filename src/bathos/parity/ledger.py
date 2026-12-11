@@ -65,6 +65,7 @@ MAX_APPEND_ATTEMPTS = 1000
 KIND_DECLARATION = "declaration"
 KIND_REGISTRATION = "registration"
 KIND_DISCREPANCY = "discrepancy"
+KIND_CLEANROOM_SESSION = "cleanroom_session"
 
 _COLUMNS: tuple[str, ...] = (
     "entry_id",

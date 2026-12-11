@@ -451,6 +451,58 @@ _WEIGHTS_GRADABLE_OPTIONAL_FIELDS = (
 )
 
 
+_IMPL_PATH_GLOB_CHARS = frozenset("*?[")
+
+
+def _impl_path_problem(entry: Any) -> str | None:
+    """Return why one ``[implementation] paths`` entry is invalid, or None (CR-1 "Implementation paths")."""
+    if not isinstance(entry, str) or not entry:
+        return "must be a non-empty string"
+    if entry.startswith("/") or entry.startswith("\\"):
+        return "must be repo-relative, not absolute"
+    if any(ch in _IMPL_PATH_GLOB_CHARS for ch in entry):
+        return "must be literal, not a glob"
+    if ".." in entry.split("/"):
+        return "must not contain a '..' segment"
+    if entry.startswith("./"):
+        return "must not start with './'"
+    if entry.endswith("/"):
+        return "must not end with '/'"
+    if "//" in entry:
+        return "must not contain an empty segment"
+    return None
+
+
+def _validate_implementation_paths(paths: Any, issues: list[ValidationIssue]) -> None:
+    """Validate the optional ``[implementation] paths`` list (OD-CR13)."""
+    path = "implementation.paths"
+    if not isinstance(paths, list) or not paths:
+        issues.append(
+            ValidationIssue(path, "G01_IMPL_PATHS", "[implementation] paths must be a non-empty list of strings")
+        )
+        return
+    seen: set[str] = set()
+    for index, entry in enumerate(paths):
+        problem = _impl_path_problem(entry)
+        if problem is None and entry in seen:
+            problem = "is a duplicate"
+        if problem is not None:
+            issues.append(ValidationIssue(path, "G01_IMPL_PATHS", f"paths[{index}] {problem}: {entry!r}"))
+        if isinstance(entry, str):
+            seen.add(entry)
+
+
+def implementation_paths(declaration: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return the declared ``[implementation] paths``, or an empty tuple when the field is absent."""
+    impl = declaration.get("implementation")
+    if not isinstance(impl, Mapping):
+        return ()
+    raw = impl.get("paths")
+    if not isinstance(raw, list):
+        return ()
+    return tuple(str(entry) for entry in raw)
+
+
 def _validate_implementation_weights(
     weights: Any,
     prefix: str,
@@ -2186,6 +2238,8 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
             )
         elif "weights" in impl and weights is not None:
             _validate_implementation_weights(weights, "implementation.weights", issues)
+        if "paths" in impl:
+            _validate_implementation_paths(impl["paths"], issues)
     elif impl is not None:
         issues.append(ValidationIssue("implementation", "G01_TYPE", "[implementation] must be a table"))
 

@@ -200,7 +200,7 @@ def test_nc_template_and_missing_mandatory_keys_rejected(tmp_path: Path) -> None
 
 
 def test_corpus_layout_matches_six_families(tmp_path: Path) -> None:
-    assert sum(len(v) for v in GATE_FAMILIES.values()) == 31
+    assert sum(len(v) for v in GATE_FAMILIES.values()) == 35
     assert set(GATE_FAMILIES) == {"PF1", "PF2", "PF3", "PF4", "PF5", "PF6"}
     pos, neg = ensure_corpus_layout(tmp_path, "pf1")
     assert pos.is_dir() and neg.is_dir()
