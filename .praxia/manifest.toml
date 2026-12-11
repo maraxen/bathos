@@ -83,6 +83,10 @@ name     = "bathos-progress-report"
 path     = "agent_assets/skills/bathos-progress-report/SKILL.md"
 
 [[plugin.skills]]
+name     = "bathos-deterministic-signal-loop"
+path     = "agent_assets/skills/bathos-deterministic-signal-loop/SKILL.md"
+
+[[plugin.skills]]
 name     = "prose-biosafe"
 path     = "agent_assets/skills/prose-biosafe/SKILL.md"
 
