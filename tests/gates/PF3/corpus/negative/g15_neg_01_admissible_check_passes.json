@@ -1,0 +1,42 @@
+{
+  "case_id": "g15_neg_01_admissible_check_passes",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "owner_confirmed",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G15 clean: admissible supplementary [[check]] runs via default wiring and passes without relaxing.",
+  "payload": {
+    "g15_supplementary": {
+      "record_id": "rec-g15-ok1",
+      "cells": [
+        {
+          "cell_id": "c1",
+          "verdict": "pass",
+          "flags": []
+        }
+      ],
+      "module_code": "def check_fn(target):\n    if isinstance(target, dict) and 'ok' in target:\n        return bool(target['ok'])\n    return isinstance(target, dict) and target.get('verdict') == 'pass'\ndef pos_ctrl():\n    return {'ok': True}\ndef neg_ctrl():\n    return {'ok': False}\n",
+      "checks": [
+        {
+          "id": "sup-ok-1",
+          "status": "supplementary",
+          "kind": "invariant",
+          "impl": "{SUPP_PY}::check_fn@{SHA}",
+          "targets": [
+            "cell:*"
+          ],
+          "positive_control": {
+            "kind": "reference_self",
+            "impl": "{SUPP_PY}::pos_ctrl@{SHA}"
+          },
+          "negative_control": {
+            "kind": "mutant",
+            "impl": "{SUPP_PY}::neg_ctrl@{SHA}",
+            "expect": "fail"
+          },
+          "proposed_by": "jdg_1122334455667788"
+        }
+      ]
+    }
+  }
+}

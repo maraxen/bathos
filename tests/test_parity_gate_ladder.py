@@ -26,7 +26,9 @@ from bathos.parity.gate_ladder import (
     emit_gate_shadow_verdict,
     ensure_corpus_layout,
     flush_shadow_pipeline,
+    gate_feature_name,
     label_legacy_runs,
+    load_all_parity_gate_stages,
     load_corpus_cases,
     load_gate_mode_state,
     load_parity_gate_stages,
@@ -141,11 +143,26 @@ def test_nc_shadow_gate_mutating_outcome_fails_isolation(tmp_path: Path) -> None
 
 
 def test_repo_parity_mode_states_valid_and_enforcers_resolve() -> None:
-    """All Ring 0 parity mode-state TOMLs in .praxia/mode_state pass WP17 validation & enforcer lookup."""
-    stages = load_parity_gate_stages(REPO_MODE_STATE_DIR)
-    assert stages == {"G01": "shadow", "G02": "shadow", "G04": "shadow"}
-    for code in ("g01", "g02", "g04"):
-        data = load_gate_mode_state(REPO_MODE_STATE_DIR / f"parity.{code}.toml")
+    """All PF1-PF5 parity mode-state TOMLs in .praxia/mode_state pass WP17 validation & enforcer lookup."""
+    expected_pf1_5 = {
+        gate
+        for fam in ("PF1", "PF2", "PF3", "PF4", "PF5")
+        for gate in GATE_FAMILIES[fam]
+    }
+    expected_g_codes = {g for g in expected_pf1_5 if g.startswith("G")}
+    assert len(expected_pf1_5) == 30
+    assert len(expected_g_codes) == 24
+    assert "G17" not in expected_pf1_5 and "G18" not in expected_pf1_5
+
+    g_stages = load_parity_gate_stages(REPO_MODE_STATE_DIR)
+    assert g_stages == {g: "advisory" for g in expected_g_codes}
+
+    all_stages = load_all_parity_gate_stages(REPO_MODE_STATE_DIR)
+    assert all_stages == {g: "advisory" for g in expected_pf1_5}
+
+    for gate in sorted(expected_pf1_5):
+        data = load_gate_mode_state(REPO_MODE_STATE_DIR / f"{gate_feature_name(gate)}.toml")
+        assert data["promotion"]["target_stage"] == "enforce"
         sym = data["shadow"]["writes_isolated_enforced_by"]
         fn = resolve_enforcer_symbol(sym, repo_root=REPO_ROOT)
         assert callable(fn)
@@ -411,5 +428,5 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
     assert len(g_adv.result["grade_inputs"]["gate_stages"]) == 26
 
     _, rep = build_parity_report(g_adv.result_path, decl_path=decl_path, parity_store=store, catalog_dir=cat, mode_state_dir=ms_dir)
-    # WP05e + WP44 + WP05c + WP45 + WP05b -> 25 active (1 advisory + 24 shadow), 1 not active (G26).
-    assert "gates: 0 enforce, 1 advisory, 24 shadow, 1 not active" in rep["badge"]["t1"]
+    # WP55 + WP05e + WP44 + WP05c + WP45 + WP05b -> 26 active (1 advisory + 25 shadow), 0 not active.
+    assert "gates: 0 enforce, 1 advisory, 25 shadow, 0 not active" in rep["badge"]["t1"]

@@ -966,6 +966,9 @@ def run_reexecution(
     knobs_extension: int | None,
     refused_waivers: Sequence[Mapping[str, Any]],
     force_amended: bool,
+    accounted_differences: bool = False,
+    unaccounted_cell_ids: Iterable[str] | None = None,
+    registered_exploratory_cell_ids: Iterable[str] | None = None,
     chained_base: Mapping[str, Any] | None,
 ) -> tuple[dict[str, Any], bool]:
     """Re-run stored cell evidence runs in fresh processes and compare ``compared_calls`` digests."""
@@ -1066,7 +1069,9 @@ def run_reexecution(
         knobs_extension=knobs_extension,
         refused_waivers=refused_waivers,
         force_amended=force_amended,
-        accounted_differences=False,
+        accounted_differences=accounted_differences,
+        unaccounted_cell_ids=unaccounted_cell_ids,
+        registered_exploratory_cell_ids=registered_exploratory_cell_ids,
         chained_base=chained_base,
     )
     dirty_cnt = int(updated_payload.get("cell_counts", {}).get("dirty_runs", 0))

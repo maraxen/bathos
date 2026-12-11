@@ -1,0 +1,244 @@
+{
+  "case_id": "pf4_g07_neg_009_pooled_torch_unanimous_runtime",
+  "family": "PF4",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "Two pooled runs with identical captured torch runtime blocks and identical git_hash pass G07.",
+  "payload": {
+    "pairing": "fixture",
+    "ref_kind": "sealed_dump",
+    "declaration": {
+      "environment": {
+        "frameworks": {
+          "ours": [
+            "torch"
+          ],
+          "reference": [
+            "none"
+          ]
+        }
+      }
+    },
+    "runs": [
+      {
+        "id": "run-g07-n9a",
+        "git_hash": "1111111111111111111111111111111111111111",
+        "git_dirty": false,
+        "env_completeness": "complete",
+        "env_blob": {
+          "schema": "bathos.env_blob/1",
+          "completeness_scope": "static",
+          "hostname": "node-a100-01",
+          "python": {
+            "version": {
+              "status": "captured",
+              "value": "3.13.1"
+            }
+          },
+          "accelerators": {
+            "jax": {
+              "status": "not_applicable"
+            },
+            "jaxlib": {
+              "status": "not_applicable"
+            },
+            "torch": {
+              "status": "captured",
+              "value": "2.5.0"
+            },
+            "cuda": {
+              "status": "captured",
+              "value": "12.4"
+            },
+            "cudnn": {
+              "status": "captured",
+              "value": "9.1"
+            },
+            "driver": {
+              "status": "captured",
+              "value": "550.54.15"
+            }
+          },
+          "git": {
+            "commit": {
+              "status": "captured",
+              "value": "1111111111111111111111111111111111111111"
+            },
+            "dirty": {
+              "status": "captured",
+              "value": false
+            }
+          },
+          "env": {
+            "status": "captured",
+            "values": {},
+            "redacted": []
+          },
+          "env_completeness": "complete"
+        }
+      },
+      {
+        "id": "run-g07-n9b",
+        "git_hash": "1111111111111111111111111111111111111111",
+        "git_dirty": false,
+        "env_completeness": "complete",
+        "env_blob": {
+          "schema": "bathos.env_blob/1",
+          "completeness_scope": "static",
+          "hostname": "node-a100-01",
+          "python": {
+            "version": {
+              "status": "captured",
+              "value": "3.13.1"
+            }
+          },
+          "accelerators": {
+            "jax": {
+              "status": "not_applicable"
+            },
+            "jaxlib": {
+              "status": "not_applicable"
+            },
+            "torch": {
+              "status": "captured",
+              "value": "2.5.0"
+            },
+            "cuda": {
+              "status": "captured",
+              "value": "12.4"
+            },
+            "cudnn": {
+              "status": "captured",
+              "value": "9.1"
+            },
+            "driver": {
+              "status": "captured",
+              "value": "550.54.15"
+            }
+          },
+          "git": {
+            "commit": {
+              "status": "captured",
+              "value": "1111111111111111111111111111111111111111"
+            },
+            "dirty": {
+              "status": "captured",
+              "value": false
+            }
+          },
+          "env": {
+            "status": "captured",
+            "values": {},
+            "redacted": []
+          },
+          "env_completeness": "complete"
+        }
+      }
+    ],
+    "manifests": [
+      {
+        "run_id": "run-g07-n9a",
+        "compared_calls": [
+          {
+            "side": "ours",
+            "pid": 211,
+            "runtime": {
+              "numpy": {
+                "status": "not_applicable"
+              },
+              "jax": {
+                "status": "not_applicable"
+              },
+              "torch": {
+                "status": "captured",
+                "fields": {
+                  "default_dtype": {
+                    "status": "captured",
+                    "value": "torch.float64"
+                  },
+                  "cuda_initialized": {
+                    "status": "captured",
+                    "value": false
+                  },
+                  "device_kind": {
+                    "status": "captured",
+                    "value": "cpu"
+                  },
+                  "deterministic_algorithms": {
+                    "status": "captured",
+                    "value": true
+                  },
+                  "deterministic_algorithms_warn_only": {
+                    "status": "captured",
+                    "value": false
+                  },
+                  "tf32_matmul": {
+                    "status": "captured",
+                    "value": false
+                  },
+                  "tf32_cudnn": {
+                    "status": "captured",
+                    "value": false
+                  }
+                }
+              }
+            },
+            "runtime_complete": true
+          }
+        ]
+      },
+      {
+        "run_id": "run-g07-n9b",
+        "compared_calls": [
+          {
+            "side": "ours",
+            "pid": 212,
+            "runtime": {
+              "numpy": {
+                "status": "not_applicable"
+              },
+              "jax": {
+                "status": "not_applicable"
+              },
+              "torch": {
+                "status": "captured",
+                "fields": {
+                  "default_dtype": {
+                    "status": "captured",
+                    "value": "torch.float64"
+                  },
+                  "cuda_initialized": {
+                    "status": "captured",
+                    "value": false
+                  },
+                  "device_kind": {
+                    "status": "captured",
+                    "value": "cpu"
+                  },
+                  "deterministic_algorithms": {
+                    "status": "captured",
+                    "value": true
+                  },
+                  "deterministic_algorithms_warn_only": {
+                    "status": "captured",
+                    "value": false
+                  },
+                  "tf32_matmul": {
+                    "status": "captured",
+                    "value": false
+                  },
+                  "tf32_cudnn": {
+                    "status": "captured",
+                    "value": false
+                  }
+                }
+              }
+            },
+            "runtime_complete": true
+          }
+        ]
+      }
+    ]
+  }
+}

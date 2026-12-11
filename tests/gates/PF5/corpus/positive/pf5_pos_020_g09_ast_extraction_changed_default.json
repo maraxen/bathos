@@ -1,0 +1,105 @@
+{
+  "case_id": "pf5_pos_020_g09_ast_extraction_changed_default",
+  "family": "PF5",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35g-non-implementer-261209",
+  "description": "G09: AST surface extraction detects changed default value for 'alpha' (2.0 vs 1.0).",
+  "payload": {
+    "as_of": "2026-12-01T12:00:00+00:00",
+    "family": "demo",
+    "surface": {
+      "commits": {
+        "upstream_pkg": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "knobs": [
+        {
+          "repo": "upstream_pkg",
+          "ref": "upstream_pkg_mod_run__alpha",
+          "type": "float",
+          "default_repr": "1.0",
+          "source": "mod.py",
+          "line": 1,
+          "resolved": true,
+          "unresolved_reason": "",
+          "slug": "upstream_pkg_mod_run",
+          "dest": "alpha",
+          "class_name": "UpstreamPkgModRunKnobs",
+          "type_comment": "float",
+          "help_text": "parameter of run",
+          "is_manual": false
+        }
+      ],
+      "extractor": "manual"
+    },
+    "alias_map": [
+      {
+        "ref": "upstream_pkg_mod_run__alpha",
+        "targets": [
+          "alpha"
+        ],
+        "equivalence": "identical",
+        "reason": "",
+        "parity_test_ids": [
+          "tests/test_knobs.py::test_knob_semantics_upstream_pkg_mod_run__alpha"
+        ],
+        "note": "mod.py:1 verified against reference",
+        "upstream": true,
+        "kind": "semantics"
+      }
+    ],
+    "axes": [],
+    "drift_records": [
+      {
+        "drift_run_id": "drift-001",
+        "status": "pass",
+        "status_detail": "pass",
+        "n_added": 0,
+        "n_removed": 0,
+        "n_changed": 0,
+        "reason": "",
+        "timestamp": "2026-11-30T10:00:00+00:00"
+      }
+    ],
+    "proving_records": [],
+    "declaration": {
+      "parity": {
+        "instrumentation": "instrumented",
+        "badge_min_tier": "toy"
+      },
+      "registry": {
+        "drift_status_max_age_days": 30
+      }
+    },
+    "evaluated_cells": [
+      {
+        "cell_id": "c1",
+        "data_tier": "toy",
+        "verdict": "pass",
+        "knob_setting": {
+          "alpha": 1.0
+        },
+        "flags": [],
+        "not_exposed": false,
+        "exploratory": false
+      }
+    ],
+    "source_extraction": {
+      "files": {
+        "mod.py": "def run(alpha: float = 2.0) -> float:\n    return alpha\n"
+      },
+      "config": {
+        "repo": "upstream_pkg",
+        "slug": "u",
+        "function_targets": [
+          [
+            "mod.py",
+            [
+              "run"
+            ]
+          ]
+        ]
+      }
+    }
+  }
+}

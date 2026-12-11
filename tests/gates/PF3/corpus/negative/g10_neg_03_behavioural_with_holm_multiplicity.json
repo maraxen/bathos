@@ -1,0 +1,23 @@
+{
+  "case_id": "g10_neg_03_behavioural_with_holm_multiplicity",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G10 clean: behavioural use with threshold < 1.0 properly declares multiplicity='holm'.",
+  "payload": {
+    "g10_kind": {
+      "use": {
+        "id": "u-behav-holm",
+        "parity_kind": "behavioural",
+        "threshold": 0.9,
+        "multiplicity": "holm",
+        "alpha": 0.05,
+        "metric": {
+          "id": "bw",
+          "impl": "bathos.parity.metrics:compare_bitwise"
+        }
+      }
+    }
+  }
+}

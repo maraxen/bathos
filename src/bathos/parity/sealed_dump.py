@@ -14,7 +14,14 @@ from typing import Any
 
 import numpy as np
 
-from bathos.parity.npy_stdlib import RawArray, canonical_array_digest, decode_npz
+from bathos.parity.npy_stdlib import (
+    STRING_DTYPE,
+    RawArray,
+    StringArray,
+    canonical_array_digest,
+    decode_npz,
+    decode_string_from_members,
+)
 from bathos.parity.sealed_dump_writer import (
     SEALED_DUMP_SCHEMA,
     SINGLE_CASE_BUNDLE_FILENAME,
@@ -112,7 +119,7 @@ def _verify_case_bundle_bytes(
     case_entry: Mapping[str, Any],
     bundle_bytes: bytes,
     case_mode: str,
-) -> tuple[dict[str, RawArray], dict[str, dict[str, Any]]]:
+) -> tuple[dict[str, RawArray | StringArray], dict[str, dict[str, Any]]]:
     expected_bundle_sha = _validate_sha256_hex(
         case_entry.get("bundle_sha256"), label=f"cases.{case_key}.bundle_sha256"
     )
@@ -132,18 +139,77 @@ def _verify_case_bundle_bytes(
         raise SealedDumpError(f"cases.{case_key}.members must be a non-empty mapping")
 
     norm_members = {_validate_segment_no_ws(k, "array_key"): v for k, v in members_meta.items()}
-    if set(decoded.keys()) != set(norm_members.keys()):
-        missing = sorted(set(norm_members.keys()) - set(decoded.keys()))
-        extra = sorted(set(decoded.keys()) - set(norm_members.keys()))
-        raise SealedDumpError(
-            f"Case {case_key!r} bundle member mismatch: missing={missing}, extra={extra}"
-        )
-
+    expected_npz_keys: set[str] = set()
+    str_keys: set[str] = set()
+    logical_decoded: dict[str, RawArray | StringArray] = {}
     flat_entries: dict[str, dict[str, Any]] = {}
+
     for arr_key in sorted(norm_members):
         meta = norm_members[arr_key]
         if not isinstance(meta, Mapping):
             raise SealedDumpError(f"cases.{case_key}.members.{arr_key} must be a mapping")
+        logical_key = arr_key if case_mode == "single" else f"{case_key}/{arr_key}"
+        if meta.get("dtype") == STRING_DTYPE:
+            if arr_key.endswith(".offsets") or arr_key.endswith(".utf8"):
+                raise SealedDumpError(
+                    f"Member {case_key}/{arr_key}: str.utf8 key must not end with '.offsets' or '.utf8'"
+                )
+            expected_mnames = [f"{arr_key}.offsets.npy", f"{arr_key}.utf8.npy"]
+            mnames = meta.get("member_names")
+            if (
+                not isinstance(mnames, Sequence)
+                or isinstance(mnames, (str, bytes))
+                or list(mnames) != expected_mnames
+            ):
+                raise SealedDumpError(
+                    f"Member {case_key}/{arr_key} member_names mismatch: "
+                    f"expected {expected_mnames!r}, got {mnames!r}"
+                )
+            shape_val = meta.get("shape")
+            if (
+                not isinstance(shape_val, Sequence)
+                or isinstance(shape_val, (str, bytes))
+                or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape_val)
+            ):
+                raise SealedDumpError(
+                    f"Member {case_key}/{arr_key} invalid str.utf8 shape: {shape_val!r}"
+                )
+            shape_seq = [int(d) for d in shape_val]
+            off_k = f"{arr_key}.offsets"
+            utf_k = f"{arr_key}.utf8"
+            expected_npz_keys.add(off_k)
+            expected_npz_keys.add(utf_k)
+            str_keys.add(arr_key)
+            if off_k not in decoded or utf_k not in decoded:
+                raise SealedDumpError(
+                    f"Member {case_key}/{arr_key} missing .offsets/.utf8 member in bundle"
+                )
+            try:
+                str_arr = decode_string_from_members(decoded, arr_key, shape=shape_seq)
+            except (ValueError, KeyError) as exc:
+                raise SealedDumpError(
+                    f"Member {case_key}/{arr_key} str.utf8 decode failed: {exc}"
+                ) from exc
+            actual_digest = str_arr.canonical_digest()
+            if actual_digest != meta.get("canonical_digest"):
+                raise SealedDumpError(
+                    f"Member {case_key}/{arr_key} canonical_digest mismatch: "
+                    f"computed {actual_digest} != manifest {meta.get('canonical_digest')}"
+                )
+            logical_decoded[arr_key] = str_arr
+            flat_entries[logical_key] = {
+                "canonical_digest": actual_digest,
+                "dtype": STRING_DTYPE,
+                "shape": list(str_arr.shape),
+                "bundle_sha256": actual_bundle_sha,
+                "case": None if case_mode == "single" else case_key,
+                "member_names": expected_mnames,
+            }
+            continue
+
+        expected_npz_keys.add(arr_key)
+        if arr_key not in decoded:
+            raise SealedDumpError(f"Member {case_key}/{arr_key} missing from bundle")
         raw = decoded[arr_key]
         actual_digest = canonical_array_digest(raw.dtype, raw.shape, raw.data)
         if actual_digest != meta.get("canonical_digest"):
@@ -159,7 +225,7 @@ def _verify_case_bundle_bytes(
             raise SealedDumpError(
                 f"Member {case_key}/{arr_key} shape mismatch: {list(raw.shape)} != {meta.get('shape')!r}"
             )
-        logical_key = arr_key if case_mode == "single" else f"{case_key}/{arr_key}"
+        logical_decoded[arr_key] = raw
         flat_entries[logical_key] = {
             "canonical_digest": actual_digest,
             "dtype": raw.dtype,
@@ -168,7 +234,22 @@ def _verify_case_bundle_bytes(
             "case": None if case_mode == "single" else case_key,
             "member_name": f"{arr_key}.npy",
         }
-    return decoded, flat_entries
+
+    for sk in sorted(str_keys):
+        for suffix in (".offsets", ".utf8"):
+            coll = f"{sk}{suffix}"
+            if coll in norm_members:
+                raise SealedDumpError(
+                    f"Case {case_key!r}: array key {coll!r} collides with str.utf8 2-member key {sk!r}"
+                )
+
+    if set(decoded.keys()) != expected_npz_keys:
+        missing = sorted(expected_npz_keys - set(decoded.keys()))
+        extra = sorted(set(decoded.keys()) - expected_npz_keys)
+        raise SealedDumpError(
+            f"Case {case_key!r} bundle member mismatch: missing={missing}, extra={extra}"
+        )
+    return logical_decoded, flat_entries
 
 
 def _verify_v1_manifest_structure(
@@ -223,14 +304,14 @@ def _verify_v1_manifest_structure(
 
 def _verify_and_decode_v1_from_store(
     store: ParityStore, blob: bytes, norm_sha: str
-) -> tuple[dict[str, Any], dict[str, RawArray], dict[str, dict[str, Any]]]:
+) -> tuple[dict[str, Any], dict[str, RawArray | StringArray], dict[str, dict[str, Any]]]:
     try:
         parsed = json.loads(blob.decode("utf-8"))
     except (ValueError, UnicodeDecodeError) as exc:
         raise SealedDumpError(f"Malformed sealed_dump.v1 manifest {norm_sha}: {exc}") from exc
     manifest, case_mode, cases = _verify_v1_manifest_structure(parsed, label=norm_sha[:12])
 
-    logical_arrays: dict[str, RawArray] = {}
+    logical_arrays: dict[str, RawArray | StringArray] = {}
     flat_members: dict[str, dict[str, Any]] = {}
     for case_key in sorted(cases):
         case_entry = cases[case_key]
@@ -261,7 +342,9 @@ def _verify_and_decode_v1_from_store(
 
 def _verify_and_decode_v1_from_dir(
     dump_dir: Path, expected_sha256: str
-) -> tuple[bytes, dict[str, Any], dict[str, bytes], dict[str, RawArray], dict[str, dict[str, Any]]]:
+) -> tuple[
+    bytes, dict[str, Any], dict[str, bytes], dict[str, RawArray | StringArray], dict[str, dict[str, Any]]
+]:
     if not dump_dir.is_dir():
         raise SealedDumpError(f"Sealed dump directory not found: {dump_dir}")
     manifest_file = dump_dir / "sealed_dump.manifest.json"
@@ -306,7 +389,7 @@ def _verify_and_decode_v1_from_dir(
             )
 
     bundle_bytes_by_sha: dict[str, bytes] = {}
-    logical_arrays: dict[str, RawArray] = {}
+    logical_arrays: dict[str, RawArray | StringArray] = {}
     flat_members: dict[str, dict[str, Any]] = {}
     for case_key in sorted(cases):
         case_entry = cases[case_key]
@@ -567,7 +650,7 @@ def load_sealed_dump_manifest(store: ParityStore, dump_sha256: str) -> dict[str,
     raise SealedDumpError(f"Unrecognized sealed dump format for {norm_sha}")
 
 
-def load_sealed_dump_arrays(store: ParityStore, dump_sha256: str) -> dict[str, np.ndarray]:
+def load_sealed_dump_arrays(store: ParityStore, dump_sha256: str) -> dict[str, np.ndarray | StringArray]:
     """Verify and load all arrays from sealed dump *dump_sha256* stored in *store*."""
     norm_sha = _validate_sha256_hex(dump_sha256)
     try:
@@ -595,12 +678,15 @@ def load_sealed_dump_arrays(store: ParityStore, dump_sha256: str) -> dict[str, n
 
     if blob.startswith(b"{"):
         _manifest, logical_arrays, _flat = _verify_and_decode_v1_from_store(store, blob, norm_sha)
-        return {k: _raw_to_ndarray(raw) for k, raw in sorted(logical_arrays.items())}
+        return {
+            k: val if isinstance(val, StringArray) else _raw_to_ndarray(val)
+            for k, val in sorted(logical_arrays.items())
+        }
 
     raise SealedDumpError(f"Corrupt sealed dump archive {norm_sha}: unrecognized magic bytes")
 
 
-def load_sealed_dump_array(store: ParityStore, dump_sha256: str, key: str) -> np.ndarray:
+def load_sealed_dump_array(store: ParityStore, dump_sha256: str, key: str) -> np.ndarray | StringArray:
     """Verify and load one named array *key* from sealed dump *dump_sha256*."""
     norm_sha = _validate_sha256_hex(dump_sha256)
     arrays = load_sealed_dump_arrays(store, norm_sha)
@@ -620,10 +706,10 @@ def _split_arm_prefix(leaf_key: str) -> tuple[str, str] | None:
 def _resolve_floor_pairs(
     *,
     manifest: Mapping[str, Any],
-    logical_arrays: Mapping[str, RawArray],
+    logical_arrays: Mapping[str, RawArray | StringArray],
     case: str | None,
     stem_pairs: Sequence[tuple[str, str]] | None,
-) -> list[tuple[str, RawArray, RawArray]]:
+) -> list[tuple[str, RawArray | StringArray, RawArray | StringArray]]:
     case_mode = str(manifest["case_mode"])
     cases = manifest["cases"]
     if case is not None and case not in cases:
@@ -642,7 +728,7 @@ def _resolve_floor_pairs(
             input_keys_full.add(low_k)
             input_keys_full.add(high_k)
 
-    resolved: list[tuple[str, RawArray, RawArray]] = []
+    resolved: list[tuple[str, RawArray | StringArray, RawArray | StringArray]] = []
     if stem_pairs is not None:
         if not stem_pairs:
             raise SealedDumpError("stem_pairs must be non-empty when provided")
@@ -658,7 +744,7 @@ def _resolve_floor_pairs(
 
     target_cases = [case] if case is not None else sorted(cases.keys())
     for ckey in target_cases:
-        by_stem: dict[str, dict[str, RawArray]] = {}
+        by_stem: dict[str, dict[str, RawArray | StringArray]] = {}
         for arr_key in sorted(cases[ckey]["members"]):
             full_key = arr_key if case_mode == "single" else f"{ckey}/{arr_key}"
             if full_key in input_keys_full:
@@ -774,7 +860,7 @@ def compute_sealed_dump_floor(
         if 0 in low_raw.shape:
             raise SealedDumpError(f"Empty output tensor not allowed for floor {pair_name!r}")
         eps_low = _WIDENING_EPS_LOW.get((low_raw.dtype, high_raw.dtype))
-        if eps_low is None:
+        if eps_low is None or not isinstance(low_raw, RawArray) or not isinstance(high_raw, RawArray):
             raise SealedDumpError(
                 f"Invalid output widening dtype pair for {pair_name!r}: ({low_raw.dtype!r}, {high_raw.dtype!r})"
             )
@@ -854,7 +940,7 @@ def load_sealed_reference_arrays(
     recorded_dump_sha256: str,
     manifest_dump_sha256: str | None = None,
     manifest: Mapping[str, Any] | None = None,
-) -> dict[str, np.ndarray]:
+) -> dict[str, np.ndarray | StringArray]:
     """Verify sealed reference digest against any manifest hash and load arrays from *store*."""
     parity_store = store if isinstance(store, ParityStore) else ParityStore(store)
     authoritative = resolve_sealed_reference_sha256(
@@ -872,7 +958,7 @@ def load_sealed_reference_array(
     recorded_dump_sha256: str,
     manifest_dump_sha256: str | None = None,
     manifest: Mapping[str, Any] | None = None,
-) -> np.ndarray:
+) -> np.ndarray | StringArray:
     """Verify sealed reference digest and load one array *key* from *store*."""
     arrays = load_sealed_reference_arrays(
         store,

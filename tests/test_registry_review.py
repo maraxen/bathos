@@ -22,6 +22,7 @@ from bathos.parity.gate_ladder import (
     check_gate_writes_isolated,
     flush_shadow_pipeline,
     load_gate_mode_state,
+    render_gate_mode_state_template,
     validate_gate_mode_state,
 )
 from bathos.parity.judgement import (
@@ -666,7 +667,8 @@ def test_nc10_mode_state_toml_valid_and_enforcer_resolves() -> None:
     data = load_gate_mode_state(ms_path)
     validate_gate_mode_state(data, where=str(ms_path))
     assert data["feature"]["name"] == ALIAS_REVIEW_FEATURE
-    assert data["ladder"]["current_stage"] == "shadow"
+    assert data["ladder"]["current_stage"] == "advisory"
+    assert data["promotion"]["target_stage"] == "enforce"
     assert data["shadow"]["writes_isolated"] is True
     sym = data["shadow"]["writes_isolated_enforced_by"]
     fn = resolve_enforcer_symbol(sym, repo_root=REPO_ROOT)
@@ -896,3 +898,39 @@ def test_diff_alias_maps_reports_all_categories() -> None:
     assert diff.unchanged == ("a",)
     assert diff.removed == ("d",)
     assert diff.changed_refs == ("b", "c")
+
+
+@pytest.mark.parametrize(
+    ("stage", "target_stage", "expected_strict", "expected_exit"),
+    [
+        ("shadow", "advisory", False, 0),
+        ("advisory", "enforce", False, 0),
+        ("enforce", "enforce", True, 1),
+    ],
+)
+def test_alias_review_stage_defaults_strict_only_in_enforce(
+    tmp_path: Path,
+    stage: str,
+    target_stage: str,
+    expected_strict: bool,
+    expected_exit: int,
+) -> None:
+    store, snap = _build_and_record(tmp_path)
+    ms_file = tmp_path / f"parity.alias_review.{stage}.toml"
+    ms_file.write_text(
+        render_gate_mode_state_template(
+            ALIAS_REVIEW_FEATURE,
+            description="Stage test",
+            enforcer_symbol="tests/test_registry_review.py::test_alias_review_shadow_writes_isolated",
+            threshold_basis="Stage test basis",
+            current_stage=stage,
+            target_stage=target_stage,
+        ),
+        encoding="utf-8",
+    )
+    chk = check_alias_review(snap.registry_id, parity_store=store.root, mode_state_path=ms_file)
+    assert chk.ok is False
+    assert chk.status == "flagged"
+    assert chk.stage == stage
+    assert chk.strict is expected_strict
+    assert chk.exit_code == expected_exit

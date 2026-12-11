@@ -1,0 +1,60 @@
+{
+  "case_id": "g06_neg_02_abbreviated_ref_commit",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G06 clean: 7-char abbreviated reference commit prefix matches declared 40-char commit via _commits_match.",
+  "payload": {
+    "g06_env": {
+      "runs": [
+        {
+          "id": "r-g06-ok2",
+          "project_slug": "demo-proj"
+        }
+      ],
+      "loaded_files": {
+        "r-g06-ok2": {
+          "code_keys": [
+            {
+              "package": "demo_pkg",
+              "status": "ok",
+              "coverage": "exit_hook_only",
+              "scope": "package",
+              "code_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ]
+        }
+      },
+      "manifests": [
+        {
+          "run_id": "r-g06-ok2",
+          "compared_calls": [
+            {
+              "side": "ours",
+              "outcome": "returned",
+              "code_key": {
+                "status": "deferred",
+                "provider": "file_hash",
+                "package": "demo_pkg"
+              }
+            }
+          ],
+          "witnesses": {
+            "reference_checkout": {
+              "commit": "1234567",
+              "dirty": false
+            }
+          }
+        }
+      ],
+      "ref_entry": {
+        "kind": "upstream_live",
+        "identity": {
+          "commit": "1234567890abcdef1234567890abcdef12345678"
+        }
+      },
+      "pairing": "live"
+    }
+  }
+}

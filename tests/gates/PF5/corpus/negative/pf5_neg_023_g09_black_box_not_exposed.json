@@ -1,0 +1,121 @@
+{
+  "case_id": "pf5_neg_023_g09_black_box_not_exposed",
+  "family": "PF5",
+  "expected_positive": false,
+  "label_source": "owner_confirmed",
+  "author_session_id": "wp35g-non-implementer-261209",
+  "description": "G09 clean #23: Black-box not_exposed knob satisfies D4 Branch (e) without uncovered knobs.",
+  "payload": {
+    "as_of": "2026-12-01T12:00:00+00:00",
+    "family": "demo",
+    "surface": {
+      "commits": {
+        "upstream_pkg": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "knobs": [
+        {
+          "repo": "upstream_pkg",
+          "ref": "u__lr",
+          "type": "float",
+          "default_repr": "1.0",
+          "source": "src/model.py",
+          "line": 10,
+          "resolved": true,
+          "slug": "u",
+          "dest": "lr"
+        },
+        {
+          "repo": "upstream_pkg",
+          "ref": "u__k_hidden",
+          "type": "bool",
+          "default_repr": "False",
+          "source": "src/model.py",
+          "line": 10,
+          "resolved": true,
+          "slug": "u",
+          "dest": "k_hidden"
+        }
+      ],
+      "extractor": "manual"
+    },
+    "alias_map": [
+      {
+        "ref": "u__lr",
+        "targets": [
+          "lr"
+        ],
+        "equivalence": "identical",
+        "reason": "",
+        "parity_test_ids": [
+          "tests/test_knobs.py::test_knob_semantics_u__lr"
+        ],
+        "note": "src/model.py:10 verified against reference",
+        "upstream": true,
+        "kind": "semantics"
+      },
+      {
+        "ref": "u__k_hidden",
+        "targets": [
+          "k_hidden"
+        ],
+        "equivalence": "identical",
+        "reason": "",
+        "parity_test_ids": [
+          "tests/test_knobs.py::test_knob_semantics_u__k_hidden"
+        ],
+        "note": "src/model.py:10 verified against reference",
+        "upstream": true,
+        "kind": "semantics"
+      }
+    ],
+    "axes": [],
+    "drift_records": [
+      {
+        "drift_run_id": "drift-001",
+        "status": "pass",
+        "status_detail": "pass",
+        "n_added": 0,
+        "n_removed": 0,
+        "n_changed": 0,
+        "reason": "",
+        "timestamp": "2026-11-30T10:00:00+00:00"
+      }
+    ],
+    "proving_records": [],
+    "declaration": {
+      "parity": {
+        "instrumentation": "black_box",
+        "badge_min_tier": "toy"
+      },
+      "registry": {
+        "drift_status_max_age_days": 30
+      }
+    },
+    "evaluated_cells": [
+      {
+        "cell_id": "c23a",
+        "data_tier": "toy",
+        "verdict": "pass",
+        "knob_setting": {
+          "lr": 1.0
+        },
+        "flags": [],
+        "not_exposed": false,
+        "exploratory": false
+      },
+      {
+        "cell_id": "c23b",
+        "data_tier": "toy",
+        "verdict": "not_covered",
+        "knob_setting": {
+          "k_hidden": true
+        },
+        "flags": [
+          "not_exposed"
+        ],
+        "not_exposed": true,
+        "exploratory": false
+      }
+    ]
+  }
+}

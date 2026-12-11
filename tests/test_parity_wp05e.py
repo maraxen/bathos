@@ -9,6 +9,7 @@ import json
 import subprocess
 import sys
 import tomllib
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -46,7 +47,7 @@ from bathos.registry.models import (
 from bathos.registry.proving import ProvingEntryResult, ProvingRecord
 from bathos.registry.store import save_drift_record, save_proving_record, save_registry
 from bathos.schema import Run
-from tests._parity_clock import freeze_ledger_clock
+from tests._parity_clock import freeze_ledger_clock, set_ledger_clock
 from tests._parity_compared_calls import both_sides, matching_both_sides, seed_passing_nc
 from tests._parity_env_seed import install_code_key_seed, without_declared_frameworks
 from tests._parity_judgements import (
@@ -121,6 +122,7 @@ def _add_passing_run_and_evidence(
     ours_val: float = 1.0,
     ref_val: float = 1.0,
     input_shapes: dict[str, int] | None = None,
+    timestamp: str = "2026-11-30T12:00:00+00:00",
 ) -> None:
     decl_sha = hashlib.sha256(decl_path.read_bytes()).hexdigest()
     write_run(
@@ -139,7 +141,7 @@ def _add_passing_run_and_evidence(
             exit_code=0,
             status="completed",
             outcome="pass",
-            timestamp="2026-11-30T12:00:00+00:00",
+            timestamp=timestamp,
         ),
         cat,
     )
@@ -367,16 +369,21 @@ class TestNC1AndNC2G08RegistryAndDrift:
         raw_v2 = decl_path.read_text(encoding="utf-8").replace(snap1.registry_id, snap2.registry_id)
         raw_v2 = raw_v2.replace("knob_setting = {}", "knob_setting = { k1 = true }")
         decl_path.write_text(raw_v2, encoding="utf-8")
+        # Declare v2 AFTER r-1 (2026-11-30T12:00Z) so snap1 stays the registered declaration (§3.17.3).
+        set_ledger_clock(datetime(2026, 11, 30, 18, 0, 0, tzinfo=UTC))
         declare_parity_record(decl_path, parity_store=store)
         cid2 = _cell_id(tomllib.loads(raw_v2))
-        _add_passing_run_and_evidence(store, cat, decl_path, "nc2-rec-v1", cid2, "r-2")
+        _add_passing_run_and_evidence(
+            store, cat, decl_path, "nc2-rec-v1", cid2, "r-2", timestamp="2026-12-01T00:00:00+00:00"
+        )
 
         g_amend = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, as_of=AS_OF_FIXED, track_run=False)
         assert g_amend.result["clauses"][0]["axes"]["registration"]["value"] == "amended"
         dual = g_amend.result["dual_display_result"]
         assert dual is not None
-        # first_decl had 0 knobs (snap1) and latest drift <= AS_OF_FIXED was drift-later-bad (drift(pinned)),
+        # Registered declaration (snap1) had 0 knobs and latest drift <= AS_OF_FIXED was drift-later-bad (drift(pinned)),
         # while graded decl has 1 knob (snap2) and passes!
+        assert dual["basis"] == "registered"
         assert dual["cell_counts"]["registry_knobs_non_excluded"] == 0
         assert dual["clauses"][0]["axes"]["result"]["value"] == "INCONCLUSIVE"
         assert g_amend.result["clauses"][0]["axes"]["result"]["value"] == "PASSES"
@@ -385,7 +392,7 @@ class TestNC1AndNC2G08RegistryAndDrift:
         assert grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True).verified is True
         _, rep_amend = build_parity_report(g_amend.result_path, decl_path=decl_path, parity_store=store, catalog_dir=cat)
         assert "amended" in rep_amend["badge"]["t1"]
-        assert "as first declared:" in rep_amend["badge"]["t1"]
+        assert "as registered:" in rep_amend["badge"]["t1"]
 
 
 class TestNC3AndNC4G09KnobCoverage:
@@ -622,7 +629,8 @@ class TestNC3AndNC4G09KnobCoverage:
         _, rep_f = build_parity_report(gf.result_path, decl_path=df, parity_store=st_f, catalog_dir=cat_f)
         assert "knobs 1/4" in rep_f["badge"]["t1"]
         assert "waived (3)" in rep_f["badge"]["t1"]
-        assert "PROVISIONAL (1 checks pending)" in rep_f["badge"]["t1"]
+        assert "PROVISIONAL" not in rep_f["badge"]["t1"]
+        assert "0 not active" in rep_f["badge"]["t1"]
 
 
 class TestNC5G19TierBounds:

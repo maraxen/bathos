@@ -1,0 +1,49 @@
+{
+  "case_id": "g14_neg_02_stochastic_scheme_declared",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G14 clean: stochastic RNG scheme declared for use and all draw sites consumed cleanly.",
+  "payload": {
+    "g14_rng": {
+      "use_obj": {
+        "id": "u-stoch"
+      },
+      "declaration": {
+        "parity": {
+          "record_id": "rec-g14-s"
+        },
+        "rng": {
+          "strategy": "seeded",
+          "scheme": "philox",
+          "draws": [
+            "noise_0"
+          ]
+        }
+      },
+      "manifest": {
+        "witnesses": {
+          "rng_streams": {
+            "passed": true,
+            "status": "pass",
+            "sites": [
+              {
+                "site_id": "noise_0",
+                "cursor": 8,
+                "length": 8,
+                "overflow": false,
+                "status": "ok"
+              }
+            ],
+            "c_rng0": {
+              "passed": true,
+              "random_primitives": [],
+              "generator_constructions": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,129 @@
+{
+  "case_id": "pf4_g07_neg_008_gpu_jax_deterministic_highest",
+  "family": "PF4",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "Bitwise GPU jax cell has deterministic xla_flags matching launch env and matmul_precision='highest'.",
+  "payload": {
+    "pairing": "fixture",
+    "ref_kind": "sealed_dump",
+    "declared_kind": "bitwise",
+    "declaration": {
+      "environment": {
+        "frameworks": {
+          "ours": [
+            "jax"
+          ],
+          "reference": [
+            "none"
+          ]
+        }
+      }
+    },
+    "runs": [
+      {
+        "id": "run-g07-n8",
+        "git_hash": "1111111111111111111111111111111111111111",
+        "git_dirty": false,
+        "env_completeness": "complete",
+        "env_blob": {
+          "schema": "bathos.env_blob/1",
+          "completeness_scope": "static",
+          "hostname": "node-a100-01",
+          "python": {
+            "version": {
+              "status": "captured",
+              "value": "3.13.1"
+            }
+          },
+          "accelerators": {
+            "jax": {
+              "status": "captured",
+              "value": "0.11.1"
+            },
+            "jaxlib": {
+              "status": "captured",
+              "value": "0.11.1"
+            },
+            "torch": {
+              "status": "captured",
+              "value": "2.5.0"
+            },
+            "cuda": {
+              "status": "captured",
+              "value": "12.4"
+            },
+            "cudnn": {
+              "status": "captured",
+              "value": "9.1"
+            },
+            "driver": {
+              "status": "captured",
+              "value": "550.54.15"
+            }
+          },
+          "git": {
+            "commit": {
+              "status": "captured",
+              "value": "1111111111111111111111111111111111111111"
+            },
+            "dirty": {
+              "status": "captured",
+              "value": false
+            }
+          },
+          "env": {
+            "status": "captured",
+            "values": {
+              "XLA_FLAGS": "--xla_gpu_deterministic_ops=true"
+            },
+            "redacted": []
+          },
+          "env_completeness": "complete"
+        }
+      }
+    ],
+    "manifests": [
+      {
+        "run_id": "run-g07-n8",
+        "compared_calls": [
+          {
+            "side": "ours",
+            "pid": 210,
+            "runtime": {
+              "numpy": {
+                "status": "not_applicable"
+              },
+              "torch": {
+                "status": "not_applicable"
+              },
+              "jax": {
+                "status": "captured",
+                "fields": {
+                  "x64_enabled": {
+                    "status": "captured",
+                    "value": true
+                  },
+                  "device_kind": {
+                    "status": "captured",
+                    "value": "gpu"
+                  },
+                  "xla_flags": {
+                    "status": "captured",
+                    "value": "--xla_gpu_deterministic_ops=true"
+                  },
+                  "default_matmul_precision": {
+                    "status": "captured",
+                    "value": "highest"
+                  }
+                }
+              }
+            },
+            "runtime_complete": true
+          }
+        ]
+      }
+    ]
+  }
+}

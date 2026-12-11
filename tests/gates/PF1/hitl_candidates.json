@@ -1,0 +1,87 @@
+{
+  "family": "PF1",
+  "author_session_id": "wp35c-non-implementer-261209",
+  "note": "5 positive + 5 negative representative cases for owner HITL review before promoting label_source to owner_confirmed.",
+  "candidates": [
+    {
+      "case_id": "pf1_pos_g01_01_two_part_schema_version",
+      "expected_positive": true,
+      "exercised_gates": [
+        "G01"
+      ],
+      "summary": "Declaration uses two-part schema_version \"1.0\" instead of MAJOR.MINOR.PATCH; G01 rejects malformed schema version."
+    },
+    {
+      "case_id": "pf1_pos_g02_01_sealed_dump_live_pairing",
+      "expected_positive": true,
+      "exercised_gates": [
+        "G02"
+      ],
+      "summary": "Declaration pairs static sealed_dump comparator with pairing=\"live\"; G02 forbids live pairing for static references."
+    },
+    {
+      "case_id": "pf1_pos_g16_03_missing_tolerance_judgement_in_store",
+      "expected_positive": true,
+      "exercised_gates": [
+        "G16"
+      ],
+      "summary": "Declaration cites owner_stated [[tolerance]] judgement_id missing from the store judgement chain; G16 flags missing judgement."
+    },
+    {
+      "case_id": "pf1_pos_g20_01_single_unprobed_load_bearing",
+      "expected_positive": true,
+      "exercised_gates": [
+        "G20"
+      ],
+      "summary": "Declaration includes a load-bearing [[assumption]] with status=\"unprobed\"; G20 emits rests_on_unprobed:AS-1."
+    },
+    {
+      "case_id": "pf1_pos_pcj_03_waiver_missing_judgement_id",
+      "expected_positive": true,
+      "exercised_gates": [
+        "pre_commit_judgement"
+      ],
+      "summary": "Staged pre-commit [[waiver]] block omits judgement_id; WP14 pre_commit_judgement flags missing judgement_id."
+    },
+    {
+      "case_id": "pf1_neg_g01_01_valid_holdout_within_tolerance",
+      "expected_positive": false,
+      "exercised_gates": [
+        "G01"
+      ],
+      "summary": "Clean declaration with schema-valid [holdout] block, within_tolerance use, and store-backed judgements; passes all PF1 gates."
+    },
+    {
+      "case_id": "pf1_neg_g02_01_ref_set_upstream_live_within_tolerance",
+      "expected_positive": false,
+      "exercised_gates": [
+        "G02"
+      ],
+      "summary": "Clean multi-reference declaration with [reference_set] selecting upstream_live with pairing=\"live\" and specification paper; passes G02."
+    },
+    {
+      "case_id": "pf1_neg_g16_01_waiver_out_of_scope",
+      "expected_positive": false,
+      "exercised_gates": [
+        "G16"
+      ],
+      "summary": "Clean declaration with [[waiver]] (out_of_scope) whose use, tolerance, and waiver judgements are all recorded in the store; passes G16."
+    },
+    {
+      "case_id": "pf1_neg_g20_01_prod_probed_within_tolerance",
+      "expected_positive": false,
+      "exercised_gates": [
+        "G20"
+      ],
+      "summary": "Clean confirmatory production_shape declaration whose load-bearing [[assumption]] is probed with evidence; passes G20."
+    },
+    {
+      "case_id": "pf1_neg_pcj_01_analytic_bound_no_judgement_id",
+      "expected_positive": false,
+      "exercised_gates": [
+        "pre_commit_judgement"
+      ],
+      "summary": "Clean declaration using analytic_bound [[tolerance]] (non-owner_stated, exempt from judgement_id) with store-backed [[use]] judgement; passes WP14."
+    }
+  ]
+}

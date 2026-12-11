@@ -1,0 +1,35 @@
+{
+  "case_id": "g15_pos_03_no_relax_violation",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G15 defect: supplementary [[check]] omits required negative_control (SupplementaryCheckError).",
+  "payload": {
+    "g15_supplementary": {
+      "record_id": "rec-g15-3",
+      "cells": [
+        {
+          "cell_id": "c1",
+          "verdict": "pass",
+          "flags": []
+        }
+      ],
+      "checks": [
+        {
+          "id": "sup-no-neg-ctrl",
+          "status": "supplementary",
+          "kind": "invariant",
+          "impl": "mod.py::check_fn@1234567890ab",
+          "targets": [
+            "cell:*"
+          ],
+          "positive_control": {
+            "kind": "reference_self",
+            "impl": "mod.py::pos_ctrl@1234567890ab"
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,104 @@
+{
+  "case_id": "pf5_neg_013_g09_excluded_knob_io_only",
+  "family": "PF5",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35g-non-implementer-261209",
+  "description": "G09 clean #13: Excluded upstream knob (io_only) is partitioned out of G09 denominator cleanly.",
+  "payload": {
+    "as_of": "2026-12-01T12:00:00+00:00",
+    "family": "demo",
+    "surface": {
+      "commits": {
+        "upstream_pkg": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "knobs": [
+        {
+          "repo": "upstream_pkg",
+          "ref": "u__lr",
+          "type": "float",
+          "default_repr": "1.0",
+          "source": "src/model.py",
+          "line": 10,
+          "resolved": true,
+          "slug": "u",
+          "dest": "lr"
+        },
+        {
+          "repo": "upstream_pkg",
+          "ref": "u__excl_io_only",
+          "type": "str",
+          "default_repr": "'cpu'",
+          "source": "src/model.py",
+          "line": 10,
+          "resolved": true,
+          "slug": "u",
+          "dest": "excl_io_only"
+        }
+      ],
+      "extractor": "manual"
+    },
+    "alias_map": [
+      {
+        "ref": "u__lr",
+        "targets": [
+          "lr"
+        ],
+        "equivalence": "identical",
+        "reason": "",
+        "parity_test_ids": [
+          "tests/test_knobs.py::test_knob_semantics_u__lr"
+        ],
+        "note": "src/model.py:10 verified against reference",
+        "upstream": true,
+        "kind": "semantics"
+      },
+      {
+        "ref": "u__excl_io_only",
+        "targets": [],
+        "equivalence": "exclusion",
+        "reason": "io_only",
+        "parity_test_ids": [],
+        "note": "src/model.py:10 verified against reference",
+        "upstream": true,
+        "kind": "semantics"
+      }
+    ],
+    "axes": [],
+    "drift_records": [
+      {
+        "drift_run_id": "drift-001",
+        "status": "pass",
+        "status_detail": "pass",
+        "n_added": 0,
+        "n_removed": 0,
+        "n_changed": 0,
+        "reason": "",
+        "timestamp": "2026-11-30T10:00:00+00:00"
+      }
+    ],
+    "proving_records": [],
+    "declaration": {
+      "parity": {
+        "instrumentation": "instrumented",
+        "badge_min_tier": "toy"
+      },
+      "registry": {
+        "drift_status_max_age_days": 30
+      }
+    },
+    "evaluated_cells": [
+      {
+        "cell_id": "c13",
+        "data_tier": "toy",
+        "verdict": "pass",
+        "knob_setting": {
+          "lr": 1.0
+        },
+        "flags": [],
+        "not_exposed": false,
+        "exploratory": false
+      }
+    ]
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "case_id": "pf4_br_neg_007_hidden_validity_unverifiable_ignored",
+  "family": "PF4",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "Hidden evidence run marked unverifiable in validity_map is ignored alongside clean usable run.",
+  "payload": {
+    "blast_radius_case": {
+      "cell": {
+        "cell_id": "c-br-n7",
+        "verdict": "pass",
+        "run_verdicts": [
+          {
+            "run_id": "run-br-n7-good"
+          }
+        ],
+        "evidence_run_ids": [
+          "run-br-n7-good",
+          "run-br-n7-hidden"
+        ],
+        "flags": []
+      },
+      "validity_map": {
+        "run-br-n7-hidden": {
+          "state": "unverifiable",
+          "defect_id": null
+        }
+      }
+    }
+  }
+}

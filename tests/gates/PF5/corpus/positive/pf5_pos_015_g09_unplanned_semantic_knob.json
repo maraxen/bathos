@@ -1,0 +1,134 @@
+{
+  "case_id": "pf5_pos_015_g09_unplanned_semantic_knob",
+  "family": "PF5",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35g-non-implementer-261209",
+  "description": "G09: Semantic-equivalence registry knob u__scheduler is missing from planned cells and waivers.",
+  "payload": {
+    "as_of": "2026-12-01T12:00:00+00:00",
+    "family": "demo",
+    "surface": {
+      "commits": {
+        "upstream_pkg": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "knobs": [
+        {
+          "repo": "upstream_pkg",
+          "ref": "u__lr",
+          "type": "float",
+          "default_repr": "1.0",
+          "source": "src/model.py",
+          "line": 10,
+          "resolved": true,
+          "slug": "u",
+          "dest": "lr"
+        },
+        {
+          "repo": "upstream_pkg",
+          "ref": "u__batch_size",
+          "type": "int",
+          "default_repr": "4",
+          "source": "src/model.py",
+          "line": 10,
+          "resolved": true,
+          "slug": "u",
+          "dest": "batch_size"
+        },
+        {
+          "repo": "upstream_pkg",
+          "ref": "u__scheduler",
+          "type": "str",
+          "default_repr": "'cosine'",
+          "source": "src/model.py",
+          "line": 10,
+          "resolved": true,
+          "slug": "u",
+          "dest": "scheduler"
+        }
+      ],
+      "extractor": "manual"
+    },
+    "alias_map": [
+      {
+        "ref": "u__lr",
+        "targets": [
+          "lr"
+        ],
+        "equivalence": "identical",
+        "reason": "",
+        "parity_test_ids": [
+          "tests/test_knobs.py::test_knob_semantics_u__lr"
+        ],
+        "note": "src/model.py:10 verified against reference",
+        "upstream": true,
+        "kind": "semantics"
+      },
+      {
+        "ref": "u__batch_size",
+        "targets": [
+          "batch_size"
+        ],
+        "equivalence": "identical",
+        "reason": "",
+        "parity_test_ids": [
+          "tests/test_knobs.py::test_knob_semantics_u__batch_size"
+        ],
+        "note": "src/model.py:10 verified against reference",
+        "upstream": true,
+        "kind": "semantics"
+      },
+      {
+        "ref": "u__scheduler",
+        "targets": [
+          "scheduler"
+        ],
+        "equivalence": "semantic",
+        "reason": "",
+        "parity_test_ids": [
+          "tests/test_knobs.py::test_knob_semantics_u__scheduler"
+        ],
+        "note": "src/model.py:10 verified against reference",
+        "upstream": true,
+        "kind": "semantics"
+      }
+    ],
+    "axes": [],
+    "drift_records": [
+      {
+        "drift_run_id": "drift-001",
+        "status": "pass",
+        "status_detail": "pass",
+        "n_added": 0,
+        "n_removed": 0,
+        "n_changed": 0,
+        "reason": "",
+        "timestamp": "2026-11-30T10:00:00+00:00"
+      }
+    ],
+    "proving_records": [],
+    "declaration": {
+      "parity": {
+        "instrumentation": "instrumented",
+        "badge_min_tier": "toy"
+      },
+      "registry": {
+        "drift_status_max_age_days": 30
+      }
+    },
+    "evaluated_cells": [
+      {
+        "cell_id": "c1",
+        "data_tier": "toy",
+        "verdict": "pass",
+        "knob_setting": {
+          "lr": 1.0,
+          "batch_size": 4
+        },
+        "flags": [],
+        "not_exposed": false,
+        "exploratory": false
+      }
+    ]
+  }
+}

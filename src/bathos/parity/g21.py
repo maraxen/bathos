@@ -385,7 +385,7 @@ def _check_route_p_clearing(
         conf_of = str(meta.get("confirmation_of", "")).strip()
         if conf_of in (entry_id, created_id) and _aware(run.timestamp) >= created_at:
             conf_runs.append(run)
-    min_floor = 1 if cell_row.get("declared_kind") == "bitwise" else max(2, floor)
+    min_floor = max(1, floor) if cell_row.get("declared_kind") == "bitwise" else max(2, floor)
     if not conf_runs:
         return False
     # Check held-out inputs count if recorded in confirmation run metadata, or run count >= 1
@@ -393,7 +393,13 @@ def _check_route_p_clearing(
     for r in conf_runs:
         meta = _parse_metadata_dict(getattr(r, "metadata", None))
         hi = meta.get("heldout_inputs_count")
-        total_heldout += int(hi) if isinstance(hi, int) and not isinstance(hi, bool) and hi > 0 else 1
+        hi_list = meta.get("heldout_inputs")
+        if isinstance(hi, int) and not isinstance(hi, bool) and hi > 0:
+            total_heldout += int(hi)
+        elif isinstance(hi_list, list) and hi_list:
+            total_heldout += len(hi_list)
+        else:
+            total_heldout += 1
     return total_heldout >= min_floor
 
 

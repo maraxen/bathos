@@ -1,0 +1,40 @@
+{
+  "case_id": "g04_neg_02_superseded_invariant_fail",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G04 clean: earlier invariant_fail run is cleanly excluded via valid supersession edge.",
+  "payload": {
+    "g04_run_validity": {
+      "expected_project_slug": "demo-proj",
+      "manifest_run_ids": [
+        "r-old-inv",
+        "r-new-pass"
+      ],
+      "runs": [
+        {
+          "id": "r-old-inv",
+          "project_slug": "demo-proj",
+          "status": "completed",
+          "outcome": "invariant_fail",
+          "timestamp": "2026-12-01T08:00:00+00:00"
+        },
+        {
+          "id": "r-new-pass",
+          "project_slug": "demo-proj",
+          "status": "completed",
+          "outcome": "pass",
+          "timestamp": "2026-12-01T09:30:00+00:00"
+        }
+      ],
+      "supersession_edges": [
+        [
+          "r-old-inv",
+          "r-new-pass",
+          "patched NaN guard"
+        ]
+      ]
+    }
+  }
+}

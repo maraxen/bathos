@@ -1,0 +1,41 @@
+{
+  "case_id": "g12_pos_03_plugin_in_evidence_script_refused",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G12 defect: plugin metric located in the evidence script directory is refused.",
+  "payload": {
+    "g12_metric": {
+      "plugin": {
+        "impl": "ev_local_plugin:custom_assoc",
+        "metric_id": "ev_local",
+        "pin_sha_file": "ev_local_plugin.py",
+        "is_evidence_script_dir": true,
+        "site_files": {
+          "ev_local_plugin.py": "def custom_assoc(ours, ref, **_kw):\n    return {'value': 1.0, 'ci_low': 1.0, 'ci_high': 1.0}\n"
+        },
+        "ours_arrays": {
+          "scores": {
+            "values": [
+              1.0,
+              2.0,
+              3.0
+            ],
+            "dtype": "float32"
+          }
+        },
+        "ref_arrays": {
+          "scores": {
+            "values": [
+              1.0,
+              2.0,
+              3.0
+            ],
+            "dtype": "float32"
+          }
+        }
+      }
+    }
+  }
+}

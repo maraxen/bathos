@@ -1,0 +1,16 @@
+{
+  "case_id": "g24_pos_01_missing_dispatch_witness",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G24 defect: reference_implementation comparison omits witnesses.g24_dispatch.",
+  "payload": {
+    "g24_dispatch": {
+      "ref_kind": "reference_implementation",
+      "manifest": {
+        "witnesses": {}
+      }
+    }
+  }
+}

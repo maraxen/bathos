@@ -287,10 +287,13 @@ def test_g07_environment_not_complete_is_env_partial(ws, completeness: str | Non
     assert "env_partial" in cell["flags"] and "env_incomplete" in cell["flags"]
 
 
-def test_g07_declared_framework_never_loaded_is_env_partial(ws) -> None:
+def test_g07_declared_framework_never_loaded_is_env_partial(
+    ws, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A real compared_call with a declared torch that this process never loaded: runtime is absent."""
     from bathos.parity.compared_call import compared_call
 
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
     assert "torch" not in sys.modules
     _redeclare_frameworks(ws, "torch", "torch")
     store, cat, decl_path, decl = ws
@@ -862,16 +865,17 @@ def test_a_dual_display_grade_reads_each_run_once_and_the_two_passes_share_the_c
     _repo, store, cat, decl_path, _decl = _workspace(tmp_path)
     decl_path.write_text(without_declared_frameworks(decl_path.read_text(encoding="utf-8")), encoding="utf-8")
     decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
-    declare_parity_record(decl_path, parity_store=store)  # v1
-    run1 = _add_run(store, cat, decl, decl_path, "run-v1", calls=_calls())
-    assert run1.declaration_blob_sha256
-    _store_key(store, "run-v1", modules=_MODULES)
     from datetime import timedelta
 
+    declare_parity_record(decl_path, parity_store=store)  # v1
+    run1 = _add_run(store, cat, decl, decl_path, "run-v1", calls=_calls(), timestamp=LEDGER_CLOCK + timedelta(minutes=1))
+    assert run1.declaration_blob_sha256
+    _store_key(store, "run-v1", modules=_MODULES)
+
     set_ledger_clock(LEDGER_CLOCK + timedelta(hours=1))
-    decl_path.write_text(decl_path.read_text(encoding="utf-8") + "\n# revision 2\n", encoding="utf-8")
-    declare_parity_record(decl_path, parity_store=store)  # v2
-    _add_run(store, cat, decl, decl_path, "run-v2", calls=_calls())
+    decl_path.write_text(decl_path.read_text(encoding="utf-8").replace("atol = 1e-4", "atol = 1e-2"), encoding="utf-8")
+    declare_parity_record(decl_path, parity_store=store)  # v2 (widened tolerance -> M non-empty)
+    _add_run(store, cat, decl, decl_path, "run-v2", calls=_calls(), timestamp=LEDGER_CLOCK + timedelta(hours=2))
     _store_key(store, "run-v2", modules=_MODULES)
     calls = {"n": 0}
     real = grader_env.code_key_for

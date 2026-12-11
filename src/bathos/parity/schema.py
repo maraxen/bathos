@@ -1005,6 +1005,12 @@ def _validate_use_entry(
                         )
                     )
 
+    for opt_bool in ("report_in_scope_refused", "compare_refusal_codes"):
+        if opt_bool in use and use[opt_bool] is not None and not isinstance(use[opt_bool], bool):
+            issues.append(
+                ValidationIssue(f"{prefix}.{opt_bool}", "G01_TYPE", f"{opt_bool} must be a boolean")
+            )
+
     if "floor_multiple" in use:
         fm = use["floor_multiple"]
         if (
@@ -2676,6 +2682,11 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                     )
 
             # WP59 (§3.4): per_input corpus cell validation (allowed kinds, corpus_sha256, min_n, multiplicity)
+            for opt_bool in ("report_in_scope_refused", "compare_refusal_codes"):
+                if opt_bool in cell and cell[opt_bool] is not None and not isinstance(cell[opt_bool], bool):
+                    issues.append(
+                        ValidationIssue(f"{prefix}.{opt_bool}", "G01_TYPE", f"{opt_bool} must be a boolean")
+                    )
             if pr == "per_input":
                 if isinstance(eff_kind, str) and eff_kind in PARITY_KINDS and eff_kind not in ("bitwise", "within_tolerance", "behavioural"):
                     issues.append(

@@ -1,0 +1,30 @@
+{
+  "case_id": "pf4_br_pos_006_contested_cell_affected_becomes_inconclusive",
+  "family": "PF4",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "Contested cell with active blast-radius anchor transitions to inconclusive.",
+  "payload": {
+    "blast_radius_case": {
+      "cell": {
+        "cell_id": "c-br-p6",
+        "verdict": "contested",
+        "run_verdicts": [
+          {
+            "run_id": "run-br-p6"
+          }
+        ],
+        "flags": []
+      },
+      "ledger_records": [
+        {
+          "entity_id": "run-br-p6",
+          "to_state": "affected",
+          "anchor_kind": "sidecar",
+          "anchor_value": "eval.bth.toml"
+        }
+      ]
+    }
+  }
+}

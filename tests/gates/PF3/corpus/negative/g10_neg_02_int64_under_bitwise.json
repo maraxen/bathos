@@ -1,0 +1,40 @@
+{
+  "case_id": "g10_neg_02_int64_under_bitwise",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G10 clean: int64 exact arrays properly graded under parity_kind='bitwise'.",
+  "payload": {
+    "g10_kind": {
+      "use": {
+        "id": "u-int64-bw",
+        "parity_kind": "bitwise",
+        "metric": {
+          "id": "bw",
+          "impl": "bathos.parity.metrics:compare_bitwise"
+        }
+      },
+      "ours_arrays": {
+        "tokens": {
+          "values": [
+            10,
+            20,
+            30
+          ],
+          "dtype": "int64"
+        }
+      },
+      "ref_arrays": {
+        "tokens": {
+          "values": [
+            10,
+            20,
+            30
+          ],
+          "dtype": "int64"
+        }
+      }
+    }
+  }
+}

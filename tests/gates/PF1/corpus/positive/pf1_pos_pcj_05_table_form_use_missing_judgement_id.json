@@ -1,0 +1,16 @@
+{
+  "case_id": "pf1_pos_pcj_05_table_form_use_missing_judgement_id",
+  "family": "PF1",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35c-non-implementer-261209",
+  "description": "pre_commit_judgement: table-form [use] omits judgement_id.",
+  "payload": {
+    "staged_declaration": {
+      "use": {
+        "id": "score-main",
+        "parity_kind": "within_tolerance"
+      }
+    }
+  }
+}

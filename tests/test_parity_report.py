@@ -346,17 +346,18 @@ class TestReportGenerationAndNegativeControls:
         assert hashlib.sha256(canonical_report_bytes(body_without_badge)).hexdigest() == badge["t2_sha256"]
         assert hashlib.sha256(badge["t1"].encode("utf-8")).hexdigest() == badge["t1_sha256"]
 
-        # Discrepancies and staleness are populated structurally and G21/G22 are active (shadow); remaining optional sections are 'not computed'
+        # Discrepancies, staleness, and G26 amendments are populated structurally (shadow); audit and provenance remain 'not computed'
         assert isinstance(disk_report["discrepancies"], dict)
         assert disk_report["discrepancies"]["entries"] == []
         assert disk_report["discrepancies"]["summary"]["declared_deviations"] == 0
         assert isinstance(disk_report["staleness"], dict)
         assert disk_report["staleness"]["freshness"] == "current"
         assert disk_report["staleness"]["stale_count"] == 0
-        assert disk_report["amendments"] == "not computed"
+        assert disk_report["amendments"] == []
         assert disk_report["audit"] == "not computed"
         assert disk_report["provenance"] == "not computed"
-        assert next(g["stage"] for g in disk_report["gates"] if g["code"] == "G21") == "shadow"
+        assert next(g["stage"] for g in disk_report["gates"] if g["code"] == "G21") == "advisory"
+        assert next(g["stage"] for g in disk_report["gates"] if g["code"] == "G26") == "advisory"
 
         # T3 bundle manifest written with absent markers for un-stored inputs
         store = ParityStore(store_dir)
@@ -486,8 +487,8 @@ class TestReportGenerationAndNegativeControls:
         d20.write_text(d20.read_text(encoding="utf-8").replace("atol = 1e-6", "atol = 1e-2"), encoding="utf-8")
         graded = grade_parity_record(d20, parity_store=store_dir, catalog_dir=cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False)
         _, rep = build_parity_report(graded.result_path, decl_path=d20, parity_store=store_dir, catalog_dir=cat_dir)
-        assert "as first declared: FAILS WITHIN-TOLERANCE 0/1" in rep["badge"]["t0"]
-        assert "as first declared: FAILS WITHIN-TOLERANCE 0/1" in rep["badge"]["t1"]
+        assert "as registered: FAILS WITHIN-TOLERANCE 0/1" in rep["badge"]["t0"]
+        assert "as registered: FAILS WITHIN-TOLERANCE 0/1" in rep["badge"]["t1"]
 
         # Hyphenated aminx-parity-v1 must NOT false-trigger bare-parity lint in MD/HTML
         md = render_report_markdown(rep)
@@ -2492,3 +2493,52 @@ def test_report_forwards_g17_consistency_flags_and_first_divergence(
     assert leg_rep["first_divergence"] == "not computed"
     assert validate_report_structure(leg_rep) == []
     jsonschema.validate(instance=leg_rep, schema=schema_obj)
+
+
+def test_wp30a_report_verify_cli_catalog_dir_overrides_env_and_missing_returns_catalog_error(
+    tmp_path: Path,
+) -> None:
+    """#7134: `bth parity report verify --catalog-dir` overrides BTH_CATALOG_DIR for isolated stores."""
+    decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
+    rep_path = decl_path.parent / "demo.parity.report.json"
+    build_parity_report(
+        res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir, output_path=rep_path
+    )
+    wrong_cat = tmp_path / "wrong_empty_cat"
+    init_catalog(wrong_cat)
+
+    # Without --catalog-dir while BTH_CATALOG_DIR points to a mismatched/empty catalog -> catalog_error
+    proc_fail = _run_bth_cli(
+        "parity",
+        "report",
+        "verify",
+        str(rep_path),
+        "--parity-store",
+        str(store_dir),
+        "--json",
+        env_extra={"BTH_CATALOG_DIR": str(wrong_cat)},
+        cwd=tmp_path,
+    )
+    assert proc_fail.returncode == 1
+    err_payload = json.loads(proc_fail.stdout or proc_fail.stderr)
+    assert err_payload["ok"] is False
+    assert err_payload["error_code"] == "catalog_error"
+
+    # With explicit --catalog-dir overriding BTH_CATALOG_DIR -> verified: true
+    proc_ok = _run_bth_cli(
+        "parity",
+        "report",
+        "verify",
+        str(rep_path),
+        "--parity-store",
+        str(store_dir),
+        "--catalog-dir",
+        str(cat_dir),
+        "--json",
+        env_extra={"BTH_CATALOG_DIR": str(wrong_cat)},
+        cwd=tmp_path,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    ok_payload = json.loads(proc_ok.stdout)
+    assert ok_payload["verified"] is True
+    assert ok_payload["result_verified"] is True

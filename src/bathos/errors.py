@@ -282,6 +282,12 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     # Parity WP05b --verify --reexecute subprocess re-execution error (spec 261123 §3.11.1).
     PARITY_REEXECUTE_ERROR = "parity_reexecute_error"
 
+    # Parity WP30b report diff error (spec 261123 §9.1, §12.2 WP30b).
+    PARITY_REPORT_DIFF_ERROR = "parity_report_diff_error"
+
+    # Parity WP50 case-study readiness error (spec 261123 §11.1, §12.2 WP50).
+    PARITY_READINESS_ERROR = "parity_readiness_error"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -488,6 +494,10 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.PARITY_STALE_ERROR: "Re-run affected evidence runs, regenerate stale fixtures, or re-grade the parity record against the target revisions (`bth parity stale`).",
     # Parity WP05b re-execution (spec 261123 §3.11.1).
     BathosErrorCode.PARITY_REEXECUTE_ERROR: "Pass --verify alongside --reexecute and ensure stored evidence runs record valid executable argv/command entries that exit cleanly.",
+    # Parity WP30b report diff (spec 261123 §9.1, §12.2 WP30b).
+    BathosErrorCode.PARITY_REPORT_DIFF_ERROR: "Pass two valid parity_report.v1 JSON files to `bth parity report diff <report_a> <report_b>`.",
+    # Parity WP50 case-study readiness (spec 261123 §11.1, §12.2 WP50).
+    BathosErrorCode.PARITY_READINESS_ERROR: "Fix every unmet C1-C11 criterion named in the readiness report at the evaluated --bar (preprint|submission) and re-run `bth parity readiness`.",
 }
 
 
@@ -713,6 +723,7 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "ParityVerifyError": BathosErrorCode.CATALOG_ERROR,
     "ParityBackendVersionMismatchError": BathosErrorCode.PARITY_BACKEND_VERSION_MISMATCH,
     "ParityReportVerifyError": BathosErrorCode.DOCUMENT_INVALID,
+    "ParityReportDiffError": BathosErrorCode.PARITY_REPORT_DIFF_ERROR,
     "CellEvidenceError": BathosErrorCode.DOCUMENT_INVALID,
     "PinCopyError": BathosErrorCode.DOCUMENT_INVALID,
     "ExitShimError": BathosErrorCode.DOCUMENT_INVALID,
@@ -850,6 +861,8 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "ParityStaleError": BathosErrorCode.PARITY_STALE_ERROR,
     # Parity WP05b re-execution
     "ParityReexecuteError": BathosErrorCode.PARITY_REEXECUTE_ERROR,
+    # Parity WP50 case-study readiness (spec 261123 §11.1)
+    "ParityReadinessError": BathosErrorCode.PARITY_READINESS_ERROR,
 }
 
 
@@ -1815,3 +1828,9 @@ class ParityReexecuteError(BathosError):
     """Raised when ``bth parity grade --verify --reexecute`` cannot execute stored evidence runs (WP05b)."""
 
     code: BathosErrorCode = BathosErrorCode.PARITY_REEXECUTE_ERROR
+
+
+class ParityReadinessError(BathosError):
+    """Raised when ``bth parity readiness`` encounters invalid input or unmet readiness constraints (WP50)."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_READINESS_ERROR

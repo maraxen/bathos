@@ -1,0 +1,55 @@
+{
+  "case_id": "pf4_env_pos_003_run_env_completeness_none",
+  "family": "PF4",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "Run row missing env_completeness (None) rejected by pool_complete.",
+  "payload": {
+    "pairing": "fixture",
+    "ref_kind": "sealed_dump",
+    "declaration": {
+      "environment": {
+        "frameworks": {
+          "ours": [
+            "none"
+          ],
+          "reference": [
+            "none"
+          ]
+        }
+      }
+    },
+    "runs": [
+      {
+        "id": "run-env-p3",
+        "git_hash": "1111111111111111111111111111111111111111",
+        "git_dirty": false,
+        "env_completeness": null
+      }
+    ],
+    "manifests": [
+      {
+        "run_id": "run-env-p3",
+        "compared_calls": [
+          {
+            "side": "ours",
+            "pid": 303,
+            "runtime": {
+              "numpy": {
+                "status": "not_applicable"
+              },
+              "jax": {
+                "status": "not_applicable"
+              },
+              "torch": {
+                "status": "not_applicable"
+              }
+            },
+            "runtime_complete": true
+          }
+        ]
+      }
+    ]
+  }
+}

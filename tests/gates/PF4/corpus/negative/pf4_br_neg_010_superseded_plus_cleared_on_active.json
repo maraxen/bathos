@@ -1,0 +1,48 @@
+{
+  "case_id": "pf4_br_neg_010_superseded_plus_cleared_on_active",
+  "family": "PF4",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "Superseded run is affected while active run has a cleared anchor -> clean pass.",
+  "payload": {
+    "blast_radius_case": {
+      "cell": {
+        "cell_id": "c-br-n10",
+        "verdict": "pass",
+        "run_verdicts": [
+          {
+            "run_id": "run-br-n10-new"
+          }
+        ],
+        "superseded_run_ids": [
+          "run-br-n10-old"
+        ],
+        "flags": []
+      },
+      "ledger_records": [
+        {
+          "entity_id": "run-br-n10-old",
+          "to_state": "affected",
+          "anchor_kind": "file",
+          "anchor_value": "src/old.py",
+          "amended_at": "2026-12-01T09:00:00Z"
+        },
+        {
+          "entity_id": "run-br-n10-new",
+          "to_state": "affected",
+          "anchor_kind": "file",
+          "anchor_value": "src/new.py",
+          "amended_at": "2026-12-01T10:00:00Z"
+        },
+        {
+          "entity_id": "run-br-n10-new",
+          "to_state": "cleared",
+          "anchor_kind": "file",
+          "anchor_value": "src/new.py",
+          "amended_at": "2026-12-01T11:00:00Z"
+        }
+      ]
+    }
+  }
+}

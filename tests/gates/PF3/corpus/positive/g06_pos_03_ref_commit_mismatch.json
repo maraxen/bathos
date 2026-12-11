@@ -1,0 +1,60 @@
+{
+  "case_id": "g06_pos_03_ref_commit_mismatch",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "owner_confirmed",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G06 defect: upstream_live reference checkout commit disagrees with declared commit.",
+  "payload": {
+    "g06_env": {
+      "runs": [
+        {
+          "id": "r-g06-3",
+          "project_slug": "demo-proj"
+        }
+      ],
+      "loaded_files": {
+        "r-g06-3": {
+          "code_keys": [
+            {
+              "package": "demo_pkg",
+              "status": "ok",
+              "coverage": "exit_hook_only",
+              "scope": "package",
+              "code_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ]
+        }
+      },
+      "manifests": [
+        {
+          "run_id": "r-g06-3",
+          "compared_calls": [
+            {
+              "side": "ours",
+              "outcome": "returned",
+              "code_key": {
+                "status": "deferred",
+                "provider": "file_hash",
+                "package": "demo_pkg"
+              }
+            }
+          ],
+          "witnesses": {
+            "reference_checkout": {
+              "commit": "fedcba0987654321fedcba0987654321fedcba09",
+              "dirty": false
+            }
+          }
+        }
+      ],
+      "ref_entry": {
+        "kind": "upstream_live",
+        "identity": {
+          "commit": "1234567890abcdef1234567890abcdef12345678"
+        }
+      },
+      "pairing": "live"
+    }
+  }
+}

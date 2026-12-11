@@ -1,0 +1,67 @@
+{
+  "case_id": "g19_neg_03_production_shape_with_padding_bins",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G19 clean: production_shape manifest matches declared padding_bins and valid discrepancy entry.",
+  "payload": {
+    "g19_tier_bounds": {
+      "plan_cell": {
+        "data_tier": "production_shape",
+        "axis_value": {
+          "input": "bucket"
+        }
+      },
+      "manifests": [
+        {
+          "input_shapes": {
+            "n_res": 256,
+            "padding_bin": 256,
+            "batch_size": 2
+          },
+          "dataset_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ],
+      "axes": [
+        {
+          "name": "input",
+          "kind": "sequence_length",
+          "tier": "production_shape",
+          "values": [
+            "bucket"
+          ],
+          "bounds": {
+            "shapes": {
+              "n_res": [
+                128,
+                512
+              ]
+            },
+            "padding_bins": [
+              256,
+              512
+            ],
+            "batch_sizes": [
+              1,
+              2,
+              4
+            ],
+            "dataset_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      ],
+      "discrepancy_entry": {
+        "id": "D-OK",
+        "kind": "code_defect",
+        "topic": "eps",
+        "we_follow": "paper"
+      },
+      "references": [
+        {
+          "id": "paper"
+        }
+      ]
+    }
+  }
+}

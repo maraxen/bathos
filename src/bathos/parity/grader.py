@@ -13,7 +13,7 @@ Implements Spec 261123 §3.2, §3.4, §3.11, §3.17.1-§3.17.3, §9.3.1-§9.3.2,
 
 from __future__ import annotations
 
-import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -37,6 +37,7 @@ from bathos.config import default_catalog_dir
 from bathos.errors import ParityReexecuteError, ParityVerifyError
 from bathos.git import capture_git_state
 from bathos.index import connect_read
+from bathos.parity.amendments_g26 import evaluate_g26_record
 from bathos.parity.axes import (
     ACTIVE_G_CODES,
     compute_axes_and_clauses,
@@ -45,7 +46,9 @@ from bathos.parity.axes import (
 from bathos.parity.corpus import (
     CorpusError,
     check_corpus_disjointness,
+    compare_per_input_refusal_codes,
     compare_per_input_statuses,
+    is_typed_refusal_in_rejects_with,
     load_corpus_list,
 )
 from bathos.parity.declare import (
@@ -893,6 +896,88 @@ def _resolve_decision_fn(spec: str) -> Callable[[Any], Any] | None:
     return resolve_decision_fn(spec)
 
 
+def _has_unknown_input_prefix(raw_map: Mapping[str, Any], corpus_set: set[str]) -> bool:
+    if any(isinstance(v, Mapping) for v in raw_map.values()):
+        return any(not is_sha256_hex(str(k)) or str(k) not in corpus_set for k in raw_map)
+    for raw_k in raw_map:
+        key_s = str(raw_k)
+        if "/" in key_s:
+            prefix = key_s.split("/", 1)[0]
+            if is_sha256_hex(prefix) and prefix not in corpus_set:
+                return True
+    return False
+
+
+def _expand_per_input_member_map(
+    raw_map: Mapping[str, Any],
+    inp_sha: str,
+) -> tuple[dict[str, str], bool]:
+    has_nested = any(isinstance(v, Mapping) for v in raw_map.values())
+    if has_nested:
+        for k, v in raw_map.items():
+            if not is_sha256_hex(str(k)) or not isinstance(v, Mapping):
+                return {}, False
+        sub = raw_map.get(inp_sha)
+        if sub is None:
+            return {}, True
+        out: dict[str, str] = {}
+        for ok, rk in sub.items():
+            if not isinstance(ok, str) or not isinstance(rk, str):
+                return {}, False
+            out[ok] = rk.replace("{input_sha256}", inp_sha)
+        return out, True
+
+    sha_prefixed: list[tuple[str, str]] = []
+    unscoped: list[tuple[str, str]] = []
+    for raw_k, raw_v in raw_map.items():
+        ks = str(raw_k)
+        vs = str(raw_v).replace("{input_sha256}", inp_sha)
+        if "/" in ks and is_sha256_hex(ks.split("/", 1)[0]):
+            sha_prefixed.append((ks, vs))
+        else:
+            unscoped.append((ks, vs))
+    if sha_prefixed:
+        out = dict(unscoped)
+        prefix = f"{inp_sha}/"
+        for ks, vs in sha_prefixed:
+            if ks.startswith(prefix):
+                out[ks[len(prefix) :]] = vs
+        return out, True
+    return dict(unscoped), True
+
+
+def _resolve_per_input_sealed_dump_members(
+    *,
+    inp_sha: str,
+    dump_all: Mapping[str, Any],
+    decl_ref_members: Any,
+    manifest_map_raw: Any,
+) -> tuple[dict[str, str], bool]:
+    if isinstance(decl_ref_members, Mapping) and decl_ref_members:
+        required_map, ok_decl = _expand_per_input_member_map(decl_ref_members, inp_sha)
+        if not ok_decl:
+            return {}, False
+    else:
+        has_sha_prefixed_dump = any(
+            "/" in k and is_sha256_hex(k.split("/", 1)[0]) for k in dump_all
+        )
+        if has_sha_prefixed_dump:
+            prefix = f"{inp_sha}/"
+            required_map = {
+                k[len(prefix) :]: k for k in sorted(dump_all) if k.startswith(prefix)
+            }
+        else:
+            required_map = {k: k for k in sorted(dump_all)}
+
+    if manifest_map_raw is not None:
+        if not isinstance(manifest_map_raw, Mapping):
+            return {}, False
+        manifest_map, ok_man = _expand_per_input_member_map(manifest_map_raw, inp_sha)
+        if not ok_man or manifest_map != required_map:
+            return {}, False
+    return required_map, True
+
+
 def _evaluate_per_input_manifest(
     *,
     manifest: Mapping[str, Any],
@@ -902,7 +987,7 @@ def _evaluate_per_input_manifest(
     ref_kind: str,
     ref_entry: Mapping[str, Any],
     store: ParityStore,
-    sealed_dump_cache: dict[str, dict[str, np.ndarray]],
+    sealed_dump_cache: dict[str, dict[str, np.ndarray | StringArray]],
     rid: str,
     m_sha: Any,
     input_key: tuple[tuple[str, ...], tuple[str, ...]],
@@ -1023,10 +1108,116 @@ def _evaluate_per_input_manifest(
             "reference_source": ref_source,
             "evidence_level": manifest_ev_level,
         }
+
+    corpus_set = set(corpus_list)
+    decl_ref_members = plan_cell.get("reference_members")
+    manifest_map_raw = manifest.get("reference_dump_keys")
+    dump_all_pi: dict[str, Any] | None = None
+    if ref_kind == "sealed_dump":
+        authoritative_dump_sha = str(
+            ref_entry.get("identity", {}).get("dump_sha256", "")
+        ).strip().lower()
+        manifest_dump_sha = manifest.get("reference_dump_sha256")
+        if not authoritative_dump_sha or (
+            manifest_dump_sha is not None
+            and str(manifest_dump_sha).strip().lower() != authoritative_dump_sha
+        ):
+            return {
+                "run_id": rid,
+                "manifest_sha256": m_sha,
+                "verdict": "fail",
+                "flags": ["fixture_mismatch"],
+                "achieved_kinds": [],
+                "max_abs_diff": None,
+                "max_rel_diff": None,
+                "saw_nonfinite_abs": True,
+                "saw_nonfinite_rel": True,
+                "per_array_metrics": {},
+                "tolerance_ref": plan_cell.get("tolerance_id"),
+                "n": 0,
+                "nondegeneracy": {"status": "not_checked"},
+                "input_key": input_key,
+                "input_sha256": inp,
+                "reference_source": ref_source,
+                "evidence_level": manifest_ev_level,
+            }
+        try:
+            if authoritative_dump_sha not in sealed_dump_cache:
+                sealed_dump_cache[authoritative_dump_sha] = load_sealed_dump_arrays(
+                    store, authoritative_dump_sha
+                )
+            dump_all_pi = sealed_dump_cache[authoritative_dump_sha]
+        except (
+            SealedDumpError,
+            FileNotFoundError,
+            ValueError,
+            zipfile.BadZipFile,
+            EOFError,
+            OSError,
+        ):
+            return {
+                "run_id": rid,
+                "manifest_sha256": m_sha,
+                "verdict": "fail",
+                "flags": ["digest_mismatch"],
+                "achieved_kinds": [],
+                "max_abs_diff": None,
+                "max_rel_diff": None,
+                "saw_nonfinite_abs": True,
+                "saw_nonfinite_rel": True,
+                "per_array_metrics": {},
+                "tolerance_ref": plan_cell.get("tolerance_id"),
+                "n": 0,
+                "nondegeneracy": {"status": "not_checked"},
+                "input_key": input_key,
+                "input_sha256": inp,
+                "reference_source": ref_source,
+                "evidence_level": manifest_ev_level,
+            }
+        bad_decl_prefix = (
+            isinstance(decl_ref_members, Mapping)
+            and bool(decl_ref_members)
+            and _has_unknown_input_prefix(decl_ref_members, corpus_set)
+        )
+        bad_man_map = manifest_map_raw is not None and (
+            not isinstance(manifest_map_raw, Mapping)
+            or _has_unknown_input_prefix(manifest_map_raw, corpus_set)
+        )
+        if bad_decl_prefix or bad_man_map:
+            return {
+                "run_id": rid,
+                "manifest_sha256": m_sha,
+                "verdict": "fail",
+                "flags": ["fixture_mismatch"],
+                "achieved_kinds": [],
+                "max_abs_diff": None,
+                "max_rel_diff": None,
+                "saw_nonfinite_abs": True,
+                "saw_nonfinite_rel": True,
+                "per_array_metrics": {},
+                "tolerance_ref": plan_cell.get("tolerance_id"),
+                "n": 0,
+                "nondegeneracy": {"status": "not_checked"},
+                "input_key": input_key,
+                "input_sha256": inp,
+                "reference_source": ref_source,
+                "evidence_level": manifest_ev_level,
+            }
     decision_fn = (
         resolve_decision_fn(use_obj.get("decision_function"))
         if declared_kind == "behavioural"
         else None
+    )
+
+    report_in_scope_refused = (
+        bool(plan_cell["report_in_scope_refused"])
+        if plan_cell.get("report_in_scope_refused") is not None
+        else bool(use_obj.get("report_in_scope_refused", False))
+    )
+    compare_refusal_codes = (
+        bool(plan_cell["compare_refusal_codes"])
+        if plan_cell.get("compare_refusal_codes") is not None
+        else bool(use_obj.get("compare_refusal_codes", False))
     )
 
     per_input_results: dict[str, dict[str, Any]] = {}
@@ -1035,6 +1226,7 @@ def _evaluate_per_input_manifest(
     n_missing = 0
     n_crashed = 0
     n_both_rejected = 0
+    n_in_scope_refused = 0
     all_bitwise = True
     all_within_tol = True
     saw_degenerate = False
@@ -1069,6 +1261,24 @@ def _evaluate_per_input_manifest(
         ref_side = entry.get("reference")
         ours_st = str(ours_side["status"])
         ref_st = str(ref_side["status"]) if isinstance(ref_side, Mapping) else "accepted"
+        if ref_kind == "sealed_dump" and isinstance(ref_side, Mapping):
+            assert dump_all_pi is not None
+            req_map_st, map_ok_st = _resolve_per_input_sealed_dump_members(
+                inp_sha=inp_sha,
+                dump_all=dump_all_pi,
+                decl_ref_members=decl_ref_members,
+                manifest_map_raw=manifest_map_raw,
+            )
+            has_dump_outputs = bool(req_map_st) and all(
+                rk in dump_all_pi for rk in req_map_st.values()
+            )
+            if not map_ok_st or (ref_st != "accepted" and has_dump_outputs):
+                saw_fixture_mismatch = True
+                n_fail += 1
+                all_bitwise = False
+                all_within_tol = False
+                per_input_results[inp_sha] = {"agreed": False, "status": "fixture_mismatch"}
+                continue
         status_ok, status_reason = compare_per_input_statuses(ours_st, ref_st)
         if ours_st == "rejected" or ref_st == "rejected":
             rej_sides = {side for side, st in (("ours", ours_st), ("reference", ref_st)) if st == "rejected"}
@@ -1108,6 +1318,22 @@ def _evaluate_per_input_manifest(
                 per_input_results[inp_sha] = {"agreed": False, "status": "side_not_invoked"}
                 continue
         if not status_ok:
+            if (
+                report_in_scope_refused
+                and status_reason == "rejection_mismatch"
+                and ours_st == "rejected"
+                and ref_st == "accepted"
+                and is_typed_refusal_in_rejects_with(ours_side, use_obj.get("rejects_with"))
+            ):
+                n_in_scope_refused += 1
+                all_bitwise = False
+                all_within_tol = False
+                rc_raw = ours_side.get("refusal_code")
+                entry_res: dict[str, Any] = {"agreed": False, "status": "in_scope_refused"}
+                if isinstance(rc_raw, str) and rc_raw.strip():
+                    entry_res["refusal_code"] = rc_raw.strip()
+                per_input_results[inp_sha] = entry_res
+                continue
             n_fail += 1
             if status_reason == "crashed":
                 n_crashed += 1
@@ -1116,6 +1342,27 @@ def _evaluate_per_input_manifest(
             per_input_results[inp_sha] = {"agreed": False, "status": status_reason}
             continue
         if status_reason == "both_rejected":
+            if compare_refusal_codes:
+                codes_match, ours_rc, ref_rc = compare_per_input_refusal_codes(ours_side, ref_side)
+                if codes_match:
+                    n_agree += 1
+                    n_both_rejected += 1
+                    per_input_results[inp_sha] = {
+                        "agreed": True,
+                        "status": "both_rejected",
+                        "refusal_code": ours_rc,
+                    }
+                else:
+                    n_fail += 1
+                    all_bitwise = False
+                    all_within_tol = False
+                    per_input_results[inp_sha] = {
+                        "agreed": False,
+                        "status": "refusal_code_mismatch",
+                        "ours_refusal_code": ours_rc,
+                        "reference_refusal_code": ref_rc,
+                    }
+                continue
             n_agree += 1
             n_both_rejected += 1
             per_input_results[inp_sha] = {"agreed": True, "status": "both_rejected"}
@@ -1124,15 +1371,11 @@ def _evaluate_per_input_manifest(
         # both_accepted
         try:
             ours_entries = _extract_entries_from_npz(ours_npz, ours_side.get("arrays"))
-            if isinstance(ref_side, Mapping):
-                ref_entries = _extract_entries_from_npz(ref_npz, ref_side.get("arrays"))
-            elif ref_kind == "sealed_dump":
-                dump_sha = str(ref_entry.get("identity", {}).get("dump_sha256", "")).strip().lower()
-                if dump_sha not in sealed_dump_cache:
-                    sealed_dump_cache[dump_sha] = load_sealed_dump_arrays(store, dump_sha)
-                ref_entries = dict(sealed_dump_cache[dump_sha])
-            else:
-                ref_entries = {}
+            ref_entries_bundle = (
+                _extract_entries_from_npz(ref_npz, ref_side.get("arrays"))
+                if (ref_kind != "sealed_dump" and isinstance(ref_side, Mapping))
+                else {}
+            )
         except (ValueError, KeyError):
             saw_fixture_mismatch = True
             n_fail += 1
@@ -1140,6 +1383,38 @@ def _evaluate_per_input_manifest(
             all_within_tol = False
             per_input_results[inp_sha] = {"agreed": False, "status": "digest_mismatch"}
             continue
+
+        ref_dump_keys_pi: dict[str, str] = {}
+        if ref_kind == "sealed_dump":
+            assert dump_all_pi is not None
+            required_map, map_ok = _resolve_per_input_sealed_dump_members(
+                inp_sha=inp_sha,
+                dump_all=dump_all_pi,
+                decl_ref_members=decl_ref_members,
+                manifest_map_raw=manifest_map_raw,
+            )
+            missing_dump_members = [
+                rk for rk in required_map.values() if rk not in dump_all_pi
+            ]
+            if (
+                not map_ok
+                or not required_map
+                or missing_dump_members
+                or set(ours_entries.keys()) != set(required_map.keys())
+            ):
+                saw_fixture_mismatch = True
+                n_fail += 1
+                all_bitwise = False
+                all_within_tol = False
+                per_input_results[inp_sha] = {"agreed": False, "status": "fixture_mismatch"}
+                continue
+            ref_entries = {
+                out_name: dump_all_pi[ref_key]
+                for out_name, ref_key in required_map.items()
+            }
+            ref_dump_keys_pi = required_map
+        else:
+            ref_entries = ref_entries_bundle
 
         if set(ours_entries.keys()) != set(ref_entries.keys()):
             saw_fixture_mismatch = True
@@ -1156,19 +1431,12 @@ def _evaluate_per_input_manifest(
         ref_batches_nd.append(dict(ref_entries))
         input_keys_nd.append(inp_sha)
 
-        dump_all_pi = None
-        if ref_kind == "sealed_dump":
-            d_sha = str(ref_entry.get("identity", {}).get("dump_sha256", "")).strip().lower()
-            if d_sha and d_sha not in sealed_dump_cache:
-                with contextlib.suppress(SealedDumpError):
-                    sealed_dump_cache[d_sha] = load_sealed_dump_arrays(store, d_sha)
-            dump_all_pi = sealed_dump_cache.get(d_sha)
         g25_inp = check_g25_manifest(
             {**manifest, "input_sha256": {"ours": [inp_sha], "reference": [inp_sha]}},
             ours_arrays=ours_entries,
             ref_arrays=ref_entries,
             dump_arrays=dump_all_pi,
-            ref_dump_keys=dict(manifest.get("reference_dump_keys") or plan_cell.get("reference_members") or {}),
+            ref_dump_keys=ref_dump_keys_pi,
             use=use_obj,
             input_sha=inp_sha,
             is_sealed_ref=(ref_kind == "sealed_dump"),
@@ -1323,6 +1591,8 @@ def _evaluate_per_input_manifest(
         "crashed": n_crashed,
         "both_rejected": n_both_rejected,
     }
+    if report_in_scope_refused:
+        input_counts["in_scope_refused"] = n_in_scope_refused
     min_n = int(use_obj.get("min_n", 1))
     achieved: list[str] = []
     metric_values_out: dict[str, Any] = {}
@@ -1465,7 +1735,7 @@ def _evaluate_single_manifest(
     ref_kind: str,
     ref_entry: Mapping[str, Any],
     store: ParityStore,
-    sealed_dump_cache: dict[str, dict[str, np.ndarray]],
+    sealed_dump_cache: dict[str, dict[str, np.ndarray | StringArray]],
     floor_cache: dict[tuple[str, str | None], bool] | None = None,
     bug_compatible: bool = False,
     effective_use: Mapping[str, Any] | None = None,
@@ -2250,7 +2520,7 @@ def _evaluate_cell(
     run_supersession_edges: Sequence[tuple[str, str, str]],
     declared_cell_runs: Mapping[str, Sequence[str]],
     expected_project_slug: str,
-    sealed_dump_cache: dict[str, dict[str, np.ndarray]],
+    sealed_dump_cache: dict[str, dict[str, np.ndarray | StringArray]],
     hooks: Sequence[CellOverlayHook],
     context: GradeContext | None = None,
     context_hooks: Sequence[ContextCellHook] = (),
@@ -2742,8 +3012,10 @@ def _evaluate_cell(
                 "crashed": 3,
                 "input_mismatch": 4,
                 "rejection_mismatch": 5,
-                "decision_undefined": 6,
-                "disagree": 7,
+                "refusal_code_mismatch": 6,
+                "decision_undefined": 7,
+                "disagree": 8,
+                "in_scope_refused": 9,
             }
             pooled_pi: dict[str, dict[str, Any]] = {}
             for ik in all_inp_keys:
@@ -2761,12 +3033,24 @@ def _evaluate_cell(
                     pooled_pi[ik] = failed_entries[0]
                 else:
                     pooled_pi[ik] = non_missing[-1]
+            report_in_scope_refused_pooled = (
+                bool(plan_cell["report_in_scope_refused"])
+                if plan_cell.get("report_in_scope_refused") is not None
+                else bool(effective_use.get("report_in_scope_refused", False))
+            )
             p_total = len(pooled_pi)
             p_agree = sum(1 for v in pooled_pi.values() if v.get("agreed") is True)
             p_missing = sum(1 for v in pooled_pi.values() if v.get("status") == "missing")
             p_crashed = sum(1 for v in pooled_pi.values() if v.get("status") == "crashed")
             p_both_rej = sum(1 for v in pooled_pi.values() if v.get("status") == "both_rejected")
-            p_fail = p_total - p_agree
+            p_in_scope_refused = sum(
+                1 for v in pooled_pi.values() if v.get("status") == "in_scope_refused"
+            )
+            p_fail = (
+                p_total - p_agree - p_in_scope_refused
+                if report_in_scope_refused_pooled
+                else p_total - p_agree
+            )
             pooled_counts = {
                 "total": p_total,
                 "agreeing": p_agree,
@@ -2775,6 +3059,8 @@ def _evaluate_cell(
                 "crashed": p_crashed,
                 "both_rejected": p_both_rej,
             }
+            if report_in_scope_refused_pooled:
+                pooled_counts["in_scope_refused"] = p_in_scope_refused
             base_row["input_counts"] = pooled_counts
             base_row["per_input_results"] = pooled_pi
             blocking_pi = {
@@ -3181,6 +3467,9 @@ def _build_result_payload(
         rid = str(m["run_id"])
         if rid not in results_clock_run_ids:
             results_clock_run_ids.append(rid)
+    unfiltered_manifest_run_ids = frozenset(
+        str(m["run_id"]) for m in manifests if m.get("run_id")
+    )
     if evidence_run_ids is not None:
         allowed_runs = set(evidence_run_ids)
         manifests = [m for m in manifests if m.get("run_id") in allowed_runs]
@@ -3397,7 +3686,18 @@ def _build_result_payload(
         results_start=results_start,
         first_has_prior_runs=first_has_prior_runs,
     )
-    sealed_dump_cache: dict[str, dict[str, np.ndarray]] = {}
+    registered_decl: dict[str, Any] | None = None
+    if registered_sha is not None:
+        if registered_sha == baseline_sha and first_decl is not None:
+            registered_decl = dict(first_decl)
+        elif registered_sha == decl_sha:
+            registered_decl = dict(declaration)
+        elif store.has(registered_sha):
+            try:
+                registered_decl = tomllib.loads(store.get_bytes(registered_sha).decode("utf-8"))
+            except (tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
+                registered_decl = None
+    sealed_dump_cache: dict[str, dict[str, np.ndarray | StringArray]] = {}
     floor_cache: dict[tuple[str, str | None], bool] = {}
     g11_floor_cache: dict[str, dict[str, Any]] = {}
     raw_pairs_by_cell_id: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
@@ -3410,7 +3710,7 @@ def _build_result_payload(
         replay=replay,
         recorded_drift_run_id=recorded_drift_run_id,
         recorded_drift_sha256=recorded_drift_sha256,
-        baseline_declaration=first_decl,
+        baseline_declaration=registered_decl if registered_sha is not None else first_decl,
     )
     eff_withheld = frozenset(s.strip().lower() for s in withheld_shas if isinstance(s, str) and s.strip())
     if portable_context is not None and portable_context.withheld_shas:
@@ -3751,12 +4051,64 @@ def _build_result_payload(
         recorded_proving_sha256=recorded_proving_sha256,
     )
 
+    registered_exp_cids = (
+        frozenset(
+            compute_cell_id(
+                str(pc["component_id"]),
+                str(pc["use_id"]),
+                pc["knob_setting"],
+                pc["axis_value"],
+                str(pc["data_tier"]),
+                str(pc["pairing"]),
+            )
+            for pc in registered_decl.get("cell_plan", ()) or ()
+            if isinstance(pc, Mapping) and bool(pc.get("exploratory", False))
+        )
+        if registered_decl is not None
+        else frozenset()
+    )
+
+    g26 = evaluate_g26_record(
+        declaration=declaration,
+        decl_sha=decl_sha,
+        first_decl=first_decl,
+        baseline_sha=baseline_sha,
+        registered_sha=registered_sha,
+        registered_decl=registered_decl,
+        evaluated_cells=evaluated_cells,
+        discrepancy_doc=discrepancy_doc,
+        store=store,
+        grade_context=grade_context,
+        runs_by_id=runs_by_id,
+        all_runs_by_id=all_runs_by_id,
+        clock_runs_by_id=clock_runs_by_id,
+        manifests_by_cell=manifests_by_cell,
+        unfiltered_manifest_run_ids=unfiltered_manifest_run_ids,
+        registered_exploratory_cell_ids=registered_exp_cids,
+        expected_project_slug=expected_project_slug,
+        catalog_dir=catalog_dir,
+        judgement_mark=judgement_mark,
+        results_start=results_start,
+        first_has_prior_runs=first_has_prior_runs,
+        evidence_run_ids=evidence_run_ids,
+        decl_path=decl_path,
+        impl_rev=impl_rev,
+        force_amended=registry_check.registry_id_changed,
+        portable_context=portable_context,
+        stored_result=stored_result,
+        replay=replay,
+    )
+    if g26.union_violation_reason is not None:
+        raise ParityGradeError(g26.union_violation_reason)
+
+    effective_baseline_sha = registered_sha if registered_sha is not None else baseline_sha
+    effective_baseline_decl = registered_decl if registered_sha is not None else first_decl
     clauses, gates, cell_counts = compute_axes_and_clauses(
         declaration=declaration,
         cells=evaluated_cells,
         active_g_codes=ACTIVE_G_CODES,
         gate_stages=gate_stages,
-        baseline_sha=registered_sha if registered_sha is not None else baseline_sha,
+        baseline_sha=effective_baseline_sha,
         graded_sha=decl_sha,
         has_registered_declaration=registered_sha is not None,
         knobs_uncovered=knob_cov.knobs_uncovered,
@@ -3765,8 +4117,10 @@ def _build_result_payload(
         knobs_excluded=knob_cov.knobs_excluded,
         knobs_extension=knob_cov.knobs_extension,
         refused_waivers=knob_cov.refused_waivers,
-        force_amended=registry_check.registry_id_changed,
-        accounted_differences=False,
+        force_amended=registry_check.registry_id_changed or g26.record_level_unaccounted,
+        accounted_differences=g26.accounted_differences,
+        unaccounted_cell_ids=g26.unaccounted_cell_ids,
+        registered_exploratory_cell_ids=registered_exp_cids,
         chained_base=chained_base_axes,
     )
     if all_superseded_runs:
@@ -3775,14 +4129,32 @@ def _build_result_payload(
     if unprobed_k:
         cell_counts["unprobed_assumptions"] = unprobed_k
 
-    # Dual display: whenever graded declaration differs from first declaration (§3.17.3, WP05d)
+    # Dual display: whenever registration is AMENDED or graded differs from registered/first (§3.17.3, WP55)
     dual_display_result: dict[str, Any] | None = None
     first_reg_check: RegistryDriftCheckResult | None = None
     first_knob_cov_res: Any = None
-    if baseline_sha and first_decl is not None and decl_sha != baseline_sha:
+    any_clause_amended = any(
+        cl["axes"]["registration"]["value"] == "amended"
+        and not cl["axes"]["registration"].get("from_base")
+        for cl in clauses
+    )
+    if (
+        effective_baseline_sha
+        and effective_baseline_decl is not None
+        and (any_clause_amended or decl_sha != effective_baseline_sha)
+    ):
+        dual_basis = "registered" if registered_sha is not None else "first_declared"
+        dual_decl = copy.deepcopy(dict(effective_baseline_decl))
+        if g26.route_r_cleared_pins and isinstance(dual_decl.get("reference"), list):
+            dual_decl["reference"] = [
+                g26.route_r_cleared_pins.get(str(r.get("id", "")), r)
+                if isinstance(r, Mapping)
+                else r
+                for r in dual_decl["reference"]
+            ]
         first_has_withheld = False
         if eff_withheld and replay and isinstance(stored_result, Mapping):
-            for plan_cell in first_decl.get("cell_plan", []):
+            for plan_cell in dual_decl.get("cell_plan", []):
                 cid_first = compute_cell_id(
                     str(plan_cell["component_id"]),
                     str(plan_cell["use_id"]),
@@ -3794,7 +4166,7 @@ def _build_result_payload(
                 ref_shas_first = _cell_referenced_shas(
                     cell_id=cid_first,
                     plan_cell=plan_cell,
-                    declaration=first_decl,
+                    declaration=dual_decl,
                     manifests_by_cell=manifests_by_cell,
                     runs_by_id=runs_by_id,
                     declared_cell_runs=declared_cell_runs,
@@ -3808,20 +4180,40 @@ def _build_result_payload(
         if first_has_withheld and isinstance(stored_dual, Mapping):
             dual_display_result = dict(stored_dual)
         else:
+            dual_mode = str((dual_decl.get("parity") or {}).get("mode", "")).strip()
+            dual_orderings: dict[str, RunOrdering] = {}
+            if dual_mode == "confirmatory":
+                dual_orderings = (
+                    ordering_by_run
+                    if mode_str == "confirmatory"
+                    else {rid: classify_run(run, entries_by_sha) for rid, run in runs_by_id.items()}
+                )
+            if g26.route_r_cleared_pins:
+                dual_version_sha: str | None = decl_sha
+            elif dual_basis == "registered":
+                has_reg_runs = any(
+                    getattr(r, "declaration_blob_sha256", None) == registered_sha
+                    for r in clock_runs_by_id.values()
+                    if r is not None
+                )
+                dual_version_sha = registered_sha if has_reg_runs else None
+            else:
+                dual_version_sha = effective_baseline_sha
+
             first_reg_check = evaluate_registry_drift(
                 store,
-                first_decl,
+                dual_decl,
                 as_of=as_of,
                 replay=replay,
                 recorded_drift_run_id=recorded_first_drift_run_id,
                 recorded_drift_sha256=recorded_first_drift_sha256,
                 baseline_declaration=None,
             )
-            first_missing_keys = missing_judgements(first_decl, judgement_ids_upto(store.root, judgement_mark))
-            first_uses = {str(u["id"]): u for u in first_decl.get("use", [])}
+            first_missing_keys = missing_judgements(dual_decl, judgement_ids_upto(store.root, judgement_mark))
+            first_uses = {str(u["id"]): u for u in dual_decl.get("use", [])}
             first_tols = {
                 str(t["id"]): t
-                for t in first_decl.get("tolerance", ())
+                for t in dual_decl.get("tolerance", ())
                 if isinstance(t, Mapping) and t.get("id") is not None
             }
             first_raw_pairs: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
@@ -3830,13 +4222,13 @@ def _build_result_payload(
             first_ev_refs: dict[str, tuple[list[Path], list[str]]] = {}
             first_ev_levels: dict[str, tuple[str, ...]] = {}
             first_cells: list[dict[str, Any]] = []
-            for plan_cell in first_decl.get("cell_plan", []):
+            for plan_cell in dual_decl.get("cell_plan", []):
                 uid = str(plan_cell["use_id"])
                 if uid not in first_uses:
                     continue
                 first_cells.append(
                     _evaluate_cell(
-                        declaration=first_decl,
+                        declaration=dual_decl,
                         plan_cell=plan_cell,
                         use_obj=first_uses[uid],
                         store=store,
@@ -3851,8 +4243,8 @@ def _build_result_payload(
                         context=grade_context,
                         context_hooks=all_context_hooks,
                         static_overlays=g20_cell_overlays,
-                        version_sha=baseline_sha,
-                        run_orderings=ordering_by_run,
+                        version_sha=dual_version_sha,
+                        run_orderings=dual_orderings,
                         missing_judgement_keys=first_missing_keys,
                         env_cache=env_cache,
                         floor_cache=floor_cache,
@@ -3894,7 +4286,7 @@ def _build_result_payload(
                 enforce_judgement_mark=True,
             )
             evaluate_g21_record(
-                declaration=first_decl,
+                declaration=dual_decl,
                 first_decl=first_decl,
                 evaluated_cells=first_cells,
                 discrepancy_doc=discrepancy_doc,
@@ -3909,7 +4301,7 @@ def _build_result_payload(
             )
             _apply_post_cell_hooks(
                 first_cells,
-                declaration=first_decl,
+                declaration=dual_decl,
                 hooks=all_hooks,
                 context=grade_context,
                 context_hooks=all_context_hooks,
@@ -3920,23 +4312,23 @@ def _build_result_payload(
                 c.pop("_checks_admissibility", None)
             first_knob_cov_res = evaluate_knob_coverage(
                 store,
-                first_decl,
+                dual_decl,
                 first_reg_check.snapshot,
                 evaluated_cells=first_cells,
-                has_registered_declaration=False,
+                has_registered_declaration=(dual_basis == "registered"),
                 as_of=as_of,
                 replay=replay,
                 recorded_proving_run_id=recorded_first_proving_run_id,
                 recorded_proving_sha256=recorded_first_proving_sha256,
             )
             first_clauses, _first_gates, first_counts = compute_axes_and_clauses(
-                declaration=first_decl,
+                declaration=dual_decl,
                 cells=first_cells,
                 active_g_codes=ACTIVE_G_CODES,
                 gate_stages=gate_stages,
-                baseline_sha=baseline_sha,
-                graded_sha=baseline_sha,
-                has_registered_declaration=False,
+                baseline_sha=effective_baseline_sha,
+                graded_sha=effective_baseline_sha,
+                has_registered_declaration=(dual_basis == "registered"),
                 knobs_uncovered=first_knob_cov_res.knobs_uncovered,
                 knobs_non_excluded=first_knob_cov_res.knobs_non_excluded,
                 knobs_covered=first_knob_cov_res.knobs_covered,
@@ -3950,8 +4342,8 @@ def _build_result_payload(
             if first_sup:
                 first_counts["superseded_runs"] = len(first_sup)
             dual_display_result = {
-                "basis": "first_declared",
-                "declaration_sha256": baseline_sha,
+                "basis": dual_basis,
+                "declaration_sha256": effective_baseline_sha,
                 "clauses": first_clauses,
                 "cell_counts": first_counts,
             }
@@ -4010,6 +4402,10 @@ def _build_result_payload(
         grade_inputs["first_proving_result_sha256"] = first_knob_cov_res.proving_result_sha256
     if disc_sha is not None:
         grade_inputs["discrepancies_sha256"] = disc_sha
+    if g26.route_p_observation_states:
+        grade_inputs["route_p_observation_states"] = dict(sorted(g26.route_p_observation_states.items()))
+    if g26.route_p_ref_reexec_states:
+        grade_inputs["route_p_ref_reexec_states"] = dict(sorted(g26.route_p_ref_reexec_states.items()))
     # Sub-rules of codes that are still pending (not in the active set) that this grader applied.
     grade_inputs["partially_applied"] = {code: list(rules) for code, rules in PARTIALLY_APPLIED.items()}
 
@@ -4042,7 +4438,10 @@ def _build_result_payload(
                 "runs_by_id": runs_by_id,
                 "registered_sha": registered_sha,
                 "knob_cov": knob_cov,
-                "force_amended": registry_check.registry_id_changed,
+                "force_amended": bool(registry_check.registry_id_changed or g26.record_level_unaccounted),
+                "accounted_differences": g26.accounted_differences,
+                "unaccounted_cell_ids": g26.unaccounted_cell_ids,
+                "registered_exploratory_cell_ids": registered_exp_cids,
                 "chained_base": chained_base_axes,
             }
         )
@@ -4071,7 +4470,7 @@ def _build_result_payload(
         "cell_counts": {**cell_counts, "dirty_runs": len(dirty_evidence_run_ids)},
         "clauses": clauses,
         "gates": gates,
-        "amendments": [],
+        "amendments": [e.to_dict() for e in g26.entries],
         "dual_display_result": dual_display_result,
         "prior_records_on_pair": prior_records_count,
         "bundle_sha256": None,
@@ -4647,6 +5046,9 @@ def grade_parity_record(
                 knobs_extension=reexec_meta["knob_cov"].knobs_extension,
                 refused_waivers=reexec_meta["knob_cov"].refused_waivers,
                 force_amended=bool(reexec_meta["force_amended"]),
+                accounted_differences=bool(reexec_meta.get("accounted_differences", False)),
+                unaccounted_cell_ids=reexec_meta.get("unaccounted_cell_ids"),
+                registered_exploratory_cell_ids=reexec_meta.get("registered_exploratory_cell_ids"),
                 chained_base=reexec_meta["chained_base"],
             )
             return GradeResult(

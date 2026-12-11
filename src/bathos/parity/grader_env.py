@@ -1033,6 +1033,17 @@ def _is_graph_key_row(row: Mapping[str, Any]) -> bool:
     )
 
 
+def _is_executable_key_row(row: Mapping[str, Any]) -> bool:
+    provider = row.get("provider")
+    return (
+        row.get("coverage") in ("binary_hash", "executable_sha256")
+        and row.get("scope") == "executable"
+        and isinstance(provider, str)
+        and bool(provider.strip())
+        and provider != "file_hash"
+    )
+
+
 def _graph_key_signature(row: Mapping[str, Any]) -> str:
     return json.dumps(
         {
@@ -1124,19 +1135,29 @@ def our_code_keys(
             if isinstance(rec.get("entry"), Mapping)
             else "graph"
         )
-        if _is_graph_key_row(pointer):
+        if _is_graph_key_row(pointer) or _is_executable_key_row(pointer):
             prov_name = str(pointer.get("provider") or "")
             pkg_name = str(pointer.get("package") or "")
+            is_exe_row = _is_executable_key_row(pointer) and not _is_graph_key_row(pointer)
+            kind_tag = "executable" if is_exe_row else "graph"
+            entry_file_sha = (
+                (rec.get("entry") or {}).get("file_sha256")
+                if is_exe_row and isinstance(rec.get("entry"), Mapping)
+                else None
+            )
             row_key = (
                 pkg_name,
-                "graph",
+                kind_tag,
                 prov_name,
                 entry_q,
                 str(_row_code_digest(pointer) or ""),
-                str(pointer.get("constants_digest") or ""),
+                str(entry_file_sha or "") if is_exe_row else str(pointer.get("constants_digest") or ""),
             )
             if row_key not in rows:
-                rows[row_key] = {"package": pkg_name or f"{prov_name}:{entry_q}", **dict(pointer)}
+                row_obj = {"package": pkg_name or f"{prov_name}:{entry_q}", **dict(pointer)}
+                if is_exe_row:
+                    row_obj["entry_file_sha256"] = entry_file_sha
+                rows[row_key] = row_obj
             _maybe_pair_file_hash(pointer)
             continue
         if pointer.get("status") == "deferred" and isinstance(pointer.get("provider"), str):
@@ -1182,20 +1203,31 @@ def our_code_keys(
                                 }
                             continue
                     else:
-                        row_kind = "graph" if _is_graph_key_row(cached_res) else "deferred"
+                        is_exe_cached = _is_executable_key_row(cached_res) and not _is_graph_key_row(cached_res)
+                        row_kind = "graph" if _is_graph_key_row(cached_res) else ("executable" if is_exe_cached else "deferred")
+                        entry_file_sha_cached = (
+                            (rec.get("entry") or {}).get("file_sha256")
+                            if is_exe_cached and isinstance(rec.get("entry"), Mapping)
+                            else None
+                        )
                         row_key = (
                             pkg_name,
                             row_kind,
                             provider_name,
                             entry_q,
                             str(_row_code_digest(cached_res) or ""),
-                            str(cached_res.get("constants_digest") or ""),
+                            str(entry_file_sha_cached or "")
+                            if is_exe_cached
+                            else str(cached_res.get("constants_digest") or ""),
                         )
                         if row_key not in rows:
-                            rows[row_key] = {
+                            row_obj = {
                                 "package": pkg_name or f"{provider_name}:deferred",
                                 **dict(cached_res),
                             }
+                            if is_exe_cached:
+                                row_obj["entry_file_sha256"] = entry_file_sha_cached
+                            rows[row_key] = row_obj
                         _maybe_pair_file_hash(pointer)
                         continue
                 else:
@@ -1216,10 +1248,11 @@ def our_code_keys(
 
 
 def _row_code_digest(row: Mapping[str, Any]) -> Any:
-    """Read ``code_digest`` (loaded_files/4), ``graph_key``, ``key``, or ``implementation_sha256``."""
+    """Read ``code_digest`` (loaded_files/4), ``graph_key``, ``executable_sha256``, ``key``, or ``implementation_sha256``."""
     return (
         row.get("code_digest")
         or row.get("graph_key")
+        or row.get("executable_sha256")
         or row.get("key")
         or row.get("implementation_sha256")
     )
@@ -1229,9 +1262,18 @@ def _row_flag(row: Mapping[str, Any]) -> str | None:
     """The G06 flag a key row earns, or None when the row satisfies G06."""
     digest = _row_code_digest(row)
     is_graph = _is_graph_key_row(row)
+    is_exe = _is_executable_key_row(row)
     valid_statuses = ("ok", "complete") if is_graph else ("ok",)
     if row.get("status") not in valid_statuses or not (isinstance(digest, str) and _HEX64.fullmatch(digest)):
         return FLAG_CODE_KEY_ABSENT
+    if is_exe:
+        entry_sha = row.get("entry_file_sha256")
+        if not isinstance(entry_sha, str):
+            return FLAG_CODE_KEY_ABSENT
+        norm_entry = entry_sha.strip().lower()
+        if not _HEX64.fullmatch(norm_entry) or str(digest).lower() != norm_entry:
+            return FLAG_CODE_KEY_ABSENT
+        return None
     if is_graph:
         const_dig = row.get("constants_digest")
         if const_dig is not None and not (isinstance(const_dig, str) and _HEX64.fullmatch(const_dig)):
@@ -1260,16 +1302,194 @@ def _unwrap_env_field(val: Any) -> Any:
     return val
 
 
-def _static_pool_critical_signature(blob: Mapping[str, Any] | None) -> str | None:
+def _lookup_blob_group(
+    blob: Mapping[str, Any],
+    groups: Mapping[str, Any],
+    name: str,
+) -> Any:
+    if name in groups:
+        return groups.get(name)
+    if groups is not blob and name in blob:
+        return blob.get(name)
+    return None
+
+
+def _lookup_dotted_in_mapping(root: Mapping[str, Any], parts: Sequence[str]) -> tuple[bool, Any]:
+    cur: Any = root
+    for idx, part in enumerate(parts):
+        if not isinstance(cur, Mapping):
+            return False, None
+        if part in cur:
+            cur = cur[part]
+        elif idx == 1 and parts[0] == "plugins" and isinstance(cur.get("plugins"), Mapping) and part in cur["plugins"]:
+            cur = cur["plugins"][part]
+        elif idx == 1 and parts[0] == "env" and isinstance(cur.get("values"), Mapping) and part in cur["values"]:
+            cur = cur["values"][part]
+        elif isinstance(cur.get("fields"), Mapping) and part in cur["fields"]:
+            cur = cur["fields"][part]
+        else:
+            return False, None
+    return True, cur
+
+
+def _lookup_pool_critical_value(
+    blob: Mapping[str, Any],
+    groups: Mapping[str, Any],
+    key: str,
+) -> tuple[bool, Any]:
+    if "." in key:
+        parts = key.split(".")
+        found, val = _lookup_dotted_in_mapping(groups, parts)
+        if found:
+            return True, val
+        if groups is not blob:
+            found, val = _lookup_dotted_in_mapping(blob, parts)
+            if found:
+                return True, val
+
+    if key in groups:
+        return True, groups[key]
+    if groups is not blob and key in blob:
+        return True, blob[key]
+
+    rust_grp = _lookup_blob_group(blob, groups, "rust_kernel")
+    if isinstance(rust_grp, Mapping):
+        if key in rust_grp:
+            return True, rust_grp[key]
+        rust_fields = rust_grp.get("fields")
+        if isinstance(rust_fields, Mapping) and key in rust_fields:
+            return True, rust_fields[key]
+
+    plugins_grp = _lookup_blob_group(blob, groups, "plugins")
+    if isinstance(plugins_grp, Mapping):
+        inner = plugins_grp.get("plugins") if isinstance(plugins_grp.get("plugins"), Mapping) else plugins_grp
+        if isinstance(inner, Mapping):
+            for pname in sorted(inner):
+                pentry = inner[pname]
+                if not isinstance(pentry, Mapping):
+                    continue
+                pfields = pentry.get("fields")
+                if isinstance(pfields, Mapping) and key in pfields:
+                    return True, pfields[key]
+                if key in pentry:
+                    return True, pentry[key]
+
+    env_grp = _lookup_blob_group(blob, groups, "env")
+    if isinstance(env_grp, Mapping):
+        env_vals = env_grp.get("values")
+        if isinstance(env_vals, Mapping) and key in env_vals:
+            return True, env_vals[key]
+        if key in env_grp:
+            return True, env_grp[key]
+
+    for grp_name in ("foreign_runtime", "host"):
+        grp = _lookup_blob_group(blob, groups, grp_name)
+        if isinstance(grp, Mapping) and key in grp:
+            return True, grp[key]
+
+    return False, None
+
+
+_BUILTIN_POOL_CRITICAL_KEYS: frozenset[str] = frozenset(
+    {
+        "platform",
+        "python_version",
+        "python.version",
+        "git_sha",
+        "git.commit",
+        "x64_enabled",
+        "xla_flags",
+        "device_kind",
+        "jax_version",
+        "jaxlib_version",
+        "torch_version",
+        "cuda_version",
+        "cudnn_version",
+        "driver_version",
+        "accelerators.jax",
+        "accelerators.jaxlib",
+        "accelerators.torch",
+        "accelerators.cuda",
+        "accelerators.cudnn",
+        "accelerators.driver",
+        "torch_deterministic_algorithms",
+        "torch_tf32",
+        "torch_default_dtype",
+        "default_matmul_precision",
+        "default_device",
+        "cuda_initialized",
+        "deterministic_algorithms",
+        "deterministic_algorithms_warn_only",
+        "tf32_matmul",
+        "tf32_cudnn",
+        "default_dtype",
+    }
+)
+
+
+def _custom_pool_critical_missing(
+    env_blob: Mapping[str, Any] | None,
+    records: Sequence[Mapping[str, Any]],
+    custom_keys: Sequence[str],
+) -> bool:
+    """True when any declared custom static/plugin pool_critical key is absent or its plugin failed."""
+    groups: Mapping[str, Any] = {}
+    if isinstance(env_blob, Mapping):
+        raw_groups = env_blob.get("groups")
+        groups = raw_groups if isinstance(raw_groups, Mapping) else env_blob
+        plugins_grp = _lookup_blob_group(env_blob, groups, "plugins")
+        if isinstance(plugins_grp, Mapping):
+            p_status = plugins_grp.get("status")
+            if isinstance(p_status, str) and p_status.startswith("failed:"):
+                return True
+    for key in custom_keys:
+        if isinstance(env_blob, Mapping):
+            found, val = _lookup_pool_critical_value(env_blob, groups, key)
+            if found:
+                if isinstance(val, Mapping):
+                    st = val.get("status")
+                    if isinstance(st, str) and st.startswith("failed:"):
+                        return True
+                elif isinstance(val, str) and val.startswith("failed:"):
+                    return True
+                continue
+        rt_found = False
+        for rec in records:
+            rt = rec.get("runtime")
+            if not isinstance(rt, Mapping):
+                continue
+            for block in rt.values():
+                if not isinstance(block, Mapping):
+                    continue
+                fields = block.get("fields")
+                if isinstance(fields, Mapping) and key in fields:
+                    fentry = fields[key]
+                    if isinstance(fentry, Mapping) and fentry.get("status") == "captured":
+                        rt_found = True
+                        break
+            if rt_found:
+                break
+        if not rt_found:
+            return True
+    return False
+
+
+def _static_pool_critical_signature(
+    blob: Mapping[str, Any] | None,
+    *,
+    pool_critical: Sequence[str] = (),
+) -> str | None:
     """Canonical JSON of static pool-critical groups from an ``env_blob/1`` mapping, or None."""
     if not isinstance(blob, Mapping):
         return None
     raw_groups = blob.get("groups")
     groups: Mapping[str, Any] = raw_groups if isinstance(raw_groups, Mapping) else blob
-    py_grp = groups.get("python")
-    acc_grp = groups.get("accelerators")
-    env_grp = groups.get("env")
-    tp_grp = env_grp if isinstance(env_grp, Mapping) else groups.get("threads_precision")
+    py_grp = _lookup_blob_group(blob, groups, "python")
+    acc_grp = _lookup_blob_group(blob, groups, "accelerators")
+    env_grp = _lookup_blob_group(blob, groups, "env")
+    tp_grp = env_grp if isinstance(env_grp, Mapping) else _lookup_blob_group(blob, groups, "threads_precision")
+    plugins_grp = _lookup_blob_group(blob, groups, "plugins")
+    rust_grp = _lookup_blob_group(blob, groups, "rust_kernel")
     extracted: dict[str, Any] = {}
     if isinstance(py_grp, Mapping):
         extracted["python_version"] = py_grp.get("version")
@@ -1288,6 +1508,31 @@ def _static_pool_critical_signature(blob: Mapping[str, Any] | None) -> str | Non
             }
         else:
             extracted["threads_precision"] = tp_grp
+    if isinstance(plugins_grp, Mapping):
+        inner_plugins = plugins_grp.get("plugins")
+        if isinstance(inner_plugins, Mapping):
+            if inner_plugins or "status" in plugins_grp or "probe_error" in plugins_grp:
+                plugin_sig: dict[str, Any] = {"plugins": inner_plugins}
+                if "status" in plugins_grp:
+                    plugin_sig["status"] = plugins_grp.get("status")
+                if "probe_error" in plugins_grp:
+                    plugin_sig["probe_error"] = plugins_grp.get("probe_error")
+                extracted["plugins"] = plugin_sig
+        elif plugins_grp:
+            extracted["plugins"] = plugins_grp
+    if isinstance(rust_grp, Mapping):
+        extracted["rust_kernel"] = rust_grp
+    if pool_critical:
+        pc_values: dict[str, Any] = {}
+        for raw_key in pool_critical:
+            k = str(raw_key).strip()
+            if not k:
+                continue
+            found, val = _lookup_pool_critical_value(blob, groups, k)
+            if found:
+                pc_values[k] = val
+        if pc_values:
+            extracted["pool_critical"] = pc_values
     if not extracted:
         return None
     return json.dumps(extracted, sort_keys=True, separators=(",", ":"), default=str)
@@ -1820,6 +2065,19 @@ def _g07(
         need_det_ops = False
         need_tf32_off = False
 
+    env_sec = declaration.get("environment") if isinstance(declaration, Mapping) else None
+    raw_pc = env_sec.get("pool_critical") if isinstance(env_sec, Mapping) else None
+    declared_pc = (
+        tuple(str(k) for k in raw_pc)
+        if isinstance(raw_pc, Sequence) and not isinstance(raw_pc, (str, bytes))
+        else ()
+    )
+    custom_pc = tuple(
+        k.strip()
+        for k in declared_pc
+        if k.strip() and k.strip() not in _BUILTIN_POOL_CRITICAL_KEYS
+    )
+
     runtime_by_side: dict[str, set[frozenset[str]]] = {side: set() for side in sides}
     static_by_side: dict[str, set[str]] = {side: set() for side in sides}
     ours_git_shas: set[str] = set()
@@ -1840,8 +2098,20 @@ def _g07(
             for m in manifests:
                 flags.update(reference_env_complete(m, store_root, own))
         ours_env_blob = _load_run_env_blob(run, store_root, cache)
+        if isinstance(ours_env_blob, Mapping):
+            ours_raw_groups = ours_env_blob.get("groups")
+            ours_groups: Mapping[str, Any] = (
+                ours_raw_groups if isinstance(ours_raw_groups, Mapping) else ours_env_blob
+            )
+            ours_plugins_grp = _lookup_blob_group(ours_env_blob, ours_groups, "plugins")
+            if isinstance(ours_plugins_grp, Mapping):
+                p_status = ours_plugins_grp.get("status")
+                if isinstance(p_status, str) and p_status.startswith("failed:"):
+                    flags.add(FLAG_ENV_INCOMPLETE)
         for side in sides:
             records = _records(manifests, side)
+            if side == "ours" and custom_pc and _custom_pool_critical_missing(ours_env_blob, records, custom_pc):
+                flags.add(FLAG_ENV_INCOMPLETE)
             side_fws = declared.get(side, ())
             flags.update(_side_runtime_flags(records, side_fws))
             runtime_by_side[side].add(_runtime_signature(records))
@@ -1850,9 +2120,9 @@ def _g07(
             else:
                 side_blobs = [_load_blob_by_sha(m.get("ref_env_blob_sha256"), store_root, cache) for m in manifests]
             for sb in side_blobs:
-                sig = _static_pool_critical_signature(sb)
-                if sig is not None:
-                    static_by_side[side].add(sig)
+                if isinstance(sb, Mapping):
+                    sig = _static_pool_critical_signature(sb, pool_critical=declared_pc)
+                    static_by_side[side].add(sig if sig is not None else "")
             for m, side_env_blob in zip(manifests, side_blobs, strict=True):
                 m_records = [
                     r
@@ -1934,7 +2204,7 @@ def _evidence(
                 "coverage": row.get("coverage"),
                 **(
                     {"provider": row.get("provider")}
-                    if _is_graph_key_row(row)
+                    if (_is_graph_key_row(row) or _is_executable_key_row(row))
                     else {}
                 ),
                 **(

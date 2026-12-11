@@ -1,0 +1,30 @@
+[experiment]
+hypothesis = "The PF1 schema and declaration gate family (G01, G02, G16, G20, pre_commit_judgement) achieves >= 0.90 one-sided 95% Clopper-Pearson lower bounds on precision and recall, 1.0 mutation score, zero misses, and >= 3 exercised positives / >= 1 exercised negative per gate under disable-one-gate attribution over the non-implementer PF1 corpus, while failing closed until >= 5+5 owner_confirmed labels are recorded."
+
+[outcomes.pass]
+condition = "precision_cp_lower >= 0.90 AND recall_cp_lower >= 0.90 AND mutation_score = 1.0 AND total_misses = 0 AND min_exercised_positives >= 3 AND min_exercised_negatives >= 1"
+decision = "PF1 corpus and evaluator satisfy Spec 261123 §7.7 statistical and per-gate attribution requirements; ready for owner HITL review of 5+5 candidates."
+reasoning = "Pooled 95% Clopper-Pearson bounds, mutation score, and per-gate disable-one-gate counts all clear promotion thresholds."
+
+[outcomes.fail]
+condition = "precision_cp_lower < 0.90 OR recall_cp_lower < 0.90 OR mutation_score < 1.0 OR total_misses > 0 OR min_exercised_positives < 3 OR min_exercised_negatives < 1"
+decision = "Hold PF1 at shadow; inspect missed fixtures, per-gate attribution gaps, or evaluator wiring defects."
+reasoning = "One or more pooled statistical bounds, mutation score, or per-gate exercise counts failed Spec 261123 §7.7 thresholds."
+is_residual = true
+
+[result_schema]
+family = "str"
+n_positives = "int"
+n_negatives = "int"
+tp = "int"
+fp = "int"
+tn = "int"
+fn = "int"
+total_misses = "int"
+precision_cp_lower = "float"
+recall_cp_lower = "float"
+mutation_score = "float"
+min_exercised_positives = "int"
+min_exercised_negatives = "int"
+eligible_gates_count = "int"
+dry_run = "bool"

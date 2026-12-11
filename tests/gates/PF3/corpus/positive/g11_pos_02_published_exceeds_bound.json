@@ -1,0 +1,30 @@
+{
+  "case_id": "g11_pos_02_published_exceeds_bound",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G11 defect: published_precision atol=0.05 exceeds declared bound max_atol=0.001.",
+  "payload": {
+    "g11_tolerance": {
+      "use": {
+        "id": "u-wt",
+        "parity_kind": "within_tolerance"
+      },
+      "tol": {
+        "id": "t-pub-bad",
+        "basis": "published_precision",
+        "atol": 0.05,
+        "rtol": 0.0,
+        "basis_evidence": {
+          "citation": "Table 2, p. 7",
+          "max_atol": 0.001,
+          "data_tier": "toy"
+        }
+      },
+      "cell": {
+        "data_tier": "toy"
+      }
+    }
+  }
+}

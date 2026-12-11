@@ -1,0 +1,33 @@
+{
+  "case_id": "pf4_br_neg_004_superseded_run_affected_excluded",
+  "family": "PF4",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "Affected run listed in superseded_run_ids is excluded when usable run is clean.",
+  "payload": {
+    "blast_radius_case": {
+      "cell": {
+        "cell_id": "c-br-n4",
+        "verdict": "pass",
+        "run_verdicts": [
+          {
+            "run_id": "run-br-n4-new"
+          }
+        ],
+        "superseded_run_ids": [
+          "run-br-n4-old"
+        ],
+        "flags": []
+      },
+      "ledger_records": [
+        {
+          "entity_id": "run-br-n4-old",
+          "to_state": "affected",
+          "anchor_kind": "file",
+          "anchor_value": "src/old.py"
+        }
+      ]
+    }
+  }
+}

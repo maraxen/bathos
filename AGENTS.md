@@ -10,11 +10,14 @@ bathos is a standalone experiment tracking CLI for a single researcher across 10
 
 ---
 
-## Current Status (as of 2026-12-07)
+## Current Status (as of 2026-12-10)
 
-**Latest: v0.20.0 (2026-12-07) — 7,600+ tests collected.**
+**Latest: v0.21.0 (2026-12-10) — 7,600+ tests collected.**
 
 Full version history is in [`CHANGELOG.md`](CHANGELOG.md). Summary of recent versions:
+
+- **Parity Evidence Standard — Ring 3, Ring 4 Wave 1, PF1–PF5 Promotions & `cisternal-core` Packaging (`v0.21.0`)** — Ring 3 Waves 1–3 (`#221`–`#224`, `#226`: `WP45` pin/staleness, `WP05b` `G13`–`G18`/`G24`/`--reexecute`, `WP55` `G26` amendments, `WP30b` report diff/shared stages, `probe_bridge`/`compare`/`pack` delegation seams); Ring 4 Wave 1 (`#227`: fishfood fixes, `StringArray` dumps, `WP48` CI lanes, `WP50` readiness); `WP35c`–`g` (`#229`) 30 PF1–PF5 `shadow -> advisory` promotions + `registry/review.py` & `pf2.py` AC-18 fixes; `T3.2` (`#228`) Rust parity hardening; Ruff `S110` baseline (`#225`); and `cisternal-core>=0.1.0` runtime dependency (`#7143`)
+
 
 - **Parity Evidence Standard — Ring 2 & Port Provenance (`v0.20.0`)** — `WP03b`/`WP10a`/`WP10b`/`WP11` knob registry, extractors, drift/proving, & alias review protocol; `WP59`/`WP58` stdlib `npy_stdlib` + `corpus` + `str.utf8` + portable PAX `.tar` bundles; `WP22`/`#2314`/`#2322` clean-room verifier TOML, AST `__provenance__` scanner, `[port_provenance]`, & non-record parity scope (`PRTY-004`/`PRTY-005`); and `WP05e`/`WP44` `G08`/`G09`/`G19`/`G21` grader gates, `discrepancies`, `deviations:` T0/T1 split badges, `chained_record` lineage, & `in_house_only` (`ACTIVE_G_CODES`: 13 active / 11 pending checks; `#6949`–`#6958`)
 

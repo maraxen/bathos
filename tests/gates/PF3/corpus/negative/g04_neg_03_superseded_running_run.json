@@ -1,0 +1,40 @@
+{
+  "case_id": "g04_neg_03_superseded_running_run",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G04 clean: earlier stalled running job is cleanly excluded by a strictly later completed run.",
+  "payload": {
+    "g04_run_validity": {
+      "expected_project_slug": "demo-proj",
+      "manifest_run_ids": [
+        "r-old-stall",
+        "r-new-fin"
+      ],
+      "runs": [
+        {
+          "id": "r-old-stall",
+          "project_slug": "demo-proj",
+          "status": "running",
+          "outcome": "",
+          "timestamp": "2026-12-01T07:00:00+00:00"
+        },
+        {
+          "id": "r-new-fin",
+          "project_slug": "demo-proj",
+          "status": "completed",
+          "outcome": "pass",
+          "timestamp": "2026-12-01T09:00:00+00:00"
+        }
+      ],
+      "supersession_edges": [
+        [
+          "r-old-stall",
+          "r-new-fin",
+          "node preempted, restarted cleanly"
+        ]
+      ]
+    }
+  }
+}

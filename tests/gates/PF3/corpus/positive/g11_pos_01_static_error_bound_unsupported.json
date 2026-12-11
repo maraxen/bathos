@@ -1,0 +1,25 @@
+{
+  "case_id": "g11_pos_01_static_error_bound_unsupported",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G11 defect: static_error_bound tolerance basis is explicitly unsupported.",
+  "payload": {
+    "g11_tolerance": {
+      "use": {
+        "id": "u-wt",
+        "parity_kind": "within_tolerance"
+      },
+      "tol": {
+        "id": "t-static",
+        "basis": "static_error_bound",
+        "atol": 0.0001,
+        "rtol": 0.0001
+      },
+      "cell": {
+        "data_tier": "toy"
+      }
+    }
+  }
+}

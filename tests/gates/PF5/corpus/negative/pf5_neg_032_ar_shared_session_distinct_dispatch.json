@@ -1,0 +1,99 @@
+{
+  "case_id": "pf5_neg_032_ar_shared_session_distinct_dispatch",
+  "family": "PF5",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35g-non-implementer-261209",
+  "description": "alias_review clean #32: Proposer and reviewer share session_id with distinct dispatch_ids (D5 compliant).",
+  "payload": {
+    "as_of": "2026-12-01T12:00:00+00:00",
+    "family": "demo",
+    "surface": {
+      "commits": {
+        "upstream_pkg": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "knobs": [
+        {
+          "repo": "upstream_pkg",
+          "ref": "u__shared_sess_32",
+          "type": "float",
+          "default_repr": "1.0",
+          "source": "src/model.py",
+          "line": 10,
+          "resolved": true,
+          "slug": "u",
+          "dest": "shared_sess_32"
+        }
+      ],
+      "extractor": "manual"
+    },
+    "alias_map": [
+      {
+        "ref": "u__shared_sess_32",
+        "targets": [
+          "shared_sess_32"
+        ],
+        "equivalence": "identical",
+        "reason": "",
+        "parity_test_ids": [
+          "tests/test_knobs.py::test_knob_semantics_u__shared_sess_32"
+        ],
+        "note": "src/model.py:10 verified against reference",
+        "upstream": true,
+        "kind": "semantics"
+      }
+    ],
+    "axes": [],
+    "drift_records": [
+      {
+        "drift_run_id": "drift-001",
+        "status": "pass",
+        "status_detail": "pass",
+        "n_added": 0,
+        "n_removed": 0,
+        "n_changed": 0,
+        "reason": "",
+        "timestamp": "2026-11-30T10:00:00+00:00"
+      }
+    ],
+    "proving_records": [],
+    "declaration": {
+      "parity": {
+        "instrumentation": "instrumented",
+        "badge_min_tier": "toy"
+      },
+      "registry": {
+        "drift_status_max_age_days": 30
+      }
+    },
+    "evaluated_cells": [
+      {
+        "cell_id": "c32",
+        "data_tier": "toy",
+        "verdict": "pass",
+        "knob_setting": {
+          "shared_sess_32": 1.0
+        },
+        "flags": [],
+        "not_exposed": false,
+        "exploratory": false
+      }
+    ],
+    "review_setup": {
+      "proposer": {
+        "kind": "agent",
+        "name": "mapper-agent",
+        "model": "claude-x",
+        "session_id": "sess-shared-32",
+        "dispatch_id": "dsp_00000000000a0032"
+      },
+      "reviewer": {
+        "kind": "agent",
+        "name": "reviewer-agent",
+        "model": "claude-y",
+        "session_id": "sess-shared-32",
+        "dispatch_id": "dsp_00000000000b0032"
+      }
+    }
+  }
+}

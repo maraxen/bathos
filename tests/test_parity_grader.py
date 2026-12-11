@@ -292,8 +292,8 @@ class TestMinimalGraderAndNCs:
         # WP05a: the record was declared before its run, with empty prior_runs, so the ledger holds a
         # registered declaration and registration reads prospective (spec §3.17.3). Was retrospective.
         assert graded.result["clauses"][0]["axes"]["registration"]["value"] == "prospective"
-        # Ring 0 + Ring 1 + WP05e + WP44 + WP05c + WP45 + WP05b -> 23 active applicable, 1 pending (G26).
-        assert graded.result["clauses"][0]["axes"]["assurance"]["pending_count"] == 1
+        # Ring 0 + Ring 1 + Ring 2 + Ring 3 (WP55) -> 24 active applicable, 0 pending.
+        assert graded.result["clauses"][0]["axes"]["assurance"]["pending_count"] == 0
         assert graded.result["grade_inputs"]["target_revisions"]["implementation"] == res_decl.head_commit
 
         # Verify passes verbatim
@@ -673,7 +673,7 @@ class TestMinimalGraderAndNCs:
         assert second_grade.result["clauses"][0]["axes"]["registration"]["value"] == "amended"
         dual = second_grade.result["dual_display_result"]
         assert dual is not None
-        assert dual["basis"] == "first_declared"
+        assert dual["basis"] == "registered"
         assert dual["clauses"][0]["axes"]["result"]["value"] == "FAILS"
 
     def test_legacy_literature_grade_alias(self) -> None:
@@ -1086,13 +1086,14 @@ class TestMinimalGraderAndNCs:
         finally:
             grader_mod._REGISTERED_OVERLAY_HOOKS[:] = orig_hooks
 
-        # Subprocess CLI `bth parity grade` emits PROVISIONAL · ... WITHIN-TOLERANCE (never bare PASSES WITHIN_TOLERANCE)
+        # Subprocess CLI `bth parity grade` drops PROVISIONAL once all 26 checks are active
         proc = _run_bth_cli(
             "parity", "grade", str(decl_path), "--parity-store", str(store_dir), "--catalog-dir", str(cat), "--no-track", "--as-of", "2026-11-24T12:00:00Z",
             cwd=repo,
         )
         assert proc.returncode == 0
-        assert "PROVISIONAL · " in proc.stdout
+        assert "PROVISIONAL" not in proc.stdout
+        assert "NO RESULT" in proc.stdout
         assert "WITHIN-TOLERANCE" in proc.stdout
         assert "WITHIN_TOLERANCE" not in proc.stdout
 
@@ -1248,7 +1249,8 @@ class TestMinimalGraderAndNCs:
         seed_passing_nc(store_dir, cat, "demo-record-v1", "score-main")
         g_tight = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat, track_run=False)
         assert g_tight.result["clauses"][0]["axes"]["result"]["value"] == "FAILS"
-        assert g_tight.result["clauses"][0]["axes"]["registration"]["value"] == "amended"
+        # WP55 §3.17.4 / NC6: tightening after results is never penalized; registration remains prospective.
+        assert g_tight.result["clauses"][0]["axes"]["registration"]["value"] == "prospective"
         assert g_tight.result["dual_display_result"]["clauses"][0]["axes"]["result"]["value"] == "PASSES"
 
         # 2. S3 dtype mismatch: ours=float64, ref=float32 (tol selected from ref dtype!) -> fail + kind_shortfall

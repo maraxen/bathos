@@ -1,0 +1,154 @@
+{
+  "case_id": "pf1_neg_g20_04_prod_probed_behavioural",
+  "family": "PF1",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35c-non-implementer-261209",
+  "description": "Clean G20 case: confirmatory production_shape (behavioural) with probed assumptions.",
+  "payload": {
+    "declaration": {
+      "parity": {
+        "schema_version": "1.0.0",
+        "record_id": "pf1-neg-g20-04",
+        "prong": "reimplementation",
+        "layer_under_test": "model",
+        "instrumentation": "instrumented",
+        "mode": "confirmatory",
+        "strictness": "inconclusive_blocks",
+        "prior_runs": [],
+        "control": false,
+        "badge_min_tier": "production_shape"
+      },
+      "implementation": {
+        "name": "jax-scorer",
+        "repo": "https://github.com/bathos-parity/jax-scorer",
+        "licence": "MIT",
+        "third_party": false
+      },
+      "reference": [
+        {
+          "id": "upstream-ref",
+          "role": "comparator",
+          "kind": "sealed_dump",
+          "identity": {
+            "dump_sha256": "2173b06e17edaf45d8a2ce609d1b915dd5cb97c51954f648169d6182747557e2",
+            "producer_run_id": "run_prod_84b1",
+            "upstream_commit": "38c06a3b046746b9f922aceea9b00425c93ab247"
+          },
+          "licence": "MIT"
+        }
+      ],
+      "registry": {
+        "registry_id": "0d0c0f949b5acc064538b7c5c259cdad54b1d1cb6833be01af66b45d5d5ed97e",
+        "drift_status_max_age_days": 30
+      },
+      "use": [
+        {
+          "id": "score-main",
+          "purpose": "Reproduce reference model scores",
+          "output_type": "scores",
+          "quantity": "Per-residue model score tensor",
+          "parity_kind": "behavioural",
+          "metric": {
+            "id": "top1_agree",
+            "impl": "bathos.parity.metrics:behavioural@builtin"
+          },
+          "negative_control": {
+            "kind": "mutant",
+            "impl": "tests/parity/mutants.py::score_mutant@c4e8a1b93f27",
+            "expect": "fail"
+          },
+          "judgement_id": "jdg_fc34a9420d100635",
+          "precedent": {
+            "followed": [
+              "seed_bland_altman_1986"
+            ],
+            "departure_reason": ""
+          },
+          "decision_function": "argmax_class",
+          "threshold": 0.95
+        }
+      ],
+      "cell_plan": [
+        {
+          "use_id": "score-main",
+          "component_id": "model",
+          "knob_setting": {},
+          "axis_value": {
+            "input": "1ubq"
+          },
+          "data_tier": "production_shape",
+          "pairing": "fixture",
+          "pooling_rule": "all_runs"
+        }
+      ],
+      "environment": {
+        "pool_critical": [
+          "x64_enabled",
+          "xla_flags",
+          "device_kind",
+          "platform",
+          "git_sha",
+          "torch_deterministic_algorithms",
+          "torch_tf32",
+          "torch_default_dtype",
+          "python_version",
+          "jax_version",
+          "jaxlib_version",
+          "torch_version",
+          "cuda_version",
+          "cudnn_version",
+          "driver_version"
+        ],
+        "frameworks": {
+          "ours": [
+            "jax"
+          ],
+          "reference": [
+            "torch"
+          ]
+        }
+      },
+      "assumption": [
+        {
+          "id": "AS-PROBED-4",
+          "text": "Checkpoint parameter layout and dtype match upstream production weights.",
+          "load_bearing": true,
+          "status": "probed",
+          "evidence": "Probe run prb_004 verified zero tensor shape/dtype mismatches."
+        }
+      ]
+    },
+    "judgement_records": [
+      {
+        "id": "jdg_fc34a9420d100635",
+        "step": "choose_metric",
+        "subject": "use:score-main",
+        "choice": "max_abs_diff within declared tolerance",
+        "rationale": "Per-residue tensor scores require bounded pointwise deviation across seeds.",
+        "wrong_if": "observed discrepancy exceeds physical noise floor on holdout inputs",
+        "precedent": {
+          "followed": [
+            "seed_bland_altman_1986"
+          ],
+          "departure_reason": ""
+        },
+        "actor": {
+          "kind": "agent",
+          "name": "parity-verifier",
+          "model": "claude-sonnet",
+          "session_id": "wp35c-verify-session",
+          "dispatch_id": "dsp_a6fe4b3a8117bdea",
+          "agent_id": "agt-verifier-1"
+        },
+        "created_at": "2026-12-09T12:00:00+00:00",
+        "alternatives": [
+          {
+            "option": "spearman_rho >= 0.98",
+            "why_set_aside": "ignores additive bias"
+          }
+        ]
+      }
+    ]
+  }
+}

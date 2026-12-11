@@ -1,0 +1,48 @@
+{
+  "case_id": "g21_pos_01_missing_authority_judgement",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G21 defect: multi-reference [reference_set] omits required authority_judgement.",
+  "payload": {
+    "g21_discrepancy": {
+      "declaration": {
+        "parity": {
+          "record_id": "rec-g21-1",
+          "mode": "confirmatory"
+        },
+        "reference": [
+          {
+            "id": "ref_a",
+            "role": "specification"
+          },
+          {
+            "id": "ref_b",
+            "role": "comparator"
+          }
+        ],
+        "reference_set": {
+          "authoritative": "ref_a"
+        },
+        "cell_plan": [
+          {
+            "component_id": "model",
+            "use_id": "u1",
+            "knob_setting": {},
+            "axis_value": "a",
+            "data_tier": "toy",
+            "pairing": "fixture"
+          }
+        ]
+      },
+      "cells": [
+        {
+          "verdict": "pass",
+          "flags": [],
+          "evidence_run_ids": []
+        }
+      ]
+    }
+  }
+}

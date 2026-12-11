@@ -1,0 +1,87 @@
+{
+  "case_id": "g25_neg_02_valid_input_transform",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G25 clean: differing input_sha256 reconciled by hashed input_transform binding both digests.",
+  "payload": {
+    "g25_calls": {
+      "use_write_cell_evidence": true,
+      "auto_fill_digests": true,
+      "ours_arrays": {
+        "scores": {
+          "values": [
+            1.0,
+            2.0
+          ],
+          "dtype": "float32"
+        }
+      },
+      "ref_arrays": {
+        "scores": {
+          "values": [
+            1.0,
+            2.0
+          ],
+          "dtype": "float32"
+        }
+      },
+      "use": {
+        "id": "u1",
+        "parity_kind": "bitwise",
+        "input_transform": {
+          "name": "canonical_token_norm",
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "ours_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "reference_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      },
+      "manifest": {
+        "record_id": "rec-g25-ok2",
+        "cell_id": "4444444444444444",
+        "run_id": "r-g25-ok2",
+        "input_sha256": {
+          "ours": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "reference": [
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          ]
+        },
+        "compared_calls": [
+          {
+            "schema": "bathos.compared_call/1",
+            "side": "ours",
+            "entry": {
+              "qualname": "demo_pkg.score",
+              "file_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "input_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "outcome": "returned",
+            "output_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "exit_status": 0,
+            "call_count": 1,
+            "pid": 4242,
+            "auto_digest": "ours"
+          },
+          {
+            "schema": "bathos.compared_call/1",
+            "side": "reference",
+            "entry": {
+              "qualname": "demo_pkg.score",
+              "file_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "input_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "outcome": "returned",
+            "output_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "exit_status": 0,
+            "call_count": 1,
+            "pid": 4242,
+            "auto_digest": "reference"
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "case_id": "g24_neg_02_own_path_graph_keys_distinct",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G24 clean: g24_dispatch graph_key differs from reference code_digest with dispatch_count=1.",
+  "payload": {
+    "g24_dispatch": {
+      "ref_kind": "reference_implementation",
+      "manifest": {
+        "witnesses": {
+          "g24_dispatch": {
+            "dispatch_count": 1,
+            "delegated_to_reference": false,
+            "reference_calls_during_ours": 0,
+            "passed": true,
+            "ours_code_key": {
+              "status": "ok",
+              "graph_key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            },
+            "reference_code_key": {
+              "status": "ok",
+              "code_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+            }
+          }
+        }
+      }
+    }
+  }
+}

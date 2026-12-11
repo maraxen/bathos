@@ -1,0 +1,24 @@
+{
+  "case_id": "g24_neg_03_own_path_multi_dispatch_clean",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G24 clean: g24_dispatch proves 5 batched dispatches with zero reference calls during ours.",
+  "payload": {
+    "g24_dispatch": {
+      "ref_kind": "reference_implementation",
+      "manifest": {
+        "witnesses": {
+          "g24_dispatch": {
+            "dispatch_count": 5,
+            "raw_entry_calls": 5,
+            "delegated_to_reference": false,
+            "reference_calls_during_ours": 0,
+            "passed": true
+          }
+        }
+      }
+    }
+  }
+}

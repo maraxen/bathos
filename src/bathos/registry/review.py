@@ -913,7 +913,7 @@ def check_alias_review(
     status = "pass" if ok else "flagged"
 
     stage, feature_version = _resolve_alias_review_mode_state(mode_state_path)
-    is_strict = strict if strict is not None else (stage != "shadow")
+    is_strict = strict if strict is not None else (stage == "enforce")
     exit_code = 0 if (ok or not is_strict) else 1
 
     shadow_emitted = False

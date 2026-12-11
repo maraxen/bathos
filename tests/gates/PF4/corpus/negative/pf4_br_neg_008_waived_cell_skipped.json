@@ -1,0 +1,30 @@
+{
+  "case_id": "pf4_br_neg_008_waived_cell_skipped",
+  "family": "PF4",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35f-non-implementer-261209",
+  "description": "Waived cell is skipped cleanly by apply_blast_radius_to_cell despite ledger record.",
+  "payload": {
+    "blast_radius_case": {
+      "cell": {
+        "cell_id": "c-br-n8",
+        "verdict": "waived",
+        "run_verdicts": [
+          {
+            "run_id": "run-br-n8"
+          }
+        ],
+        "flags": []
+      },
+      "ledger_records": [
+        {
+          "entity_id": "run-br-n8",
+          "to_state": "affected",
+          "anchor_kind": "file",
+          "anchor_value": "src/w.py"
+        }
+      ]
+    }
+  }
+}

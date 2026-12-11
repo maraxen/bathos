@@ -1,0 +1,109 @@
+{
+  "case_id": "pf5_neg_011_g08_proving_alias_sha_matched_replay",
+  "family": "PF5",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35g-non-implementer-261209",
+  "description": "G08 clean #11: Replay verifies pinned proving record matching alias_map_sha256 while ignoring stale mismatched proving record.",
+  "payload": {
+    "as_of": "2026-12-01T12:00:00+00:00",
+    "family": "demo",
+    "surface": {
+      "commits": {
+        "upstream_pkg": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "knobs": [
+        {
+          "repo": "upstream_pkg",
+          "ref": "u__p_11",
+          "type": "float",
+          "default_repr": "1.0",
+          "source": "src/model.py",
+          "line": 10,
+          "resolved": true,
+          "slug": "u",
+          "dest": "p_11"
+        }
+      ],
+      "extractor": "manual"
+    },
+    "alias_map": [
+      {
+        "ref": "u__p_11",
+        "targets": [
+          "p_11"
+        ],
+        "equivalence": "identical",
+        "reason": "",
+        "parity_test_ids": [
+          "tests/test_knobs.py::test_knob_semantics_u__p_11"
+        ],
+        "note": "src/model.py:10 verified against reference",
+        "upstream": true,
+        "kind": "semantics"
+      }
+    ],
+    "axes": [],
+    "drift_records": [
+      {
+        "drift_run_id": "drift-ok-11",
+        "status": "pass",
+        "status_detail": "pass",
+        "n_added": 0,
+        "n_removed": 0,
+        "n_changed": 0,
+        "reason": "",
+        "timestamp": "2026-11-28T10:00:00+00:00"
+      }
+    ],
+    "proving_records": [
+      {
+        "proving_run_id": "prov-stale-11",
+        "alias_map_sha256": "__MISMATCH__",
+        "status": "fail",
+        "rows": [],
+        "waivers": [],
+        "not_covered": [],
+        "timestamp": "2026-11-27T10:00:00+00:00"
+      },
+      {
+        "proving_run_id": "prov-ok-11",
+        "alias_map_sha256": "__ACTUAL__",
+        "status": "pass",
+        "rows": [],
+        "waivers": [],
+        "not_covered": [],
+        "timestamp": "2026-11-29T10:00:00+00:00"
+      }
+    ],
+    "declaration": {
+      "parity": {
+        "instrumentation": "instrumented",
+        "badge_min_tier": "toy"
+      },
+      "registry": {
+        "drift_status_max_age_days": 30
+      }
+    },
+    "evaluated_cells": [
+      {
+        "cell_id": "c11",
+        "data_tier": "toy",
+        "verdict": "pass",
+        "knob_setting": {
+          "p_11": 1.0
+        },
+        "flags": [],
+        "not_exposed": false,
+        "exploratory": false
+      }
+    ],
+    "replay": {
+      "enabled": true,
+      "recorded_drift_run_id": "drift-ok-11",
+      "recorded_drift_sha256": "__ACTUAL__",
+      "recorded_proving_run_id": "prov-ok-11",
+      "recorded_proving_sha256": "__ACTUAL__"
+    }
+  }
+}

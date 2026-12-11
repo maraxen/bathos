@@ -1,0 +1,65 @@
+{
+  "case_id": "g11_pos_03_decomposition_floor_exceeded",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G11 defect: decomposition_floor atol=0.01 exceeds 4x reference float32 precision floor.",
+  "payload": {
+    "g11_tolerance": {
+      "use": {
+        "id": "u-wt",
+        "parity_kind": "within_tolerance",
+        "floor_multiple": 4.0
+      },
+      "tol": {
+        "id": "t-df-bad",
+        "basis": "decomposition_floor",
+        "dtype": "float32",
+        "atol": 0.01,
+        "rtol": 0.0,
+        "basis_evidence": {
+          "run_id": "r-basis-1",
+          "data_tier": "toy",
+          "shapes": {
+            "scores": [
+              4
+            ]
+          },
+          "dtypes": {
+            "scores": "float32"
+          }
+        }
+      },
+      "cell": {
+        "data_tier": "toy"
+      },
+      "ours_arrays": {
+        "scores": {
+          "values": [
+            1.0,
+            2.0,
+            3.0,
+            4.0
+          ],
+          "dtype": "float32"
+        }
+      },
+      "basis_evidence_doc": {
+        "run_id": "r-basis-1",
+        "has_f64_arm": true,
+        "data_tier": "toy",
+        "shapes": {
+          "scores": [
+            4
+          ]
+        },
+        "dtypes": {
+          "scores": "float32"
+        },
+        "floor_atol": 1e-06,
+        "floor_rtol": 1e-06
+      }
+    }
+  }
+}
