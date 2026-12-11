@@ -286,9 +286,11 @@ def test_missing_session_env_warns_on_stderr_for_implementer(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
-    opened = runner.invoke(cleanroom_app, _open_args(env, S_FIX))  # person given: no open warning
+    # --opened-by-person does not switch the self-registration guard off: it still reads the caller
+    # from the environment, so open warns too.
+    opened = runner.invoke(cleanroom_app, _open_args(env, S_FIX))
     assert opened.exit_code == 0, opened.output
-    assert "CLAUDE_CODE_SESSION_ID" not in opened.stderr
+    assert opened.stderr.count("warning: CLAUDE_CODE_SESSION_ID is not set") == 1
     key = opened.stdout.strip()
     sealed = runner.invoke(cleanroom_app, _seal_args(env, key))
     assert sealed.exit_code == 0, sealed.output
