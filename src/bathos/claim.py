@@ -526,8 +526,8 @@ def _check_port_provenance_for_claim(
         return extra_errors, extra_lines
     if not isinstance(raw_pp, Mapping):
         return [
-            f"parity run '{run_id}' has malformed port_provenance metadata",
             *extra_errors,
+            f"parity run '{run_id}' has malformed port_provenance metadata",
         ], extra_lines
 
     entries: list[Mapping[str, Any]] = []
@@ -575,7 +575,7 @@ def _check_port_provenance_for_claim(
             )
 
     notes = ["parity proves behaviour, never independence", *extra_lines]
-    return [*errors, *extra_errors], notes
+    return [*extra_errors, *errors], notes
 
 
 def check_regime_compatibility(
@@ -1085,6 +1085,17 @@ def validate_claim(
             if asserts_independence:
                 _refuse_without_parity_run(confound)
             continue
+        if not isinstance(ref_par, Mapping):
+            errors.append(
+                ValidationError(
+                    with_claim_text(
+                        "[confounds.reference_parity] must be a table", display_label(confound)
+                    )
+                )
+            )
+            if asserts_independence:
+                _refuse_without_parity_run(confound)
+            continue
 
         parity_run_id = ref_par.get("parity_run_id", "")
         reference_metric = ref_par.get("reference_metric", "")
@@ -1092,22 +1103,22 @@ def validate_claim(
         equivalence_bound = ref_par.get("equivalence_bound")
         confound_label = display_label(confound)
 
+        def _cl(text: str, _label: str = confound_label) -> str:
+            """AC-8.4: the author's label rides in a delimited claim_text field only."""
+            return with_claim_text(text, _label)
+
         if "regime" in ref_par and ref_par["regime"] is not None:
             raw_regime = ref_par["regime"]
             if not isinstance(raw_regime, Mapping):
                 errors.append(
-                    ValidationError(
-                        f"[confounds.reference_parity.regime] for '{confound_label}' must be a table"
-                    )
+                    ValidationError(_cl("[confounds.reference_parity.regime] must be a table"))
                 )
             else:
                 try:
                     canonicalize_regime(raw_regime)
                 except ValueError as exc:
                     errors.append(
-                        ValidationError(
-                            f"[confounds.reference_parity.regime] for '{confound_label}': {exc}"
-                        )
+                        ValidationError(_cl(f"[confounds.reference_parity.regime]: {exc}"))
                     )
 
         # State 1: parity_run_id empty or missing
@@ -1116,10 +1127,12 @@ def validate_claim(
             # parity_run_id is required. Name both ways out: bind a run, or drop the block.
             errors.append(
                 ValidationError(
-                    f"baseline admissibility not established for '{confound_label}': "
-                    "[confounds.reference_parity] has no parity_run_id; bind a parity run "
-                    "with `bth campaign attest-parity`, or delete the reference_parity block "
-                    "if this confound has no literature baseline"
+                    _cl(
+                        "baseline admissibility not established: "
+                        "[confounds.reference_parity] has no parity_run_id; bind a parity run "
+                        "with `bth campaign attest-parity`, or delete the reference_parity block "
+                        "if this confound has no literature baseline"
+                    )
                 )
             )
             if asserts_independence:
@@ -1140,6 +1153,8 @@ def validate_claim(
                         f"parity run prefix '{parity_run_id}' is ambiguous ({match_count} matches)"
                     )
                 )
+                if asserts_independence:
+                    _refuse_without_parity_run(confound)
                 continue
 
             if run_row is None:
@@ -1149,6 +1164,8 @@ def validate_claim(
                         f"parity run '{parity_run_id}' not compacted — run `bth compact` to enable baseline parity check"
                     )
                 )
+                if asserts_independence:
+                    _refuse_without_parity_run(confound)
             else:
                 resolved_run_id, run_outcome, metadata_raw, run_parity_type, _ = run_row
 
@@ -1173,9 +1190,11 @@ def validate_claim(
                 if scope_err is not None:
                     errors.append(
                         ValidationError(
-                            f"reference_parity invalid comparison_kind for '{confound_label}': {scope_err}"
+                            _cl(f"reference_parity invalid comparison_kind: {scope_err}")
                         )
                     )
+                    if asserts_independence:
+                        _refuse_without_parity_run(confound)
                     continue
                 pp_errs, pp_notes = _check_port_provenance_for_claim(
                     meta,
@@ -1189,15 +1208,13 @@ def validate_claim(
                         errors.append(ValidationError(with_claim_text(pp_err, confound_label)))
                     else:
                         errors.append(
-                            ValidationError(
-                                f"reference_parity port_provenance for '{confound_label}': {pp_err}"
-                            )
+                            ValidationError(_cl(f"reference_parity port_provenance: {pp_err}"))
                         )
                 for pp_note in pp_notes:
                     if is_cleanroom_text(pp_note):
                         infos.append(with_claim_text(pp_note, confound_label))
                     else:
-                        infos.append(f"port_provenance for '{confound_label}': {pp_note}")
+                        infos.append(_cl(f"port_provenance: {pp_note}"))
                 if pp_errs:
                     continue
                 raw_pr = meta.get("parity_regime")
@@ -1233,27 +1250,35 @@ def validate_claim(
                         if cov_info.get("partial_coverage"):
                             without = cov_info.get("runs_without_regime") or []
                             warnings.append(
-                                f"reference_parity partial_coverage for '{confound_label}': "
-                                f"{len(without)} sibling production run(s) omit [parity.regime]"
+                                _cl(
+                                    "reference_parity partial_coverage: "
+                                    f"{len(without)} sibling production run(s) omit [parity.regime]"
+                                )
                             )
                         if not regime_ok:
                             errors.append(
                                 ValidationError(
-                                    f"reference_parity regime scope-differs for '{confound_label}': "
-                                    f"{'; '.join(mismatches)}"
+                                    _cl(
+                                        "reference_parity regime scope-differs: "
+                                        f"{'; '.join(mismatches)}"
+                                    )
                                 )
                             )
                         else:
                             status = "controlled" if run_outcome == "pass" else "controlled-by-protocol"
                             infos.append(
-                                f"reference_parity {status} for '{confound_label}' "
-                                f"(parity_run_type='literature_parity', outcome='{run_outcome}')"
+                                _cl(
+                                    f"reference_parity {status} "
+                                    f"(parity_run_type='literature_parity', outcome='{run_outcome}')"
+                                )
                             )
                     else:
                         errors.append(
                             ValidationError(
-                                f"parity run '{parity_run_id}' is a literature_parity run but outcome='{run_outcome}' "
-                                f"— not controlled for '{confound_label}'"
+                                _cl(
+                                    f"parity run '{parity_run_id}' is a literature_parity run but "
+                                    f"outcome='{run_outcome}' — not controlled"
+                                )
                             )
                         )
                     continue  # graded path handled; skip legacy equivalence-bound path
@@ -1300,33 +1325,42 @@ def validate_claim(
                             if cov_info_leg.get("partial_coverage"):
                                 without_leg = cov_info_leg.get("runs_without_regime") or []
                                 warnings.append(
-                                    f"reference_parity partial_coverage for '{confound_label}': "
-                                    f"{len(without_leg)} sibling production run(s) omit [parity.regime]"
+                                    _cl(
+                                        "reference_parity partial_coverage: "
+                                        f"{len(without_leg)} sibling production run(s) "
+                                        "omit [parity.regime]"
+                                    )
                                 )
                             if not regime_ok_leg:
                                 errors.append(
                                     ValidationError(
-                                        f"reference_parity regime scope-differs for '{confound_label}': "
-                                        f"{'; '.join(mismatches_leg)}"
+                                        _cl(
+                                            "reference_parity regime scope-differs: "
+                                            f"{'; '.join(mismatches_leg)}"
+                                        )
                                     )
                                 )
                             else:
                                 infos.append(
-                                    f"baseline parity PASS for '{confound_label}' (|{result_val:.4f} - {reference_value}| < {equivalence_bound})"
+                                    _cl(
+                                        f"baseline parity PASS (|{result_val:.4f} - "
+                                        f"{reference_value}| < {equivalence_bound})"
+                                    )
                                 )
                         else:
                             errors.append(
                                 ValidationError(
-                                    f"parity run '{parity_run_id}' does not satisfy equivalence bound for '{confound_label}'"
+                                    _cl(
+                                        f"parity run '{parity_run_id}' does not satisfy "
+                                        "equivalence bound"
+                                    )
                                 )
                             )
                     except (ValueError, TypeError) as e:
                         errors.append(ValidationError(f"failed to compare parity metric: {e}"))
         else:
             # State 3: parity_run_id set, db is None
-            infos.append(
-                f"skipping baseline parity check for '{confound_label}' — no catalog connection"
-            )
+            infos.append(_cl("skipping baseline parity check — no catalog connection"))
             if asserts_independence:
                 _refuse_without_parity_run(confound)
 
@@ -1366,15 +1400,20 @@ def validate_claim(
         if not gate_name:
             errors.append(
                 ValidationError(
-                    f"synthetic_recovery block for '{confound_label}' missing required 'gate_name'"
+                    with_claim_text(
+                        "synthetic_recovery block missing required 'gate_name'", confound_label
+                    )
                 )
             )
             continue
         if not guards:
             errors.append(
                 ValidationError(
-                    f"synthetic_recovery block for '{confound_label}' (gate '{gate_name}') "
-                    "missing required 'guards' (list of guarded source paths)"
+                    with_claim_text(
+                        f"synthetic_recovery block (gate '{gate_name}') "
+                        "missing required 'guards' (list of guarded source paths)",
+                        confound_label,
+                    )
                 )
             )
             continue
@@ -1384,26 +1423,38 @@ def validate_claim(
 
             state = gate_state(workspace_root, gate_name, guards)
             if state == "GREEN":
-                infos.append(f"synthetic_recovery gate '{gate_name}' GREEN for '{confound_label}'")
+                infos.append(
+                    with_claim_text(f"synthetic_recovery gate '{gate_name}' GREEN", confound_label)
+                )
             elif state == "STALE":
                 warnings.append(
-                    f"synthetic_recovery gate '{gate_name}' STALE for '{confound_label}' — "
-                    "a guarded source path changed since the last recorded pass; re-stamp with "
-                    "`bth gate stamp` after re-verifying"
+                    with_claim_text(
+                        f"synthetic_recovery gate '{gate_name}' STALE — "
+                        "a guarded source path changed since the last recorded pass; re-stamp with "
+                        "`bth gate stamp` after re-verifying",
+                        confound_label,
+                    )
                 )
             elif state == "RED":
                 warnings.append(
-                    f"synthetic_recovery gate '{gate_name}' RED for '{confound_label}' — "
-                    "last recorded result was a failure"
+                    with_claim_text(
+                        f"synthetic_recovery gate '{gate_name}' RED — last recorded result was a failure",
+                        confound_label,
+                    )
                 )
             else:
                 warnings.append(
-                    f"synthetic_recovery gate '{gate_name}' UNKNOWN for '{confound_label}' — "
-                    "never stamped; run `bth gate stamp` after verifying the pipeline component"
+                    with_claim_text(
+                        f"synthetic_recovery gate '{gate_name}' UNKNOWN — "
+                        "never stamped; run `bth gate stamp` after verifying the pipeline component",
+                        confound_label,
+                    )
                 )
         else:
             infos.append(
-                f"skipping synthetic_recovery gate-state check for '{confound_label}' — no workspace root"
+                with_claim_text(
+                    "skipping synthetic_recovery gate-state check — no workspace root", confound_label
+                )
             )
 
     # AC-04: zero-power lint — planned_run_label where all hypothesis pairs predict identical outcome
@@ -1632,6 +1683,37 @@ def resolve_claim_path(path_relative: str, workspace_root: Path) -> Path:
     return candidate
 
 
+def _refuse_independence_at_registration(
+    db: duckdb.DuckDBPyConnection | None,
+    campaign_id: str,
+    claim: ClaimFile,
+    claim_path: Path,
+) -> None:
+    """Raise `CampaignError` when any confound asserts independence (CR-8 / D11).
+
+    Every refusal text starts with the fixed `independence: not evidenced` line, and the
+    author's label rides in a delimited `claim_text` field only.
+    """
+    from bathos.campaigns import CampaignError
+    from bathos.parity.cleanroom_claim import (
+        check_claim_without_parity_run,
+        claims_independence,
+        refusal_error,
+        with_claim_text,
+    )
+
+    asserting = [c for c in claim.confounds if claims_independence(c)]
+    if not asserting:
+        return
+    sha = hashlib.sha256(claim_path.read_bytes()).hexdigest()
+    chk = check_claim_without_parity_run(registered=_claim_is_registered(db, campaign_id, sha))
+    raise CampaignError(
+        "; ".join(
+            with_claim_text(refusal_error(chk, None), display_label(dict(c))) for c in asserting
+        )
+    )
+
+
 def register_claim(
     path: Path,
     campaign_id: str,
@@ -1681,6 +1763,10 @@ def register_claim(
             full_id = _resolve_campaign_id(db, campaign_id, catalog_dir=catalog_dir)
         except CampaignError as e:
             raise RuntimeError(f"Campaign not found: {e}") from e
+
+        # Spec 261209 D11: a claim that asserts independence cannot be registered. Runs before any
+        # write to the campaign; `force` does not bypass it.
+        _refuse_independence_at_registration(db, full_id, parsed_claim, abs_path)
 
         if (
             formulation is not None
@@ -3128,6 +3214,8 @@ def parity_confound_check(
 
     for confound in claim.confounds:
         ref_par = confound.get("reference_parity", {})
+        if not isinstance(ref_par, Mapping):
+            ref_par = {}  # validate_claim reports the malformed block; it never crashes here
         if not ref_par:
             # No parity block: nothing to report as a baseline, but an assertion of independence
             # has no assessment to stand on and is reported as refused.

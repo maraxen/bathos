@@ -83,8 +83,9 @@ def session_open_cmd(
     The prompt author is a person (--prompt-author) or the session that wrote the prompt
     (--prompt-author-session, with --prompt-author-dispatch when it is a dispatch); give one.
     """
-    if not opened_by_person:
-        _warn_unguarded(role)
+    _warn_unguarded(
+        role
+    )  # the guard reads the caller from the environment even with a person given
     try:
         payload = open_payload(
             record=record,

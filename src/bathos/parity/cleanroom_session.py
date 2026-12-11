@@ -28,6 +28,7 @@ from bathos.parity.cleanroom_evidence import (
     SessionPair,
     is_bound,
     is_complete,
+    read_collector_evidence_from_bytes,
     read_collector_evidence_hashed,
     resolve_dispatch_records,
 )
@@ -58,6 +59,8 @@ class CleanroomSessionError(RuntimeError):
     """A session command was refused. ``code`` names the refusal, e.g. ``CLEANROOM_ACTOR_CONFLICT``."""
 
     def __init__(self, code: str, message: str) -> None:
+        # Messages carry git-derived text (paths, ref names) that may hold lone surrogates.
+        message = cg.safe_text(message)
         super().__init__(f"{code}: {message}")
         self.code = code
         self.detail = message
@@ -281,9 +284,11 @@ def _record_exposure_at_open(
 
 
 def _git_failure(worktree: Path, exc: cg.CleanroomGitError) -> tuple[str, str]:
-    code = {"worktree_missing": "worktree_missing", "not_a_worktree": "not_a_worktree"}.get(
-        exc.reason, "worktree_head_unreadable"
-    )
+    code = {
+        "worktree_missing": "worktree_missing",
+        "not_a_worktree": "not_a_worktree",
+        "git_timeout": "git_timeout",
+    }.get(exc.reason, "worktree_head_unreadable")
     return code, f"worktree {worktree}: {exc}"
 
 
@@ -610,12 +615,22 @@ def seal_session(
     wt = Path(open_payload["worktree"]) if role == "implementer" else Path.cwd()
     # Dispatch records: the hooks write them in the primary checkout of the project the command runs
     # from, which may be another repository than the implementer's worktree.
-    records = resolve_dispatch_records(dispatch_records, worktree=wt, cwd=Path.cwd())
+    records = resolve_dispatch_records(
+        dispatch_records, worktree=wt, cwd=Path.cwd(), dispatch_id=pair.dispatch_id
+    )
+    transcript_bytes: bytes | None = None
     try:
-        # One streaming pass: the digest and the scan facts come from the same bytes.
-        transcript_sha, evidence = read_collector_evidence_hashed(
-            pair, transcript=transcript, dispatch_records=records
-        )
+        # One read of the transcript: the digest, the scan facts and (for an implementer, whose
+        # transcript is copied into the store) the stored bytes all come from the same bytes.
+        if role == "implementer":
+            transcript_bytes = transcript.read_bytes()
+            transcript_sha, evidence = read_collector_evidence_from_bytes(
+                pair, data=transcript_bytes, label=transcript, dispatch_records=records
+            )
+        else:
+            transcript_sha, evidence = read_collector_evidence_hashed(
+                pair, transcript=transcript, dispatch_records=records
+            )
     except (ValueError, OSError) as exc:
         raise CleanroomSessionError(
             "transcript_invalid", f"transcript {transcript}: {exc}"
@@ -640,9 +655,9 @@ def seal_session(
         "transcript_sha256": transcript_sha,
         "collector_evidence": evidence,
     }
-    transcript_bytes: bytes | None = None
 
     if first is not None:  # repeat seal: no git values
+        transcript_bytes = None  # the first seal already stored the transcript
         stored = _latest_evidence(entries, role, key, segment)
         if stored is not None and is_complete(open_payload, stored):
             return None
@@ -679,20 +694,11 @@ def seal_session(
                 raise CleanroomSessionError(
                     "refs_snapshot_missing", f"refs snapshot {snap_sha!r} is unreadable: {exc}"
                 ) from exc
-            commits = cg.commits_since(wt, snapshot)
+            commits, pruned = cg.commits_since_detail(wt, snapshot)
         except cg.CleanroomGitError as exc:
             raise CleanroomSessionError(*_git_failure(wt, exc)) from exc
-        try:
-            transcript_bytes = transcript.read_bytes()
-        except OSError as exc:
-            raise CleanroomSessionError(
-                "transcript_invalid", f"transcript {transcript}: {exc}"
-            ) from exc
-        if hashlib.sha256(transcript_bytes).hexdigest() != transcript_sha:
-            raise CleanroomSessionError(
-                "transcript_invalid", f"transcript {transcript} changed while being read"
-            )
         payload.update(
+            snapshot_shas_pruned=pruned,
             retention="copied",
             tip=tip,
             paths=list(paths),
