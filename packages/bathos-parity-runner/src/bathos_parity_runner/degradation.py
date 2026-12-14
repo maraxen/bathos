@@ -61,10 +61,7 @@ def enforce_use_restriction(
                     f"{where}: permitted_use_basis must be owner-confirmed (actor.kind='person'), "
                     f"got actor_kind={actor_kind!r}"
                 )
-            if basis_id and _JDG_ID_RE.match(basis_id):
-                basis_str = basis_id
-            else:
-                return
+            basis_str = basis_id
         elif isinstance(basis, str):
             basis_str = basis.strip()
         else:
@@ -110,11 +107,15 @@ def validate_stochastic_uses(
     adapter_manifest: Mapping[str, Any] | None = None,
 ) -> None:
     """Reject non-distributional uses when target is stochastic without a seed_knob."""
-    target = adapter_manifest.get("target") if isinstance(adapter_manifest, Mapping) else None
-    if not isinstance(target, Mapping):
+    if not isinstance(adapter_manifest, Mapping):
         return
-    stochastic = bool(target.get("stochastic", False))
-    seed_knob = target.get("seed_knob")
+    target = adapter_manifest.get("target")
+    target_map = target if isinstance(target, Mapping) else {}
+    det = adapter_manifest.get("determinism")
+    det_map = det if isinstance(det, Mapping) else {}
+
+    stochastic = bool(det_map.get("stochastic", target_map.get("stochastic", False)))
+    seed_knob = det_map.get("seed_knob") if det_map.get("seed_knob") is not None else target_map.get("seed_knob")
     has_seed = isinstance(seed_knob, str) and bool(seed_knob.strip())
     if not stochastic or has_seed:
         return

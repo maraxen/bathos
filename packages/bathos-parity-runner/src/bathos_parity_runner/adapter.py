@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -225,7 +226,12 @@ def capture_foreign_env(adapter: ParsedAdapter, *, base_dir: Path | None = None)
         raw_cmds.extend(extra_cmds)
 
     for item in raw_cmds:
-        argv = [str(x) for x in item] if isinstance(item, list) else [str(item)]
+        if isinstance(item, list):
+            argv = [str(x) for x in item]
+        elif isinstance(item, str):
+            argv = shlex.split(item)
+        else:
+            argv = [str(item)]
         if not argv:
             continue
         try:
@@ -507,7 +513,8 @@ def invoke_adapter(
             raise AdapterExecutionError(
                 f"python_callable {ep!r} failed (rc={proc.returncode}): {proc.stderr.strip()}"
             )
-        return parse_adapter_output(proc.stdout.encode("utf-8"), {"output_format": "json", **io_spec})
+        py_io = {k: v for k, v in io_spec.items() if k != "output_format"}
+        return parse_adapter_output(proc.stdout.encode("utf-8"), {"output_format": "json", **py_io})
 
     if adapter.kind == "http":
         from urllib.parse import urlparse

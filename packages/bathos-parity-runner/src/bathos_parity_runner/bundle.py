@@ -201,7 +201,14 @@ def _shape_dtype_from_npy_file(path: Path) -> tuple[list[int], str]:
 
 
 def _arrays_metadata_from_side(side_dir: Path, per_name_digests: Mapping[str, str]) -> dict[str, Any]:
+    import io
+    import zipfile
+
+    from cisternal_core.compare.protocol import STRING_DTYPE, decode_string_npz_payload
+
     meta: dict[str, Any] = {}
+    npz_path = side_dir / "outputs.npz"
+    npz_bytes = npz_path.read_bytes() if npz_path.is_file() else b""
     for name in sorted(per_name_digests):
         npy_path = side_dir / f"{name}.npy"
         if npy_path.is_file():
@@ -213,11 +220,23 @@ def _arrays_metadata_from_side(side_dir: Path, per_name_digests: Mapping[str, st
                 "member_name": f"{name}.npy",
             }
         else:
+            off_k = f"{name}.offsets.npy"
+            utf_k = f"{name}.utf8.npy"
+            str_shape = [1]
+            if npz_bytes:
+                with zipfile.ZipFile(io.BytesIO(npz_bytes), "r") as zf:
+                    if off_k in zf.namelist() and utf_k in zf.namelist():
+                        mini = io.BytesIO()
+                        with zipfile.ZipFile(mini, "w", compression=zipfile.ZIP_STORED) as mz:
+                            mz.writestr(off_k, zf.read(off_k))
+                            mz.writestr(utf_k, zf.read(utf_k))
+                        sarr = decode_string_npz_payload(mini.getvalue(), name=name)
+                        str_shape = [int(d) for d in sarr.shape]
             meta[name] = {
                 "canonical_digest": str(per_name_digests[name]),
-                "dtype": "string",
-                "shape": [1],
-                "member_name": "outputs.npz",
+                "dtype": STRING_DTYPE,
+                "shape": str_shape,
+                "member_names": [off_k, utf_k],
             }
     return meta
 
@@ -398,13 +417,16 @@ def run_standalone_bundle(
         else ""
     )
 
-    k_reruns = int(
+    det_sec = ours_adapter.raw.get("determinism")
+    det_map = det_sec if isinstance(det_sec, Mapping) else {}
+    raw_reruns = (
         determinism_reruns
         if determinism_reruns is not None
-        else ours_adapter.target.get("determinism_reruns", 2)
+        else det_map.get("determinism_reruns", ours_adapter.target.get("determinism_reruns", 2))
     )
-    stochastic = bool(ours_adapter.target.get("stochastic", False))
-    seed_knob = ours_adapter.target.get("seed_knob")
+    k_reruns = int(raw_reruns)
+    stochastic = bool(det_map.get("stochastic", ours_adapter.target.get("stochastic", False)))
+    seed_knob = det_map.get("seed_knob") if det_map.get("seed_knob") is not None else ours_adapter.target.get("seed_knob")
     has_seed_knob = isinstance(seed_knob, str) and bool(seed_knob.strip())
     exposed_knobs = list(ours_adapter.knobs.keys()) if ours_adapter.knobs is not None else None
 
@@ -629,6 +651,12 @@ def run_standalone_bundle(
     atomic_write_bytes(bundle_dir / "declaration.json", _canonical_json_bytes(decl_dict))
     atomic_write_bytes(bundle_dir / "bundle_anchor.json", _canonical_json_bytes(anchor))
     atomic_write_bytes(bundle_dir / "judgements.jsonl", judgements_text.encode("utf-8"))
+    atomic_write_bytes(bundle_dir / "adapter_manifest.json", _canonical_json_bytes(ours_adapter.raw))
+    if ref_adapter is not None:
+        atomic_write_bytes(
+            bundle_dir / "reference_adapter_manifest.json",
+            _canonical_json_bytes(ref_adapter.raw),
+        )
     atomic_write_bytes(bundle_dir / "env" / "ours_env.json", ours_env_bytes)
     if ref_env_bytes is not None:
         atomic_write_bytes(bundle_dir / "env" / "ref_env.json", ref_env_bytes)
@@ -639,7 +667,9 @@ def run_standalone_bundle(
             "name": "bathos-parity-runner",
             "version": RUNNER_VERSION,
             "adapter_kind": ours_adapter.kind,
+            "adapter_manifest_sha256": ours_adapter.manifest_sha256,
             "ref_adapter_kind": ref_adapter.kind if ref_adapter is not None else None,
+            "ref_adapter_manifest_sha256": ref_adapter.manifest_sha256 if ref_adapter is not None else None,
             "instrumentation": ours_adapter.instrumentation,
         },
         "record_id": record_id,
@@ -685,6 +715,9 @@ def run_standalone_bundle(
             cell_dir / "cell_evidence.json",
             _canonical_json_bytes(cell_evidences[outcome.cell_id]),
         )
+        inputs_src = outcome.unit_dir / "inputs.json"
+        if inputs_src.is_file():
+            atomic_write_bytes(cell_dir / "inputs.json", inputs_src.read_bytes())
         for side_name in ("ours", "reference"):
             src_side = outcome.unit_dir / side_name
             if src_side.is_dir():

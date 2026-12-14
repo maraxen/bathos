@@ -41,35 +41,46 @@ def _verify_side_on_disk(side_dir: Path, expected: dict[str, str]) -> bool:
         return True
     if not side_dir.is_dir():
         return False
-    actual: dict[str, str] = {}
+    npz_file = side_dir / "outputs.npz"
+    if not npz_file.is_file():
+        return False
+
+    loose_actual: dict[str, str] = {}
+    npz_actual: dict[str, str] = {}
+    string_keys: set[str] = set()
     try:
         for npy_file in sorted(side_dir.glob("*.npy")):
-            actual[npy_file.stem] = canonical_array_digest_from_npy(npy_file.read_bytes())
-        npz_file = side_dir / "outputs.npz"
-        if npz_file.is_file():
-            npz_bytes = npz_file.read_bytes()
-            with zipfile.ZipFile(io.BytesIO(npz_bytes), "r") as zf:
-                names = zf.namelist()
-                offsets_bases = {m[: -len(".offsets.npy")] for m in names if m.endswith(".offsets.npy")}
-                for base in sorted(offsets_bases):
-                    off_k = f"{base}.offsets.npy"
-                    utf_k = f"{base}.utf8.npy"
-                    if utf_k in names:
-                        mini = io.BytesIO()
-                        with zipfile.ZipFile(mini, "w", compression=zipfile.ZIP_STORED) as mz:
-                            mz.writestr(off_k, zf.read(off_k))
-                            mz.writestr(utf_k, zf.read(utf_k))
-                        arr = decode_string_npz_payload(mini.getvalue(), name=base)
-                        actual.setdefault(base, canonical_digest_for_value(arr))
-                for m in names:
-                    if m.endswith((".offsets.npy", ".utf8.npy")):
-                        continue
-                    if m.endswith(".npy"):
-                        stem = m[:-4]
-                        actual.setdefault(stem, canonical_array_digest_from_npy(zf.read(m)))
+            loose_actual[npy_file.stem] = canonical_array_digest_from_npy(npy_file.read_bytes())
+
+        npz_bytes = npz_file.read_bytes()
+        with zipfile.ZipFile(io.BytesIO(npz_bytes), "r") as zf:
+            names = zf.namelist()
+            offsets_bases = {m[: -len(".offsets.npy")] for m in names if m.endswith(".offsets.npy")}
+            for base in sorted(offsets_bases):
+                off_k = f"{base}.offsets.npy"
+                utf_k = f"{base}.utf8.npy"
+                if utf_k not in names:
+                    return False
+                mini = io.BytesIO()
+                with zipfile.ZipFile(mini, "w", compression=zipfile.ZIP_STORED) as mz:
+                    mz.writestr(off_k, zf.read(off_k))
+                    mz.writestr(utf_k, zf.read(utf_k))
+                arr = decode_string_npz_payload(mini.getvalue(), name=base)
+                npz_actual[base] = canonical_digest_for_value(arr)
+                string_keys.add(base)
+            for m in names:
+                if m.endswith((".offsets.npy", ".utf8.npy")):
+                    continue
+                if m.endswith(".npy"):
+                    stem = m[:-4]
+                    npz_actual[stem] = canonical_array_digest_from_npy(zf.read(m))
     except (ValueError, KeyError, OSError, zipfile.BadZipFile):
         return False
-    return actual == expected
+
+    if npz_actual != expected:
+        return False
+    numeric_expected = {k: v for k, v in expected.items() if k not in string_keys}
+    return loose_actual == numeric_expected
 
 
 def _verify_completed_unit(unit_dir: Path, expected_input_digest: str) -> dict[str, Any] | None:

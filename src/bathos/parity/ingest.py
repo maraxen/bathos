@@ -32,7 +32,12 @@ from bathos.parity.ledger import (
     read_entries,
     refresh_index,
 )
-from bathos.parity.npy_stdlib import STRING_DTYPE, canonical_array_digest, decode_npy, decode_npz
+from bathos.parity.npy_stdlib import (
+    StringArray,
+    canonical_array_digest,
+    decode_npy,
+    decode_npz,
+)
 from bathos.parity.schema import (
     canonical_json,
     validate_cell_evidence_schema_layer,
@@ -151,13 +156,12 @@ def _decoded_to_evidence_value(arr: Any) -> Any:
 
 
 def _recomputed_array_digest(arr: Any) -> str:
+    if isinstance(arr, StringArray):
+        return arr.canonical_digest()
     if hasattr(arr, "data") and hasattr(arr, "dtype") and hasattr(arr, "shape") and isinstance(arr.dtype, str):
         return canonical_array_digest(arr.dtype, arr.shape, arr.data)
     if hasattr(arr, "raw_bytes") and hasattr(arr, "dtype") and hasattr(arr, "shape"):
         return canonical_array_digest(str(arr.dtype), arr.shape, arr.raw_bytes)
-    if hasattr(arr, "values") and hasattr(arr, "shape"):
-        raw = json.dumps(list(arr.values), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        return canonical_array_digest(STRING_DTYPE, arr.shape, raw)
     return canonical_array_digest(arr.dtype.str, arr.shape, arr.tobytes())
 
 
@@ -185,18 +189,28 @@ def _decode_and_verify_side_containers(
 
     verified_arrays: dict[str, Any] = {}
     for name, meta in expected_arrays_meta.items():
-        if name not in npz_arrays:
-            raise ParityIngestError(f"Array {name!r} missing from {npz_rel}")
-        arr = npz_arrays[name]
-        recomputed = _recomputed_array_digest(arr)
         claimed = str(meta.get("canonical_digest") or "")
+        if name in npz_arrays:
+            arr = npz_arrays[name]
+        elif f"{name}.offsets" in npz_arrays and f"{name}.utf8" in npz_arrays:
+            off_raw = npz_arrays[f"{name}.offsets"]
+            utf_raw = npz_arrays[f"{name}.utf8"]
+            arr = StringArray.from_parts(
+                (off_raw.dtype, off_raw.shape, off_raw.data),
+                (utf_raw.dtype, utf_raw.shape, utf_raw.data),
+                shape=meta.get("shape"),
+            )
+        else:
+            raise ParityIngestError(f"Array {name!r} missing from {npz_rel}")
+
+        recomputed = _recomputed_array_digest(arr)
         if recomputed != claimed:
             raise ParityIngestError(
                 f"Canonical digest mismatch for {side_prefix}/{name}: "
                 f"bundle claimed {claimed}, recomputed {recomputed}"
             )
         npy_member = f"{name}.npy"
-        if npy_member in zip_members:
+        if npy_member in zip_members and not isinstance(arr, StringArray):
             npy_rel = f"{side_prefix}/{npy_member}"
             npy_bytes = read_unit_member(bundle_dir, npy_rel)
             npy_arr = decode_npy(npy_bytes)
@@ -363,10 +377,22 @@ def ingest_parity_bundle(
         )
         cell_payloads[str(cell_id)] = ev_obj
 
+    # Verify packed adapter manifest and per-unit inputs.json when present (§9.4).
+    try:
+        adapter_manifest_bytes = read_unit_member(bundle_dir, "adapter_manifest.json")
+        json.loads(adapter_manifest_bytes.decode("utf-8"))
+    except (KeyError, FileNotFoundError, UnicodeDecodeError, ValueError, UnitPackRefused) as exc:
+        raise ParityIngestError(f"Missing or invalid adapter_manifest.json in {bundle_dir}: {exc}") from exc
+
     # 2. Verify and decode all container arrays, recomputing canonical digests.
     decoded_cells: dict[str, tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = {}
     for cell_id, unit_id in cells_map.items():
         ev_obj = cell_payloads[str(cell_id)]
+        inputs_rel = f"cells/{unit_id}/inputs.json"
+        try:
+            json.loads(read_unit_member(bundle_dir, inputs_rel).decode("utf-8"))
+        except (KeyError, FileNotFoundError, UnicodeDecodeError, ValueError, UnitPackRefused) as exc:
+            raise ParityIngestError(f"Missing or invalid {inputs_rel} in {bundle_dir}: {exc}") from exc
         ours_arrays = _decode_and_verify_side_containers(
             bundle_dir=bundle_dir,
             side_prefix=f"cells/{unit_id}/ours",
@@ -499,11 +525,21 @@ def ingest_parity_bundle(
             expected_ours = expected_output_digests(ev_ours_arrays)
             for c in calls:
                 if c.get("side") == "ours" and c.get("output_sha256") not in expected_ours:
+                    if len(ev_ours_arrays) == 1:
+                        raise ParityIngestError(
+                            f"cell {cell_id!r} ours compared_calls output_sha256 {c.get('output_sha256')!r} "
+                            f"does not match container digest {sorted(expected_ours)}"
+                        )
                     c["output_sha256"] = sorted(expected_ours)[0]
         if ev_ref_arrays:
             expected_ref = expected_output_digests(ev_ref_arrays)
             for c in calls:
                 if c.get("side") == "reference" and c.get("output_sha256") not in expected_ref:
+                    if len(ev_ref_arrays) == 1:
+                        raise ParityIngestError(
+                            f"cell {cell_id!r} reference compared_calls output_sha256 {c.get('output_sha256')!r} "
+                            f"does not match container digest {sorted(expected_ref)}"
+                        )
                     c["output_sha256"] = sorted(expected_ref)[0]
 
         witnesses = dict(ev_obj.get("witnesses") or {})

@@ -101,7 +101,13 @@ def main(argv: list[str] | None = None) -> int:
             preview=bool(ns.preview),
             determinism_reruns=ns.determinism_reruns,
         )
-    except (RunnerPolicyError, PlatformUnsupportedError, ValueError, FileNotFoundError) as exc:
+    except (
+        RunnerPolicyError,
+        PlatformUnsupportedError,
+        ValueError,
+        FileNotFoundError,
+        RuntimeError,
+    ) as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 1
 

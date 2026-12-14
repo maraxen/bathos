@@ -42,6 +42,7 @@ from bathos.parity.ingest import (
     ingest_parity_bundle,
 )
 from bathos.parity.judgement import JudgementRecord, parse_judgement
+from bathos.parity.record_audit import audit_parity_record
 from bathos.parity.report import (
     build_parity_report,
     render_report_html,
@@ -474,6 +475,16 @@ def test_acceptance_reference_via_two_adapters_ingest_grade_control_passes(
     assert "What this run can and cannot establish" in md
     assert "What this run can and cannot establish" in html
 
+    rec_audit = audit_parity_record(
+        tmp_path / "result.json",
+        decl_path=decl_toml,
+        parity_store=store.root,
+        catalog_dir=cat_dir,
+        track_run=False,
+    )
+    assert rec_audit["ok"] is True, rec_audit["breaks"]
+    assert rec_audit["breaks"] == []
+
 
 # ---------------------------------------------------------------------------
 # NC-1: Core import-graph isolation (AST + runtime with numpy/bathos blocked)
@@ -888,6 +899,21 @@ version_cmd = ["{sys.executable}", "--version"]
     assert resumed_tampered.reused_units[0]["cell_id"] == second_cid
     assert call_log.read_text(encoding="utf-8").splitlines() == [main_cid]
 
+    # Corrupt unit 1's outputs.npz while leaving its loose .npy intact -> --resume MUST re-run unit 1!
+    (unit_dirs[1] / "ours" / "outputs.npz").write_bytes(b"corrupt_npz_bytes")
+    call_log.write_text("", encoding="utf-8")
+    resumed_npz_tampered = run_standalone_bundle(
+        declaration=decl,
+        adapter=adapter_toml,
+        out_dir=out_dir,
+        judgements_path=jdg_path,
+        resume=True,
+        base_dir=tmp_path,
+    )
+    assert len(resumed_npz_tampered.reused_units) == 1
+    assert resumed_npz_tampered.reused_units[0]["cell_id"] == main_cid
+    assert call_log.read_text(encoding="utf-8").splitlines() == [second_cid]
+
     # Timeout test: target sleeping beyond timeout_s raises AdapterExecutionError cleanly.
     from bathos_parity_runner.adapter import AdapterExecutionError
 
@@ -1057,6 +1083,47 @@ def test_nc_unanchored_self_attested_ordering_badge_and_tampered_anchor(tmp_path
     assert "control" in t1 and "PASSES" in t0
     assert validate_badge(t0, t1, report_body) == []
 
+    rec_audit_sa = audit_parity_record(
+        tmp_path / "result.json",
+        decl_path=ingest_res["declaration_path"],
+        parity_store=store.root,
+        catalog_dir=cat_dir,
+        track_run=False,
+    )
+    assert rec_audit_sa["ok"] is True, rec_audit_sa["breaks"]
+    assert rec_audit_sa["breaks"] == []
+
+    # Standalone receipt whose run precedes its own bundle anchor MUST fail closed with ORDER_VIOLATION.
+    sr_file = store.root / "standalone_runs" / "wp32-self-attested.json"
+    orig_sr = json.loads(sr_file.read_text(encoding="utf-8"))
+    forged_sr = copy.deepcopy(orig_sr)
+    forged_sr["bundle_anchor"]["anchored_at"] = "2099-01-01T00:00:00+00:00"
+    atomic_write_json(sr_file, forged_sr)
+    rec_audit_forged = audit_parity_record(
+        tmp_path / "result.json",
+        decl_path=ingest_res["declaration_path"],
+        parity_store=store.root,
+        catalog_dir=cat_dir,
+        track_run=False,
+    )
+    assert rec_audit_forged["ok"] is False
+    assert any(b["code"] == "ORDER_VIOLATION" for b in rec_audit_forged["breaks"])
+
+    # Standalone receipt missing the cited run MUST fail closed with RUN_MISSING.
+    missing_sr = copy.deepcopy(orig_sr)
+    missing_sr["runs"] = []
+    atomic_write_json(sr_file, missing_sr)
+    rec_audit_missing = audit_parity_record(
+        tmp_path / "result.json",
+        decl_path=ingest_res["declaration_path"],
+        parity_store=store.root,
+        catalog_dir=cat_dir,
+        track_run=False,
+    )
+    assert rec_audit_missing["ok"] is False
+    assert any(b["code"] == "RUN_MISSING" for b in rec_audit_missing["breaks"])
+    atomic_write_json(sr_file, orig_sr)
+
     # Invalid anchor where anchored_at > run_started_at is refused on ingest.
     bad_dir = tmp_path / "bad_anchor_bundle"
     bad_dir.mkdir()
@@ -1099,8 +1166,14 @@ def test_nc_bundle_contents_no_metrics_and_tamper_recomputation(tmp_path: Path) 
     )
     members = set(list_unit_members(run_res.bundle_dir))
     assert "judgements.jsonl" in members
+    assert "adapter_manifest.json" in members
+    assert "reference_adapter_manifest.json" in members
     manifest = json.loads(read_unit_member(run_res.bundle_dir, "bundle_manifest.json").decode("utf-8"))
+    assert manifest["runner"]["adapter_manifest_sha256"]
+    assert manifest["runner"]["ref_adapter_manifest_sha256"]
     assert manifest["unit_facts"][0]["equal_output_shas"] is True
+    unit0_id = next(iter(manifest["cells"].values()))
+    assert f"cells/{unit0_id}/inputs.json" in members
 
     def _assert_no_forbidden(obj: Any) -> None:
         if isinstance(obj, dict):
@@ -1534,3 +1607,231 @@ def test_nc_unix_only_guard_and_cli_roundtrip(tmp_path: Path, monkeypatch: pytes
         "live",
     )
     assert out2["ingested_cells"] == [main_cid]
+
+
+# ---------------------------------------------------------------------------
+# P1-2 & P2s: StringArray str.utf8 roundtrip, [determinism], compared_calls tamper, CLI/io edges
+# ---------------------------------------------------------------------------
+
+
+def test_nc_string_array_str_utf8_roundtrip(tmp_path: Path) -> None:
+    from bathos_parity_runner.bundle import run_standalone_bundle
+    from bathos_parity_runner.npy_writer import canonical_digest_for_value
+    from cisternal_core.compare.protocol import StringArray
+
+    expected_vals = ["alpha", "beta", "gamma"]
+    sa = StringArray(shape=(3,), values=tuple(expected_vals))
+    assert canonical_digest_for_value(expected_vals) == sa.canonical_digest()
+
+    targets = tmp_path / "targets"
+    targets.mkdir()
+    str_mod = targets / "str_worker.py"
+    str_mod.write_text(
+        (
+            "def compute(*, inputs, knobs):\n"
+            "    _ = inputs, knobs\n"
+            "    return {'tokens': ['alpha', 'beta', 'gamma']}\n"
+        ),
+        encoding="utf-8",
+    )
+    str_sha = hashlib.sha256(str_mod.read_bytes()).hexdigest()
+    ref_commit = hashlib.sha256(b"ref-commit-seed").hexdigest()[:40]
+
+    str_toml = tmp_path / "str_adapter.toml"
+    str_toml.write_text(
+        f"""
+[adapter]
+kind = "python_callable"
+instrumentation = "black_box"
+
+[target]
+name = "str-target"
+callable = "targets.str_worker:compute"
+commit = "{ref_commit}"
+executable_sha256 = "{str_sha}"
+determinism_reruns = 2
+
+[io]
+output_format = "csv"
+""",
+        encoding="utf-8",
+    )
+
+    store = _setup_store(tmp_path)
+    cat_dir = tmp_path / "cat_str"
+    decl = _make_control_declaration(
+        record_id="wp32-str-utf8",
+        parity_kind="bitwise",
+        ref_exe_sha=str_sha,
+    )
+    decl["reference"][0]["identity"]["entrypoint"] = "targets.str_worker:compute"
+    decl["use"][0]["metric"] = {
+        "id": "bitwise",
+        "impl": "bathos.parity.metrics:bitwise@builtin",
+    }
+    decl["tolerance"] = []
+    decl["cell_plan"][0].pop("tolerance_id", None)
+    _seed_registry_and_nc(store, decl, cat_dir, write_nc=False)
+
+    # Record negative control with differing StringArray for bitwise discrimination.
+    from bathos.catalog import write_run
+    from bathos.parity.grader_kinds import write_negative_control_evidence
+    from bathos.parity.npy_stdlib import StringArray as BathosStringArray
+    from bathos.schema import Run
+
+    nc_run = Run(
+        id="run_nc_str_1",
+        project_slug=str(decl["implementation"]["name"]),
+        command="parity-nc-str",
+        argv=["mutant"],
+        git_hash=ref_commit,
+        git_branch="main",
+        git_dirty=False,
+        exit_code=0,
+        status="completed",
+    )
+    cat_dir.mkdir(parents=True, exist_ok=True)
+    write_run(nc_run, catalog_dir=cat_dir)
+    write_negative_control_evidence(
+        store=store,
+        record_id="wp32-str-utf8",
+        use_id="use_main",
+        run_id=nc_run.id,
+        actor={"kind": "person", "name": "Independent Reviewer"},
+        ours_arrays={"tokens": BathosStringArray(shape=(3,), values=("alpha", "BETA", "gamma"))},
+        reference_arrays={"tokens": BathosStringArray(shape=(3,), values=tuple(expected_vals))},
+    )
+
+    jdg_path = _write_judgements_jsonl(tmp_path / "judgements.jsonl", _default_judgements())
+    run_res = run_standalone_bundle(
+        declaration=decl,
+        adapter=str_toml,
+        reference_adapter=str_toml,
+        out_dir=tmp_path / "str_out",
+        judgements_path=jdg_path,
+        base_dir=tmp_path,
+    )
+    assert verify_unit_pack(run_res.bundle_dir)
+
+    manifest = json.loads(read_unit_member(run_res.bundle_dir, "bundle_manifest.json").decode("utf-8"))
+    unit_id = next(iter(manifest["cells"].values()))
+    cell_ev = json.loads(
+        read_unit_member(run_res.bundle_dir, f"cells/{unit_id}/cell_evidence.json").decode("utf-8")
+    )
+    tok_meta = cell_ev["ours_arrays"]["tokens"]
+    assert tok_meta["dtype"] == "str.utf8"
+    assert tok_meta["shape"] == [3]
+    assert tok_meta["member_names"] == ["tokens.offsets.npy", "tokens.utf8.npy"]
+    assert tok_meta["canonical_digest"] == sa.canonical_digest()
+
+    ingest_res = ingest_parity_bundle(run_res.bundle_dir, parity_store=store.root)
+    grade_res = grade_parity_record(
+        ingest_res["declaration_path"],
+        parity_store=store.root,
+        catalog_dir=cat_dir,
+        output_path=tmp_path / "str_result.json",
+    )
+    assert grade_res.result["cells"][0]["verdict"] == "pass", grade_res.result["cells"][0]["flags"]
+
+    rec_audit = audit_parity_record(
+        tmp_path / "str_result.json",
+        decl_path=ingest_res["declaration_path"],
+        parity_store=store.root,
+        catalog_dir=cat_dir,
+        track_run=False,
+    )
+    assert rec_audit["ok"] is True, rec_audit["breaks"]
+
+
+def test_nc_p2_determinism_section_table_basis_compared_call_tamper_and_cli_preview_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bathos_parity_runner.adapter import capture_foreign_env, parse_adapter_manifest
+    from bathos_parity_runner.bundle import run_standalone_bundle
+    from bathos_parity_runner.cli import main as parity_run_main
+    from bathos_parity_runner.degradation import (
+        UseRestrictionRefusedError,
+        enforce_use_restriction,
+        validate_stochastic_uses,
+    )
+
+    # 1. [determinism] section with seed_knob satisfies stochastic check; without seed_knob still fails.
+    decl = _make_control_declaration(record_id="wp32-det-sec")
+    validate_stochastic_uses(
+        decl,
+        adapter_manifest={"target": {"name": "t"}, "determinism": {"stochastic": True, "seed_knob": "seed"}},
+    )
+
+    # 2. Table-shaped permitted_use_basis with actor_kind='person' STILL requires a real person judgement in judgements.jsonl.
+    restricted_decl = _make_control_declaration(record_id="wp32-tbl-basis")
+    restricted_decl["reference"][0]["use_restriction"] = "non-commercial"
+    restricted_decl["reference"][0]["permitted_use_basis"] = {
+        "actor_kind": "person",
+        "basis": "free text claim without judgement id",
+    }
+    with pytest.raises(UseRestrictionRefusedError, match="not an owner-confirmed judgement id"):
+        enforce_use_restriction(restricted_decl, judgements_by_id={})
+
+    # 3. Single-array compared_calls.output_sha256 mismatch is refused (never silently overwritten).
+    store = _setup_store(tmp_path)
+    ours_manifest, ref_manifest, _, py_sha = _install_reference_targets(tmp_path)
+    decl_cc = _make_control_declaration(record_id="wp32-cc-tamper", ref_exe_sha=py_sha)
+    jdg_path = _write_judgements_jsonl(tmp_path / "judgements.jsonl", _default_judgements())
+    run_res = run_standalone_bundle(
+        declaration=decl_cc,
+        adapter=ours_manifest,
+        reference_adapter=ref_manifest,
+        out_dir=tmp_path / "cc_out",
+        judgements_path=jdg_path,
+        base_dir=tmp_path,
+    )
+    manifest = json.loads(read_unit_member(run_res.bundle_dir, "bundle_manifest.json").decode("utf-8"))
+    uid = next(iter(manifest["cells"].values()))
+    tampered = tmp_path / "cc_tampered"
+    tampered.mkdir()
+    for rel in list_unit_members(run_res.bundle_dir):
+        if rel in {"unit.json", "members.idx.json", "members.tar.zst"}:
+            continue
+        dst = tampered / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(read_unit_member(run_res.bundle_dir, rel))
+    ev_path = tampered / "cells" / uid / "cell_evidence.json"
+    ev_obj = json.loads(ev_path.read_text(encoding="utf-8"))
+    ev_obj["compared_calls"][0]["output_sha256"] = "0" * 64
+    atomic_write_json(ev_path, ev_obj)
+    write_unit_record(tampered, input_digest=run_res.declaration_sha256, run_id=run_res.ours_run_id)
+    pack_unit(tampered)
+    with pytest.raises(ParityIngestError, match="does not match container digest"):
+        ingest_parity_bundle(tampered, parity_store=store.root)
+
+    # 4. String version_cmd uses shlex.split (executes clean without FileNotFoundError).
+    parsed = parse_adapter_manifest(
+        {
+            "adapter": {"kind": "python_callable"},
+            "target": {"name": "t", "callable": "targets.ref_callable:compute"},
+            "env": {"version_cmd": f"{sys.executable} --version"},
+        }
+    )
+    env_cap = capture_foreign_env(parsed)
+    assert env_cap["version_outputs"][0]["returncode"] == 0
+
+    # 5. cli.py handles --preview RuntimeError cleanly with exit code 1.
+    monkeypatch.setattr(
+        "bathos_parity_runner.bundle.compute_local_preview",
+        lambda _unit_dir: (_ for _ in ()).throw(RuntimeError("missing [compare] extra")),
+    )
+    decl_json = tmp_path / "decl.json"
+    decl_json.write_text(json.dumps(decl_cc), encoding="utf-8")
+    rc = parity_run_main(
+        [
+            str(ours_manifest),
+            "--declaration",
+            str(decl_json),
+            "--out",
+            str(tmp_path / "prev_err_out"),
+            "--judgements",
+            str(jdg_path),
+            "--preview",
+        ]
+    )
+    assert rc == 1

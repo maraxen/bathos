@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import io
-import json
 import os
 import struct
 import zipfile
@@ -204,8 +203,7 @@ def canonical_digest_for_value(value: Any, *, dtype: str | None = None) -> str:
     """Compute canonical cisternal-core array digest without numpy."""
     payload = to_payload(value, dtype=dtype)
     if isinstance(payload, StringArray):
-        raw_str = json.dumps(list(payload.values), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        return canonical_array_digest(STRING_DTYPE, payload.shape, raw_str)
+        return payload.canonical_digest()
     return canonical_array_digest_from_npy(encode_npy(payload))
 
 
