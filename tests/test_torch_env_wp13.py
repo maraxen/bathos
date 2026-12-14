@@ -305,12 +305,18 @@ def test_compared_call_discovers_and_invokes_plugins_preserving_core_and_secrets
         "    }\n",
         encoding="utf-8",
     )
+    has_torch_ep = any(ep.name == "torch" for ep in discover_compared_call_env_plugins())
+    torch_ep_line = (
+        ""
+        if has_torch_ep
+        else "torch = bathos.adapters.torch_env:capture_compared_call_env\n"
+    )
     dist = site / "cc_plugins-1.0.dist-info"
     dist.mkdir()
     (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: cc-plugins\nVersion: 1.0\n")
     (dist / "entry_points.txt").write_text(
         f"[{COMPARED_CALL_ENV_ENTRY_POINT_GROUP}]\n"
-        "torch = bathos.adapters.torch_env:capture_compared_call_env\n"
+        f"{torch_ep_line}"
         "z_ok = cc_plugins_mod:ok_plugin\n",
         encoding="utf-8",
     )
@@ -350,7 +356,7 @@ def test_compared_call_discovers_and_invokes_plugins_preserving_core_and_secrets
         "bad = cc_plugins_mod:bad_shape_plugin\n"
         "boom = cc_plugins_mod:failing_plugin\n"
         "leak = cc_plugins_mod:secret_plugin\n"
-        "torch = bathos.adapters.torch_env:capture_compared_call_env\n",
+        f"{torch_ep_line}",
         encoding="utf-8",
     )
     importlib.invalidate_caches()
