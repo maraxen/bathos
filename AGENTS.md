@@ -10,11 +10,13 @@ bathos is a standalone experiment tracking CLI for a single researcher across 10
 
 ---
 
-## Current Status (as of 2026-12-10)
+## Current Status (as of 2026-12-11)
 
-**Latest: v0.21.0 (2026-12-10) — 7,600+ tests collected.**
+**Latest: v0.22.0 (2026-12-11) — 7,600+ tests collected.**
 
 Full version history is in [`CHANGELOG.md`](CHANGELOG.md). Summary of recent versions:
+
+- **S5 Sidecar Outcome Lints & Clean-Room Evidence First Slice (`v0.22.0`)** — DuckDB 3VL derived-negation (`PREREG-012`), fail-closed NULL dry-run with list/dict witness probes (`PREREG-013`), and plan-literal / column-arithmetic (`PREREG-014`) sidecar lints + `PREREG-012..PREREG-014` corpus rule cards (`#3989`, `#232`); plus clean-room evidence first slice (`bth cleanroom session open/seal`, `G01_IMPL_PATHS`, `PF6` gates, `cleanroom_record_id`, independence-claim refusal, and G06 same-repo `in_house` reference check; `#230`)
 
 - **Parity Evidence Standard — Ring 3, Ring 4 Wave 1, PF1–PF5 Promotions & `cisternal-core` Packaging (`v0.21.0`)** — Ring 3 Waves 1–3 (`#221`–`#224`, `#226`: `WP45` pin/staleness, `WP05b` `G13`–`G18`/`G24`/`--reexecute`, `WP55` `G26` amendments, `WP30b` report diff/shared stages, `probe_bridge`/`compare`/`pack` delegation seams); Ring 4 Wave 1 (`#227`: fishfood fixes, `StringArray` dumps, `WP48` CI lanes, `WP50` readiness); `WP35c`–`g` (`#229`) 30 PF1–PF5 `shadow -> advisory` promotions + `registry/review.py` & `pf2.py` AC-18 fixes; `T3.2` (`#228`) Rust parity hardening; Ruff `S110` baseline (`#225`); and `cisternal-core>=0.1.0` runtime dependency (`#7143`)
 

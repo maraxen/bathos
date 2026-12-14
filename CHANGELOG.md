@@ -7,8 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `bth claim register` now refuses a claim that asserts independence (spec D11); before, such a claim registered and was refused only at validate, attest or conclude. `validate_claim` also emits the refusal on the ambiguous-prefix, not-compacted and bad-`comparison_kind` branches, the refusal is the first error when others exist, and `bth campaign conclude` prints it in every mode.
+- Confound labels in claim-validation messages now appear only inside a `claim_text="..."` field (message wording changed); string values `"false"`, `"no"`, `"0"` and `""` no longer count as asserting independence.
+
+### Fixed
+- Clean-room `seal`: a dispatch-records file with no entry for the dispatch no longer shadows the one that has it; the transcript is read once; the record stores `snapshot_shas_pruned`; a git timeout is refused as `git_timeout`; non-UTF-8 branch names no longer crash `open`; the `GIT_*` scrub keeps `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_EXEC_PATH` and `GIT_DISCOVERY_ACROSS_FILESYSTEM`.
+
+## [0.22.0] - 2026-12-11
+
 ### Added
-- **Clean-room evidence, first slice (spec `261209_clean-room-evidence-completion`, CR-1 and part of CR-8):**
+- **S5 Sidecar Outcome Lints & Corpus Rule Cards (`#3989`, `#232`):**
+  - DuckDB 3-valued-logic (3VL) derived-negation lint (`PREREG-012`) detecting unsafe negations over nullable outcome expressions.
+  - Fail-closed NULL dry-run lint (`PREREG-013`) probing outcome expressions with NULL witnesses (including list/dict witness probes) to catch silent NULL pass-through.
+  - Plan-literal sidecar lint (`PREREG-014`) validating plan literals and column arithmetic in outcome predicates.
+  - Added corpus rule cards `PREREG-012_outcome-derived-negation.md`, `PREREG-013_outcome-fail-closed-nulls.md`, and `PREREG-014_outcome-plan-literals.md` plus comprehensive test coverage (`tests/test_s5_sidecar_lint.py`).
+- **Clean-room evidence, first slice (spec `261209_clean-room-evidence-completion`, CR-1 and part of CR-8, `#230`):**
   - `bth cleanroom session open` and `bth cleanroom session seal` (MCP: `cleanroom_session_open`, `cleanroom_session_seal`) record each clean-room session in the parity ledger (kind `cleanroom_session`) with computed git values (`impl_tree_sha256`, refs snapshot, commits) and stored `collector_evidence` that ties a session to its dispatch records and transcript.
   - `[implementation] paths` on parity records (`G01_IMPL_PATHS`); `bth parity declare` reports `sessions_registered` and `sessions_bound`.
   - Five clean-room gate names in `GATE_FAMILIES["PF6"]` and `load_cleanroom_gate_stages` (a gate with no mode-state file reads as `shadow`).
@@ -17,11 +31,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **A claim that asserts independence is now refused at every gate stage** (`no_assessment`, or `legacy_claim_unassessed` for a claim already registered) until a clean-room assessment backs it. No assessment command exists yet, so no such claim can be registered or validated in this release. This includes a confound that sets `independent` or `clean_room` without a `reference_parity` block, which was previously not checked.
 - A claim that cites a run labelled `clean_room` without asserting independence gets the finding `cleanroom_label_not_claimed` (not a refusal).
-- `bth claim register` now refuses a claim that asserts independence (spec D11); before, such a claim registered and was refused only at validate, attest or conclude. `validate_claim` also emits the refusal on the ambiguous-prefix, not-compacted and bad-`comparison_kind` branches, the refusal is the first error when others exist, and `bth campaign conclude` prints it in every mode.
-- Confound labels in claim-validation messages now appear only inside a `claim_text="..."` field (message wording changed); string values `"false"`, `"no"`, `"0"` and `""` no longer count as asserting independence.
-
-### Fixed
-- Clean-room `seal`: a dispatch-records file with no entry for the dispatch no longer shadows the one that has it; the transcript is read once; the record stores `snapshot_shas_pruned`; a git timeout is refused as `git_timeout`; non-UTF-8 branch names no longer crash `open`; the `GIT_*` scrub keeps `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_EXEC_PATH` and `GIT_DISCOVERY_ACROSS_FILESYSTEM`.
 
 ## [0.21.0] - 2026-12-10
 
