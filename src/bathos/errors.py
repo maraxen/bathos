@@ -288,6 +288,10 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     # Parity WP50 case-study readiness error (spec 261123 §11.1, §12.2 WP50).
     PARITY_READINESS_ERROR = "parity_readiness_error"
 
+    # MCP workspace / project_root fail-closed resolution (#7234, Track M2).
+    MISSING_CONFIG = "missing_config"
+    AMBIGUOUS_WORKSPACE_ROOT = "ambiguous_workspace_root"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -498,6 +502,9 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.PARITY_REPORT_DIFF_ERROR: "Pass two valid parity_report.v1 JSON files to `bth parity report diff <report_a> <report_b>`.",
     # Parity WP50 case-study readiness (spec 261123 §11.1, §12.2 WP50).
     BathosErrorCode.PARITY_READINESS_ERROR: "Fix every unmet C1-C11 criterion named in the readiness report at the evaluated --bar (preprint|submission) and re-run `bth parity readiness`.",
+    # MCP workspace / project_root fail-closed resolution (#7234, Track M2).
+    BathosErrorCode.MISSING_CONFIG: "Pass project_root explicitly, set BTH_WORKSPACE_ROOT, configure a single MCP workspace root, or run from a project directory with .bth.toml (run `bth init` to create one).",
+    BathosErrorCode.AMBIGUOUS_WORKSPACE_ROOT: "Multiple or mixed MCP workspace roots are active; pass an explicit project_root argument or set BTH_WORKSPACE_ROOT.",
 }
 
 
@@ -863,6 +870,9 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "ParityReexecuteError": BathosErrorCode.PARITY_REEXECUTE_ERROR,
     # Parity WP50 case-study readiness (spec 261123 §11.1)
     "ParityReadinessError": BathosErrorCode.PARITY_READINESS_ERROR,
+    # MCP workspace / project_root fail-closed resolution (#7234, Track M2)
+    "MissingConfigError": BathosErrorCode.MISSING_CONFIG,
+    "AmbiguousWorkspaceRootError": BathosErrorCode.AMBIGUOUS_WORKSPACE_ROOT,
 }
 
 
@@ -871,6 +881,14 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
 
 class BathosError(Exception):
     """Base class for bathos domain exceptions."""
+
+
+class MissingConfigError(BathosError):
+    """Raised fail-closed when no project root / .bth.toml can be resolved."""
+
+
+class AmbiguousWorkspaceRootError(BathosError):
+    """Raised fail-closed when MCP workspace roots are ambiguous."""
 
 
 class StepBackError(BathosError):
