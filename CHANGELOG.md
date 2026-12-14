@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-14
+
+### Added
+- **Stack-Agnostic `ProbeRecord` Ingest & `torch_env` Plugin Adapter (`WP28`, `WP13`, `#3995`, `#242`):**
+  - Added `bathos.probe_ingest` (`bathos.probe_stack` entry-point seam) to discover and fail-closed validate `<BTH_OUTPUT_DIR>/probe_records/*.probe.json` artifacts against `cisternal_core.probe.PROBE_RECORD_JSON_SCHEMA` and `ProbeRecord.from_dict` (requiring non-empty known `device_kind` when `stage >= 2`, checking `bathos_run_id`/`bathos_campaign_id` linkage, and raising `ProbeIngestError`), with zero imports of `xtrax`, `jax`, or `torch`.
+  - Added `bathos.adapters.torch_env` entry points registered under `bathos.env_capture` (`capture_env`, static metadata-only capture without importing `torch` or initializing CUDA) and `bathos.compared_call_env` (`capture_compared_call_env`).
+- **Claim `parity_record` Binding & Parity History / Schema Registry (`WP51`, `WP47`, `#241`):**
+  - Added `WP51` `<record_id>@<sha12>` `parity_record` binding on parity confounds in `bathos.claim` and campaign/claim validation, tying claims to graded parity record clauses (`PASSES`, `PASSES EXCEPT DECLARED DEVIATIONS`, `VALID`, `VALID EXCEPT DECLARED DEVIATIONS`).
+  - Added `bathos.parity.history` (`query_parity_history`, `diff_parity_history`), `bth parity history` / `bth parity history diff` CLI commands, `parity_history` MCP tool, `ParityHistoryError`, and `WP47` schema-upgrade reader hooks (`get_record_upgrader`, `get_schema_upgrader`) refusing unknown newer major versions.
+- **External-Repo Parity Mode-State Flag (`#237`):**
+  - Exposed `--mode-state-dir` on `bth parity grade`, `bth parity report build`, and `bth parity report verify`, and resolved repo/packaged `.praxia/mode_state` (`parity.*.toml`) across external repositories.
+
+### Changed
+- **Parity Store `cisternal_core.pack` Migration & Unconditional Metrics Backend (`WP54`, `#240`):**
+  - Migrated `bathos.parity.store` unit bundles onto `cisternal_core.pack` (`members.tar.zst` + `members.idx.json` + `unit.json`) with dual-layout Ring 0–4 reading and strict checksum/digest verification (`ParityBundleIntegrityError`).
+  - Made `cisternal-core[numpy]>=0.1.0` a required runtime dependency and delegated all `bathos.parity.metrics` bitwise, elementwise, and statistical comparison math unconditionally to `cisternal_core.compare` (removing `_stats_fallback.py`, adding `ComparisonProtocolError`).
+- **MCP `project_root` Resolution & CWD-Independence Hardening (`#7234`, `#239`):**
+  - Hardened `bathos.mcp` tools and `cli_common` (`require_project_slug`, `soft_project_slug`) to resolve workspace roots explicitly without relying on process CWD, adding `MissingConfigError` and `AmbiguousWorkspaceRootError` plus MCP `FileUrl` root checks.
+
+### Fixed
+- **PF4 Never-Loaded `torch` Isolation (`#237`):**
+  - Isolated the live `torch` never-loaded `PF4` evaluator in `bathos.parity.gate_evaluators.pf4` from pre-imported `sys.modules["torch"]` so earlier in-process imports cannot mask the declared-but-unloaded runtime check.
+
 ## [0.22.1] - 2026-12-14
 
 ### Changed
