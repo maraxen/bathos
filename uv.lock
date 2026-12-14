@@ -9,6 +9,12 @@ resolution-markers = [
 [options]
 prerelease-mode = "allow"
 
+[manifest]
+members = [
+    "bathos",
+    "bathos-parity-runner",
+]
+
 [[package]]
 name = "aiofile"
 version = "3.11.1"
@@ -190,6 +196,26 @@ dev = [
     { name = "ruff", specifier = ">=0.6" },
     { name = "ty", specifier = ">=0.0.1a21" },
 ]
+
+[[package]]
+name = "bathos-parity-runner"
+version = "0.1.0"
+source = { editable = "packages/bathos-parity-runner" }
+dependencies = [
+    { name = "cisternal-core" },
+]
+
+[package.optional-dependencies]
+compare = [
+    { name = "cisternal-core", extra = ["numpy"] },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "cisternal-core", specifier = ">=0.1.0" },
+    { name = "cisternal-core", extras = ["numpy"], marker = "extra == 'compare'", specifier = ">=0.1.0" },
+]
+provides-extras = ["compare"]
 
 [[package]]
 name = "beartype"

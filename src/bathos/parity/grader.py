@@ -91,6 +91,7 @@ from bathos.parity.grader_checks import (
     run_reexecution,
 )
 from bathos.parity.grader_core import (
+    FLAG_BEFORE_ANCHOR,
     FLAG_JUDGEMENT_MISSING,
     FLAG_OTHER_VERSION,
     GradeContext,
@@ -375,6 +376,8 @@ def _resolve_record_project_slug(
     declaration: Mapping[str, Any],
     *,
     portable_context: PortableReplayContext | None = None,
+    parity_store: ParityStore | None = None,
+    record_id: str | None = None,
 ) -> str:
     """Resolve the owning bathos project slug from ``.bth.toml``, ``BTH_PROJECT_SLUG``, or ``portable_context``."""
     from bathos.config import find_project_config
@@ -401,6 +404,14 @@ def _resolve_record_project_slug(
         return env_slug
     if portable_context is not None and portable_context.project_slug.strip():
         return portable_context.project_slug.strip()
+    if parity_store is not None and record_id is not None:
+        _, sr_receipt = _load_standalone_runs(parity_store, record_id=record_id)
+        if isinstance(sr_receipt, Mapping):
+            sr_runs = sr_receipt.get("runs") or ()
+            if sr_runs and isinstance(sr_runs[0], Mapping):
+                sr_slug = str(sr_runs[0].get("project_slug") or "").strip()
+                if sr_slug:
+                    return sr_slug
     raise ParityDeclareError(
         f"Cannot resolve project slug for {dpath}: no .bth.toml found and BTH_PROJECT_SLUG is unset"
     )
@@ -446,6 +457,115 @@ def _hook_identity(hook: CellOverlayHook | ContextCellHook) -> str:
     mod = getattr(hook, "__module__", "") or ""
     qual = getattr(hook, "__qualname__", None) or getattr(hook, "__name__", None) or repr(hook)
     return f"{mod}:{qual}" if mod else str(qual)
+
+
+def _load_standalone_runs(
+    parity_store: ParityStore | None,
+    record_id: str | None = None,
+) -> tuple[dict[str, Run], dict[str, Any] | None]:
+    """Load synthetic standalone Run objects persisted by ``bth parity ingest``."""
+    if parity_store is None:
+        return {}, None
+    sr_dir = parity_store.root / "standalone_runs"
+    if not sr_dir.is_dir():
+        return {}, None
+    receipts: list[dict[str, Any]] = []
+    primary_receipt: dict[str, Any] | None = None
+    if record_id is not None:
+        try:
+            safe_rid = validate_safe_store_segment(record_id, "record_id")
+            p = sr_dir / f"{safe_rid}.json"
+            if p.is_file():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    receipts.append(data)
+                    primary_receipt = data
+        except (OSError, ValueError):
+            pass
+    else:
+        for p in sorted(sr_dir.glob("*.json")):
+            if p.name.endswith(".declaration.toml"):
+                continue
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    receipts.append(data)
+            except (OSError, ValueError):
+                continue
+
+    runs_out: dict[str, Run] = {}
+    for rec in receipts:
+        for row in rec.get("runs") or ():
+            if not isinstance(row, Mapping):
+                continue
+            rid = str(row.get("id") or "")
+            if not rid:
+                continue
+            ts_raw = row.get("timestamp")
+            ts = _parse_iso_utc(ts_raw) if ts_raw else datetime.now(UTC)
+            runs_out[rid] = Run(
+                id=rid,
+                project_slug=str(row.get("project_slug") or "standalone"),
+                command=str(row.get("command") or "parity-run"),
+                argv=[str(x) for x in (row.get("argv") or ["parity-run"])],
+                git_hash=str(row.get("git_hash") or ""),
+                git_branch=str(row.get("git_branch") or "standalone"),
+                git_dirty=bool(row.get("git_dirty", False)),
+                git_provenance_source=str(row.get("git_provenance_source") or "standalone"),
+                timestamp=ts,
+                exit_code=int(row.get("exit_code", 0)),
+                status=str(row.get("status") or "completed"),
+                stage_name=str(row.get("stage_name") or "validation"),
+                epistemic_class=str(row.get("epistemic_class") or "confirmatory"),
+                parity_run_type=str(row.get("parity_run_type") or "comparison"),
+                declaration_blob_sha256=(
+                    str(row["declaration_blob_sha256"])
+                    if row.get("declaration_blob_sha256")
+                    else None
+                ),
+                env_blob_sha256=(
+                    str(row["env_blob_sha256"]) if row.get("env_blob_sha256") else None
+                ),
+                env_completeness=str(row.get("env_completeness") or "complete"),
+            )
+    return runs_out, primary_receipt
+
+
+def _classify_run_with_standalone(
+    run: Run,
+    entries_by_sha: Mapping[str, Any],
+    *,
+    standalone_run_ids: set[str],
+    standalone_anchor: Mapping[str, Any] | None,
+    standalone_canon_sha: str | None,
+    graded_decl_canon_sha: str,
+    graded_decl_sha: str,
+) -> RunOrdering:
+    ordering = classify_run(run, entries_by_sha)
+    if run.id not in standalone_run_ids:
+        return ordering
+    flags = list(ordering.flags)
+    if (
+        FLAG_BEFORE_ANCHOR in flags
+        and standalone_anchor is not None
+        and standalone_anchor.get("anchored_at")
+    ):
+        try:
+            anchor_dt = _parse_iso_utc(str(standalone_anchor["anchored_at"]))
+            run_dt = _parse_iso_utc(run.timestamp)
+            if run_dt >= anchor_dt:
+                flags = [f for f in flags if f != FLAG_BEFORE_ANCHOR]
+        except ValueError:
+            pass
+    cited = ordering.cited_sha
+    if (
+        cited is not None
+        and cited != graded_decl_sha
+        and standalone_canon_sha is not None
+        and standalone_canon_sha == graded_decl_canon_sha
+    ):
+        cited = graded_decl_sha
+    return RunOrdering(run_id=ordering.run_id, cited_sha=cited, flags=tuple(flags))
 
 
 def _load_runs_by_id(
@@ -3492,6 +3612,32 @@ def _build_result_payload(
         for rid in rids:
             if str(rid) not in results_clock_run_ids:
                 results_clock_run_ids.append(str(rid))
+    standalone_runs, standalone_receipt = _load_standalone_runs(store, record_id=record_id)
+    standalone_run_ids: set[str] = {
+        str(r["id"])
+        for r in ((standalone_receipt or {}).get("runs") or ())
+        if isinstance(r, Mapping) and r.get("id")
+    }
+    standalone_not_exposed: set[str] = {
+        str(cid) for cid in ((standalone_receipt or {}).get("not_exposed_cells") or ())
+    }
+    standalone_anchor = (
+        standalone_receipt.get("bundle_anchor")
+        if isinstance(standalone_receipt, Mapping)
+        else None
+    )
+    standalone_canon_sha = (
+        str(standalone_receipt["canonical_declaration_sha256"])
+        if isinstance(standalone_receipt, Mapping)
+        and standalone_receipt.get("canonical_declaration_sha256")
+        else None
+    )
+    graded_decl_canon_sha = hashlib.sha256(
+        json.dumps(dict(declaration), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+            "utf-8"
+        )
+    ).hexdigest()
+
     clock_runs_by_id = (
         _load_runs_by_id(
             catalog_dir,
@@ -3501,6 +3647,9 @@ def _build_result_payload(
         if portable_context is not None
         else _load_runs_by_id(catalog_dir, [*referenced_run_ids, *results_clock_run_ids])
     )
+    for rid in [*referenced_run_ids, *results_clock_run_ids]:
+        if rid not in clock_runs_by_id and rid in standalone_runs:
+            clock_runs_by_id[rid] = standalone_runs[rid]
     runs_by_id = {rid: clock_runs_by_id[rid] for rid in referenced_run_ids if rid in clock_runs_by_id}
     aux_run_ids = list(collect_discrepancy_run_ids(discrepancy_doc))
     for tol in declaration.get("tolerance", ()) or ():
@@ -3536,6 +3685,9 @@ def _build_result_payload(
         if nc_run_ids and portable_context is not None
         else (_load_runs_by_id(catalog_dir, nc_run_ids) if nc_run_ids and catalog_dir is not None else {})
     )
+    for rid in nc_run_ids:
+        if rid not in nc_runs_by_id and rid in standalone_runs:
+            nc_runs_by_id[rid] = standalone_runs[rid]
     all_runs_by_id = {**aux_runs_by_id, **nc_runs_by_id, **runs_by_id}
     known_run_ids: list[str] = []
     for rid in [*referenced_run_ids, *nc_run_ids]:
@@ -3643,7 +3795,18 @@ def _build_result_payload(
     entries_by_sha = declaration_entries_by_sha(grade_context)
     ordering_by_run: dict[str, RunOrdering] = {}
     if mode_str == "confirmatory":
-        ordering_by_run = {rid: classify_run(run, entries_by_sha) for rid, run in runs_by_id.items()}
+        ordering_by_run = {
+            rid: _classify_run_with_standalone(
+                run,
+                entries_by_sha,
+                standalone_run_ids=standalone_run_ids,
+                standalone_anchor=standalone_anchor,
+                standalone_canon_sha=standalone_canon_sha,
+                graded_decl_canon_sha=graded_decl_canon_sha,
+                graded_decl_sha=decl_sha,
+            )
+            for rid, run in runs_by_id.items()
+        }
     # G16: judgement records are read up to the recorded judgement mark, so a judgement appended after
     # the grade does not change what --verify reproduces.
     missing_keys = missing_judgements(declaration, judgement_ids_upto(store.root, judgement_mark))
@@ -3758,10 +3921,15 @@ def _build_result_payload(
                     skipped_cells_out.append(cid)
                 evaluated_cells.append(stored_c)
                 continue
+        eff_plan_cell = (
+            {**plan_cell, "not_exposed": True}
+            if cid in standalone_not_exposed and not bool(plan_cell.get("not_exposed", False))
+            else plan_cell
+        )
         evaluated_cells.append(
             _evaluate_cell(
                 declaration=declaration,
-                plan_cell=plan_cell,
+                plan_cell=eff_plan_cell,
                 use_obj=use_obj,
                 store=store,
                 manifests_by_cell=manifests_by_cell,
@@ -3968,6 +4136,8 @@ def _build_result_payload(
             # the graded sha when the row carries none.
             "declaration_blob_sha256": run.declaration_blob_sha256 if run is not None else None,
         }
+        if rid in standalone_run_ids:
+            er_entry["provenance"] = "standalone"
         if env_fields.get("bathos_commit") is not None:
             er_entry["bathos_commit"] = env_fields["bathos_commit"]
         if env_fields.get("bathos_version") is not None:
@@ -4187,7 +4357,18 @@ def _build_result_payload(
                 dual_orderings = (
                     ordering_by_run
                     if mode_str == "confirmatory"
-                    else {rid: classify_run(run, entries_by_sha) for rid, run in runs_by_id.items()}
+                    else {
+                        rid: _classify_run_with_standalone(
+                            run,
+                            entries_by_sha,
+                            standalone_run_ids=standalone_run_ids,
+                            standalone_anchor=standalone_anchor,
+                            standalone_canon_sha=standalone_canon_sha,
+                            graded_decl_canon_sha=graded_decl_canon_sha,
+                            graded_decl_sha=decl_sha,
+                        )
+                        for rid, run in runs_by_id.items()
+                    }
                 )
             if g26.route_r_cleared_pins:
                 dual_version_sha: str | None = decl_sha
@@ -4479,6 +4660,12 @@ def _build_result_payload(
     }
     if all_superseded_runs:
         payload["superseded_run_ids"] = all_superseded_runs
+    if standalone_receipt is not None and any(rid in standalone_run_ids for rid in referenced_run_ids):
+        payload["provenance"] = "standalone"
+        payload["self_attested_ordering"] = bool(standalone_receipt.get("self_attested_ordering", False))
+        establish_block = standalone_receipt.get("what_this_run_can_and_cannot_establish")
+        if isinstance(establish_block, Mapping):
+            payload["what_this_run_can_and_cannot_establish"] = dict(establish_block)
     return payload
 
 
@@ -4836,7 +5023,11 @@ def grade_parity_record(
     baseline_sha = str(first_meta["declaration_sha256"])
     impl_rev = _resolve_decl_revision(store, record_id, decl_sha, first_meta)
     expected_project_slug = _resolve_record_project_slug(
-        dpath, declaration, portable_context=portable_context
+        dpath,
+        declaration,
+        portable_context=portable_context,
+        parity_store=store,
+        record_id=record_id,
     )
     discovered_stages = load_parity_gate_stages(
         mode_state_dir=mode_state_dir,

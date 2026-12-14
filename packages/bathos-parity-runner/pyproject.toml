@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bathos-parity-runner"
+version = "0.1.0"
+description = "Standalone zero-numpy parity runner producing cisternal-core evidence bundles"
+requires-python = ">=3.13"
+license = { text = "Apache 2.0" }
+dependencies = [
+    "cisternal-core>=0.1.0",
+]
+
+[project.optional-dependencies]
+compare = [
+    "cisternal-core[numpy]>=0.1.0",
+]
+
+[project.scripts]
+parity-run = "bathos_parity_runner.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bathos_parity_runner"]

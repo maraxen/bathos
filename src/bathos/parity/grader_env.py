@@ -2145,7 +2145,14 @@ def _g07(
                         )
         raw_hash = getattr(run, "git_hash", None)
         git_hash = raw_hash if isinstance(raw_hash, str) else ""
-        if not _FULL_SHA.fullmatch(git_hash) or getattr(run, "git_provenance_source", None) == "none":
+        git_prov = getattr(run, "git_provenance_source", None)
+        if git_prov == "standalone":
+            if (
+                getattr(run, "env_completeness", None) != "complete"
+                or not getattr(run, "env_blob_sha256", None)
+            ):
+                flags.add(FLAG_GIT_STATE_UNUSABLE)
+        elif not _FULL_SHA.fullmatch(git_hash) or git_prov == "none":
             flags.add(FLAG_GIT_STATE_UNUSABLE)
         if getattr(run, "git_dirty", False):
             copy = _pin_copy(store_root, run_id, cache)

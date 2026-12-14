@@ -3448,3 +3448,334 @@ tolerance_id = "f32-owner"
 pool_critical = [{pool_str}]
 frameworks = {{ ours = ["jax"], reference = ["torch"] }}
 '''
+
+
+# ---------------------------------------------------------------------------
+# Independent schema-layer validator (WP32: two-validator agreement contract)
+# ---------------------------------------------------------------------------
+
+_PUBLISHED_SCHEMAS_DIR = Path(__file__).resolve().parent.parent / "schemas"
+_SCHEMA_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _load_published_schema(schema_name: str) -> dict[str, Any]:
+    cached = _SCHEMA_CACHE.get(schema_name)
+    if cached is not None:
+        return cached
+    schema_path = _PUBLISHED_SCHEMAS_DIR / schema_name
+    if not schema_path.is_file():
+        raise FileNotFoundError(f"Published schema {schema_name!r} not found at {schema_path}")
+    loaded = json.loads(schema_path.read_text(encoding="utf-8"))
+    _SCHEMA_CACHE[schema_name] = loaded
+    return loaded
+
+
+def _schema_json_equal(lhs: Any, rhs: Any) -> bool:
+    if isinstance(lhs, bool) or isinstance(rhs, bool):
+        return type(lhs) is type(rhs) and lhs == rhs
+    if isinstance(lhs, (int, float)) and isinstance(rhs, (int, float)):
+        return lhs == rhs
+    if isinstance(lhs, Mapping) and isinstance(rhs, Mapping):
+        return set(lhs.keys()) == set(rhs.keys()) and all(
+            _schema_json_equal(lhs[k], rhs[k]) for k in lhs
+        )
+    if isinstance(lhs, list) and isinstance(rhs, list):
+        return len(lhs) == len(rhs) and all(
+            _schema_json_equal(x, y) for x, y in zip(lhs, rhs, strict=True)
+        )
+    return type(lhs) is type(rhs) and lhs == rhs
+
+
+def _schema_type_matches(val: Any, kind: str) -> bool:
+    if kind == "null":
+        return val is None
+    if kind == "boolean":
+        return isinstance(val, bool)
+    if kind == "integer":
+        return isinstance(val, int) and not isinstance(val, bool)
+    if kind == "number":
+        return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+    if kind == "string":
+        return isinstance(val, str)
+    if kind == "array":
+        return isinstance(val, list)
+    if kind == "object":
+        return isinstance(val, Mapping)
+    return True
+
+
+def _compile_ecma_regex(pattern: str) -> re.Pattern[str]:
+    buf: list[str] = []
+    in_bracket = False
+    idx = 0
+    total = len(pattern)
+    while idx < total:
+        ch = pattern[idx]
+        if ch == "\\" and idx + 1 < total:
+            buf.append(ch)
+            buf.append(pattern[idx + 1])
+            idx += 2
+            continue
+        if ch == "[" and not in_bracket:
+            in_bracket = True
+        elif ch == "]" and in_bracket:
+            in_bracket = False
+        elif not in_bracket and ch == "^":
+            buf.append(r"\A")
+            idx += 1
+            continue
+        elif not in_bracket and ch == "$":
+            buf.append(r"\Z")
+            idx += 1
+            continue
+        buf.append(ch)
+        idx += 1
+    try:
+        return re.compile("".join(buf))
+    except re.error:
+        return re.compile(pattern)
+
+
+def _resolve_schema_ref(root: Mapping[str, Any], ref: str) -> Mapping[str, Any]:
+    from urllib.parse import unquote
+
+    if not ref.startswith("#"):
+        raise ValueError(f"Unsupported external schema $ref: {ref!r}")
+    if ref == "#":
+        return root
+    parts = ref[2:].split("/") if ref.startswith("#/") else ref[1:].split("/")
+    node: Any = root
+    for raw_seg in parts:
+        seg = unquote(raw_seg).replace("~1", "/").replace("~0", "~")
+        if isinstance(node, Mapping) and seg in node:
+            node = node[seg]
+        elif isinstance(node, Sequence) and not isinstance(node, (str, bytes)):
+            node = node[int(seg)]
+        else:
+            raise KeyError(f"Unresolvable schema $ref {ref!r} segment {seg!r}")
+    if not isinstance(node, Mapping):
+        raise ValueError(f"Schema $ref {ref!r} resolved to non-object")
+    return node
+
+
+def _eval_schema_node(
+    instance: Any,
+    schema: Mapping[str, Any] | bool,
+    root: Mapping[str, Any],
+    path: str,
+    issues: list[ValidationIssue],
+) -> None:
+    if isinstance(schema, bool):
+        if not schema:
+            issues.append(ValidationIssue(path, "SCHEMA_FALSE", "disallowed by false schema"))
+        return
+
+    if "$ref" in schema:
+        _eval_schema_node(instance, _resolve_schema_ref(root, str(schema["$ref"])), root, path, issues)
+
+    if "type" in schema:
+        spec = schema["type"]
+        allowed = (spec,) if isinstance(spec, str) else tuple(spec)
+        if not any(_schema_type_matches(instance, t) for t in allowed):
+            issues.append(
+                ValidationIssue(
+                    path,
+                    "SCHEMA_TYPE",
+                    f"expected {spec!r}, got {type(instance).__name__}",
+                )
+            )
+            return
+
+    if "const" in schema and not _schema_json_equal(instance, schema["const"]):
+        issues.append(
+            ValidationIssue(
+                path,
+                "SCHEMA_CONST",
+                f"expected constant {schema['const']!r}, got {instance!r}",
+            )
+        )
+
+    if "enum" in schema and not any(_schema_json_equal(instance, opt) for opt in schema["enum"]):
+        issues.append(
+            ValidationIssue(
+                path,
+                "SCHEMA_ENUM",
+                f"value {instance!r} not in {schema['enum']!r}",
+            )
+        )
+
+    if isinstance(instance, str):
+        if "minLength" in schema and len(instance) < int(schema["minLength"]):
+            issues.append(
+                ValidationIssue(
+                    path,
+                    "SCHEMA_MIN_LENGTH",
+                    f"length {len(instance)} < minLength {schema['minLength']}",
+                )
+            )
+        if "pattern" in schema:
+            pat = str(schema["pattern"])
+            if _compile_ecma_regex(pat).search(instance) is None:
+                issues.append(
+                    ValidationIssue(
+                        path,
+                        "SCHEMA_PATTERN",
+                        f"value {instance!r} does not match pattern {pat!r}",
+                    )
+                )
+
+    if isinstance(instance, (int, float)) and not isinstance(instance, bool):
+        if "minimum" in schema and instance < schema["minimum"]:
+            issues.append(
+                ValidationIssue(
+                    path,
+                    "SCHEMA_MINIMUM",
+                    f"value {instance!r} < minimum {schema['minimum']!r}",
+                )
+            )
+        if "exclusiveMinimum" in schema and instance <= schema["exclusiveMinimum"]:
+            issues.append(
+                ValidationIssue(
+                    path,
+                    "SCHEMA_EXCLUSIVE_MINIMUM",
+                    f"value {instance!r} <= exclusiveMinimum {schema['exclusiveMinimum']!r}",
+                )
+            )
+
+    if isinstance(instance, list):
+        if "minItems" in schema and len(instance) < int(schema["minItems"]):
+            issues.append(
+                ValidationIssue(
+                    path,
+                    "SCHEMA_MIN_ITEMS",
+                    f"array length {len(instance)} < minItems {schema['minItems']}",
+                )
+            )
+        if "items" in schema:
+            item_schema = schema["items"]
+            for idx, item in enumerate(instance):
+                _eval_schema_node(item, item_schema, root, f"{path}[{idx}]", issues)
+
+    if isinstance(instance, Mapping):
+        if "minProperties" in schema and len(instance) < int(schema["minProperties"]):
+            issues.append(
+                ValidationIssue(
+                    path,
+                    "SCHEMA_MIN_PROPERTIES",
+                    f"object property count {len(instance)} < minProperties {schema['minProperties']}",
+                )
+            )
+        if "required" in schema:
+            for req in schema["required"]:
+                if req not in instance:
+                    issues.append(
+                        ValidationIssue(
+                            f"{path}.{req}",
+                            "SCHEMA_REQUIRED",
+                            f"missing required property {req!r}",
+                        )
+                    )
+        if "propertyNames" in schema:
+            pname = schema["propertyNames"]
+            for key in instance:
+                _eval_schema_node(key, pname, root, f"{path}.<key:{key}>", issues)
+
+        props = schema.get("properties")
+        prop_map = props if isinstance(props, Mapping) else {}
+        for key, val in instance.items():
+            sub_path = f"{path}.{key}"
+            if key in prop_map:
+                _eval_schema_node(val, prop_map[key], root, sub_path, issues)
+            elif "additionalProperties" in schema:
+                ap = schema["additionalProperties"]
+                if ap is False:
+                    issues.append(
+                        ValidationIssue(
+                            sub_path,
+                            "SCHEMA_ADDITIONAL_PROPERTIES",
+                            f"unexpected property {key!r}",
+                        )
+                    )
+                elif isinstance(ap, Mapping):
+                    _eval_schema_node(val, ap, root, sub_path, issues)
+
+    if "allOf" in schema:
+        for sub in schema["allOf"]:
+            _eval_schema_node(instance, sub, root, path, issues)
+
+    if "anyOf" in schema:
+        matched = False
+        for sub in schema["anyOf"]:
+            sub_issues: list[ValidationIssue] = []
+            _eval_schema_node(instance, sub, root, path, sub_issues)
+            if not sub_issues:
+                matched = True
+                break
+        if not matched:
+            issues.append(
+                ValidationIssue(path, "SCHEMA_ANY_OF", "matched none of the anyOf subschemas")
+            )
+
+    if "oneOf" in schema:
+        match_count = 0
+        for sub in schema["oneOf"]:
+            sub_issues = []
+            _eval_schema_node(instance, sub, root, path, sub_issues)
+            if not sub_issues:
+                match_count += 1
+        if match_count != 1:
+            issues.append(
+                ValidationIssue(
+                    path,
+                    "SCHEMA_ONE_OF",
+                    f"expected exactly 1 matching oneOf subschema, got {match_count}",
+                )
+            )
+
+    if "not" in schema:
+        not_issues: list[ValidationIssue] = []
+        _eval_schema_node(instance, schema["not"], root, path, not_issues)
+        if not not_issues:
+            issues.append(
+                ValidationIssue(path, "SCHEMA_NOT", "matched forbidden 'not' subschema")
+            )
+
+    if "if" in schema and ("then" in schema or "else" in schema):
+        if_issues: list[ValidationIssue] = []
+        _eval_schema_node(instance, schema["if"], root, path, if_issues)
+        if not if_issues:
+            if "then" in schema:
+                _eval_schema_node(instance, schema["then"], root, path, issues)
+        elif "else" in schema:
+            _eval_schema_node(instance, schema["else"], root, path, issues)
+
+
+def validate_schema_layer(
+    data: Any,
+    schema_name: str = "parity_declaration.v1.json",
+) -> list[ValidationIssue]:
+    """Validate *data* strictly against a published JSON Schema in ``bathos/schemas/``."""
+    schema = _load_published_schema(schema_name)
+    issues: list[ValidationIssue] = []
+    _eval_schema_node(data, schema, schema, "$", issues)
+    return issues
+
+
+def validate_declaration_schema_layer(data: Any) -> list[ValidationIssue]:
+    """Validate declaration payload strictly at the ``parity_declaration.v1.json`` schema layer."""
+    return validate_schema_layer(data, "parity_declaration.v1.json")
+
+
+def validate_cell_evidence_schema_layer(data: Any) -> list[ValidationIssue]:
+    """Validate cell evidence payload strictly at the ``cell_evidence.v1.json`` schema layer."""
+    return validate_schema_layer(data, "cell_evidence.v1.json")
+
+
+def validate_result_schema_layer(data: Any) -> list[ValidationIssue]:
+    """Validate parity result payload strictly at the ``parity_result.v1.json`` schema layer."""
+    return validate_schema_layer(data, "parity_result.v1.json")
+
+
+def validate_report_schema_layer(data: Any) -> list[ValidationIssue]:
+    """Validate parity report payload strictly at the ``parity_report.v1.json`` schema layer."""
+    return validate_schema_layer(data, "parity_report.v1.json")
