@@ -212,6 +212,30 @@ class TestDeterministicCRng0AndInterception:
         assert r.passed is False
         assert any(v.code == "discovered_generator_state_changed" for v in r.violations)
 
+    def test_nc_large_module_loader_does_not_starve_generator_discovery(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _HugeLoader:
+            def __init__(self) -> None:
+                self.modules = {f"mod_{i}": {"nested": [i, i + 1]} for i in range(2000)}
+
+        monkeypatch.setattr(sys.modules[__name__], "__loader__", _HugeLoader(), raising=False)
+        closed_rng = np.random.default_rng(314)
+
+        def draws_from_module_rng() -> float:
+            return float(_PREBUILT_MODULE_NP_RNG.random())
+
+        _, r_mod = monitor_rng_call(draws_from_module_rng, strategy="deterministic")
+        assert r_mod.passed is False
+        assert any(v.code == "discovered_generator_state_changed" for v in r_mod.violations)
+
+        def draws_from_closure_rng() -> float:
+            return float(closed_rng.random())
+
+        _, r_clos = monitor_rng_call(draws_from_closure_rng, strategy="deterministic")
+        assert r_clos.passed is False
+        assert any(v.code == "discovered_generator_state_changed" for v in r_clos.violations)
+
 
 class TestTorchRngInterceptionWithStubAndRealTorch:
     def test_torch_stub_global_generator_fork_rng_and_discovered_generator(

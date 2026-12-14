@@ -38,6 +38,19 @@ from bathos.parity.schema import RNG_STRATEGIES, RNG_TRANSFORMS
 
 _MAX_DISCOVERY_DEPTH = 5
 _MAX_DISCOVERY_NODES = 4096
+_SKIPPED_GLOBAL_KEYS: frozenset[str] = frozenset(
+    {
+        "__builtins__",
+        "__loader__",
+        "__spec__",
+        "__cached__",
+        "__file__",
+        "__doc__",
+        "__name__",
+        "__package__",
+        "__annotations__",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -477,7 +490,8 @@ def _generator_kind_and_hash(obj: Any, *, np_mod: types.ModuleType | None, torch
 
 
 def _unwrap_roots(fn: Any) -> list[tuple[str, Any]]:
-    roots: list[tuple[str, Any]] = []
+    direct_roots: list[tuple[str, Any]] = []
+    global_roots: list[tuple[str, Any]] = []
     cur = fn
     seen_fn: set[int] = set()
     for step in range(32):
@@ -486,19 +500,19 @@ def _unwrap_roots(fn: Any) -> list[tuple[str, Any]]:
         seen_fn.add(id(cur))
         g = getattr(cur, "__globals__", None)
         if isinstance(g, dict):
-            roots.append((f"globals@{step}", g))
+            global_roots.append((f"globals@{step}", g))
         closure = getattr(cur, "__closure__", None)
         if closure:
             for idx, cell in enumerate(closure):
                 with contextlib.suppress(ValueError):
-                    roots.append((f"closure[{idx}]@{step}", cell.cell_contents))
+                    direct_roots.append((f"closure[{idx}]@{step}", cell.cell_contents))
         if isinstance(cur, functools.partial):
-            roots.append((f"partial.args@{step}", cur.args))
-            roots.append((f"partial.keywords@{step}", cur.keywords))
+            direct_roots.append((f"partial.args@{step}", cur.args))
+            direct_roots.append((f"partial.keywords@{step}", cur.keywords))
             cur = cur.func
             continue
         if inspect.ismethod(cur):
-            roots.append((f"method.__self__@{step}", cur.__self__))
+            direct_roots.append((f"method.__self__@{step}", cur.__self__))
             cur = cur.__func__
             continue
         wrapped = getattr(cur, "__wrapped__", None)
@@ -506,7 +520,7 @@ def _unwrap_roots(fn: Any) -> list[tuple[str, Any]]:
             cur = wrapped
             continue
         break
-    return roots
+    return direct_roots + global_roots
 
 
 def _discover_generators(fn: Any) -> list[_DiscoveredGen]:
@@ -542,7 +556,10 @@ def _discover_generators(fn: Any) -> list[_DiscoveredGen]:
 
         if isinstance(obj, Mapping):
             for k, v in list(obj.items()):
-                if str(k) == "__builtins__":
+                if isinstance(k, str) and (
+                    k in {"__builtins__", "__loader__", "__spec__"}
+                    or (depth == 0 and path.startswith("globals@") and k in _SKIPPED_GLOBAL_KEYS)
+                ):
                     continue
                 _walk(v, f"{path}[{k!r}]", depth + 1)
         elif isinstance(obj, (list, tuple, set, frozenset)):

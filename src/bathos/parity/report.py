@@ -158,13 +158,52 @@ def build_t3_bundle_manifest(
     compared_calls_entries: list[dict[str, Any]] = []
     manifest_witness_ids: set[str] = set()
 
+    cell_superseded: dict[str, set[str]] = {}
+    active_cell_runs: set[str] = set()
+    all_cell_superseded: set[str] = {
+        str(r) for r in (result.get("superseded_run_ids") or ()) if str(r)
+    }
+    for c in result.get("cells", []):
+        if not isinstance(c, Mapping):
+            continue
+        cid = str(c.get("cell_id", ""))
+        c_sup = {str(x) for x in (c.get("superseded_run_ids") or ()) if str(x)}
+        if cid:
+            cell_superseded[cid] = c_sup
+        all_cell_superseded.update(c_sup)
+        for rid in c.get("evidence_run_ids") or ():
+            s_rid = str(rid)
+            if s_rid and s_rid not in c_sup:
+                active_cell_runs.add(s_rid)
+
+    globally_superseded_run_ids: set[str] = set(all_cell_superseded - active_cell_runs)
     for r in result.get("evidence_runs", []):
-        if isinstance(r, Mapping) and isinstance(r.get("env_blob_sha256"), str) and r["env_blob_sha256"]:
+        if not isinstance(r, Mapping) or not r.get("run_id"):
+            continue
+        rid = str(r["run_id"])
+        if r.get("cited_by_counted_cell") is True or rid in active_cell_runs:
+            globally_superseded_run_ids.discard(rid)
+        elif r.get("validity_state") == "superseded":
+            globally_superseded_run_ids.add(rid)
+
+    for r in result.get("evidence_runs", []):
+        if (
+            isinstance(r, Mapping)
+            and isinstance(r.get("env_blob_sha256"), str)
+            and r["env_blob_sha256"]
+            and str(r.get("run_id", "")) not in globally_superseded_run_ids
+        ):
             env_blob_shas.add(str(r["env_blob_sha256"]))
 
     for m in manifests:
+        m_rid = str(m.get("run_id", ""))
+        m_cid = str(m.get("cell_id", ""))
+        m_is_superseded = (
+            m_rid in globally_superseded_run_ids
+            or m_rid in cell_superseded.get(m_cid, set())
+        )
         ref_env = m.get("ref_env_blob_sha256")
-        if isinstance(ref_env, str) and ref_env:
+        if not m_is_superseded and isinstance(ref_env, str) and ref_env:
             env_blob_shas.add(ref_env)
         for cc in m.get("compared_calls") or []:
             if isinstance(cc, Mapping):
