@@ -490,7 +490,8 @@ def test_mcp_run_tool_records_missing_field_warning(
     monkeypatch.chdir(wt)
 
     def in_wt(**kwargs):
-        return real_run_script(cwd=wt, **kwargs)
+        kwargs["cwd"] = wt
+        return real_run_script(**kwargs)
 
     with patch.object(mcp_module, "run_script", side_effect=in_wt):
         res = run_tool(

@@ -372,7 +372,8 @@ def test_run_tool_returns_the_near_bound_advisory_with_its_obligation_id(tmp_pat
     monkeypatch.chdir(tmp_path)
 
     def in_tmp(**kwargs):
-        return real_run_script(cwd=tmp_path, **kwargs)
+        kwargs["cwd"] = tmp_path
+        return real_run_script(**kwargs)
 
     with patch.object(mcp_module, "run_script", side_effect=in_tmp):
         result = run_tool(

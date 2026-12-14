@@ -475,7 +475,8 @@ def test_run_tool_returns_warnings(tmp_path, tmp_catalog, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
     def in_tmp(**kwargs):
-        return real_run_script(cwd=tmp_path, **kwargs)
+        kwargs["cwd"] = tmp_path
+        return real_run_script(**kwargs)
 
     with patch.object(mcp_module, "run_script", side_effect=in_tmp):
         result = run_tool(
@@ -503,7 +504,8 @@ def test_run_tool_warnings_empty_and_not_leaked(tmp_path, tmp_catalog, monkeypat
     monkeypatch.chdir(tmp_path)
 
     def in_tmp(**kwargs):
-        return real_run_script(cwd=tmp_path, **kwargs)
+        kwargs["cwd"] = tmp_path
+        return real_run_script(**kwargs)
 
     with patch.object(mcp_module, "run_script", side_effect=in_tmp):
         result = run_tool(
