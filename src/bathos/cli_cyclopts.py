@@ -4604,5 +4604,132 @@ def parity_readiness_cmd(
     raise SystemExit(1)
 
 
+parity_history_app = cyclopts.App(
+    name="history",
+    help="Query parity record history and diff historical revisions (WP47).",
+)
+parity_app.command(parity_history_app)
+
+
+@parity_history_app.default
+def parity_history_cmd(
+    *,
+    tool: str = "",
+    reference: str = "",
+    record: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """List immutable parity record versions in chronological order with badges (WP47)."""
+    from bathos.parity.history import ParityHistoryError, query_parity_history
+    from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.schema import SchemaVersionError
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    try:
+        res = query_parity_history(
+            tool=tool,
+            reference=reference,
+            record_id=record,
+            parity_store=parity_store or None,
+            catalog_dir=catalog_dir or None,
+        )
+    except (
+        ParityHistoryError,
+        ParityLedgerError,
+        SchemaVersionError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+
+    if json_out:
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return
+
+    print(
+        f"parity history: {res['count']} record(s) "
+        f"(std {res['standard_version']}, probe {res['probe_contract_version']})"
+    )
+    for rec in res["records"]:
+        badge_t0 = (rec.get("badge") or {}).get("t0") or "(no badge)"
+        label_suffix = f" [{rec['schema_label']}]" if rec.get("schema_label") else ""
+        ref_rel = f" ref={rec['reference_release']}" if rec.get("reference_release") else ""
+        print(f"- {rec['revision']} (tool={rec['tool'] or 'unknown'}{ref_rel}){label_suffix}: {badge_t0}")
+
+
+@parity_history_app.command(name="diff")
+def parity_history_diff_cmd(
+    rev_a: str,
+    rev_b: str,
+    *,
+    tool: str = "",
+    reference: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    out: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Compare two parity record revisions in history and report regressions (WP47)."""
+    from bathos.parity.history import ParityHistoryError, diff_parity_history
+    from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.report_diff import ParityReportDiffError
+    from bathos.parity.schema import SchemaVersionError
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    try:
+        diff = diff_parity_history(
+            rev_a,
+            rev_b,
+            tool=tool,
+            reference=reference,
+            parity_store=parity_store or None,
+            catalog_dir=catalog_dir or None,
+        )
+    except (
+        ParityHistoryError,
+        ParityLedgerError,
+        ParityReportDiffError,
+        SchemaVersionError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+
+    rendered = json.dumps(diff, indent=2, sort_keys=True) + "\n"
+    if out:
+        Path(out).write_text(rendered, encoding="utf-8")
+        if not json_out:
+            print(f"wrote {out}")
+            return
+    if json_out:
+        print(rendered, end="")
+        return
+
+    print(f"diff: {diff['rev_a']['revision']} -> {diff['rev_b']['revision']}")
+    if diff["has_regressions"]:
+        print(f"regressions ({len(diff['regressions'])}):")
+        for reg in diff["regressions"]:
+            if reg["kind"] == "cell_verdict_regression":
+                print(
+                    f"  - REGRESSION cell {reg['cell_id']} ({reg.get('use_id')}): "
+                    f"{reg['from']} -> {reg['to']}"
+                )
+            else:
+                print(
+                    f"  - REGRESSION clause {reg['clause_id']}: {reg['from']} -> {reg['to']}"
+                )
+    else:
+        print("regressions: none")
+    print(rendered, end="")
+
+
 if __name__ == "__main__":
     app()

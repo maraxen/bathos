@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 STANDARD_VERSION = "1.0.0"
+PROBE_CONTRACT_VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?\Z")
 
 _SEMVER_RE = re.compile(r"^(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)\Z")
 _RECORD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,80}\Z")
@@ -253,6 +254,19 @@ class SchemaVersionResult:
 
 SchemaUpgrader = Callable[[Mapping[str, Any]], dict[str, Any]]
 _SCHEMA_UPGRADERS: dict[int, SchemaUpgrader] = {}
+_RECORD_UPGRADERS: dict[int, SchemaUpgrader] = {}
+
+
+def get_probe_contract_version() -> str:
+    """Return the active probe contract version from ``bathos.probe_bridge`` (WP47 / §3.15.4)."""
+    try:
+        from bathos.probe_bridge import CONTRACT_VERSION
+
+        if isinstance(CONTRACT_VERSION, str) and PROBE_CONTRACT_VERSION_RE.match(CONTRACT_VERSION.strip()):
+            return CONTRACT_VERSION.strip()
+    except ImportError:
+        pass
+    return "3.0"
 
 
 def register_schema_upgrader(from_major: int, upgrader: SchemaUpgrader) -> None:
@@ -265,6 +279,24 @@ def register_schema_upgrader(from_major: int, upgrader: SchemaUpgrader) -> None:
 def get_schema_upgrader(from_major: int) -> SchemaUpgrader | None:
     """Return the registered upgrade function for *from_major*, if any."""
     return _SCHEMA_UPGRADERS.get(from_major)
+
+
+def register_record_upgrader(from_major: int, upgrader: SchemaUpgrader) -> None:
+    """Register a record/report upgrade function from an older major version (WP47)."""
+    if isinstance(from_major, bool) or not isinstance(from_major, int) or from_major < 0:
+        raise ValueError(f"from_major must be a non-negative integer, got {from_major!r}")
+    _RECORD_UPGRADERS[from_major] = upgrader
+
+
+def get_record_upgrader(from_major: int) -> SchemaUpgrader | None:
+    """Return the registered record/report upgrade function for *from_major*, if any."""
+    return _RECORD_UPGRADERS.get(from_major)
+
+
+def unregister_schema_upgrader(from_major: int) -> None:
+    """Remove any registered declaration/record upgrader for *from_major* (for tests/fixtures)."""
+    _SCHEMA_UPGRADERS.pop(from_major, None)
+    _RECORD_UPGRADERS.pop(from_major, None)
 
 
 def parse_semver(version: Any) -> tuple[int, int, int]:
@@ -359,6 +391,77 @@ def upgrade_declaration(
             )
         return dict(upgrader(data)), res
     return dict(data), res
+
+
+def upgrade_v0_record_fixture(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Tested fixture upgrader transforming a major-0 declaration/result/report to 1.0.0 (WP47)."""
+    out: dict[str, Any] = dict(record)
+    if isinstance(out.get("parity"), Mapping):
+        parity_tbl = dict(out["parity"])
+        parity_tbl["schema_version"] = STANDARD_VERSION
+        parity_tbl.setdefault("prior_runs", [])
+        out["parity"] = parity_tbl
+    if "standard_version" in out or "cells" in out:
+        out["standard_version"] = STANDARD_VERSION
+        out.setdefault("probe_contract_version", get_probe_contract_version())
+        out.setdefault("amendments", [])
+        out.setdefault("prior_records_on_pair", 0)
+        out.setdefault("has_dirty_evidence_run", False)
+        out.setdefault("dirty_evidence_run_ids", [])
+    return out
+
+
+def upgrade_record_view(
+    record: Mapping[str, Any],
+    *,
+    own_version: str = STANDARD_VERSION,
+    require_upgrader: bool = True,
+) -> tuple[dict[str, Any], SchemaVersionResult]:
+    """Check record version and apply a registered older-major upgrader, labelling the view (WP47)."""
+    raw_ver: Any = record.get("standard_version")
+    if raw_ver is None and isinstance(record.get("parity"), Mapping):
+        raw_ver = record["parity"].get("schema_version")
+    if raw_ver is None:
+        raw_ver = record.get("schema_version")
+    res = check_schema_version(raw_ver, own_version=own_version)
+    ver_str = str(raw_ver)
+    if res.status == "unknown_newer_major":
+        raise SchemaVersionError(res.warning or f"Unsupported newer major version {ver_str!r}")
+    if res.status == "newer_minor_warning":
+        warnings.warn(res.warning or f"Newer minor version {ver_str!r}", UserWarning, stacklevel=2)
+        out = dict(record)
+        out["schema_label"] = "newer-minor-read-only"
+        return out, res
+    if res.status == "older_major_upgrade_needed":
+        d_maj, _, _ = parse_semver(ver_str)
+        upgrader = get_record_upgrader(d_maj) or get_schema_upgrader(d_maj)
+        if upgrader is None:
+            if require_upgrader:
+                raise SchemaVersionError(
+                    f"Record uses older major version {ver_str!r} (upgrade-needed) and no upgrader is registered"
+                )
+            out = dict(record)
+            out["schema_label"] = "upgrade-needed"
+            return out, res
+        upgraded = dict(upgrader(record))
+        label = f"upgraded from {ver_str}"
+        upgraded["schema_upgrade"] = {
+            "from_version": ver_str,
+            "to_version": own_version,
+            "label": label,
+        }
+        upgraded["schema_label"] = label
+        return upgraded, SchemaVersionResult(
+            status=res.status,
+            declared_version=res.declared_version,
+            own_version=res.own_version,
+            can_read=True,
+            can_grade=True,
+            warning=res.warning,
+            label=label,
+            upgrade_available=True,
+        )
+    return dict(record), res
 
 
 @dataclass(frozen=True)
@@ -3062,6 +3165,16 @@ def validate_result_structure(result: Mapping[str, Any]) -> list[ValidationIssue
     sv = result.get("standard_version")
     if isinstance(sv, str) and not _SEMVER_RE.match(sv):
         issues.append(ValidationIssue("result.standard_version", "RESULT_SCHEMA", f"invalid semver {sv!r}"))
+    if "probe_contract_version" in result and result.get("probe_contract_version") is not None:
+        pcv = result.get("probe_contract_version")
+        if not isinstance(pcv, str) or not PROBE_CONTRACT_VERSION_RE.match(pcv):
+            issues.append(
+                ValidationIssue(
+                    "result.probe_contract_version",
+                    "RESULT_SCHEMA",
+                    f"invalid probe_contract_version {pcv!r}",
+                )
+            )
     rsha = result.get("record_sha256")
     if isinstance(rsha, str) and not _SHA256_HEX_RE.match(rsha):
         issues.append(ValidationIssue("result.record_sha256", "RESULT_SCHEMA", f"invalid record_sha256 {rsha!r}"))

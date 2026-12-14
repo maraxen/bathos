@@ -258,8 +258,9 @@ def register_parity_record(
     )
     result_sha = hashlib.sha256(result_bytes).hexdigest()
 
-    # Ensure the declaration blob is present in the content-addressed store.
+    # Ensure the declaration and verified result blobs are present in the content-addressed store.
     store.put_bytes(raw_bytes)
+    store.put_bytes(result_bytes)
 
     resolved_grade_run_id = (
         grade_run_id.strip()

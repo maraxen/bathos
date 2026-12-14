@@ -165,6 +165,7 @@ from bathos.parity.schema import (
     check_schema_version,
     compute_cell_id,
     evidence_run_counts_as_dirty,
+    get_probe_contract_version,
     is_sha256_hex,
     resolve_authoritative_reference,
     revision11_missing_fields,
@@ -4449,6 +4450,7 @@ def _build_result_payload(
     payload: dict[str, Any] = {
         "schema_version": "parity_result.v1",
         "standard_version": STANDARD_VERSION,
+        "probe_contract_version": get_probe_contract_version(),
         "record_id": record_id,
         "record_sha256": decl_sha,
         "ledger_entry_id": None,

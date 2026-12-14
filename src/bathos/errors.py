@@ -292,6 +292,9 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     MISSING_CONFIG = "missing_config"
     AMBIGUOUS_WORKSPACE_ROOT = "ambiguous_workspace_root"
 
+    # Parity WP47 history and schema evolution error (spec 261123 §3.15.4-5, §12.2 WP47).
+    PARITY_HISTORY_ERROR = "parity_history_error"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -505,6 +508,8 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     # MCP workspace / project_root fail-closed resolution (#7234, Track M2).
     BathosErrorCode.MISSING_CONFIG: "Pass project_root explicitly, set BTH_WORKSPACE_ROOT, configure a single MCP workspace root, or run from a project directory with .bth.toml (run `bth init` to create one).",
     BathosErrorCode.AMBIGUOUS_WORKSPACE_ROOT: "Multiple or mixed MCP workspace roots are active; pass an explicit project_root argument or set BTH_WORKSPACE_ROOT.",
+    # Parity WP47 history and schema evolution (spec 261123 §3.15.4-5, §12.2 WP47).
+    BathosErrorCode.PARITY_HISTORY_ERROR: "Check the parity store path, revision identifiers (`<record_id>@<sha12>` or `<record_id>`), and registered schema upgrade functions (`bth parity history`).",
 }
 
 
@@ -875,6 +880,8 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     # MCP workspace / project_root fail-closed resolution (#7234, Track M2)
     "MissingConfigError": BathosErrorCode.MISSING_CONFIG,
     "AmbiguousWorkspaceRootError": BathosErrorCode.AMBIGUOUS_WORKSPACE_ROOT,
+    # Parity WP47 history & schema evolution (spec 261123 §3.15.4-5)
+    "ParityHistoryError": BathosErrorCode.PARITY_HISTORY_ERROR,
 }
 
 
