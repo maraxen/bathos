@@ -12,9 +12,11 @@ bathos is a standalone experiment tracking CLI for a single researcher across 10
 
 ## Current Status (as of 2026-12-14)
 
-**Latest: v0.22.1 (2026-12-14) — 7,600+ tests collected.**
+**Latest: v0.23.0 (2026-12-14) — 7,600+ tests collected.**
 
 Full version history is in [`CHANGELOG.md`](CHANGELOG.md). Summary of recent versions:
+
+- **Parity Bundle Pack, History/Claim Binding, Stack-Agnostic Probe Ingest & MCP Root Hardening (`v0.23.0`)** — Fail-closed MCP `project_root` & CWD-independence across `bathos` MCP tools (`#239`, `#7234`); `WP54` parity-store migration onto `cisternal_core.pack` & unconditional `cisternal-core[numpy]` metrics backend (`#240`); `WP51`+`WP47` claim `parity_record` binding, `bth parity history` / `history diff`, & schema-upgrade registry (`#241`); and `WP28`+`WP13` stack-agnostic `ProbeRecord` ingest (`bathos.probe_stack`) & `torch_env` plugin adapter (`#242`, `#3995`)
 
 - **S5 Sidecar Outcome Lints & Clean-Room Evidence First Slice (`v0.22.0`)** — DuckDB 3VL derived-negation (`PREREG-012`), fail-closed NULL dry-run with list/dict witness probes (`PREREG-013`), and plan-literal / column-arithmetic (`PREREG-014`) sidecar lints + `PREREG-012..PREREG-014` corpus rule cards (`#3989`, `#232`); plus clean-room evidence first slice (`bth cleanroom session open/seal`, `G01_IMPL_PATHS`, `PF6` gates, `cleanroom_record_id`, independence-claim refusal, and G06 same-repo `in_house` reference check; `#230`)
 
