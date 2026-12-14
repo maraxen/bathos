@@ -10,9 +10,9 @@ bathos is a standalone experiment tracking CLI for a single researcher across 10
 
 ---
 
-## Current Status (as of 2026-12-11)
+## Current Status (as of 2026-12-14)
 
-**Latest: v0.22.0 (2026-12-11) — 7,600+ tests collected.**
+**Latest: v0.22.1 (2026-12-14) — 7,600+ tests collected.**
 
 Full version history is in [`CHANGELOG.md`](CHANGELOG.md). Summary of recent versions:
 

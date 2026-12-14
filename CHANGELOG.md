@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.1] - 2026-12-14
+
 ### Changed
 - `bth claim register` now refuses a claim that asserts independence (spec D11); before, such a claim registered and was refused only at validate, attest or conclude. `validate_claim` also emits the refusal on the ambiguous-prefix, not-compacted and bad-`comparison_kind` branches, the refusal is the first error when others exist, and `bth campaign conclude` prints it in every mode.
 - Confound labels in claim-validation messages now appear only inside a `claim_text="..."` field (message wording changed); string values `"false"`, `"no"`, `"0"` and `""` no longer count as asserting independence.
