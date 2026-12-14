@@ -121,6 +121,12 @@ torch = "bathos.adapters.torch_env:capture_env"
 [project.entry-points."bathos.compared_call_env"]
 torch = "bathos.adapters.torch_env:capture_compared_call_env"
 
+[project.entry-points."bathos.invariants"]
+reachability = "bathos.invariants.checkers.reachability:ReachabilityInvariantPlugin"
+provenance = "bathos.invariants.checkers.provenance:ProvenanceInvariantPlugin"
+reconstructability = "bathos.invariants.checkers.reconstructability:ReconstructabilityInvariantPlugin"
+categorical = "bathos.invariants.checkers.categorical:CategoricalInvariantPlugin"
+
 [tool.uv]
 # Prereleases are REQUIRED, not merely tolerated.
 #
