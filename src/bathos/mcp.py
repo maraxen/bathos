@@ -12438,25 +12438,35 @@ def parity_history_tool(
 
     eff_store = parity_store.strip() or store_root.strip() or None
     start_dir: Path | None = None
-    if project_root.strip():
-        root_path = Path(project_root.strip()).expanduser()
-        if not root_path.is_dir():
-            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(root_path))
-        start_dir = root_path.resolve()
+    explicit_root = _coalesce_root(project_root)
+    if explicit_root is not None:
+        if not explicit_root.is_dir():
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(explicit_root))
+        start_dir = explicit_root.resolve()
     else:
         env_store = os.environ.get("BTH_PARITY_STORE", "").strip()
         store_hint = eff_store or (env_store if env_store.lower() != "none" else "")
-        if not store_hint:
-            return _shape_error(
-                "parity_history",
-                BathosErrorCode.INVALID_PARAM,
-                ValueError(
-                    "Specify project_root, parity_store / store_root, or BTH_PARITY_STORE; "
-                    "parity_history does not infer a parity store from process cwd."
-                ),
+        if store_hint:
+            store_path = Path(store_hint).expanduser()
+            start_dir = (
+                store_path.resolve() if store_path.is_dir() else store_path.resolve().parent
             )
-        store_path = Path(store_hint).expanduser()
-        start_dir = store_path.resolve() if store_path.is_dir() else store_path.resolve().parent
+        else:
+            ambient_root = _resolve_project_root(None, fallback_cwd=False)
+            if ambient_root is None:
+                return _shape_error(
+                    "parity_history",
+                    BathosErrorCode.INVALID_PARAM,
+                    ValueError(
+                        "Specify project_root, BTH_WORKSPACE_ROOT, parity_store / store_root, or BTH_PARITY_STORE; "
+                        "parity_history does not infer a parity store from process cwd."
+                    ),
+                )
+            if not ambient_root.is_dir():
+                raise FileNotFoundError(
+                    errno.ENOENT, os.strerror(errno.ENOENT), str(ambient_root)
+                )
+            start_dir = ambient_root.resolve()
 
     try:
         if bool(rev_a.strip()) ^ bool(rev_b.strip()):
