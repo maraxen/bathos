@@ -311,41 +311,23 @@ class TestDistributionalMetrics:
 
 class TestDelegationFallbackAndSealedReferenceGuard:
     def test_delegation_when_cisternal_core_is_importable(self) -> None:
-        try:
-            import cisternal_core.compare  # noqa: F401
-        except ImportError:
-            pytest.skip("cisternal_core not on PYTHONPATH")
+        import cisternal_core.compare  # noqa: F401
+
         info = get_stats_backend_info()
         assert info["provider"] == "cisternal-core"
 
-    def test_offline_fallback_without_cisternal_core_in_subprocess(self) -> None:
+    def test_nc_unconditional_cisternal_core_refuses_when_missing_in_subprocess(self) -> None:
         script = (
             "import sys\n"
-            "import numpy as np\n"
             "sys.modules['cisternal_core'] = None\n"
             "sys.modules['cisternal_core.compare'] = None\n"
-            "from bathos.parity.metrics import (\n"
-            "    compare_association, compare_ci_within_margin, compare_tost, get_stats_backend_info\n"
-            ")\n"
-            "assert get_stats_backend_info()['provider'] == 'bathos-fallback'\n"
-            "rng = np.random.default_rng(11)\n"
-            "x = rng.normal(loc=0.0, scale=0.1, size=200)\n"
-            "y = 0.9 * x + 0.05 * rng.normal(size=200)\n"
-            "ra = compare_association(x, y, method='spearman')\n"
-            "assert ra.status == 'ok' and ra.value > 0.8\n"
-            "rt = compare_association(np.ones(5), np.arange(5, dtype=float), method='kendall')\n"
-            "assert rt.value is None and rt.status == 'undefined'\n"
-            "rc = compare_ci_within_margin(x, x + 0.001, delta=0.2, n_bootstrap=500, seed=0)\n"
-            "assert rc.equivalent is True\n"
             "try:\n"
-            "    import scipy.stats\n"
-            "    has_scipy = True\n"
-            "except ImportError:\n"
-            "    has_scipy = False\n"
-            "if has_scipy:\n"
-            "    rtost = compare_tost(x, x + 0.001, delta=0.1)\n"
-            "    assert rtost.equivalent is True\n"
-            "print('FALLBACK_OK')\n"
+            "    import bathos.parity.metrics\n"
+            "except ImportError as exc:\n"
+            "    assert 'cisternal-core[numpy]' in str(exc), str(exc)\n"
+            "    print('REFUSED_OK')\n"
+            "else:\n"
+            "    raise AssertionError('Expected ImportError when cisternal_core is missing')\n"
         )
         env = dict(os.environ)
         env["PYTHONPATH"] = WORKTREE_SRC
@@ -357,7 +339,7 @@ class TestDelegationFallbackAndSealedReferenceGuard:
             check=False,
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
-        assert "FALLBACK_OK" in proc.stdout
+        assert "REFUSED_OK" in proc.stdout
 
     def test_sealed_reference_guard_overrides_manifest_and_refuses_mismatch(
         self, tmp_path: Path
