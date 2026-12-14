@@ -145,6 +145,7 @@ viz = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "bathos-parity-runner" },
     { name = "import-linter" },
     { name = "pytest" },
     { name = "pytest-cov" },
@@ -188,6 +189,7 @@ provides-extras = ["viz", "stats", "torch", "docs", "dev"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "bathos-parity-runner", editable = "packages/bathos-parity-runner" },
     { name = "import-linter", specifier = ">=2.1" },
     { name = "pytest", specifier = ">=8" },
     { name = "pytest-cov", specifier = ">=5" },

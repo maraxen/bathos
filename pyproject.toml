@@ -89,6 +89,7 @@ dev = [
 ]
 [dependency-groups]
 dev = [
+    "bathos-parity-runner",
     "pytest>=8",
     "pytest-tmp-files>=0.0.2",
     "pytest-json-report>=1.5",
@@ -159,6 +160,9 @@ prerelease = "allow"
 
 [tool.uv.workspace]
 members = ["packages/bathos-parity-runner"]
+
+[tool.uv.sources]
+bathos-parity-runner = { workspace = true }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/bathos"]
