@@ -136,6 +136,11 @@ logger = logging.getLogger(__name__)
 
 _REQUIRED_ENVELOPE_KEYS = ("v", "eid", "kind", "entity", "ts", "data")
 
+
+def is_telemetry_log_filename(name: str) -> bool:
+    """Return True for diagnostic telemetry JSONL files (``events.*.jsonl``) that must not be ingested."""
+    return name.startswith("events.") and name.endswith(".jsonl") and len(name) > len("events..jsonl")
+
 # Event kinds whose entity is a single run_id and which the run fold cares
 # about. Anything else touching a run entity (there is none yet, wave a) is
 # still refolded because the affected-entity set is derived from `entity`,
@@ -1748,6 +1753,9 @@ def fold_roots_into(db_path: Path, roots: list[tuple[str, str, Path]]) -> Ingest
                         existing_receipts[rec_key] = rec_tuple
                         affected_run_ids.add(rec_run_id)
             for seg in sorted(log_dir.glob("*.jsonl")):
+                if is_telemetry_log_filename(seg.name):
+                    logger.debug("runlog: skipping diagnostic telemetry file %s", seg)
+                    continue
                 wm_key = (root_kind, root_id, seg.name)
                 prev_offset = watermarks.get(wm_key, 0)
                 size = seg.stat().st_size

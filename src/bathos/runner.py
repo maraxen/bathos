@@ -2625,6 +2625,7 @@ def _run_script_impl(
         sidecar_inputs_err = sidecar_inputs_err or "cli_inputs_invalid"
 
     if sidecar_inputs_err or sidecar_inputs or sidecar_corpus_file or cli_inputs:
+        from bathos.errors import ParityStoreError
         from bathos.parity.corpus import (
             CorpusError,
             canonical_input_digests_json,
@@ -2673,7 +2674,7 @@ def _run_script_impl(
                 if cli_json is not None:
                     combined.extend(json.loads(cli_json))
             run_input_digests = canonical_input_digests_json(combined)
-        except (CorpusError, ParityStoreConfigError, OSError, ValueError) as exc:
+        except (CorpusError, ParityStoreError, ParityStoreConfigError, OSError, ValueError) as exc:
             err_msg = str(exc)
             event("run.error", phase="input_digests", exc_type=type(exc).__name__, exc_msg=err_msg)
             print(f"Error: input_digests_invalid: {err_msg}", file=sys.stderr)

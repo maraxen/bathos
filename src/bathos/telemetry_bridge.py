@@ -58,9 +58,17 @@ def init_via_cisternal(
 
     import cisternal
 
-    from bathos.telemetry import _get_default_log_dir, task_id_var
+    from bathos.telemetry import _get_default_log_dir, _is_forbidden_runlog_path, task_id_var
 
-    resolved = Path(log_dir) if log_dir is not None else _get_default_log_dir()
+    if log_dir is not None:
+        resolved = Path(log_dir).expanduser()
+        if _is_forbidden_runlog_path(resolved):
+            raise ValueError(
+                f"Refusing to initialize cisternal telemetry inside runlog directory '{resolved}' "
+                "(.bth/log/ or .bth/log-mirror/), violating Hard Invariant B3-3."
+            )
+    else:
+        resolved = _get_default_log_dir()
     cisternal.init(
         log_dir=resolved,
         max_bytes=max_bytes,

@@ -13,6 +13,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .ingest import is_telemetry_log_filename
 from .project_id import live_roots_with_id
 from .writer import mirror_dir_for
 
@@ -30,6 +31,8 @@ def _collect_eids(log_dir: Path) -> set[str]:
     if not log_dir.exists():
         return eids
     for segment_file in log_dir.glob("*.jsonl"):
+        if is_telemetry_log_filename(segment_file.name):
+            continue
         for raw_line in segment_file.read_text(errors="replace").splitlines():
             if not raw_line.strip():
                 continue
@@ -75,6 +78,8 @@ def restore_from_mirror(
     written_segments: list[Path] = []
 
     for segment_file in sorted(mirror_dir.glob("*.jsonl")):
+        if is_telemetry_log_filename(segment_file.name):
+            continue
         recovered_lines: list[str] = []
         for raw_line in segment_file.read_text(errors="replace").splitlines():
             if not raw_line.strip():

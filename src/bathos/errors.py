@@ -302,6 +302,9 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     INVARIANT_SIBLING_PARITY_REFUSAL = "invariant_sibling_parity_refusal"
     INVARIANT_SEAM_EXPLOSION = "invariant_seam_explosion"
 
+    # Parity store fail-closed location / sync error (Debt #3951).
+    PARITY_STORE_ERROR = "parity_store_error"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -522,6 +525,8 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     # Invariants WP26 (redsox fold-in).
     BathosErrorCode.INVARIANT_SIBLING_PARITY_REFUSAL: "Disable sibling_parity_governed in the invariants config; sibling-parity tests belong in the target codebase.",
     BathosErrorCode.INVARIANT_SEAM_EXPLOSION: "Narrow target_source_root or increase max_seams_threshold in the invariants config.",
+    # Parity store fail-closed location / sync error (Debt #3951).
+    BathosErrorCode.PARITY_STORE_ERROR: "Configure the parity store outside any .git or .myxcel_provenance.json checkout (or opt in explicitly with allow_in_repo=True, --allow-in-repo-store, or BTH_ALLOW_IN_REPO_PARITY_STORE=1).",
 }
 
 
@@ -899,6 +904,8 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     # Invariants WP26 (redsox fold-in)
     "SiblingParityLeakRefusal": BathosErrorCode.INVARIANT_SIBLING_PARITY_REFUSAL,
     "SeamExplosionError": BathosErrorCode.INVARIANT_SEAM_EXPLOSION,
+    # Parity store fail-closed location / sync (Debt #3951)
+    "ParityStoreError": BathosErrorCode.PARITY_STORE_ERROR,
 }
 
 
@@ -1896,3 +1903,9 @@ class SeamExplosionError(BathosError):
     """Raised when candidate seams exceed max_seams_threshold (WP26)."""
 
     code: BathosErrorCode = BathosErrorCode.INVARIANT_SEAM_EXPLOSION
+
+
+class ParityStoreError(BathosError):
+    """Raised when parity-store resolution or sync refuses an unsafe or in-repo store path."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_STORE_ERROR

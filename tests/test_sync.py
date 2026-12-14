@@ -408,3 +408,138 @@ def test_pull_cluster_log_mixed_real_exit_codes(tmp_path: Path):
     assert [f["label"] for f in result.failures] == ["log"]
     assert "refused" in result.failures[0]["error"]
     assert result.any_pulled is True
+
+
+# ---------------------------------------------------------------------------
+# Debt #4084: _REMOTE_SELECTIVE_EXPORT_PY Python 3.6 compatibility
+# ---------------------------------------------------------------------------
+
+
+def test_remote_selective_export_py_no_py37_subprocess_kwargs_or_fromisoformat() -> None:
+    """AST regression check: _REMOTE_SELECTIVE_EXPORT_PY must avoid Python 3.7+ APIs."""
+    import ast
+
+    from bathos.sync import _REMOTE_SELECTIVE_EXPORT_PY
+
+    tree = ast.parse(_REMOTE_SELECTIVE_EXPORT_PY)
+    sub_calls = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr == "fromisoformat":
+                raise AssertionError("_REMOTE_SELECTIVE_EXPORT_PY must not use datetime.fromisoformat (Py3.7+)")
+            if node.func.attr == "run" and isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess":
+                sub_calls += 1
+                kw_names = {kw.arg for kw in node.keywords}
+                assert "capture_output" not in kw_names, "capture_output is Python 3.7+"
+                assert "text" not in kw_names, "text= is Python 3.7+; use universal_newlines=True"
+                assert {"stdout", "stderr", "universal_newlines"} <= kw_names
+    assert sub_calls == 3
+
+
+def test_remote_selective_export_py_runs_under_python36_subprocess_signature(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Simulate a Python 3.6 remote runtime (no capture_output/text/fromisoformat)."""
+    import datetime as dt_mod
+    import json
+    import shutil
+    import subprocess
+    import sys
+    from io import StringIO
+
+    from bathos.sync import _REMOTE_SELECTIVE_EXPORT_PY
+
+    # Strict Python 3.6 subprocess.run signature (no capture_output, no text)
+    def py36_subprocess_run(
+        *popenargs,
+        input=None,  # noqa: ARG001
+        stdin=None,  # noqa: ARG001
+        stdout=None,
+        stderr=None,
+        shell=False,  # noqa: ARG001
+        cwd=None,  # noqa: ARG001
+        timeout=None,  # noqa: ARG001
+        check=False,  # noqa: ARG001
+        universal_newlines=False,
+        encoding=None,  # noqa: ARG001
+        errors=None,  # noqa: ARG001
+        env=None,  # noqa: ARG001
+    ):
+        assert universal_newlines is True
+        assert stdout == subprocess.PIPE
+        assert stderr == subprocess.PIPE
+        cmd = popenargs[0]
+        if cmd[1:4] == ["bundle", "export", "--help"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="Usage: bth bundle export", stderr="")
+        if cmd[1] == "find":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    {
+                        "runs": [
+                            {"id": "run_old", "timestamp": "2026-01-01T00:00:00Z"},
+                            {"id": "run_new", "timestamp": "2026-06-01T12:30:00+00:00"},
+                        ]
+                    }
+                ),
+                stderr="",
+            )
+        if cmd[1:3] == ["bundle", "export"]:
+            rid = cmd[3]
+            out_path = Path(cmd[cmd.index("-o") + 1])
+            out_path.write_bytes(b"bundle")
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({"run_id": rid, "ok": True}),
+                stderr="",
+            )
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    # Negative control: strict shim rejects capture_output=True / text=True
+    with pytest.raises(TypeError):
+        py36_subprocess_run(["echo"], capture_output=True)
+    with pytest.raises(TypeError):
+        py36_subprocess_run(["echo"], text=True)
+
+    # Emulate Python 3.6 datetime (without fromisoformat)
+    class Py36Datetime(dt_mod.datetime):
+        @classmethod
+        def fromisoformat(cls, *_a, **_kw):  # pragma: no cover - must never be called
+            raise AttributeError("fromisoformat does not exist in Python 3.6")
+
+    fake_home = tmp_path / "remote_home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/local/bin/bth")
+    monkeypatch.setattr(subprocess, "run", py36_subprocess_run)
+    monkeypatch.setattr(dt_mod, "datetime", Py36Datetime)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "remote_export.py",
+            json.dumps(
+                {
+                    "run_ids": [],
+                    "project": "demo",
+                    "since_iso": "2026-05-01T00:00:00Z",
+                    "include_outputs": False,
+                    "with_campaign": False,
+                    "allow_missing_sidecar": False,
+                    "dry_run": False,
+                }
+            ),
+        ],
+    )
+    buf = StringIO()
+    monkeypatch.setattr(sys, "stdout", buf)
+
+    ns: dict = {}
+    exec(compile(_REMOTE_SELECTIVE_EXPORT_PY, "<remote_export>", "exec"), ns)
+
+    result = json.loads(buf.getvalue())
+    assert result["mode"] == "bundle"
+    assert result["matched_runs"] == ["run_new"]
+    assert len(result["staged_files"]) == 1

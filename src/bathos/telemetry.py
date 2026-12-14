@@ -222,6 +222,14 @@ def init_telemetry(
     if _INITIALIZED:
         return
 
+    if log_dir is not None:
+        explicit_dir = Path(log_dir).expanduser()
+        if _is_forbidden_runlog_path(explicit_dir):
+            raise ValueError(
+                f"Refusing to initialize telemetry inside runlog directory '{explicit_dir}' "
+                "(.bth/log/ or .bth/log-mirror/), violating Hard Invariant B3-3."
+            )
+
     from bathos.telemetry_bridge import init_via_cisternal
 
     if init_via_cisternal(
@@ -239,7 +247,7 @@ def init_telemetry(
     # Resolve log_dir
     if log_dir is None:
         log_dir = _get_default_log_dir()
-    log_dir = Path(log_dir)
+    log_dir = Path(log_dir).expanduser()
 
     # Ensure log_dir exists
     try:
@@ -474,29 +482,61 @@ def _parse_telemetry_filename(filename: str) -> tuple[str, int | None]:
     return socket.gethostname(), None
 
 
+def _safe_fallback_log_dir() -> Path:
+    """Return a diagnostic telemetry directory guaranteed outside run-log dirs."""
+    if cat_env := os.environ.get("BTH_CATALOG_DIR"):
+        cand = Path(cat_env).expanduser() / "logs"
+        if not _is_forbidden_runlog_path(cand):
+            return cand
+
+    from bathos.config import default_catalog_dir
+
+    cand = default_catalog_dir() / "logs"
+    if not _is_forbidden_runlog_path(cand):
+        return cand
+
+    import tempfile
+
+    return Path(tempfile.gettempdir()) / "bathos_logs"
+
+
 def _get_default_log_dir() -> Path:
     """Resolve default log directory.
 
     Order: _DEFAULT_LOG_DIR (for tests) → BTH_LOG_DIR env var → BTH_CATALOG_DIR / logs → default_catalog_dir() / logs.
+    Never resolves inside a project run log (.bth/log/) or log-mirror (.bth/log-mirror/).
     """
+    global _lazy_init_warning_shown
+
     # Check module variable (for test monkeypatch)
     if _DEFAULT_LOG_DIR is not None:
+        if _is_forbidden_runlog_path(_DEFAULT_LOG_DIR):
+            raise ValueError(
+                f"Refusing to initialize telemetry inside runlog directory '{_DEFAULT_LOG_DIR}' "
+                "(.bth/log/ or .bth/log-mirror/), violating Hard Invariant B3-3."
+            )
         return _DEFAULT_LOG_DIR
 
     if env_dir := os.environ.get("BTH_LOG_DIR"):
-        return Path(env_dir)
+        env_path = Path(env_dir).expanduser()
+        if _is_forbidden_runlog_path(env_path):
+            fallback = _safe_fallback_log_dir()
+            if not _lazy_init_warning_shown:
+                print(
+                    f"WARNING: BTH_LOG_DIR ({env_path}) points inside a runlog directory "
+                    f"(.bth/log/ or .bth/log-mirror/); isolating telemetry to {fallback}",
+                    file=sys.stderr,
+                )
+                _lazy_init_warning_shown = True
+            return fallback
+        return env_path
 
-    if cat_env := os.environ.get("BTH_CATALOG_DIR"):
-        return Path(cat_env) / "logs"
-
-    from bathos.config import default_catalog_dir
-
-    return default_catalog_dir() / "logs"
+    return _safe_fallback_log_dir()
 
 
 def _is_forbidden_runlog_path(path: Path | str) -> bool:
     """Return True if path is within a project run log (.bth/log/) or log-mirror."""
-    parts = Path(path).resolve().parts
+    parts = Path(path).expanduser().resolve().parts
     for i in range(len(parts) - 1):
         if parts[i] == ".bth" and parts[i + 1] in ("log", "log-mirror"):
             return True

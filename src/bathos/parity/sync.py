@@ -1,0 +1,542 @@
+"""Remote parity-store synchronization (Debt #3951).
+
+Pushes out-of-repo declaration/ledger state (``declarations/``, ``ledger/``,
+``judgements/``) to a remote host and pulls ``evidence/`` plus its referenced
+content-addressed blobs (``<sha[:2]>/<sha>``) back via ``rsync``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import posixpath
+import re
+import subprocess
+import tempfile
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from bathos.cluster_catalog import _quote_remote_dest
+from bathos.config import ProjectConfig, find_project_config, load_project_config
+from bathos.errors import ParityStoreError
+from bathos.parity.store import (
+    _HEX64_RE,
+    require_parity_store,
+    resolve_start_dir,
+)
+from bathos.sync import _SSH_BASE, _SYNC_TIMEOUT_S, _popen_rsync_watchdog
+from bathos.telemetry import event
+
+PUSH_SUBDIRS: tuple[str, ...] = ("declarations", "ledger", "judgements")
+_RSYNC_SSH_OPTS = "ssh -o ConnectTimeout=10 -o BatchMode=yes"
+_PROGRESS2_RE = re.compile(
+    r"\s*([\d,]+)\s+(\d+)%\s+([\d.]+\S*)\s+\S+(?:\s+\(xfr#(\d+),.*\))?"
+)
+_REQUIRED_EVIDENCE_SHA_KEYS: tuple[str, ...] = (
+    "manifest_sha256",
+    "ours_bundle_sha256",
+    "reference_bundle_sha256",
+)
+_OPTIONAL_EVIDENCE_SHA_KEYS: tuple[str, ...] = (
+    "reference_dump_sha256",
+    "ref_env_blob_sha256",
+    "corpus_sha256",
+)
+
+
+@dataclass(frozen=True)
+class ParitySyncResult:
+    """Summary of a ``bth parity sync`` run."""
+
+    remote: str
+    host: str
+    local_store: Path
+    remote_store: str
+    pushed_dirs: tuple[str, ...]
+    skipped_push_dirs: tuple[str, ...]
+    pulled_evidence: bool
+    pulled_blobs: tuple[str, ...]
+    missing_blobs: tuple[str, ...]
+    transferred_files: int
+    duration_s: float
+    dry_run: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize result to a JSON-friendly dictionary."""
+        return {
+            "ok": True,
+            "remote": self.remote,
+            "host": self.host,
+            "local_store": str(self.local_store),
+            "remote_store": self.remote_store,
+            "pushed_dirs": list(self.pushed_dirs),
+            "skipped_push_dirs": list(self.skipped_push_dirs),
+            "pulled_evidence": self.pulled_evidence,
+            "pulled_blobs": list(self.pulled_blobs),
+            "missing_blobs": list(self.missing_blobs),
+            "transferred_files": self.transferred_files,
+            "duration_s": self.duration_s,
+            "dry_run": self.dry_run,
+        }
+
+
+def _validate_remote_token(value: str, label: str) -> str:
+    cleaned = str(value).strip()
+    if not cleaned:
+        raise ParityStoreError(f"Parity sync {label} must not be empty")
+    if any(ch in cleaned for ch in ("\n", "\r", "\x00")):
+        raise ParityStoreError(f"Parity sync {label} contains forbidden control characters")
+    if cleaned.startswith("-"):
+        raise ParityStoreError(f"Parity sync {label} must not start with '-' ({cleaned!r})")
+    return cleaned
+
+
+def _norm_remote_posix(path: str) -> str:
+    raw = path.strip()
+    if raw.startswith("/~/"):
+        raw = raw[1:]
+    if raw == "~":
+        return "/__BTH_REMOTE_HOME__"
+    if raw.startswith("~/"):
+        return posixpath.normpath("/__BTH_REMOTE_HOME__/" + raw[2:])
+    return posixpath.normpath(raw)
+
+
+def is_remote_store_in_repo(remote_store: str, remote_root: str) -> bool:
+    """Return True if *remote_store* is relative or lies under *remote_root*."""
+    cleaned = remote_store.strip()
+    if not cleaned:
+        return True
+    if not (cleaned.startswith("/") or cleaned == "~" or cleaned.startswith("~/")):
+        return True
+    if not remote_root or not remote_root.strip():
+        return False
+    norm_store = _norm_remote_posix(cleaned)
+    norm_root = _norm_remote_posix(remote_root)
+    return norm_store == norm_root or norm_store.startswith(norm_root.rstrip("/") + "/")
+
+
+def _probe_remote_parity_store(
+    host: str,
+    remote_root: str,
+    *,
+    allow_in_repo: bool,
+) -> str:
+    """Query ``bth parity where --json`` on *host* anchored at *remote_root*."""
+    allow_flag = " --allow-in-repo-store" if allow_in_repo else ""
+    quoted_root = _quote_remote_dest(remote_root)
+    script = (
+        f"cd -- {quoted_root} && "
+        f'BTH_BIN=$(command -v bth || echo "$HOME/.local/bin/bth") && '
+        f'"$BTH_BIN" parity where --json{allow_flag}'
+    )
+    proc = subprocess.run(
+        [*_SSH_BASE, host, "--", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"ssh exit {proc.returncode}").strip()
+        raise ParityStoreError(f"Failed to resolve remote parity store on {host}: {err}")
+    try:
+        payload = json.loads((proc.stdout or "").strip() or "{}")
+    except json.JSONDecodeError as exc:
+        raise ParityStoreError(
+            f"Invalid JSON from remote `bth parity where` on {host}: {(proc.stdout or '')[:200]}"
+        ) from exc
+    remote_path = payload.get("path")
+    if not isinstance(remote_path, str) or not remote_path.strip():
+        raise ParityStoreError(
+            f"No parity store configured on remote {host!r} (source={payload.get('source', 'off')}). "
+            "Pass --remote-store, set [remotes.<name>].parity_store in .bth.toml, or configure "
+            "[tool.bathos.parity] / ~/.config/bathos/config.toml on the remote."
+        )
+    return remote_path.strip()
+
+
+def resolve_remote_parity_store(
+    remote_name: str,
+    remote_config: Mapping[str, Any],
+    *,
+    remote_store: str | None = None,
+    allow_in_repo: bool = False,
+) -> tuple[str, str, str]:
+    """Resolve ``(host, remote_root, remote_store_path)`` and fail closed if in-repo."""
+    host = _validate_remote_token(str(remote_config.get("host") or ""), f"remotes.{remote_name}.host")
+    remote_root = str(remote_config.get("remote_root") or "").strip()
+
+    if remote_store is not None and str(remote_store).strip():
+        candidate = str(remote_store).strip()
+    elif remote_config.get("parity_store"):
+        candidate = str(remote_config["parity_store"]).strip()
+    else:
+        if not remote_root:
+            raise ParityStoreError(
+                f"Remote '{remote_name}' has neither remote_root nor parity_store configured"
+            )
+        candidate = _probe_remote_parity_store(host, remote_root, allow_in_repo=allow_in_repo)
+
+    candidate = _validate_remote_token(candidate, "remote_store").rstrip("/")
+    if not candidate:
+        raise ParityStoreError("Parity sync remote_store must not be '/' or empty")
+    if not allow_in_repo and is_remote_store_in_repo(candidate, remote_root):
+        raise ParityStoreError(
+            f"Refusing in-repo remote parity store path {candidate!r} inside remote_root "
+            f"{remote_root!r} on {remote_name!r}. Configure an out-of-repo store path or opt in "
+            "with allow_in_repo=True / --allow-in-repo-store / BTH_ALLOW_IN_REPO_PARITY_STORE=1."
+        )
+    return host, remote_root, candidate
+
+
+def _ensure_remote_dirs(host: str, dirs: Sequence[str]) -> None:
+    if not dirs:
+        return
+    quoted = " ".join(_quote_remote_dest(d) for d in dirs)
+    proc = subprocess.run(
+        [*_SSH_BASE, host, "--", f"mkdir -p -- {quoted}"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"ssh exit {proc.returncode}").strip()
+        raise RuntimeError(f"Failed creating remote parity store directories on {host}: {err}")
+
+
+def _run_rsync_cmd(
+    cmd: list[str],
+    *,
+    direction: str,
+    remote_name: str,
+    src: str,
+    dst: str,
+) -> int:
+    event(
+        "parity.sync_rsync_start",
+        direction=direction,
+        remote=remote_name,
+        src=src,
+        dst=dst,
+    )
+    start_time = time.time()
+    total_bytes = 0
+    total_files = 0
+    proc, watchdog_fired = _popen_rsync_watchdog(cmd)
+    try:
+        if proc.stderr is not None:
+            for raw_line in iter(proc.stderr.readline, ""):
+                if not raw_line:
+                    break
+                line = raw_line.strip()
+                m = _PROGRESS2_RE.match(line)
+                if m:
+                    with contextlib.suppress(ValueError, IndexError):
+                        total_bytes = int(m.group(1).replace(",", ""))
+                        if m.group(4) is not None:
+                            total_files = int(m.group(4))
+        remaining_stdout = proc.stdout.read() if proc.stdout is not None else ""
+        exit_code = proc.wait()
+    except subprocess.TimeoutExpired as exc:
+        duration_ms = (time.time() - start_time) * 1000
+        event(
+            "parity.sync_rsync_end",
+            exit_code=-1,
+            duration_ms=int(duration_ms),
+            bytes_transferred=total_bytes,
+            files_transferred=total_files,
+        )
+        raise RuntimeError(f"parity sync rsync timed out after {_SYNC_TIMEOUT_S}s") from exc
+
+    duration_ms = (time.time() - start_time) * 1000
+    if watchdog_fired.is_set():
+        event(
+            "parity.sync_rsync_end",
+            exit_code=-1,
+            duration_ms=int(duration_ms),
+            bytes_transferred=total_bytes,
+            files_transferred=total_files,
+        )
+        raise RuntimeError(f"parity sync rsync timed out after {_SYNC_TIMEOUT_S}s and was killed")
+
+    event(
+        "parity.sync_rsync_end",
+        exit_code=exit_code,
+        duration_ms=int(duration_ms),
+        bytes_transferred=total_bytes,
+        files_transferred=total_files,
+    )
+    if exit_code != 0:
+        stderr_tail = (proc.stderr.read() if proc.stderr is not None else "").strip()
+        raise RuntimeError(
+            f"parity sync rsync failed (exit {exit_code}) for {src} -> {dst}: "
+            f"{stderr_tail or remaining_stdout.strip()}"
+        )
+    return total_files
+
+
+def _collect_witness_shas(node: Any, out: set[str]) -> None:
+    if isinstance(node, Mapping):
+        for k, v in node.items():
+            if isinstance(v, str) and (k == "sha256" or k.endswith("_sha256")):
+                norm = v.strip().lower()
+                if _HEX64_RE.match(norm):
+                    out.add(norm)
+            elif isinstance(v, (Mapping, list, tuple)):
+                _collect_witness_shas(v, out)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            _collect_witness_shas(item, out)
+
+
+def collect_evidence_referenced_blobs(evidence_root: Path) -> tuple[set[str], set[str]]:
+    """Return ``(required_shas, all_shas)`` referenced by manifests under *evidence_root*."""
+    required: set[str] = set()
+    all_shas: set[str] = set()
+    if not evidence_root.is_dir():
+        return required, all_shas
+
+    for json_file in sorted(evidence_root.rglob("*.json")):
+        if not json_file.is_file() or json_file.name.startswith("."):
+            continue
+        try:
+            obj = json.loads(json_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(obj, Mapping):
+            continue
+
+        for key in _REQUIRED_EVIDENCE_SHA_KEYS:
+            val = obj.get(key)
+            if isinstance(val, str):
+                norm = val.strip().lower()
+                if _HEX64_RE.match(norm):
+                    required.add(norm)
+                    all_shas.add(norm)
+
+        for key in _OPTIONAL_EVIDENCE_SHA_KEYS:
+            val = obj.get(key)
+            if isinstance(val, str):
+                norm = val.strip().lower()
+                if _HEX64_RE.match(norm):
+                    all_shas.add(norm)
+
+        input_sha = obj.get("input_sha256")
+        if isinstance(input_sha, Mapping):
+            for side in ("ours", "reference"):
+                items = input_sha.get(side)
+                if isinstance(items, Sequence) and not isinstance(items, (str, bytes)):
+                    for item in items:
+                        if isinstance(item, str):
+                            norm = item.strip().lower()
+                            if _HEX64_RE.match(norm):
+                                all_shas.add(norm)
+
+        witnesses = obj.get("witnesses")
+        if witnesses is not None:
+            _collect_witness_shas(witnesses, all_shas)
+
+    return required, all_shas
+
+
+def _build_rsync_cmd(
+    src: str,
+    dst: str,
+    *,
+    extra_flags: Sequence[str] = (),
+) -> list[str]:
+    return [
+        "rsync",
+        "-az",
+        "--partial",
+        f"-e{_RSYNC_SSH_OPTS}",
+        "--ignore-existing",
+        "--info=progress2",
+        *extra_flags,
+        "--",
+        src,
+        dst,
+    ]
+
+
+def _load_project_config_for_sync(start_dir: Path | None) -> ProjectConfig:
+    anchor = resolve_start_dir(start_dir)
+    cfg_path = find_project_config(anchor)
+    if cfg_path is None:
+        raise ParityStoreError(
+            f"Could not find .bth.toml in project hierarchy from {anchor} to resolve remotes"
+        )
+    return load_project_config(cfg_path)
+
+
+def sync_parity_store(
+    remote_name: str = "",
+    *,
+    config: ProjectConfig | None = None,
+    parity_store: str | Path | None = None,
+    remote_store: str | None = None,
+    start_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    allow_in_repo: bool = False,
+    dry_run: bool = False,
+) -> ParitySyncResult:
+    """Sync out-of-repo parity store with *remote_name*.
+
+    Pushes ``declarations/``, ``ledger/``, and ``judgements/`` out to the remote,
+    then pulls ``evidence/`` and all referenced content-addressed blobs back.
+    """
+    t0 = time.time()
+    eff_config = config if config is not None else _load_project_config_for_sync(start_dir)
+    local_store, _res = require_parity_store(
+        explicit=parity_store,
+        start_dir=start_dir if start_dir is not None else eff_config.root,
+        env=env,
+        allow_in_repo=allow_in_repo,
+    )
+
+    eff_allow = allow_in_repo or (
+        str((os.environ if env is None else env).get("BTH_ALLOW_IN_REPO_PARITY_STORE", ""))
+        .strip()
+        .lower()
+        in ("1", "true", "yes")
+    )
+
+    chosen_remote = remote_name.strip()
+    if not chosen_remote:
+        remotes = sorted(eff_config.remotes.keys())
+        if len(remotes) == 1:
+            chosen_remote = remotes[0]
+        elif not remotes:
+            raise ValueError("No remotes configured in .bth.toml. Use 'bth remote add' first.")
+        else:
+            raise ValueError(
+                f"Multiple remotes configured ({', '.join(remotes)}); specify one explicitly."
+            )
+
+    if chosen_remote not in eff_config.remotes:
+        raise ValueError(f"Remote '{chosen_remote}' not in config")
+
+    host, _remote_root, remote_store_path = resolve_remote_parity_store(
+        chosen_remote,
+        eff_config.remotes[chosen_remote],
+        remote_store=remote_store,
+        allow_in_repo=eff_allow,
+    )
+
+    pushed_dirs: list[str] = []
+    skipped_push_dirs: list[str] = []
+    for subdir in PUSH_SUBDIRS:
+        if (local_store.root / subdir).is_dir():
+            pushed_dirs.append(subdir)
+        else:
+            skipped_push_dirs.append(subdir)
+
+    if dry_run:
+        return ParitySyncResult(
+            remote=chosen_remote,
+            host=host,
+            local_store=local_store.root,
+            remote_store=remote_store_path,
+            pushed_dirs=tuple(pushed_dirs),
+            skipped_push_dirs=tuple(skipped_push_dirs),
+            pulled_evidence=True,
+            pulled_blobs=(),
+            missing_blobs=(),
+            transferred_files=0,
+            duration_s=time.time() - t0,
+            dry_run=True,
+        )
+
+    remote_dirs_to_create = [remote_store_path, f"{remote_store_path}/evidence"]
+    remote_dirs_to_create.extend(f"{remote_store_path}/{sub}" for sub in pushed_dirs)
+    _ensure_remote_dirs(host, remote_dirs_to_create)
+
+    transferred = 0
+    for subdir in pushed_dirs:
+        local_sub = local_store.root / subdir
+        src = str(local_sub) + "/"
+        dst = f"{host}:{remote_store_path}/{subdir}/"
+        transferred += _run_rsync_cmd(
+            _build_rsync_cmd(src, dst),
+            direction="push",
+            remote_name=chosen_remote,
+            src=src,
+            dst=dst,
+        )
+
+    local_evidence = local_store.root / "evidence"
+    local_evidence.mkdir(parents=True, exist_ok=True)
+    ev_src = f"{host}:{remote_store_path}/evidence/"
+    ev_dst = str(local_evidence) + "/"
+    transferred += _run_rsync_cmd(
+        _build_rsync_cmd(ev_src, ev_dst),
+        direction="pull",
+        remote_name=chosen_remote,
+        src=ev_src,
+        dst=ev_dst,
+    )
+
+    _required_shas, all_shas = collect_evidence_referenced_blobs(local_evidence)
+    blobs_to_pull = sorted(sha for sha in all_shas if not local_store.has(sha))
+    pulled_blobs: list[str] = []
+    missing_blobs: list[str] = []
+
+    if blobs_to_pull:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix="bth-parity-blobs-",
+            suffix=".txt",
+            delete=False,
+        ) as tf:
+            tmp_list_path = Path(tf.name)
+            for sha in blobs_to_pull:
+                tf.write(f"{sha[:2]}/{sha}\n")
+        try:
+            blob_src = f"{host}:{remote_store_path}/"
+            blob_dst = str(local_store.root) + "/"
+            transferred += _run_rsync_cmd(
+                _build_rsync_cmd(
+                    blob_src,
+                    blob_dst,
+                    extra_flags=("--ignore-missing-args", f"--files-from={tmp_list_path}"),
+                ),
+                direction="pull",
+                remote_name=chosen_remote,
+                src=blob_src,
+                dst=blob_dst,
+            )
+        finally:
+            with contextlib.suppress(OSError):
+                tmp_list_path.unlink(missing_ok=True)
+
+        for sha in blobs_to_pull:
+            if local_store.blob_path(sha).is_file():
+                # Verify integrity of pulled CAS blob on disk.
+                local_store.get_bytes(sha)
+                pulled_blobs.append(sha)
+            elif local_store.has(sha):
+                pulled_blobs.append(sha)
+            else:
+                missing_blobs.append(sha)
+
+    return ParitySyncResult(
+        remote=chosen_remote,
+        host=host,
+        local_store=local_store.root,
+        remote_store=remote_store_path,
+        pushed_dirs=tuple(pushed_dirs),
+        skipped_push_dirs=tuple(skipped_push_dirs),
+        pulled_evidence=True,
+        pulled_blobs=tuple(pulled_blobs),
+        missing_blobs=tuple(missing_blobs),
+        transferred_files=transferred,
+        duration_s=time.time() - t0,
+        dry_run=False,
+    )
