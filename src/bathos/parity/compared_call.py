@@ -473,13 +473,18 @@ def runtime_snapshot(declared: Sequence[str] | None) -> dict[str, Any]:
 
 def _runtime_complete(snapshot: Mapping[str, Any]) -> bool:
     """True when no declared framework is ``absent`` and no field failed."""
-    for fw_block in snapshot.values():
+    for block_name, fw_block in snapshot.items():
+        is_plugin = str(block_name).startswith("plugin:")
         b_status = str(fw_block.get("status", ""))
-        if b_status == "absent" or b_status.startswith("failed:"):
+        if b_status.startswith("failed:"):
+            return False
+        if b_status == "absent" and not is_plugin:
             return False
         for field in (fw_block.get("fields") or {}).values():
             f_status = str(field.get("status", ""))
-            if f_status.startswith("failed:") or f_status == "absent":
+            if f_status.startswith("failed:"):
+                return False
+            if f_status == "absent" and not is_plugin:
                 return False
     return True
 

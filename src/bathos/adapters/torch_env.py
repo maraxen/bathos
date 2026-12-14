@@ -152,7 +152,26 @@ def _capture_loaded_torch(torch_mod: Any, *, static_probe: bool) -> dict[str, di
         else:
             out[name] = {"status": "captured", "value": val}
 
-    torch_ver_entry = _dist_version_entry("torch", fallback=getattr(torch_mod, "__version__", None))
+    raw_ver = getattr(torch_mod, "__version__", None)
+    if raw_ver is not None:
+        torch_ver_entry = {"status": "captured", "value": str(raw_ver)}
+    else:
+        try:
+            ver = importlib.metadata.version("torch")
+        except importlib.metadata.PackageNotFoundError:
+            torch_ver_entry = {
+                "status": "not_applicable",
+                "value": None,
+                "reason": "torch_version_unavailable",
+            }
+        except Exception as exc:  # noqa: BLE001 - capture must never raise
+            torch_ver_entry = {
+                "status": f"failed:{type(exc).__name__}",
+                "value": None,
+                "reason": _safe_reason(exc),
+            }
+        else:
+            torch_ver_entry = {"status": "captured", "value": str(ver)}
     out["torch_version"] = torch_ver_entry
     _cap("cuda_version", lambda: getattr(torch_mod.version, "cuda", None))
     _cap("cudnn_version", lambda: torch_mod.backends.cudnn.version())

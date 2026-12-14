@@ -12,8 +12,9 @@ Enforces fail-closed validation on ingest:
   required fields, finite metrics, scope/attribution agreement, replica bounds).
 - ``stage >= 2`` requires a non-empty, known ``device_kind`` (never ``None``,
   ``""``, whitespace, or ``"unknown"``).
-- Run/campaign linkage consistency when ``bathos_run_id`` or
-  ``bathos_campaign_id`` is stamped in ``record.config``.
+- Run/campaign linkage consistency when ``bathos_run_id`` (from
+  ``BTH_CHILD_RUN_ID`` / ``BTH_RUN_ID``) or ``bathos_campaign_id`` (from
+  ``BTH_CAMPAIGN_ID``) is stamped in ``record.config``.
 """
 
 from __future__ import annotations
@@ -135,11 +136,12 @@ def _matches_json_type(value: Any, expected: str) -> bool:
     if expected == "integer":
         return isinstance(value, int) and not isinstance(value, bool)
     if expected == "number":
-        return (
-            isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and math.isfinite(float(value))
-        )
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        try:
+            return math.isfinite(float(value))
+        except (TypeError, ValueError, OverflowError):
+            return False
     if expected == "string":
         return isinstance(value, str)
     if expected == "array":
@@ -297,9 +299,11 @@ def _invoke_stack_plugin(
 def discover_probe_record_paths(output_dir: Path) -> list[Path]:
     """Return sorted ``*.probe.json`` paths under ``<output_dir>/probe_records/``."""
     probe_dir = output_dir / PROBE_RECORDS_SUBDIR
+    if probe_dir.is_symlink():
+        raise ProbeIngestError(f"probe_records path {probe_dir} must be a non-symlink directory")
     if not probe_dir.exists():
         return []
-    if probe_dir.is_symlink() or not probe_dir.is_dir():
+    if not probe_dir.is_dir():
         raise ProbeIngestError(f"probe_records path {probe_dir} must be a non-symlink directory")
     resolved_dir = probe_dir.resolve()
     paths: list[Path] = []
@@ -348,10 +352,19 @@ def ingest_probe_file(
             f"probe record {path} declares bathos_run_id={cfg_run_id!r}, expected {run_id!r}"
         )
     cfg_campaign_id = str(record.config.get("bathos_campaign_id") or "").strip()
-    if campaign_id and cfg_campaign_id and cfg_campaign_id != campaign_id:
-        raise ProbeIngestError(
-            f"probe record {path} declares bathos_campaign_id={cfg_campaign_id!r}, expected {campaign_id!r}"
-        )
+    if campaign_id is not None:
+        expected_campaign = campaign_id.strip()
+        if expected_campaign:
+            if cfg_campaign_id and cfg_campaign_id != expected_campaign:
+                raise ProbeIngestError(
+                    f"probe record {path} declares bathos_campaign_id={cfg_campaign_id!r}, "
+                    f"expected {expected_campaign!r}"
+                )
+        elif cfg_campaign_id:
+            raise ProbeIngestError(
+                f"probe record {path} declares bathos_campaign_id={cfg_campaign_id!r}, "
+                "expected no campaign"
+            )
 
     stack = str(record.config.get("stack") or "").strip() or None
     plugin_meta: dict[str, Any] = {}
@@ -378,7 +391,9 @@ def ingest_probe_file(
         sha256=sha256,
         stack=stack,
         bathos_run_id=run_id or cfg_run_id or None,
-        bathos_campaign_id=campaign_id or cfg_campaign_id or None,
+        bathos_campaign_id=(campaign_id.strip() or None)
+        if campaign_id is not None
+        else (cfg_campaign_id or None),
         plugin_metadata=plugin_meta,
     )
 

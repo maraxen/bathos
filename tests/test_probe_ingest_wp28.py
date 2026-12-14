@@ -388,3 +388,144 @@ def test_runner_nc_invalid_stage2_probe_fails_closed(
     assert read_run_probe_records(run) == []
     meta = json.loads(run.metadata)
     assert meta["probe_ingest_error"]["error_code"] == "probe_ingest_error"
+
+
+def test_nc_spoofed_probe_records_in_results_json_stripped(
+    tmp_catalog: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BTH_PARITY_STORE", "none")
+    init_catalog(tmp_catalog)
+
+    script = tmp_path / "spoof_probe.py"
+    script.write_text(
+        "import json, os\n"
+        "with open(os.environ['BTH_RESULTS_PATH'], 'w', encoding='utf-8') as fh:\n"
+        "    json.dump({'ok': True, 'probe_records': [{'probe_id': 'spoofed'}], "
+        "'probe_ingest_error': {'error': 'spoofed'}}, fh)\n",
+        encoding="utf-8",
+    )
+
+    rc = run_script(
+        argv=[sys.executable, str(script)],
+        project_slug="proj",
+        catalog_dir=tmp_catalog,
+        output_paths=[],
+        tags=[],
+        cwd=tmp_path,
+        no_sidecar=True,
+    )
+    assert rc == 0
+    (run,) = read_runs(tmp_catalog)
+    assert read_run_probe_records(run) == []
+    meta = json.loads(run.metadata)
+    assert "probe_records" not in meta
+    assert "probe_ingest_error" not in meta
+
+
+def test_runner_nondict_results_json_preserves_ingested_probe_records(
+    tmp_catalog: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BTH_PARITY_STORE", "none")
+    init_catalog(tmp_catalog)
+    payload = _sample_x2_payload(
+        probe_id="nondict_probe", stage=1, platform="cpu", device_kind=None
+    )
+
+    script = tmp_path / "nondict_emit.py"
+    script.write_text(
+        "import json, os, pathlib\n"
+        f"payload = json.loads({json.dumps(json.dumps(payload))})\n"
+        "payload['config']['bathos_run_id'] = os.environ['BTH_CHILD_RUN_ID']\n"
+        "probe_dir = pathlib.Path(os.environ['BTH_OUTPUT_DIR']) / 'probe_records'\n"
+        "probe_dir.mkdir(parents=True, exist_ok=True)\n"
+        "(probe_dir / 'nondict_probe.probe.json').write_text(json.dumps(payload), encoding='utf-8')\n"
+        "with open(os.environ['BTH_RESULTS_PATH'], 'w', encoding='utf-8') as fh:\n"
+        "    json.dump([1, 2], fh)\n",
+        encoding="utf-8",
+    )
+
+    rc = run_script(
+        argv=[sys.executable, str(script)],
+        project_slug="proj",
+        catalog_dir=tmp_catalog,
+        output_paths=[],
+        tags=[],
+        cwd=tmp_path,
+        no_sidecar=True,
+    )
+    assert rc == 0
+    (run,) = read_runs(tmp_catalog)
+    meta = json.loads(run.metadata)
+    assert meta["result"] == [1, 2]
+    linked = read_run_probe_records(run)
+    assert len(linked) == 1
+    assert linked[0]["probe_id"] == "nondict_probe"
+
+
+def test_nc_dangling_probe_dir_symlink_and_overflow_int_rejected(tmp_path: Path) -> None:
+    out_dir = tmp_path / "out_dangling"
+    out_dir.mkdir()
+    os.symlink(tmp_path / "nonexistent_target", out_dir / "probe_records")
+    with pytest.raises(ProbeIngestError, match="symlink"):
+        discover_probe_record_paths(out_dir)
+
+    huge = _sample_x2_payload(stage=1, platform="cpu", device_kind=None)
+    huge["metrics"]["huge"] = 10**400
+    with pytest.raises(ProbeIngestError):
+        validate_probe_record_payload(huge)
+
+
+def test_nc_stale_bth_campaign_id_stripped_and_mismatched_empty_campaign_rejected(
+    tmp_catalog: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BTH_PARITY_STORE", "none")
+    monkeypatch.setenv("BTH_CAMPAIGN_ID", "stale-parent-camp")
+    init_catalog(tmp_catalog)
+
+    # Direct ingest check: empty campaign_id="" rejects a record stamped with bathos_campaign_id.
+    probe_dir = tmp_path / "direct" / "probe_records"
+    probe_dir.mkdir(parents=True)
+    p = probe_dir / "stale.probe.json"
+    p.write_text(
+        json.dumps(_sample_x2_payload(bathos_campaign_id="stale-parent-camp")),
+        encoding="utf-8",
+    )
+    with pytest.raises(ProbeIngestError, match="expected no campaign"):
+        ingest_probe_file(p, campaign_id="")
+
+    # End-to-end runner check: non-campaign run pops stale BTH_CAMPAIGN_ID from child env.
+    payload = _sample_x2_payload(
+        probe_id="clean_no_camp", stage=1, platform="cpu", device_kind=None
+    )
+    script = tmp_path / "check_camp_env.py"
+    script.write_text(
+        "import json, os, pathlib\n"
+        "assert 'BTH_CAMPAIGN_ID' not in os.environ, os.environ.get('BTH_CAMPAIGN_ID')\n"
+        f"payload = json.loads({json.dumps(json.dumps(payload))})\n"
+        "payload['config']['bathos_run_id'] = os.environ['BTH_CHILD_RUN_ID']\n"
+        "probe_dir = pathlib.Path(os.environ['BTH_OUTPUT_DIR']) / 'probe_records'\n"
+        "probe_dir.mkdir(parents=True, exist_ok=True)\n"
+        "(probe_dir / 'clean_no_camp.probe.json').write_text(json.dumps(payload), encoding='utf-8')\n"
+        "print(json.dumps({'ok': True}))\n",
+        encoding="utf-8",
+    )
+    rc = run_script(
+        argv=[sys.executable, str(script)],
+        project_slug="proj",
+        catalog_dir=tmp_catalog,
+        output_paths=[],
+        tags=[],
+        cwd=tmp_path,
+        no_sidecar=True,
+    )
+    assert rc == 0
+    (run,) = read_runs(tmp_catalog)
+    linked = read_run_probe_records(run)
+    assert len(linked) == 1
+    assert linked[0]["bathos_campaign_id"] is None

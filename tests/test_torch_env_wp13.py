@@ -404,3 +404,59 @@ def test_env_capture_runs_torch_env_plugin_end_to_end(
     assert fields["torch_backend"]["status"] == "not_applicable"
     assert fields["device_kinds"]["status"] == "not_applicable"
     assert fields["torch_version"]["status"] in {"captured", "not_applicable"}
+
+
+def test_compared_call_with_torch_stub_and_missing_torch_dist_stays_runtime_complete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CI without bathos[torch]: stub without __version__ + PackageNotFoundError must stay complete."""
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "opt_absent_mod.py").write_text(
+        "def opt_plugin():\n    return {'opt_field': {'status': 'absent', 'value': None}}\n",
+        encoding="utf-8",
+    )
+    dist = site / "torch_env_ci_test-1.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: torch-env-ci-test\nVersion: 1.0\n")
+    (dist / "entry_points.txt").write_text(
+        f"[{COMPARED_CALL_ENV_ENTRY_POINT_GROUP}]\n"
+        "opt = opt_absent_mod:opt_plugin\n"
+        "torch = bathos.adapters.torch_env:capture_compared_call_env\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(site))
+
+    stub = _make_torch_stub(cuda_initialized=False)
+    del stub.__version__
+    monkeypatch.setitem(sys.modules, "torch", stub)
+
+    real_version = importlib.metadata.version
+
+    def _no_torch_version(name: str) -> str:
+        if name == "torch":
+            raise importlib.metadata.PackageNotFoundError("torch")
+        return real_version(name)
+
+    monkeypatch.setattr(importlib.metadata, "version", _no_torch_version)
+
+    direct = capture_compared_call_env()
+    assert direct["torch_version"] == {
+        "status": "not_applicable",
+        "value": None,
+        "reason": "torch_version_unavailable",
+    }
+
+    with compared_call(side="ours", frameworks=["torch"]) as cc:
+        assert cc.call(lambda x: x + 1, 9) == 10
+
+    (rec,) = cc.records
+    assert rec["runtime"]["torch"]["status"] == "captured"
+    assert rec["runtime"]["plugin:torch"]["fields"]["torch_version"] == {
+        "status": "not_applicable",
+        "value": None,
+        "reason": "torch_version_unavailable",
+    }
+    assert rec["runtime"]["plugin:opt"]["fields"]["opt_field"]["status"] == "absent"
+    assert rec["runtime_complete"] is True
