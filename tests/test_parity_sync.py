@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shlex
 import shutil
 import subprocess
 from io import StringIO
@@ -23,7 +25,7 @@ from bathos.parity.sync import (
 )
 
 
-def _mock_popen_from_remote():
+def _mock_popen_from_remote(*, preserve_symlinks: bool = False):
     """Simulate rsync over SSH between local paths and remote directory."""
     recorded_cmds: list[list[str]] = []
 
@@ -36,8 +38,9 @@ def _mock_popen_from_remote():
         def _local_path(spec: str) -> Path:
             if ":" in spec and not spec.startswith("/"):
                 _, rpath = spec.split(":", 1)
-                # Map remote_store prefix
-                return Path(rpath.rstrip("/"))
+                parts = shlex.split(rpath)
+                unquoted = parts[0] if parts else rpath
+                return Path(unquoted.rstrip("/"))
             return Path(spec.rstrip("/"))
 
         src_dir = _local_path(src)
@@ -52,18 +55,27 @@ def _mock_popen_from_remote():
                     continue
                 sfile = src_dir / rel
                 dfile = dst_dir / rel
-                if sfile.is_file():
+                if preserve_symlinks and os.path.islink(sfile):
+                    dfile.parent.mkdir(parents=True, exist_ok=True)
+                    os.symlink(os.readlink(sfile), dfile)
+                    xfr += 1
+                elif sfile.is_file():
                     dfile.parent.mkdir(parents=True, exist_ok=True)
                     if not dfile.exists():
                         shutil.copy2(sfile, dfile)
                         xfr += 1
         elif src_dir.is_dir():
-            for sfile in src_dir.rglob("*"):
-                if sfile.is_file():
+            for dirpath, _dirnames, filenames in os.walk(src_dir, followlinks=False):
+                cur = Path(dirpath)
+                for fname in filenames:
+                    sfile = cur / fname
                     rel = sfile.relative_to(src_dir)
                     dfile = dst_dir / rel
                     dfile.parent.mkdir(parents=True, exist_ok=True)
-                    if not dfile.exists():
+                    if preserve_symlinks and os.path.islink(sfile):
+                        os.symlink(os.readlink(sfile), dfile)
+                        xfr += 1
+                    elif sfile.is_file() and not sfile.is_symlink() and not dfile.exists():
                         shutil.copy2(sfile, dfile)
                         xfr += 1
 
@@ -158,10 +170,12 @@ def test_sync_parity_store_pushes_metadata_and_pulls_evidence_and_blobs(tmp_path
     assert local_store.get_bytes(manifest_sha)
     assert not local_store.has(unreferenced_sha)
 
-    # Verify rsync safety flags
+    # Verify rsync safety flags (no -az/-l symlinks; explicit --no-links)
     for cmd in cmds:
         assert cmd[0] == "rsync"
-        assert "-az" in cmd
+        assert "-rlptgz" in cmd
+        assert "--no-links" in cmd
+        assert "-az" not in cmd
         assert "--ignore-existing" in cmd
         assert any("BatchMode=yes" in str(a) for a in cmd)
 
@@ -214,7 +228,7 @@ def test_sync_parity_store_negative_controls(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="not in config"):
         sync_parity_store("unknown", config=cfg, parity_store=out_store)
 
-    # 4. Corrupt pulled blob fails integrity verification
+    # 4. Corrupt pulled blob fails integrity verification AND does NOT poison local_store
     remote_root = tmp_path / "remote_bad"
     remote_store = ParityStore(remote_root)
     good_sha = hashlib.sha256(b"expected").hexdigest()
@@ -232,6 +246,83 @@ def test_sync_parity_store_negative_controls(tmp_path: Path) -> None:
         pytest.raises(ParityBundleIntegrityError, match="blob corruption"),
     ):
         sync_parity_store("engaging", config=cfg, parity_store=out_store, remote_store=str(remote_root))
+
+    # Neither the corrupt blob nor the uncommitted evidence manifest may be persisted locally
+    local_out_store = ParityStore(out_store)
+    assert not local_out_store.has(good_sha)
+    assert not (out_store / "evidence" / "rec" / "run1" / "cell1.json").exists()
+
+    # After repairing the remote blob, retrying sync succeeds cleanly
+    bad_blob.write_bytes(b"expected")
+    with (
+        patch("bathos.parity.sync._ensure_remote_dirs"),
+        patch("bathos.parity.sync._popen_rsync_watchdog", side_effect=lambda c: (popen_fn(c), MagicMock(is_set=lambda: False))),
+    ):
+        retry_res = sync_parity_store(
+            "engaging", config=cfg, parity_store=out_store, remote_store=str(remote_root)
+        )
+    assert retry_res.ok is True
+    assert local_out_store.get_bytes(good_sha) == b"expected"
+    assert (out_store / "evidence" / "rec" / "run1" / "cell1.json").is_file()
+
+    # 5. Remote symlink in evidence/ or blob staging is refused before commit
+    sym_store = tmp_path / "sym_out_store"
+    sym_store.mkdir()
+    sym_remote = tmp_path / "remote_symlink"
+    (sym_remote / "evidence" / "rec" / "run1").mkdir(parents=True)
+    secret_target = tmp_path / "secret.json"
+    secret_target.write_text('{"secret": true}\n', encoding="utf-8")
+    (sym_remote / "evidence" / "rec" / "run1" / "leak.json").symlink_to(secret_target)
+    sym_popen, _ = _mock_popen_from_remote(preserve_symlinks=True)
+    with (
+        patch("bathos.parity.sync._ensure_remote_dirs"),
+        patch("bathos.parity.sync._popen_rsync_watchdog", side_effect=lambda c: (sym_popen(c), MagicMock(is_set=lambda: False))),
+        pytest.raises(ParityBundleIntegrityError, match="Refusing symlink"),
+    ):
+        sync_parity_store("engaging", config=cfg, parity_store=sym_store, remote_store=str(sym_remote))
+    assert not (sym_store / "evidence" / "rec" / "run1" / "leak.json").exists()
+
+    # 6. Missing required CAS blob sets ok=False and records missing_required_blobs
+    miss_store = tmp_path / "miss_out_store"
+    miss_store.mkdir()
+    miss_remote = tmp_path / "remote_missing_blob"
+    missing_sha = "f" * 64
+    miss_ev = miss_remote / "evidence" / "rec" / "run1" / "c.json"
+    miss_ev.parent.mkdir(parents=True)
+    miss_ev.write_text(json.dumps({"ours_bundle_sha256": missing_sha}), encoding="utf-8")
+    with (
+        patch("bathos.parity.sync._ensure_remote_dirs"),
+        patch("bathos.parity.sync._popen_rsync_watchdog", side_effect=lambda c: (popen_fn(c), MagicMock(is_set=lambda: False))),
+    ):
+        miss_res = sync_parity_store(
+            "engaging", config=cfg, parity_store=miss_store, remote_store=str(miss_remote)
+        )
+    assert miss_res.ok is False
+    assert miss_res.missing_required_blobs == (missing_sha,)
+
+
+def test_sync_quotes_remote_paths_with_spaces_and_tilde(tmp_path: Path) -> None:
+    from bathos.cluster_catalog import _quote_remote_dest
+
+    assert _quote_remote_dest("~") == "${HOME}"
+    assert _quote_remote_dest("~/my store/evidence/") == "${HOME}/'my store/evidence/'"
+    assert _quote_remote_dest("/scratch/my store") == "'/scratch/my store'"
+
+    local_root = tmp_path / "local_store"
+    remote_root = tmp_path / "remote store with spaces"
+    local_root.mkdir()
+    remote_root.mkdir()
+    cfg = _make_project_config(tmp_path, remote_store=str(remote_root))
+    popen_fn, cmds = _mock_popen_from_remote()
+
+    with (
+        patch("bathos.parity.sync._ensure_remote_dirs"),
+        patch("bathos.parity.sync._popen_rsync_watchdog", side_effect=lambda c: (popen_fn(c), MagicMock(is_set=lambda: False))),
+    ):
+        res = sync_parity_store("engaging", config=cfg, parity_store=local_root)
+
+    assert res.ok is True
+    assert any(f"engaging:{shlex.quote(str(remote_root) + '/evidence/')}" in c for c in cmds)
 
 
 def test_collect_evidence_referenced_blobs_ignores_non_cas_digests(tmp_path: Path) -> None:

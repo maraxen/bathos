@@ -2,16 +2,19 @@
 
 Pushes out-of-repo declaration/ledger state (``declarations/``, ``ledger/``,
 ``judgements/``) to a remote host and pulls ``evidence/`` plus its referenced
-content-addressed blobs (``<sha[:2]>/<sha>``) back via ``rsync``.
+content-addressed blobs (``<sha[:2]>/<sha>``) back via ``rsync`` into staging,
+validating symlink safety and SHA-256 integrity before atomic commit.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import posixpath
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -25,6 +28,8 @@ from bathos.config import ProjectConfig, find_project_config, load_project_confi
 from bathos.errors import ParityStoreError
 from bathos.parity.store import (
     _HEX64_RE,
+    ParityBundleIntegrityError,
+    atomic_write_bytes,
     require_parity_store,
     resolve_start_dir,
 )
@@ -64,11 +69,13 @@ class ParitySyncResult:
     transferred_files: int
     duration_s: float
     dry_run: bool = False
+    ok: bool = True
+    missing_required_blobs: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize result to a JSON-friendly dictionary."""
         return {
-            "ok": True,
+            "ok": self.ok,
             "remote": self.remote,
             "host": self.host,
             "local_store": str(self.local_store),
@@ -78,6 +85,7 @@ class ParitySyncResult:
             "pulled_evidence": self.pulled_evidence,
             "pulled_blobs": list(self.pulled_blobs),
             "missing_blobs": list(self.missing_blobs),
+            "missing_required_blobs": list(self.missing_required_blobs),
             "transferred_files": self.transferred_files,
             "duration_s": self.duration_s,
             "dry_run": self.dry_run,
@@ -93,6 +101,11 @@ def _validate_remote_token(value: str, label: str) -> str:
     if cleaned.startswith("-"):
         raise ParityStoreError(f"Parity sync {label} must not start with '-' ({cleaned!r})")
     return cleaned
+
+
+def _format_rsync_remote(host: str, remote_path: str) -> str:
+    """Format ``<host>:<quoted_remote_path>`` safely for remote-shell rsync."""
+    return f"{host}:{_quote_remote_dest(remote_path)}"
 
 
 def _norm_remote_posix(path: str) -> str:
@@ -303,7 +316,7 @@ def collect_evidence_referenced_blobs(evidence_root: Path) -> tuple[set[str], se
         return required, all_shas
 
     for json_file in sorted(evidence_root.rglob("*.json")):
-        if not json_file.is_file() or json_file.name.startswith("."):
+        if json_file.is_symlink() or not json_file.is_file() or json_file.name.startswith("."):
             continue
         try:
             obj = json.loads(json_file.read_text(encoding="utf-8"))
@@ -345,6 +358,39 @@ def collect_evidence_referenced_blobs(evidence_root: Path) -> tuple[set[str], se
     return required, all_shas
 
 
+def _collect_and_verify_staged_tree(stage_dir: Path, *, label: str) -> list[tuple[Path, str]]:
+    """Verify every staged entry is a regular file or real dir (no symlinks/special files)."""
+    regular_files: list[tuple[Path, str]] = []
+    if not os.path.lexists(stage_dir):
+        return regular_files
+    if os.path.islink(stage_dir) or not stage_dir.is_dir():
+        raise ParityBundleIntegrityError(f"Refusing non-directory staged parity {label}: {stage_dir}")
+
+    for dirpath, dirnames, filenames in os.walk(stage_dir, topdown=True, followlinks=False):
+        cur_dir = Path(dirpath)
+        for dname in sorted(dirnames):
+            dpath = cur_dir / dname
+            rel = dpath.relative_to(stage_dir).as_posix()
+            if os.path.islink(dpath):
+                raise ParityBundleIntegrityError(
+                    f"Refusing symlink directory in pulled parity {label}: {rel!r}"
+                )
+        for fname in sorted(filenames):
+            fpath = cur_dir / fname
+            rel = fpath.relative_to(stage_dir).as_posix()
+            st = os.lstat(fpath)
+            if stat.S_ISLNK(st.st_mode):
+                raise ParityBundleIntegrityError(
+                    f"Refusing symlink in pulled parity {label}: {rel!r}"
+                )
+            if not stat.S_ISREG(st.st_mode):
+                raise ParityBundleIntegrityError(
+                    f"Refusing non-regular file in pulled parity {label}: {rel!r}"
+                )
+            regular_files.append((fpath, rel))
+    return regular_files
+
+
 def _build_rsync_cmd(
     src: str,
     dst: str,
@@ -353,7 +399,8 @@ def _build_rsync_cmd(
 ) -> list[str]:
     return [
         "rsync",
-        "-az",
+        "-rlptgz",
+        "--no-links",
         "--partial",
         f"-e{_RSYNC_SSH_OPTS}",
         "--ignore-existing",
@@ -389,7 +436,9 @@ def sync_parity_store(
     """Sync out-of-repo parity store with *remote_name*.
 
     Pushes ``declarations/``, ``ledger/``, and ``judgements/`` out to the remote,
-    then pulls ``evidence/`` and all referenced content-addressed blobs back.
+    then pulls ``evidence/`` and all referenced content-addressed blobs into a
+    staging directory, verifying symlink-safety and SHA-256 digests before
+    committing atomically into the local parity store.
     """
     t0 = time.time()
     eff_config = config if config is not None else _load_project_config_for_sync(start_dir)
@@ -451,6 +500,8 @@ def sync_parity_store(
             transferred_files=0,
             duration_s=time.time() - t0,
             dry_run=True,
+            ok=True,
+            missing_required_blobs=(),
         )
 
     remote_dirs_to_create = [remote_store_path, f"{remote_store_path}/evidence"]
@@ -461,7 +512,7 @@ def sync_parity_store(
     for subdir in pushed_dirs:
         local_sub = local_store.root / subdir
         src = str(local_sub) + "/"
-        dst = f"{host}:{remote_store_path}/{subdir}/"
+        dst = _format_rsync_remote(host, f"{remote_store_path}/{subdir}/")
         transferred += _run_rsync_cmd(
             _build_rsync_cmd(src, dst),
             direction="push",
@@ -470,61 +521,101 @@ def sync_parity_store(
             dst=dst,
         )
 
-    local_evidence = local_store.root / "evidence"
-    local_evidence.mkdir(parents=True, exist_ok=True)
-    ev_src = f"{host}:{remote_store_path}/evidence/"
-    ev_dst = str(local_evidence) + "/"
-    transferred += _run_rsync_cmd(
-        _build_rsync_cmd(ev_src, ev_dst),
-        direction="pull",
-        remote_name=chosen_remote,
-        src=ev_src,
-        dst=ev_dst,
-    )
-
-    _required_shas, all_shas = collect_evidence_referenced_blobs(local_evidence)
-    blobs_to_pull = sorted(sha for sha in all_shas if not local_store.has(sha))
     pulled_blobs: list[str] = []
     missing_blobs: list[str] = []
+    missing_required_blobs: list[str] = []
 
-    if blobs_to_pull:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            prefix="bth-parity-blobs-",
-            suffix=".txt",
-            delete=False,
-        ) as tf:
-            tmp_list_path = Path(tf.name)
-            for sha in blobs_to_pull:
-                tf.write(f"{sha[:2]}/{sha}\n")
-        try:
-            blob_src = f"{host}:{remote_store_path}/"
-            blob_dst = str(local_store.root) + "/"
-            transferred += _run_rsync_cmd(
-                _build_rsync_cmd(
-                    blob_src,
-                    blob_dst,
-                    extra_flags=("--ignore-missing-args", f"--files-from={tmp_list_path}"),
-                ),
-                direction="pull",
-                remote_name=chosen_remote,
-                src=blob_src,
-                dst=blob_dst,
+    with tempfile.TemporaryDirectory(prefix="bth-parity-sync-stage-") as stage_tmp:
+        stage_root = Path(stage_tmp)
+        stage_ev = stage_root / "evidence"
+        stage_ev.mkdir(parents=True, exist_ok=True)
+        ev_src = _format_rsync_remote(host, f"{remote_store_path}/evidence/")
+        ev_dst = str(stage_ev) + "/"
+        transferred += _run_rsync_cmd(
+            _build_rsync_cmd(ev_src, ev_dst),
+            direction="pull",
+            remote_name=chosen_remote,
+            src=ev_src,
+            dst=ev_dst,
+        )
+        staged_ev_files = _collect_and_verify_staged_tree(stage_ev, label="evidence")
+
+        local_evidence = local_store.root / "evidence"
+        if os.path.islink(local_evidence):
+            raise ParityBundleIntegrityError(
+                f"Refusing symlinked local parity evidence directory: {local_evidence}"
             )
-        finally:
-            with contextlib.suppress(OSError):
-                tmp_list_path.unlink(missing_ok=True)
+        req_stage, all_stage = collect_evidence_referenced_blobs(stage_ev)
+        req_local, all_local = collect_evidence_referenced_blobs(local_evidence)
+        required_shas = req_stage | req_local
+        all_shas = all_stage | all_local
 
-        for sha in blobs_to_pull:
-            if local_store.blob_path(sha).is_file():
-                # Verify integrity of pulled CAS blob on disk.
-                local_store.get_bytes(sha)
-                pulled_blobs.append(sha)
-            elif local_store.has(sha):
-                pulled_blobs.append(sha)
-            else:
-                missing_blobs.append(sha)
+        blobs_to_pull = sorted(sha for sha in all_shas if not local_store.has(sha))
+        verified_blobs: dict[str, bytes] = {}
+
+        if blobs_to_pull:
+            stage_blobs = stage_root / "blobs"
+            stage_blobs.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                prefix="bth-parity-blobs-",
+                suffix=".txt",
+                delete=False,
+            ) as tf:
+                tmp_list_path = Path(tf.name)
+                for sha in blobs_to_pull:
+                    tf.write(f"{sha[:2]}/{sha}\n")
+            try:
+                blob_src = _format_rsync_remote(host, f"{remote_store_path}/")
+                blob_dst = str(stage_blobs) + "/"
+                transferred += _run_rsync_cmd(
+                    _build_rsync_cmd(
+                        blob_src,
+                        blob_dst,
+                        extra_flags=("--ignore-missing-args", f"--files-from={tmp_list_path}"),
+                    ),
+                    direction="pull",
+                    remote_name=chosen_remote,
+                    src=blob_src,
+                    dst=blob_dst,
+                )
+            finally:
+                with contextlib.suppress(OSError):
+                    tmp_list_path.unlink(missing_ok=True)
+
+            _collect_and_verify_staged_tree(stage_blobs, label="blobs")
+            for sha in blobs_to_pull:
+                staged_blob = stage_blobs / sha[:2] / sha
+                if not os.path.lexists(staged_blob):
+                    missing_blobs.append(sha)
+                    continue
+                data = staged_blob.read_bytes()
+                actual = hashlib.sha256(data).hexdigest()
+                if actual != sha:
+                    raise ParityBundleIntegrityError(
+                        f"Parity store blob corruption for {sha}: expected {sha}, got {actual}"
+                    )
+                verified_blobs[sha] = data
+
+        # Commit only after ALL staged evidence entries and blobs verified cleanly.
+        for sha, data in verified_blobs.items():
+            local_store.put_bytes(data)
+            pulled_blobs.append(sha)
+
+        if staged_ev_files:
+            local_evidence.mkdir(parents=True, exist_ok=True)
+        for staged_file, rel_posix in staged_ev_files:
+            dest_file = local_evidence.joinpath(*rel_posix.split("/"))
+            if os.path.lexists(dest_file):
+                if os.path.islink(dest_file):
+                    raise ParityBundleIntegrityError(
+                        f"Refusing symlink in local parity evidence: {dest_file}"
+                    )
+                continue
+            atomic_write_bytes(dest_file, staged_file.read_bytes())
+
+        missing_required_blobs = sorted(s for s in missing_blobs if s in required_shas)
 
     return ParitySyncResult(
         remote=chosen_remote,
@@ -539,4 +630,6 @@ def sync_parity_store(
         transferred_files=transferred,
         duration_s=time.time() - t0,
         dry_run=False,
+        ok=len(missing_required_blobs) == 0,
+        missing_required_blobs=tuple(missing_required_blobs),
     )

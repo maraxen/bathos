@@ -1432,12 +1432,13 @@ def _strip_anchor_prefix(raw: str, prefix: str) -> str:
 def _resolve_parity_store_obj(
     parity_store: Path | str | None, project_root: Path
 ) -> Any | None:
+    from bathos.errors import ParityStoreError
     from bathos.parity.store import ParityStore, ParityStoreConfigError, resolve_parity_store
 
     explicit = parity_store if parity_store not in (None, "") else None
     try:
         res = resolve_parity_store(explicit=explicit, start_dir=project_root)
-    except ParityStoreConfigError:
+    except (ParityStoreConfigError, ParityStoreError):
         return None
     if res.path is None:
         return None

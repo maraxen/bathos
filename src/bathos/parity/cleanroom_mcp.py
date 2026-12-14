@@ -20,7 +20,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from bathos.errors import EXCEPTION_TO_CODE, BathosErrorCode
+from bathos.errors import EXCEPTION_TO_CODE, BathosErrorCode, ParityStoreError
 from bathos.parity.cleanroom_evidence import SessionPair
 from bathos.parity.cleanroom_git import CleanroomGitError
 from bathos.parity.cleanroom_session import (
@@ -44,6 +44,7 @@ SESSION_ERRORS = (
     CleanroomSessionError,
     CleanroomGitError,
     ParityLedgerError,
+    ParityStoreError,
     ParityStoreConfigError,
     ParityStoreUnavailableError,
     OSError,

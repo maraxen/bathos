@@ -3389,6 +3389,13 @@ def parity_sync_cmd(
             f"  pulled evidence: {res.pulled_evidence}, blobs pulled: {len(res.pulled_blobs)}, "
             f"missing blobs: {len(res.missing_blobs)}, files transferred: {res.transferred_files}"
         )
+    if not res.ok:
+        if not json_out:
+            print(
+                f"Error: missing required CAS blob(s) after pull: {', '.join(res.missing_required_blobs)}",
+                file=sys.stderr,
+            )
+        raise SystemExit(1)
 
 
 @parity_app.command(name="capture-ref-env")
@@ -4431,22 +4438,37 @@ def parity_metrics_list_cmd(
     overturned: bool = False,
     include_seeds: bool = True,
     parity_store: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """List metric-choice ledger entries (optionally filtered by record, kind, or overturned)."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.metric_ledger import MetricLedgerError, query_metrics_list
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        rows = query_metrics_list(
-            parity_store or None,
-            record_id=record_id or None,
-            kind=by_kind or None,
-            overturned=overturned,
-            include_seeds=include_seeds,
-        )
-    except (MetricLedgerError, ParityLedgerError, ParityStoreConfigError, ParityStoreUnavailableError, OSError, ValueError) as exc:
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            rows = query_metrics_list(
+                parity_store or None,
+                record_id=record_id or None,
+                kind=by_kind or None,
+                overturned=overturned,
+                include_seeds=include_seeds,
+            )
+    except (
+        MetricLedgerError,
+        ParityLedgerError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
         return
     _emit_metrics_rows(rows, json_out=json_out, label="metrics")
@@ -4462,24 +4484,39 @@ def parity_metrics_by_output_cmd(
     overturned: bool = False,
     include_seeds: bool = True,
     parity_store: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Query metric-choice entries by output type and optional purpose."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.metric_ledger import MetricLedgerError, query_metrics_by_output
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        rows = query_metrics_by_output(
-            parity_store or None,
-            output_type=output_type,
-            purpose=purpose or None,
-            same_purpose=same_purpose or None,
-            kind=by_kind or None,
-            overturned=overturned,
-            include_seeds=include_seeds,
-        )
-    except (MetricLedgerError, ParityLedgerError, ParityStoreConfigError, ParityStoreUnavailableError, OSError, ValueError) as exc:
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            rows = query_metrics_by_output(
+                parity_store or None,
+                output_type=output_type,
+                purpose=purpose or None,
+                same_purpose=same_purpose or None,
+                kind=by_kind or None,
+                overturned=overturned,
+                include_seeds=include_seeds,
+            )
+    except (
+        MetricLedgerError,
+        ParityLedgerError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
         return
     _emit_metrics_rows(rows, json_out=json_out, label=f"metrics(output={output_type})")
@@ -4493,22 +4530,37 @@ def parity_metrics_by_tool_cmd(
     overturned: bool = False,
     include_seeds: bool = False,
     parity_store: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Query metric-choice entries by tool / implementation."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.metric_ledger import MetricLedgerError, query_metrics_by_tool
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        rows = query_metrics_by_tool(
-            parity_store or None,
-            tool=tool,
-            kind=by_kind or None,
-            overturned=overturned,
-            include_seeds=include_seeds,
-        )
-    except (MetricLedgerError, ParityLedgerError, ParityStoreConfigError, ParityStoreUnavailableError, OSError, ValueError) as exc:
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            rows = query_metrics_by_tool(
+                parity_store or None,
+                tool=tool,
+                kind=by_kind or None,
+                overturned=overturned,
+                include_seeds=include_seeds,
+            )
+    except (
+        MetricLedgerError,
+        ParityLedgerError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
         return
     _emit_metrics_rows(rows, json_out=json_out, label=f"metrics(tool={tool})")
@@ -4525,25 +4577,40 @@ def parity_metrics_precedents_cmd(
     overturned: bool = False,
     include_seeds: bool = True,
     parity_store: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Query metric precedents (including seed agreement measures and derived entries)."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.metric_ledger import MetricLedgerError, query_metric_precedents
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        rows = query_metric_precedents(
-            parity_store or None,
-            output_type=output_type or None,
-            purpose=purpose or None,
-            same_purpose=same_purpose or None,
-            kind=by_kind or None,
-            metric_id=metric_id or None,
-            overturned=overturned,
-            include_seeds=include_seeds,
-        )
-    except (MetricLedgerError, ParityLedgerError, ParityStoreConfigError, ParityStoreUnavailableError, OSError, ValueError) as exc:
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            rows = query_metric_precedents(
+                parity_store or None,
+                output_type=output_type or None,
+                purpose=purpose or None,
+                same_purpose=same_purpose or None,
+                kind=by_kind or None,
+                metric_id=metric_id or None,
+                overturned=overturned,
+                include_seeds=include_seeds,
+            )
+    except (
+        MetricLedgerError,
+        ParityLedgerError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
         return
     _emit_metrics_rows(rows, json_out=json_out, label="precedents")
@@ -4553,16 +4620,31 @@ def parity_metrics_precedents_cmd(
 def parity_metrics_verify_cmd(
     *,
     parity_store: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Verify the metric-choice ledger hash chain and detect orphan entries."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.metric_ledger import MetricLedgerError, verify_metric_ledger
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        res = verify_metric_ledger(parity_store or None)
-    except (MetricLedgerError, ParityLedgerError, ParityStoreConfigError, ParityStoreUnavailableError, OSError, ValueError) as exc:
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            res = verify_metric_ledger(parity_store or None)
+    except (
+        MetricLedgerError,
+        ParityLedgerError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
         return
 
@@ -4581,16 +4663,31 @@ def parity_metrics_verify_cmd(
 def parity_metrics_graduation_report_cmd(
     *,
     parity_store: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Emit OD16 graduation report (proposes only, never writes corpus cards)."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.metric_ledger import MetricLedgerError, build_od16_graduation_report
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        res = build_od16_graduation_report(parity_store or None)
-    except (MetricLedgerError, ParityLedgerError, ParityStoreConfigError, ParityStoreUnavailableError, OSError, ValueError) as exc:
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            res = build_od16_graduation_report(parity_store or None)
+    except (
+        MetricLedgerError,
+        ParityLedgerError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
         return
 

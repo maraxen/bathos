@@ -16,6 +16,7 @@ from typing import Annotated
 
 import cyclopts
 
+from bathos.errors import EXCEPTION_TO_CODE, ParityStoreError
 from bathos.parity.judgement import (
     JudgementError,
     append_judgement,
@@ -28,6 +29,7 @@ from bathos.parity.ledger import ParityLedgerError
 from bathos.parity.store import (
     ParityStoreConfigError,
     ParityStoreUnavailableError,
+    allow_in_repo_parity_store,
     require_parity_store,
     resolve_start_dir,
 )
@@ -41,6 +43,7 @@ judgement_app = cyclopts.App(
 _RECORD_ERRORS = (
     JudgementError,
     ParityLedgerError,
+    ParityStoreError,
     ParityStoreConfigError,
     ParityStoreUnavailableError,
     tomllib.TOMLDecodeError,
@@ -52,7 +55,11 @@ _RECORD_ERRORS = (
 
 def _fail(exc: Exception, *, json_out: bool) -> None:
     if json_out:
-        print(json.dumps({"ok": False, "error": str(exc)}))
+        payload: dict[str, object] = {"ok": False, "error": str(exc)}
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__)
+        if code is not None:
+            payload["error_code"] = code.value
+        print(json.dumps(payload, sort_keys=True))
     else:
         print(f"Error: {exc}", file=sys.stderr)
     raise SystemExit(1) from None
@@ -64,6 +71,7 @@ def judgement_add_cmd(
     *,
     transcript: str = "",
     parity_store: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Record a judgement from a TOML file, or print the template when no file is given."""
@@ -75,10 +83,11 @@ def judgement_add_cmd(
         data = tomllib.loads(text)
         if transcript:
             data = with_transcript(data, transcript)
-        store, _res = require_parity_store(
-            explicit=parity_store or None,
-            start_dir=resolve_start_dir(judgement_path),
-        )
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            store, _res = require_parity_store(
+                explicit=parity_store or None,
+                start_dir=resolve_start_dir(judgement_path),
+            )
         rec = append_judgement(store.root, data)
     except _RECORD_ERRORS as exc:
         _fail(exc, json_out=json_out)
@@ -94,10 +103,12 @@ def judgement_show_cmd(
     judgement_id: str,
     *,
     parity_store: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
 ) -> None:
     """Print one recorded judgement as JSON."""
     try:
-        store, _res = require_parity_store(explicit=parity_store or None)
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            store, _res = require_parity_store(explicit=parity_store or None)
         rec = load_judgement(store.root, judgement_id)
     except _RECORD_ERRORS as exc:
         _fail(exc, json_out=False)

@@ -82,9 +82,9 @@ def find_in_repo_store_root(store_path: Path) -> tuple[Path, str] | None:
     """Return ``(repo_root, marker)`` if *store_path* lies inside a ``.git`` or ``.myxcel_provenance.json`` root."""
     resolved = store_path.expanduser().resolve()
     for ancestor in (resolved, *resolved.parents):
-        if (ancestor / ".git").exists():
+        if os.path.lexists(ancestor / ".git"):
             return ancestor, ".git"
-        if (ancestor / ".myxcel_provenance.json").exists():
+        if os.path.lexists(ancestor / ".myxcel_provenance.json"):
             return ancestor, ".myxcel_provenance.json"
     return None
 

@@ -442,3 +442,67 @@ class TestParityStoreInRepoGuard:
         )
         assert proc_ok.returncode == 0
         assert Path(json.loads(proc_ok.stdout)["path"]) == in_repo_store.resolve()
+
+    def test_dangling_git_symlink_and_metrics_cli_fail_closed(self, tmp_path: Path) -> None:
+        # Dangling .git symlink must still fail closed (os.path.lexists)
+        dangling_repo = tmp_path / "dangling_repo"
+        dangling_repo.mkdir()
+        (dangling_repo / ".git").symlink_to(tmp_path / "nonexistent_git_dir")
+        with pytest.raises(ParityStoreError, match=r"\.git"):
+            resolve_parity_store(
+                explicit=dangling_repo / ".parity",
+                start_dir=tmp_path,
+                env=_isolated_env(tmp_path),
+            )
+
+        # `bth parity metrics list --json` and `bth judgement show` fail closed cleanly with ParityStoreError
+        repo = tmp_path / "repo_metrics"
+        (repo / ".git").mkdir(parents=True)
+        in_repo_store = repo / ".parity"
+        proc_metrics_fail = _run_bth_cli(
+            "parity",
+            "metrics",
+            "list",
+            "--parity-store",
+            str(in_repo_store),
+            "--json",
+            env_extra=_isolated_env(tmp_path),
+            cwd=tmp_path,
+        )
+        assert proc_metrics_fail.returncode == 1
+        metrics_err = json.loads(proc_metrics_fail.stdout)
+        assert metrics_err["ok"] is False
+        assert metrics_err["error_code"] == "parity_store_error"
+
+        # With --allow-in-repo-store, `bth parity metrics list --json` succeeds
+        proc_metrics_ok = _run_bth_cli(
+            "parity",
+            "metrics",
+            "list",
+            "--parity-store",
+            str(in_repo_store),
+            "--allow-in-repo-store",
+            "--json",
+            env_extra=_isolated_env(tmp_path),
+            cwd=tmp_path,
+        )
+        assert proc_metrics_ok.returncode == 0
+        assert json.loads(proc_metrics_ok.stdout)["ok"] is True
+
+        # `bth judgement add --json` returns structured JSON error with parity_store_error
+        jdg_file = tmp_path / "j.toml"
+        jdg_file.write_text('step = "choose_metric"\n', encoding="utf-8")
+        proc_jdg_fail = _run_bth_cli(
+            "judgement",
+            "add",
+            str(jdg_file),
+            "--parity-store",
+            str(in_repo_store),
+            "--json",
+            env_extra=_isolated_env(tmp_path),
+            cwd=tmp_path,
+        )
+        assert proc_jdg_fail.returncode == 1
+        jdg_err = json.loads(proc_jdg_fail.stdout)
+        assert jdg_err["ok"] is False
+        assert jdg_err["error_code"] == "parity_store_error"
