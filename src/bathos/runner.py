@@ -169,6 +169,270 @@ def _notify_if_slurm_ingest_skipped(run_id: str) -> None:
     event("run.slurm_ingest_skipped", run_uuid=run_id, slurm_job_id=slurm_job_id)
 
 
+def _resolve_env_parity_store(cwd: Path) -> tuple[Path | None, str]:
+    """Return ``(resolved_root_or_none, resolution_source)`` for ``cwd`` + ``os.environ``."""
+    from bathos.parity.store import ParityStoreConfigError, resolve_parity_store
+
+    try:
+        res = resolve_parity_store(start_dir=cwd, env=os.environ)
+    except ParityStoreConfigError:
+        return None, "config_error"
+    except Exception:
+        return None, "error"
+    return (res.path.resolve() if res.path is not None else None), res.source
+
+
+def _resolve_store_path_arg(raw: str, cwd: Path) -> Path | None:
+    s = raw.strip()
+    if not s or s.lower() == "none":
+        return None
+    p = Path(os.path.expanduser(s))
+    return p.resolve() if p.is_absolute() else (cwd / p).resolve()
+
+
+def _extract_argv_parity_store(argv: Sequence[str], cwd: Path) -> Path | None:
+    args = list(argv[1:]) if len(argv) > 1 else []
+    for idx, tok in enumerate(args):
+        if tok.startswith("--parity-store="):
+            return _resolve_store_path_arg(tok.split("=", 1)[1], cwd)
+        if tok == "--parity-store" and idx + 1 < len(args):
+            return _resolve_store_path_arg(args[idx + 1], cwd)
+    return None
+
+
+def _extract_store_from_evidence_path(raw_path: str | Path, cwd: Path) -> Path | None:
+    p = Path(os.path.expanduser(str(raw_path)))
+    resolved = p.resolve() if p.is_absolute() else (cwd / p).resolve()
+    parts = resolved.parts
+    for idx, part in enumerate(parts):
+        if part == "evidence" and idx > 0:
+            candidate = Path(*parts[:idx])
+            if (candidate / "evidence").is_dir() or (candidate / "declarations").is_dir() or (candidate / "ledger").is_dir():
+                return candidate
+    return None
+
+
+def _emit_parity_store_mismatch(
+    *,
+    run_id: str,
+    env_store_path: Path | None,
+    env_store_source: str,
+    target_store_path: Path | None,
+    target_source: str,
+    warned_pairs: set[tuple[Path | None, Path | None]],
+) -> None:
+    pair = (env_store_path, target_store_path)
+    if pair in warned_pairs:
+        return
+    warned_pairs.add(pair)
+    event(
+        "run.parity_store_mismatch",
+        run_uuid=run_id,
+        env_store=str(env_store_path) if env_store_path is not None else None,
+        env_store_source=env_store_source,
+        target_store=str(target_store_path) if target_store_path is not None else None,
+        target_source=target_source,
+    )
+    if env_store_path is None:
+        if target_store_path is not None:
+            msg = (
+                f"Parity store mismatch: bth run resolved no parity store for env/loaded records "
+                f"(source={env_store_source}; BTH_PARITY_STORE is unset or disabled), while "
+                f"{target_source} uses parity store {target_store_path}. Set BTH_PARITY_STORE="
+                f"{target_store_path} so env blobs and loaded_files are stored alongside evidence."
+            )
+        else:
+            msg = (
+                f"Parity store mismatch: bth run resolved no parity store for env/loaded records "
+                f"(source={env_store_source}; BTH_PARITY_STORE is unset or disabled) for a "
+                f"parity-bound run ({target_source}); env blobs were stored inline and loaded_files "
+                "capture was skipped. Set BTH_PARITY_STORE to the target parity store."
+            )
+    elif target_store_path is None:
+        msg = (
+            f"Parity store mismatch: bth run resolved {env_store_path} (via {env_store_source}) "
+            f"for env/loaded records, while {target_source} resolved no parity store."
+        )
+    else:
+        msg = (
+            f"Parity store mismatch: bth run resolved {env_store_path} (via {env_store_source}) "
+            f"for env/loaded records, which differs from {target_source} parity store "
+            f"{target_store_path}. Set BTH_PARITY_STORE={target_store_path} so env blobs and "
+            "loaded_files match."
+        )
+    _advise(
+        "parity_store_mismatch",
+        msg,
+        env_store=str(env_store_path) if env_store_path is not None else None,
+        env_store_source=env_store_source,
+        target_store=str(target_store_path) if target_store_path is not None else None,
+        target_source=target_source,
+    )
+
+
+def _check_pre_run_parity_store_mismatch(
+    *,
+    run_id: str,
+    cwd: Path,
+    argv: Sequence[str],
+    script_path: Path | None,
+    bundle_path: Path | None,
+    sidecar: Any,
+    no_sidecar: bool,
+    prereg: Any,
+    env_store_path: Path | None,
+    env_store_source: str,
+    warned_pairs: set[tuple[Path | None, Path | None]],
+) -> None:
+    from bathos.parity.store import ParityStoreConfigError, resolve_parity_store, resolve_start_dir
+
+    if not no_sidecar and sidecar is not None and sidecar.parity_declaration and bundle_path is not None:
+        decl_path = (bundle_path.parent / sidecar.parity_declaration).resolve()
+        try:
+            decl_res = resolve_parity_store(start_dir=resolve_start_dir(decl_path), env=os.environ)
+        except ParityStoreConfigError:
+            decl_res = None
+        if decl_res is not None and decl_res.path is not None:
+            decl_store = decl_res.path.resolve()
+            if decl_store != env_store_path:
+                _emit_parity_store_mismatch(
+                    run_id=run_id,
+                    env_store_path=env_store_path,
+                    env_store_source=env_store_source,
+                    target_store_path=decl_store,
+                    target_source="script declaration",
+                    warned_pairs=warned_pairs,
+                )
+        if getattr(prereg, "store_mismatch", False) and decl_res is not None and decl_res.path is not None:
+            try:
+                sc_res = resolve_parity_store(start_dir=resolve_start_dir(bundle_path), env=os.environ)
+            except ParityStoreConfigError:
+                sc_res = None
+            if sc_res is not None and sc_res.path is not None and sc_res.path.resolve() != decl_res.path.resolve():
+                _emit_parity_store_mismatch(
+                    run_id=run_id,
+                    env_store_path=sc_res.path.resolve(),
+                    env_store_source=sc_res.source,
+                    target_store_path=decl_res.path.resolve(),
+                    target_source="script declaration",
+                    warned_pairs=warned_pairs,
+                )
+
+    anchor = bundle_path if bundle_path is not None else script_path
+    if anchor is not None:
+        try:
+            script_res = resolve_parity_store(start_dir=resolve_start_dir(anchor), env=os.environ)
+        except ParityStoreConfigError:
+            script_res = None
+        if script_res is not None and script_res.path is not None:
+            script_store = script_res.path.resolve()
+            if script_store != env_store_path:
+                _emit_parity_store_mismatch(
+                    run_id=run_id,
+                    env_store_path=env_store_path,
+                    env_store_source=env_store_source,
+                    target_store_path=script_store,
+                    target_source="script directory",
+                    warned_pairs=warned_pairs,
+                )
+
+    arg_store = _extract_argv_parity_store(argv, cwd)
+    if arg_store is not None and arg_store != env_store_path:
+        _emit_parity_store_mismatch(
+            run_id=run_id,
+            env_store_path=env_store_path,
+            env_store_source=env_store_source,
+            target_store_path=arg_store,
+            target_source="script --parity-store argument",
+            warned_pairs=warned_pairs,
+        )
+
+    if (
+        not warned_pairs
+        and not no_sidecar
+        and sidecar is not None
+        and bool(getattr(sidecar, "parity_record", ""))
+        and env_store_path is None
+    ):
+        _emit_parity_store_mismatch(
+            run_id=run_id,
+            env_store_path=None,
+            env_store_source=env_store_source,
+            target_store_path=None,
+            target_source=f"parity record {sidecar.parity_record!r}",
+            warned_pairs=warned_pairs,
+        )
+
+
+def _check_post_run_parity_store_mismatch(
+    *,
+    run_id: str,
+    cwd: Path,
+    evidence_stores_temp_path: Path,
+    metadata: str,
+    output_paths: Sequence[str],
+    env_store_path: Path | None,
+    env_store_source: str,
+    warned_pairs: set[tuple[Path | None, Path | None]],
+) -> None:
+    if evidence_stores_temp_path.is_file():
+        with suppress(OSError):
+            lines = evidence_stores_temp_path.read_text(encoding="utf-8").splitlines()
+            for raw_line in lines:
+                ev_store = _resolve_store_path_arg(raw_line, cwd)
+                if ev_store is not None and ev_store != env_store_path:
+                    _emit_parity_store_mismatch(
+                        run_id=run_id,
+                        env_store_path=env_store_path,
+                        env_store_source=env_store_source,
+                        target_store_path=ev_store,
+                        target_source="written cell evidence",
+                        warned_pairs=warned_pairs,
+                    )
+
+    parsed = _parse_result_dict(metadata)
+    if parsed:
+        for key in ("parity_store", "parity_store_root", "evidence_store"):
+            val = parsed.get(key)
+            raw_store = val.get("path") if isinstance(val, dict) else val
+            if isinstance(raw_store, str) and raw_store.strip():
+                res_store = _resolve_store_path_arg(raw_store, cwd)
+                if res_store is not None and res_store != env_store_path:
+                    _emit_parity_store_mismatch(
+                        run_id=run_id,
+                        env_store_path=env_store_path,
+                        env_store_source=env_store_source,
+                        target_store_path=res_store,
+                        target_source=f"result {key}",
+                        warned_pairs=warned_pairs,
+                    )
+        for key in ("evidence_path", "manifest_path"):
+            val = parsed.get(key)
+            if isinstance(val, str) and val.strip():
+                inferred = _extract_store_from_evidence_path(val, cwd)
+                if inferred is not None and inferred != env_store_path:
+                    _emit_parity_store_mismatch(
+                        run_id=run_id,
+                        env_store_path=env_store_path,
+                        env_store_source=env_store_source,
+                        target_store_path=inferred,
+                        target_source=f"result {key}",
+                        warned_pairs=warned_pairs,
+                    )
+
+    for out_p in output_paths:
+        inferred = _extract_store_from_evidence_path(out_p, cwd)
+        if inferred is not None and inferred != env_store_path:
+            _emit_parity_store_mismatch(
+                run_id=run_id,
+                env_store_path=env_store_path,
+                env_store_source=env_store_source,
+                target_store_path=inferred,
+                target_source="output evidence path",
+                warned_pairs=warned_pairs,
+            )
+
+
 # Command-wrapper prefixes that run the real command after consuming their own options and a fixed
 # number of positionals (debt #2725). name -> (options taking the NEXT token as a value,
 # positionals consumed after the options, `NAME=value` tokens allowed among the options).
@@ -2823,6 +3087,22 @@ def _run_script_impl(
                 reason=str(e),
             )
 
+    env_store_path, env_store_source = _resolve_env_parity_store(cwd)
+    warned_store_pairs: set[tuple[Path | None, Path | None]] = set()
+    _check_pre_run_parity_store_mismatch(
+        run_id=run.id,
+        cwd=cwd,
+        argv=argv,
+        script_path=script_path,
+        bundle_path=bundle.path if bundle and bundle.found else None,
+        sidecar=sidecar,
+        no_sidecar=no_sidecar,
+        prereg=prereg,
+        env_store_path=env_store_path,
+        env_store_source=env_store_source,
+        warned_pairs=warned_store_pairs,
+    )
+
     catalog_dir.mkdir(parents=True, exist_ok=True)
     if current_mode():
         # D6: run.started is not best-effort -- if this raises, the caller (below)
@@ -3117,11 +3397,13 @@ def _run_script_impl(
     # Advisory progress file (#105): optional for the script, never read as a result,
     # never hashed or evented, removed with the results temp file at run end.
     progress_temp_path = progress_path_for(run.id, results_temp_dir)
+    evidence_stores_temp_path = results_temp_dir / f"{run.id}.bth-evidence-stores.txt"
 
     # Set up environment with results path and per-run output directory
     env = os.environ.copy()
     env["BTH_RESULTS_PATH"] = str(results_temp_path)
     env["BTH_PROGRESS_PATH"] = str(progress_temp_path)
+    env["BTH_EVIDENCE_STORES_PATH"] = str(evidence_stores_temp_path)
     bth_output_dir = cwd / "outputs" / run.id[:8]
     bth_output_dir.mkdir(parents=True, exist_ok=True)
     env["BTH_OUTPUT_DIR"] = str(bth_output_dir)
@@ -3321,6 +3603,17 @@ def _run_script_impl(
     # Read result emission from BTH_RESULTS_PATH, script-adjacent fallback, or --out
     result_emission = _read_result_emission(results_temp_path, script_path, output_paths, cwd=cwd)
     metadata = result_emission.content
+
+    _check_post_run_parity_store_mismatch(
+        run_id=run.id,
+        cwd=cwd,
+        evidence_stores_temp_path=evidence_stores_temp_path,
+        metadata=metadata,
+        output_paths=output_paths,
+        env_store_path=env_store_path,
+        env_store_source=env_store_source,
+        warned_pairs=warned_store_pairs,
+    )
 
     # #3619: record a structured missing_field warning when an emitted payload omits one or more
     # declared [result_schema] columns (bound as NULL during outcome evaluation).
@@ -4054,6 +4347,8 @@ def _run_script_impl(
     # Advisory progress file (#105) goes with it; absent is the normal case.
     with suppress(OSError):
         progress_temp_path.unlink(missing_ok=True)
+    with suppress(OSError):
+        evidence_stores_temp_path.unlink(missing_ok=True)
 
     # Spec 261015 §3.4: once a confirmatory run promoting an observation is recorded
     # (rank >= 1, not crashed/invalid_measurement), transition observation status to 'promoted'.

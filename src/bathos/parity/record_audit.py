@@ -35,7 +35,12 @@ from bathos.errors import ParityVerifyError
 from bathos.git import capture_git_state
 from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.evidence import load_cell_evidence_for_record
-from bathos.parity.grader import _load_runs_by_id, _parse_iso_utc
+from bathos.parity.grader import (
+    _load_run_supersession_edges,
+    _load_runs_by_id,
+    _parse_iso_utc,
+    _qualifying_superseded_runs_for_cell,
+)
 from bathos.parity.grader_core import judgement_bearing_blocks
 from bathos.parity.grader_registry import evaluate_registry_drift
 from bathos.parity.judgement import (
@@ -65,6 +70,7 @@ from bathos.parity.store import (
     validate_safe_store_segment,
 )
 from bathos.schema import Run
+from bathos.validity import resolve_validity
 from bathos.workspace import resolve_workspace
 
 logger = logging.getLogger(__name__)
@@ -554,6 +560,31 @@ def _check_declaration_and_ledger(
     return declaration, decl_sha, decl_entries, matched_entry
 
 
+def _resolve_audit_project_slug(
+    *,
+    decl_path: Path | None,
+    result_path: Path | None,
+    start_dir: Path | None,
+) -> str | None:
+    from bathos.config import find_project_config
+
+    for candidate in (decl_path, result_path, start_dir):
+        if candidate is None:
+            continue
+        anchor = candidate.parent if candidate.is_file() or candidate.suffix else candidate
+        cfg_path = find_project_config(anchor)
+        if cfg_path is not None and cfg_path.is_file():
+            try:
+                cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+                slug = str((cfg.get("project") or {}).get("slug", "")).strip()
+                if slug:
+                    return slug.lower()
+            except Exception as exc:
+                logger.debug("Could not read project slug from %s: %s", cfg_path, exc)
+    env_slug = os.environ.get("BTH_PROJECT_SLUG", "").strip()
+    return env_slug.lower() if env_slug else None
+
+
 def _check_runs_env_inputs_and_order(
     *,
     store: ParityStore,
@@ -565,7 +596,10 @@ def _check_runs_env_inputs_and_order(
     result_obj: Mapping[str, Any] | None,
     cell_filter: str | None,
     breaks: list[dict[str, Any]],
-) -> None:
+    decl_path: Path | None = None,
+    result_path: Path | None = None,
+    start_dir: Path | None = None,
+) -> list[dict[str, Any]]:
     cells = [c for c in (result_obj.get("cells") or ()) if isinstance(c, Mapping)] if isinstance(result_obj, Mapping) else []
     if cell_filter:
         cells = [c for c in cells if str(c.get("cell_id", "")) == cell_filter]
@@ -574,20 +608,122 @@ def _check_runs_env_inputs_and_order(
     if cell_filter:
         manifests = [m for m in manifests if str(m.get("cell_id", "")) == cell_filter]
 
-    cited_run_ids: list[str] = []
+    candidate_run_ids: list[str] = []
     for c in cells:
         for rid in c.get("evidence_run_ids") or ():
             s = str(rid).strip()
-            if s and s not in cited_run_ids:
+            if s and s not in candidate_run_ids:
+                candidate_run_ids.append(s)
+    for m in manifests:
+        s = str(m.get("run_id") or "").strip()
+        if s and s not in candidate_run_ids:
+            candidate_run_ids.append(s)
+    if isinstance(result_obj, Mapping) and not cell_filter:
+        for er in result_obj.get("evidence_runs") or ():
+            if isinstance(er, Mapping) and er.get("run_id"):
+                s = str(er["run_id"]).strip()
+                if s and s not in candidate_run_ids:
+                    candidate_run_ids.append(s)
+
+    all_runs_by_id = _load_runs_by_id(cat_dir, candidate_run_ids) if candidate_run_ids else {}
+    validity_by_id = (
+        resolve_validity(list(all_runs_by_id.keys()), catalog_dir=cat_dir)
+        if all_runs_by_id
+        else {}
+    )
+    run_supersession_edges = _load_run_supersession_edges(cat_dir) if candidate_run_ids else []
+    expected_slug_norm = _resolve_audit_project_slug(
+        decl_path=decl_path,
+        result_path=result_path,
+        start_dir=start_dir,
+    )
+
+    cell_runs_map: dict[str, set[str]] = {}
+    for c in cells:
+        cid = str(c.get("cell_id", ""))
+        rset = cell_runs_map.setdefault(cid, set())
+        for rid in c.get("evidence_run_ids") or ():
+            sr = str(rid).strip()
+            if sr:
+                rset.add(sr)
+    for m in manifests:
+        cid = str(m.get("cell_id", ""))
+        sr = str(m.get("run_id") or "").strip()
+        if sr:
+            cell_runs_map.setdefault(cid, set()).add(sr)
+
+    cell_superseded_by_cell: dict[str, set[str]] = {}
+    superseded_by_targets: dict[str, set[str]] = {}
+    for cid, cell_all_rids in cell_runs_map.items():
+        if not cell_all_rids or not run_supersession_edges:
+            cell_superseded_by_cell[cid] = set()
+            continue
+        slug_norm = expected_slug_norm
+        if slug_norm is None:
+            cell_slugs = {
+                all_runs_by_id[r].project_slug.strip().lower()
+                for r in cell_all_rids
+                if r in all_runs_by_id and all_runs_by_id[r].project_slug.strip()
+            }
+            slug_norm = next(iter(cell_slugs)) if len(cell_slugs) == 1 else ""
+        if not slug_norm:
+            cell_superseded_by_cell[cid] = set()
+            continue
+        qual_sup = _qualifying_superseded_runs_for_cell(
+            cell_all_run_ids=cell_all_rids,
+            run_supersession_edges=run_supersession_edges,
+            runs_by_id=all_runs_by_id,
+            validity_by_id=validity_by_id,
+            expected_slug_norm=slug_norm,
+        )
+        cell_superseded_by_cell[cid] = qual_sup
+        for old_id, new_id, reason in run_supersession_edges:
+            if (
+                old_id in qual_sup
+                and new_id in cell_all_rids
+                and reason.strip()
+                and old_id != new_id
+            ):
+                superseded_by_targets.setdefault(old_id, set()).add(new_id)
+
+    all_cell_superseded: set[str] = {
+        rid for sup_set in cell_superseded_by_cell.values() for rid in sup_set
+    }
+    active_run_ids: set[str] = set()
+    for c in cells:
+        cid = str(c.get("cell_id", ""))
+        c_sup = cell_superseded_by_cell.get(cid, set())
+        for rid in c.get("evidence_run_ids") or ():
+            sr = str(rid).strip()
+            if sr and sr not in c_sup:
+                active_run_ids.add(sr)
+    if isinstance(result_obj, Mapping) and not cell_filter:
+        for er in result_obj.get("evidence_runs") or ():
+            if isinstance(er, Mapping) and er.get("run_id"):
+                sr = str(er["run_id"]).strip()
+                if not sr:
+                    continue
+                if er.get("cited_by_counted_cell") is True or sr not in all_cell_superseded:
+                    active_run_ids.add(sr)
+
+    globally_superseded_set = all_cell_superseded - active_run_ids
+
+    cited_run_ids: list[str] = []
+    for c in cells:
+        cid = str(c.get("cell_id", ""))
+        c_sup = cell_superseded_by_cell.get(cid, set())
+        for rid in c.get("evidence_run_ids") or ():
+            s = str(rid).strip()
+            if s and s not in c_sup and s not in globally_superseded_set and s not in cited_run_ids:
                 cited_run_ids.append(s)
     if isinstance(result_obj, Mapping) and not cell_filter:
         for er in result_obj.get("evidence_runs") or ():
             if isinstance(er, Mapping) and er.get("run_id"):
                 s = str(er["run_id"]).strip()
-                if s and s not in cited_run_ids:
+                if s and s not in globally_superseded_set and s not in cited_run_ids:
                     cited_run_ids.append(s)
 
-    runs_by_id = _load_runs_by_id(cat_dir, cited_run_ids) if cited_run_ids else {}
+    runs_by_id = {rid: all_runs_by_id[rid] for rid in cited_run_ids if rid in all_runs_by_id}
     for rid in cited_run_ids:
         if rid not in runs_by_id:
             _add_break(breaks, "RUN_MISSING", f"Evidence run {rid!r} missing from catalog {cat_dir}", run_id=rid)
@@ -707,12 +843,21 @@ def _check_runs_env_inputs_and_order(
                             basis_run_id=tol_rid,
                         )
 
-    # Env blob verification
+    # Env blob verification (active/counted runs and non-superseded manifests only)
+    active_manifests = [
+        m
+        for m in manifests
+        if str(m.get("run_id") or "").strip() not in cell_superseded_by_cell.get(str(m.get("cell_id", "")), set())
+        and str(m.get("run_id") or "").strip() not in globally_superseded_set
+    ]
     env_shas: set[str] = set()
     if isinstance(result_obj, Mapping):
         for er in result_obj.get("evidence_runs") or ():
             if isinstance(er, Mapping):
-                if cell_filter and str(er.get("run_id", "")) not in cited_run_ids:
+                er_rid = str(er.get("run_id", "")).strip()
+                if er_rid in globally_superseded_set:
+                    continue
+                if cell_filter and er_rid not in cited_run_ids:
                     continue
                 eb = er.get("env_blob_sha256")
                 if isinstance(eb, str) and eb.strip():
@@ -721,7 +866,7 @@ def _check_runs_env_inputs_and_order(
         eb = getattr(run, "env_blob_sha256", None)
         if isinstance(eb, str) and eb.strip():
             env_shas.add(eb.strip().lower())
-    for m in manifests:
+    for m in active_manifests:
         reb = m.get("ref_env_blob_sha256")
         if isinstance(reb, str) and reb.strip():
             env_shas.add(reb.strip().lower())
@@ -733,7 +878,7 @@ def _check_runs_env_inputs_and_order(
 
     # Input SHA verification (for any input blob stored in CAS and consistency between manifests and result)
     manifest_by_cell: dict[str, list[Mapping[str, Any]]] = {}
-    for m in manifests:
+    for m in active_manifests:
         manifest_by_cell.setdefault(str(m.get("cell_id", "")), []).append(m)
 
     input_shas: set[str] = set()
@@ -762,7 +907,7 @@ def _check_runs_env_inputs_and_order(
                     cell_id=cid,
                 )
 
-    for m in manifests:
+    for m in active_manifests:
         inp = m.get("input_sha256")
         if isinstance(inp, Mapping):
             for side in ("ours", "reference"):
@@ -776,6 +921,19 @@ def _check_runs_env_inputs_and_order(
                 store.get_bytes(sha)
             except ValueError as exc:
                 _add_break(breaks, "INPUT_SHA_MISMATCH", f"Input blob {sha} failed SHA verification: {exc}", sha256=sha)
+
+    superseded_runs_info: list[dict[str, Any]] = []
+    for rid in sorted(globally_superseded_set):
+        sup_run = all_runs_by_id.get(rid)
+        superseded_runs_info.append(
+            {
+                "run_id": rid,
+                "superseded_by": sorted(superseded_by_targets.get(rid, set())),
+                "status": getattr(sup_run, "status", None) if sup_run is not None else None,
+                "note": "superseded by qualifying edge; excluded from terminal/order/env checks",
+            }
+        )
+    return superseded_runs_info
 
 
 def _check_judgements_actors_and_transcripts(
@@ -1230,7 +1388,7 @@ def audit_parity_record(
         breaks=breaks,
     )
 
-    _check_runs_env_inputs_and_order(
+    superseded_runs_info = _check_runs_env_inputs_and_order(
         store=store,
         cat_dir=cat_dir,
         record_id=record_id,
@@ -1240,6 +1398,9 @@ def audit_parity_record(
         result_obj=result_obj,
         cell_filter=cell.strip() if isinstance(cell, str) and cell.strip() else None,
         breaks=breaks,
+        decl_path=resolved_decl_p,
+        result_path=resolved_res_p,
+        start_dir=start_dir,
     )
 
     project_root = resolve_workspace(resolved_decl_p.parent).fs_root if resolved_decl_p is not None else None
@@ -1286,6 +1447,8 @@ def audit_parity_record(
         "cell_filter": cell.strip() if isinstance(cell, str) and cell.strip() else None,
         "breaks": breaks,
         "downgrades": downgrades,
+        "superseded_runs": superseded_runs_info,
+        "superseded_runs_count": len(superseded_runs_info),
         "absent_member_count": absent_count,
         "audited_at": datetime.now(UTC).isoformat(),
     }

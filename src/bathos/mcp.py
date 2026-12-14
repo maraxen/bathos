@@ -12016,9 +12016,14 @@ def parity_audit_tool(
                 if verdict.get("downgrades")
                 else ""
             )
+            sup_note = (
+                f", superseded_runs={len(verdict['superseded_runs'])}"
+                if verdict.get("superseded_runs")
+                else ""
+            )
             verdict["message"] = (
                 f"OK: parity record {verdict['record_id']} clean "
-                f"(breaks=0{dg_note}, audit_sha256={str(verdict.get('audit_sha256', ''))[:12]})"
+                f"(breaks=0{dg_note}{sup_note}, audit_sha256={str(verdict.get('audit_sha256', ''))[:12]})"
             )
         return verdict
 

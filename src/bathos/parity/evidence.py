@@ -15,7 +15,9 @@ nor that a record is bound to this run or to the declared entry callable (G25, W
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -373,6 +375,10 @@ def write_cell_evidence(
     manifest_sha = parity_store.put_bytes(manifest_bytes)
 
     atomic_write_json(index_target, {"manifest_sha256": manifest_sha, **manifest})
+    ev_stores_log = os.environ.get("BTH_EVIDENCE_STORES_PATH", "").strip()
+    if ev_stores_log:
+        with contextlib.suppress(OSError), open(ev_stores_log, "a", encoding="utf-8") as fh:
+            fh.write(f"{parity_store.root.resolve()}\n")
     return manifest_sha, manifest
 
 
