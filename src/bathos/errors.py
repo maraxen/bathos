@@ -298,6 +298,10 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     # Parity WP28 / Debt #3995 probe record ingest validation error.
     PROBE_INGEST_ERROR = "probe_ingest_error"
 
+    # Invariants WP26 (redsox fold-in).
+    INVARIANT_SIBLING_PARITY_REFUSAL = "invariant_sibling_parity_refusal"
+    INVARIANT_SEAM_EXPLOSION = "invariant_seam_explosion"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -515,6 +519,9 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.PARITY_HISTORY_ERROR: "Check the parity store path, revision identifiers (`<record_id>@<sha12>` or `<record_id>`), and registered schema upgrade functions (`bth parity history`).",
     # Parity WP28 / Debt #3995 probe record ingest validation error.
     BathosErrorCode.PROBE_INGEST_ERROR: "Ensure every probe record under <BTH_OUTPUT_DIR>/probe_records/*.probe.json conforms to PROBE_RECORD_JSON_SCHEMA and includes a non-empty, known device_kind when stage >= 2.",
+    # Invariants WP26 (redsox fold-in).
+    BathosErrorCode.INVARIANT_SIBLING_PARITY_REFUSAL: "Disable sibling_parity_governed in the invariants config; sibling-parity tests belong in the target codebase.",
+    BathosErrorCode.INVARIANT_SEAM_EXPLOSION: "Narrow target_source_root or increase max_seams_threshold in the invariants config.",
 }
 
 
@@ -889,6 +896,9 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "ParityHistoryError": BathosErrorCode.PARITY_HISTORY_ERROR,
     # Parity WP28 / Debt #3995 probe record ingest
     "ProbeIngestError": BathosErrorCode.PROBE_INGEST_ERROR,
+    # Invariants WP26 (redsox fold-in)
+    "SiblingParityLeakRefusal": BathosErrorCode.INVARIANT_SIBLING_PARITY_REFUSAL,
+    "SeamExplosionError": BathosErrorCode.INVARIANT_SEAM_EXPLOSION,
 }
 
 
@@ -1874,3 +1884,15 @@ class ProbeIngestError(BathosError, ValueError):
     """Raised when ``bathos.probe_ingest`` rejects a malformed or non-conformant probe record (WP28)."""
 
     code: BathosErrorCode = BathosErrorCode.PROBE_INGEST_ERROR
+
+
+class SiblingParityLeakRefusal(BathosError):
+    """Raised when sibling-parity governance or a project-token leak is detected (WP26)."""
+
+    code: BathosErrorCode = BathosErrorCode.INVARIANT_SIBLING_PARITY_REFUSAL
+
+
+class SeamExplosionError(BathosError):
+    """Raised when candidate seams exceed max_seams_threshold (WP26)."""
+
+    code: BathosErrorCode = BathosErrorCode.INVARIANT_SEAM_EXPLOSION
