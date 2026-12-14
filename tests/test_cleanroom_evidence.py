@@ -356,16 +356,53 @@ def test_no_transcript_version_is_unverified():
     assert ce.version_findings({}) == ("collector_version_unverified",)
 
 
-def test_hashed_read_digests_the_bytes_it_scanned(fx):
+def _swap_later_reads(monkeypatch, target: Path, altered: bytes) -> list[str]:
+    """Count every open of *target* (builtins.open, io.open, Path.open and Path.read_bytes all land
+    here); the first open sees the real file, every later one sees *altered* bytes instead."""
+    import builtins
+    import io
+
+    seen: list[str] = []
+    real_open = io.open
+
+    def spy(file, *args, **kwargs):
+        if str(file) == str(target):
+            seen.append(str(file))
+            if len(seen) > 1:
+                return io.BytesIO(altered)
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", spy)
+    monkeypatch.setattr(io, "open", spy)
+    return seen
+
+
+def test_hashed_read_reads_the_transcript_once_and_digests_what_it_scanned(fx, monkeypatch):
     import hashlib
 
     path = fx / "transcript_top_level.jsonl"
-    path.write_bytes(path.read_bytes() + b"\n\n")  # trailing blank lines are bytes too
+    original = path.read_bytes() + b"\n\n"  # trailing blank lines are bytes too
+    path.write_bytes(original)
+    # Any second read would see a different session id, so a two-pass implementation makes the digest
+    # and the scan disagree (or reads the file twice, which the count catches).
+    altered = original + b'{"sessionId": "someone-else"}\n'
+    seen = _swap_later_reads(monkeypatch, path, altered)
     sha, ev = ce.read_collector_evidence_hashed(
         SessionPair(S, ""), transcript=path, dispatch_records=None
     )
-    assert sha == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert len(seen) == 1
+    assert sha == hashlib.sha256(original).hexdigest()
     assert ev["root_seen"] is True
+
+
+def test_hashed_read_reads_the_dispatch_records_once(fx, monkeypatch):
+    records = fx / "dispatches.jsonl"
+    seen = _swap_later_reads(monkeypatch, records, b"")
+    ev = ce.read_collector_evidence_hashed(
+        SessionPair(S, D1), transcript=fx / "transcript_subagent.jsonl", dispatch_records=records
+    )[1]
+    assert len(seen) == 1
+    assert (ev["mint_count"], ev["join_count"]) == (1, 1)
 
 
 def test_resolve_prefers_cwd_primary_checkout_then_worktree(monkeypatch, tmp_path):
@@ -383,6 +420,48 @@ def test_resolve_prefers_cwd_primary_checkout_then_worktree(monkeypatch, tmp_pat
     assert ce.resolve_dispatch_records(None, worktree=other, cwd=proj) == other_records.resolve()
     proj_records.write_text("")
     assert ce.resolve_dispatch_records(None, worktree=other, cwd=proj) == proj_records.resolve()
+
+
+def _two_repos(tmp_path):
+    import subprocess
+
+    for name in ("proj", "other"):
+        (tmp_path / name / ".praxia").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(tmp_path / name)], check=True)
+    return (
+        tmp_path / "proj",
+        tmp_path / "other",
+        tmp_path / "proj" / ".praxia" / "dispatches.jsonl",
+        tmp_path / "other" / ".praxia" / "dispatches.jsonl",
+    )
+
+
+def test_resolve_skips_cwd_file_without_the_dispatch_for_the_worktree_file(monkeypatch, tmp_path):
+    monkeypatch.delenv(ce.DISPATCH_RECORDS_ENV, raising=False)
+    proj, other, proj_records, other_records = _two_repos(tmp_path)
+    proj_records.write_text(json.dumps({"kind": "mint", "dispatch_id": "dsp_other"}) + "\n")
+    other_records.write_text(json.dumps({"kind": "join", "dispatch_id": "dsp_wanted"}) + "\n")
+    got = ce.resolve_dispatch_records(None, worktree=other, cwd=proj, dispatch_id="dsp_wanted")
+    assert got == other_records.resolve()
+
+
+def test_resolve_keeps_first_existing_when_no_file_has_the_dispatch(monkeypatch, tmp_path):
+    monkeypatch.delenv(ce.DISPATCH_RECORDS_ENV, raising=False)
+    proj, other, proj_records, other_records = _two_repos(tmp_path)
+    proj_records.write_text(json.dumps({"kind": "mint", "dispatch_id": "dsp_a"}) + "\n")
+    other_records.write_text(json.dumps({"kind": "mint", "dispatch_id": "dsp_b"}) + "\n")
+    got = ce.resolve_dispatch_records(None, worktree=other, cwd=proj, dispatch_id="dsp_wanted")
+    assert got == proj_records.resolve()
+
+
+def test_resolve_cwd_file_with_the_dispatch_wins(monkeypatch, tmp_path):
+    monkeypatch.delenv(ce.DISPATCH_RECORDS_ENV, raising=False)
+    proj, other, proj_records, other_records = _two_repos(tmp_path)
+    line = json.dumps({"kind": "mint", "dispatch_id": "dsp_wanted"}) + "\n"
+    proj_records.write_text(line)
+    other_records.write_text(line)
+    got = ce.resolve_dispatch_records(None, worktree=other, cwd=proj, dispatch_id="dsp_wanted")
+    assert got == proj_records.resolve()
 
 
 def test_unlisted_transcript_version_gives_finding(fx):

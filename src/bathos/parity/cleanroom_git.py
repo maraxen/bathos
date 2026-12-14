@@ -16,33 +16,73 @@ from bathos.parity.schema import canonical_json
 
 __all__ = [
     "CleanroomGitError",
+    "GIT_ENV_KEEP",
     "commits_since",
+    "commits_since_detail",
     "dirty_paths",
     "empty_tree_sha256",
     "head_commit",
     "impl_tree_sha256",
     "missing_paths",
     "refs_snapshot",
+    "safe_text",
+    "scrubbed_git_env",
 ]
 
 
 class CleanroomGitError(RuntimeError):
     """A git value could not be read.
 
-    ``reason`` is ``worktree_missing``, ``not_a_worktree`` or ``bad_commit``.
+    ``reason`` is ``worktree_missing``, ``not_a_worktree``, ``bad_commit`` or ``git_timeout``.
+    The message is safe to print and to JSON-encode: lone surrogates from non-UTF-8 git output
+    are written as backslash escapes (:func:`safe_text`).
     """
 
     def __init__(self, reason: str, message: str) -> None:
-        super().__init__(message)
+        super().__init__(safe_text(message))
         self.reason = reason
+
+
+def safe_text(text: str) -> str:
+    """*text* with lone surrogates (non-UTF-8 bytes kept by ``surrogateescape``) as backslash escapes,
+    so it can be printed, put in an exception message or JSON-encoded as UTF-8 without raising."""
+    return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
 
 
 _GIT_TIMEOUT_SECONDS = 60
 
 
-def _git_env() -> dict[str, str]:
-    """The process environment without any ``GIT_*`` variable, so no inherited value redirects git."""
-    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+#: ``GIT_*`` variables that configure how git runs without redirecting which repository it reads, so a
+#: legitimate setup needs them: config files, the exec path and filesystem discovery.
+GIT_ENV_KEEP = frozenset(
+    {
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_EXEC_PATH",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    }
+)
+
+
+def scrubbed_git_env() -> dict[str, str]:
+    """The process environment without any ``GIT_*`` variable except :data:`GIT_ENV_KEEP`, so no
+    inherited ``GIT_DIR``, ``GIT_WORK_TREE``, ``GIT_INDEX_FILE`` or ``GIT_CONFIG_COUNT`` redirects git."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in GIT_ENV_KEEP}
+
+
+def _subcommand(args: Sequence[str]) -> str:
+    """The git subcommand in *args*: the first argument that is not an option, skipping the value of
+    ``-c``."""
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg == "-c":
+            skip = True
+        elif not arg.startswith("-"):
+            return arg
+    return "git"
 
 
 def _git(
@@ -60,12 +100,13 @@ def _git(
             input=stdin,
             capture_output=True,
             check=False,
-            env=_git_env(),
+            env=scrubbed_git_env(),
             timeout=_GIT_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired as exc:
         raise CleanroomGitError(
-            "bad_commit", f"git {args[0]} timed out after {_GIT_TIMEOUT_SECONDS}s in {repo}"
+            "git_timeout",
+            f"git {_subcommand(args)} timed out after {_GIT_TIMEOUT_SECONDS}s in {repo}",
         ) from exc
 
 
@@ -75,7 +116,7 @@ def _run(
     proc = _git(repo, args, stdin=stdin, pre=pre)
     if proc.returncode != 0:
         detail = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise CleanroomGitError("bad_commit", f"git {args[0]} failed in {repo}: {detail}")
+        raise CleanroomGitError("bad_commit", f"git {_subcommand(args)} failed in {repo}: {detail}")
     return proc.stdout
 
 
@@ -210,31 +251,45 @@ def refs_snapshot(repo: Path) -> bytes:
     repo = _require_repo(repo)
     refs = _run(repo, ["for-each-ref", "--format=%(refname) %(objectname)"])
     reflog = _run(repo, ["log", "--walk-reflogs", "--all", "--format=%H"])
-    lines = {line for line in refs.decode("utf-8").splitlines() if line}
+    lines = {line for line in _path_str(refs).splitlines() if line}
     lines.update(f"reflog {sha}" for sha in reflog.decode("ascii").split() if sha)
-    return "".join(f"{line}\n" for line in sorted(lines)).encode("utf-8")
+    return "".join(f"{line}\n" for line in sorted(lines)).encode("utf-8", errors="surrogateescape")
 
 
 def commits_since(repo: Path, snapshot: bytes) -> tuple[str, ...]:
-    """Commits reachable from any ref or reflog entry now, but not from the snapshot's shas."""
+    """Commits reachable from any ref or reflog entry now, but not from the snapshot's shas.
+
+    Over-reports when snapshot shas were pruned; see :func:`commits_since_detail`.
+    """
+    return commits_since_detail(repo, snapshot)[0]
+
+
+def commits_since_detail(repo: Path, snapshot: bytes) -> tuple[tuple[str, ...], int]:
+    """``(commits, pruned)``: :func:`commits_since` and the number of snapshot shas that no longer
+    exist in the repository.
+
+    A pruned sha cannot be excluded (it makes ``rev-list`` fail), so it is dropped. That is not free:
+    an ancestor of a pruned sha that survives through another ref, and that no snapshot line names
+    itself, is no longer excluded and is reported as a new commit. A non-zero ``pruned`` therefore
+    means ``commits`` may over-report (it never under-reports).
+    """
     repo = _require_repo(repo)
     shas: set[str] = set()
-    for line in snapshot.decode("utf-8").splitlines():
+    for line in snapshot.decode("utf-8", errors="surrogateescape").splitlines():
         parts = line.split()
         if parts:
             shas.add(parts[-1])
-    # A sha that no longer exists (pruned after a reflog expiry) cannot be excluded and makes
-    # rev-list fail; its history is gone, so dropping it loses nothing.
     check = _run(
         repo,
         ["cat-file", "--batch-check"],
-        stdin="".join(f"{sha}\n" for sha in sorted(shas)).encode("ascii"),
+        stdin="".join(f"{sha}\n" for sha in sorted(shas)).encode("ascii", errors="replace"),
     )
     present = {
         line.split()[0]
-        for line in check.decode("ascii").splitlines()
+        for line in check.decode("ascii", errors="replace").splitlines()
         if not line.endswith(" missing")
     }
+    pruned = len(shas) - len(present)
     stdin = "".join(f"^{sha}\n" for sha in sorted(present)).encode("ascii")
     out = _run(repo, ["rev-list", "--all", "--reflog", "--stdin"], stdin=stdin)
-    return tuple(sorted({line for line in out.decode("ascii").split() if line}))
+    return tuple(sorted({line for line in out.decode("ascii").split() if line})), pruned

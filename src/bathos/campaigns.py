@@ -2191,6 +2191,14 @@ def _conclude_campaign_impl(
         # Downgrade verdict to 'confounded' if any parity confound is uncontrolled
         # (except for exploration mode, which only warns)
         parity_uncontrolled = [c for c in parity_confounds if c["status"] == "uncontrolled"]
+        # CR-8: an independence refusal is always shown, in every campaign mode (including none);
+        # the per-mode downgrade policy below is unchanged.
+        from bathos.parity.cleanroom_claim import is_cleanroom_text
+
+        for confound in parity_uncontrolled:
+            for refusal in confound.get("port_provenance_errors") or []:
+                if is_cleanroom_text(str(refusal)):
+                    print(str(refusal))
         if parity_uncontrolled:
             if campaign_mode in ("confirmation", "sequential"):
                 # Hard downgrade for confirmation/sequential

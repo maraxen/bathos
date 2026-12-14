@@ -9,15 +9,19 @@ from pathlib import Path
 import pytest
 
 from bathos.parity.cleanroom_git import (
+    GIT_ENV_KEEP,
     CleanroomGitError,
     _ls_tree_entries,
     commits_since,
+    commits_since_detail,
     dirty_paths,
     empty_tree_sha256,
     head_commit,
     impl_tree_sha256,
     missing_paths,
     refs_snapshot,
+    safe_text,
+    scrubbed_git_env,
 )
 
 
@@ -265,3 +269,136 @@ def test_non_utf8_path_is_handled(tmp_path: Path) -> None:
     with open(bad, "wb") as fh:
         fh.write(b"changed\n")
     assert len(dirty_paths(root, ["src"])) == 1
+
+
+# --------------------------------------------------------------------------- B3: pruned snapshot shas
+
+
+def test_pruned_snapshot_shas_are_counted_and_none_when_all_present(repo: Path) -> None:
+    commits, pruned = commits_since_detail(repo, refs_snapshot(repo))
+    assert (commits, pruned) == ((), 0)
+
+
+def test_surviving_ancestor_of_a_pruned_sha_is_over_reported(repo: Path) -> None:
+    """Documents the cost of dropping a pruned sha: its surviving ancestor reads as a new commit."""
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    base = _git(repo, "rev-parse", "HEAD")
+    # ancestor -> tip, built with commit-tree so no ref or reflog entry ever names the ancestor
+    ancestor = _git(repo, "commit-tree", tree, "-p", base, "-m", "ancestor")
+    tip = _git(repo, "commit-tree", tree, "-p", ancestor, "-m", "tip")
+    _git(repo, "update-ref", "refs/heads/doomed", tip)
+    snapshot = refs_snapshot(repo)
+    assert tip.encode() in snapshot and ancestor.encode() not in snapshot
+    assert commits_since_detail(repo, snapshot) == ((), 0)
+    # Afterwards the ancestor survives through a new ref while the tip is pruned.
+    _git(repo, "update-ref", "refs/heads/keep", ancestor)
+    _git(repo, "update-ref", "-d", "refs/heads/doomed")
+    _git(repo, "reflog", "expire", "--expire=now", "--all")
+    _git(repo, "gc", "-q", "--prune=now")
+    gone = subprocess.run(
+        ["git", "cat-file", "-e", tip], cwd=repo, capture_output=True, check=False
+    )
+    assert gone.returncode != 0, "setup failed: tip still present"
+    commits, pruned = commits_since_detail(repo, snapshot)
+    assert pruned == 1
+    assert commits == (ancestor,)  # over-report: the ancestor predates the snapshot
+    assert commits_since(repo, snapshot) == commits
+
+
+# --------------------------------------------------------------------------- B4: GIT_* scrub
+
+
+def test_scrub_keeps_only_the_listed_git_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in GIT_ENV_KEEP:
+        monkeypatch.setenv(name, "kept")
+    for name in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_KEY_0",
+    ):
+        monkeypatch.setenv(name, "dropped")
+    monkeypatch.setenv("NOT_GIT", "yes")
+    env = scrubbed_git_env()
+    assert {k for k in env if k.startswith("GIT_")} == set(GIT_ENV_KEEP)
+    assert env["NOT_GIT"] == "yes"
+    assert {
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_EXEC_PATH",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    } == GIT_ENV_KEEP
+
+
+def test_git_config_global_still_reaches_git(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = repo.parent / "gitconfig"
+    cfg.write_text("[safe]\n\tdirectory = *\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
+    seen: list[dict[str, str]] = []
+    import bathos.parity.cleanroom_git as mod
+
+    real = mod.subprocess.run
+
+    def spy(cmd: list[str], *args: object, **kwargs: object):
+        seen.append(dict(kwargs["env"]))  # type: ignore[arg-type]
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(mod.subprocess, "run", spy)
+    head_commit(repo)
+    assert seen and all(e.get("GIT_CONFIG_GLOBAL") == str(cfg) for e in seen)
+
+
+# --------------------------------------------------------------------------- B5: timeouts
+
+
+def test_timeout_has_its_own_reason_and_names_the_real_subcommand(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bathos.parity.cleanroom_git as mod
+
+    real = mod.subprocess.run
+
+    def boom(cmd: list[str], *args: object, **kwargs: object):
+        if "status" in cmd:
+            raise subprocess.TimeoutExpired(cmd="git", timeout=60)
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(mod.subprocess, "run", boom)
+    with pytest.raises(CleanroomGitError) as excinfo:
+        dirty_paths(repo, ["src/a"])
+    assert excinfo.value.reason == "git_timeout"
+    assert "git status timed out" in str(excinfo.value)
+    assert "--no-optional-locks" not in str(excinfo.value)
+
+
+def test_subcommand_skips_options_and_dash_c_values() -> None:
+    from bathos.parity.cleanroom_git import _subcommand
+
+    assert (
+        _subcommand(["-c", "core.fsmonitor=false", "--literal-pathspecs", "ls-tree"]) == "ls-tree"
+    )
+    assert _subcommand(["rev-parse"]) == "rev-parse"
+
+
+# --------------------------------------------------------------------------- B6: non-UTF-8 ref names
+
+
+def test_branch_with_a_non_utf8_name_is_snapshotted(repo: Path) -> None:
+    bad = b"bad-\xff\xfe"
+    made = subprocess.run(["git", "branch", bad], cwd=repo, capture_output=True, check=False)
+    if made.returncode != 0:
+        pytest.skip(f"git refuses the branch name: {made.stderr!r}")
+    snapshot = refs_snapshot(repo)
+    assert b"bad-\xff\xfe" in snapshot  # the raw bytes survive
+    assert commits_since(repo, snapshot) == ()
+    assert commits_since_detail(repo, snapshot) == ((), 0)
+
+
+def test_safe_text_makes_lone_surrogates_encodable() -> None:
+    text = os.fsdecode(b"src/\xff.py")
+    with pytest.raises(UnicodeEncodeError):
+        text.encode("utf-8")
+    assert safe_text(text) == "src/\\udcff.py"
+    assert str(CleanroomGitError("bad_commit", text)).encode("utf-8")

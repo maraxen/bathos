@@ -15,6 +15,7 @@ Record shapes follow the fixtures under ``tests/fixtures/cleanroom/`` (Claude Co
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -23,6 +24,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, cast
+
+from bathos.parity.cleanroom_git import scrubbed_git_env
 
 logger = logging.getLogger(__name__)
 
@@ -141,7 +144,6 @@ def version_findings(evidence: Mapping[str, Any]) -> tuple[str, ...]:
 def _primary_dispatch_path(directory: Path) -> Path | None:
     """``<primary checkout>/.praxia/dispatches.jsonl`` for the repository containing *directory*,
     where the primary checkout is the parent of ``git rev-parse --git-common-dir`` (A28)."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
         out = subprocess.run(
             ["git", "rev-parse", "--git-common-dir"],
@@ -150,7 +152,7 @@ def _primary_dispatch_path(directory: Path) -> Path | None:
             text=True,
             check=True,
             timeout=30,
-            env=env,
+            env=scrubbed_git_env(),
         ).stdout.strip()
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("cannot locate the primary checkout from %s: %s", directory, exc)
@@ -163,14 +165,31 @@ def _primary_dispatch_path(directory: Path) -> Path | None:
     return common.resolve().parent / ".praxia" / "dispatches.jsonl"
 
 
+def _has_dispatch(records: Path, dispatch_id: str) -> bool:
+    """True when *records* holds a ``mint`` or ``join`` line for *dispatch_id*; an unreadable file has none."""
+    try:
+        mints, joins = _read_dispatch_lines(records, dispatch_id)
+    except OSError:
+        return False
+    return bool(mints or joins)
+
+
 def resolve_dispatch_records(
-    explicit: Path | None, *, worktree: Path, cwd: Path | None = None
+    explicit: Path | None,
+    *,
+    worktree: Path,
+    cwd: Path | None = None,
+    dispatch_id: str = "",
 ) -> Path | None:
     """Locate the praxia dispatch records. Order: explicit argument; env ``BTH_PRAXIA_DISPATCH_RECORDS``
     (empty or ``none`` disables); the primary checkout of *cwd* (the hooks write there, and it may be
     another repository than the worktree); then the primary checkout of *worktree*. The primary
     checkout is the parent of ``git rev-parse --git-common-dir`` (A28). ``None`` when disabled or no
-    file exists."""
+    file exists.
+
+    Among those two default candidates, when *dispatch_id* is given the first file with a ``mint`` or
+    ``join`` line for it wins; when none has one, the first existing file is returned (so the evidence
+    records a count of zero). An explicit path and the environment variable are used as given."""
     if explicit is not None:
         path = Path(explicit)
         return path if path.is_file() else None
@@ -185,11 +204,16 @@ def resolve_dispatch_records(
         candidates.append(Path(cwd))
     if Path(worktree) not in candidates:
         candidates.append(Path(worktree))
+    existing: list[Path] = []
     for directory in candidates:
         found = _primary_dispatch_path(directory)
-        if found is not None and found.is_file():
-            return found
-    return None
+        if found is not None and found.is_file() and found not in existing:
+            existing.append(found)
+    if dispatch_id:
+        for found in existing:
+            if _has_dispatch(found, dispatch_id):
+                return found
+    return existing[0] if existing else None
 
 
 def _sha256(data: bytes) -> str:
@@ -269,6 +293,15 @@ def read_collector_evidence_hashed(
     facts come from the same bytes, so a transcript that grows meanwhile cannot split them."""
     with open(transcript, "rb") as fh:
         sha, facts = _scan_stream(fh, transcript)
+    return sha, _evidence_from_facts(pair, facts, dispatch_records)
+
+
+def read_collector_evidence_from_bytes(
+    pair: SessionPair, *, data: bytes, label: object, dispatch_records: Path | None
+) -> tuple[str, dict[str, Any]]:
+    """:func:`read_collector_evidence_hashed` over bytes the caller already read, so one read of the
+    transcript serves the digest, the scan and whatever else the caller does with the bytes."""
+    sha, facts = _scan_stream(io.BytesIO(data), label)
     return sha, _evidence_from_facts(pair, facts, dispatch_records)
 
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -649,26 +650,218 @@ def test_seal_reads_dispatch_records_from_cwd_primary_checkout(
     assert (evidence["mint_count"], evidence["join_count"]) == (1, 1)
 
 
-def test_seal_opens_the_transcript_once(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
-    import bathos.parity.cleanroom_evidence as ce
+def _count_reads(monkeypatch: pytest.MonkeyPatch, *targets: Path) -> dict[str, int]:
+    """Count every open of each target through builtins.open, io.open, Path.open and Path.read_bytes."""
+    import builtins
+    import io
 
-    transcript = FIX / "transcript_top_level.jsonl"
-    key = _payload(env.open("verifier", S_FIX))["session_key"]
-    opened: list[object] = []
-    real_open = open
+    counts = {str(t): 0 for t in targets}
+    real_open = io.open
 
     def spy(file: Any, *args: Any, **kwargs: Any):
-        if str(file) == str(transcript):
-            opened.append(file)
+        if str(file) in counts:
+            counts[str(file)] += 1
         return real_open(file, *args, **kwargs)
 
-    monkeypatch.setattr(ce, "open", spy, raising=False)
-    entry = _seal_top(env, key, role="verifier")
+    monkeypatch.setattr(builtins, "open", spy)
+    monkeypatch.setattr(io, "open", spy)
+    return counts
+
+
+@pytest.mark.parametrize("role", ["verifier", "implementer"])
+def test_seal_reads_the_transcript_and_records_once(
+    env: Env, monkeypatch: pytest.MonkeyPatch, role: str
+) -> None:
+    transcript = env.tmp / "transcript.jsonl"
+    shutil.copy(FIX / "transcript_top_level.jsonl", transcript)
+    records = env.tmp / "dispatches.jsonl"
+    shutil.copy(FIX / "dispatches.jsonl", records)
+    key = _payload(env.open(role, S_FIX))["session_key"]
+    counts = _count_reads(monkeypatch, transcript, records)
+    entry = _seal_top(env, key, role=role, transcript=transcript, dispatch_records=records)
     assert entry is not None
-    assert len(opened) == 1
+    assert counts[str(transcript)] == 1
+    assert counts[str(records)] <= 1  # a top-level session has no dispatch lines to read
     assert (
         _payload(entry)["transcript_sha256"] == hashlib.sha256(transcript.read_bytes()).hexdigest()
     )
+
+
+def test_seal_hash_and_scan_agree_when_the_transcript_grows_between_reads(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+    import io
+
+    transcript = env.tmp / "transcript.jsonl"
+    original = (FIX / "transcript_top_level.jsonl").read_bytes()
+    transcript.write_bytes(original)
+    key = _payload(env.open("implementer", S_FIX))["session_key"]
+    seen: list[int] = []
+    real_open = io.open
+
+    def spy(file: Any, *args: Any, **kwargs: Any):
+        if str(file) == str(transcript):
+            seen.append(1)
+            if len(seen) > 1:  # a second read sees another session's record
+                return io.BytesIO(original + b'{"sessionId": "someone-else"}\n')
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", spy)
+    monkeypatch.setattr(io, "open", spy)
+    entry = _seal_top(env, key, transcript=transcript)
+    assert entry is not None and len(seen) == 1
+    p = _payload(entry)
+    assert p["transcript_sha256"] == hashlib.sha256(original).hexdigest()
+    assert p["collector_evidence"]["root_seen"] is True
+    assert env.store.get_bytes(p["transcript_sha256"]) == original
+
+
+# --------------------------------------------------------------------------- B3, B5, B6, B8
+
+
+def test_seal_records_zero_pruned_snapshot_shas_normally(env: Env) -> None:
+    key = _payload(env.open("implementer", S_FIX))["session_key"]
+    assert _payload(_seal_top(env, key))["snapshot_shas_pruned"] == 0
+
+
+def test_seal_records_how_many_snapshot_shas_were_pruned(env: Env) -> None:
+    _git(env.repo, "switch", "-q", "-c", "doomed")
+    (env.repo / "doomed.txt").write_text("d\n")
+    _git(env.repo, "add", "doomed.txt")
+    _git(env.repo, "commit", "-q", "-m", "doomed")
+    key = _payload(env.open("implementer", S_FIX))["session_key"]
+    _git(env.repo, "switch", "-q", "-")
+    _git(env.repo, "branch", "-q", "-D", "doomed")
+    _git(env.repo, "reflog", "expire", "--expire=now", "--all")
+    _git(env.repo, "gc", "-q", "--prune=now")
+    p = _payload(_seal_top(env, key))
+    assert p["snapshot_shas_pruned"] >= 1
+    assert p["commits"] == []
+
+
+def test_git_timeout_is_refused_as_git_timeout_and_writes_nothing(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = cg.subprocess.run
+
+    def boom(cmd: list[str], *args: Any, **kwargs: Any):
+        if "status" in cmd:
+            raise subprocess.TimeoutExpired(cmd="git", timeout=60)
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(cg.subprocess, "run", boom)
+    before = env.snapshot()
+    with pytest.raises(CleanroomSessionError) as exc:
+        env.open("implementer", S_A)
+    assert exc.value.code == "git_timeout"
+    assert "git status timed out" in str(exc.value)
+    assert env.snapshot() == before
+
+
+def _non_utf8_branch(repo: Path) -> None:
+    made = subprocess.run(
+        ["git", "branch", b"bad-\xff\xfe"], cwd=repo, capture_output=True, check=False
+    )
+    if made.returncode != 0:
+        pytest.skip(f"git refuses the branch name: {made.stderr!r}")
+
+
+def test_open_and_seal_survive_a_non_utf8_branch_name(env: Env) -> None:
+    _non_utf8_branch(env.repo)
+    key = _payload(env.open("implementer", S_FIX))["session_key"]
+    assert _payload(_seal_top(env, key))["commits"] == []
+
+
+def test_non_utf8_dirty_path_refusal_is_printable_and_json_safe(env: Env) -> None:
+    bad = os.path.join(os.fsencode(env.repo), b"src", b"impl", b"\xff.py")
+    try:
+        with open(bad, "wb") as fh:
+            fh.write(b"x\n")
+    except OSError:
+        pytest.skip("filesystem refuses non-UTF-8 file names")
+    with pytest.raises(CleanroomSessionError) as exc:
+        env.open("implementer", S_A)
+    assert exc.value.code == "worktree_dirty"
+    text = str(exc.value)
+    text.encode("utf-8")
+    json.dumps({"error": text}).encode("utf-8")
+    assert "\\udcff" in text
+
+
+def test_empty_dispatch_records_env_disables_the_records(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bathos.parity.cleanroom_evidence import DISPATCH_RECORDS_ENV
+
+    fx, key = _subagent_setup(env, hide_meta=False)
+    shutil.copy(fx / "dispatches.jsonl", env.tmp / "project-dispatches.jsonl")
+    monkeypatch.setenv(DISPATCH_RECORDS_ENV, "")
+    entry = seal_session(
+        env.store,
+        record_id=RECORD,
+        role="implementer",
+        key=key,
+        segment=0,
+        transcript=fx / "transcript_subagent.jsonl",
+    )
+    assert entry is not None
+    evidence = _payload(entry)["collector_evidence"]
+    assert evidence["mint_count"] is None and evidence["join_count"] is None
+    assert not key_status(env.store, RECORD, key).bound
+
+
+@pytest.mark.parametrize("via", ["explicit", "env"])
+def test_empty_dispatch_records_file_counts_zero(
+    env: Env, monkeypatch: pytest.MonkeyPatch, via: str
+) -> None:
+    from bathos.parity.cleanroom_evidence import DISPATCH_RECORDS_ENV
+
+    fx, key = _subagent_setup(env, hide_meta=False)
+    empty = env.tmp / "empty-dispatches.jsonl"
+    empty.write_text("")
+    kw: dict[str, Any] = {}
+    if via == "explicit":
+        kw["dispatch_records"] = empty
+    else:
+        monkeypatch.setenv(DISPATCH_RECORDS_ENV, str(empty))
+    entry = seal_session(
+        env.store,
+        record_id=RECORD,
+        role="implementer",
+        key=key,
+        segment=0,
+        transcript=fx / "transcript_subagent.jsonl",
+        **kw,
+    )
+    assert entry is not None
+    evidence = _payload(entry)["collector_evidence"]
+    assert (evidence["mint_count"], evidence["join_count"]) == (0, 0)
+    assert not key_status(env.store, RECORD, key).bound
+
+
+def test_repeat_open_by_a_non_implementer_ignores_a_different_cwd_worktree(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    here, there = env.tmp / "cwd-a", env.tmp / "cwd-b"
+    here.mkdir()
+    there.mkdir()
+    monkeypatch.chdir(here)
+    first = env.open("verifier", S_A)
+    monkeypatch.chdir(there)
+    before = env.snapshot()
+    again = env.open("verifier", S_A)  # the stated worktree (cwd) differs; verifier excludes it
+    assert again == first
+    assert env.snapshot() == before
+
+
+def test_repeat_open_by_an_implementer_with_another_worktree_conflicts(env: Env) -> None:
+    other = _init_repo(env.tmp / "wt2", {"src/impl/a.py": "a\n"})
+    env.open("implementer", S_A)
+    with pytest.raises(CleanroomSessionError) as exc:
+        env.open("implementer", S_A, worktree=other)
+    assert exc.value.code == "CLEANROOM_OPEN_CONFLICT"
+    assert "worktree" in str(exc.value)
 
 
 # --------------------------------------------------------------------------- git and concurrency
