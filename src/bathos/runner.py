@@ -3135,6 +3135,8 @@ def _run_script_impl(
     # WP12c: the child's own run id under its own name. BTH_RUN_ID is the remote-launch input
     # (runner.py: read when BTH_REMOTE_LAUNCH=1), so a nested `bth run` must not inherit it.
     env["BTH_CHILD_RUN_ID"] = run.id
+    if resolved_campaign_id:
+        env["BTH_CAMPAIGN_ID"] = resolved_campaign_id
     # WP12c exit shim (spec 261123 §6.1). It is installed only when it can be used: environment
     # capture is on, a parity store resolves, and the child is Python. Otherwise PYTHONPATH and
     # BTH_SHIM_DIR are left alone, and the reason is recorded.
@@ -3534,6 +3536,68 @@ def _run_script_impl(
             status = "failed"
             if exit_code == 0:
                 exit_code = 1
+
+    # WP28 / Debt #3995: ingest and validate schema-conformant ProbeRecord JSON files from
+    # <BTH_OUTPUT_DIR>/probe_records/*.probe.json (stack-agnostic; fails closed on invalid records).
+    from bathos.errors import ProbeIngestError
+    from bathos.probe_ingest import ingest_probe_records
+
+    try:
+        probe_ingest = ingest_probe_records(
+            bth_output_dir,
+            run_id=run.id,
+            campaign_id=resolved_campaign_id,
+        )
+    except ProbeIngestError as exc:
+        err_code = BathosErrorCode.PROBE_INGEST_ERROR.value
+        hint = RESOLUTION_HINTS[BathosErrorCode.PROBE_INGEST_ERROR]
+        probe_err_msg = str(exc)
+        event(
+            "run.probe_ingest_failed",
+            run_uuid=run.id,
+            error_code=err_code,
+            error=probe_err_msg,
+        )
+        event(
+            "run.error",
+            phase="probe_ingest",
+            exc_type=type(exc).__name__,
+            exc_msg=probe_err_msg,
+        )
+        print(f"Error: {err_code}: {probe_err_msg}", file=sys.stderr)
+        collected = run_advisories_var.get(None)
+        if collected is not None:
+            collected.append(
+                {
+                    "code": err_code,
+                    "message": probe_err_msg,
+                    "resolution_hint": hint,
+                }
+            )
+        outcome = "error"
+        outcome_error_reason = f"{err_code}: {probe_err_msg}"
+        status = "failed"
+        if exit_code == 0:
+            exit_code = 1
+        metadata = _with_metadata_key(
+            metadata,
+            "probe_ingest_error",
+            {"error_code": err_code, "error": probe_err_msg},
+        )
+    else:
+        if probe_ingest.records:
+            metadata = _with_metadata_key(
+                metadata,
+                "probe_records",
+                probe_ingest.to_metadata_list(),
+            )
+            event(
+                "run.probe_records_ingested",
+                run_uuid=run.id,
+                count=len(probe_ingest.records),
+                probe_ids=[rec.record.probe_id for rec in probe_ingest.records],
+                stacks=list(probe_ingest.stacks),
+            )
 
     # #3097 Post-guard epistemic outcome finalization: runs after [sanity], [invariants], and
     # synthetic_guard regardless of whether sidecar is None, never overriding failed/invalid runs.

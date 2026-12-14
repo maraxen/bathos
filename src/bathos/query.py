@@ -1389,3 +1389,15 @@ def resolve_local_sidecar_path(
                 return snap.resolve()
 
     return None
+
+
+def get_run_probe_records(run_id: str, catalog_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Return ingested ``ProbeRecord`` dictionaries attached to *run_id*."""
+    from bathos.config import default_catalog_dir
+    from bathos.probe_ingest import read_run_probe_records
+
+    cd = Path(catalog_dir) if catalog_dir is not None else default_catalog_dir()
+    run = get_run(run_id, cd, allow_cool_fallback=True)
+    if run is None:
+        return []
+    return read_run_probe_records(run)

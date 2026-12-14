@@ -49,6 +49,9 @@ ENTRY_PACKAGES: set[str] = set()
 _SHIM_DIR_ENV = "BTH_SHIM_DIR"
 #: Entry-point group for canonical graph/code-key providers (Decision D6; spec §8.2).
 CODE_KEY_ENTRY_POINT_GROUP = "bathos.code_key"
+#: Entry-point group for in-process compared-call environment plugins (WP13; spec §8.2).
+COMPARED_CALL_ENV_ENTRY_POINT_GROUP = "bathos.compared_call_env"
+_VALID_PLUGIN_FIELD_STATUSES = frozenset({"captured", "absent", "not_applicable"})
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 
 _RUNTIME_FIELDS: dict[str, tuple[str, ...]] = {
@@ -321,6 +324,129 @@ def _read_torch() -> dict[str, Any]:
 _READERS: dict[str, Callable[[], dict[str, Any]]] = {"jax": _read_jax, "torch": _read_torch}
 
 
+def discover_compared_call_env_plugins() -> list[Any]:
+    """Return installed ``bathos.compared_call_env`` entry points sorted deterministically. Never raises."""
+    try:
+        eps = importlib.metadata.entry_points(group=COMPARED_CALL_ENV_ENTRY_POINT_GROUP)
+        return sorted(eps, key=lambda ep: (str(getattr(ep, "name", "")), str(getattr(ep, "value", ""))))
+    except Exception as exc:  # noqa: BLE001 - discovery must never fail compared_call
+        logger.warning("bathos.compared_call_env entry-point discovery failed: %s", exc)
+        return []
+
+
+def _string_leaves(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for v in value.values():
+            yield from _string_leaves(v)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _string_leaves(v)
+
+
+def _sanitize_compared_call_env_result(raw: Any, ep_name: str) -> dict[str, Any]:
+    """Validate and secret-scrub one ``bathos.compared_call_env`` plugin return mapping."""
+    if not isinstance(raw, Mapping):
+        return {
+            "status": "failed:plugin_bad_return",
+            "plugin": ep_name,
+            "fields": {"plugin": {"status": "failed:plugin_bad_return"}},
+        }
+
+    sanitized_fields: dict[str, Any] = {}
+    kept_values: list[Any] = []
+    for raw_key, entry in raw.items():
+        if not isinstance(raw_key, str) or not isinstance(entry, Mapping) or "value" not in entry:
+            return {
+                "status": "failed:plugin_bad_shape",
+                "plugin": ep_name,
+                "fields": {"plugin": {"status": "failed:plugin_bad_shape"}},
+            }
+        status = entry.get("status")
+        if not isinstance(status, str) or not (
+            status in _VALID_PLUGIN_FIELD_STATUSES or status.startswith("failed:")
+        ):
+            return {
+                "status": "failed:plugin_bad_shape",
+                "plugin": ep_name,
+                "fields": {"plugin": {"status": "failed:plugin_bad_shape"}},
+            }
+        try:
+            json.dumps(entry["value"], allow_nan=False)
+        except (TypeError, ValueError):
+            return {
+                "status": "failed:plugin_bad_shape",
+                "plugin": ep_name,
+                "fields": {"plugin": {"status": "failed:plugin_bad_shape"}},
+            }
+
+        bad_name = _secret_name_status(raw_key)
+        if bad_name is not None:
+            sanitized_fields[raw_key] = {"status": bad_name}
+            continue
+
+        val = _sanitize_runtime_field_value(entry["value"], raw_key)
+        if isinstance(val, str) and val.startswith("failed:"):
+            sanitized_fields[raw_key] = {"status": val}
+            continue
+
+        cleaned_entry: dict[str, Any] = {"status": status, "value": val}
+        if isinstance(entry.get("reason"), str):
+            reason = _scrub(entry["reason"], "reason")
+            if reason.startswith("failed:"):
+                sanitized_fields[raw_key] = {"status": reason}
+                continue
+            cleaned_entry["reason"] = reason
+        sanitized_fields[raw_key] = cleaned_entry
+        kept_values.append(val)
+
+    leaves = list(_string_leaves(kept_values))
+    if leaves:
+        joined_check = _scrub("".join(leaves), "plugin")
+        if joined_check.startswith("failed:"):
+            return {
+                "status": "failed:secret_pattern",
+                "plugin": ep_name,
+                "fields": {"plugin": {"status": joined_check}},
+            }
+
+    return {"status": "captured", "plugin": ep_name, "fields": sanitized_fields}
+
+
+def _merge_compared_call_env_plugins(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Invoke ``bathos.compared_call_env`` plugins safely without masking core runtime blocks."""
+    eps = discover_compared_call_env_plugins()
+    if not eps:
+        return snapshot
+
+    out = dict(snapshot)
+    for ep in eps:
+        ep_name = str(getattr(ep, "name", "") or "plugin")
+        block_key = f"plugin:{ep_name}"
+        if block_key in out:
+            suffix = 2
+            while f"{block_key}#{suffix}" in out:
+                suffix += 1
+            block_key = f"{block_key}#{suffix}"
+        try:
+            plugin_fn = ep.load()
+            raw_res = plugin_fn()
+            out[block_key] = _sanitize_compared_call_env_result(raw_res, ep_name)
+        except Exception as exc:  # noqa: BLE001 - plugin failure must never fail compared_call or mask core
+            logger.warning("bathos.compared_call_env plugin %r failed: %s", ep_name, exc)
+            out[block_key] = {
+                "status": f"failed:plugin_raised:{type(exc).__name__}",
+                "plugin": ep_name,
+                "fields": {
+                    "plugin": {
+                        "status": f"failed:plugin_raised:{type(exc).__name__}",
+                    }
+                },
+            }
+    return out
+
+
 def runtime_snapshot(declared: Sequence[str] | None) -> dict[str, Any]:
     """Runtime pool-critical fields for each framework, read now from loaded modules.
 
@@ -342,16 +468,18 @@ def runtime_snapshot(declared: Sequence[str] | None) -> dict[str, Any]:
             out[fw] = {"status": "captured", "fields": fields}
             if fw == "torch":
                 out[fw]["attribute_names"] = "verified_against_real_torch"
-    return out
+    return _merge_compared_call_env_plugins(out)
 
 
 def _runtime_complete(snapshot: Mapping[str, Any]) -> bool:
     """True when no declared framework is ``absent`` and no field failed."""
     for fw_block in snapshot.values():
-        if fw_block.get("status") == "absent":
+        b_status = str(fw_block.get("status", ""))
+        if b_status == "absent" or b_status.startswith("failed:"):
             return False
         for field in (fw_block.get("fields") or {}).values():
-            if str(field.get("status", "")).startswith("failed:") or field.get("status") == "absent":
+            f_status = str(field.get("status", ""))
+            if f_status.startswith("failed:") or f_status == "absent":
                 return False
     return True
 
