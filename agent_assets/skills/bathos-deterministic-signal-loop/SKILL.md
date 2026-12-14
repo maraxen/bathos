@@ -33,6 +33,8 @@ bth campaign create "deterministic signal circuit" \
 
 1. **Cache the expensive oracle once** in a tracked `bth run` registering the cache artifact via `--output-paths` and sidecar `[outputs] roots = [...]`. Run `bth compact` and verify cache integrity with `bth query resolve-pin <run-id> <cache-path>` (`pin.fresh is True`) before downstream CPU cycles consume it (see **bathos-trust-ledger**).
 2. **Stage orthogonal evaluation regimes** in one benchmark harness: at least **two orthogonal regimes plus a perturbation/noise stress regime** (e.g., high-throughput screening + synthetic noisy inputs + clean experimental reference) AND a cheap **compositional confound baseline** (e.g., raw token frequencies) to separate genuine structural/physical lift from shortcut calibration.
+3. **Target-Distribution Profile Card:** Before choosing a loss, clipping cap, or router threshold, profile each evaluation regime's target distribution (mean, median, skewness, multimodality, physical ceiling, and assay dynamic range). Couple saturation caps strictly to assay geometry (never apply proteolysis dynamic-range caps to unbounded calorimetry) and align convex losses with the target tail structure.
+4. **Free-Observable Audit:** Audit every physical or structural observable already present in the input payload (e.g., WT crystal side-chain heavy atoms, `HETATM` ligands/cofactors, and fold-class topology flags) before declaring a representation ceiling or upgrading to a heavier oracle.
 
 ### Phase 1 — Zero-Parameter Discipline & Clustered Bootstrap Ablation
 
@@ -67,6 +69,7 @@ bth campaign create "deterministic signal circuit" \
      cumulative_delta = "float"
      ```
 3. **Clustered bootstrap + targeted slices:** Test both individually (`Base + S_k`) and cumulatively (`Base + S_1 + ... + S_k`) using **entity-clustered paired bootstrap 95% CIs** plus targeted mechanistic slices. Never pool correlated items within an entity without clustering (see the unit-of-independence check in **bathos-rigor-gates**).
+4. **Multi-Metric Distributional Reporting Contract:** Never gate on entity-mean alone; emit `mean`, `median`, `skew_gap` (`median - mean`), `p10`, `IQR`, `frac_inverted`, `pooled`, and `worst_k` entities in `$BTH_RESULTS_PATH`. A large `skew_gap` or high `frac_inverted` flags a localized OOD slice rather than global signal failure.
 
 ### Phase 2 — Cross-Dataset Standardized Residual Autopsy
 
@@ -128,6 +131,20 @@ Before authoring a new module, unit test, or full sidecar, you may inspect cache
 - **Match loss to router task:** Prefer non-negative L1 **logistic regression on extreme decision tails** (or pure-atom NNLS) over raw L2 MSE on heterogeneous oracle logits, which can over-scale sparse atoms.
 - **Use annealing only** if training an *end-to-end differentiable* joint gate + leaf mixture ($T: 1.0 \to 0.05$ plus a verified crispification-gap check).
 
+### Flat-Basin Sensitivity & Prior-Anchored MAP Shrinkage (Layer 2)
+- Audit zero-parameter weights with a `[0.5x..2.0x]` 1D sensitivity sweep (flat plateaus confirm robustness; sharp peaks mark sensitive couplings).
+- When small-$N$ target-regime labels exist, prefer **Prior-Anchored MAP** ($w \ge 0$, penalty $\frac{\lambda}{2}\|w - w_{\text{phys}}\|_2^2$) over zero-centered or unconstrained regression so low-data regimes shrink gracefully to domain priors instead of collapsing to zero.
+
+### 3-Priority Fail-Closed OOD Hierarchy (Layer 3)
+Order deterministic routing strictly as:
+1. **Hard forced escalation** (`priority = -1e9`, e.g., transmembrane $\beta$-barrel topology or near-`HETATM` active-site proximity).
+2. **Mechanistic oracle-bypass** on known oracle failure strata.
+3. **High-SNR tail fast-exit** where the deterministic circuit is strongly confident.
+
+### Low-DOF Optimal Experiment Design (OED) & Audit Firewall
+- Use **D-optimal Fisher OED** over the compact Layer-2 feature basis to prioritize informative oracle or experimental evaluations, and **entity-stratified discordant-pair OED** (`max_per_domain=1`) to discriminate competing signal versions with minimal budget.
+- Maintain a strict **Audit Firewall**: separate active OED samples from a dedicated **uniform $\epsilon$-audit stream** (e.g., 5% uniform random) used for unbiased error estimation; never audit calibration on actively selected queries.
+
 ### Graduating the Distilled Fast Path
 Once the distilled circuit / selective router passes cross-assay verification against the frozen oracle cache, graduate it through **bathos-trust-ledger**:
 1. Run `bth compact` and verify `bth query resolve-pin <run-id> <artifact-path>` (`fresh == true`).
@@ -160,7 +177,7 @@ bth campaign conclude <campaign-id> --outcome no-go \
 ---
 
 ## Detailed References & Related Skills
-- [Worked Case Ledger: Picofold ΔΔG Cycles 0–6](./references/worked-ledger-picofold.md)
+- [Worked Case Ledger: Picofold ΔΔG Cycles 0–9](./references/worked-ledger-picofold.md)
 - [Oracle Activation Probing, Length-Invariant Distillation & WLC Blueprint](./references/oracle-probing-and-wlc.md)
 - **using-bathos** — `bth run`, sidecar `[outcomes]`, `$BTH_RESULTS_PATH`, catalog SQL/find
 - **bathos-campaigns** — `bth campaign create/review/conclude`, claim registration, Union Gate, `bth postmortem`

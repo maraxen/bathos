@@ -57,6 +57,13 @@ REQUIRED_BATHOS_TERMS = (
     "bathos-blast-radius",
     "bathos-campaigns",
     "using-bathos",
+    "Target-Distribution",
+    "Free-Observable",
+    "skew_gap",
+    "Prior-Anchored MAP",
+    "Fail-Closed",
+    "D-optimal",
+    "Audit Firewall",
 )
 
 
@@ -131,6 +138,14 @@ def test_deterministic_signal_loop_skill_structure_and_refs() -> None:
 def test_deterministic_signal_loop_skill_cli_alignment() -> None:
     raw = (AGENT_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
     _validate_cli_references(raw)
+
+
+def test_deterministic_signal_loop_worked_ledger_covers_cycles_7_to_9() -> None:
+    ledger = (AGENT_SKILL_DIR / "references" / "worked-ledger-picofold.md").read_text(
+        encoding="utf-8"
+    )
+    for run_prefix in ("4a295b35", "63ebafdf", "e63a5b11"):
+        assert run_prefix in ledger, f"Worked ledger missing Cycle 7-9 run {run_prefix}"
 
 
 def test_deterministic_signal_loop_manifest_plugin_and_snapshot_in_sync() -> None:
