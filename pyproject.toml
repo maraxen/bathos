@@ -163,6 +163,7 @@ include = [
 
 [tool.hatch.build.targets.wheel.force-include]
 "agent_assets" = "bathos/agent_assets"
+".praxia/mode_state" = "bathos/parity/_mode_state"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

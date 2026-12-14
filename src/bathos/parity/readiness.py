@@ -17,15 +17,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from cisternal.shadow.resolution import ResolutionError, resolve_mode_state_dir
-
 from bathos.env_capture import pool_complete
 from bathos.errors import ParityReadinessError
 from bathos.parity.amendments_g26 import STANDARD_DRIFT_MAX_AGE_DAYS, STANDARD_FLOOR_MULTIPLE
 from bathos.parity.axes import ACTIVE_G_CODES
 from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.evidence import load_cell_evidence_for_record
-from bathos.parity.gate_ladder import GateLadderConfigError, load_parity_gate_stages
+from bathos.parity.gate_ladder import load_parity_gate_stages
 from bathos.parity.grader import _load_runs_by_id
 from bathos.parity.grader_core import unprobed_assumption_ids
 from bathos.parity.grader_env import (
@@ -341,40 +339,16 @@ def _resolve_readiness_inputs(
     return store, record_id, res_obj, res_p, decl_obj, d_p, rep_obj, rep_p
 
 
-def _discover_project_mode_state_dir(start_dir: Path | None) -> Path | None:
-    try:
-        res = resolve_mode_state_dir(repo_root=start_dir)
-        return res.path
-    except ResolutionError as exc:
-        if "Layer 5 (off)" not in str(exc):
-            raise GateLadderConfigError(str(exc)) from exc
-    if start_dir is None:
-        return None
-    cur = start_dir.resolve()
-    for parent in (cur, *cur.parents):
-        cand = parent / ".praxia" / "mode_state"
-        if cand.is_dir():
-            return cand
-        if (parent / ".git").exists():
-            break
-    return None
-
-
 def _resolve_gate_stages(
     *,
     mode_state_dir: Path | str | None,
     start_dir: Path | None,
     result_obj: Mapping[str, Any],
 ) -> dict[str, str]:
-    if mode_state_dir is not None:
-        discovered = load_parity_gate_stages(mode_state_dir=mode_state_dir)
-    else:
-        local_mdir = _discover_project_mode_state_dir(start_dir)
-        discovered = (
-            load_parity_gate_stages(mode_state_dir=local_mdir)
-            if local_mdir is not None
-            else {}
-        )
+    discovered = load_parity_gate_stages(
+        mode_state_dir=mode_state_dir,
+        start_dir=start_dir,
+    )
 
     result_stages: dict[str, str] = {}
     for g in result_obj.get("gates", ()) or ():
