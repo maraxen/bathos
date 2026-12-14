@@ -1755,6 +1755,7 @@ def validate_claim(
             continue
 
         if parity_record_ref:
+            from bathos.errors import ParityStoreError
             from bathos.parity.store import (
                 ParityStoreConfigError,
                 ParityStoreUnavailableError,
@@ -1768,7 +1769,7 @@ def validate_claim(
                     explicit=parity_store,
                     start_dir=resolve_start_dir(ws_hint),
                 )
-            except ParityStoreConfigError as exc:
+            except (ParityStoreConfigError, ParityStoreError) as exc:
                 errors.append(ValidationError(f"parity store config error for '{confound_label}': {exc}"))
                 continue
 
@@ -1795,7 +1796,7 @@ def validate_claim(
                     workspace_root=ws_hint,
                     catalog_dir=catalog_dir,
                 )
-            except (ValueError, ParityStoreConfigError, ParityStoreUnavailableError) as exc:
+            except (ValueError, ParityStoreConfigError, ParityStoreUnavailableError, ParityStoreError) as exc:
                 errors.append(
                     ValidationError(
                         f"reference_parity parity_record invalid for '{confound_label}': {exc}"

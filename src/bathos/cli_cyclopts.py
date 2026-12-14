@@ -3312,18 +3312,22 @@ def parity_where_cmd(
     path: str = "",
     *,
     parity_store: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Print the resolved parity-store path and which configuration layer decided."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.store import ParityStoreConfigError, resolve_parity_store, resolve_start_dir
 
     try:
         res = resolve_parity_store(
             explicit=parity_store or None,
             start_dir=resolve_start_dir(path) if path else None,
+            allow_in_repo=allow_in_repo_store,
         )
-    except ParityStoreConfigError as exc:
+    except (ParityStoreConfigError, ParityStoreError) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
+        return
 
     if json_out:
         print(json.dumps(res.to_dict(), indent=2, sort_keys=True))
@@ -3335,6 +3339,65 @@ def parity_where_cmd(
     print(res.format_trace())
 
 
+@parity_app.command(name="sync")
+def parity_sync_cmd(
+    remote: str = "",
+    *,
+    parity_store: str = "",
+    remote_store: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
+    dry_run: bool = False,
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Sync out-of-repo parity store with a remote (push declarations/ledger/judgements, pull evidence+blobs)."""
+    from bathos.errors import ParityStoreError
+    from bathos.parity.store import (
+        ParityBundleIntegrityError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+    )
+    from bathos.parity.sync import sync_parity_store
+
+    try:
+        res = sync_parity_store(
+            remote,
+            parity_store=parity_store or None,
+            remote_store=remote_store or None,
+            allow_in_repo=allow_in_repo_store,
+            dry_run=dry_run,
+        )
+    except (
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        ParityBundleIntegrityError,
+        ValueError,
+        RuntimeError,
+        OSError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+
+    if json_out:
+        print(json.dumps(res.to_dict(), indent=2, sort_keys=True))
+    else:
+        mode_tag = " (dry-run)" if res.dry_run else ""
+        pushed = ", ".join(res.pushed_dirs) if res.pushed_dirs else "none"
+        print(
+            f"parity sync{mode_tag}: {res.remote} ({res.host}:{res.remote_store}) <-> {res.local_store}\n"
+            f"  pushed: {pushed}\n"
+            f"  pulled evidence: {res.pulled_evidence}, blobs pulled: {len(res.pulled_blobs)}, "
+            f"missing blobs: {len(res.missing_blobs)}, files transferred: {res.transferred_files}"
+        )
+    if not res.ok:
+        if not json_out:
+            print(
+                f"Error: missing required CAS blob(s) after pull: {', '.join(res.missing_required_blobs)}",
+                file=sys.stderr,
+            )
+        raise SystemExit(1)
+
+
 @parity_app.command(name="capture-ref-env")
 def parity_capture_ref_env_cmd(
     *,
@@ -3342,9 +3405,11 @@ def parity_capture_ref_env_cmd(
     parity_store: str = "",
     cwd: str = "",
     require_complete: bool = False,
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Probe a reference Python interpreter and store its ``env_blob/1`` in the parity store."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.env_capture_ref import (
         ReferenceEnvCaptureError,
         capture_reference_env_blob,
@@ -3361,6 +3426,7 @@ def parity_capture_ref_env_cmd(
         res = resolve_parity_store(
             explicit=parity_store or None,
             start_dir=resolve_start_dir(str(eff_cwd)),
+            allow_in_repo=allow_in_repo_store,
         )
         if res.path is None:
             raise ParityStoreUnavailableError(res)
@@ -3372,6 +3438,7 @@ def parity_capture_ref_env_cmd(
         )
     except (
         ReferenceEnvCaptureError,
+        ParityStoreError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
         ValueError,
@@ -3458,25 +3525,33 @@ def parity_declare_cmd(
     parity_store: str = "",
     verifier_toml: str = "",
     require_verifier_toml: bool = False,
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Validate a declaration and store its content-addressed blob + HEAD commit."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.declare import ParityDeclareError, declare_parity_record
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.schema import ParityValidationError
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        res = declare_parity_record(
-            declaration_path,
-            parity_store=parity_store or None,
-            verifier_toml=verifier_toml or None,
-            require_verifier_toml=require_verifier_toml,
-        )
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            res = declare_parity_record(
+                declaration_path,
+                parity_store=parity_store or None,
+                verifier_toml=verifier_toml or None,
+                require_verifier_toml=require_verifier_toml,
+            )
     except (
         ParityDeclareError,
         ParityLedgerError,
         ParityValidationError,
+        ParityStoreError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
         ValueError,
@@ -3549,10 +3624,11 @@ def parity_grade_cmd(
     verify: bool = False,
     reexecute: bool = False,
     no_track: bool = False,
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Grade a parity record declaration against stored ``cell_evidence.v1`` (WP05d)."""
-    from bathos.errors import ParityReexecuteError
+    from bathos.errors import ParityReexecuteError, ParityStoreError
     from bathos.parity.badge import format_kind_set
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
@@ -3561,20 +3637,25 @@ def parity_grade_cmd(
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.schema import ParityValidationError
     from bathos.parity.sealed_dump import SealedDumpError
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        res = grade_parity_record(
-            declaration_path,
-            parity_store=parity_store or None,
-            catalog_dir=catalog_dir or None,
-            mode_state_dir=mode_state_dir or None,
-            as_of=as_of or None,
-            output_path=out or None,
-            verify=verify,
-            reexecute=reexecute,
-            track_run=not no_track,
-        )
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            res = grade_parity_record(
+                declaration_path,
+                parity_store=parity_store or None,
+                catalog_dir=catalog_dir or None,
+                mode_state_dir=mode_state_dir or None,
+                as_of=as_of or None,
+                output_path=out or None,
+                verify=verify,
+                reexecute=reexecute,
+                track_run=not no_track,
+            )
     except (
         ParityDeclareError,
         ParityLedgerError,
@@ -3585,6 +3666,7 @@ def parity_grade_cmd(
         CellEvidenceError,
         GateLadderConfigError,
         SealedDumpError,
+        ParityStoreError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
         ValueError,
@@ -3648,6 +3730,7 @@ def parity_register_cmd(
     catalog_dir: str = "",
     campaign_id: str = "",
     grade_run_id: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Validate, verify (``grade --verify``), and durably anchor a parity record (WP04)."""
@@ -3655,6 +3738,7 @@ def parity_register_cmd(
         ParityAnchorShaMismatchError,
         ParityBackendVersionMismatchError,
         ParityRegisterError,
+        ParityStoreError,
         ParityVerifyError,
     )
     from bathos.parity.declare import ParityDeclareError
@@ -3664,17 +3748,22 @@ def parity_register_cmd(
     from bathos.parity.register import register_parity_record
     from bathos.parity.schema import ParityValidationError
     from bathos.parity.sealed_dump import SealedDumpError
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        res = register_parity_record(
-            declaration_path,
-            result_path=result_path or None,
-            parity_store=parity_store or None,
-            catalog_dir=catalog_dir or None,
-            campaign_id=campaign_id or None,
-            grade_run_id=grade_run_id or None,
-        )
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            res = register_parity_record(
+                declaration_path,
+                result_path=result_path or None,
+                parity_store=parity_store or None,
+                catalog_dir=catalog_dir or None,
+                campaign_id=campaign_id or None,
+                grade_run_id=grade_run_id or None,
+            )
     except (
         ParityRegisterError,
         ParityAnchorShaMismatchError,
@@ -3686,6 +3775,7 @@ def parity_register_cmd(
         ParityBackendVersionMismatchError,
         CellEvidenceError,
         SealedDumpError,
+        ParityStoreError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
         ValueError,
@@ -3732,35 +3822,42 @@ def parity_amend_cmd(
     catalog_dir: str = "",
     judgement_store: str = "",
     out: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Write a new amended declaration version with ``[amendment]`` and ledger entry (WP04)."""
-    from bathos.errors import ParityAmendError
+    from bathos.errors import ParityAmendError, ParityStoreError
     from bathos.parity.amend import amend_parity_record
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.judgement import JudgementError
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.schema import ParityValidationError
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        res = amend_parity_record(
-            declaration_path,
-            judgement_id=judgement_id or None,
-            reason=reason or None,
-            derived_from_observation=derived_from_observation or None,
-            phase=phase or None,
-            parity_store=parity_store or None,
-            catalog_dir=catalog_dir or None,
-            output_path=out or None,
-            judgement_store=judgement_store or None,
-        )
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            res = amend_parity_record(
+                declaration_path,
+                judgement_id=judgement_id or None,
+                reason=reason or None,
+                derived_from_observation=derived_from_observation or None,
+                phase=phase or None,
+                parity_store=parity_store or None,
+                catalog_dir=catalog_dir or None,
+                output_path=out or None,
+                judgement_store=judgement_store or None,
+            )
     except (
         ParityAmendError,
         ParityDeclareError,
         ParityLedgerError,
         JudgementError,
         ParityValidationError,
+        ParityStoreError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
         ValueError,
@@ -3807,9 +3904,11 @@ def parity_report_build_cmd(
     catalog_dir: str = "",
     mode_state_dir: str = "",
     out: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Build T2 parity report JSON, T3 bundle manifest, and T0/T1 badges from a result JSON."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.badge import BadgeValidationError, ReportLintError
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
@@ -3817,22 +3916,27 @@ def parity_report_build_cmd(
     from bathos.parity.grader import ParityGradeError, ParityVerifyError
     from bathos.parity.report import ParityReportVerifyError, build_parity_report
     from bathos.parity.schema import ParityValidationError
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     def _on_verified(note: str | None, _differs: object) -> None:
         if note:
             print(note, file=sys.stderr if json_out else sys.stdout)
 
     try:
-        out_p, report = build_parity_report(
-            result_path,
-            decl_path=decl_path or None,
-            parity_store=parity_store or None,
-            catalog_dir=catalog_dir or None,
-            mode_state_dir=mode_state_dir or None,
-            output_path=out or None,
-            on_verified=_on_verified,
-        )
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            out_p, report = build_parity_report(
+                result_path,
+                decl_path=decl_path or None,
+                parity_store=parity_store or None,
+                catalog_dir=catalog_dir or None,
+                mode_state_dir=mode_state_dir or None,
+                output_path=out or None,
+                on_verified=_on_verified,
+            )
     except (
         FileNotFoundError,
         OSError,
@@ -3849,6 +3953,7 @@ def parity_report_build_cmd(
         GateLadderConfigError,
         BadgeValidationError,
         ReportLintError,
+        ParityStoreError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
     ) as exc:
@@ -3871,9 +3976,11 @@ def parity_report_verify_cmd(
     parity_store: str = "",
     catalog_dir: str = "",
     mode_state_dir: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Verify full T0 -> T1 -> T2 -> T3 parity report chain and optional result/declaration replay."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.badge import BadgeValidationError
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
@@ -3881,17 +3988,22 @@ def parity_report_verify_cmd(
     from bathos.parity.grader import ParityGradeError, ParityVerifyError
     from bathos.parity.report import ParityReportVerifyError, verify_parity_report
     from bathos.parity.schema import ParityValidationError
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        info = verify_parity_report(
-            report_path,
-            result_path=result_path or None,
-            decl_path=decl_path or None,
-            parity_store=parity_store or None,
-            catalog_dir=catalog_dir or None,
-            mode_state_dir=mode_state_dir or None,
-        )
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            info = verify_parity_report(
+                report_path,
+                result_path=result_path or None,
+                decl_path=decl_path or None,
+                parity_store=parity_store or None,
+                catalog_dir=catalog_dir or None,
+                mode_state_dir=mode_state_dir or None,
+            )
     except (
         FileNotFoundError,
         OSError,
@@ -3907,6 +4019,7 @@ def parity_report_verify_cmd(
         CellEvidenceError,
         GateLadderConfigError,
         BadgeValidationError,
+        ParityStoreError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
     ) as exc:
@@ -4023,9 +4136,11 @@ def parity_export_cmd(
     catalog_dir: str = "",
     include_weights: bool = False,
     withheld: Annotated[list[str] | None, cyclopts.Parameter(name="--withheld")] = None,
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Export a verified parity record into a deterministic portable PAX ``.tar`` (WP58)."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.badge import BadgeValidationError
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
@@ -4033,7 +4148,11 @@ def parity_export_cmd(
     from bathos.parity.portable import PortableRecordError, export_portable_record
     from bathos.parity.report import ParityReportVerifyError
     from bathos.parity.schema import ParityValidationError
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     if not out.strip():
         _emit_parity_cli_error(ValueError("--out <file> is required for bth parity export"), json_out=json_out)
@@ -4053,16 +4172,17 @@ def parity_export_cmd(
         withheld_map[sha_part.strip()] = reason_part.strip()
 
     try:
-        info = export_portable_record(
-            report_path,
-            out,
-            result_path=result_path or None,
-            decl_path=decl_path or None,
-            parity_store=parity_store or None,
-            catalog_dir=catalog_dir or None,
-            include_weights=include_weights,
-            withheld_members=withheld_map or None,
-        )
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            info = export_portable_record(
+                report_path,
+                out,
+                result_path=result_path or None,
+                decl_path=decl_path or None,
+                parity_store=parity_store or None,
+                catalog_dir=catalog_dir or None,
+                include_weights=include_weights,
+                withheld_members=withheld_map or None,
+            )
     except (
         FileNotFoundError,
         OSError,
@@ -4078,6 +4198,7 @@ def parity_export_cmd(
         PortableRecordError,
         CellEvidenceError,
         BadgeValidationError,
+        ParityStoreError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
     ) as exc:
@@ -4100,9 +4221,11 @@ def parity_import_cmd(
     *,
     parity_store: str = "",
     out_dir: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Verify and import a portable parity ``.tar`` into ``--parity-store`` and verify clean-shell (WP58)."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.badge import BadgeValidationError
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
@@ -4110,7 +4233,11 @@ def parity_import_cmd(
     from bathos.parity.portable import PortableRecordError, import_portable_record
     from bathos.parity.report import ParityReportVerifyError
     from bathos.parity.schema import ParityValidationError
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     if not parity_store.strip():
         _emit_parity_cli_error(
@@ -4119,11 +4246,12 @@ def parity_import_cmd(
         )
 
     try:
-        info = import_portable_record(
-            tar_path,
-            parity_store=parity_store,
-            out_dir=out_dir or None,
-        )
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            info = import_portable_record(
+                tar_path,
+                parity_store=parity_store,
+                out_dir=out_dir or None,
+            )
     except (
         FileNotFoundError,
         OSError,
@@ -4139,6 +4267,7 @@ def parity_import_cmd(
         PortableRecordError,
         CellEvidenceError,
         BadgeValidationError,
+        ParityStoreError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
     ) as exc:
@@ -4229,25 +4358,33 @@ def parity_discrepancies_register_cmd(
     record_id: str,
     decl_path: str = "",
     parity_store: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Register ``*.discrepancies.bth.toml`` entries in the parity ledger and stamp ``created``."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.discrepancy import DiscrepancyError, register_discrepancies
     from bathos.parity.ledger import ParityLedgerError
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        res = register_discrepancies(
-            discrepancies_path,
-            record_id=record_id,
-            parity_store=parity_store or None,
-            decl_path=decl_path or None,
-        )
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            res = register_discrepancies(
+                discrepancies_path,
+                record_id=record_id,
+                parity_store=parity_store or None,
+                decl_path=decl_path or None,
+            )
     except (
         DiscrepancyError,
         ParityDeclareError,
         ParityLedgerError,
+        ParityStoreError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
         FileNotFoundError,
@@ -4301,22 +4438,37 @@ def parity_metrics_list_cmd(
     overturned: bool = False,
     include_seeds: bool = True,
     parity_store: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """List metric-choice ledger entries (optionally filtered by record, kind, or overturned)."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.metric_ledger import MetricLedgerError, query_metrics_list
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        rows = query_metrics_list(
-            parity_store or None,
-            record_id=record_id or None,
-            kind=by_kind or None,
-            overturned=overturned,
-            include_seeds=include_seeds,
-        )
-    except (MetricLedgerError, ParityLedgerError, ParityStoreConfigError, ParityStoreUnavailableError, OSError, ValueError) as exc:
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            rows = query_metrics_list(
+                parity_store or None,
+                record_id=record_id or None,
+                kind=by_kind or None,
+                overturned=overturned,
+                include_seeds=include_seeds,
+            )
+    except (
+        MetricLedgerError,
+        ParityLedgerError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
         return
     _emit_metrics_rows(rows, json_out=json_out, label="metrics")
@@ -4332,24 +4484,39 @@ def parity_metrics_by_output_cmd(
     overturned: bool = False,
     include_seeds: bool = True,
     parity_store: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Query metric-choice entries by output type and optional purpose."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.metric_ledger import MetricLedgerError, query_metrics_by_output
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        rows = query_metrics_by_output(
-            parity_store or None,
-            output_type=output_type,
-            purpose=purpose or None,
-            same_purpose=same_purpose or None,
-            kind=by_kind or None,
-            overturned=overturned,
-            include_seeds=include_seeds,
-        )
-    except (MetricLedgerError, ParityLedgerError, ParityStoreConfigError, ParityStoreUnavailableError, OSError, ValueError) as exc:
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            rows = query_metrics_by_output(
+                parity_store or None,
+                output_type=output_type,
+                purpose=purpose or None,
+                same_purpose=same_purpose or None,
+                kind=by_kind or None,
+                overturned=overturned,
+                include_seeds=include_seeds,
+            )
+    except (
+        MetricLedgerError,
+        ParityLedgerError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
         return
     _emit_metrics_rows(rows, json_out=json_out, label=f"metrics(output={output_type})")
@@ -4363,22 +4530,37 @@ def parity_metrics_by_tool_cmd(
     overturned: bool = False,
     include_seeds: bool = False,
     parity_store: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Query metric-choice entries by tool / implementation."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.metric_ledger import MetricLedgerError, query_metrics_by_tool
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        rows = query_metrics_by_tool(
-            parity_store or None,
-            tool=tool,
-            kind=by_kind or None,
-            overturned=overturned,
-            include_seeds=include_seeds,
-        )
-    except (MetricLedgerError, ParityLedgerError, ParityStoreConfigError, ParityStoreUnavailableError, OSError, ValueError) as exc:
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            rows = query_metrics_by_tool(
+                parity_store or None,
+                tool=tool,
+                kind=by_kind or None,
+                overturned=overturned,
+                include_seeds=include_seeds,
+            )
+    except (
+        MetricLedgerError,
+        ParityLedgerError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
         return
     _emit_metrics_rows(rows, json_out=json_out, label=f"metrics(tool={tool})")
@@ -4395,25 +4577,40 @@ def parity_metrics_precedents_cmd(
     overturned: bool = False,
     include_seeds: bool = True,
     parity_store: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Query metric precedents (including seed agreement measures and derived entries)."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.metric_ledger import MetricLedgerError, query_metric_precedents
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        rows = query_metric_precedents(
-            parity_store or None,
-            output_type=output_type or None,
-            purpose=purpose or None,
-            same_purpose=same_purpose or None,
-            kind=by_kind or None,
-            metric_id=metric_id or None,
-            overturned=overturned,
-            include_seeds=include_seeds,
-        )
-    except (MetricLedgerError, ParityLedgerError, ParityStoreConfigError, ParityStoreUnavailableError, OSError, ValueError) as exc:
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            rows = query_metric_precedents(
+                parity_store or None,
+                output_type=output_type or None,
+                purpose=purpose or None,
+                same_purpose=same_purpose or None,
+                kind=by_kind or None,
+                metric_id=metric_id or None,
+                overturned=overturned,
+                include_seeds=include_seeds,
+            )
+    except (
+        MetricLedgerError,
+        ParityLedgerError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
         return
     _emit_metrics_rows(rows, json_out=json_out, label="precedents")
@@ -4423,16 +4620,31 @@ def parity_metrics_precedents_cmd(
 def parity_metrics_verify_cmd(
     *,
     parity_store: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Verify the metric-choice ledger hash chain and detect orphan entries."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.metric_ledger import MetricLedgerError, verify_metric_ledger
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        res = verify_metric_ledger(parity_store or None)
-    except (MetricLedgerError, ParityLedgerError, ParityStoreConfigError, ParityStoreUnavailableError, OSError, ValueError) as exc:
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            res = verify_metric_ledger(parity_store or None)
+    except (
+        MetricLedgerError,
+        ParityLedgerError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
         return
 
@@ -4451,16 +4663,31 @@ def parity_metrics_verify_cmd(
 def parity_metrics_graduation_report_cmd(
     *,
     parity_store: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Emit OD16 graduation report (proposes only, never writes corpus cards)."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.metric_ledger import MetricLedgerError, build_od16_graduation_report
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        res = build_od16_graduation_report(parity_store or None)
-    except (MetricLedgerError, ParityLedgerError, ParityStoreConfigError, ParityStoreUnavailableError, OSError, ValueError) as exc:
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            res = build_od16_graduation_report(parity_store or None)
+    except (
+        MetricLedgerError,
+        ParityLedgerError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
         return
 
@@ -4483,25 +4710,32 @@ def parity_stale_cmd(
     catalog_dir: str = "",
     decl_path: str = "",
     result_path: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Assess unified per-cell pin staleness for a parity record against target revisions (WP45)."""
-    from bathos.errors import ParityStaleError
+    from bathos.errors import ParityStaleError, ParityStoreError
     from bathos.parity.pins import assess_record_staleness
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        res = assess_record_staleness(
-            record,
-            decl_path=decl_path or None,
-            result_path=result_path or None,
-            parity_store=parity_store or None,
-            catalog_dir=catalog_dir or None,
-            against_rev=against or None,
-            reference_heads=list(reference_head) if reference_head else None,
-        )
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            res = assess_record_staleness(
+                record,
+                decl_path=decl_path or None,
+                result_path=result_path or None,
+                parity_store=parity_store or None,
+                catalog_dir=catalog_dir or None,
+                against_rev=against or None,
+                reference_heads=list(reference_head) if reference_head else None,
+            )
     except (
         ParityStaleError,
+        ParityStoreError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
         OSError,
@@ -4534,34 +4768,41 @@ def parity_readiness_cmd(
     gate_nc_status: Annotated[str, cyclopts.Parameter(name="--gate-nc-status")] = "",
     against: str = "",
     reference_head: Annotated[tuple[str, ...], cyclopts.Parameter(name="--reference-head")] = (),
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Evaluate C1-C11 case-study readiness at --bar preprint|submission (WP50)."""
-    from bathos.errors import ParityReadinessError, ParityStaleError
+    from bathos.errors import ParityReadinessError, ParityStaleError, ParityStoreError
     from bathos.parity.gate_ladder import GateLadderConfigError
     from bathos.parity.readiness import evaluate_readiness
     from bathos.parity.record_audit import AuditUsageError
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        res = evaluate_readiness(
-            record,
-            bar=bar,
-            write_table=write_table or None,
-            parity_store=parity_store or None,
-            catalog_dir=catalog_dir or None,
-            decl_path=decl_path or None,
-            result_path=result_path or None,
-            report_path=report_path or None,
-            mode_state_dir=mode_state_dir or None,
-            ci_status=ci_status or None,
-            gate_nc_status=gate_nc_status or None,
-            against_rev=against or None,
-            reference_heads=list(reference_head) if reference_head else None,
-        )
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            res = evaluate_readiness(
+                record,
+                bar=bar,
+                write_table=write_table or None,
+                parity_store=parity_store or None,
+                catalog_dir=catalog_dir or None,
+                decl_path=decl_path or None,
+                result_path=result_path or None,
+                report_path=report_path or None,
+                mode_state_dir=mode_state_dir or None,
+                ci_status=ci_status or None,
+                gate_nc_status=gate_nc_status or None,
+                against_rev=against or None,
+                reference_heads=list(reference_head) if reference_head else None,
+            )
     except (
         ParityReadinessError,
         ParityStaleError,
+        ParityStoreError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
         AuditUsageError,
@@ -4619,26 +4860,34 @@ def parity_history_cmd(
     record: str = "",
     parity_store: str = "",
     catalog_dir: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """List immutable parity record versions in chronological order with badges (WP47)."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.history import ParityHistoryError, query_parity_history
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.schema import SchemaVersionError
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        res = query_parity_history(
-            tool=tool,
-            reference=reference,
-            record_id=record,
-            parity_store=parity_store or None,
-            catalog_dir=catalog_dir or None,
-        )
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            res = query_parity_history(
+                tool=tool,
+                reference=reference,
+                record_id=record,
+                parity_store=parity_store or None,
+                catalog_dir=catalog_dir or None,
+            )
     except (
         ParityHistoryError,
         ParityLedgerError,
         SchemaVersionError,
+        ParityStoreError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
         OSError,
@@ -4672,29 +4921,37 @@ def parity_history_diff_cmd(
     parity_store: str = "",
     catalog_dir: str = "",
     out: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Compare two parity record revisions in history and report regressions (WP47)."""
+    from bathos.errors import ParityStoreError
     from bathos.parity.history import ParityHistoryError, diff_parity_history
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.report_diff import ParityReportDiffError
     from bathos.parity.schema import SchemaVersionError
-    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
 
     try:
-        diff = diff_parity_history(
-            rev_a,
-            rev_b,
-            tool=tool,
-            reference=reference,
-            parity_store=parity_store or None,
-            catalog_dir=catalog_dir or None,
-        )
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            diff = diff_parity_history(
+                rev_a,
+                rev_b,
+                tool=tool,
+                reference=reference,
+                parity_store=parity_store or None,
+                catalog_dir=catalog_dir or None,
+            )
     except (
         ParityHistoryError,
         ParityLedgerError,
         ParityReportDiffError,
         SchemaVersionError,
+        ParityStoreError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
         OSError,

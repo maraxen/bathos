@@ -14,6 +14,7 @@ import cyclopts
 
 from bathos.catalog import write_run
 from bathos.config import default_catalog_dir
+from bathos.errors import EXCEPTION_TO_CODE, ParityStoreError
 from bathos.git import capture_git_state
 from bathos.parity.gate_ladder import flush_shadow_pipeline
 from bathos.parity.judgement import JudgementError
@@ -64,6 +65,7 @@ _CLI_ERRORS = (
     CheckoutError,
     JudgementError,
     ParityLedgerError,
+    ParityStoreError,
     ParityStoreConfigError,
     ParityStoreUnavailableError,
     RegistryIntegrityError,
@@ -80,7 +82,11 @@ _CLI_ERRORS = (
 
 def _fail(exc: Exception, *, json_out: bool) -> None:
     if json_out:
-        print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True))
+        payload: dict[str, Any] = {"ok": False, "error": str(exc)}
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__)
+        if code is not None:
+            payload["error_code"] = code.value
+        print(json.dumps(payload, sort_keys=True))
     else:
         print(f"Error: {exc}", file=sys.stderr)
     raise SystemExit(1) from None

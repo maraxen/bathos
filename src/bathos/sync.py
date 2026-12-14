@@ -571,8 +571,8 @@ def _parse_transferred_count(rsync_output: str) -> int:
 _SSH_BASE = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 
 _REMOTE_SELECTIVE_EXPORT_PY = r"""
-import json, os, shutil, subprocess, sys, uuid
-from datetime import datetime, timezone
+import json, os, re, shutil, subprocess, sys, uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 cfg = json.loads(sys.argv[1])
@@ -585,7 +585,7 @@ if not bth_bin:
     print(json.dumps({"mode": "no_bundle_cmd", "reason": "bth not found"}))
     sys.exit(0)
 
-probe = subprocess.run([bth_bin, "bundle", "export", "--help"], capture_output=True, text=True)
+probe = subprocess.run([bth_bin, "bundle", "export", "--help"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
 probe_txt = (probe.stdout + "\n" + probe.stderr).lower()
 if probe.returncode != 0 or any(m in probe_txt for m in ("no such command", "unknown", "unused tokens")):
     print(json.dumps({"mode": "no_bundle_cmd", "reason": "bth bundle export unavailable"}))
@@ -599,13 +599,31 @@ with_campaign = bool(cfg.get("with_campaign"))
 allow_missing_sidecar = bool(cfg.get("allow_missing_sidecar"))
 dry_run = bool(cfg.get("dry_run"))
 
+_ISO_TS_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?)?(?:Z|([+-])(\d{2}):?(\d{2}))?$"
+)
+
 def _parse_ts(raw):
     if not raw:
         return None
+    m = _ISO_TS_RE.match(str(raw).strip())
+    if not m:
+        return None
     try:
-        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+        year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        hour = int(m.group(4) or 0)
+        minute = int(m.group(5) or 0)
+        second = int(m.group(6) or 0)
+        frac = m.group(7) or ""
+        microsecond = int((frac + "000000")[:6]) if frac else 0
+        if m.group(8):
+            sign = 1 if m.group(8) == "+" else -1
+            tz = timezone(sign * timedelta(hours=int(m.group(9)), minutes=int(m.group(10))))
+        elif str(raw).strip().endswith("Z"):
+            tz = timezone.utc
+        else:
+            tz = timezone.utc
+        dt = datetime(year, month, day, hour, minute, second, microsecond, tzinfo=tz)
         return dt.astimezone(timezone.utc)
     except ValueError:
         return None
@@ -617,7 +635,7 @@ if since_dt is not None or not run_ids or dry_run:
     find_cmd = [bth_bin, "find", "--include-superseded"]
     if project:
         find_cmd.extend(["--project", project])
-    res = subprocess.run(find_cmd, capture_output=True, text=True)
+    res = subprocess.run(find_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
     if res.returncode != 0:
         sys.stderr.write(res.stderr or res.stdout)
         sys.exit(res.returncode or 1)
@@ -684,7 +702,7 @@ try:
             cmd.append("--with-campaign")
         if allow_missing_sidecar:
             cmd.append("--allow-missing-sidecar")
-        exp = subprocess.run(cmd, capture_output=True, text=True)
+        exp = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         if exp.returncode != 0:
             raise RuntimeError((exp.stderr or exp.stdout or f"bundle export failed for {rid}").strip())
         exp_json = json.loads(exp.stdout)
@@ -694,7 +712,7 @@ try:
         staged_files.append(f"{staged_rel}/{out_name}")
         resolved_ids.append(str(exp_json.get("run_id") or rid))
 except Exception as exc:
-    shutil.rmtree(staged_abs, ignore_errors=True)
+    shutil.rmtree(str(staged_abs), ignore_errors=True)
     sys.stderr.write(f"{exc}\n")
     sys.exit(1)
 
@@ -935,6 +953,8 @@ def _mirror_fallback_selective_pull(
         events_by_eid: dict[str, dict[str, Any]] = {}
         digests_by_eid: dict[str, str] = {}
         for jsonl_file in sorted(tmp_dir.rglob("*.jsonl")):
+            if jsonl_file.name.startswith("events.") and jsonl_file.name.endswith(".jsonl"):
+                continue
             for raw_line in jsonl_file.read_text(encoding="utf-8").splitlines():
                 if not raw_line.strip():
                     continue

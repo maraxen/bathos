@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import contextvars
 import errno
 import hashlib
 import importlib
@@ -49,6 +50,8 @@ from typing import Any
 
 import zstandard
 
+from bathos.errors import ParityStoreError
+
 logger = logging.getLogger(__name__)
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
@@ -59,6 +62,51 @@ LAYER_ENV = "env:BTH_PARITY_STORE"
 LAYER_PYPROJECT = "pyproject:[tool.bathos.parity]"
 LAYER_XDG = "xdg:config.toml"
 LAYER_OFF = "off"
+ALLOW_IN_REPO_ENV = "BTH_ALLOW_IN_REPO_PARITY_STORE"
+_ALLOW_IN_REPO_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "bathos.allow_in_repo_parity_store", default=False
+)
+
+
+@contextlib.contextmanager
+def allow_in_repo_parity_store(enabled: bool = True):
+    """Temporarily allow resolving an in-repo parity store within the current context."""
+    token = _ALLOW_IN_REPO_CTX.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _ALLOW_IN_REPO_CTX.reset(token)
+
+
+def find_in_repo_store_root(store_path: Path) -> tuple[Path, str] | None:
+    """Return ``(repo_root, marker)`` if *store_path* lies inside a ``.git`` or ``.myxcel_provenance.json`` root."""
+    resolved = store_path.expanduser().resolve()
+    for ancestor in (resolved, *resolved.parents):
+        if os.path.lexists(ancestor / ".git"):
+            return ancestor, ".git"
+        if os.path.lexists(ancestor / ".myxcel_provenance.json"):
+            return ancestor, ".myxcel_provenance.json"
+    return None
+
+
+def _guard_store_location(
+    store_path: Path,
+    *,
+    source: str,
+    allow_in_repo: bool,
+) -> None:
+    if allow_in_repo:
+        return
+    hit = find_in_repo_store_root(store_path)
+    if hit is None:
+        return
+    repo_root, marker = hit
+    raise ParityStoreError(
+        f"Refusing in-repo parity store path {store_path} (resolved via {source}) inside "
+        f"{marker} root {repo_root}: parity stores must live outside versioned or synced "
+        "checkouts. Move the store outside the checkout, or opt in explicitly with "
+        f"allow_in_repo=True, --allow-in-repo-store, or {ALLOW_IN_REPO_ENV}=1."
+    )
 
 UNIT_RECORD_FILENAME = "unit.json"
 ALYNXR_RECORD_FILENAME = "alynxr_unit.json"
@@ -311,6 +359,7 @@ def resolve_parity_store(
     explicit: str | Path | None = None,
     start_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
+    allow_in_repo: bool = False,
 ) -> ParityStoreResolution:
     """Resolve the parity-store location across the 5 documented layers.
 
@@ -322,10 +371,15 @@ def resolve_parity_store(
     5. off (no default path in library code)
 
     Malformed config files always raise :class:`ParityStoreConfigError`.
+    Resolved store paths inside a ``.git`` checkout or ``.myxcel_provenance.json``
+    root raise :class:`ParityStoreError` unless ``allow_in_repo=True``,
+    ``BTH_ALLOW_IN_REPO_PARITY_STORE=1``, or CLI ``--allow-in-repo-store`` is set.
     """
     environ = os.environ if env is None else env
     cwd = (start_dir or Path.cwd()).resolve()
     trace: list[ResolutionLayer] = []
+    env_allow = str(environ.get(ALLOW_IN_REPO_ENV, "")).strip().lower() in ("1", "true", "yes")
+    effective_allow_in_repo = bool(allow_in_repo) or env_allow or _ALLOW_IN_REPO_CTX.get()
 
     # Layer 1: Explicit CLI / function argument
     if explicit is not None:
@@ -336,6 +390,9 @@ def resolve_parity_store(
         resolved_cli = _resolve_store_path(raw_explicit, base_dir=cwd)
         trace.append(ResolutionLayer(LAYER_CLI, "selected", str(resolved_cli)))
         q_files, q_bytes = _collect_quota_fallbacks(cwd, environ)
+        _guard_store_location(
+            resolved_cli, source=LAYER_CLI, allow_in_repo=effective_allow_in_repo
+        )
         return ParityStoreResolution(
             path=resolved_cli,
             source=LAYER_CLI,
@@ -354,6 +411,9 @@ def resolve_parity_store(
         resolved_env = _resolve_store_path(raw_env, base_dir=cwd)
         trace.append(ResolutionLayer(LAYER_ENV, "selected", str(resolved_env)))
         q_files, q_bytes = _collect_quota_fallbacks(cwd, environ)
+        _guard_store_location(
+            resolved_env, source=LAYER_ENV, allow_in_repo=effective_allow_in_repo
+        )
         return ParityStoreResolution(
             path=resolved_env,
             source=LAYER_ENV,
@@ -376,6 +436,9 @@ def resolve_parity_store(
             x_bytes: int | None = None
             if xdg_config.is_file():
                 _xp, x_files, x_bytes, _xst, _xd = _read_xdg_parity(xdg_config)
+            _guard_store_location(
+                p_path, source=LAYER_PYPROJECT, allow_in_repo=effective_allow_in_repo
+            )
             return ParityStoreResolution(
                 path=p_path,
                 source=LAYER_PYPROJECT,
@@ -404,6 +467,9 @@ def resolve_parity_store(
         eff_bytes = x_bytes if x_bytes is not None else p_bytes
         if x_status == "selected" and x_path is not None:
             trace.append(ResolutionLayer(LAYER_XDG, "selected", x_detail))
+            _guard_store_location(
+                x_path, source=LAYER_XDG, allow_in_repo=effective_allow_in_repo
+            )
             return ParityStoreResolution(
                 path=x_path,
                 source=LAYER_XDG,
@@ -434,9 +500,12 @@ def require_parity_store(
     explicit: str | Path | None = None,
     start_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
+    allow_in_repo: bool = False,
 ) -> tuple[ParityStore, ParityStoreResolution]:
     """Resolve and open a :class:`ParityStore`, raising with full trace if off."""
-    res = resolve_parity_store(explicit=explicit, start_dir=start_dir, env=env)
+    res = resolve_parity_store(
+        explicit=explicit, start_dir=start_dir, env=env, allow_in_repo=allow_in_repo
+    )
     if res.path is None:
         raise ParityStoreUnavailableError(res)
     return ParityStore(res.path, max_files=res.max_files, max_bytes=res.max_bytes), res

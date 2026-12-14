@@ -12,7 +12,9 @@ from pathlib import Path
 import pytest
 
 from bathos.cli_cyclopts import app
+from bathos.errors import BathosError, ParityStoreError
 from bathos.parity.store import (
+    ALLOW_IN_REPO_ENV,
     LAYER_CLI,
     LAYER_ENV,
     LAYER_OFF,
@@ -334,3 +336,173 @@ class TestCliParityWhere:
         parsed = json.loads(proc_path.stdout)
         assert parsed["source"] == LAYER_PYPROJECT
         assert Path(parsed["path"]) == (proj / ".pstore").resolve()
+
+
+class TestParityStoreInRepoGuard:
+    """Debt #3951: fail closed on store paths inside .git or .myxcel_provenance.json roots."""
+
+    @pytest.mark.parametrize("marker", [".git", ".myxcel_provenance.json"])
+    def test_in_repo_store_refused_across_layers_unless_opted_in(
+        self, tmp_path: Path, marker: str
+    ) -> None:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        if marker == ".git":
+            (repo / ".git").mkdir()
+        else:
+            (repo / ".myxcel_provenance.json").write_text('{"repo": "demo"}\n', encoding="utf-8")
+
+        in_repo_store = repo / ".parity_store"
+        (repo / "pyproject.toml").write_text(
+            '[project]\nname = "demo"\n[tool.bathos.parity]\nstore = ".parity_store"\n',
+            encoding="utf-8",
+        )
+        xdg = tmp_path / "xdg"
+        (xdg / "bathos").mkdir(parents=True)
+        (xdg / "bathos" / "config.toml").write_text(
+            f'[parity]\nstore = "{in_repo_store}"\n', encoding="utf-8"
+        )
+
+        # Layer 1 (explicit), Layer 2 (env), Layer 3 (pyproject), Layer 4 (XDG) all refuse
+        for fn in (
+            lambda: resolve_parity_store(explicit=in_repo_store, start_dir=tmp_path, env=_isolated_env(tmp_path)),
+            lambda: resolve_parity_store(
+                start_dir=tmp_path,
+                env=_isolated_env(tmp_path, {"BTH_PARITY_STORE": str(in_repo_store)}),
+            ),
+            lambda: resolve_parity_store(start_dir=repo, env=_isolated_env(tmp_path)),
+            lambda: resolve_parity_store(start_dir=tmp_path, env={"XDG_CONFIG_HOME": str(xdg)}),
+            lambda: require_parity_store(explicit=in_repo_store, start_dir=tmp_path, env=_isolated_env(tmp_path)),
+        ):
+            with pytest.raises(ParityStoreError) as exc_info:
+                fn()
+            assert isinstance(exc_info.value, BathosError)
+            assert marker in str(exc_info.value)
+
+        # Explicit allow_in_repo=True opts in
+        r_ok = resolve_parity_store(
+            start_dir=repo, env=_isolated_env(tmp_path), allow_in_repo=True
+        )
+        assert r_ok.path == in_repo_store.resolve()
+
+        # Env BTH_ALLOW_IN_REPO_PARITY_STORE=1 opts in
+        r_env = resolve_parity_store(
+            start_dir=repo,
+            env=_isolated_env(tmp_path, {ALLOW_IN_REPO_ENV: "1"}),
+        )
+        assert r_env.path == in_repo_store.resolve()
+
+        # Negative control: BTH_ALLOW_IN_REPO_PARITY_STORE=0 does NOT opt in
+        with pytest.raises(ParityStoreError):
+            resolve_parity_store(
+                start_dir=repo,
+                env=_isolated_env(tmp_path, {ALLOW_IN_REPO_ENV: "0"}),
+            )
+
+    def test_out_of_repo_store_from_in_repo_pyproject_succeeds(self, tmp_path: Path) -> None:
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+        out_store = tmp_path / "external_parity_store"
+        (repo / "pyproject.toml").write_text(
+            '[project]\nname = "demo"\n[tool.bathos.parity]\nstore = "../external_parity_store"\n',
+            encoding="utf-8",
+        )
+        res = resolve_parity_store(start_dir=repo, env=_isolated_env(tmp_path))
+        assert res.source == LAYER_PYPROJECT
+        assert res.path == out_store.resolve()
+
+    def test_cli_allow_in_repo_store_flag(self, tmp_path: Path) -> None:
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+        in_repo_store = repo / ".parity"
+
+        proc_fail = _run_bth_cli(
+            "parity",
+            "where",
+            "--parity-store",
+            str(in_repo_store),
+            "--json",
+            env_extra=_isolated_env(tmp_path),
+            cwd=tmp_path,
+        )
+        assert proc_fail.returncode == 1
+        err_payload = json.loads(proc_fail.stdout)
+        assert err_payload["ok"] is False
+        assert err_payload["error_code"] == "parity_store_error"
+
+        proc_ok = _run_bth_cli(
+            "parity",
+            "where",
+            "--parity-store",
+            str(in_repo_store),
+            "--allow-in-repo-store",
+            "--json",
+            env_extra=_isolated_env(tmp_path),
+            cwd=tmp_path,
+        )
+        assert proc_ok.returncode == 0
+        assert Path(json.loads(proc_ok.stdout)["path"]) == in_repo_store.resolve()
+
+    def test_dangling_git_symlink_and_metrics_cli_fail_closed(self, tmp_path: Path) -> None:
+        # Dangling .git symlink must still fail closed (os.path.lexists)
+        dangling_repo = tmp_path / "dangling_repo"
+        dangling_repo.mkdir()
+        (dangling_repo / ".git").symlink_to(tmp_path / "nonexistent_git_dir")
+        with pytest.raises(ParityStoreError, match=r"\.git"):
+            resolve_parity_store(
+                explicit=dangling_repo / ".parity",
+                start_dir=tmp_path,
+                env=_isolated_env(tmp_path),
+            )
+
+        # `bth parity metrics list --json` and `bth judgement show` fail closed cleanly with ParityStoreError
+        repo = tmp_path / "repo_metrics"
+        (repo / ".git").mkdir(parents=True)
+        in_repo_store = repo / ".parity"
+        proc_metrics_fail = _run_bth_cli(
+            "parity",
+            "metrics",
+            "list",
+            "--parity-store",
+            str(in_repo_store),
+            "--json",
+            env_extra=_isolated_env(tmp_path),
+            cwd=tmp_path,
+        )
+        assert proc_metrics_fail.returncode == 1
+        metrics_err = json.loads(proc_metrics_fail.stdout)
+        assert metrics_err["ok"] is False
+        assert metrics_err["error_code"] == "parity_store_error"
+
+        # With --allow-in-repo-store, `bth parity metrics list --json` succeeds
+        proc_metrics_ok = _run_bth_cli(
+            "parity",
+            "metrics",
+            "list",
+            "--parity-store",
+            str(in_repo_store),
+            "--allow-in-repo-store",
+            "--json",
+            env_extra=_isolated_env(tmp_path),
+            cwd=tmp_path,
+        )
+        assert proc_metrics_ok.returncode == 0
+        assert json.loads(proc_metrics_ok.stdout)["ok"] is True
+
+        # `bth judgement add --json` returns structured JSON error with parity_store_error
+        jdg_file = tmp_path / "j.toml"
+        jdg_file.write_text('step = "choose_metric"\n', encoding="utf-8")
+        proc_jdg_fail = _run_bth_cli(
+            "judgement",
+            "add",
+            str(jdg_file),
+            "--parity-store",
+            str(in_repo_store),
+            "--json",
+            env_extra=_isolated_env(tmp_path),
+            cwd=tmp_path,
+        )
+        assert proc_jdg_fail.returncode == 1
+        jdg_err = json.loads(proc_jdg_fail.stdout)
+        assert jdg_err["ok"] is False
+        assert jdg_err["error_code"] == "parity_store_error"

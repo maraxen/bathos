@@ -141,10 +141,12 @@ def check_env_catalog_matches_remote(project_root: Path, remote_root: str) -> No
 
 def _quote_remote_dest(dest: str) -> str:
     """Quote a remote path for embedding in a shell command, expanding a
-    leading ``~/`` to ``${HOME}/`` (unquoted, so the remote shell expands it)
-    while shell-quoting the rest."""
+    leading ``~/`` or ``~`` to ``${HOME}/`` (unquoted, so the remote shell
+    expands it) while shell-quoting the rest."""
     if dest.startswith("/~/"):
         dest = dest[1:]
+    if dest == "~":
+        return "${HOME}"
     if dest.startswith("~/"):
         return "${HOME}/" + shlex.quote(dest[2:])
     return shlex.quote(dest)
