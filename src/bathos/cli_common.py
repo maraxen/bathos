@@ -58,13 +58,13 @@ def catalog_dir() -> Path:
     return default_catalog_dir()
 
 
-def require_project_slug() -> str:
+def require_project_slug(start_dir: Path | None = None) -> str:
     slug_env = os.environ.get("BTH_PROJECT_SLUG")
     if slug_env:
         return slug_env
     from bathos.config import find_project_config, load_project_config
 
-    cfg_path = find_project_config()
+    cfg_path = find_project_config(start_dir)
     if cfg_path is None:
         print("No .bth.toml found. Run `bth init` first.", file=sys.stderr)
         raise SystemExit(1)
@@ -114,7 +114,7 @@ def parse_since(since: str | None) -> datetime | None:
         return None
 
 
-def soft_project_slug() -> str | None:
+def soft_project_slug(start_dir: Path | None = None) -> str | None:
     """Best-effort project slug lookup that returns None instead of exiting.
 
     Used by commands like `lint` that must keep working on a project with no
@@ -125,7 +125,7 @@ def soft_project_slug() -> str | None:
         return slug_env
     from bathos.config import find_project_config, load_project_config
 
-    cfg_path = find_project_config()
+    cfg_path = find_project_config(start_dir)
     if cfg_path is None:
         return None
     return load_project_config(cfg_path).slug

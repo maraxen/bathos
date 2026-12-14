@@ -6,17 +6,24 @@ campaigns, claims, postmortem, outputs, repair, verify, and lint.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import contextvars
 import dataclasses
 import errno
 import functools
+import importlib
 import json
 import logging
 import os
 import subprocess
 import sys
 import time
+import urllib.parse
+import urllib.request
 import uuid
+import warnings
+from collections.abc import AsyncIterator, Mapping
 from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -25,6 +32,7 @@ import cisternal
 import cyclopts
 from cisternal.registration.wired import wire
 from fastmcp import FastMCP
+from fastmcp.server.middleware.middleware import Middleware, MiddlewareContext
 
 from bathos.anchor import find_anchors, get_anchor, register_anchor
 
@@ -51,14 +59,20 @@ from bathos.campaigns import (
 from bathos.capability import check_capability_requirements, probe_capabilities
 from bathos.catalog import init_catalog
 from bathos.checker import check_runs
-from bathos.cli_common import normalise_output_paths, normalise_tags, require_project_slug
+from bathos.cli_common import (
+    normalise_output_paths,
+    normalise_tags,
+    require_project_slug,
+)
 from bathos.compact import compact as compact_catalog
 from bathos.config import default_catalog_dir, find_project_config, load_project_config
 from bathos.errors import (
     RESOLUTION_HINTS,
+    AmbiguousWorkspaceRootError,
     BathosError,
     BathosErrorCode,
     FindingReopenReasonRequiredError,
+    MissingConfigError,
 )
 from bathos.export import ExportError
 from bathos.figure_registry import FigureEntrySchemaError, register_figure_entry
@@ -110,6 +124,439 @@ logger = logging.getLogger(__name__)
 app = FastMCP("bathos")
 mcp = app  # Alias for import compatibility
 
+_ROOT_SENTINELS = frozenset({"", ".", "./", ".\\"})
+_WORKSPACE_ARG_NAMES = ("project_root", "workspace_root", "worktree_root")
+_FALLBACK_WS_ROOT: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
+    "bathos.mcp_workspace_root", default=None
+)
+_FALLBACK_WS_SOURCE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "bathos.mcp_workspace_source", default=None
+)
+_FALLBACK_WS_ROOTS: contextvars.ContextVar[tuple[Path, ...]] = contextvars.ContextVar(
+    "bathos.mcp_workspace_roots", default=()
+)
+_MCP_SERVER_PROCESS = False
+
+
+def _is_mcp_call() -> bool:
+    """Return True when executing inside an active MCP tool invocation."""
+    return mcp_request_id_var.get(None) is not None
+
+
+def _normalize_root_arg(
+    value: str | os.PathLike[str] | None, *, require_absolute: bool = False
+) -> Path | None:
+    """Normalize an explicit project_root / workspace_root argument.
+
+    Treats None, empty/whitespace strings, and dot sentinels (".", "./", ".\\\\",
+    ``Path("")``) as unset (None). Never matches logical names like ``"workspace"``.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (str, os.PathLike)):
+        raise TypeError(
+            f"Workspace root must be str, os.PathLike, or None, got {type(value).__name__}"
+        )
+    raw = os.fspath(value)
+    if isinstance(raw, bytes):
+        raise TypeError("Workspace root path must be str, not bytes")
+    if "\x00" in raw:
+        raise ValueError("Workspace path contains NUL byte")
+    cleaned = raw.strip()
+    if cleaned in _ROOT_SENTINELS or os.path.normpath(cleaned) == ".":
+        return None
+    cand = Path(cleaned).expanduser()
+    if require_absolute and not cand.is_absolute():
+        return None
+    return cand
+
+
+def _coalesce_root(
+    project_root: str | os.PathLike[str] | None = None,
+    workspace_root: str | os.PathLike[str] | None = None,
+) -> Path | None:
+    """Return the first non-sentinel root among ``project_root`` and ``workspace_root``."""
+    return _normalize_root_arg(project_root) or _normalize_root_arg(workspace_root)
+
+
+def _parse_file_root_uri(uri: Any) -> Path | None:
+    """Parse a local ``file://`` root URI into a normalized absolute Path, or None."""
+    if uri is None or isinstance(uri, (bytes, bytearray, memoryview)):
+        return None
+    try:
+        raw_full = str(uri)
+    except Exception:
+        return None
+    if "\x00" in raw_full:
+        return None
+    raw = raw_full.strip()
+    if not raw:
+        return None
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "file":
+        return None
+    if parsed.netloc.lower() not in ("", "localhost"):
+        return None
+    if parsed.params or parsed.query or parsed.fragment or not parsed.path:
+        return None
+    try:
+        pathname = urllib.request.url2pathname(parsed.path)
+    except ValueError:
+        return None
+    if not pathname or "\x00" in pathname or pathname.startswith("//"):
+        return None
+    cand = Path(pathname)
+    if not cand.is_absolute():
+        return None
+    return Path(os.path.normpath(os.fspath(cand)))
+
+
+class _FallbackWorkspaceContextMiddleware(Middleware):
+    """Request-scoped MCP roots & explicit-arg middleware when cisternal<0.1.15 is installed."""
+
+    def __init__(self, arg_names: tuple[str, ...] = _WORKSPACE_ARG_NAMES) -> None:
+        self._arg_names = tuple(arg_names)
+
+    def _extract_explicit_arg(self, context: MiddlewareContext) -> Path | None:
+        args = getattr(context.message, "arguments", None)
+        if not isinstance(args, Mapping):
+            return None
+        for key in self._arg_names:
+            if key in args:
+                cand = _normalize_root_arg(args.get(key), require_absolute=True)
+                if cand is not None:
+                    return cand
+        return None
+
+    async def _resolve_mcp_roots(
+        self, context: MiddlewareContext
+    ) -> tuple[Path | None, str, tuple[Path, ...]]:
+        fctx = getattr(context, "fastmcp_context", None)
+        if fctx is None:
+            return None, "roots_unavailable", ()
+        try:
+            session = fctx.session
+        except RuntimeError:
+            session = None
+        if session is None:
+            return None, "roots_unavailable", ()
+
+        try:
+            mcp_version = importlib.import_module("mcp_types.version")
+            modern_versions = getattr(mcp_version, "MODERN_PROTOCOL_VERSIONS", ())
+        except ImportError:
+            modern_versions = ()
+        if modern_versions and getattr(session, "protocol_version", None) in modern_versions:
+            return None, "roots_unavailable", ()
+
+        try:
+            mt = importlib.import_module("mcp.types")
+            if hasattr(session, "check_client_capability") and not session.check_client_capability(
+                mt.ClientCapabilities(roots=mt.RootsCapability())
+            ):
+                return None, "roots_unavailable", ()
+        except ImportError:
+            pass
+
+        try:
+            exc_mod = importlib.import_module("mcp.shared.exceptions")
+            dep_warn = getattr(exc_mod, "MCPDeprecationWarning", DeprecationWarning)
+            mcp_error = getattr(exc_mod, "MCPError", Exception)
+            no_backchannel = getattr(exc_mod, "NoBackChannelError", RuntimeError)
+        except ImportError:
+            dep_warn = DeprecationWarning
+            mcp_error = Exception
+            no_backchannel = RuntimeError
+
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", dep_warn)
+                list_roots_fn = getattr(session, "list_roots")
+                coro = list_roots_fn()
+            try:
+                roots_result = await asyncio.wait_for(coro, timeout=0.5)
+            except BaseException:
+                close = getattr(coro, "close", None)
+                if callable(close):
+                    close()
+                raise
+        except (no_backchannel, RuntimeError):
+            return None, "roots_unavailable", ()
+        except (TimeoutError, mcp_error, Exception):
+            return None, "roots_error", ()
+
+        raw_roots = getattr(roots_result, "roots", None) or ()
+        canon_roots: list[Path] = []
+        seen: set[Path] = set()
+        rejected_file_uri = False
+        for root in raw_roots:
+            uri = getattr(root, "uri", None)
+            parsed = _parse_file_root_uri(uri)
+            if parsed is None:
+                if (
+                    uri is not None
+                    and not isinstance(uri, (bytes, bytearray, memoryview))
+                    and str(uri).strip().lower().startswith("file:")
+                ):
+                    rejected_file_uri = True
+                continue
+            try:
+                canon = parsed.resolve()
+            except (OSError, RuntimeError, ValueError):
+                canon = parsed
+            if canon not in seen:
+                seen.add(canon)
+                canon_roots.append(canon)
+
+        if len(raw_roots) >= 2 and rejected_file_uri and len(canon_roots) >= 1:
+            return None, "ambiguous_mcp_roots", tuple(canon_roots)
+        if len(canon_roots) == 0:
+            return None, "no_mcp_roots", ()
+        if len(canon_roots) == 1:
+            root_path = canon_roots[0]
+            if not root_path.is_dir():
+                return None, "roots_unavailable", ()
+            return root_path, "mcp_root", (root_path,)
+        return None, "ambiguous_mcp_roots", tuple(canon_roots)
+
+    @contextlib.asynccontextmanager
+    async def _workspace_scope(self, context: MiddlewareContext) -> AsyncIterator[None]:
+        explicit = self._extract_explicit_arg(context)
+        if explicit is None and _FALLBACK_WS_SOURCE.get() is not None:
+            yield
+            return
+        if explicit is not None:
+            resolved_root: Path | None = explicit
+            resolved_source = "explicit_arg"
+            resolved_roots: tuple[Path, ...] = ()
+        else:
+            resolved_root, resolved_source, resolved_roots = await self._resolve_mcp_roots(context)
+        if (
+            resolved_root is None
+            and _FALLBACK_WS_ROOT.get() is not None
+            and _FALLBACK_WS_SOURCE.get() is None
+        ):
+            yield
+            return
+
+        tok_root = _FALLBACK_WS_ROOT.set(resolved_root)
+        tok_src = _FALLBACK_WS_SOURCE.set(resolved_source)
+        tok_roots = _FALLBACK_WS_ROOTS.set(resolved_roots)
+        # Keep mocked cisternal.workspace ContextVars in sync when dynamically injected in tests.
+        cw_tokens: list[tuple[Any, Any]] = []
+        try:
+            cw = importlib.import_module("cisternal.workspace")
+        except ImportError:
+            cw = None
+        if cw is not None:
+            for attr, val in (
+                ("workspace_root_var", resolved_root),
+                ("workspace_root_source_var", resolved_source),
+                ("workspace_roots_var", resolved_roots),
+            ):
+                var = getattr(cw, attr, None)
+                if var is not None:
+                    cw_tokens.append((var, var.set(val)))
+        try:
+            yield
+        finally:
+            for var, tok in reversed(cw_tokens):
+                with contextlib.suppress(ValueError):
+                    var.reset(tok)
+            with contextlib.suppress(ValueError):
+                _FALLBACK_WS_ROOTS.reset(tok_roots)
+            with contextlib.suppress(ValueError):
+                _FALLBACK_WS_SOURCE.reset(tok_src)
+            with contextlib.suppress(ValueError):
+                _FALLBACK_WS_ROOT.reset(tok_root)
+
+    async def on_call_tool(self, context: MiddlewareContext, call_next: Any) -> Any:
+        async with self._workspace_scope(context):
+            return await call_next(context)
+
+
+def _install_workspace_middleware(server: FastMCP) -> None:
+    """Install cisternal WorkspaceContextMiddleware when available, else local fallback."""
+    try:
+        mod = importlib.import_module("cisternal.adapters.workspace_middleware")
+        mw_cls = getattr(mod, "WorkspaceContextMiddleware", None)
+    except ImportError:
+        mw_cls = None
+    if mw_cls is not None:
+        server.add_middleware(mw_cls(arg_names=_WORKSPACE_ARG_NAMES))
+    else:
+        server.add_middleware(_FallbackWorkspaceContextMiddleware(arg_names=_WORKSPACE_ARG_NAMES))
+
+
+_install_workspace_middleware(app)
+
+
+def _workspace_context_source() -> str | None:
+    """Return the active request-scoped workspace source from cisternal.workspace or local fallback."""
+    try:
+        cw = importlib.import_module("cisternal.workspace")
+        src_var = getattr(cw, "workspace_root_source_var", None)
+        if src_var is not None:
+            val = src_var.get()
+            if val is not None:
+                return val
+    except ImportError:
+        pass
+    return _FALLBACK_WS_SOURCE.get()
+
+
+def _resolve_project_root(
+    project_root: str | os.PathLike[str] | None = None,
+    *,
+    fallback_cwd: bool = True,
+    require_exists: bool = False,
+) -> Path | None:
+    """Resolve workspace root fail-closed across explicit arg, cisternal.workspace, BTH_WORKSPACE_ROOT, and CLI cwd.
+
+    Never falls back to server ``Path.cwd()`` inside MCP middleware when roots are missing,
+    unavailable, errored, or ambiguous. Treats ``""``, ``"."``, ``"./"``, and ``".\\\\"`` as unset.
+    """
+    exp = _normalize_root_arg(project_root)
+    effective_fallback = fallback_cwd and not _MCP_SERVER_PROCESS
+
+    cw = None
+    with contextlib.suppress(ImportError):
+        cw = importlib.import_module("cisternal.workspace")
+
+    if cw is not None and hasattr(cw, "resolve_workspace_root"):
+        try:
+            resolved = cw.resolve_workspace_root(
+                exp,
+                env_vars=("BTH_WORKSPACE_ROOT",),
+                fallback_cwd=effective_fallback,
+                require_exists=require_exists,
+            )
+            if resolved is not None:
+                return resolved
+            # If cisternal.workspace returned None because source was None & fallback_cwd=False, stay None;
+            # if cisternal.workspace has no binding (source is None) and fallback middleware set one, check below.
+            src_var = getattr(cw, "workspace_root_source_var", None)
+            if src_var is not None and src_var.get() is not None:
+                return None
+        except FileNotFoundError:
+            if require_exists or exp is not None:
+                raise
+            return None
+        except Exception as exc:
+            if type(exc).__name__ == "AmbiguousWorkspaceRootError":
+                raise AmbiguousWorkspaceRootError(str(exc)) from exc
+            raise
+
+    source = _FALLBACK_WS_SOURCE.get()
+    req_root = _FALLBACK_WS_ROOT.get()
+    candidate: Path | None = None
+    if exp is not None:
+        candidate = exp
+    elif source in ("explicit_arg", "mcp_root") and req_root is not None:
+        candidate = req_root
+    elif source == "ambiguous_mcp_roots":
+        roots_desc = ", ".join(str(r) for r in _FALLBACK_WS_ROOTS.get()) or "<mixed/non-local>"
+        raise AmbiguousWorkspaceRootError(
+            f"Ambiguous MCP workspace roots ({roots_desc}); pass an explicit project_root argument."
+        )
+    elif (env_root := _normalize_root_arg(os.environ.get("BTH_WORKSPACE_ROOT"))) is not None:
+        candidate = env_root
+    elif source is None and req_root is not None:
+        candidate = req_root
+    elif effective_fallback and source is None:
+        try:
+            candidate = Path.cwd()
+        except FileNotFoundError:
+            return None
+    else:
+        return None
+
+    if require_exists and not candidate.exists():
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), os.fspath(candidate))
+    return candidate
+
+
+def _require_project_root(
+    project_root: str | os.PathLike[str] | None = None,
+    *,
+    require_exists: bool = False,
+    require_config: bool = False,
+) -> Path:
+    """Resolve workspace root or raise ``MissingConfigError`` / ``AmbiguousWorkspaceRootError``."""
+    root = _resolve_project_root(project_root, require_exists=require_exists)
+    if root is None:
+        raise MissingConfigError(
+            "Could not resolve project_root (MCP workspace root is unavailable; pass "
+            "project_root explicitly or set BTH_WORKSPACE_ROOT)."
+        )
+    if require_config:
+        if not root.exists():
+            raise MissingConfigError(
+                f"Project root does not exist: {root} (pass a valid project_root or run `bth init`)."
+            )
+        if find_project_config(root) is None:
+            raise MissingConfigError(
+                f"Could not find .bth.toml in project hierarchy from {root} "
+                "(pass project_root explicitly, set BTH_WORKSPACE_ROOT, or run `bth init`)."
+            )
+    return root
+
+
+def _resolve_live_workspace_root(
+    workspace_root: str | os.PathLike[str] | None = None,
+    *,
+    require_repo_or_config: bool = False,
+) -> Path:
+    """Resolve the live filesystem workspace root (worktree-aware), failing closed when unavailable."""
+    from bathos.workspace import resolve_workspace
+
+    exp = _normalize_root_arg(workspace_root)
+    if exp is not None:
+        if not exp.exists():
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(exp))
+        return exp.expanduser().resolve()
+
+    root = _resolve_project_root(None)
+    if root is None:
+        raise MissingConfigError(
+            "Could not resolve workspace root (MCP workspace root is unavailable; pass "
+            "project_root/workspace_root explicitly or set BTH_WORKSPACE_ROOT)."
+        )
+    ws_ctx = resolve_workspace(root)
+    if require_repo_or_config and ws_ctx.source == "cwd":
+        raise MissingConfigError(
+            f"No .bth.toml or git repository found at {root}; pass project_root explicitly, "
+            "set BTH_WORKSPACE_ROOT, or run `bth init`."
+        )
+    return ws_ctx.fs_root
+
+
+def _resolve_required_project_slug(ws_root: Path | None) -> str:
+    """Resolve required project slug from BTH_PROJECT_SLUG or .bth.toml under ``ws_root``.
+
+    Raises ``MissingConfigError`` inside MCP calls instead of exiting the server process.
+    """
+    slug_env = os.environ.get("BTH_PROJECT_SLUG")
+    if slug_env:
+        return slug_env
+    if _is_mcp_call():
+        if ws_root is None:
+            raise MissingConfigError(
+                "No .bth.toml or project_root resolved (pass project_root explicitly, "
+                "pass project_slug, or set BTH_WORKSPACE_ROOT)."
+            )
+        cfg_path = find_project_config(ws_root)
+        if cfg_path is None:
+            raise MissingConfigError(
+                f"No .bth.toml found from {ws_root}. Pass project_root explicitly, "
+                "set BTH_WORKSPACE_ROOT, or run `bth init` first."
+            )
+        return load_project_config(cfg_path).slug
+    return require_project_slug(start_dir=ws_root)
+
 
 # ============================================================================
 # Telemetry instrumentation
@@ -139,12 +586,17 @@ def _shape_error(tool_name: str, code: BathosErrorCode, exc: BaseException) -> d
     return envelope
 
 
-def _review_workspace() -> Path | None:
+def _review_workspace(project_root: str | os.PathLike[str] | None = None) -> Path | None:
     """The live workspace root for postmortem amendments in a campaign review, or None."""
     try:
+        root = _resolve_project_root(project_root)
+        if root is None:
+            return None
         from bathos.workspace import resolve_workspace
 
-        return resolve_workspace().fs_root
+        return resolve_workspace(root).fs_root
+    except AmbiguousWorkspaceRootError:
+        raise
     except Exception:  # noqa: BLE001 -- a review without amendments beats no review
         return None
 
@@ -277,6 +729,10 @@ def traced_tool(fn):
             return envelope
         except SystemExit as e:
             return _shape_error(tool_name, BathosErrorCode.INTERNAL, e)
+        except ValueError as e:
+            if type(e).__name__ == "AmbiguousWorkspaceRootError":
+                return _shape_error(tool_name, BathosErrorCode.AMBIGUOUS_WORKSPACE_ROOT, e)
+            return _shape_error(tool_name, BathosErrorCode.INTERNAL, e)
         except BaseException as e:
             return _shape_error(tool_name, BathosErrorCode.INTERNAL, e)
         finally:
@@ -353,32 +809,43 @@ def _get_catalog_dir(
     """Resolve catalog directory from parameter, project_root, environment, or .bth.toml."""
     if catalog_dir:
         return Path(catalog_dir)
-    if project_root:
-        root_path = Path(project_root).expanduser()
-        if not root_path.exists():
-            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(root_path))
-        config_path = find_project_config(root_path)
+    exp = _normalize_root_arg(project_root)
+    if exp is not None:
+        if not exp.exists():
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(exp))
+        config_path = find_project_config(exp)
         if config_path:
             cfg = load_project_config(config_path)
             if cfg.catalog_dir != default_catalog_dir() or not os.environ.get("BTH_CATALOG_DIR"):
                 return cfg.catalog_dir
+
+    # Trigger AmbiguousWorkspaceRootError or resolve MCP/env/CLI root fail-closed.
+    resolved_root = _resolve_project_root(None) if exp is None else exp
+    if exp is None and resolved_root is not None and _workspace_context_source() in (
+        "explicit_arg",
+        "mcp_root",
+    ):
+        config_path = find_project_config(resolved_root)
+        if config_path:
+            cfg = load_project_config(config_path)
+            if cfg.catalog_dir != default_catalog_dir() or not os.environ.get("BTH_CATALOG_DIR"):
+                return cfg.catalog_dir
+
     override = os.environ.get("BTH_CATALOG_DIR")
     if override:
         return Path(override)
-    try:
-        cwd = Path.cwd()
-    except FileNotFoundError:
-        # Server cwd was deleted (e.g. a removed worktree): fall back to default catalog
-        # rather than failing with an uncontextualized [Errno 2].
-        return default_catalog_dir()
-    config_path = find_project_config(cwd)
-    if config_path:
-        return load_project_config(config_path).catalog_dir
+    if resolved_root is not None and resolved_root.exists():
+        config_path = find_project_config(resolved_root)
+        if config_path:
+            return load_project_config(config_path).catalog_dir
     return default_catalog_dir()
 
 
-def _get_project_slug(project_slug: str = "") -> str:
-    """Resolve project slug from parameter or environment."""
+def _get_project_slug(
+    project_slug: str = "",
+    project_root: str | Path | None = None,
+) -> str:
+    """Resolve project slug from parameter, environment, or project_root/.bth.toml."""
     if project_slug:
         return project_slug
     override = os.environ.get("BTH_PROJECT_SLUG")
@@ -386,10 +853,14 @@ def _get_project_slug(project_slug: str = "") -> str:
         return override
     # Try to load from .bth.toml
     try:
-        config_path = find_project_config(Path.cwd())
-        if config_path:
-            config = load_project_config(config_path)
-            return config.slug
+        root = _resolve_project_root(project_root)
+        if root is not None and root.exists():
+            config_path = find_project_config(root)
+            if config_path:
+                config = load_project_config(config_path)
+                return config.slug
+    except AmbiguousWorkspaceRootError:
+        raise
     except Exception as exc:
         logger.debug("Could not resolve project slug from .bth.toml: %s", exc)
     return "default"
@@ -713,7 +1184,8 @@ def get_run_tool(
             run_dict["progress"] = progress
     from bathos.premises import effective_premises, summarize_run_premises
 
-    ws_root = Path(project_root).expanduser().resolve() if project_root else _review_workspace()
+    exp_root = _normalize_root_arg(project_root)
+    ws_root = exp_root.expanduser().resolve() if exp_root is not None else _review_workspace()
     eff_premises = effective_premises(run.id, catalog_dir=cat_dir, workspace_root=ws_root)
     run_dict["effective_premises"] = [p.to_dict() for p in eff_premises]
     run_dict["scope_premise_summary"] = summarize_run_premises(eff_premises)
@@ -783,7 +1255,8 @@ def calibration_summary_tool(
             "error_code": BathosErrorCode.RUN_NOT_FOUND.value,
             "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.RUN_NOT_FOUND],
         }
-    ws_root = Path(project_root) if project_root else _review_workspace()
+    exp_root = _normalize_root_arg(project_root)
+    ws_root = exp_root if exp_root is not None else _review_workspace()
     summary = summarize_calibration_probe(run, cat_dir, workspace_root=ws_root)
     return summary.to_dict()
 
@@ -821,7 +1294,8 @@ def run_premises_tool(
         }
     if run is None:
         return {"error": f"Run {run_id} not found"}
-    ws_root = Path(project_root) if project_root else _review_workspace()
+    exp_root = _normalize_root_arg(project_root)
+    ws_root = exp_root if exp_root is not None else _review_workspace()
     premises = effective_premises(run.id, catalog_dir=cat_dir, workspace_root=ws_root)
     return {
         "ok": True,
@@ -902,6 +1376,7 @@ def defect_declare_tool(
     evidence: str = "",
     user_scope: bool = False,
     catalog_dir: str = "",
+    project_root: str | None = None,
 ) -> dict:
     """Declare an instrument defect or estimand change in instrument registry.
 
@@ -921,13 +1396,12 @@ def defect_declare_tool(
         evidence: Evidence reference
         user_scope: Store in user registry instead of project
         catalog_dir: Optional catalog directory
+        project_root: Project root directory (empty = resolve from MCP root/env/cwd)
     """
     from datetime import UTC, datetime
 
     _ = catalog_dir
     import tomlkit
-
-    from bathos.workspace import resolve_workspace
 
     if user_scope:
         xdg_config = os.environ.get("XDG_CONFIG_HOME")
@@ -937,7 +1411,7 @@ def defect_declare_tool(
             else Path.home() / ".config" / "bathos" / "instruments"
         )
     else:
-        ws = resolve_workspace(Path.cwd()).fs_root
+        ws = _resolve_live_workspace_root(project_root, require_repo_or_config=True)
         inst_dir = ws / ".bth" / "instruments"
 
     inst_dir.mkdir(parents=True, exist_ok=True)
@@ -1026,6 +1500,7 @@ async def mcp_defect_declare_tool(
     evidence: str = "",
     user_scope: bool = False,
     catalog_dir: str = "",
+    project_root: str | None = None,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token
 ) -> dict:
     return defect_declare_tool(
@@ -1044,6 +1519,7 @@ async def mcp_defect_declare_tool(
         evidence=evidence,
         user_scope=user_scope,
         catalog_dir=catalog_dir,
+        project_root=project_root,
     )
 
 
@@ -1056,13 +1532,13 @@ async def mcp_defect_declare_tool(
 def defect_list_tool(
     package: str = "",
     catalog_dir: str = "",
+    project_root: str | None = None,
 ) -> dict:
     """List declared instrument defects across registries."""
     _ = catalog_dir
     from bathos.version_resolver import load_instrument_registries
-    from bathos.workspace import resolve_workspace
 
-    ws = resolve_workspace(Path.cwd()).fs_root
+    ws = _resolve_live_workspace_root(project_root, require_repo_or_config=True)
     registries = load_instrument_registries(ws)
     defects = []
     for pkg_name, reg in registries.items():
@@ -1093,8 +1569,9 @@ def defect_list_tool(
 async def mcp_defect_list_tool(
     package: str = "",
     catalog_dir: str = "",
+    project_root: str | None = None,
 ) -> dict:
-    return defect_list_tool(package=package, catalog_dir=catalog_dir)
+    return defect_list_tool(package=package, catalog_dir=catalog_dir, project_root=project_root)
 
 
 # ── Findings & Supersession (spec 261106 Phase 2) ───────────────────────────
@@ -1111,9 +1588,12 @@ def finding_create_tool(
     reopen_reason: str = "",
     allow_mixed_estimand: str = "",
     catalog_dir: str = "",
+    project_root: str = "",
 ) -> dict:
     from bathos.findings import create_finding
 
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     finding = create_finding(
         question_slug=question_slug,
         question=question,
@@ -1123,7 +1603,8 @@ def finding_create_tool(
         supersedes=supersedes,
         reopen_reason=reopen_reason,
         allow_mixed_estimand=allow_mixed_estimand,
-        catalog_dir=catalog_dir or None,
+        catalog_dir=cat_dir,
+        workspace_root=ws,
     )
     return {
         "ok": True,
@@ -1145,6 +1626,7 @@ async def mcp_finding_create_tool(
     reopen_reason: str = "",
     allow_mixed_estimand: str = "",
     catalog_dir: str = "",
+    project_root: str = "",
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token
 ) -> dict:
     return finding_create_tool(
@@ -1157,6 +1639,7 @@ async def mcp_finding_create_tool(
         reopen_reason=reopen_reason,
         allow_mixed_estimand=allow_mixed_estimand,
         catalog_dir=catalog_dir,
+        project_root=project_root,
     )
 
 
@@ -1168,16 +1651,20 @@ def finding_update_tool(
     supporting_runs: list[str] | None = None,
     allow_mixed_estimand: str = "",
     catalog_dir: str = "",
+    project_root: str = "",
 ) -> dict:
     from bathos.findings import update_finding
 
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     finding = update_finding(
         slug_or_id=slug_or_id,
         status=status or None,
         answer=answer or None,
         supporting_runs=supporting_runs,
         allow_mixed_estimand=allow_mixed_estimand,
-        catalog_dir=catalog_dir or None,
+        catalog_dir=cat_dir,
+        workspace_root=ws,
     )
     return {
         "ok": True,
@@ -1196,6 +1683,7 @@ async def mcp_finding_update_tool(
     supporting_runs: list[str] | None = None,
     allow_mixed_estimand: str = "",
     catalog_dir: str = "",
+    project_root: str = "",
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token
 ) -> dict:
     return finding_update_tool(
@@ -1205,6 +1693,7 @@ async def mcp_finding_update_tool(
         supporting_runs=supporting_runs,
         allow_mixed_estimand=allow_mixed_estimand,
         catalog_dir=catalog_dir,
+        project_root=project_root,
     )
 
 
@@ -1213,13 +1702,16 @@ def finding_get_tool(
     slug_or_id: str,
     catalog_dir: str = "",
     workspace_root: str = "",
+    project_root: str = "",
 ) -> dict:
     from bathos.findings import get_finding
 
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     finding = get_finding(
         slug_or_id,
-        catalog_dir=catalog_dir or None,
-        workspace_root=workspace_root or None,
+        catalog_dir=cat_dir,
+        workspace_root=ws,
     )
     d = finding.to_dict()
     banners = list(d.get("supersession_banners") or [])
@@ -1243,11 +1735,13 @@ async def mcp_finding_get_tool(
     slug_or_id: str,
     catalog_dir: str = "",
     workspace_root: str = "",
+    project_root: str = "",
 ) -> dict:
     return finding_get_tool(
         slug_or_id=slug_or_id,
         catalog_dir=catalog_dir,
         workspace_root=workspace_root,
+        project_root=project_root,
     )
 
 
@@ -1257,14 +1751,17 @@ def finding_list_tool(
     include_superseded: bool = False,
     catalog_dir: str = "",
     workspace_root: str = "",
+    project_root: str = "",
 ) -> dict:
     from bathos.findings import list_findings
 
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     findings = list_findings(
         status=status,
         include_superseded=include_superseded,
-        catalog_dir=catalog_dir or None,
-        workspace_root=workspace_root or None,
+        catalog_dir=cat_dir,
+        workspace_root=ws,
     )
     rows = [f.to_dict() for f in findings]
     all_banners: list[dict] = []
@@ -1308,12 +1805,14 @@ async def mcp_finding_list_tool(
     include_superseded: bool = False,
     catalog_dir: str = "",
     workspace_root: str = "",
+    project_root: str = "",
 ) -> dict:
     return finding_list_tool(
         status=status,
         include_superseded=include_superseded,
         catalog_dir=catalog_dir,
         workspace_root=workspace_root,
+        project_root=project_root,
     )
 
 
@@ -1325,16 +1824,20 @@ def supersede_edge_add_tool(
     superseded_by_id: str,
     reason: str,
     catalog_dir: str = "",
+    project_root: str = "",
 ) -> dict:
     from bathos.supersession import add_supersession_edge
 
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     edge = add_supersession_edge(
         entity_type=entity_type,
         entity_id=entity_id,
         superseded_by_type=superseded_by_type,
         superseded_by_id=superseded_by_id,
         reason=reason,
-        catalog_dir=catalog_dir or None,
+        catalog_dir=cat_dir,
+        workspace_root=ws,
     )
     return {
         "ok": True,
@@ -1353,6 +1856,7 @@ async def mcp_supersede_edge_add_tool(
     superseded_by_id: str,
     reason: str,
     catalog_dir: str = "",
+    project_root: str = "",
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token
 ) -> dict:
     return supersede_edge_add_tool(
@@ -1362,6 +1866,7 @@ async def mcp_supersede_edge_add_tool(
         superseded_by_id=superseded_by_id,
         reason=reason,
         catalog_dir=catalog_dir,
+        project_root=project_root,
     )
 
 
@@ -1375,9 +1880,10 @@ def session_start_tool(
 ) -> dict:
     from bathos.session_start import generate_session_start_cache
 
+    ws = _require_project_root(project_root)
     res = generate_session_start_cache(
-        catalog_dir=_get_catalog_dir(catalog_dir or None, project_root=project_root or None),
-        workspace_root=Path(project_root) if project_root else None,
+        catalog_dir=_get_catalog_dir(catalog_dir or None, project_root=ws),
+        workspace_root=ws,
         byte_cap=byte_cap,
         include_branches=include_branches,
         include_avenues=include_avenues,
@@ -1448,6 +1954,8 @@ def avenue_record_tool(
     """Record a new research avenue in .bth/closures.toml."""
     from bathos.closures import record_avenue
 
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     rec = record_avenue(
         id=id,
         title=title,
@@ -1467,8 +1975,8 @@ def avenue_record_tool(
         reopen_reason=reopen_reason,
         declared_by=declared_by or None,
         check_links=check_links,
-        workspace_root=project_root or None,
-        catalog_dir=_get_catalog_dir(catalog_dir or None, project_root=project_root or None),
+        workspace_root=ws,
+        catalog_dir=cat_dir,
     )
     return {
         "ok": True,
@@ -1558,6 +2066,8 @@ def avenue_update_tool(
     """Update an existing research avenue in .bth/closures.toml."""
     from bathos.closures import update_avenue
 
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     rec = update_avenue(
         id,
         title=title or None,
@@ -1580,8 +2090,8 @@ def avenue_update_tool(
         reopen_reason=reopen_reason,
         declared_by=declared_by or None,
         check_links=check_links,
-        workspace_root=project_root or None,
-        catalog_dir=_get_catalog_dir(catalog_dir or None, project_root=project_root or None),
+        workspace_root=ws,
+        catalog_dir=cat_dir,
     )
     return {
         "ok": True,
@@ -1662,6 +2172,8 @@ def avenue_reopen_tool(
     """Explicitly reopen a closed or void avenue with a required falsification reason."""
     from bathos.closures import reopen_avenue
 
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     rec = reopen_avenue(
         id,
         reason=reason,
@@ -1669,8 +2181,8 @@ def avenue_reopen_tool(
         scope_note=scope_note,
         new_run_ids=new_run_ids,
         declared_by=declared_by or None,
-        workspace_root=project_root or None,
-        catalog_dir=_get_catalog_dir(catalog_dir or None, project_root=project_root or None),
+        workspace_root=ws,
+        catalog_dir=cat_dir,
     )
     return {
         "ok": True,
@@ -1715,10 +2227,12 @@ def avenue_show_tool(
     """Show a single avenue record with history and read-time effective_validity."""
     from bathos.closures import get_avenue
 
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     rec = get_avenue(
         id,
-        workspace_root=project_root or None,
-        catalog_dir=_get_catalog_dir(catalog_dir or None, project_root=project_root or None),
+        workspace_root=ws,
+        catalog_dir=cat_dir,
     )
     d = rec.to_dict()
     return {
@@ -1752,11 +2266,13 @@ def avenue_list_tool(
     """List registered avenues with dynamic validity status and counts by status."""
     from bathos.closures import list_avenues
 
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     all_records = list_avenues(
         check_validity=True,
         include_untested=True,
-        workspace_root=project_root or None,
-        catalog_dir=_get_catalog_dir(catalog_dir or None, project_root=project_root or None),
+        workspace_root=ws,
+        catalog_dir=cat_dir,
     )
     counts_by_status: dict[str, int] = {}
     weak_closure_count = 0
@@ -1817,10 +2333,12 @@ def avenue_validate_tool(
     """Validate .bth/closures.toml schema, supersedes acyclicity, and optional links."""
     from bathos.closures import validate_closures
 
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     report = validate_closures(
-        workspace_root=project_root or None,
+        workspace_root=ws,
         check_links=check_links,
-        catalog_dir=_get_catalog_dir(catalog_dir or None, project_root=project_root or None),
+        catalog_dir=cat_dir,
     )
     out = report.to_dict()
     if not report.ok:
@@ -1864,9 +2382,10 @@ def direction_check_tool(
     from bathos.direction import _resolve_project_slug, _resolve_root, check_headroom_before_screen
     from bathos.errors import EXCEPTION_TO_CODE, BathosError
 
-    ws_root = _resolve_root(project_root or None)
-    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
-    slug = project_slug or _resolve_project_slug(ws_root) or _get_project_slug()
+    resolved_root = _require_project_root(project_root)
+    ws_root = _resolve_root(resolved_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=resolved_root)
+    slug = project_slug or _resolve_project_slug(ws_root) or _get_project_slug(project_root=resolved_root)
     try:
         res = check_headroom_before_screen(
             project_slug=slug,
@@ -1935,9 +2454,10 @@ def direction_unrun_arms_tool(
     """Scan built-but-unrun arms and stale open sibling campaigns read-only."""
     from bathos.direction import scan_unrun_arms_and_stale_campaigns
 
-    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    ws_root = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws_root)
     res = scan_unrun_arms_and_stale_campaigns(
-        project_root=project_root or None,
+        project_root=ws_root,
         catalog_dir=cat_dir,
         project_slug=project_slug or None,
         avenue_id=avenue_id or None,
@@ -1976,8 +2496,8 @@ def direction_rollup_tool(
     """Roll up campaigns, runs, unrun arms, stale siblings, and circling per avenue read-only."""
     from bathos.direction import build_avenue_rollup, list_avenue_rollups
 
-    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
-    ws_root = project_root or None
+    ws_root = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws_root)
     if avenue_id.strip():
         rollup = build_avenue_rollup(
             avenue_id.strip(), project_root=ws_root, catalog_dir=cat_dir
@@ -2044,8 +2564,9 @@ def direction_bind_tool(
             "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
         }
 
-    ws_root = _resolve_root(project_root or None)
-    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    resolved_root = _require_project_root(project_root)
+    ws_root = _resolve_root(resolved_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=resolved_root)
     db = connect_catalog_db(cat_dir, read_only=True)
     try:
         camp = get_campaign(db, campaign_id.strip(), catalog_dir=cat_dir)
@@ -2209,14 +2730,16 @@ def archive_sweep_tool(
     """Scan workspace for stale/void items, emit sweep proposal, or apply approved proposal."""
     from bathos.archive_sweep import archive_sweep
 
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     return archive_sweep(
         dry_run=dry_run,
         age_days=age_days,
         proposal_path=proposal_path,
         apply=apply,
         doc_store=doc_store,
-        project_root=project_root,
-        catalog_dir=catalog_dir,
+        project_root=str(ws),
+        catalog_dir=str(cat_dir),
     )
 
 
@@ -2600,8 +3123,8 @@ def blast_radius_assess_tool(
             )
         }
 
-    cat_dir = _get_catalog_dir(catalog_dir or None)
-    proj_root = Path(project_root) if project_root else Path.cwd()
+    proj_root = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=proj_root)
     file_list = [f.strip() for f in files.split(",") if f.strip()] or None
 
     try:
@@ -2957,12 +3480,7 @@ def attestation_scaffold_tool(
     """
     from bathos.attestation import scaffold_attestation
 
-    if workspace_root:
-        ws = Path(workspace_root).expanduser().resolve()
-    else:
-        from bathos.workspace import resolve_workspace
-
-        ws = resolve_workspace().fs_root
+    ws = _resolve_live_workspace_root(workspace_root)
 
     try:
         path = scaffold_attestation(kind, ws, label=label or None)
@@ -3255,12 +3773,12 @@ def archive_artifact_tool(
             "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
         }
 
-    cat_dir = _get_catalog_dir(catalog_dir or None)
-    proj_root = Path(project_root) if project_root else Path.cwd()
+    proj_root = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=proj_root)
     # Hard-fail on a missing slug, like `run` -- see require_project_slug's
     # call in run_tool above for the same rationale (soft_project_slug's own
     # docstring documents `archive-artifact` as slug-required, unlike `lint`).
-    slug = project_slug or require_project_slug()
+    slug = project_slug or _resolve_required_project_slug(proj_root)
 
     try:
         item = archive_experiment_bundle(
@@ -3335,8 +3853,8 @@ def restore_tool(
             "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
         }
 
-    cat_dir = _get_catalog_dir(catalog_dir or None)
-    proj_root = Path(project_root) if project_root else Path.cwd()
+    proj_root = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=proj_root)
 
     try:
         result = restore_archived_item(
@@ -3825,8 +4343,8 @@ def check_tool(
     from bathos.validate import _evaluate_static_premises
     from bathos.walk import iter_project_files
 
-    cat_dir = _get_catalog_dir(catalog_dir or None)
-    proj_root = Path(project_root) if project_root else Path.cwd()
+    proj_root = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=proj_root)
     # check_runs() defaults to limit=50 over an unordered scan, which would silently drop
     # an arbitrary subset of runs on a larger catalog (debt #1476) -- scan them all.
     results = check_runs(
@@ -4309,6 +4827,7 @@ def sync_tool(
     with_campaign: bool = False,
     allow_missing_sidecar: bool = False,
     dry_run: bool = False,
+    project_root: str | None = None,
 ) -> dict:
     """Sync catalog to/from remote.
 
@@ -4323,6 +4842,7 @@ def sync_tool(
         with_campaign: Include campaign events when pulling run bundles
         allow_missing_sidecar: Allow pulling runs whose raw sidecar bytes are absent
         dry_run: Resolve matching selective-pull runs with zero local writes
+        project_root: Project root directory (empty = resolve from MCP root/env/cwd)
 
     Returns:
         Dict with sync result.
@@ -4331,11 +4851,25 @@ def sync_tool(
     from bathos.query import AmbiguousRunId
     from bathos.sync import selective_pull_runs
 
-    cat_dir = _get_catalog_dir(catalog_dir or None)
+    try:
+        root = _require_project_root(project_root, require_config=True)
+    except MissingConfigError as exc:
+        return {
+            "ok": False,
+            "error_code": BathosErrorCode.MISSING_CONFIG.value,
+            "error": str(exc),
+            "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.MISSING_CONFIG],
+        }
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=root)
     # Load ProjectConfig from .bth.toml in project root
-    config_path = find_project_config(Path.cwd())
+    config_path = find_project_config(root)
     if not config_path:
-        return {"error": "Could not find .bth.toml in project hierarchy"}
+        return {
+            "ok": False,
+            "error_code": BathosErrorCode.MISSING_CONFIG.value,
+            "error": f"Could not find .bth.toml in project hierarchy from {root}",
+            "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.MISSING_CONFIG],
+        }
     config = load_project_config(config_path)
 
     if not remote_name:
@@ -4401,7 +4935,7 @@ def sync_tool(
             from bathos.runlog.resolve import resolve_log_root
             from bathos.sync import pull_cluster_log
 
-            resolution = resolve_log_root(Path.cwd())
+            resolution = resolve_log_root(config_path.parent)
             if not resolution.unaffiliated:
                 project_id = read_project_id(resolution.main_root / ".bth.toml")
                 try:
@@ -4458,7 +4992,7 @@ def init_tool(
     Returns:
         Dict with init result
     """
-    root = Path(project_root) if project_root else Path.cwd()
+    root = _require_project_root(project_root)
 
     if assign_id:
         from bathos.init import assign_id_to_existing_project
@@ -4473,7 +5007,7 @@ def init_tool(
 
     if not slug:
         return {"error": "slug parameter is required"}
-    cat_dir = _get_catalog_dir(catalog_dir or None)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=root if root.exists() else None)
     report = init_project(
         root,
         slug=slug,
@@ -4516,7 +5050,7 @@ def log_restore_tool(project_root: str = "") -> dict:
     from bathos.runlog.resolve import resolve_log_root
     from bathos.runlog.restore import restore_from_mirror
 
-    root = Path(project_root) if project_root else None
+    root = _require_project_root(project_root)
     resolution = resolve_log_root(root)
     if resolution.unaffiliated:
         return {
@@ -4544,7 +5078,9 @@ def log_restore_tool(project_root: str = "") -> dict:
     }
 
 
-def _bare_script_argv(script_path: str, args: list[str], cwd: Path) -> tuple[list[str], str | None]:
+def _bare_script_argv(
+    script_path: str, args: list[str], cwd: Path | None
+) -> tuple[list[str], str | None]:
     """argv for a bare ``.py`` script, plus an optional warning (debt #2236).
 
     ``sys.executable`` is bathos's OWN tool-isolated interpreter, so a project script that
@@ -4556,7 +5092,7 @@ def _bare_script_argv(script_path: str, args: list[str], cwd: Path) -> tuple[lis
     """
     import shutil
 
-    in_project = (cwd / ".venv").is_dir()
+    in_project = cwd is not None and (cwd / ".venv").is_dir()
     if in_project and shutil.which("uv"):
         return ["uv", "run", "--no-sync", "python", script_path] + args, None
     if in_project:
@@ -4598,6 +5134,7 @@ def run_tool(
     coverage_validation: bool = False,
     deciding_check_for: str = "",
     inputs: list[str] | None = None,
+    project_root: str | None = None,
 ) -> dict:
     """Run a script and record provenance.
 
@@ -4640,12 +5177,14 @@ def run_tool(
     output_paths = normalise_output_paths(output_paths)
     tags = normalise_tags(tags)
 
+    ws_root = _require_project_root(project_root, require_exists=True)
+
     if on_remote:
         from bathos.errors import RemoteLaunchError, RemoteOutputsUndeclaredError
         from bathos.remote_run import launch_remote_run
 
-        cat_dir = _get_catalog_dir(catalog_dir or None)
-        slug = project_slug or require_project_slug()
+        cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws_root)
+        slug = project_slug or _resolve_required_project_slug(ws_root)
         try:
             remote_res = launch_remote_run(
                 script_path=script_path,
@@ -4655,6 +5194,7 @@ def run_tool(
                 catalog_dir=cat_dir,
                 output_paths=output_paths,
                 tags=tags,
+                cwd=ws_root,
                 agent_mode=agent_mode or None,
                 no_sidecar=no_sidecar,
                 sidecar_path=sidecar or None,
@@ -4730,7 +5270,7 @@ def run_tool(
     #    that has nothing to do with the script itself.
     interpreter_warning: str | None = None
     if script_path.endswith(".py"):
-        argv, interpreter_warning = _bare_script_argv(script_path, args, Path.cwd())
+        argv, interpreter_warning = _bare_script_argv(script_path, args, ws_root)
     else:
         argv = [script_path] + args
 
@@ -4739,8 +5279,8 @@ def run_tool(
     # to "default" -- matching the pre-cutover Typer `run` command's
     # _require_project_slug() and cli_common.soft_project_slug()'s own
     # docstring, which documents `run` as a slug-required command.
-    cat_dir = _get_catalog_dir(catalog_dir or None)
-    slug = project_slug or require_project_slug()
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws_root)
+    slug = project_slug or _resolve_required_project_slug(ws_root)
 
     # Clear any stale value before calling run_script: two early-return paths in
     # run_script (invalid sidecar, gate-check failure) bail before a Run is ever
@@ -4769,6 +5309,7 @@ def run_tool(
             catalog_dir=cat_dir,
             output_paths=output_paths,
             tags=tags,
+            cwd=ws_root,
             agent_mode=agent_mode or None,
             no_sidecar=no_sidecar,
             sidecar_path=sidecar or None,
@@ -4890,6 +5431,7 @@ def run_cli_tool(
     coverage_validation: bool = False,
     deciding_check_for: str = "",
     inputs: list[str] | None = None,
+    bth_project_root: str = "",
 ) -> dict:
     """CLI-facing wrapper over run_tool: propagates the run script's own exit
     code as the `bth run` process's exit code (matching the shipped Typer
@@ -4934,6 +5476,7 @@ def run_cli_tool(
         coverage_validation=coverage_validation,
         deciding_check_for=deciding_check_for,
         inputs=inputs,
+        project_root=bth_project_root or None,
     )
     print(json.dumps(result, indent=2, default=str))
     raise SystemExit(1 if result.get("error") else result.get("exit_code", 0))
@@ -4983,6 +5526,7 @@ def campaign_create_tool(
     scope_regime: str = "",
     scope_change: str = "",
     workspace_root: str = "",
+    project_root: str | None = None,
 ) -> dict:
     """Create a new experiment campaign.
 
@@ -5015,8 +5559,20 @@ def campaign_create_tool(
     if mode not in CAMPAIGN_MODES:
         return {"error": f"mode must be one of {list(CAMPAIGN_MODES)}, got {mode!r}"}
 
-    cat_dir = _get_catalog_dir(catalog_dir or None)
-    slug = project_slug or _get_project_slug()
+    eff_root = _coalesce_root(project_root, workspace_root)
+    resolved_root = _require_project_root(eff_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=resolved_root)
+    slug = project_slug or _get_project_slug(project_root=resolved_root)
+    env_ws = _normalize_root_arg(os.environ.get("BTH_WORKSPACE_ROOT"))
+    ws_arg = (
+        str(resolved_root)
+        if (
+            eff_root is not None
+            or _workspace_context_source() in ("explicit_arg", "mcp_root")
+            or env_ws is not None
+        )
+        else None
+    )
 
     from bathos.campaigns import connect_catalog_db, list_campaigns
     from bathos.catalog import init_catalog
@@ -5065,7 +5621,7 @@ def campaign_create_tool(
                 scope_model=scope_model,
                 scope_regime=scope_regime,
                 scope_change=scope_change,
-                workspace_root=workspace_root or None,
+                workspace_root=ws_arg,
             )
             result = {
                 "campaign_id": campaign.id,
@@ -5106,6 +5662,7 @@ def campaign_list_tool(
     catalog_dir: str = "",
     project_slug: str = "",
     status: str = "",
+    project_root: str | None = None,
 ) -> dict:
     """List campaigns with optional filters.
 
@@ -5113,12 +5670,14 @@ def campaign_list_tool(
         catalog_dir: Catalog directory (empty = use default)
         project_slug: Filter by project slug
         status: Filter by status ('open', 'concluded')
+        project_root: Optional project root directory for .bth.toml resolution
 
     Returns:
         Dict with campaigns array
     """
-    cat_dir = _get_catalog_dir(catalog_dir or None)
-    slug = project_slug or _get_project_slug()
+    resolved_root = _resolve_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=resolved_root)
+    slug = project_slug or _get_project_slug(project_root=resolved_root)
 
     from bathos.campaigns import connect_catalog_db
 
@@ -5152,6 +5711,7 @@ def campaign_review_tool(
     campaign_id: str = "",
     catalog_dir: str = "",
     workspace_root: str = "",
+    project_root: str | None = None,
 ) -> dict:
     """Review campaign statistics and anomalies.
 
@@ -5159,6 +5719,7 @@ def campaign_review_tool(
         campaign_id: Campaign ID to review
         catalog_dir: Catalog directory (empty = use default)
         workspace_root: Optional workspace root for verdict/amendment/banner/direction resolution
+        project_root: Optional project root directory (alias/fallback for workspace_root)
 
     Returns:
         Dict with campaign review (residual rate, outcome distribution, anomalies)
@@ -5166,8 +5727,9 @@ def campaign_review_tool(
     if not campaign_id:
         return {"error": "campaign_id parameter is required"}
 
-    cat_dir = _get_catalog_dir(catalog_dir or None)
-    ws_root = Path(workspace_root).expanduser().resolve() if workspace_root else _review_workspace()
+    eff_root = _coalesce_root(project_root, workspace_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=eff_root)
+    ws_root = eff_root.expanduser().resolve() if eff_root is not None else _review_workspace()
 
     from bathos.campaigns import connect_catalog_db
 
@@ -5209,8 +5771,9 @@ def campaign_approval_status_tool(
     from bathos.errors import EXCEPTION_TO_CODE, CampaignApprovalError
 
     try:
+        resolved_root = _require_project_root(project_root)
         out = inspect_approval_status(
-            repo_root=project_root or None,
+            repo_root=resolved_root,
             batch=batch,
             campaign_id=campaign_id,
         )
@@ -5298,6 +5861,7 @@ def campaign_conclude_tool(
     deciding_check_cost: str | dict[str, Any] | None = None,
     escalation_packet_id: str = "",
     stop_basis: str | dict[str, Any] | None = None,
+    project_root: str | None = None,
 ) -> dict:
     """Conclude a campaign with an outcome label.
 
@@ -5322,7 +5886,19 @@ def campaign_conclude_tool(
     if not outcome_label:
         return {"error": "outcome_label parameter is required"}
 
-    cat_dir = _get_catalog_dir(catalog_dir or None)
+    eff_root = _coalesce_root(project_root, workspace_root)
+    resolved_root = _require_project_root(eff_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=resolved_root)
+    env_ws = _normalize_root_arg(os.environ.get("BTH_WORKSPACE_ROOT"))
+    resolved_ws = (
+        resolved_root
+        if (
+            eff_root is not None
+            or _workspace_context_source() in ("explicit_arg", "mcp_root")
+            or env_ws is not None
+        )
+        else None
+    )
 
     from bathos.campaigns import CampaignError, connect_catalog_db, prepare_catalog_for_conclude
     from bathos.errors import BathosError
@@ -5344,9 +5920,7 @@ def campaign_conclude_tool(
                 campaign_id,
                 outcome_label,
                 conclusion or "",
-                workspace_root=(
-                    Path(workspace_root).expanduser().resolve() if workspace_root else None
-                ),
+                workspace_root=resolved_ws,
                 negative_check=negative_check or None,
                 catalog_dir=cat_dir,
                 ack_suspect=ack_suspect,
@@ -5417,14 +5991,8 @@ def campaign_attest_parity_tool(
     if not parity_run_id:
         return {"error": "parity_run_id parameter is required"}
 
-    cat_dir = _get_catalog_dir(catalog_dir or None)
-
-    if workspace_root:
-        ws = Path(workspace_root).expanduser().resolve()
-    else:
-        from bathos.workspace import resolve_workspace
-
-        ws = resolve_workspace().fs_root
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=_normalize_root_arg(workspace_root))
+    ws = _resolve_live_workspace_root(workspace_root)
 
     from bathos.campaigns import CampaignError, connect_catalog_db
     from bathos.claim import attest_parity
@@ -5550,6 +6118,7 @@ def cite_run_tool(
     ack_suspect: str = "",
     ack_unverifiable: str = "",
     workspace_root: str = "",
+    project_root: str | None = None,
 ) -> dict:
     """Return a structured citation for a run linking output to hypothesis and manifest.
 
@@ -5560,6 +6129,7 @@ def cite_run_tool(
         ack_suspect: Non-empty rationale if run is suspect.
         ack_unverifiable: Non-empty rationale if run is unverifiable.
         workspace_root: Optional workspace root for verdict/addendum banner resolution.
+        project_root: Optional project root directory (alias/fallback for workspace_root).
 
     Returns:
         Formatted citation string.
@@ -5576,7 +6146,8 @@ def cite_run_tool(
     from bathos.query import lineage_graph
     from bathos.validity import resolve_validity
 
-    cat_dir = _get_catalog_dir(catalog_dir)
+    eff_root = _coalesce_root(project_root, workspace_root)
+    cat_dir = _get_catalog_dir(catalog_dir, project_root=eff_root)
     run = _get_run(run_id, cat_dir, include_superseded=True)
     if run is None:
         raise CatalogError(f"Run not found: {run_id}")
@@ -5630,7 +6201,7 @@ def cite_run_tool(
             )
             banner = f"[UNVERIFIABLE — ACKNOWLEDGED: {ack_unverifiable.strip()}]"
 
-    ws_root = Path(workspace_root).expanduser().resolve() if workspace_root else _review_workspace()
+    ws_root = eff_root.expanduser().resolve() if eff_root is not None else _review_workspace()
     supersession_banners: list[dict] = []
     superseded_claims: list[str] = []
     if ws_root is not None:
@@ -5681,6 +6252,7 @@ async def mcp_cite_run_tool(
     ack_suspect: str = "",
     ack_unverifiable: str = "",
     workspace_root: str = "",
+    project_root: str | None = None,
 ) -> dict:
     """Return a structured citation for a run linking output to hypothesis and manifest.
 
@@ -5691,6 +6263,7 @@ async def mcp_cite_run_tool(
         ack_suspect: Non-empty rationale if run is suspect.
         ack_unverifiable: Non-empty rationale if run is unverifiable.
         workspace_root: Optional workspace root for verdict/addendum banner resolution.
+        project_root: Optional project root directory (alias/fallback for workspace_root).
 
     Returns:
         Formatted citation string.
@@ -5702,6 +6275,7 @@ async def mcp_cite_run_tool(
         ack_suspect=ack_suspect,
         ack_unverifiable=ack_unverifiable,
         workspace_root=workspace_root,
+        project_root=project_root,
     )
 
 
@@ -6233,7 +6807,7 @@ def _lock_call(project_root: str, fn, *args, **kwargs) -> dict:
     from bathos.lock_admin import LockAdminError, repo_toplevel
 
     try:
-        root = repo_toplevel(Path(project_root) if project_root else Path.cwd())
+        root = repo_toplevel(_require_project_root(project_root))
         return fn(root, *args, **kwargs)
     except LockAdminError as e:
         return _lock_error(e)
@@ -6279,7 +6853,10 @@ def lock_relocate_tool(project_root: str = "", catalog_dir: str = "", apply: boo
     from bathos.lock_admin import lock_relocate
 
     return _lock_call(
-        project_root, lock_relocate, _get_catalog_dir(catalog_dir or None), apply=apply
+        project_root,
+        lock_relocate,
+        _get_catalog_dir(catalog_dir or None, project_root=project_root or None),
+        apply=apply,
     )
 
 
@@ -6332,7 +6909,7 @@ def lock_fetch_tool(project_root: str = "", remote: str = "origin", apply: bool 
 
 def _lock_project_root_required(project_root: str) -> dict | None:
     """MCP: `project_root` has no cwd default. Returns an INVALID_PARAM envelope when it is empty."""
-    if project_root:
+    if _normalize_root_arg(project_root) is not None:
         return None
     return {
         "ok": False,
@@ -6698,6 +7275,7 @@ async def mcp_sync_tool(
     with_campaign: bool = False,
     allow_missing_sidecar: bool = False,
     dry_run: bool = False,
+    project_root: str | None = None,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Sync catalog to/from remote.
@@ -6714,6 +7292,7 @@ async def mcp_sync_tool(
         with_campaign=with_campaign,
         allow_missing_sidecar=allow_missing_sidecar,
         dry_run=dry_run,
+        project_root=project_root,
     )
 
 
@@ -6779,6 +7358,7 @@ async def mcp_run_tool(
     coverage_validation: bool = False,
     deciding_check_for: str = "",
     inputs: list[str] | None = None,
+    project_root: str | None = None,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Run a script and record provenance.
@@ -6805,6 +7385,7 @@ async def mcp_run_tool(
         coverage_validation=coverage_validation,
         deciding_check_for=deciding_check_for,
         inputs=inputs,
+        project_root=project_root,
     )
 
 
@@ -6831,6 +7412,7 @@ async def mcp_campaign_create_tool(
     scope_regime: str = "",
     scope_change: str = "",
     workspace_root: str = "",
+    project_root: str | None = None,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Create a new experiment campaign.
@@ -6856,6 +7438,7 @@ async def mcp_campaign_create_tool(
         scope_regime=scope_regime,
         scope_change=scope_change,
         workspace_root=workspace_root,
+        project_root=project_root,
     )
 
 
@@ -6865,12 +7448,14 @@ async def mcp_campaign_list_tool(
     catalog_dir: str = "",
     project_slug: str = "",
     status: str = "",
+    project_root: str | None = None,
 ) -> dict:
     """List campaigns with optional filters."""
     return campaign_list_tool(
         catalog_dir=catalog_dir,
         project_slug=project_slug,
         status=status,
+        project_root=project_root,
     )
 
 
@@ -6880,12 +7465,14 @@ async def mcp_campaign_review_tool(
     campaign_id: str = "",
     catalog_dir: str = "",
     workspace_root: str = "",
+    project_root: str | None = None,
 ) -> dict:
     """Review campaign statistics and anomalies."""
     return campaign_review_tool(
         campaign_id=campaign_id,
         catalog_dir=catalog_dir,
         workspace_root=workspace_root,
+        project_root=project_root,
     )
 
 
@@ -6925,6 +7512,7 @@ async def mcp_campaign_conclude_tool(
     deciding_check_cost: str | dict[str, Any] | None = None,
     escalation_packet_id: str = "",
     stop_basis: str | dict[str, Any] | None = None,
+    project_root: str | None = None,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Conclude a campaign with an outcome label.
@@ -6946,6 +7534,7 @@ async def mcp_campaign_conclude_tool(
         deciding_check_cost=deciding_check_cost,
         escalation_packet_id=escalation_packet_id,
         stop_basis=stop_basis,
+        project_root=project_root,
     )
 
 
@@ -6971,15 +7560,8 @@ def postmortem_scaffold_tool(
     if bool(run_id) == bool(campaign_id):
         return {"error": "Pass exactly one of run_id or campaign_id"}
 
-    cat_dir = _get_catalog_dir(catalog_dir)
-
-    # Explicit workspace_root wins (AC-11); else resolve live fs_root (worktree-aware).
-    if workspace_root:
-        ws = Path(workspace_root).expanduser().resolve()
-    else:
-        from bathos.workspace import resolve_workspace
-
-        ws = resolve_workspace().fs_root
+    ws = _resolve_live_workspace_root(workspace_root)
+    cat_dir = _get_catalog_dir(catalog_dir, project_root=ws)
 
     if campaign_id:
         from bathos.campaigns import connect_catalog_db, get_campaign, union_campaign_member_ids
@@ -7052,15 +7634,8 @@ def postmortem_validate_tool(
 
     pm = parse_postmortem(pm_path)
 
-    # Explicit workspace_root wins (AC-11); else resolve live fs_root (worktree-aware).
-    if workspace_root:
-        ws = Path(workspace_root).expanduser().resolve()
-    else:
-        from bathos.workspace import resolve_workspace
-
-        ws = resolve_workspace().fs_root
-
-    cat_dir = _get_catalog_dir(catalog_dir or None)
+    ws = _resolve_live_workspace_root(workspace_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     result = validate_postmortem(
         pm,
         workspace_root=ws,
@@ -7207,13 +7782,7 @@ def postmortem_get_tool(
     if bool(run_id) == bool(campaign_id):
         return {"error": "Pass exactly one of run_id or campaign_id"}
 
-    # Explicit workspace_root wins (AC-11); else resolve live fs_root (worktree-aware).
-    if workspace_root:
-        ws = Path(workspace_root).expanduser().resolve()
-    else:
-        from bathos.workspace import resolve_workspace
-
-        ws = resolve_workspace().fs_root
+    ws = _resolve_live_workspace_root(workspace_root)
 
     found = find_postmortem(ws, run_id=run_id, campaign_id=campaign_id)
     if found is None:
@@ -7231,7 +7800,7 @@ def postmortem_get_tool(
         from bathos.query import AmbiguousRunId, lookup_run
 
         try:
-            run_obj = lookup_run(run_id, _get_catalog_dir(None))
+            run_obj = lookup_run(run_id, _get_catalog_dir(None, project_root=ws))
         except AmbiguousRunId as e:
             return {"error": str(e)}
         except Exception:  # noqa: BLE001 -- an unreadable catalog skips the drift check
@@ -7242,7 +7811,7 @@ def postmortem_get_tool(
         workspace_root=ws,
         run=run_obj,
         strict_files=strict_files,
-        run_lookup=_postmortem_run_lookup(_get_catalog_dir(None)),
+        run_lookup=_postmortem_run_lookup(_get_catalog_dir(None, project_root=ws)),
     )
     # Amendments render from the file whether or not validation passes (drift included), under a
     # banner saying they never change the recorded outcome (spec 261026 D5).
@@ -7371,19 +7940,12 @@ def claim_scaffold_tool(
     """
     from bathos.claim import scaffold_claim
 
-    cat_dir = _get_catalog_dir(catalog_dir)
+    ws = _resolve_live_workspace_root(workspace_root)
+    cat_dir = _get_catalog_dir(catalog_dir, project_root=ws)
     db_path = cat_dir / "bathos.db"
 
     if not db_path.exists():
-        return {"error": _missing_catalog_message(db_path, cat_dir)}
-
-    # Explicit workspace_root wins; else resolve live fs_root (worktree-aware).
-    if workspace_root:
-        ws = Path(workspace_root).expanduser().resolve()
-    else:
-        from bathos.workspace import resolve_workspace
-
-        ws = resolve_workspace().fs_root
+        return {"error": _missing_catalog_message(db_path, cat_dir, project_root=ws)}
 
     db = connect_read(cat_dir)
     try:
@@ -7405,6 +7967,8 @@ def claim_validate_tool(
     path: str,
     catalog_dir: str | None = None,
     campaign_id: str | None = None,
+    workspace_root: str | None = None,
+    project_root: str | None = None,
 ) -> dict:
     """Validate a claim TOML file.
 
@@ -7423,6 +7987,8 @@ def claim_validate_tool(
     except ValueError as e:
         return {"ok": False, "error": str(e) or type(e).__name__, "error_code": "parse_error"}
 
+    ws_root = _resolve_live_workspace_root(_coalesce_root(project_root, workspace_root))
+
     # Optionally query catalog for regime coverage (Phase 2), regime compatibility (#3831),
     # and log-mode epistemic checks (#3097).
     db = None
@@ -7434,16 +8000,13 @@ def claim_validate_tool(
             cat_dir = (
                 Path(catalog_dir).expanduser().resolve()
                 if catalog_dir
-                else _get_catalog_dir(None)
+                else _get_catalog_dir(None, project_root=ws_root)
             )
             if catalog_readable(cat_dir):
                 db = connect_read(cat_dir, read_only=True)
         except Exception as exc:
             logger.debug("Could not open catalog DB for validate_claim: %s", exc)
 
-    from bathos.workspace import resolve_workspace
-
-    ws_root = resolve_workspace().fs_root
     result = validate_claim(
         claim,
         db=db,
@@ -7501,12 +8064,20 @@ async def claim_validate(
     path: str,
     catalog_dir: str | None = None,
     campaign_id: str | None = None,
+    workspace_root: str | None = None,
+    project_root: str | None = None,
 ) -> dict:
     """Validate a claim TOML file.
 
     Returns {'ok': True} on success or {'ok': False, 'errors': [...]} on failure.
     """
-    result = claim_validate_tool(path, catalog_dir=catalog_dir, campaign_id=campaign_id)
+    result = claim_validate_tool(
+        path,
+        catalog_dir=catalog_dir,
+        campaign_id=campaign_id,
+        workspace_root=workspace_root,
+        project_root=project_root,
+    )
     # Only strip the CLI-injected "error" when validation errors are already in "errors"
     # (mirrors mcp_lint_tool/mcp_verify_tool); preserve file-not-found / parse errors.
     if result.get("error_code") == "validation_failed":
@@ -7514,7 +8085,9 @@ async def claim_validate(
     return result
 
 
-def _missing_catalog_message(db_path: Path, cat_dir: Path) -> str:
+def _missing_catalog_message(
+    db_path: Path, cat_dir: Path, project_root: str | Path | None = None
+) -> str:
     """Explain a missing catalog database; name the .bth.toml declaration when it caused it.
 
     A declared `[project] catalog_dir` that does not exist is never replaced by the global
@@ -7522,8 +8095,9 @@ def _missing_catalog_message(db_path: Path, cat_dir: Path) -> str:
     """
     message = f"Catalog database not found at {db_path}"
     try:
-        cfg = find_project_config(Path.cwd())
-    except FileNotFoundError:
+        root = _resolve_project_root(project_root)
+        cfg = find_project_config(root) if root is not None else None
+    except (FileNotFoundError, AmbiguousWorkspaceRootError):
         return message
     if cfg is None:
         return message
@@ -7565,7 +8139,10 @@ def _claim_register_sync(
         db = connect_catalog_db(Path(cat_dir), read_only=False)
         if db is None:
             db_path = Path(cat_dir) / "bathos.db"
-            return {"ok": False, "error": _missing_catalog_message(db_path, cat_dir)}
+            return {
+                "ok": False,
+                "error": _missing_catalog_message(db_path, cat_dir, project_root=workspace_root),
+            }
         try:
             register_claim(
                 Path(path),
@@ -7667,14 +8244,8 @@ def claim_register_tool(
     defaults). This wrapper restores it; `_claim_register_sync` itself
     stays the shared low-level implementation both callers delegate to.
     """
-    cat_dir = _get_catalog_dir(catalog_dir)
-
-    if workspace_root:
-        ws = Path(workspace_root).expanduser().resolve()
-    else:
-        from bathos.workspace import resolve_workspace
-
-        ws = resolve_workspace().fs_root
+    ws = _resolve_live_workspace_root(workspace_root)
+    cat_dir = _get_catalog_dir(catalog_dir, project_root=ws)
 
     return _claim_register_sync(
         path,
@@ -7705,12 +8276,7 @@ def gate_stamp_tool(
     if result not in ("pass", "fail"):
         return {"ok": False, "error": f"result must be 'pass' or 'fail', got {result!r}"}
 
-    if workspace_root:
-        ws = Path(workspace_root).expanduser().resolve()
-    else:
-        from bathos.workspace import resolve_workspace
-
-        ws = resolve_workspace().fs_root
+    ws = _resolve_live_workspace_root(workspace_root)
 
     git_state = capture_git_state(ws)
     if git_state.hash == "unknown":
@@ -7735,12 +8301,7 @@ def gate_status_tool(
     """Report GREEN/STALE/RED/UNKNOWN for a named BP-2 synthetic-recovery gate."""
     from bathos.gate import gate_state
 
-    if workspace_root:
-        ws = Path(workspace_root).expanduser().resolve()
-    else:
-        from bathos.workspace import resolve_workspace
-
-        ws = resolve_workspace().fs_root
+    ws = _resolve_live_workspace_root(workspace_root)
 
     state = gate_state(ws, gate_name, guards)
     return {"ok": True, "gate_name": gate_name, "state": state}
@@ -7937,17 +8498,12 @@ def claim_author_tool(
             "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
         }
 
-    if workspace_root:
-        ws = Path(workspace_root).expanduser().resolve()
-    else:
-        from bathos.workspace import resolve_workspace
-
-        ws = resolve_workspace().fs_root
+    ws = _resolve_live_workspace_root(workspace_root)
 
     db = None
     try:
         if campaign_id:
-            cat_dir = _get_catalog_dir(catalog_dir)
+            cat_dir = _get_catalog_dir(catalog_dir, project_root=ws)
             db_path = cat_dir / "bathos.db"
             if not db_path.exists():
                 return {
@@ -8131,14 +8687,13 @@ def new_experiment_tool(
     from bathos.new_experiment import scaffold_experiment
     from bathos.observations import ObservationError
 
-    if workspace_root:
-        ws = Path(workspace_root).expanduser().resolve()
-    else:
-        from bathos.workspace import resolve_workspace
+    ws = _resolve_live_workspace_root(workspace_root)
 
-        ws = resolve_workspace().fs_root
-
-    resolved_cat = _get_catalog_dir(catalog_dir) if (catalog_dir or from_observation) else None
+    resolved_cat = (
+        _get_catalog_dir(catalog_dir, project_root=ws)
+        if (catalog_dir or from_observation)
+        else None
+    )
 
     try:
         scaffolded = scaffold_experiment(
@@ -8452,23 +9007,20 @@ def list_outputs_tool(
     workspace_root: str | None = None,
     live: bool = False,
     catalog_dir: str | None = None,
+    project_root: str | None = None,
 ) -> dict:
     """List output files for a given run ID.
 
     Returns parsed output metadata from the run, optionally re-stated if live=True.
     """
-    from bathos.config import default_catalog_dir, find_project_config, load_project_config
     from bathos.query import get_run
 
-    if catalog_dir:
-        cat = Path(catalog_dir).expanduser().resolve()
-    elif workspace_root:
-        ws = Path(workspace_root)
-        config_path = find_project_config(ws)
-        cat = load_project_config(config_path).catalog_dir if config_path else default_catalog_dir()
-    else:
-        config_path = find_project_config()
-        cat = load_project_config(config_path).catalog_dir if config_path else default_catalog_dir()
+    eff_root = _coalesce_root(project_root, workspace_root)
+    cat = (
+        Path(catalog_dir).expanduser().resolve()
+        if catalog_dir
+        else _get_catalog_dir(None, project_root=eff_root)
+    )
 
     run = get_run(run_id, cat)
     if not run:
@@ -8509,22 +9061,18 @@ def outputs_summary_tool(
     project: str | None = None,
     since: str | None = None,
     catalog_dir: str | None = None,
+    project_root: str | None = None,
 ) -> dict:
     """Aggregate output file statistics across runs.
 
     Returns summary rows grouped by project.
     """
-    from bathos.config import default_catalog_dir, find_project_config, load_project_config
-
-    if catalog_dir:
-        cat = Path(catalog_dir).expanduser().resolve()
-    elif workspace_root:
-        ws = Path(workspace_root)
-        config_path = find_project_config(ws)
-        cat = load_project_config(config_path).catalog_dir if config_path else default_catalog_dir()
-    else:
-        config_path = find_project_config()
-        cat = load_project_config(config_path).catalog_dir if config_path else default_catalog_dir()
+    eff_root = _coalesce_root(project_root, workspace_root)
+    cat = (
+        Path(catalog_dir).expanduser().resolve()
+        if catalog_dir
+        else _get_catalog_dir(None, project_root=eff_root)
+    )
 
     db_path = cat / "bathos.db"
     if not db_path.exists():
@@ -8596,6 +9144,7 @@ async def mcp_list_outputs_tool(
     catalog_dir: str | None = None,
     workspace_root: str | None = None,
     live: bool = False,
+    project_root: str | None = None,
 ) -> dict:
     """List output files registered for a run."""
     return list_outputs_tool(
@@ -8603,6 +9152,7 @@ async def mcp_list_outputs_tool(
         catalog_dir=catalog_dir,
         workspace_root=workspace_root,
         live=live,
+        project_root=project_root,
     )
 
 
@@ -8613,6 +9163,7 @@ async def mcp_outputs_summary_tool(
     project: str | None = None,
     since: str | None = None,
     catalog_dir: str | None = None,
+    project_root: str | None = None,
 ) -> dict:
     """Aggregate output file statistics across runs."""
     return outputs_summary_tool(
@@ -8620,6 +9171,7 @@ async def mcp_outputs_summary_tool(
         project=project,
         since=since,
         catalog_dir=catalog_dir,
+        project_root=project_root,
     )
 
 
@@ -9060,13 +9612,15 @@ def campaign_show_tool(
     campaign_id: str = "",
     catalog_dir: str = "",
     workspace_root: str = "",
+    project_root: str | None = None,
 ) -> dict:
     """Show campaign details."""
     if not campaign_id:
         return {"error": "campaign_id parameter is required"}
 
-    cat_dir = _get_catalog_dir(catalog_dir or None)
-    ws_root = Path(workspace_root).expanduser().resolve() if workspace_root else _review_workspace()
+    eff_root = _coalesce_root(project_root, workspace_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=eff_root)
+    ws_root = eff_root.expanduser().resolve() if eff_root is not None else _review_workspace()
     from bathos.campaigns import connect_catalog_db, union_campaign_member_ids
 
     db = connect_catalog_db(cat_dir, read_only=True)
@@ -9160,6 +9714,7 @@ def verify_tool(
     run_id: str = "",
     profile: str = "",
     strict: bool = False,
+    project_root: str | None = None,
 ) -> dict:
     """Verify catalog integrity across cool, warm, archive, and runlog tiers.
 
@@ -9177,7 +9732,7 @@ def verify_tool(
         verify_warm,
     )
 
-    cat_dir = _get_catalog_dir(catalog_dir or None)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=_normalize_root_arg(project_root))
     archive_root = (
         Path(archive_dir).expanduser() if archive_dir else Path.home() / ".bth" / "archive"
     )
@@ -9239,9 +9794,8 @@ def verify_tool(
 
     if authoring:
         from bathos.authoring.ledger import verify_authoring_ledger
-        from bathos.workspace import resolve_workspace
 
-        ledger = verify_authoring_ledger(resolve_workspace().fs_root)
+        ledger = verify_authoring_ledger(_resolve_live_workspace_root(project_root))
         ledger_warnings = list(ledger.warnings)
         if ledger.entries_checked:
             ledger_warnings.insert(0, f"{ledger.entries_checked} ledger entries checked")
@@ -9303,7 +9857,7 @@ def lint_tool(
         lint_project,
     )
 
-    root = Path(project_root) if project_root else Path.cwd()
+    root = _require_project_root(project_root)
     issues = lint_project(root.resolve(), strict=strict, strict_measures=strict_measures)
     issues.extend(check_claim_opaque_labels(root.resolve()))
     issues.extend(check_adversarial_checks(root.resolve()))
@@ -9316,13 +9870,14 @@ def lint_tool(
     # gated behind db_path.exists(). project_slug scopes the archived_items lookup so a
     # same-relative-path archived record in a DIFFERENT project (catalog_dir is commonly
     # shared) doesn't silently suppress this warning here.
+    catalog_dir = _get_catalog_dir(None, project_root=root)
+    slug = soft_project_slug(root)
     issues.extend(
         check_archival_candidates(
-            root.resolve(), _get_catalog_dir(None), project_slug=soft_project_slug()
+            root.resolve(), catalog_dir, project_slug=slug
         )
     )
 
-    catalog_dir = _get_catalog_dir(None)
     from bathos.doc_store import find_overridden_decision_docs
     from bathos.linter import LintIssue
 
@@ -9338,7 +9893,7 @@ def lint_tool(
         )
 
     # Reads run.started events, which only a log-mode index has: gated by catalog_readable inside, not by bathos.db.
-    issues.extend(check_undeclared_resume_dirs(catalog_dir, project_slug=soft_project_slug() or ""))
+    issues.extend(check_undeclared_resume_dirs(catalog_dir, project_slug=slug or ""))
     db_path = catalog_dir / "bathos.db"
     if db_path.exists():
         issues.extend(check_residual_rates(catalog_dir))
@@ -9397,12 +9952,14 @@ async def mcp_campaign_show_tool(
     campaign_id: str = "",
     catalog_dir: str = "",
     workspace_root: str = "",
+    project_root: str | None = None,
 ) -> dict:
     """Show campaign details."""
     return campaign_show_tool(
         campaign_id=campaign_id,
         catalog_dir=catalog_dir,
         workspace_root=workspace_root,
+        project_root=project_root,
     )
 
 
@@ -9415,6 +9972,7 @@ async def mcp_verify_tool(
     run_id: str = "",
     profile: str = "",
     strict: bool = False,
+    project_root: str | None = None,
 ) -> dict:
     """Verify catalog integrity. `tier="outputs"` re-reads cold/mirror output copies on their hosts (opt-in)."""
     result = verify_tool(
@@ -9424,6 +9982,7 @@ async def mcp_verify_tool(
         run_id=run_id,
         profile=profile,
         strict=strict,
+        project_root=project_root,
     )
     # verify_tool injects an "error" key for CLI rendering purposes
     # (render_or_exit's uniform contract) -- strip it here like
@@ -9675,7 +10234,12 @@ def consolidate_catalog_tool(
 
     from bathos.runlog.migrate import consolidate_project_catalog, explicit_catalog_dir
 
-    root_path = Path(root).expanduser()
+    root_path = _normalize_root_arg(root)
+    if root_path is None:
+        raise MissingConfigError(
+            "root must be an explicit non-empty project path ('.' and '' are rejected)."
+        )
+    root_path = root_path.expanduser().resolve()
     source = explicit_catalog_dir(root_path)
     if source is None:
         if source_catalog:
@@ -9885,15 +10449,18 @@ async def stepback_status(
     verbose: bool = False,
     workspace_root: str = "",
     catalog_dir: str = "",
+    project_root: str = "",
 ) -> dict:
     """Query current step-back review and escalation status for a campaign."""
     from bathos.stepback.engine import get_stepback_status
 
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     return get_stepback_status(
         campaign_id=campaign_id,
-        catalog_dir=catalog_dir or None,
+        catalog_dir=cat_dir,
         verbose=verbose,
-        workspace_root=workspace_root or None,
+        workspace_root=ws,
     )
 
 
@@ -9905,16 +10472,19 @@ async def stepback_trigger(
     dry_run: bool = False,
     workspace_root: str = "",
     catalog_dir: str = "",
+    project_root: str = "",
 ) -> dict:
     """Evaluate event triggers for a campaign and report active triggers."""
     from bathos.stepback.engine import run_stepback_triggers
 
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     return run_stepback_triggers(
         campaign_id=campaign_id,
-        catalog_dir=catalog_dir or None,
+        catalog_dir=cat_dir,
         window=window,
         dry_run=dry_run,
-        workspace_root=workspace_root or None,
+        workspace_root=ws,
     )
 
 
@@ -9927,16 +10497,19 @@ async def stepback_run(
     reviewer_id: str | None = None,  # noqa: ARG001 -- Spec Section 7.1 signature parity
     workspace_root: str = "",
     catalog_dir: str = "",
+    project_root: str = "",
 ) -> dict:
     """Run step-back evaluation triggers for a campaign (alias for stepback_trigger)."""
     from bathos.stepback.engine import run_stepback_triggers
 
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     return run_stepback_triggers(
         campaign_id=campaign_id,
-        catalog_dir=catalog_dir or None,
+        catalog_dir=cat_dir,
         window=window,
         dry_run=dry_run,
-        workspace_root=workspace_root or None,
+        workspace_root=ws,
     )
 
 
@@ -9956,10 +10529,14 @@ async def stepback_record(
     dissents: list[dict[str, Any]] | None = None,
     input_snapshot_sha256: str | None = None,
     dispatched_at: str | None = None,
+    project_root: str = "",
+    catalog_dir: str = "",
 ) -> dict:
     """Execute and record a full step-back review."""
     from bathos.stepback.engine import record_stepback_review
 
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     return record_stepback_review(
         campaign_id=campaign_id,
         path_kind=path_kind,
@@ -9973,6 +10550,7 @@ async def stepback_record(
         recommendation=recommendation,
         dissents=dissents,
         input_snapshot_sha256=input_snapshot_sha256,
+        catalog_dir=cat_dir,
         dispatched_at=dispatched_at,
         force_agent=True,
     )
@@ -9994,6 +10572,8 @@ async def stepback_review(
     dissents: list[dict[str, Any]] | None = None,
     input_snapshot_sha256: str | None = None,
     dispatched_at: str | None = None,
+    project_root: str = "",
+    catalog_dir: str = "",
 ) -> dict:
     """Execute and record a full step-back review (alias for stepback_record)."""
     return await stepback_record(
@@ -10010,19 +10590,30 @@ async def stepback_review(
         dissents=dissents,
         input_snapshot_sha256=input_snapshot_sha256,
         dispatched_at=dispatched_at,
+        project_root=project_root,
+        catalog_dir=catalog_dir,
     )
 
 
 @cisternal.tool(registry="bathos")
 @traced_tool
-async def stepback_escalate(campaign_id: str, target_level: int, reason: str) -> dict:
+async def stepback_escalate(
+    campaign_id: str,
+    target_level: int,
+    reason: str,
+    project_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
     """Escalate a campaign to a target level."""
     from bathos.stepback.engine import escalate_stepback
 
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     return escalate_stepback(
         campaign_id=campaign_id,
         target_level=target_level,
         reason=reason,
+        catalog_dir=cat_dir,
         opened_by_kind="agent",
     )
 
@@ -10034,8 +10625,12 @@ async def stepback_show(
     review_id: str | None = None,
     json_format: bool = False,  # noqa: ARG001
     format: str = "json",
+    project_root: str = "",
+    catalog_dir: str = "",
 ) -> dict:
     """Show details of a step-back review or campaign reviews."""
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     if format == "brief":
         if not campaign_id:
             from bathos.errors import StepBackInvalidSchemaError
@@ -10043,7 +10638,9 @@ async def stepback_show(
             raise StepBackInvalidSchemaError("campaign_id is required when format='brief'")
         from bathos.stepback.brief import render_advisor_brief
 
-        brief_md = render_advisor_brief(campaign_id=campaign_id)
+        brief_md = render_advisor_brief(
+            campaign_id=campaign_id, catalog_dir=cat_dir, workspace_root=ws
+        )
         return {
             "ok": True,
             "campaign_id": campaign_id,
@@ -10053,7 +10650,7 @@ async def stepback_show(
 
     from bathos.stepback.engine import show_stepback
 
-    return show_stepback(campaign_id=campaign_id, review_id=review_id)
+    return show_stepback(campaign_id=campaign_id, review_id=review_id, catalog_dir=cat_dir)
 
 
 @cisternal.tool(registry="bathos")
@@ -10062,14 +10659,18 @@ async def stepback_list(
     campaign_id: str | None = None,
     status: str | None = None,
     catalog_dir: str | None = None,
+    project_root: str = "",
 ) -> dict:
     """List step-back reviews and escalations across the catalog with optional filters."""
     from bathos.stepback.engine import list_stepback
 
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     return list_stepback(
         campaign_id=campaign_id or None,
         status=status or None,
-        catalog_dir=catalog_dir or None,
+        catalog_dir=cat_dir,
+        workspace_root=ws,
     )
 
 
@@ -10082,6 +10683,8 @@ async def stepback_resolve(
     note: str = "",
     as_human_chair: bool = False,
     chair_token: str | None = None,
+    project_root: str = "",
+    catalog_dir: str = "",
 ) -> dict:
     """Resolve or de-escalate an active campaign escalation.
 
@@ -10091,6 +10694,8 @@ async def stepback_resolve(
     """
     from bathos.stepback.engine import resolve_stepback
 
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     return resolve_stepback(
         campaign_id=campaign_id,
         escalation_id=escalation_id,
@@ -10098,6 +10703,7 @@ async def stepback_resolve(
         note=note,
         as_human_chair=as_human_chair,
         chair_token=chair_token,
+        catalog_dir=cat_dir,
         strict_agent_refusal=True,
     )
 
@@ -10108,14 +10714,15 @@ async def stepback_brief(
     campaign_id: str,
     workspace_root: str = "",
     catalog_dir: str = "",
+    project_root: str = "",
 ) -> dict:
     """Render an advisor-ready 8-section Markdown brief and project status entry."""
     from bathos.stepback.brief import format_project_status_entry, render_advisor_brief
 
-    cat_arg = catalog_dir or None
-    ws_arg = workspace_root or None
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
+    cat_arg = _get_catalog_dir(catalog_dir or None, project_root=ws)
     brief_md = render_advisor_brief(
-        campaign_id=campaign_id, catalog_dir=cat_arg, workspace_root=ws_arg
+        campaign_id=campaign_id, catalog_dir=cat_arg, workspace_root=ws
     )
     status_entry = format_project_status_entry(
         campaign_id=campaign_id, catalog_dir=cat_arg, include_nominal=True
@@ -10143,6 +10750,8 @@ async def stepback_snooze(
     epoch_hours: float = 24.0,
     rationale: str = "",
     reviewer_id: str | None = None,
+    project_root: str = "",
+    catalog_dir: str = "",
 ) -> dict:
     """Snooze/acknowledge a step-back event trigger for a bounded run and epoch window."""
     from bathos.errors import StepBackInvalidSchemaError
@@ -10152,6 +10761,8 @@ async def stepback_snooze(
     if not eff_trigger:
         raise StepBackInvalidSchemaError("Either trigger_name or trigger must be provided")
 
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     eff_runs = runs if runs is not None else runs_window
 
     return snooze_stepback_trigger(
@@ -10161,6 +10772,8 @@ async def stepback_snooze(
         epoch_hours=epoch_hours,
         rationale=rationale,
         reviewer_id=reviewer_id,
+        catalog_dir=cat_dir,
+        cwd=ws,
     )
 
 
@@ -10177,9 +10790,8 @@ async def charter_status(
 ) -> dict:
     """Query current confirmation status for the project charter."""
     from bathos.charter import status
-    from bathos.workspace import resolve_workspace
 
-    root = Path(project_root) if project_root else resolve_workspace().fs_root
+    root = _resolve_live_workspace_root(project_root)
     cat_p = Path(catalog_dir) if catalog_dir else None
     res = status(root, catalog_dir=cat_p)
     return {"ok": True, **res}
@@ -10192,9 +10804,8 @@ async def charter_draft(
 ) -> dict:
     """Generate a proposal draft at .bth/charter.draft.toml."""
     from bathos.charter import draft
-    from bathos.workspace import resolve_workspace
 
-    root = Path(project_root) if project_root else resolve_workspace().fs_root
+    root = _resolve_live_workspace_root(project_root)
     draft_path = draft(root)
     return {
         "ok": True,
@@ -10216,7 +10827,6 @@ async def charter_pivot(
     """Execute purpose ledger pivot, reaffirming or retiring all live purposes."""
     from bathos.charter import pivot
     from bathos.errors import CharterInvalidError
-    from bathos.workspace import resolve_workspace
 
     typed_dispositions: dict[str, Literal["reaffirm", "retire"]] = {}
     for pid, disp in dispositions.items():
@@ -10229,7 +10839,7 @@ async def charter_pivot(
                 f"Disposition for purpose '{pid}' must be 'reaffirm' or 'retire', got '{disp}'"
             )
 
-    root = Path(project_root) if project_root else resolve_workspace().fs_root
+    root = _resolve_live_workspace_root(project_root)
     cat_p = Path(catalog_dir) if catalog_dir else None
     res = pivot(
         root,
@@ -10292,9 +10902,8 @@ async def bearings_packet(
     A packet over max_bytes is cut by moving since later until it fits (0 turns the budget off).
     """
     from bathos.bearings.packet import build_packet_within_budget
-    from bathos.workspace import resolve_workspace
 
-    root = Path(project_root) if project_root else resolve_workspace().fs_root
+    root = _resolve_live_workspace_root(project_root)
     res = build_packet_within_budget(
         root,
         out=Path(out),
@@ -10321,9 +10930,8 @@ async def bearings_record(
 ) -> dict:
     """Record a blind reader's cited reading; every purpose needs 2 resolvable citations."""
     from bathos.bearings.reading import record_reading
-    from bathos.workspace import resolve_workspace
 
-    root = Path(project_root) if project_root else resolve_workspace().fs_root
+    root = _resolve_live_workspace_root(project_root)
     res = record_reading(
         root,
         reading_file=Path(reading_file),
@@ -10343,9 +10951,8 @@ async def bearings_compare(
 ) -> dict:
     """Compare a recorded reading with the confirmed charter using a different agent's mapping."""
     from bathos.bearings.reading import compare_reading
-    from bathos.workspace import resolve_workspace
 
-    root = Path(project_root) if project_root else resolve_workspace().fs_root
+    root = _resolve_live_workspace_root(project_root)
     res = compare_reading(
         root,
         reading_id=reading_id,
@@ -10398,7 +11005,8 @@ def observe_tool(
         update_observation_status,
     )
 
-    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
 
     if show:
         obs = get_observation(show, catalog_dir=cat_dir)
@@ -10452,7 +11060,7 @@ def observe_tool(
             status,
             reason=reason,
             agent_session=agent_session,
-            project_root=project_root or None,
+            project_root=ws,
             catalog_dir=cat_dir,
         )
         out = {"ok": True, "status_record": st_rec.to_dict()}
@@ -10477,7 +11085,7 @@ def observe_tool(
         supersedes=supersedes,
         origin=origin,
         agent_session=agent_session,
-        project_root=project_root or None,
+        project_root=ws,
         catalog_dir=cat_dir,
     )
     out = {"ok": True, "observation": obs.to_dict()}
@@ -10586,7 +11194,12 @@ def appraise_tool(
         summarize_other_labels,
     )
 
-    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
+    eff_file: str | None = None
+    if file:
+        fp = Path(file)
+        eff_file = str(fp if fp.is_absolute() else (ws / fp).resolve())
 
     if show:
         rec = get_appraisal(show, catalog_dir=cat_dir)
@@ -10662,12 +11275,12 @@ def appraise_tool(
     rec = create_appraisal(
         ref=ref,
         locator=locator,
-        file=file or None,
+        file=eff_file,
         payload=payload or None,
         appraiser_session=appraiser_session,
         appraiser_agent_id=appraiser_agent_id,
         appraiser_kind=appraiser_kind,
-        project_root=project_root or None,
+        project_root=ws,
         catalog_dir=cat_dir,
     )
     out = {"ok": True, "appraisal": rec.to_dict()}
@@ -10741,11 +11354,25 @@ def parity_register_tool(
 
     if not declaration_path:
         raise ValueError("declaration_path is required")
-    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
+    dpath = Path(declaration_path)
+    if not dpath.is_absolute():
+        dpath = (ws / dpath).resolve()
+    rpath = (
+        Path(result_path)
+        if not result_path or Path(result_path).is_absolute()
+        else (ws / result_path).resolve()
+    )
+    pstore = (
+        Path(parity_store)
+        if not parity_store or Path(parity_store).is_absolute()
+        else (ws / parity_store).resolve()
+    )
     res = register_parity_record(
-        declaration_path,
-        result_path=result_path or None,
-        parity_store=parity_store or None,
+        dpath,
+        result_path=rpath if result_path else None,
+        parity_store=pstore if parity_store else None,
         catalog_dir=cat_dir,
         campaign_id=campaign_id or None,
         grade_run_id=grade_run_id or None,
@@ -10808,17 +11435,36 @@ def parity_amend_tool(
 
     if not declaration_path:
         raise ValueError("declaration_path is required")
-    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
+    dpath = Path(declaration_path)
+    if not dpath.is_absolute():
+        dpath = (ws / dpath).resolve()
+    pstore = (
+        Path(parity_store)
+        if not parity_store or Path(parity_store).is_absolute()
+        else (ws / parity_store).resolve()
+    )
+    opath = (
+        Path(output_path)
+        if not output_path or Path(output_path).is_absolute()
+        else (ws / output_path).resolve()
+    )
+    jstore = (
+        Path(judgement_store)
+        if not judgement_store or Path(judgement_store).is_absolute()
+        else (ws / judgement_store).resolve()
+    )
     res = amend_parity_record(
-        declaration_path,
+        dpath,
         judgement_id=judgement_id or None,
         reason=reason or None,
         derived_from_observation=derived_from_observation or None,
         phase=phase or None,
-        parity_store=parity_store or None,
+        parity_store=pstore if parity_store else None,
         catalog_dir=cat_dir,
-        output_path=output_path or None,
-        judgement_store=judgement_store or None,
+        output_path=opath if output_path else None,
+        judgement_store=jstore if judgement_store else None,
     )
     return {
         "ok": True,
@@ -10884,13 +11530,14 @@ def parity_checklist_import_tool(
 
     if not checklist_path:
         raise ValueError("checklist_path is required")
+    ws = _require_project_root(project_root)
     cpath = Path(checklist_path)
-    if not cpath.is_absolute() and project_root:
-        cpath = (Path(project_root).resolve() / cpath).resolve()
+    if not cpath.is_absolute():
+        cpath = (ws / cpath).resolve()
     resolved_out: Path | None = None
     if out_path:
         op = Path(out_path)
-        resolved_out = op if op.is_absolute() or not project_root else (Path(project_root).resolve() / op).resolve()
+        resolved_out = op if op.is_absolute() else (ws / op).resolve()
     res = import_literature_checklist(
         cpath,
         out_path=resolved_out,
@@ -10961,18 +11608,24 @@ def parity_discrepancies_register_tool(
             "error_code": code.value,
             "resolution_hint": RESOLUTION_HINTS.get(code, ""),
         }
+    ws = _require_project_root(project_root)
     dpath = Path(discrepancies_path)
-    if not dpath.is_absolute() and project_root:
-        dpath = (Path(project_root).resolve() / dpath).resolve()
+    if not dpath.is_absolute():
+        dpath = (ws / dpath).resolve()
     resolved_decl: Path | None = None
     if decl_path:
         dp = Path(decl_path)
-        resolved_decl = dp if dp.is_absolute() or not project_root else (Path(project_root).resolve() / dp).resolve()
+        resolved_decl = dp if dp.is_absolute() else (ws / dp).resolve()
+    resolved_pstore = (
+        (ws / parity_store).resolve()
+        if parity_store and not Path(parity_store).is_absolute()
+        else (parity_store or None)
+    )
     try:
         res = register_discrepancies(
             dpath,
             record_id=record_id.strip(),
-            parity_store=parity_store or None,
+            parity_store=resolved_pstore,
             decl_path=resolved_decl,
         )
     except (
@@ -11036,7 +11689,7 @@ def parity_metrics_list_tool(
     """List metric-choice ledger entries (WP15)."""
     from bathos.parity.metric_ledger import query_metrics_list
 
-    start_dir = Path(project_root).resolve() if project_root else None
+    start_dir = _require_project_root(project_root).resolve()
     rows = query_metrics_list(
         parity_store or None,
         record_id=record_id or None,
@@ -11082,7 +11735,7 @@ def parity_metrics_by_output_tool(
     """Query metric-choice ledger entries by output type and optional purpose (WP15)."""
     from bathos.parity.metric_ledger import query_metrics_by_output
 
-    start_dir = Path(project_root).resolve() if project_root else None
+    start_dir = _require_project_root(project_root).resolve()
     rows = query_metrics_by_output(
         parity_store or None,
         output_type=output_type,
@@ -11132,7 +11785,7 @@ def parity_metrics_by_tool_tool(
     """Query metric-choice ledger entries by tool / implementation (WP15)."""
     from bathos.parity.metric_ledger import query_metrics_by_tool
 
-    start_dir = Path(project_root).resolve() if project_root else None
+    start_dir = _require_project_root(project_root).resolve()
     rows = query_metrics_by_tool(
         parity_store or None,
         tool=tool,
@@ -11179,7 +11832,7 @@ def parity_metric_precedent_tool(
     """Query metric precedents including seed entries and derived record entries (WP15)."""
     from bathos.parity.metric_ledger import query_metric_precedents
 
-    start_dir = Path(project_root).resolve() if project_root else None
+    start_dir = _require_project_root(project_root).resolve()
     rows = query_metric_precedents(
         parity_store or None,
         output_type=output_type or None,
@@ -11230,7 +11883,7 @@ async def mcp_parity_metrics_verify_tool(
     """Verify metric-choice ledger hash chain and detect orphan entries (WP15)."""
     from bathos.parity.metric_ledger import verify_metric_ledger
 
-    start_dir = Path(project_root).resolve() if project_root else None
+    start_dir = _require_project_root(project_root).resolve()
     return verify_metric_ledger(parity_store or None, start_dir=start_dir)
 
 
@@ -11243,7 +11896,7 @@ async def mcp_parity_metrics_graduation_report_tool(
     """Evaluate OD16 precedent graduation criteria (proposes only, never writes cards)."""
     from bathos.parity.metric_ledger import build_od16_graduation_report
 
-    start_dir = Path(project_root).resolve() if project_root else None
+    start_dir = _require_project_root(project_root).resolve()
     return build_od16_graduation_report(parity_store or None, start_dir=start_dir)
 
 
@@ -11270,7 +11923,8 @@ def parity_audit_tool(
     )
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
 
-    start_dir = Path(project_root).resolve() if project_root else None
+    start_dir = _require_project_root(project_root).resolve()
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=start_dir)
     if target.strip():
         try:
             verdict = audit_parity_record(
@@ -11280,7 +11934,7 @@ def parity_audit_tool(
                 decl_path=decl_path or None,
                 report_path=report_path or None,
                 parity_store=parity_store or None,
-                catalog_dir=catalog_dir or None,
+                catalog_dir=cat_dir,
                 start_dir=start_dir,
                 track_run=True,
             )
@@ -11422,7 +12076,7 @@ def parity_ledger_backfill_tool(
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
 
-    start_dir = Path(project_root).resolve() if project_root else None
+    start_dir = _require_project_root(project_root).resolve()
     try:
         res = backfill_parity_ledger(
             parity_store=parity_store or None,
@@ -11460,15 +12114,21 @@ parity_ledger_backfill_tool.__annotations__["json_output"] = Annotated[
 def parity_report_diff_tool(
     report_a: str = "",
     report_b: str = "",
+    project_root: str = "",
 ) -> dict:
     """Compare two ``parity_report.v1`` JSON reports and return structured cell/metric/kind/overlay diffs (WP30b)."""
     from bathos.errors import EXCEPTION_TO_CODE
     from bathos.parity.report_diff import ParityReportDiffError, diff_parity_report_files
 
+    ws = _require_project_root(project_root)
     try:
         if not report_a.strip() or not report_b.strip():
             raise ParityReportDiffError("report_a and report_b are required")
-        diff = diff_parity_report_files(report_a, report_b)
+        pa = Path(report_a)
+        pb = Path(report_b)
+        ra = pa if pa.is_absolute() else (ws / pa).resolve()
+        rb = pb if pb.is_absolute() else (ws / pb).resolve()
+        diff = diff_parity_report_files(ra, rb)
     except (ParityReportDiffError, OSError, ValueError) as exc:
         code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.PARITY_REPORT_DIFF_ERROR)
         return {
@@ -11485,9 +12145,10 @@ def parity_report_diff_tool(
 async def mcp_parity_report_diff_tool(
     report_a: str = "",
     report_b: str = "",
+    project_root: str = "",
 ) -> dict:
     """Compare two ``parity_report.v1`` JSON reports and return structured cell/metric/kind/overlay diffs (WP30b)."""
-    return parity_report_diff_tool(report_a=report_a, report_b=report_b)
+    return parity_report_diff_tool(report_a=report_a, report_b=report_b, project_root=project_root)
 
 
 def parity_stale_tool(
@@ -11498,6 +12159,7 @@ def parity_stale_tool(
     catalog_dir: str = "",
     decl_path: str = "",
     result_path: str = "",
+    project_root: str = "",
 ) -> dict:
     """Assess unified per-cell pin staleness for a parity record (WP45)."""
     from bathos.errors import EXCEPTION_TO_CODE, ParityStaleError
@@ -11507,12 +12169,26 @@ def parity_stale_tool(
     try:
         if not record:
             raise ValueError("record is required")
+        ws = _require_project_root(project_root)
+        cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
         res = assess_record_staleness(
             record,
-            decl_path=decl_path or None,
-            result_path=result_path or None,
-            parity_store=parity_store or None,
-            catalog_dir=catalog_dir or None,
+            decl_path=(
+                (ws / decl_path).resolve()
+                if decl_path and not Path(decl_path).is_absolute()
+                else (decl_path or None)
+            ),
+            result_path=(
+                (ws / result_path).resolve()
+                if result_path and not Path(result_path).is_absolute()
+                else (result_path or None)
+            ),
+            parity_store=(
+                (ws / parity_store).resolve()
+                if parity_store and not Path(parity_store).is_absolute()
+                else (parity_store or None)
+            ),
+            catalog_dir=cat_dir,
             against_rev=against or None,
             reference_heads=reference_heads,
         )
@@ -11543,6 +12219,7 @@ async def mcp_parity_stale_tool(
     catalog_dir: str = "",
     decl_path: str = "",
     result_path: str = "",
+    project_root: str = "",
 ) -> dict:
     """Assess unified per-cell pin staleness for a parity record (WP45)."""
     return parity_stale_tool(
@@ -11553,6 +12230,7 @@ async def mcp_parity_stale_tool(
         catalog_dir=catalog_dir,
         decl_path=decl_path,
         result_path=result_path,
+        project_root=project_root,
     )
 
 
@@ -11570,6 +12248,7 @@ def parity_readiness_tool(
     gate_nc_status: str = "",
     against: str = "",
     reference_heads: list[str] | None = None,
+    project_root: str = "",
 ) -> dict:
     """Evaluate C1-C11 case-study readiness at preprint or submission bar (WP50)."""
     from bathos.errors import EXCEPTION_TO_CODE, ParityReadinessError, ParityStaleError
@@ -11585,21 +12264,48 @@ def parity_readiness_tool(
             raise ValueError(
                 f"bar is required and must be one of {sorted(VALID_BARS)}, got {bar!r}"
             )
+        ws = _require_project_root(project_root)
+        cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
         bar_lit: Literal["preprint", "submission"] = "preprint" if bar == "preprint" else "submission"
         res = evaluate_readiness(
             record,
             bar=bar_lit,
-            write_table=write_table or None,
-            parity_store=parity_store or None,
-            catalog_dir=catalog_dir or None,
-            decl_path=decl_path or None,
-            result_path=result_path or None,
-            report_path=report_path or None,
-            mode_state_dir=mode_state_dir or None,
+            write_table=(
+                (ws / write_table).resolve()
+                if write_table and not Path(write_table).is_absolute()
+                else (write_table or None)
+            ),
+            parity_store=(
+                (ws / parity_store).resolve()
+                if parity_store and not Path(parity_store).is_absolute()
+                else (parity_store or None)
+            ),
+            catalog_dir=cat_dir,
+            decl_path=(
+                (ws / decl_path).resolve()
+                if decl_path and not Path(decl_path).is_absolute()
+                else (decl_path or None)
+            ),
+            result_path=(
+                (ws / result_path).resolve()
+                if result_path and not Path(result_path).is_absolute()
+                else (result_path or None)
+            ),
+            report_path=(
+                (ws / report_path).resolve()
+                if report_path and not Path(report_path).is_absolute()
+                else (report_path or None)
+            ),
+            mode_state_dir=(
+                (ws / mode_state_dir).resolve()
+                if mode_state_dir and not Path(mode_state_dir).is_absolute()
+                else (mode_state_dir or None)
+            ),
             ci_status=ci_status or None,
             gate_nc_status=gate_nc_status or None,
             against_rev=against or None,
             reference_heads=reference_heads,
+            start_dir=ws,
         )
     except (
         ParityReadinessError,
@@ -11655,6 +12361,7 @@ async def mcp_parity_readiness_tool(
     gate_nc_status: str = "",
     against: str = "",
     reference_heads: list[str] | None = None,
+    project_root: str = "",
 ) -> dict:
     """Evaluate C1-C11 case-study readiness at preprint or submission bar (WP50)."""
     return parity_readiness_tool(
@@ -11671,6 +12378,7 @@ async def mcp_parity_readiness_tool(
         gate_nc_status=gate_nc_status,
         against=against,
         reference_heads=reference_heads,
+        project_root=project_root,
     )
 
 
@@ -11721,8 +12429,8 @@ def add_campaign_edge_tool(
     from bathos.campaigns import connect_catalog_db
     from bathos.runlog.emit import unit_of_work
 
-    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
-    cwd = Path(project_root) if project_root else None
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     with unit_of_work(cat_dir) as log_mode:
         db = None
         if not log_mode:
@@ -11740,7 +12448,7 @@ def add_campaign_edge_tool(
                 child_campaign_id,
                 parent_campaign_id,
                 catalog_dir=cat_dir,
-                cwd=cwd,
+                cwd=ws,
             )
             return {
                 "ok": True,
@@ -11793,7 +12501,8 @@ def get_campaign_parents_tool(
     from bathos.campaign_edges import CampaignEdgeError, get_campaign_parents
     from bathos.campaigns import connect_catalog_db
 
-    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     db = connect_catalog_db(cat_dir, read_only=True)
     if db is None:
         return {
@@ -11863,8 +12572,8 @@ def add_run_edge_tool(
     from bathos.campaigns import connect_catalog_db
     from bathos.runlog.emit import unit_of_work
 
-    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
-    cwd = Path(project_root) if project_root else None
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     with unit_of_work(cat_dir) as log_mode:
         db = None
         if not log_mode:
@@ -11882,7 +12591,7 @@ def add_run_edge_tool(
                 child_run_id,
                 parent_run_id,
                 catalog_dir=cat_dir,
-                cwd=cwd,
+                cwd=ws,
             )
             return {
                 "ok": True,
@@ -11935,7 +12644,8 @@ def get_run_parents_tool(
     from bathos.campaign_edges import CampaignEdgeError, get_run_parents
     from bathos.campaigns import connect_catalog_db
 
-    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    ws = _require_project_root(project_root)
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     db = connect_catalog_db(cat_dir, read_only=True)
     if db is None:
         return {
@@ -12089,16 +12799,18 @@ def closing_verify_tool(
     from bathos.closing import verify_closing
     from bathos.errors import ClosingError
 
-    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    ws = _require_project_root(_coalesce_root(project_root, worktree_root))
+    wt = _normalize_root_arg(worktree_root) or ws
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     try:
         report = verify_closing(
             spec_path,
             catalog_dir=cat_dir,
-            project_root=project_root or None,
+            project_root=ws,
             project_slug=project_slug or None,
             run_ids=run_ids,
             ttl_hours=ttl_hours,
-            worktree_root=worktree_root or None,
+            worktree_root=wt,
             require_clean_git=require_clean_git,
             raise_on_error=False,
         )
@@ -12198,7 +12910,9 @@ def closing_dry_run_tool(
     from bathos.closing import run_closing_dry_run
     from bathos.errors import ClosingError
 
-    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
+    ws = _require_project_root(_coalesce_root(project_root, worktree_root))
+    wt = _normalize_root_arg(worktree_root) or ws
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     try:
         res = run_closing_dry_run(
             spec_path,
@@ -12207,7 +12921,7 @@ def closing_dry_run_tool(
             run_id=run_id or None,
             group_index=group_index,
             catalog_dir=cat_dir,
-            project_root=project_root or None,
+            project_root=ws,
             project_slug=project_slug or None,
             sidecar_path=sidecar or None,
             campaign_id=campaign_id or None,
@@ -12216,7 +12930,7 @@ def closing_dry_run_tool(
             no_sidecar=no_sidecar,
             allow_stale=allow_stale,
             ttl_hours=ttl_hours,
-            worktree_root=worktree_root or None,
+            worktree_root=wt,
             require_clean_git=require_clean_git,
             raise_on_error=False,
         )
@@ -12613,6 +13327,7 @@ async def mcp_registry_review_check_tool(
 def verdict_get_tool(
     verdict_id_or_path: str = "",
     workspace_root: str = "",
+    project_root: str = "",
 ) -> dict:
     """Inspect a verdict record with read-time addendum supersession banners."""
     from bathos.errors import VerdictError
@@ -12625,8 +13340,9 @@ def verdict_get_tool(
             "error_code": BathosErrorCode.INVALID_PARAM.value,
             "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
         }
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
     try:
-        v = get_verdict(verdict_id_or_path, workspace_root=workspace_root or None)
+        v = get_verdict(verdict_id_or_path, workspace_root=ws)
     except VerdictError as exc:
         return {
             "ok": False,
@@ -12655,11 +13371,13 @@ def verdict_get_tool(
 async def mcp_verdict_get_tool(
     verdict_id_or_path: str = "",
     workspace_root: str = "",
+    project_root: str = "",
 ) -> dict:
     """Inspect a verdict record with read-time addendum supersession banners."""
     return verdict_get_tool(
         verdict_id_or_path=verdict_id_or_path,
         workspace_root=workspace_root,
+        project_root=project_root,
     )
 
 
@@ -12669,12 +13387,14 @@ def verdict_list_tool(
     closure_strength: str = "",
     failure_class: str = "",
     superseded_only: bool = False,
+    project_root: str = "",
 ) -> dict:
     """List discovered verdicts with active addendum supersession banners."""
     from bathos.verdicts import list_verdicts
 
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
     verdicts = list_verdicts(
-        workspace_root=workspace_root or None,
+        workspace_root=ws,
         closure_strength=closure_strength,
         failure_class=failure_class,
         superseded_only=superseded_only,
@@ -12721,6 +13441,7 @@ async def mcp_verdict_list_tool(
     closure_strength: str = "",
     failure_class: str = "",
     superseded_only: bool = False,
+    project_root: str = "",
 ) -> dict:
     """List discovered verdicts with active addendum supersession banners."""
     return verdict_list_tool(
@@ -12728,6 +13449,7 @@ async def mcp_verdict_list_tool(
         closure_strength=closure_strength,
         failure_class=failure_class,
         superseded_only=superseded_only,
+        project_root=project_root,
     )
 
 
@@ -12738,6 +13460,7 @@ def verdict_validate_tool(
     path: str = "",
     workspace_root: str = "",
     legacy: bool = False,
+    project_root: str = "",
 ) -> dict:
     """Validate a verdict or addendum file against structured scope/closure/taxonomy rules."""
     from bathos.errors import VerdictError
@@ -12750,10 +13473,11 @@ def verdict_validate_tool(
             "error_code": BathosErrorCode.INVALID_PARAM.value,
             "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
         }
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
     try:
         out = validate_verdict_file(
             path,
-            workspace_root=workspace_root or None,
+            workspace_root=ws,
             legacy=legacy,
         )
     except VerdictError as exc:
@@ -12779,12 +13503,14 @@ async def mcp_verdict_validate_tool(
     path: str = "",
     workspace_root: str = "",
     legacy: bool = False,
+    project_root: str = "",
 ) -> dict:
     """Validate a verdict or addendum file against structured scope/closure/taxonomy rules."""
     return verdict_validate_tool(
         path=path,
         workspace_root=workspace_root,
         legacy=legacy,
+        project_root=project_root,
     )
 
 
@@ -12793,6 +13519,7 @@ def doc_inspect_tool(
     path_or_slug: str = "",
     workspace_root: str = "",
     doc_store: str = "",
+    project_root: str = "",
 ) -> dict:
     """Inspect a decision/verdict markdown doc with citations and addendum supersession banners."""
     from bathos.doc_store import inspect_doc
@@ -12805,10 +13532,11 @@ def doc_inspect_tool(
             "error_code": BathosErrorCode.INVALID_PARAM.value,
             "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
         }
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
     try:
         return inspect_doc(
             path_or_slug,
-            workspace_root=workspace_root or None,
+            workspace_root=ws,
             doc_store=doc_store,
         )
     except VerdictError as exc:
@@ -12826,12 +13554,14 @@ async def mcp_doc_inspect_tool(
     path_or_slug: str = "",
     workspace_root: str = "",
     doc_store: str = "",
+    project_root: str = "",
 ) -> dict:
     """Inspect a decision/verdict markdown doc with citations and addendum supersession banners."""
     return doc_inspect_tool(
         path_or_slug=path_or_slug,
         workspace_root=workspace_root,
         doc_store=doc_store,
+        project_root=project_root,
     )
 
 
@@ -12914,11 +13644,13 @@ def escalation_create_tool(
     packet: str | dict[str, Any] | None = None,
     workspace_root: str = "",
     force: bool = False,
+    project_root: str = "",
 ) -> dict:
     """Create and validate a structured `.bth/escalations/<id>.toml` escalation packet."""
     from bathos.epistemic import create_escalation_packet, create_escalation_packet_from_payload
     from bathos.errors import EpistemicError
 
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
     try:
         if packet is not None and packet != "":
             pkt_dict = (
@@ -12928,7 +13660,7 @@ def escalation_create_tool(
             )
             created = create_escalation_packet_from_payload(
                 pkt_dict,
-                workspace_root=workspace_root or None,
+                workspace_root=ws,
                 force=force,
             )
         else:
@@ -12957,7 +13689,7 @@ def escalation_create_tool(
                 run_ids=list(run_ids or []),
                 stepback_escalation_id=stepback_escalation_id,
                 created_by=created_by,
-                workspace_root=workspace_root or None,
+                workspace_root=ws,
                 force=force,
             )
         return {"ok": True, "packet": created, "id": created["id"], "path": created.get("_path", "")}
@@ -12992,6 +13724,7 @@ async def mcp_escalation_create_tool(
     packet: str | dict[str, Any] | None = None,
     workspace_root: str = "",
     force: bool = False,
+    project_root: str = "",
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Create and validate a structured `.bth/escalations/<id>.toml` escalation packet."""
@@ -13019,6 +13752,7 @@ async def mcp_escalation_create_tool(
         packet=packet,
         workspace_root=workspace_root,
         force=force,
+        project_root=project_root,
     )
 
 
@@ -13029,6 +13763,7 @@ def escalation_show_tool(
     packet_id: str = "",
     workspace_root: str = "",
     catalog_dir: str = "",
+    project_root: str = "",
 ) -> dict:
     """Show a structured escalation packet and its effective blocked_scope."""
     from bathos.epistemic import effective_blocked_scope, load_escalation_packet
@@ -13041,11 +13776,12 @@ def escalation_show_tool(
             "error_code": BathosErrorCode.INVALID_PARAM.value,
             "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
         }
-    cat_dir = _get_catalog_dir(catalog_dir or None)
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     try:
-        pkt = load_escalation_packet(packet_id, workspace_root=workspace_root or None, validate=True)
+        pkt = load_escalation_packet(packet_id, workspace_root=ws, validate=True)
         eff = effective_blocked_scope(
-            pkt, catalog_dir=cat_dir, workspace_root=Path(workspace_root) if workspace_root else None
+            pkt, catalog_dir=cat_dir, workspace_root=ws
         )
         return {"ok": True, "packet": pkt, "effective_blocked_scope": eff}
     except EpistemicError as exc:
@@ -13058,12 +13794,14 @@ async def mcp_escalation_show_tool(
     packet_id: str = "",
     workspace_root: str = "",
     catalog_dir: str = "",
+    project_root: str = "",
 ) -> dict:
     """Show a structured escalation packet and its effective blocked_scope."""
     return escalation_show_tool(
         packet_id=packet_id,
         workspace_root=workspace_root,
         catalog_dir=catalog_dir,
+        project_root=project_root,
     )
 
 
@@ -13073,11 +13811,13 @@ async def mcp_escalation_show_tool(
 def escalation_list_tool(
     status: str = "",
     workspace_root: str = "",
+    project_root: str = "",
 ) -> dict:
     """List escalation packets under .bth/escalations/."""
     from bathos.epistemic import list_escalation_packets
 
-    packets = list_escalation_packets(workspace_root=workspace_root or None, status=status or None)
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
+    packets = list_escalation_packets(workspace_root=ws, status=status or None)
     return {"ok": True, "count": len(packets), "packets": packets}
 
 
@@ -13086,9 +13826,12 @@ def escalation_list_tool(
 async def mcp_escalation_list_tool(
     status: str = "",
     workspace_root: str = "",
+    project_root: str = "",
 ) -> dict:
     """List escalation packets under .bth/escalations/."""
-    return escalation_list_tool(status=status, workspace_root=workspace_root)
+    return escalation_list_tool(
+        status=status, workspace_root=workspace_root, project_root=project_root
+    )
 
 
 @cisternal.tool(
@@ -13097,6 +13840,7 @@ async def mcp_escalation_list_tool(
 def escalation_validate_tool(
     path_or_id: str = "",
     workspace_root: str = "",
+    project_root: str = "",
 ) -> dict:
     """Validate an escalation packet file or packet ID."""
     from bathos.epistemic import validate_escalation_packet_file
@@ -13109,8 +13853,9 @@ def escalation_validate_tool(
             "error_code": BathosErrorCode.INVALID_PARAM.value,
             "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
         }
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
     try:
-        return validate_escalation_packet_file(path_or_id, workspace_root=workspace_root or None)
+        return validate_escalation_packet_file(path_or_id, workspace_root=ws)
     except EpistemicError as exc:
         return _epistemic_error_dict(exc)
 
@@ -13120,9 +13865,12 @@ def escalation_validate_tool(
 async def mcp_escalation_validate_tool(
     path_or_id: str = "",
     workspace_root: str = "",
+    project_root: str = "",
 ) -> dict:
     """Validate an escalation packet file or packet ID."""
-    return escalation_validate_tool(path_or_id=path_or_id, workspace_root=workspace_root)
+    return escalation_validate_tool(
+        path_or_id=path_or_id, workspace_root=workspace_root, project_root=project_root
+    )
 
 
 @cisternal.tool(registry="bathos", name="escalation_resolve")
@@ -13135,6 +13883,7 @@ async def mcp_escalation_resolve_tool(
     resolved_by: str = "",
     resolved_kind: str = "chair",
     chair_token: str | None = None,
+    project_root: str = "",
 ) -> dict:
     """Resolve an open escalation packet.
 
@@ -13144,11 +13893,12 @@ async def mcp_escalation_resolve_tool(
     """
     from bathos.epistemic import resolve_escalation_packet
 
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
     return resolve_escalation_packet(
         packet_id=packet_id,
         chosen_option=chosen_option,
         resolution_note=resolution_note,
-        workspace_root=workspace_root or None,
+        workspace_root=ws,
         resolved_by=resolved_by,
         resolved_kind=resolved_kind,
         chair_token=chair_token,
@@ -13170,6 +13920,7 @@ def outcome_record_tool(
     stop_basis: str | dict[str, Any] | None = None,
     catalog_dir: str = "",
     workspace_root: str = "",
+    project_root: str = "",
 ) -> dict:
     """Record a validated epistemic disposition on an existing clean completed run."""
     from bathos.epistemic import record_run_epistemic_outcome
@@ -13182,7 +13933,8 @@ def outcome_record_tool(
             "error_code": BathosErrorCode.INVALID_PARAM.value,
             "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
         }
-    cat_dir = _get_catalog_dir(catalog_dir or None)
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     try:
         parsed_cost: Any = deciding_check_cost
         if isinstance(deciding_check_cost, str) and deciding_check_cost.strip().startswith("{"):
@@ -13199,7 +13951,7 @@ def outcome_record_tool(
             escalation_packet_id=escalation_packet_id,
             stop_basis=parsed_stop,
             catalog_dir=cat_dir,
-            workspace_root=workspace_root or None,
+            workspace_root=ws,
         )
     except EpistemicError as exc:
         return _epistemic_error_dict(exc)
@@ -13219,6 +13971,7 @@ async def mcp_outcome_record_tool(
     stop_basis: str | dict[str, Any] | None = None,
     catalog_dir: str = "",
     workspace_root: str = "",
+    project_root: str = "",
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Record a validated epistemic disposition on an existing clean completed run."""
@@ -13233,6 +13986,7 @@ async def mcp_outcome_record_tool(
         stop_basis=stop_basis,
         catalog_dir=catalog_dir,
         workspace_root=workspace_root,
+        project_root=project_root,
     )
 
 
@@ -13242,13 +13996,15 @@ async def mcp_outcome_record_tool(
 def outcome_blockers_tool(
     workspace_root: str = "",
     catalog_dir: str = "",
+    project_root: str = "",
 ) -> dict:
     """List active epistemic blockers (open escalation packets, unresolved undecidable runs, stopped lines)."""
     from bathos.epistemic import discover_active_epistemic_blockers
 
-    cat_dir = _get_catalog_dir(catalog_dir or None)
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
+    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     blk = discover_active_epistemic_blockers(
-        workspace_root=workspace_root or None,
+        workspace_root=ws,
         catalog_dir=cat_dir,
     )
     return {
@@ -13293,11 +14049,13 @@ def outcome_blockers_tool(
 async def mcp_outcome_blockers_tool(
     workspace_root: str = "",
     catalog_dir: str = "",
+    project_root: str = "",
 ) -> dict:
     """List active epistemic blockers (open escalation packets, unresolved undecidable runs, stopped lines)."""
     return outcome_blockers_tool(
         workspace_root=workspace_root,
         catalog_dir=catalog_dir,
+        project_root=project_root,
     )
 
 
@@ -13482,9 +14240,15 @@ def mcp_server():
 
     Called by pyproject.toml entry point: bth-mcp
     """
-    init_server_telemetry()
-    # The caller owns this process, so write tools need no token (debt #2841).
-    # Pin the transport: a bare run() follows FASTMCP_TRANSPORT, which could
-    # serve HTTP while the process is marked as stdio.
-    mark_stdio_transport()
-    app.run(transport="stdio")
+    global _MCP_SERVER_PROCESS
+    prev = _MCP_SERVER_PROCESS
+    _MCP_SERVER_PROCESS = True
+    try:
+        init_server_telemetry()
+        # The caller owns this process, so write tools need no token (debt #2841).
+        # Pin the transport: a bare run() follows FASTMCP_TRANSPORT, which could
+        # serve HTTP while the process is marked as stdio.
+        mark_stdio_transport()
+        app.run(transport="stdio")
+    finally:
+        _MCP_SERVER_PROCESS = prev
