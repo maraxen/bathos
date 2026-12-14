@@ -792,3 +792,166 @@ class TestWP51AcceptanceAndNC:
                 )
         finally:
             db.close()
+
+    def test_attest_parity_mixed_unbound_confounds_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fx = _setup_parity_workspace(tmp_path, record_id="demo-mix-v1")
+        monkeypatch.setenv("BTH_PARITY_STORE", str(fx["store"]))
+        claim_text = """[claim]
+headline = "Mixed unbound parity confounds"
+kill_condition = "fail"
+kill_condition_satisfiable_by_null = false
+
+[[hypotheses]]
+id = "H_primary"
+label = "Primary"
+
+[[hypotheses]]
+id = "H_null"
+label = "Null"
+
+[[assumptions]]
+id = "A1"
+label = "Assume"
+
+[[confounds]]
+id = "C_par_rec"
+label = "First parity confound"
+[confounds.reference_parity]
+reference_paper = "Example 2026"
+parity_record = ""
+
+[[confounds]]
+id = "C_par_run"
+label = "Second parity confound"
+[confounds.reference_parity]
+reference_paper = "Other 2026"
+parity_run_id = ""
+
+[[claim.discriminability]]
+hypothesis_a = "H_primary"
+hypothesis_b = "H_null"
+planned_run_label = "main"
+predicted_outcome = "discriminates"
+
+[claim.union_gate]
+[[claim.union_gate.clauses]]
+id = "C1"
+description = "Main"
+hypothesis_ids = ["H_primary", "H_null"]
+"""
+        db, cid, claim_path = _create_claim_campaign(
+            fx["repo"],
+            fx["cat"],
+            claim_text=claim_text,
+            with_member_run=False,
+        )
+        try:
+            with pytest.raises(ValueError, match="2 unbound"):
+                attest_parity(
+                    cid,
+                    db=db,
+                    workspace_root=fx["repo"],
+                    parity_record=fx["record_ref"],
+                    parity_store=fx["store"],
+                    catalog_dir=fx["cat"],
+                )
+            assert 'parity_record = ""' in claim_path.read_text(encoding="utf-8")
+            assert 'parity_run_id = ""' in claim_path.read_text(encoding="utf-8")
+        finally:
+            db.close()
+
+    def test_mcp_attest_parity_respects_project_catalog_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from bathos.mcp_auth import get_or_create_token
+
+        fx = _setup_parity_workspace(tmp_path, record_id="demo-catcfg-v1")
+        custom_cat = tmp_path / "custom_catalog"
+        init_catalog(custom_cat)
+        compact(custom_cat)
+        (fx["repo"] / ".bth.toml").write_text(
+            f'[project]\nslug = "demo"\nroot = "{fx["repo"]}"\ncatalog_dir = "{custom_cat}"\n',
+            encoding="utf-8",
+        )
+        # Clear any BTH_CATALOG_DIR override so workspace_root/.bth.toml drives catalog resolution
+        monkeypatch.delenv("BTH_CATALOG_DIR", raising=False)
+        monkeypatch.setenv("BTH_PARITY_STORE", str(fx["store"]))
+        monkeypatch.setenv("BTH_MCP_TOKEN_PATH", str(tmp_path / "mcp_token"))
+        token = get_or_create_token()
+
+        db, cid, cp = _create_claim_campaign(
+            fx["repo"],
+            custom_cat,
+            claim_text=_make_claim_text(),
+            with_member_run=False,
+        )
+        db.close()
+
+        mcp_res = asyncio.run(
+            claim_attest_parity(
+                campaign_id=cid,
+                parity_record=fx["record_ref"],
+                parity_store=str(fx["store"]),
+                workspace_root=str(fx["repo"]),
+                token=token,
+            )
+        )
+        assert mcp_res.get("parity_record") == fx["record_ref"], mcp_res
+        assert f'parity_record = "{fx["record_ref"]}"' in cp.read_text(encoding="utf-8")
+
+    def test_add_run_rejects_exploratory_via_declaration_blob_sha256_only(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _init_git_repo(repo)
+        (repo / ".bth.toml").write_text(f'[project]\nslug = "demo"\nroot = "{repo}"\n', encoding="utf-8")
+        store = tmp_path / "parity_store"
+        store.mkdir()
+        cat = tmp_path / "catalog"
+        init_catalog(cat)
+        monkeypatch.setenv("BTH_PARITY_STORE", str(store))
+
+        decl_toml = render_test_declaration("exp-blob-only-v1")
+        decl_toml = without_declared_frameworks(decl_toml)
+        decl_toml = decl_toml.replace('mode = "confirmatory"', 'mode = "exploratory"')
+        decl_toml = decl_toml.replace('data_tier = "production_shape"', 'data_tier = "toy"')
+        decl_toml = decl_toml.replace('badge_min_tier = "production_shape"', 'badge_min_tier = "toy"')
+        decl_path = repo / "exp-blob-only-v1.parity.bth.toml"
+        decl_path.write_text(decl_toml, encoding="utf-8")
+        decl_info = declare_parity_record(decl_path, parity_store=store)
+
+        # Write a Run carrying ONLY declaration_blob_sha256 (no sidecar_path and no parity metadata keys)
+        write_run(
+            Run(
+                project_slug="demo",
+                command="bth run train.py",
+                argv=[],
+                git_hash="0" * 40,
+                git_branch="main",
+                git_dirty=False,
+                declaration_blob_sha256=decl_info.declaration_sha256,
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                env_completeness="complete",
+                id="run-blob-only-exp",
+                exit_code=0,
+                status="completed",
+                outcome="pass",
+            ),
+            cat,
+        )
+        compact(cat)
+        db, cid, _cp = _create_claim_campaign(
+            repo,
+            cat,
+            claim_text=_make_claim_text(),
+            with_member_run=False,
+        )
+        try:
+            with pytest.raises(CampaignError, match="exploratory"):
+                add_run_to_campaign(db, cid, "run-blob-only-exp", catalog_dir=cat, cwd=repo)
+        finally:
+            db.close()

@@ -6002,6 +6002,7 @@ def campaign_attest_parity_tool(
     from bathos.campaigns import CampaignError, connect_catalog_db
     from bathos.claim import attest_parity
     from bathos.errors import BathosError
+    from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
     from bathos.runlog.emit import unit_of_work
 
@@ -6040,6 +6041,7 @@ def campaign_attest_parity_tool(
             BathosError,
             ParityStoreConfigError,
             ParityStoreUnavailableError,
+            ParityLedgerError,
         ) as e:
             return {"error": str(e) or type(e).__name__}
         finally:
@@ -12429,12 +12431,33 @@ def parity_history_tool(
     """Query parity record history or diff two revisions (WP47)."""
     from bathos.errors import EXCEPTION_TO_CODE
     from bathos.parity.history import ParityHistoryError, diff_parity_history, query_parity_history
+    from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.report_diff import ParityReportDiffError
     from bathos.parity.schema import SchemaVersionError
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
 
     eff_store = parity_store.strip() or store_root.strip() or None
-    start_dir = Path(project_root).expanduser().resolve() if project_root.strip() else None
+    start_dir: Path | None = None
+    if project_root.strip():
+        root_path = Path(project_root.strip()).expanduser()
+        if not root_path.is_dir():
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(root_path))
+        start_dir = root_path.resolve()
+    else:
+        env_store = os.environ.get("BTH_PARITY_STORE", "").strip()
+        store_hint = eff_store or (env_store if env_store.lower() != "none" else "")
+        if not store_hint:
+            return _shape_error(
+                "parity_history",
+                BathosErrorCode.INVALID_PARAM,
+                ValueError(
+                    "Specify project_root, parity_store / store_root, or BTH_PARITY_STORE; "
+                    "parity_history does not infer a parity store from process cwd."
+                ),
+            )
+        store_path = Path(store_hint).expanduser()
+        start_dir = store_path.resolve() if store_path.is_dir() else store_path.resolve().parent
+
     try:
         if bool(rev_a.strip()) ^ bool(rev_b.strip()):
             raise ValueError("Provide both rev_a and rev_b to diff history revisions")
@@ -12459,6 +12482,7 @@ def parity_history_tool(
             )
     except (
         ParityHistoryError,
+        ParityLedgerError,
         ParityReportDiffError,
         SchemaVersionError,
         ParityStoreConfigError,

@@ -3676,6 +3676,11 @@ def _attest_parity_impl(
             if not (c.get("reference_parity") or {}).get("parity_record")
             and not (c.get("reference_parity") or {}).get("parity_run_id")
         ]
+        if len(unbound_confounds) > 1:
+            raise ValueError(
+                f"Claim file has {len(unbound_confounds)} unbound [confounds.reference_parity] "
+                f"blocks; attest_parity cannot determine which block to bind to '{clean_record_ref}'."
+            )
         target_confound = unbound_confounds[0] if len(unbound_confounds) == 1 else parity_confounds[0]
         bundle = _resolve_parity_record_bundle(
             clean_record_ref,
@@ -3752,6 +3757,11 @@ def _attest_parity_impl(
             if not (c.get("reference_parity") or {}).get("parity_run_id")
             and not (c.get("reference_parity") or {}).get("parity_record")
         ]
+        if len(unbound_confounds) > 1:
+            raise ValueError(
+                f"Claim file has {len(unbound_confounds)} unbound [confounds.reference_parity] "
+                f"blocks; attest_parity cannot determine which block to bind to run '{clean_run_id}'."
+            )
         target_confound = unbound_confounds[0] if len(unbound_confounds) == 1 else parity_confounds[0]
 
         meta_dict = _parse_metadata_dict(metadata_json)
@@ -3800,25 +3810,20 @@ def _attest_parity_impl(
         if clean_record_ref:
             unbound_rec = original_content_str.count(_EMPTY_PARITY_RECORD)
             unbound_run = original_content_str.count(_EMPTY_PARITY_RUN_ID)
+            if unbound_rec + unbound_run > 1:
+                raise ValueError(
+                    f"Claim file has {unbound_rec + unbound_run} unbound "
+                    "'parity_record = \"\"' / 'parity_run_id = \"\"' fields; "
+                    "attest_parity cannot determine which [confounds.reference_parity] block "
+                    f"to bind to '{clean_record_ref}'."
+                )
             if unbound_rec == 1:
                 updated_content = original_content_str.replace(
                     _EMPTY_PARITY_RECORD, f'parity_record = "{clean_record_ref}"'
                 )
-            elif unbound_rec > 1:
-                raise ValueError(
-                    f"Claim file has {unbound_rec} unbound 'parity_record = \"\"' fields; "
-                    "attest_parity cannot determine which [confounds.reference_parity] block "
-                    f"to bind to '{clean_record_ref}'."
-                )
             elif unbound_run == 1:
                 updated_content = original_content_str.replace(
                     _EMPTY_PARITY_RUN_ID, f'parity_record = "{clean_record_ref}"'
-                )
-            elif unbound_run > 1:
-                raise ValueError(
-                    f"Claim file has {unbound_run} unbound 'parity_run_id = \"\"' fields; "
-                    "attest_parity cannot determine which [confounds.reference_parity] block "
-                    f"to bind to '{clean_record_ref}'."
                 )
             else:
                 raise ValueError(
@@ -3832,19 +3837,21 @@ def _attest_parity_impl(
             # BOTH to this run -- silently attributing a parity attestation to a
             # confound it was never run against. Refuse rather than guess which one
             # was meant.
+            unbound_rec = original_content_str.count(_EMPTY_PARITY_RECORD)
             unbound = original_content_str.count(_EMPTY_PARITY_RUN_ID)
+            if unbound + unbound_rec > 1:
+                raise ValueError(
+                    f"Claim file has {unbound + unbound_rec} unbound "
+                    "'parity_run_id = \"\"' / 'parity_record = \"\"' fields; "
+                    "attest_parity cannot determine which [confounds.reference_parity] block "
+                    "to bind to run "
+                    f"'{clean_run_id}'. Fill in the fields you are not attesting "
+                    "here, leaving exactly one empty, then re-run."
+                )
             if unbound == 0:
                 raise ValueError(
                     "parity_run_id already set or TOML format mismatch — use force to re-attest. "
                     "The claim file does not contain the expected 'parity_run_id = \"\"' line."
-                )
-            if unbound > 1:
-                raise ValueError(
-                    f"Claim file has {unbound} unbound 'parity_run_id = \"\"' fields; "
-                    "attest_parity cannot determine which [confounds.reference_parity] block "
-                    "to bind to run "
-                    f"'{clean_run_id}'. Fill in the parity_run_id fields you are not attesting "
-                    "here, leaving exactly one empty, then re-run."
                 )
             updated_content = original_content_str.replace(
                 _EMPTY_PARITY_RUN_ID, f'parity_run_id = "{clean_run_id}"'

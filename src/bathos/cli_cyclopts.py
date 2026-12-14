@@ -4623,6 +4623,7 @@ def parity_history_cmd(
 ) -> None:
     """List immutable parity record versions in chronological order with badges (WP47)."""
     from bathos.parity.history import ParityHistoryError, query_parity_history
+    from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.schema import SchemaVersionError
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
 
@@ -4636,6 +4637,7 @@ def parity_history_cmd(
         )
     except (
         ParityHistoryError,
+        ParityLedgerError,
         SchemaVersionError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
@@ -4674,6 +4676,7 @@ def parity_history_diff_cmd(
 ) -> None:
     """Compare two parity record revisions in history and report regressions (WP47)."""
     from bathos.parity.history import ParityHistoryError, diff_parity_history
+    from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.report_diff import ParityReportDiffError
     from bathos.parity.schema import SchemaVersionError
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
@@ -4689,6 +4692,7 @@ def parity_history_diff_cmd(
         )
     except (
         ParityHistoryError,
+        ParityLedgerError,
         ParityReportDiffError,
         SchemaVersionError,
         ParityStoreConfigError,

@@ -24,7 +24,7 @@ from bathos.parity.badge import validate_badge
 from bathos.parity.declare import declare_parity_record
 from bathos.parity.evidence import write_cell_evidence
 from bathos.parity.grader import grade_parity_record
-from bathos.parity.history import query_parity_history
+from bathos.parity.history import ParityHistoryError, diff_parity_history, query_parity_history
 from bathos.parity.register import register_parity_record
 from bathos.parity.report import (
     ParityReportVerifyError,
@@ -571,3 +571,79 @@ class TestWP47HistoryAndSchemaEvolution:
         bad_rep["badge"]["t0"] = t0_no_probe
         with pytest.raises(ParityReportVerifyError, match="TIER_LINK_BROKEN"):
             verify_report_tier_chain_in_memory(bad_rep)
+
+    def test_corrupt_store_malformed_revision_and_mcp_project_root_boundaries(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from bathos.parity.store import ParityStore
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _init_git_repo(repo)
+        (repo / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
+        store = tmp_path / "parity_store"
+        store.mkdir()
+        cat = tmp_path / "catalog"
+        init_catalog(cat)
+
+        v1 = _declare_grade_register_version(
+            repo=repo,
+            store=store,
+            cat=cat,
+            record_id="hist-err-rec",
+            tool_name="aminx",
+            ref_id="upstream-lib",
+            ref_commit="3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f",
+            run_id="run-err-1",
+            ours_vals=[1.0, 2.0],
+            ref_vals=[1.0, 2.0],
+        )
+
+        # 1. Malformed @ revision ("hist-err-rec@" or "@abc" or "hist-err-rec@zzzz") raises ParityHistoryError
+        for bad_rev in ("hist-err-rec@", "@abc123", "hist-err-rec@nothex"):
+            with pytest.raises(ParityHistoryError, match="Malformed revision"):
+                diff_parity_history(bad_rev, v1["revision"], parity_store=store)
+
+        # 2. Corrupt blob in store raises ParityHistoryError (wrapped cleanly in MCP & CLI)
+        ps = ParityStore(store)
+        blob_file = ps.blob_path(v1["decl_sha"])
+        saved_blob = blob_file.read_bytes()
+        try:
+            blob_file.write_bytes(b"not = valid [toml")
+            with pytest.raises(ParityHistoryError, match="Failed reading|Malformed TOML"):
+                query_parity_history(parity_store=store)
+            mcp_corrupt = asyncio.run(mcp_parity_history_tool(parity_store=str(store)))
+            assert mcp_corrupt["ok"] is False
+            assert mcp_corrupt["error_code"] == BathosErrorCode.PARITY_HISTORY_ERROR.value
+        finally:
+            blob_file.write_bytes(saved_blob)
+
+        # 3. Corrupt parity ledger raises ParityHistoryError (and MCP parity_history_error / CLI exit 1)
+        ledger_files = list((store / "ledger").rglob("*.parquet")) + list((store / "ledger").glob("*.json*"))
+        assert ledger_files, f"Expected ledger artifacts under {store / 'ledger'}"
+        corrupt_target = ledger_files[0]
+        saved_ledger = corrupt_target.read_bytes()
+        try:
+            corrupt_target.write_bytes(b"corrupt-ledger-bytes")
+            with pytest.raises(ParityHistoryError, match="Failed reading parity ledger"):
+                query_parity_history(parity_store=store)
+            mcp_ledger = asyncio.run(mcp_parity_history_tool(parity_store=str(store)))
+            assert mcp_ledger["ok"] is False
+            assert mcp_ledger["error_code"] == BathosErrorCode.PARITY_HISTORY_ERROR.value
+        finally:
+            corrupt_target.write_bytes(saved_ledger)
+
+        # 4. MCP mcp_parity_history_tool fails closed on missing project_root (invalid_param + missing_path)
+        missing_root = tmp_path / "does-not-exist"
+        mcp_missing = asyncio.run(mcp_parity_history_tool(project_root=str(missing_root)))
+        assert mcp_missing["ok"] is False
+        assert mcp_missing["error_code"] == BathosErrorCode.INVALID_PARAM.value
+        assert str(missing_root) in mcp_missing.get("missing_path", "")
+
+        # 5. MCP mcp_parity_history_tool fails closed when no store, project_root, or BTH_PARITY_STORE is given (no CWD walk)
+        monkeypatch.delenv("BTH_PARITY_STORE", raising=False)
+        monkeypatch.chdir(repo)
+        mcp_no_ctx = asyncio.run(mcp_parity_history_tool())
+        assert mcp_no_ctx["ok"] is False
+        assert mcp_no_ctx["error_code"] == BathosErrorCode.INVALID_PARAM.value
+        assert "cwd" in mcp_no_ctx["error"].lower()

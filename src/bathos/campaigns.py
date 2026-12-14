@@ -775,6 +775,7 @@ def _check_exploratory_parity_run_for_claim_campaign(
     resolved_sidecar: Any,
     run_raw_metadata: object,
     gate_root: Path,
+    run_declaration_blob_sha256: str = "",
 ) -> None:
     """Refuse adding a run bound to an exploratory parity record into a claim-bound campaign (WP51)."""
     import tomllib
@@ -802,7 +803,8 @@ def _check_exploratory_parity_run_for_claim_campaign(
         elif isinstance(raw_parity, dict):
             parity_rec_id = str(raw_parity.get("record") or "").strip()
 
-    if not parity_rec_id and not parity_decl_rel:
+    decl_blob_sha = run_declaration_blob_sha256.strip().lower()
+    if not parity_rec_id and not parity_decl_rel and not decl_blob_sha:
         return
 
     decl_candidates: list[Path] = []
@@ -826,7 +828,7 @@ def _check_exploratory_parity_run_for_claim_campaign(
                     f"run belongs to exploratory parity record {rec_label!r} (spec §3.13, §3.17.2, WP51)"
                 )
 
-    if not parity_rec_id:
+    if not parity_rec_id and not decl_blob_sha:
         return
 
     try:
@@ -837,6 +839,20 @@ def _check_exploratory_parity_run_for_claim_campaign(
         return
 
     store = ParityStore(store_res.path, max_files=store_res.max_files, max_bytes=store_res.max_bytes)
+    if decl_blob_sha and store.has(decl_blob_sha):
+        try:
+            parsed_blob = tomllib.loads(store.get_bytes(decl_blob_sha).decode("utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
+            parsed_blob = {}
+        parity_sec = parsed_blob.get("parity") if isinstance(parsed_blob, dict) else None
+        if isinstance(parity_sec, dict) and str(parity_sec.get("mode") or "").strip() == "exploratory":
+            rec_label = str(parity_sec.get("record_id") or parity_rec_id or decl_blob_sha[:12])
+            raise CampaignError(
+                f"Cannot add run {run_id[:8]} to claim-bound campaign {campaign_id[:8]}: "
+                f"run belongs to exploratory parity record {rec_label!r} (spec §3.13, §3.17.2, WP51)"
+            )
+    if not parity_rec_id:
+        return
     latest_sha = ""
     for le in read_entries(store.root):
         if le.kind == KIND_DECLARATION and le.record_id == parity_rec_id:
@@ -1089,6 +1105,16 @@ def _add_run_to_campaign_impl(
     except Exception as e:
         logging.getLogger(__name__).debug(f"Stepback escalation check in add_run skipped: {e}")
 
+    run_decl_blob_sha = ""
+    try:
+        decl_row = db.execute(
+            "SELECT declaration_blob_sha256 FROM runs WHERE id = ?", [run_id]
+        ).fetchone()
+        if decl_row and decl_row[0]:
+            run_decl_blob_sha = str(decl_row[0]).strip().lower()
+    except (duckdb.BinderException, duckdb.CatalogException):
+        pass
+
     # Spec 261026 D3: a run entering a claim-bound campaign (claim_path IS NOT NULL) must have
     # declared [breakdown] for the worst-case aggregates its verdict reads. Refused before
     # `threshold_set` below so a refused add leaves no trace.
@@ -1105,6 +1131,7 @@ def _add_run_to_campaign_impl(
             resolved_sidecar=resolved_sidecar,
             run_raw_metadata=run_raw_metadata,
             gate_root=gate_root,
+            run_declaration_blob_sha256=run_decl_blob_sha,
         )
         refuse_on_findings(
             check_runs(

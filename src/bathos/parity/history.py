@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import tomllib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -26,6 +27,7 @@ from bathos.parity.badge import (
 from bathos.parity.ledger import (
     KIND_DECLARATION,
     KIND_REGISTRATION,
+    ParityLedgerError,
     read_entries,
 )
 from bathos.parity.report import (
@@ -69,6 +71,30 @@ def _parse_json_obj(raw: bytes | str, *, source: str) -> dict[str, Any]:
         raise ParityHistoryError(f"Malformed JSON in {source}: {exc}") from exc
     if not isinstance(obj, Mapping):
         raise ParityHistoryError(f"Expected JSON object in {source}")
+    return dict(obj)
+
+
+def _read_file_bytes(path: Path, *, source: str) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise ParityHistoryError(f"Failed reading {source}: {exc}") from exc
+
+
+def _read_store_bytes(store: ParityStore, sha: str, *, source: str) -> bytes:
+    try:
+        return store.get_bytes(sha)
+    except (OSError, ValueError) as exc:
+        raise ParityHistoryError(f"Failed reading {source}: {exc}") from exc
+
+
+def _read_toml_bytes(raw: bytes, *, source: str) -> dict[str, Any]:
+    try:
+        obj = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ParityHistoryError(f"Malformed TOML in {source}: {exc}") from exc
+    if not isinstance(obj, Mapping):
+        raise ParityHistoryError(f"Expected TOML table in {source}")
     return dict(obj)
 
 
@@ -268,7 +294,7 @@ def _scan_json_artifacts(
         if not d.is_dir():
             continue
         for p in sorted(d.glob("*.json")):
-            raw_bytes = p.read_bytes()
+            raw_bytes = _read_file_bytes(p, source=str(p))
             obj = _parse_json_obj(raw_bytes, source=str(p))
             obj_up, meta = _upgrade_if_needed(obj, own_version=own_version)
             rid = str(obj_up.get("record_id") or "").strip()
@@ -316,7 +342,12 @@ def _collect_versions(
             }
         return entries_by_key[key]
 
-    for le in read_entries(store.root):
+    try:
+        ledger_entries = read_entries(store.root)
+    except (OSError, ParityLedgerError, ValueError) as exc:
+        raise ParityHistoryError(f"Failed reading parity ledger in {store.root}: {exc}") from exc
+
+    for le in ledger_entries:
         if le.kind not in (KIND_DECLARATION, KIND_REGISTRATION):
             continue
         try:
@@ -359,7 +390,7 @@ def _collect_versions(
             for meta_file in sorted(rec_dir.glob("*.json")):
                 if meta_file.name == "first.json":
                     continue
-                meta = _parse_json_obj(meta_file.read_bytes(), source=str(meta_file))
+                meta = _parse_json_obj(_read_file_bytes(meta_file, source=str(meta_file)), source=str(meta_file))
                 dsha = str(meta.get("declaration_sha256") or meta_file.stem).strip().lower()
                 slot = _ensure_slot(rec_id, dsha)
                 if not slot["timestamp"] and meta.get("declared_at"):
@@ -372,7 +403,7 @@ def _collect_versions(
     reg_root = store.root / "registrations"
     if reg_root.is_dir():
         for reg_file in sorted(reg_root.glob("*.json")):
-            rmeta = _parse_json_obj(reg_file.read_bytes(), source=str(reg_file))
+            rmeta = _parse_json_obj(_read_file_bytes(reg_file, source=str(reg_file)), source=str(reg_file))
             rec_id = str(rmeta.get("record_id") or reg_file.stem).strip()
             dsha = str(rmeta.get("declaration_sha256") or "").strip().lower()
             if not rec_id or not dsha:
@@ -403,12 +434,15 @@ def _collect_versions(
         }
 
         if decl_sha and len(decl_sha) == 64 and store.has(decl_sha):
-            parsed_decl = tomllib.loads(store.get_bytes(decl_sha).decode("utf-8"))
+            parsed_decl = _read_toml_bytes(
+                _read_store_bytes(store, decl_sha, source=f"declaration blob:{decl_sha[:12]}"),
+                source=f"declaration blob:{decl_sha[:12]}",
+            )
             decl_obj, decl_meta = _upgrade_if_needed(parsed_decl, own_version=own_version)
         elif slot["decl_path"] and Path(slot["decl_path"]).is_file():
-            raw_d = Path(slot["decl_path"]).read_bytes()
+            raw_d = _read_file_bytes(Path(slot["decl_path"]), source=str(slot["decl_path"]))
             if not decl_sha or hashlib.sha256(raw_d).hexdigest() == decl_sha:
-                parsed_decl = tomllib.loads(raw_d.decode("utf-8"))
+                parsed_decl = _read_toml_bytes(raw_d, source=str(slot["decl_path"]))
                 decl_obj, decl_meta = _upgrade_if_needed(parsed_decl, own_version=own_version)
 
         res_obj: dict[str, Any] | None = None
@@ -420,13 +454,16 @@ def _collect_versions(
             "upgraded_from": None,
         }
         if res_sha and len(res_sha) == 64 and store.has(res_sha):
-            raw_r = _parse_json_obj(store.get_bytes(res_sha), source=f"blob:{res_sha[:12]}")
+            raw_r = _parse_json_obj(
+                _read_store_bytes(store, res_sha, source=f"result blob:{res_sha[:12]}"),
+                source=f"blob:{res_sha[:12]}",
+            )
             res_obj, res_meta = _upgrade_if_needed(raw_r, own_version=own_version)
         elif key in results_by_key:
             res_obj, res_sha, res_meta = results_by_key[key]
         elif slot["result_path"] and Path(slot["result_path"]).is_file():
             rpath = Path(slot["result_path"])
-            raw_bytes = rpath.read_bytes()
+            raw_bytes = _read_file_bytes(rpath, source=str(rpath))
             cand = _parse_json_obj(raw_bytes, source=str(rpath))
             if str(cand.get("record_id") or "") == rec_id and (
                 not decl_sha or str(cand.get("record_sha256") or "").lower() == decl_sha
@@ -453,7 +490,7 @@ def _collect_versions(
             else:
                 cand_rep = rp.parent / f"{rec_id}.parity.report.json"
             if cand_rep.is_file():
-                cand_obj = _parse_json_obj(cand_rep.read_bytes(), source=str(cand_rep))
+                cand_obj = _parse_json_obj(_read_file_bytes(cand_rep, source=str(cand_rep)), source=str(cand_rep))
                 if str(cand_obj.get("record_id") or "") == rec_id and (
                     not decl_sha or str(cand_obj.get("record_sha256") or "").lower() == decl_sha
                 ):
@@ -578,7 +615,8 @@ def query_parity_history(
 ) -> dict[str, Any]:
     """Query immutable parity record versions in chronological order (WP47)."""
     _ = catalog_dir  # accepted for signature parity with other bth parity commands
-    store, store_res = require_parity_store(explicit=parity_store, start_dir=resolve_start_dir(start_dir))
+    eff_start = resolve_start_dir(start_dir) if parity_store is None else start_dir
+    store, store_res = require_parity_store(explicit=parity_store, start_dir=eff_start)
     all_records = _collect_versions(store, own_version=own_version)
 
     want_tool = tool.strip()
@@ -622,11 +660,16 @@ def _resolve_history_revision(
     matches: list[Mapping[str, Any]] = []
     if "@" in token:
         rid_part, sha_part = token.split("@", 1)
+        rid_clean = rid_part.strip()
         sha_norm = sha_part.strip().lower()
+        if not rid_clean or not re.fullmatch(r"[0-9a-f]{1,64}", sha_norm):
+            raise ParityHistoryError(
+                f"Malformed revision identifier {rev!r}; expected <record_id>@<sha_prefix>"
+            )
         matches = [
             r
             for r in records
-            if r["record_id"] == rid_part and r["declaration_sha256"].startswith(sha_norm)
+            if r["record_id"] == rid_clean and r["declaration_sha256"].startswith(sha_norm)
         ]
     else:
         exact_rid = [r for r in records if r["record_id"] == token]
@@ -715,7 +758,8 @@ def diff_parity_history(
 ) -> dict[str, Any]:
     """Compare two parity record revisions in history and report regressions (WP47)."""
     _ = catalog_dir
-    store, store_res = require_parity_store(explicit=parity_store, start_dir=resolve_start_dir(start_dir))
+    eff_start = resolve_start_dir(start_dir) if parity_store is None else start_dir
+    store, store_res = require_parity_store(explicit=parity_store, start_dir=eff_start)
     all_records = _collect_versions(store, own_version=own_version)
 
     want_tool = tool.strip()
