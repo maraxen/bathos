@@ -16,8 +16,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Claim `parity_record` Binding & Parity History / Schema Registry (`WP51`, `WP47`, `#241`):**
   - Added `WP51` `<record_id>@<sha12>` `parity_record` binding on parity confounds in `bathos.claim` and campaign/claim validation, tying claims to graded parity record clauses (`PASSES`, `PASSES EXCEPT DECLARED DEVIATIONS`, `VALID`, `VALID EXCEPT DECLARED DEVIATIONS`).
   - Added `bathos.parity.history` (`query_parity_history`, `diff_parity_history`), `bth parity history` / `bth parity history diff` CLI commands, `parity_history` MCP tool, `ParityHistoryError`, and `WP47` schema-upgrade reader hooks (`get_record_upgrader`, `get_schema_upgrader`) refusing unknown newer major versions.
-- **External-Repo Parity Mode-State Flag (`#237`):**
-  - Exposed `--mode-state-dir` on `bth parity grade`, `bth parity report build`, and `bth parity report verify`, and resolved repo/packaged `.praxia/mode_state` (`parity.*.toml`) across external repositories.
 
 ### Changed
 - **Parity Store `cisternal_core.pack` Migration & Unconditional Metrics Backend (`WP54`, `#240`):**
@@ -26,17 +24,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **MCP `project_root` Resolution & CWD-Independence Hardening (`#7234`, `#239`):**
   - Hardened `bathos.mcp` tools and `cli_common` (`require_project_slug`, `soft_project_slug`) to resolve workspace roots explicitly without relying on process CWD, adding `MissingConfigError` and `AmbiguousWorkspaceRootError` plus MCP `FileUrl` root checks.
 
-### Fixed
-- **PF4 Never-Loaded `torch` Isolation (`#237`):**
-  - Isolated the live `torch` never-loaded `PF4` evaluator in `bathos.parity.gate_evaluators.pf4` from pre-imported `sys.modules["torch"]` so earlier in-process imports cannot mask the declared-but-unloaded runtime check.
-
 ## [0.22.1] - 2026-12-14
+
+### Added
+- **External-Repo Parity Mode-State Flag (`#237`):**
+  - Exposed `--mode-state-dir` on `bth parity grade`, `bth parity report build`, and `bth parity report verify`, and resolved repo/packaged `.praxia/mode_state` (`parity.*.toml`) across external repositories.
 
 ### Changed
 - `bth claim register` now refuses a claim that asserts independence (spec D11); before, such a claim registered and was refused only at validate, attest or conclude. `validate_claim` also emits the refusal on the ambiguous-prefix, not-compacted and bad-`comparison_kind` branches, the refusal is the first error when others exist, and `bth campaign conclude` prints it in every mode.
 - Confound labels in claim-validation messages now appear only inside a `claim_text="..."` field (message wording changed); string values `"false"`, `"no"`, `"0"` and `""` no longer count as asserting independence.
 
 ### Fixed
+- **PF4 Never-Loaded `torch` Isolation (`#237`):**
+  - Isolated the live `torch` never-loaded `PF4` evaluator in `bathos.parity.gate_evaluators.pf4` from pre-imported `sys.modules["torch"]` so earlier in-process imports cannot mask the declared-but-unloaded runtime check.
 - Clean-room `seal`: a dispatch-records file with no entry for the dispatch no longer shadows the one that has it; the transcript is read once; the record stores `snapshot_shas_pruned`; a git timeout is refused as `git_timeout`; non-UTF-8 branch names no longer crash `open`; the `GIT_*` scrub keeps `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_EXEC_PATH` and `GIT_DISCOVERY_ACROSS_FILESYSTEM`.
 
 ## [0.22.0] - 2026-12-11
