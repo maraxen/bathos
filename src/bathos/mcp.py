@@ -5968,28 +5968,33 @@ def campaign_attest_parity_tool(
     parity_run_id: str = "",
     catalog_dir: str = "",
     workspace_root: str = "",
+    parity_record: str = "",
+    parity_store: str = "",
 ) -> dict:
-    """Bind a passing literature-parity run to a campaign's registered claim (F4).
+    """Bind a passing literature-parity run or parity record to a campaign's registered claim (F4 / WP51).
 
-    Wraps attest_parity(): validates the run, updates the claim file atomically,
-    and re-anchors the campaign claim_sha256 in the warm catalog. Shared by the
-    MCP `claim_attest_parity` tool and the `bathos-cli` registry's CLI form
-    (backlog #4702 Milestone 1) — previously each transport duplicated this
-    logic independently.
+    Wraps attest_parity(): validates the run or ``parity_record="<id>@<sha12>"``,
+    updates the claim file atomically, and re-anchors the campaign claim_sha256 in the
+    warm catalog. Shared by the MCP `claim_attest_parity` tool and the `bathos-cli`
+    registry's CLI form (backlog #4702 Milestone 1).
 
     Args:
         campaign_id: Campaign ID (or prefix)
         parity_run_id: Parity run ID to bind to the campaign claim
         catalog_dir: Catalog directory (empty = use default)
         workspace_root: Workspace root (empty = auto-resolve)
+        parity_record: Parity record reference ``<record_id>@<sha12>`` (WP51)
+        parity_store: Optional explicit parity store path (WP51)
 
     Returns:
-        Dict with campaign_id/parity_run_id/message, or {"error": ...} on failure.
+        Dict with campaign_id and bound parity_run_id/parity_record/message, or {"error": ...} on failure.
     """
     if not campaign_id:
         return {"error": "campaign_id parameter is required"}
-    if not parity_run_id:
-        return {"error": "parity_run_id parameter is required"}
+    if not parity_run_id and not parity_record:
+        return {"error": "parity_run_id or parity_record parameter is required"}
+    if parity_run_id and parity_record:
+        return {"error": "Specify either parity_run_id or parity_record, not both"}
 
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=_normalize_root_arg(workspace_root))
     ws = _resolve_live_workspace_root(workspace_root)
@@ -5997,6 +6002,7 @@ def campaign_attest_parity_tool(
     from bathos.campaigns import CampaignError, connect_catalog_db
     from bathos.claim import attest_parity
     from bathos.errors import BathosError
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
     from bathos.runlog.emit import unit_of_work
 
     # After cut-over this is the index, not the frozen `bathos.db`; attest_parity
@@ -6006,13 +6012,35 @@ def campaign_attest_parity_tool(
         if db is None:
             return {"error": f"Catalog database not found at {cat_dir / 'bathos.db'}"}
         try:
-            attest_parity(campaign_id, parity_run_id, db, ws, catalog_dir=cat_dir)
+            attest_parity(
+                campaign_id,
+                parity_run_id,
+                db,
+                ws,
+                parity_record=parity_record,
+                parity_store=parity_store or None,
+                catalog_dir=cat_dir,
+            )
+            if parity_record:
+                return {
+                    "campaign_id": campaign_id,
+                    "parity_record": parity_record,
+                    "message": f"Attested parity record {parity_record} on campaign {campaign_id}",
+                }
             return {
                 "campaign_id": campaign_id,
                 "parity_run_id": parity_run_id,
                 "message": f"Attested parity run {parity_run_id} on campaign {campaign_id}",
             }
-        except (ValueError, RuntimeError, FileNotFoundError, CampaignError, BathosError) as e:
+        except (
+            ValueError,
+            RuntimeError,
+            FileNotFoundError,
+            CampaignError,
+            BathosError,
+            ParityStoreConfigError,
+            ParityStoreUnavailableError,
+        ) as e:
             return {"error": str(e) or type(e).__name__}
         finally:
             db.close()
@@ -8369,15 +8397,18 @@ async def gate_status(
 @require_write_token
 async def claim_attest_parity(
     campaign_id: str,
-    parity_run_id: str,
+    parity_run_id: str = "",
     catalog_dir: str | None = None,
     workspace_root: str | None = None,
+    parity_record: str = "",
+    parity_store: str | None = None,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
-    """Bind a passing literature-parity run to a campaign's registered claim (F4).
+    """Bind a passing literature-parity run or parity record to a campaign's registered claim (F4 / WP51).
 
-    Wraps attest_parity(): validates the run, updates the claim file atomically,
-    and re-anchors the campaign claim_sha256 in the warm catalog.
+    Wraps attest_parity(): validates the run or ``parity_record="<id>@<sha12>"``,
+    updates the claim file atomically, and re-anchors the campaign claim_sha256 in
+    the warm catalog.
 
     Requires token= (~/.bth/mcp_token) except over stdio (debt #619, #2841).
     """
@@ -8386,6 +8417,8 @@ async def claim_attest_parity(
         parity_run_id=parity_run_id,
         catalog_dir=catalog_dir or "",
         workspace_root=workspace_root or "",
+        parity_record=parity_record,
+        parity_store=parity_store or "",
     )
 
 
@@ -12382,6 +12415,99 @@ async def mcp_parity_readiness_tool(
     )
 
 
+def parity_history_tool(
+    tool: str = "",
+    reference: str = "",
+    record_id: str = "",
+    rev_a: str = "",
+    rev_b: str = "",
+    parity_store: str = "",
+    store_root: str = "",
+    project_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
+    """Query parity record history or diff two revisions (WP47)."""
+    from bathos.errors import EXCEPTION_TO_CODE
+    from bathos.parity.history import ParityHistoryError, diff_parity_history, query_parity_history
+    from bathos.parity.report_diff import ParityReportDiffError
+    from bathos.parity.schema import SchemaVersionError
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    eff_store = parity_store.strip() or store_root.strip() or None
+    start_dir = Path(project_root).expanduser().resolve() if project_root.strip() else None
+    try:
+        if bool(rev_a.strip()) ^ bool(rev_b.strip()):
+            raise ValueError("Provide both rev_a and rev_b to diff history revisions")
+        if rev_a.strip() and rev_b.strip():
+            res = diff_parity_history(
+                rev_a.strip(),
+                rev_b.strip(),
+                tool=tool,
+                reference=reference,
+                parity_store=eff_store,
+                catalog_dir=catalog_dir or None,
+                start_dir=start_dir,
+            )
+        else:
+            res = query_parity_history(
+                tool=tool,
+                reference=reference,
+                record_id=record_id,
+                parity_store=eff_store,
+                catalog_dir=catalog_dir or None,
+                start_dir=start_dir,
+            )
+    except (
+        ParityHistoryError,
+        ParityReportDiffError,
+        SchemaVersionError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    ) as exc:
+        default_code = (
+            BathosErrorCode.INVALID_PARAM
+            if isinstance(exc, ValueError) and not isinstance(exc, ParityHistoryError)
+            else BathosErrorCode.PARITY_HISTORY_ERROR
+        )
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__, default_code)
+        return {
+            "ok": False,
+            "error": str(exc),
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+        }
+    return {"ok": True, **res}
+
+
+@cisternal.tool(registry="bathos", name="parity_history")
+@traced_tool
+async def mcp_parity_history_tool(
+    tool: str = "",
+    reference: str = "",
+    record_id: str = "",
+    rev_a: str = "",
+    rev_b: str = "",
+    parity_store: str = "",
+    store_root: str = "",
+    project_root: str = "",
+    catalog_dir: str = "",
+) -> dict:
+    """Query parity record history or diff two revisions (WP47)."""
+    return parity_history_tool(
+        tool=tool,
+        reference=reference,
+        record_id=record_id,
+        rev_a=rev_a,
+        rev_b=rev_b,
+        parity_store=parity_store,
+        store_root=store_root,
+        project_root=project_root,
+        catalog_dir=catalog_dir,
+    )
+
+
 @cisternal.tool(registry="bathos", name="parity_ledger_backfill")
 @traced_tool
 @require_write_token
@@ -14204,6 +14330,7 @@ _WIRED = wire(
         "parity_stale",
         "parity_readiness",
         "parity_report_diff",
+        "parity_history",
         "closing_verify",
         "closing_dry_run",
         # closure register (#3350)

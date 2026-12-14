@@ -768,6 +768,106 @@ def _read_run_metadata_for_evalue(
     return {}
 
 
+def _check_exploratory_parity_run_for_claim_campaign(
+    *,
+    campaign_id: str,
+    run_id: str,
+    resolved_sidecar: Any,
+    run_raw_metadata: object,
+    gate_root: Path,
+) -> None:
+    """Refuse adding a run bound to an exploratory parity record into a claim-bound campaign (WP51)."""
+    import tomllib
+
+    from bathos.parity.ledger import KIND_DECLARATION, read_entries
+    from bathos.parity.store import ParityStore, resolve_parity_store, resolve_start_dir
+
+    meta = _parse_run_metadata_dict(run_raw_metadata)
+    if str(meta.get("parity_mode") or "").strip() == "exploratory":
+        raise CampaignError(
+            f"Cannot add run {run_id[:8]} to claim-bound campaign {campaign_id[:8]}: "
+            "run belongs to an exploratory parity record (spec §3.13, §3.17.2, WP51)"
+        )
+
+    parity_rec_id = ""
+    parity_decl_rel = ""
+    if resolved_sidecar is not None:
+        parity_rec_id = str(getattr(resolved_sidecar, "parity_record", "") or "").strip()
+        parity_decl_rel = str(getattr(resolved_sidecar, "parity_declaration", "") or "").strip()
+    if not parity_rec_id:
+        raw_rec = meta.get("parity_record") or meta.get("record_id")
+        raw_parity = meta.get("parity")
+        if isinstance(raw_rec, str) and raw_rec.strip():
+            parity_rec_id = raw_rec.strip()
+        elif isinstance(raw_parity, dict):
+            parity_rec_id = str(raw_parity.get("record") or "").strip()
+
+    if not parity_rec_id and not parity_decl_rel:
+        return
+
+    decl_candidates: list[Path] = []
+    if parity_decl_rel:
+        decl_candidates.append((gate_root / parity_decl_rel).resolve())
+        sc_path = getattr(resolved_sidecar, "source_path", None) if resolved_sidecar is not None else None
+        if sc_path is not None:
+            decl_candidates.append((Path(sc_path).parent / parity_decl_rel).resolve())
+
+    for cand in decl_candidates:
+        if cand.is_file():
+            try:
+                parsed = tomllib.loads(cand.read_bytes().decode("utf-8"))
+            except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+                continue
+            parity_sec = parsed.get("parity") if isinstance(parsed, dict) else None
+            if isinstance(parity_sec, dict) and str(parity_sec.get("mode") or "").strip() == "exploratory":
+                rec_label = str(parity_sec.get("record_id") or parity_rec_id or cand.name)
+                raise CampaignError(
+                    f"Cannot add run {run_id[:8]} to claim-bound campaign {campaign_id[:8]}: "
+                    f"run belongs to exploratory parity record {rec_label!r} (spec §3.13, §3.17.2, WP51)"
+                )
+
+    if not parity_rec_id:
+        return
+
+    try:
+        store_res = resolve_parity_store(start_dir=resolve_start_dir(gate_root))
+    except Exception:
+        return
+    if store_res.path is None:
+        return
+
+    store = ParityStore(store_res.path, max_files=store_res.max_files, max_bytes=store_res.max_bytes)
+    latest_sha = ""
+    for le in read_entries(store.root):
+        if le.kind == KIND_DECLARATION and le.record_id == parity_rec_id:
+            latest_sha = str(le.declaration_sha256 or "").strip().lower()
+    if not latest_sha:
+        reg_file = store.root / "registrations" / f"{parity_rec_id}.json"
+        if reg_file.is_file():
+            try:
+                latest_sha = str(json.loads(reg_file.read_text(encoding="utf-8")).get("declaration_sha256") or "").strip().lower()
+            except (OSError, ValueError, TypeError):
+                latest_sha = ""
+    if not latest_sha:
+        first_file = store.root / "declarations" / parity_rec_id / "first.json"
+        if first_file.is_file():
+            try:
+                latest_sha = str(json.loads(first_file.read_text(encoding="utf-8")).get("declaration_sha256") or "").strip().lower()
+            except (OSError, ValueError, TypeError):
+                latest_sha = ""
+    if latest_sha and store.has(latest_sha):
+        try:
+            parsed = tomllib.loads(store.get_bytes(latest_sha).decode("utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
+            parsed = {}
+        parity_sec = parsed.get("parity") if isinstance(parsed, dict) else None
+        if isinstance(parity_sec, dict) and str(parity_sec.get("mode") or "").strip() == "exploratory":
+            raise CampaignError(
+                f"Cannot add run {run_id[:8]} to claim-bound campaign {campaign_id[:8]}: "
+                f"run belongs to exploratory parity record {parity_rec_id!r} (spec §3.13, §3.17.2, WP51)"
+            )
+
+
 def _add_run_to_campaign_impl(
     db,
     campaign_id: str,
@@ -999,6 +1099,13 @@ def _add_run_to_campaign_impl(
         from bathos.workspace import resolve_workspace
 
         gate_root = resolve_workspace(cwd or _Path.cwd()).fs_root
+        _check_exploratory_parity_run_for_claim_campaign(
+            campaign_id=campaign_id,
+            run_id=run_id,
+            resolved_sidecar=resolved_sidecar,
+            run_raw_metadata=run_raw_metadata,
+            gate_root=gate_root,
+        )
         refuse_on_findings(
             check_runs(
                 fetch_member_runs(db, [run_id], catalog_dir, log_mode=log_mode),
@@ -2105,7 +2212,7 @@ def _conclude_campaign_impl(
 
         # #2202: Claim assumption-status gate — refuse unless every status-annotated assumption
         # has status == 'tested' or an explicit waiver / --force-verdict override.
-        untested = untested_assumptions(claim)
+        untested = untested_assumptions(claim, workspace_root=workspace_root)
         if untested:
             details = []
             for a in untested:
@@ -2210,6 +2317,9 @@ def _conclude_campaign_impl(
                         detail = f" (regime_status={regime_status}: {'; '.join(mismatches)})"
                     elif regime_status and regime_status != "not_declared":
                         detail = f" (regime_status={regime_status})"
+                    flag_reasons = confound.get("flag_reasons") or []
+                    if flag_reasons and not detail:
+                        detail = f" ({'; '.join(str(r) for r in flag_reasons)})"
                     print(f"Parity confound check: '{confound['label']}' is uncontrolled{detail}")
                 print("Parity confound check: verdict downgraded to 'confounded'")
                 outcome_label = "confounded"

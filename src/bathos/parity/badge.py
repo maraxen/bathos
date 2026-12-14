@@ -14,6 +14,7 @@ from bathos.parity.schema import (
     APPLICABLE_G_CODES,
     DATA_TIERS,
     PARITY_KINDS_ORDER,
+    PROBE_CONTRACT_VERSION_RE,
     STANDARD_VERSION,
     WEIGHTS_CHECKPOINT_STATUSES_GRADABLE,
     evidence_run_counts_as_dirty,
@@ -626,6 +627,9 @@ def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
 
     std_ver = str(report_body.get("standard_version", STANDARD_VERSION))
     parts.append(f"std {std_ver}")
+    probe_ver = report_body.get("probe_contract_version")
+    if isinstance(probe_ver, str) and probe_ver.strip():
+        parts.append(f"probe {probe_ver.strip()}")
     parts.append(f"T2 {h2_full[:12]}")
     return " · ".join(parts)
 
@@ -688,6 +692,9 @@ def render_t0(report_body: Mapping[str, Any], h1_full: str) -> str:
 
     std_ver = str(report_body.get("standard_version", STANDARD_VERSION))
     parts.append(f"std {std_ver}")
+    probe_ver = report_body.get("probe_contract_version")
+    if isinstance(probe_ver, str) and probe_ver.strip():
+        parts.append(f"probe {probe_ver.strip()}")
     parts.append(f"T1 {h1_full[:12]}")
     return " · ".join(parts)
 
@@ -740,11 +747,30 @@ def _segment_has_token(segments: Sequence[str], token: str) -> bool:
     return False
 
 
-def validate_badge(t0: str, t1: str, report_body: Mapping[str, Any]) -> list[str]:
+def validate_badge(
+    t0: str,
+    t1: str,
+    report_body: Mapping[str, Any],
+    *,
+    require_version_pair: bool = False,
+) -> list[str]:
     """Validate structural completeness of rendered T0 and T1 strings (§9.3.4)."""
     errors: list[str] = []
     t0_segs = t0.split(" · ")
     t1_segs = t1.split(" · ")
+    raw_std = report_body.get("standard_version")
+    expected_std_tok = f"std {str(raw_std).strip()}" if isinstance(raw_std, str) and raw_std.strip() else None
+    has_probe_field = "probe_contract_version" in report_body
+    raw_probe = report_body.get("probe_contract_version")
+    expected_probe_tok: str | None = None
+    if has_probe_field or require_version_pair:
+        if not isinstance(raw_probe, str) or not PROBE_CONTRACT_VERSION_RE.match(raw_probe.strip()):
+            errors.append(
+                f"report.probe_contract_version {raw_probe!r} missing or invalid for version pair"
+            )
+        else:
+            expected_probe_tok = f"probe {raw_probe.strip()}"
+
     for label, text, segs, expected_link in (
         ("T0", t0, t0_segs, "T1 "),
         ("T1", t1, t1_segs, "T2 "),
@@ -753,6 +779,10 @@ def validate_badge(t0: str, t1: str, report_body: Mapping[str, Any]) -> list[str
             errors.append(f"{label} missing <IMPL>@<rev> vs <REFERENCE-QUALIFIER>@<REF-REV>")
         if not _STD_VERSION_RE.search(text):
             errors.append(f"{label} missing 'std x.y.z'")
+        elif expected_std_tok is not None and expected_std_tok not in segs:
+            errors.append(f"{label} missing standard version token {expected_std_tok!r}")
+        if expected_probe_tok is not None and expected_probe_tok not in segs:
+            errors.append(f"{label} missing version pair token {expected_probe_tok!r}")
         if not segs or not segs[-1].startswith(expected_link) or len(segs[-1]) <= len(expected_link):
             errors.append(f"{label} missing tier link '{expected_link}<hash>'")
 
@@ -828,7 +858,7 @@ def validate_badge(t0: str, t1: str, report_body: Mapping[str, Any]) -> list[str
                 errors.append(f"T1 'registry unverified' must appear before {later_exact!r} (§9.3.4)")
         for idx, seg in enumerate(t1_segs):
             if idx < ru_idx and seg.startswith(
-                ("superseded runs (", "unprobed assumptions (", "dirty runs (", "std ")
+                ("superseded runs (", "unprobed assumptions (", "dirty runs (", "std ", "probe ")
             ):
                 errors.append(f"T1 'registry unverified' must appear before {seg!r} (§9.3.4)")
 

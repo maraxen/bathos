@@ -1,0 +1,754 @@
+"""Parity record history query, revision diff, and schema-upgrade view reader (WP47).
+
+Implements Spec 261123 §3.15.4, §3.15.5, and §12.2 WP47:
+- ``query_parity_history`` lists immutable parity record versions in chronological
+  order with badges, ``standard_version``, ``probe_contract_version``, and schema
+  upgrade labels when older-major records are read through registered upgraders.
+- Refuses unknown newer major versions everywhere.
+- ``diff_parity_history`` resolves two revisions from history and produces a
+  deterministic report diff plus explicit pass-to-fail regression detection.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import tomllib
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from bathos.parity.badge import (
+    format_reference_qualifier,
+    render_t0,
+    render_t1,
+)
+from bathos.parity.ledger import (
+    KIND_DECLARATION,
+    KIND_REGISTRATION,
+    read_entries,
+)
+from bathos.parity.report import (
+    REPORT_SCHEMA_VERSION,
+    canonical_report_bytes,
+)
+from bathos.parity.report_diff import diff_parity_reports
+from bathos.parity.schema import (
+    STANDARD_VERSION,
+    SchemaVersionError,
+    check_schema_version,
+    get_probe_contract_version,
+    get_record_upgrader,
+    get_schema_upgrader,
+    parse_semver,
+    resolve_authoritative_reference_from_list,
+    upgrade_record_view,
+)
+from bathos.parity.store import (
+    ParityStore,
+    require_parity_store,
+    resolve_start_dir,
+)
+
+HISTORY_SCHEMA_VERSION = "parity_history.v1"
+HISTORY_DIFF_SCHEMA_VERSION = "parity_history_diff.v1"
+
+_PASSING_CELL_VERDICTS = frozenset({"pass", "declared_deviation"})
+_FAILING_CELL_VERDICTS = frozenset({"fail", "contested", "inconclusive", "not_run", "not_covered"})
+
+
+class ParityHistoryError(ValueError):
+    """Raised when parity history query or revision diff fails."""
+
+
+def _parse_json_obj(raw: bytes | str, *, source: str) -> dict[str, Any]:
+    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+    try:
+        obj = json.loads(text)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ParityHistoryError(f"Malformed JSON in {source}: {exc}") from exc
+    if not isinstance(obj, Mapping):
+        raise ParityHistoryError(f"Expected JSON object in {source}")
+    return dict(obj)
+
+
+def _reference_release_label(ref: Mapping[str, Any]) -> str:
+    ident = ref.get("identity")
+    if not isinstance(ident, Mapping):
+        return ""
+    for key in ("version", "commit", "upstream_commit", "base_record", "artifact_sha256", "dump_sha256", "doi", "accession"):
+        val = ident.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _matches_reference(references: Sequence[Mapping[str, Any]], target: str) -> bool:
+    want = target.strip()
+    if not want:
+        return True
+    for ref in references:
+        if not isinstance(ref, Mapping):
+            continue
+        if str(ref.get("id") or "").strip() == want:
+            return True
+        ident = ref.get("identity")
+        if isinstance(ident, Mapping):
+            for k in ("package", "repo", "base_record", "doi", "accession"):
+                val = str(ident.get(k) or "").strip()
+                if val == want or (k == "base_record" and val.startswith(f"{want}@")):
+                    return True
+    return False
+
+
+def _synthesize_report_from_result(
+    *,
+    result_obj: Mapping[str, Any],
+    declaration: Mapping[str, Any],
+    result_sha256: str,
+) -> dict[str, Any]:
+    """Build a deterministic ``parity_report.v1`` body + badge from a graded result + declaration."""
+    raw_parity = declaration.get("parity")
+    parity_sec: Mapping[str, Any] = raw_parity if isinstance(raw_parity, Mapping) else {}
+    raw_impl = declaration.get("implementation")
+    impl_sec: Mapping[str, Any] = raw_impl if isinstance(raw_impl, Mapping) else {}
+    refs = list(declaration.get("reference") or ())
+    raw_gi = result_obj.get("grade_inputs")
+    gi: Mapping[str, Any] = raw_gi if isinstance(raw_gi, Mapping) else {}
+    raw_target_revs = gi.get("target_revisions")
+    target_revs: Mapping[str, Any] = raw_target_revs if isinstance(raw_target_revs, Mapping) else {}
+    impl_rev = str(target_revs.get("implementation") or impl_sec.get("revision") or "0" * 40)
+    cells = list(result_obj.get("cells") or ())
+    evaluated = [c for c in cells if isinstance(c, Mapping) and c.get("evidence_level") not in (None, "none")]
+    if evaluated and all(c.get("evidence_level") == "reexecuted" for c in evaluated):
+        ev_level = "reexecuted"
+    elif evaluated:
+        ev_level = "self_reported"
+    else:
+        ev_level = "none"
+
+    tols = list(declaration.get("tolerance") or ())
+    has_owner_tol = any(isinstance(t, Mapping) and t.get("basis") == "owner_stated" for t in tols)
+    in_house_only = bool(refs) and all(isinstance(r, Mapping) and r.get("in_house") is True for r in refs)
+    std_ver = str(result_obj.get("standard_version") or STANDARD_VERSION)
+    raw_probe = result_obj.get("probe_contract_version")
+    probe_ver = (
+        raw_probe.strip()
+        if isinstance(raw_probe, str) and raw_probe.strip()
+        else get_probe_contract_version()
+    )
+
+    body: dict[str, Any] = {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "standard_version": std_ver,
+        "probe_contract_version": probe_ver,
+        "record_id": result_obj["record_id"],
+        "record_sha256": result_obj["record_sha256"],
+        "result_sha256": result_sha256,
+        "parity_metadata": {
+            "prong": parity_sec.get("prong"),
+            "layer_under_test": parity_sec.get("layer_under_test", "model"),
+            "instrumentation": parity_sec.get("instrumentation", "instrumented"),
+            "mode": parity_sec.get("mode", "confirmatory"),
+            "strictness": parity_sec.get("strictness"),
+            "badge_min_tier": parity_sec.get("badge_min_tier", "toy"),
+            "control": bool(parity_sec.get("control", False)),
+            "in_house_only": in_house_only,
+            "has_owner_stated_tolerance": has_owner_tol,
+            "reference_self_reported": any(
+                isinstance(c, Mapping) and c.get("reference_source") == "evidence_bundle"
+                for c in cells
+            ),
+            "weights_attested_only": False,
+            "has_dirty_evidence_run": bool(result_obj.get("has_dirty_evidence_run", False)),
+            "dirty_evidence_run_ids": list(result_obj.get("dirty_evidence_run_ids") or ()),
+        },
+        "tool": {
+            "name": impl_sec.get("name", "unknown"),
+            "repo": impl_sec.get("repo", ""),
+            "revision": impl_rev,
+            "licence": impl_sec.get("licence", ""),
+            "third_party": bool(impl_sec.get("third_party", False)),
+        },
+        "references": refs,
+        **(
+            {"reference_set": dict(declaration["reference_set"])}
+            if isinstance(declaration.get("reference_set"), Mapping)
+            else {}
+        ),
+        "cells": cells,
+        "cell_counts": dict(result_obj.get("cell_counts") or {}),
+        "clauses": list(result_obj.get("clauses") or ()),
+        "dual_display_result": result_obj.get("dual_display_result"),
+        "gates": list(result_obj.get("gates") or ()),
+        "amendments": result_obj.get("amendments", []),
+        "prior_records_on_pair": int(result_obj.get("prior_records_on_pair") or 0),
+        "evidence_level": ev_level,
+        "bundle_sha256": result_obj.get("bundle_sha256") or ("0" * 64),
+    }
+    raw_cb = gi.get("chained_base")
+    if isinstance(raw_cb, Mapping):
+        body["chained_base"] = dict(raw_cb)
+
+    h2 = hashlib.sha256(canonical_report_bytes(body)).hexdigest()
+    t1 = render_t1(body, h2)
+    h1 = hashlib.sha256(t1.encode("utf-8")).hexdigest()
+    t0 = render_t0(body, h1)
+    full = dict(body)
+    full["badge"] = {
+        "t0": t0,
+        "t1": t1,
+        "t1_sha256": h1,
+        "t2_sha256": h2,
+    }
+    return full
+
+
+def _upgrade_if_needed(
+    obj: Mapping[str, Any],
+    *,
+    own_version: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Apply §3.15.4 version checks and registered upgraders, returning ``(obj, meta)``."""
+    raw_ver: Any = obj.get("standard_version")
+    if raw_ver is None and isinstance(obj.get("parity"), Mapping):
+        raw_ver = obj["parity"].get("schema_version")
+    if raw_ver is None:
+        return dict(obj), {"status": "compatible", "label": None, "upgraded": False, "upgraded_from": None}
+
+    sv_res = check_schema_version(raw_ver, own_version=own_version)
+    ver_str = str(raw_ver)
+    if sv_res.status == "unknown_newer_major":
+        raise SchemaVersionError(sv_res.warning or f"Unsupported newer major version {ver_str!r}")
+    if sv_res.status == "older_major_upgrade_needed":
+        d_maj, _, _ = parse_semver(ver_str)
+        has_upgrader = (get_record_upgrader(d_maj) or get_schema_upgrader(d_maj)) is not None
+        upgraded, _res = upgrade_record_view(obj, own_version=own_version, require_upgrader=False)
+        if has_upgrader:
+            label = str(upgraded.get("schema_label") or f"upgraded from {ver_str}")
+            return upgraded, {
+                "status": "older_major_upgraded",
+                "label": label,
+                "upgraded": True,
+                "upgraded_from": ver_str,
+            }
+        return upgraded, {
+            "status": "older_major_upgrade_needed",
+            "label": "upgrade-needed",
+            "upgraded": False,
+            "upgraded_from": ver_str,
+        }
+    if sv_res.status == "newer_minor_warning":
+        upgraded, _ = upgrade_record_view(obj, own_version=own_version, require_upgrader=False)
+        return upgraded, {
+            "status": "newer_minor_warning",
+            "label": "newer-minor-read-only",
+            "upgraded": False,
+            "upgraded_from": None,
+        }
+    return dict(obj), {"status": "compatible", "label": None, "upgraded": False, "upgraded_from": None}
+
+
+def _scan_json_artifacts(
+    store: ParityStore,
+    *,
+    own_version: str,
+) -> tuple[
+    dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any]]],
+    dict[tuple[str, str], tuple[dict[str, Any], str, dict[str, Any]]],
+    dict[str, str],
+]:
+    """Scan ``store/reports`` and ``store/results`` for report and result JSON artifacts."""
+    reports_by_key: dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any]]] = {}
+    results_by_key: dict[tuple[str, str], tuple[dict[str, Any], str, dict[str, Any]]] = {}
+    schema_notes: dict[str, str] = {}
+
+    for sub, kind in (("reports", "report"), ("results", "result")):
+        d = store.root / sub
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.json")):
+            raw_bytes = p.read_bytes()
+            obj = _parse_json_obj(raw_bytes, source=str(p))
+            obj_up, meta = _upgrade_if_needed(obj, own_version=own_version)
+            rid = str(obj_up.get("record_id") or "").strip()
+            rsha = str(obj_up.get("record_sha256") or "").strip().lower()
+            if not rid:
+                continue
+            key = (rid, rsha)
+            if meta.get("label"):
+                schema_notes[f"{rid}:{rsha}"] = str(meta["label"])
+            if kind == "report" or obj_up.get("schema_version") == REPORT_SCHEMA_VERSION:
+                reports_by_key[key] = (obj_up, meta)
+            else:
+                res_sha = hashlib.sha256(raw_bytes).hexdigest()
+                results_by_key[key] = (obj_up, res_sha, meta)
+
+    return reports_by_key, results_by_key, schema_notes
+
+
+def _collect_versions(
+    store: ParityStore,
+    *,
+    own_version: str,
+) -> list[dict[str, Any]]:
+    """Collect and order every parity record version in *store*."""
+    reports_by_key, results_by_key, _notes = _scan_json_artifacts(store, own_version=own_version)
+
+    entries_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _ensure_slot(rec_id: str, decl_sha: str) -> dict[str, Any]:
+        key = (rec_id, decl_sha)
+        if key not in entries_by_key:
+            entries_by_key[key] = {
+                "record_id": rec_id,
+                "declaration_sha256": decl_sha,
+                "entry_id": "",
+                "timestamp": "",
+                "supersedes": "",
+                "pair_key": "",
+                "decl_path": None,
+                "result_path": None,
+                "result_sha256": "",
+                "head_commit": "",
+                "registered": False,
+                "grade_run_id": None,
+            }
+        return entries_by_key[key]
+
+    for le in read_entries(store.root):
+        if le.kind not in (KIND_DECLARATION, KIND_REGISTRATION):
+            continue
+        try:
+            payload = json.loads(le.payload) if le.payload else {}
+        except (ValueError, TypeError):
+            payload = {}
+        if not isinstance(payload, Mapping):
+            payload = {}
+        slot = _ensure_slot(le.record_id, le.declaration_sha256.lower())
+        if not slot["entry_id"] or le.entry_id < slot["entry_id"]:
+            slot["entry_id"] = le.entry_id
+        ts = str(payload.get("registered_at") or payload.get("declared_at") or le.appended_at or "")
+        if ts and (not slot["timestamp"] or le.kind == KIND_REGISTRATION):
+            slot["timestamp"] = ts
+        if le.supersedes:
+            slot["supersedes"] = le.supersedes
+        if le.pair_key:
+            slot["pair_key"] = le.pair_key
+        if payload.get("head_commit"):
+            slot["head_commit"] = str(payload["head_commit"])
+        if payload.get("source_path"):
+            slot["decl_path"] = str(payload["source_path"])
+        if payload.get("decl_path"):
+            slot["decl_path"] = str(payload["decl_path"])
+        if payload.get("result_path"):
+            slot["result_path"] = str(payload["result_path"])
+        if payload.get("result_sha256"):
+            slot["result_sha256"] = str(payload["result_sha256"]).lower()
+        if payload.get("grade_run_id"):
+            slot["grade_run_id"] = str(payload["grade_run_id"])
+        if le.kind == KIND_REGISTRATION:
+            slot["registered"] = True
+
+    decl_root = store.root / "declarations"
+    if decl_root.is_dir():
+        for rec_dir in sorted(decl_root.iterdir()):
+            if not rec_dir.is_dir():
+                continue
+            rec_id = rec_dir.name
+            for meta_file in sorted(rec_dir.glob("*.json")):
+                if meta_file.name == "first.json":
+                    continue
+                meta = _parse_json_obj(meta_file.read_bytes(), source=str(meta_file))
+                dsha = str(meta.get("declaration_sha256") or meta_file.stem).strip().lower()
+                slot = _ensure_slot(rec_id, dsha)
+                if not slot["timestamp"] and meta.get("declared_at"):
+                    slot["timestamp"] = str(meta["declared_at"])
+                if not slot["decl_path"] and meta.get("source_path"):
+                    slot["decl_path"] = str(meta["source_path"])
+                if not slot["head_commit"] and meta.get("head_commit"):
+                    slot["head_commit"] = str(meta["head_commit"])
+
+    reg_root = store.root / "registrations"
+    if reg_root.is_dir():
+        for reg_file in sorted(reg_root.glob("*.json")):
+            rmeta = _parse_json_obj(reg_file.read_bytes(), source=str(reg_file))
+            rec_id = str(rmeta.get("record_id") or reg_file.stem).strip()
+            dsha = str(rmeta.get("declaration_sha256") or "").strip().lower()
+            if not rec_id or not dsha:
+                continue
+            slot = _ensure_slot(rec_id, dsha)
+            slot["registered"] = True
+            if not slot["result_sha256"] and rmeta.get("result_sha256"):
+                slot["result_sha256"] = str(rmeta["result_sha256"]).lower()
+            if not slot["result_path"] and rmeta.get("result_path"):
+                slot["result_path"] = str(rmeta["result_path"])
+            if not slot["decl_path"] and rmeta.get("decl_path"):
+                slot["decl_path"] = str(rmeta["decl_path"])
+            if not slot["timestamp"] and rmeta.get("registered_at"):
+                slot["timestamp"] = str(rmeta["registered_at"])
+
+    for (rec_id, dsha) in sorted(set(reports_by_key) | set(results_by_key)):
+        _ensure_slot(rec_id, dsha)
+
+    records: list[dict[str, Any]] = []
+    for key, slot in entries_by_key.items():
+        rec_id, decl_sha = key
+        decl_obj: dict[str, Any] | None = None
+        decl_meta: dict[str, Any] = {
+            "status": "compatible",
+            "label": None,
+            "upgraded": False,
+            "upgraded_from": None,
+        }
+
+        if decl_sha and len(decl_sha) == 64 and store.has(decl_sha):
+            parsed_decl = tomllib.loads(store.get_bytes(decl_sha).decode("utf-8"))
+            decl_obj, decl_meta = _upgrade_if_needed(parsed_decl, own_version=own_version)
+        elif slot["decl_path"] and Path(slot["decl_path"]).is_file():
+            raw_d = Path(slot["decl_path"]).read_bytes()
+            if not decl_sha or hashlib.sha256(raw_d).hexdigest() == decl_sha:
+                parsed_decl = tomllib.loads(raw_d.decode("utf-8"))
+                decl_obj, decl_meta = _upgrade_if_needed(parsed_decl, own_version=own_version)
+
+        res_obj: dict[str, Any] | None = None
+        res_sha = str(slot["result_sha256"] or "")
+        res_meta: dict[str, Any] = {
+            "status": "compatible",
+            "label": None,
+            "upgraded": False,
+            "upgraded_from": None,
+        }
+        if res_sha and len(res_sha) == 64 and store.has(res_sha):
+            raw_r = _parse_json_obj(store.get_bytes(res_sha), source=f"blob:{res_sha[:12]}")
+            res_obj, res_meta = _upgrade_if_needed(raw_r, own_version=own_version)
+        elif key in results_by_key:
+            res_obj, res_sha, res_meta = results_by_key[key]
+        elif slot["result_path"] and Path(slot["result_path"]).is_file():
+            rpath = Path(slot["result_path"])
+            raw_bytes = rpath.read_bytes()
+            cand = _parse_json_obj(raw_bytes, source=str(rpath))
+            if str(cand.get("record_id") or "") == rec_id and (
+                not decl_sha or str(cand.get("record_sha256") or "").lower() == decl_sha
+            ):
+                res_obj, res_meta = _upgrade_if_needed(cand, own_version=own_version)
+                res_sha = hashlib.sha256(raw_bytes).hexdigest()
+
+        rep_entry = reports_by_key.get(key)
+        rep_obj: dict[str, Any] | None = rep_entry[0] if rep_entry is not None else None
+        rep_meta: dict[str, Any] = (
+            dict(rep_entry[1])
+            if rep_entry is not None
+            else {
+                "status": "compatible",
+                "label": None,
+                "upgraded": False,
+                "upgraded_from": None,
+            }
+        )
+        if rep_obj is None and slot["result_path"]:
+            rp = Path(slot["result_path"])
+            if rp.name.endswith(".parity.result.json"):
+                cand_rep = rp.parent / f"{rp.name[: -len('.parity.result.json')]}.parity.report.json"
+            else:
+                cand_rep = rp.parent / f"{rec_id}.parity.report.json"
+            if cand_rep.is_file():
+                cand_obj = _parse_json_obj(cand_rep.read_bytes(), source=str(cand_rep))
+                if str(cand_obj.get("record_id") or "") == rec_id and (
+                    not decl_sha or str(cand_obj.get("record_sha256") or "").lower() == decl_sha
+                ):
+                    rep_obj, rep_meta = _upgrade_if_needed(cand_obj, own_version=own_version)
+
+        if rep_obj is None and res_obj is not None and decl_obj is not None:
+            rep_obj = _synthesize_report_from_result(
+                result_obj=res_obj,
+                declaration=decl_obj,
+                result_sha256=res_sha or ("0" * 64),
+            )
+
+        # Merge upgrade/version metadata across declaration, result, and report views
+        eff_meta = next(
+            (m for m in (rep_meta, res_meta, decl_meta) if m.get("upgraded") or m.get("label")),
+            decl_meta,
+        )
+
+        raw_parity_sec = (decl_obj or {}).get("parity")
+        parity_sec: Mapping[str, Any] = raw_parity_sec if isinstance(raw_parity_sec, Mapping) else {}
+        raw_impl_sec = (decl_obj or {}).get("implementation")
+        raw_rep_tool = (rep_obj or {}).get("tool")
+        impl_sec: Mapping[str, Any] = (
+            raw_impl_sec
+            if isinstance(raw_impl_sec, Mapping)
+            else (raw_rep_tool if isinstance(raw_rep_tool, Mapping) else {})
+        )
+        refs = list((decl_obj or {}).get("reference") or (rep_obj or {}).get("references") or ())
+        rset = (
+            (decl_obj or {}).get("reference_set")
+            if isinstance((decl_obj or {}).get("reference_set"), Mapping)
+            else ((rep_obj or {}).get("reference_set") if isinstance((rep_obj or {}).get("reference_set"), Mapping) else None)
+        )
+        auth_ref = resolve_authoritative_reference_from_list(refs, rset) if refs else {}
+        ref_qual = format_reference_qualifier(refs, reference_set=rset) if refs else ""
+
+        raw_gi = (res_obj or {}).get("grade_inputs")
+        gi: Mapping[str, Any] = raw_gi if isinstance(raw_gi, Mapping) else {}
+        raw_target_revs = gi.get("target_revisions")
+        target_revs: Mapping[str, Any] = raw_target_revs if isinstance(raw_target_revs, Mapping) else {}
+        impl_rev = str(
+            target_revs.get("implementation")
+            or impl_sec.get("revision")
+            or slot["head_commit"]
+            or ""
+        )
+
+        std_ver = str(
+            (rep_obj or {}).get("standard_version")
+            or (res_obj or {}).get("standard_version")
+            or parity_sec.get("schema_version")
+            or STANDARD_VERSION
+        )
+        raw_probe = (rep_obj or {}).get("probe_contract_version") or (res_obj or {}).get("probe_contract_version")
+        probe_ver = (
+            raw_probe.strip()
+            if isinstance(raw_probe, str) and raw_probe.strip()
+            else get_probe_contract_version()
+        )
+
+        badge_obj = (rep_obj or {}).get("badge") if isinstance((rep_obj or {}).get("badge"), Mapping) else None
+        if badge_obj is not None and eff_meta.get("label") and eff_meta.get("upgraded"):
+            # Preserve canonical badge hashes while exposing the upgrade label on the view
+            pass
+
+        records.append(
+            {
+                "revision": f"{rec_id}@{decl_sha[:12]}" if decl_sha else rec_id,
+                "record_id": rec_id,
+                "declaration_sha256": decl_sha,
+                "declaration_sha12": decl_sha[:12],
+                "result_sha256": res_sha,
+                "entry_id": slot["entry_id"],
+                "timestamp": slot["timestamp"],
+                "tool": str(impl_sec.get("name") or ""),
+                "implementation_revision": impl_rev,
+                "references": refs,
+                "reference_id": str(auth_ref.get("id") or ""),
+                "reference_kind": str(auth_ref.get("kind") or ""),
+                "reference_release": _reference_release_label(auth_ref),
+                "reference_qualifier": ref_qual,
+                "mode": str(
+                    parity_sec.get("mode")
+                    or ((rep_obj or {}).get("parity_metadata") or {}).get("mode")
+                    or ""
+                ),
+                "registered": bool(slot["registered"]),
+                "supersedes": slot["supersedes"] or str(parity_sec.get("supersedes") or ""),
+                "standard_version": std_ver,
+                "probe_contract_version": probe_ver,
+                "schema_status": eff_meta["status"],
+                "schema_label": eff_meta["label"],
+                "upgraded": bool(eff_meta["upgraded"]),
+                "upgraded_from": eff_meta["upgraded_from"],
+                "badge": dict(badge_obj) if badge_obj is not None else None,
+                "clauses": list((rep_obj or res_obj or {}).get("clauses") or ()),
+                "_report_obj": rep_obj,
+            }
+        )
+
+    records.sort(
+        key=lambda r: (
+            0 if r["entry_id"] else 1,
+            r["entry_id"],
+            r["timestamp"],
+            r["record_id"],
+            r["declaration_sha256"],
+        )
+    )
+    return records
+
+
+def query_parity_history(
+    *,
+    tool: str = "",
+    reference: str = "",
+    record_id: str = "",
+    parity_store: Path | str | None = None,
+    catalog_dir: Path | str | None = None,
+    start_dir: Path | None = None,
+    own_version: str = STANDARD_VERSION,
+) -> dict[str, Any]:
+    """Query immutable parity record versions in chronological order (WP47)."""
+    _ = catalog_dir  # accepted for signature parity with other bth parity commands
+    store, store_res = require_parity_store(explicit=parity_store, start_dir=resolve_start_dir(start_dir))
+    all_records = _collect_versions(store, own_version=own_version)
+
+    want_tool = tool.strip()
+    want_ref = reference.strip()
+    want_rec = record_id.strip()
+
+    filtered: list[dict[str, Any]] = []
+    for rec in all_records:
+        if want_tool and rec["tool"] != want_tool:
+            continue
+        if want_rec and rec["record_id"] != want_rec:
+            continue
+        if want_ref and not _matches_reference(rec.get("references") or (), want_ref):
+            continue
+        public = {k: v for k, v in rec.items() if k != "_report_obj"}
+        filtered.append(public)
+
+    return {
+        "schema_version": HISTORY_SCHEMA_VERSION,
+        "standard_version": own_version,
+        "probe_contract_version": get_probe_contract_version(),
+        "parity_store": {"path": str(store.root), "layer": store_res.source},
+        "filters": {
+            "tool": want_tool or None,
+            "reference": want_ref or None,
+            "record_id": want_rec or None,
+        },
+        "count": len(filtered),
+        "records": filtered,
+    }
+
+
+def _resolve_history_revision(
+    rev: str,
+    records: Sequence[Mapping[str, Any]],
+) -> Mapping[str, Any]:
+    token = rev.strip()
+    if not token:
+        raise ParityHistoryError("Revision identifier must not be empty")
+
+    matches: list[Mapping[str, Any]] = []
+    if "@" in token:
+        rid_part, sha_part = token.split("@", 1)
+        sha_norm = sha_part.strip().lower()
+        matches = [
+            r
+            for r in records
+            if r["record_id"] == rid_part and r["declaration_sha256"].startswith(sha_norm)
+        ]
+    else:
+        exact_rid = [r for r in records if r["record_id"] == token]
+        if exact_rid:
+            matches = exact_rid
+        else:
+            norm = token.lower()
+            entry_norm = token.lstrip("#")
+            if entry_norm.isdigit():
+                padded = f"{int(entry_norm):012d}"
+                matches = [r for r in records if r["entry_id"] == padded or r["entry_id"] == entry_norm]
+            if not matches and len(norm) >= 6:
+                matches = [
+                    r
+                    for r in records
+                    if r["declaration_sha256"].startswith(norm)
+                    or str(r.get("implementation_revision") or "").lower().startswith(norm)
+                ]
+
+    if not matches:
+        raise ParityHistoryError(f"Revision {rev!r} not found in parity history")
+    if len(matches) > 1:
+        revs = [str(m["revision"]) for m in matches[:5]]
+        raise ParityHistoryError(
+            f"Revision {rev!r} is ambiguous ({len(matches)} matches: {revs}); pass <record_id>@<sha12>"
+        )
+    rec = matches[0]
+    if rec.get("_report_obj") is None:
+        raise ParityHistoryError(f"Revision {rec['revision']!r} has no graded result or report to diff")
+    return rec
+
+
+def _detect_regressions(diff: Mapping[str, Any]) -> list[dict[str, Any]]:
+    regressions: list[dict[str, Any]] = []
+    for vc in diff.get("verdict_changes") or ():
+        if not isinstance(vc, Mapping):
+            continue
+        v_from = str(vc.get("from") or "")
+        v_to = str(vc.get("to") or "")
+        if v_from in _PASSING_CELL_VERDICTS and v_to in _FAILING_CELL_VERDICTS:
+            regressions.append(
+                {
+                    "kind": "cell_verdict_regression",
+                    "cell_id": vc.get("cell_id"),
+                    "component_id": vc.get("component_id"),
+                    "use_id": vc.get("use_id"),
+                    "from": v_from,
+                    "to": v_to,
+                }
+            )
+    for cc in diff.get("clause_axis_changes") or ():
+        if not isinstance(cc, Mapping):
+            continue
+        axes = cc.get("axes")
+        if not isinstance(axes, Mapping):
+            continue
+        res_ax = axes.get("result")
+        if not isinstance(res_ax, Mapping):
+            continue
+        r_from = str(res_ax.get("from") or "")
+        r_to = str(res_ax.get("to") or "")
+        from_ok = r_from.startswith(("PASSES", "VALID"))
+        to_bad = r_to in ("FAILS", "CONTESTED", "INCONCLUSIVE", "NO RESULT")
+        if from_ok and to_bad:
+            regressions.append(
+                {
+                    "kind": "clause_result_regression",
+                    "clause_id": cc.get("clause_id"),
+                    "from": r_from,
+                    "to": r_to,
+                }
+            )
+    return regressions
+
+
+def diff_parity_history(
+    rev_a: str,
+    rev_b: str,
+    *,
+    tool: str = "",
+    reference: str = "",
+    parity_store: Path | str | None = None,
+    catalog_dir: Path | str | None = None,
+    start_dir: Path | None = None,
+    own_version: str = STANDARD_VERSION,
+) -> dict[str, Any]:
+    """Compare two parity record revisions in history and report regressions (WP47)."""
+    _ = catalog_dir
+    store, store_res = require_parity_store(explicit=parity_store, start_dir=resolve_start_dir(start_dir))
+    all_records = _collect_versions(store, own_version=own_version)
+
+    want_tool = tool.strip()
+    want_ref = reference.strip()
+    pool = [
+        r
+        for r in all_records
+        if (not want_tool or r["tool"] == want_tool)
+        and (not want_ref or _matches_reference(r.get("references") or (), want_ref))
+    ]
+
+    rec_a = _resolve_history_revision(rev_a, pool)
+    rec_b = _resolve_history_revision(rev_b, pool)
+    rep_a = rec_a["_report_obj"]
+    rep_b = rec_b["_report_obj"]
+
+    diff = diff_parity_reports(rep_a, rep_b)
+    regressions = _detect_regressions(diff)
+    return {
+        **diff,
+        "history_schema_version": HISTORY_DIFF_SCHEMA_VERSION,
+        "parity_store": {"path": str(store.root), "layer": store_res.source},
+        "rev_a": {k: v for k, v in rec_a.items() if k != "_report_obj"},
+        "rev_b": {k: v for k, v in rec_b.items() if k != "_report_obj"},
+        "regressions": regressions,
+        "has_regressions": bool(regressions),
+    }
+
+
+__all__ = [
+    "HISTORY_DIFF_SCHEMA_VERSION",
+    "HISTORY_SCHEMA_VERSION",
+    "ParityHistoryError",
+    "diff_parity_history",
+    "query_parity_history",
+]

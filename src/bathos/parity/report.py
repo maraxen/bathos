@@ -37,12 +37,14 @@ from bathos.parity.pins import build_staleness_report_section
 from bathos.parity.provenance import _is_clean_room_decl, project_implementer_view
 from bathos.parity.schema import (
     ENVIRONMENT_STORE_KEYS,
+    PROBE_CONTRACT_VERSION_RE,
     WEIGHTS_CHECKPOINT_STATUSES_GRADABLE,
     SchemaVersionError,
     ValidationIssue,
     canonical_json,
     check_schema_version,
     evidence_run_counts_as_dirty,
+    get_probe_contract_version,
     parse_base_record_ref,
     resolve_authoritative_reference,
     revision11_missing_fields,
@@ -558,9 +560,13 @@ def build_parity_report(
         else _build_amendments_section(result=result)
     )
     # Report body WITHOUT badge (§9.3.3 no hash cycle)
+    probe_ver = result.get("probe_contract_version")
+    if not isinstance(probe_ver, str) or not probe_ver.strip():
+        probe_ver = get_probe_contract_version()
     report_body: dict[str, Any] = {
         "schema_version": REPORT_SCHEMA_VERSION,
         "standard_version": result.get("standard_version", "1.0.0"),
+        "probe_contract_version": probe_ver.strip(),
         "record_id": result["record_id"],
         "record_sha256": result["record_sha256"],
         "result_sha256": result_sha,
@@ -1669,6 +1675,10 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
         f"- **T1 Badge:** `{badge['t1']}`",
         f"- **T2 Hash:** `{badge['t2_sha256']}`",
         f"- **T3 Bundle Hash:** `{report['bundle_sha256']}`",
+        (
+            f"- **Versions:** standard `{report.get('standard_version', '1.0.0')}`, "
+            f"probe contract `{report.get('probe_contract_version', get_probe_contract_version())}`"
+        ),
         f"- **Evidence level:** {report.get('evidence_level', 'self_reported')}",
         f"- **Implementation:** `{tool['name']}@{impl_rev_disp}` ({tool['licence']})",
         f"- **Coverage:** {counts['passing']}/{counts['required']} passing "
@@ -1940,6 +1950,7 @@ th {{ background: #f6f8fa; }}
 <ul>
   <li><strong>T2 Body SHA-256:</strong> <code>{_e(badge['t2_sha256'])}</code></li>
   <li><strong>T3 Bundle SHA-256:</strong> <code>{_e(report['bundle_sha256'])}</code></li>
+  <li><strong>Versions:</strong> standard <code>{_e(report.get('standard_version', '1.0.0'))}</code>, probe contract <code>{_e(report.get('probe_contract_version', get_probe_contract_version()))}</code></li>
   <li><strong>Evidence level:</strong> {_e(report.get('evidence_level', 'self_reported'))}</li>
   <li><strong>Implementation:</strong> <code>{_e(tool['name'])}@{_e(impl_rev_disp)}</code></li>
   <li><strong>Coverage:</strong> {_e(counts['passing'])}/{_e(counts['required'])} passing (not_run={_e(counts['not_run'])}, not_covered={_e(counts['not_covered'])}, waived={_e(counts['waived'])})</li>
@@ -2045,6 +2056,16 @@ def validate_report_structure(report: Mapping[str, Any]) -> list[ValidationIssue
                         sv_res.warning or f"unsupported newer major standard_version {std_ver!r}",
                     )
                 )
+    if "probe_contract_version" in report:
+        pcv = report.get("probe_contract_version")
+        if not isinstance(pcv, str) or not PROBE_CONTRACT_VERSION_RE.match(pcv.strip()):
+            issues.append(
+                ValidationIssue(
+                    "report.probe_contract_version",
+                    "REPORT_SCHEMA",
+                    f"invalid probe_contract_version {pcv!r}",
+                )
+            )
     rset = report.get("reference_set")
     if rset is not None:
         if not isinstance(rset, Mapping):
