@@ -656,18 +656,30 @@ def _merge_parity_regime(metadata: str, parity_regime: dict[str, Any]) -> str:
     return json.dumps({"parity_regime": dict(parity_regime), "script_result": parsed})
 
 
-def _with_metadata_key(metadata: str, key: str, value: object, *, append: bool = False) -> str:
+def _with_metadata_key(
+    metadata: str,
+    key: str,
+    value: object,
+    *,
+    append: bool = False,
+    preserve_non_dict: bool = False,
+) -> str:
     """Return `metadata` with `key` set (or `value` appended to a list at `key`).
 
-    A payload that is not a JSON object is returned untouched: rewriting it would destroy the
-    script's own output, and the reason is already recorded in outcome_error_reason.
+    When ``preserve_non_dict=False`` (default), a payload that is not a JSON object is returned
+    untouched. When ``preserve_non_dict=True``, a non-object JSON payload is preserved under
+    ``"result"`` alongside ``key``.
     """
     try:
-        parsed = json.loads(metadata) if metadata else {}
+        parsed: object = json.loads(metadata) if metadata else {}
     except (json.JSONDecodeError, TypeError):
-        return metadata
+        if not preserve_non_dict:
+            return metadata
+        return json.dumps({"result": metadata, key: [value] if append else value})
     if not isinstance(parsed, dict):
-        return metadata
+        if not preserve_non_dict:
+            return metadata
+        return json.dumps({"result": parsed, key: [value] if append else value})
     if append:
         existing = parsed.get(key)
         items = list(existing) if isinstance(existing, list) else []
@@ -676,6 +688,22 @@ def _with_metadata_key(metadata: str, key: str, value: object, *, append: bool =
     else:
         parsed[key] = value
     return json.dumps(parsed)
+
+
+def _without_metadata_keys(metadata: str, *keys: str) -> str:
+    """Return `metadata` with runner-owned *keys* stripped if it is a JSON object."""
+    try:
+        parsed = json.loads(metadata) if metadata else {}
+    except (json.JSONDecodeError, TypeError):
+        return metadata
+    if not isinstance(parsed, dict):
+        return metadata
+    changed = False
+    for key in keys:
+        if key in parsed:
+            del parsed[key]
+            changed = True
+    return json.dumps(parsed) if changed else metadata
 
 
 def _sanity_failures(sanity_exprs: list[str], result: dict) -> list[str]:
@@ -3135,6 +3163,10 @@ def _run_script_impl(
     # WP12c: the child's own run id under its own name. BTH_RUN_ID is the remote-launch input
     # (runner.py: read when BTH_REMOTE_LAUNCH=1), so a nested `bth run` must not inherit it.
     env["BTH_CHILD_RUN_ID"] = run.id
+    if resolved_campaign_id:
+        env["BTH_CAMPAIGN_ID"] = resolved_campaign_id
+    else:
+        env.pop("BTH_CAMPAIGN_ID", None)
     # WP12c exit shim (spec 261123 §6.1). It is installed only when it can be used: environment
     # capture is on, a parity store resolves, and the child is Python. Otherwise PYTHONPATH and
     # BTH_SHIM_DIR are left alone, and the reason is recorded.
@@ -3534,6 +3566,73 @@ def _run_script_impl(
             status = "failed"
             if exit_code == 0:
                 exit_code = 1
+
+    # WP28 / Debt #3995: ingest and validate schema-conformant ProbeRecord JSON files from
+    # <BTH_OUTPUT_DIR>/probe_records/*.probe.json (stack-agnostic; fails closed on invalid records).
+    # Unconditionally strip runner-owned keys from script-emitted metadata so a script cannot
+    # spoof unvalidated `probe_records` or `probe_ingest_error` via $BTH_RESULTS_PATH.
+    metadata = _without_metadata_keys(metadata, "probe_records", "probe_ingest_error")
+    from bathos.errors import ProbeIngestError
+    from bathos.probe_ingest import ingest_probe_records
+
+    try:
+        probe_ingest = ingest_probe_records(
+            bth_output_dir,
+            run_id=run.id,
+            campaign_id=resolved_campaign_id or "",
+        )
+    except ProbeIngestError as exc:
+        err_code = BathosErrorCode.PROBE_INGEST_ERROR.value
+        hint = RESOLUTION_HINTS[BathosErrorCode.PROBE_INGEST_ERROR]
+        probe_err_msg = str(exc)
+        event(
+            "run.probe_ingest_failed",
+            run_uuid=run.id,
+            error_code=err_code,
+            error=probe_err_msg,
+        )
+        event(
+            "run.error",
+            phase="probe_ingest",
+            exc_type=type(exc).__name__,
+            exc_msg=probe_err_msg,
+        )
+        print(f"Error: {err_code}: {probe_err_msg}", file=sys.stderr)
+        collected = run_advisories_var.get(None)
+        if collected is not None:
+            collected.append(
+                {
+                    "code": err_code,
+                    "message": probe_err_msg,
+                    "resolution_hint": hint,
+                }
+            )
+        outcome = "error"
+        outcome_error_reason = f"{err_code}: {probe_err_msg}"
+        status = "failed"
+        if exit_code == 0:
+            exit_code = 1
+        metadata = _with_metadata_key(
+            metadata,
+            "probe_ingest_error",
+            {"error_code": err_code, "error": probe_err_msg},
+            preserve_non_dict=True,
+        )
+    else:
+        if probe_ingest.records:
+            metadata = _with_metadata_key(
+                metadata,
+                "probe_records",
+                probe_ingest.to_metadata_list(),
+                preserve_non_dict=True,
+            )
+            event(
+                "run.probe_records_ingested",
+                run_uuid=run.id,
+                count=len(probe_ingest.records),
+                probe_ids=[rec.record.probe_id for rec in probe_ingest.records],
+                stacks=list(probe_ingest.stacks),
+            )
 
     # #3097 Post-guard epistemic outcome finalization: runs after [sanity], [invariants], and
     # synthetic_guard regardless of whether sidecar is None, never overriding failed/invalid runs.

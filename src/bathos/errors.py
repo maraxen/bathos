@@ -295,6 +295,9 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     # Parity WP47 history and schema evolution error (spec 261123 §3.15.4-5, §12.2 WP47).
     PARITY_HISTORY_ERROR = "parity_history_error"
 
+    # Parity WP28 / Debt #3995 probe record ingest validation error.
+    PROBE_INGEST_ERROR = "probe_ingest_error"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -510,6 +513,8 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.AMBIGUOUS_WORKSPACE_ROOT: "Multiple or mixed MCP workspace roots are active; pass an explicit project_root argument or set BTH_WORKSPACE_ROOT.",
     # Parity WP47 history and schema evolution (spec 261123 §3.15.4-5, §12.2 WP47).
     BathosErrorCode.PARITY_HISTORY_ERROR: "Check the parity store path, revision identifiers (`<record_id>@<sha12>` or `<record_id>`), and registered schema upgrade functions (`bth parity history`).",
+    # Parity WP28 / Debt #3995 probe record ingest validation error.
+    BathosErrorCode.PROBE_INGEST_ERROR: "Ensure every probe record under <BTH_OUTPUT_DIR>/probe_records/*.probe.json conforms to PROBE_RECORD_JSON_SCHEMA and includes a non-empty, known device_kind when stage >= 2.",
 }
 
 
@@ -882,6 +887,8 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "AmbiguousWorkspaceRootError": BathosErrorCode.AMBIGUOUS_WORKSPACE_ROOT,
     # Parity WP47 history & schema evolution (spec 261123 §3.15.4-5)
     "ParityHistoryError": BathosErrorCode.PARITY_HISTORY_ERROR,
+    # Parity WP28 / Debt #3995 probe record ingest
+    "ProbeIngestError": BathosErrorCode.PROBE_INGEST_ERROR,
 }
 
 
@@ -1861,3 +1868,9 @@ class ParityReadinessError(BathosError):
     """Raised when ``bth parity readiness`` encounters invalid input or unmet readiness constraints (WP50)."""
 
     code: BathosErrorCode = BathosErrorCode.PARITY_READINESS_ERROR
+
+
+class ProbeIngestError(BathosError, ValueError):
+    """Raised when ``bathos.probe_ingest`` rejects a malformed or non-conformant probe record (WP28)."""
+
+    code: BathosErrorCode = BathosErrorCode.PROBE_INGEST_ERROR
