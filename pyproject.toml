@@ -47,8 +47,8 @@ dependencies = [
     # 0.1.7: cisternal.shadow -- shadow-mode emitters, mode-state TOMLs and
     # `cisternal shadow check` (Bearings AC-9 gate, spec 261104 T7).
     "cisternal>=0.1.7",
-    # WP27/WP49c/WP52: runtime dependency for cisternal_core.pack, probe, compare, and v1 parity schemas.
-    "cisternal-core>=0.1.0",
+    # WP27/WP49c/WP52/WP54: runtime dependency for cisternal_core.pack, probe, compare[numpy], and v1 parity schemas.
+    "cisternal-core[numpy]>=0.1.0",
     # backlog #4702: bathos/cli_cyclopts.py (the real `bth` CLI as of the final
     # cutover) wires directly against cisternal's cyclopts-based wire() --
     # declared here since it's imported directly, not just pulled in
