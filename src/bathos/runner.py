@@ -290,7 +290,7 @@ def _check_pre_run_parity_store_mismatch(
         decl_path = (bundle_path.parent / sidecar.parity_declaration).resolve()
         try:
             decl_res = resolve_parity_store(start_dir=resolve_start_dir(decl_path), env=os.environ)
-        except ParityStoreConfigError:
+        except (ParityStoreConfigError, OSError):
             decl_res = None
         if decl_res is not None and decl_res.path is not None:
             decl_store = decl_res.path.resolve()
@@ -306,7 +306,7 @@ def _check_pre_run_parity_store_mismatch(
         if getattr(prereg, "store_mismatch", False) and decl_res is not None and decl_res.path is not None:
             try:
                 sc_res = resolve_parity_store(start_dir=resolve_start_dir(bundle_path), env=os.environ)
-            except ParityStoreConfigError:
+            except (ParityStoreConfigError, OSError):
                 sc_res = None
             if sc_res is not None and sc_res.path is not None and sc_res.path.resolve() != decl_res.path.resolve():
                 _emit_parity_store_mismatch(
@@ -322,7 +322,7 @@ def _check_pre_run_parity_store_mismatch(
     if anchor is not None:
         try:
             script_res = resolve_parity_store(start_dir=resolve_start_dir(anchor), env=os.environ)
-        except ParityStoreConfigError:
+        except (ParityStoreConfigError, OSError):
             script_res = None
         if script_res is not None and script_res.path is not None:
             script_store = script_res.path.resolve()
