@@ -261,11 +261,10 @@ def _module_upstreams(declaration: Mapping[str, Any]) -> list[str]:
 
 
 def _marked_worktree_cwd() -> bool:
-    """WP24 marker check: cwd inside a worktree that carries the WP24 marker file.
+    """WP24 marker check: cwd inside a worktree that carries `.bathos-cleanroom.toml`."""
+    from bathos.parity.cleanroom_policy import find_cleanroom_marker
 
-    Inert until WP24 exists (spec CR-1, "Who runs open and seal"); always false.
-    """
-    return False
+    return find_cleanroom_marker() is not None
 
 
 def _record_exposure_at_open(
