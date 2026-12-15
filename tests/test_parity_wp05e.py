@@ -48,7 +48,7 @@ from bathos.registry.proving import ProvingEntryResult, ProvingRecord
 from bathos.registry.store import save_drift_record, save_proving_record, save_registry
 from bathos.schema import Run
 from tests._parity_clock import freeze_ledger_clock, set_ledger_clock
-from tests._parity_compared_calls import both_sides, matching_both_sides, seed_passing_nc
+from tests._parity_compared_calls import matching_both_sides, seed_passing_nc
 from tests._parity_env_seed import install_code_key_seed, without_declared_frameworks
 from tests._parity_judgements import (
     install_declare_seed,
@@ -929,7 +929,7 @@ from bathos.parity.npy_stdlib import RawArray
 
 arr = RawArray.from_sequence([1.0, 2.0], dtype="<f4")
 with compared_call(side="ours", frameworks=["none"]) as cc:
-    cc.call(lambda x: x, 0)
+    cc.call(lambda x: x, arr)
 
 write_cell_evidence(
     store=Path({str(store_dir)!r}),
@@ -976,15 +976,16 @@ write_cell_evidence(
             {},
             {"": 10},
         ):
+            ours_arr = {"scores": np.array([1.0], dtype=np.float32)}
             with pytest.raises(CellEvidenceError):
                 write_cell_evidence(
                     store=store,
                     record_id="nc8-bad",
                     cell_id="c1",
                     run_id="r1",
-                    ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
+                    ours_arrays=ours_arr,
                     input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
-                    compared_calls=both_sides(),
+                    compared_calls=matching_both_sides(ours_arr, ours_arr),
                     input_shapes=bad_shapes,  # type: ignore[arg-type]
                 )
             bad_manifest = json.loads(json.dumps({k: v for k, v in m1.items() if k != "manifest_sha256"}))

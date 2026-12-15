@@ -11531,7 +11531,7 @@ def parity_amend_tool(
         derived_from_observation=derived_from_observation or None,
         phase=phase or None,
         parity_store=pstore if parity_store else None,
-        catalog_dir=cat_dir,
+        catalog_dir=cat_dir if catalog_dir or cat_dir.is_dir() else None,
         output_path=opath if output_path else None,
         judgement_store=jstore if judgement_store else None,
     )
@@ -11979,14 +11979,14 @@ def parity_audit_tool(
     decl_path: str = "",
     report_path: str = "",
     catalog_dir: str = "",
+    force_regression_reason: str = "",
     json_output: bool = False,
 ) -> dict:
     """Audit parity store integrity (no target) or a single parity record (WP02 / WP29a)."""
-    from bathos.errors import EXCEPTION_TO_CODE
+    from bathos.errors import EXCEPTION_TO_CODE, AuditUsageError
     from bathos.parity.audit import audit_parity_store
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.record_audit import (
-        AuditUsageError,
         ParityRecordAuditError,
         audit_parity_record,
     )
@@ -11994,6 +11994,15 @@ def parity_audit_tool(
 
     start_dir = _require_project_root(project_root).resolve()
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=start_dir)
+    if catalog_dir.strip() and not Path(cat_dir).resolve().is_dir():
+        code = EXCEPTION_TO_CODE.get("AuditUsageError", BathosErrorCode.INVALID_PARAM)
+        return {
+            "ok": False,
+            "error": f"Catalog directory not found: {Path(cat_dir).resolve()}",
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+            "exit_code": 2,
+        }
     if target.strip():
         try:
             verdict = audit_parity_record(
@@ -12006,6 +12015,10 @@ def parity_audit_tool(
                 catalog_dir=cat_dir,
                 start_dir=start_dir,
                 track_run=True,
+                force_regression_reason=(
+                    None if force_regression_reason == "" else force_regression_reason
+                ),
+                _require_catalog_exists=bool(catalog_dir.strip()),
             )
         except AuditUsageError as exc:
             code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.INVALID_PARAM)
@@ -12067,6 +12080,15 @@ def parity_audit_tool(
             start_dir=start_dir,
             result_paths=result_paths,
         )
+    except AuditUsageError as exc:
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.INVALID_PARAM)
+        return {
+            "ok": False,
+            "error": str(exc),
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+            "exit_code": 2,
+        }
     except (
         ParityLedgerError,
         ParityStoreConfigError,
@@ -12117,6 +12139,7 @@ async def mcp_parity_audit_tool(
     decl_path: str = "",
     report_path: str = "",
     catalog_dir: str = "",
+    force_regression_reason: str = "",
     json_output: bool = False,
 ) -> dict:
     """Audit parity store integrity (no target) or a single parity record (WP02 / WP29a)."""
@@ -12129,6 +12152,7 @@ async def mcp_parity_audit_tool(
         decl_path=decl_path,
         report_path=report_path,
         catalog_dir=catalog_dir,
+        force_regression_reason=force_regression_reason,
         json_output=json_output,
     )
 
@@ -12262,7 +12286,7 @@ def parity_stale_tool(
                 if parity_store and not Path(parity_store).is_absolute()
                 else (parity_store or None)
             ),
-            catalog_dir=cat_dir,
+            catalog_dir=cat_dir if catalog_dir or cat_dir.is_dir() else None,
             against_rev=against or None,
             reference_heads=reference_heads,
         )

@@ -39,7 +39,7 @@ from bathos.blast_radius import (
     read_ledger_fragments,
 )
 from bathos.config import default_catalog_dir
-from bathos.errors import ParityStaleError
+from bathos.errors import AuditUsageError, ParityStaleError
 from bathos.index import connect_read
 from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.exit_shim import ExitShimError, load_loaded_files
@@ -1347,8 +1347,16 @@ def _resolve_record_artifacts(
     if not raw_rec and _result_obj is None:
         raise ParityStaleError("record identifier or path is required")
     cand = Path(raw_rec) if raw_rec else None
-    res_p: Path | None = Path(result_path).resolve() if result_path is not None else None
-    d_p: Path | None = Path(decl_path).resolve() if decl_path is not None else None
+    res_p: Path | None = None
+    if result_path is not None and str(result_path).strip():
+        res_p = Path(result_path).resolve()
+        if not res_p.is_file():
+            raise AuditUsageError(f"Result path not found or not a file: {res_p}")
+    d_p: Path | None = None
+    if decl_path is not None and str(decl_path).strip():
+        d_p = Path(decl_path).resolve()
+        if not d_p.is_file():
+            raise AuditUsageError(f"Declaration path not found or not a file: {d_p}")
 
     if cand is not None and cand.is_file():
         if cand.name.endswith(".parity.result.json") or cand.suffix == ".json":
@@ -1363,10 +1371,27 @@ def _resolve_record_artifacts(
                 companion = _default_result_from_decl(d_p)
                 if companion.is_file():
                     res_p = companion
+    elif raw_rec and (
+        (cand is not None and cand.exists())
+        or raw_rec.endswith((".json", ".toml"))
+        or "/" in raw_rec
+        or "\\" in raw_rec
+    ):
+        raise AuditUsageError(f"Record artifact file not found: {raw_rec}")
 
     anchor = resolve_start_dir(d_p or res_p)
+    explicit_store = (
+        parity_store is not None
+        and bool(str(parity_store).strip())
+        and str(parity_store).strip().lower() != "none"
+    )
     store, _ = require_parity_store(explicit=parity_store, start_dir=anchor)
-    _ = catalog_dir
+    if explicit_store and not store.root.is_dir():
+        raise AuditUsageError(f"Parity store directory not found: {store.root}")
+    if catalog_dir is not None and str(catalog_dir).strip():
+        cat_check = Path(catalog_dir).resolve()
+        if not cat_check.is_dir():
+            raise AuditUsageError(f"Catalog directory not found: {cat_check}")
 
     result_obj: dict[str, Any] | None = dict(_result_obj) if _result_obj is not None else None
     if result_obj is None and res_p is not None:

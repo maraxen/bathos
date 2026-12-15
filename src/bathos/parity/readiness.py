@@ -188,9 +188,21 @@ def _resolve_readiness_inputs(
         raise ValueError("record is required")
 
     cand = Path(raw_target)
-    res_p: Path | None = Path(result_path).resolve() if result_path else None
-    d_p: Path | None = Path(decl_path).resolve() if decl_path else None
-    rep_p: Path | None = Path(report_path).resolve() if report_path else None
+    res_p: Path | None = None
+    if result_path is not None and str(result_path).strip():
+        res_p = Path(result_path).resolve()
+        if not res_p.is_file():
+            raise AuditUsageError(f"Result path not found or not a file: {res_p}")
+    d_p: Path | None = None
+    if decl_path is not None and str(decl_path).strip():
+        d_p = Path(decl_path).resolve()
+        if not d_p.is_file():
+            raise AuditUsageError(f"Declaration path not found or not a file: {d_p}")
+    rep_p: Path | None = None
+    if report_path is not None and str(report_path).strip():
+        rep_p = Path(report_path).resolve()
+        if not rep_p.is_file():
+            raise AuditUsageError(f"Report path not found or not a file: {rep_p}")
     res_obj: dict[str, Any] | None = None
     rep_obj: dict[str, Any] | None = None
     decl_obj: dict[str, Any] | None = None
@@ -227,7 +239,14 @@ def _resolve_readiness_inputs(
         record_id = validate_safe_store_segment(raw_target, "record_id")
 
     anchor_dir = resolve_start_dir(d_p or res_p or rep_p or start_dir)
+    explicit_store = (
+        parity_store is not None
+        and bool(str(parity_store).strip())
+        and str(parity_store).strip().lower() != "none"
+    )
     store, _store_res = require_parity_store(explicit=parity_store, start_dir=anchor_dir)
+    if explicit_store and not store.root.is_dir():
+        raise AuditUsageError(f"Parity store directory not found: {store.root}")
     reg_meta = _find_reg_meta(store, record_id)
 
     if res_p is None:
@@ -1540,8 +1559,10 @@ def evaluate_readiness(
     )
 
     cat_p: Path | None = None
-    if catalog_dir is not None:
+    if catalog_dir is not None and str(catalog_dir).strip():
         cat_p = Path(catalog_dir).resolve()
+        if not cat_p.is_dir():
+            raise AuditUsageError(f"Catalog directory not found: {cat_p}")
     else:
         env_cat = os.environ.get("BTH_CATALOG_DIR", "").strip()
         if env_cat:

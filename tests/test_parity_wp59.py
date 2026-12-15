@@ -329,7 +329,7 @@ class TestA100StringArray:
             ours_arrays={"resnames": sa_2d},
             reference_arrays={"resnames": sa_2d},
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
-            compared_calls=both_sides(),
+            compared_calls=matching_both_sides({"resnames": sa_2d}, {"resnames": sa_2d}),
         )
         assert manifest["ours_arrays"]["resnames"]["dtype"] == "str.utf8"
         assert manifest["ours_arrays"]["resnames"]["shape"] == [2, 2]
@@ -767,7 +767,9 @@ class TestCorpusAndPerInput:
                 },
                 corpus_sha256=csha,
                 input_sha256={"ours": [extra_sha], "reference": [extra_sha]},
-                compared_calls=both_sides(),
+                compared_calls=matching_both_sides(
+                    {"x": np.array([1.0])}, {"x": np.array([1.0])}
+                ),
             )
 
         # Path traversal in packed array key refused
@@ -785,7 +787,9 @@ class TestCorpusAndPerInput:
                 },
                 corpus_sha256=csha,
                 input_sha256={"ours": [c_list[0]], "reference": [c_list[0]]},
-                compared_calls=both_sides(),
+                compared_calls=matching_both_sides(
+                    {"../evil": np.array([1.0])}, {"x": np.array([1.0])}
+                ),
             )
 
         # Subset evidence (missing c_list[2]) + crash-vs-crash on c_list[1] -> fail with kind_shortfall

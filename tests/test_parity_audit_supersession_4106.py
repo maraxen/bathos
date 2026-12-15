@@ -306,7 +306,14 @@ def _write_run_and_evidence(
         ),
         fx["cat_dir"],
     )
-    calls = keyed_both_sides(fx["store_dir"], run_id, package="aminx")
+    scores_arr = np.array([1.0, 2.0], dtype=np.float32)
+    calls = keyed_both_sides(
+        fx["store_dir"],
+        run_id,
+        package="aminx",
+        ours_arrays={"scores": scores_arr},
+        ref_arrays={"scores": scores_arr},
+    )
     for rec in calls:
         rec["runtime_versions"] = {"ours": "none", "reference": "none"}
     for cid in cell_ids:
@@ -315,8 +322,8 @@ def _write_run_and_evidence(
             record_id=fx["record_id"],
             cell_id=cid,
             run_id=run_id,
-            ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
+            ours_arrays={"scores": scores_arr},
+            reference_arrays={"scores": scores_arr},
             input_sha256={"ours": [fx["ours_in_sha"]], "reference": [fx["ref_in_sha"]]},
             ref_env_blob_sha256=ref_env_sha,
             witnesses={"reference_checkout": {"commit": DEFAULT_TEST_COMMITS["test"], "dirty": False, "status": "ok"}},
@@ -675,7 +682,7 @@ def test_bth_run_store_mismatch_warning_fires_cleanly(
         "calls = []\n"
         "for side in ('ours', 'reference'):\n"
         "    with compared_call(side=side, frameworks=['none']) as cc:\n"
-        "        cc.call(lambda x: x, 0)\n"
+        "        cc.call(lambda x: x, np.array([1.0], dtype=np.float32))\n"
         "    calls.extend(cc.records)\n"
         "write_cell_evidence(\n"
         "    store=store_dir,\n"
@@ -818,7 +825,7 @@ def test_bth_run_store_mismatch_warning_fires_cleanly(
         "calls = []\n"
         "for side in ('ours', 'reference'):\n"
         "    with compared_call(side=side, frameworks=['none']) as cc:\n"
-        "        cc.call(lambda x: x, 0)\n"
+        "        cc.call(lambda x: x, np.array([1.0], dtype=np.float32))\n"
         "    calls.extend(cc.records)\n"
         "write_cell_evidence(\n"
         "    store=store_dir,\n"

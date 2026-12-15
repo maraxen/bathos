@@ -317,6 +317,8 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     CLEANROOM_DENY_LOG_ERROR = "cleanroom_deny_log_error"
     # Parity WP25 clean-room trace audit & leak scan error (spec 261123 §5.4).
     CLEANROOM_AUDIT_ERROR = "cleanroom_audit_error"
+    # Parity record audit pointer regression refusal (#4119).
+    PARITY_AUDIT_REGRESSION = "parity_audit_regression"
 
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
@@ -551,6 +553,8 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.CLEANROOM_DENY_LOG_ERROR: "Verify the parity store deny log and session latch files are writable and untampered.",
     # Parity WP25 clean-room trace audit & leak scan error.
     BathosErrorCode.CLEANROOM_AUDIT_ERROR: "Check the parity record declaration, worktree path, deny policy, transcript archive, and parity store before re-running `bth cleanroom audit`.",
+    # Parity record audit pointer regression refusal (#4119).
+    BathosErrorCode.PARITY_AUDIT_REGRESSION: "Re-run `bth parity audit` with full tier/check coverage (including --report-path and without --cell), or pass --force-regression-reason with a non-empty justification to override the pointer.",
 }
 
 
@@ -819,6 +823,7 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     # Parity WP29a record-level audit (spec 261123 §10.4)
     "ParityRecordAuditError": BathosErrorCode.CATALOG_ERROR,
     "AuditUsageError": BathosErrorCode.INVALID_PARAM,
+    "AuditRegressionError": BathosErrorCode.PARITY_AUDIT_REGRESSION,
     # Parity Ring 2 (WP03b, WP10a, WP10b, WP11, WP44, WP58; spec 261123)
     "SchemaVersionError": BathosErrorCode.DOCUMENT_INVALID,
     "PortableRecordError": BathosErrorCode.CATALOG_ERROR,
@@ -1986,3 +1991,9 @@ class CleanroomAuditError(BathosError):
     """Raised when clean-room trace audit, spec leak scan, or audit persistence fails (WP25)."""
 
     code: BathosErrorCode = BathosErrorCode.CLEANROOM_AUDIT_ERROR
+
+
+class AuditUsageError(ValueError):
+    """Raised when parity audit / inspection commands receive invalid usage or missing explicit paths (-> exit 2)."""
+
+    code: BathosErrorCode = BathosErrorCode.INVALID_PARAM

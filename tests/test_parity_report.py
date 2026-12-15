@@ -43,7 +43,7 @@ from bathos.parity.schema import ALL_G_CODES, compute_cell_id, render_declaratio
 from bathos.parity.store import ParityStore
 from bathos.schema import Run
 from tests._parity_clock import freeze_ledger_clock
-from tests._parity_compared_calls import both_sides, matching_both_sides, seed_passing_nc
+from tests._parity_compared_calls import matching_both_sides, seed_passing_nc
 from tests._parity_env_seed import (
     complete_reference_env_blob,
     install_code_key_seed,
@@ -307,15 +307,20 @@ def _build_graded_fixture(tmp_path: Path, *, run_evidence: bool = True) -> tuple
             Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r1", exit_code=0, status="completed", outcome="pass"),
             cat_dir,
         )
+        ours_arr = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
+        ref_arr = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
         write_cell_evidence(
             store=store_dir,
             record_id="demo-report-v1",
             cell_id=cid,
             run_id="r1",
-            ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
+            ours_arrays=ours_arr,
+            reference_arrays=ref_arr,
             # A real stored code key: the CLI verify below runs in a subprocess, where the seed is absent.
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=keyed_both_sides(store_dir, "r1"),
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            compared_calls=keyed_both_sides(
+                store_dir, "r1", ours_arrays=ours_arr, ref_arrays=ref_arr
+            ),
             witnesses={"reference_checkout": {"commit": "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f", "dirty": False, "status": "ok"}},
             ref_env_blob_sha256=complete_reference_env_blob(store_dir),  # G07: a live reference needs its env
         )
@@ -475,14 +480,17 @@ class TestReportGenerationAndNegativeControls:
             Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(d20), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-ex20", exit_code=0, status="completed", outcome="pass"),
             cat_dir,
         )
+        ours_ex20 = {"scores": np.array([1.001], dtype=np.float32)}
+        ref_ex20 = {"scores": np.array([1.0], dtype=np.float32)}
         write_cell_evidence(
             store=store_dir,
             record_id="aminx-parity-v1",
             cell_id=cid,
             run_id="r-ex20",
-            ours_arrays={"scores": np.array([1.001], dtype=np.float32)},
-            reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]}, compared_calls=both_sides(),
+            ours_arrays=ours_ex20,
+            reference_arrays=ref_ex20,
+            input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+            compared_calls=matching_both_sides(ours_ex20, ref_ex20),
         )
         d20.write_text(d20.read_text(encoding="utf-8").replace("atol = 1e-6", "atol = 1e-2"), encoding="utf-8")
         graded = grade_parity_record(d20, parity_store=store_dir, catalog_dir=cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False)
@@ -910,14 +918,16 @@ class TestReportCoreAndDisclosureTiers:
             Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(s_decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-sealed", exit_code=0, status="completed", outcome="pass"),
             s_cat_dir,
         )
+        s_ours = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
         write_cell_evidence(
             store=s_store,
             record_id="sealed-badge-v1",
             cell_id=s_cid,
             run_id="r-sealed",
-            ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
+            ours_arrays=s_ours,
             reference_dump_sha256=dump_sha,
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            compared_calls=matching_both_sides(s_ours, s_ours),
         )
         g_sealed = grade_parity_record(
             s_decl_path, parity_store=s_store_dir, catalog_dir=s_cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False
@@ -1079,14 +1089,17 @@ class TestReportCoreAndDisclosureTiers:
             ),
             cat_dir,
         )
+        ours_re = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
+        ref_re = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
         write_cell_evidence(
             store=store_dir,
             record_id="demo-report-v1",
             cell_id=cid,
             run_id="r-reexec-manifest",
-            ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
+            ours_arrays=ours_re,
+            reference_arrays=ref_re,
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            compared_calls=matching_both_sides(ours_re, ref_re),
             evidence_level="reexecuted",
         )
         g_re = grade_parity_record(
@@ -1174,23 +1187,27 @@ class TestReportCoreAndDisclosureTiers:
             ),
             cat_dir,
         )
+        ours_e = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
+        ref_e = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
         write_cell_evidence(
             store=store_dir,
             record_id="demo-report-v1",
             cell_id=cid,
             run_id="r-fail-e",
-            ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
+            ours_arrays=ours_e,
+            reference_arrays=ref_e,
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            compared_calls=matching_both_sides(ours_e, ref_e),
         )
         write_cell_evidence(
             store=store_dir,
             record_id="demo-report-v1",
             cell_id=cid,
             run_id="r-pass-e",
-            ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
+            ours_arrays=ours_e,
+            reference_arrays=ref_e,
+            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+            compared_calls=matching_both_sides(ours_e, ref_e),
         )
         compact(cat_dir)
         add_supersession_edge("run", "r-fail-e", "run", "r-pass-e", "retried after transient failure", catalog_dir=cat_dir)

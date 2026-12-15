@@ -28,7 +28,7 @@ from typing import Any
 import tomlkit
 
 from bathos.config import default_catalog_dir
-from bathos.errors import ParityAmendError
+from bathos.errors import AuditUsageError, ParityAmendError
 from bathos.parity.amendments_g26 import classify_declaration_diff
 from bathos.parity.declare import (
     ParityDeclareError,
@@ -288,8 +288,16 @@ def amend_parity_record(
     not_actor: JudgementActor | Mapping[str, Any] | None = None,
 ) -> AmendResult:
     """Write a new amended declaration version and append its superseding ledger entry (WP04)."""
+    if catalog_dir is not None and str(catalog_dir).strip():
+        cat_check = Path(catalog_dir).resolve()
+        if not cat_check.is_dir():
+            raise AuditUsageError(f"Catalog directory not found: {cat_check}")
     _ = _resolve_catalog_dir(catalog_dir)
     dpath = Path(decl_path).resolve()
+    if result_path is not None and str(result_path).strip():
+        explicit_res_path = Path(result_path).resolve()
+        if not explicit_res_path.is_file():
+            raise AuditUsageError(f"Result path not found or not a file: {explicit_res_path}")
     try:
         raw_bytes, data = load_parsed_declaration(dpath)
     except ParityDeclareError as exc:
@@ -317,7 +325,14 @@ def amend_parity_record(
     record_id = validate_safe_store_segment(str(parity_sec.get("record_id", "")), "record_id")
     mode = str(parity_sec.get("mode", "")).strip()
 
+    explicit_store = (
+        parity_store is not None
+        and bool(str(parity_store).strip())
+        and str(parity_store).strip().lower() != "none"
+    )
     store, _store_res = require_parity_store(explicit=parity_store, start_dir=resolve_start_dir(dpath))
+    if explicit_store and not store.root.is_dir():
+        raise AuditUsageError(f"Parity store directory not found: {store.root}")
     j_store_root = _resolve_judgement_store_root(store, judgement_store)
     res_path = Path(result_path).resolve() if result_path is not None else _default_result_path(dpath)
 

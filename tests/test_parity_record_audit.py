@@ -280,7 +280,14 @@ def _build_clean_fixture(
         ours_in_sha = hashlib.sha256(ours_in_bytes).hexdigest()
         ref_in_sha = hashlib.sha256(ref_in_bytes).hexdigest()
 
-    calls = keyed_both_sides(store_dir, run_id, package="aminx")
+    scores_arr = np.array([1.0, 2.0], dtype=np.float32)
+    calls = keyed_both_sides(
+        store_dir,
+        run_id,
+        package="aminx",
+        ours_arrays={"scores": scores_arr},
+        ref_arrays={"scores": scores_arr},
+    )
     for rec in calls:
         if rec.get("side") == "reference":
             rec["runtime_versions"] = {"ours": "none", "reference": "none"}
@@ -291,8 +298,8 @@ def _build_clean_fixture(
         record_id=record_id,
         cell_id=cid,
         run_id=run_id,
-        ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
+        ours_arrays={"scores": scores_arr},
+        reference_arrays={"scores": scores_arr},
         input_sha256={"ours": [ours_in_sha], "reference": [ref_in_sha]},
         ref_env_blob_sha256=env_sha,
         witnesses={"reference_checkout": {"commit": DEFAULT_TEST_COMMITS["test"], "dirty": False, "status": "ok"}},
@@ -647,7 +654,14 @@ def test_wp29a_nc11_registry_unverified_not_run(tmp_path: Path) -> None:
     decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
     pc = decl["cell_plan"][0]
     cid = compute_cell_id(pc["component_id"], pc["use_id"], pc["knob_setting"], pc["axis_value"], pc["data_tier"], pc["pairing"])
-    calls = keyed_both_sides(store_dir, "run-notrun-a", package="aminx")
+    nr_arr = np.array([1.0], dtype=np.float32)
+    calls = keyed_both_sides(
+        store_dir,
+        "run-notrun-a",
+        package="aminx",
+        ours_arrays={"scores": nr_arr},
+        ref_arrays={"scores": nr_arr},
+    )
     for rec in calls:
         rec["runtime_versions"] = {"ours": "none", "reference": "none"}
     write_cell_evidence(
@@ -655,8 +669,8 @@ def test_wp29a_nc11_registry_unverified_not_run(tmp_path: Path) -> None:
         record_id="wp29a-notrun-v1",
         cell_id=cid,
         run_id="run-notrun-a",
-        ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
-        reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
+        ours_arrays={"scores": nr_arr},
+        reference_arrays={"scores": nr_arr},
         input_sha256={"ours": [put_input_bytes(store, b"o").sha256], "reference": [put_input_bytes(store, b"r").sha256]},
         ref_env_blob_sha256=env_sha,
         witnesses={"reference_checkout": {"commit": DEFAULT_TEST_COMMITS["test"], "dirty": False, "status": "ok"}},

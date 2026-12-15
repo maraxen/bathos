@@ -1835,19 +1835,34 @@ class TestG25InvocationAndDigestIntegrity:
         ref_actual = np.array([9.0, 8.0], dtype=np.float32)
         _write_terminal_run(cat, dp, "r-spoof")
         env_sha = complete_reference_env_blob(store)
-        # Script calls ours (gets ours_actual in compared_calls), but stores ref_actual as ours_arrays!
-        calls = _matching_calls({"scores": ours_actual}, {"scores": ref_actual}, store=store, run_id="r-spoof")
-        write_cell_evidence(
+        # Script writes valid manifest, then manifest is tampered on disk so ours_arrays != compared_calls
+        # (grade-time G25 backstop catches digest_mismatch even if ingest check was bypassed).
+        calls_valid = _matching_calls({"scores": ref_actual}, {"scores": ref_actual}, store=store, run_id="r-spoof")
+        calls_spoofed = _matching_calls({"scores": ours_actual}, {"scores": ref_actual}, store=store, run_id="r-spoof")
+        _, manifest = write_cell_evidence(
             store=store,
             record_id="g25-spoof-v1",
             cell_id=cid,
             run_id="r-spoof",
-            ours_arrays={"scores": ref_actual},  # spoofed!
+            ours_arrays={"scores": ref_actual},
             reference_arrays={"scores": ref_actual},
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
-            compared_calls=calls,
+            compared_calls=calls_valid,
             witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
             ref_env_blob_sha256=env_sha,
+        )
+        import json
+
+        from bathos.parity.store import atomic_write_json
+
+        tampered = dict(manifest)
+        tampered["compared_calls"] = calls_spoofed
+        new_msha = ParityStore(store).put_bytes(
+            (json.dumps(tampered, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+        )
+        atomic_write_json(
+            store / "evidence" / "g25-spoof-v1" / "r-spoof" / f"{cid}.json",
+            {"manifest_sha256": new_msha, **tampered},
         )
         _seed_passing_nc(store, cat, dp, "g25-spoof-v1", "score-main")
         g = grade_parity_record(dp, parity_store=store, catalog_dir=cat, track_run=False)
