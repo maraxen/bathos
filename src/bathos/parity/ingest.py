@@ -74,7 +74,11 @@ class ParitySchemaDisagreementError(ParityIngestError):
 
 
 def _aware_dt(raw: str | datetime) -> datetime:
-    dt = raw if isinstance(raw, datetime) else datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    dt = (
+        raw
+        if isinstance(raw, datetime)
+        else datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    )
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
@@ -120,9 +124,7 @@ def _verify_schema_layer_agreement(
     bathos_issues: list[Any],
 ) -> None:
     if not isinstance(runner_verdict, Mapping) or "valid" not in runner_verdict:
-        raise ParityIngestError(
-            f"Bundle schema_validation missing runner verdict for {label!r}"
-        )
+        raise ParityIngestError(f"Bundle schema_validation missing runner verdict for {label!r}")
     runner_valid = bool(runner_verdict["valid"])
     runner_errs = runner_verdict.get("errors") or []
     bathos_valid = len(bathos_issues) == 0
@@ -150,7 +152,12 @@ def _verify_schema_layer_agreement(
 
 
 def _decoded_to_evidence_value(arr: Any) -> Any:
-    if hasattr(arr, "data") and hasattr(arr, "dtype") and hasattr(arr, "shape") and isinstance(arr.dtype, str):
+    if (
+        hasattr(arr, "data")
+        and hasattr(arr, "dtype")
+        and hasattr(arr, "shape")
+        and isinstance(arr.dtype, str)
+    ):
         return np.frombuffer(arr.data, dtype=np.dtype(arr.dtype)).reshape(arr.shape).copy()
     return arr
 
@@ -158,7 +165,12 @@ def _decoded_to_evidence_value(arr: Any) -> Any:
 def _recomputed_array_digest(arr: Any) -> str:
     if isinstance(arr, StringArray):
         return arr.canonical_digest()
-    if hasattr(arr, "data") and hasattr(arr, "dtype") and hasattr(arr, "shape") and isinstance(arr.dtype, str):
+    if (
+        hasattr(arr, "data")
+        and hasattr(arr, "dtype")
+        and hasattr(arr, "shape")
+        and isinstance(arr.dtype, str)
+    ):
         return canonical_array_digest(arr.dtype, arr.shape, arr.data)
     if hasattr(arr, "raw_bytes") and hasattr(arr, "dtype") and hasattr(arr, "shape"):
         return canonical_array_digest(str(arr.dtype), arr.shape, arr.raw_bytes)
@@ -326,14 +338,23 @@ def ingest_parity_bundle(
     _check_no_forbidden_bundle_keys(manifest, "$.bundle_manifest")
 
     decl_canon_sha = _canonical_sha256(decl_dict)
-    if manifest.get("declaration_sha256") != decl_canon_sha or anchor.get("declaration_sha256") != decl_canon_sha:
+    if (
+        manifest.get("declaration_sha256") != decl_canon_sha
+        or anchor.get("declaration_sha256") != decl_canon_sha
+    ):
         raise ParityIngestError(
             "Bundle declaration SHA-256 mismatch across declaration.json, bundle_anchor.json, and bundle_manifest.json"
         )
 
     record_id = str(decl_dict.get("parity", {}).get("record_id") or "").strip()
-    if not record_id or manifest.get("record_id") != record_id or anchor.get("record_id") != record_id:
-        raise ParityIngestError("Bundle record_id mismatch across declaration, anchor, and manifest")
+    if (
+        not record_id
+        or manifest.get("record_id") != record_id
+        or anchor.get("record_id") != record_id
+    ):
+        raise ParityIngestError(
+            "Bundle record_id mismatch across declaration, anchor, and manifest"
+        )
 
     anchored_dt = _aware_dt(anchor["anchored_at"])
     started_dt = _aware_dt(anchor["run_started_at"])
@@ -359,14 +380,22 @@ def ingest_parity_bundle(
         raise ParityIngestError("bundle_manifest.json cells must be a mapping")
     ev_validations = schema_val.get("cell_evidence")
     if not isinstance(ev_validations, Mapping):
-        raise ParityIngestError("bundle_manifest.json schema_validation.cell_evidence must be a mapping")
+        raise ParityIngestError(
+            "bundle_manifest.json schema_validation.cell_evidence must be a mapping"
+        )
 
     cell_payloads: dict[str, dict[str, Any]] = {}
     for cell_id, unit_id in cells_map.items():
         ev_rel = f"cells/{unit_id}/cell_evidence.json"
         try:
             ev_obj = json.loads(read_unit_member(bundle_dir, ev_rel).decode("utf-8"))
-        except (KeyError, FileNotFoundError, UnicodeDecodeError, ValueError, UnitPackRefused) as exc:
+        except (
+            KeyError,
+            FileNotFoundError,
+            UnicodeDecodeError,
+            ValueError,
+            UnitPackRefused,
+        ) as exc:
             raise ParityIngestError(f"Failed reading {ev_rel}: {exc}") from exc
         _check_no_forbidden_bundle_keys(ev_obj, f"$.cells[{cell_id}]")
         bathos_ev_issues = validate_cell_evidence_schema_layer(ev_obj)
@@ -382,7 +411,9 @@ def ingest_parity_bundle(
         adapter_manifest_bytes = read_unit_member(bundle_dir, "adapter_manifest.json")
         json.loads(adapter_manifest_bytes.decode("utf-8"))
     except (KeyError, FileNotFoundError, UnicodeDecodeError, ValueError, UnitPackRefused) as exc:
-        raise ParityIngestError(f"Missing or invalid adapter_manifest.json in {bundle_dir}: {exc}") from exc
+        raise ParityIngestError(
+            f"Missing or invalid adapter_manifest.json in {bundle_dir}: {exc}"
+        ) from exc
 
     # 2. Verify and decode all container arrays, recomputing canonical digests.
     decoded_cells: dict[str, tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = {}
@@ -391,8 +422,16 @@ def ingest_parity_bundle(
         inputs_rel = f"cells/{unit_id}/inputs.json"
         try:
             json.loads(read_unit_member(bundle_dir, inputs_rel).decode("utf-8"))
-        except (KeyError, FileNotFoundError, UnicodeDecodeError, ValueError, UnitPackRefused) as exc:
-            raise ParityIngestError(f"Missing or invalid {inputs_rel} in {bundle_dir}: {exc}") from exc
+        except (
+            KeyError,
+            FileNotFoundError,
+            UnicodeDecodeError,
+            ValueError,
+            UnitPackRefused,
+        ) as exc:
+            raise ParityIngestError(
+                f"Missing or invalid {inputs_rel} in {bundle_dir}: {exc}"
+            ) from exc
         ours_arrays = _decode_and_verify_side_containers(
             bundle_dir=bundle_dir,
             side_prefix=f"cells/{unit_id}/ours",
@@ -431,7 +470,9 @@ def ingest_parity_bundle(
         try:
             rec_obj = json.loads(stripped)
         except ValueError as exc:
-            raise ParityIngestError(f"judgements.jsonl line {line_no} is invalid JSON: {exc}") from exc
+            raise ParityIngestError(
+                f"judgements.jsonl line {line_no} is invalid JSON: {exc}"
+            ) from exc
         parsed_rec = parse_judgement(rec_obj)
         existing_rec = existing_judgements.get(parsed_rec.id)
         if existing_rec is not None:
@@ -508,8 +549,23 @@ def ingest_parity_bundle(
         refresh_index(store.root, persist=True)
 
     # 6. Store env blobs + cell evidence in store.root.
-    ours_env_obj = json.loads(ours_env_bytes.decode("utf-8"))
-    ref_env_obj = json.loads(ref_env_bytes.decode("utf-8")) if ref_env_bytes is not None else {}
+    try:
+        ours_env_obj = json.loads(ours_env_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ParityIngestError(f"Invalid env/ours_env.json in {bundle_dir}: {exc}") from exc
+    if not isinstance(ours_env_obj, dict):
+        raise ParityIngestError(f"env/ours_env.json in {bundle_dir} must be a JSON object")
+
+    ref_env_obj: dict[str, Any] = {}
+    if ref_env_bytes is not None:
+        try:
+            parsed_ref_env = json.loads(ref_env_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ParityIngestError(f"Invalid env/ref_env.json in {bundle_dir}: {exc}") from exc
+        if not isinstance(parsed_ref_env, dict):
+            raise ParityIngestError(f"env/ref_env.json in {bundle_dir} must be a JSON object")
+        ref_env_obj = parsed_ref_env
+
     ours_env_sha = store.put_bytes(ours_env_bytes)
     ref_env_sha = store.put_bytes(ref_env_bytes) if ref_env_bytes is not None else None
 
@@ -603,7 +659,9 @@ def ingest_parity_bundle(
         runs_records.append(
             {
                 "id": str(ref_run_meta["run_id"]),
-                "project_slug": str(decl_dict.get("implementation", {}).get("name") or "standalone"),
+                "project_slug": str(
+                    decl_dict.get("implementation", {}).get("name") or "standalone"
+                ),
                 "command": f"parity-run {manifest['runner'].get('ref_adapter_kind') or 'reference'}",
                 "argv": ["parity-run", "--reference-adapter"],
                 "git_hash": str(ref_run_meta.get("git_hash") or ""),
@@ -654,7 +712,9 @@ def ingest_parity_bundle(
         "canonical_declaration_sha256": decl_canon_sha,
         "declaration_path": str(standalone_decl_path),
         "ours_run_id": str(ours_run_meta["run_id"]),
-        "ref_run_id": str(ref_run_meta["run_id"]) if isinstance(ref_run_meta, Mapping) and ref_run_meta.get("run_id") else None,
+        "ref_run_id": str(ref_run_meta["run_id"])
+        if isinstance(ref_run_meta, Mapping) and ref_run_meta.get("run_id")
+        else None,
         "ingested_cells": sorted(ingested_cells),
         "not_exposed_cells": sorted(not_exposed_list),
         "judgements_imported": imported_jdg_count,

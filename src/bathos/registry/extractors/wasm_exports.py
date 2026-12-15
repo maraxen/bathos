@@ -24,8 +24,15 @@ class WasmExportsExtractor:
     name = "wasm_exports"
 
     def extractor_sha256(self) -> str:
-        """Return SHA-256 of ``wasm_exports.py`` bytes."""
-        return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+        """Return SHA-256 over ``wasm_exports.py`` and ``bathos_parity_runner/extractors.py``."""
+        import bathos_parity_runner.extractors as runner_extractors
+
+        h = hashlib.sha256()
+        h.update(Path(__file__).read_bytes())
+        h.update(b"\x00")
+        if runner_extractors.__file__ is not None:
+            h.update(Path(runner_extractors.__file__).read_bytes())
+        return h.hexdigest()
 
     def extract(
         self,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+import math
 import struct
 import subprocess
 import sys
@@ -653,8 +654,11 @@ if args == ["--version"]:
 if "--invoke" in args:
     idx = args.index("--invoke")
     fn = args[idx + 1]
-    wasm_file = args[idx + 2]
-    call_args = [float(a) if "." in a else int(a) for a in args[idx + 3:]]
+    pos = args[idx + 2:]
+    if pos and pos[0] == "--":
+        pos = pos[1:]
+    wasm_file = pos[0]
+    call_args = [float(a) if "." in a else int(a) for a in pos[1:]]
     js = (
         "const fs=require('fs');"
         "const b=fs.readFileSync(process.argv[1]);"
@@ -781,7 +785,261 @@ sys.stdout.write(res.stdout)
         workdir=br_workdir,
         base_dir=tmp_path,
     )
+    br_out = invoke_adapter(
+        browser_manifest,
+        inputs={"vec": [1.0, 2.0]},
+        knobs={},
+        workdir=br_workdir,
+        base_dir=tmp_path,
+    )
     assert br_out == {"scores": [3.5, 5.5]}
+
+    # Also test `engine = "auto"` with explicit `engine_binary`
+    auto_manifest = parse_adapter_manifest(
+        {
+            "adapter": {"kind": "wasm", "timeout_s": 15.0},
+            "target": {
+                "name": "wasm-auto-node",
+                "wasm_path": str(wasm_path),
+                "engine": "auto",
+                "engine_binary": real_node,
+                "function": "add_i32",
+                "arg_names": ["a", "b"],
+            },
+            "io": {"output_name": "sum", "output_format": "json"},
+        }
+    )
+    auto_info = resolve_wasm_engine(auto_manifest, base_dir=tmp_path)
+    assert auto_info["found"] is True
+    assert auto_info["engine"] == "node"
+    assert invoke_adapter(
+        auto_manifest,
+        inputs={"a": 10, "b": 5},
+        knobs={},
+        workdir=tmp_path / "w_auto",
+        base_dir=tmp_path,
+    ) == {"sum": 15}
+
+
+# ---------------------------------------------------------------------------
+# P1/P2 Regressions: f64 preservation, NaN/Inf/-0.0, WASI proc_exit, negative args
+# ---------------------------------------------------------------------------
+
+
+def _build_f64_edge_wasm() -> bytes:
+    """Build a WASM module with id_f64(x: f64) -> f64, noop() -> (), and i64 import."""
+    sec_type = _wasm_section(
+        1,
+        _uleb128(3)
+        + b"\x60\x01\x7c\x01\x7c"  # type 0: (f64) -> f64
+        + b"\x60\x00\x00"  # type 1: () -> ()
+        + b"\x60\x00\x01\x7e",  # type 2: () -> i64
+    )
+    sec_imp = _wasm_section(
+        2,
+        _uleb128(1) + _wasm_str("env") + _wasm_str("get_i64") + b"\x00" + _uleb128(2),
+    )
+    sec_func = _wasm_section(3, _uleb128(2) + _uleb128(0) + _uleb128(1))
+    sec_exp = _wasm_section(
+        7,
+        _uleb128(2)
+        + _wasm_str("id_f64")
+        + b"\x00"
+        + _uleb128(1)
+        + _wasm_str("noop")
+        + b"\x00"
+        + _uleb128(2),
+    )
+    body0 = b"\x00\x20\x00\x0b"  # local.get 0; end
+    body1 = b"\x00\x0b"  # end
+    sec_code = _wasm_section(
+        10,
+        _uleb128(2) + _uleb128(len(body0)) + body0 + _uleb128(len(body1)) + body1,
+    )
+    return b"".join([b"\x00asm\x01\x00\x00\x00", sec_type, sec_imp, sec_func, sec_exp, sec_code])
+
+
+def _build_wasi_exit_wasm(exit_code: int = 7) -> bytes:
+    """Build a minimal WASI module exporting _start that calls proc_exit(exit_code)."""
+    sec_type = _wasm_section(
+        1,
+        _uleb128(2)
+        + b"\x60\x01\x7f\x00"  # type 0: (i32) -> ()
+        + b"\x60\x00\x00",  # type 1: () -> ()
+    )
+    sec_imp = _wasm_section(
+        2,
+        _uleb128(1)
+        + _wasm_str("wasi_snapshot_preview1")
+        + _wasm_str("proc_exit")
+        + b"\x00"
+        + _uleb128(0),
+    )
+    sec_func = _wasm_section(3, _uleb128(1) + _uleb128(1))
+    sec_mem = _wasm_section(5, _uleb128(1) + b"\x00" + _uleb128(1))
+    sec_exp = _wasm_section(
+        7,
+        _uleb128(2)
+        + _wasm_str("memory")
+        + b"\x02"
+        + _uleb128(0)
+        + _wasm_str("_start")
+        + b"\x00"
+        + _uleb128(1),
+    )
+    body = b"\x00\x41" + _uleb128(exit_code) + b"\x10\x00\x0b"
+    sec_code = _wasm_section(10, _uleb128(1) + _uleb128(len(body)) + body)
+    return b"".join(
+        [b"\x00asm\x01\x00\x00\x00", sec_type, sec_imp, sec_func, sec_mem, sec_exp, sec_code]
+    )
+
+
+def test_wasm_f64_preservation_special_floats_and_wasi_exit_code(tmp_path: Path) -> None:
+    from bathos_parity_runner.adapter import (
+        AdapterExecutionError,
+        invoke_adapter,
+        parse_adapter_manifest,
+    )
+    from bathos_parity_runner.npy_writer import to_payload
+
+    real_node = _find_real_node()
+    edge_wasm = tmp_path / "edge.wasm"
+    edge_wasm.write_bytes(_build_f64_edge_wasm())
+
+    # 1. Whole-number float64 (3.0, 0.0), -0.0, NaN, Inf, -Inf preserved as <f8 float64 in Node!
+    node_edge = parse_adapter_manifest(
+        {
+            "adapter": {"kind": "wasm", "timeout_s": 15.0},
+            "target": {
+                "name": "wasm-edge",
+                "wasm_path": str(edge_wasm),
+                "engine": "node",
+                "engine_binary": real_node,
+                "function": "id_f64",
+            },
+            "io": {"map_field": "vec", "output_name": "vals", "output_format": "npy"},
+        }
+    )
+    out = invoke_adapter(
+        node_edge,
+        inputs={"vec": [3.0, -0.0, float("nan"), float("inf"), float("-inf")]},
+        knobs={},
+        workdir=tmp_path / "w_edge",
+        base_dir=tmp_path,
+    )
+    vals = out["vals"]
+    assert len(vals) == 5
+    assert isinstance(vals[0], float) and vals[0] == 3.0
+    assert isinstance(vals[1], float) and vals[1] == 0.0 and math.copysign(1.0, vals[1]) < 0.0
+    assert isinstance(vals[2], float) and math.isnan(vals[2])
+    assert isinstance(vals[3], float) and vals[3] == float("inf")
+    assert isinstance(vals[4], float) and vals[4] == float("-inf")
+
+    whole_only = invoke_adapter(
+        node_edge,
+        inputs={"vec": [3.0, 0.0]},
+        knobs={},
+        workdir=tmp_path / "w_whole",
+        base_dir=tmp_path,
+    )
+    assert all(isinstance(v, float) for v in whole_only["vals"])
+    assert to_payload(whole_only["vals"]).dtype == "<f8"
+
+    # Void () -> () export returns None cleanly (plus i64 import stubbed as 0n without TypeError)
+    node_void = parse_adapter_manifest(
+        {
+            "adapter": {"kind": "wasm", "timeout_s": 15.0},
+            "target": {
+                "name": "wasm-void",
+                "wasm_path": str(edge_wasm),
+                "engine": "node",
+                "engine_binary": real_node,
+                "function": "noop",
+            },
+            "io": {"output_name": "res", "output_format": "json"},
+        }
+    )
+    assert invoke_adapter(
+        node_void,
+        inputs={},
+        knobs={},
+        workdir=tmp_path / "w_void",
+        base_dir=tmp_path,
+    ) == {"res": None}
+
+    # 2. wasmtime --invoke preserves <f8 float on whole numbers AND passes `--` before negative args
+    argv_log = tmp_path / "wt_argv.json"
+    wt_shim = tmp_path / "wasmtime"
+    wt_shim.write_text(
+        f"""#!{sys.executable}
+import json, pathlib, sys
+args = sys.argv[1:]
+pathlib.Path({str(argv_log)!r}).write_text(json.dumps(args), encoding="utf-8")
+if "--invoke" in args:
+    idx = args.index("--invoke")
+    fn = args[idx + 1]
+    pos = args[idx + 2:]
+    if pos and pos[0] == "--":
+        pos = pos[1:]
+    # pos[0] is wasm_path, pos[1] is arg
+    val = float(pos[1])
+    print("3" if val == 3.0 else str(val))
+    sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    wt_shim.chmod(0o755)
+    wt_edge = parse_adapter_manifest(
+        {
+            "adapter": {"kind": "wasm", "timeout_s": 15.0},
+            "wasm": {
+                "wasm_path": str(edge_wasm),
+                "engine": "wasmtime",
+                "engine_binary": str(wt_shim),
+                "function": "id_f64",
+            },
+            "io": {"map_field": "vec", "output_name": "vals", "output_format": "npy"},
+        }
+    )
+    wt_res = invoke_adapter(
+        wt_edge,
+        inputs={"vec": [3.0, -2.5]},
+        knobs={},
+        workdir=tmp_path / "w_wt_edge",
+        base_dir=tmp_path,
+    )
+    assert all(isinstance(v, float) for v in wt_res["vals"])
+    assert wt_res["vals"] == [3.0, -2.5]
+    assert to_payload(wt_res["vals"]).dtype == "<f8"
+    logged_argv = json.loads(argv_log.read_text(encoding="utf-8"))
+    assert "--" in logged_argv and logged_argv[logged_argv.index("--") + 1] == str(
+        edge_wasm.resolve()
+    )
+
+    # 3. Node wasi_stdio propagates non-zero WASI proc_exit(7) instead of swallowing it!
+    wasi_exit_wasm = tmp_path / "exit7.wasm"
+    wasi_exit_wasm.write_bytes(_build_wasi_exit_wasm(7))
+    wasi_manifest = parse_adapter_manifest(
+        {
+            "adapter": {"kind": "wasm", "timeout_s": 15.0},
+            "target": {
+                "name": "wasi-exit7",
+                "wasm_path": str(wasi_exit_wasm),
+                "engine": "node",
+                "engine_binary": real_node,
+                "invocation_mode": "wasi_stdio",
+            },
+            "io": {"output_format": "json"},
+        }
+    )
+    with pytest.raises(AdapterExecutionError, match="rc=7"):
+        invoke_adapter(
+            wasi_manifest,
+            inputs={},
+            knobs={},
+            workdir=tmp_path / "w_wasi_exit",
+            base_dir=tmp_path,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1160,6 +1418,16 @@ def test_wasm_exports_extractor_entry_point_and_malformed_nc(tmp_path: Path) -> 
             "out_of_order_section",
             b"\x00asm\x01\x00\x00\x00" + _wasm_section(3, b"\x00") + _wasm_section(1, b"\x00"),
         ),
+        (
+            "missing_code_section",
+            b"\x00asm\x01\x00\x00\x00"
+            + _wasm_section(1, b"\x01\x60\x00\x00")
+            + _wasm_section(3, b"\x01\x00"),
+        ),
+        (
+            "invalid_ref_null_reftype",
+            b"\x00asm\x01\x00\x00\x00" + _wasm_section(6, b"\x01\x70\x00\xd0\x99\x0b"),
+        ),
     ]
     for label, bad_bytes in malformed_samples:
         with pytest.raises(WasmBinaryError, match="."):
@@ -1169,3 +1437,140 @@ def test_wasm_exports_extractor_entry_point_and_malformed_nc(tmp_path: Path) -> 
         with pytest.raises(WasmBinaryError):
             extract_wasm_exports_from_file(bad_file)
         assert parity_run_main(["extract-wasm-exports", str(bad_file)]) == 1
+
+    # Verify extractor_sha256 covers both wasm_exports.py and bathos_parity_runner/extractors.py
+    import bathos_parity_runner.extractors as run_ext_mod
+
+    import bathos.registry.extractors.wasm_exports as wx_mod
+
+    exp_sha_h = hashlib.sha256()
+    assert wx_mod.__file__ is not None and run_ext_mod.__file__ is not None
+    exp_sha_h.update(Path(wx_mod.__file__).read_bytes())
+    exp_sha_h.update(b"\x00")
+    exp_sha_h.update(Path(run_ext_mod.__file__).read_bytes())
+    assert loaded.extractor_sha256() == exp_sha_h.hexdigest()
+
+    # Duplicate sanitized canonical_name collision ("foo-bar", "foo_bar", "foo.bar") disambiguates cleanly!
+    collision_wasm = b"".join(
+        [
+            b"\x00asm\x01\x00\x00\x00",
+            _wasm_section(1, b"\x01\x60\x00\x00"),
+            _wasm_section(3, b"\x03\x00\x00\x00"),
+            _wasm_section(
+                7,
+                b"\x03"
+                + _wasm_str("foo-bar")
+                + b"\x00\x00"
+                + _wasm_str("foo_bar")
+                + b"\x00\x01"
+                + _wasm_str("foo.bar")
+                + b"\x00\x02",
+            ),
+            _wasm_section(10, b"\x03\x02\x00\x0b\x02\x00\x0b\x02\x00\x0b"),
+        ]
+    )
+    col_cands = extract_wasm_exports(collision_wasm, source="col.wasm")
+    assert len({c["canonical_name"] for c in col_cands}) == 3
+    col_dir = tmp_path / "col_repo"
+    col_dir.mkdir()
+    (col_dir / "col.wasm").write_bytes(collision_wasm)
+    col_surf = loaded.extract(
+        col_dir,
+        "1" * 40,
+        config={"repo": "col_repo", "wasm_path": "col.wasm", "verify_git": False},
+    )
+    assert len(col_surf.knobs) == 3
+    assert "col_repo__foo_bar" in {k.ref for k in col_surf.knobs}
+
+    # Signature change at same export index triggers drift(pinned)
+    sig_changed_wasm = b"".join(
+        [
+            b"\x00asm\x01\x00\x00\x00",
+            _wasm_section(1, b"\x01\x60\x01\x7f\x01\x7f"),
+            _wasm_section(3, b"\x01\x00"),
+            _wasm_section(7, b"\x01" + _wasm_str("score") + b"\x00\x00"),
+            _wasm_section(10, b"\x01\x04\x00\x20\x00\x0b"),
+        ]
+    )
+    sig_dir = tmp_path / "sig_changed_repo"
+    sig_dir.mkdir()
+    (sig_dir / "toy_score.wasm").write_bytes(sig_changed_wasm)
+    drift_sig = run_registry_drift(
+        snap.registry_id,
+        checkout=sig_dir,
+        extractor_name="wasm_exports",
+        extractor_config={"repo": "toy_wasm", "wasm_path": "toy_score.wasm", "verify_git": False},
+        parity_store=store.root,
+        catalog_dir=cat_dir,
+    )
+    assert drift_sig.exit_code == 1
+    assert drift_sig.record.status == "drift(pinned)"
+    assert "toy_wasm__score" in drift_sig.record.changed_refs
+
+
+def test_nc_ingest_refuses_malformed_or_non_dict_env_json(tmp_path: Path) -> None:
+    from bathos_parity_runner.bundle import run_standalone_bundle
+    from cisternal_core.pack import (
+        list_unit_members,
+        pack_unit,
+        read_unit_member,
+        write_unit_record,
+    )
+
+    from bathos.parity.ingest import ParityIngestError
+    from bathos.parity.store import atomic_write_json
+
+    real_node = _find_real_node()
+    targets = tmp_path / "targets"
+    targets.mkdir(parents=True, exist_ok=True)
+    (targets / "toy_score.wasm").write_bytes(build_toy_scoring_wasm())
+    ref_manifest, ref_sha = _install_python_reference(tmp_path)
+
+    ours_manifest = tmp_path / "ours_wasm.toml"
+    ours_manifest.write_text(
+        f"""
+[adapter]
+kind = "wasm"
+instrumentation = "black_box"
+
+[target]
+name = "toy-wasm"
+wasm_path = "targets/toy_score.wasm"
+engine = "node"
+engine_binary = "{real_node}"
+function = "score"
+determinism_reruns = 1
+
+[io]
+map_field = "vec"
+output_name = "scores"
+output_format = "json"
+""",
+        encoding="utf-8",
+    )
+    decl = _make_wasm_declaration(record_id="wp33-bad-env", ref_exe_sha=ref_sha)
+    store, _cat_dir, jdg_path = _seed_store_for_decl(tmp_path, decl, store_name="bad_env_store")
+    run_res = run_standalone_bundle(
+        declaration=decl,
+        adapter=ours_manifest,
+        reference_adapter=ref_manifest,
+        out_dir=tmp_path / "run_out",
+        judgements_path=jdg_path,
+        base_dir=tmp_path,
+    )
+
+    bad_dir = tmp_path / "bad_env_bundle"
+    bad_dir.mkdir()
+    for rel in list_unit_members(run_res.bundle_dir):
+        if rel in {"unit.json", "members.idx.json", "members.tar.zst"}:
+            continue
+        dst = bad_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(read_unit_member(run_res.bundle_dir, rel))
+
+    # Non-dict JSON in env/ours_env.json -> ParityIngestError
+    atomic_write_json(bad_dir / "env" / "ours_env.json", [1, 2, 3])
+    write_unit_record(bad_dir, input_digest=run_res.declaration_sha256, run_id=run_res.ours_run_id)
+    pack_unit(bad_dir)
+    with pytest.raises(ParityIngestError, match="must be a JSON object"):
+        ingest_parity_bundle(bad_dir, parity_store=store.root)

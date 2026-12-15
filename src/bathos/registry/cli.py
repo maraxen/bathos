@@ -243,7 +243,7 @@ def registry_extract_cmd(
     project_slug: str = "",
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
-    """Run knob extraction (``python_ast`` or ``manual``) from an explicit checkout at *commit*."""
+    """Run knob extraction (``python_ast``, ``manual``, or ``wasm_exports``) from an explicit checkout at *commit*."""
     try:
         if extractor == "python_ast":
             ast_cfg = _load_python_ast_config(
@@ -637,9 +637,7 @@ def _actor_dict_from_flags(
         if required:
             raise ValueError(f"--{role}-name is required")
         return None
-    eff_kind = kind or (
-        "agent" if (session_id or dispatch_id or model or agent_id) else "person"
-    )
+    eff_kind = kind or ("agent" if (session_id or dispatch_id or model or agent_id) else "person")
     out: dict[str, str] = {"kind": eff_kind, "name": name}
     if eff_kind == "agent":
         for k, v in (
@@ -710,7 +708,9 @@ def _load_cli_reviews(
                     return [dict(item) for item in items]
             if "ref" in raw:
                 return [dict(raw)]
-        raise ValueError(f"{reviews_path}: expected a list of review objects or [[reviews]]/[[row]]")
+        raise ValueError(
+            f"{reviews_path}: expected a list of review objects or [[reviews]]/[[row]]"
+        )
     return [
         {
             "ref": ref,

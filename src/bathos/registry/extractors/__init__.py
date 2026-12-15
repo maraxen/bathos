@@ -36,9 +36,7 @@ class KnobExtractor(Protocol):
 def _instantiate_extractor(loaded: Any) -> KnobExtractor:
     instance = loaded() if isinstance(loaded, type) else loaded
     if not isinstance(instance, KnobExtractor):
-        raise TypeError(
-            f"Loaded knob extractor {loaded!r} does not satisfy KnobExtractor protocol"
-        )
+        raise TypeError(f"Loaded knob extractor {loaded!r} does not satisfy KnobExtractor protocol")
     return instance
 
 
@@ -54,17 +52,15 @@ def list_extractors() -> dict[str, str]:
     # Guarantee built-in extractors are discoverable even under raw PYTHONPATH without .dist-info.
     discovered.setdefault("manual", "bathos.registry.extractors.manual:ManualExtractor")
     discovered.setdefault("python_ast", "bathos.registry.extractors.python_ast:PythonAstExtractor")
-    discovered.setdefault("wasm_exports", "bathos.registry.extractors.wasm_exports:WasmExportsExtractor")
+    discovered.setdefault(
+        "wasm_exports", "bathos.registry.extractors.wasm_exports:WasmExportsExtractor"
+    )
     return discovered
 
 
 def load_extractor(name: str = "python_ast") -> KnobExtractor:
     """Load and instantiate a registered :class:`KnobExtractor` by *name*."""
-    eps = [
-        ep
-        for ep in importlib.metadata.entry_points(group=ENTRY_POINT_GROUP)
-        if ep.name == name
-    ]
+    eps = [ep for ep in importlib.metadata.entry_points(group=ENTRY_POINT_GROUP) if ep.name == name]
     eps.sort(key=lambda ep: (0 if ep.value.startswith("bathos.") else 1, ep.value))
     for ep in eps:
         return _instantiate_extractor(ep.load())

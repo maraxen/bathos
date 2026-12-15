@@ -6,6 +6,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import os
 import pwd
 import re
@@ -23,6 +24,7 @@ from typing import Any
 
 from cisternal_core.compare.protocol import decode_npy_raw, decode_string_npz_payload
 
+from bathos_parity_runner.extractors import WasmBinaryError, parse_wasm_module
 from bathos_parity_runner.npy_writer import StdlibArray
 
 VALID_ADAPTER_KINDS = frozenset({"cli", "python_callable", "http", "wasm"})
@@ -79,10 +81,14 @@ def _wasm_normalize_flags(raw_flags: Any) -> list[str]:
         out: list[str] = []
         for item in raw_flags:
             if isinstance(item, (dict, list, bool)):
-                raise AdapterManifestError(f"wasm flags entries must be scalar strings, got {item!r}")
+                raise AdapterManifestError(
+                    f"wasm flags entries must be scalar strings, got {item!r}"
+                )
             out.append(str(item))
         return out
-    raise AdapterManifestError(f"wasm flags must be a list or string, got {type(raw_flags).__name__}")
+    raise AdapterManifestError(
+        f"wasm flags must be a list or string, got {type(raw_flags).__name__}"
+    )
 
 
 def _resolve_wasm_module_path(
@@ -115,11 +121,11 @@ def _resolve_executable_token(token: str, *, base_dir: Path | None = None) -> st
         cand = Path(tok).expanduser()
         if not cand.is_absolute() and base_dir is not None:
             cand = base_dir / cand
-        if cand.is_file():
+        if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand.resolve())
         return None
     found = shutil.which(tok)
-    if found and Path(found).is_file():
+    if found and Path(found).is_file() and os.access(found, os.X_OK):
         return str(Path(found).resolve())
     return None
 
@@ -173,6 +179,15 @@ def _find_wasmtime_binary() -> str | None:
     return None
 
 
+def _infer_engine_from_binary(binary_path: str) -> str:
+    name = Path(binary_path).name.lower()
+    if "node" in name:
+        return "node"
+    if any(tok in name for tok in ("browser", "chromium", "chrome", "firefox", "playwright")):
+        return "browser"
+    return "wasmtime"
+
+
 def resolve_wasm_engine(
     adapter: ParsedAdapter,
     *,
@@ -204,8 +219,9 @@ def resolve_wasm_engine(
                 "error": "failed:missing_engine",
                 "error_detail": f"Configured WASM engine_binary {explicit_bin!r} not found",
             }
+        concrete = _infer_engine_from_binary(resolved) if requested == "auto" else requested
         return {
-            "engine": requested,
+            "engine": concrete,
             "requested_engine": requested,
             "binary": resolved,
             "argv_prefix": [resolved],
@@ -222,6 +238,7 @@ def resolve_wasm_engine(
             or target.get("driver")
             or wasm_sec.get("browser_cmd")
             or wasm_sec.get("browser_driver")
+            or wasm_sec.get("driver")
             or adapter.env_spec.get("browser_cmd")
             or os.environ.get("BTH_WASM_BROWSER_CMD")
         )
@@ -415,7 +432,7 @@ def _cli_base_argv(target: Mapping[str, Any], *, base_dir: Path | None = None) -
         fixed: list[str] = []
         for idx, tok in enumerate(cmd):
             if idx <= 1 and not os.path.isabs(tok) and ("/" in tok or tok.endswith(".py")):
-                cand = (base_dir / tok)
+                cand = base_dir / tok
                 if cand.exists():
                     fixed.append(str(cand.resolve()))
                     continue
@@ -456,7 +473,11 @@ def parse_adapter_manifest(
 
     instrumentation = str(adapter_sec.get("instrumentation") or "black_box").strip()
     timeout_raw = adapter_sec.get("timeout_s", 60.0)
-    if isinstance(timeout_raw, bool) or not isinstance(timeout_raw, (int, float)) or timeout_raw <= 0:
+    if (
+        isinstance(timeout_raw, bool)
+        or not isinstance(timeout_raw, (int, float))
+        or timeout_raw <= 0
+    ):
         raise AdapterManifestError(f"adapter.timeout_s must be > 0, got {timeout_raw!r}")
 
     target_raw = raw.get("target")
@@ -472,7 +493,9 @@ def parse_adapter_manifest(
     elif kind == "python_callable":
         ep = target.get("callable") or target.get("entrypoint")
         if not isinstance(ep, str) or not ep.strip():
-            raise AdapterManifestError("python_callable adapter requires target.callable / entrypoint")
+            raise AdapterManifestError(
+                "python_callable adapter requires target.callable / entrypoint"
+            )
     elif kind == "http":
         url = target.get("url")
         if not isinstance(url, str) or not url.startswith(("http://", "https://")):
@@ -609,7 +632,9 @@ def capture_foreign_env(adapter: ParsedAdapter, *, base_dir: Path | None = None)
             engine_version = ""
             if versions:
                 for v_rec in versions:
-                    if v_rec.get("returncode") == 0 and (v_rec.get("stdout") or v_rec.get("stderr")):
+                    if v_rec.get("returncode") == 0 and (
+                        v_rec.get("stdout") or v_rec.get("stderr")
+                    ):
                         engine_version = str(v_rec.get("stdout") or v_rec.get("stderr")).strip()
                         break
             if not engine_version:
@@ -836,7 +861,9 @@ def invoke_adapter(
         stdin_text: str | None = None
         if input_mode == "json_file":
             in_path = workdir / "input.json"
-            in_path.write_text(json.dumps({"inputs": dict(inputs), "knobs": dict(knobs)}), encoding="utf-8")
+            in_path.write_text(
+                json.dumps({"inputs": dict(inputs), "knobs": dict(knobs)}), encoding="utf-8"
+            )
             in_flag = str(io_spec.get("input_flag") or "--input")
             argv.extend([in_flag, str(in_path)])
         else:
@@ -939,7 +966,9 @@ def invoke_adapter(
         if isinstance(raw_hdrs, Mapping):
             headers.update({str(k): str(v) for k, v in raw_hdrs.items()})
         body = json.dumps({"inputs": dict(inputs), "knobs": dict(knobs)}).encode("utf-8")
-        req = urllib.request.Request(url, data=body if method != "GET" else None, headers=headers, method=method)
+        req = urllib.request.Request(
+            url, data=body if method != "GET" else None, headers=headers, method=method
+        )
         host = (urlparse(url).hostname or "").lower()
         opener = (
             urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -961,6 +990,57 @@ const fs = require('node:fs');
 const req = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const wasmBytes = fs.readFileSync(req.wasm_path);
 
+function decodeWireValue(v) {
+  if (v && typeof v === 'object' && !Array.isArray(v) && '__bth_f64__' in v) {
+    const tag = v.__bth_f64__;
+    if (tag === 'NaN') return Number.NaN;
+    if (tag === 'Infinity') return Infinity;
+    if (tag === '-Infinity') return -Infinity;
+    if (tag === '-0.0') return -0;
+  }
+  if (Array.isArray(v)) {
+    return v.map(decodeWireValue);
+  }
+  return v;
+}
+
+function encodeScalarResult(val, expectedType) {
+  if (val === undefined) {
+    return { __bth_num__: 'void' };
+  }
+  if (typeof val === 'bigint') {
+    return { __bth_num__: 'i64', value: val.toString() };
+  }
+  if (expectedType === 'f64' || expectedType === 'f32') {
+    const num = Number(val);
+    if (Number.isNaN(num)) return { __bth_num__: expectedType, special: 'NaN' };
+    if (num === Infinity) return { __bth_num__: expectedType, special: 'Infinity' };
+    if (num === -Infinity) return { __bth_num__: expectedType, special: '-Infinity' };
+    if (Object.is(num, -0)) return { __bth_num__: expectedType, special: '-0.0' };
+    return { __bth_num__: expectedType, value: num };
+  }
+  if (expectedType === 'i32') {
+    return { __bth_num__: 'i32', value: Math.trunc(Number(val)) };
+  }
+  if (typeof val === 'number') {
+    if (Number.isNaN(val)) return { __bth_num__: 'f64', special: 'NaN' };
+    if (val === Infinity) return { __bth_num__: 'f64', special: 'Infinity' };
+    if (val === -Infinity) return { __bth_num__: 'f64', special: '-Infinity' };
+    if (Object.is(val, -0)) return { __bth_num__: 'f64', special: '-0.0' };
+    return { __bth_num__: 'number', value: val };
+  }
+  return { __bth_num__: 'raw', value: val };
+}
+
+function encodeResult(val, expectedTypes) {
+  if (Array.isArray(val)) {
+    return val.map((item, idx) =>
+      encodeScalarResult(item, expectedTypes && expectedTypes[idx] ? expectedTypes[idx] : null)
+    );
+  }
+  return encodeScalarResult(val, expectedTypes && expectedTypes[0] ? expectedTypes[0] : null);
+}
+
 async function main() {
   if (req.invocation_mode === 'wasi_stdio') {
     const { WASI } = require('node:wasi');
@@ -971,21 +1051,31 @@ async function main() {
       stdin: 0,
       stdout: 1,
       stderr: 2,
+      returnOnExit: true,
     });
     const mod = await WebAssembly.compile(wasmBytes);
     const instance = await WebAssembly.instantiate(mod, {
       wasi_snapshot_preview1: wasi.wasiImport,
     });
-    wasi.start(instance);
+    const exitCode = wasi.start(instance);
+    if (typeof exitCode === 'number' && exitCode !== 0) {
+      process.exit(exitCode);
+    }
     return;
   }
 
   const mod = await WebAssembly.compile(wasmBytes);
+  const impRetTypes = req.import_return_types || {};
   const imports = {};
   for (const imp of WebAssembly.Module.imports(mod)) {
     if (!imports[imp.module]) imports[imp.module] = {};
     if (imp.kind === 'function') {
-      imports[imp.module][imp.name] = () => 0;
+      const retTypes = (impRetTypes[imp.module] && impRetTypes[imp.module][imp.name]) || [];
+      imports[imp.module][imp.name] = () => {
+        if (retTypes.length === 0) return undefined;
+        if (retTypes[0] === 'i64') return 0n;
+        return 0;
+      };
     }
   }
   const instance = await WebAssembly.instantiate(mod, imports);
@@ -999,18 +1089,20 @@ async function main() {
     throw new Error(`Exported WASM function not found: ${fnName || '<none>'}`);
   }
   const fn = instance.exports[fnName];
+  const expectedTypes = (req.export_result_types && req.export_result_types[fnName]) || null;
   const results = [];
-  for (const callArgs of req.calls) {
+  for (const rawCallArgs of req.calls) {
+    const callArgs = decodeWireValue(rawCallArgs);
     const val = fn(...callArgs);
-    if (typeof val === 'bigint') {
-      const asNum = Number(val);
-      results.push(Number.isSafeInteger(asNum) ? asNum : val.toString());
-    } else {
-      results.push(val);
-    }
+    results.push(encodeResult(val, expectedTypes));
   }
-  const payload = req.mapped ? results : results[0];
-  process.stdout.write(JSON.stringify({ [req.output_name]: payload }));
+  process.stdout.write(
+    JSON.stringify({
+      __bth_wasm_result__: results,
+      mapped: Boolean(req.mapped),
+      output_name: req.output_name,
+    })
+  );
 }
 
 main().catch((err) => {
@@ -1018,6 +1110,102 @@ main().catch((err) => {
   process.exit(1);
 });
 """.lstrip()
+
+
+def _encode_wasm_wire_value(val: Any) -> Any:
+    if isinstance(val, bool):
+        return 1 if val else 0
+    if isinstance(val, float):
+        if math.isnan(val):
+            return {"__bth_f64__": "NaN"}
+        if math.isinf(val):
+            return {"__bth_f64__": "Infinity" if val > 0 else "-Infinity"}
+        if val == 0.0 and math.copysign(1.0, val) < 0.0:
+            return {"__bth_f64__": "-0.0"}
+        return val
+    if isinstance(val, (list, tuple)):
+        return [_encode_wasm_wire_value(item) for item in val]
+    return val
+
+
+def _decode_wasm_js_item(item: Any) -> Any:
+    if isinstance(item, list):
+        return [_decode_wasm_js_item(sub) for sub in item]
+    if isinstance(item, Mapping) and "__bth_num__" in item:
+        kind = str(item["__bth_num__"])
+        if kind == "void":
+            return None
+        special = item.get("special")
+        if special == "NaN":
+            return float("nan")
+        if special == "Infinity":
+            return float("inf")
+        if special == "-Infinity":
+            return float("-inf")
+        if special == "-0.0":
+            return -0.0
+        val = item.get("value")
+        if kind in {"f64", "f32"}:
+            return float(val)  # type: ignore[arg-type]
+        if kind in {"i32", "i64"}:
+            return int(val)  # type: ignore[arg-type]
+        return val
+    return item
+
+
+def _inspect_wasm_interface(
+    wasm_path: Path,
+) -> tuple[dict[str, list[str]], dict[str, dict[str, list[str]]]]:
+    try:
+        mod = parse_wasm_module(wasm_path.read_bytes())
+    except (WasmBinaryError, OSError):
+        return {}, {}
+    export_results: dict[str, list[str]] = {}
+    for exp in mod.get("exports", ()):
+        if exp.get("kind") == "func":
+            desc = exp.get("descriptor") or {}
+            export_results[str(exp["name"])] = [str(t) for t in (desc.get("results") or ())]
+    types = mod.get("types", ())
+    import_ret_types: dict[str, dict[str, list[str]]] = {}
+    for imp in mod.get("imports", ()):
+        if imp.get("kind") == "func":
+            t_idx = imp.get("type_index")
+            if isinstance(t_idx, int) and 0 <= t_idx < len(types):
+                res_types = [str(t) for t in (types[t_idx].get("results") or ())]
+                import_ret_types.setdefault(str(imp["module"]), {})[str(imp["name"])] = res_types
+    return export_results, import_ret_types
+
+
+def _coerce_wasm_scalar(raw: str, expected_type: str | None) -> Any:
+    txt = raw.strip()
+    if expected_type in {"f64", "f32"}:
+        low = txt.lower()
+        if low in {"nan", "+nan", "-nan"}:
+            return float("nan")
+        if low in {"inf", "+inf", "infinity", "+infinity"}:
+            return float("inf")
+        if low in {"-inf", "-infinity"}:
+            return float("-inf")
+        return float(txt)
+    if expected_type in {"i32", "i64"}:
+        return int(txt, 0)
+    return _coerce_parsed_scalar(txt)
+
+
+def _format_wasmtime_arg(val: Any) -> str:
+    if isinstance(val, bool):
+        return "1" if val else "0"
+    return str(val)
+
+
+def _finalize_wasm_export_output(
+    result_map: dict[str, Any],
+    io_spec: Mapping[str, Any],
+) -> dict[str, Any]:
+    field_map = io_spec.get("fields") or io_spec.get("array_paths")
+    if isinstance(field_map, Mapping):
+        return {str(k): _extract_dotted(result_map, str(v)) for k, v in field_map.items()}
+    return result_map
 
 
 def _prepare_wasm_export_calls(
@@ -1109,11 +1297,15 @@ def _invoke_wasm_adapter(
         or wasm_sec.get("function")
         or wasm_sec.get("export")
     )
-    invocation_mode = str(
-        adapter.target.get("invocation_mode")
-        or wasm_sec.get("invocation_mode")
-        or ("export" if fn_name else "wasi_stdio")
-    ).strip().lower()
+    invocation_mode = (
+        str(
+            adapter.target.get("invocation_mode")
+            or wasm_sec.get("invocation_mode")
+            or ("export" if fn_name else "wasi_stdio")
+        )
+        .strip()
+        .lower()
+    )
     output_name = str(io_spec.get("output_name") or "scores")
 
     runner_script_raw = adapter.target.get("runner_script") or wasm_sec.get("runner_script")
@@ -1155,21 +1347,34 @@ def _invoke_wasm_adapter(
         runner_js.write_text(_NODE_WASM_RUNNER_JS, encoding="utf-8")
         mapped = False
         calls: list[list[Any]] = []
+        export_result_types, import_return_types = _inspect_wasm_interface(wasm_path)
         if invocation_mode != "wasi_stdio":
             mapped, calls = _prepare_wasm_export_calls(
                 inputs, knobs, io_spec, adapter.target, wasm_sec
             )
-        cli_args = _build_cli_knob_args(knobs, adapter) if io_spec.get("pass_knobs_as_flags") else []
+        wire_calls = _encode_wasm_wire_value(calls)
+        cli_args = (
+            _build_cli_knob_args(knobs, adapter) if io_spec.get("pass_knobs_as_flags") else []
+        )
+        raw_env_map = adapter.env_spec.get("env")
+        wasi_env = (
+            {str(k): str(v) for k, v in raw_env_map.items()}
+            if isinstance(raw_env_map, Mapping)
+            else {}
+        )
         req_payload = {
             "wasm_path": str(wasm_path),
             "invocation_mode": invocation_mode,
             "function_name": str(fn_name) if fn_name else None,
-            "calls": calls,
+            "calls": wire_calls,
             "mapped": mapped,
             "output_name": output_name,
             "cli_args": cli_args,
+            "wasi_env": wasi_env,
+            "export_result_types": export_result_types,
+            "import_return_types": import_return_types,
         }
-        req_json.write_text(json.dumps(req_payload), encoding="utf-8")
+        req_json.write_text(json.dumps(req_payload, allow_nan=False), encoding="utf-8")
         argv = [*engine_info["argv_prefix"], "--no-warnings", *flags, str(runner_js), str(req_json)]
         stdin_text = (
             json.dumps({"inputs": dict(inputs), "knobs": dict(knobs)})
@@ -1194,15 +1399,29 @@ def _invoke_wasm_adapter(
                 f"wasm(node) failed (rc={proc.returncode}): "
                 f"{proc.stderr.strip() or proc.stdout.strip()}"
             )
-        return parse_adapter_output(proc.stdout.encode("utf-8"), io_spec)
+        if invocation_mode == "wasi_stdio":
+            return parse_adapter_output(proc.stdout.encode("utf-8"), io_spec)
+        try:
+            envelope = json.loads(proc.stdout)
+        except ValueError as exc:
+            raise AdapterExecutionError(f"wasm(node) returned invalid JSON: {exc}") from exc
+        if not isinstance(envelope, Mapping) or "__bth_wasm_result__" not in envelope:
+            return parse_adapter_output(proc.stdout.encode("utf-8"), io_spec)
+        decoded_list = [_decode_wasm_js_item(item) for item in envelope["__bth_wasm_result__"]]
+        payload = decoded_list if mapped else decoded_list[0]
+        return _finalize_wasm_export_output({output_name: payload}, io_spec)
 
     if engine == "wasmtime":
         workdir.mkdir(parents=True, exist_ok=True)
-        subcmd_raw = adapter.target.get("wasmtime_subcommand", wasm_sec.get("wasmtime_subcommand", "run"))
+        subcmd_raw = adapter.target.get(
+            "wasmtime_subcommand", wasm_sec.get("wasmtime_subcommand", "run")
+        )
         subcmd = [str(subcmd_raw)] if isinstance(subcmd_raw, str) and subcmd_raw.strip() else []
         if invocation_mode == "wasi_stdio" or not fn_name:
-            cli_args = _build_cli_knob_args(knobs, adapter) if io_spec.get("pass_knobs_as_flags") else []
-            argv = [*engine_info["argv_prefix"], *subcmd, *flags, str(wasm_path), *cli_args]
+            cli_args = (
+                _build_cli_knob_args(knobs, adapter) if io_spec.get("pass_knobs_as_flags") else []
+            )
+            argv = [*engine_info["argv_prefix"], *subcmd, *flags, "--", str(wasm_path), *cli_args]
             stdin_text = json.dumps({"inputs": dict(inputs), "knobs": dict(knobs)})
             try:
                 proc = subprocess.run(
@@ -1216,7 +1435,9 @@ def _invoke_wasm_adapter(
                     check=False,
                 )
             except subprocess.TimeoutExpired as exc:
-                raise AdapterExecutionError(f"wasm(wasmtime) timed out after {eff_timeout}s") from exc
+                raise AdapterExecutionError(
+                    f"wasm(wasmtime) timed out after {eff_timeout}s"
+                ) from exc
             if proc.returncode != 0:
                 raise AdapterExecutionError(
                     f"wasm(wasmtime) failed (rc={proc.returncode}): "
@@ -1224,9 +1445,9 @@ def _invoke_wasm_adapter(
                 )
             return parse_adapter_output(proc.stdout.encode("utf-8"), io_spec)
 
-        mapped, calls = _prepare_wasm_export_calls(
-            inputs, knobs, io_spec, adapter.target, wasm_sec
-        )
+        export_result_types, _ = _inspect_wasm_interface(wasm_path)
+        expected_types = export_result_types.get(str(fn_name))
+        mapped, calls = _prepare_wasm_export_calls(inputs, knobs, io_spec, adapter.target, wasm_sec)
         results: list[Any] = []
         for call_args in calls:
             argv = [
@@ -1235,8 +1456,9 @@ def _invoke_wasm_adapter(
                 *flags,
                 "--invoke",
                 str(fn_name),
+                "--",
                 str(wasm_path),
-                *(str(a) for a in call_args),
+                *(_format_wasmtime_arg(a) for a in call_args),
             ]
             try:
                 proc = subprocess.run(
@@ -1249,7 +1471,9 @@ def _invoke_wasm_adapter(
                     check=False,
                 )
             except subprocess.TimeoutExpired as exc:
-                raise AdapterExecutionError(f"wasm(wasmtime) timed out after {eff_timeout}s") from exc
+                raise AdapterExecutionError(
+                    f"wasm(wasmtime) timed out after {eff_timeout}s"
+                ) from exc
             if proc.returncode != 0:
                 raise AdapterExecutionError(
                     f"wasm(wasmtime) --invoke {fn_name!r} failed (rc={proc.returncode}): "
@@ -1257,18 +1481,22 @@ def _invoke_wasm_adapter(
                 )
             lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
             if not lines:
+                if expected_types is not None and len(expected_types) == 0:
+                    results.append(None)
+                    continue
                 raise AdapterExecutionError(
                     f"wasm(wasmtime) --invoke {fn_name!r} produced empty stdout"
                 )
-            parsed_vals = [_coerce_parsed_scalar(ln) for ln in lines]
+            parsed_vals = [
+                _coerce_wasm_scalar(
+                    ln,
+                    expected_types[idx] if expected_types and idx < len(expected_types) else None,
+                )
+                for idx, ln in enumerate(lines)
+            ]
             results.append(parsed_vals[0] if len(parsed_vals) == 1 else parsed_vals)
         payload = results if mapped else results[0]
-        if io_spec.get("output_format") == "json":
-            return parse_adapter_output(
-                json.dumps({output_name: payload}).encode("utf-8"),
-                io_spec,
-            )
-        return {output_name: payload}
+        return _finalize_wasm_export_output({output_name: payload}, io_spec)
 
     if engine == "browser":
         workdir.mkdir(parents=True, exist_ok=True)

@@ -42,10 +42,16 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("adapter", help="Path to target adapter manifest TOML/JSON.")
     run_p.add_argument("--declaration", required=True, help="Path to parity declaration JSON/TOML.")
     run_p.add_argument("--out", required=True, help="Output working/bundle directory.")
-    run_p.add_argument("--reference-adapter", default=None, help="Optional reference adapter manifest.")
-    run_p.add_argument("--inputs", default=None, help="Optional JSON mapping cell_id/input_id -> inputs.")
+    run_p.add_argument(
+        "--reference-adapter", default=None, help="Optional reference adapter manifest."
+    )
+    run_p.add_argument(
+        "--inputs", default=None, help="Optional JSON mapping cell_id/input_id -> inputs."
+    )
     run_p.add_argument("--judgements", default=None, help="Optional path to judgements.jsonl.")
-    run_p.add_argument("--resume", action="store_true", help="Resume verifying unit stamps & digests.")
+    run_p.add_argument(
+        "--resume", action="store_true", help="Resume verifying unit stamps & digests."
+    )
     run_p.add_argument(
         "--preview",
         action="store_true",

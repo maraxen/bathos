@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import struct
 import subprocess
@@ -78,7 +79,10 @@ def _infer_choices_and_type(
     hint = " ".join(arg_tokens).upper()
     if any(tok in hint for tok in ("FLOAT", "REAL", "DOUBLE", "TOL", "LR", "RATE")):
         return "float", None
-    if any(tok in hint for tok in ("INT", "INTEGER", "COUNT", "NUM", "SEED", "STEPS", "THREADS", "PORT")):
+    if any(
+        tok in hint
+        for tok in ("INT", "INTEGER", "COUNT", "NUM", "SEED", "STEPS", "THREADS", "PORT")
+    ):
         return "int", None
     if isinstance(default_val, bool):
         return "bool", None
@@ -165,7 +169,12 @@ def extract_cli_help(
         )
 
         canonical = primary.lstrip("-").replace("-", "_")
-        if canonical.startswith("no_") and inferred_type == "bool" and is_slash_bool and slash_match:
+        if (
+            canonical.startswith("no_")
+            and inferred_type == "bool"
+            and is_slash_bool
+            and slash_match
+        ):
             # Keep exact canonical form for explicit negative flags unless slash bool.
             canonical = slash_match.group(1).lstrip("-").replace("-", "_")
 
@@ -366,9 +375,7 @@ class _WasmReader:
         min_val = self.read_u32_leb()
         max_val = self.read_u32_leb() if has_max else None
         if max_val is not None and max_val < min_val:
-            raise WasmBinaryError(
-                f"Invalid WASM limits: max ({max_val}) < min ({min_val})"
-            )
+            raise WasmBinaryError(f"Invalid WASM limits: max ({max_val}) < min ({min_val})")
         return min_val, max_val, shared
 
     def read_const_expr(self) -> tuple[Any, str, bool]:
@@ -406,7 +413,7 @@ class _WasmReader:
                 op_name = "global.get"
                 resolved = False
             elif op == 0xD0:  # ref.null
-                _rt = self.read_byte()
+                _rt = self.read_reftype()
                 value = None
                 op_name = "ref.null"
                 resolved = False
@@ -438,13 +445,9 @@ def parse_wasm_module(data: bytes) -> dict[str, Any]:
         raise WasmBinaryError("WASM module input must be bytes-like")
     raw = bytes(data)
     if len(raw) < 8:
-        raise WasmBinaryError(
-            f"Malformed WASM binary: length {len(raw)} < 8-byte header"
-        )
+        raise WasmBinaryError(f"Malformed WASM binary: length {len(raw)} < 8-byte header")
     if raw[:4] != _WASM_MAGIC:
-        raise WasmBinaryError(
-            f"Invalid WASM magic bytes {raw[:4]!r}; expected b'\\x00asm'"
-        )
+        raise WasmBinaryError(f"Invalid WASM magic bytes {raw[:4]!r}; expected b'\\x00asm'")
     version = int(struct.unpack("<I", raw[4:8])[0])
     if version != _WASM_VERSION:
         raise WasmBinaryError(
@@ -743,6 +746,12 @@ def parse_wasm_module(data: bytes) -> dict[str, Any]:
             if sub.remaining != 0:
                 raise WasmBinaryError("Trailing bytes in WASM Code section (id=10)")
 
+    if local_func_count > 0 and 10 not in seen_std_sections:
+        raise WasmBinaryError(
+            f"WASM module declares {local_func_count} local function(s) in Function section (id=3) "
+            "but is missing Code section (id=10)"
+        )
+
     return {
         "magic": _WASM_MAGIC.hex(),
         "version": _WASM_VERSION,
@@ -762,6 +771,38 @@ def _canonical_wasm_export_name(name: str) -> str:
     return cleaned or name
 
 
+def _disambiguate_export_names(exports: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    """Assign deterministic collision-free canonical names across all exported symbols."""
+    exact_reserved: set[str] = set()
+    for exp in exports:
+        raw_name = str(exp["name"])
+        base = _canonical_wasm_export_name(raw_name)
+        if base == raw_name:
+            exact_reserved.add(base)
+
+    assigned: dict[str, str] = {}
+    used: set[str] = set(exact_reserved)
+    for exp in exports:
+        raw_name = str(exp["name"])
+        base = _canonical_wasm_export_name(raw_name)
+        if base == raw_name:
+            assigned[raw_name] = base
+            continue
+        if base not in used:
+            assigned[raw_name] = base
+            used.add(base)
+            continue
+        short_hash = hashlib.sha256(raw_name.encode("utf-8")).hexdigest()[:6]
+        cand = f"{base}_{short_hash}"
+        if cand in used:
+            cand = f"{base}_{int(exp['index'])}_{short_hash}"
+        while cand in used:
+            cand = f"{cand}_x"
+        assigned[raw_name] = cand
+        used.add(cand)
+    return assigned
+
+
 def extract_wasm_exports(
     wasm_bytes: bytes,
     *,
@@ -771,15 +812,19 @@ def extract_wasm_exports(
     """Extract knob candidates from a binary WASM module's Export section (id=7)."""
     module = parse_wasm_module(wasm_bytes)
     wasm_sha = str(module["wasm_sha256"])
+    filtered_exports = [
+        exp
+        for exp in module["exports"]
+        if include_non_knob_exports or str(exp["kind"]) not in {"memory", "table"}
+    ]
+    canonical_by_name = _disambiguate_export_names(filtered_exports)
     candidates: list[dict[str, Any]] = []
 
-    for exp in module["exports"]:
+    for exp in filtered_exports:
         kind = str(exp["kind"])
-        if not include_non_knob_exports and kind in {"memory", "table"}:
-            continue
         desc = dict(exp["descriptor"])
         name = str(exp["name"])
-        canonical = _canonical_wasm_export_name(name)
+        canonical = canonical_by_name[name]
         exp_index = int(exp["index"])
 
         default_val: Any = None
@@ -792,7 +837,8 @@ def extract_wasm_exports(
                 default_val = desc.get("init_value")
                 default_repr = repr(default_val)
         elif kind == "func":
-            valtype = "func"
+            sig = str(desc.get("signature") or "() -> ()")
+            valtype = f"func {sig}"
         elif kind == "memory":
             valtype = "memory"
         else:
@@ -915,7 +961,7 @@ class WasmExportsExtractor:
                     "dest": c["name"],
                     "class_name": c["export_kind"],
                     "type_comment": "",
-                    "help_text": "",
+                    "help_text": json.dumps(c["descriptor"], sort_keys=True),
                     "is_manual": False,
                     "descriptor": c["descriptor"],
                 }
