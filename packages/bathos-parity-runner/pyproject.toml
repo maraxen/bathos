@@ -20,5 +20,8 @@ compare = [
 [project.scripts]
 parity-run = "bathos_parity_runner.cli:main"
 
+[project.entry-points."bathos.knob_extractors"]
+wasm_exports = "bathos_parity_runner.extractors:WasmExportsExtractor"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/bathos_parity_runner"]

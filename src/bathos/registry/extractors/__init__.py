@@ -36,9 +36,7 @@ class KnobExtractor(Protocol):
 def _instantiate_extractor(loaded: Any) -> KnobExtractor:
     instance = loaded() if isinstance(loaded, type) else loaded
     if not isinstance(instance, KnobExtractor):
-        raise TypeError(
-            f"Loaded knob extractor {loaded!r} does not satisfy KnobExtractor protocol"
-        )
+        raise TypeError(f"Loaded knob extractor {loaded!r} does not satisfy KnobExtractor protocol")
     return instance
 
 
@@ -46,20 +44,26 @@ def list_extractors() -> dict[str, str]:
     """Return discovered ``bathos.knob_extractors`` entry points mapping ``name -> value``."""
     discovered: dict[str, str] = {}
     eps = importlib.metadata.entry_points(group=ENTRY_POINT_GROUP)
-    for ep in sorted(eps, key=lambda item: item.name):
+    for ep in sorted(
+        eps,
+        key=lambda item: (item.name, 1 if item.value.startswith("bathos.") else 0, item.value),
+    ):
         discovered[ep.name] = ep.value
     # Guarantee built-in extractors are discoverable even under raw PYTHONPATH without .dist-info.
     discovered.setdefault("manual", "bathos.registry.extractors.manual:ManualExtractor")
     discovered.setdefault("python_ast", "bathos.registry.extractors.python_ast:PythonAstExtractor")
+    discovered.setdefault(
+        "wasm_exports", "bathos.registry.extractors.wasm_exports:WasmExportsExtractor"
+    )
     return discovered
 
 
 def load_extractor(name: str = "python_ast") -> KnobExtractor:
     """Load and instantiate a registered :class:`KnobExtractor` by *name*."""
-    eps = importlib.metadata.entry_points(group=ENTRY_POINT_GROUP)
+    eps = [ep for ep in importlib.metadata.entry_points(group=ENTRY_POINT_GROUP) if ep.name == name]
+    eps.sort(key=lambda ep: (0 if ep.value.startswith("bathos.") else 1, ep.value))
     for ep in eps:
-        if ep.name == name:
-            return _instantiate_extractor(ep.load())
+        return _instantiate_extractor(ep.load())
 
     if name == "python_ast":
         from bathos.registry.extractors.python_ast import PythonAstExtractor
@@ -69,6 +73,10 @@ def load_extractor(name: str = "python_ast") -> KnobExtractor:
         from bathos.registry.extractors.manual import ManualExtractor
 
         return ManualExtractor()
+    if name == "wasm_exports":
+        from bathos.registry.extractors.wasm_exports import WasmExportsExtractor
+
+        return WasmExportsExtractor()
 
     available = ", ".join(sorted(list_extractors())) or "<none>"
     raise LookupError(

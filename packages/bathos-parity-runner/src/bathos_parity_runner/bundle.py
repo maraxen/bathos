@@ -97,7 +97,9 @@ def load_declaration_file(path: Path | str) -> dict[str, Any]:
     return data
 
 
-def load_judgements_jsonl(path: Path | str | None) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], str]:
+def load_judgements_jsonl(
+    path: Path | str | None,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], str]:
     """Load judgements.jsonl lines and return ``(records, by_id, raw_text)``."""
     if path is None:
         return [], {}, ""
@@ -129,7 +131,10 @@ def _slug_unit_id(cell_id: str, idx: int) -> str:
 
 
 def _cell_id_for_plan_cell(cell: Mapping[str, Any], idx: int) -> str:
-    if all(k in cell for k in ("component_id", "use_id", "knob_setting", "axis_value", "data_tier", "pairing")):
+    if all(
+        k in cell
+        for k in ("component_id", "use_id", "knob_setting", "axis_value", "data_tier", "pairing")
+    ):
         payload = "|".join(
             [
                 str(cell["component_id"]),
@@ -154,7 +159,9 @@ def _resolve_cell_inputs(
     cell_id: str,
 ) -> dict[str, Any]:
     axis_val = cell.get("axis_value")
-    axis_str = str(axis_val.get("input") if isinstance(axis_val, Mapping) and "input" in axis_val else "")
+    axis_str = str(
+        axis_val.get("input") if isinstance(axis_val, Mapping) and "input" in axis_val else ""
+    )
     input_id = str(cell.get("input_id") or cell.get("input_slice") or axis_str or "")
     if isinstance(cell.get("inputs"), Mapping):
         base = dict(cell["inputs"])
@@ -200,7 +207,9 @@ def _shape_dtype_from_npy_file(path: Path) -> tuple[list[int], str]:
     return list(shape), str(dtype)
 
 
-def _arrays_metadata_from_side(side_dir: Path, per_name_digests: Mapping[str, str]) -> dict[str, Any]:
+def _arrays_metadata_from_side(
+    side_dir: Path, per_name_digests: Mapping[str, str]
+) -> dict[str, Any]:
     import io
     import zipfile
 
@@ -282,9 +291,7 @@ def run_standalone_bundle(
         decl_path_obj = Path(declaration)
         decl_raw_sha = hashlib.sha256(decl_path_obj.read_bytes()).hexdigest()
         decl_dict = load_declaration_file(decl_path_obj)
-    ours_adapter = (
-        adapter if isinstance(adapter, ParsedAdapter) else load_adapter_manifest(adapter)
-    )
+    ours_adapter = adapter if isinstance(adapter, ParsedAdapter) else load_adapter_manifest(adapter)
     resolved_base_dir = base_dir
     if resolved_base_dir is None and not isinstance(adapter, ParsedAdapter):
         resolved_base_dir = Path(adapter).resolve().parent
@@ -334,6 +341,54 @@ def run_standalone_bundle(
         )
     validate_stochastic_uses(decl_dict, adapter_manifest=ours_adapter.raw)
 
+    ours_git_hash = str(
+        ours_adapter.target.get("commit") or ours_adapter.target.get("git_hash") or ""
+    )
+    ref_git_hash = (
+        str(ref_adapter.target.get("commit") or ref_adapter.target.get("git_hash") or "")
+        if ref_adapter is not None
+        else ""
+    )
+
+    captured_ours_env = capture_foreign_env(ours_adapter, base_dir=resolved_base_dir)
+    ours_env = {
+        **captured_ours_env,
+        "side": "ours",
+        "groups": {
+            **(captured_ours_env.get("groups") or {}),
+            "git": {"commit": ours_git_hash, "dirty": False},
+        },
+    }
+    ours_env_bytes = _canonical_json_bytes(ours_env)
+    ours_env_sha = hashlib.sha256(ours_env_bytes).hexdigest()
+
+    ref_env: dict[str, Any] | None = None
+    ref_env_bytes: bytes | None = None
+    ref_env_sha: str | None = None
+    if ref_adapter is not None:
+        captured_ref_env = capture_foreign_env(ref_adapter, base_dir=resolved_base_dir)
+        ref_env = {
+            **captured_ref_env,
+            "side": "reference",
+            "groups": {
+                **(captured_ref_env.get("groups") or {}),
+                "git": {"commit": ref_git_hash, "dirty": False},
+            },
+        }
+        ref_env_bytes = _canonical_json_bytes(ref_env)
+        ref_env_sha = hashlib.sha256(ref_env_bytes).hexdigest()
+
+    decl_mode = str(parity_sec.get("mode") or "confirmatory").strip().lower()
+    if decl_mode == "confirmatory":
+        for side_label, side_env in (("ours", ours_env), ("reference", ref_env)):
+            if side_env is None:
+                continue
+            comp = str(side_env.get("env_completeness") or "")
+            if comp.startswith("failed:"):
+                raise RunnerPolicyError(
+                    f"Confirmatory parity run refused ({side_label} environment capture failed: {comp})"
+                )
+
     work_dir = Path(out_dir).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     units_root = work_dir / "units"
@@ -366,39 +421,13 @@ def run_standalone_bundle(
     cleanup_abandoned_temp_dirs(units_root)
 
     ours_run_id = f"run_standalone_{uuid.uuid4().hex[:16]}"
-    ref_run_id = f"run_standalone_ref_{uuid.uuid4().hex[:16]}" if (ref_adapter or reference_outputs) else None
-
-    ours_git_hash = str(ours_adapter.target.get("commit") or ours_adapter.target.get("git_hash") or "")
-    ref_git_hash = (
-        str(ref_adapter.target.get("commit") or ref_adapter.target.get("git_hash") or "")
-        if ref_adapter is not None
-        else ""
+    ref_run_id = (
+        f"run_standalone_ref_{uuid.uuid4().hex[:16]}"
+        if (ref_adapter or reference_outputs)
+        else None
     )
 
-    ours_env = {
-        **capture_foreign_env(ours_adapter, base_dir=resolved_base_dir),
-        "side": "ours",
-        "groups": {
-            "git": {"commit": ours_git_hash, "dirty": False},
-        },
-    }
-    ours_env_bytes = _canonical_json_bytes(ours_env)
-    ours_env_sha = hashlib.sha256(ours_env_bytes).hexdigest()
-
-    ref_env: dict[str, Any] | None = None
-    ref_env_bytes: bytes | None = None
-    ref_env_sha: str | None = None
-    if ref_adapter is not None:
-        ref_env = {
-            **capture_foreign_env(ref_adapter, base_dir=resolved_base_dir),
-            "side": "reference",
-            "groups": {
-                "git": {"commit": ref_git_hash, "dirty": False},
-            },
-        }
-        ref_env_bytes = _canonical_json_bytes(ref_env)
-        ref_env_sha = hashlib.sha256(ref_env_bytes).hexdigest()
-    elif ref_run_id is not None:
+    if ref_env is None and ref_run_id is not None:
         ref_env = {
             "schema_version": 1,
             "kind": "standalone_reference_fixtures_env",
@@ -426,7 +455,11 @@ def run_standalone_bundle(
     )
     k_reruns = int(raw_reruns)
     stochastic = bool(det_map.get("stochastic", ours_adapter.target.get("stochastic", False)))
-    seed_knob = det_map.get("seed_knob") if det_map.get("seed_knob") is not None else ours_adapter.target.get("seed_knob")
+    seed_knob = (
+        det_map.get("seed_knob")
+        if det_map.get("seed_knob") is not None
+        else ours_adapter.target.get("seed_knob")
+    )
     has_seed_knob = isinstance(seed_knob, str) and bool(seed_knob.strip())
     exposed_knobs = list(ours_adapter.knobs.keys()) if ours_adapter.knobs is not None else None
 
@@ -651,7 +684,9 @@ def run_standalone_bundle(
     atomic_write_bytes(bundle_dir / "declaration.json", _canonical_json_bytes(decl_dict))
     atomic_write_bytes(bundle_dir / "bundle_anchor.json", _canonical_json_bytes(anchor))
     atomic_write_bytes(bundle_dir / "judgements.jsonl", judgements_text.encode("utf-8"))
-    atomic_write_bytes(bundle_dir / "adapter_manifest.json", _canonical_json_bytes(ours_adapter.raw))
+    atomic_write_bytes(
+        bundle_dir / "adapter_manifest.json", _canonical_json_bytes(ours_adapter.raw)
+    )
     if ref_adapter is not None:
         atomic_write_bytes(
             bundle_dir / "reference_adapter_manifest.json",
@@ -669,7 +704,9 @@ def run_standalone_bundle(
             "adapter_kind": ours_adapter.kind,
             "adapter_manifest_sha256": ours_adapter.manifest_sha256,
             "ref_adapter_kind": ref_adapter.kind if ref_adapter is not None else None,
-            "ref_adapter_manifest_sha256": ref_adapter.manifest_sha256 if ref_adapter is not None else None,
+            "ref_adapter_manifest_sha256": ref_adapter.manifest_sha256
+            if ref_adapter is not None
+            else None,
             "instrumentation": ours_adapter.instrumentation,
         },
         "record_id": record_id,
@@ -681,7 +718,7 @@ def run_standalone_bundle(
             "git_hash": ours_git_hash,
             "executable_sha256": ours_exe_sha,
             "env_blob_sha256": ours_env_sha,
-            "env_completeness": "complete",
+            "env_completeness": str(ours_env.get("env_completeness") or "complete"),
         },
         "ref_run": (
             {
@@ -690,7 +727,9 @@ def run_standalone_bundle(
                 "git_hash": ref_git_hash,
                 "executable_sha256": ref_exe_sha,
                 "env_blob_sha256": ref_env_sha,
-                "env_completeness": "complete",
+                "env_completeness": str(
+                    ref_env.get("env_completeness") if ref_env is not None else "complete"
+                ),
             }
             if ref_run_id is not None
             else None
