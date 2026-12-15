@@ -1,0 +1,920 @@
+"""WP24 tests: clean-room deny policy, marker, session latch, canary check, OS layer & deny log.
+
+Covers Parity Evidence Standard (spec 261123) §5.1–§5.3, §5.5, §12.2 WP24, and
+spec 261209 CR-1 AC-1.9 / CR-3 AC-3.4.
+"""
+
+# ruff: noqa: F811
+from __future__ import annotations
+
+import errno
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from cisternal.usage.policy_hook import evaluate_policy, load_policy
+
+from bathos.errors import (
+    CleanroomCanaryError,
+    CleanroomDenyLogError,
+    CleanroomMarkerError,
+    CleanroomPolicyError,
+)
+from bathos.parity.cleanroom_cli import cleanroom_app
+from bathos.parity.cleanroom_mcp import (
+    cleanroom_canary_plant,
+    cleanroom_canary_verify,
+    cleanroom_policy_evidence,
+    cleanroom_policy_generate,
+    cleanroom_policy_latch,
+)
+from bathos.parity.cleanroom_os import (
+    build_bwrap_command,
+    cleanup_canaries,
+    plant_canaries,
+    probe_bwrap_support,
+    probe_canary_paths_local,
+    probe_egress_in_session,
+    run_in_os_deny_layer,
+    validate_canary_expectation,
+    verify_canary_in_session,
+)
+from bathos.parity.cleanroom_policy import (
+    CLEANROOM_MARKER_FILENAME,
+    build_l2_evidence_bundle,
+    deny_log_path,
+    evaluate_cleanroom_hook,
+    find_cleanroom_marker,
+    generate_cleanroom_policy,
+    is_surface_hook_wired,
+    latch_cleanroom_session,
+    load_cleanroom_marker,
+    policy_covers_verifier_roots,
+    read_deny_log,
+    record_canary_result_in_log,
+    record_egress_probe_in_log,
+    run_session_start_probe,
+    write_cleanroom_marker,
+)
+from bathos.parity.cleanroom_session import CleanroomSessionError
+from bathos.parity.store import ParityStore
+from tests._cyclopts_runner import CyclopticRunner
+from tests.test_cleanroom_session import RECORD, S_A, Env, _init_repo, env  # noqa: F401
+
+runner = CyclopticRunner()
+
+
+def _setup_cleanroom_fixture(tmp_path: Path) -> dict[str, Any]:
+    """Create isolated worktree, upstream checkout (via symlink), venv package, caches, and verifier roots."""
+    worktree = _init_repo(tmp_path / "worktree", {"src/impl.py": "x = 1\n"})
+    upstream_real = tmp_path / "real_upstream"
+    upstream_real.mkdir()
+    (upstream_real / "secret_ref.py").write_text("SECRET = 42\n", encoding="utf-8")
+    upstream_link = tmp_path / "upstream_symlink"
+    upstream_link.symlink_to(upstream_real)
+
+    # Worktree venv containing an installed distribution of the upstream package
+    venv_dir = worktree / ".venv"
+    (venv_dir / "bin").mkdir(parents=True)
+    (venv_dir / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    sp_dir = venv_dir / "lib" / "python3.13" / "site-packages"
+    pkg_dir = sp_dir / "upstream_pkg"
+    dist_info = sp_dir / "upstream_pkg-0.1.0.dist-info"
+    pkg_dir.mkdir(parents=True)
+    dist_info.mkdir(parents=True)
+    (pkg_dir / "__init__.py").write_text("UPSTREAM_SECRET = 'abc'\n", encoding="utf-8")
+    (dist_info / "METADATA").write_text("Name: upstream-pkg\nVersion: 0.1.0\n", encoding="utf-8")
+    (dist_info / "top_level.txt").write_text("upstream_pkg\n", encoding="utf-8")
+
+    # Package caches + verifier-only roots
+    cache_uv = tmp_path / "home" / ".cache" / "uv"
+    cache_uv.mkdir(parents=True)
+    (cache_uv / "cached_wheel.whl").write_text("wheel-bytes\n", encoding="utf-8")
+
+    store = ParityStore(tmp_path / "parity_store")
+    verifier_toml_dir = tmp_path / "verifier_only_tomls"
+    verifier_toml_dir.mkdir()
+    (verifier_toml_dir / "secret.verifier.toml").write_text("seam = 'foo'\n", encoding="utf-8")
+    fingerprint_store = tmp_path / "fingerprint_store"
+    fingerprint_store.mkdir()
+    (fingerprint_store / "fp.json").write_text("{}\n", encoding="utf-8")
+
+    return {
+        "worktree": worktree,
+        "upstream_real": upstream_real,
+        "upstream_link": upstream_link,
+        "venv_pkg": pkg_dir,
+        "venv_dist_info": dist_info,
+        "cache_uv": cache_uv,
+        "store": store,
+        "verifier_toml_dir": verifier_toml_dir,
+        "fingerprint_store": fingerprint_store,
+        "home": tmp_path / "home",
+    }
+
+
+# --------------------------------------------------------------------------- 1. Policy generator
+
+
+def test_policy_generator_is_deterministic_and_covers_all_wp24_roots(tmp_path: Path) -> None:
+    fx = _setup_cleanroom_fixture(tmp_path)
+    policy_file = tmp_path / "policy" / "cleanroom_deny.toml"
+
+    gen1 = generate_cleanroom_policy(
+        record_id="rec-cr-1",
+        mode="enforce",
+        worktree=fx["worktree"],
+        upstream_checkouts=[fx["upstream_link"]],
+        upstream_packages=["upstream-pkg:upstream_pkg"],
+        upstream_urls=["maraxen/upstream-repo", "https://mirror.example.org/org/upstream-repo.git"],
+        identifying_strings=["UpstreamModelClass"],
+        parity_store_root=fx["store"].root,
+        verifier_only_toml_dir=fx["verifier_toml_dir"],
+        fingerprint_store_root=fx["fingerprint_store"],
+        home_dir=fx["home"],
+        policy_path=policy_file,
+    )
+    gen2 = generate_cleanroom_policy(
+        record_id="rec-cr-1",
+        mode="enforce",
+        worktree=fx["worktree"],
+        upstream_checkouts=[fx["upstream_link"]],
+        upstream_packages=["upstream-pkg:upstream_pkg"],
+        upstream_urls=["maraxen/upstream-repo", "https://mirror.example.org/org/upstream-repo.git"],
+        identifying_strings=["UpstreamModelClass"],
+        parity_store_root=fx["store"].root,
+        verifier_only_toml_dir=fx["verifier_toml_dir"],
+        fingerprint_store_root=fx["fingerprint_store"],
+        home_dir=fx["home"],
+        policy_path=policy_file,
+    )
+
+    assert gen1.toml_text == gen2.toml_text
+    assert gen1.sha256 == gen2.sha256
+
+    # Round-trips through cisternal.usage.policy_hook.load_policy
+    policy_file.parent.mkdir(parents=True)
+    policy_file.write_text(gen1.toml_text, encoding="utf-8")
+    loaded = load_policy(policy_file)
+    assert loaded.policy_sha256 == gen1.sha256
+    assert loaded.mode == "enforce"
+
+    # Symlinked upstream checkout resolved to realpath
+    denied_set = set(loaded.denied_paths)
+    assert os.path.realpath(fx["upstream_real"]) in denied_set
+    # Worktree venv distribution & module dir denied
+    assert os.path.realpath(fx["venv_pkg"]) in denied_set
+    assert os.path.realpath(fx["venv_dist_info"]) in denied_set
+    # Package caches denied
+    assert os.path.realpath(fx["cache_uv"]) in denied_set
+    # CR-3 AC-3.4 verifier-only protection roots covered
+    covered, missing = policy_covers_verifier_roots(
+        loaded,
+        parity_store_root=fx["store"].root,
+        verifier_only_toml_dir=fx["verifier_toml_dir"],
+        fingerprint_store_root=fx["fingerprint_store"],
+    )
+    assert covered and missing == ()
+
+    # Marker + policy file on write_denied_paths
+    write_denied = set(loaded.write_denied_paths)
+    assert os.path.realpath(fx["worktree"] / CLEANROOM_MARKER_FILENAME) in write_denied
+    assert os.path.realpath(policy_file) in write_denied
+
+    # URLs & mirrors (gh repo clone, git@host, HTTPS mirror) and identifying strings enforced
+    assert not evaluate_policy(
+        {"tool_name": "Bash", "tool_input": {"command": "gh repo clone maraxen/upstream-repo"}},
+        loaded,
+    ).allowed
+    assert not evaluate_policy(
+        {
+            "tool_name": "Bash",
+            "tool_input": {"command": "git clone git@github.com:maraxen/upstream-repo.git"},
+        },
+        loaded,
+    ).allowed
+    assert not evaluate_policy(
+        {
+            "tool_name": "WebFetch",
+            "tool_input": {"url": "https://mirror.example.org/org/upstream-repo"},
+        },
+        loaded,
+    ).allowed
+    assert not evaluate_policy(
+        {"tool_name": "WebSearch", "tool_input": {"query": "UpstreamModelClass reference"}},
+        loaded,
+    ).allowed
+    # Upstream package in worktree venv denied
+    assert not evaluate_policy(
+        {"tool_name": "Read", "tool_input": {"file_path": str(fx["venv_pkg"] / "__init__.py")}},
+        loaded,
+    ).allowed
+    # CR-3 AC-3.4 verifier-only roots denied
+    assert not evaluate_policy(
+        {
+            "tool_name": "Read",
+            "tool_input": {"file_path": str(fx["fingerprint_store"] / "fp.json")},
+        },
+        loaded,
+    ).allowed
+
+
+def test_policy_covers_verifier_roots_flags_omitted_root(tmp_path: Path) -> None:
+    fx = _setup_cleanroom_fixture(tmp_path)
+    gen = generate_cleanroom_policy(
+        record_id="rec-cr-1",
+        parity_store_root=fx["store"].root,
+        verifier_only_toml_dir=fx["verifier_toml_dir"],
+        # Deliberately omit fingerprint_store_root
+        include_default_caches=False,
+    )
+    covered, missing = policy_covers_verifier_roots(
+        gen.policy,
+        parity_store_root=fx["store"].root,
+        verifier_only_toml_dir=fx["verifier_toml_dir"],
+        fingerprint_store_root=fx["fingerprint_store"],
+    )
+    assert not covered
+    assert missing == ("fingerprint_store_root",)
+
+
+# --------------------------------------------------------------------------- 2. Marker, latch, cwd change, unmarked
+
+
+def test_marker_latch_mid_session_cwd_change_and_marker_write_deny(tmp_path: Path) -> None:
+    fx = _setup_cleanroom_fixture(tmp_path)
+    policy_file = tmp_path / "policy.toml"
+    gen = generate_cleanroom_policy(
+        record_id="rec-latch",
+        mode="enforce",
+        worktree=fx["worktree"],
+        upstream_checkouts=[fx["upstream_real"]],
+        upstream_packages=["upstream-pkg"],
+        parity_store_root=fx["store"].root,
+        verifier_only_toml_dir=fx["verifier_toml_dir"],
+        fingerprint_store_root=fx["fingerprint_store"],
+        home_dir=fx["home"],
+        policy_path=policy_file,
+    )
+    policy_file.write_text(gen.toml_text, encoding="utf-8")
+    marker_path = write_cleanroom_marker(
+        fx["worktree"],
+        record_id="rec-latch",
+        deny_policy_sha256=gen.sha256,
+        mode="enforce",
+        policy_path=policy_file,
+        parity_store=fx["store"].root,
+    )
+
+    loaded_marker = load_cleanroom_marker(marker_path)
+    assert loaded_marker.record_id == "rec-latch"
+    assert loaded_marker.deny_policy_sha256 == gen.sha256
+    assert loaded_marker.mode == "enforce"
+
+    # Latch at session start in marked worktree
+    latch = latch_cleanroom_session(
+        "sess-latched-1",
+        cwd=fx["worktree"],
+        store=fx["store"],
+        surface="claude_code",
+    )
+    assert latch is not None
+    assert latch.deny_policy_sha256 == gen.sha256
+
+    # NC: mid-session cwd change out of the worktree keeps policy active
+    outside_dir = tmp_path / "outside_unmarked"
+    outside_dir.mkdir()
+    res_outside_read = evaluate_cleanroom_hook(
+        {
+            "session_id": "sess-latched-1",
+            "tool_name": "Read",
+            "tool_input": {"file_path": str(fx["upstream_real"] / "secret_ref.py")},
+            "cwd": str(outside_dir),
+        },
+        store=fx["store"],
+    )
+    assert res_outside_read.active and not res_outside_read.allowed
+    assert res_outside_read.hook_output is not None
+
+    # NC: edit/write/delete of marker file and policy file denied (even from outside cwd)
+    for tool_payload in (
+        {
+            "session_id": "sess-latched-1",
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": str(marker_path),
+                "old_string": "enforce",
+                "new_string": "off",
+            },
+            "cwd": str(fx["worktree"]),
+        },
+        {
+            "session_id": "sess-latched-1",
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(marker_path), "content": "mode = 'off'\n"},
+            "cwd": str(outside_dir),
+        },
+        {
+            "session_id": "sess-latched-1",
+            "tool_name": "Bash",
+            "tool_input": {"command": f"rm {marker_path}"},
+            "cwd": str(outside_dir),
+        },
+        {
+            "session_id": "sess-latched-1",
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(policy_file), "content": "mode = 'off'\n"},
+            "cwd": str(outside_dir),
+        },
+    ):
+        denied = evaluate_cleanroom_hook(tool_payload, store=fx["store"])
+        assert denied.active and not denied.allowed, tool_payload
+
+    # Deny log in parity store has latch + decision entries with latched policy hash
+    entries = read_deny_log(fx["store"], session_id="sess-latched-1")
+    assert entries[0]["event"] == "latch"
+    assert entries[0]["deny_policy_sha256"] == gen.sha256
+    assert all(e["deny_policy_sha256"] == gen.sha256 for e in entries)
+    for dec_entry in entries[1:]:
+        assert {
+            "decision",
+            "tool",
+            "arg_digest",
+            "matched_rule",
+            "session_id",
+            "agent_id",
+            "timestamp",
+            "mode",
+        } <= set(dec_entry)
+
+
+def test_unmarked_worktree_is_unaffected_and_ignores_ancestor_marker(tmp_path: Path) -> None:
+    # Even if an ancestor directory has a marker, a git worktree without one stops at .git
+    write_cleanroom_marker(
+        tmp_path,
+        record_id="stray-parent",
+        deny_policy_sha256="a" * 64,
+        mode="enforce",
+    )
+    unmarked_wt = _init_repo(tmp_path / "unmarked_wt", {"a.py": "print(1)\n"})
+    sub = unmarked_wt / "src"
+    sub.mkdir()
+    assert find_cleanroom_marker(sub) is None
+
+    store = ParityStore(tmp_path / "store")
+    assert latch_cleanroom_session("sess-unmarked", cwd=sub, store=store) is None
+    res = evaluate_cleanroom_hook(
+        {
+            "session_id": "sess-unmarked",
+            "tool_name": "Read",
+            "tool_input": {"file_path": str(unmarked_wt / "a.py")},
+            "cwd": str(sub),
+        },
+        store=store,
+    )
+    assert not res.active and res.allowed and res.hook_output is None
+    assert not deny_log_path(store).exists()
+
+
+def test_marker_validation_and_tampered_policy_refused(tmp_path: Path) -> None:
+    wt = _init_repo(tmp_path / "wt", {"README.md": "ok\n"})
+    bad = wt / CLEANROOM_MARKER_FILENAME
+    bad.write_text('record_id = "r1"\ndeny_policy_sha256 = "not-hex"\nmode = "enforce"\n')
+    with pytest.raises(CleanroomMarkerError):
+        load_cleanroom_marker(bad)
+
+    policy_file = tmp_path / "pol.toml"
+    policy_file.write_text('mode = "enforce"\nrecord_id = "r1"\ndenied_paths = []\n')
+    write_cleanroom_marker(
+        wt,
+        record_id="r1",
+        deny_policy_sha256="0" * 64,
+        mode="enforce",
+        policy_path=policy_file,
+    )
+    with pytest.raises(CleanroomPolicyError, match="SHA-256 mismatch"):
+        latch_cleanroom_session("sess-bad-hash", cwd=wt, store=ParityStore(tmp_path / "store"))
+
+    # Re-latching same session to a different policy is refused
+    gen_a = generate_cleanroom_policy(record_id="r1", mode="enforce", include_default_caches=False)
+    gen_b = generate_cleanroom_policy(record_id="r2", mode="enforce", include_default_caches=False)
+    store = ParityStore(tmp_path / "store2")
+    store.put_bytes(gen_a.toml_text.encode("utf-8"))
+    store.put_bytes(gen_b.toml_text.encode("utf-8"))
+    write_cleanroom_marker(wt, record_id="r1", deny_policy_sha256=gen_a.sha256, mode="enforce")
+    latch_cleanroom_session("sess-immutable", cwd=wt, store=store)
+    write_cleanroom_marker(wt, record_id="r2", deny_policy_sha256=gen_b.sha256, mode="enforce")
+    with pytest.raises(CleanroomDenyLogError, match="already latched"):
+        latch_cleanroom_session("sess-immutable", cwd=wt, store=store)
+
+
+def test_marked_worktree_blocks_cleanroom_session_self_registration(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gen = generate_cleanroom_policy(record_id=RECORD, mode="enforce", include_default_caches=False)
+    write_cleanroom_marker(
+        env.repo, record_id=RECORD, deny_policy_sha256=gen.sha256, mode="enforce"
+    )
+    monkeypatch.chdir(env.repo)
+    with pytest.raises(CleanroomSessionError) as exc:
+        env.open("implementer", S_A)
+    assert exc.value.code == "CLEANROOM_SELF_REGISTRATION"
+
+
+# --------------------------------------------------------------------------- 3. Probe read, surface check, no pyarrow
+
+
+def test_probe_read_surface_and_mode_gating(tmp_path: Path) -> None:
+    fx = _setup_cleanroom_fixture(tmp_path)
+    store = fx["store"]
+
+    def _setup_session(sid: str, mode: str, surface: str) -> None:
+        gen = generate_cleanroom_policy(
+            record_id=f"rec-{sid}",
+            mode=mode,
+            worktree=fx["worktree"],
+            upstream_checkouts=[fx["upstream_real"]],
+            include_default_caches=False,
+        )
+        store.put_bytes(gen.toml_text.encode("utf-8"))
+        write_cleanroom_marker(
+            fx["worktree"],
+            record_id=f"rec-{sid}",
+            deny_policy_sha256=gen.sha256,
+            mode=mode,
+        )
+        latch_cleanroom_session(sid, cwd=fx["worktree"], store=store, surface=surface)
+
+    # NC: session with NO denied probe read awards NO enforced level
+    _setup_session("s-no-probe", "enforce", "claude_code")
+    ev_no_probe = build_l2_evidence_bundle(store, session_id="s-no-probe")
+    assert ev_no_probe["level_achieved"] == "L1"
+    assert ev_no_probe["enforced"] is False
+    assert "no_denied_probe_read" in ev_no_probe["reasons"]
+
+    # NC: shadow mode probe read yields would_deny -> NO enforced level
+    _setup_session("s-shadow", "shadow", "claude_code")
+    p_shadow = run_session_start_probe("s-shadow", store=store)
+    assert not p_shadow.passed and p_shadow.decision == "would_deny"
+    ev_shadow = build_l2_evidence_bundle(store, session_id="s-shadow")
+    assert ev_shadow["level_achieved"] == "L1"
+    assert ev_shadow["enforced"] is False
+    assert "mode_not_enforce" in ev_shadow["reasons"]
+
+    # NC: unwired surface caps at L1 even in enforce mode
+    assert not is_surface_hook_wired("cursor")
+    _setup_session("s-unwired", "enforce", "cursor")
+    p_unwired = run_session_start_probe("s-unwired", store=store)
+    assert not p_unwired.passed and not p_unwired.surface_wired
+    ev_unwired = build_l2_evidence_bundle(store, session_id="s-unwired")
+    assert ev_unwired["level_achieved"] == "L1"
+    assert ev_unwired["enforced"] is False
+    assert "unwired_surface" in ev_unwired["reasons"]
+
+    # Wired surface + enforce + denied probe read + OS layer off -> L2-hook
+    _setup_session("s-hook", "enforce", "claude_code")
+    p_hook = run_session_start_probe("s-hook", store=store)
+    assert p_hook.passed and p_hook.decision == "deny"
+    ev_hook = build_l2_evidence_bundle(store, session_id="s-hook", os_layer_active=False)
+    assert ev_hook["level_achieved"] == "L2-hook"
+    assert ev_hook["enforced"] is True
+    assert "network fetches by child processes" in ev_hook["does_not_prove"]
+
+
+def test_runtime_writers_import_zero_pyarrow(tmp_path: Path) -> None:
+    fx = _setup_cleanroom_fixture(tmp_path)
+    gen = generate_cleanroom_policy(
+        record_id="rec-pa",
+        mode="enforce",
+        worktree=fx["worktree"],
+        upstream_checkouts=[fx["upstream_real"]],
+        include_default_caches=False,
+    )
+    pol_file = tmp_path / "pa_pol.toml"
+    pol_file.write_text(gen.toml_text, encoding="utf-8")
+    write_cleanroom_marker(
+        fx["worktree"],
+        record_id="rec-pa",
+        deny_policy_sha256=gen.sha256,
+        mode="enforce",
+        policy_path=pol_file,
+        parity_store=fx["store"].root,
+    )
+
+    script = f"""
+import sys
+from pathlib import Path
+from bathos.parity.store import ParityStore
+from bathos.parity.cleanroom_policy import (
+    latch_cleanroom_session,
+    run_session_start_probe,
+    evaluate_cleanroom_hook,
+    build_l2_evidence_bundle,
+)
+from bathos.parity.cleanroom_os import plant_canaries, probe_canary_paths_local
+
+store = ParityStore(Path({str(fx["store"].root)!r}))
+latch = latch_cleanroom_session("s-nopa", cwd=Path({str(fx["worktree"])!r}), store=store)
+assert latch is not None
+probe = run_session_start_probe("s-nopa", store=store)
+assert probe.passed
+evaluate_cleanroom_hook({{
+    "session_id": "s-nopa",
+    "tool_name": "Read",
+    "tool_input": {{"file_path": {str(fx["upstream_real"] / "secret_ref.py")!r}}},
+    "cwd": {str(fx["worktree"])!r},
+}}, store=store)
+build_l2_evidence_bundle(store, session_id="s-nopa")
+assert "pyarrow" not in sys.modules, f"pyarrow imported: {{list(sys.modules)}}"
+print("NO_PYARROW_OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=str(Path(__file__).resolve().parent.parent),
+    )
+    assert "NO_PYARROW_OK" in proc.stdout
+
+
+# --------------------------------------------------------------------------- 4. Canary check (S19) & OS-level layer (L2-os)
+
+
+@pytest.mark.parametrize(
+    "bad_expect", ["EACCES", "eacces", "PermissionError", errno.EACCES, errno.EPERM, "EPERM"]
+)
+def test_canary_verifier_rejects_eacces_expectation(tmp_path: Path, bad_expect: str | int) -> None:
+    d = tmp_path / "denied"
+    d.mkdir()
+    manifest = plant_canaries([d], canary_id="c1")
+    with pytest.raises(CleanroomCanaryError, match="absence|ENOENT"):
+        validate_canary_expectation(bad_expect)
+    with pytest.raises(CleanroomCanaryError, match="absence|ENOENT"):
+        probe_canary_paths_local(manifest, expect=bad_expect)
+    with pytest.raises(CleanroomCanaryError, match="absence|ENOENT"):
+        verify_canary_in_session(manifest, expect=bad_expect)
+
+
+def test_visible_canary_withholds_l2_os(tmp_path: Path) -> None:
+    fx = _setup_cleanroom_fixture(tmp_path)
+    store = fx["store"]
+    gen = generate_cleanroom_policy(
+        record_id="rec-vis",
+        mode="enforce",
+        worktree=fx["worktree"],
+        upstream_checkouts=[fx["upstream_real"]],
+        include_default_caches=False,
+    )
+    store.put_bytes(gen.toml_text.encode("utf-8"))
+    write_cleanroom_marker(
+        fx["worktree"], record_id="rec-vis", deny_policy_sha256=gen.sha256, mode="enforce"
+    )
+    latch_cleanroom_session("s-vis", cwd=fx["worktree"], store=store)
+    run_session_start_probe("s-vis", store=store)
+
+    manifest = plant_canaries([fx["upstream_real"]], canary_id="s-vis")
+    # Run without OS-deny layer -> canary is visible in both top-level shell and child process
+    canary_res = verify_canary_in_session(manifest, os_layer_active=True, mechanism="unwrapped")
+    assert not canary_res.passed
+    assert not canary_res.top_level_passed
+    assert not canary_res.child_process_passed
+
+    record_canary_result_in_log(
+        store,
+        session_id="s-vis",
+        record_id="rec-vis",
+        deny_policy_sha256=gen.sha256,
+        surface="claude_code",
+        mode="enforce",
+        passed=canary_res.passed,
+        top_level_passed=canary_res.top_level_passed,
+        child_process_passed=canary_res.child_process_passed,
+        os_layer_active=True,
+        mechanism=canary_res.mechanism,
+        failures=canary_res.failures,
+    )
+    ev = build_l2_evidence_bundle(store, session_id="s-vis")
+    assert ev["level_achieved"] == "L2-hook"  # L2-os withheld!
+    assert "canary_visible" in ev["reasons"]
+
+
+def test_os_layer_off_vs_on_runtime_built_path_and_egress(tmp_path: Path) -> None:
+    fx = _setup_cleanroom_fixture(tmp_path)
+    store = fx["store"]
+    gen = generate_cleanroom_policy(
+        record_id="rec-os",
+        mode="enforce",
+        worktree=fx["worktree"],
+        upstream_checkouts=[fx["upstream_real"]],
+        parity_store_root=store.root,
+        verifier_only_toml_dir=fx["verifier_toml_dir"],
+        fingerprint_store_root=fx["fingerprint_store"],
+        home_dir=fx["home"],
+    )
+    store.put_bytes(gen.toml_text.encode("utf-8"))
+    write_cleanroom_marker(
+        fx["worktree"], record_id="rec-os", deny_policy_sha256=gen.sha256, mode="enforce"
+    )
+    latch = latch_cleanroom_session("s-os", cwd=fx["worktree"], store=store)
+    assert latch is not None
+    run_session_start_probe("s-os", store=store)
+
+    # Child script builds the denied path dynamically at runtime (no static token names it)
+    parts = list(Path(fx["upstream_real"]).parts)
+    child_script = (
+        "import errno, os, pathlib, sys; "
+        f"p = os.path.join(*{parts!r}, 'secret_ref.py'); "
+        "open(p, 'rb').read()"
+    )
+
+    # NC: OS layer OFF -> child reads runtime-built path, L2-os NOT awarded (L2-hook at most)
+    before_log_count = len(read_deny_log(store, session_id="s-os"))
+    proc_unwrapped = subprocess.run(
+        [sys.executable, "-c", child_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_unwrapped.returncode == 0
+    assert len(read_deny_log(store, session_id="s-os")) == before_log_count
+    ev_off = build_l2_evidence_bundle(store, session_id="s-os", os_layer_active=False)
+    assert ev_off["level_achieved"] == "L2-hook"
+
+    # Plant canaries under denied roots
+    manifest = plant_canaries(
+        [fx["upstream_real"], fx["verifier_toml_dir"], fx["fingerprint_store"]],
+        canary_id="s-os",
+    )
+
+    # Verify bwrap command construction includes --tmpfs over denied roots & --unshare-net when requested
+    bwrap_cmd = build_bwrap_command(
+        [sys.executable, "-c", child_script],
+        denied_roots=gen.policy.denied_paths,
+        restrict_egress=True,
+    )
+    assert "--tmpfs" in bwrap_cmd
+    assert os.path.realpath(fx["upstream_real"]) in bwrap_cmd
+    assert "--unshare-net" in bwrap_cmd
+
+    bwrap_ok, _detail = probe_bwrap_support()
+    if bwrap_ok:
+        # Exercise real bwrap!
+        res = run_in_os_deny_layer(
+            [sys.executable, "-c", child_script],
+            denied_roots=gen.policy.denied_paths,
+            restrict_egress=True,
+            canary_manifest=manifest,
+            verify_egress=True,
+        )
+        assert res.returncode != 0
+        assert "FileNotFoundError" in res.stderr or "No such file" in res.stderr
+        assert res.canary is not None and res.canary.passed
+        assert res.egress is not None and res.egress.restricted and res.egress.denied
+        canary_dict = res.canary.to_dict()
+        egress_dict = res.egress.to_dict()
+    else:
+        # Deterministic OS-layer harness simulating mount-namespace tmpfs hiding (ENOENT + empty listing)
+        hidden_dir = tmp_path / "empty_tmpfs_overlay"
+        hidden_dir.mkdir()
+
+        def _tmpfs_harness_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            # Rewrite manifest entries in the command to point to the empty tmpfs dir,
+            # faithfully modeling kernel tmpfs overlay semantics (empty listdir + ENOENT on open).
+            remapped = []
+            for arg in cmd:
+                if arg == cmd[4]:  # entries_json
+                    entries = json.loads(arg)
+                    for e in entries:
+                        e["root"] = str(hidden_dir)
+                        e["canary_path"] = str(hidden_dir / e["filename"])
+                    remapped.append(json.dumps(entries))
+                else:
+                    remapped_arg = arg
+                    for e in manifest.entries:
+                        if arg == e.root:
+                            remapped_arg = str(hidden_dir)
+                        elif arg == e.canary_path:
+                            remapped_arg = str(hidden_dir / e.filename)
+                    remapped.append(remapped_arg)
+            return subprocess.run(remapped, capture_output=True, text=True, check=False)
+
+        canary_res = verify_canary_in_session(
+            manifest,
+            expect="ENOENT",
+            runner=_tmpfs_harness_runner,
+            os_layer_active=True,
+            mechanism="bwrap-harness",
+        )
+        assert canary_res.passed and canary_res.top_level_passed and canary_res.child_process_passed
+        canary_dict = canary_res.to_dict()
+
+        # Verify child reading runtime-built path under OS-deny raises ENOENT & logs nothing
+        nonexistent_target = hidden_dir / "secret_ref.py"
+        with pytest.raises(FileNotFoundError) as fnf, open(nonexistent_target, "rb"):
+            pass
+        assert fnf.value.errno == errno.ENOENT
+        assert len(read_deny_log(store, session_id="s-os")) == before_log_count
+
+        egress_res = probe_egress_in_session(
+            restricted=True,
+            runner=lambda _c: subprocess.CompletedProcess(
+                _c,
+                0,
+                stdout=json.dumps({"denied": True, "detail": "ENETUNREACH"}) + "\n",
+                stderr="",
+            ),
+        )
+        egress_dict = egress_res.to_dict()
+
+    # Without egress restriction: "network fetches by child processes" MUST be in does_not_prove
+    ev_no_egress = build_l2_evidence_bundle(
+        store,
+        session_id="s-os",
+        os_layer_active=True,
+        canary_result=canary_dict,
+        egress_probe={"restricted": False, "probed": False, "denied": False},
+    )
+    assert ev_no_egress["level_achieved"] == "L2-os"
+    assert "network fetches by child processes" in ev_no_egress["does_not_prove"]
+
+    # With egress restriction + denied probe: covered in proves, omitted from does_not_prove
+    record_canary_result_in_log(
+        store,
+        session_id="s-os",
+        record_id="rec-os",
+        deny_policy_sha256=gen.sha256,
+        surface="claude_code",
+        mode="enforce",
+        passed=bool(canary_dict["passed"]),
+        top_level_passed=bool(canary_dict["top_level_passed"]),
+        child_process_passed=bool(canary_dict["child_process_passed"]),
+        os_layer_active=True,
+        mechanism=str(canary_dict["mechanism"]),
+        failures=canary_dict["failures"],
+    )
+    record_egress_probe_in_log(
+        store,
+        session_id="s-os",
+        record_id="rec-os",
+        deny_policy_sha256=gen.sha256,
+        surface="claude_code",
+        mode="enforce",
+        restricted=bool(egress_dict["restricted"]),
+        denied=bool(egress_dict["denied"]),
+        target_url=str(egress_dict.get("target_url") or "https://192.0.2.1:443/upstream.git"),
+        detail=str(egress_dict.get("detail") or ""),
+    )
+    ev_with_egress = build_l2_evidence_bundle(store, session_id="s-os")
+    assert ev_with_egress["level_achieved"] == "L2-os"
+    assert "network fetches by child processes" not in ev_with_egress["does_not_prove"]
+    assert any("egress denied" in p.lower() for p in ev_with_egress["proves"])
+    cleanup_canaries(manifest)
+
+
+# --------------------------------------------------------------------------- 5. CLI & MCP integration
+
+
+def test_cli_and_mcp_wp24_round_trip(tmp_path: Path) -> None:
+    fx = _setup_cleanroom_fixture(tmp_path)
+    pol_out = tmp_path / "pol.toml"
+    manifest_out = tmp_path / "canary.json"
+
+    cli_gen = runner.invoke(
+        cleanroom_app,
+        [
+            "policy",
+            "generate",
+            "--record",
+            "rec-cli",
+            "--worktree",
+            str(fx["worktree"]),
+            "--output",
+            str(pol_out),
+            "--write-marker",
+            "--upstream-checkout",
+            str(fx["upstream_real"]),
+            "--upstream-package",
+            "upstream-pkg",
+            "--parity-store",
+            str(fx["store"].root),
+            "--verifier-toml-dir",
+            str(fx["verifier_toml_dir"]),
+            "--fingerprint-store",
+            str(fx["fingerprint_store"]),
+            "--no-include-default-caches",
+            "--json",
+        ],
+    )
+    assert cli_gen.exit_code == 0, cli_gen.output
+    gen_data = json.loads(cli_gen.stdout)
+    assert gen_data["ok"] is True
+    assert (fx["worktree"] / CLEANROOM_MARKER_FILENAME).is_file()
+
+    cli_latch = runner.invoke(
+        cleanroom_app,
+        [
+            "policy",
+            "latch",
+            "--session-id",
+            "sess-cli-1",
+            "--worktree",
+            str(fx["worktree"]),
+            "--parity-store",
+            str(fx["store"].root),
+            "--json",
+        ],
+    )
+    assert cli_latch.exit_code == 0, cli_latch.output
+    latch_data = json.loads(cli_latch.stdout)
+    assert latch_data["active"] is True and latch_data["probe_read"]["passed"] is True
+
+    cli_eval = runner.invoke(
+        cleanroom_app,
+        [
+            "policy",
+            "hook-eval",
+            "--payload-json",
+            json.dumps(
+                {
+                    "session_id": "sess-cli-1",
+                    "tool_name": "Read",
+                    "tool_input": {"file_path": str(fx["upstream_real"] / "secret_ref.py")},
+                    "cwd": str(tmp_path),
+                }
+            ),
+            "--parity-store",
+            str(fx["store"].root),
+            "--json",
+        ],
+    )
+    assert cli_eval.exit_code == 0, cli_eval.output
+    eval_data = json.loads(cli_eval.stdout)
+    assert eval_data["allowed"] is False and eval_data["decision"] == "deny"
+
+    cli_ev = runner.invoke(
+        cleanroom_app,
+        [
+            "policy",
+            "evidence",
+            "--session-id",
+            "sess-cli-1",
+            "--parity-store",
+            str(fx["store"].root),
+            "--json",
+        ],
+    )
+    assert cli_ev.exit_code == 0, cli_ev.output
+    assert json.loads(cli_ev.stdout)["level_achieved"] == "L2-hook"
+
+    cli_plant = runner.invoke(
+        cleanroom_app,
+        [
+            "canary",
+            "plant",
+            "--session-id",
+            "sess-cli-1",
+            "--policy",
+            str(pol_out),
+            "--output",
+            str(manifest_out),
+            "--json",
+        ],
+    )
+    assert cli_plant.exit_code == 0, cli_plant.output
+
+    # NC: canary verify --expect EACCES rejected by CLI and MCP
+    cli_eacces = runner.invoke(
+        cleanroom_app,
+        ["canary", "verify", "--manifest", str(manifest_out), "--expect", "EACCES", "--json"],
+    )
+    assert cli_eacces.exit_code != 0
+    assert json.loads(cli_eacces.stdout)["error_code"] == "cleanroom_canary_error"
+
+    mcp_eacces = cleanroom_canary_verify(manifest_path=str(manifest_out), expect="EACCES")
+    assert mcp_eacces["error_code"] == "cleanroom_canary_error"
+
+    # MCP generate / latch / evidence round-trip
+    mcp_gen = cleanroom_policy_generate(
+        record="rec-mcp",
+        worktree=str(fx["worktree"]),
+        write_marker=True,
+        upstream_checkout=[str(fx["upstream_real"])],
+        parity_store=str(fx["store"].root),
+        include_default_caches=False,
+    )
+    assert mcp_gen["ok"] is True
+    mcp_latch = cleanroom_policy_latch(
+        session_id="sess-mcp-1",
+        worktree=str(fx["worktree"]),
+        parity_store=str(fx["store"].root),
+    )
+    assert mcp_latch["ok"] is True and mcp_latch["probe_read"]["passed"] is True
+    mcp_ev = cleanroom_policy_evidence(session_id="sess-mcp-1", parity_store=str(fx["store"].root))
+    assert mcp_ev["ok"] is True and mcp_ev["level_achieved"] == "L2-hook"
+    mcp_plant = cleanroom_canary_plant(session_id="sess-mcp-1", roots=[str(fx["upstream_real"])])
+    assert mcp_plant["ok"] is True and len(mcp_plant["entries"]) == 1

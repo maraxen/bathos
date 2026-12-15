@@ -1,9 +1,8 @@
-"""``bth cleanroom session open`` and ``bth cleanroom session seal <key>`` (spec 261209, CR-1).
+"""``bth cleanroom`` CLI subcommands: session records (CR-1), policy/marker/deny-log & canary/OS layer (WP24).
 
-Thin layer over :mod:`bathos.parity.cleanroom_session`; the shared logic is in
-:mod:`bathos.parity.cleanroom_mcp`, so the MCP tools return the same payload. A refusal exits 1 with
-its code in the message (``CODE: detail``). ``seal`` that writes nothing (a repeat seal) exits 0 and
-says so.
+Thin layer over :mod:`bathos.parity.cleanroom_session`, :mod:`bathos.parity.cleanroom_policy`,
+and :mod:`bathos.parity.cleanroom_os`; the shared logic lives in :mod:`bathos.parity.cleanroom_mcp`,
+so the MCP tools return the same payload.
 """
 
 from __future__ import annotations
@@ -11,24 +10,48 @@ from __future__ import annotations
 import json
 import os
 import sys
+from pathlib import Path
 from typing import Annotated, Any
 
 import cyclopts
 
 from bathos.parity.cleanroom_mcp import (
+    POLICY_ERRORS,
     SESSION_ENV,
     SESSION_ERRORS,
+    canary_plant_payload,
+    canary_verify_payload,
     error_envelope,
     open_payload,
+    policy_evidence_payload,
+    policy_generate_payload,
+    policy_latch_payload,
     seal_payload,
 )
+from bathos.parity.cleanroom_os import (
+    CANARY_EXPECTED_ERROR_NAME,
+    load_canary_manifest,
+    run_in_os_deny_layer,
+)
+from bathos.parity.cleanroom_policy import evaluate_cleanroom_hook
+from bathos.parity.store import require_parity_store
 
 cleanroom_app = cyclopts.App(
     name="cleanroom",
-    help="Clean-room evidence: session records (spec 261209).",
+    help="Clean-room evidence: session records (CR-1), deny policy, canary & OS layer (WP24).",
 )
 session_app = cyclopts.App(name="session", help="Open and seal clean-room sessions (CR-1).")
+policy_app = cyclopts.App(
+    name="policy",
+    help="Generate clean-room deny policies, latch sessions & inspect L2 evidence (WP24).",
+)
+canary_app = cyclopts.App(
+    name="canary", help="Plant and verify clean-room OS-layer canaries (WP24, probe S19)."
+)
+
 cleanroom_app.command(session_app)
+cleanroom_app.command(policy_app)
+cleanroom_app.command(canary_app)
 
 
 def _fail(exc: Exception, *, json_out: bool) -> None:
@@ -51,6 +74,9 @@ def _warn_unguarded(role: str) -> None:
 
 def _emit(payload: dict[str, Any], *, json_out: bool, text: str) -> None:
     print(json.dumps(payload, sort_keys=True) if json_out else text)
+
+
+# --------------------------------------------------------------------------- session (CR-1)
 
 
 @session_app.command(name="open")
@@ -76,16 +102,8 @@ def session_open_cmd(
     parity_store: str = "",
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
-    """Open a clean-room session on a record and print its session_key.
-
-    Without --opened-by-person, opened_by is the session in CLAUDE_CODE_SESSION_ID. Derived git
-    values are computed here, never passed. --prompt-file is hashed (sha256 of its bytes).
-    The prompt author is a person (--prompt-author) or the session that wrote the prompt
-    (--prompt-author-session, with --prompt-author-dispatch when it is a dispatch); give one.
-    """
-    _warn_unguarded(
-        role
-    )  # the guard reads the caller from the environment even with a person given
+    """Open a clean-room session on a record and print its session_key."""
+    _warn_unguarded(role)
     try:
         payload = open_payload(
             record=record,
@@ -125,10 +143,7 @@ def session_seal_cmd(
     parity_store: str = "",
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
-    """Seal the segment of the open named by (record, role, key, segment).
-
-    A repeat seal that adds nothing writes nothing, says so, and exits 0.
-    """
+    """Seal the segment of the open named by (record, role, key, segment)."""
     _warn_unguarded(role)
     try:
         payload = seal_payload(
@@ -149,3 +164,275 @@ def session_seal_cmd(
         else f"nothing written: {key} already sealed with this transcript"
     )
     _emit(payload, json_out=json_out, text=text)
+
+
+# --------------------------------------------------------------------------- policy (WP24)
+
+
+@policy_app.command(name="generate")
+def policy_generate_cmd(
+    *,
+    record: str,
+    mode: str = "enforce",
+    worktree: str = "",
+    output: str = "",
+    write_marker: bool = False,
+    upstream_checkout: Annotated[
+        list[str] | None, cyclopts.Parameter(name="--upstream-checkout")
+    ] = None,
+    upstream_package: Annotated[
+        list[str] | None, cyclopts.Parameter(name="--upstream-package")
+    ] = None,
+    upstream_url: Annotated[list[str] | None, cyclopts.Parameter(name="--upstream-url")] = None,
+    identifying_string: Annotated[
+        list[str] | None, cyclopts.Parameter(name="--identifying-string")
+    ] = None,
+    parity_store: str = "",
+    verifier_toml_dir: str = "",
+    fingerprint_store: str = "",
+    package_cache: Annotated[list[str] | None, cyclopts.Parameter(name="--package-cache")] = None,
+    include_default_caches: bool = True,
+    surface: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Generate a deterministic clean-room deny policy TOML (and optional worktree marker)."""
+    try:
+        payload = policy_generate_payload(
+            record=record,
+            mode=mode,
+            worktree=worktree,
+            output=output,
+            write_marker=write_marker,
+            upstream_checkout=tuple(upstream_checkout or ()),
+            upstream_package=tuple(upstream_package or ()),
+            upstream_url=tuple(upstream_url or ()),
+            identifying_string=tuple(identifying_string or ()),
+            parity_store=parity_store,
+            verifier_toml_dir=verifier_toml_dir,
+            fingerprint_store=fingerprint_store,
+            package_cache=tuple(package_cache or ()),
+            include_default_caches=include_default_caches,
+            surface=surface,
+        )
+    except POLICY_ERRORS as exc:
+        _fail(exc, json_out=json_out)
+        return
+    _emit(payload, json_out=json_out, text=payload["deny_policy_sha256"])
+
+
+@policy_app.command(name="latch")
+def policy_latch_cmd(
+    *,
+    session_id: str,
+    worktree: str = "",
+    parity_store: str = "",
+    surface: str = "claude_code",
+    run_probe: bool = True,
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Latch `.bathos-cleanroom.toml` for *session_id* into the parity-store deny log."""
+    try:
+        payload = policy_latch_payload(
+            session_id=session_id,
+            worktree=worktree,
+            parity_store=parity_store,
+            surface=surface,
+            run_probe=run_probe,
+        )
+    except POLICY_ERRORS as exc:
+        _fail(exc, json_out=json_out)
+        return
+    text = (
+        f"latched {session_id} policy={payload['latch']['deny_policy_sha256']}"
+        if payload["active"]
+        else f"unmarked worktree: {session_id} unaffected"
+    )
+    _emit(payload, json_out=json_out, text=text)
+
+
+@policy_app.command(name="hook-eval")
+def policy_hook_eval_cmd(
+    *,
+    payload_file: str = "",
+    payload_json: str = "",
+    parity_store: str = "",
+    surface: str = "claude_code",
+    cwd: str = "",
+    exit_on_deny: bool = False,
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Evaluate a PreToolUse hook payload against the latched/marked clean-room policy."""
+    try:
+        if payload_file:
+            raw: str | dict[str, Any] = Path(payload_file).read_text(encoding="utf-8")
+        elif payload_json:
+            raw = payload_json
+        else:
+            raw = sys.stdin.read()
+        store, _ = (
+            require_parity_store(explicit=parity_store or None) if parity_store else (None, None)
+        )
+        res = evaluate_cleanroom_hook(
+            raw,
+            store=store,
+            surface=surface,
+            cwd=cwd or None,
+        )
+    except POLICY_ERRORS as exc:
+        _fail(exc, json_out=json_out)
+        return
+
+    out = {
+        "ok": True,
+        "active": res.active,
+        "allowed": res.allowed,
+        "decision": res.decision.decision if res.decision else "allow",
+        "matched_rule": res.decision.matched_rule if res.decision else None,
+        "hookSpecificOutput": (res.hook_output or {}).get("hookSpecificOutput"),
+    }
+    if json_out:
+        print(json.dumps(out, sort_keys=True))
+    elif res.hook_output is not None:
+        print(json.dumps(res.hook_output, sort_keys=True))
+    if exit_on_deny and not res.allowed:
+        raise SystemExit(1)
+
+
+@policy_app.command(name="evidence")
+def policy_evidence_cmd(
+    *,
+    session_id: str,
+    parity_store: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Show the WP24 L2 evidence bundle for *session_id*."""
+    try:
+        payload = policy_evidence_payload(session_id=session_id, parity_store=parity_store)
+    except POLICY_ERRORS as exc:
+        _fail(exc, json_out=json_out)
+        return
+    _emit(
+        payload,
+        json_out=json_out,
+        text=f"{session_id}: level_achieved={payload['level_achieved']} enforced={payload['enforced']}",
+    )
+
+
+@policy_app.command(name="exec")
+def policy_exec_cmd(
+    command: Annotated[list[str], cyclopts.Parameter()],
+    *,
+    policy: str = "",
+    denied_root: Annotated[list[str] | None, cyclopts.Parameter(name="--denied-root")] = None,
+    writable_root: Annotated[list[str] | None, cyclopts.Parameter(name="--writable-root")] = None,
+    restrict_egress: bool = False,
+    canary_manifest: str = "",
+    verify_egress: bool = False,
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Execute a command inside the ``bwrap`` OS-level read-deny layer (`L2-os`)."""
+    try:
+        roots: list[str] = list(denied_root or ())
+        if policy:
+            from cisternal.usage.policy_hook import load_policy
+
+            roots.extend(load_policy(policy).denied_paths)
+        manifest = load_canary_manifest(canary_manifest) if canary_manifest else None
+        res = run_in_os_deny_layer(
+            command,
+            denied_roots=roots,
+            writable_roots=tuple(writable_root or ()),
+            restrict_egress=restrict_egress,
+            canary_manifest=manifest,
+            verify_egress=verify_egress,
+        )
+    except POLICY_ERRORS as exc:
+        _fail(exc, json_out=json_out)
+        return
+
+    out = {
+        "ok": res.returncode == 0,
+        "returncode": res.returncode,
+        "stdout": res.stdout,
+        "stderr": res.stderr,
+        "canary": res.canary.to_dict() if res.canary else None,
+        "egress": res.egress.to_dict() if res.egress else None,
+    }
+    if json_out:
+        print(json.dumps(out, sort_keys=True))
+    else:
+        if res.stdout:
+            sys.stdout.write(res.stdout)
+        if res.stderr:
+            sys.stderr.write(res.stderr)
+    if res.returncode != 0:
+        raise SystemExit(res.returncode)
+
+
+# --------------------------------------------------------------------------- canary (WP24, S19)
+
+
+@canary_app.command(name="plant")
+def canary_plant_cmd(
+    *,
+    session_id: str = "",
+    policy: str = "",
+    root: Annotated[list[str] | None, cyclopts.Parameter(name="--root")] = None,
+    output: str = "",
+    create_missing_dirs: bool = False,
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Plant a known canary file under each denied directory root before session start."""
+    try:
+        payload = canary_plant_payload(
+            session_id=session_id,
+            policy_path=policy,
+            roots=tuple(root or ()),
+            output=output,
+            create_missing_dirs=create_missing_dirs,
+        )
+    except POLICY_ERRORS as exc:
+        _fail(exc, json_out=json_out)
+        return
+    _emit(
+        payload,
+        json_out=json_out,
+        text=f"planted {len(payload['entries'])} canary file(s) (id={payload['canary_id']})",
+    )
+
+
+@canary_app.command(name="verify")
+def canary_verify_cmd(
+    *,
+    manifest: str,
+    expect: str = CANARY_EXPECTED_ERROR_NAME,
+    use_bwrap: bool = False,
+    policy: str = "",
+    root: Annotated[list[str] | None, cyclopts.Parameter(name="--root")] = None,
+    restrict_egress: bool = False,
+    session_id: str = "",
+    parity_store: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Verify canary invisibility from top-level shell and child process (rejects EACCES)."""
+    try:
+        payload = canary_verify_payload(
+            manifest_path=manifest,
+            expect=expect,
+            use_bwrap=use_bwrap,
+            policy_path=policy,
+            roots=tuple(root or ()),
+            restrict_egress=restrict_egress,
+            session_id=session_id,
+            parity_store=parity_store,
+        )
+    except POLICY_ERRORS as exc:
+        _fail(exc, json_out=json_out)
+        return
+    _emit(
+        payload,
+        json_out=json_out,
+        text=f"canary passed={payload['passed']} top={payload['top_level_passed']} child={payload['child_process_passed']}",
+    )
+    if not payload["passed"]:
+        raise SystemExit(1)

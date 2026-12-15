@@ -309,6 +309,13 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     PARITY_INGEST_ERROR = "parity_ingest_error"
     PARITY_SCHEMA_DISAGREEMENT_ERROR = "parity_schema_disagreement_error"
 
+    # Parity WP24 clean-room policy, marker, canary, sandbox & deny-log errors (spec 261123 §5.3).
+    CLEANROOM_POLICY_ERROR = "cleanroom_policy_error"
+    CLEANROOM_MARKER_ERROR = "cleanroom_marker_error"
+    CLEANROOM_CANARY_ERROR = "cleanroom_canary_error"
+    CLEANROOM_SANDBOX_ERROR = "cleanroom_sandbox_error"
+    CLEANROOM_DENY_LOG_ERROR = "cleanroom_deny_log_error"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -534,6 +541,12 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     # Parity WP32 standalone bundle ingest errors.
     BathosErrorCode.PARITY_INGEST_ERROR: "Verify the standalone parity bundle integrity, container array digests, and packed adapter manifests before re-running `bth parity ingest`.",
     BathosErrorCode.PARITY_SCHEMA_DISAGREEMENT_ERROR: "Resolve the disagreement between the standalone runner schema validator and bathos.parity.schema before re-running `bth parity ingest`.",
+    # Parity WP24 clean-room policy, marker, canary, sandbox & deny-log errors.
+    BathosErrorCode.CLEANROOM_POLICY_ERROR: "Verify the clean-room deny policy TOML, SHA-256 hash, and policy root coverage before starting the session.",
+    BathosErrorCode.CLEANROOM_MARKER_ERROR: "Verify `.bathos-cleanroom.toml` at the worktree root has valid `record_id`, 64-hex `deny_policy_sha256`, and `mode` (off|shadow|advisory|enforce).",
+    BathosErrorCode.CLEANROOM_CANARY_ERROR: "Plant canaries under all denied directory roots before session start and ensure the canary verifier asserts ENOENT absence (never EACCES).",
+    BathosErrorCode.CLEANROOM_SANDBOX_ERROR: "Ensure bubblewrap (`bwrap`) and user namespaces are available on Linux when requiring OS-level L2-os isolation.",
+    BathosErrorCode.CLEANROOM_DENY_LOG_ERROR: "Verify the parity store deny log and session latch files are writable and untampered.",
 }
 
 
@@ -916,6 +929,12 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     # Parity WP32 standalone bundle ingest
     "ParityIngestError": BathosErrorCode.PARITY_INGEST_ERROR,
     "ParitySchemaDisagreementError": BathosErrorCode.PARITY_SCHEMA_DISAGREEMENT_ERROR,
+    # Parity WP24 clean-room policy, marker, canary, sandbox & deny-log
+    "CleanroomPolicyError": BathosErrorCode.CLEANROOM_POLICY_ERROR,
+    "CleanroomMarkerError": BathosErrorCode.CLEANROOM_MARKER_ERROR,
+    "CleanroomCanaryError": BathosErrorCode.CLEANROOM_CANARY_ERROR,
+    "CleanroomSandboxError": BathosErrorCode.CLEANROOM_SANDBOX_ERROR,
+    "CleanroomDenyLogError": BathosErrorCode.CLEANROOM_DENY_LOG_ERROR,
 }
 
 
@@ -1919,3 +1938,33 @@ class ParityStoreError(BathosError):
     """Raised when parity-store resolution or sync refuses an unsafe or in-repo store path."""
 
     code: BathosErrorCode = BathosErrorCode.PARITY_STORE_ERROR
+
+
+class CleanroomPolicyError(BathosError):
+    """Raised when clean-room deny policy generation, loading, or latch verification fails (WP24)."""
+
+    code: BathosErrorCode = BathosErrorCode.CLEANROOM_POLICY_ERROR
+
+
+class CleanroomMarkerError(CleanroomPolicyError):
+    """Raised when a `.bathos-cleanroom.toml` worktree marker is missing, malformed, or mismatched (WP24)."""
+
+    code: BathosErrorCode = BathosErrorCode.CLEANROOM_MARKER_ERROR
+
+
+class CleanroomCanaryError(CleanroomPolicyError):
+    """Raised when canary planting, verification, or verifier configuration (e.g. expecting EACCES) fails (WP24)."""
+
+    code: BathosErrorCode = BathosErrorCode.CLEANROOM_CANARY_ERROR
+
+
+class CleanroomSandboxError(CleanroomPolicyError):
+    """Raised when the OS-level read-deny wrapper (`bwrap` / egress restriction) cannot run or fails (WP24)."""
+
+    code: BathosErrorCode = BathosErrorCode.CLEANROOM_SANDBOX_ERROR
+
+
+class CleanroomDenyLogError(CleanroomPolicyError):
+    """Raised when the parity-store clean-room deny log or session latch cannot be written or verified (WP24)."""
+
+    code: BathosErrorCode = BathosErrorCode.CLEANROOM_DENY_LOG_ERROR

@@ -13282,6 +13282,145 @@ async def mcp_cleanroom_session_seal_tool(
     )
 
 
+@cisternal.tool(registry="bathos", name="cleanroom_policy_generate")
+@traced_tool
+@require_write_token
+async def mcp_cleanroom_policy_generate_tool(
+    record: str,
+    mode: str = "enforce",
+    worktree: str = "",
+    output: str = "",
+    write_marker: bool = False,
+    upstream_checkout: list[str] | None = None,
+    upstream_package: list[str] | None = None,
+    upstream_url: list[str] | None = None,
+    identifying_string: list[str] | None = None,
+    parity_store: str = "",
+    verifier_toml_dir: str = "",
+    fingerprint_store: str = "",
+    package_cache: list[str] | None = None,
+    include_default_caches: bool = True,
+    surface: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Generate a deterministic clean-room deny policy TOML and optional worktree marker (WP24)."""
+    from bathos.parity.cleanroom_mcp import cleanroom_policy_generate
+
+    return cleanroom_policy_generate(
+        record=record,
+        mode=mode,
+        worktree=worktree,
+        output=output,
+        write_marker=write_marker,
+        upstream_checkout=tuple(upstream_checkout or ()),
+        upstream_package=tuple(upstream_package or ()),
+        upstream_url=tuple(upstream_url or ()),
+        identifying_string=tuple(identifying_string or ()),
+        parity_store=parity_store,
+        verifier_toml_dir=verifier_toml_dir,
+        fingerprint_store=fingerprint_store,
+        package_cache=tuple(package_cache or ()),
+        include_default_caches=include_default_caches,
+        surface=surface,
+    )
+
+
+@cisternal.tool(registry="bathos", name="cleanroom_policy_latch")
+@traced_tool
+@require_write_token
+async def mcp_cleanroom_policy_latch_tool(
+    session_id: str,
+    worktree: str = "",
+    parity_store: str = "",
+    surface: str = "claude_code",
+    run_probe: bool = True,
+    surface_wired: bool | None = None,
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Latch `.bathos-cleanroom.toml` policy for a session and run the session-start probe read (WP24)."""
+    from bathos.parity.cleanroom_mcp import cleanroom_policy_latch
+
+    return cleanroom_policy_latch(
+        session_id=session_id,
+        worktree=worktree,
+        parity_store=parity_store,
+        surface=surface,
+        run_probe=run_probe,
+        surface_wired=surface_wired,
+    )
+
+
+@cisternal.tool(registry="bathos", name="cleanroom_canary_plant")
+@traced_tool
+@require_write_token
+async def mcp_cleanroom_canary_plant_tool(
+    session_id: str = "",
+    policy_path: str = "",
+    roots: list[str] | None = None,
+    output: str = "",
+    create_missing_dirs: bool = False,
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Plant canary files under denied directory roots before session start (WP24, probe S19)."""
+    from bathos.parity.cleanroom_mcp import cleanroom_canary_plant
+
+    return cleanroom_canary_plant(
+        session_id=session_id,
+        policy_path=policy_path,
+        roots=tuple(roots or ()),
+        output=output,
+        create_missing_dirs=create_missing_dirs,
+    )
+
+
+@cisternal.tool(registry="bathos", name="cleanroom_canary_verify")
+@traced_tool
+@require_write_token
+async def mcp_cleanroom_canary_verify_tool(
+    manifest_path: str,
+    expect: str = "ENOENT",
+    use_bwrap: bool = False,
+    policy_path: str = "",
+    roots: list[str] | None = None,
+    restrict_egress: bool = False,
+    session_id: str = "",
+    parity_store: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Verify canary invisibility from top-level shell and child process; rejects EACCES (WP24)."""
+    from bathos.parity.cleanroom_mcp import cleanroom_canary_verify
+
+    return cleanroom_canary_verify(
+        manifest_path=manifest_path,
+        expect=expect,
+        use_bwrap=use_bwrap,
+        policy_path=policy_path,
+        roots=tuple(roots or ()),
+        restrict_egress=restrict_egress,
+        session_id=session_id,
+        parity_store=parity_store,
+    )
+
+
+@cisternal.tool(registry="bathos", name="cleanroom_policy_evidence")
+@traced_tool
+async def mcp_cleanroom_policy_evidence_tool(
+    session_id: str,
+    parity_store: str = "",
+    surface_wired: bool | None = None,
+    os_layer_active: bool | None = None,
+) -> dict:
+    """Build the WP24 L2 evidence bundle for a clean-room session from the parity store."""
+    from bathos.parity.cleanroom_mcp import cleanroom_policy_evidence
+
+    return cleanroom_policy_evidence(
+        session_id=session_id,
+        parity_store=parity_store,
+        surface_wired=surface_wired,
+        os_layer_active=os_layer_active,
+    )
+
+
 @cisternal.tool(registry="bathos", name="registry_show")
 @traced_tool
 async def mcp_registry_show_tool(
@@ -14232,6 +14371,11 @@ _WIRED = wire(
         "judgement_record",
         "cleanroom_session_open",
         "cleanroom_session_seal",
+        "cleanroom_policy_generate",
+        "cleanroom_policy_latch",
+        "cleanroom_canary_plant",
+        "cleanroom_canary_verify",
+        "cleanroom_policy_evidence",
         "registry_show",
         "registry_drift",
         "registry_lint",
