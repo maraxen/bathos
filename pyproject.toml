@@ -118,6 +118,7 @@ bth-session-start-hook = "bathos.hooks.session_start_hook:main"
 [project.entry-points."bathos.knob_extractors"]
 manual = "bathos.registry.extractors.manual:ManualExtractor"
 python_ast = "bathos.registry.extractors.python_ast:PythonAstExtractor"
+wasm_exports = "bathos.registry.extractors.wasm_exports:WasmExportsExtractor"
 
 [project.entry-points."bathos.env_capture"]
 torch = "bathos.adapters.torch_env:capture_env"

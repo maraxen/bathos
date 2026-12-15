@@ -508,6 +508,8 @@ def ingest_parity_bundle(
         refresh_index(store.root, persist=True)
 
     # 6. Store env blobs + cell evidence in store.root.
+    ours_env_obj = json.loads(ours_env_bytes.decode("utf-8"))
+    ref_env_obj = json.loads(ref_env_bytes.decode("utf-8")) if ref_env_bytes is not None else {}
     ours_env_sha = store.put_bytes(ours_env_bytes)
     ref_env_sha = store.put_bytes(ref_env_bytes) if ref_env_bytes is not None else None
 
@@ -588,7 +590,11 @@ def ingest_parity_bundle(
             "parity_run_type": "comparison",
             "declaration_blob_sha256": stored_decl_sha,
             "env_blob_sha256": ours_env_sha,
-            "env_completeness": "complete",
+            "env_completeness": str(
+                ours_run_meta.get("env_completeness")
+                or ours_env_obj.get("env_completeness")
+                or "complete"
+            ),
             "provenance": "standalone",
         }
     ]
@@ -612,7 +618,11 @@ def ingest_parity_bundle(
                 "parity_run_type": "comparison",
                 "declaration_blob_sha256": stored_decl_sha,
                 "env_blob_sha256": ref_env_sha or ours_env_sha,
-                "env_completeness": "complete",
+                "env_completeness": str(
+                    ref_run_meta.get("env_completeness")
+                    or ref_env_obj.get("env_completeness")
+                    or "complete"
+                ),
                 "provenance": "standalone",
             }
         )

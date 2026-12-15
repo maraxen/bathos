@@ -1,4 +1,4 @@
-"""Adapter manifest validation and target adapters (cli, python_callable, http)."""
+"""Adapter manifest validation and target adapters (cli, python_callable, http, wasm)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -24,8 +25,12 @@ from cisternal_core.compare.protocol import decode_npy_raw, decode_string_npz_pa
 
 from bathos_parity_runner.npy_writer import StdlibArray
 
-VALID_ADAPTER_KINDS = frozenset({"cli", "python_callable", "http"})
+VALID_ADAPTER_KINDS = frozenset({"cli", "python_callable", "http", "wasm"})
+VALID_WASM_ENGINES = frozenset({"wasmtime", "node", "browser", "auto"})
 VALID_OUTPUT_FORMATS = frozenset({"json", "npy", "npz", "csv", "tsv", "regex"})
+_WASM_INPUT_METADATA_KEYS = frozenset(
+    {"cell_id", "axis_value", "input_id", "input_slice", "precision"}
+)
 
 
 class AdapterManifestError(ValueError):
@@ -59,6 +64,299 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _wasm_section(adapter: ParsedAdapter | Mapping[str, Any]) -> Mapping[str, Any]:
+    raw = adapter.raw if isinstance(adapter, ParsedAdapter) else adapter
+    sec = raw.get("wasm")
+    return sec if isinstance(sec, Mapping) else {}
+
+
+def _wasm_normalize_flags(raw_flags: Any) -> list[str]:
+    if raw_flags is None:
+        return []
+    if isinstance(raw_flags, str):
+        return shlex.split(raw_flags)
+    if isinstance(raw_flags, (list, tuple)):
+        out: list[str] = []
+        for item in raw_flags:
+            if isinstance(item, (dict, list, bool)):
+                raise AdapterManifestError(f"wasm flags entries must be scalar strings, got {item!r}")
+            out.append(str(item))
+        return out
+    raise AdapterManifestError(f"wasm flags must be a list or string, got {type(raw_flags).__name__}")
+
+
+def _resolve_wasm_module_path(
+    target: Mapping[str, Any],
+    wasm_sec: Mapping[str, Any],
+    *,
+    base_dir: Path | None = None,
+) -> Path | None:
+    raw = (
+        target.get("wasm_path")
+        or target.get("module")
+        or target.get("module_path")
+        or wasm_sec.get("wasm_path")
+        or wasm_sec.get("module")
+        or wasm_sec.get("module_path")
+    )
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    p = Path(raw.strip()).expanduser()
+    if not p.is_absolute() and base_dir is not None:
+        p = base_dir / p
+    return p.resolve()
+
+
+def _resolve_executable_token(token: str, *, base_dir: Path | None = None) -> str | None:
+    tok = token.strip()
+    if not tok:
+        return None
+    if os.path.isabs(tok) or "/" in tok or tok.endswith((".py", ".js", ".mjs", ".sh")):
+        cand = Path(tok).expanduser()
+        if not cand.is_absolute() and base_dir is not None:
+            cand = base_dir / cand
+        if cand.is_file():
+            return str(cand.resolve())
+        return None
+    found = shutil.which(tok)
+    if found and Path(found).is_file():
+        return str(Path(found).resolve())
+    return None
+
+
+def _candidate_home_dirs() -> list[Path]:
+    homes = [Path.home()]
+    try:
+        pw_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        if pw_home not in homes:
+            homes.append(pw_home)
+    except KeyError:
+        pass
+    return homes
+
+
+def _find_node_binary() -> str | None:
+    found = shutil.which("node")
+    if found and Path(found).is_file():
+        return str(Path(found).resolve())
+    path_env = os.environ.get("PATH", "").strip()
+    if not path_env:
+        return None
+    nvm_bin = os.environ.get("NVM_BIN", "").strip()
+    if nvm_bin:
+        cand = Path(nvm_bin) / "node"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand.resolve())
+    for home_dir in _candidate_home_dirs():
+        nvm_root = home_dir / ".nvm" / "versions" / "node"
+        if nvm_root.is_dir():
+            for cand in sorted(nvm_root.glob("*/bin/node"), reverse=True):
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    return str(cand.resolve())
+    for sys_cand in (Path("/usr/local/bin/node"), Path("/usr/bin/node")):
+        if sys_cand.is_file() and os.access(sys_cand, os.X_OK):
+            return str(sys_cand.resolve())
+    return None
+
+
+def _find_wasmtime_binary() -> str | None:
+    found = shutil.which("wasmtime")
+    if found and Path(found).is_file():
+        return str(Path(found).resolve())
+    path_env = os.environ.get("PATH", "").strip()
+    if not path_env:
+        return None
+    for home_dir in _candidate_home_dirs():
+        home_cand = home_dir / ".wasmtime" / "bin" / "wasmtime"
+        if home_cand.is_file() and os.access(home_cand, os.X_OK):
+            return str(home_cand.resolve())
+    return None
+
+
+def resolve_wasm_engine(
+    adapter: ParsedAdapter,
+    *,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Resolve the configured WASM engine binary (wasmtime, node, browser, or auto)."""
+    target = adapter.target
+    wasm_sec = _wasm_section(adapter)
+    requested = str(target.get("engine") or wasm_sec.get("engine") or "wasmtime").strip().lower()
+    flags = _wasm_normalize_flags(target.get("flags") or wasm_sec.get("flags"))
+
+    explicit_bin = (
+        target.get("engine_binary")
+        or target.get("engine_path")
+        or wasm_sec.get("engine_binary")
+        or wasm_sec.get("engine_path")
+        or adapter.env_spec.get("engine_binary")
+    )
+    if isinstance(explicit_bin, str) and explicit_bin.strip():
+        resolved = _resolve_executable_token(explicit_bin, base_dir=base_dir)
+        if resolved is None:
+            return {
+                "engine": requested,
+                "requested_engine": requested,
+                "binary": None,
+                "argv_prefix": [],
+                "flags": flags,
+                "found": False,
+                "error": "failed:missing_engine",
+                "error_detail": f"Configured WASM engine_binary {explicit_bin!r} not found",
+            }
+        return {
+            "engine": requested,
+            "requested_engine": requested,
+            "binary": resolved,
+            "argv_prefix": [resolved],
+            "flags": flags,
+            "found": True,
+            "error": None,
+            "error_detail": "",
+        }
+
+    if requested == "browser":
+        raw_browser = (
+            target.get("browser_cmd")
+            or target.get("browser_driver")
+            or target.get("driver")
+            or wasm_sec.get("browser_cmd")
+            or wasm_sec.get("browser_driver")
+            or adapter.env_spec.get("browser_cmd")
+            or os.environ.get("BTH_WASM_BROWSER_CMD")
+        )
+        cmd_tokens: list[str] = []
+        if isinstance(raw_browser, list) and raw_browser:
+            cmd_tokens = [str(x) for x in raw_browser]
+        elif isinstance(raw_browser, str) and raw_browser.strip():
+            cmd_tokens = shlex.split(raw_browser)
+        if not cmd_tokens:
+            return {
+                "engine": "browser",
+                "requested_engine": "browser",
+                "binary": None,
+                "argv_prefix": [],
+                "flags": flags,
+                "found": False,
+                "error": "failed:missing_engine",
+                "error_detail": "Headless browser runner is not configured (set target.browser_cmd)",
+            }
+        resolved_head = _resolve_executable_token(cmd_tokens[0], base_dir=base_dir)
+        if resolved_head is None:
+            return {
+                "engine": "browser",
+                "requested_engine": "browser",
+                "binary": None,
+                "argv_prefix": [],
+                "flags": flags,
+                "found": False,
+                "error": "failed:missing_engine",
+                "error_detail": f"Configured browser runner {cmd_tokens[0]!r} not found",
+            }
+        fixed_tail: list[str] = []
+        for tok in cmd_tokens[1:]:
+            if not os.path.isabs(tok) and base_dir is not None and (base_dir / tok).exists():
+                fixed_tail.append(str((base_dir / tok).resolve()))
+            else:
+                fixed_tail.append(tok)
+        return {
+            "engine": "browser",
+            "requested_engine": "browser",
+            "binary": resolved_head,
+            "argv_prefix": [resolved_head, *fixed_tail],
+            "flags": flags,
+            "found": True,
+            "error": None,
+            "error_detail": "",
+        }
+
+    if requested == "node":
+        node_bin = _find_node_binary()
+        if node_bin is None:
+            return {
+                "engine": "node",
+                "requested_engine": "node",
+                "binary": None,
+                "argv_prefix": [],
+                "flags": flags,
+                "found": False,
+                "error": "failed:missing_engine",
+                "error_detail": "Node.js binary not found on PATH or ~/.nvm",
+            }
+        return {
+            "engine": "node",
+            "requested_engine": "node",
+            "binary": node_bin,
+            "argv_prefix": [node_bin],
+            "flags": flags,
+            "found": True,
+            "error": None,
+            "error_detail": "",
+        }
+
+    if requested == "wasmtime":
+        wt_bin = _find_wasmtime_binary()
+        if wt_bin is None:
+            return {
+                "engine": "wasmtime",
+                "requested_engine": "wasmtime",
+                "binary": None,
+                "argv_prefix": [],
+                "flags": flags,
+                "found": False,
+                "error": "failed:missing_engine",
+                "error_detail": "wasmtime CLI binary not found on PATH or ~/.wasmtime/bin",
+            }
+        return {
+            "engine": "wasmtime",
+            "requested_engine": "wasmtime",
+            "binary": wt_bin,
+            "argv_prefix": [wt_bin],
+            "flags": flags,
+            "found": True,
+            "error": None,
+            "error_detail": "",
+        }
+
+    if requested == "auto":
+        wt_bin = _find_wasmtime_binary()
+        if wt_bin is not None:
+            return {
+                "engine": "wasmtime",
+                "requested_engine": "auto",
+                "binary": wt_bin,
+                "argv_prefix": [wt_bin],
+                "flags": flags,
+                "found": True,
+                "error": None,
+                "error_detail": "",
+            }
+        node_bin = _find_node_binary()
+        if node_bin is not None:
+            return {
+                "engine": "node",
+                "requested_engine": "auto",
+                "binary": node_bin,
+                "argv_prefix": [node_bin],
+                "flags": flags,
+                "found": True,
+                "error": None,
+                "error_detail": "",
+            }
+        return {
+            "engine": "auto",
+            "requested_engine": "auto",
+            "binary": None,
+            "argv_prefix": [],
+            "flags": flags,
+            "found": False,
+            "error": "failed:missing_engine",
+            "error_detail": "Neither wasmtime nor node binary found for WASM auto engine",
+        }
+
+    raise AdapterManifestError(f"Unsupported WASM engine: {requested!r}")
+
+
 def resolve_target_executable_sha256(adapter: ParsedAdapter, base_dir: Path | None = None) -> str:
     """Compute a deterministic 64-hex executable/target digest for G06/G25 provenance."""
     target = adapter.target
@@ -66,7 +364,11 @@ def resolve_target_executable_sha256(adapter: ParsedAdapter, base_dir: Path | No
     if isinstance(explicit, str) and re.fullmatch(r"[0-9a-f]{64}", explicit):
         return explicit
 
-    if adapter.kind == "cli":
+    if adapter.kind == "wasm":
+        wasm_file = _resolve_wasm_module_path(target, _wasm_section(adapter), base_dir=base_dir)
+        if wasm_file is not None and wasm_file.is_file():
+            return _sha256_file(wasm_file)
+    elif adapter.kind == "cli":
         cmd = _cli_base_argv(target, base_dir=base_dir)
         for token in cmd:
             cand = Path(token)
@@ -158,9 +460,12 @@ def parse_adapter_manifest(
         raise AdapterManifestError(f"adapter.timeout_s must be > 0, got {timeout_raw!r}")
 
     target_raw = raw.get("target")
-    if not isinstance(target_raw, Mapping):
+    if isinstance(target_raw, Mapping):
+        target = dict(target_raw)
+    elif kind == "wasm" and isinstance(raw.get("wasm"), Mapping):
+        target = {}
+    else:
         raise AdapterManifestError("Adapter manifest requires a [target] table")
-    target = dict(target_raw)
 
     if kind == "cli":
         _cli_base_argv(target)
@@ -172,6 +477,16 @@ def parse_adapter_manifest(
         url = target.get("url")
         if not isinstance(url, str) or not url.startswith(("http://", "https://")):
             raise AdapterManifestError("http adapter requires http(s):// target.url")
+    elif kind == "wasm":
+        wasm_sec = _wasm_section(raw)
+        if _resolve_wasm_module_path(target, wasm_sec) is None:
+            raise AdapterManifestError("wasm adapter requires target.wasm_path (or wasm.wasm_path)")
+        engine = str(target.get("engine") or wasm_sec.get("engine") or "wasmtime").strip().lower()
+        if engine not in VALID_WASM_ENGINES:
+            raise AdapterManifestError(
+                f"wasm engine must be one of {sorted(VALID_WASM_ENGINES)}, got {engine!r}"
+            )
+        _wasm_normalize_flags(target.get("flags") or wasm_sec.get("flags"))
 
     io_raw = raw.get("io")
     io_spec = dict(io_raw) if isinstance(io_raw, Mapping) else {}
@@ -255,7 +570,7 @@ def capture_foreign_env(adapter: ParsedAdapter, *, base_dir: Path | None = None)
             versions.append({"cmd": argv, "error": str(exc)})
 
     exe_sha = resolve_target_executable_sha256(adapter, base_dir=base_dir)
-    return {
+    base_env: dict[str, Any] = {
         "schema_version": 1,
         "kind": "standalone_foreign_env",
         "adapter_kind": adapter.kind,
@@ -271,6 +586,93 @@ def capture_foreign_env(adapter: ParsedAdapter, *, base_dir: Path | None = None)
         "version_outputs": versions,
         "env_completeness": "complete",
     }
+
+    if adapter.kind == "wasm":
+        wasm_sec = _wasm_section(adapter)
+        wasm_file = _resolve_wasm_module_path(adapter.target, wasm_sec, base_dir=base_dir)
+        wasm_sha = (
+            _sha256_file(wasm_file)
+            if wasm_file is not None and wasm_file.is_file()
+            else "failed:missing_wasm"
+        )
+        engine_info = resolve_wasm_engine(adapter, base_dir=base_dir)
+        flags = list(engine_info["flags"])
+
+        if not engine_info["found"]:
+            err_token = str(engine_info.get("error") or "failed:missing_engine")
+            engine_binary = err_token
+            engine_version = err_token
+            engine_sha = err_token
+        else:
+            engine_binary = str(engine_info["binary"])
+            engine_sha = _sha256_file(Path(engine_binary))
+            engine_version = ""
+            if versions:
+                for v_rec in versions:
+                    if v_rec.get("returncode") == 0 and (v_rec.get("stdout") or v_rec.get("stderr")):
+                        engine_version = str(v_rec.get("stdout") or v_rec.get("stderr")).strip()
+                        break
+            if not engine_version:
+                probe_cmd = [*engine_info["argv_prefix"], "--version"]
+                try:
+                    proc = subprocess.run(
+                        probe_cmd,
+                        cwd=str(base_dir) if base_dir is not None else None,
+                        capture_output=True,
+                        text=True,
+                        timeout=min(10.0, adapter.timeout_s),
+                        check=False,
+                    )
+                    versions.append(
+                        {
+                            "cmd": probe_cmd,
+                            "returncode": proc.returncode,
+                            "stdout": proc.stdout.strip(),
+                            "stderr": proc.stderr.strip(),
+                        }
+                    )
+                    if proc.returncode == 0:
+                        out_txt = (proc.stdout.strip() or proc.stderr.strip()).splitlines()
+                        engine_version = out_txt[0].strip() if out_txt else "failed:empty_version"
+                    else:
+                        engine_version = f"failed:version_exit_{proc.returncode}"
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    versions.append({"cmd": probe_cmd, "error": str(exc)})
+                    engine_version = f"failed:{type(exc).__name__}"
+
+        if engine_binary.startswith("failed:"):
+            completeness = engine_binary
+        elif wasm_sha.startswith("failed:"):
+            completeness = wasm_sha
+        elif engine_version.startswith("failed:"):
+            completeness = engine_version
+        else:
+            completeness = "complete"
+
+        wasm_group = {
+            "status": "captured" if completeness == "complete" else completeness,
+            "engine": str(engine_info["engine"]),
+            "engine_version": engine_version,
+            "engine_binary": engine_binary,
+            "engine_sha256": engine_sha,
+            "wasm_sha256": wasm_sha,
+            "flags": flags,
+        }
+        base_env.update(
+            {
+                "engine": wasm_group["engine"],
+                "engine_version": engine_version,
+                "engine_binary": engine_binary,
+                "engine_sha256": engine_sha,
+                "wasm_sha256": wasm_sha,
+                "flags": flags,
+                "wasm": wasm_group,
+                "groups": {"wasm": wasm_group},
+                "env_completeness": completeness,
+            }
+        )
+
+    return base_env
 
 
 def _coerce_parsed_scalar(raw: str) -> Any:
@@ -516,6 +918,17 @@ def invoke_adapter(
         py_io = {k: v for k, v in io_spec.items() if k != "output_format"}
         return parse_adapter_output(proc.stdout.encode("utf-8"), {"output_format": "json", **py_io})
 
+    if adapter.kind == "wasm":
+        return _invoke_wasm_adapter(
+            adapter,
+            inputs=inputs,
+            knobs=knobs,
+            workdir=workdir,
+            base_dir=base_dir,
+            eff_timeout=eff_timeout,
+            env=env,
+        )
+
     if adapter.kind == "http":
         from urllib.parse import urlparse
 
@@ -541,3 +954,366 @@ def invoke_adapter(
         return parse_adapter_output(resp_bytes, io_spec)
 
     raise AdapterManifestError(f"Unsupported adapter.kind: {adapter.kind!r}")
+
+
+_NODE_WASM_RUNNER_JS = r"""
+const fs = require('node:fs');
+const req = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const wasmBytes = fs.readFileSync(req.wasm_path);
+
+async function main() {
+  if (req.invocation_mode === 'wasi_stdio') {
+    const { WASI } = require('node:wasi');
+    const wasi = new WASI({
+      version: 'preview1',
+      args: [req.wasm_path, ...(req.cli_args || [])],
+      env: req.wasi_env || {},
+      stdin: 0,
+      stdout: 1,
+      stderr: 2,
+    });
+    const mod = await WebAssembly.compile(wasmBytes);
+    const instance = await WebAssembly.instantiate(mod, {
+      wasi_snapshot_preview1: wasi.wasiImport,
+    });
+    wasi.start(instance);
+    return;
+  }
+
+  const mod = await WebAssembly.compile(wasmBytes);
+  const imports = {};
+  for (const imp of WebAssembly.Module.imports(mod)) {
+    if (!imports[imp.module]) imports[imp.module] = {};
+    if (imp.kind === 'function') {
+      imports[imp.module][imp.name] = () => 0;
+    }
+  }
+  const instance = await WebAssembly.instantiate(mod, imports);
+  let fnName = req.function_name;
+  if (!fnName) {
+    fnName = Object.keys(instance.exports).find(
+      (k) => typeof instance.exports[k] === 'function'
+    );
+  }
+  if (!fnName || typeof instance.exports[fnName] !== 'function') {
+    throw new Error(`Exported WASM function not found: ${fnName || '<none>'}`);
+  }
+  const fn = instance.exports[fnName];
+  const results = [];
+  for (const callArgs of req.calls) {
+    const val = fn(...callArgs);
+    if (typeof val === 'bigint') {
+      const asNum = Number(val);
+      results.push(Number.isSafeInteger(asNum) ? asNum : val.toString());
+    } else {
+      results.push(val);
+    }
+  }
+  const payload = req.mapped ? results : results[0];
+  process.stdout.write(JSON.stringify({ [req.output_name]: payload }));
+}
+
+main().catch((err) => {
+  process.stderr.write(String(err && err.stack ? err.stack : err) + '\n');
+  process.exit(1);
+});
+""".lstrip()
+
+
+def _prepare_wasm_export_calls(
+    inputs: Mapping[str, Any],
+    knobs: Mapping[str, Any],
+    io_spec: Mapping[str, Any],
+    target: Mapping[str, Any],
+    wasm_sec: Mapping[str, Any],
+) -> tuple[bool, list[list[Any]]]:
+    lookup: dict[str, Any] = {**knobs, **inputs}
+    map_field = (
+        io_spec.get("map_field")
+        or io_spec.get("vector_field")
+        or wasm_sec.get("map_field")
+        or target.get("map_field")
+    )
+    arg_names = io_spec.get("arg_names") or target.get("arg_names") or wasm_sec.get("arg_names")
+
+    if isinstance(map_field, str) and map_field.strip():
+        mf = map_field.strip()
+        if mf not in inputs or not isinstance(inputs[mf], list):
+            raise AdapterExecutionError(
+                f"wasm map_field {mf!r} must refer to a list in cell inputs"
+            )
+        extra: list[Any] = []
+        if isinstance(arg_names, list):
+            for name in arg_names:
+                key = str(name)
+                if key == mf:
+                    continue
+                if key not in lookup:
+                    raise AdapterExecutionError(f"Missing WASM argument {key!r} in inputs/knobs")
+                extra.append(lookup[key])
+        return True, [[elem, *extra] for elem in inputs[mf]]
+
+    if isinstance(arg_names, list) and arg_names:
+        names = [str(x) for x in arg_names]
+        for key in names:
+            if key not in lookup:
+                raise AdapterExecutionError(f"Missing WASM argument {key!r} in inputs/knobs")
+        if (
+            len(names) == 1
+            and isinstance(lookup[names[0]], list)
+            and bool(io_spec.get("map_elementwise", True))
+        ):
+            return True, [[elem] for elem in lookup[names[0]]]
+        return False, [[lookup[k] for k in names]]
+
+    if isinstance(inputs.get("args"), list):
+        return False, [list(inputs["args"])]
+
+    if isinstance(inputs.get("vec"), list):
+        return True, [[elem] for elem in inputs["vec"]]
+
+    filtered_keys = sorted(k for k in inputs if k not in _WASM_INPUT_METADATA_KEYS)
+    if len(filtered_keys) == 1 and isinstance(inputs[filtered_keys[0]], list):
+        return True, [[elem] for elem in inputs[filtered_keys[0]]]
+    return False, [[inputs[k] for k in filtered_keys]]
+
+
+def _invoke_wasm_adapter(
+    adapter: ParsedAdapter,
+    *,
+    inputs: Mapping[str, Any],
+    knobs: Mapping[str, Any],
+    workdir: Path,
+    base_dir: Path | None,
+    eff_timeout: float,
+    env: dict[str, str],
+) -> dict[str, Any]:
+    wasm_sec = _wasm_section(adapter)
+    wasm_path = _resolve_wasm_module_path(adapter.target, wasm_sec, base_dir=base_dir)
+    if wasm_path is None or not wasm_path.is_file():
+        raise AdapterExecutionError(f"failed:missing_wasm: WASM module not found at {wasm_path}")
+
+    engine_info = resolve_wasm_engine(adapter, base_dir=base_dir)
+    if not engine_info["found"]:
+        raise AdapterExecutionError(
+            f"{engine_info.get('error') or 'failed:missing_engine'}: "
+            f"{engine_info.get('error_detail') or engine_info['requested_engine']}"
+        )
+
+    engine = str(engine_info["engine"])
+    flags = list(engine_info["flags"])
+    io_spec = adapter.io_spec
+    fn_name = (
+        adapter.target.get("function")
+        or adapter.target.get("export")
+        or wasm_sec.get("function")
+        or wasm_sec.get("export")
+    )
+    invocation_mode = str(
+        adapter.target.get("invocation_mode")
+        or wasm_sec.get("invocation_mode")
+        or ("export" if fn_name else "wasi_stdio")
+    ).strip().lower()
+    output_name = str(io_spec.get("output_name") or "scores")
+
+    runner_script_raw = adapter.target.get("runner_script") or wasm_sec.get("runner_script")
+    if isinstance(runner_script_raw, str) and runner_script_raw.strip():
+        rs_path = Path(runner_script_raw.strip()).expanduser()
+        if not rs_path.is_absolute() and base_dir is not None:
+            rs_path = base_dir / rs_path
+        rs_path = rs_path.resolve()
+        if not rs_path.is_file():
+            raise AdapterExecutionError(f"WASM runner_script not found: {rs_path}")
+        argv = [*engine_info["argv_prefix"], *flags, str(rs_path), str(wasm_path)]
+        stdin_payload = json.dumps({"inputs": dict(inputs), "knobs": dict(knobs)})
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=str(workdir),
+                input=stdin_payload,
+                capture_output=True,
+                text=True,
+                timeout=eff_timeout,
+                env=env,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise AdapterExecutionError(
+                f"wasm runner_script timed out after {eff_timeout}s"
+            ) from exc
+        if proc.returncode != 0:
+            raise AdapterExecutionError(
+                f"wasm runner_script failed (rc={proc.returncode}): "
+                f"{proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        return parse_adapter_output(proc.stdout.encode("utf-8"), io_spec)
+
+    if engine == "node":
+        workdir.mkdir(parents=True, exist_ok=True)
+        runner_js = workdir / ".bth_wasm_node_runner.cjs"
+        req_json = workdir / ".bth_wasm_req.json"
+        runner_js.write_text(_NODE_WASM_RUNNER_JS, encoding="utf-8")
+        mapped = False
+        calls: list[list[Any]] = []
+        if invocation_mode != "wasi_stdio":
+            mapped, calls = _prepare_wasm_export_calls(
+                inputs, knobs, io_spec, adapter.target, wasm_sec
+            )
+        cli_args = _build_cli_knob_args(knobs, adapter) if io_spec.get("pass_knobs_as_flags") else []
+        req_payload = {
+            "wasm_path": str(wasm_path),
+            "invocation_mode": invocation_mode,
+            "function_name": str(fn_name) if fn_name else None,
+            "calls": calls,
+            "mapped": mapped,
+            "output_name": output_name,
+            "cli_args": cli_args,
+        }
+        req_json.write_text(json.dumps(req_payload), encoding="utf-8")
+        argv = [*engine_info["argv_prefix"], "--no-warnings", *flags, str(runner_js), str(req_json)]
+        stdin_text = (
+            json.dumps({"inputs": dict(inputs), "knobs": dict(knobs)})
+            if invocation_mode == "wasi_stdio"
+            else None
+        )
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=str(workdir),
+                input=stdin_text,
+                capture_output=True,
+                text=True,
+                timeout=eff_timeout,
+                env=env,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise AdapterExecutionError(f"wasm(node) timed out after {eff_timeout}s") from exc
+        if proc.returncode != 0:
+            raise AdapterExecutionError(
+                f"wasm(node) failed (rc={proc.returncode}): "
+                f"{proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        return parse_adapter_output(proc.stdout.encode("utf-8"), io_spec)
+
+    if engine == "wasmtime":
+        workdir.mkdir(parents=True, exist_ok=True)
+        subcmd_raw = adapter.target.get("wasmtime_subcommand", wasm_sec.get("wasmtime_subcommand", "run"))
+        subcmd = [str(subcmd_raw)] if isinstance(subcmd_raw, str) and subcmd_raw.strip() else []
+        if invocation_mode == "wasi_stdio" or not fn_name:
+            cli_args = _build_cli_knob_args(knobs, adapter) if io_spec.get("pass_knobs_as_flags") else []
+            argv = [*engine_info["argv_prefix"], *subcmd, *flags, str(wasm_path), *cli_args]
+            stdin_text = json.dumps({"inputs": dict(inputs), "knobs": dict(knobs)})
+            try:
+                proc = subprocess.run(
+                    argv,
+                    cwd=str(workdir),
+                    input=stdin_text,
+                    capture_output=True,
+                    text=True,
+                    timeout=eff_timeout,
+                    env=env,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise AdapterExecutionError(f"wasm(wasmtime) timed out after {eff_timeout}s") from exc
+            if proc.returncode != 0:
+                raise AdapterExecutionError(
+                    f"wasm(wasmtime) failed (rc={proc.returncode}): "
+                    f"{proc.stderr.strip() or proc.stdout.strip()}"
+                )
+            return parse_adapter_output(proc.stdout.encode("utf-8"), io_spec)
+
+        mapped, calls = _prepare_wasm_export_calls(
+            inputs, knobs, io_spec, adapter.target, wasm_sec
+        )
+        results: list[Any] = []
+        for call_args in calls:
+            argv = [
+                *engine_info["argv_prefix"],
+                *subcmd,
+                *flags,
+                "--invoke",
+                str(fn_name),
+                str(wasm_path),
+                *(str(a) for a in call_args),
+            ]
+            try:
+                proc = subprocess.run(
+                    argv,
+                    cwd=str(workdir),
+                    capture_output=True,
+                    text=True,
+                    timeout=eff_timeout,
+                    env=env,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise AdapterExecutionError(f"wasm(wasmtime) timed out after {eff_timeout}s") from exc
+            if proc.returncode != 0:
+                raise AdapterExecutionError(
+                    f"wasm(wasmtime) --invoke {fn_name!r} failed (rc={proc.returncode}): "
+                    f"{proc.stderr.strip() or proc.stdout.strip()}"
+                )
+            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+            if not lines:
+                raise AdapterExecutionError(
+                    f"wasm(wasmtime) --invoke {fn_name!r} produced empty stdout"
+                )
+            parsed_vals = [_coerce_parsed_scalar(ln) for ln in lines]
+            results.append(parsed_vals[0] if len(parsed_vals) == 1 else parsed_vals)
+        payload = results if mapped else results[0]
+        if io_spec.get("output_format") == "json":
+            return parse_adapter_output(
+                json.dumps({output_name: payload}).encode("utf-8"),
+                io_spec,
+            )
+        return {output_name: payload}
+
+    if engine == "browser":
+        workdir.mkdir(parents=True, exist_ok=True)
+        mapped = False
+        calls = []
+        if invocation_mode != "wasi_stdio":
+            mapped, calls = _prepare_wasm_export_calls(
+                inputs, knobs, io_spec, adapter.target, wasm_sec
+            )
+        payload_obj = {
+            "wasm_path": str(wasm_path),
+            "invocation_mode": invocation_mode,
+            "function": str(fn_name) if fn_name else None,
+            "calls": calls,
+            "mapped": mapped,
+            "output_name": output_name,
+            "inputs": dict(inputs),
+            "knobs": dict(knobs),
+        }
+        argv = [*engine_info["argv_prefix"], *flags]
+        if str(io_spec.get("input_mode") or "").lower() == "json_file":
+            in_file = workdir / "browser_input.json"
+            in_file.write_text(json.dumps(payload_obj), encoding="utf-8")
+            argv.extend([str(io_spec.get("input_flag") or "--input"), str(in_file)])
+            stdin_text = None
+        else:
+            stdin_text = json.dumps(payload_obj)
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=str(workdir),
+                input=stdin_text,
+                capture_output=True,
+                text=True,
+                timeout=eff_timeout,
+                env=env,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise AdapterExecutionError(f"wasm(browser) timed out after {eff_timeout}s") from exc
+        if proc.returncode != 0:
+            raise AdapterExecutionError(
+                f"wasm(browser) failed (rc={proc.returncode}): "
+                f"{proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        return parse_adapter_output(proc.stdout.encode("utf-8"), io_spec)
+
+    raise AdapterManifestError(f"Unsupported WASM engine: {engine!r}")

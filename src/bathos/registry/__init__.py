@@ -35,6 +35,7 @@ from bathos.registry.extractors.python_ast import (
     extract_knobs_run,
     verify_checkout,
 )
+from bathos.registry.extractors.wasm_exports import WasmExportsExtractor
 from bathos.registry.models import (
     ALIAS_KINDS,
     EQUIVALENCES,
@@ -168,4 +169,5 @@ __all__ = [
     "save_proving_record",
     "save_registry",
     "verify_checkout",
+    "WasmExportsExtractor",
 ]

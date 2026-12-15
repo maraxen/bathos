@@ -14,7 +14,11 @@ from bathos_parity_runner.bundle import (
     require_unix_platform,
     run_standalone_bundle,
 )
-from bathos_parity_runner.extractors import extract_cli_help_from_command
+from bathos_parity_runner.extractors import (
+    WasmBinaryError,
+    extract_cli_help_from_command,
+    extract_wasm_exports_from_file,
+)
 
 
 def _load_optional_json(path_str: str | None) -> dict[str, Any] | None:
@@ -59,6 +63,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Extract knob candidates with extracted='help_text' from `<cmd> --help`.",
     )
     ext_p.add_argument("command", nargs=argparse.REMAINDER, help="Command tokens before --help.")
+
+    wasm_ext_p = sub.add_parser(
+        "extract-wasm-exports",
+        help="Extract knob candidates from a binary WASM module's Export section (id=7).",
+    )
+    wasm_ext_p.add_argument("wasm_path", help="Path to the .wasm binary module.")
     return parser
 
 
@@ -73,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if (
         raw_argv
-        and raw_argv[0] not in {"run", "extract-cli-help", "-h", "--help"}
+        and raw_argv[0] not in {"run", "extract-cli-help", "extract-wasm-exports", "-h", "--help"}
         and not raw_argv[0].startswith("-")
     ):
         raw_argv = ["run", *raw_argv]
@@ -85,6 +95,15 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write("error: extract-cli-help requires a command\n")
             return 2
         candidates = extract_cli_help_from_command(cmd)
+        sys.stdout.write(json.dumps({"candidates": candidates}, indent=2) + "\n")
+        return 0
+
+    if ns.subcommand == "extract-wasm-exports":
+        try:
+            candidates = extract_wasm_exports_from_file(ns.wasm_path)
+        except (WasmBinaryError, FileNotFoundError, ValueError, OSError) as exc:
+            sys.stderr.write(f"error: {exc}\n")
+            return 1
         sys.stdout.write(json.dumps({"candidates": candidates}, indent=2) + "\n")
         return 0
 
