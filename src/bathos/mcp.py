@@ -12089,7 +12089,7 @@ def parity_audit_tool(
         ParityRecordAuditError,
         audit_parity_record,
     )
-    from bathos.parity.record_config import resolve_record_options
+    from bathos.parity.record_config import looks_like_path_target, resolve_record_options
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
 
     if catalog_dir and not catalog_dir.strip():
@@ -12102,13 +12102,9 @@ def parity_audit_tool(
             "exit_code": 2,
         }
     eff_rec = record.strip() or (
-        target.strip()
-        if target.strip()
-        and not target.strip().endswith((".json", ".toml"))
-        and "/" not in target
-        and "\\" not in target
-        else ""
+        target.strip() if target.strip() and not looks_like_path_target(target) else ""
     )
+    ws = _require_project_root(project_root).resolve()
     try:
         resolved = resolve_record_options(
             eff_rec or None,
@@ -12116,6 +12112,7 @@ def parity_audit_tool(
             catalog_dir=catalog_dir or None,
             decl_path=decl_path or None,
             project_root=project_root or None,
+            start_dir=ws,
         )
     except ParityRecordConfigError as exc:
         code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.INVALID_PARAM)
@@ -12127,8 +12124,11 @@ def parity_audit_tool(
             "exit_code": 2,
         }
 
-    eff_root_arg = project_root or (resolved.project_root or "")
-    start_dir = _require_project_root(eff_root_arg).resolve()
+    start_dir = (
+        _require_project_root(resolved.project_root).resolve()
+        if (not project_root and resolved.project_root)
+        else ws
+    )
     cat_dir = _get_catalog_dir(resolved.catalog, project_root=start_dir)
     if catalog_dir.strip() and not Path(cat_dir).resolve().is_dir():
         code = EXCEPTION_TO_CODE.get("AuditUsageError", BathosErrorCode.INVALID_PARAM)
@@ -12458,7 +12458,7 @@ def parity_stale_tool(
         ParityStaleError,
     )
     from bathos.parity.pins import assess_record_staleness
-    from bathos.parity.record_config import resolve_record_options
+    from bathos.parity.record_config import looks_like_path_target, resolve_record_options
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
 
     try:
@@ -12473,8 +12473,9 @@ def parity_stale_tool(
         if result_path and not result_path.strip():
             raise AuditUsageError("Result path must not be empty (--result-path)")
         ws = _require_project_root(project_root)
+        cfg_record = None if looks_like_path_target(record) else record
         resolved = resolve_record_options(
-            record,
+            cfg_record,
             parity_store=parity_store or None,
             catalog_dir=catalog_dir or None,
             decl_path=decl_path or None,
@@ -12588,7 +12589,7 @@ def parity_readiness_tool(
     from bathos.parity.gate_ladder import GateLadderConfigError
     from bathos.parity.readiness import VALID_BARS, evaluate_readiness
     from bathos.parity.record_audit import AuditUsageError
-    from bathos.parity.record_config import resolve_record_options
+    from bathos.parity.record_config import looks_like_path_target, resolve_record_options
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
 
     try:
@@ -12609,8 +12610,9 @@ def parity_readiness_tool(
         if report_path and not report_path.strip():
             raise AuditUsageError("Report path must not be empty (--report-path)")
         ws = _require_project_root(project_root)
+        cfg_record = None if looks_like_path_target(record) else record
         resolved = resolve_record_options(
-            record,
+            cfg_record,
             parity_store=parity_store or None,
             catalog_dir=catalog_dir or None,
             decl_path=decl_path or None,
@@ -12936,7 +12938,7 @@ def parity_regrade_tool(
     from bathos.parity.schema import ParityValidationError
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
 
-    ws = _resolve_project_root(project_root) if project_root else None
+    ws = _resolve_project_root(project_root)
     try:
         res = regrade_parity_record(
             record=record,
@@ -13042,7 +13044,7 @@ def parity_supersede_tool(
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
     from bathos.parity.supersede import supersede_parity_runs
 
-    ws = _resolve_project_root(project_root) if project_root else None
+    ws = _resolve_project_root(project_root)
     try:
         rep = supersede_parity_runs(
             record=record,

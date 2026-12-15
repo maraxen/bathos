@@ -255,15 +255,20 @@ def supersede_parity_runs(
 
     run_rows.sort(key=lambda r: (str(r.get("timestamp") or ""), str(r["run_id"])))
 
-    # Healthy candidate successors: completed, non-superseded, current declaration (or non-failing)
+    # Healthy candidate successors: pooled, non-superseded, current declaration, no failed gates, non-hidden
     healthy_runs = [
         r
         for r in run_rows
         if not r["already_superseded"]
         and not r["stale_declaration"]
+        and not r["triggers"]
+        and r["current_pooling"] == "pooled"
         and r["status"] == "completed"
         and r["outcome"] not in ("fail", "invariant_fail", "invalid_measurement")
         and r["run_id"] in runs_by_id
+        and not (
+            (val_entry := validity_by_id.get(str(r["run_id"]))) is not None and val_entry.is_hidden
+        )
     ]
 
     proposed_edges: list[dict[str, Any]] = []

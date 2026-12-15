@@ -107,6 +107,19 @@ def _resolve_config_path_value(raw: Any, *, key: str, base_dir: Path, cfg_path: 
     return expanded.resolve()
 
 
+def looks_like_path_target(value: str | None) -> bool:
+    """Return True when a positional target string looks like a file/path rather than a record id."""
+    s = (value or "").strip()
+    if not s:
+        return False
+    if s.endswith((".toml", ".json")):
+        return True
+    p = Path(s)
+    if p.is_absolute() or p.exists():
+        return True
+    return ("/" in s or "\\" in s) and not s.startswith("..")
+
+
 def _find_config_for_record(
     record_id: str,
     *,
@@ -151,7 +164,10 @@ def load_record_config(
     config_path: Path | str | None = None,
 ) -> RecordConfig | None:
     """Load `[parity.records.<record_id>]` from `.bth.toml`, returning `None` if absent."""
-    clean_id = validate_safe_store_segment(record_id, "record_id")
+    try:
+        clean_id = validate_safe_store_segment(record_id, "record_id")
+    except ValueError as exc:
+        raise ParityRecordConfigError(str(exc)) from exc
     cfg_path = _find_config_for_record(clean_id, start_dir=start_dir, config_path=config_path)
     if cfg_path is None:
         return None
@@ -296,16 +312,21 @@ def resolve_record_options(
         else None
     )
 
-    lookup_dir: Path | str | None = start_dir
-    if lookup_dir is None:
-        if exp_root is not None:
-            lookup_dir = exp_root
-        elif exp_decl is not None:
-            lookup_dir = Path(exp_decl).expanduser().resolve().parent
-
     cfg: RecordConfig | None = None
     if clean_id is not None:
-        cfg = load_record_config(clean_id, start_dir=lookup_dir, config_path=config_path)
+        if start_dir is not None or exp_root is not None:
+            lookup_dir = start_dir if start_dir is not None else exp_root
+            cfg = load_record_config(clean_id, start_dir=lookup_dir, config_path=config_path)
+        else:
+            # Check cwd first so an explicit --decl-path outside the repo still finds repo .bth.toml,
+            # then fall back to decl_path.parent if cwd has no matching record entry.
+            cfg = load_record_config(clean_id, start_dir=None, config_path=config_path)
+            if cfg is None and exp_decl is not None:
+                cfg = load_record_config(
+                    clean_id,
+                    start_dir=Path(exp_decl).expanduser().resolve().parent,
+                    config_path=config_path,
+                )
         if cfg is None and require_config_entry:
             raise ParityRecordConfigError(
                 f"No [parity.records.{clean_id}] entry found in .bth.toml"

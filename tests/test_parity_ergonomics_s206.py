@@ -21,7 +21,7 @@ import pytest
 
 from bathos.catalog import init_catalog, write_run
 from bathos.cli_cyclopts import app as cli_app
-from bathos.errors import BathosErrorCode, ParityRecordConfigError
+from bathos.errors import BathosErrorCode, ParityRecordConfigError, ParityRegradeError
 from bathos.mcp import (
     parity_audit_tool,
     parity_regrade_tool,
@@ -32,14 +32,20 @@ from bathos.mcp import (
 from bathos.parity.amend import amend_parity_record
 from bathos.parity.declare import declare_parity_record
 from bathos.parity.evidence import write_cell_evidence
+from bathos.parity.gate_ladder import render_gate_mode_state_template
 from bathos.parity.grader import grade_parity_record
 from bathos.parity.judgement import append_judgement
 from bathos.parity.record_audit import record_dispatch_actor
 from bathos.parity.record_config import load_record_config, resolve_record_options
+from bathos.parity.register import register_parity_record
+from bathos.parity.regrade import regrade_parity_record
 from bathos.parity.report import ParityReportVerifyError, build_parity_report, verify_parity_report
 from bathos.parity.schema import STANDARD_POOL_CRITICAL_1_0_0, canonical_json, compute_cell_id
 from bathos.parity.store import ParityStore
+from bathos.parity.supersede import supersede_parity_runs
 from bathos.schema import Run
+from bathos.supersession import add_supersession_edge
+from bathos.validity import ValidityResult, resolve_validity
 from tests._cyclopts_runner import CyclopticRunner
 from tests._parity_clock import LEDGER_CLOCK, freeze_ledger_clock, set_ledger_clock
 from tests._parity_compared_calls import seed_passing_nc
@@ -221,6 +227,8 @@ def _write_evidence_run(
     timestamp: str,
     status: str = "completed",
     outcome: str = "pass",
+    git_dirty: bool = False,
+    env_completeness: str = "complete",
 ) -> None:
     decl_sha = hashlib.sha256(decl_path.read_bytes()).hexdigest()
     write_run(
@@ -231,15 +239,15 @@ def _write_evidence_run(
             argv=["bth", "run", "ev.py"],
             git_hash=git_hash,
             git_branch="main",
-            git_dirty=False,
-            timestamp=timestamp,
+            git_dirty=git_dirty,
+            timestamp=datetime.fromisoformat(timestamp),
             exit_code=0 if status == "completed" else 1,
             status=status,
             outcome=outcome,
             declaration_blob_sha256=decl_sha,
             epistemic_class="confirmatory",
             stage_name="validation",
-            env_completeness="complete",
+            env_completeness=env_completeness,
             env_blob_sha256=env_sha,
         ),
         cat_dir,
@@ -395,6 +403,54 @@ def test_record_config_resolution_and_override(
     assert mcp_stale["ok"] is True
     assert mcp_stale["resolved"]["from_config"] is True
 
+    # Edge cases (#4121): unsafe record id raises ParityRecordConfigError cleanly
+    with pytest.raises(ParityRecordConfigError):
+        load_record_config("../escape", start_dir=repo)
+    bad_where = cli_runner.invoke(cli_app, ["parity", "where", "--record", "../escape"])
+    assert bad_where.exit_code == 1
+    assert "resolved parity record" not in bad_where.output
+
+    # report render --record must NOT pollute stdout with resolved banner
+    render_res = cli_runner.invoke(
+        cli_app, ["parity", "report", "render", "--record", "cfg-rec-v1"]
+    )
+    assert render_res.exit_code == 0, render_res.output
+    assert "resolved parity record" not in render_res.stdout
+    assert "resolved parity record cfg-rec-v1" in render_res.stderr
+
+    # With start_dir=None and --decl-path outside repo, cwd .bth.toml is still resolved first
+    outside_decl = tmp_path / "external_dir" / "outside.parity.bth.toml"
+    outside_decl.parent.mkdir(parents=True, exist_ok=True)
+    outside_decl.write_text(decl.read_text(encoding="utf-8"), encoding="utf-8")
+    ext_res = resolve_record_options("cfg-rec-v1", decl_path=str(outside_decl))
+    assert ext_res.from_config is True
+    assert ext_res.store == str(store.resolve())
+    assert ext_res.declaration == str(outside_decl)
+
+    # Path-like target passed to `parity stale <decl.toml>` must not trigger Invalid record_id
+    stale_path_res = cli_runner.invoke(
+        cli_app,
+        [
+            "parity",
+            "stale",
+            str(decl),
+            "--parity-store",
+            str(store),
+            "--catalog-dir",
+            str(cat),
+            "--json",
+        ],
+    )
+    assert stale_path_res.exit_code == 0, stale_path_res.output
+    assert json.loads(stale_path_res.output)["record_id"] == "cfg-rec-v1"
+
+    # parity_audit_tool with project_root="" honors BTH_WORKSPACE_ROOT before resolving config
+    monkeypatch.setenv("BTH_WORKSPACE_ROOT", str(repo))
+    monkeypatch.chdir(tmp_path)
+    mcp_audit_env = parity_audit_tool(record="cfg-rec-v1")
+    assert mcp_audit_env["ok"] is True
+    assert mcp_audit_env["resolved"]["from_config"] is True
+
 
 def test_regrade_workflow_and_refusal_and_rev11_hint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -445,11 +501,11 @@ def test_regrade_workflow_and_refusal_and_rev11_hint(
     with pytest.raises(ParityReportVerifyError, match="bth parity regrade"):
         build_parity_report(old_res_path, decl_path=decl, parity_store=store, catalog_dir=cat)
 
-    # Clean regrade with no verdict/flag/kind changes -> succeeds, writes .v2. artifacts, runs audit
+    # Clean regrade with no blocking changes -> succeeds, writes .v2. artifacts, runs audit
     rg1 = cli_runner.invoke(cli_app, ["parity", "regrade", "regrade-rec-v1"])
     assert rg1.exit_code == 0, rg1.output
     assert "regraded regrade-rec-v1:" in rg1.output
-    assert "diff=no verdict/flag/kind changes" in rg1.output
+    assert "diff=no blocking changes" in rg1.output
     assert "audit=ok" in rg1.output
     assert (decl.parent / "regrade-rec-v1.v2.parity.result.json").is_file()
     assert (decl.parent / "regrade-rec-v1.v2.parity.report.json").is_file()
@@ -474,14 +530,60 @@ def test_regrade_workflow_and_refusal_and_rev11_hint(
     assert refuse_payload["ok"] is False
     assert refuse_payload["error_code"] == BathosErrorCode.PARITY_REGRADE_ERROR.value
     assert "verdict_changes=" in refuse_payload["error"]
+    # Refusal must leave zero orphan .v3 artifacts on disk!
+    assert not (decl.parent / "regrade-rec-v1.v3.parity.result.json").exists()
+    assert not (decl.parent / "regrade-rec-v1.v3.parity.report.json").exists()
 
-    # --accept-changes with empty reason is refused
+    # --accept-changes with empty reason is refused (also leaves no orphan .v3 files)
     rg_no_reason = cli_runner.invoke(
         cli_app,
         ["parity", "regrade", "regrade-rec-v1", "--accept-changes", "--reason", "   ", "--json"],
     )
     assert rg_no_reason.exit_code == 1
     assert "non-empty --reason" in json.loads(rg_no_reason.output)["error"]
+    assert not (decl.parent / "regrade-rec-v1.v3.parity.result.json").exists()
+
+    # Follow-up --accept-changes WITHOUT --previous-report diffs against .v2 (not an orphan) and accepts
+    rg_accept = cli_runner.invoke(
+        cli_app,
+        [
+            "parity",
+            "regrade",
+            "regrade-rec-v1",
+            "--accept-changes",
+            "--reason",
+            "intentional failure reproduction on r-rg-2-fail",
+            "--json",
+        ],
+    )
+    assert rg_accept.exit_code == 0, rg_accept.output
+    accept_payload = json.loads(rg_accept.output)
+    assert accept_payload["changes_accepted"] is True
+    assert accept_payload["previous_report_path"].endswith("regrade-rec-v1.v2.parity.report.json")
+    assert accept_payload["blocking_changes"]["verdict_changes"]
+
+    # Gate-stage change (shadow -> enforce) alters gates & T1 badge and must also block without --accept-changes
+    mode_dir = tmp_path / "mode_state"
+    mode_dir.mkdir()
+    (mode_dir / "parity.g01.toml").write_text(
+        render_gate_mode_state_template(
+            "parity.g01",
+            description="G01 test",
+            enforcer_symbol="bathos.parity.schema:validate_declaration",
+            threshold_basis="spec",
+            current_stage="enforce",
+            target_stage="enforce",
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ParityRegradeError, match=r"badge_changes=.*gate_changes="):
+        regrade_parity_record(
+            "regrade-rec-v1",
+            mode_state_dir=mode_dir,
+            track_run=False,
+            project_root=str(repo),
+        )
+    assert not (decl.parent / "regrade-rec-v1.v4.parity.result.json").exists()
 
     # --accept-changes with non-empty reason succeeds (MCP mirror)
     mcp_rg = parity_regrade_tool(
@@ -591,6 +693,109 @@ def test_supersede_workflow_and_stale_decl_grade_output(
     assert "r-old-decl" not in grade_after.output
 
 
+def test_supersede_ignores_unhealthy_replacement_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4124: dirty, incomplete-env, and hidden/void runs are never proposed as replacement targets."""
+    ws = _setup_workspace(tmp_path, record_id="sup-health-v1", mode="exploratory")
+    repo = Path(ws["repo"])
+    store = Path(ws["store"])
+    cat = Path(ws["cat"])
+    decl = Path(ws["decl"])
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("BTH_DISABLE_GLOBAL_CONFIG", "1")
+
+    declare_parity_record(decl, parity_store=store)
+    _write_evidence_run(
+        store_dir=store,
+        cat_dir=cat,
+        decl_path=decl,
+        record_id="sup-health-v1",
+        cell_id=str(ws["cid"]),
+        run_id="r-old-stale",
+        git_hash=str(ws["head"]),
+        env_sha=str(ws["env_sha"]),
+        ours_val=1.0,
+        ref_val=1.0,
+        timestamp="2026-11-23T10:05:00+00:00",
+    )
+
+    decl.write_text(
+        decl.read_text(encoding="utf-8").replace("atol = 1e-4", "atol = 2e-4"), encoding="utf-8"
+    )
+    set_ledger_clock(LEDGER_CLOCK + timedelta(minutes=2))
+    declare_parity_record(decl, parity_store=store)
+
+    _write_evidence_run(
+        store_dir=store,
+        cat_dir=cat,
+        decl_path=decl,
+        record_id="sup-health-v1",
+        cell_id=str(ws["cid"]),
+        run_id="r-dirty-cand",
+        git_hash=str(ws["head"]),
+        env_sha=str(ws["env_sha"]),
+        ours_val=1.0,
+        ref_val=1.0,
+        timestamp="2026-11-23T10:07:00+00:00",
+        git_dirty=True,
+    )
+    _write_evidence_run(
+        store_dir=store,
+        cat_dir=cat,
+        decl_path=decl,
+        record_id="sup-health-v1",
+        cell_id=str(ws["cid"]),
+        run_id="r-partial-cand",
+        git_hash=str(ws["head"]),
+        env_sha=str(ws["env_sha"]),
+        ours_val=1.0,
+        ref_val=1.0,
+        timestamp="2026-11-23T10:08:00+00:00",
+        env_completeness="partial",
+    )
+    _write_evidence_run(
+        store_dir=store,
+        cat_dir=cat,
+        decl_path=decl,
+        record_id="sup-health-v1",
+        cell_id=str(ws["cid"]),
+        run_id="r-void-cand",
+        git_hash=str(ws["head"]),
+        env_sha=str(ws["env_sha"]),
+        ours_val=1.0,
+        ref_val=1.0,
+        timestamp="2026-11-23T10:09:00+00:00",
+    )
+
+    def _patched_validity(
+        run_ids: list[str], cat_dir: Path | None = None
+    ) -> dict[str, ValidityResult]:
+        res = resolve_validity(run_ids, cat_dir)
+        if "r-void-cand" in run_ids:
+            res["r-void-cand"] = ValidityResult(
+                run_id="r-void-cand",
+                state="void",
+                reason="instrument defect",
+                replacement_id=None,
+                version_source="recorded",
+                evidence_tier="confirmatory",
+                is_hidden=True,
+            )
+        return res
+
+    monkeypatch.setattr("bathos.parity.supersede.resolve_validity", _patched_validity)
+
+    sup = supersede_parity_runs("sup-health-v1", project_root=str(repo))
+    assert sup.proposed_edges == []
+    unpaired_ids = {row["run_id"] for row in sup.unpaired_candidates}
+    assert "r-old-stale" in unpaired_ids
+    by_id = {row["run_id"]: row for row in sup.evidence_runs}
+    assert by_id["r-void-cand"]["current_pooling"] == "hidden:void"
+    assert "dirty_git_state" in by_id["r-dirty-cand"]["triggers"]
+    assert "env_completeness:partial" in by_id["r-partial-cand"]["triggers"]
+
+
 def test_amended_record_superseded_runs_badge_wording(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -638,7 +843,7 @@ def test_amended_record_superseded_runs_badge_wording(
             git_hash=str(ws["head"]),
             git_branch="main",
             git_dirty=False,
-            timestamp="2026-11-23T10:06:00+00:00",
+            timestamp=datetime(2026, 11, 23, 10, 6, 0, tzinfo=UTC),
             exit_code=0,
             status="completed",
             outcome="pass",
@@ -723,6 +928,146 @@ def test_amended_record_superseded_runs_badge_wording(
         rep_path, result_path=g.result_path, decl_path=decl, parity_store=store, catalog_dir=cat
     )
     assert v_info["result_verified"] is True
+
+
+def test_amended_record_nonsuperseded_registered_run_does_not_claim_runs_superseded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4125: superseding only an amended run must NOT trigger 'runs superseded' on registered dual display."""
+    ws = _setup_workspace(tmp_path, record_id="badge-nosup-v1", mode="confirmatory", atol="1e-6")
+    repo = Path(ws["repo"])
+    store = Path(ws["store"])
+    cat = Path(ws["cat"])
+    decl = Path(ws["decl"])
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("BTH_DISABLE_GLOBAL_CONFIG", "1")
+
+    declare_parity_record(decl, parity_store=store)
+    seed_passing_nc(
+        store,
+        cat,
+        "badge-nosup-v1",
+        use_id="use-tol",
+        project_slug="demo-ergo",
+        decl_sha=hashlib.sha256(decl.read_bytes()).hexdigest(),
+    )
+    _write_evidence_run(
+        store_dir=store,
+        cat_dir=cat,
+        decl_path=decl,
+        record_id="badge-nosup-v1",
+        cell_id=str(ws["cid"]),
+        run_id="r-reg-keep",
+        git_hash=str(ws["head"]),
+        env_sha=str(ws["env_sha"]),
+        ours_val=1.0,
+        ref_val=1.0,
+        timestamp="2026-11-23T10:05:00+00:00",
+    )
+    grade_parity_record(decl, parity_store=store, catalog_dir=cat, track_run=False)
+    register_parity_record(decl, parity_store=store, catalog_dir=cat)
+
+    from bathos.observations import create_observation
+
+    write_run(
+        Run(
+            id="r-obs-nosup",
+            project_slug="demo-ergo",
+            command="bth run obs.py",
+            argv=["obs.py"],
+            git_hash=str(ws["head"]),
+            git_branch="main",
+            git_dirty=False,
+            timestamp=datetime(2026, 11, 23, 10, 6, 0, tzinfo=UTC),
+            exit_code=0,
+            status="completed",
+            outcome="pass",
+            epistemic_class="exploratory",
+            env_completeness="complete",
+        ),
+        cat,
+    )
+    obs_rec = create_observation(
+        text="widen tolerance after registration",
+        run_id="r-obs-nosup",
+        project_root=repo,
+        catalog_dir=cat,
+    )
+    append_judgement(
+        store,
+        {
+            "id": "jdg_9999000000004126",
+            "step": "amend",
+            "subject": "record/tolerance:tol-default",
+            "choice": "widen atol to 1e-2",
+            "rationale": "tolerance widening after initial registration.",
+            "why_original_wrong": "1e-6 was tighter than target fp32 bound",
+            "observed": [obs_rec.id],
+            "evidence": [{"observation_id": obs_rec.id, "bears_on": ["tolerance:tol-default"]}],
+            "alternatives": [{"option": "keep 1e-6", "why_set_aside": "too tight"}],
+            "wrong_if": "error exceeds 1e-2",
+            "actor": {"kind": "agent", "name": "amend-author", "dispatch_id": _DISPATCH_3},
+            "created_at": "2026-11-23T10:07:00+00:00",
+        },
+    )
+
+    decl.write_text(
+        decl.read_text(encoding="utf-8").replace("atol = 1e-6", "atol = 1e-2"), encoding="utf-8"
+    )
+    set_ledger_clock(datetime(2026, 11, 23, 10, 8, 0, tzinfo=UTC))
+    amend_parity_record(
+        decl,
+        judgement_id="jdg_9999000000004126",
+        parity_store=store,
+        catalog_dir=cat,
+    )
+    _write_evidence_run(
+        store_dir=store,
+        cat_dir=cat,
+        decl_path=decl,
+        record_id="badge-nosup-v1",
+        cell_id=str(ws["cid"]),
+        run_id="r-amd-bad",
+        git_hash=str(ws["head"]),
+        env_sha=str(ws["env_sha"]),
+        ours_val=1.0,
+        ref_val=1.0,
+        timestamp="2026-11-23T10:09:00+00:00",
+    )
+    _write_evidence_run(
+        store_dir=store,
+        cat_dir=cat,
+        decl_path=decl,
+        record_id="badge-nosup-v1",
+        cell_id=str(ws["cid"]),
+        run_id="r-amd-good",
+        git_hash=str(ws["head"]),
+        env_sha=str(ws["env_sha"]),
+        ours_val=1.0,
+        ref_val=1.0,
+        timestamp="2026-11-23T10:10:00+00:00",
+    )
+    add_supersession_edge(
+        entity_type="run",
+        entity_id="r-amd-bad",
+        superseded_by_type="run",
+        superseded_by_id="r-amd-good",
+        reason="amended run replaced by rerun",
+        catalog_dir=cat,
+    )
+
+    g = grade_parity_record(decl, parity_store=store, catalog_dir=cat, track_run=False)
+    dual = g.result["dual_display_result"]
+    assert dual is not None
+    assert dual.get("runs_superseded") is not True
+    assert not (dual.get("cell_counts") or {}).get("superseded_runs")
+
+    _rep_path, rep = build_parity_report(
+        g.result_path, decl_path=decl, parity_store=store, catalog_dir=cat
+    )
+    assert "runs superseded" not in rep["badge"]["t0"]
+    assert "runs superseded" not in rep["badge"]["t1"]
+    assert "not re-run" not in rep["badge"]["t0"]
 
 
 def test_docs_and_rigor_gates_skill_refresh() -> None:

@@ -594,10 +594,8 @@ def compute_axes_and_clauses(
 
 def dual_display_is_superseded_not_rerun(
     dual: Mapping[str, Any] | None,
-    *,
-    superseded_runs_count: int = 0,
 ) -> bool:
-    """Return True when dual display has only un-run NO RESULT clauses and runs were superseded."""
+    """Return True when dual display has only un-run NO RESULT clauses and baseline runs were superseded."""
     if not isinstance(dual, Mapping):
         return False
     clauses = dual.get("clauses")
@@ -607,7 +605,7 @@ def dual_display_is_superseded_not_rerun(
     dual_sup = (
         int(dual_counts.get("superseded_runs") or 0) if isinstance(dual_counts, Mapping) else 0
     )
-    has_superseded = bool(dual.get("runs_superseded")) or dual_sup > 0 or superseded_runs_count > 0
+    has_superseded = bool(dual.get("runs_superseded")) or dual_sup > 0
     if not has_superseded:
         return False
     for cl in clauses:

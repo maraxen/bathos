@@ -4538,7 +4538,7 @@ def parity_report_render_cmd(
     )
 
     try:
-        resolved = _resolve_parity_record_for_cli(record, json_out=False)
+        resolved = _resolve_parity_record_for_cli(record, json_out=False, stdout_is_json=True)
         eff_report = report_path
         if not eff_report and resolved.declaration:
             found_reps = discover_record_reports(Path(resolved.declaration), resolved.record_id)
@@ -5266,6 +5266,7 @@ def parity_stale_cmd(
     """Assess unified per-cell pin staleness for a parity record against target revisions (WP45)."""
     from bathos.errors import ParityRecordConfigError, ParityStaleError, ParityStoreError
     from bathos.parity.pins import assess_record_staleness
+    from bathos.parity.record_config import looks_like_path_target
     from bathos.parity.store import (
         ParityStoreConfigError,
         ParityStoreUnavailableError,
@@ -5273,8 +5274,9 @@ def parity_stale_cmd(
     )
 
     try:
+        cfg_record = "" if looks_like_path_target(record) else record
         resolved = _resolve_parity_record_for_cli(
-            record,
+            cfg_record,
             parity_store=parity_store,
             catalog_dir=catalog_dir,
             decl_path=decl_path,
@@ -5341,6 +5343,7 @@ def parity_readiness_cmd(
     from bathos.parity.gate_ladder import GateLadderConfigError
     from bathos.parity.readiness import evaluate_readiness
     from bathos.parity.record_audit import AuditUsageError
+    from bathos.parity.record_config import looks_like_path_target
     from bathos.parity.store import (
         ParityStoreConfigError,
         ParityStoreUnavailableError,
@@ -5348,8 +5351,9 @@ def parity_readiness_cmd(
     )
 
     try:
+        cfg_record = "" if looks_like_path_target(record) else record
         resolved = _resolve_parity_record_for_cli(
-            record,
+            cfg_record,
             parity_store=parity_store,
             catalog_dir=catalog_dir,
             decl_path=decl_path,

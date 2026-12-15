@@ -261,19 +261,12 @@ def _render_clauses_and_shared_tokens(
 
 def _render_dual_display(
     dual: Mapping[str, Any] | None,
-    *,
-    report_body: Mapping[str, Any] | None = None,
 ) -> str | None:
     if not dual:
         return None
     basis = str(dual.get("basis", "first_declared"))
     basis_label = "as registered" if basis == "registered" else "as first declared"
-    sup_cnt = (
-        int((report_body.get("parity_metadata") or {}).get("superseded_runs_count") or 0)
-        if isinstance(report_body, Mapping)
-        else 0
-    )
-    if dual_display_is_superseded_not_rerun(dual, superseded_runs_count=sup_cnt):
+    if dual_display_is_superseded_not_rerun(dual):
         am_date = str(dual.get("amendment_date") or "").strip()
         am_jid = str(dual.get("amendment_judgement_id") or "").strip()
         details = [f"amended {am_date}" if am_date else "amended", "runs superseded"]
@@ -665,7 +658,7 @@ def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
     parts.append(clauses_txt)
     parts.extend(shared_tokens)
 
-    dual_txt = _render_dual_display(report_body.get("dual_display_result"), report_body=report_body)
+    dual_txt = _render_dual_display(report_body.get("dual_display_result"))
     if dual_txt:
         parts.append(dual_txt)
 
@@ -730,7 +723,7 @@ def render_t0(report_body: Mapping[str, Any], h1_full: str) -> str:
     parts.append(clauses_txt)
     parts.extend(shared_tokens)
 
-    dual_txt = _render_dual_display(report_body.get("dual_display_result"), report_body=report_body)
+    dual_txt = _render_dual_display(report_body.get("dual_display_result"))
     if dual_txt:
         parts.append(dual_txt)
 
@@ -1311,9 +1304,8 @@ def validate_badge(
                 "dual_display_result.basis must be 'first_declared' when no registered declaration exists"
             )
         basis_label = "as registered" if basis == "registered" else "as first declared"
-        sup_cnt_for_dual = int(parity_meta.get("superseded_runs_count") or 0)
-        if dual_display_is_superseded_not_rerun(dual, superseded_runs_count=sup_cnt_for_dual):
-            expected_dual = _render_dual_display(dual, report_body=report_body)
+        if dual_display_is_superseded_not_rerun(dual):
+            expected_dual = _render_dual_display(dual)
             if expected_dual and (expected_dual not in t0_segs or expected_dual not in t1_segs):
                 errors.append(f"badge missing required dual-display segment {expected_dual!r}")
         else:

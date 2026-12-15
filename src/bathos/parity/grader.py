@@ -5005,11 +5005,12 @@ def _build_result_payload(
                 accounted_differences=False,
                 chained_base=chained_base_axes,
             )
-            first_sup = sorted(
-                {str(rid) for c in first_cells for rid in c.get("superseded_run_ids", [])}
-            )
-            if first_sup:
-                first_counts["superseded_runs"] = len(first_sup)
+            baseline_shas = {
+                s
+                for s in (dual_version_sha, effective_baseline_sha, registered_sha, baseline_sha)
+                if s
+            }
+            excluded_amended_sha = decl_sha if decl_sha not in baseline_shas else ""
             am_sec_dual = declaration.get("amendment")
             am_jid_dual = (
                 str(am_sec_dual.get("judgement_id", "")).strip()
@@ -5017,6 +5018,7 @@ def _build_result_payload(
                 else ""
             )
             am_date_dual = ""
+            am_ts_dual = ""
             if decl_sha != effective_baseline_sha:
                 for ent in reversed(grade_context.ledger_entries):
                     if (
@@ -5024,15 +5026,48 @@ def _build_result_payload(
                         and ent.declaration_sha256 == decl_sha
                         and ent.appended_at
                     ):
-                        am_date_dual = str(ent.appended_at).strip()[:10]
+                        am_ts_dual = str(ent.appended_at).strip()
+                        am_date_dual = am_ts_dual[:10]
                         break
+            manifest_decl_by_run: dict[str, str] = {}
+            for m_list in manifests_by_cell.values():
+                for m in m_list:
+                    m_rid = str(m.get("run_id") or "").strip()
+                    m_dsha = str(m.get("declaration_sha256") or "").strip()
+                    if m_rid and m_dsha and m_rid not in manifest_decl_by_run:
+                        manifest_decl_by_run[m_rid] = m_dsha
+            first_sup_all = sorted(
+                {str(rid) for c in first_cells for rid in c.get("superseded_run_ids", [])}
+            )
+            baseline_sup: list[str] = []
+            for srid in first_sup_all:
+                srun = runs_by_id.get(srid) or clock_runs_by_id.get(srid)
+                run_dsha = (
+                    str(getattr(srun, "declaration_blob_sha256", None) or "").strip()
+                    if srun is not None
+                    else ""
+                ) or manifest_decl_by_run.get(srid, "")
+                if run_dsha:
+                    if run_dsha in baseline_shas and run_dsha != excluded_amended_sha:
+                        baseline_sup.append(srid)
+                elif dual_basis != "registered":
+                    run_ts = getattr(srun, "timestamp", None) if srun is not None else None
+                    run_ts_s = (
+                        run_ts.isoformat() if hasattr(run_ts, "isoformat") else str(run_ts or "")
+                    )
+                    if not am_ts_dual or (run_ts_s and run_ts_s <= am_ts_dual):
+                        baseline_sup.append(srid)
+            if baseline_sup:
+                first_counts["superseded_runs"] = len(baseline_sup)
+            else:
+                first_counts.pop("superseded_runs", None)
             dual_display_result = {
                 "basis": dual_basis,
                 "declaration_sha256": effective_baseline_sha,
                 "clauses": first_clauses,
                 "cell_counts": first_counts,
             }
-            if first_sup or all_superseded_runs:
+            if baseline_sup:
                 dual_display_result["runs_superseded"] = True
             if am_date_dual:
                 dual_display_result["amendment_date"] = am_date_dual
