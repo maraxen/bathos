@@ -1146,8 +1146,14 @@ Device mismatches and silent CPU fallbacks invalidate benchmarks and cause hard-
 - **bathos-cluster** — SLURM submission (`bth submit`), catalog sync (`bth sync`), remote profiles
 - **bathos-campaigns** — campaigns, figure manifests, lineage/citation, postmortems, claim-tier pre-registration, signal discrimination and probe design
 - **bathos-literature-parity** — validating a reimplemented baseline against a published method
+- **parity-report** — standalone third-party parity declaration, `parity-run`, `ingest`, `grade`, `report`, and `audit` workflow
 - **bathos-blast-radius** — trace which past runs a bug fix/commit implicates
 - **bathos-mcp** — MCP tool error envelope and integration contract
 - **Writing a `bth run` / `bth submit` command line, an `[outcomes]` condition, or choosing `--output-paths`** → `references/run-invocation-rules.md` (`--` placement, `uv run python`, DuckDB-valid conditions, `bth sync` ownership, campaigns, `--no-sidecar`)
+- **Choosing a parity kind (6 kinds), metric (`Example` blocks only), or G23 negative control** → `references/parity-kinds-and-metrics.md`
+- **Setting a tolerance basis (`decomposition_floor`, `published_precision`, `owner_stated`) or `[rng]` strategy (`C-RNG0`, `injected_stream`)** → `references/parity-tolerances-and-rng.md`
+- **Splitting `[[component]]` seams (`C-NP`, first divergence), `[[waiver]]` rules, or `incompatibility` / `precision_amplification` classes** → `references/parity-components-waivers-incompat.md`
+- **Choosing `confirmatory` vs `exploratory` mode or amending a parity record after results (routes V/P/R, `[holdout]`)** → `references/parity-modes-and-amendments.md`
+- **Issuing clean-room evidence (`L1`, `L2-hook`, `L2-os`, `L3`) or querying the metric-choice ledger (`bth parity metrics`)** → `references/parity-cleanroom-and-ledger.md`
 - **AGENTS.md** (bathos repo): bathos architecture, schema versions, backlog
 - **Global rules**: `~/.claude/rules/ephemeral_scripts.md` — inline vs tracked scripts (the synthetic-ground-truth rule formerly in `~/.claude/rules/BATHOS.md` is folded into **Discipline** above)

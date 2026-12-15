@@ -3465,6 +3465,38 @@ def parity_lint_store_cmd(source_root: str = "") -> None:
     print(f"OK: no hard-coded parity-store default path in {root}")
 
 
+@parity_app.command(name="lint-guidance")
+def parity_lint_guidance_cmd(
+    paths: Annotated[tuple[str, ...], cyclopts.Parameter(name="--path")] = (),
+    *,
+    repo_root: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Check parity guidance docs for use-to-metric pairings outside labelled Example blocks (WP34)."""
+    from bathos.parity.guidance_lint import lint_guidance_files
+
+    root = Path(repo_root) if repo_root else Path.cwd()
+    try:
+        result = lint_guidance_files(paths or None, repo_root=root)
+    except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+
+    if json_out:
+        print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+    elif result.ok:
+        print(f"OK: {len(result.files_checked)} parity guidance file(s) clean")
+    else:
+        for v in result.violations:
+            print(
+                f"ERROR: {v.path}:{v.line} [{v.kind}] {v.message}: {v.snippet}",
+                file=sys.stderr,
+            )
+
+    if not result.ok:
+        raise SystemExit(1)
+
+
 @parity_app.command(name="validate")
 def parity_validate_cmd(
     declaration_path: str,

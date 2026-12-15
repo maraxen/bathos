@@ -1,0 +1,83 @@
+# Standalone `parity-run` Adapter and Bundle Reference
+
+Reference for third-party `parity-run` execution, adapter manifests, `judgements.jsonl`, and `T0`–`T3` verification (WP32, Spec 261123 §9.3–9.5).
+
+## Adapter Manifest Format (`*.toml`)
+
+`parity-run` runs strictly on Unix/POSIX with zero NumPy/bathos dependencies in core mode.
+
+### CLI Adapter (`kind = "cli"`)
+
+```toml
+[adapter]
+kind = "cli"                       # cli | python_callable | http
+instrumentation = "black_box"      # black_box | instrumented
+timeout_s = 15.0
+
+[target]
+name = "my-port-cli"
+argv = ["python3", "targets/my_cli.py"]
+commit = "<40-hex git commit>"
+executable_sha256 = "<64-hex sha256>"
+determinism_reruns = 2
+
+[knobs]
+precision = "--precision"
+seed = "--seed"
+
+[io]
+input_mode = "json_stdin"
+output_format = "json"             # json | npy | npz | csv | tsv | regex
+
+[env]
+version_cmd = ["python3", "--version"]
+```
+
+### Python Callable Adapter (`kind = "python_callable"`)
+
+```toml
+[adapter]
+kind = "python_callable"
+instrumentation = "black_box"
+timeout_s = 15.0
+
+[target]
+name = "ref-callable"
+callable = "targets.ref_callable:compute"   # signature: compute(*, inputs, knobs) -> dict
+commit = "<40-hex git commit>"
+executable_sha256 = "<64-hex sha256>"
+determinism_reruns = 2
+
+[knobs]
+precision = "--precision"
+seed = "--seed"
+
+[io]
+output_format = "json"
+
+[env]
+version_cmd = ["python3", "--version"]
+```
+
+- **Knob degradation:** Declared `[[cell_plan]]` knobs absent from `[knobs]` become `not_exposed` cells (`not_covered`, accepted by `G09`) rather than silently ignored.
+- **Stochastic restriction:** A stochastic use (`distributional` / non-deterministic RNG) without a seed knob fails validation unless declared with the proper stochastic strategy.
+
+## `judgements.jsonl` Format (Standalone)
+
+Each line in `--judgements judgements.jsonl` is one JSON object matching §10.2:
+
+```json
+{"id": "jdg_8a1b2c3d4e5f6789", "step": "choose_metric", "subject": "use_main", "choice": "within_tolerance", "rationale": "Explicit elementwise check against reference benchmark.", "alternatives": [{"option": "l2_norm_relative", "why_set_aside": "Max elementwise bound catches localized regressions."}], "wrong_if": "Fails if reference diverges beyond float32 ULP bound.", "actor": {"kind": "person", "name": "Verifier"}, "trace": {"excerpt_sha256": "<64-hex>", "event_range": [1, 5]}, "created_at": "2026-12-14T10:00:00+00:00"}
+```
+
+## Pre-Anchored vs Self-Attested Ordering
+
+- **Pre-anchored (`bth parity declare` before `parity-run`):** `ingest` marks `pre_anchored = true`, `self_attested_ordering = false`. Grading emits a non-provisional result (`PASSES` when all cells and checks pass; `control` qualifier when `[parity].control = true`).
+- **Unanchored (`parity-run` without prior `declare`):** `ingest` emits `self_attested_ordering = true`. The bundle remains verifiable and auditable, and the badge carries `PROVISIONAL` + `self-attested ordering`.
+- **Ingest invariants:** `parity-run` never writes graded verdicts or metric values into the bundle (`FORBIDDEN_BUNDLE_RESULT_KEYS` are refused at `ingest`); `ingest` also refuses tampered digests, `.npy`/`.npz` mismatches, and schema disagreements between the runner and bathos validators.
+
+## T0–T3 Disclosure Chain
+
+- **T0 / T1:** Compact and expanded badges in `report["badge"]["t0"]` / `["t1"]`. Every `parity` word emitted by report renderers carries a kind qualifier (or `record`/`report`), and `PROVISIONAL` never appears on a passing non-provisional badge.
+- **T2:** `parity_report.v1` JSON (`report.parity.report.json`) rendered to Markdown/HTML solely from the report JSON, including `"What this run can and cannot establish"`.
+- **T3:** Content-addressed bundle manifest in the parity store verified end-to-end by `bth parity report verify` and `bth parity audit`.

@@ -479,6 +479,7 @@ def lint_project(
     issues.extend(check_parity_full_boundary_deliverable(project_root))
     issues.extend(check_parity_layer_scope(project_root))
     issues.extend(check_port_provenance(project_root))
+    issues.extend(check_parity_guidance_example_blocks(project_root))
 
     return issues
 
@@ -6851,3 +6852,23 @@ def check_port_provenance(
             )
 
     return issues
+
+
+def check_parity_guidance_example_blocks(project_root: Path) -> list[LintIssue]:
+    """WP34 lint: fail if any parity guidance doc pairs a use to a metric outside an 'Example' block."""
+    from bathos.parity.guidance_lint import discover_parity_guidance_files, lint_guidance_files
+
+    files = discover_parity_guidance_files(project_root)
+    if not files:
+        return []
+    result = lint_guidance_files(files, repo_root=project_root)
+    return [
+        LintIssue(
+            path=Path(v.path),
+            directory=Path(v.path).parent.name or "skills",
+            issue="parity_guidance_unlabelled_pairing",
+            severity=IssueSeverity.ERROR,
+            detail=f"line {v.line} ({v.kind}): {v.message}",
+        )
+        for v in result.violations
+    ]
