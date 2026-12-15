@@ -251,6 +251,10 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     DIRECTION_UNRESOLVED_WORK = "direction_unresolved_work"
     DIRECTION_CIRCLING = "direction_circling"
 
+    # Fractional Margin-Burn Ratchets (#4023).
+    RATCHET_BASELINE_INVALID = "ratchet_baseline_invalid"
+    MARGIN_BURN_UNATTESTED = "margin_burn_unattested"
+
     # Epistemic Outcomes & Escalation Packets (#3097).
     EPISTEMIC_OUTCOME_INVALID = "epistemic_outcome_invalid"
     ESCALATION_PACKET_NOT_FOUND = "escalation_packet_not_found"
@@ -501,6 +505,9 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.DIRECTION_HEADROOM_GATE: "Intermediate-metric headroom limit N reached without a valid headroom run. Run and link an end-metric oracle-vs-baseline headroom check, target the end metric directly, or complete an independent step-back review.",
     BathosErrorCode.DIRECTION_UNRESOLVED_WORK: "Avenue-scoped unrun built arms or stale open sibling campaigns remain. Run or archive the unresolved arms/siblings before closing negative, or supply a non-placeholder --ack-unresolved-arms rationale.",
     BathosErrorCode.DIRECTION_CIRCLING: "This avenue has been reopened K times without a structured scope change or independent step-back clearance. Change structured scope (scope_n, scope_model, scope_regime, or target_metric) or complete an independent step-back review.",
+    # Fractional Margin-Burn Ratchets (#4023).
+    BathosErrorCode.RATCHET_BASELINE_INVALID: "Link [ratchet].baseline_ref (or [benchmark].baseline_ref) to a completed (exit_code=0, same project_slug, non-hidden) run with >=8 characters that records the ratchet gate metrics.",
+    BathosErrorCode.MARGIN_BURN_UNATTESTED: "Address the margin-burn ratchet breach/excess, add a non-placeholder [ratchet] justification + justification_owner before running, discharge via postmortem, or pass --ack-margin-burn '<rationale>'.",
     # Epistemic Outcomes & Escalation Packets (#3097).
     BathosErrorCode.EPISTEMIC_OUTCOME_INVALID: "Provide complete non-placeholder epistemic metadata: deciding_check + quantified deciding_check_cost for undecidable_with_this_data; an open valid escalation_packet_id for escalated; or stop_basis (decision, non-empty remaining_options, why_unchanged) for stopped_no_decision_change.",
     BathosErrorCode.ESCALATION_PACKET_NOT_FOUND: "Create the escalation packet under .bth/escalations/<id>.toml via `bth escalate create` or verify the packet ID with `bth escalate list`.",
@@ -894,6 +901,11 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "DirectionHeadroomGateError": BathosErrorCode.DIRECTION_HEADROOM_GATE,
     "DirectionUnresolvedWorkError": BathosErrorCode.DIRECTION_UNRESOLVED_WORK,
     "DirectionCirclingError": BathosErrorCode.DIRECTION_CIRCLING,
+    # Fractional Margin-Burn Ratchets (#4023)
+    "RatchetError": BathosErrorCode.RATCHET_BASELINE_INVALID,
+    "RatchetConfigError": BathosErrorCode.INVALID_PARAM,
+    "RatchetBaselineError": BathosErrorCode.RATCHET_BASELINE_INVALID,
+    "MarginBurnUnattestedError": BathosErrorCode.MARGIN_BURN_UNATTESTED,
     # Epistemic Outcomes & Escalation Packets (#3097)
     "EpistemicError": BathosErrorCode.EPISTEMIC_OUTCOME_INVALID,
     "EpistemicOutcomeInvalidError": BathosErrorCode.EPISTEMIC_OUTCOME_INVALID,
@@ -1997,3 +2009,30 @@ class AuditUsageError(ValueError):
     """Raised when parity audit / inspection commands receive invalid usage or missing explicit paths (-> exit 2)."""
 
     code: BathosErrorCode = BathosErrorCode.INVALID_PARAM
+
+
+# ── Fractional Margin-Burn Ratchet Exceptions (#4023) ────────────────────────
+
+
+class RatchetError(BathosError):
+    """Base error for fractional margin-burn ratchet operations."""
+
+    code: BathosErrorCode = BathosErrorCode.RATCHET_BASELINE_INVALID
+
+
+class RatchetConfigError(RatchetError):
+    """Invalid `[ratchet]` project configuration in `.bth.toml`."""
+
+    code: BathosErrorCode = BathosErrorCode.INVALID_PARAM
+
+
+class RatchetBaselineError(RatchetError):
+    """Invalid or unresolvable `[ratchet].baseline_ref`."""
+
+    code: BathosErrorCode = BathosErrorCode.RATCHET_BASELINE_INVALID
+
+
+class MarginBurnUnattestedError(RatchetError):
+    """Margin-burn ratchet gate failed without valid justification or acknowledgment."""
+
+    code: BathosErrorCode = BathosErrorCode.MARGIN_BURN_UNATTESTED

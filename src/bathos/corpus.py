@@ -82,6 +82,8 @@ CONTEXT_COLUMNS: dict[str, str] = {
     "n_unverified_assumptions": "int  — count of sidecar [[assumptions]] entries with status='unverified'",
     "has_intermediate_metric": "bool — [direction].metric_role is 'intermediate'",
     "has_headroom_anchor": "bool — [direction].headroom_run_id is non-empty",
+    "has_ratchet": "bool — [ratchet] block is declared",
+    "has_benchmark_bounds": "bool — benchmark sidecar declares [breakdown] bounds",
     "has_parity": "bool — script sidecar declares [parity] / [parity.regime] or literature_parity",
     "has_port_provenance": "bool — script sidecar declares [port_provenance]",
     "run_count": "int  — runs of this script in the catalog (0 when unavailable)",
@@ -344,6 +346,8 @@ def build_context(script: Path, catalog_dir: Path | None = None) -> dict:
         "n_unverified_assumptions": 0,
         "has_intermediate_metric": False,
         "has_headroom_anchor": False,
+        "has_ratchet": False,
+        "has_benchmark_bounds": False,
         "has_parity": False,
         "has_port_provenance": False,
         "run_count": 0,
@@ -412,6 +416,14 @@ def build_context(script: Path, catalog_dir: Path | None = None) -> dict:
         if dir_blk is not None:
             ctx["has_intermediate_metric"] = getattr(dir_blk, "metric_role", "") == "intermediate"
             ctx["has_headroom_anchor"] = bool(getattr(dir_blk, "headroom_run_id", ""))
+        ctx["has_ratchet"] = getattr(sc, "ratchet", None) is not None
+        if ctx["sidecar_kind"] == "benchmark":
+            from bathos.sidecar import expand_breakdown_aggregates
+
+            expanded_aggs, _ = expand_breakdown_aggregates(sc)
+            ctx["has_benchmark_bounds"] = any(
+                getattr(agg, "bound", None) is not None for agg in expanded_aggs.values()
+            )
 
         # A "null-capable" outcome could legitimately fire when the effect is genuinely
         # absent — a `fail` label or any residual catch-all. check_positive_control_missing

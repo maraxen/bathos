@@ -4249,6 +4249,49 @@ def _run_script_impl(
         outcome=outcome,
         outcome_values=numeric_outcome_values,
     )
+
+    ratchet_eval = None
+    ratchet_ws_root: Path | None = None
+    if sidecar is not None and exit_code == 0:
+        try:
+            from bathos.config import RatchetConfig, load_ratchet_config
+            from bathos.ratchet import evaluate_run_ratchet_from_catalog, merge_ratchet_metadata
+            from bathos.sidecar import expand_breakdown_aggregates
+            from bathos.workspace import resolve_workspace
+
+            try:
+                ratchet_ws_root = resolve_workspace(cwd).fs_root
+            except Exception:
+                ratchet_ws_root = cwd
+            try:
+                ratchet_cfg = load_ratchet_config(ratchet_ws_root)
+            except Exception:
+                ratchet_cfg = RatchetConfig()
+            has_harvested_bounds = any(
+                agg.bound is not None for agg in expand_breakdown_aggregates(sidecar)[0].values()
+            )
+            if sidecar.ratchet is not None or (ratchet_cfg.enabled and has_harvested_bounds):
+                ratchet_eval = evaluate_run_ratchet_from_catalog(
+                    sidecar,
+                    parsed_result_dict,
+                    catalog_dir=catalog_dir,
+                    project_slug=run.project_slug,
+                    workspace_root=ratchet_ws_root,
+                    allow_deferred=True,
+                )
+                if ratchet_eval is not None:
+                    metadata = merge_ratchet_metadata(metadata, ratchet_eval.to_dict())
+                    event(
+                        "run.ratchet_evaluated",
+                        run_uuid=run.id,
+                        status=ratchet_eval.status,
+                        pareto_quadrant=ratchet_eval.pareto_quadrant,
+                        max_margin_burn=ratchet_eval.max_margin_burn,
+                        max_utilization=ratchet_eval.max_utilization,
+                    )
+        except Exception as e:
+            event("run.error", phase="ratchet", exc_type=type(e).__name__, exc_msg=str(e))
+
     run = dataclasses.replace(
         run,
         duration_s=child_elapsed_s,
@@ -4343,6 +4386,60 @@ def _run_script_impl(
                     )
         except Exception as e:
             event("run.error", phase="near_bound", exc_type=type(e).__name__, exc_msg=str(e))
+
+    if sidecar is not None and ratchet_eval is not None and exit_code == 0:
+        try:
+            from bathos.config import resolve_flag
+            from bathos.obligations import maybe_open, open_obligation
+            from bathos.workspace import resolve_workspace
+
+            rb_root = ratchet_ws_root or resolve_workspace(cwd).fs_root
+            if ratchet_eval.status in {
+                "warn",
+                "gate_exceeded",
+                "headroom_breach",
+                "metric_missing",
+                "baseline_invalid",
+            }:
+                _advise(
+                    "margin_burn",
+                    f"margin_burn ({ratchet_eval.status}): max_margin_burn={ratchet_eval.max_margin_burn!r}, "
+                    f"max_utilization={ratchet_eval.max_utilization!r} (pareto={ratchet_eval.pareto_quadrant})",
+                    run_id=run.id,
+                    status=ratchet_eval.status,
+                    pareto_quadrant=ratchet_eval.pareto_quadrant,
+                )
+            if (
+                ratchet_eval.status in {"gate_exceeded", "headroom_breach"}
+                and not ratchet_eval.justified
+                and (
+                    epistemic_class not in ("exploratory", "calibrating")
+                    or sidecar.ratchet is not None
+                )
+            ):
+                detail = (
+                    f"status={ratchet_eval.status}, "
+                    f"max_margin_burn={ratchet_eval.max_margin_burn!r}, "
+                    f"max_utilization={ratchet_eval.max_utilization!r}"
+                )
+                if sidecar.ratchet is not None:
+                    if resolve_flag(
+                        "BTH_OBLIGATION_MARGIN_BURN",
+                        "obligations",
+                        "margin_burn",
+                        rb_root,
+                        default=True,
+                    ):
+                        open_obligation(rb_root, "run", run.id, "margin_burn", detail=detail)
+                else:
+                    maybe_open(rb_root, "run", run.id, "margin_burn", detail=detail)
+        except Exception as e:
+            event(
+                "run.error",
+                phase="margin_burn_obligation",
+                exc_type=type(e).__name__,
+                exc_msg=str(e),
+            )
 
     if current_mode():
         # run.outputs_hashed (new at run end, flag-on only -- legacy leaves

@@ -497,6 +497,59 @@ class DirectionBlock:
     scope_change: str = ""
 
 
+RATCHET_KEYS: frozenset[str] = frozenset(
+    {
+        "baseline_ref",
+        "objective",
+        "objective_direction",
+        "max_margin_burn_warn",
+        "max_margin_burn_gate",
+        "max_utilization_warn",
+        "max_utilization_gate",
+        "max_remaining_burn_warn",
+        "max_remaining_burn_gate",
+        "justification",
+        "justification_owner",
+        "gates",
+    }
+)
+RATCHET_GATE_KEYS: frozenset[str] = frozenset(
+    {"metric", "op", "limit", "lower", "upper", "safe_origin"}
+)
+RATCHET_GATE_OPS: frozenset[str] = frozenset({"upper", "lower", "two_sided"})
+RATCHET_OBJECTIVE_DIRECTIONS: frozenset[str] = frozenset({"", "max", "min"})
+
+
+@dataclass(frozen=True)
+class RatchetGateSpec:
+    """One `[ratchet.gates.<col>]` gate declaration (#4023)."""
+
+    metric: str
+    op: str
+    limit: float | None = None
+    lower: float | None = None
+    upper: float | None = None
+    safe_origin: float | None = None
+
+
+@dataclass(frozen=True)
+class RatchetBlock:
+    """Fractional margin-burn ratchet declarations inside `[ratchet]` (#4023)."""
+
+    baseline_ref: str = ""
+    objective: str = ""
+    objective_direction: str = ""
+    max_margin_burn_warn: float = 0.10
+    max_margin_burn_gate: float = 0.15
+    max_utilization_warn: float = 0.80
+    max_utilization_gate: float | None = None
+    max_remaining_burn_warn: float | None = None
+    max_remaining_burn_gate: float | None = None
+    justification: str = ""
+    justification_owner: str = ""
+    gates: dict[str, RatchetGateSpec] = field(default_factory=dict)
+
+
 @dataclass(frozen=True)
 class PortProvenanceEntry:
     """One upstream origin entry inside `[port_provenance]` or `[[port_provenance.modules]]` (#2314, D1)."""
@@ -623,6 +676,8 @@ class Sidecar:
     assumptions: tuple[AssumptionSpec, ...] = ()
     # Direction checks: headroom-gate-before-screen & avenue binding (#3353)
     direction: DirectionBlock | None = None
+    # Fractional margin-burn ratchets (`[ratchet]`, #4023)
+    ratchet: RatchetBlock | None = None
     # observation promotion & holdout attestation (spec 261015 §3.4, S4)
     derived_from_observation: str = ""
     holdout: HoldoutSpec | None = None
@@ -1490,6 +1545,11 @@ def parse_sidecar(path: Path) -> Sidecar:
                 f"{path}: {', '.join(forbidden_present)} are only allowed in script sidecars, "
                 "not in project .bth.toml or non-sidecar artifact files"
             )
+        if "ratchet" in data and "project" not in data:
+            raise SidecarError(
+                f"{path}: [ratchet] is only allowed in script sidecars or project .bth.toml, "
+                "not in non-sidecar artifact files"
+            )
 
     sidecar = None
     if "experiment" in data:
@@ -1991,6 +2051,19 @@ def parse_sidecar(path: Path) -> Sidecar:
                 f"[validation] sidecars, not [{sidecar.kind.value}]"
             )
         sidecar.direction = _parse_direction(data["direction"], path)
+
+    # Parse [ratchet] block (experiment, benchmark, validation only; #4023)
+    if "ratchet" in data:
+        if sidecar.kind not in (
+            SidecarKind.EXPERIMENT,
+            SidecarKind.BENCHMARK,
+            SidecarKind.VALIDATION,
+        ):
+            raise SidecarError(
+                f"{path}: [ratchet] is only allowed on [experiment], [benchmark], or "
+                f"[validation] sidecars, not [{sidecar.kind.value}]"
+            )
+        sidecar.ratchet = _parse_ratchet(data["ratchet"], path, sidecar=sidecar)
 
     sidecar.source_sha256 = hashlib.sha256(sidecar_bytes).hexdigest()
     return sidecar
@@ -3195,6 +3268,117 @@ def _parse_direction(raw: object, path: Path) -> DirectionBlock:
         scope_model=_parse_direction_str(raw, "scope_model", path),
         scope_regime=_parse_direction_str(raw, "scope_regime", path),
         scope_change=_parse_direction_str(raw, "scope_change", path),
+    )
+
+
+def _infer_benchmark_objective_direction(target: str) -> str:
+    """Infer `'max'` / `'min'` from a `[benchmark].target` leading `>` / `<`, else `''`."""
+    stripped = (target or "").strip()
+    if stripped.startswith(">"):
+        return "max"
+    if stripped.startswith("<"):
+        return "min"
+    return ""
+
+
+def _parse_ratchet_str(
+    raw: dict[str, Any], key: str, path: Path, section: str = "[ratchet]"
+) -> str:
+    if key not in raw:
+        return ""
+    val = raw[key]
+    if not isinstance(val, str):
+        raise SidecarError(f"{path}: {section}.{key} must be a string, got {type(val).__name__}")
+    return val.strip()
+
+
+def _parse_ratchet_float(
+    raw: dict[str, Any], key: str, path: Path, section: str = "[ratchet]"
+) -> float | None:
+    if key not in raw or raw[key] is None:
+        return None
+    val = raw[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise SidecarError(
+            f"{path}: {section}.{key} must be a finite number (not bool), got {val!r}"
+        )
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise SidecarError(f"{path}: {section}.{key} must be finite, got {val!r}")
+    return fval
+
+
+def _parse_ratchet(raw: object, path: Path, *, sidecar: Sidecar | None = None) -> RatchetBlock:
+    """Parse and type-validate a `[ratchet]` table (#4023)."""
+    if not isinstance(raw, dict):
+        raise SidecarError(f"{path}: [ratchet] must be a TOML table")
+    _reject_unknown_keys(raw, RATCHET_KEYS, path, "[ratchet]")
+
+    baseline_ref = _parse_ratchet_str(raw, "baseline_ref", path)
+    objective = _parse_ratchet_str(raw, "objective", path)
+    objective_direction = _parse_ratchet_str(raw, "objective_direction", path)
+    if objective_direction not in RATCHET_OBJECTIVE_DIRECTIONS:
+        raise SidecarError(
+            f"{path}: [ratchet].objective_direction must be one of "
+            f"{sorted(RATCHET_OBJECTIVE_DIRECTIONS)}, got {objective_direction!r}"
+        )
+
+    if sidecar is not None and sidecar.kind == SidecarKind.BENCHMARK:
+        if not baseline_ref and sidecar.baseline_ref:
+            baseline_ref = sidecar.baseline_ref.strip()
+        if not objective and sidecar.metric:
+            objective = sidecar.metric.strip()
+        if not objective_direction:
+            objective_direction = _infer_benchmark_objective_direction(sidecar.target)
+
+    burn_warn = _parse_ratchet_float(raw, "max_margin_burn_warn", path)
+    burn_gate = _parse_ratchet_float(raw, "max_margin_burn_gate", path)
+    util_warn = _parse_ratchet_float(raw, "max_utilization_warn", path)
+    util_gate = _parse_ratchet_float(raw, "max_utilization_gate", path)
+    rem_warn = _parse_ratchet_float(raw, "max_remaining_burn_warn", path)
+    rem_gate = _parse_ratchet_float(raw, "max_remaining_burn_gate", path)
+
+    gates: dict[str, RatchetGateSpec] = {}
+    if "gates" in raw:
+        raw_gates = raw["gates"]
+        if not isinstance(raw_gates, dict):
+            raise SidecarError(f"{path}: [ratchet.gates] must be a TOML table")
+        for g_key, g_raw in raw_gates.items():
+            g_name = str(g_key).strip()
+            if not g_name:
+                raise SidecarError(f"{path}: [ratchet.gates] key must not be empty")
+            sec = f"[ratchet.gates.{g_name}]"
+            if not isinstance(g_raw, dict):
+                raise SidecarError(f"{path}: {sec} must be a TOML table")
+            _reject_unknown_keys(g_raw, RATCHET_GATE_KEYS, path, sec)
+            metric = _parse_ratchet_str(g_raw, "metric", path, sec) or g_name
+            op = _parse_ratchet_str(g_raw, "op", path, sec)
+            if op not in RATCHET_GATE_OPS:
+                raise SidecarError(
+                    f"{path}: {sec}.op must be one of {sorted(RATCHET_GATE_OPS)}, got {op!r}"
+                )
+            gates[g_name] = RatchetGateSpec(
+                metric=metric,
+                op=op,
+                limit=_parse_ratchet_float(g_raw, "limit", path, sec),
+                lower=_parse_ratchet_float(g_raw, "lower", path, sec),
+                upper=_parse_ratchet_float(g_raw, "upper", path, sec),
+                safe_origin=_parse_ratchet_float(g_raw, "safe_origin", path, sec),
+            )
+
+    return RatchetBlock(
+        baseline_ref=baseline_ref,
+        objective=objective,
+        objective_direction=objective_direction,
+        max_margin_burn_warn=0.10 if burn_warn is None else burn_warn,
+        max_margin_burn_gate=0.15 if burn_gate is None else burn_gate,
+        max_utilization_warn=0.80 if util_warn is None else util_warn,
+        max_utilization_gate=util_gate,
+        max_remaining_burn_warn=rem_warn,
+        max_remaining_burn_gate=rem_gate,
+        justification=_parse_ratchet_str(raw, "justification", path),
+        justification_owner=_parse_ratchet_str(raw, "justification_owner", path),
+        gates=gates,
     )
 
 

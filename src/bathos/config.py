@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
-from bathos.errors import CampaignApprovalError, DirectionConfigError
+from bathos.errors import CampaignApprovalError, DirectionConfigError, RatchetConfigError
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +33,7 @@ class ProjectConfig:
     obligations: dict = field(default_factory=dict)
     campaign: dict = field(default_factory=dict)
     direction: dict = field(default_factory=dict)
+    ratchet: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -184,6 +185,180 @@ def parse_direction_config(section: object) -> DirectionConfig:
         strict_circling_gate=strict_circling,
         ignore_arm_globs=globs,
     )
+
+
+@dataclass(frozen=True)
+class RatchetConfig:
+    """Project-level `[ratchet]` thresholds and gate toggles in `.bth.toml` (#4023)."""
+
+    enabled: bool = False
+    enforce: bool = False
+    max_margin_burn_warn: float = 0.10
+    max_margin_burn_gate: float = 0.15
+    max_utilization_warn: float = 0.80
+    max_utilization_gate: float | None = None
+    max_remaining_burn_warn: float | None = None
+    max_remaining_burn_gate: float | None = None
+
+
+_RATCHET_PROJECT_KEYS: frozenset[str] = frozenset(
+    {
+        "enabled",
+        "enforce",
+        "max_margin_burn_warn",
+        "max_margin_burn_gate",
+        "max_utilization_warn",
+        "max_utilization_gate",
+        "max_remaining_burn_warn",
+        "max_remaining_burn_gate",
+    }
+)
+_RATCHET_SIDECAR_ONLY_KEYS: frozenset[str] = frozenset(
+    {
+        "baseline_ref",
+        "objective",
+        "objective_direction",
+        "gates",
+        "justification",
+        "justification_owner",
+    }
+)
+
+
+def _ratchet_float(raw: object, key: str) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise RatchetConfigError(f"[ratchet].{key} must be a finite number (not bool), got {raw!r}")
+    val = float(raw)
+    if not math.isfinite(val):
+        raise RatchetConfigError(f"[ratchet].{key} must be finite, got {raw!r}")
+    return val
+
+
+def _ratchet_bool(raw: object, key: str) -> bool:
+    if not isinstance(raw, bool):
+        raise RatchetConfigError(f"[ratchet].{key} must be a boolean, got {raw!r}")
+    return raw
+
+
+def parse_ratchet_config(section: object) -> RatchetConfig:
+    """Validate and normalize `.bth.toml [ratchet]` project configuration (#4023)."""
+    if section is None:
+        return RatchetConfig()
+    if not isinstance(section, dict):
+        raise RatchetConfigError("[ratchet] in .bth.toml must be a TOML table")
+    sidecar_keys = sorted(set(section) & _RATCHET_SIDECAR_ONLY_KEYS)
+    if sidecar_keys:
+        raise RatchetConfigError(
+            f"[ratchet] in .bth.toml cannot contain sidecar-only key(s) {sidecar_keys}; "
+            "declare those in per-script <stem>.bth.toml sidecars"
+        )
+    unknown = sorted(set(section) - _RATCHET_PROJECT_KEYS)
+    if unknown:
+        raise RatchetConfigError(
+            f"[ratchet] in .bth.toml has unknown key(s) {unknown}; "
+            f"allowed: {sorted(_RATCHET_PROJECT_KEYS)}"
+        )
+
+    enabled = _ratchet_bool(section["enabled"], "enabled") if "enabled" in section else False
+    enforce = _ratchet_bool(section["enforce"], "enforce") if "enforce" in section else False
+
+    burn_warn = (
+        _ratchet_float(section["max_margin_burn_warn"], "max_margin_burn_warn")
+        if "max_margin_burn_warn" in section
+        else 0.10
+    )
+    burn_gate = (
+        _ratchet_float(section["max_margin_burn_gate"], "max_margin_burn_gate")
+        if "max_margin_burn_gate" in section
+        else 0.15
+    )
+    if burn_warn < 0.0:
+        raise RatchetConfigError(f"[ratchet].max_margin_burn_warn must be >= 0.0, got {burn_warn}")
+    if burn_gate <= 0.0:
+        raise RatchetConfigError(f"[ratchet].max_margin_burn_gate must be > 0.0, got {burn_gate}")
+    if burn_warn > burn_gate:
+        raise RatchetConfigError(
+            f"[ratchet].max_margin_burn_warn ({burn_warn}) cannot exceed "
+            f"max_margin_burn_gate ({burn_gate})"
+        )
+
+    util_warn = (
+        _ratchet_float(section["max_utilization_warn"], "max_utilization_warn")
+        if "max_utilization_warn" in section
+        else 0.80
+    )
+    if not (0.0 < util_warn <= 1.0):
+        raise RatchetConfigError(
+            f"[ratchet].max_utilization_warn must be in (0.0, 1.0], got {util_warn}"
+        )
+
+    util_gate: float | None = None
+    if "max_utilization_gate" in section:
+        util_gate = _ratchet_float(section["max_utilization_gate"], "max_utilization_gate")
+        if not (util_warn <= util_gate <= 1.0):
+            raise RatchetConfigError(
+                f"[ratchet].max_utilization_gate ({util_gate}) must satisfy "
+                f"max_utilization_warn ({util_warn}) <= max_utilization_gate <= 1.0"
+            )
+
+    rem_warn: float | None = None
+    if "max_remaining_burn_warn" in section:
+        rem_warn = _ratchet_float(section["max_remaining_burn_warn"], "max_remaining_burn_warn")
+        if not (0.0 <= rem_warn <= 1.0):
+            raise RatchetConfigError(
+                f"[ratchet].max_remaining_burn_warn must be in [0.0, 1.0], got {rem_warn}"
+            )
+
+    rem_gate: float | None = None
+    if "max_remaining_burn_gate" in section:
+        rem_gate = _ratchet_float(section["max_remaining_burn_gate"], "max_remaining_burn_gate")
+        if not (0.0 < rem_gate <= 1.0):
+            raise RatchetConfigError(
+                f"[ratchet].max_remaining_burn_gate must be in (0.0, 1.0], got {rem_gate}"
+            )
+    if rem_warn is not None and rem_gate is not None and rem_warn > rem_gate:
+        raise RatchetConfigError(
+            f"[ratchet].max_remaining_burn_warn ({rem_warn}) cannot exceed "
+            f"max_remaining_burn_gate ({rem_gate})"
+        )
+
+    return RatchetConfig(
+        enabled=enabled,
+        enforce=enforce,
+        max_margin_burn_warn=burn_warn,
+        max_margin_burn_gate=burn_gate,
+        max_utilization_warn=util_warn,
+        max_utilization_gate=util_gate,
+        max_remaining_burn_warn=rem_warn,
+        max_remaining_burn_gate=rem_gate,
+    )
+
+
+def load_ratchet_config(repo_root: Path | str | None = None) -> RatchetConfig:
+    """Load `.bth.toml [ratchet]` from *repo_root* (or nearest `.bth.toml`)."""
+    cfg_path: Path | None
+    if repo_root is not None:
+        candidate = Path(repo_root) / ".bth.toml"
+        cfg_path = candidate if candidate.is_file() else find_project_config(Path(repo_root))
+    else:
+        cfg_path = find_project_config()
+    if cfg_path is None or not cfg_path.is_file():
+        return RatchetConfig()
+    try:
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise RatchetConfigError(f"cannot parse {cfg_path}: {exc}") from exc
+    if "ratchet" not in data:
+        return RatchetConfig()
+    try:
+        return parse_ratchet_config(data.get("ratchet"))
+    except RatchetConfigError as exc:
+        raise RatchetConfigError(f"{cfg_path}: {exc}") from exc
+
+
+def ratchet_enforce_enabled(workspace_root: Path | str | None = None) -> bool:
+    """Return True if margin-burn conclude enforcement is enabled via BTH_RATCHET_ENFORCE=1 or `[ratchet] enforce = true`."""
+    return resolve_flag("BTH_RATCHET_ENFORCE", "ratchet", "enforce", workspace_root, default=False)
 
 
 def load_direction_config(repo_root: Path | str | None = None) -> DirectionConfig:
@@ -632,6 +807,8 @@ def load_project_config(path: Path) -> ProjectConfig:
         )
     if "direction" in data:
         parse_direction_config(data["direction"])
+    if "ratchet" in data:
+        parse_ratchet_config(data["ratchet"])
     project = data["project"]
     return ProjectConfig(
         slug=project["slug"],
@@ -646,6 +823,7 @@ def load_project_config(path: Path) -> ProjectConfig:
         obligations=data.get("obligations", {}),
         campaign=data.get("campaign", {}),
         direction=data.get("direction", {}),
+        ratchet=data.get("ratchet", {}),
     )
 
 
