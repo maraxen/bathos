@@ -9,24 +9,41 @@ Standalone workflow for building, verifying, and auditing a parity evidence repo
 
 ## End-to-End Workflow (WP32 Pair)
 
-Follow these seven stages in order. Pre-anchoring (`bth parity declare` before `parity-run`) produces an anchored non-provisional `PASSES` report; running `parity-run` without prior `declare` falls back to `self-attested ordering` (`PROVISIONAL`).
+Follow these steps in order. Pre-anchoring (`bth parity declare` before `parity-run`) produces an anchored non-provisional `PASSES` report; running `parity-run` without prior `declare` falls back to `self-attested ordering` (`PROVISIONAL`).
 
 ### 1. Author judgements (`choose_metric`, `set_tolerance`)
 
-Every `[[use]]` and `owner_stated` `[[tolerance]]` requires a `JudgementRecord` (`jdg_<16 hex>`). For standalone `parity-run`, write a `judgements.jsonl` file (one JSON object per line with `id`, `step`, `subject`, `choice`, `rationale`, `alternatives` `>= 1`, `wrong_if`, `actor`, `trace`, `created_at`) — `bth parity ingest` imports it automatically. If operating inside a repo with a parity store, you can also record TOML judgements via `bth judgement add <judgement.toml>` (or `bth judgement add` with no path to print the template).
+Every `[[use]]` and `owner_stated` `[[tolerance]]` requires a `JudgementRecord` (`jdg_<16 hex>`). For standalone `parity-run`, write a `judgements.jsonl` file (one JSON object per line with `id`, `step`, `subject`, `choice`, `rationale`, `alternatives` `>= 1`, `wrong_if`, `actor`, `created_at`, and optional `trace`) — `bth parity ingest` imports it automatically. Inside a repo with a parity store, you can also record TOML judgements via `bth judgement add <judgement.toml>` (or `bth judgement add` with no path to print the template).
 
-### 2. Scaffold and validate the declaration (`*.parity.bth.toml`)
+### 2. Scaffold, configure for live black-box, and build registry (`G08`)
 
 ```bash
 bth parity scaffold my-port-v1 --out decl.parity.bth.toml
-# Edit [parity], [implementation], [[reference]], [registry], [[use]], [[tolerance]], [[cell_plan]], [environment]
+```
+
+`bth parity scaffold` defaults to `instrumentation = "instrumented"`, `[[reference]].kind = "sealed_dump"`, `[[cell_plan]].pairing = "fixture"`, and `[[tolerance]].basis = "owner_stated"`. For live third-party `parity-run` black-box comparisons, override these fields in `decl.parity.bth.toml`:
+
+- `[parity]`: `instrumentation = "black_box"`, `mode = "confirmatory"`, `prior_runs = []` (set `control = true` for reference-vs-itself checks such as CLI vs `python_callable`).
+- `[[reference]]`: `kind = "reference_implementation"` (or `"upstream_live"`) with `identity = { commit = ..., repo = ..., entrypoint = ..., executable_sha256 = ... }`.
+- `[[cell_plan]]`: `pairing = "live"`, `pooling_rule = "all_runs"`, matching `tolerance_id`.
+- `[[tolerance]]`: `basis = "published_precision"` (or `"owner_stated"` / `"decomposition_floor"`).
+- `[environment].pool_critical`: include the standard 15 keys; `[project].slug` in `.bth.toml` must match `[implementation].name` when grading inside a bathos project.
+
+Build and drift-verify the `[registry]` snapshot (`G08`, otherwise grading downgrades to `registry_unverified`):
+
+```bash
+bth registry extract <checkout> --commit <sha> --out surface.json --catalog-dir <catalog_dir>
+bth registry build --surface surface.json --parity-store <store_dir>
+bth registry drift <registry_id> --checkout <checkout> --parity-store <store_dir> --catalog-dir <catalog_dir>
+```
+
+Copy the resulting `registry_id` into `[registry].registry_id` in `decl.parity.bth.toml`, then validate:
+
+```bash
 bth parity validate decl.parity.bth.toml
 ```
 
-- Pass `--draft` to `bth parity validate` while placeholders remain; `declare` refuses placeholders.
-- Ensure `[parity].prior_runs = []` (or list prior runs honestly), `[parity].mode = "confirmatory"`, and `[environment].pool_critical` includes the standard 15 keys.
-- When grading inside a project with `.bth.toml`, ensure `[project].slug` matches `[implementation].name` (otherwise runs flag `wrong_project_run`).
-- For reference-vs-itself control checks (e.g. CLI adapter vs Python callable adapter on the same reference), set `[parity].control = true`.
+Pass `--draft` while placeholders remain; `declare` refuses placeholders.
 
 ### 3. Pre-anchor the declaration (`bth parity declare`)
 
@@ -55,7 +72,7 @@ parity-run run ours_adapter.toml \
 - Pass `--preview` (requires `bathos-parity-runner[compare]`) for a local check labelled `"preview, not a graded result"` (never ingested as results).
 - Run `parity-run extract-cli-help -- <cmd> --help` to discover CLI knob candidates (`extracted='help_text'`).
 
-### 5. Ingest the bundle and audit the store
+### 5. Ingest bundle, record G23 negative control, and audit store
 
 ```bash
 bth parity ingest runner_out/bundle --parity-store <store_dir> --json
@@ -63,6 +80,8 @@ bth parity audit --parity-store <store_dir> --json
 ```
 
 `ingest` verifies the `cisternal-core` unit pack, `.npy`/`.npz` canonical array digests, two-validator schema agreement, and imports judgements and `cell_evidence.v1` into the store.
+
+**Negative control (`G23`):** Every `[[use]]` requires negative-control evidence from a planted defect executed by an actor distinct from the `choose_metric` actor (`n_crashed == 0`). There is currently no dedicated `bth` CLI subcommand for writing standalone negative-control evidence; record it via Python (`bathos.parity.grader_kinds.write_negative_control_evidence(...)` backed by a catalog `Run`) or a dedicated mutant runner run before grading.
 
 ### 6. Grade and verify replay (`bth parity grade`)
 
@@ -81,7 +100,7 @@ bth parity grade decl.parity.bth.toml \
   --json
 ```
 
-If registering the graded result into the durable ledger and WP15 metric-choice ledger, run:
+To anchor the graded result and populate the WP15 metric-choice ledger:
 
 ```bash
 bth parity register decl.parity.bth.toml \
@@ -119,8 +138,8 @@ bth parity audit result.parity.result.json \
 ```
 
 - Pass the **result JSON** (or `record_id`) as the positional target of `bth parity audit`, with `--report-path` for T0–T3 chain verification; passing a report file directly as target exits 2.
-- Use `bth parity export <record_id> --out bundle.tar` and `bth parity import bundle.tar --parity-store <store_dir>` for portable cross-host verification (`WP58`).
-- Check `bth parity stale <record_id>` and `bth parity readiness <record_id> --bar preprint|submission` before citing a report.
+- Use `bth parity export report.parity.report.json --out bundle.tar --result-path result.parity.result.json --decl-path decl.parity.bth.toml --parity-store <store_dir> --catalog-dir <catalog_dir>` and `bth parity import bundle.tar --parity-store <store_dir>` for portable cross-host verification (`WP58`).
+- Check `bth parity stale <record_id> --parity-store <store_dir> --catalog-dir <catalog_dir> --decl-path decl.parity.bth.toml --result-path result.parity.result.json` and `bth parity readiness <record_id> --bar preprint|submission --parity-store <store_dir> --catalog-dir <catalog_dir> --decl-path decl.parity.bth.toml --result-path result.parity.result.json --report-path report.parity.report.json` before citing a report.
 
 ## Reference Guides (Load on Demand)
 

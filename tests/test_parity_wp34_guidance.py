@@ -223,28 +223,44 @@ class TestWP34StandaloneParityReportSkill:
     def test_parity_report_cli_commands_exist_in_live_apps(self) -> None:
         from bathos_parity_runner.cli import build_parser
 
-        text = (PARITY_REPORT_DIR / "SKILL.md").read_text(encoding="utf-8")
-        for match in re.finditer(r"`?bth ([a-z][a-z0-9-]*(?:\s+[a-z][a-z0-9-]*){0,2})", text):
-            tokens = match.group(1).split()
-            node = app
-            for tok in tokens:
-                if tok.startswith("-"):
-                    break
-                subcommands = {k for k in getattr(node, "_commands", {}) if not k.startswith("-")}
-                if not subcommands:
-                    # Leaf command reached; remaining tokens are positional arguments.
-                    break
-                if tok in subcommands:
-                    node = node[tok]
-                else:
-                    pytest.fail(
-                        f"Unknown CLI command in parity-report/SKILL.md: bth {' '.join(tokens)}"
+        planned_unimplemented = {("cleanroom", "audit")}
+        md_files = [
+            PARITY_REPORT_DIR / "SKILL.md",
+            *sorted((PARITY_REPORT_DIR / "references").glob("*.md")),
+        ]
+        for md_path in md_files:
+            text = md_path.read_text(encoding="utf-8")
+            for match in re.finditer(r"`?bth ([a-z][a-z0-9-]*(?:\s+[a-z][a-z0-9-]*){0,2})", text):
+                tokens = match.group(1).split()
+                if tuple(tokens[:2]) in planned_unimplemented:
+                    line_start = text.rfind("\n", 0, match.start()) + 1
+                    line_end = text.find("\n", match.end())
+                    line = text[line_start : (len(text) if line_end == -1 else line_end)]
+                    assert "planned" in line.lower() or "unimplemented" in line.lower(), (
+                        f"Unimplemented command in {md_path} not marked planned: {line!r}"
                     )
+                    continue
+                node = app
+                for tok in tokens:
+                    if tok.startswith("-"):
+                        break
+                    subcommands = {
+                        k for k in getattr(node, "_commands", {}) if not k.startswith("-")
+                    }
+                    if not subcommands:
+                        # Leaf command reached; remaining tokens are positional arguments.
+                        break
+                    if tok in subcommands:
+                        node = node[tok]
+                    else:
+                        pytest.fail(
+                            f"Unknown CLI command in {md_path.name}: bth {' '.join(tokens)}"
+                        )
 
+        skill_text = (PARITY_REPORT_DIR / "SKILL.md").read_text(encoding="utf-8")
         parser = build_parser()
         for subcmd in ("run", "extract-cli-help"):
-            assert f"parity-run {subcmd}" in text
-        # Verify parity-run subcommands actually parse
+            assert f"parity-run {subcmd}" in skill_text
         ns = parser.parse_args(["extract-cli-help", "--", "python", "--help"])
         assert ns.subcommand == "extract-cli-help"
 
@@ -268,6 +284,11 @@ class TestWP34StandaloneParityReportSkill:
             control=True,
             ref_exe_sha=py_sha,
         )
+        # Seed the tolerance basis_evidence blob so portable export bundles all T3 members.
+        from bathos.parity.store import atomic_write_bytes
+
+        dump_sha = decl["tolerance"][0]["basis_evidence"]["dump_sha256"]
+        atomic_write_bytes(store.root / dump_sha[:2] / dump_sha, b"wp32-tol-dump-seed")
         cat_dir = tmp_path / "cat_dir"
         _seed_registry_and_nc(store, decl, cat_dir)
         jdg_path = _write_judgements_jsonl(repo_dir / "judgements.jsonl", _default_judgements())
@@ -489,6 +510,55 @@ class TestWP34StandaloneParityReportSkill:
         assert audit_payload["ok"] is True
         assert audit_payload["breaks"] == []
 
+        # 8. Portable export (`bth parity export <report_path>`) & staleness check
+        tar_path = tmp_path / "portable.tar"
+        exp_res = runner.invoke(
+            app,
+            [
+                "parity",
+                "export",
+                str(report_path),
+                "--out",
+                str(tar_path),
+                "--result-path",
+                str(result_path),
+                "--decl-path",
+                str(decl_toml),
+                "--parity-store",
+                str(store.root),
+                "--catalog-dir",
+                str(cat_dir),
+                "--json",
+            ],
+        )
+        assert exp_res.exit_code == 0, exp_res.output
+        assert tar_path.is_file()
+        import tarfile
+
+        with tarfile.open(tar_path, "r:") as tf:
+            names = tf.getnames()
+            assert any(n.endswith("report.parity.report.json") for n in names), names
+
+        stale_res = runner.invoke(
+            app,
+            [
+                "parity",
+                "stale",
+                "wp34-skill-wp32-pair",
+                "--parity-store",
+                str(store.root),
+                "--catalog-dir",
+                str(cat_dir),
+                "--decl-path",
+                str(decl_toml),
+                "--result-path",
+                str(result_path),
+                "--json",
+            ],
+        )
+        assert stale_res.exit_code == 0, stale_res.output
+        assert json.loads(stale_res.output)["record_id"] == "wp34-skill-wp32-pair"
+
 
 # ---------------------------------------------------------------------------
 # 3. Deterministic Example-Block Lint
@@ -564,6 +634,10 @@ id = "u2"
 output_type = "logits"
 metric = { id = "max_abs_diff" }
 ```
+
+Example
+-------
+- logits -> max_abs_diff
 """
         violations = lint_guidance_text(doc, path="sample.md")
         assert violations == []
@@ -584,6 +658,18 @@ metric = { id = "max_abs_diff" }
                 "unlabelled_bullet_pairing",
             ),
             (
+                "- spearman_rho -> rankings\n",
+                "unlabelled_bullet_pairing",
+            ),
+            (
+                "- For candidate\n  rankings, use spearman_rho.\n",
+                "unlabelled_bullet_pairing",
+            ),
+            (
+                "- logits -> max_abs_diff (see references/parity-kinds-and-metrics.md)\n",
+                "unlabelled_bullet_pairing",
+            ),
+            (
                 "- **Rankings:** use spearman_rho\n",
                 "unlabelled_bullet_pairing",
             ),
@@ -592,7 +678,19 @@ metric = { id = "max_abs_diff" }
                 "unlabelled_prose_pairing",
             ),
             (
+                "For logits, use within_tolerance when verifying forward passes.\n",
+                "unlabelled_prose_pairing",
+            ),
+            (
+                "Scores are compared with pearson_r across batches.\n",
+                "unlabelled_prose_pairing",
+            ),
+            (
                 "Pair continuous scores with pearson_r when comparing outputs.\n",
+                "unlabelled_prose_pairing",
+            ),
+            (
+                "> For logits, use max_abs_diff.\n",
                 "unlabelled_prose_pairing",
             ),
             (
@@ -600,7 +698,31 @@ metric = { id = "max_abs_diff" }
                 "unlabelled_toml_use_pairing",
             ),
             (
+                '```toml\n[[ use ]]\nid = "u1"\noutput_type = "scores"\nmetric.id = "spearman_rho"\n```\n',
+                "unlabelled_toml_use_pairing",
+            ),
+            (
+                '```toml\n[[use]]\nid = "u1"\noutput_type = "scores"\n[use.metric]\nid = "spearman_rho"\n```\n',
+                "unlabelled_toml_use_pairing",
+            ),
+            (
+                '```toml\nuse = [{ id = "u1", output_type = "scores", metric = { id = "spearman_rho" } }]\n```\n',
+                "unlabelled_toml_use_pairing",
+            ),
+            (
+                "```markdown\n| Output Type | Metric |\n|---|---|\n| logits | max_abs_diff |\n```\n",
+                "unlabelled_table_pairing",
+            ),
+            (
+                "## Example-free Metric Defaults\n- logits -> max_abs_diff\n",
+                "unlabelled_bullet_pairing",
+            ),
+            (
                 "### Example: Good\n- logits -> max_abs_diff\n### Actual Rule\n- rankings -> spearman_rho\n",
+                "unlabelled_bullet_pairing",
+            ),
+            (
+                "Example\n---\n- logits -> max_abs_diff\n\nActual Rule\n---\n- rankings -> spearman_rho\n",
                 "unlabelled_bullet_pairing",
             ),
             (

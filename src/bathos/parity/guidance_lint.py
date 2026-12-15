@@ -3,13 +3,15 @@
 Implements Spec 261123 §3.6 (line 980) and §12.2 WP34:
 Use-to-metric pairings may appear in parity guidance documents ONLY inside blocks
 explicitly labelled ``"Example"`` (ATX heading ``## Example...`` / ``### Example...``,
-blockquote ``> **Example**``, or explicit ``<!-- example:start -->`` ...
-``<!-- example:end -->`` block, or fenced block tagged ``example``).
+setext heading ``Example\n---``, blockquote ``> **Example**``, explicit
+``<!-- example:start -->`` ... ``<!-- example:end -->`` block, or fenced block
+tagged ``example``).
 
-Catches unlabelled lookup tables, unlabelled bullet/list mappings, unlabelled
-prescriptive prose pairings, and unlabelled concrete ``[[use]]`` TOML blocks,
-while allowing independent metric definitions, parity-kind schema tables, and
-properly labelled Example blocks.
+Catches unlabelled lookup tables, unlabelled bullet/list mappings (including
+multi-line and reverse-order mappings), unlabelled prescriptive or passive prose
+pairings, and unlabelled concrete ``[[use]]`` TOML/config blocks across prose,
+non-example blockquotes, and unlabelled code fences, while allowing independent
+metric definitions, parity-kind schema tables, and properly labelled Example blocks.
 """
 
 from __future__ import annotations
@@ -28,17 +30,19 @@ _EXAMPLE_END_COMMENT_RE = re.compile(
     re.IGNORECASE,
 )
 _ATX_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_SETEXT_H1_RE = re.compile(r"^\s*={3,}\s*$")
+_SETEXT_H2_RE = re.compile(r"^\s*-{3,}\s*$")
 _EXAMPLE_HEADING_RE = re.compile(
-    r"^(?:examples?\b(?:\s+\d+)?(?:\s*[:—-])?|\S.*?[:—-]\s*examples?\b|.*\(\s*examples?\s*\))",
+    r"^(?:examples?(?:\s+\d+)?(?:\s*[:—]|\s+-\s+|\s*$)|.*\bexamples?\s*[:—]|.*\(\s*examples?\s*\)\s*$)",
     re.IGNORECASE,
 )
-_BLOCKQUOTE_LINE_RE = re.compile(r"^\s*>")
+_BLOCKQUOTE_LINE_RE = re.compile(r"^(\s*>+\s?)(.*)$")
 _BLOCKQUOTE_EXAMPLE_START_RE = re.compile(
-    r"^\s*>\s*(?:\*\*|__|_)?examples?(?:\*\*|__|_)?(?:\s+\d+)?\s*(?:[:—-]|\b)",
+    r"^\s*>\s*(?:\*\*|__|_)?examples?(?:\*\*|__|_)?(?:\s+\d+)?(?:\s*[:—-]|\s*$)",
     re.IGNORECASE,
 )
 _FENCE_RE = re.compile(r"^\s*(```+|~~~+)(.*)$")
-_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.+)$")
+_LIST_ITEM_RE = re.compile(r"^(\s*)(?:[-*+]|\d+[.)])\s+(.+)$")
 _TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
 
 _PARITY_KIND_NAMES = frozenset(
@@ -92,7 +96,7 @@ _METRIC_NAME_RE = re.compile(
     r"tost|ci_within_margin|clopper_pearson|"
     r"top_k_overlap|jaccard|f1_score|auroc|auprc|"
     r"rmsd|tm_score|lddt|"
-    r"exact_match|bitwise_equal|"
+    r"exact_match|bitwise_equal|within_tolerance|"
     r"np\.allclose|torch\.allclose|jnp\.allclose"
     r")\b",
     re.IGNORECASE,
@@ -103,10 +107,11 @@ _PRESCRIPTIVE_PAIRING_RE = re.compile(
     r"use|using|choose|choosing|pick|picking|select|selecting|"
     r"prefer|preferring|recommend(?:ed|ing)?|default(?:s|ing)?\s+to|"
     r"apply|applying|pair(?:ed|ing)?(?:\s+with)?|map(?:s|ped|ping)?\s+to|"
-    r"bind(?:s|ing)?(?:\s+to)?|grade\s+(?:with|using)|measure\s+(?:with|using)|"
+    r"bind(?:s|ing)?(?:\s+to)?|match(?:ed|ing)?\s+(?:with|to)|"
+    r"grade\s+(?:with|using)|measure\s+(?:with|using)|"
     r"compare\s+(?:with|using)|evaluate\s+(?:with|using)|"
-    r"requires?|should\s+use|must\s+use|is\s+measured\s+by|is\s+graded\s+with|"
-    r"for\s+[a-z0-9_ -]+,\s*(?:use|choose|pick|prefer|apply)"
+    r"(?:is|are)\s+(?:compared|graded|measured|checked|evaluated)\s+(?:with|using|via|by|against)|"
+    r"requires?|should\s+use|must\s+use|for\s+[a-z0-9_ -]+,\s*(?:use|choose|pick|prefer|apply)"
     r")\b",
     re.IGNORECASE,
 )
@@ -114,12 +119,16 @@ _PRESCRIPTIVE_PAIRING_RE = re.compile(
 _MAPPING_SPLIT_RE = re.compile(r"(?:->|=>|→|:(?:\s|$)|\s—\s|\s--\s)")
 _ARROW_MAPPING_RE = re.compile(r"(?:->|=>|→)")
 _BULLET_METRIC_DEF_START_RE = re.compile(
-    r"^`?(?:" + _METRIC_NAME_RE.pattern + r")`?\s*(?::|—|-|\()",
+    r"^`?(?:" + _METRIC_NAME_RE.pattern + r")`?\s*(?::|—|-(?!>)|\()",
     re.IGNORECASE,
 )
+_PURE_REF_TRIGGER_RE = re.compile(
+    r"^\*\*[^*]+\*\*\s*→\s*`references/[^`]+\.md`\s*(?:\([^)]*\))?\s*$"
+)
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
-_TOML_METRIC_FIELD_RE = re.compile(r"^\s*metric\s*=\s*(.+)$")
-_TOML_USE_CONTEXT_FIELD_RE = re.compile(r"^\s*(?:output_type|purpose|quantity)\s*=\s*(.+)$")
+
+_TOML_SECTION_HEADER_RE = re.compile(r"^\s*(\[{1,2})\s*([^\[\]]+?)\s*(\]{1,2})\s*(?:#.*)?$")
+_TOML_KV_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)\s*=\s*(.+)$")
 _PLACEHOLDER_ONLY_RE = re.compile(r'^[\s{"\']*<[^>]+>[\s}"\']*$')
 
 
@@ -263,20 +272,22 @@ def _check_table_block(
     return violations
 
 
-def _check_toml_fence_lines(
+def _check_toml_use_blocks(
     *,
     fence_lines: list[tuple[int, str]],
     path_str: str,
 ) -> list[GuidanceLintViolation]:
-    """Detect concrete ``[[use]]`` blocks pairing output_type/purpose with metric outside Example blocks."""
+    """Detect concrete ``[[use]]`` / ``[use.metric]`` TOML blocks pairing use context with metric."""
     violations: list[GuidanceLintViolation] = []
-    in_use_block = False
+    section_kind = ""
     use_start_line = 0
     has_context = False
     metric_line: tuple[int, str] | None = None
+    in_inline_use_array = False
+    inline_bracket_depth = 0
 
     def _flush() -> None:
-        if in_use_block and has_context and metric_line is not None:
+        if use_start_line and has_context and metric_line is not None:
             violations.append(
                 GuidanceLintViolation(
                     path=path_str,
@@ -292,30 +303,73 @@ def _check_toml_fence_lines(
 
     for lineno, raw in fence_lines:
         stripped = raw.strip()
-        if stripped.startswith("[[") or (
-            stripped.startswith("[") and not stripped.startswith("[[")
-        ):
-            _flush()
-            in_use_block = stripped.startswith("[[use]]")
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        sec_m = _TOML_SECTION_HEADER_RE.match(stripped)
+        if sec_m:
+            brackets_open, sec_name_raw, _ = sec_m.groups()
+            sec_name = re.sub(r"\s+", "", sec_name_raw).lower()
+            if brackets_open == "[[" and sec_name == "use":
+                _flush()
+                section_kind = "use"
+                use_start_line = lineno
+                has_context = False
+                metric_line = None
+            elif brackets_open == "[" and sec_name == "use.metric" and section_kind == "use":
+                section_kind = "use.metric"
+            else:
+                _flush()
+                section_kind = ""
+                use_start_line = 0
+                has_context = False
+                metric_line = None
+            continue
+
+        kv_m = _TOML_KV_RE.match(stripped)
+        if kv_m and section_kind == "" and kv_m.group(1).strip() == "use":
+            # Inline array `use = [ { output_type = ..., metric = ... } ]`
+            in_inline_use_array = True
+            inline_bracket_depth = stripped.count("[") - stripped.count("]")
             use_start_line = lineno
-            has_context = False
-            metric_line = None
+            has_context = bool(_USE_CONCEPT_RE.search(stripped))
+            metric_line = (lineno, raw) if _METRIC_NAME_RE.search(stripped) else None
+            if inline_bracket_depth <= 0:
+                _flush()
+                in_inline_use_array = False
+                use_start_line = 0
+                has_context = False
+                metric_line = None
             continue
-        if not in_use_block or not stripped or stripped.startswith("#"):
+
+        if in_inline_use_array:
+            inline_bracket_depth += stripped.count("[") - stripped.count("]")
+            if _USE_CONCEPT_RE.search(stripped):
+                has_context = True
+            if _METRIC_NAME_RE.search(stripped):
+                metric_line = (lineno, raw)
+            if inline_bracket_depth <= 0:
+                _flush()
+                in_inline_use_array = False
+                use_start_line = 0
+                has_context = False
+                metric_line = None
             continue
-        ctx_m = _TOML_USE_CONTEXT_FIELD_RE.match(stripped)
-        if (
-            ctx_m
-            and not _PLACEHOLDER_ONLY_RE.match(ctx_m.group(1))
-            and (_USE_CONCEPT_RE.search(ctx_m.group(1)) or stripped.startswith("output_type"))
-        ):
-            has_context = True
-        met_m = _TOML_METRIC_FIELD_RE.match(stripped)
-        if (
-            met_m
-            and not _PLACEHOLDER_ONLY_RE.match(met_m.group(1))
-            and _METRIC_NAME_RE.search(met_m.group(1))
-        ):
+
+        if not section_kind or not kv_m:
+            continue
+
+        key = re.sub(r"\s+", "", kv_m.group(1))
+        val = kv_m.group(2).strip()
+        if _PLACEHOLDER_ONLY_RE.match(val):
+            continue
+
+        if section_kind == "use":
+            if key in {"output_type", "purpose", "quantity"}:
+                has_context = True
+            if key in {"metric", "metric.id"} and _METRIC_NAME_RE.search(val):
+                metric_line = (lineno, raw)
+        elif section_kind == "use.metric" and key == "id" and _METRIC_NAME_RE.search(val):
             metric_line = (lineno, raw)
 
     _flush()
@@ -330,19 +384,22 @@ def _is_pure_metric_definition_bullet(text: str) -> bool:
 
 
 def _check_bullet_line(lineno: int, content: str, path_str: str) -> list[GuidanceLintViolation]:
-    if "references/" in content and "→" in content:
+    stripped = content.strip()
+    if _PURE_REF_TRIGGER_RE.match(stripped) and not _METRIC_NAME_RE.search(stripped):
         return []
-    if _is_pure_metric_definition_bullet(content):
+    if _is_pure_metric_definition_bullet(stripped):
         return []
-    if not (_USE_CONCEPT_RE.search(content) and _METRIC_NAME_RE.search(content)):
+    if not (_USE_CONCEPT_RE.search(stripped) and _METRIC_NAME_RE.search(stripped)):
         return []
 
-    # Case 1: Explicit LHS <sep> RHS mapping (e.g. `logits -> max_abs_diff`, `**Rankings:** spearman_rho`).
-    split_m = _MAPPING_SPLIT_RE.search(content)
+    # Case 1: Explicit LHS <sep> RHS mapping in either order (use -> metric or metric -> use).
+    split_m = _MAPPING_SPLIT_RE.search(stripped)
     if split_m is not None:
-        lhs = content[: split_m.start()]
-        rhs = content[split_m.end() :]
-        if _USE_CONCEPT_RE.search(lhs) and _METRIC_NAME_RE.search(rhs):
+        lhs = stripped[: split_m.start()]
+        rhs = stripped[split_m.end() :]
+        forward_map = bool(_USE_CONCEPT_RE.search(lhs) and _METRIC_NAME_RE.search(rhs))
+        reverse_map = bool(_METRIC_NAME_RE.search(lhs) and _USE_CONCEPT_RE.search(rhs))
+        if forward_map or (reverse_map and _ARROW_MAPPING_RE.search(split_m.group(0))):
             return [
                 GuidanceLintViolation(
                     path=path_str,
@@ -351,16 +408,16 @@ def _check_bullet_line(lineno: int, content: str, path_str: str) -> list[Guidanc
                     message=(
                         "Bullet item pairs a parity use/output with a comparison metric outside an 'Example' block"
                     ),
-                    snippet=content.strip(),
+                    snippet=stripped,
                 )
             ]
 
-    # Case 2: Prescriptive/imperative pairing inside a bullet sentence.
-    for sentence in _SENTENCE_SPLIT_RE.split(content):
+    # Case 2: Prescriptive/passive/arrow pairing inside a bullet sentence.
+    for sentence in _SENTENCE_SPLIT_RE.split(stripped):
         if (
             _USE_CONCEPT_RE.search(sentence)
             and _METRIC_NAME_RE.search(sentence)
-            and _PRESCRIPTIVE_PAIRING_RE.search(sentence)
+            and (_PRESCRIPTIVE_PAIRING_RE.search(sentence) or _ARROW_MAPPING_RE.search(sentence))
         ):
             return [
                 GuidanceLintViolation(
@@ -370,7 +427,7 @@ def _check_bullet_line(lineno: int, content: str, path_str: str) -> list[Guidanc
                     message=(
                         "Bullet item pairs a parity use/output with a comparison metric outside an 'Example' block"
                     ),
-                    snippet=content.strip(),
+                    snippet=stripped,
                 )
             ]
     return []
@@ -384,7 +441,6 @@ def _check_prose_paragraph(
     if not para_lines:
         return []
     violations: list[GuidanceLintViolation] = []
-    # Track character offsets so violations report the line where the offending sentence starts.
     joined_parts: list[str] = []
     offsets: list[tuple[int, int, int]] = []
     cursor = 0
@@ -425,6 +481,73 @@ def _check_prose_paragraph(
     return violations
 
 
+def _check_unlabelled_fence(
+    *,
+    fence_lines: list[tuple[int, str]],
+    fence_lang: str,
+    path_str: str,
+) -> list[GuidanceLintViolation]:
+    """Inspect any unlabelled code fence for TOML [[use]] blocks or Markdown/prose pairings."""
+    violations = _check_toml_use_blocks(fence_lines=fence_lines, path_str=path_str)
+    if fence_lang == "toml":
+        return violations
+
+    # For non-TOML fences (markdown, text, yaml, python comments, untagged, etc.), scan inner lines
+    # for tables, bullets, and prose pairings so moving a table into a fence never bypasses lint.
+    table_buf: list[tuple[int, str]] = []
+    bullet_buf: list[tuple[int, str]] = []
+    para_buf: list[tuple[int, str]] = []
+
+    def _flush_table() -> None:
+        nonlocal table_buf
+        if table_buf:
+            violations.extend(_check_table_block(table_lines=table_buf, path_str=path_str))
+            table_buf = []
+
+    def _flush_bullet() -> None:
+        nonlocal bullet_buf
+        if bullet_buf:
+            joined = " ".join(part.strip() for _, part in bullet_buf)
+            violations.extend(_check_bullet_line(bullet_buf[0][0], joined, path_str))
+            bullet_buf = []
+
+    def _flush_para() -> None:
+        nonlocal para_buf
+        if para_buf:
+            violations.extend(_check_prose_paragraph(para_lines=para_buf, path_str=path_str))
+            para_buf = []
+
+    for lineno, raw in fence_lines:
+        stripped = raw.strip()
+        if not stripped:
+            _flush_table()
+            _flush_bullet()
+            _flush_para()
+            continue
+        if _is_table_line(raw):
+            _flush_bullet()
+            _flush_para()
+            table_buf.append((lineno, raw))
+            continue
+        _flush_table()
+        bullet_m = _LIST_ITEM_RE.match(raw)
+        if bullet_m:
+            _flush_bullet()
+            _flush_para()
+            bullet_buf.append((lineno, bullet_m.group(2)))
+            continue
+        if bullet_buf and raw[:1].isspace():
+            bullet_buf.append((lineno, stripped))
+            continue
+        _flush_bullet()
+        para_buf.append((lineno, raw))
+
+    _flush_table()
+    _flush_bullet()
+    _flush_para()
+    return violations
+
+
 def lint_guidance_text(text: str, *, path: Path | str = "<memory>") -> list[GuidanceLintViolation]:
     """Lint Markdown guidance text and return all unlabelled use-to-metric pairing violations."""
     path_str = str(path)
@@ -440,6 +563,8 @@ def lint_guidance_text(text: str, *, path: Path | str = "<memory>") -> list[Guid
     fence_lang = ""
     fence_buf: list[tuple[int, str]] = []
     table_buf: list[tuple[int, str]] = []
+    bullet_buf: list[tuple[int, str]] = []
+    bullet_indent = 0
     para_buf: list[tuple[int, str]] = []
 
     def _in_example() -> bool:
@@ -451,15 +576,30 @@ def lint_guidance_text(text: str, *, path: Path | str = "<memory>") -> list[Guid
             violations.extend(_check_table_block(table_lines=table_buf, path_str=path_str))
             table_buf = []
 
+    def _flush_bullet() -> None:
+        nonlocal bullet_buf, bullet_indent
+        if bullet_buf:
+            joined = " ".join(part.strip() for _, part in bullet_buf)
+            violations.extend(_check_bullet_line(bullet_buf[0][0], joined, path_str))
+            bullet_buf = []
+            bullet_indent = 0
+
     def _flush_para() -> None:
         nonlocal para_buf
         if para_buf:
             violations.extend(_check_prose_paragraph(para_lines=para_buf, path_str=path_str))
             para_buf = []
 
+    def _apply_heading(level: int, title: str) -> None:
+        nonlocal example_heading_level
+        if _EXAMPLE_HEADING_RE.match(title):
+            if example_heading_level is None or level <= example_heading_level:
+                example_heading_level = level
+        elif example_heading_level is not None and level <= example_heading_level:
+            example_heading_level = None
+
     for idx, raw in enumerate(body_lines):
         lineno = start_lineno + idx
-        stripped = raw.strip()
 
         if fence_marker is not None:
             close_m = _FENCE_RE.match(raw)
@@ -468,9 +608,13 @@ def lint_guidance_text(text: str, *, path: Path | str = "<memory>") -> list[Guid
                 and close_m.group(1)[0] == fence_marker[0]
                 and len(close_m.group(1)) >= len(fence_marker)
             ):
-                if not fence_is_example and fence_lang == "toml":
+                if not fence_is_example:
                     violations.extend(
-                        _check_toml_fence_lines(fence_lines=fence_buf, path_str=path_str)
+                        _check_unlabelled_fence(
+                            fence_lines=fence_buf,
+                            fence_lang=fence_lang,
+                            path_str=path_str,
+                        )
                     )
                 fence_marker = None
                 fence_is_example = False
@@ -480,14 +624,67 @@ def lint_guidance_text(text: str, *, path: Path | str = "<memory>") -> list[Guid
             fence_buf.append((lineno, raw))
             continue
 
-        if _EXAMPLE_START_COMMENT_RE.match(raw):
+        bq_m = _BLOCKQUOTE_LINE_RE.match(raw)
+        if bq_m:
+            if not in_blockquote_example and _BLOCKQUOTE_EXAMPLE_START_RE.match(raw):
+                _flush_table()
+                _flush_bullet()
+                _flush_para()
+                in_blockquote_example = True
+                continue
+            if in_blockquote_example:
+                continue
+            # Non-example blockquote: strip leading `>` marker and lint its inner content normally.
+            line = bq_m.group(2)
+        else:
+            in_blockquote_example = False
+            line = raw
+
+        stripped = line.strip()
+
+        # Check setext headings (`===` / `---`) via lookahead even when inside `_in_example()`
+        # so a non-example setext heading cleanly closes an Example section.
+        if (
+            stripped
+            and idx + 1 < len(body_lines)
+            and not _ATX_HEADING_RE.match(line)
+            and not _FENCE_RE.match(line)
+            and not _LIST_ITEM_RE.match(line)
+            and not _is_table_line(line)
+            and not _EXAMPLE_START_COMMENT_RE.match(line)
+            and not _EXAMPLE_END_COMMENT_RE.match(line)
+        ):
+            next_raw = body_lines[idx + 1]
+            next_bq = _BLOCKQUOTE_LINE_RE.match(next_raw)
+            next_line = (
+                next_bq.group(2) if (bq_m and next_bq and not in_blockquote_example) else next_raw
+            )
+            if _SETEXT_H1_RE.match(next_line) or _SETEXT_H2_RE.match(next_line):
+                _flush_table()
+                _flush_bullet()
+                _flush_para()
+                level = 1 if _SETEXT_H1_RE.match(next_line) else 2
+                _apply_heading(level, stripped)
+                continue
+
+        if _SETEXT_H1_RE.match(line) or _SETEXT_H2_RE.match(line):
+            if para_buf:
+                level = 1 if _SETEXT_H1_RE.match(line) else 2
+                title = " ".join(p.strip() for _, p in para_buf)
+                para_buf = []
+                _apply_heading(level, title)
+            continue
+
+        if _EXAMPLE_START_COMMENT_RE.match(line):
             _flush_table()
+            _flush_bullet()
             _flush_para()
             html_example_depth += 1
             continue
 
-        if _EXAMPLE_END_COMMENT_RE.match(raw):
+        if _EXAMPLE_END_COMMENT_RE.match(line):
             _flush_table()
+            _flush_bullet()
             _flush_para()
             if html_example_depth == 0:
                 violations.append(
@@ -503,11 +700,11 @@ def lint_guidance_text(text: str, *, path: Path | str = "<memory>") -> list[Guid
                 html_example_depth -= 1
             continue
 
-        fence_m = _FENCE_RE.match(raw)
+        fence_m = _FENCE_RE.match(line)
         if fence_m:
             _flush_table()
+            _flush_bullet()
             _flush_para()
-            in_blockquote_example = False
             fence_marker = fence_m.group(1)
             info = fence_m.group(2).strip().lower()
             info_tokens = info.split()
@@ -516,54 +713,52 @@ def lint_guidance_text(text: str, *, path: Path | str = "<memory>") -> list[Guid
             fence_buf = []
             continue
 
-        heading_m = _ATX_HEADING_RE.match(raw)
+        heading_m = _ATX_HEADING_RE.match(line)
         if heading_m:
             _flush_table()
+            _flush_bullet()
             _flush_para()
-            in_blockquote_example = False
-            level = len(heading_m.group(1))
-            title = heading_m.group(2).strip()
-            if _EXAMPLE_HEADING_RE.match(title):
-                if example_heading_level is None or level <= example_heading_level:
-                    example_heading_level = level
-            elif example_heading_level is not None and level <= example_heading_level:
-                example_heading_level = None
+            _apply_heading(len(heading_m.group(1)), heading_m.group(2).strip())
             continue
-
-        if _BLOCKQUOTE_LINE_RE.match(raw):
-            _flush_table()
-            _flush_para()
-            if not in_blockquote_example and _BLOCKQUOTE_EXAMPLE_START_RE.match(raw):
-                in_blockquote_example = True
-            continue
-        else:
-            in_blockquote_example = False
 
         if _in_example():
             _flush_table()
+            _flush_bullet()
             _flush_para()
             continue
 
         if not stripped:
             _flush_table()
+            _flush_bullet()
             _flush_para()
             continue
 
-        if _is_table_line(raw):
+        if _is_table_line(line):
+            _flush_bullet()
             _flush_para()
-            table_buf.append((lineno, raw))
+            table_buf.append((lineno, line))
             continue
         _flush_table()
 
-        bullet_m = _LIST_ITEM_RE.match(raw)
+        bullet_m = _LIST_ITEM_RE.match(line)
         if bullet_m:
+            _flush_bullet()
             _flush_para()
-            violations.extend(_check_bullet_line(lineno, bullet_m.group(1), path_str))
+            bullet_indent = len(bullet_m.group(1))
+            bullet_buf.append((lineno, bullet_m.group(2)))
             continue
 
-        para_buf.append((lineno, raw))
+        if bullet_buf:
+            leading_ws = len(line) - len(line.lstrip(" "))
+            if leading_ws > bullet_indent or leading_ws >= 2:
+                bullet_buf.append((lineno, stripped))
+                continue
+            _flush_bullet()
+
+        para_buf.append((lineno, line))
 
     _flush_table()
+    _flush_bullet()
     _flush_para()
 
     if html_example_depth > 0:

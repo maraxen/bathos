@@ -27,7 +27,7 @@ Reference for `[parity].mode`, `prior_runs`, `[amendment]`, `M`, and clearing ro
 
 - **Judged criteria:** tolerances and `floor_multiple`; thresholds and numeric acceptance parameters (including in `fallback_use` or `max_useful_tolerance`); `metric`, decision function, and `parity_kind`; `cell_plan` (cells, tier, pairing, pooling, `exploratory` flag, `precision_amplification`, `corpus_sha256`, `min_n`, `interval`); `badge_min_tier`, waivers, deviations; `registry_id`, `pool_critical`, `drift_status_max_age_days`; reference sources and revisions.
 - **Tightening is free:** smaller tolerances/deltas, stricter thresholds, more cells, higher tiers/`badge_min_tier`, fewer waivers, more `pool_critical` keys, or shorter drift age do not enter `M` (though tightening cannot remove an entry already in `M`).
-- **Declaration pointer only:** `[amendment]` in `*.parity.bth.toml` holds only `judgement_id` (pointing to an `amend` judgement containing `observed`, `evidence[]` with `bears_on`, `why_original_wrong`, and `alternatives`). Write amendments via `bth parity amend`.
+- **Declaration `[amendment]` vs judgement record:** In `confirmatory` mode after results (or whenever `phase != "pre_results"`), `[amendment]` in `*.parity.bth.toml` requires `reason`, `judgement_id`, and `derived_from_observation` (plus optional `phase = "post_results" | "pre_results"`; `exploratory` or `phase = "pre_results"` requires `reason` with optional `judgement_id`/`derived_from_observation`). The full `observed`, `evidence[]` (`observation_id` + `bears_on`), `why_original_wrong`, and `alternatives` live in the `amend` judgement record. Write amendments via `bth parity amend`.
 
 ## Clearing Routes After Results (V / P / R)
 

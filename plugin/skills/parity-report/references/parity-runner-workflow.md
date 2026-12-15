@@ -1,6 +1,6 @@
 # Standalone `parity-run` Adapter and Bundle Reference
 
-Reference for third-party `parity-run` execution, adapter manifests, `judgements.jsonl`, and `T0`–`T3` verification (WP32, Spec 261123 §9.3–9.5).
+Reference for third-party `parity-run` execution, adapter manifests (`cli`, `python_callable`, `http`), `--inputs`, `judgements.jsonl`, and `T0`–`T3` verification (WP32, Spec 261123 §9.3–9.5).
 
 ## Adapter Manifest Format (`*.toml`)
 
@@ -26,7 +26,7 @@ precision = "--precision"
 seed = "--seed"
 
 [io]
-input_mode = "json_stdin"
+input_mode = "json_stdin"          # json_stdin | json_file
 output_format = "json"             # json | npy | npz | csv | tsv | regex
 
 [env]
@@ -59,12 +59,41 @@ output_format = "json"
 version_cmd = ["python3", "--version"]
 ```
 
+### HTTP Adapter (`kind = "http"`)
+
+```toml
+[adapter]
+kind = "http"
+instrumentation = "black_box"
+timeout_s = 15.0
+
+[target]
+name = "http-service"
+url = "http://127.0.0.1:8080/predict"
+method = "POST"                    # default POST; sends JSON {"inputs": ..., "knobs": ...}
+headers = { Authorization = "Bearer <token>" }
+commit = "<40-hex git commit>"
+
+[io]
+output_format = "json"             # json | npy | npz | csv | tsv | regex
+```
+
+- Loopback hosts (`127.0.0.1`, `localhost`, `::1`) bypass proxy environment variables automatically.
+
+### `--inputs inputs.json` Resolution Order
+
+When `--inputs inputs.json` is passed to `parity-run run`, each `[[cell_plan]]` cell resolves its inputs in this order:
+1. Inline `cell["inputs"]` mapping in the declaration, if present.
+2. `inputs_map[cell_id]` (canonical 16-hex `cell_id`), if it is a JSON object.
+3. `inputs_map[input_id]` where `input_id` is `cell.input_id`, `cell.input_slice`, or `cell.axis_value.input`.
+4. `inputs_map["default"]`, or finally the top-level `inputs_map` itself.
+
 - **Knob degradation:** Declared `[[cell_plan]]` knobs absent from `[knobs]` become `not_exposed` cells (`not_covered`, accepted by `G09`) rather than silently ignored.
-- **Stochastic restriction:** A stochastic use (`distributional` / non-deterministic RNG) without a seed knob fails validation unless declared with the proper stochastic strategy.
+- **Stochastic restriction (`validate_stochastic_uses`):** Checks `[target]` / `[determinism]` `stochastic = true` in the adapter manifest; when `stochastic = true` and `seed_knob` is absent, non-distributional uses (`bitwise`, `numerical`, `structural`, `behavioral`, `semantic`) are refused before running (this check inspects adapter determinism fields, not `[rng].strategy`).
 
 ## `judgements.jsonl` Format (Standalone)
 
-Each line in `--judgements judgements.jsonl` is one JSON object matching §10.2:
+Each line in `--judgements judgements.jsonl` is one JSON object matching §10.2 (`trace` is optional and defaults to `{}`):
 
 ```json
 {"id": "jdg_8a1b2c3d4e5f6789", "step": "choose_metric", "subject": "use_main", "choice": "within_tolerance", "rationale": "Explicit elementwise check against reference benchmark.", "alternatives": [{"option": "l2_norm_relative", "why_set_aside": "Max elementwise bound catches localized regressions."}], "wrong_if": "Fails if reference diverges beyond float32 ULP bound.", "actor": {"kind": "person", "name": "Verifier"}, "trace": {"excerpt_sha256": "<64-hex>", "event_range": [1, 5]}, "created_at": "2026-12-14T10:00:00+00:00"}
