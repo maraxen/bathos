@@ -48,7 +48,9 @@ class ValidationResult:
 # path in attest_parity is a text edit, so this exact spelling is load-bearing.
 _EMPTY_PARITY_RUN_ID = 'parity_run_id = ""'
 _EMPTY_PARITY_RECORD = 'parity_record = ""'
-_PARITY_RECORD_REF_RE = re.compile(r"^(?P<record_id>[a-z0-9][a-z0-9._-]{2,80})@(?P<sha12>[0-9a-f]{12})\Z")
+_PARITY_RECORD_REF_RE = re.compile(
+    r"^(?P<record_id>[a-z0-9][a-z0-9._-]{2,80})@(?P<sha12>[0-9a-f]{12})\Z"
+)
 _OPAQUE_ID_RE = re.compile(r"^[A-Z][0-9]+$")
 _PLACEHOLDER_LABEL_RE = re.compile(r"^REQUIRED:\s*", re.IGNORECASE)
 
@@ -224,7 +226,9 @@ def parse_claim(path: Path) -> ClaimFile:
     else:
         raw_formulation = {}
         has_explicit_formulation = False
-    formulation: Any = dict(raw_formulation) if isinstance(raw_formulation, dict) else raw_formulation
+    formulation: Any = (
+        dict(raw_formulation) if isinstance(raw_formulation, dict) else raw_formulation
+    )
 
     return ClaimFile(
         headline=headline,
@@ -388,7 +392,9 @@ def canonicalize_regime(raw: Mapping[str, Any]) -> dict[str, Any]:
             else:
                 raise ValueError(f"scored_scope: expected str, got {type(raw_val).__name__}")
         elif axis in ("decoding_order", "device"):
-            norm_fn = _normalize_decoding_token if axis == "decoding_order" else _normalize_device_token
+            norm_fn = (
+                _normalize_decoding_token if axis == "decoding_order" else _normalize_device_token
+            )
             if isinstance(raw_val, str):
                 canon[axis] = norm_fn(raw_val)
             elif isinstance(raw_val, (list, tuple, set, frozenset)):
@@ -436,9 +442,7 @@ def canonicalize_regime(raw: Mapping[str, Any]) -> dict[str, Any]:
             items_out.sort(key=_custom_sort_key)
             canon[axis] = items_out[0] if len(items_out) == 1 else items_out
         else:
-            raise ValueError(
-                f"{axis}: unsupported value type {type(raw_val).__name__}"
-            )
+            raise ValueError(f"{axis}: unsupported value type {type(raw_val).__name__}")
 
     return canon
 
@@ -447,9 +451,7 @@ def _active_regime_axes(canon: Mapping[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in canon.items() if not isinstance(v, bool) or v is True}
 
 
-def _check_parity_scope_comparison_kind(
-    meta: Mapping[str, Any], run_id: str
-) -> str | None:
+def _check_parity_scope_comparison_kind(meta: Mapping[str, Any], run_id: str) -> str | None:
     """Reject `[confounds.reference_parity]` attestation on non-reference runs (`#2322`)."""
     raw_scope = meta.get("parity_scope")
     if raw_scope is None:
@@ -491,9 +493,7 @@ def _clause_is_passing(result_val: str) -> bool:
 
 def _clause_is_protocol_controlled(result_val: str) -> bool:
     val = str(result_val or "").strip()
-    return val.startswith(
-        ("PASSES EXCEPT DECLARED DEVIATIONS", "VALID EXCEPT DECLARED DEVIATIONS")
-    )
+    return val.startswith(("PASSES EXCEPT DECLARED DEVIATIONS", "VALID EXCEPT DECLARED DEVIATIONS"))
 
 
 def _collect_counted_scope(
@@ -692,7 +692,9 @@ def _resolve_parity_record_bundle(
         if hashlib.sha256(raw_d).hexdigest() == decl_sha:
             declaration = tomllib.loads(raw_d.decode("utf-8"))
     if declaration is None:
-        raise ValueError(f"Declaration blob for '{ref}' ({decl_sha[:12]}) missing from store {store.root}")
+        raise ValueError(
+            f"Declaration blob for '{ref}' ({decl_sha[:12]}) missing from store {store.root}"
+        )
 
     result_obj: dict[str, Any] | None = None
     mismatched_result_shas: list[str] = []
@@ -858,8 +860,7 @@ def _evaluate_parity_record_for_claim(
 
     clauses = [c for c in (result_obj.get("clauses") or ()) if isinstance(c, Mapping)]
     reg_values = {
-        str(((c.get("axes") or {}).get("registration") or {}).get("value") or "")
-        for c in clauses
+        str(((c.get("axes") or {}).get("registration") or {}).get("value") or "") for c in clauses
     }
     chained_base = result_obj.get("chained_base") or (
         (result_obj.get("grade_inputs") or {}).get("chained_base")
@@ -898,8 +899,7 @@ def _evaluate_parity_record_for_claim(
         )
 
     clause_results = [
-        str(((c.get("axes") or {}).get("result") or {}).get("value") or "")
-        for c in clauses
+        str(((c.get("axes") or {}).get("result") or {}).get("value") or "") for c in clauses
     ]
     if not clause_results or any(not _clause_is_passing(rv) for rv in clause_results):
         flag_reasons.append(
@@ -940,7 +940,11 @@ def _evaluate_parity_record_for_claim(
         )
 
     uncovered_scope: list[dict[str, Any]] = []
-    if claim is not None and getattr(claim, "decision_scope", None) and isinstance(claim.decision_scope, Mapping):
+    if (
+        claim is not None
+        and getattr(claim, "decision_scope", None)
+        and isinstance(claim.decision_scope, Mapping)
+    ):
         counted_scope = _collect_counted_scope(
             declaration,
             result_obj,
@@ -1046,7 +1050,9 @@ def _inherited_parity_untested_assumptions(
 
     ws_hint = workspace_root or (claim.path.parent if getattr(claim, "path", None) else None)
     try:
-        store_res = resolve_parity_store(explicit=parity_store, start_dir=resolve_start_dir(ws_hint))
+        store_res = resolve_parity_store(
+            explicit=parity_store, start_dir=resolve_start_dir(ws_hint)
+        )
     except Exception:
         return []
     if store_res.path is None:
@@ -1288,9 +1294,7 @@ def check_regime_compatibility(
                 req_tokens = {_scalar_token(x) for x in req_items}
                 p_tokens = {_scalar_token(x) for x in p_items}
                 if not req_tokens.issubset(p_tokens):
-                    mismatches.append(
-                        f"{axis}: parity={p_val!r} does not cover production={req!r}"
-                    )
+                    mismatches.append(f"{axis}: parity={p_val!r} does not cover production={req!r}")
 
     return (len(mismatches) == 0, mismatches)
 
@@ -1331,9 +1335,7 @@ def _merge_canonical_regimes(sources: list[Mapping[str, Any]]) -> dict[str, Any]
                         if isinstance(merged[axis], (list, tuple, set, frozenset))
                         else [merged[axis]]
                     )
-                    cur_items = (
-                        val if isinstance(val, (list, tuple, set, frozenset)) else [val]
-                    )
+                    cur_items = val if isinstance(val, (list, tuple, set, frozenset)) else [val]
                     seen_tokens: set[tuple[str, Any]] = set()
                     combined: list[Any] = []
                     for item in [*prev_items, *cur_items]:
@@ -1489,7 +1491,9 @@ def _query_parity_run_rows(
                 params,
             ).fetchall()
         except Exception as exc:
-            logger.debug("Parity run query with output_metadata failed; retrying without it: %s", exc)
+            logger.debug(
+                "Parity run query with output_metadata failed; retrying without it: %s", exc
+            )
     rows = db.execute(
         f"SELECT id, outcome, metadata, parity_run_type FROM runs WHERE {where_clause}",
         params,
@@ -1565,7 +1569,12 @@ def _matching_campaign_ids_for_claim(
         if not matched and target_resolved is not None and cp_path.is_absolute():
             with suppress(OSError):
                 matched = cp_path.resolve() == target_resolved
-        if not matched and target_resolved is not None and ws_root is not None and not cp_path.is_absolute():
+        if (
+            not matched
+            and target_resolved is not None
+            and ws_root is not None
+            and not cp_path.is_absolute()
+        ):
             with suppress(OSError):
                 matched = (ws_root.resolve() / cp_path).resolve() == target_resolved
         if matched and str(cid) not in matches:
@@ -1680,7 +1689,9 @@ def validate_claim(
         else:
             eff_campaign_id = campaign_id
     elif db is not None and getattr(claim, "path", None):
-        eff_campaign_id = _infer_campaign_id_for_claim(db, claim.path, workspace_root=workspace_root)
+        eff_campaign_id = _infer_campaign_id_for_claim(
+            db, claim.path, workspace_root=workspace_root
+        )
 
     from bathos.parity.cleanroom_claim import (
         check_claim_without_parity_run,
@@ -1763,14 +1774,18 @@ def validate_claim(
                 resolve_start_dir,
             )
 
-            ws_hint = workspace_root or (claim.path.parent if getattr(claim, "path", None) else None)
+            ws_hint = workspace_root or (
+                claim.path.parent if getattr(claim, "path", None) else None
+            )
             try:
                 store_res = resolve_parity_store(
                     explicit=parity_store,
                     start_dir=resolve_start_dir(ws_hint),
                 )
             except (ParityStoreConfigError, ParityStoreError) as exc:
-                errors.append(ValidationError(f"parity store config error for '{confound_label}': {exc}"))
+                errors.append(
+                    ValidationError(f"parity store config error for '{confound_label}': {exc}")
+                )
                 continue
 
             if store_res.path is None:
@@ -1796,7 +1811,12 @@ def validate_claim(
                     workspace_root=ws_hint,
                     catalog_dir=catalog_dir,
                 )
-            except (ValueError, ParityStoreConfigError, ParityStoreUnavailableError, ParityStoreError) as exc:
+            except (
+                ValueError,
+                ParityStoreConfigError,
+                ParityStoreUnavailableError,
+                ParityStoreError,
+            ) as exc:
                 errors.append(
                     ValidationError(
                         f"reference_parity parity_record invalid for '{confound_label}': {exc}"
@@ -1972,7 +1992,9 @@ def validate_claim(
                                 )
                             )
                         else:
-                            status = "controlled" if run_outcome == "pass" else "controlled-by-protocol"
+                            status = (
+                                "controlled" if run_outcome == "pass" else "controlled-by-protocol"
+                            )
                             infos.append(
                                 _cl(
                                     f"reference_parity {status} "
@@ -2160,7 +2182,8 @@ def validate_claim(
         else:
             infos.append(
                 with_claim_text(
-                    "skipping synthetic_recovery gate-state check — no workspace root", confound_label
+                    "skipping synthetic_recovery gate-state check — no workspace root",
+                    confound_label,
                 )
             )
 
@@ -2228,9 +2251,7 @@ def validate_claim(
         status_val = assumption.get("status")
         if not isinstance(status_val, str):
             errors.append(
-                ValidationError(
-                    f"assumption '{assumption.get('id', '?')}' status must be a string"
-                )
+                ValidationError(f"assumption '{assumption.get('id', '?')}' status must be a string")
             )
         elif status_val.strip() != "tested" and not _assumption_is_waived(assumption):
             warnings.append(
@@ -2877,7 +2898,9 @@ def differential_confound_check(
                 if not rows or not rows[0][0]:
                     continue
                 disc_json, differential_status, dependency_lock_sha256 = rows[0]
-            if run_outcome and str(run_outcome).strip() in (_NON_VERDICT_OUTCOMES - {"", "unknown"}):
+            if run_outcome and str(run_outcome).strip() in (
+                _NON_VERDICT_OUTCOMES - {"", "unknown"}
+            ):
                 continue
             try:
                 disc_list = json.loads(disc_json)
@@ -2913,7 +2936,9 @@ class UnionGateResult:
     shadow_emitted: bool = False
 
 
-_EXPLICIT_FAILURE_OUTCOMES = frozenset({"fail", "failed", "marginal", "rejected", "no-go", "unstable"})
+_EXPLICIT_FAILURE_OUTCOMES = frozenset(
+    {"fail", "failed", "marginal", "rejected", "no-go", "unstable"}
+)
 
 
 def _parse_disc_list(raw: Any) -> list[str] | None:
@@ -3033,7 +3058,9 @@ def _fetch_member_run_records(
                         "timestamp": None,
                     }
         except Exception as exc:
-            logger.debug("Fallback campaign_runs discriminates query failed for %s: %s", campaign_id, exc)
+            logger.debug(
+                "Fallback campaign_runs discriminates query failed for %s: %s", campaign_id, exc
+            )
 
     member_ids = union_campaign_member_ids(db, campaign_id, cat_dir)
     missing = [mid for mid in member_ids if mid not in records]
@@ -3173,7 +3200,9 @@ def _detect_gate_laundering_tripwires(
                     if sig:
                         exp_by_outcomes.setdefault(sig, []).append(er)
             except Exception as exc:
-                logger.debug("Could not resolve exploratory member sidecar for %s: %s", er["id"], exc)
+                logger.debug(
+                    "Could not resolve exploratory member sidecar for %s: %s", er["id"], exc
+                )
 
     if not exp_by_sha and not exp_by_outcomes:
         return []
@@ -3381,7 +3410,10 @@ def run_union_gate_detailed(
                     continue
                 if not clause_is_exploratory and rec["epistemic_class"] != "confirmatory":
                     extra_excl.add(rid)
-                    if rec["epistemic_class"] == "exploratory" and rid not in exploratory_excluded_seen:
+                    if (
+                        rec["epistemic_class"] == "exploratory"
+                        and rid not in exploratory_excluded_seen
+                    ):
                         exploratory_excluded_seen.add(rid)
                         exploratory_excluded_runs.append(rid)
                     continue
@@ -3677,7 +3709,9 @@ def _attest_parity_impl(
             if not (c.get("reference_parity") or {}).get("parity_record")
             and not (c.get("reference_parity") or {}).get("parity_run_id")
         ]
-        target_confound = unbound_confounds[0] if len(unbound_confounds) == 1 else parity_confounds[0]
+        target_confound = (
+            unbound_confounds[0] if len(unbound_confounds) == 1 else parity_confounds[0]
+        )
         bundle = _resolve_parity_record_bundle(
             clean_record_ref,
             parity_store=parity_store,
@@ -3753,7 +3787,9 @@ def _attest_parity_impl(
             if not (c.get("reference_parity") or {}).get("parity_run_id")
             and not (c.get("reference_parity") or {}).get("parity_record")
         ]
-        target_confound = unbound_confounds[0] if len(unbound_confounds) == 1 else parity_confounds[0]
+        target_confound = (
+            unbound_confounds[0] if len(unbound_confounds) == 1 else parity_confounds[0]
+        )
 
         meta_dict = _parse_metadata_dict(metadata_json)
         scope_err = _check_parity_scope_comparison_kind(meta_dict, str(resolved_run_id))
@@ -3809,6 +3845,11 @@ def _attest_parity_impl(
                     f"to bind to '{clean_record_ref}'."
                 )
             if unbound_rec == 1:
+                if len(unbound_confounds) > 1:
+                    raise ValueError(
+                        f"Claim file has {len(unbound_confounds)} unbound [confounds.reference_parity] "
+                        f"blocks; attest_parity cannot determine which block to bind to '{clean_record_ref}'."
+                    )
                 updated_content = original_content_str.replace(
                     _EMPTY_PARITY_RECORD, f'parity_record = "{clean_record_ref}"'
                 )

@@ -9,7 +9,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from bathos.parity.axes import ACTIVE_G_CODES
+from bathos.parity.axes import ACTIVE_G_CODES, dual_display_is_superseded_not_rerun
 from bathos.parity.schema import (
     APPLICABLE_G_CODES,
     DATA_TIERS,
@@ -40,7 +40,9 @@ class ReportLintError(ValueError):
     """Raised when rendered report text violates bare-'parity' or PROVISIONAL rules (§9.3.4)."""
 
 
-def format_kind_set(kinds: Sequence[str], *, fallback_from: str | None = None, incompat_class: str | None = None) -> str:
+def format_kind_set(
+    kinds: Sequence[str], *, fallback_from: str | None = None, incompat_class: str | None = None
+) -> str:
     """Format KIND-SET in §3.4 order (uppercased with hyphen for within-tolerance)."""
     upper = [k.upper().replace("_", "-") for k in kinds]
     joined = " + ".join(upper)
@@ -75,7 +77,9 @@ def format_reference_qualifier(
             base = f"upstream {pkg}@{ver} (artifact {asha})"
     elif kind == "chained_record":
         brec = str(ident.get("base_record", f"{ref_id}@000000000000"))
-        bres = str((chained_base or {}).get("base_reading") or (chained_base or {}).get("result") or "base")
+        bres = str(
+            (chained_base or {}).get("base_reading") or (chained_base or {}).get("result") or "base"
+        )
         base = f"chained record {brec} ({bres})"
     elif kind == "sealed_dump":
         ucommit = str(ident.get("upstream_commit", ""))[:12]
@@ -255,11 +259,28 @@ def _render_clauses_and_shared_tokens(
     return "; ".join(rendered_clauses), shared
 
 
-def _render_dual_display(dual: Mapping[str, Any] | None) -> str | None:
+def _render_dual_display(
+    dual: Mapping[str, Any] | None,
+    *,
+    report_body: Mapping[str, Any] | None = None,
+) -> str | None:
     if not dual:
         return None
     basis = str(dual.get("basis", "first_declared"))
-    prefix = "as registered:" if basis == "registered" else "as first declared:"
+    basis_label = "as registered" if basis == "registered" else "as first declared"
+    sup_cnt = (
+        int((report_body.get("parity_metadata") or {}).get("superseded_runs_count") or 0)
+        if isinstance(report_body, Mapping)
+        else 0
+    )
+    if dual_display_is_superseded_not_rerun(dual, superseded_runs_count=sup_cnt):
+        am_date = str(dual.get("amendment_date") or "").strip()
+        am_jid = str(dual.get("amendment_judgement_id") or "").strip()
+        details = [f"amended {am_date}" if am_date else "amended", "runs superseded"]
+        if am_jid:
+            details.append(am_jid)
+        return f"{basis_label} ({', '.join(details)}): not re-run"
+    prefix = f"{basis_label}:"
     seg_clauses_text, _ = _render_clauses_and_shared_tokens(
         dual.get("clauses", []),
         include_knobs_not_computed_in_axes=False,
@@ -321,7 +342,9 @@ def _weights_attested_only_checked(parity_meta: Mapping[str, Any]) -> bool:
     w_status = parity_meta.get("weights_status")
     raw_wao = parity_meta.get("weights_attested_only")
     if raw_wao is not None and not isinstance(raw_wao, bool):
-        raise BadgeValidationError(f"parity_metadata.weights_attested_only must be boolean, got {raw_wao!r}")
+        raise BadgeValidationError(
+            f"parity_metadata.weights_attested_only must be boolean, got {raw_wao!r}"
+        )
     if w_status is not None:
         if not isinstance(w_status, str) or w_status not in WEIGHTS_CHECKPOINT_STATUSES_GRADABLE:
             raise BadgeValidationError(f"invalid parity_metadata.weights_status {w_status!r}")
@@ -453,9 +476,7 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
     if dev_cnt > 0 and not any_step5:
         quals.append(f"declared deviations ({dev_cnt})")
 
-    late_dev_cnt = sum(
-        1 for c in cells if "deviation_declared_after_results" in c.get("flags", [])
-    )
+    late_dev_cnt = sum(1 for c in cells if "deviation_declared_after_results" in c.get("flags", []))
     if late_dev_cnt > 0:
         quals.append(f"deviations declared after results ({late_dev_cnt})")
 
@@ -526,7 +547,9 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
 
 def _has_in_house_reference(report_body: Mapping[str, Any]) -> bool:
     return any(
-        isinstance(r, Mapping) and r.get("in_house") is True and r.get("role", "comparator") == "comparator"
+        isinstance(r, Mapping)
+        and r.get("in_house") is True
+        and r.get("role", "comparator") == "comparator"
         for r in report_body.get("references", [])
     )
 
@@ -642,7 +665,7 @@ def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
     parts.append(clauses_txt)
     parts.extend(shared_tokens)
 
-    dual_txt = _render_dual_display(report_body.get("dual_display_result"))
+    dual_txt = _render_dual_display(report_body.get("dual_display_result"), report_body=report_body)
     if dual_txt:
         parts.append(dual_txt)
 
@@ -707,7 +730,7 @@ def render_t0(report_body: Mapping[str, Any], h1_full: str) -> str:
     parts.append(clauses_txt)
     parts.extend(shared_tokens)
 
-    dual_txt = _render_dual_display(report_body.get("dual_display_result"))
+    dual_txt = _render_dual_display(report_body.get("dual_display_result"), report_body=report_body)
     if dual_txt:
         parts.append(dual_txt)
 
@@ -807,7 +830,9 @@ def validate_badge(
     t0_segs = t0.split(" · ")
     t1_segs = t1.split(" · ")
     raw_std = report_body.get("standard_version")
-    expected_std_tok = f"std {str(raw_std).strip()}" if isinstance(raw_std, str) and raw_std.strip() else None
+    expected_std_tok = (
+        f"std {str(raw_std).strip()}" if isinstance(raw_std, str) and raw_std.strip() else None
+    )
     has_probe_field = "probe_contract_version" in report_body
     raw_probe = report_body.get("probe_contract_version")
     expected_probe_tok: str | None = None
@@ -831,7 +856,11 @@ def validate_badge(
             errors.append(f"{label} missing standard version token {expected_std_tok!r}")
         if expected_probe_tok is not None and expected_probe_tok not in segs:
             errors.append(f"{label} missing version pair token {expected_probe_tok!r}")
-        if not segs or not segs[-1].startswith(expected_link) or len(segs[-1]) <= len(expected_link):
+        if (
+            not segs
+            or not segs[-1].startswith(expected_link)
+            or len(segs[-1]) <= len(expected_link)
+        ):
             errors.append(f"{label} missing tier link '{expected_link}<hash>'")
 
     parity_meta = report_body.get("parity_metadata", {})
@@ -888,7 +917,9 @@ def validate_badge(
     if "weights attested-only" in t0_segs:
         errors.append("T0 must not contain 'weights attested-only' qualifier")
     if not is_attested_only and "weights attested-only" in t1_segs:
-        errors.append("T1 must not contain 'weights attested-only' when weights are not attested-only")
+        errors.append(
+            "T1 must not contain 'weights attested-only' when weights are not attested-only"
+        )
 
     reg_unverified = _is_registry_unverified(report_body)
     if reg_unverified and "registry unverified" not in t1_segs:
@@ -900,7 +931,9 @@ def validate_badge(
     if "registry unverified" in t1_segs:
         ru_idx = t1_segs.index("registry unverified")
         if "owner-stated tolerance" in t1_segs and t1_segs.index("owner-stated tolerance") > ru_idx:
-            errors.append("T1 'registry unverified' must appear after 'owner-stated tolerance' (§9.3.4)")
+            errors.append(
+                "T1 'registry unverified' must appear after 'owner-stated tolerance' (§9.3.4)"
+            )
         for later_exact in (
             "weights attested-only",
             "kinds declared by us",
@@ -914,7 +947,9 @@ def validate_badge(
             "reference self-reported",
         ):
             if later_exact in t1_segs and t1_segs.index(later_exact) < ru_idx:
-                errors.append(f"T1 'registry unverified' must appear before {later_exact!r} (§9.3.4)")
+                errors.append(
+                    f"T1 'registry unverified' must appear before {later_exact!r} (§9.3.4)"
+                )
         for idx, seg in enumerate(t1_segs):
             if idx < ru_idx and seg.startswith(
                 ("superseded runs (", "unprobed assumptions (", "dirty runs (", "std ", "probe ")
@@ -933,7 +968,9 @@ def validate_badge(
         # that omits it is not checked here. A present value must be a non-bool int equal to k.
         if counted_cell_k is not None:
             if not (isinstance(counted_cell_k, int) and not isinstance(counted_cell_k, bool)):
-                errors.append(f"cell_counts.dirty_runs {counted_cell_k!r} must be an integer (not bool)")
+                errors.append(
+                    f"cell_counts.dirty_runs {counted_cell_k!r} must be an integer (not bool)"
+                )
             elif counted_cell_k != dirty_k:
                 errors.append(
                     f"cell_counts.dirty_runs {counted_cell_k!r} disagrees with evidence_runs[] (k = {dirty_k})"
@@ -945,7 +982,9 @@ def validate_badge(
             exact = [s for s in claims if re.fullmatch(r"dirty runs \((\d+)\)", s)]
             for s in claims:
                 if s not in exact:
-                    errors.append(f"{label} has a dirty-runs segment that is not exactly 'dirty runs (<n>)': {s!r}")
+                    errors.append(
+                        f"{label} has a dirty-runs segment that is not exactly 'dirty runs (<n>)': {s!r}"
+                    )
             if len(exact) > 1:
                 errors.append(f"{label} has {len(exact)} 'dirty runs (k)' tokens; expected one")
             if dirty_k > 0 and expected_dirty_tok not in segs:
@@ -976,7 +1015,9 @@ def validate_badge(
         errors.append("T1 must not contain 'sha256-pinned metric' without file_pinned metric")
 
     cell_counts = report_body.get("cell_counts", {})
-    tol_f = int(cell_counts.get("tolerated_failing") or 0) if isinstance(cell_counts, Mapping) else 0
+    tol_f = (
+        int(cell_counts.get("tolerated_failing") or 0) if isinstance(cell_counts, Mapping) else 0
+    )
     tol_t = int(cell_counts.get("tolerated_total") or 0) if isinstance(cell_counts, Mapping) else 0
     if any(s.startswith("tolerated failing inputs (") for s in t0_segs):
         errors.append("T0 must not contain 'tolerated failing inputs (<f> of <T>)' qualifier")
@@ -1008,7 +1049,9 @@ def validate_badge(
     ss_exact = [s for s in ss_claims if re.fullmatch(r"shared stages \((\d+)\)", s)]
     for s in ss_claims:
         if s not in ss_exact:
-            errors.append(f"T1 has a shared-stages segment that is not exactly 'shared stages (<k>)': {s!r}")
+            errors.append(
+                f"T1 has a shared-stages segment that is not exactly 'shared stages (<k>)': {s!r}"
+            )
     if len(ss_exact) > 1:
         errors.append(f"T1 has {len(ss_exact)} 'shared stages (k)' tokens; expected one")
     if shared_k > 0:
@@ -1035,7 +1078,9 @@ def validate_badge(
                 or isinstance(policy_n, bool)
                 or policy_n < 0
             ):
-                errors.append("cell_counts.deviations_by_category defect/policy must be non-negative ints")
+                errors.append(
+                    "cell_counts.deviations_by_category defect/policy must be non-negative ints"
+                )
             elif defect_n + policy_n != decl_dev_k:
                 errors.append(
                     f"cell_counts.deviations_by_category sum ({defect_n + policy_n}) != declared_deviations ({decl_dev_k})"
@@ -1062,7 +1107,9 @@ def validate_badge(
                         if expected_dev_tok not in segs:
                             errors.append(f"{label} missing {expected_dev_tok!r} qualifier")
                         if len(claims) > 1:
-                            errors.append(f"{label} has {len(claims)} 'deviations:' segments; expected one")
+                            errors.append(
+                                f"{label} has {len(claims)} 'deviations:' segments; expected one"
+                            )
 
     # Chained base 5-axis floor check (§9.3.2)
     chained_base = report_body.get("chained_base")
@@ -1080,18 +1127,31 @@ def validate_badge(
         base_reg_val = str(chained_base.get("registration", "prospective"))
         for cl in report_body.get("clauses", []):
             axes = cl["axes"]
-            if base_res_rank < 4 and _result_sort_rank(str(axes["result"]["value"])) > base_res_rank:
+            if (
+                base_res_rank < 4
+                and _result_sort_rank(str(axes["result"]["value"])) > base_res_rank
+            ):
                 errors.append(
                     f"clause {cl.get('clause_id')} result {axes['result']['value']!r} violates chained base floor {base_res_val!r}"
                 )
             if base_cov_val == "partial" and axes["coverage"].get("value") != "partial":
-                errors.append(f"clause {cl.get('clause_id')} coverage violates chained base partial floor")
+                errors.append(
+                    f"clause {cl.get('clause_id')} coverage violates chained base partial floor"
+                )
             if base_assur_val == "PROVISIONAL" and axes["assurance"].get("value") != "PROVISIONAL":
-                errors.append(f"clause {cl.get('clause_id')} assurance violates chained base PROVISIONAL floor")
+                errors.append(
+                    f"clause {cl.get('clause_id')} assurance violates chained base PROVISIONAL floor"
+                )
             if base_fresh_val == "stale" and axes["freshness"].get("value") != "stale":
-                errors.append(f"clause {cl.get('clause_id')} freshness violates chained base stale floor")
-            if _REG_ORDER.get(base_reg_val, 99) < _REG_ORDER.get(str(axes["registration"].get("value")), 99):
-                errors.append(f"clause {cl.get('clause_id')} registration violates chained base {base_reg_val!r} floor")
+                errors.append(
+                    f"clause {cl.get('clause_id')} freshness violates chained base stale floor"
+                )
+            if _REG_ORDER.get(base_reg_val, 99) < _REG_ORDER.get(
+                str(axes["registration"].get("value")), 99
+            ):
+                errors.append(
+                    f"clause {cl.get('clause_id')} registration violates chained base {base_reg_val!r} floor"
+                )
 
     clauses = report_body.get("clauses", [])
     split_cov = _clauses_differ_in_cell_coverage(clauses)
@@ -1108,28 +1168,42 @@ def validate_badge(
         if assur == "PROVISIONAL":
             if "PROVISIONAL" not in t0_segs:
                 errors.append("T0 missing PROVISIONAL when assurance is PROVISIONAL")
-            if not any(s.startswith("PROVISIONAL (") and "checks pending" in s and s.endswith(")") for s in t1_segs):
+            if not any(
+                s.startswith("PROVISIONAL (") and "checks pending" in s and s.endswith(")")
+                for s in t1_segs
+            ):
                 errors.append("T1 missing 'PROVISIONAL (<k> checks pending)'")
         if cov["value"] == "partial":
             if split_cov:
                 cell_pt = _cell_coverage_token(cov)
-                if cell_pt and (not _segment_has_token(t0_segs, cell_pt) or not _segment_has_token(t1_segs, cell_pt)):
+                if cell_pt and (
+                    not _segment_has_token(t0_segs, cell_pt)
+                    or not _segment_has_token(t1_segs, cell_pt)
+                ):
                     errors.append(f"badge missing coverage token {cell_pt!r}")
                 if cov.get("knobs_uncovered") is None:
-                    if not _segment_has_token(t0_segs, "knobs not computed") or not _segment_has_token(t1_segs, "knobs not computed"):
+                    if not _segment_has_token(
+                        t0_segs, "knobs not computed"
+                    ) or not _segment_has_token(t1_segs, "knobs not computed"):
                         errors.append("badge missing 'knobs not computed' for uncomputed u")
                 else:
                     knob_pt = _knob_coverage_token(cov)
                     if knob_pt:
                         if not _segment_has_token(t0_segs, knob_pt):
                             errors.append(f"T0 missing knob coverage token {knob_pt!r}")
-                        if not _segment_has_token(t1_segs, knob_pt) and not any(s.startswith("knobs ") for s in t1_segs):
-                            errors.append(f"T1 missing knob coverage token {knob_pt!r} or 'knobs <cov>/<tot>'")
+                        if not _segment_has_token(t1_segs, knob_pt) and not any(
+                            s.startswith("knobs ") for s in t1_segs
+                        ):
+                            errors.append(
+                                f"T1 missing knob coverage token {knob_pt!r} or 'knobs <cov>/<tot>'"
+                            )
             else:
                 pt = _coverage_parts_token(cov)
                 if pt is None and cov.get("base_partial"):
                     pt = "partial (base)"
-                if pt and (not _segment_has_token(t0_segs, pt) or not _segment_has_token(t1_segs, pt)):
+                if pt and (
+                    not _segment_has_token(t0_segs, pt) or not _segment_has_token(t1_segs, pt)
+                ):
                     errors.append(f"badge missing coverage token {pt!r}")
                 if cov.get("knobs_uncovered") is None and (
                     not _segment_has_token(t0_segs, "knobs not computed")
@@ -1208,10 +1282,13 @@ def validate_badge(
         )
     elif isinstance(am_obj, Mapping) and isinstance(am_obj.get("entries"), list):
         has_post_baseline_amendments = any(
-            isinstance(it, Mapping) and it.get("from_baseline_diff") is True for it in am_obj["entries"]
+            isinstance(it, Mapping) and it.get("from_baseline_diff") is True
+            for it in am_obj["entries"]
         )
     if (saw_amended or has_post_baseline_amendments) and dual is None:
-        errors.append("registration is 'amended' or has post-baseline amendments but dual_display_result is missing")
+        errors.append(
+            "registration is 'amended' or has post-baseline amendments but dual_display_result is missing"
+        )
     if (
         clauses
         and all(cl["axes"]["assurance"]["value"] == "gated" for cl in clauses)
@@ -1226,12 +1303,25 @@ def validate_badge(
             if "has_registered_declaration" in cl.get("axes", {}).get("registration", {})
         }
         if has_reg_flags == {True} and basis != "registered":
-            errors.append("dual_display_result.basis must be 'registered' when a registered declaration exists")
+            errors.append(
+                "dual_display_result.basis must be 'registered' when a registered declaration exists"
+            )
         elif has_reg_flags == {False} and basis != "first_declared":
-            errors.append("dual_display_result.basis must be 'first_declared' when no registered declaration exists")
-        seg = "as registered:" if basis == "registered" else "as first declared:"
-        if not any(s.startswith(seg) for s in t0_segs) or not any(s.startswith(seg) for s in t1_segs):
-            errors.append(f"badge missing required dual-display segment {seg!r}")
+            errors.append(
+                "dual_display_result.basis must be 'first_declared' when no registered declaration exists"
+            )
+        basis_label = "as registered" if basis == "registered" else "as first declared"
+        sup_cnt_for_dual = int(parity_meta.get("superseded_runs_count") or 0)
+        if dual_display_is_superseded_not_rerun(dual, superseded_runs_count=sup_cnt_for_dual):
+            expected_dual = _render_dual_display(dual, report_body=report_body)
+            if expected_dual and (expected_dual not in t0_segs or expected_dual not in t1_segs):
+                errors.append(f"badge missing required dual-display segment {expected_dual!r}")
+        else:
+            seg = f"{basis_label}:"
+            if not any(s.startswith(seg) for s in t0_segs) or not any(
+                s.startswith(seg) for s in t1_segs
+            ):
+                errors.append(f"badge missing required dual-display segment {seg!r}")
 
     # Sanity check known tokens
     _ = PARITY_KINDS_ORDER, DATA_TIERS
@@ -1248,7 +1338,9 @@ def lint_rendered_text(text: str, *, checks_pending: bool) -> list[str]:
     """
     issues: list[str] = []
     for match in _BARE_PARITY_RE.finditer(text):
-        snippet = text[max(0, match.start() - 20) : min(len(text), match.end() + 20)].replace("\n", " ")
+        snippet = text[max(0, match.start() - 20) : min(len(text), match.end() + 20)].replace(
+            "\n", " "
+        )
         issues.append(f"bare 'parity' without kind word/'record'/'report' near {snippet!r}")
 
     if checks_pending:

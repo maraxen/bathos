@@ -28,7 +28,9 @@ RING1_ACTIVE_G_CODES: frozenset[str] = RING0_ACTIVE_G_CODES | frozenset(
 #: Backwards-compatible alias for callers that imported the Part-A constant.
 RING1_PART_A_ACTIVE_G_CODES: frozenset[str] = RING1_ACTIVE_G_CODES
 #: Ring 2 active checks across WP05e (G08, G09, G19) and WP44 (G21) on top of Ring 1 (13 active / 11 pending).
-RING2_ACTIVE_G_CODES: frozenset[str] = RING1_ACTIVE_G_CODES | frozenset({"G08", "G09", "G19", "G21"})
+RING2_ACTIVE_G_CODES: frozenset[str] = RING1_ACTIVE_G_CODES | frozenset(
+    {"G08", "G09", "G19", "G21"}
+)
 #: Ring 3 Wave 2 active checks (WP05c: G10, G11, G12, G23, G25) on top of Ring 2 (18 active / 6 pending).
 RING3_WAVE2_ACTIVE_G_CODES: frozenset[str] = RING2_ACTIVE_G_CODES | frozenset(
     {"G10", "G11", "G12", "G23", "G25"}
@@ -42,11 +44,15 @@ RING3_WAVE3_WP05B_ACTIVE_G_CODES: frozenset[str] = RING3_WAVE2_ACTIVE_G_CODES | 
     {"G13", "G14", "G15", "G17", "G18", "G24"}
 )
 #: Ring 3 Wave 3 Batch 1 active checks (WP05b + WP45: 23 applicable + 2 informational = 25 active; only G26 pending).
-RING3_WAVE3_BATCH1_ACTIVE_G_CODES: frozenset[str] = RING3_WAVE3_WP05B_ACTIVE_G_CODES | RING3_WP45_G_CODES
+RING3_WAVE3_BATCH1_ACTIVE_G_CODES: frozenset[str] = (
+    RING3_WAVE3_WP05B_ACTIVE_G_CODES | RING3_WP45_G_CODES
+)
 #: Ring 3 Wave 3 WP55 active check (G26: amendments after results, M, routes V/P/R).
 RING3_WP55_G_CODES: frozenset[str] = frozenset({"G26"})
 #: Ring 3 Wave 3 Batch 2 active checks (all 24 applicable + 2 informational = 26 active; 0 pending).
-RING3_WAVE3_BATCH2_ACTIVE_G_CODES: frozenset[str] = RING3_WAVE3_BATCH1_ACTIVE_G_CODES | RING3_WP55_G_CODES
+RING3_WAVE3_BATCH2_ACTIVE_G_CODES: frozenset[str] = (
+    RING3_WAVE3_BATCH1_ACTIVE_G_CODES | RING3_WP55_G_CODES
+)
 #: Shared active G-code set for parity grading and badge assurance checks.
 ACTIVE_G_CODES: frozenset[str] = RING3_WAVE3_BATCH2_ACTIVE_G_CODES
 
@@ -187,13 +193,14 @@ def compute_axes_and_clauses(
     unaccounted_diff = bool(
         force_amended
         or (
-            baseline_sha
-            and graded_sha
-            and graded_sha != baseline_sha
-            and not accounted_differences
+            baseline_sha and graded_sha and graded_sha != baseline_sha and not accounted_differences
         )
     )
-    unacc_set = frozenset(str(cid) for cid in unaccounted_cell_ids) if unaccounted_cell_ids is not None else None
+    unacc_set = (
+        frozenset(str(cid) for cid in unaccounted_cell_ids)
+        if unaccounted_cell_ids is not None
+        else None
+    )
     reg_exp_set = (
         frozenset(str(cid) for cid in registered_exploratory_cell_ids)
         if registered_exploratory_cell_ids is not None
@@ -210,7 +217,11 @@ def compute_axes_and_clauses(
             "axis_basis_pending": list(pending_codes),
         }
     else:
-        lowest = min(active_applicable_stages, key=lambda s: _STAGE_ORDER[s]) if active_applicable_stages else "shadow"
+        lowest = (
+            min(active_applicable_stages, key=lambda s: _STAGE_ORDER[s])
+            if active_applicable_stages
+            else "shadow"
+        )
         assur_axis = {
             "value": "gated",
             "pending_count": 0,
@@ -247,7 +258,11 @@ def compute_axes_and_clauses(
     unmerged_clauses: list[dict[str, Any]] = []
     for (kind, fallback_from, incompat_cls), grp_cells in sorted(
         grouped.items(),
-        key=lambda item: (PARITY_KIND_ORDER_INDEX.get(item[0][0], 99), item[0][1] or "", item[0][2] or ""),
+        key=lambda item: (
+            PARITY_KIND_ORDER_INDEX.get(item[0][0], 99),
+            item[0][1] or "",
+            item[0][2] or "",
+        ),
     ):
         r_cells = [
             c
@@ -261,9 +276,7 @@ def compute_axes_and_clauses(
         not_run_cnt = sum(1 for c in r_cells if c["verdict"] == "not_run")
         passing_cnt = sum(1 for c in r_cells if c["verdict"] == "pass")
 
-        result_axis = _compute_result_axis(
-            v_cells, d_cells, is_experimental_data=is_experimental
-        )
+        result_axis = _compute_result_axis(v_cells, d_cells, is_experimental_data=is_experimental)
         cov_full = (
             not_run_cnt == 0
             and len(not_covered_cells) == 0
@@ -346,7 +359,9 @@ def compute_axes_and_clauses(
             existing["axes"]["result"]["d_count"] += clause["axes"]["result"]["d_count"]
             existing["axes"]["coverage"]["not_run"] += clause["axes"]["coverage"]["not_run"]
             existing["axes"]["coverage"]["not_covered"] += clause["axes"]["coverage"]["not_covered"]
-            existing["axes"]["freshness"]["stale_count"] += clause["axes"]["freshness"]["stale_count"]
+            existing["axes"]["freshness"]["stale_count"] += clause["axes"]["freshness"][
+                "stale_count"
+            ]
         else:
             merged.append(clause)
             if clause.get("fallback_from") is None:
@@ -377,7 +392,17 @@ def compute_axes_and_clauses(
     by_kind: dict[str, dict[str, int]] = {}
     for c in all_counted:
         k = str(c["declared_kind"])
-        bucket = by_kind.setdefault(k, {"required": 0, "passing": 0, "not_run": 0, "not_covered": 0, "waived": 0, "declared_deviations": 0})
+        bucket = by_kind.setdefault(
+            k,
+            {
+                "required": 0,
+                "passing": 0,
+                "not_run": 0,
+                "not_covered": 0,
+                "waived": 0,
+                "declared_deviations": 0,
+            },
+        )
         v = c["verdict"]
         if v in ("pass", "fail", "not_run", "inconclusive", "contested"):
             bucket["required"] += 1
@@ -392,7 +417,11 @@ def compute_axes_and_clauses(
         elif v == "declared_deviation":
             bucket["declared_deviations"] += 1
 
-    r_all = [c for c in all_counted if c["verdict"] in ("pass", "fail", "not_run", "inconclusive", "contested")]
+    r_all = [
+        c
+        for c in all_counted
+        if c["verdict"] in ("pass", "fail", "not_run", "inconclusive", "contested")
+    ]
     instrumentation = str(parity_cfg.get("instrumentation", "instrumented"))
     waived_counted_cells = [c for c in all_counted if c["verdict"] == "waived"]
     waived_cell_ids = {str(c["cell_id"]) for c in waived_counted_cells}
@@ -411,7 +440,9 @@ def compute_axes_and_clauses(
             continue
         if str(w.get("reason_code", "")) == "not_exposed" and instrumentation != "black_box":
             continue
-        if any(waiver_matches_cell(w, c, instrumentation=instrumentation) for c in waived_counted_cells):
+        if any(
+            waiver_matches_cell(w, c, instrumentation=instrumentation) for c in waived_counted_cells
+        ):
             continue
         unmatched_declared_waivers.append(w)
         explicit_waiver_knob_keys.update(
@@ -437,7 +468,9 @@ def compute_axes_and_clauses(
             continue
         deduped_refused_refs.add(ref)
 
-    waived_total = len(waived_cell_ids) + len(unmatched_declared_waivers) + len(deduped_refused_refs)
+    waived_total = (
+        len(waived_cell_ids) + len(unmatched_declared_waivers) + len(deduped_refused_refs)
+    )
     decl_dev_cnt = sum(1 for c in all_counted if c["verdict"] == "declared_deviation")
     cell_counts: dict[str, Any] = {
         "required": len(r_all),
@@ -465,7 +498,11 @@ def compute_axes_and_clauses(
         thr_raw = mv.get("threshold")
         if isinstance(thr_raw, Mapping):
             thr_raw = thr_raw.get("value")
-        if not (isinstance(thr_raw, (int, float)) and not isinstance(thr_raw, bool) and float(thr_raw) < 1.0):
+        if not (
+            isinstance(thr_raw, (int, float))
+            and not isinstance(thr_raw, bool)
+            and float(thr_raw) < 1.0
+        ):
             continue
         pir = c.get("per_input_results")
         if isinstance(pir, Mapping) and pir:
@@ -496,18 +533,28 @@ def compute_axes_and_clauses(
                 for inp_sha, info in pir.items():
                     inp_key = ("inp_sha", str(inp_sha))
                     total_input_keys.add(inp_key)
-                    if v == "declared_deviation" and isinstance(info, Mapping) and not info.get("agreed"):
+                    if (
+                        v == "declared_deviation"
+                        and isinstance(info, Mapping)
+                        and not info.get("agreed")
+                    ):
                         affected_input_keys.add(inp_key)
             else:
                 explicit_tot = c.get("inputs_total")
                 explicit_aff = c.get("inputs_affected")
-                if isinstance(explicit_tot, int) and not isinstance(explicit_tot, bool) and explicit_tot > 0:
+                if (
+                    isinstance(explicit_tot, int)
+                    and not isinstance(explicit_tot, bool)
+                    and explicit_tot > 0
+                ):
                     for idx_inp in range(explicit_tot):
                         total_input_keys.add(("cell_inp", str(c["cell_id"]), idx_inp))
                     if v == "declared_deviation":
                         aff_n = (
                             explicit_aff
-                            if isinstance(explicit_aff, int) and not isinstance(explicit_aff, bool) and explicit_aff >= 0
+                            if isinstance(explicit_aff, int)
+                            and not isinstance(explicit_aff, bool)
+                            and explicit_aff >= 0
                             else explicit_tot
                         )
                         for idx_inp in range(min(aff_n, explicit_tot)):
@@ -531,7 +578,54 @@ def compute_axes_and_clauses(
         cell_counts["deviation_inputs_affected"] = len(affected_input_keys)
         cell_counts["deviation_inputs_total"] = len(total_input_keys)
 
+    counted_sup_ids = sorted(
+        {
+            str(rid)
+            for c in all_counted
+            for rid in (c.get("superseded_run_ids") or ())
+            if str(rid).strip()
+        }
+    )
+    if counted_sup_ids:
+        cell_counts["superseded_runs"] = len(counted_sup_ids)
+
     return merged, gate_records, cell_counts
+
+
+def dual_display_is_superseded_not_rerun(
+    dual: Mapping[str, Any] | None,
+    *,
+    superseded_runs_count: int = 0,
+) -> bool:
+    """Return True when dual display has only un-run NO RESULT clauses and runs were superseded."""
+    if not isinstance(dual, Mapping):
+        return False
+    clauses = dual.get("clauses")
+    if not isinstance(clauses, Sequence) or isinstance(clauses, (str, bytes)) or not clauses:
+        return False
+    dual_counts = dual.get("cell_counts")
+    dual_sup = (
+        int(dual_counts.get("superseded_runs") or 0) if isinstance(dual_counts, Mapping) else 0
+    )
+    has_superseded = bool(dual.get("runs_superseded")) or dual_sup > 0 or superseded_runs_count > 0
+    if not has_superseded:
+        return False
+    for cl in clauses:
+        if not isinstance(cl, Mapping):
+            return False
+        axes = cl.get("axes")
+        if not isinstance(axes, Mapping):
+            return False
+        res = axes.get("result")
+        cov = axes.get("coverage")
+        if not isinstance(res, Mapping) or not isinstance(cov, Mapping):
+            return False
+        req = int(cl.get("required") or 0)
+        passing = int(cl.get("passing") or 0)
+        not_run = int(cov.get("not_run") or 0)
+        if str(res.get("value", "")) != "NO RESULT" or passing != 0 or req <= 0 or not_run != req:
+            return False
+    return True
 
 
 _REG_ORDER = {"amended": 0, "retrospective": 1, "prospective": 2}
@@ -554,12 +648,13 @@ def extract_chained_base_axes(base_result: Mapping[str, Any]) -> dict[str, Any]:
     is_prov = any(c["axes"]["assurance"].get("value") == "PROVISIONAL" for c in clauses)
     if is_prov:
         pend = max(int(c["axes"]["assurance"].get("pending_count") or 0) for c in clauses)
-        weakest_assur: dict[str, Any] = {"value": "PROVISIONAL", "pending_count": pend, "lowest_stage": None}
+        weakest_assur: dict[str, Any] = {
+            "value": "PROVISIONAL",
+            "pending_count": pend,
+            "lowest_stage": None,
+        }
     else:
-        stages = [
-            str(c["axes"]["assurance"].get("lowest_stage") or "shadow")
-            for c in clauses
-        ]
+        stages = [str(c["axes"]["assurance"].get("lowest_stage") or "shadow") for c in clauses]
         weakest_assur = {
             "value": "gated",
             "pending_count": 0,
@@ -581,7 +676,11 @@ def extract_chained_base_axes(base_result: Mapping[str, Any]) -> dict[str, Any]:
         reading_mods.append("stale")
     if weakest_reg != "prospective":
         reading_mods.append(weakest_reg)
-    base_head = f"PROVISIONAL {weakest_res}" if weakest_assur.get("value") == "PROVISIONAL" else str(weakest_res)
+    base_head = (
+        f"PROVISIONAL {weakest_res}"
+        if weakest_assur.get("value") == "PROVISIONAL"
+        else str(weakest_res)
+    )
     base_reading = f"{base_head} ({', '.join(reading_mods)})" if reading_mods else base_head
     return {
         "status": "ok",
