@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-12-15
+
+### Added
+- **Standalone Zero-NumPy Parity Runner & Bundle Ingest (`WP32`, `#247`):**
+  - Added workspace distribution `packages/bathos-parity-runner` (`parity-run` CLI) with core depending strictly on the Python standard library + `cisternal-core` (zero `numpy`, `bathos`, `jax`, or `torch`) and optional `[compare]` extra pulling `cisternal-core[numpy]` for explicitly labelled local previews.
+  - Added stdlib schema-layer validation (parity-checked against `bathos.parity.schema`), canonical `.npy`/`.npz` & `str.utf8` (`StringArray`) digest support, preemption-safe per-cell execution with `outputs.npz` + loose `.npy` `--resume` verification, bundle own-anchor, `cli`/`python_callable`/`http` adapters, `cli_help` extractor, black-box degradation & "what this run can and cannot establish" reporting, owner-confirmed `permitted_use_basis` enforcement, packed adapter manifests + per-unit `inputs.json`, and `judgements.jsonl`.
+  - Added `bth parity ingest` (`bathos.parity.ingest`), recomputing raw container array digests, verifying packed manifests and `compared_calls.output_sha256`, importing `judgements.jsonl` into the WP14 ledger, refusing schema-layer disagreement, labelling `self-attested ordering` when unanchored, hydrating standalone runs in `audit_parity_record`, and registering `ParityIngestError`/`ParitySchemaDisagreementError` error codes in `bathos.errors`.
+- **`bathos.invariants` Fold-In (`WP26`, `#244`):**
+  - Added `bathos.invariants` on the WP02 ledger (`admissibility`, `guard`, `plugins`, `verdict`, `reachability`, `provenance`, `reconstructability`, `categorical`, `duplication`, `seams`, `config` with `RedsoxConfig` alias, `matrix`, and `findings`) with zero `jax`/`torch`/`xtrax` dependencies.
+- **Parity Store Sync (`#3951`, `#7255`, `#246`):**
+  - Added `bth parity sync <remote>` (`bathos.parity.sync`) to push/pull parity stores cleanly across hosts.
+
+### Fixed
+- **Supersession-Aware Parity Audit, Pre-Run Store Check & RNG Discovery Starvation (`#4106`, `#245`):**
+  - Aligned `bth parity audit` (`record_audit.py`) and T3 bundle manifests (`report.py`) with `grader._qualifying_superseded_runs_for_cell` so qualifying superseded runs do not cause false breaks.
+  - Added pre/post-run parity store mismatch warnings in `bathos.runner` (`_check_pre_run_parity_store_mismatch` tolerating `ParityStoreConfigError` and `OSError`, backed by `BTH_EVIDENCE_STORES_PATH` recording in `evidence.py:write_cell_evidence`).
+  - Updated `bathos.parity.rng` generator discovery (`_unwrap_roots` + `_SKIPPED_GLOBAL_KEYS`) to prioritize direct closures/bound objects and skip module import dunders (`__loader__`, `__spec__`, `__builtins__`, etc.) so large pytest shards do not starve `_MAX_DISCOVERY_NODES`.
+- **In-Repo Parity Store Guard, Telemetry Isolation & Selective Export Compatibility (`#3951`, `#4088`, `#4084`, `#7255`, `#246`):**
+  - Refused unsafe/in-repo parity store locations by default (`ParityStoreError` unless explicitly opted in), honored `BTH_LOG_DIR` telemetry isolation while skipping `events.*.jsonl` during runlog compaction, and restored Python 3.6 compatibility in `_REMOTE_SELECTIVE_EXPORT_PY`.
+
 ## [0.23.0] - 2026-12-14
 
 ### Added

@@ -10,11 +10,13 @@ bathos is a standalone experiment tracking CLI for a single researcher across 10
 
 ---
 
-## Current Status (as of 2026-12-14)
+## Current Status (as of 2026-12-15)
 
-**Latest: v0.23.0 (2026-12-14) — 7,600+ tests collected.**
+**Latest: v0.23.1 (2026-12-15) — 7,600+ tests collected.**
 
 Full version history is in [`CHANGELOG.md`](CHANGELOG.md). Summary of recent versions:
+
+- **WP26 `bathos.invariants`, WP32 Standalone Runner & Parity Debt Remediation (`v0.23.1`)** — Folded `redsox` into `bathos.invariants` on the WP02 ledger (`WP26`, `#244`); fixed supersession-aware audit/T3 breaks, pre/post-run store mismatch warnings, and `rng.py` discovery starvation (`Debt #4106`, `#245`); resolved in-repo parity store guard + `bth parity sync`, `BTH_LOG_DIR` telemetry isolation, and Python 3.6 export compat (`#3951`, `#4088`, `#4084`, `#246`); and shipped `packages/bathos-parity-runner` (`parity-run` stdlib + `cisternal-core`) + `bth parity ingest` (`WP32`, `#247`)
 
 - **Parity Bundle Pack, History/Claim Binding, Stack-Agnostic Probe Ingest & MCP Root Hardening (`v0.23.0`)** — Fail-closed MCP `project_root` & CWD-independence across `bathos` MCP tools (`#239`, `#7234`); `WP54` parity-store migration onto `cisternal_core.pack` & unconditional `cisternal-core[numpy]` metrics backend (`#240`); `WP51`+`WP47` claim `parity_record` binding, `bth parity history` / `history diff`, & schema-upgrade registry (`#241`); and `WP28`+`WP13` stack-agnostic `ProbeRecord` ingest (`bathos.probe_stack`) & `torch_env` plugin adapter (`#242`, `#3995`)
 
