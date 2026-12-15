@@ -510,6 +510,64 @@ class TestCampaignConcludeCyclopts:
         payload = json.loads(result.output)
         assert payload["status"] == "concluded"
         assert payload["outcome_label"] == "success"
+        assert "requested_outcome_label" not in payload
+
+    def test_conclude_downgraded_emits_effective_outcome_and_requested_outcome(
+        self, populated_warm_catalog, tmp_path, monkeypatch
+    ):
+        from bathos.mcp import campaign_conclude_tool
+        from bathos.obligations import ENFORCE_FLAG, open_obligation
+
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        monkeypatch.setenv(ENFORCE_FLAG, "1")
+
+        db = duckdb.connect(str(populated_warm_catalog / "bathos.db"))
+        try:
+            c_cli = create_campaign(
+                db, name="ObligCli", project_slug="prolix", mode="confirmation"
+            )
+            c_mcp = create_campaign(
+                db, name="ObligMcp", project_slug="prolix", mode="confirmation"
+            )
+        finally:
+            db.close()
+
+        open_obligation(ws, "campaign", c_cli.id, "near_bound", detail="needs check")
+        open_obligation(ws, "campaign", c_mcp.id, "near_bound", detail="needs check")
+
+        # CLI path: stdout is pure JSON with effective 'confounded' + requested_outcome_label
+        cli_res = runner.invoke(
+            app,
+            [
+                "campaign",
+                "conclude",
+                c_cli.id,
+                "--outcome-label",
+                "success",
+                "--catalog-dir",
+                str(populated_warm_catalog),
+                "--workspace-root",
+                str(ws),
+            ],
+        )
+        assert cli_res.exit_code == 0, cli_res.output
+        cli_payload = json.loads(cli_res.stdout)
+        assert cli_payload["status"] == "concluded"
+        assert cli_payload["outcome_label"] == "confounded"
+        assert cli_payload["requested_outcome_label"] == "success"
+        assert "verdict downgraded to 'confounded'" in cli_res.stderr
+
+        # MCP tool path matches CLI output shape
+        mcp_payload = campaign_conclude_tool(
+            campaign_id=c_mcp.id,
+            outcome_label="success",
+            catalog_dir=str(populated_warm_catalog),
+            workspace_root=str(ws),
+        )
+        assert mcp_payload["status"] == "concluded"
+        assert mcp_payload["outcome_label"] == "confounded"
+        assert mcp_payload["requested_outcome_label"] == "success"
 
     def test_missing_outcome_label_is_clean_error(self, populated_warm_catalog):
         db = duckdb.connect(str(populated_warm_catalog / "bathos.db"))

@@ -172,3 +172,51 @@ def test_a105_pin_copy_and_git_pin_bundle_surfaces_exist() -> None:
     assert git_pin.WIP_REF_PREFIX == "refs/bathos/wip"
     assert json.dumps({"ok": True})  # keep stdlib import active
     assert sys.version_info >= (3, 11)
+
+
+def test_verify_checkout_commit_verified_tree_manifest_fallback(tmp_path: Path) -> None:
+    """#3952: myxcel-pushed directory without .git succeeds via verified v2 sidecar manifest."""
+    from tests._sidecar import write_v2_sidecar
+
+    pushed_dir = tmp_path / "pushed_ref"
+    pushed_dir.mkdir()
+    sha = "A1B2C3D4" * 5
+    write_v2_sidecar(pushed_dir, sha.lower())
+
+    res = verify_checkout_commit(pushed_dir)
+    assert res == {
+        "commit": sha.lower(),
+        "dirty": False,
+        "status": "ok",
+        "provenance_source": "myxcel-sidecar",
+    }
+
+
+def test_verify_checkout_commit_tampered_and_unverified_fallback_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """#3952: tampered v2 manifest or unverified v1 sidecar fails closed without leaking SHA."""
+    from tests._sidecar import PUSHED_FILE, write_v1_sidecar, write_v2_sidecar
+
+    tampered = tmp_path / "tampered_ref"
+    tampered.mkdir()
+    write_v2_sidecar(tampered, "b" * 40)
+    (tampered / PUSHED_FILE).write_text("print('tampered')\n", encoding="utf-8")
+
+    tampered_res = verify_checkout_commit(tampered)
+    assert tampered_res["commit"] is None
+    assert tampered_res["dirty"] is None
+    assert tampered_res["status"].startswith("failed:")
+
+    v1_dir = tmp_path / "v1_unverified_ref"
+    v1_dir.mkdir()
+    write_v1_sidecar(v1_dir, "c" * 40)
+
+    v1_res = verify_checkout_commit(v1_dir)
+    assert v1_res["commit"] is None
+    assert v1_res["dirty"] is None
+    assert v1_res["status"].startswith("failed:")
+
+    # Missing repo directory fails closed even if parent has a sidecar
+    missing_res = verify_checkout_commit(tampered / "missing_subdir")
+    assert missing_res == {"commit": None, "dirty": None, "status": "failed:not_a_repo"}

@@ -13,6 +13,7 @@ import dataclasses
 import errno
 import functools
 import importlib
+import io
 import json
 import logging
 import os
@@ -5900,7 +5901,12 @@ def campaign_conclude_tool(
         else None
     )
 
-    from bathos.campaigns import CampaignError, connect_catalog_db, prepare_catalog_for_conclude
+    from bathos.campaigns import (
+        CampaignError,
+        connect_catalog_db,
+        get_campaign,
+        prepare_catalog_for_conclude,
+    )
     from bathos.errors import BathosError
     from bathos.runlog.emit import unit_of_work
 
@@ -5915,29 +5921,57 @@ def campaign_conclude_tool(
             if isinstance(deciding_check_cost, str) and deciding_check_cost.strip().startswith("{"):
                 parsed_cost = _parse_optional_json_dict(deciding_check_cost, "deciding_check_cost")
             parsed_stop_basis = _parse_optional_json_dict(stop_basis, "stop_basis")
-            conclude_campaign(
-                db,
-                campaign_id,
-                outcome_label,
-                conclusion or "",
-                workspace_root=resolved_ws,
-                negative_check=negative_check or None,
-                catalog_dir=cat_dir,
-                ack_suspect=ack_suspect,
-                ack_unverifiable=ack_unverifiable,
-                allow_mixed_estimand=allow_mixed_estimand,
-                ack_unresolved_arms=ack_unresolved_arms,
-                strict_direction=True if strict_direction else None,
-                deciding_check=deciding_check,
-                deciding_check_cost=parsed_cost,
-                escalation_packet_id=escalation_packet_id,
-                stop_basis=parsed_stop_basis,
-            )
-            return {
+            gate_stdout = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(gate_stdout):
+                    conclude_campaign(
+                        db,
+                        campaign_id,
+                        outcome_label,
+                        conclusion or "",
+                        workspace_root=resolved_ws,
+                        negative_check=negative_check or None,
+                        catalog_dir=cat_dir,
+                        ack_suspect=ack_suspect,
+                        ack_unverifiable=ack_unverifiable,
+                        allow_mixed_estimand=allow_mixed_estimand,
+                        ack_unresolved_arms=ack_unresolved_arms,
+                        strict_direction=True if strict_direction else None,
+                        deciding_check=deciding_check,
+                        deciding_check_cost=parsed_cost,
+                        escalation_packet_id=escalation_packet_id,
+                        stop_basis=parsed_stop_basis,
+                    )
+            finally:
+                gate_text = gate_stdout.getvalue()
+                if gate_text:
+                    sys.stderr.write(gate_text)
+
+            # conclude_campaign() may downgrade outcome_label (e.g. to 'confounded') and
+            # may close `db` when post-conclude hooks run; close `db` cleanly and read
+            # back the persisted campaign so CLI/MCP report the effective verdict (#3974).
+            db.close()
+            effective_outcome = outcome_label
+            read_db = connect_catalog_db(cat_dir, read_only=True)
+            if read_db is not None:
+                try:
+                    persisted = get_campaign(read_db, campaign_id, catalog_dir=cat_dir)
+                finally:
+                    read_db.close()
+                if (
+                    persisted is not None
+                    and persisted.status == "concluded"
+                    and persisted.outcome_label
+                ):
+                    effective_outcome = persisted.outcome_label
+            res: dict[str, Any] = {
                 "status": "concluded",
                 "campaign_id": campaign_id,
-                "outcome_label": outcome_label,
+                "outcome_label": effective_outcome,
             }
+            if effective_outcome != outcome_label:
+                res["requested_outcome_label"] = outcome_label
+            return res
         except BreakdownRefused as e:
             return _breakdown_refusal_result(e)
         except BathosError as e:

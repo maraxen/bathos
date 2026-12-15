@@ -25,12 +25,14 @@ import csv
 import hashlib
 import importlib.metadata
 import io
+import re
 import subprocess
 import zipfile
 from pathlib import Path
 from typing import Any
 
 _CHUNK_BYTES = 1024 * 1024
+_COMMIT_40_RE = re.compile(r"^[0-9a-f]{40}\Z")
 
 
 def _sha256_file(path: Path) -> str:
@@ -179,6 +181,36 @@ def verify_executable_release(executable_path: Path | str) -> dict[str, Any]:
     }
 
 
+def _verify_checkout_fallback(repo: Path) -> dict[str, Any]:
+    """Fall back to cisternal tree-manifest verification when git rev-parse fails (#3952)."""
+    if not repo.exists():
+        return {"commit": None, "dirty": None, "status": "failed:not_a_repo"}
+    try:
+        import cisternal.provenance as _cis_prov
+
+        state = _cis_prov.capture_git_state(repo)
+    except Exception as exc:
+        return {"commit": None, "dirty": None, "status": f"failed:{type(exc).__name__}"}
+
+    source = str(getattr(state, "provenance_source", "") or "")
+    if getattr(state, "code_verified", None) is not True:
+        if source == "none":
+            return {"commit": None, "dirty": None, "status": "failed:not_a_repo"}
+        reason = f"unverified:{source}" if source else "unverified"
+        return {"commit": None, "dirty": None, "status": f"failed:{reason}"}
+
+    commit = str(getattr(state, "hash", "") or "").strip().lower()
+    if not _COMMIT_40_RE.fullmatch(commit):
+        return {"commit": None, "dirty": None, "status": "failed:invalid_head"}
+
+    return {
+        "commit": commit,
+        "dirty": bool(getattr(state, "dirty", False)),
+        "status": "ok",
+        "provenance_source": source or "verified",
+    }
+
+
 def verify_checkout_commit(repo_path: Path | str, *, timeout_s: float = 10.0) -> dict[str, Any]:
     """Collect git HEAD commit and dirtiness for a reference checkout. Never raises."""
     repo = Path(repo_path)
@@ -196,9 +228,9 @@ def verify_checkout_commit(repo_path: Path | str, *, timeout_s: float = 10.0) ->
         return {"commit": None, "dirty": None, "status": f"failed:{type(exc).__name__}"}
 
     if head_proc.returncode != 0:
-        return {"commit": None, "dirty": None, "status": "failed:not_a_repo"}
+        return _verify_checkout_fallback(repo)
     commit = head_proc.stdout.strip().lower()
-    if len(commit) != 40:
+    if not _COMMIT_40_RE.fullmatch(commit):
         return {"commit": None, "dirty": None, "status": "failed:invalid_head"}
 
     try:

@@ -32,6 +32,15 @@ import sys
 from typing import Any
 
 
+def _render_success_payload(result: dict, success_template: str | None) -> None:
+    if success_template is not None:
+        print(success_template)
+    elif "message" in result:
+        print(result["message"])
+    else:
+        print(json.dumps(result, indent=2, default=str))
+
+
 def render_or_exit(result: dict, success_template: str | None = None) -> None:
     """Render *result* to stdout, or a stderr message + exit(1) on error.
 
@@ -69,12 +78,11 @@ def render_or_exit(result: dict, success_template: str | None = None) -> None:
     if result.get("supersession_banners"):
         _print_supersession_banner_block(result["supersession_banners"])
 
-    if success_template is not None:
-        print(success_template)
-    elif "message" in result:
-        print(result["message"])
-    else:
-        print(json.dumps(result, indent=2, default=str))
+    if result.get("validation_ok") is False:
+        _render_success_payload(result, success_template)
+        raise SystemExit(1)
+
+    _render_success_payload(result, success_template)
 
 
 def _print_branch_warning_block(warnings: list[str]) -> None:
