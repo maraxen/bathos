@@ -1902,6 +1902,7 @@ def _conclude_campaign_impl(
     # Union Gate below already resolved membership -- avoids a second identical
     # catalog scan (warm campaign_runs union cool-tier parquet) for the same call.
     precomputed_member_ids: list[str] | None = None
+    precomputed_gate_runs: dict[str, Any] | None = None
 
     from bathos.runlog.emit import current_mode as _current_mode
 
@@ -2207,6 +2208,7 @@ def _conclude_campaign_impl(
         gate_runs = fetch_member_runs(
             db, members, catalog_dir, cool_runs=cool_runs, log_mode=gate_log_mode
         )
+        precomputed_gate_runs = gate_runs
         gate_findings = check_runs(gate_runs, workspace_root, db=db, log_mode=gate_log_mode)
         # D6: a near-bound member needs a discharged fork record that says it is cited
         gate_findings += check_near_bound(gate_runs, workspace_root, db=db, log_mode=gate_log_mode)
@@ -2698,9 +2700,13 @@ def _conclude_campaign_impl(
         )
         rb_log_mode = _log_mode(catalog_dir)
         rb_fetched = (
-            fetch_member_runs(db, rb_member_ids, catalog_dir, log_mode=rb_log_mode)
-            if rb_member_ids
-            else {}
+            precomputed_gate_runs
+            if precomputed_gate_runs is not None
+            else (
+                fetch_member_runs(db, rb_member_ids, catalog_dir, log_mode=rb_log_mode)
+                if rb_member_ids
+                else {}
+            )
         )
         rb_runs = [r for r in rb_fetched.values() if r is not None]
         ratchet_summary = evaluate_campaign_ratchets(
