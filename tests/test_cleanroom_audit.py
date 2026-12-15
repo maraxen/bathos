@@ -594,7 +594,7 @@ def test_wp25_spec_leak_scan_deterministic_and_adjudicated(tmp_path: Path) -> No
     adjudications = [
         {
             "id": f"jdg_adj_{idx:08d}",
-            "step": "adjudicate_spec_leak",
+            "step": "issue_clean_room",
             "subject": f"spec_flag:{flag['flag_id']}",
             "choice": "false_positive_safe",
             "rationale": "Reviewed and cleared",
@@ -1546,3 +1546,332 @@ def test_wp29b_tampered_cleanroom_audit_missing_audit_only_and_invalid_target(
             start_dir=cr["repo"],
             track_run=False,
         )
+
+
+def test_wp25_nc_tampered_judgement_chain_fails_closed(tmp_path: Path) -> None:
+    fx = _setup_wp25_workspace(tmp_path)
+    append_judgement(
+        fx["store_dir"],
+        {
+            "id": "jdg_aaaabbbbcccc9999",
+            "step": "issue_clean_room",
+            "subject": f"commit:{fx['impl_commit']}",
+            "choice": "verified",
+            "rationale": "initial entry",
+            "wrong_if": "differs",
+            "actor": {"kind": "agent", "name": "helper", "dispatch_id": "dsp_9999888877776666"},
+            "created_at": "2026-12-08T10:10:00Z",
+        },
+    )
+    # Tamper fragment JSON in place (agent -> person) without updating entry_hash: verify_chain must fail closed.
+    import pyarrow.parquet as pq
+
+    ledger_dir = fx["store_dir"] / "judgements" / "ledger"
+    frag = sorted(ledger_dir.glob("*.parquet"))[0]
+    table = pq.read_table(frag)
+    rows = table.to_pylist()
+    rows[0]["payload"] = rows[0]["payload"].replace('"agent"', '"person"')
+    import pyarrow as pa
+
+    pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), frag)
+
+    with pytest.raises(CleanroomAuditError, match="chain verification failed"):
+        audit_cleanroom_record(
+            fx["record_id"],
+            store=fx["store"],
+            worktree=fx["repo"],
+            impl_paths=["src/clean_impl.py"],
+            policy_path=fx["policy_path"],
+            upstream_checkout=fx["upstream"],
+            spec_path=fx["spec_file"],
+            dispatch_records=[fx["dispatch_file"]],
+            transcript_paths=[fx["transcript_file"]],
+            base_commit=fx["base_sha"],
+        )
+
+
+def test_wp25_nc_subagent_only_does_not_authorize_parent_or_dispatch_mismatch(
+    tmp_path: Path,
+) -> None:
+    store_dir = tmp_path / "store"
+    store = ParityStore(store_dir)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    base_sha = _git_init(repo)
+
+    decl_toml = """\
+[parity]
+record_id = "rec-sub-only"
+
+[implementation]
+name = "sub_only"
+repo = "https://github.com/bathos-tests/sub_only"
+paths = ["src/clean_pkg"]
+
+[provenance]
+implementer_sessions = ["S_orch"]
+"""
+    decl_sha = store.put_bytes(decl_toml.encode("utf-8"))
+    append_entry(
+        store,
+        kind=KIND_DECLARATION,
+        record_id="rec-sub-only",
+        declaration_sha256=decl_sha,
+        pair_key=pair_key_string(pair_identity_key(tomllib.loads(decl_toml))),
+        payload={"record_id": "rec-sub-only"},
+    )
+    pol_path = tmp_path / "pol.toml"
+    gen = policy_generate_payload(
+        record="rec-sub-only",
+        mode="enforce",
+        worktree=str(repo),
+        output=str(pol_path),
+        write_marker=True,
+        parity_store=str(store_dir),
+        surface="claude_code",
+    )
+    person = JudgementActor(kind="person", name="Marielle Rossi")
+    open_session(
+        store,
+        record_id="rec-sub-only",
+        role="implementer",
+        surface="claude_code",
+        pair=SessionPair("S_orch", "dsp_sub0000000000001"),
+        agent_id="agent-sub1",
+        opened_by=person,
+        prompt_author=person,
+        prompt_sha256="a" * 64,
+        deny_policy_sha256=gen["deny_policy_sha256"],
+        worktree=repo,
+        spec_sha256="b" * 64,
+    )
+
+    # 1. Parent ("S_orch", "") commits without agent_id & rogue dispatch trailer tries to hijack dsp_sub0000000000001.
+    _git_commit_file(
+        repo,
+        "src/clean_pkg/mod.py",
+        "x = 1\n",
+        "Parent commit without agent_id\n\nBathos-Session: S_orch\n",
+    )
+    _git_commit_file(
+        repo,
+        "src/clean_pkg/mod2.py",
+        "y = 2\n",
+        "Session spoof with good Dispatch-Id\n\nBathos-Session: sess-rogue\nDispatch-Id: dsp_sub0000000000001\n",
+    )
+
+    # 2. Undeclared parent ("S_orch", "") writes relative path inside directory impl_paths=["src/clean_pkg"].
+    parent_tf = tmp_path / "parent.jsonl"
+    parent_tf.write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "sessionId": "S_orch",
+                "cwd": str(repo),
+                "timestamp": "2026-12-08T10:00:00Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "w1",
+                            "name": "Write",
+                            "input": {"file_path": "src/clean_pkg/mod.py"},
+                        }
+                    ],
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rogue_dispatch = tmp_path / "rogue_dsp.jsonl"
+    rogue_dispatch.write_text(
+        json.dumps(
+            {
+                "kind": "mint",
+                "dispatch_id": "dsp_bad0000000000002",
+                "session_id": "S_orch",
+                "cwd": str(repo),
+                "record_id": "rec-sub-only",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    res = audit_cleanroom_record(
+        "rec-sub-only",
+        store=store,
+        worktree=repo,
+        impl_paths=["src/clean_pkg"],
+        policy_path=pol_path,
+        dispatch_records=[rogue_dispatch],
+        transcript_paths=[parent_tf],
+        base_commit=base_sha,
+    )
+    codes = {f["code"] for f in res["findings"]}
+    assert "UNDECLARED_COMMITTING_SESSION" in codes
+    assert "UNDECLARED_TRANSCRIPT_EDITOR" in codes
+    assert "UNDECLARED_DISPATCH_SESSION" in codes
+    assert res["l3"] is False
+
+
+def test_wp25_seal_join_isolation_negative_judgement_and_broken_symlink_audit(
+    tmp_path: Path,
+) -> None:
+    # 1. Negative / withdrawing judgement choices must NOT clear spec leaks.
+    leaky = scan_spec_leaks(
+        spec_text="Call `compute_scaled_scores(a, b)`.",
+        upstream_identifiers=["compute_scaled_scores"],
+        adjudications=[
+            {
+                "id": "jdg_neg",
+                "step": "issue_clean_room",
+                "subject": "anything",
+                "flag_ids": [],
+                "choice": "withdrawn",
+                "wrong_if": "never",
+                "actor": {"kind": "person", "name": "Marielle Rossi"},
+            }
+        ],
+    )
+    fid = leaky["flags"][0]["flag_id"]
+    for bad_choice in ("withdrawn", "leak_confirmed", "blocked", "denied", "fail", "reject"):
+        res_neg = scan_spec_leaks(
+            spec_text="Call `compute_scaled_scores(a, b)`.",
+            upstream_identifiers=["compute_scaled_scores"],
+            adjudications=[
+                {
+                    "id": "jdg_neg2",
+                    "step": "issue_clean_room",
+                    "subject": f"spec_flag:{fid}",
+                    "choice": bad_choice,
+                    "wrong_if": "leaks",
+                    "actor": {"kind": "person", "name": "Marielle Rossi"},
+                }
+            ],
+        )
+        assert res_neg["clean"] is False
+
+    # 2. Seal join_agent_id must NOT transfer onto a sibling top-level open sharing session_id.
+    store = ParityStore(tmp_path / "iso_store")
+    repo = tmp_path / "iso_repo"
+    repo.mkdir()
+    base_sha = _git_init(repo)
+    decl_toml = """\
+[parity]
+record_id = "rec-join-iso"
+
+[implementation]
+name = "iso"
+repo = "https://github.com/bathos-tests/iso"
+paths = ["src/a.py"]
+"""
+    dsha = store.put_bytes(decl_toml.encode("utf-8"))
+    append_entry(
+        store,
+        kind=KIND_DECLARATION,
+        record_id="rec-join-iso",
+        declaration_sha256=dsha,
+        pair_key=pair_key_string(pair_identity_key(tomllib.loads(decl_toml))),
+        payload={"record_id": "rec-join-iso"},
+    )
+    from bathos.parity.cleanroom_session import seal_session, session_key
+
+    person = JudgementActor(kind="person", name="Marielle Rossi")
+    open_session(
+        store,
+        record_id="rec-join-iso",
+        role="implementer",
+        surface="claude_code",
+        pair=SessionPair("S_multi", ""),
+        opened_by=person,
+        prompt_author=person,
+        prompt_sha256="a" * 64,
+        worktree=repo,
+        spec_sha256="b" * 64,
+    )
+    sub_pair = SessionPair("S_multi", "dsp_sub1111111111111")
+    open_session(
+        store,
+        record_id="rec-join-iso",
+        role="implementer",
+        surface="claude_code",
+        pair=sub_pair,
+        opened_by=person,
+        prompt_author=person,
+        prompt_sha256="a" * 64,
+        worktree=repo,
+        spec_sha256="b" * 64,
+    )
+    t_file = tmp_path / "iso_t.jsonl"
+    t_file.write_text('{"type":"user","sessionId":"S_multi","cwd":"/tmp"}\n', encoding="utf-8")
+    d_file = tmp_path / "iso_dsp.jsonl"
+    d_file.write_text(
+        json.dumps(
+            {
+                "kind": "mint",
+                "dispatch_id": "dsp_sub1111111111111",
+                "session_id": "S_multi",
+                "cwd": str(repo),
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "kind": "join",
+                "dispatch_id": "dsp_sub1111111111111",
+                "agent_id": "sub-joined-only",
+                "cwd": str(repo),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    _git_commit_file(
+        repo,
+        "src/a.py",
+        "x = 1\n",
+        "Add src/a.py\n\nBathos-Session: S_multi\n",
+    )
+    seal_session(
+        store,
+        record_id="rec-join-iso",
+        role="implementer",
+        key=session_key("claude_code", sub_pair),
+        segment=0,
+        transcript=t_file,
+        dispatch_records=d_file,
+    )
+    res_iso = audit_cleanroom_record(
+        "rec-join-iso",
+        store=store,
+        worktree=repo,
+        impl_paths=["src/a.py"],
+        base_commit=base_sha,
+    )
+    assert any(s["session_id"] == "S_multi" and s["agent_id"] == "" for s in res_iso["sessions"])
+    assert any(
+        s["session_id"] == "S_multi" and s["agent_id"] == "sub-joined-only"
+        for s in res_iso["sessions"]
+    )
+
+    # 3. Broken symlink at cleanroom/audits/<id>.json triggers SHA_MISMATCH:cleanroom_audit in WP29b.
+    cr = _build_wp29b_record(tmp_path / "sym_cr", record_id="wp29b-sym-1", clean_room=True)
+    cr_store = cr["store"]
+    ap = cleanroom_audit_path(cr_store, cr["record_id"])
+    ap.parent.mkdir(parents=True, exist_ok=True)
+    ap.symlink_to(tmp_path / "nonexistent_target.json")
+    sym_verdict = audit_parity_record(
+        cr["record_id"],
+        decl_path=cr["decl_path"],
+        result_path=cr["result_path"],
+        report_path=cr["report_path"],
+        parity_store=cr["store_dir"],
+        catalog_dir=cr["cat_dir"],
+        start_dir=cr["repo"],
+        track_run=False,
+    )
+    assert sym_verdict["ok"] is False
+    assert any(b["code"] == "SHA_MISMATCH:cleanroom_audit" for b in sym_verdict["breaks"])

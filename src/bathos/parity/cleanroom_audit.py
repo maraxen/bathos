@@ -255,11 +255,42 @@ def _load_declaration_and_sessions_from_store(
     return declaration, opens, seals
 
 
+def _has_symlink_below(path: Path, root: Path) -> bool:
+    """Return True if *path* or any intermediate directory down from *root* is a symlink."""
+    cur = path
+    while cur != root:
+        if cur.is_symlink():
+            return True
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return False
+
+
+_NEGATIVE_JUDGEMENT_CHOICES: frozenset[str] = frozenset(
+    {
+        "withdrawn",
+        "leak_confirmed",
+        "blocked",
+        "denied",
+        "fail",
+        "reject",
+        "rejected",
+        "unsafe",
+        "unverified",
+    }
+)
+
+
 def _is_valid_person_judgement(j: Mapping[str, Any]) -> bool:
     actor = j.get("actor")
     if not isinstance(actor, Mapping) or str(actor.get("kind") or "").strip() != "person":
         return False
-    return bool(str(j.get("wrong_if") or "").strip())
+    if not str(j.get("wrong_if") or "").strip():
+        return False
+    choice = str(j.get("choice") or "").strip().lower()
+    return bool(choice) and choice not in _NEGATIVE_JUDGEMENT_CHOICES
 
 
 def _load_person_judgements(store: ParityStore) -> list[dict[str, Any]]:
@@ -270,9 +301,14 @@ def _load_person_judgements(store: ParityStore) -> list[dict[str, Any]]:
     from bathos.parity.ledger import ParityLedgerError, read_entries, verify_chain
 
     try:
-        verify_chain(j_root)
+        verdict = verify_chain(j_root)
     except ParityLedgerError as exc:
         raise CleanroomAuditError(f"Judgement ledger integrity check failed: {exc}") from exc
+    if not verdict.ok:
+        raise CleanroomAuditError(
+            f"Judgement ledger chain verification failed at {j_root}: "
+            f"{verdict.reason or verdict.first_broken}"
+        )
 
     parsed_rows: list[dict[str, Any]] = []
     superseded_ids: set[str] = set()
@@ -370,9 +406,10 @@ def collect_committing_sessions(
     impl_paths: Sequence[str],
     declared_session_ids: Collection[str],
     declared_session_keys: Collection[str] = (),
-    declared_agent_ids: Collection[str] = (),
+    declared_agent_ids: Collection[str] = (),  # noqa: ARG001 — kept for caller compatibility
     declared_pairs: Collection[tuple[str, str]] = (),
     declared_dispatch_ids: Collection[str] = (),
+    dispatch_expected_pairs: Mapping[str, tuple[str, str]] | None = None,
     base_commit: str = "",
     person_judgements: Sequence[Mapping[str, Any]] = (),
     explicit_commit_judgements: Mapping[str, Mapping[str, Any]] | None = None,
@@ -457,17 +494,27 @@ def collect_committing_sessions(
         timeout=30,
     )
     findings: list[dict[str, Any]] = []
-    dirty_lines = [ln.strip() for ln in status_proc.stdout.splitlines() if ln.strip()]
-    if dirty_lines:
+    if status_proc.returncode != 0:
         findings.append(
             {
-                "code": "DIRTY_IMPL_PATH",
+                "code": "UNVERIFIED_COMMIT_HISTORY",
                 "severity": "fail",
                 "supplementary": False,
-                "files": dirty_lines,
-                "message": f"Uncommitted changes under declared implementation paths in {repo}: {dirty_lines}",
+                "message": f"git status failed in {repo}: {status_proc.stderr.strip()}",
             }
         )
+    else:
+        dirty_lines = [ln.strip() for ln in status_proc.stdout.splitlines() if ln.strip()]
+        if dirty_lines:
+            findings.append(
+                {
+                    "code": "DIRTY_IMPL_PATH",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "files": dirty_lines,
+                    "message": f"Uncommitted changes under declared implementation paths in {repo}: {dirty_lines}",
+                }
+            )
 
     rev_range = f"{eff_base}..HEAD" if eff_base else "HEAD"
     sep_rec = "\x1e"
@@ -518,12 +565,10 @@ def collect_committing_sessions(
     declared_keys = {str(x) for x in declared_session_keys if str(x)}
     declared_dids = {str(x) for x in declared_dispatch_ids if str(x)}
     pair_set: set[tuple[str, str]] = {(str(s), str(a)) for s, a in declared_pairs if str(s)}
-    for sid in declared_ids:
-        pair_set.add((sid, ""))
-    for aid in declared_agent_ids:
-        if aid:
-            for sid in declared_ids:
-                pair_set.add((sid, str(aid)))
+    if not pair_set:
+        for sid in declared_ids:
+            pair_set.add((sid, ""))
+    did_map = dict(dispatch_expected_pairs or {})
 
     for chunk in proc.stdout.split(sep_rec):
         chunk = chunk.strip()
@@ -553,12 +598,23 @@ def collect_committing_sessions(
 
         if sess_ref:
             valid_id = bool(_SESSION_ID_RE.match(sess_ref))
+            exp_did_pair = did_map.get(dispatch_id) if dispatch_id else None
+            did_ok = bool(dispatch_id) and (
+                dispatch_id in declared_dids
+                and (
+                    exp_did_pair == (sess_ref, agent_id)
+                    if exp_did_pair is not None
+                    else ((sess_ref, agent_id) in pair_set)
+                )
+            )
             is_declared = valid_id and (
                 (sess_ref, agent_id) in pair_set
                 or (
-                    sess_ref in declared_keys and (not agent_id or (sess_ref, agent_id) in pair_set)
+                    sess_ref in declared_keys
+                    and (not agent_id or (sess_ref, agent_id) in pair_set)
+                    and ((sess_ref, agent_id) in pair_set)
                 )
-                or (bool(dispatch_id) and dispatch_id in declared_dids and not agent_id)
+                or did_ok
             )
             if is_declared:
                 mapped_via = "trailer"
@@ -700,6 +756,7 @@ def collect_dispatch_records(
     declared_session_ids: Collection[str],
     declared_dispatch_ids: Collection[str] = (),
     declared_pairs: Collection[tuple[str, str]] = (),
+    dispatch_expected_pairs: Mapping[str, tuple[str, str]] | None = None,
     explicit_files: Sequence[Path | str] = (),
 ) -> dict[str, Any]:
     """Collector 2: read praxia dispatch / agent result records."""
@@ -739,8 +796,10 @@ def collect_dispatch_records(
     declared_sids = {str(s) for s in declared_session_ids if str(s)}
     declared_dids = {str(d) for d in declared_dispatch_ids if str(d)}
     pair_set: set[tuple[str, str]] = {(str(s), str(a)) for s, a in declared_pairs if str(s)}
-    for s in declared_sids:
-        pair_set.add((s, ""))
+    if not pair_set:
+        for s in declared_sids:
+            pair_set.add((s, ""))
+    did_map = dict(dispatch_expected_pairs or {})
 
     # Pair mint (session_id/cwd) and join (agent_id) by dispatch_id across all files.
     mint_by_did: dict[str, dict[str, str]] = {}
@@ -841,8 +900,14 @@ def collect_dispatch_records(
         )
         matches_record = rec_rid == record_id
         pair_declared = bool(sid) and (sid, aid) in pair_set
-        did_declared = bool(did and did in declared_dids)
-        matches_declared = pair_declared or (did_declared and (not sid or sid in declared_sids))
+        did_declared = False
+        if did and did in declared_dids:
+            exp_did_pair = did_map.get(did)
+            if exp_did_pair is not None:
+                did_declared = (sid, aid) == exp_did_pair or (not sid and not aid)
+            else:
+                did_declared = (sid, aid) in pair_set or not sid
+        matches_declared = pair_declared or did_declared
         if not (matches_record or matches_declared or in_worktree):
             continue
 
@@ -928,22 +993,28 @@ def _extract_write_target_paths(tool_input: Any) -> list[str]:
 
 
 def _path_matches_impl_paths(target: str, impl_paths: Sequence[str], worktree: Path | None) -> bool:
-    if not impl_paths:
+    if not impl_paths or not target.strip():
         return False
     norm_target = target.strip().replace("\\", "/")
-    t_real = os.path.realpath(target) if worktree and Path(target).is_absolute() else ""
+    if worktree is not None:
+        raw_p = Path(target.strip())
+        t_real = os.path.realpath(raw_p if raw_p.is_absolute() else (worktree / raw_p))
+        for raw_ip in impl_paths:
+            ip = raw_ip.strip().replace("\\", "/").lstrip("./")
+            if not ip:
+                continue
+            cand_real = os.path.realpath(worktree / ip)
+            if t_real == cand_real or t_real.startswith(cand_real.rstrip(os.sep) + os.sep):
+                return True
+        return False
+
+    clean_t = norm_target.lstrip("./")
     for raw_ip in impl_paths:
-        ip = raw_ip.strip().replace("\\", "/").lstrip("./")
+        ip = raw_ip.strip().replace("\\", "/").lstrip("./").rstrip("/")
         if not ip:
             continue
-        if norm_target == ip or norm_target.endswith("/" + ip):
+        if clean_t == ip or clean_t.startswith(ip + "/"):
             return True
-        if worktree is not None:
-            cand_real = os.path.realpath(worktree / ip)
-            if t_real and (
-                t_real == cand_real or t_real.startswith(cand_real.rstrip(os.sep) + os.sep)
-            ):
-                return True
     return False
 
 
@@ -964,15 +1035,22 @@ def collect_transcript_events(
     findings: list[dict[str, Any]] = []
     cas_expected_shas: dict[str, str] = {}
 
-    def _add_file(p: Path, *, expected_sha: str = "", explicit: bool = False) -> None:
-        if p.is_symlink():
+    def _add_file(
+        p: Path,
+        *,
+        expected_sha: str = "",
+        explicit: bool = False,
+        symlink_root: Path | None = None,
+    ) -> None:
+        is_sym = _has_symlink_below(p, symlink_root) if symlink_root is not None else p.is_symlink()
+        if is_sym or (explicit and p.parent.is_symlink()):
             findings.append(
                 {
                     "code": "TRANSCRIPT_CORRUPT",
                     "severity": "fail",
                     "supplementary": False,
                     "path": str(p),
-                    "message": f"Refusing symlinked transcript path: {p}",
+                    "message": f"Refusing symlinked transcript path or parent dir: {p}",
                 }
             )
             return
@@ -999,17 +1077,32 @@ def collect_transcript_events(
     for raw_p in transcript_paths:
         if str(raw_p).strip():
             cand = Path(raw_p).expanduser()
-            _add_file(cand if cand.is_symlink() else cand.resolve(), explicit=True)
+            _add_file(
+                cand if (cand.is_symlink() or cand.parent.is_symlink()) else cand.resolve(),
+                explicit=True,
+            )
 
     if archive_dir is not None and str(archive_dir).strip():
-        arch = Path(archive_dir).expanduser().resolve()
-        if arch.is_dir():
-            for _slug, tf in discover_transcript_files(arch):
-                _add_file(tf)
-            for direct in sorted(arch.glob("*.jsonl")):
-                _add_file(direct)
-            for sub in sorted(arch.glob("*/subagents/*.jsonl")):
-                _add_file(sub)
+        arch_raw = Path(archive_dir).expanduser()
+        if arch_raw.is_symlink():
+            findings.append(
+                {
+                    "code": "TRANSCRIPT_CORRUPT",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "path": str(arch_raw),
+                    "message": f"Refusing symlinked transcript archive_dir: {arch_raw}",
+                }
+            )
+        else:
+            arch = arch_raw.resolve()
+            if arch.is_dir():
+                for _slug, tf in discover_transcript_files(arch):
+                    _add_file(tf, symlink_root=arch)
+                for direct in sorted(arch.glob("*.jsonl")):
+                    _add_file(direct, symlink_root=arch)
+                for sub in sorted(arch.glob("*/subagents/*.jsonl")):
+                    _add_file(sub, symlink_root=arch)
 
     if store is not None:
         for seal in seal_entries:
@@ -1030,12 +1123,13 @@ def collect_transcript_events(
         tdir = store.root / "cleanroom" / "transcripts"
         if tdir.is_dir():
             for jf in sorted(tdir.rglob("*.jsonl")):
-                _add_file(jf)
+                _add_file(jf, symlink_root=tdir)
 
     declared_sids = {str(s) for s in declared_session_ids if str(s)}
     pair_set: set[tuple[str, str]] = {(str(s), str(a)) for s, a in declared_pairs if str(s)}
-    for s in declared_sids:
-        pair_set.add((s, ""))
+    if not pair_set:
+        for s in declared_sids:
+            pair_set.add((s, ""))
 
     sessions: dict[tuple[str, str], dict[str, Any]] = {}
     tool_calls: list[dict[str, Any]] = []
@@ -1166,8 +1260,7 @@ def collect_transcript_events(
                     }
                 )
                 if (
-                    (declared_sids or pair_set)
-                    and not is_decl
+                    not is_decl
                     and tool_name in _WRITE_TOOL_NAMES
                     and any(
                         _path_matches_impl_paths(tp, impl_paths, worktree)
@@ -2050,10 +2143,10 @@ def audit_cleanroom_record(
                 eff_paths = [str(p).strip() for p in ps if str(p).strip()]
                 break
 
-    # Corroborate seal join_agent_id onto opens and declared pairs/aids (P1-3).
+    # Corroborate seal join_agent_id strictly by session_key or dispatch_id (P1-2).
     join_by_key: dict[str, str] = {}
-    join_by_sid: dict[str, str] = {}
     join_by_did: dict[str, str] = {}
+    sid_only_joins: dict[str, list[str]] = {}
     for seal in impl_seals:
         ce = seal.get("collector_evidence")
         join_aid = str(
@@ -2068,10 +2161,16 @@ def audit_cleanroom_record(
         sdid = str(seal.get("dispatch_id") or "").strip()
         if skey:
             join_by_key[skey] = join_aid
-        if ssid:
-            join_by_sid[ssid] = join_aid
         if sdid:
             join_by_did[sdid] = join_aid
+        if not skey and not sdid and ssid:
+            sid_only_joins.setdefault(ssid, []).append(join_aid)
+
+    unsealed_empty_opens_by_sid: dict[str, int] = {}
+    for op in impl_opens:
+        sid = str(op.get("session_id") or "").strip()
+        if sid and not op.get("dispatch_id") and not op.get("agent_id"):
+            unsealed_empty_opens_by_sid[sid] = unsealed_empty_opens_by_sid.get(sid, 0) + 1
 
     declared_sids: set[str] = {
         str(op.get("session_id") or "") for op in impl_opens if op.get("session_id")
@@ -2086,20 +2185,35 @@ def audit_cleanroom_record(
         str(op.get("agent_id") or "") for op in impl_opens if op.get("agent_id")
     }
     declared_pairs: set[tuple[str, str]] = set()
+    dispatch_expected_pairs: dict[str, tuple[str, str]] = {}
     open_policy_shas: dict[str, str] = {}
+    resolved_open_aids: list[tuple[Mapping[str, Any], str]] = []
     for op in impl_opens:
         sid = str(op.get("session_id") or "").strip()
         skey = str(op.get("session_key") or "").strip()
         sdid = str(op.get("dispatch_id") or "").strip()
         aid = str(op.get("agent_id") or "").strip()
-        corrob_aid = join_by_key.get(skey) or join_by_did.get(sdid) or join_by_sid.get(sid) or ""
+        sid_fallback = (
+            sid_only_joins[sid][0]
+            if (
+                not skey
+                and not sdid
+                and sid
+                and len(sid_only_joins.get(sid, [])) == 1
+                and unsealed_empty_opens_by_sid.get(sid, 0) == 1
+            )
+            else ""
+        )
+        corrob_aid = join_by_key.get(skey) or join_by_did.get(sdid) or sid_fallback
         eff_aid = aid or corrob_aid
+        resolved_open_aids.append((op, eff_aid))
         if eff_aid:
             declared_aids.add(eff_aid)
         if sid:
-            declared_pairs.add((sid, aid))
-            if corrob_aid:
-                declared_pairs.add((sid, corrob_aid))
+            # Subagent opens authorize (sid, eff_aid) strictly; never implicitly grant (sid, "").
+            declared_pairs.add((sid, eff_aid))
+            if sdid:
+                dispatch_expected_pairs[sdid] = (sid, eff_aid)
             op_sha = str(op.get("deny_policy_sha256") or "").strip().lower()
             if re.fullmatch(r"[0-9a-f]{64}", op_sha):
                 open_policy_shas[sid] = op_sha
@@ -2109,9 +2223,12 @@ def audit_cleanroom_record(
         if isinstance(prov, Mapping) and isinstance(prov.get("implementer_sessions"), list):
             for s in prov["implementer_sessions"]:
                 if isinstance(s, str) and s.strip():
-                    declared_sids.add(s.strip())
-                    declared_keys.add(s.strip())
-                    declared_pairs.add((s.strip(), ""))
+                    sname = s.strip()
+                    declared_sids.add(sname)
+                    declared_keys.add(sname)
+                    # Only authorize (sname, "") for legacy provenance lists when no explicit subagent/open pairs exist for sname.
+                    if not any(ps == sname for ps, _pa in declared_pairs):
+                        declared_pairs.add((sname, ""))
 
     # Base commit before clean-room implementation, if recorded at first open
     eff_base = base_commit.strip()
@@ -2146,6 +2263,7 @@ def audit_cleanroom_record(
             declared_agent_ids=declared_aids,
             declared_pairs=declared_pairs,
             declared_dispatch_ids=declared_dids,
+            dispatch_expected_pairs=dispatch_expected_pairs,
             base_commit=eff_base,
             person_judgements=person_judgements,
             explicit_commit_judgements=commit_judgements,
@@ -2158,6 +2276,7 @@ def audit_cleanroom_record(
         declared_session_ids=declared_sids,
         declared_dispatch_ids=declared_dids,
         declared_pairs=declared_pairs,
+        dispatch_expected_pairs=dispatch_expected_pairs,
         explicit_files=dispatch_records,
     )
 
@@ -2175,16 +2294,8 @@ def audit_cleanroom_record(
 
     # Merge sessions (each carrying session_id, agent_id ("" for top-level), working_dir per A15)
     merged_sessions: dict[tuple[str, str], dict[str, Any]] = {}
-    for op in impl_opens:
+    for op, aid in resolved_open_aids:
         sid = str(op.get("session_id") or "").strip()
-        skey = str(op.get("session_key") or "").strip()
-        sdid = str(op.get("dispatch_id") or "").strip()
-        aid = (
-            str(op.get("agent_id") or "").strip()
-            or join_by_key.get(skey, "")
-            or join_by_did.get(sdid, "")
-            or join_by_sid.get(sid, "")
-        )
         if sid:
             merged_sessions[(sid, aid)] = {
                 "session_id": sid,

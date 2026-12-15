@@ -1487,7 +1487,14 @@ def _check_cleanroom_links(
 
     cr_audit_path = cleanroom_audit_path(store, record_id)
     cr_audit: dict[str, Any] | None = None
-    if not cr_audit_path.is_file():
+    if os.path.lexists(cr_audit_path) and cr_audit_path.is_symlink():
+        _add_break(
+            breaks,
+            "SHA_MISMATCH:cleanroom_audit",
+            f"Clean-room L3 audit path {cr_audit_path} is a symlink (refused)",
+            path=str(cr_audit_path),
+        )
+    elif not cr_audit_path.is_file():
         _add_break(
             breaks,
             "CLEANROOM_LOG_MISSING",
