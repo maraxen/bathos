@@ -78,11 +78,9 @@ def render_or_exit(result: dict, success_template: str | None = None) -> None:
     if result.get("supersession_banners"):
         _print_supersession_banner_block(result["supersession_banners"])
 
-    if result.get("validation_ok") is False:
-        _render_success_payload(result, success_template)
-        raise SystemExit(1)
-
     _render_success_payload(result, success_template)
+    if result.get("validation_ok") is False:
+        raise SystemExit(1)
 
 
 def _print_branch_warning_block(warnings: list[str]) -> None:
