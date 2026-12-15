@@ -3239,20 +3239,33 @@ def _extract_result_field(data: dict[str, Any], field_path: str) -> tuple[bool, 
     return False, None
 
 
+_FOLDED_RESULT_CONTROL_KEYS: frozenset[str] = frozenset(
+    {"epistemic_outcome", "deciding_check_for", "parity_regime", "ratchet", "reaped"}
+)
+
+
 def read_run_result_metadata(
     run: Any, catalog_dir: Path | None, *, db: Any = None
 ) -> dict[str, Any]:
     """Read a run's emitted result JSON dict from ``run.metadata`` or log-mode ``run.finished``."""
     raw_meta = getattr(run, "metadata", None)
+    inline_meta: dict[str, Any] = {}
     if isinstance(raw_meta, dict) and raw_meta:
-        return raw_meta
-    if isinstance(raw_meta, str) and raw_meta.strip() and raw_meta.strip() != "{}":
+        inline_meta = raw_meta
+    elif isinstance(raw_meta, str) and raw_meta.strip() and raw_meta.strip() != "{}":
         try:
             parsed = json.loads(raw_meta)
             if isinstance(parsed, dict) and parsed:
-                return parsed
+                inline_meta = parsed
         except (json.JSONDecodeError, TypeError):
             pass
+
+    # If inline_meta already holds non-folded keys (legacy/warm/cool run or already fetched from
+    # run.finished), return it directly without an extra DB lookup. When inline_meta is empty or
+    # carries only keys folded into idx.runs.metadata by fold_run (`ratchet`, `epistemic_outcome`,
+    # etc.), fall through to read the full emitted result payload from `run.finished` (#4023).
+    if inline_meta and not (set(inline_meta) <= _FOLDED_RESULT_CONTROL_KEYS):
+        return inline_meta
 
     # In log mode (BTH_LOG_MODE=1), fold_run does not copy run.finished.data.metadata
     # into idx.runs.metadata; read it from the run.finished event when available.
@@ -3282,15 +3295,15 @@ def read_run_result_metadata(
                             if isinstance(m, str) and m.strip():
                                 parsed_m = json.loads(m)
                                 if isinstance(parsed_m, dict):
-                                    return parsed_m
+                                    return {**inline_meta, **parsed_m}
                             elif isinstance(m, dict):
-                                return m
+                                return {**inline_meta, **m}
                 finally:
                     if owns_con:
                         con.close()
         except Exception as exc:
             logger.debug("Could not read result metadata from events db for %s: %s", run_id, exc)
-    return {}
+    return inline_meta
 
 
 def check_calibration_source_ref(

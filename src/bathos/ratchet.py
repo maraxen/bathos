@@ -957,6 +957,7 @@ def evaluate_campaign_ratchets(
     """
     from bathos.breakdown_gate import Unresolvable, resolve_run_sidecar
     from bathos.catalog import read_runs
+    from bathos.direction import _resolve_project_slug
     from bathos.obligations import _read as read_obligation
     from bathos.obligations import ledger_dir
     from bathos.validate import read_run_result_metadata
@@ -991,6 +992,7 @@ def evaluate_campaign_ratchets(
 
     cool_runs = read_runs(catalog_dir) if catalog_dir is not None else None
     enforce_active = bool(project_cfg.enforce or os.environ.get("BTH_RATCHET_ENFORCE") == "1")
+    fallback_slug = _resolve_project_slug(ws_root)
     any_sidecar_ratchet = False
 
     pareto_runs: list[dict[str, Any]] = []
@@ -1013,9 +1015,11 @@ def evaluate_campaign_ratchets(
         if resolved is None:
             continue
         if isinstance(resolved, Unresolvable):
-            # If the run had stored ratchet metadata or project ratchet is enabled, fail closed.
+            # If the run had stored ratchet metadata or project-wide enforcement is enabled, fail closed.
             raw_meta = read_run_result_metadata(run, catalog_dir, db=db)
-            if isinstance(raw_meta, dict) and "ratchet" in raw_meta:
+            if (isinstance(raw_meta, dict) and "ratchet" in raw_meta) or (
+                project_cfg.enabled and enforce_active
+            ):
                 any_sidecar_ratchet = True
                 unattested.append(
                     {
@@ -1038,10 +1042,11 @@ def evaluate_campaign_ratchets(
             continue
 
         cand_results = read_run_result_metadata(run, catalog_dir, db=db)
+        run_slug = str(getattr(run, "project_slug", "") or "").strip() or fallback_slug
         b_status, b_run, b_results, b_reason = resolve_ratchet_baseline(
             eff.baseline_ref,
             catalog_dir,
-            project_slug=str(getattr(run, "project_slug", "") or ""),
+            project_slug=run_slug,
             db=db,
             cool_runs=cool_runs,
             workspace_root=ws_root,
