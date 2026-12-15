@@ -288,14 +288,20 @@ def amend_parity_record(
     not_actor: JudgementActor | Mapping[str, Any] | None = None,
 ) -> AmendResult:
     """Write a new amended declaration version and append its superseding ledger entry (WP04)."""
-    if catalog_dir is not None and str(catalog_dir).strip():
-        cat_check = Path(catalog_dir).resolve()
+    if catalog_dir is not None:
+        raw_cat = str(catalog_dir).strip()
+        if not raw_cat:
+            raise AuditUsageError("Catalog directory path must not be empty (--catalog-dir)")
+        cat_check = Path(raw_cat).resolve()
         if not cat_check.is_dir():
             raise AuditUsageError(f"Catalog directory not found: {cat_check}")
     _ = _resolve_catalog_dir(catalog_dir)
     dpath = Path(decl_path).resolve()
-    if result_path is not None and str(result_path).strip():
-        explicit_res_path = Path(result_path).resolve()
+    if result_path is not None:
+        raw_rp = str(result_path).strip()
+        if not raw_rp:
+            raise AuditUsageError("Result path must not be empty (--result-path)")
+        explicit_res_path = Path(raw_rp).resolve()
         if not explicit_res_path.is_file():
             raise AuditUsageError(f"Result path not found or not a file: {explicit_res_path}")
     try:
@@ -325,6 +331,8 @@ def amend_parity_record(
     record_id = validate_safe_store_segment(str(parity_sec.get("record_id", "")), "record_id")
     mode = str(parity_sec.get("mode", "")).strip()
 
+    if parity_store is not None and not str(parity_store).strip():
+        raise AuditUsageError("Parity store directory path must not be empty (--parity-store)")
     explicit_store = (
         parity_store is not None
         and bool(str(parity_store).strip())

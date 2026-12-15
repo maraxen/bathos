@@ -191,14 +191,27 @@ def _resolve_store_path_arg(raw: str, cwd: Path) -> Path | None:
     return p.resolve() if p.is_absolute() else (cwd / p).resolve()
 
 
-def _extract_argv_parity_store(argv: Sequence[str], cwd: Path) -> Path | None:
+def _extract_all_argv_parity_stores(argv: Sequence[str], cwd: Path) -> list[tuple[str, Path | None]]:
+    """Return ``(raw_value, resolved_path_or_None)`` for every ``--parity-store`` flag in *argv*."""
     args = list(argv[1:]) if len(argv) > 1 else []
-    for idx, tok in enumerate(args):
+    found: list[tuple[str, Path | None]] = []
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
         if tok.startswith("--parity-store="):
-            return _resolve_store_path_arg(tok.split("=", 1)[1], cwd)
-        if tok == "--parity-store" and idx + 1 < len(args):
-            return _resolve_store_path_arg(args[idx + 1], cwd)
-    return None
+            raw_val = tok.split("=", 1)[1]
+            found.append((raw_val, _resolve_store_path_arg(raw_val, cwd)))
+        elif tok == "--parity-store" and idx + 1 < len(args):
+            raw_val = args[idx + 1]
+            found.append((raw_val, _resolve_store_path_arg(raw_val, cwd)))
+            idx += 1
+        idx += 1
+    return found
+
+
+def _extract_argv_parity_store(argv: Sequence[str], cwd: Path) -> Path | None:
+    found = _extract_all_argv_parity_stores(argv, cwd)
+    return found[-1][1] if found else None
 
 
 def _extract_store_from_evidence_path(raw_path: str | Path, cwd: Path) -> Path | None:
@@ -337,16 +350,16 @@ def _check_pre_run_parity_store_mismatch(
                     warned_pairs=warned_pairs,
                 )
 
-    arg_store = _extract_argv_parity_store(argv, cwd)
-    if arg_store is not None and arg_store != env_store_path:
-        _emit_parity_store_mismatch(
-            run_id=run_id,
-            env_store_path=env_store_path,
-            env_store_source=env_store_source,
-            target_store_path=arg_store,
-            target_source="script --parity-store argument",
-            warned_pairs=warned_pairs,
-        )
+    for _raw_arg, arg_store in _extract_all_argv_parity_stores(argv, cwd):
+        if arg_store is not None and arg_store != env_store_path:
+            _emit_parity_store_mismatch(
+                run_id=run_id,
+                env_store_path=env_store_path,
+                env_store_source=env_store_source,
+                target_store_path=arg_store,
+                target_source="script --parity-store argument",
+                warned_pairs=warned_pairs,
+            )
 
     if (
         not warned_pairs
@@ -431,13 +444,14 @@ def _resolve_enforced_declaration_parity_store(
                 f"Set BTH_PARITY_STORE={declared_store} or align the store configuration.",
             )
 
-    arg_store = _extract_argv_parity_store(argv, cwd)
-    if arg_store is not None and arg_store != declared_store:
-        return (
-            None,
-            f"Parity store mismatch (fail-closed): script --parity-store={arg_store} differs from "
-            f"declaration {decl_path} parity_store={declared_store}.",
-        )
+    for raw_arg, arg_store in _extract_all_argv_parity_stores(argv, cwd):
+        if arg_store is None or arg_store != declared_store:
+            return (
+                None,
+                f"Parity store mismatch (fail-closed): script --parity-store={raw_arg!r} "
+                f"(resolved={arg_store}) differs from declaration {decl_path} "
+                f"parity_store={declared_store}.",
+            )
 
     return declared_store, None
 

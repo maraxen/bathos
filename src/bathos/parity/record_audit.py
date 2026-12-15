@@ -186,6 +186,18 @@ def _discover_result_from_report(rep_p: Path, record_id: str) -> Path | None:
     return None
 
 
+def _require_explicit_file(value: Path | str | None, *, flag: str, label: str) -> Path | None:
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        raise AuditUsageError(f"{label} path must not be empty ({flag})")
+    p = Path(raw).resolve()
+    if not p.is_file():
+        raise AuditUsageError(f"{label} path not found or not a file: {p}")
+    return p
+
+
 def _resolve_audit_inputs(
     target: str | Path,
     *,
@@ -214,23 +226,17 @@ def _resolve_audit_inputs(
         )
 
     res_obj: dict[str, Any] | None = None
-    res_p: Path | None = None
-    if result_path is not None and str(result_path).strip():
-        res_p = Path(result_path).resolve()
-        if not res_p.is_file():
-            raise AuditUsageError(f"Result path not found or not a file: {res_p}")
-    d_p: Path | None = None
-    if decl_path is not None and str(decl_path).strip():
-        d_p = Path(decl_path).resolve()
-        if not d_p.is_file():
-            raise AuditUsageError(f"Declaration path not found or not a file: {d_p}")
-    rep_p: Path | None = None
-    if report_path is not None and str(report_path).strip():
-        rep_p = Path(report_path).resolve()
-        if not rep_p.is_file():
-            raise AuditUsageError(f"Report path not found or not a file: {rep_p}")
+    res_p = _require_explicit_file(result_path, flag="--result-path", label="Result")
+    d_p = _require_explicit_file(decl_path, flag="--decl-path", label="Declaration")
+    rep_p = _require_explicit_file(report_path, flag="--report-path", label="Report")
 
-    looks_like_path = cand.exists() or raw_target.endswith((".json", ".toml")) or "/" in raw_target or "\\" in raw_target
+    looks_like_path = (
+        cand.exists()
+        or cand.is_symlink()
+        or raw_target.endswith((".json", ".toml"))
+        or "/" in raw_target
+        or "\\" in raw_target
+    )
     if cand.is_file():
         resolved_cand = cand.resolve()
         if resolved_cand.suffix == ".toml":
@@ -261,6 +267,8 @@ def _resolve_audit_inputs(
             raise AuditUsageError(str(exc)) from exc
 
     anchor_dir = resolve_start_dir(d_p or res_p or rep_p or start_dir)
+    if parity_store is not None and not str(parity_store).strip():
+        raise AuditUsageError("Parity store directory path must not be empty (--parity-store)")
     explicit_store = (
         parity_store is not None
         and bool(str(parity_store).strip())
@@ -270,8 +278,10 @@ def _resolve_audit_inputs(
     if explicit_store and not store.root.is_dir():
         raise AuditUsageError(f"Parity store directory not found: {store.root}")
 
-    if result_paths:
+    if result_paths is not None:
         raw_items = list(result_paths)
+        if not raw_items:
+            raise AuditUsageError("--result-paths must contain at least one result file path")
         explicit_paths: list[Path] = []
         for raw_p in raw_items:
             if not str(raw_p).strip():
@@ -1359,12 +1369,12 @@ def _check_tier_chain(
 def _load_existing_audit_pointer(
     store: ParityStore,
     record_id: str,
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None, bytes | None]:
     """Read ``audits/<record_id>.json`` supporting both ``parity_audit_pointer.v1`` and legacy ``parity_audit_record.v1``."""
     seg = validate_safe_store_segment(record_id, "record_id")
     pointer_file = store.root / "audits" / f"{seg}.json"
     if not pointer_file.is_file():
-        return None, None, None
+        return None, None, None, None
     try:
         raw_bytes = pointer_file.read_bytes()
         obj = json.loads(raw_bytes.decode("utf-8"))
@@ -1399,7 +1409,7 @@ def _load_existing_audit_pointer(
                 raise ParityRecordAuditError(f"Audit CAS blob {prev_sha} unreadable: {exc}") from exc
         if audit_obj is None:
             audit_obj = dict(obj)
-        return dict(obj), audit_obj, prev_sha
+        return dict(obj), audit_obj, prev_sha, None
     if sv == "parity_audit_record.v1":
         if str(obj.get("record_id", "")) != record_id:
             raise ParityRecordAuditError(
@@ -1408,7 +1418,7 @@ def _load_existing_audit_pointer(
         legacy_sha = str(obj.get("audit_sha256") or "").strip().lower()
         if not _HEX64_RE.match(legacy_sha):
             legacy_sha = hashlib.sha256(raw_bytes).hexdigest()
-        return None, dict(obj), legacy_sha
+        return None, dict(obj), legacy_sha, raw_bytes
     raise ParityRecordAuditError(f"Unsupported audit pointer schema_version {sv!r} at {pointer_file}")
 
 
@@ -1533,6 +1543,7 @@ def _anchor_audit_record(
     prev_pointer: Mapping[str, Any] | None = None,
     prev_audit: Mapping[str, Any] | None = None,
     prev_sha: str | None = None,
+    prev_legacy_bytes: bytes | None = None,
     force_regression_reason: str | None = None,
 ) -> tuple[str, Path, Path, str | None, int]:
     raw_bytes = (canonical_json(payload) + "\n").encode("utf-8")
@@ -1546,12 +1557,32 @@ def _anchor_audit_record(
     if prev_pointer is not None and isinstance(prev_pointer.get("history"), list):
         history_entries = [dict(h) for h in prev_pointer["history"] if isinstance(h, Mapping)]
     elif prev_audit is not None and prev_sha is not None:
+        legacy_hist_file = store.root / "audits" / seg / f"{prev_sha}.json"
+        if not legacy_hist_file.exists():
+            if prev_legacy_bytes is not None:
+                legacy_hist_file.parent.mkdir(parents=True, exist_ok=True)
+                legacy_hist_file.write_bytes(prev_legacy_bytes)
+            else:
+                atomic_write_json(legacy_hist_file, dict(prev_audit))
+        if not store.has(prev_sha):
+            if (
+                prev_legacy_bytes is not None
+                and hashlib.sha256(prev_legacy_bytes).hexdigest() == prev_sha
+            ):
+                store.put_bytes(prev_legacy_bytes)
+            else:
+                canon_without_sha = (
+                    canonical_json({k: v for k, v in prev_audit.items() if k != "audit_sha256"})
+                    + "\n"
+                ).encode("utf-8")
+                if hashlib.sha256(canon_without_sha).hexdigest() == prev_sha:
+                    store.put_bytes(canon_without_sha)
         p_checks, p_tiers, p_sub, p_cf, p_cc = _coverage_from_audit(prev_audit)
         history_entries.append(
             {
                 "audit_sha256": prev_sha,
                 "previous_audit_sha256": prev_audit.get("previous_audit_sha256"),
-                "audit_path": f"audits/{seg}.json",
+                "audit_path": f"audits/{seg}/{prev_sha}.json",
                 "audited_at": prev_audit.get("audited_at"),
                 "ok": bool(prev_audit.get("ok")),
                 "exit_code": int(prev_audit.get("exit_code", 0)),
@@ -1846,6 +1877,8 @@ def audit_parity_record(
         report_path=report_path,
         start_dir=start_dir,
     )
+    if catalog_dir is not None and not str(catalog_dir).strip():
+        raise AuditUsageError("Catalog directory path must not be empty (--catalog-dir)")
     cat_dir = _resolve_catalog_dir(catalog_dir)
     require_cat = (catalog_dir is not None) if _require_catalog_exists is None else _require_catalog_exists
     if require_cat and not cat_dir.is_dir():
@@ -1956,7 +1989,9 @@ def audit_parity_record(
     else:
         cells_checked = 0
 
-    prev_pointer, prev_audit, prev_sha = _load_existing_audit_pointer(store, record_id)
+    prev_pointer, prev_audit, prev_sha, prev_legacy_bytes = _load_existing_audit_pointer(
+        store, record_id
+    )
     regression_details = _check_pointer_regression(
         prev_audit_obj=prev_audit,
         checks_run=checks_run,
@@ -2017,6 +2052,7 @@ def audit_parity_record(
         prev_pointer=prev_pointer,
         prev_audit=prev_audit,
         prev_sha=prev_sha,
+        prev_legacy_bytes=prev_legacy_bytes,
         force_regression_reason=norm_force_reason,
     )
     audit_payload["audit_sha256"] = audit_sha

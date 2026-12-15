@@ -1348,13 +1348,19 @@ def _resolve_record_artifacts(
         raise ParityStaleError("record identifier or path is required")
     cand = Path(raw_rec) if raw_rec else None
     res_p: Path | None = None
-    if result_path is not None and str(result_path).strip():
-        res_p = Path(result_path).resolve()
+    if result_path is not None:
+        raw_rp = str(result_path).strip()
+        if not raw_rp:
+            raise AuditUsageError("Result path must not be empty (--result-path)")
+        res_p = Path(raw_rp).resolve()
         if not res_p.is_file():
             raise AuditUsageError(f"Result path not found or not a file: {res_p}")
     d_p: Path | None = None
-    if decl_path is not None and str(decl_path).strip():
-        d_p = Path(decl_path).resolve()
+    if decl_path is not None:
+        raw_dp = str(decl_path).strip()
+        if not raw_dp:
+            raise AuditUsageError("Declaration path must not be empty (--decl-path)")
+        d_p = Path(raw_dp).resolve()
         if not d_p.is_file():
             raise AuditUsageError(f"Declaration path not found or not a file: {d_p}")
 
@@ -1372,7 +1378,7 @@ def _resolve_record_artifacts(
                 if companion.is_file():
                     res_p = companion
     elif raw_rec and (
-        (cand is not None and cand.exists())
+        (cand is not None and (cand.exists() or cand.is_symlink()))
         or raw_rec.endswith((".json", ".toml"))
         or "/" in raw_rec
         or "\\" in raw_rec
@@ -1380,6 +1386,8 @@ def _resolve_record_artifacts(
         raise AuditUsageError(f"Record artifact file not found: {raw_rec}")
 
     anchor = resolve_start_dir(d_p or res_p)
+    if parity_store is not None and not str(parity_store).strip():
+        raise AuditUsageError("Parity store directory path must not be empty (--parity-store)")
     explicit_store = (
         parity_store is not None
         and bool(str(parity_store).strip())
@@ -1388,8 +1396,11 @@ def _resolve_record_artifacts(
     store, _ = require_parity_store(explicit=parity_store, start_dir=anchor)
     if explicit_store and not store.root.is_dir():
         raise AuditUsageError(f"Parity store directory not found: {store.root}")
-    if catalog_dir is not None and str(catalog_dir).strip():
-        cat_check = Path(catalog_dir).resolve()
+    if catalog_dir is not None:
+        raw_cat = str(catalog_dir).strip()
+        if not raw_cat:
+            raise AuditUsageError("Catalog directory path must not be empty (--catalog-dir)")
+        cat_check = Path(raw_cat).resolve()
         if not cat_check.is_dir():
             raise AuditUsageError(f"Catalog directory not found: {cat_check}")
 

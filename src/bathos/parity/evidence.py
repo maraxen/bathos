@@ -237,6 +237,7 @@ def _validate_compared_call_runtime_g25(
         accepted_by_input: dict[str, Mapping[str, Mapping[str, Any]]] = {}
         rejected_inputs: set[str] = set()
         all_accepted_digests: set[str] = set()
+        digest_to_descs: dict[str, list[Mapping[str, Mapping[str, Any]]]] = {}
         for inp_sha, entry in norm_per_input.items():
             side_obj = entry.get(side)
             if not isinstance(side_obj, Mapping):
@@ -244,7 +245,9 @@ def _validate_compared_call_runtime_g25(
             if side_obj.get("status") == "accepted" and isinstance(side_obj.get("arrays"), Mapping):
                 desc_map = side_obj["arrays"]
                 accepted_by_input[inp_sha] = desc_map
-                all_accepted_digests.update(_expected_output_digests_from_descriptors(desc_map))
+                for exp_digest in _expected_output_digests_from_descriptors(desc_map):
+                    all_accepted_digests.add(exp_digest)
+                    digest_to_descs.setdefault(exp_digest, []).append(desc_map)
             else:
                 rejected_inputs.add(inp_sha)
 
@@ -283,6 +286,21 @@ def _validate_compared_call_runtime_g25(
                         f"{label}: output digest mismatch ({out_sha!r} does not match any stored "
                         f"per_input.{side} array digest)"
                     )
+                if rec.get("output_shape") is not None:
+                    matching_descs = digest_to_descs.get(out_sha, [])
+                    last_shape_err: CellEvidenceError | None = None
+                    matched_shape = False
+                    for candidate_desc in matching_descs:
+                        try:
+                            _check_shape_against_descriptors(
+                                rec.get("output_shape"), candidate_desc, label=label
+                            )
+                            matched_shape = True
+                            break
+                        except CellEvidenceError as exc:
+                            last_shape_err = exc
+                    if matching_descs and not matched_shape and last_shape_err is not None:
+                        raise last_shape_err
 
 
 def _safe_evidence_dir(store: ParityStore, record_id: str) -> Path:
@@ -483,14 +501,43 @@ def write_cell_evidence(
         if reference_arrays is not None:
             coerced_ref, ref_desc = _prepare_array_bundle(reference_arrays)
 
-    # Validate compared-call record structure and run-time G25 digest/shape match BEFORE any store writes (#4123).
+    # Validate compared-call presence, shape, corpus/input_shapes, and run-time G25 BEFORE any store writes (#4123).
     if not isinstance(compared_calls, list):
         raise CellEvidenceError("compared_calls must be a list of compared-call records")
-    pre_cc_errors: list[str] = []
-    for idx, rec in enumerate(compared_calls):
-        pre_cc_errors.extend(_record_shape_errors(idx, rec))
+    pre_manifest: dict[str, Any] = {
+        "ours_arrays": ours_desc,
+        "compared_calls": list(compared_calls),
+    }
+    if ref_desc is not None:
+        pre_manifest["reference_arrays"] = ref_desc
+    if norm_per_input is not None:
+        pre_manifest["per_input"] = norm_per_input
+    if reference_dump_sha256 is not None:
+        pre_manifest["reference_dump_sha256"] = str(reference_dump_sha256)
+    pre_cc_errors = compared_call_messages(pre_manifest)
     if pre_cc_errors:
         raise CellEvidenceError("Invalid cell_evidence.v1 manifest: " + "; ".join(pre_cc_errors))
+    norm_top_input_shapes: dict[str, int] | None = None
+    if input_shapes is not None:
+        norm_top_input_shapes = _normalize_input_shapes(input_shapes, field_label="input_shapes")
+    if corpus_sha256 is not None and norm_per_input is not None:
+        if not _HEX64_RE.match(corpus_sha256):
+            raise CellEvidenceError(f"Invalid cell_evidence.v1 manifest: invalid corpus_sha256: {corpus_sha256!r}")
+        try:
+            corpus_set = set(load_corpus_list(parity_store, corpus_sha256))
+        except CorpusError as exc:
+            raise CellEvidenceError(
+                f"Invalid cell_evidence.v1 manifest: failed to load corpus_sha256 {corpus_sha256}: {exc}"
+            ) from exc
+        bad_corpus_inputs = [inp for inp in norm_per_input if inp not in corpus_set]
+        if bad_corpus_inputs:
+            raise CellEvidenceError(
+                "Invalid cell_evidence.v1 manifest: "
+                + "; ".join(
+                    f"per_input contains input {inp} outside declared corpus_sha256 {corpus_sha256}"
+                    for inp in bad_corpus_inputs
+                )
+            )
     _validate_compared_call_runtime_g25(
         compared_calls=compared_calls,
         ours_desc=ours_desc,
@@ -545,8 +592,8 @@ def write_cell_evidence(
         manifest["ref_env_blob_sha256"] = str(ref_env_blob_sha256)
     if evidence_level is not None:
         manifest["evidence_level"] = str(evidence_level)
-    if input_shapes is not None:
-        manifest["input_shapes"] = _normalize_input_shapes(input_shapes, field_label="input_shapes")
+    if norm_top_input_shapes is not None:
+        manifest["input_shapes"] = norm_top_input_shapes
 
     errors = validate_cell_evidence(manifest, store=parity_store, corpus_sha256=corpus_sha256)
     if errors:

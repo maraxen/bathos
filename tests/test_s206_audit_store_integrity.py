@@ -23,7 +23,12 @@ from bathos.errors import (
     AuditUsageError,
     BathosErrorCode,
 )
-from bathos.mcp import mcp_parity_audit_tool, parity_audit_tool
+from bathos.mcp import (
+    mcp_parity_audit_tool,
+    parity_audit_tool,
+    parity_readiness_tool,
+    parity_stale_tool,
+)
 from bathos.parity.amend import amend_parity_record
 from bathos.parity.audit import audit_parity_store
 from bathos.parity.compared_call import compared_call
@@ -168,7 +173,9 @@ def _seed_clean_record(tmp_path: Path, record_id: str = "s206-clean-v1") -> dict
     repo = tmp_path / "repo"
     repo.mkdir(parents=True)
     git_sha = _init_git_repo(repo)
-    (repo / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
+    (repo / ".bth.toml").write_text(
+        f'[project]\nslug = "demo"\nroot = "{repo}"\n', encoding="utf-8"
+    )
     store_dir = tmp_path / "store"
     cat_dir = tmp_path / "catalog"
     init_catalog(cat_dir)
@@ -643,8 +650,7 @@ def test_4119_audit_history_pointer_anti_regression_and_legacy_compat(tmp_path: 
     # 4. Legacy audits/<record>.json backwards compatibility (read in report + upgrade history + regression check)
     legacy_fx = _seed_clean_record(tmp_path / "leg", "debt4119-leg-v1")
     leg_rid = legacy_fx["record_id"]
-    leg_sha = "a" * 64
-    leg_payload = {
+    leg_base = {
         "schema_version": "parity_audit_record.v1",
         "ok": True,
         "exit_code": 0,
@@ -659,8 +665,9 @@ def test_4119_audit_history_pointer_anti_regression_and_legacy_compat(tmp_path: 
         "superseded_runs_count": 0,
         "absent_member_count": 1,  # legacy signal that T3 ran
         "audited_at": "2026-11-23T12:00:00+00:00",
-        "audit_sha256": leg_sha,
     }
+    leg_sha = hashlib.sha256((canonical_json(leg_base) + "\n").encode("utf-8")).hexdigest()
+    leg_payload = dict(leg_base, audit_sha256=leg_sha)
     atomic_write_json(legacy_fx["store_dir"] / "audits" / f"{leg_rid}.json", leg_payload)
 
     # report.py still reads legacy audits/<record>.json
@@ -702,6 +709,9 @@ def test_4119_audit_history_pointer_anti_regression_and_legacy_compat(tmp_path: 
     )
     assert ptr_leg["history"][0]["audit_sha256"] == leg_sha
     assert ptr_leg["history"][0]["legacy"] is True
+    assert ptr_leg["history"][0]["audit_path"] == f"audits/{leg_rid}/{leg_sha}.json"
+    assert (legacy_fx["store_dir"] / "audits" / leg_rid / f"{leg_sha}.json").is_file()
+    assert ParityStore(legacy_fx["store_dir"]).has(leg_sha)
 
 
 # ---------------------------------------------------------------------------
@@ -980,3 +990,188 @@ def test_4123_runtime_g25_shape_and_digest_check_in_write_cell_evidence(tmp_path
         compared_calls=cc_sr.records,
     )
     assert m_sr["ours_arrays"]["names"]["shape"] == [2]
+
+
+def test_s206_round2_audit_blockers_and_hardening_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fx = _seed_clean_record(tmp_path / "r2", "round2-4113-v1")
+    audits_dir = fx["store_dir"] / "audits"
+
+    # 1. Blocker 1: parity_readiness_tool works with catalog_dir="" when default catalog is absent
+    # and returns exit_code=2 on AuditUsageError (also verified for parity_stale_tool)
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(tmp_path / "nonexistent_default_cat"))
+    res_ready_default = parity_readiness_tool(
+        record=fx["record_id"],
+        bar="preprint",
+        parity_store=str(fx["store_dir"]),
+        decl_path=str(fx["decl_path"]),
+        result_path=str(fx["result_path"]),
+        report_path=str(fx["report_path"]),
+        project_root=str(fx["repo"]),
+    )
+    assert res_ready_default.get("error_code") != BathosErrorCode.INVALID_PARAM.value
+
+    res_ready_missing = parity_readiness_tool(
+        record=fx["record_id"],
+        bar="preprint",
+        parity_store=str(fx["store_dir"]),
+        catalog_dir=str(tmp_path / "missing_explicit_cat"),
+        project_root=str(fx["repo"]),
+    )
+    assert res_ready_missing["ok"] is False
+    assert res_ready_missing["exit_code"] == 2
+
+    res_stale_missing = parity_stale_tool(
+        record=fx["record_id"],
+        parity_store=str(fx["store_dir"]),
+        catalog_dir=str(tmp_path / "missing_explicit_cat"),
+        project_root=str(fx["repo"]),
+    )
+    assert res_stale_missing["ok"] is False
+    assert res_stale_missing["exit_code"] == 2
+
+    # 2. Blocker 2: empty result_paths=[] and whitespace explicit paths refuse with zero writes
+    with pytest.raises(AuditUsageError, match="--result-paths"):
+        audit_parity_record(
+            fx["record_id"],
+            result_paths=[],
+            decl_path=fx["decl_path"],
+            report_path=fx["report_path"],
+            parity_store=fx["store_dir"],
+            catalog_dir=fx["cat_dir"],
+        )
+    with pytest.raises(AuditUsageError, match="--result-paths"):
+        audit_parity_store(fx["store_dir"], result_paths=[])
+
+    mcp_empty_rp = parity_audit_tool(
+        target=fx["record_id"],
+        result_paths=[],
+        decl_path=str(fx["decl_path"]),
+        report_path=str(fx["report_path"]),
+        parity_store=str(fx["store_dir"]),
+        catalog_dir=str(fx["cat_dir"]),
+        project_root=str(fx["repo"]),
+    )
+    assert mcp_empty_rp["ok"] is False
+    assert mcp_empty_rp["exit_code"] == 2
+
+    for bad_kw in (
+        {"report_path": "   "},
+        {"decl_path": "   "},
+        {"result_path": "   "},
+        {"parity_store": "   "},
+        {"catalog_dir": "   "},
+    ):
+        with pytest.raises(AuditUsageError):
+            audit_parity_record(
+                fx["record_id"],
+                **({"parity_store": fx["store_dir"], "catalog_dir": fx["cat_dir"]} | bad_kw),
+            )
+    assert not audits_dir.exists()
+
+    # Dangling relative symlink target without slash/extension refuses as missing file
+    dangling = tmp_path / "dangling_target"
+    dangling.symlink_to(tmp_path / "does_not_exist_target.json")
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(AuditUsageError, match="not found"):
+        audit_parity_record(
+            "dangling_target",
+            parity_store=fx["store_dir"],
+            catalog_dir=fx["cat_dir"],
+        )
+    assert not audits_dir.exists()
+
+    # 3. Hardening: --force-regression-reason "" / MCP "" refuses consistently
+    cli_empty_reason = cli_runner.invoke(
+        cli_app,
+        [
+            "parity",
+            "audit",
+            fx["record_id"],
+            "--parity-store",
+            str(fx["store_dir"]),
+            "--catalog-dir",
+            str(fx["cat_dir"]),
+            "--decl-path",
+            str(fx["decl_path"]),
+            "--result-paths",
+            str(fx["result_path"]),
+            "--report-path",
+            str(fx["report_path"]),
+            "--force-regression-reason",
+            "",
+        ],
+    )
+    assert cli_empty_reason.exit_code == 2
+    mcp_empty_reason = parity_audit_tool(
+        target=fx["record_id"],
+        parity_store=str(fx["store_dir"]),
+        catalog_dir=str(fx["cat_dir"]),
+        decl_path=str(fx["decl_path"]),
+        report_path=str(fx["report_path"]),
+        force_regression_reason="",
+        project_root=str(fx["repo"]),
+    )
+    assert mcp_empty_reason["ok"] is False
+    assert mcp_empty_reason["exit_code"] == 2
+    assert not audits_dir.exists()
+
+    # 4. Hardening: runner.py scans all --parity-store argv flags (last/any mismatch refuses)
+    work = tmp_path / "multi_flag"
+    work.mkdir()
+    declared_store = tmp_path / "decl_store"
+    declared_store.mkdir()
+    other_store = tmp_path / "other_store"
+    other_store.mkdir()
+    decl_f = work / "rec.parity.bth.toml"
+    decl_f.write_text(
+        _declaration_toml("d4122-multi-v1", extra_parity=f'parity_store = "{declared_store}"'),
+        encoding="utf-8",
+    )
+    script = work / "run_multi.py"
+    marker = work / "multi_ran.txt"
+    script.write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (work / "run_multi.bth.toml").write_text(
+        '[experiment]\nhypothesis = "multi arg"\n'
+        '[parity]\nrecord = "d4122-multi-v1"\ndeclaration = "rec.parity.bth.toml"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("BTH_PARITY_STORE", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty_xdg_r2"))
+    rc_multi = run_script(
+        argv=[
+            sys.executable,
+            str(script),
+            "--parity-store",
+            str(declared_store),
+            "--parity-store",
+            str(other_store),
+        ],
+        project_slug="demo",
+        catalog_dir=fx["cat_dir"],
+        output_paths=[],
+        tags=[],
+        cwd=work,
+    )
+    assert rc_multi == 1
+    assert not marker.exists()
+
+    # 5. Hardening: write_cell_evidence(..., compared_calls=[]) leaves zero CAS blobs or manifests
+    ev_store = tmp_path / "ev_empty_cc"
+    with pytest.raises(CellEvidenceError, match="compared_calls"):
+        write_cell_evidence(
+            store=ev_store,
+            record_id="g25-empty-cc-v1",
+            cell_id="c1",
+            run_id="r1",
+            ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
+            input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+            compared_calls=[],
+        )
+    assert not (ev_store / "objects").exists()
+    assert not (ev_store / "evidence").exists()

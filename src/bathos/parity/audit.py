@@ -447,6 +447,8 @@ def audit_parity_store(
     result_paths: Sequence[Path | str] | None = None,
 ) -> dict[str, Any]:
     """Audit a parity store's ledger, judgement chain, declaration blobs, index, and tail anchors."""
+    if parity_store is not None and not str(parity_store).strip():
+        raise AuditUsageError("Parity store directory path must not be empty (--parity-store)")
     explicit_store = (
         parity_store is not None
         and bool(str(parity_store).strip())
@@ -455,8 +457,11 @@ def audit_parity_store(
     store, _res = require_parity_store(explicit=parity_store, start_dir=start_dir)
     if explicit_store and not store.root.is_dir():
         raise AuditUsageError(f"Parity store directory not found: {store.root}")
-    if result_paths:
-        for raw_p in result_paths:
+    if result_paths is not None:
+        raw_items = list(result_paths)
+        if not raw_items:
+            raise AuditUsageError("--result-paths must contain at least one result file path")
+        for raw_p in raw_items:
             if not str(raw_p).strip():
                 raise AuditUsageError("Empty path in --result-paths")
             rp = Path(raw_p).resolve()
