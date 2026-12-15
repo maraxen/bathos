@@ -430,10 +430,23 @@ for dist in importlib.metadata.distributions(path=sys.path):
             paths.add(os.path.realpath(str(dist.locate_file(top))))
 
 for mod in modules:
-    try:
-        spec = importlib.machinery.PathFinder.find_spec(mod, path=sys.path)
-    except Exception:
-        spec = None
+    parts = mod.split(".")
+    search_path = list(sys.path)
+    spec = None
+    for idx, part in enumerate(parts):
+        try:
+            spec = importlib.machinery.PathFinder.find_spec(part, path=search_path)
+        except Exception:
+            spec = None
+            break
+        if spec is None:
+            break
+        locs = list(spec.submodule_search_locations or ())
+        if idx < len(parts) - 1:
+            if not locs:
+                spec = None
+                break
+            search_path = locs
     if spec is not None:
         if spec.origin and spec.origin not in ("built-in", "frozen"):
             paths.add(os.path.realpath(spec.origin))
@@ -1156,17 +1169,22 @@ def load_session_latch(store: ParityStore, session_id: str) -> SessionLatch | No
     log_latches = [
         rec for rec in read_deny_log(store, session_id=sid) if rec.get("event") == "latch"
     ]
-    if latch_obj is not None and log_latches:
+    if latch_obj is not None:
+        if not log_latches:
+            raise CleanroomDenyLogError(
+                f"Session latch {lpath} has no matching latch entry in deny_log.jsonl for {sid!r}"
+            )
         first_log = log_latches[0]
         log_sha = first_log.get("deny_policy_sha256") or first_log.get("policy_sha256")
         if (
             log_sha != latch_obj.deny_policy_sha256
             or first_log.get("record_id") != latch_obj.record_id
+            or str(first_log.get("surface") or "") != latch_obj.surface
+            or str(first_log.get("mode") or "") != latch_obj.mode
         ):
             raise CleanroomDenyLogError(
                 f"Session latch {lpath} disagrees with deny_log.jsonl latch entry for {sid!r}"
             )
-    if latch_obj is not None:
         return latch_obj
 
     if log_latches:

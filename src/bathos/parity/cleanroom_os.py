@@ -600,7 +600,13 @@ def build_bwrap_command(
             ) from exc
         for child in children:
             child_str = str(child)
-            if child_str in blocked_children or _is_under_any(child_str, real_denied_dirs):
+            real_child = os.path.realpath(child_str)
+            if (
+                child_str in blocked_children
+                or _is_under_any(child_str, real_denied_dirs)
+                or real_child in blocked_children
+                or _is_under_any(real_child, real_denied_dirs)
+            ):
                 continue
             if child.is_symlink():
                 argv.extend(["--symlink", os.readlink(child_str), child_str])

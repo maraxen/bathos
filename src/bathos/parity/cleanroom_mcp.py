@@ -38,8 +38,10 @@ from bathos.parity.cleanroom_os import (
 from bathos.parity.cleanroom_policy import (
     _atomic_write_text,
     build_l2_evidence_bundle,
+    find_cleanroom_marker,
     generate_cleanroom_policy,
     latch_cleanroom_session,
+    load_cleanroom_marker,
     load_session_latch,
     record_canary_result_in_log,
     record_egress_probe_in_log,
@@ -361,15 +363,9 @@ def policy_latch_payload(
     run_probe: bool = True,
 ) -> dict[str, Any]:
     """Latch the worktree's `.bathos-cleanroom.toml` policy for *session_id* and optionally run the probe."""
-    store, _ = require_parity_store(explicit=parity_store or None)
-    latch = latch_cleanroom_session(
-        session_id,
-        worktree=worktree or None,
-        cwd=None if worktree else os.getcwd(),
-        store=store,
-        surface=surface,
-    )
-    if latch is None:
+    start_dir = Path(worktree) if worktree else None
+    marker_file = find_cleanroom_marker(start_dir)
+    if marker_file is None:
         return {
             "ok": True,
             "active": False,
@@ -377,6 +373,27 @@ def policy_latch_payload(
             "latch": None,
             "probe_read": None,
         }
+
+    marker = load_cleanroom_marker(marker_file)
+    if parity_store:
+        store, _ = require_parity_store(explicit=parity_store)
+    else:
+        res = resolve_parity_store(start_dir=start_dir)
+        if res.path is not None:
+            store = ParityStore(res.path)
+        elif marker.parity_store is not None:
+            store = ParityStore(marker.parity_store)
+        else:
+            store, _ = require_parity_store(start_dir=start_dir)
+
+    latch = latch_cleanroom_session(
+        session_id,
+        worktree=worktree or None,
+        cwd=None if worktree else os.getcwd(),
+        store=store,
+        surface=surface,
+    )
+    assert latch is not None
 
     probe_dict: dict[str, Any] | None = None
     if run_probe:

@@ -1274,3 +1274,141 @@ print("CLI_NO_PYARROW_OK")
         cwd=str(Path(__file__).resolve().parent.parent),
     )
     assert "CLI_NO_PYARROW_OK" in proc.stdout
+
+
+def test_p2_latch_corroboration_dotted_probe_unmarked_latch_symlink_bwrap_and_ledger_generate(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bathos.parity.cleanroom_policy import load_session_latch
+
+    # P2-1: unlogged latch JSON without deny_log.jsonl entry is rejected, and surface/mode tampering is rejected
+    latch = latch_cleanroom_session(
+        "s-p2-corrob",
+        cwd=env.repo,
+        store=env.store,
+    )
+    assert latch is None  # unmarked first
+
+    # Unmarked worktree with NO parity store configured returns active=False cleanly (P2-3)
+    monkeypatch.delenv("BTH_PARITY_STORE", raising=False)
+    unmarked_res = cleanroom_policy_latch(
+        session_id="s-unmarked-nopar",
+        worktree=str(env.repo),
+    )
+    assert unmarked_res == {
+        "ok": True,
+        "active": False,
+        "session_id": "s-unmarked-nopar",
+        "latch": None,
+        "probe_read": None,
+    }
+
+    # End-to-end cleanroom_policy_generate loading an actual registered ledger declaration from the store
+    upstream_dir = tmp_path / "ledger_upstream"
+    upstream_dir.mkdir()
+    decl_toml = f"""
+schema_version = "parity_declaration.v1"
+record_id = "rec-ledger-e2e"
+pair_key = "rec-ledger-e2e"
+[implementation]
+name = "impl"
+repo = "https://github.com/org/impl"
+licence = "MIT"
+third_party = false
+paths = ["src/impl"]
+
+[provenance]
+spec_sha256 = ["{"a" * 64}"]
+spec_author = "Spec Author"
+implementer_sessions = ["impl-1"]
+deny_policy_sha256 = "{"b" * 64}"
+level_claimed = "L2-os"
+verifier_only_toml_sha256 = "{"c" * 64}"
+
+[[provenance.modules]]
+module = "impl"
+upstream = "https://codeberg.org/upstream/ledger-lib"
+relationship = "clean_room"
+revision = "v1"
+licence = "MIT"
+
+[[reference]]
+id = "ref-1"
+kind = "reference_implementation"
+[reference.identity]
+checkout = "{upstream_dir}"
+url = "github.example.com/upstream/ledger-lib"
+"""
+    env.declare_raw("rec-ledger-e2e", decl_toml)
+    gen_e2e = cleanroom_policy_generate(
+        record="rec-ledger-e2e",
+        worktree=str(env.repo),
+        write_marker=True,
+        parity_store=str(env.store.root),
+        include_default_caches=False,
+    )
+    assert gen_e2e["ok"] is True
+    assert os.path.realpath(upstream_dir) in set(gen_e2e["denied_paths"])
+    assert "https://codeberg.org/upstream/ledger-lib" in set(gen_e2e["denied_urls"])
+    assert "git@github.example.com:upstream/ledger-lib.git" in set(gen_e2e["denied_urls"])
+
+    # Marked worktree with marker.parity_store works in policy_latch_payload without --parity-store (P2-3)
+    latch_marked = cleanroom_policy_latch(session_id="s-p2-corrob", worktree=str(env.repo))
+    assert latch_marked["ok"] is True and latch_marked["active"] is True
+
+    # Mutate surface in latches/<sid>.json -> rejected by corroboration (P2-1)
+    lfile = env.store.root / "cleanroom" / "latches" / "s-p2-corrob.json"
+    obj = json.loads(lfile.read_text(encoding="utf-8"))
+    obj["surface"] = "cursor"
+    lfile.write_text(json.dumps(obj), encoding="utf-8")
+    with pytest.raises(CleanroomDenyLogError, match="disagrees with deny_log"):
+        load_session_latch(env.store, "s-p2-corrob")
+
+    # Unlogged latch JSON without deny_log.jsonl entry -> rejected (P2-1)
+    unlogged = env.store.root / "cleanroom" / "latches" / "s-unlogged.json"
+    obj["session_id"] = "s-unlogged"
+    obj["surface"] = "claude_code"
+    unlogged.write_text(json.dumps(obj), encoding="utf-8")
+    with pytest.raises(CleanroomDenyLogError, match="no matching latch entry"):
+        load_session_latch(env.store, "s-unlogged")
+
+    # P2-2: dotted module name without .dist-info resolves in _probe_interpreter_distributions
+    vdir = tmp_path / "dotted_venv"
+    (vdir / "bin").mkdir(parents=True)
+    (vdir / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (vdir / "bin" / "python").symlink_to(sys.executable)
+    sp = vdir / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    sub = sp / "dotted_pkg" / "submod"
+    sub.mkdir(parents=True)
+    (sp / "dotted_pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (sub / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    (sub / "leaf.py").write_text("Y = 2\n", encoding="utf-8")
+
+    gen_dot = generate_cleanroom_policy(
+        record_id="rec-dotted",
+        extra_interpreters=[vdir / "bin" / "python"],
+        upstream_packages=["dotted_pkg.submod.leaf"],
+        include_default_caches=False,
+    )
+    assert os.path.realpath(sub / "leaf.py") in set(gen_dot.policy.denied_paths)
+
+    # Nit: sibling symlink pointing inside a denied dir is NOT re-bound in build_bwrap_command
+    parent_sp = tmp_path / "bwrap_sp"
+    parent_sp.mkdir()
+    denied_f = parent_sp / "secret.py"
+    denied_f.write_text("SECRET = 1\n", encoding="utf-8")
+    denied_sub = tmp_path / "denied_sub"
+    denied_sub.mkdir()
+    (denied_sub / "x.py").write_text("X = 1\n", encoding="utf-8")
+    evil_symlink = parent_sp / "link_to_denied"
+    evil_symlink.symlink_to(denied_sub / "x.py")
+    good_file = parent_sp / "ok.py"
+    good_file.write_text("OK = 1\n", encoding="utf-8")
+
+    bcmd = build_bwrap_command(
+        ["/bin/true"],
+        denied_roots=[denied_f, denied_sub],
+        writable_roots=[tmp_path / "wt_other"],
+    )
+    assert os.path.realpath(good_file) in bcmd
+    assert str(evil_symlink) not in bcmd
