@@ -26,7 +26,6 @@ from tests.test_parity_wp32 import (
     _default_judgements,
     _install_reference_targets,
     _make_control_declaration,
-    _seed_registry_and_nc,
     _setup_store,
     _write_judgements_jsonl,
 )
@@ -285,13 +284,133 @@ class TestWP34StandaloneParityReportSkill:
             ref_exe_sha=py_sha,
         )
         # Seed the tolerance basis_evidence blob so portable export bundles all T3 members.
+        import numpy as np
+
+        from bathos.catalog import write_run
+        from bathos.parity.grader_kinds import write_negative_control_evidence
         from bathos.parity.store import atomic_write_bytes
+        from bathos.schema import Run
 
         dump_sha = decl["tolerance"][0]["basis_evidence"]["dump_sha256"]
         atomic_write_bytes(store.root / dump_sha[:2] / dump_sha, b"wp32-tol-dump-seed")
         cat_dir = tmp_path / "cat_dir"
-        _seed_registry_and_nc(store, decl, cat_dir)
+        cat_dir.mkdir(parents=True, exist_ok=True)
         jdg_path = _write_judgements_jsonl(repo_dir / "judgements.jsonl", _default_judgements())
+
+        # Create a clean reference git checkout and exercise documented `bth registry extract|build|drift`.
+        ref_checkout = tmp_path / "ref_checkout"
+        ref_checkout.mkdir()
+        (ref_checkout / "ref_impl.py").write_text(
+            "def compute(vec):\n    return [float(x) * 2.0 for x in vec]\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "init", "-q"], cwd=ref_checkout, check=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"], cwd=ref_checkout, check=True
+        )
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=ref_checkout, check=True)
+        subprocess.run(["git", "add", "ref_impl.py"], cwd=ref_checkout, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "ref init"], cwd=ref_checkout, check=True)
+        ref_commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ref_checkout, text=True
+        ).strip()
+        decl["reference"][0]["identity"]["commit"] = ref_commit
+        # Keep the reference adapter manifest's pinned commit aligned with the real checkout HEAD.
+        ref_manifest.write_text(
+            re.sub(
+                r'commit = "[0-9a-f]{40}"',
+                f'commit = "{ref_commit}"',
+                ref_manifest.read_text(encoding="utf-8"),
+            ),
+            encoding="utf-8",
+        )
+
+        extract_cfg = tmp_path / "extract.toml"
+        extract_cfg.write_text('repo = "model"\nextract_argparse = false\n', encoding="utf-8")
+        surface_json = tmp_path / "surface.json"
+
+        ext_res = runner.invoke(
+            app,
+            [
+                "registry",
+                "extract",
+                str(ref_checkout),
+                "--commit",
+                ref_commit,
+                "--config",
+                str(extract_cfg),
+                "--out",
+                str(surface_json),
+                "--catalog-dir",
+                str(cat_dir),
+                "--project-slug",
+                "wp32-ref-cli",
+                "--json",
+            ],
+        )
+        assert ext_res.exit_code == 0, ext_res.output
+        assert json.loads(ext_res.output)["ok"] is True
+
+        bld_res = runner.invoke(
+            app,
+            [
+                "registry",
+                "build",
+                "--surface",
+                str(surface_json),
+                "--config",
+                str(extract_cfg),
+                "--parity-store",
+                str(store.root),
+                "--json",
+            ],
+        )
+        assert bld_res.exit_code == 0, bld_res.output
+        reg_id = json.loads(bld_res.output)["registry_id"]
+        decl["registry"]["registry_id"] = reg_id
+
+        drift_res = runner.invoke(
+            app,
+            [
+                "registry",
+                "drift",
+                reg_id,
+                "--checkout",
+                str(ref_checkout),
+                "--parity-store",
+                str(store.root),
+                "--catalog-dir",
+                str(cat_dir),
+                "--project-slug",
+                "wp32-ref-cli",
+                "--json",
+            ],
+        )
+        assert drift_res.exit_code == 0, drift_res.output
+        assert json.loads(drift_res.output)["ok"] is True
+
+        # Record G23 negative control via Python API (no dedicated CLI verb yet).
+        nc_run = Run(
+            id="run_nc_wp34_1",
+            project_slug="wp32-ref-cli",
+            command="parity-nc-mutant",
+            argv=["mutant"],
+            git_hash=ref_commit,
+            git_branch="main",
+            git_dirty=False,
+            exit_code=0,
+            status="completed",
+        )
+        write_run(nc_run, catalog_dir=cat_dir)
+        write_negative_control_evidence(
+            store=store,
+            record_id=str(decl["parity"]["record_id"]),
+            use_id="use_main",
+            run_id=nc_run.id,
+            actor={"kind": "person", "name": "Independent Reviewer"},
+            ours_arrays={"scores": np.array([999.0, 999.0, 999.0], dtype=np.float64)},
+            reference_arrays={"scores": np.array([2.0, 4.0, 6.0], dtype=np.float64)},
+        )
 
         # Initialize a clean git repo for `bth parity declare` HEAD binding (store stays outside repo).
         subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
@@ -710,12 +829,52 @@ Example
                 "unlabelled_toml_use_pairing",
             ),
             (
+                '```toml\n[[use]]\nid = "u1"\n"output_type" = "scores"\n"metric" = { id = "spearman_rho" }\n```\n',
+                "unlabelled_toml_use_pairing",
+            ),
+            (
+                "```yaml\noutput_type: scores\nmetric: spearman_rho\n```\n",
+                "unlabelled_structured_pairing",
+            ),
+            (
+                '```json\n{"output_type": "scores", "metric": "spearman_rho"}\n```\n',
+                "unlabelled_structured_pairing",
+            ),
+            (
+                "```csv\noutput_type,metric\nlogits,max_abs_diff\n```\n",
+                "unlabelled_table_pairing",
+            ),
+            (
+                "<table>\n<tr><th>Output Type</th><th>Metric</th></tr>\n<tr><td>logits</td><td>max_abs_diff</td></tr>\n</table>\n",
+                "unlabelled_table_pairing",
+            ),
+            (
                 "```markdown\n| Output Type | Metric |\n|---|---|\n| logits | max_abs_diff |\n```\n",
                 "unlabelled_table_pairing",
             ),
             (
                 "## Example-free Metric Defaults\n- logits -> max_abs_diff\n",
                 "unlabelled_bullet_pairing",
+            ),
+            (
+                "### Non-example: Default metrics\n- logits -> max_abs_diff\n",
+                "unlabelled_bullet_pairing",
+            ),
+            (
+                "### Bad examples: avoid\n- logits -> max_abs_diff\n",
+                "unlabelled_bullet_pairing",
+            ),
+            (
+                "> **Example**\n> - logits -> max_abs_diff\n>\n> - rankings -> spearman_rho\n",
+                "unlabelled_bullet_pairing",
+            ),
+            (
+                "> **Example**\n> - logits -> max_abs_diff\n> ## Actual Rule\n> - rankings -> spearman_rho\n",
+                "unlabelled_bullet_pairing",
+            ),
+            (
+                "> **Example**\n> - logits -> max_abs_diff\n> Not an example: - rankings -> spearman_rho\n",
+                "unlabelled_prose_pairing",
             ),
             (
                 "### Example: Good\n- logits -> max_abs_diff\n### Actual Rule\n- rankings -> spearman_rho\n",

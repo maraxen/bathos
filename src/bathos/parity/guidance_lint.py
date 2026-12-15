@@ -3,21 +3,25 @@
 Implements Spec 261123 §3.6 (line 980) and §12.2 WP34:
 Use-to-metric pairings may appear in parity guidance documents ONLY inside blocks
 explicitly labelled ``"Example"`` (ATX heading ``## Example...`` / ``### Example...``,
-setext heading ``Example\n---``, blockquote ``> **Example**``, explicit
-``<!-- example:start -->`` ... ``<!-- example:end -->`` block, or fenced block
-tagged ``example``).
+setext heading ``Example\n---``, single contiguous blockquote ``> **Example**``,
+explicit ``<!-- example:start -->`` ... ``<!-- example:end -->`` block, or fenced
+block tagged ``example``).
 
-Catches unlabelled lookup tables, unlabelled bullet/list mappings (including
-multi-line and reverse-order mappings), unlabelled prescriptive or passive prose
-pairings, and unlabelled concrete ``[[use]]`` TOML/config blocks across prose,
-non-example blockquotes, and unlabelled code fences, while allowing independent
-metric definitions, parity-kind schema tables, and properly labelled Example blocks.
+Catches unlabelled lookup tables (Markdown, CSV/TSV fences, HTML ``<table>``),
+unlabelled bullet/list mappings (including multi-line and reverse-order mappings),
+unlabelled prescriptive or passive prose pairings, and unlabelled structured
+``[[use]]`` / key-value config blocks across prose, non-example blockquotes,
+and unlabelled code fences, while allowing independent metric definitions,
+parity-kind schema tables, and properly labelled Example blocks.
 """
 
 from __future__ import annotations
 
+import csv
+import io
+import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -36,9 +40,20 @@ _EXAMPLE_HEADING_RE = re.compile(
     r"^(?:examples?(?:\s+\d+)?(?:\s*[:—]|\s+-\s+|\s*$)|.*\bexamples?\s*[:—]|.*\(\s*examples?\s*\)\s*$)",
     re.IGNORECASE,
 )
+_NEGATED_EXAMPLE_RE = re.compile(
+    r"\b(?:non[-\s]?examples?|not\s+(?:an?\s+)?examples?|bad\s+examples?|"
+    r"anti[-\s]?examples?|counter[-\s]?examples?|wrong\s+examples?|"
+    r"invalid\s+examples?|unlabelled\s+examples?)\b",
+    re.IGNORECASE,
+)
 _BLOCKQUOTE_LINE_RE = re.compile(r"^(\s*>+\s?)(.*)$")
 _BLOCKQUOTE_EXAMPLE_START_RE = re.compile(
     r"^\s*>\s*(?:\*\*|__|_)?examples?(?:\*\*|__|_)?(?:\s+\d+)?(?:\s*[:—-]|\s*$)",
+    re.IGNORECASE,
+)
+_BLOCKQUOTE_NEGATED_RE = re.compile(
+    r"^\s*(?:\*\*|__|_)?(?:not\s+(?:an?\s+)?examples?|non[-\s]?examples?|"
+    r"bad\s+examples?|anti[-\s]?examples?)\b",
     re.IGNORECASE,
 )
 _FENCE_RE = re.compile(r"^\s*(```+|~~~+)(.*)$")
@@ -128,8 +143,21 @@ _PURE_REF_TRIGGER_RE = re.compile(
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 _TOML_SECTION_HEADER_RE = re.compile(r"^\s*(\[{1,2})\s*([^\[\]]+?)\s*(\]{1,2})\s*(?:#.*)?$")
-_TOML_KV_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)\s*=\s*(.+)$")
+_TOML_KV_RE = re.compile(r"""^\s*(?:["']([^"']+)["']|([A-Za-z0-9_.-]+))\s*=\s*(.+)$""")
+_STRUCTURED_KV_RE = re.compile(
+    r"""^\s*(?:-\s+)?(?:["']([^"']+)["']|([A-Za-z0-9_.-]+))\s*:\s*(.+?)\s*,?\s*$"""
+)
 _PLACEHOLDER_ONLY_RE = re.compile(r'^[\s{"\']*<[^>]+>[\s}"\']*$')
+_HTML_TABLE_OPEN_RE = re.compile(r"<\s*table\b", re.IGNORECASE)
+_HTML_TABLE_CLOSE_RE = re.compile(r"</\s*table\s*>", re.IGNORECASE)
+_HTML_TR_RE = re.compile(r"<\s*tr\b[^>]*>(.*?)</\s*tr\s*>", re.IGNORECASE | re.DOTALL)
+_HTML_CELL_RE = re.compile(r"<\s*(th|td)\b[^>]*>(.*?)</\s*\1\s*>", re.IGNORECASE | re.DOTALL)
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+
+_STRUCTURED_CONTEXT_KEYS = frozenset(
+    {"output_type", "purpose", "quantity", "task", "domain", "scenario", "use", "use_id"}
+)
+_STRUCTURED_METRIC_KEYS = frozenset({"metric", "metric_id", "metrics", "measure", "statistic"})
 
 
 @dataclass(frozen=True)
@@ -190,6 +218,12 @@ def discover_parity_guidance_files(repo_root: Path) -> list[Path]:
     return ordered
 
 
+def _is_example_heading(title: str) -> bool:
+    if _NEGATED_EXAMPLE_RE.search(title):
+        return False
+    return bool(_EXAMPLE_HEADING_RE.match(title))
+
+
 def _split_table_cells(line: str) -> list[str]:
     stripped = line.strip()
     if stripped.startswith("|"):
@@ -214,17 +248,15 @@ def _strip_frontmatter(lines: list[str]) -> tuple[int, list[str]]:
     return 1, lines
 
 
-def _check_table_block(
+def _check_table_rows(
     *,
-    table_lines: list[tuple[int, str]],
+    header_lineno: int,
+    header_raw: str,
+    header_cells: Sequence[str],
+    rows: Sequence[tuple[int, str, Sequence[str]]],
     path_str: str,
 ) -> list[GuidanceLintViolation]:
-    if len(table_lines) < 2 or not _TABLE_SEP_RE.match(table_lines[1][1]):
-        return []
-
     violations: list[GuidanceLintViolation] = []
-    header_lineno, header_raw = table_lines[0]
-    header_cells = _split_table_cells(header_raw)
     has_use_header = any(_TABLE_USE_HEADER_RE.search(cell) for cell in header_cells)
     has_metric_header = any(_TABLE_METRIC_HEADER_RE.search(cell) for cell in header_cells)
     first_hdr = header_cells[0].strip().lower() if header_cells else ""
@@ -244,8 +276,7 @@ def _check_table_block(
         )
         return violations
 
-    for lineno, row_raw in table_lines[2:]:
-        cells = _split_table_cells(row_raw)
+    for lineno, row_raw, cells in rows:
         if not cells:
             continue
         first_cell_norm = cells[0].strip().strip("`").lower()
@@ -272,12 +303,67 @@ def _check_table_block(
     return violations
 
 
+def _check_table_block(
+    *,
+    table_lines: list[tuple[int, str]],
+    path_str: str,
+) -> list[GuidanceLintViolation]:
+    if len(table_lines) < 2 or not _TABLE_SEP_RE.match(table_lines[1][1]):
+        return []
+    header_lineno, header_raw = table_lines[0]
+    header_cells = _split_table_cells(header_raw)
+    body_rows = [
+        (lineno, row_raw, _split_table_cells(row_raw)) for lineno, row_raw in table_lines[2:]
+    ]
+    return _check_table_rows(
+        header_lineno=header_lineno,
+        header_raw=header_raw,
+        header_cells=header_cells,
+        rows=body_rows,
+        path_str=path_str,
+    )
+
+
+def _check_html_table_lines(
+    *,
+    html_lines: list[tuple[int, str]],
+    path_str: str,
+) -> list[GuidanceLintViolation]:
+    """Extract rows from an HTML ``<table>...</table>`` block and detect use-to-metric pairings."""
+    if not html_lines:
+        return []
+    start_line = html_lines[0][0]
+    joined = "\n".join(raw for _, raw in html_lines)
+    tr_matches = list(_HTML_TR_RE.finditer(joined))
+    if not tr_matches:
+        return []
+    parsed_rows: list[tuple[int, str, list[str]]] = []
+    for m in tr_matches:
+        line_offset = joined[: m.start()].count("\n")
+        cells = [
+            _HTML_TAG_STRIP_RE.sub("", cell_m.group(2)).strip()
+            for cell_m in _HTML_CELL_RE.finditer(m.group(1))
+        ]
+        if cells:
+            parsed_rows.append((start_line + line_offset, " | ".join(cells), cells))
+    if len(parsed_rows) < 2:
+        return []
+    hdr_line, hdr_raw, hdr_cells = parsed_rows[0]
+    return _check_table_rows(
+        header_lineno=hdr_line,
+        header_raw=hdr_raw,
+        header_cells=hdr_cells,
+        rows=parsed_rows[1:],
+        path_str=path_str,
+    )
+
+
 def _check_toml_use_blocks(
     *,
     fence_lines: list[tuple[int, str]],
     path_str: str,
 ) -> list[GuidanceLintViolation]:
-    """Detect concrete ``[[use]]`` / ``[use.metric]`` TOML blocks pairing use context with metric."""
+    """Detect concrete ``[[use]]`` / ``[use.metric]`` TOML blocks (incl. quoted keys)."""
     violations: list[GuidanceLintViolation] = []
     section_kind = ""
     use_start_line = 0
@@ -309,7 +395,7 @@ def _check_toml_use_blocks(
         sec_m = _TOML_SECTION_HEADER_RE.match(stripped)
         if sec_m:
             brackets_open, sec_name_raw, _ = sec_m.groups()
-            sec_name = re.sub(r"\s+", "", sec_name_raw).lower()
+            sec_name = re.sub(r"\s+", "", sec_name_raw).strip("\"'").lower()
             if brackets_open == "[[" and sec_name == "use":
                 _flush()
                 section_kind = "use"
@@ -327,8 +413,10 @@ def _check_toml_use_blocks(
             continue
 
         kv_m = _TOML_KV_RE.match(stripped)
-        if kv_m and section_kind == "" and kv_m.group(1).strip() == "use":
-            # Inline array `use = [ { output_type = ..., metric = ... } ]`
+        raw_key = (kv_m.group(1) or kv_m.group(2)) if kv_m else ""
+        norm_key = re.sub(r"\s+", "", raw_key).strip("\"'")
+
+        if kv_m and section_kind == "" and norm_key == "use":
             in_inline_use_array = True
             inline_bracket_depth = stripped.count("[") - stripped.count("]")
             use_start_line = lineno
@@ -359,21 +447,196 @@ def _check_toml_use_blocks(
         if not section_kind or not kv_m:
             continue
 
-        key = re.sub(r"\s+", "", kv_m.group(1))
-        val = kv_m.group(2).strip()
+        val = kv_m.group(3).strip()
         if _PLACEHOLDER_ONLY_RE.match(val):
             continue
 
         if section_kind == "use":
-            if key in {"output_type", "purpose", "quantity"}:
+            if norm_key in {"output_type", "purpose", "quantity"}:
                 has_context = True
-            if key in {"metric", "metric.id"} and _METRIC_NAME_RE.search(val):
+            if norm_key in {"metric", "metric.id"} and _METRIC_NAME_RE.search(val):
                 metric_line = (lineno, raw)
-        elif section_kind == "use.metric" and key == "id" and _METRIC_NAME_RE.search(val):
+        elif section_kind == "use.metric" and norm_key == "id" and _METRIC_NAME_RE.search(val):
             metric_line = (lineno, raw)
 
     _flush()
     return violations
+
+
+def _scan_structured_mapping_obj(
+    obj: object,
+    *,
+    fallback_line: int,
+    path_str: str,
+    violations: list[GuidanceLintViolation],
+) -> None:
+    """Recursively check JSON/structured dicts for concrete use-to-metric pairings."""
+    if isinstance(obj, list):
+        for item in obj:
+            _scan_structured_mapping_obj(
+                item, fallback_line=fallback_line, path_str=path_str, violations=violations
+            )
+        return
+    if not isinstance(obj, Mapping):
+        return
+
+    norm_map = {str(k).strip().lower(): v for k, v in obj.items()}
+    has_use_key = any(k in _STRUCTURED_CONTEXT_KEYS for k in norm_map)
+    has_use_val = any(
+        isinstance(v, str) and _USE_CONCEPT_RE.search(v)
+        for k, v in norm_map.items()
+        if k in _STRUCTURED_CONTEXT_KEYS
+    )
+    metric_val: str | None = None
+    for mkey in _STRUCTURED_METRIC_KEYS:
+        if mkey not in norm_map:
+            continue
+        mv = norm_map[mkey]
+        if isinstance(mv, str) and _METRIC_NAME_RE.search(mv):
+            metric_val = mv
+            break
+        if isinstance(mv, Mapping):
+            mid = mv.get("id") or mv.get("name")
+            if isinstance(mid, str) and _METRIC_NAME_RE.search(mid):
+                metric_val = mid
+                break
+
+    if (has_use_key and has_use_val or "output_type" in norm_map) and metric_val is not None:
+        violations.append(
+            GuidanceLintViolation(
+                path=path_str,
+                line=fallback_line,
+                kind="unlabelled_structured_pairing",
+                message=(
+                    "Structured mapping pairs a concrete use/output_type with a named metric "
+                    "outside an explicitly labelled 'Example' block"
+                ),
+                snippet=f"{dict(obj)!r}",
+            )
+        )
+        return
+
+    # Also detect lookup dicts directly mapping output/use keys -> metric names (e.g. {"logits": "max_abs_diff"})
+    for k, v in norm_map.items():
+        if _USE_CONCEPT_RE.search(k) and isinstance(v, str) and _METRIC_NAME_RE.search(v):
+            violations.append(
+                GuidanceLintViolation(
+                    path=path_str,
+                    line=fallback_line,
+                    kind="unlabelled_structured_pairing",
+                    message=(
+                        "Structured key-value mapping pairs a parity use/output with a named metric "
+                        "outside an explicitly labelled 'Example' block"
+                    ),
+                    snippet=f"{k}: {v}",
+                )
+            )
+            return
+
+    for v in obj.values():
+        _scan_structured_mapping_obj(
+            v, fallback_line=fallback_line, path_str=path_str, violations=violations
+        )
+
+
+def _check_yaml_or_kv_lines(
+    *,
+    fence_lines: list[tuple[int, str]],
+    path_str: str,
+) -> list[GuidanceLintViolation]:
+    """Detect unlabelled YAML/key-value use-to-metric pairings in code fences."""
+    violations: list[GuidanceLintViolation] = []
+    has_ctx = False
+    metric_hit: tuple[int, str] | None = None
+
+    def _flush() -> None:
+        if has_ctx and metric_hit is not None:
+            violations.append(
+                GuidanceLintViolation(
+                    path=path_str,
+                    line=metric_hit[0],
+                    kind="unlabelled_structured_pairing",
+                    message=(
+                        "Structured block pairs a concrete use/output_type with a named metric "
+                        "outside an explicitly labelled 'Example' block"
+                    ),
+                    snippet=metric_hit[1].strip(),
+                )
+            )
+
+    for lineno, raw in fence_lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped in {"---", "..."} or stripped.startswith("- ") and ":" in stripped:
+            if stripped in {"---", "..."}:
+                _flush()
+                has_ctx = False
+                metric_hit = None
+                continue
+            if stripped.startswith("- "):
+                _flush()
+                has_ctx = False
+                metric_hit = None
+        kv_m = _STRUCTURED_KV_RE.match(stripped)
+        if not kv_m:
+            continue
+        key = (kv_m.group(1) or kv_m.group(2)).strip().lower()
+        val = kv_m.group(3).strip().strip("\"'")
+        if _PLACEHOLDER_ONLY_RE.match(val):
+            continue
+        if _USE_CONCEPT_RE.search(key) and _METRIC_NAME_RE.search(val):
+            violations.append(
+                GuidanceLintViolation(
+                    path=path_str,
+                    line=lineno,
+                    kind="unlabelled_structured_pairing",
+                    message=(
+                        "Structured key-value mapping pairs a parity use/output with a named metric "
+                        "outside an explicitly labelled 'Example' block"
+                    ),
+                    snippet=stripped,
+                )
+            )
+            continue
+        if key in _STRUCTURED_CONTEXT_KEYS and (
+            key == "output_type" or _USE_CONCEPT_RE.search(val)
+        ):
+            has_ctx = True
+        elif (
+            key in _STRUCTURED_METRIC_KEYS or (key == "id" and has_ctx)
+        ) and _METRIC_NAME_RE.search(val):
+            metric_hit = (lineno, raw)
+
+    _flush()
+    return violations
+
+
+def _check_csv_fence_lines(
+    *,
+    fence_lines: list[tuple[int, str]],
+    delimiter: str,
+    path_str: str,
+) -> list[GuidanceLintViolation]:
+    nonempty = [(lno, raw) for lno, raw in fence_lines if raw.strip()]
+    if len(nonempty) < 2:
+        return []
+    parsed_rows: list[tuple[int, str, list[str]]] = []
+    for lno, raw in nonempty:
+        reader = csv.reader(io.StringIO(raw), delimiter=delimiter)
+        cells = next(reader, [])
+        if cells:
+            parsed_rows.append((lno, raw, [c.strip() for c in cells]))
+    if len(parsed_rows) < 2:
+        return []
+    hdr_lno, hdr_raw, hdr_cells = parsed_rows[0]
+    return _check_table_rows(
+        header_lineno=hdr_lno,
+        header_raw=hdr_raw,
+        header_cells=hdr_cells,
+        rows=parsed_rows[1:],
+        path_str=path_str,
+    )
 
 
 def _is_pure_metric_definition_bullet(text: str) -> bool:
@@ -487,13 +750,51 @@ def _check_unlabelled_fence(
     fence_lang: str,
     path_str: str,
 ) -> list[GuidanceLintViolation]:
-    """Inspect any unlabelled code fence for TOML [[use]] blocks or Markdown/prose pairings."""
+    """Inspect any unlabelled code fence for TOML, JSON, YAML, CSV/TSV, HTML, or Markdown pairings."""
+    if not fence_lines:
+        return []
     violations = _check_toml_use_blocks(fence_lines=fence_lines, path_str=path_str)
     if fence_lang == "toml":
         return violations
 
-    # For non-TOML fences (markdown, text, yaml, python comments, untagged, etc.), scan inner lines
-    # for tables, bullets, and prose pairings so moving a table into a fence never bypasses lint.
+    if fence_lang == "json":
+        raw_text = "\n".join(raw for _, raw in fence_lines)
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError:
+            parsed = None
+        if parsed is not None:
+            _scan_structured_mapping_obj(
+                parsed,
+                fallback_line=fence_lines[0][0],
+                path_str=path_str,
+                violations=violations,
+            )
+            return violations
+
+    if fence_lang in {"yaml", "yml"}:
+        violations.extend(_check_yaml_or_kv_lines(fence_lines=fence_lines, path_str=path_str))
+        return violations
+
+    if fence_lang in {"csv", "tsv"}:
+        delim = "\t" if fence_lang == "tsv" else ","
+        violations.extend(
+            _check_csv_fence_lines(fence_lines=fence_lines, delimiter=delim, path_str=path_str)
+        )
+        return violations
+
+    if fence_lang == "html":
+        html_v = _check_html_table_lines(html_lines=fence_lines, path_str=path_str)
+        if html_v:
+            violations.extend(html_v)
+            return violations
+
+    # Check HTML tables, key-value lines, tables, bullets, and prose inside other/untagged fences.
+    joined_text = "\n".join(raw for _, raw in fence_lines)
+    if _HTML_TABLE_OPEN_RE.search(joined_text):
+        violations.extend(_check_html_table_lines(html_lines=fence_lines, path_str=path_str))
+    violations.extend(_check_yaml_or_kv_lines(fence_lines=fence_lines, path_str=path_str))
+
     table_buf: list[tuple[int, str]] = []
     bullet_buf: list[tuple[int, str]] = []
     para_buf: list[tuple[int, str]] = []
@@ -562,6 +863,8 @@ def lint_guidance_text(text: str, *, path: Path | str = "<memory>") -> list[Guid
     fence_is_example = False
     fence_lang = ""
     fence_buf: list[tuple[int, str]] = []
+    html_table_buf: list[tuple[int, str]] = []
+    in_html_table = False
     table_buf: list[tuple[int, str]] = []
     bullet_buf: list[tuple[int, str]] = []
     bullet_indent = 0
@@ -592,7 +895,7 @@ def lint_guidance_text(text: str, *, path: Path | str = "<memory>") -> list[Guid
 
     def _apply_heading(level: int, title: str) -> None:
         nonlocal example_heading_level
-        if _EXAMPLE_HEADING_RE.match(title):
+        if _is_example_heading(title):
             if example_heading_level is None or level <= example_heading_level:
                 example_heading_level = level
         elif example_heading_level is not None and level <= example_heading_level:
@@ -626,6 +929,7 @@ def lint_guidance_text(text: str, *, path: Path | str = "<memory>") -> list[Guid
 
         bq_m = _BLOCKQUOTE_LINE_RE.match(raw)
         if bq_m:
+            bq_inner = bq_m.group(2)
             if not in_blockquote_example and _BLOCKQUOTE_EXAMPLE_START_RE.match(raw):
                 _flush_table()
                 _flush_bullet()
@@ -633,16 +937,49 @@ def lint_guidance_text(text: str, *, path: Path | str = "<memory>") -> list[Guid
                 in_blockquote_example = True
                 continue
             if in_blockquote_example:
-                continue
-            # Non-example blockquote: strip leading `>` marker and lint its inner content normally.
-            line = bq_m.group(2)
+                # Reset blockquote Example scope on blank `>` line, heading, or explicit negation.
+                if (
+                    not bq_inner.strip()
+                    or _ATX_HEADING_RE.match(bq_inner)
+                    or _BLOCKQUOTE_NEGATED_RE.match(bq_inner)
+                ):
+                    in_blockquote_example = False
+                else:
+                    continue
+            line = bq_inner
         else:
             in_blockquote_example = False
             line = raw
 
         stripped = line.strip()
 
-        # Check setext headings (`===` / `---`) via lookahead even when inside `_in_example()`
+        if in_html_table:
+            html_table_buf.append((lineno, line))
+            if _HTML_TABLE_CLOSE_RE.search(line):
+                if not _in_example():
+                    violations.extend(
+                        _check_html_table_lines(html_lines=html_table_buf, path_str=path_str)
+                    )
+                html_table_buf = []
+                in_html_table = False
+            continue
+
+        if _HTML_TABLE_OPEN_RE.search(line):
+            _flush_table()
+            _flush_bullet()
+            _flush_para()
+            html_table_buf = [(lineno, line)]
+            if _HTML_TABLE_CLOSE_RE.search(line):
+                if not _in_example():
+                    violations.extend(
+                        _check_html_table_lines(html_lines=html_table_buf, path_str=path_str)
+                    )
+                html_table_buf = []
+            else:
+                in_html_table = True
+            continue
+
+        # Check setext headings (`===` / `---`) via lookahead even inside `_in_example()`
         # so a non-example setext heading cleanly closes an Example section.
         if (
             stripped

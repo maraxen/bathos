@@ -26,14 +26,20 @@ bth parity scaffold my-port-v1 --out decl.parity.bth.toml
 - `[parity]`: `instrumentation = "black_box"`, `mode = "confirmatory"`, `prior_runs = []` (set `control = true` for reference-vs-itself checks such as CLI vs `python_callable`).
 - `[[reference]]`: `kind = "reference_implementation"` (or `"upstream_live"`) with `identity = { commit = ..., repo = ..., entrypoint = ..., executable_sha256 = ... }`.
 - `[[cell_plan]]`: `pairing = "live"`, `pooling_rule = "all_runs"`, matching `tolerance_id`.
-- `[[tolerance]]`: `basis = "published_precision"` (or `"owner_stated"` / `"decomposition_floor"`).
+- `[[tolerance]]`: `basis = "published_precision"` (with `basis_evidence` supplying `source` / `citation` plus `max_atol` / `max_rtol` / `unit` / `decimal_places`, or `run_id` / `dump_sha256` to satisfy G11) or `"owner_stated"` / `"decomposition_floor"`.
 - `[environment].pool_critical`: include the standard 15 keys; `[project].slug` in `.bth.toml` must match `[implementation].name` when grading inside a bathos project.
 
-Build and drift-verify the `[registry]` snapshot (`G08`, otherwise grading downgrades to `registry_unverified`):
+Build and drift-verify the `[registry]` snapshot (`G08`, otherwise grading downgrades to `registry_unverified`). Both `extract` and `build` take `--config extract.toml` (where `extract.toml` declares `repo = "<name>"` so `build` persists the extraction config for `drift`):
+
+```toml
+# extract.toml
+repo = "my-port"
+extract_argparse = true
+```
 
 ```bash
-bth registry extract <checkout> --commit <sha> --out surface.json --catalog-dir <catalog_dir>
-bth registry build --surface surface.json --parity-store <store_dir>
+bth registry extract <checkout> --commit <sha> --config extract.toml --out surface.json --catalog-dir <catalog_dir>
+bth registry build --surface surface.json --config extract.toml --parity-store <store_dir>
 bth registry drift <registry_id> --checkout <checkout> --parity-store <store_dir> --catalog-dir <catalog_dir>
 ```
 
@@ -81,7 +87,7 @@ bth parity audit --parity-store <store_dir> --json
 
 `ingest` verifies the `cisternal-core` unit pack, `.npy`/`.npz` canonical array digests, two-validator schema agreement, and imports judgements and `cell_evidence.v1` into the store.
 
-**Negative control (`G23`):** Every `[[use]]` requires negative-control evidence from a planted defect executed by an actor distinct from the `choose_metric` actor (`n_crashed == 0`). There is currently no dedicated `bth` CLI subcommand for writing standalone negative-control evidence; record it via Python (`bathos.parity.grader_kinds.write_negative_control_evidence(...)` backed by a catalog `Run`) or a dedicated mutant runner run before grading.
+**Negative control (`G23`):** Every `[[use]]` requires negative-control evidence from a planted defect executed by an actor distinct from the `choose_metric` actor (`n_crashed == 0`). There is currently no dedicated `bth` CLI subcommand for writing standalone negative-control evidence; record it via Python (`bathos.parity.grader_kinds.write_negative_control_evidence(...)` backed by a catalog `Run`) before grading.
 
 ### 6. Grade and verify replay (`bth parity grade`)
 
