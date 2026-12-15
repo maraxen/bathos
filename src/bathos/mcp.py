@@ -13449,6 +13449,70 @@ async def mcp_cleanroom_policy_evidence_tool(
     )
 
 
+@cisternal.tool(registry="bathos", name="cleanroom_audit")
+@traced_tool
+async def mcp_cleanroom_audit_tool(
+    record_id: str,
+    parity_store: str = "",
+    worktree: str = "",
+    impl_paths: list[str] | None = None,
+    policy_path: str = "",
+    upstream_checkout: str = "",
+    upstream_files: list[str] | None = None,
+    upstream_identifiers: list[str] | None = None,
+    spec_path: str = "",
+    discrepancies_path: str = "",
+    dispatch_records: list[str] | None = None,
+    transcript_paths: list[str] | None = None,
+    transcript_archive_dir: str = "",
+    base_commit: str = "",
+    persist: bool = True,
+) -> dict:
+    """Audit a clean-room parity record across git, dispatch, and transcript collectors (WP25)."""
+    from bathos.parity.cleanroom_mcp import cleanroom_audit
+
+    return cleanroom_audit(
+        record_id=record_id,
+        parity_store=parity_store,
+        worktree=worktree,
+        impl_paths=tuple(impl_paths or ()),
+        policy_path=policy_path,
+        upstream_checkout=upstream_checkout,
+        upstream_files=tuple(upstream_files or ()),
+        upstream_identifiers=tuple(upstream_identifiers or ()),
+        spec_path=spec_path,
+        discrepancies_path=discrepancies_path,
+        dispatch_records=tuple(dispatch_records or ()),
+        transcript_paths=tuple(transcript_paths or ()),
+        transcript_archive_dir=transcript_archive_dir,
+        base_commit=base_commit,
+        persist=persist,
+    )
+
+
+@cisternal.tool(registry="bathos", name="cleanroom_spec_scan")
+@traced_tool
+async def mcp_cleanroom_spec_scan_tool(
+    spec_path: str = "",
+    spec_text: str = "",
+    discrepancies_path: str = "",
+    upstream_root: str = "",
+    upstream_files: list[str] | None = None,
+    upstream_identifiers: list[str] | None = None,
+) -> dict:
+    """Scan a functional spec & redacted discrepancy view for upstream leaks before spec_sha256 is fixed (WP25)."""
+    from bathos.parity.cleanroom_mcp import cleanroom_spec_scan
+
+    return cleanroom_spec_scan(
+        spec_path=spec_path,
+        spec_text=spec_text,
+        discrepancies_path=discrepancies_path,
+        upstream_root=upstream_root,
+        upstream_files=tuple(upstream_files or ()),
+        upstream_identifiers=tuple(upstream_identifiers or ()),
+    )
+
+
 @cisternal.tool(registry="bathos", name="registry_show")
 @traced_tool
 async def mcp_registry_show_tool(
@@ -14404,6 +14468,8 @@ _WIRED = wire(
         "cleanroom_canary_plant",
         "cleanroom_canary_verify",
         "cleanroom_policy_evidence",
+        "cleanroom_audit",
+        "cleanroom_spec_scan",
         "registry_show",
         "registry_drift",
         "registry_lint",

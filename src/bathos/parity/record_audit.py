@@ -1402,6 +1402,115 @@ def _anchor_audit_record(
     return audit_sha, audit_file, audit_run_id
 
 
+def _record_is_clean_room(
+    declaration: Mapping[str, Any] | None,
+    result_obj: Mapping[str, Any] | None,
+) -> bool:
+    """Return True iff the parity declaration or result explicitly declares ``clean_room``."""
+    if isinstance(declaration, Mapping):
+        from bathos.parity.provenance import _is_clean_room_decl
+
+        if _is_clean_room_decl(declaration):
+            return True
+        cr = declaration.get("clean_room")
+        if cr is True or (isinstance(cr, Mapping) and cr.get("enabled", True) is not False):
+            return True
+        parity_sec = declaration.get("parity")
+        if isinstance(parity_sec, Mapping):
+            pcr = parity_sec.get("clean_room")
+            if pcr is True or (isinstance(pcr, Mapping) and pcr.get("enabled", True) is not False):
+                return True
+        if str(declaration.get("relationship", "")).strip() == "clean_room":
+            return True
+    if isinstance(result_obj, Mapping):
+        rcr = result_obj.get("clean_room")
+        if rcr is True or (isinstance(rcr, Mapping) and rcr.get("enabled", True) is not False):
+            return True
+    return False
+
+
+def _check_cleanroom_links(
+    *,
+    store: ParityStore,
+    record_id: str,
+    declaration: Mapping[str, Any] | None,
+    result_obj: Mapping[str, Any] | None,
+    breaks: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Verify WP24 deny-log and WP25 L3 audit links when the record declares ``clean_room`` (WP29b)."""
+    if not _record_is_clean_room(declaration, result_obj):
+        return None
+
+    from bathos.errors import CleanroomAuditError, CleanroomDenyLogError
+    from bathos.parity.cleanroom_audit import cleanroom_audit_path, load_cleanroom_audit
+    from bathos.parity.cleanroom_policy import deny_log_path, read_deny_log
+
+    log_path = deny_log_path(store)
+    log_entries: list[dict[str, Any]] = []
+    if not log_path.is_file():
+        _add_break(
+            breaks,
+            "CLEANROOM_LOG_MISSING",
+            f"Clean-room deny log missing at {log_path} for clean_room record {record_id!r}",
+            path=str(log_path),
+            artifact="deny_log",
+        )
+    else:
+        try:
+            all_entries = read_deny_log(store)
+            log_entries = [
+                e for e in all_entries if str(e.get("record_id", "")).strip() == record_id
+            ]
+            if not log_entries:
+                _add_break(
+                    breaks,
+                    "CLEANROOM_LOG_MISSING",
+                    f"Clean-room deny log {log_path} contains no entries for record {record_id!r}",
+                    path=str(log_path),
+                    artifact="deny_log",
+                )
+        except CleanroomDenyLogError as exc:
+            _add_break(
+                breaks,
+                "CLEANROOM_LOG_MISSING",
+                f"Clean-room deny log unreadable at {log_path}: {exc}",
+                path=str(log_path),
+                artifact="deny_log",
+            )
+
+    cr_audit_path = cleanroom_audit_path(store, record_id)
+    cr_audit: dict[str, Any] | None = None
+    if not cr_audit_path.is_file():
+        _add_break(
+            breaks,
+            "CLEANROOM_LOG_MISSING",
+            f"Clean-room L3 audit missing at {cr_audit_path} for clean_room record {record_id!r}",
+            path=str(cr_audit_path),
+            artifact="cleanroom_audit",
+        )
+    else:
+        try:
+            cr_audit = load_cleanroom_audit(store, record_id)
+        except CleanroomAuditError as exc:
+            _add_break(
+                breaks,
+                "SHA_MISMATCH:cleanroom_audit",
+                f"Clean-room L3 audit at {cr_audit_path} failed integrity verification: {exc}",
+                path=str(cr_audit_path),
+            )
+
+    return {
+        "deny_log_path": str(log_path),
+        "deny_log_entry_count": len(log_entries),
+        "cleanroom_audit_path": str(cr_audit_path),
+        "cleanroom_audit_sha256": (
+            cr_audit.get("sha256") if isinstance(cr_audit, Mapping) else None
+        ),
+        "level_achieved": cr_audit.get("level_achieved") if isinstance(cr_audit, Mapping) else None,
+        "l3": cr_audit.get("l3") if isinstance(cr_audit, Mapping) else None,
+    }
+
+
 def audit_parity_record(
     target: str | Path,
     *,
@@ -1481,6 +1590,14 @@ def audit_parity_record(
         downgrades=downgrades,
     )
 
+    cleanroom_links = _check_cleanroom_links(
+        store=store,
+        record_id=record_id,
+        declaration=declaration,
+        result_obj=result_obj,
+        breaks=breaks,
+    )
+
     ok = len(breaks) == 0
     exit_code = 0 if ok else 1
     result_sha = (
@@ -1502,6 +1619,7 @@ def audit_parity_record(
         "superseded_runs": superseded_runs_info,
         "superseded_runs_count": len(superseded_runs_info),
         "absent_member_count": absent_count,
+        **({"cleanroom_links": cleanroom_links} if cleanroom_links is not None else {}),
         "audited_at": datetime.now(UTC).isoformat(),
     }
 

@@ -315,6 +315,8 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     CLEANROOM_CANARY_ERROR = "cleanroom_canary_error"
     CLEANROOM_SANDBOX_ERROR = "cleanroom_sandbox_error"
     CLEANROOM_DENY_LOG_ERROR = "cleanroom_deny_log_error"
+    # Parity WP25 clean-room trace audit & leak scan error (spec 261123 §5.4).
+    CLEANROOM_AUDIT_ERROR = "cleanroom_audit_error"
 
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
@@ -547,6 +549,8 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.CLEANROOM_CANARY_ERROR: "Plant canaries under all denied directory roots before session start and ensure the canary verifier asserts ENOENT absence (never EACCES).",
     BathosErrorCode.CLEANROOM_SANDBOX_ERROR: "Ensure bubblewrap (`bwrap`) and user namespaces are available on Linux when requiring OS-level L2-os isolation.",
     BathosErrorCode.CLEANROOM_DENY_LOG_ERROR: "Verify the parity store deny log and session latch files are writable and untampered.",
+    # Parity WP25 clean-room trace audit & leak scan error.
+    BathosErrorCode.CLEANROOM_AUDIT_ERROR: "Check the parity record declaration, worktree path, deny policy, transcript archive, and parity store before re-running `bth cleanroom audit`.",
 }
 
 
@@ -935,6 +939,8 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "CleanroomCanaryError": BathosErrorCode.CLEANROOM_CANARY_ERROR,
     "CleanroomSandboxError": BathosErrorCode.CLEANROOM_SANDBOX_ERROR,
     "CleanroomDenyLogError": BathosErrorCode.CLEANROOM_DENY_LOG_ERROR,
+    # Parity WP25 clean-room trace audit & leak scan
+    "CleanroomAuditError": BathosErrorCode.CLEANROOM_AUDIT_ERROR,
 }
 
 
@@ -1242,6 +1248,8 @@ class DocStoreUnavailableError(BathosError):
 
 class RestoreConflictError(BathosError):
     """Raised when restore would overwrite an existing modified/untracked file."""
+
+
 # ── Charter Domain Exceptions (spec 261104) ───────────────────────────────────
 
 
@@ -1338,8 +1346,12 @@ class ParityBackendVersionMismatchError(ParityVerifyError):
         semantic_match: bool = False,
     ) -> None:
         super().__init__(message)
-        self.recorded_backend: dict[str, Any] = dict(recorded_backend) if recorded_backend is not None else {}
-        self.local_backend: dict[str, Any] = dict(local_backend) if local_backend is not None else {}
+        self.recorded_backend: dict[str, Any] = (
+            dict(recorded_backend) if recorded_backend is not None else {}
+        )
+        self.local_backend: dict[str, Any] = (
+            dict(local_backend) if local_backend is not None else {}
+        )
         self.semantic_match: bool = bool(semantic_match)
 
 
@@ -1968,3 +1980,9 @@ class CleanroomDenyLogError(CleanroomPolicyError):
     """Raised when the parity-store clean-room deny log or session latch cannot be written or verified (WP24)."""
 
     code: BathosErrorCode = BathosErrorCode.CLEANROOM_DENY_LOG_ERROR
+
+
+class CleanroomAuditError(BathosError):
+    """Raised when clean-room trace audit, spec leak scan, or audit persistence fails (WP25)."""
+
+    code: BathosErrorCode = BathosErrorCode.CLEANROOM_AUDIT_ERROR

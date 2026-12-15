@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 from bathos.errors import (
     EXCEPTION_TO_CODE,
     BathosErrorCode,
+    CleanroomAuditError,
     CleanroomCanaryError,
     CleanroomDenyLogError,
     CleanroomMarkerError,
@@ -63,6 +64,7 @@ SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
 
 #: Every failure a WP24 policy, marker, canary, or OS-layer command or tool can meet.
 POLICY_ERRORS = (
+    CleanroomAuditError,
     CleanroomPolicyError,
     CleanroomMarkerError,
     CleanroomCanaryError,
@@ -608,5 +610,123 @@ def cleanroom_policy_evidence(**kwargs: Any) -> dict[str, Any]:
     """Tool body for ``cleanroom_policy_evidence``."""
     try:
         return policy_evidence_payload(**kwargs)
+    except POLICY_ERRORS as exc:
+        return error_envelope(exc)
+
+
+def _load_discrepancy_doc(path: Path | str | None) -> dict[str, Any] | None:
+    if not path:
+        return None
+    p = Path(path)
+    if not p.is_file():
+        raise CleanroomAuditError(f"Discrepancies file not found: {p}")
+    raw = p.read_text(encoding="utf-8")
+    if p.suffix.lower() == ".toml":
+        import tomllib
+
+        data = tomllib.loads(raw)
+    else:
+        import json
+
+        data = json.loads(raw)
+    if not isinstance(data, Mapping):
+        raise CleanroomAuditError(f"Discrepancies file {p} must contain a mapping")
+    return dict(data)
+
+
+def audit_payload(
+    *,
+    record_id: str,
+    parity_store: str = "",
+    worktree: str = "",
+    impl_paths: Sequence[str] = (),
+    policy_path: str = "",
+    upstream_checkout: str = "",
+    upstream_files: Sequence[str] = (),
+    upstream_identifiers: Sequence[str] = (),
+    spec_path: str = "",
+    spec_text: str = "",
+    discrepancies_path: str = "",
+    dispatch_records: Sequence[str] = (),
+    transcript_paths: Sequence[str] = (),
+    transcript_archive_dir: str = "",
+    base_commit: str = "",
+    commit_judgements: Mapping[str, Mapping[str, Any]] | None = None,
+    spec_adjudications: Sequence[Mapping[str, Any]] = (),
+    persist: bool = True,
+    start_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Run the WP25 clean-room trace audit (L3), derived read log, and scans."""
+    from bathos.parity.cleanroom_audit import audit_cleanroom_record
+
+    store, _ = require_parity_store(explicit=parity_store or None, start_dir=start_dir)
+    disc_doc = _load_discrepancy_doc(discrepancies_path) if discrepancies_path else None
+    result = audit_cleanroom_record(
+        record_id,
+        store=store,
+        worktree=worktree or None,
+        impl_paths=impl_paths,
+        policy_path=policy_path or None,
+        upstream_checkout=upstream_checkout or None,
+        upstream_files=upstream_files,
+        upstream_identifiers=upstream_identifiers,
+        spec_text=spec_text,
+        spec_path=spec_path or None,
+        discrepancy_doc=disc_doc,
+        discrepancies_path=discrepancies_path or None,
+        dispatch_records=dispatch_records,
+        transcript_paths=transcript_paths,
+        transcript_archive_dir=transcript_archive_dir or None,
+        base_commit=base_commit,
+        commit_judgements=commit_judgements,
+        spec_adjudications=spec_adjudications,
+        persist=persist,
+    )
+    return {"ok": True, **result}
+
+
+def spec_scan_payload(
+    *,
+    spec_path: str = "",
+    spec_text: str = "",
+    discrepancies_path: str = "",
+    upstream_root: str = "",
+    upstream_files: Sequence[str] = (),
+    upstream_identifiers: Sequence[str] = (),
+    adjudications: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Run the deterministic WP25 spec & redacted-discrepancy leak scan (A24)."""
+    from bathos.parity.cleanroom_audit import scan_spec_leaks
+
+    resolved_spec = spec_text
+    if not resolved_spec and spec_path:
+        sp = Path(spec_path)
+        if not sp.is_file():
+            raise CleanroomAuditError(f"Spec file not found: {sp}")
+        resolved_spec = sp.read_text(encoding="utf-8")
+    disc_doc = _load_discrepancy_doc(discrepancies_path) if discrepancies_path else None
+    scan = scan_spec_leaks(
+        spec_text=resolved_spec,
+        discrepancy_doc=disc_doc,
+        upstream_root=upstream_root or None,
+        upstream_files=upstream_files,
+        upstream_identifiers=upstream_identifiers,
+        adjudications=adjudications,
+    )
+    return {"ok": True, **scan}
+
+
+def cleanroom_audit(**kwargs: Any) -> dict[str, Any]:
+    """Tool body for ``cleanroom_audit`` (WP25)."""
+    try:
+        return audit_payload(**kwargs)
+    except POLICY_ERRORS as exc:
+        return error_envelope(exc)
+
+
+def cleanroom_spec_scan(**kwargs: Any) -> dict[str, Any]:
+    """Tool body for ``cleanroom_spec_scan`` (WP25)."""
+    try:
+        return spec_scan_payload(**kwargs)
     except POLICY_ERRORS as exc:
         return error_envelope(exc)

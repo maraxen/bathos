@@ -18,6 +18,7 @@ import cyclopts
 from bathos.parity.cleanroom_mcp import (
     POLICY_ERRORS,
     SESSION_ENV,
+    audit_payload,
     canary_plant_payload,
     canary_verify_payload,
     error_envelope,
@@ -27,6 +28,7 @@ from bathos.parity.cleanroom_mcp import (
     policy_latch_payload,
     seal_payload,
     session_errors,
+    spec_scan_payload,
 )
 from bathos.parity.cleanroom_os import (
     CANARY_EXPECTED_ERROR_NAME,
@@ -468,4 +470,100 @@ def canary_verify_cmd(
         text=f"canary passed={payload['passed']} top={payload['top_level_passed']} child={payload['child_process_passed']}",
     )
     if not payload["passed"]:
+        raise SystemExit(1)
+
+
+# --------------------------------------------------------------------------- audit & spec-scan (WP25)
+
+
+@cleanroom_app.command(name="audit")
+def audit_cmd(
+    record: str,
+    *,
+    parity_store: str = "",
+    worktree: str = "",
+    impl_path: Annotated[list[str] | None, cyclopts.Parameter(name="--impl-path")] = None,
+    policy: str = "",
+    upstream_checkout: str = "",
+    upstream_file: Annotated[list[str] | None, cyclopts.Parameter(name="--upstream-file")] = None,
+    upstream_identifier: Annotated[
+        list[str] | None, cyclopts.Parameter(name="--upstream-identifier")
+    ] = None,
+    spec: str = "",
+    discrepancies: str = "",
+    dispatch_record: Annotated[
+        list[str] | None, cyclopts.Parameter(name="--dispatch-record")
+    ] = None,
+    transcript: Annotated[list[str] | None, cyclopts.Parameter(name="--transcript")] = None,
+    transcript_archive_dir: str = "",
+    base_commit: str = "",
+    no_persist: bool = False,
+    require_l3: bool = False,
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Audit a clean-room parity record across git, dispatch, and transcript collectors (WP25)."""
+    try:
+        payload = audit_payload(
+            record_id=record,
+            parity_store=parity_store,
+            worktree=worktree,
+            impl_paths=tuple(impl_path or ()),
+            policy_path=policy,
+            upstream_checkout=upstream_checkout,
+            upstream_files=tuple(upstream_file or ()),
+            upstream_identifiers=tuple(upstream_identifier or ()),
+            spec_path=spec,
+            discrepancies_path=discrepancies,
+            dispatch_records=tuple(dispatch_record or ()),
+            transcript_paths=tuple(transcript or ()),
+            transcript_archive_dir=transcript_archive_dir,
+            base_commit=base_commit,
+            persist=not no_persist,
+        )
+    except POLICY_ERRORS as exc:
+        _fail(exc, json_out=json_out)
+        return
+    _emit(
+        payload,
+        json_out=json_out,
+        text=(
+            f"record={payload['record_id']} display_level={payload['display_level']} "
+            f"l3={payload['l3']} findings={payload['primary_finding_count']}"
+        ),
+    )
+    if require_l3 and not payload["l3"]:
+        raise SystemExit(1)
+
+
+@cleanroom_app.command(name="spec-scan")
+def spec_scan_cmd(
+    *,
+    spec: str = "",
+    discrepancies: str = "",
+    upstream_root: str = "",
+    upstream_file: Annotated[list[str] | None, cyclopts.Parameter(name="--upstream-file")] = None,
+    upstream_identifier: Annotated[
+        list[str] | None, cyclopts.Parameter(name="--upstream-identifier")
+    ] = None,
+    fail_on_flags: bool = False,
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Scan a functional spec & redacted discrepancy view for upstream leaks before spec_sha256 is fixed (WP25)."""
+    try:
+        payload = spec_scan_payload(
+            spec_path=spec,
+            discrepancies_path=discrepancies,
+            upstream_root=upstream_root,
+            upstream_files=tuple(upstream_file or ()),
+            upstream_identifiers=tuple(upstream_identifier or ()),
+        )
+    except POLICY_ERRORS as exc:
+        _fail(exc, json_out=json_out)
+        return
+    _emit(
+        payload,
+        json_out=json_out,
+        text=f"clean={payload['clean']} unadjudicated={payload['unadjudicated_count']} total={len(payload['flags'])}",
+    )
+    if fail_on_flags and not payload["clean"]:
         raise SystemExit(1)
