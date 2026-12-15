@@ -63,6 +63,10 @@ name     = "bathos-literature-parity"
 path     = "agent_assets/skills/bathos-literature-parity/SKILL.md"
 
 [[plugin.skills]]
+name     = "parity-report"
+path     = "agent_assets/skills/parity-report/SKILL.md"
+
+[[plugin.skills]]
 name     = "bathos-mcp"
 path     = "agent_assets/skills/bathos-mcp/SKILL.md"
 
