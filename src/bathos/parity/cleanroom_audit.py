@@ -72,27 +72,32 @@ CLEANROOM_SPEC_SCAN_SCHEMA_VERSION = "cleanroom_spec_scan.v1"
 
 _LEVEL_ORDER = {"L1": 1, "L2-hook": 2, "L2-os": 3}
 
-_TRAILER_SESSION_KEYS = frozenset(
-    {
-        "bathos-session",
-        "bathos_session",
-        "session-id",
-        "session_id",
-        "cleanroom-session",
-        "cleanroom_session",
-        "session-key",
-        "session_key",
-        "praxia-session",
-        "praxia_session",
-    }
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_MAX_SIM_FILE_BYTES = 2 * 1024 * 1024
+
+_TRAILER_SESSION_KEYS: tuple[str, ...] = (
+    "bathos-session",
+    "bathos_session",
+    "cleanroom-session",
+    "cleanroom_session",
+    "praxia-session",
+    "praxia_session",
+    "session-id",
+    "session_id",
+    "session-key",
+    "session_key",
 )
-_TRAILER_DISPATCH_KEYS = frozenset({"dispatch-id", "dispatch_id"})
-_TRAILER_AGENT_KEYS = frozenset({"agent-id", "agent_id"})
+_TRAILER_DISPATCH_KEYS: tuple[str, ...] = ("dispatch-id", "dispatch_id")
+_TRAILER_AGENT_KEYS: tuple[str, ...] = ("agent-id", "agent_id")
+_WRITE_TOOL_NAMES: frozenset[str] = frozenset(
+    {"Write", "Edit", "MultiEdit", "NotebookEdit", "write_file", "edit_file"}
+)
 
 _FILE_LINE_RE = re.compile(r"\b([A-Za-z0-9_./-]+\.(?:py|rs|c|cc|cpp|h|hpp|jl|jax|ts|js)):L?(\d+)\b")
 _GITHUB_BLOB_RE = re.compile(r"https?://github\.com/[^/\s]+/[^/\s]+/blob/", re.IGNORECASE)
 _BACKTICK_CODE_RE = re.compile(r"`([^`\n]{2,120})`")
-_CODE_CALL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{2,})\s*\([^()\n]{0,80}\)")
+_CODE_CALL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{2,})\([^()\n]{0,80}\)")
+_FENCED_BLOCK_RE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
 _CODE_ATTR_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_.]*\b")
 _CODE_KEYWORD_RE = re.compile(
     r"\b(?:def|class|return|import|from|lambda|yield|elif|except|raise)\s+[A-Za-z_][A-Za-z0-9_]*"
@@ -142,7 +147,7 @@ _PY_KEYWORDS = frozenset(
 
 
 def _canonical_json(obj: Any) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
 def _sha256_canonical(obj: Any) -> str:
@@ -158,6 +163,8 @@ def cleanroom_audit_path(store: ParityStore, record_id: str) -> Path:
 def load_cleanroom_audit(store: ParityStore, record_id: str) -> dict[str, Any] | None:
     """Load and SHA-verify the persisted WP25 clean-room audit record for *record_id*."""
     idx_path = cleanroom_audit_path(store, record_id)
+    if idx_path.is_symlink():
+        raise CleanroomAuditError(f"Refusing symlinked clean-room audit file {idx_path}")
     if not idx_path.is_file():
         return None
     try:
@@ -166,6 +173,14 @@ def load_cleanroom_audit(store: ParityStore, record_id: str) -> dict[str, Any] |
         raise CleanroomAuditError(f"Corrupted clean-room audit file {idx_path}: {exc}") from exc
     if not isinstance(raw, dict):
         raise CleanroomAuditError(f"Clean-room audit file {idx_path} must be a JSON object")
+    if raw.get("record_id") != record_id:
+        raise CleanroomAuditError(
+            f"Clean-room audit file {idx_path} record_id mismatch: {raw.get('record_id')!r} != {record_id!r}"
+        )
+    if raw.get("schema_version") != CLEANROOM_AUDIT_SCHEMA_VERSION:
+        raise CleanroomAuditError(
+            f"Clean-room audit file {idx_path} invalid schema_version {raw.get('schema_version')!r}"
+        )
 
     stored_sha = str(raw.get("sha256") or "").strip().lower()
     if not re.fullmatch(r"[0-9a-f]{64}", stored_sha):
@@ -184,6 +199,10 @@ def load_cleanroom_audit(store: ParityStore, record_id: str) -> dict[str, Any] |
         raise CleanroomAuditError(f"Clean-room audit blob {stored_sha} must be a JSON object")
 
     body = {k: v for k, v in raw.items() if k != "sha256"}
+    if blob_obj != body:
+        raise CleanroomAuditError(
+            f"Clean-room audit {idx_path} payload disagrees with CAS blob {stored_sha}"
+        )
     recomputed = _sha256_canonical(body)
     if recomputed != stored_sha:
         raise CleanroomAuditError(
@@ -236,24 +255,51 @@ def _load_declaration_and_sessions_from_store(
     return declaration, opens, seals
 
 
+def _is_valid_person_judgement(j: Mapping[str, Any]) -> bool:
+    actor = j.get("actor")
+    if not isinstance(actor, Mapping) or str(actor.get("kind") or "").strip() != "person":
+        return False
+    return bool(str(j.get("wrong_if") or "").strip())
+
+
 def _load_person_judgements(store: ParityStore) -> list[dict[str, Any]]:
-    """Read all person-authored judgements from the parity judgement store lazily."""
+    """Read all active, chain-verified person-authored judgements from the store lazily."""
     j_root = store.root / "judgements"
     if not (j_root / "ledger").is_dir():
         return []
-    from bathos.parity.ledger import read_entries
+    from bathos.parity.ledger import ParityLedgerError, read_entries, verify_chain
 
-    out: list[dict[str, Any]] = []
+    try:
+        verify_chain(j_root)
+    except ParityLedgerError as exc:
+        raise CleanroomAuditError(f"Judgement ledger integrity check failed: {exc}") from exc
+
+    parsed_rows: list[dict[str, Any]] = []
+    superseded_ids: set[str] = set()
     for e in read_entries(j_root):
         try:
             pl = json.loads(e.payload)
-        except ValueError:
-            continue
+        except ValueError as exc:
+            raise CleanroomAuditError(
+                f"Malformed judgement ledger entry {e.entry_id}: {exc}"
+            ) from exc
         if not isinstance(pl, Mapping):
             continue
-        actor = pl.get("actor")
-        if isinstance(actor, Mapping) and actor.get("kind") == "person":
-            out.append(dict(pl))
+        row = dict(pl)
+        sup_target = str(row.get("supersedes") or "").strip()
+        if sup_target:
+            superseded_ids.add(sup_target)
+        parsed_rows.append(row)
+
+    out: list[dict[str, Any]] = []
+    for row in parsed_rows:
+        jid = str(row.get("id") or row.get("judgement_id") or "").strip()
+        if jid and jid in superseded_ids:
+            continue
+        if str(row.get("superseded_by") or "").strip():
+            continue
+        if _is_valid_person_judgement(row):
+            out.append(row)
     return out
 
 
@@ -261,11 +307,31 @@ def _load_person_judgements(store: ParityStore) -> list[dict[str, Any]]:
 
 
 def _parse_commit_trailers(message: str) -> dict[str, str]:
+    """Parse git trailers from the final contiguous trailer paragraph."""
     trailers: dict[str, str] = {}
-    for line in message.splitlines():
+    lines = message.rstrip().splitlines()
+    if not lines:
+        return trailers
+    idx = len(lines) - 1
+    while idx >= 0 and not lines[idx].strip():
+        idx -= 1
+    saw_trailer = False
+    while idx >= 0:
+        line = lines[idx]
+        if not line.strip():
+            if saw_trailer:
+                break
+            idx -= 1
+            continue
         m = re.match(r"^\s*([A-Za-z][A-Za-z0-9_-]*)\s*:\s*(.+?)\s*$", line)
         if m:
-            trailers[m.group(1).lower()] = m.group(2).strip()
+            saw_trailer = True
+            trailers.setdefault(m.group(1).lower(), m.group(2).strip())
+            idx -= 1
+        elif saw_trailer and (line.startswith(" ") or line.startswith("\t")):
+            idx -= 1
+        else:
+            break
     return trailers
 
 
@@ -277,9 +343,8 @@ def _commit_has_person_judgement(
 ) -> str | None:
     if explicit_commit_judgements and commit_sha in explicit_commit_judgements:
         j = explicit_commit_judgements[commit_sha]
-        actor = j.get("actor")
-        if isinstance(actor, Mapping) and actor.get("kind") == "person":
-            return str(j.get("id") or "judgement")
+        if _is_valid_person_judgement(j):
+            return str(j.get("id") or j.get("judgement_id") or "judgement")
     short = commit_sha[:12]
     accepted_subjects = {
         f"commit:{commit_sha}",
@@ -288,11 +353,13 @@ def _commit_has_person_judgement(
         f"record:{record_id}/commit:{short}",
     }
     for j in person_judgements:
+        if not _is_valid_person_judgement(j):
+            continue
         subj = str(j.get("subject") or "").strip()
         trace = j.get("trace")
         trace_commit = str(trace.get("commit") or "").strip() if isinstance(trace, Mapping) else ""
         if subj in accepted_subjects or trace_commit in (commit_sha, short):
-            return str(j.get("id") or "judgement")
+            return str(j.get("id") or j.get("judgement_id") or "judgement")
     return None
 
 
@@ -304,6 +371,8 @@ def collect_committing_sessions(
     declared_session_ids: Collection[str],
     declared_session_keys: Collection[str] = (),
     declared_agent_ids: Collection[str] = (),
+    declared_pairs: Collection[tuple[str, str]] = (),
+    declared_dispatch_ids: Collection[str] = (),
     base_commit: str = "",
     person_judgements: Sequence[Mapping[str, Any]] = (),
     explicit_commit_judgements: Mapping[str, Mapping[str, Any]] | None = None,
@@ -311,11 +380,96 @@ def collect_committing_sessions(
     """Collector 1: map every commit touching *impl_paths* to a declared session or person judgement."""
     repo = Path(repo_root).resolve()
     if not repo.is_dir():
-        raise CleanroomAuditError(f"Worktree/repo root does not exist: {repo}")
+        return {
+            "commits": [],
+            "sessions": [],
+            "findings": [
+                {
+                    "code": "UNVERIFIED_COMMIT_HISTORY",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "message": f"Worktree/repo root does not exist: {repo}",
+                }
+            ],
+            "all_mapped": False,
+        }
     if not impl_paths:
-        return {"commits": [], "sessions": [], "findings": [], "all_mapped": False}
+        return {
+            "commits": [],
+            "sessions": [],
+            "findings": [
+                {
+                    "code": "UNVERIFIED_COMMIT_HISTORY",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "message": "No declared implementation paths to verify commit history",
+                }
+            ],
+            "all_mapped": False,
+        }
 
-    rev_range = f"{base_commit}..HEAD" if base_commit else "HEAD"
+    eff_base = base_commit.strip()
+    if eff_base.startswith("-"):
+        return {
+            "commits": [],
+            "sessions": [],
+            "findings": [
+                {
+                    "code": "UNVERIFIED_COMMIT_HISTORY",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "message": f"Invalid base_commit ref {eff_base!r}",
+                }
+            ],
+            "all_mapped": False,
+        }
+
+    if eff_base:
+        anc = subprocess.run(
+            ["git", "-C", str(repo), "merge-base", "--is-ancestor", eff_base, "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=scrubbed_git_env(),
+            timeout=30,
+        )
+        if anc.returncode != 0:
+            return {
+                "commits": [],
+                "sessions": [],
+                "findings": [
+                    {
+                        "code": "UNVERIFIED_COMMIT_HISTORY",
+                        "severity": "fail",
+                        "supplementary": False,
+                        "message": f"base_commit {eff_base!r} is not an ancestor of HEAD in {repo}: {anc.stderr.strip()}",
+                    }
+                ],
+                "all_mapped": False,
+            }
+
+    status_proc = subprocess.run(
+        ["git", "-C", str(repo), "--literal-pathspecs", "status", "--porcelain", "--", *impl_paths],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=scrubbed_git_env(),
+        timeout=30,
+    )
+    findings: list[dict[str, Any]] = []
+    dirty_lines = [ln.strip() for ln in status_proc.stdout.splitlines() if ln.strip()]
+    if dirty_lines:
+        findings.append(
+            {
+                "code": "DIRTY_IMPL_PATH",
+                "severity": "fail",
+                "supplementary": False,
+                "files": dirty_lines,
+                "message": f"Uncommitted changes under declared implementation paths in {repo}: {dirty_lines}",
+            }
+        )
+
+    rev_range = f"{eff_base}..HEAD" if eff_base else "HEAD"
     sep_rec = "\x1e"
     sep_fld = "\x1f"
     cmd = [
@@ -324,6 +478,8 @@ def collect_committing_sessions(
         str(repo),
         "--literal-pathspecs",
         "log",
+        "-m",
+        "--full-history",
         f"--format={sep_rec}%H{sep_fld}%B{sep_fld}",
         "--name-only",
         rev_range,
@@ -343,20 +499,31 @@ def collect_committing_sessions(
         raise CleanroomAuditError(f"git log failed in {repo}: {exc}") from exc
 
     if proc.returncode != 0:
-        # Empty repo (unborn HEAD) or bad rev
         stderr = proc.stderr.strip()
-        if "does not have any commits yet" in stderr or "unknown revision" in stderr:
-            return {"commits": [], "sessions": [], "findings": [], "all_mapped": False}
-        raise CleanroomAuditError(f"git log failed in {repo}: {stderr}")
+        findings.append(
+            {
+                "code": "UNVERIFIED_COMMIT_HISTORY",
+                "severity": "fail",
+                "supplementary": False,
+                "message": f"git log failed in {repo}: {stderr}",
+            }
+        )
+        return {"commits": [], "sessions": [], "findings": findings, "all_mapped": False}
 
     commits: list[dict[str, Any]] = []
-    findings: list[dict[str, Any]] = []
     sessions_seen: dict[tuple[str, str], dict[str, Any]] = {}
-    all_mapped = True
+    all_mapped = len(findings) == 0
 
     declared_ids = {str(x) for x in declared_session_ids if str(x)}
     declared_keys = {str(x) for x in declared_session_keys if str(x)}
-    declared_agents = {str(x) for x in declared_agent_ids if str(x)}
+    declared_dids = {str(x) for x in declared_dispatch_ids if str(x)}
+    pair_set: set[tuple[str, str]] = {(str(s), str(a)) for s, a in declared_pairs if str(s)}
+    for sid in declared_ids:
+        pair_set.add((sid, ""))
+    for aid in declared_agent_ids:
+        if aid:
+            for sid in declared_ids:
+                pair_set.add((sid, str(aid)))
 
     for chunk in proc.stdout.split(sep_rec):
         chunk = chunk.strip()
@@ -385,10 +552,13 @@ def collect_committing_sessions(
         )
 
         if sess_ref:
-            is_declared = (
-                sess_ref in declared_ids
-                or sess_ref in declared_keys
-                or (agent_id and agent_id in declared_agents)
+            valid_id = bool(_SESSION_ID_RE.match(sess_ref))
+            is_declared = valid_id and (
+                (sess_ref, agent_id) in pair_set
+                or (
+                    sess_ref in declared_keys and (not agent_id or (sess_ref, agent_id) in pair_set)
+                )
+                or (bool(dispatch_id) and dispatch_id in declared_dids and not agent_id)
             )
             if is_declared:
                 mapped_via = "trailer"
@@ -408,17 +578,18 @@ def collect_committing_sessions(
             else:
                 all_mapped = False
                 mapped_via = "undeclared_session"
-                sessions_seen.setdefault(
-                    (sess_ref, agent_id),
-                    {
-                        "session_id": sess_ref,
-                        "agent_id": agent_id,
-                        "dispatch_id": dispatch_id,
-                        "working_dir": str(repo),
-                        "collector": "git_trailer",
-                        "declared": False,
-                    },
-                )
+                if valid_id:
+                    sessions_seen.setdefault(
+                        (sess_ref, agent_id),
+                        {
+                            "session_id": sess_ref,
+                            "agent_id": agent_id,
+                            "dispatch_id": dispatch_id,
+                            "working_dir": str(repo),
+                            "collector": "git_trailer",
+                            "declared": False,
+                        },
+                    )
                 findings.append(
                     {
                         "code": "UNDECLARED_COMMITTING_SESSION",
@@ -429,7 +600,8 @@ def collect_committing_sessions(
                         "agent_id": agent_id,
                         "files": files,
                         "message": (
-                            f"Commit {sha[:12]} touching {files} carries undeclared session trailer {sess_ref!r}"
+                            f"Commit {sha[:12]} touching {files} carries undeclared/invalid session "
+                            f"trailer {sess_ref!r} (agent={agent_id!r})"
                         ),
                     }
                 )
@@ -466,6 +638,16 @@ def collect_committing_sessions(
 
     if not commits:
         all_mapped = False
+        findings.append(
+            {
+                "code": "UNVERIFIED_COMMIT_HISTORY",
+                "severity": "fail",
+                "supplementary": False,
+                "message": (
+                    f"No commits touching declared path(s) {list(impl_paths)} found in {rev_range}"
+                ),
+            }
+        )
 
     return {
         "commits": commits,
@@ -517,45 +699,139 @@ def collect_dispatch_records(
     repo_root: Path | None,
     declared_session_ids: Collection[str],
     declared_dispatch_ids: Collection[str] = (),
+    declared_pairs: Collection[tuple[str, str]] = (),
     explicit_files: Sequence[Path | str] = (),
 ) -> dict[str, Any]:
     """Collector 2: read praxia dispatch / agent result records."""
-    files = _resolve_dispatch_files(repo_root, explicit_files)
+    explicit_resolved: list[Path] = []
+    findings: list[dict[str, Any]] = []
+    for raw_p in explicit_files:
+        if not str(raw_p).strip():
+            continue
+        p = Path(raw_p)
+        if p.is_symlink():
+            findings.append(
+                {
+                    "code": "DISPATCH_RECORD_INVALID",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "path": str(p),
+                    "message": f"Refusing symlinked dispatch file: {p}",
+                }
+            )
+            continue
+        rp = p.resolve()
+        if not rp.is_file():
+            findings.append(
+                {
+                    "code": "DISPATCH_RECORD_INVALID",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "path": str(rp),
+                    "message": f"Explicit dispatch record file not found: {rp}",
+                }
+            )
+            continue
+        explicit_resolved.append(rp)
+
+    files = _resolve_dispatch_files(repo_root, explicit_resolved)
     repo_real = os.path.realpath(repo_root) if repo_root is not None else ""
     declared_sids = {str(s) for s in declared_session_ids if str(s)}
     declared_dids = {str(d) for d in declared_dispatch_ids if str(d)}
+    pair_set: set[tuple[str, str]] = {(str(s), str(a)) for s, a in declared_pairs if str(s)}
+    for s in declared_sids:
+        pair_set.add((s, ""))
 
-    # First index join/agent_id by dispatch_id across files
+    # Pair mint (session_id/cwd) and join (agent_id) by dispatch_id across all files.
+    mint_by_did: dict[str, dict[str, str]] = {}
     join_agents: dict[str, str] = {}
     raw_records: list[dict[str, Any]] = []
     for path in files:
-        try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
+        if path.is_symlink():
+            findings.append(
+                {
+                    "code": "DISPATCH_RECORD_INVALID",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "path": str(path),
+                    "message": f"Refusing symlinked dispatch file: {path}",
+                }
+            )
             continue
-        for line in lines:
+        try:
+            lines = path.read_text(encoding="utf-8", errors="strict").splitlines()
+        except (OSError, UnicodeDecodeError) as exc:
+            findings.append(
+                {
+                    "code": "DISPATCH_RECORD_INVALID",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "path": str(path),
+                    "message": f"Unreadable dispatch file {path}: {exc}",
+                }
+            )
+            continue
+        for lineno, line in enumerate(lines, start=1):
             if not line.strip():
                 continue
             try:
                 rec = json.loads(line)
-            except ValueError:
+            except ValueError as exc:
+                findings.append(
+                    {
+                        "code": "DISPATCH_RECORD_INVALID",
+                        "severity": "fail",
+                        "supplementary": False,
+                        "path": str(path),
+                        "line": lineno,
+                        "message": f"Malformed dispatch JSONL at {path}:{lineno}: {exc}",
+                    }
+                )
                 continue
             if not isinstance(rec, dict):
+                findings.append(
+                    {
+                        "code": "DISPATCH_RECORD_INVALID",
+                        "severity": "fail",
+                        "supplementary": False,
+                        "path": str(path),
+                        "line": lineno,
+                        "message": f"Dispatch JSONL line must be object at {path}:{lineno}",
+                    }
+                )
                 continue
             raw_records.append(rec)
-            if rec.get("kind") == "join" and rec.get("dispatch_id") and rec.get("agent_id"):
-                join_agents[str(rec["dispatch_id"])] = str(rec["agent_id"])
+            did = str(rec.get("dispatch_id") or "").strip()
+            kind = str(rec.get("kind") or rec.get("event") or "").strip()
+            if did and kind == "mint":
+                mint_by_did[did] = {
+                    "session_id": str(rec.get("session_id") or "").strip(),
+                    "cwd": str(
+                        rec.get("working_dir") or rec.get("cwd") or rec.get("worktree") or ""
+                    ).strip(),
+                    "record_id": str(rec.get("record_id") or "").strip(),
+                    "role": str(rec.get("role") or "").strip(),
+                    "surface": str(rec.get("surface") or "").strip(),
+                }
+            elif did and kind == "join" and rec.get("agent_id"):
+                join_agents[did] = str(rec["agent_id"]).strip()
 
     sessions: dict[tuple[str, str], dict[str, Any]] = {}
-    findings: list[dict[str, Any]] = []
     for rec in raw_records:
-        sid = str(rec.get("session_id") or "").strip()
         did = str(rec.get("dispatch_id") or "").strip()
+        mint_info = mint_by_did.get(did, {})
+        sid = str(rec.get("session_id") or mint_info.get("session_id") or "").strip()
         aid = str(rec.get("agent_id") or join_agents.get(did, "")).strip()
-        cwd = str(rec.get("working_dir") or rec.get("cwd") or rec.get("worktree") or "").strip()
-        rec_rid = str(rec.get("record_id") or "").strip()
-        role = str(rec.get("role") or "").strip()
-        surface = str(rec.get("surface") or "").strip()
+        cwd = str(
+            rec.get("working_dir")
+            or rec.get("cwd")
+            or rec.get("worktree")
+            or mint_info.get("cwd")
+            or ""
+        ).strip()
+        rec_rid = str(rec.get("record_id") or mint_info.get("record_id") or "").strip()
+        role = str(rec.get("role") or mint_info.get("role") or "").strip()
+        surface = str(rec.get("surface") or mint_info.get("surface") or "").strip()
 
         cwd_real = os.path.realpath(cwd) if cwd else ""
         in_worktree = bool(
@@ -564,12 +840,14 @@ def collect_dispatch_records(
             and (cwd_real == repo_real or cwd_real.startswith(repo_real.rstrip(os.sep) + os.sep))
         )
         matches_record = rec_rid == record_id
-        matches_declared = (sid in declared_sids) or (did and did in declared_dids)
+        pair_declared = bool(sid) and (sid, aid) in pair_set
+        did_declared = bool(did and did in declared_dids)
+        matches_declared = pair_declared or (did_declared and (not sid or sid in declared_sids))
         if not (matches_record or matches_declared or in_worktree):
             continue
 
         if sid or aid:
-            is_declared = matches_declared or not in_worktree
+            is_declared = matches_declared or (not in_worktree and not matches_record)
             sessions.setdefault(
                 (sid, aid),
                 {
@@ -583,7 +861,7 @@ def collect_dispatch_records(
                     "declared": is_declared,
                 },
             )
-            if in_worktree and not matches_declared and sid:
+            if (in_worktree or matches_record) and not matches_declared:
                 findings.append(
                     {
                         "code": "UNDECLARED_DISPATCH_SESSION",
@@ -594,7 +872,8 @@ def collect_dispatch_records(
                         "dispatch_id": did,
                         "working_dir": cwd_real,
                         "message": (
-                            f"Undeclared praxia dispatch session {sid!r} (agent={aid!r}) ran in worktree {cwd_real}"
+                            f"Undeclared praxia dispatch session {sid!r} (agent={aid!r}, dispatch={did!r}) "
+                            f"in worktree {cwd_real or cwd!r}"
                         ),
                     }
                 )
@@ -629,12 +908,43 @@ def _extract_tool_calls_from_record(
         name = str(src.get("name") or src.get("tool_name") or src.get("tool") or "").strip()
         if name:
             calls.append((name, src.get("input") or src.get("tool_input") or src.get("args") or {}))
-    # Shape 3: top-level tool_name / tool_input record
-    if "tool_name" in rec or "tool" in rec:
+    # Shape 3: top-level tool_name / tool_input record (only if not Shape 2)
+    elif "tool_name" in rec or "tool" in rec:
         name = str(rec.get("tool_name") or rec.get("tool") or "").strip()
         if name:
             calls.append((name, rec.get("tool_input") or rec.get("input") or rec.get("args") or {}))
     return calls
+
+
+def _extract_write_target_paths(tool_input: Any) -> list[str]:
+    if not isinstance(tool_input, Mapping):
+        return []
+    targets: list[str] = []
+    for k in ("file_path", "path", "target_file", "notebook_path"):
+        v = tool_input.get(k)
+        if isinstance(v, str) and v.strip():
+            targets.append(v.strip())
+    return targets
+
+
+def _path_matches_impl_paths(target: str, impl_paths: Sequence[str], worktree: Path | None) -> bool:
+    if not impl_paths:
+        return False
+    norm_target = target.strip().replace("\\", "/")
+    t_real = os.path.realpath(target) if worktree and Path(target).is_absolute() else ""
+    for raw_ip in impl_paths:
+        ip = raw_ip.strip().replace("\\", "/").lstrip("./")
+        if not ip:
+            continue
+        if norm_target == ip or norm_target.endswith("/" + ip):
+            return True
+        if worktree is not None:
+            cand_real = os.path.realpath(worktree / ip)
+            if t_real and (
+                t_real == cand_real or t_real.startswith(cand_real.rstrip(os.sep) + os.sep)
+            ):
+                return True
+    return False
 
 
 def collect_transcript_events(
@@ -643,43 +953,175 @@ def collect_transcript_events(
     transcript_paths: Sequence[Path | str] = (),
     archive_dir: Path | str | None = None,
     seal_entries: Sequence[Mapping[str, Any]] = (),
+    declared_session_ids: Collection[str] = (),
+    declared_pairs: Collection[tuple[str, str]] = (),
+    impl_paths: Sequence[str] = (),
+    worktree: Path | None = None,
 ) -> dict[str, Any]:
     """Collector 3: parse archived Claude Code transcripts via ``stream_transcript_events``."""
     resolved_files: list[Path] = []
     seen_paths: set[str] = set()
+    findings: list[dict[str, Any]] = []
+    cas_expected_shas: dict[str, str] = {}
 
-    def _add_file(p: Path) -> None:
-        if p.is_file():
-            rp = os.path.realpath(p)
-            if rp not in seen_paths:
-                seen_paths.add(rp)
-                resolved_files.append(p)
+    def _add_file(p: Path, *, expected_sha: str = "", explicit: bool = False) -> None:
+        if p.is_symlink():
+            findings.append(
+                {
+                    "code": "TRANSCRIPT_CORRUPT",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "path": str(p),
+                    "message": f"Refusing symlinked transcript path: {p}",
+                }
+            )
+            return
+        if not p.is_file():
+            if explicit or expected_sha:
+                findings.append(
+                    {
+                        "code": "TRANSCRIPT_MISSING_OR_CORRUPT",
+                        "severity": "fail",
+                        "supplementary": False,
+                        "path": str(p),
+                        "sha256": expected_sha or None,
+                        "message": f"Transcript file missing: {p}",
+                    }
+                )
+            return
+        rp = os.path.realpath(p)
+        if expected_sha:
+            cas_expected_shas[rp] = expected_sha
+        if rp not in seen_paths:
+            seen_paths.add(rp)
+            resolved_files.append(p)
 
     for raw_p in transcript_paths:
         if str(raw_p).strip():
-            _add_file(Path(raw_p).expanduser().resolve())
+            cand = Path(raw_p).expanduser()
+            _add_file(cand if cand.is_symlink() else cand.resolve(), explicit=True)
 
     if archive_dir is not None and str(archive_dir).strip():
         arch = Path(archive_dir).expanduser().resolve()
-        for _slug, tf in discover_transcript_files(arch):
-            _add_file(tf)
-        for direct in sorted(arch.glob("*.jsonl")):
-            _add_file(direct)
+        if arch.is_dir():
+            for _slug, tf in discover_transcript_files(arch):
+                _add_file(tf)
+            for direct in sorted(arch.glob("*.jsonl")):
+                _add_file(direct)
+            for sub in sorted(arch.glob("*/subagents/*.jsonl")):
+                _add_file(sub)
 
     if store is not None:
         for seal in seal_entries:
             sha = str(seal.get("transcript_sha256") or "").strip().lower()
-            if re.fullmatch(r"[0-9a-f]{64}", sha):
-                _add_file(store.blob_path(sha))
+            if sha and not re.fullmatch(r"[0-9a-f]{64}", sha):
+                findings.append(
+                    {
+                        "code": "TRANSCRIPT_MISSING_OR_CORRUPT",
+                        "severity": "fail",
+                        "supplementary": False,
+                        "sha256": sha,
+                        "message": f"Invalid transcript_sha256 in seal entry: {sha!r}",
+                    }
+                )
+                continue
+            if sha:
+                _add_file(store.blob_path(sha), expected_sha=sha, explicit=True)
         tdir = store.root / "cleanroom" / "transcripts"
         if tdir.is_dir():
             for jf in sorted(tdir.rglob("*.jsonl")):
                 _add_file(jf)
 
+    declared_sids = {str(s) for s in declared_session_ids if str(s)}
+    pair_set: set[tuple[str, str]] = {(str(s), str(a)) for s, a in declared_pairs if str(s)}
+    for s in declared_sids:
+        pair_set.add((s, ""))
+
     sessions: dict[tuple[str, str], dict[str, Any]] = {}
     tool_calls: list[dict[str, Any]] = []
 
     for tf in resolved_files:
+        rp = os.path.realpath(tf)
+        exp_sha = cas_expected_shas.get(rp)
+        if exp_sha and store is not None:
+            try:
+                raw_bytes = store.get_bytes(exp_sha)
+                raw_text = raw_bytes.decode("utf-8")
+            except (OSError, ValueError, UnicodeDecodeError) as exc:
+                findings.append(
+                    {
+                        "code": "TRANSCRIPT_MISSING_OR_CORRUPT",
+                        "severity": "fail",
+                        "supplementary": False,
+                        "path": str(tf),
+                        "sha256": exp_sha,
+                        "message": f"CAS transcript blob {exp_sha} failed SHA verification: {exc}",
+                    }
+                )
+                continue
+        else:
+            try:
+                raw_text = tf.read_text(encoding="utf-8", errors="strict")
+            except (OSError, UnicodeDecodeError) as exc:
+                findings.append(
+                    {
+                        "code": "TRANSCRIPT_CORRUPT",
+                        "severity": "fail",
+                        "supplementary": False,
+                        "path": str(tf),
+                        "message": f"Unreadable transcript file {tf}: {exc}",
+                    }
+                )
+                continue
+
+        # Pre-scan JSONL lines so corrupt/malformed entries never vanish silently inside stream_transcript_events.
+        corrupt = False
+        nonempty = 0
+        for lineno, raw_line in enumerate(raw_text.splitlines(), start=1):
+            if not raw_line.strip():
+                continue
+            nonempty += 1
+            try:
+                parsed_line = json.loads(raw_line)
+            except ValueError as exc:
+                findings.append(
+                    {
+                        "code": "TRANSCRIPT_CORRUPT",
+                        "severity": "fail",
+                        "supplementary": False,
+                        "path": str(tf),
+                        "line": lineno,
+                        "message": f"Malformed transcript JSONL at {tf}:{lineno}: {exc}",
+                    }
+                )
+                corrupt = True
+                break
+            if not isinstance(parsed_line, dict):
+                findings.append(
+                    {
+                        "code": "TRANSCRIPT_CORRUPT",
+                        "severity": "fail",
+                        "supplementary": False,
+                        "path": str(tf),
+                        "line": lineno,
+                        "message": f"Transcript JSONL line must be an object at {tf}:{lineno}",
+                    }
+                )
+                corrupt = True
+                break
+        if corrupt or nonempty == 0:
+            if nonempty == 0:
+                findings.append(
+                    {
+                        "code": "TRANSCRIPT_CORRUPT",
+                        "severity": "fail",
+                        "supplementary": False,
+                        "path": str(tf),
+                        "message": f"Transcript file {tf} is empty",
+                    }
+                )
+            continue
+
         file_sid = ""
         file_aid = ""
         file_cwd = ""
@@ -694,23 +1136,28 @@ def collect_transcript_events(
                 file_aid = aid
             if cwd:
                 file_cwd = cwd
-            if sid:
+            eff_sid = sid or file_sid
+            eff_aid = aid or file_aid
+            is_decl = bool(eff_sid) and (
+                (eff_sid, eff_aid) in pair_set or (not pair_set and eff_sid in declared_sids)
+            )
+            if eff_sid:
                 sessions.setdefault(
-                    (sid, aid),
+                    (eff_sid, eff_aid),
                     {
-                        "session_id": sid,
-                        "agent_id": aid,
-                        "working_dir": cwd,
+                        "session_id": eff_sid,
+                        "agent_id": eff_aid,
+                        "working_dir": cwd or file_cwd,
                         "transcript": str(tf),
                         "collector": "transcript",
-                        "declared": True,
+                        "declared": is_decl if (declared_sids or pair_set) else False,
                     },
                 )
             for tool_name, tool_input in _extract_tool_calls_from_record(rec, ev.payload):
                 tool_calls.append(
                     {
-                        "session_id": sid or file_sid,
-                        "agent_id": aid or file_aid,
+                        "session_id": eff_sid,
+                        "agent_id": eff_aid,
                         "cwd": cwd or file_cwd,
                         "timestamp": ev.timestamp,
                         "tool_name": tool_name,
@@ -718,11 +1165,36 @@ def collect_transcript_events(
                         "transcript": str(tf),
                     }
                 )
+                if (
+                    (declared_sids or pair_set)
+                    and not is_decl
+                    and tool_name in _WRITE_TOOL_NAMES
+                    and any(
+                        _path_matches_impl_paths(tp, impl_paths, worktree)
+                        for tp in _extract_write_target_paths(tool_input)
+                    )
+                ):
+                    findings.append(
+                        {
+                            "code": "UNDECLARED_TRANSCRIPT_EDITOR",
+                            "severity": "fail",
+                            "supplementary": False,
+                            "session_id": eff_sid,
+                            "agent_id": eff_aid,
+                            "tool": tool_name,
+                            "transcript": str(tf),
+                            "message": (
+                                f"Undeclared transcript session {eff_sid!r} (agent={eff_aid!r}) edited "
+                                f"declared implementation path via {tool_name} in {tf}"
+                            ),
+                        }
+                    )
 
     return {
         "transcripts": [str(f) for f in resolved_files],
         "sessions": list(sessions.values()),
         "tool_calls": tool_calls,
+        "findings": findings,
     }
 
 
@@ -732,45 +1204,64 @@ def collect_transcript_events(
 def derive_read_log(
     tool_calls: Sequence[Mapping[str, Any]],
     *,
-    policy: PathUrlPolicy | None,
+    policy: PathUrlPolicy | None = None,
+    policies_by_session: Mapping[str, PathUrlPolicy | None] | None = None,
     default_cwd: str = "",
+    allow_missing_policy: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Scan collected transcript tool calls against the WP24 deny policy.
 
     Evaluates in ``enforce`` mode so any path, URL, or web identifying-string match
-    surfaces as an upstream access finding.
+    surfaces as an upstream access finding. Fails closed when policy is unavailable
+    and ``allow_missing_policy`` is ``False``.
     """
-    if policy is None:
-        return [], []
-
-    enforce_policy = PathUrlPolicy(
-        denied_paths=policy.denied_paths,
-        denied_urls=policy.denied_urls,
-        identifying_strings=policy.identifying_strings,
-        write_denied_paths=policy.write_denied_paths,
-        mode="enforce",
-        policy_sha256=policy.policy_sha256,
-        record_id=policy.record_id,
-    )
-
     entries: list[dict[str, Any]] = []
     findings: list[dict[str, Any]] = []
+    missing_policy_sessions: set[str] = set()
+
     for call in tool_calls:
         sid = str(call.get("session_id") or "")
         aid = str(call.get("agent_id") or "")
-        cwd = str(call.get("cwd") or default_cwd or os.getcwd())
+        cwd = str(call.get("cwd") or default_cwd or "")
         tname = str(call.get("tool_name") or "")
         tinput = call.get("tool_input")
+
+        sess_policy = (
+            policies_by_session.get(sid, policy) if policies_by_session is not None else policy
+        )
+        if sess_policy is None:
+            if not allow_missing_policy and sid not in missing_policy_sessions:
+                missing_policy_sessions.add(sid)
+                findings.append(
+                    {
+                        "code": "POLICY_UNAVAILABLE",
+                        "severity": "fail",
+                        "supplementary": False,
+                        "session_id": sid,
+                        "message": f"Deny policy unavailable to scan transcript tool calls for session {sid!r}",
+                    }
+                )
+            continue
+
+        enforce_policy = PathUrlPolicy(
+            denied_paths=sess_policy.denied_paths,
+            denied_urls=sess_policy.denied_urls,
+            identifying_strings=sess_policy.identifying_strings,
+            write_denied_paths=sess_policy.write_denied_paths,
+            mode="enforce",
+            policy_sha256=sess_policy.policy_sha256,
+            record_id=sess_policy.record_id,
+        )
         decision = evaluate_policy(
             {
                 "session_id": sid,
                 "agent_id": aid or None,
                 "tool_name": tname,
                 "tool_input": tinput,
-                "cwd": cwd,
+                "cwd": cwd or str(Path(str(call.get("transcript") or ".")).resolve().parent),
             },
             enforce_policy,
-            cwd=cwd,
+            cwd=cwd or None,
         )
         upstream_access = not decision.allowed
         row = {
@@ -1010,18 +1501,47 @@ def scan_spec_leaks(
 
     raw_hits: list[dict[str, Any]] = []
     if spec_text:
+        line_rules_seen: set[tuple[str, str]] = set()
         for lineno, line in enumerate(spec_text.splitlines(), start=1):
-            raw_hits.extend(
-                _scan_text_block(
-                    text=line,
-                    source_kind="spec",
-                    location=f"spec:L{lineno}",
-                    basenames=basenames,
-                    rel_paths=rel_paths,
-                    identifiers=id_set,
-                    upstream_ngrams=up_ngrams,
-                )
+            lhits = _scan_text_block(
+                text=line,
+                source_kind="spec",
+                location=f"spec:L{lineno}",
+                basenames=basenames,
+                rel_paths=rel_paths,
+                identifiers=id_set,
+                upstream_ngrams=up_ngrams,
             )
+            for h in lhits:
+                line_rules_seen.add((h["rule"], h["matched_term"]))
+            raw_hits.extend(lhits)
+        # Scan fenced code blocks & normalized multi-line spec text for cross-line n-gram / block leaks.
+        for bidx, bm in enumerate(_FENCED_BLOCK_RE.finditer(spec_text), start=1):
+            bhits = _scan_text_block(
+                text=bm.group(1),
+                source_kind="spec_block",
+                location=f"spec:block:{bidx}",
+                basenames=basenames,
+                rel_paths=rel_paths,
+                identifiers=id_set,
+                upstream_ngrams=up_ngrams,
+            )
+            for h in bhits:
+                if (h["rule"], h["matched_term"]) not in line_rules_seen:
+                    raw_hits.append(h)
+        normalized_spec = " ".join(spec_text.splitlines())
+        full_hits = _scan_text_block(
+            text=normalized_spec,
+            source_kind="spec_full",
+            location="spec:full",
+            basenames=basenames,
+            rel_paths=rel_paths,
+            identifiers=id_set,
+            upstream_ngrams=up_ngrams,
+        )
+        for h in full_hits:
+            if (h["rule"], h["matched_term"]) not in line_rules_seen:
+                raw_hits.append(h)
 
     if isinstance(discrepancy_doc, Mapping):
         for idx, entry in enumerate(discrepancy_doc.get("discrepancy") or ()):
@@ -1045,19 +1565,20 @@ def scan_spec_leaks(
             for lidx, loc in enumerate(entry.get("locations") or ()):
                 if not isinstance(loc, Mapping):
                     continue
-                says = loc.get("says")
-                if isinstance(says, str) and says.strip():
-                    raw_hits.extend(
-                        _scan_text_block(
-                            text=says,
-                            source_kind="discrepancy_says",
-                            location=f"{did}.locations[{lidx}].says",
-                            basenames=basenames,
-                            rel_paths=rel_paths,
-                            identifiers=id_set,
-                            upstream_ngrams=up_ngrams,
+                for loc_field, skind in (("says", "discrepancy_says"), ("at", "discrepancy_at")):
+                    lval = loc.get(loc_field)
+                    if isinstance(lval, str) and lval.strip():
+                        raw_hits.extend(
+                            _scan_text_block(
+                                text=lval,
+                                source_kind=skind,
+                                location=f"{did}.locations[{lidx}].{loc_field}",
+                                basenames=basenames,
+                                rel_paths=rel_paths,
+                                identifiers=id_set,
+                                upstream_ngrams=up_ngrams,
+                            )
                         )
-                    )
 
     # Deduplicate and sort deterministically (A24)
     deduped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
@@ -1079,10 +1600,7 @@ def scan_spec_leaks(
 
     adjudicated_ids: dict[str, str] = {}
     for adj in adjudications:
-        if not isinstance(adj, Mapping):
-            continue
-        actor = adj.get("actor")
-        if isinstance(actor, Mapping) and actor.get("kind") != "person":
+        if not isinstance(adj, Mapping) or not _is_valid_person_judgement(adj):
             continue
         jid = str(adj.get("id") or adj.get("judgement_id") or "judgement")
         subj = str(adj.get("subject") or "").strip()
@@ -1157,7 +1675,7 @@ def _normalize_python_tokens(src: str) -> list[str]:
             else:
                 tokens.append(tok_str)
             prev_type = tok_type
-    except tokenize.TokenError:
+    except (tokenize.TokenError, IndentationError, SyntaxError):
         tokens = [
             ("ID" if t[0].isalpha() and t not in _PY_KEYWORDS else t) for t in _tokenize_plain(src)
         ]
@@ -1168,7 +1686,7 @@ def _ast_function_shapes(src: str) -> list[tuple[str, tuple[str, ...]]]:
     """Return ``(func_name, normalized_ast_node_sequence)`` for Python functions/methods."""
     try:
         tree = ast.parse(src)
-    except SyntaxError:
+    except (SyntaxError, IndentationError, ValueError):
         return []
     shapes: list[tuple[str, tuple[str, ...]]] = []
     for node in ast.walk(tree):
@@ -1211,41 +1729,64 @@ def scan_implementation_similarity(
     if not imp_dir.is_dir() or not up_dir.is_dir():
         return {"ran": False, "flags": [], "supplementary": True}
 
+    def _safe_rel(p: Path, root: Path) -> str:
+        try:
+            return str(p.relative_to(root))
+        except ValueError:
+            return str(p)
+
     def _collect_source_files(base: Path, rel_roots: Sequence[str] | None) -> list[Path]:
         found: list[Path] = []
+        base_real = Path(os.path.realpath(base))
         targets = [base / r for r in rel_roots] if rel_roots else [base]
         for t in targets:
-            if t.is_file() and t.suffix in _SOURCE_EXTENSIONS:
-                found.append(t)
-            elif t.is_dir():
-                for root, dirs, files in os.walk(t):
-                    dirs[:] = sorted(d for d in dirs if d not in {".git", "__pycache__", ".venv"})
+            if t.is_symlink():
+                continue
+            rt = Path(os.path.realpath(t))
+            if not rt.is_relative_to(base_real):
+                continue
+            if rt.is_file() and rt.suffix in _SOURCE_EXTENSIONS:
+                found.append(rt)
+            elif rt.is_dir():
+                for root, dirs, files in os.walk(rt, followlinks=False):
+                    dirs[:] = sorted(
+                        d
+                        for d in dirs
+                        if d not in {".git", "__pycache__", ".venv"}
+                        and not (Path(root) / d).is_symlink()
+                    )
                     for f in sorted(files):
                         fp = Path(root) / f
-                        if fp.suffix in _SOURCE_EXTENSIONS:
+                        if not fp.is_symlink() and fp.suffix in _SOURCE_EXTENSIONS:
                             found.append(fp)
         return sorted(set(found))
+
+    def _read_bounded_source(p: Path) -> str | None:
+        try:
+            if p.stat().st_size > _MAX_SIM_FILE_BYTES:
+                return None
+            return p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
 
     impl_files = _collect_source_files(imp_dir, impl_paths or None)
     up_files = _collect_source_files(up_dir, None)
 
     up_data: list[tuple[str, list[str], list[tuple[str, tuple[str, ...]]]]] = []
     for uf in up_files:
-        try:
-            src = uf.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        src = _read_bounded_source(uf)
+        if src is None:
             continue
         toks = _normalize_python_tokens(src) if uf.suffix == ".py" else _tokenize_plain(src)
         shapes = _ast_function_shapes(src) if uf.suffix == ".py" else []
-        up_data.append((str(uf.relative_to(up_dir)), toks, shapes))
+        up_data.append((_safe_rel(uf, up_dir), toks, shapes))
 
     flags: list[dict[str, Any]] = []
     for inf in impl_files:
-        try:
-            src = inf.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        src = _read_bounded_source(inf)
+        if src is None:
             continue
-        rel_impl = str(inf.relative_to(imp_dir))
+        rel_impl = _safe_rel(inf, imp_dir)
         toks = _normalize_python_tokens(src) if inf.suffix == ".py" else _tokenize_plain(src)
         shapes = _ast_function_shapes(src) if inf.suffix == ".py" else []
 
@@ -1289,47 +1830,173 @@ def scan_implementation_similarity(
 # --------------------------------------------------------------------------- Main audit entrypoint
 
 
-def _resolve_policy_for_audit(
+def _load_cas_policy(store: ParityStore, sha: str) -> PathUrlPolicy:
+    import tomllib
+
+    raw = store.get_bytes(sha)
+    doc = tomllib.loads(raw.decode("utf-8"))
+    return PathUrlPolicy.from_dict(doc, policy_sha256=sha)
+
+
+def _load_marker_policy_verified(worktree: Path) -> tuple[PathUrlPolicy | None, str | None]:
+    """Load policy referenced by worktree marker verifying no symlinks and exact SHA-256."""
+    mfile = find_cleanroom_marker(worktree)
+    if mfile is None:
+        return None, None
+    if mfile.is_symlink():
+        return None, f"Refusing symlinked clean-room marker {mfile}"
+    try:
+        marker = load_cleanroom_marker(mfile)
+    except Exception as exc:
+        return None, f"Invalid clean-room marker {mfile}: {exc}"
+    if marker.policy_path is None:
+        return None, None
+    p = Path(marker.policy_path)
+    if p.is_symlink() or not p.is_file():
+        return None, f"Clean-room policy referenced by marker missing or symlinked: {p}"
+    try:
+        actual_sha = hashlib.sha256(p.read_bytes()).hexdigest()
+    except OSError as exc:
+        return None, f"Unable to read clean-room policy {p}: {exc}"
+    if actual_sha != marker.deny_policy_sha256:
+        return (
+            None,
+            f"Clean-room policy {p} sha256 {actual_sha} != marker deny_policy_sha256 {marker.deny_policy_sha256}",
+        )
+    return load_policy(p), None
+
+
+def _resolve_policies_by_session(
     *,
     store: ParityStore,
+    record_id: str,
     policy_path: Path | str | None,
     worktree: Path | None,
     session_ids: Sequence[str],
     opens: Sequence[Mapping[str, Any]],
-) -> PathUrlPolicy | None:
+) -> tuple[PathUrlPolicy | None, dict[str, PathUrlPolicy | None], list[dict[str, Any]]]:
+    """Resolve deny policy per session cleanly with fail-closed SHA & record verification."""
+    findings: list[dict[str, Any]] = []
+    explicit_policy: PathUrlPolicy | None = None
     if policy_path is not None and str(policy_path).strip():
-        return load_policy(policy_path)
+        pp = Path(policy_path)
+        if pp.is_symlink() or not pp.is_file():
+            findings.append(
+                {
+                    "code": "POLICY_UNAVAILABLE",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "path": str(pp),
+                    "message": f"Explicit policy_path missing or symlinked: {pp}",
+                }
+            )
+        else:
+            try:
+                explicit_policy = load_policy(pp)
+            except Exception as exc:
+                findings.append(
+                    {
+                        "code": "POLICY_UNAVAILABLE",
+                        "severity": "fail",
+                        "supplementary": False,
+                        "path": str(pp),
+                        "message": f"Failed to load explicit policy {pp}: {exc}",
+                    }
+                )
+
+    open_shas: dict[str, str] = {}
+    fallback_open_policy: PathUrlPolicy | None = None
+    for op in opens:
+        sid = str(op.get("session_id") or "").strip()
+        sha = str(op.get("deny_policy_sha256") or "").strip().lower()
+        if sid and re.fullmatch(r"[0-9a-f]{64}", sha):
+            open_shas[sid] = sha
+        if fallback_open_policy is None and re.fullmatch(r"[0-9a-f]{64}", sha):
+            try:
+                fallback_open_policy = _load_cas_policy(store, sha)
+            except (OSError, ValueError) as exc:
+                findings.append(
+                    {
+                        "code": "POLICY_UNAVAILABLE",
+                        "severity": "fail",
+                        "supplementary": False,
+                        "sha256": sha,
+                        "message": f"CAS deny policy blob {sha} missing or corrupt: {exc}",
+                    }
+                )
+
+    marker_policy: PathUrlPolicy | None = None
+    if worktree is not None and worktree.is_dir():
+        marker_policy, marker_err = _load_marker_policy_verified(worktree)
+        if marker_err:
+            findings.append(
+                {
+                    "code": "POLICY_UNAVAILABLE",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "message": marker_err,
+                }
+            )
+
+    per_session: dict[str, PathUrlPolicy | None] = {}
     for sid in session_ids:
         if not sid:
             continue
-        latch = load_session_latch(store, sid)
-        if latch is not None:
+        if explicit_policy is not None:
+            per_session[sid] = explicit_policy
+            continue
+        if _SESSION_ID_RE.match(sid):
+            latch = load_session_latch(store, sid)
+            if latch is not None:
+                if latch.record_id != record_id:
+                    per_session[sid] = None
+                    continue
+                exp_sha = open_shas.get(sid)
+                if exp_sha and latch.deny_policy_sha256 != exp_sha:
+                    findings.append(
+                        {
+                            "code": "POLICY_UNAVAILABLE",
+                            "severity": "fail",
+                            "supplementary": False,
+                            "session_id": sid,
+                            "message": (
+                                f"Latched policy sha {latch.deny_policy_sha256} for session {sid!r} "
+                                f"does not match open deny_policy_sha256 {exp_sha}"
+                            ),
+                        }
+                    )
+                    per_session[sid] = None
+                    continue
+                try:
+                    per_session[sid] = _load_cas_policy(store, latch.deny_policy_sha256)
+                    continue
+                except (OSError, ValueError) as exc:
+                    findings.append(
+                        {
+                            "code": "POLICY_UNAVAILABLE",
+                            "severity": "fail",
+                            "supplementary": False,
+                            "session_id": sid,
+                            "sha256": latch.deny_policy_sha256,
+                            "message": f"Latched CAS deny policy {latch.deny_policy_sha256} corrupt: {exc}",
+                        }
+                    )
+                    per_session[sid] = None
+                    continue
+        if sid in open_shas:
             try:
-                import tomllib
-
-                raw = store.get_bytes(latch.deny_policy_sha256)
-                doc = tomllib.loads(raw.decode("utf-8"))
-                return PathUrlPolicy.from_dict(doc, policy_sha256=latch.deny_policy_sha256)
+                per_session[sid] = _load_cas_policy(store, open_shas[sid])
+                continue
             except (OSError, ValueError):
-                pass
-    for op in opens:
-        sha = str(op.get("deny_policy_sha256") or "").strip().lower()
-        if re.fullmatch(r"[0-9a-f]{64}", sha):
-            try:
-                import tomllib
+                per_session[sid] = None
+                continue
+        per_session[sid] = marker_policy or fallback_open_policy
 
-                raw = store.get_bytes(sha)
-                doc = tomllib.loads(raw.decode("utf-8"))
-                return PathUrlPolicy.from_dict(doc, policy_sha256=sha)
-            except (OSError, ValueError):
-                pass
-    if worktree is not None:
-        mfile = find_cleanroom_marker(worktree)
-        if mfile is not None:
-            marker = load_cleanroom_marker(mfile)
-            if marker.policy_path and marker.policy_path.is_file():
-                return load_policy(marker.policy_path)
-    return None
+    default_pol = explicit_policy or next(
+        (p for p in per_session.values() if p is not None),
+        marker_policy or fallback_open_policy,
+    )
+    return default_pol, per_session, findings
 
 
 def audit_cleanroom_record(
@@ -1383,6 +2050,29 @@ def audit_cleanroom_record(
                 eff_paths = [str(p).strip() for p in ps if str(p).strip()]
                 break
 
+    # Corroborate seal join_agent_id onto opens and declared pairs/aids (P1-3).
+    join_by_key: dict[str, str] = {}
+    join_by_sid: dict[str, str] = {}
+    join_by_did: dict[str, str] = {}
+    for seal in impl_seals:
+        ce = seal.get("collector_evidence")
+        join_aid = str(
+            (ce.get("join_agent_id") if isinstance(ce, Mapping) else "")
+            or seal.get("join_agent_id")
+            or ""
+        ).strip()
+        if not join_aid:
+            continue
+        skey = str(seal.get("session_key") or "").strip()
+        ssid = str(seal.get("session_id") or "").strip()
+        sdid = str(seal.get("dispatch_id") or "").strip()
+        if skey:
+            join_by_key[skey] = join_aid
+        if ssid:
+            join_by_sid[ssid] = join_aid
+        if sdid:
+            join_by_did[sdid] = join_aid
+
     declared_sids: set[str] = {
         str(op.get("session_id") or "") for op in impl_opens if op.get("session_id")
     }
@@ -1395,6 +2085,25 @@ def audit_cleanroom_record(
     declared_aids: set[str] = {
         str(op.get("agent_id") or "") for op in impl_opens if op.get("agent_id")
     }
+    declared_pairs: set[tuple[str, str]] = set()
+    open_policy_shas: dict[str, str] = {}
+    for op in impl_opens:
+        sid = str(op.get("session_id") or "").strip()
+        skey = str(op.get("session_key") or "").strip()
+        sdid = str(op.get("dispatch_id") or "").strip()
+        aid = str(op.get("agent_id") or "").strip()
+        corrob_aid = join_by_key.get(skey) or join_by_did.get(sdid) or join_by_sid.get(sid) or ""
+        eff_aid = aid or corrob_aid
+        if eff_aid:
+            declared_aids.add(eff_aid)
+        if sid:
+            declared_pairs.add((sid, aid))
+            if corrob_aid:
+                declared_pairs.add((sid, corrob_aid))
+            op_sha = str(op.get("deny_policy_sha256") or "").strip().lower()
+            if re.fullmatch(r"[0-9a-f]{64}", op_sha):
+                open_policy_shas[sid] = op_sha
+
     if isinstance(declaration, Mapping):
         prov = declaration.get("provenance")
         if isinstance(prov, Mapping) and isinstance(prov.get("implementer_sessions"), list):
@@ -1402,6 +2111,7 @@ def audit_cleanroom_record(
                 if isinstance(s, str) and s.strip():
                     declared_sids.add(s.strip())
                     declared_keys.add(s.strip())
+                    declared_pairs.add((s.strip(), ""))
 
     # Base commit before clean-room implementation, if recorded at first open
     eff_base = base_commit.strip()
@@ -1410,22 +2120,36 @@ def audit_cleanroom_record(
 
     person_judgements = _load_person_judgements(store)
 
-    # 1. Collector 1: git commits & trailers
-    commit_res = (
-        collect_committing_sessions(
+    # 1. Collector 1: git commits & trailers (always fail closed when worktree/paths missing)
+    commit_res: dict[str, Any]
+    if resolved_wt is None or not resolved_wt.is_dir():
+        commit_res = {
+            "commits": [],
+            "sessions": [],
+            "findings": [
+                {
+                    "code": "UNVERIFIED_COMMIT_HISTORY",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "message": "No valid clean-room worktree resolved to verify commit history",
+                }
+            ],
+            "all_mapped": False,
+        }
+    else:
+        commit_res = collect_committing_sessions(
             resolved_wt,
             record_id=rid,
             impl_paths=eff_paths,
             declared_session_ids=declared_sids,
             declared_session_keys=declared_keys,
             declared_agent_ids=declared_aids,
+            declared_pairs=declared_pairs,
+            declared_dispatch_ids=declared_dids,
             base_commit=eff_base,
             person_judgements=person_judgements,
             explicit_commit_judgements=commit_judgements,
         )
-        if resolved_wt is not None and eff_paths
-        else {"commits": [], "sessions": [], "findings": [], "all_mapped": False}
-    )
 
     # 2. Collector 2: praxia dispatch records
     dispatch_res = collect_dispatch_records(
@@ -1433,6 +2157,7 @@ def audit_cleanroom_record(
         repo_root=resolved_wt,
         declared_session_ids=declared_sids,
         declared_dispatch_ids=declared_dids,
+        declared_pairs=declared_pairs,
         explicit_files=dispatch_records,
     )
 
@@ -1442,13 +2167,24 @@ def audit_cleanroom_record(
         transcript_paths=transcript_paths,
         archive_dir=transcript_archive_dir,
         seal_entries=impl_seals,
+        declared_session_ids=declared_sids,
+        declared_pairs=declared_pairs,
+        impl_paths=eff_paths,
+        worktree=resolved_wt,
     )
 
     # Merge sessions (each carrying session_id, agent_id ("" for top-level), working_dir per A15)
     merged_sessions: dict[tuple[str, str], dict[str, Any]] = {}
     for op in impl_opens:
         sid = str(op.get("session_id") or "").strip()
-        aid = str(op.get("agent_id") or "").strip()
+        skey = str(op.get("session_key") or "").strip()
+        sdid = str(op.get("dispatch_id") or "").strip()
+        aid = (
+            str(op.get("agent_id") or "").strip()
+            or join_by_key.get(skey, "")
+            or join_by_did.get(sdid, "")
+            or join_by_sid.get(sid, "")
+        )
         if sid:
             merged_sessions[(sid, aid)] = {
                 "session_id": sid,
@@ -1492,9 +2228,10 @@ def audit_cleanroom_record(
         key=lambda s: (s["session_id"], s["agent_id"]),
     )
 
-    # 4. Derived read log against WP24 deny policy
-    policy = _resolve_policy_for_audit(
+    # 4. Derived read log against WP24 deny policy (per-session, fail-closed)
+    default_policy, policies_by_session, policy_findings = _resolve_policies_by_session(
         store=store,
+        record_id=rid,
         policy_path=policy_path,
         worktree=resolved_wt,
         session_ids=[s["session_id"] for s in sessions_list],
@@ -1502,9 +2239,12 @@ def audit_cleanroom_record(
     )
     derived_read_log, read_findings = derive_read_log(
         transcript_res["tool_calls"],
-        policy=policy,
+        policy=default_policy,
+        policies_by_session=policies_by_session,
         default_cwd=str(resolved_wt or ""),
+        allow_missing_policy=False,
     )
+    read_findings = [*policy_findings, *read_findings]
 
     # 5. Spec leak scan (deterministic, A24)
     eff_spec_text = spec_text
@@ -1564,7 +2304,7 @@ def audit_cleanroom_record(
         else {"ran": False, "supplementary": True, "flag_count": 0, "flags": []}
     )
 
-    # 7. Level-achieved computation (§5.5)
+    # 7. Level-achieved computation (§5.5, strict cross-record latch isolation P0-2)
     l2_bundles: dict[str, dict[str, Any]] = {}
     session_levels: list[str] = []
     unwired_findings: list[dict[str, Any]] = []
@@ -1572,6 +2312,20 @@ def audit_cleanroom_record(
     for s in sessions_list:
         sid = s["session_id"]
         surf = s.get("surface") or ""
+        if not _SESSION_ID_RE.match(sid):
+            has_unwired_surface = True
+            unwired_findings.append(
+                {
+                    "code": "INVALID_SESSION_ID",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "session_id": sid,
+                    "message": f"Invalid session identifier {sid!r}; cannot verify L2 evidence",
+                }
+            )
+            session_levels.append("L1")
+            continue
+
         if surf and not is_surface_hook_wired(surf):
             has_unwired_surface = True
             unwired_findings.append(
@@ -1584,10 +2338,52 @@ def audit_cleanroom_record(
                     "message": f"Session {sid!r} ran on unwired surface {surf!r}; capped at L1",
                 }
             )
+
+        latch = load_session_latch(store, sid)
+        if latch is not None and latch.record_id != rid:
+            has_unwired_surface = True
+            unwired_findings.append(
+                {
+                    "code": "CROSS_RECORD_LATCH_MISMATCH",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "session_id": sid,
+                    "latched_record_id": latch.record_id,
+                    "expected_record_id": rid,
+                    "message": (
+                        f"Session {sid!r} latch belongs to record {latch.record_id!r}, "
+                        f"not {rid!r}; withholding enforced level"
+                    ),
+                }
+            )
+            session_levels.append("L1")
+            continue
+
+        expected_pol_sha = open_policy_shas.get(sid, "")
+        if latch is not None and expected_pol_sha and latch.deny_policy_sha256 != expected_pol_sha:
+            has_unwired_surface = True
+            unwired_findings.append(
+                {
+                    "code": "POLICY_MISMATCH",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "session_id": sid,
+                    "latched_policy_sha256": latch.deny_policy_sha256,
+                    "expected_policy_sha256": expected_pol_sha,
+                    "message": (
+                        f"Session {sid!r} latched policy sha {latch.deny_policy_sha256} != "
+                        f"declared open policy sha {expected_pol_sha}"
+                    ),
+                }
+            )
+            session_levels.append("L1")
+            continue
+
         if sid not in l2_bundles:
             l2_bundles[sid] = build_l2_evidence_bundle(store, session_id=sid)
         ev = l2_bundles[sid]
-        if ev.get("surface") and not ev.get("surface_wired", True):
+        ev_surf = str(ev.get("surface") or "")
+        if ev_surf and not ev.get("surface_wired", True):
             has_unwired_surface = True
             if not surf:
                 unwired_findings.append(
@@ -1596,10 +2392,22 @@ def audit_cleanroom_record(
                         "severity": "fail",
                         "supplementary": False,
                         "session_id": sid,
-                        "surface": ev["surface"],
-                        "message": f"Session {sid!r} ran on unwired surface {ev['surface']!r}; capped at L1",
+                        "surface": ev_surf,
+                        "message": f"Session {sid!r} ran on unwired surface {ev_surf!r}; capped at L1",
                     }
                 )
+        elif not surf and latch is None and not ev_surf:
+            has_unwired_surface = True
+            unwired_findings.append(
+                {
+                    "code": "UNWIRED_SURFACE",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "session_id": sid,
+                    "surface": "",
+                    "message": f"Session {sid!r} has empty surface and no latch; capped at L1",
+                }
+            )
         session_levels.append(str(ev.get("level_achieved") or "L1"))
 
     if has_unwired_surface or not session_levels:
@@ -1610,6 +2418,7 @@ def audit_cleanroom_record(
     primary_findings = [
         *commit_res["findings"],
         *dispatch_res["findings"],
+        *transcript_res["findings"],
         *read_findings,
         *spec_findings,
         *unwired_findings,
@@ -1617,7 +2426,7 @@ def audit_cleanroom_record(
     all_findings = [*primary_findings, *similarity_scan["flags"]]
 
     has_audited_commits = len(commit_res["commits"]) > 0
-    commits_ok = commit_res["all_mapped"] if has_audited_commits else len(sessions_list) > 0
+    commits_ok = has_audited_commits and commit_res["all_mapped"]
     l3 = (
         len(sessions_list) > 0
         and commits_ok

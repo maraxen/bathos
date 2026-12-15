@@ -13451,9 +13451,11 @@ async def mcp_cleanroom_policy_evidence_tool(
 
 @cisternal.tool(registry="bathos", name="cleanroom_audit")
 @traced_tool
+@require_write_token
 async def mcp_cleanroom_audit_tool(
     record_id: str,
     parity_store: str = "",
+    project_root: str = "",
     worktree: str = "",
     impl_paths: list[str] | None = None,
     policy_path: str = "",
@@ -13467,6 +13469,7 @@ async def mcp_cleanroom_audit_tool(
     transcript_archive_dir: str = "",
     base_commit: str = "",
     persist: bool = True,
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
 ) -> dict:
     """Audit a clean-room parity record across git, dispatch, and transcript collectors (WP25)."""
     from bathos.parity.cleanroom_mcp import cleanroom_audit
@@ -13474,6 +13477,7 @@ async def mcp_cleanroom_audit_tool(
     return cleanroom_audit(
         record_id=record_id,
         parity_store=parity_store,
+        project_root=project_root,
         worktree=worktree,
         impl_paths=tuple(impl_paths or ()),
         policy_path=policy_path,

@@ -236,7 +236,10 @@ def _resolve_audit_inputs(
             )
         res_obj = parsed
         res_p = resolved_cand
-        record_id = str(parsed["record_id"])
+        try:
+            record_id = validate_safe_store_segment(str(parsed["record_id"]), "record_id")
+        except ValueError as exc:
+            raise AuditUsageError(str(exc)) from exc
     elif looks_like_path:
         raise AuditUsageError(f"Audit target file not found: {cand}")
     else:
@@ -1402,6 +1405,17 @@ def _anchor_audit_record(
     return audit_sha, audit_file, audit_run_id
 
 
+def _mapping_flag_enabled(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, Mapping):
+        if "enabled" not in val:
+            return True
+        en = val.get("enabled")
+        return isinstance(en, bool) and en
+    return False
+
+
 def _record_is_clean_room(
     declaration: Mapping[str, Any] | None,
     result_obj: Mapping[str, Any] | None,
@@ -1412,21 +1426,14 @@ def _record_is_clean_room(
 
         if _is_clean_room_decl(declaration):
             return True
-        cr = declaration.get("clean_room")
-        if cr is True or (isinstance(cr, Mapping) and cr.get("enabled", True) is not False):
+        if _mapping_flag_enabled(declaration.get("clean_room")):
             return True
         parity_sec = declaration.get("parity")
-        if isinstance(parity_sec, Mapping):
-            pcr = parity_sec.get("clean_room")
-            if pcr is True or (isinstance(pcr, Mapping) and pcr.get("enabled", True) is not False):
-                return True
+        if isinstance(parity_sec, Mapping) and _mapping_flag_enabled(parity_sec.get("clean_room")):
+            return True
         if str(declaration.get("relationship", "")).strip() == "clean_room":
             return True
-    if isinstance(result_obj, Mapping):
-        rcr = result_obj.get("clean_room")
-        if rcr is True or (isinstance(rcr, Mapping) and rcr.get("enabled", True) is not False):
-            return True
-    return False
+    return isinstance(result_obj, Mapping) and _mapping_flag_enabled(result_obj.get("clean_room"))
 
 
 def _check_cleanroom_links(
@@ -1498,6 +1505,34 @@ def _check_cleanroom_links(
                 f"Clean-room L3 audit at {cr_audit_path} failed integrity verification: {exc}",
                 path=str(cr_audit_path),
             )
+        else:
+            if not isinstance(cr_audit, Mapping) or cr_audit.get("record_id") != record_id:
+                _add_break(
+                    breaks,
+                    "SHA_MISMATCH:cleanroom_audit",
+                    f"Clean-room L3 audit at {cr_audit_path} record_id mismatch for {record_id!r}",
+                    path=str(cr_audit_path),
+                )
+            elif log_entries:
+                logged_sids = {
+                    str(e.get("session_id") or "").strip()
+                    for e in log_entries
+                    if str(e.get("session_id") or "").strip()
+                }
+                for sess in cr_audit.get("sessions") or ():
+                    if not isinstance(sess, Mapping):
+                        continue
+                    role = str(sess.get("role") or "implementer").strip()
+                    sid = str(sess.get("session_id") or "").strip()
+                    if role == "implementer" and sid and sid not in logged_sids:
+                        _add_break(
+                            breaks,
+                            "CLEANROOM_LOG_MISSING",
+                            f"Clean-room deny log missing entries for audited session {sid!r} of {record_id!r}",
+                            path=str(log_path),
+                            artifact="deny_log",
+                            session_id=sid,
+                        )
 
     return {
         "deny_log_path": str(log_path),

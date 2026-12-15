@@ -638,6 +638,7 @@ def audit_payload(
     *,
     record_id: str,
     parity_store: str = "",
+    project_root: str = "",
     worktree: str = "",
     impl_paths: Sequence[str] = (),
     policy_path: str = "",
@@ -659,7 +660,12 @@ def audit_payload(
     """Run the WP25 clean-room trace audit (L3), derived read log, and scans."""
     from bathos.parity.cleanroom_audit import audit_cleanroom_record
 
-    store, _ = require_parity_store(explicit=parity_store or None, start_dir=start_dir)
+    eff_start = (
+        start_dir
+        or (Path(worktree).expanduser().resolve() if worktree else None)
+        or (Path(project_root).expanduser().resolve() if project_root else None)
+    )
+    store, _ = require_parity_store(explicit=parity_store or None, start_dir=eff_start)
     disc_doc = _load_discrepancy_doc(discrepancies_path) if discrepancies_path else None
     result = audit_cleanroom_record(
         record_id,
@@ -716,11 +722,18 @@ def spec_scan_payload(
     return {"ok": True, **scan}
 
 
+def audit_errors() -> tuple[type[Exception], ...]:
+    """Errors that ``cleanroom audit`` commands and tools turn into clean failures."""
+    from bathos.parity.ledger import ParityLedgerError
+
+    return (*POLICY_ERRORS, ParityLedgerError)
+
+
 def cleanroom_audit(**kwargs: Any) -> dict[str, Any]:
     """Tool body for ``cleanroom_audit`` (WP25)."""
     try:
         return audit_payload(**kwargs)
-    except POLICY_ERRORS as exc:
+    except audit_errors() as exc:
         return error_envelope(exc)
 
 

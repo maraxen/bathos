@@ -18,6 +18,7 @@ import cyclopts
 from bathos.parity.cleanroom_mcp import (
     POLICY_ERRORS,
     SESSION_ENV,
+    audit_errors,
     audit_payload,
     canary_plant_payload,
     canary_verify_payload,
@@ -481,6 +482,7 @@ def audit_cmd(
     record: str,
     *,
     parity_store: str = "",
+    project_root: str = "",
     worktree: str = "",
     impl_path: Annotated[list[str] | None, cyclopts.Parameter(name="--impl-path")] = None,
     policy: str = "",
@@ -506,6 +508,7 @@ def audit_cmd(
         payload = audit_payload(
             record_id=record,
             parity_store=parity_store,
+            project_root=project_root,
             worktree=worktree,
             impl_paths=tuple(impl_path or ()),
             policy_path=policy,
@@ -520,7 +523,7 @@ def audit_cmd(
             base_commit=base_commit,
             persist=not no_persist,
         )
-    except POLICY_ERRORS as exc:
+    except audit_errors() as exc:
         _fail(exc, json_out=json_out)
         return
     _emit(

@@ -16,13 +16,18 @@ from typing import Any
 import numpy as np
 import pytest
 
+from bathos import mcp_auth
 from bathos.catalog import init_catalog, write_run
 from bathos.cli_cyclopts import app as cli_app
+from bathos.errors import BathosErrorCode, CleanroomAuditError
 from bathos.mcp import mcp_cleanroom_audit_tool, mcp_cleanroom_spec_scan_tool
 from bathos.parity.cleanroom_audit import (
     audit_cleanroom_record,
     cleanroom_audit_path,
+    collect_dispatch_records,
+    collect_transcript_events,
     load_cleanroom_audit,
+    scan_implementation_similarity,
     scan_spec_leaks,
 )
 from bathos.parity.cleanroom_evidence import SessionPair
@@ -40,7 +45,12 @@ from bathos.parity.ledger import (
     pair_identity_key,
     pair_key_string,
 )
-from bathos.parity.record_audit import audit_parity_record, record_dispatch_actor
+from bathos.parity.record_audit import (
+    AuditUsageError,
+    _record_is_clean_room,
+    audit_parity_record,
+    record_dispatch_actor,
+)
 from bathos.parity.register import register_parity_record
 from bathos.parity.report import build_parity_report
 from bathos.parity.schema import STANDARD_POOL_CRITICAL_1_0_0, canonical_json, compute_cell_id
@@ -175,19 +185,6 @@ def _setup_wp25_workspace(
     spec_sha = hashlib.sha256(spec_file.read_bytes()).hexdigest()
 
     policy_path = tmp_path / "cleanroom_policy.toml"
-    gen = policy_generate_payload(
-        record=record_id,
-        mode="enforce",
-        worktree=str(repo),
-        output=str(policy_path),
-        write_marker=False,
-        upstream_checkout=[str(upstream)],
-        identifying_string=["upstream_secret_symbol"],
-        parity_store=str(store_dir),
-        surface=surface,
-    )
-    deny_policy_sha = gen["deny_policy_sha256"]
-
     session_id = "sess-impl-01"
     dispatch_id = "dsp_aabbccddeeff0011"
     decl_toml = f"""\
@@ -207,7 +204,6 @@ identity = {{ repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1
 
 [provenance]
 spec_sha256 = "{spec_sha}"
-deny_policy_sha256 = "{deny_policy_sha}"
 implementer_sessions = ["{session_id}"]
 """
     decl_sha = store.put_bytes(decl_toml.encode("utf-8"))
@@ -220,6 +216,19 @@ implementer_sessions = ["{session_id}"]
         pair_key=pair_key_string(pair_identity_key(decl_dict)),
         payload={"record_id": record_id},
     )
+
+    gen = policy_generate_payload(
+        record=record_id,
+        mode="enforce",
+        worktree=str(repo),
+        output=str(policy_path),
+        write_marker=False,
+        upstream_checkout=[str(upstream)],
+        identifying_string=["upstream_secret_symbol"],
+        parity_store=str(store_dir),
+        surface=surface,
+    )
+    deny_policy_sha = gen["deny_policy_sha256"]
 
     person = JudgementActor(kind="person", name="Marielle Rossi")
     open_session(
@@ -681,7 +690,7 @@ def test_wp25_runtime_import_and_spec_scan_free_of_pyarrow(tmp_path: Path) -> No
     assert proc.returncode == 0, f"stderr={proc.stderr}"
 
 
-def test_wp25_cli_and_mcp_roundtrip(tmp_path: Path) -> None:
+def test_wp25_cli_and_mcp_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fx = _setup_wp25_workspace(tmp_path)
 
     scan_cli = runner.invoke(
@@ -744,6 +753,18 @@ def test_wp25_cli_and_mcp_roundtrip(tmp_path: Path) -> None:
     assert mcp_scan["ok"] is True
     assert mcp_scan["clean"] is False
 
+    monkeypatch.setenv("BTH_MCP_TOKEN_PATH", str(tmp_path / "mcp_token"))
+    token = mcp_auth.get_or_create_token()
+
+    mcp_no_tok = asyncio.run(
+        mcp_cleanroom_audit_tool(
+            record_id=fx["record_id"],
+            parity_store=str(fx["store_dir"]),
+            worktree=str(fx["repo"]),
+        )
+    )
+    assert mcp_no_tok["error_code"] == BathosErrorCode.AUTH_ERROR.value
+
     mcp_audit = asyncio.run(
         mcp_cleanroom_audit_tool(
             record_id=fx["record_id"],
@@ -756,6 +777,7 @@ def test_wp25_cli_and_mcp_roundtrip(tmp_path: Path) -> None:
             dispatch_records=[str(fx["dispatch_file"])],
             transcript_paths=[str(fx["transcript_file"])],
             base_commit=fx["base_sha"],
+            token=token,
         )
     )
     assert mcp_audit["ok"] is True
@@ -1108,3 +1130,419 @@ def test_wp29b_record_audit_cleanroom_links_and_non_cleanroom_unaffected(tmp_pat
     assert deleted_cli.exit_code == 1
     deleted_payload = json.loads(deleted_cli.stdout)
     assert any(b["code"] == "CLEANROOM_LOG_MISSING" for b in deleted_payload["breaks"])
+
+
+def test_wp25_nc_zero_commits_and_dirty_worktree_withhold_l3(tmp_path: Path) -> None:
+    fx = _setup_wp25_workspace(tmp_path)
+
+    # Zero commits in base..HEAD range must fail closed (l3=False).
+    res_zero = audit_cleanroom_record(
+        fx["record_id"],
+        store=fx["store"],
+        worktree=fx["repo"],
+        impl_paths=["src/clean_impl.py"],
+        policy_path=fx["policy_path"],
+        upstream_checkout=fx["upstream"],
+        spec_path=fx["spec_file"],
+        dispatch_records=[fx["dispatch_file"]],
+        transcript_paths=[fx["transcript_file"]],
+        base_commit=fx["impl_commit"],
+    )
+    assert res_zero["l3"] is False
+    assert any(f["code"] == "UNVERIFIED_COMMIT_HISTORY" for f in res_zero["findings"])
+
+    # Missing/nonexistent worktree must fail closed (l3=False).
+    res_no_wt = audit_cleanroom_record(
+        fx["record_id"],
+        store=fx["store"],
+        worktree=tmp_path / "does_not_exist",
+        impl_paths=["src/clean_impl.py"],
+        policy_path=fx["policy_path"],
+    )
+    assert res_no_wt["l3"] is False
+    assert any(f["code"] == "UNVERIFIED_COMMIT_HISTORY" for f in res_no_wt["findings"])
+
+    # Uncommitted dirty edit under declared impl_paths fails closed.
+    (fx["repo"] / "src" / "clean_impl.py").write_text("dirty = True\n", encoding="utf-8")
+    res_dirty = audit_cleanroom_record(
+        fx["record_id"],
+        store=fx["store"],
+        worktree=fx["repo"],
+        impl_paths=["src/clean_impl.py"],
+        policy_path=fx["policy_path"],
+        upstream_checkout=fx["upstream"],
+        spec_path=fx["spec_file"],
+        dispatch_records=[fx["dispatch_file"]],
+        transcript_paths=[fx["transcript_file"]],
+        base_commit=fx["base_sha"],
+    )
+    assert res_dirty["l3"] is False
+    assert any(f["code"] == "DIRTY_IMPL_PATH" for f in res_dirty["findings"])
+
+
+def test_wp25_nc_cross_record_latch_corrupt_transcript_missing_policy_and_subagent_dir(
+    tmp_path: Path,
+) -> None:
+    fx = _setup_wp25_workspace(tmp_path)
+
+    # 1. Cross-record latch must NOT carry L2-hook / L2-os across records.
+    other_wt = tmp_path / "other_wt"
+    other_wt.mkdir()
+    _git_init(other_wt)
+    other_pol = tmp_path / "other_pol.toml"
+    policy_generate_payload(
+        record="other-rec",
+        mode="enforce",
+        worktree=str(other_wt),
+        output=str(other_pol),
+        write_marker=True,
+        upstream_checkout=[str(fx["upstream"])],
+        parity_store=str(fx["store_dir"]),
+        surface="claude_code",
+    )
+    policy_latch_payload(
+        session_id="sess-cross-rec",
+        worktree=str(other_wt),
+        parity_store=str(fx["store_dir"]),
+        surface="claude_code",
+        run_probe=True,
+    )
+    bad_wt = tmp_path / "bad_wt"
+    bad_wt.mkdir()
+    base2 = _git_init(bad_wt)
+    _git_commit_file(
+        bad_wt,
+        "src/clean_impl.py",
+        "def ok():\n    return 1\n",
+        "Commit\n\nBathos-Session: sess-cross-rec\n",
+    )
+    # Seed declaration + open on record_id="rec-cross-check" reusing "sess-cross-rec" latched to "other-rec".
+    cross_store = fx["store"]
+    decl_cross = """\
+[parity]
+record_id = "rec-cross-check"
+
+[implementation]
+name = "cross"
+repo = "https://github.com/bathos-tests/cross"
+paths = ["src/clean_impl.py"]
+
+[provenance]
+implementer_sessions = ["sess-cross-rec"]
+"""
+    d_sha = cross_store.put_bytes(decl_cross.encode("utf-8"))
+    append_entry(
+        cross_store,
+        kind=KIND_DECLARATION,
+        record_id="rec-cross-check",
+        declaration_sha256=d_sha,
+        pair_key=pair_key_string(pair_identity_key(tomllib.loads(decl_cross))),
+        payload={"record_id": "rec-cross-check"},
+    )
+    res_cross = audit_cleanroom_record(
+        "rec-cross-check",
+        store=cross_store,
+        worktree=bad_wt,
+        impl_paths=["src/clean_impl.py"],
+        base_commit=base2,
+    )
+    assert res_cross["level_achieved"] == "L1"
+    assert res_cross["l3"] is False
+    assert any(f["code"] == "CROSS_RECORD_LATCH_MISMATCH" for f in res_cross["findings"])
+
+    # 2. Corrupt JSONL line in transcript must emit TRANSCRIPT_CORRUPT and fail closed.
+    bad_tf = tmp_path / "corrupt_transcript.jsonl"
+    bad_tf.write_text('{"type":"user"}\n{NOT VALID JSON\n', encoding="utf-8")
+    res_corrupt = audit_cleanroom_record(
+        fx["record_id"],
+        store=fx["store"],
+        worktree=fx["repo"],
+        impl_paths=["src/clean_impl.py"],
+        policy_path=fx["policy_path"],
+        upstream_checkout=fx["upstream"],
+        spec_path=fx["spec_file"],
+        dispatch_records=[fx["dispatch_file"]],
+        transcript_paths=[bad_tf],
+        base_commit=fx["base_sha"],
+    )
+    assert res_corrupt["l3"] is False
+    assert any(f["code"] == "TRANSCRIPT_CORRUPT" for f in res_corrupt["findings"])
+
+    # 3. Missing policy with existing transcript tool calls fails closed (POLICY_UNAVAILABLE).
+    res_no_pol = audit_cleanroom_record(
+        fx["record_id"],
+        store=fx["store"],
+        worktree=fx["repo"],
+        impl_paths=["src/clean_impl.py"],
+        policy_path=tmp_path / "missing_policy.toml",
+        transcript_paths=[fx["transcript_file"]],
+        base_commit=fx["base_sha"],
+    )
+    assert res_no_pol["l3"] is False
+    assert any(f["code"] == "POLICY_UNAVAILABLE" for f in res_no_pol["findings"])
+
+    # 4. Undeclared transcript editing declared impl_paths + depth-2 subagents archive discovery.
+    arch_dir = tmp_path / "proj_arch"
+    sub_file = arch_dir / "sess-rogue-editor" / "subagents" / "agent-x1.jsonl"
+    sub_file.parent.mkdir(parents=True)
+    sub_file.write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "sessionId": "sess-rogue-editor",
+                "agentId": "agent-x1",
+                "cwd": str(fx["repo"]),
+                "timestamp": "2026-12-08T10:12:00Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "t-write",
+                            "name": "Edit",
+                            "input": {"file_path": str(fx["repo"] / "src" / "clean_impl.py")},
+                        }
+                    ],
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    t_res = collect_transcript_events(
+        archive_dir=arch_dir,
+        declared_session_ids=[fx["session_id"]],
+        impl_paths=["src/clean_impl.py"],
+        worktree=fx["repo"],
+    )
+    assert str(sub_file.resolve()) in [str(Path(p).resolve()) for p in t_res["transcripts"]]
+    assert any(f["code"] == "UNDECLARED_TRANSCRIPT_EDITOR" for f in t_res["findings"])
+
+
+def test_wp25_mint_join_dispatch_and_undeclared_subagent(tmp_path: Path) -> None:
+    repo = tmp_path / "wt"
+    repo.mkdir()
+    dispatch_file = tmp_path / "dispatches.jsonl"
+    rows = [
+        {
+            "kind": "mint",
+            "dispatch_id": "dsp_1111222233334444",
+            "session_id": "sess-parent",
+            "cwd": str(repo),
+            "record_id": "rec-mj",
+        },
+        {
+            "kind": "join",
+            "dispatch_id": "dsp_1111222233334444",
+            "agent_id": "agent-declared-sub",
+            "cwd": str(repo),
+        },
+        {
+            "kind": "mint",
+            "dispatch_id": "dsp_9999888877776666",
+            "session_id": "sess-parent",
+            "agent_id": "agent-rogue-sub",
+            "cwd": str(repo),
+            "record_id": "rec-mj",
+        },
+    ]
+    dispatch_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    res = collect_dispatch_records(
+        record_id="rec-mj",
+        repo_root=repo,
+        declared_session_ids=["sess-parent"],
+        declared_dispatch_ids=["dsp_1111222233334444"],
+        declared_pairs=[("sess-parent", "agent-declared-sub")],
+        explicit_files=[dispatch_file],
+    )
+    # mint+join pair preserves session_id alongside join agent_id (never ("", agent_id)).
+    assert any(
+        s["session_id"] == "sess-parent" and s["agent_id"] == "agent-declared-sub" and s["declared"]
+        for s in res["sessions"]
+    )
+    # Undeclared subagent launched under declared parent session_id is flagged.
+    assert any(
+        f["code"] == "UNDECLARED_DISPATCH_SESSION" and f["agent_id"] == "agent-rogue-sub"
+        for f in res["findings"]
+    )
+
+    # Nonexistent explicit dispatch file emits DISPATCH_RECORD_INVALID.
+    bad = collect_dispatch_records(
+        record_id="rec-mj",
+        repo_root=repo,
+        declared_session_ids=[],
+        explicit_files=[tmp_path / "missing_dispatch.jsonl"],
+    )
+    assert any(f["code"] == "DISPATCH_RECORD_INVALID" for f in bad["findings"])
+
+
+def test_wp25_similarity_indentation_error_and_outside_impl_path(tmp_path: Path) -> None:
+    imp_dir = tmp_path / "impl"
+    up_dir = tmp_path / "upstream"
+    imp_dir.mkdir()
+    up_dir.mkdir()
+    (imp_dir / "broken.py").write_text("def foo():\n  x = 1\n   y = 2\n", encoding="utf-8")
+    (up_dir / "ref.py").write_text("def bar():\n    return 42\n", encoding="utf-8")
+
+    res = scan_implementation_similarity(
+        impl_root=imp_dir,
+        impl_paths=["broken.py", "../outside.py"],
+        upstream_root=up_dir,
+    )
+    assert res["ran"] is True
+    assert res["supplementary"] is True
+
+
+def test_wp25_spec_leak_missing_actor_refused_and_english_parenthetical_not_flagged(
+    tmp_path: Path,
+) -> None:
+    upstream = tmp_path / "up"
+    upstream.mkdir()
+    (upstream / "helper.py").write_text(
+        "def exact_kernel(alpha, beta, gamma, delta):\n    return (alpha + beta) * (gamma - delta)\n",
+        encoding="utf-8",
+    )
+    # English parenthetical must NOT trigger code_expression; multi-line split overlap MUST trigger.
+    clean_prose = "Compare per-residue scores (see section 2) for thermodynamic ensembles.\n"
+    scan_clean = scan_spec_leaks(spec_text=clean_prose, upstream_root=upstream)
+    assert scan_clean["clean"] is True
+
+    leaky_doc = {
+        "discrepancy": [
+            {
+                "id": "d-1",
+                "locations": [
+                    {"at": "helper.py:12", "says": "See `exact_kernel(alpha, beta)` output."}
+                ],
+            }
+        ]
+    }
+    scan_leaky = scan_spec_leaks(discrepancy_doc=leaky_doc, upstream_root=upstream)
+    assert scan_leaky["flag_count"] >= 1
+    first_fid = scan_leaky["flags"][0]["flag_id"]
+
+    # Adjudication missing "actor" OR missing "wrong_if" must be refused.
+    bad_adjs = [
+        {"subject": first_fid, "choice": "ok", "wrong_if": "leaks"},
+        {
+            "subject": first_fid,
+            "choice": "ok",
+            "wrong_if": "",
+            "actor": {"kind": "person", "name": "Alice"},
+        },
+    ]
+    still_leaky = scan_spec_leaks(
+        discrepancy_doc=leaky_doc,
+        upstream_root=upstream,
+        adjudications=bad_adjs,
+    )
+    assert still_leaky["unadjudicated_count"] == scan_leaky["flag_count"]
+
+
+def test_wp29b_tampered_cleanroom_audit_missing_audit_only_and_invalid_target(
+    tmp_path: Path,
+) -> None:
+    # Check non-bool enabled string does not erroneously trigger clean-room mode.
+    assert _record_is_clean_room({"clean_room": {"enabled": "false"}}, None) is False
+    assert (
+        _record_is_clean_room({"provenance": {"modules": [{"relationship": "ported"}]}}, None)
+        is False
+    )
+    assert (
+        _record_is_clean_room({"provenance": {"modules": [{"relationship": "clean_room"}]}}, None)
+        is True
+    )
+
+    cr = _build_wp29b_record(tmp_path / "cr_extra", record_id="wp29b-cr-extra", clean_room=True)
+    store = cr["store"]
+    up_dir = tmp_path / "cr_extra" / "upstream_ref"
+    up_dir.mkdir(parents=True, exist_ok=True)
+    (up_dir / "ref.py").write_text("x = 1\n", encoding="utf-8")
+    pol_p = tmp_path / "cr_extra" / "pol.toml"
+    gen = policy_generate_payload(
+        record=cr["record_id"],
+        mode="enforce",
+        worktree=str(cr["repo"]),
+        output=str(pol_p),
+        write_marker=True,
+        upstream_checkout=[str(up_dir)],
+        parity_store=str(cr["store_dir"]),
+        surface="claude_code",
+    )
+    person = JudgementActor(kind="person", name="Marielle Rossi")
+    open_session(
+        store,
+        record_id=cr["record_id"],
+        role="implementer",
+        surface="claude_code",
+        pair=SessionPair("sess-cr-extra", ""),
+        opened_by=person,
+        prompt_author=person,
+        prompt_sha256="d" * 64,
+        deny_policy_sha256=gen["deny_policy_sha256"],
+        worktree=cr["repo"],
+        spec_sha256="c" * 64,
+    )
+    policy_latch_payload(
+        session_id="sess-cr-extra",
+        worktree=str(cr["repo"]),
+        parity_store=str(cr["store_dir"]),
+        surface="claude_code",
+        run_probe=True,
+    )
+
+    # 1. Deny log exists, L3 audit missing -> CLEANROOM_LOG_MISSING.
+    no_audit_verdict = audit_parity_record(
+        cr["record_id"],
+        decl_path=cr["decl_path"],
+        result_path=cr["result_path"],
+        report_path=cr["report_path"],
+        parity_store=cr["store_dir"],
+        catalog_dir=cr["cat_dir"],
+        start_dir=cr["repo"],
+        track_run=False,
+    )
+    assert no_audit_verdict["ok"] is False
+    assert any(b["code"] == "CLEANROOM_LOG_MISSING" for b in no_audit_verdict["breaks"])
+
+    # 2. Persist L3 audit then tamper it -> SHA_MISMATCH:cleanroom_audit.
+    audit_cleanroom_record(
+        cr["record_id"],
+        store=store,
+        worktree=cr["repo"],
+        impl_paths=["README.md"],
+        base_commit=cr["git_sha"],
+    )
+    ap = cleanroom_audit_path(store, cr["record_id"])
+    raw_ap = json.loads(ap.read_text(encoding="utf-8"))
+    raw_ap["l3"] = not raw_ap["l3"]
+    ap.write_text(json.dumps(raw_ap), encoding="utf-8")
+
+    with pytest.raises(CleanroomAuditError):
+        load_cleanroom_audit(store, cr["record_id"])
+
+    tamper_verdict = audit_parity_record(
+        cr["record_id"],
+        decl_path=cr["decl_path"],
+        result_path=cr["result_path"],
+        report_path=cr["report_path"],
+        parity_store=cr["store_dir"],
+        catalog_dir=cr["cat_dir"],
+        start_dir=cr["repo"],
+        track_run=False,
+    )
+    assert tamper_verdict["ok"] is False
+    assert any(b["code"] == "SHA_MISMATCH:cleanroom_audit" for b in tamper_verdict["breaks"])
+
+    # 3. Result file carrying path-traversal record_id raises AuditUsageError (exit 2).
+    bad_res = tmp_path / "bad.parity.result.json"
+    bad_res.write_text(json.dumps({"record_id": "../evil", "cells": []}), encoding="utf-8")
+    with pytest.raises(AuditUsageError):
+        audit_parity_record(
+            bad_res,
+            parity_store=cr["store_dir"],
+            catalog_dir=cr["cat_dir"],
+            start_dir=cr["repo"],
+            track_run=False,
+        )
