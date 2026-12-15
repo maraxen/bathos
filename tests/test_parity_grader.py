@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.resources
 import io
 import itertools
 import json
@@ -20,6 +19,7 @@ from typing import Any
 import jsonschema
 import numpy as np
 import pytest
+from cisternal_core.schemas import load_schema
 
 from bathos.archived_items import (
     ArchivedItemRecord,
@@ -1079,9 +1079,7 @@ class TestMinimalGraderAndNCs:
             assert g.result["prior_records_on_pair"] == 1
             assert g.result["clauses"][0]["axes"]["registration"]["value"] == "retrospective"
             assert "stale(code)" in g.result["cells"][0]["overlays"]
-            schema = json.loads(
-                importlib.resources.files("bathos").joinpath("schemas", "parity_result.v1.json").read_text(encoding="utf-8")
-            )
+            schema = load_schema("parity_result.v1.json")
             jsonschema.validate(instance=g.result, schema=schema)
         finally:
             grader_mod._REGISTERED_OVERLAY_HOOKS[:] = orig_hooks
@@ -2150,9 +2148,7 @@ class TestRing1FindingsWeightsAndDirtyRuns:
             "hf_repo": "bathos-tests/aminx-weights",
             "hf_revision": "8c2e4a6f0b1d3e5a7c9b1d3f5e7a9c0b2d4e6f8a",
         }
-        res_schema = json.loads(
-            importlib.resources.files("bathos").joinpath("schemas", "parity_result.v1.json").read_text(encoding="utf-8")
-        )
+        res_schema = load_schema("parity_result.v1.json")
         jsonschema.validate(instance=graded.result, schema=res_schema)
 
         # (a) Mutate bytes on disk so hash != artifact_sha256 -> grader refuses with ParityGradeError
@@ -3362,9 +3358,7 @@ class TestPreRevision11SameGrader:
         codes = {issue.path for issue in validate_result_structure(older)}
         assert "result.cell_counts.dirty_runs" in codes
         assert "result.evidence_runs[0].git_hash" in codes
-        schema = json.loads(
-            importlib.resources.files("bathos").joinpath("schemas", "parity_result.v1.json").read_text(encoding="utf-8")
-        )
+        schema = load_schema("parity_result.v1.json")
         with pytest.raises(jsonschema.ValidationError):
             jsonschema.validate(instance=older, schema=schema)
         # ...but verify never runs them first: the user sees the revision 11 refusal, not a schema error.

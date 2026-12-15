@@ -15,7 +15,7 @@ from bathos.telemetry_bridge import (
 
 
 @pytest.fixture(autouse=True)
-def _reset_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
+def _reset_telemetry(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Reset bathos + cisternal telemetry state between tests."""
     import sys
 
@@ -29,6 +29,9 @@ def _reset_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
     tel._DEFAULT_LOG_DIR = None
 
     monkeypatch.delenv("CISTERNAL_TELEMETRY", raising=False)
+    monkeypatch.delenv("CISTERNAL_TELEMETRY_SPANS", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
 
     try:
         from cisternal.telemetry.pipeline import shutdown_pipeline

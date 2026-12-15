@@ -3582,12 +3582,10 @@ def emit_campaign_report(
 def emit_figure_manifest(db, catalog_dir: str, campaign_id: str) -> None:
     """Emit an empty figure manifest JSON sidecar at <catalog>/sidecars/<campaign_id>/figure_manifest.json.
 
-    This function generates a truth-only figure manifest that declares figure INTENT
-    (which runs/data a figure derives from) without rendering artifacts. Rendering remains
-    maraxiom's concern.
-
-    For now, bathos emits an empty manifest (zero figures) since all rendering is delegated
-    to maraxiom. The manifest structure is prepared for future figure pinning if needed.
+    Deprecated:
+        ``emit_figure_manifest()`` always writes an empty ``figures=[]`` stub
+        and is deprecated (ecosystem OD-2(a)). :class:`bathos.figure_manifest.FigureManifest`
+        is frozen for reader compatibility.
 
     Args:
         db: DuckDB connection.
@@ -3597,9 +3595,17 @@ def emit_figure_manifest(db, catalog_dir: str, campaign_id: str) -> None:
     Raises:
         CampaignError: If campaign not found.
     """
+    import warnings
     from pathlib import Path
 
     from bathos.figure_manifest import FigureManifest
+
+    warnings.warn(
+        "emit_figure_manifest() emits an empty figures=[] stub and is deprecated; "
+        "FigureManifest is frozen for reader compatibility.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
 
     cat = Path(catalog_dir)
     campaign_id = _resolve_campaign_id(db, campaign_id, catalog_dir=cat)

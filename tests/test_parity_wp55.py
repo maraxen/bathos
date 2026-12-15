@@ -2449,9 +2449,8 @@ def test_p2_8_end_to_end_report_schema_and_verify(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """P2-8: End-to-end build_parity_report + jsonschema.validate + verify_parity_report + grade verify=True."""
-    import importlib.resources
-
     import jsonschema
+    from cisternal_core.schemas import load_schema
 
     from bathos.parity.report import build_parity_report, verify_parity_report
 
@@ -2492,9 +2491,7 @@ def test_p2_8_end_to_end_report_schema_and_verify(
     rep_path, rep = build_parity_report(
         graded.result_path, decl_path=decl_path, parity_store=store, catalog_dir=cat
     )
-    rep_schema = json.loads(
-        importlib.resources.files("bathos").joinpath("schemas", "parity_report.v1.json").read_text(encoding="utf-8")
-    )
+    rep_schema = load_schema("parity_report.v1.json")
     jsonschema.validate(instance=rep, schema=rep_schema)
     assert validate_badge(rep["badge"]["t0"], rep["badge"]["t1"], rep) == []
     ver_res = verify_parity_report(rep_path, parity_store=store, catalog_dir=cat)

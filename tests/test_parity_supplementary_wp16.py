@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import importlib.resources
-import json
 import subprocess
 import sys
 import tomllib
@@ -17,6 +15,7 @@ from typing import Any
 import jsonschema
 import numpy as np
 import pytest
+from cisternal_core.schemas import load_schema
 
 import bathos.parity.grader as grader_mod
 from bathos.catalog import init_catalog, write_run
@@ -188,11 +187,7 @@ def test_check_registration_and_validation(tmp_path: Path) -> None:
     assert validate_declaration(decl) == []
     parsed = parse_supplementary_checks(decl)
     assert len(parsed) == 1 and parsed[0].id == "sup-sym"
-    schema = json.loads(
-        importlib.resources.files("bathos")
-        .joinpath("schemas", "parity_declaration.v1.json")
-        .read_text(encoding="utf-8")
-    )
+    schema = load_schema("parity_declaration.v1.json")
     jsonschema.validate(instance=decl, schema=schema)
     _ = decl_path
 

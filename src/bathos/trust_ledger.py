@@ -234,6 +234,136 @@ def fold_trust_state(catalog_dir: Path | str, content_hash: str) -> str | None:
     return latest.to_state if latest is not None else None
 
 
+@dataclass(frozen=True, slots=True)
+class _ValidityCheckResult:
+    """Internal result of read-only validity and acknowledgment checks."""
+
+    refusal_kind: str | None = None  # "hidden" | "suspect" | "unverifiable" | None
+    reason: str = ""
+    refusal_run_id: str | None = None
+    refusal_reason: str | None = None
+    ack_suspect_runs: tuple[str, ...] = ()
+    ack_unverifiable_runs: tuple[str, ...] = ()
+    existing: TrustLedgerRecord | None = None
+
+
+def _check_validity_eligibility(
+    catalog_dir: Path | str,
+    content_hash: str,
+    *,
+    run_id: str | None = None,
+    ack_suspect: str = "",
+    ack_unverifiable: str = "",
+) -> _ValidityCheckResult:
+    """Inspect validity of producing runs for *content_hash* without writing to disk."""
+    producing_run_ids: set[str] = set()
+    if run_id:
+        producing_run_ids.add(run_id)
+    existing = latest_ledger_record(catalog_dir, content_hash)
+    if existing is not None and existing.run_id:
+        producing_run_ids.add(existing.run_id)
+    from bathos.readback import _find_all_runs_with_output_sha256
+
+    for pid in _find_all_runs_with_output_sha256(catalog_dir, content_hash):
+        producing_run_ids.add(pid)
+
+    ack_suspect_runs: list[str] = []
+    ack_unverifiable_runs: list[str] = []
+
+    if producing_run_ids:
+        from bathos.validity import resolve_validity
+
+        ordered_ids = sorted(producing_run_ids)
+        v_map = resolve_validity(ordered_ids, catalog_dir)
+        if all(v_map.get(rid) and v_map[rid].is_hidden for rid in ordered_ids):
+            return _ValidityCheckResult(
+                refusal_kind="hidden",
+                reason=(
+                    f"graduate_product refused: all producing runs ({ordered_ids}) are hidden. "
+                    "Cannot graduate a product with void/affected/superseded/archived provenance."
+                ),
+                existing=existing,
+            )
+        for rid in sorted(v_map):
+            v = v_map[rid]
+            if v.is_hidden:
+                continue
+            if v.state == "suspect":
+                if not ack_suspect.strip():
+                    return _ValidityCheckResult(
+                        refusal_kind="suspect",
+                        reason=(
+                            f"graduate_product refused: producing run {rid} is suspect: {v.reason or ''}. "
+                            "Pass --ack-suspect '<reason>' to acknowledge."
+                        ),
+                        refusal_run_id=rid,
+                        refusal_reason=v.reason,
+                        existing=existing,
+                    )
+                ack_suspect_runs.append(rid)
+            elif v.state == "unverifiable":
+                if not ack_unverifiable.strip():
+                    return _ValidityCheckResult(
+                        refusal_kind="unverifiable",
+                        reason=(
+                            f"graduate_product refused: producing run {rid} is unverifiable: {v.reason or ''}. "
+                            "Pass --ack-unverifiable '<reason>' to acknowledge."
+                        ),
+                        refusal_run_id=rid,
+                        refusal_reason=v.reason,
+                        existing=existing,
+                    )
+                ack_unverifiable_runs.append(rid)
+
+    return _ValidityCheckResult(
+        ack_suspect_runs=tuple(ack_suspect_runs),
+        ack_unverifiable_runs=tuple(ack_unverifiable_runs),
+        existing=existing,
+    )
+
+
+def check_graduation_eligibility(
+    catalog_dir: Path | str,
+    content_hash: str,
+    *,
+    min_strength: str | None = None,
+    run_id: str | None = None,
+    ack_suspect: str = "",
+    ack_unverifiable: str = "",
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Check whether ``content_hash`` is eligible for graduation without side effects.
+
+    Pure read-only counterpart to :func:`graduate_product`: evaluates producing-run
+    validity (hidden / unacknowledged suspect or unverifiable runs) and verifies a
+    qualifying PASS attestation via ``bathos.readback.query_attestation``. Performs
+    zero DuckDB, Parquet, or acknowledgment writes.
+
+    Returns:
+        ``(eligible, reason, attestation_dict_or_none)``. When eligible is ``True``,
+        ``reason == "ok"`` and the third element is the matching attestation dict.
+    """
+    validity = _check_validity_eligibility(
+        catalog_dir,
+        content_hash,
+        run_id=run_id,
+        ack_suspect=ack_suspect,
+        ack_unverifiable=ack_unverifiable,
+    )
+    if validity.refusal_kind is not None:
+        return False, validity.reason, None
+
+    from bathos.readback import query_attestation
+
+    attestation = query_attestation(catalog_dir, content_hash, min_strength=min_strength)
+    if attestation is None:
+        return (
+            False,
+            f"no PASS attestation found for content_hash={content_hash!r} (min_strength={min_strength!r})",
+            None,
+        )
+    return True, "ok", attestation
+
+
 def graduate_product(
     catalog_dir: Path | str,
     content_hash: str,
@@ -279,70 +409,58 @@ def graduate_product(
         GraduationRefused: If no PASS attestation (at the requested min_strength)
             exists for ``content_hash``, or if all producing runs are hidden.
     """
-    producing_run_ids: set[str] = set()
-    if run_id:
-        producing_run_ids.add(run_id)
-    existing = latest_ledger_record(catalog_dir, content_hash)
-    if existing is not None and existing.run_id:
-        producing_run_ids.add(existing.run_id)
-    from bathos.readback import _find_all_runs_with_output_sha256
+    validity = _check_validity_eligibility(
+        catalog_dir,
+        content_hash,
+        run_id=run_id,
+        ack_suspect=ack_suspect,
+        ack_unverifiable=ack_unverifiable,
+    )
+    if validity.refusal_kind == "hidden":
+        raise GraduationRefused(validity.reason)
+    if validity.refusal_kind == "suspect":
+        from bathos.errors import ResultSuspectUnacknowledgedError
 
-    for pid in _find_all_runs_with_output_sha256(catalog_dir, content_hash):
-        producing_run_ids.add(pid)
-
-    if producing_run_ids:
-        from bathos.errors import (
-            ResultSuspectUnacknowledgedError,
-            ResultUnverifiableUnacknowledgedError,
+        raise ResultSuspectUnacknowledgedError(
+            validity.reason,
+            run_id=validity.refusal_run_id,
+            reason=validity.refusal_reason,
         )
+    if validity.refusal_kind == "unverifiable":
+        from bathos.errors import ResultUnverifiableUnacknowledgedError
+
+        raise ResultUnverifiableUnacknowledgedError(
+            validity.reason,
+            run_id=validity.refusal_run_id,
+            reason=validity.refusal_reason,
+        )
+
+    if validity.ack_suspect_runs or validity.ack_unverifiable_runs:
         from bathos.index import record_acknowledgment
-        from bathos.validity import resolve_validity
 
-        v_map = resolve_validity(list(producing_run_ids), catalog_dir)
-        if all(v_map.get(rid) and v_map[rid].is_hidden for rid in producing_run_ids):
-            raise GraduationRefused(
-                f"graduate_product refused: all producing runs ({sorted(producing_run_ids)}) are hidden. "
-                "Cannot graduate a product with void/affected/superseded/archived provenance."
+        for rid in validity.ack_suspect_runs:
+            record_acknowledgment(
+                catalog_dir,
+                kind="validity.acknowledged",
+                entity_type="product",
+                entity_id=content_hash,
+                run_ids=[rid],
+                surface="graduate_product",
+                reason=ack_suspect.strip(),
             )
-        for rid, v in v_map.items():
-            if not v.is_hidden:
-                if v.state == "suspect":
-                    if not ack_suspect.strip():
-                        raise ResultSuspectUnacknowledgedError(
-                            f"graduate_product refused: producing run {rid} is suspect: {v.reason or ''}. "
-                            "Pass --ack-suspect '<reason>' to acknowledge.",
-                            run_id=rid,
-                            reason=v.reason,
-                        )
-                    record_acknowledgment(
-                        catalog_dir,
-                        kind="validity.acknowledged",
-                        entity_type="product",
-                        entity_id=content_hash,
-                        run_ids=[rid],
-                        surface="graduate_product",
-                        reason=ack_suspect.strip(),
-                    )
-                elif v.state == "unverifiable":
-                    if not ack_unverifiable.strip():
-                        raise ResultUnverifiableUnacknowledgedError(
-                            f"graduate_product refused: producing run {rid} is unverifiable: {v.reason or ''}. "
-                            "Pass --ack-unverifiable '<reason>' to acknowledge.",
-                            run_id=rid,
-                            reason=v.reason,
-                        )
-                    record_acknowledgment(
-                        catalog_dir,
-                        kind="validity.acknowledged",
-                        entity_type="product",
-                        entity_id=content_hash,
-                        run_ids=[rid],
-                        surface="graduate_product",
-                        reason=ack_unverifiable.strip(),
-                    )
+        for rid in validity.ack_unverifiable_runs:
+            record_acknowledgment(
+                catalog_dir,
+                kind="validity.acknowledged",
+                entity_type="product",
+                entity_id=content_hash,
+                run_ids=[rid],
+                surface="graduate_product",
+                reason=ack_unverifiable.strip(),
+            )
 
-    if existing is not None and existing.to_state == "promoted":
-        return existing
+    if validity.existing is not None and validity.existing.to_state == "promoted":
+        return validity.existing
 
     from bathos.readback import query_attestation
 

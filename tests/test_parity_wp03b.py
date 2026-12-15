@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import importlib.resources
-import json
 import sys
 import tomllib
 from pathlib import Path
@@ -14,6 +12,7 @@ from typing import Any
 import jsonschema
 import numpy as np
 import pytest
+from cisternal_core.schemas import load_schema
 
 from bathos.catalog import write_run
 from bathos.parity.badge import format_reference_qualifier
@@ -57,12 +56,7 @@ _SHA_D = hashlib.sha256(b"wp03b-seed-d").hexdigest()
 
 
 def _load_decl_schema() -> dict[str, Any]:
-    raw = (
-        importlib.resources.files("bathos")
-        .joinpath("schemas", "parity_declaration.v1.json")
-        .read_text(encoding="utf-8")
-    )
-    return json.loads(raw)
+    return load_schema("parity_declaration.v1.json")
 
 
 def _base_decl() -> dict[str, Any]:

@@ -1,8 +1,8 @@
-"""Test suite for figure_manifest sidecar schema (FIG-MANIFEST-1).
+"""Test suite for figure_manifest sidecar schema (FIG-MANIFEST-1; frozen projection).
 
-The figure_manifest is an out-of-catalog JSON sidecar that indexes maraxiom FigureSidecar
-InputPins (run_id + output_path + sha256), allowing maraxiom consumers to track provenance
-at the campaign level without duplicating the InputPin sub-schema.
+The figure_manifest is an out-of-catalog JSON sidecar providing a frozen
+minimal 3-field InputPin (run_id, output_path, sha256) catalog pin projection
+for reader compatibility (downstream presentation sidecars carry a superset).
 
 Path: <catalog>/sidecars/<campaign_id>/figure_manifest.json
 Schema: {manifest_version, campaign_id, figures: [{figure_id, intent, input_pins, render_state}]}
@@ -12,6 +12,8 @@ Render states: ready | deferred | empty (on empty figures list, manifest is stil
 import json
 import tempfile
 from pathlib import Path
+
+import pytest
 
 from bathos.figure_manifest import FigureEntry, FigureManifest, InputPin, RenderState
 
@@ -487,3 +489,44 @@ class TestRenderStateEnum:
         json_str = manifest.model_dump_json()
         restored = FigureManifest.model_validate_json(json_str)
         assert len(restored.figures) == 0
+
+
+def test_emit_figure_manifest_emits_deprecation_warning_and_keeps_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OD-2(a): emit_figure_manifest() warns DeprecationWarning while writing empty figures=[]."""
+    import warnings
+
+    import duckdb
+
+    from bathos.campaigns import create_campaign, emit_figure_manifest
+    from bathos.catalog import init_catalog
+    from bathos.compact import (
+        _CAMPAIGN_RUNS_TABLE_SCHEMA,
+        _CAMPAIGNS_TABLE_SCHEMA,
+        _RUNS_TABLE_SCHEMA,
+    )
+
+    catalog = tmp_path / ".bth" / "catalog"
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(catalog))
+    monkeypatch.setenv("BTH_PROJECT_SLUG", "testproj")
+    init_catalog(catalog)
+    db = duckdb.connect(str(catalog / "bathos.db"))
+    try:
+        db.execute(_RUNS_TABLE_SCHEMA)
+        db.execute(_CAMPAIGNS_TABLE_SCHEMA)
+        db.execute(_CAMPAIGN_RUNS_TABLE_SCHEMA)
+        campaign = create_campaign(db, "testproj", "dep-camp", mode="exploration")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            emit_figure_manifest(db, str(catalog), campaign.id)
+        assert any(issubclass(w.category, DeprecationWarning) for w in caught)
+        written = json.loads(
+            (catalog / "sidecars" / campaign.id / "figure_manifest.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert written["campaign_id"] == campaign.id
+        assert written["figures"] == []
+    finally:
+        db.close()

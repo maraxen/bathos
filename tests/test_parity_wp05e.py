@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import hashlib
-import importlib.resources
 import json
 import subprocess
 import sys
@@ -16,6 +15,7 @@ from typing import Any
 import jsonschema
 import numpy as np
 import pytest
+from cisternal_core.schemas import load_schema
 
 from bathos.catalog import init_catalog, write_run
 from bathos.errors import ParityVerifyError
@@ -960,9 +960,7 @@ write_cell_evidence(
         store = ParityStore(store_dir)
         loaded = load_cell_evidence_for_record(store, "nc8-rec")
         assert len(loaded) == 2
-        ce_schema = json.loads(
-            importlib.resources.files("bathos").joinpath("schemas", "cell_evidence.v1.json").read_text(encoding="utf-8")
-        )
+        ce_schema = load_schema("cell_evidence.v1.json")
         m1, m2 = loaded[0], loaded[1]
         assert m1["input_shapes"] == {"batch_size": 1, "n_residues": 76}
         assert m2["per_input"]["a" * 64]["input_shapes"] == {"batch_size": 2, "n_residues": 128}
