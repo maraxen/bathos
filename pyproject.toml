@@ -89,6 +89,7 @@ dev = [
 ]
 [dependency-groups]
 dev = [
+    "bathos-parity-runner",
     "pytest>=8",
     "pytest-tmp-files>=0.0.2",
     "pytest-json-report>=1.5",
@@ -157,6 +158,12 @@ categorical = "bathos.invariants.checkers.categorical:CategoricalInvariantPlugin
 # repo's own resolution (cisternal 0.1.1aN etc.) prerelease-inclusive.
 prerelease = "allow"
 
+[tool.uv.workspace]
+members = ["packages/bathos-parity-runner"]
+
+[tool.uv.sources]
+bathos-parity-runner = { workspace = true }
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/bathos"]
 include = [
@@ -202,7 +209,7 @@ ignore = ["E501"]
 python-version = "3.13"
 
 [tool.ty.src]
-include = ["src/**/*.py"]
+include = ["src/**/*.py", "packages/**/*.py"]
 
 [tool.importlinter]
 root_package = "bathos"

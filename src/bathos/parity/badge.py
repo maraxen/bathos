@@ -490,6 +490,8 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
         quals.append("in-house reference")
     if parity_meta.get("control"):
         quals.append("control")
+    if parity_meta.get("self_attested_ordering"):
+        quals.append("self-attested ordering")
     if parity_meta.get("legacy"):
         quals.append("legacy")
     if _has_plugin_metric(report_body):
@@ -676,6 +678,8 @@ def render_t0(report_body: Mapping[str, Any], h1_full: str) -> str:
 
     if parity_meta.get("has_owner_stated_tolerance"):
         parts.append("owner-stated tolerance")
+    if parity_meta.get("self_attested_ordering"):
+        parts.append("self-attested ordering")
     if _has_in_house_reference(report_body):
         parts.append("in-house reference")
     dirty_k = _dirty_runs_count(report_body)
@@ -820,6 +824,16 @@ def validate_badge(
             errors.append("T0 missing 'reference self-reported' qualifier")
         if "reference self-reported" not in t1_segs:
             errors.append("T1 missing 'reference self-reported' qualifier")
+    if parity_meta.get("self_attested_ordering"):
+        if "self-attested ordering" not in t0_segs:
+            errors.append("T0 missing 'self-attested ordering' qualifier")
+        if "self-attested ordering" not in t1_segs:
+            errors.append("T1 missing 'self-attested ordering' qualifier")
+    else:
+        if "self-attested ordering" in t0_segs:
+            errors.append("T0 must not contain 'self-attested ordering' qualifier")
+        if "self-attested ordering" in t1_segs:
+            errors.append("T1 must not contain 'self-attested ordering' qualifier")
     try:
         is_attested_only = _weights_attested_only_checked(parity_meta)
     except BadgeValidationError as exc:
@@ -848,6 +862,7 @@ def validate_badge(
             "kinds declared by us",
             "in-house reference",
             "control",
+            "self-attested ordering",
             "legacy",
             "self-reported",
             "reexecuted",

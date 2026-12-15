@@ -634,7 +634,17 @@ def build_parity_report(
             ),
             **({"legacy": True} if is_legacy else {}),
             **({"registry_unverified": True} if registry_unverified else {}),
+            **(
+                {"self_attested_ordering": True}
+                if result.get("self_attested_ordering")
+                else {}
+            ),
         },
+        **(
+            {"what_this_run_can_and_cannot_establish": dict(result["what_this_run_can_and_cannot_establish"])}
+            if isinstance(result.get("what_this_run_can_and_cannot_establish"), Mapping)
+            else {}
+        ),
         **({"implementation_weights": implementation_weights} if implementation_weights is not None else {}),
         "tool": {
             "name": impl_sec.get("name"),
@@ -1841,6 +1851,14 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
                     f"({hop.get('repo_commit_agreement', 'unknown')}: {hop.get('note', '')})"
                 )
 
+    est_block = report.get("what_this_run_can_and_cannot_establish")
+    if isinstance(est_block, Mapping):
+        lines.extend(["", "## What this run can and cannot establish", ""])
+        for item in est_block.get("can_establish") or ():
+            lines.append(f"- Can establish: {item}")
+        for item in est_block.get("cannot_establish") or ():
+            lines.append(f"- Cannot establish: {item}")
+
     rendered = "\n".join(lines) + "\n"
     lint_issues = lint_rendered_text(rendered, checks_pending=checks_pending)
     if lint_issues:
@@ -2022,6 +2040,7 @@ th {{ background: #f6f8fa; }}
 <h2>Provenance</h2>
 {prov_html}
 {"".join(["<h2>Chained Lineage</h2><ul>", *[f"<li><code>{_e(h.get('base_record', 'unknown'))}</code> status={_e(h.get('status', 'unknown'))} ({_e(h.get('repo_commit_agreement', 'unknown'))}: {_e(h.get('note', ''))})</li>" for h in report.get("chained_lineage", []) if isinstance(h, Mapping)], "</ul>"]) if isinstance(report.get("chained_lineage"), list) and report.get("chained_lineage") else ""}
+{"".join(["<h2>What this run can and cannot establish</h2><ul>", *[f"<li><strong>Can establish:</strong> {_e(it)}</li>" for it in ((report.get("what_this_run_can_and_cannot_establish") or {}).get("can_establish") or ())], *[f"<li><strong>Cannot establish:</strong> {_e(it)}</li>" for it in ((report.get("what_this_run_can_and_cannot_establish") or {}).get("cannot_establish") or ())], "</ul>"]) if isinstance(report.get("what_this_run_can_and_cannot_establish"), Mapping) else ""}
 </body>
 </html>
 """

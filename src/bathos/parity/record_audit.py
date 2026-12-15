@@ -38,6 +38,7 @@ from bathos.parity.evidence import load_cell_evidence_for_record
 from bathos.parity.grader import (
     _load_run_supersession_edges,
     _load_runs_by_id,
+    _load_standalone_runs,
     _parse_iso_utc,
     _qualifying_superseded_runs_for_cell,
 )
@@ -724,12 +725,39 @@ def _check_runs_env_inputs_and_order(
                     cited_run_ids.append(s)
 
     runs_by_id = {rid: all_runs_by_id[rid] for rid in cited_run_ids if rid in all_runs_by_id}
+    standalone_runs, standalone_receipt = _load_standalone_runs(store, record_id=record_id)
+    standalone_run_ids = set(standalone_runs.keys())
     for rid in cited_run_ids:
+        if rid not in runs_by_id and rid in standalone_runs:
+            runs_by_id[rid] = standalone_runs[rid]
         if rid not in runs_by_id:
             _add_break(breaks, "RUN_MISSING", f"Evidence run {rid!r} missing from catalog {cat_dir}", run_id=rid)
 
     # Terminal status, ledger ordering, and declaration_blob_sha256 verification
     entry_dt = _parse_iso_utc(matched_entry.appended_at) if matched_entry is not None else None
+    standalone_anchor_dt: datetime | None = None
+    standalone_self_attested = False
+    standalone_canon_sha: str | None = None
+    if isinstance(standalone_receipt, Mapping):
+        standalone_self_attested = bool(standalone_receipt.get("self_attested_ordering", False))
+        raw_ba = standalone_receipt.get("bundle_anchor")
+        if isinstance(raw_ba, Mapping) and raw_ba.get("anchored_at"):
+            standalone_anchor_dt = _parse_iso_utc(str(raw_ba["anchored_at"]))
+        raw_cs = standalone_receipt.get("canonical_declaration_sha256")
+        if isinstance(raw_cs, str) and raw_cs.strip():
+            standalone_canon_sha = raw_cs.strip().lower()
+    decl_canon_sha = (
+        hashlib.sha256(
+            json.dumps(dict(declaration), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+                "utf-8"
+            )
+        )
+        .hexdigest()
+        .lower()
+        if isinstance(declaration, Mapping)
+        else None
+    )
+
     decl_mode = str(declaration.get("parity", {}).get("mode", "")) if isinstance(declaration, Mapping) else ""
     for rid, run in runs_by_id.items():
         run_status = getattr(run, "status", None)
@@ -742,7 +770,25 @@ def _check_runs_env_inputs_and_order(
                 status=run_status,
             )
         run_dt = _parse_iso_utc(run.timestamp)
-        if matched_entry is not None and entry_dt is not None and run_dt < entry_dt:
+        is_standalone = rid in standalone_run_ids
+        if is_standalone:
+            if standalone_anchor_dt is None:
+                _add_break(
+                    breaks,
+                    "ORDER_VIOLATION",
+                    f"Standalone run {rid!r} missing bundle_anchor timestamp",
+                    run_id=rid,
+                )
+            elif run_dt < standalone_anchor_dt:
+                _add_break(
+                    breaks,
+                    "ORDER_VIOLATION",
+                    f"Standalone run {rid!r} ({run_dt.isoformat()}) precedes bundle anchor ({standalone_anchor_dt.isoformat()})",
+                    run_id=rid,
+                )
+        if (not is_standalone or not standalone_self_attested) and (
+            matched_entry is not None and entry_dt is not None and run_dt < entry_dt
+        ):
             _add_break(
                 breaks,
                 "ORDER_VIOLATION",
@@ -753,7 +799,13 @@ def _check_runs_env_inputs_and_order(
         run_decl_sha = (getattr(run, "declaration_blob_sha256", None) or "").strip().lower()
         if decl_sha:
             norm_decl = decl_sha.strip().lower()
-            if run_decl_sha and run_decl_sha != norm_decl:
+            canon_ok = (
+                is_standalone
+                and standalone_canon_sha is not None
+                and decl_canon_sha is not None
+                and standalone_canon_sha == decl_canon_sha
+            )
+            if run_decl_sha and run_decl_sha != norm_decl and not canon_ok:
                 _add_break(
                     breaks,
                     "ORDER_VIOLATION",

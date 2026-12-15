@@ -305,6 +305,10 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     # Parity store fail-closed location / sync error (Debt #3951).
     PARITY_STORE_ERROR = "parity_store_error"
 
+    # Parity WP32 standalone bundle ingest errors.
+    PARITY_INGEST_ERROR = "parity_ingest_error"
+    PARITY_SCHEMA_DISAGREEMENT_ERROR = "parity_schema_disagreement_error"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -527,6 +531,9 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.INVARIANT_SEAM_EXPLOSION: "Narrow target_source_root or increase max_seams_threshold in the invariants config.",
     # Parity store fail-closed location / sync error (Debt #3951).
     BathosErrorCode.PARITY_STORE_ERROR: "Configure the parity store outside any .git or .myxcel_provenance.json checkout (or opt in explicitly with allow_in_repo=True, --allow-in-repo-store, or BTH_ALLOW_IN_REPO_PARITY_STORE=1).",
+    # Parity WP32 standalone bundle ingest errors.
+    BathosErrorCode.PARITY_INGEST_ERROR: "Verify the standalone parity bundle integrity, container array digests, and packed adapter manifests before re-running `bth parity ingest`.",
+    BathosErrorCode.PARITY_SCHEMA_DISAGREEMENT_ERROR: "Resolve the disagreement between the standalone runner schema validator and bathos.parity.schema before re-running `bth parity ingest`.",
 }
 
 
@@ -906,6 +913,9 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "SeamExplosionError": BathosErrorCode.INVARIANT_SEAM_EXPLOSION,
     # Parity store fail-closed location / sync (Debt #3951)
     "ParityStoreError": BathosErrorCode.PARITY_STORE_ERROR,
+    # Parity WP32 standalone bundle ingest
+    "ParityIngestError": BathosErrorCode.PARITY_INGEST_ERROR,
+    "ParitySchemaDisagreementError": BathosErrorCode.PARITY_SCHEMA_DISAGREEMENT_ERROR,
 }
 
 

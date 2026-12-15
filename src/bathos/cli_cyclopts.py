@@ -3810,6 +3810,52 @@ def parity_register_cmd(
         )
 
 
+@parity_app.command(name="ingest")
+def parity_ingest_cmd(
+    bundle_path: str,
+    *,
+    parity_store: str = "",
+    start_dir: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Ingest and verify a standalone cisternal-core parity bundle (WP32)."""
+    from bathos.parity.ingest import (
+        ParityIngestError,
+        ParitySchemaDisagreementError,
+        ingest_parity_bundle,
+    )
+    from bathos.parity.judgement import JudgementError
+    from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    try:
+        res = ingest_parity_bundle(
+            bundle_path,
+            parity_store=parity_store or None,
+            start_dir=start_dir or None,
+        )
+    except (
+        ParitySchemaDisagreementError,
+        ParityIngestError,
+        JudgementError,
+        ParityLedgerError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        ValueError,
+        OSError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+
+    if json_out:
+        print(json.dumps({"ok": True, **res}, indent=2, sort_keys=True))
+    else:
+        ord_label = "self-attested ordering" if res["self_attested_ordering"] else "anchored"
+        print(
+            f"ingested {res['record_id']}: cells={len(res['ingested_cells'])}, "
+            f"judgements={res['judgements_imported']}, ordering={ord_label}"
+        )
+
+
 @parity_app.command(name="amend")
 def parity_amend_cmd(
     declaration_path: str,
