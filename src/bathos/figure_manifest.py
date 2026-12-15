@@ -1,23 +1,18 @@
-"""Figure manifest schema (FIG-MANIFEST-1).
+"""Figure manifest schema (FIG-MANIFEST-1; frozen minimal catalog pin projection).
 
-The figure_manifest is an out-of-catalog JSON sidecar that indexes maraxiom FigureSidecar
-InputPins (run_id + output_path + sha256), allowing maraxiom consumers to track provenance
-at the campaign level without duplicating the InputPin sub-schema.
-
-Key design principles:
-1. Schema-free: This is NOT a DuckDB column; it's a declarative sidecar JSON file.
-2. Provenance reconciliation: InputPin matches maraxiom's FigureSidecar.InputPin exactly.
-3. Intent-focused: The manifest declares INTENT (which runs/data a figure derives from),
-   not rendered artifacts. Rendering remains maraxiom's concern.
-4. Render state tracking: Supports ready (fully rendered), deferred (intent pinned but
-   rendering blocked by owner-only data), and empty (zero figures).
+The figure_manifest is an out-of-catalog JSON sidecar providing a frozen,
+minimal 3-field ``InputPin`` (``run_id``, ``output_path``, ``sha256``) catalog
+pin projection for campaign provenance reconciliation. Note that downstream
+presentation sidecars (such as ``maraxiom.FigureSidecar``) are strict supersets
+carrying additional layout, styling, and provenance metadata; ``InputPin`` is
+intentionally restricted to these three catalog pin fields and ``FigureManifest``
+is kept frozen for reader compatibility.
 
 Path: <catalog>/sidecars/<campaign_id>/figure_manifest.json
 
-Example usage (from maraxiom consumer):
+Example usage (reader compatibility):
     from bathos.figure_manifest import FigureManifest
 
-    # Read manifest at end of campaign
     manifest = FigureManifest.read_manifest(
         Path("<catalog>/sidecars/camp_123/figure_manifest.json")
     )
@@ -50,10 +45,10 @@ class RenderState(StrEnum):
 
 
 class InputPin(BaseModel):
-    """Provenance pin: references the data product this figure visualizes.
+    """Frozen minimal 3-field catalog pin projection (``run_id``, ``output_path``, ``sha256``).
 
-    This schema EXACTLY mirrors maraxiom.FigureSidecar.InputPin to ensure
-    reconciliation without duplication.
+    Represents the catalog-side pin subset needed for hash/path reconciliation;
+    downstream presentation sidecars carry a superset of metadata.
     """
 
     run_id: str

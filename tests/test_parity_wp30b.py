@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import importlib.resources
 import json
 import os
 import subprocess
@@ -16,6 +15,7 @@ from typing import Any
 import jsonschema
 import numpy as np
 import pytest
+from cisternal_core.schemas import load_schema
 
 from bathos.catalog import init_catalog, write_run
 from bathos.mcp import mcp_parity_report_diff_tool, parity_report_diff_tool
@@ -383,9 +383,7 @@ class TestSharedStagesWP30b:
         assert validate_badge(rep["badge"]["t0"], rep["badge"]["t1"], rep) == []
         assert validate_report_structure(rep) == []
 
-        rep_schema = json.loads(
-            importlib.resources.files("bathos").joinpath("schemas", "parity_report.v1.json").read_text(encoding="utf-8")
-        )
+        rep_schema = load_schema("parity_report.v1.json")
         jsonschema.validate(instance=rep, schema=rep_schema)
         assert verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)["verified"] is True
 

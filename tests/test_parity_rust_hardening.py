@@ -5,7 +5,6 @@ from __future__ import annotations
 import ast
 import copy
 import hashlib
-import importlib.resources
 import json
 import re
 import sys
@@ -17,6 +16,7 @@ from typing import Any
 import jsonschema
 import numpy as np
 import pytest
+from cisternal_core.schemas import load_schema
 
 from bathos.catalog import write_run
 from bathos.linter import IssueSeverity, check_port_provenance
@@ -579,9 +579,7 @@ def test_t32b_paper1_compat_default_and_opt_in_in_scope_refused_and_refusal_code
     )
     seed_passing_nc(store_p1, cat_p1, "p1-compat-v1", "u1")
     assert "refusal_code" not in man_p1["per_input"][corpus[0]]["ours"]
-    ce_schema = json.loads(
-        importlib.resources.files("bathos").joinpath("schemas", "cell_evidence.v1.json").read_text(encoding="utf-8")
-    )
+    ce_schema = load_schema("cell_evidence.v1.json")
     jsonschema.validate(instance=man_p1, schema=ce_schema)
     g_p1 = grade_parity_record(decl_p1, parity_store=store_p1, catalog_dir=cat_p1, track_run=False)
     cell_p1 = g_p1.result["cells"][0]

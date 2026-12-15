@@ -3454,7 +3454,6 @@ frameworks = {{ ours = ["jax"], reference = ["torch"] }}
 # Independent schema-layer validator (WP32: two-validator agreement contract)
 # ---------------------------------------------------------------------------
 
-_PUBLISHED_SCHEMAS_DIR = Path(__file__).resolve().parent.parent / "schemas"
 _SCHEMA_CACHE: dict[str, dict[str, Any]] = {}
 
 
@@ -3462,10 +3461,9 @@ def _load_published_schema(schema_name: str) -> dict[str, Any]:
     cached = _SCHEMA_CACHE.get(schema_name)
     if cached is not None:
         return cached
-    schema_path = _PUBLISHED_SCHEMAS_DIR / schema_name
-    if not schema_path.is_file():
-        raise FileNotFoundError(f"Published schema {schema_name!r} not found at {schema_path}")
-    loaded = json.loads(schema_path.read_text(encoding="utf-8"))
+    from cisternal_core.schemas import load_schema
+
+    loaded = load_schema(schema_name)
     _SCHEMA_CACHE[schema_name] = loaded
     return loaded
 
@@ -3754,7 +3752,7 @@ def validate_schema_layer(
     data: Any,
     schema_name: str = "parity_declaration.v1.json",
 ) -> list[ValidationIssue]:
-    """Validate *data* strictly against a published JSON Schema in ``bathos/schemas/``."""
+    """Validate *data* strictly against a published JSON Schema in ``cisternal_core.schemas``."""
     schema = _load_published_schema(schema_name)
     issues: list[ValidationIssue] = []
     _eval_schema_node(data, schema, schema, "$", issues)

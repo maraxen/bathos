@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import importlib.resources
 import json
 import subprocess
 import time
@@ -22,6 +21,7 @@ from typing import Any
 import jsonschema
 import numpy as np
 import pytest
+from cisternal_core.schemas import load_schema
 
 from bathos.catalog import init_catalog, write_run
 from bathos.cli_cyclopts import app as cli_app
@@ -564,9 +564,7 @@ class TestWP44CodeDefectBugCompatibleAndPolicy:
         decl = tomllib.loads(text)
         assert validate_declaration(decl) == []
         assert detect_placeholders(decl) == []
-        decl_schema = json.loads(
-            importlib.resources.files("bathos").joinpath("schemas", "parity_declaration.v1.json").read_text(encoding="utf-8")
-        )
+        decl_schema = load_schema("parity_declaration.v1.json")
         jsonschema.validate(instance=decl, schema=decl_schema)
 
         declare_parity_record(decl_path, parity_store=store)
@@ -743,12 +741,8 @@ class TestWP44CodeDefectBugCompatibleAndPolicy:
         assert pol_entry["format_citation"]["section"] == "Section 3.2"
         assert verify_parity_report(rep_path, parity_store=store, catalog_dir=cat)["verified"] is True
 
-        res_schema = json.loads(
-            importlib.resources.files("bathos").joinpath("schemas", "parity_result.v1.json").read_text(encoding="utf-8")
-        )
-        rep_schema = json.loads(
-            importlib.resources.files("bathos").joinpath("schemas", "parity_report.v1.json").read_text(encoding="utf-8")
-        )
+        res_schema = load_schema("parity_result.v1.json")
+        rep_schema = load_schema("parity_report.v1.json")
         jsonschema.validate(instance=g_ok.result, schema=res_schema)
         jsonschema.validate(instance=rep, schema=rep_schema)
         assert validate_report_structure(rep) == []

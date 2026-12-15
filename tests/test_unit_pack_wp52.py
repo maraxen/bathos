@@ -27,7 +27,6 @@ from tests._fake_myxcel import FakeMyxcel
 from tests.test_output_tiers_adopt import RID, World
 
 FIXTURE_ALYNXR = Path(__file__).resolve().parent / "fixtures" / "alynxr_cd8e5a9"
-BATHOS_SCHEMAS_DIR = Path(__file__).resolve().parent.parent / "src" / "bathos" / "schemas"
 WORKTREE_SRC = str(Path(__file__).resolve().parent.parent / "src")
 
 
@@ -191,21 +190,25 @@ def test_cisternal_unit_pack_reader_delegation_and_offline_fallback(tmp_path: Pa
     assert "PACK_FALLBACK_OK" in proc.stdout
 
 
-def test_schemas_byte_for_byte_sync_with_cisternal_core() -> None:
-    """Verify src/bathos/schemas/*.v1.json match cisternal_core.schemas byte-for-byte."""
-    try:
-        from cisternal_core import schemas as cisternal_schemas
-    except ImportError:
-        pytest.skip("cisternal_core not on PYTHONPATH")
+def test_schemas_sourced_from_cisternal_core_without_bathos_duplicate() -> None:
+    """Verify bathos no longer duplicates parity JSON schemas and cisternal_core.schemas serves all 4."""
+    from cisternal_core import schemas as cisternal_schemas
 
-    bathos_files = sorted(p.name for p in BATHOS_SCHEMAS_DIR.glob("*.v1.json"))
-    assert bathos_files == sorted(cisternal_schemas.SCHEMA_NAMES)
-    for name in bathos_files:
-        bathos_bytes = (BATHOS_SCHEMAS_DIR / name).read_bytes()
-        cisternal_bytes = cisternal_schemas.read_schema_bytes(name)
-        assert bathos_bytes == cisternal_bytes, (
-            f"Schema drift detected for {name} between bathos and cisternal_core.schemas"
-        )
+    bathos_pkg_schemas = Path(__file__).resolve().parent.parent / "src" / "bathos" / "schemas"
+    assert not bathos_pkg_schemas.exists(), (
+        f"Duplicated schemas directory must be removed from bathos: {bathos_pkg_schemas}"
+    )
+
+    expected = (
+        "cell_evidence.v1.json",
+        "parity_declaration.v1.json",
+        "parity_report.v1.json",
+        "parity_result.v1.json",
+    )
+    assert tuple(sorted(cisternal_schemas.SCHEMA_NAMES)) == expected
+    for name in expected:
+        loaded = cisternal_schemas.load_schema(name)
+        assert isinstance(loaded, dict) and "$schema" in loaded
 
 
 @pytest.mark.parametrize("mode", ["corrupt", "missing", "symlink"])

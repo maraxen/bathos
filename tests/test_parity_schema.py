@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import importlib.resources
 import json
 import os
 import subprocess
@@ -13,6 +12,7 @@ from pathlib import Path
 
 import jsonschema
 import pytest
+from cisternal_core.schemas import load_schema
 
 from bathos.archive_sweep import _find_companion_sidecars, scan_archive_candidates
 from bathos.catalog import init_catalog
@@ -33,8 +33,7 @@ from tests._parity_judgements import materialize_test_declaration, render_test_d
 
 
 def _load_json_schema(name: str) -> dict:
-    raw = importlib.resources.files("bathos").joinpath("schemas", name).read_text(encoding="utf-8")
-    return json.loads(raw)
+    return load_schema(name)
 
 
 def _run_bth_cli(*args: str, env_extra: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:

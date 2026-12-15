@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import importlib.resources
 import json
 import os
 import subprocess
@@ -16,6 +15,7 @@ from pathlib import Path
 import jsonschema
 import numpy as np
 import pytest
+from cisternal_core.schemas import load_schema
 
 from bathos.catalog import init_catalog, write_run
 from bathos.cli_cyclopts import app
@@ -498,9 +498,7 @@ class TestReportGenerationAndNegativeControls:
         assert validate_report_structure(rep) == []
 
         # JSON schema validation of actual report + T3 manifest fidelity
-        rep_schema = json.loads(
-            importlib.resources.files("bathos").joinpath("schemas", "parity_report.v1.json").read_text(encoding="utf-8")
-        )
+        rep_schema = load_schema("parity_report.v1.json")
         jsonschema.validate(instance=rep, schema=rep_schema)
 
         t3_data = json.loads((ParityStore(store_dir).root / "bundles" / "aminx-parity-v1.parity.bundle.json").read_text(encoding="utf-8"))
@@ -1403,9 +1401,7 @@ class TestReportCoreAndDisclosureTiers:
         assert "+dirty" not in render_report_markdown(rep)
         assert "+dirty" not in render_report_html(rep)
 
-        rep_schema = json.loads(
-            importlib.resources.files("bathos").joinpath("schemas", "parity_report.v1.json").read_text(encoding="utf-8")
-        )
+        rep_schema = load_schema("parity_report.v1.json")
         jsonschema.validate(instance=rep, schema=rep_schema)
 
         # Enforced by validate_badge if 'dirty runs (1)' is stripped from T1
@@ -2462,9 +2458,7 @@ def test_report_forwards_g17_consistency_flags_and_first_divergence(
     assert isinstance(rep["first_divergence"], dict)
     assert validate_report_structure(rep) == []
 
-    schema_obj = json.loads(
-        importlib.resources.files("bathos").joinpath("schemas", "parity_report.v1.json").read_text(encoding="utf-8")
-    )
+    schema_obj = load_schema("parity_report.v1.json")
     jsonschema.validate(instance=rep, schema=schema_obj)
     assert verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)["verified"] is True
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import hashlib
-import importlib.resources
 import io
 import json
 import subprocess
@@ -15,6 +14,7 @@ from pathlib import Path
 import jsonschema
 import numpy as np
 import pytest
+from cisternal_core.schemas import load_schema
 
 from bathos.catalog import read_runs, write_run
 from bathos.parity.compared_call import compared_call, digest_value
@@ -338,9 +338,7 @@ class TestA100StringArray:
             "resnames.utf8.npy",
         ]
         assert validate_cell_evidence(manifest, store=store) == []
-        ce_schema = json.loads(
-            importlib.resources.files("bathos").joinpath("schemas", "cell_evidence.v1.json").read_text(encoding="utf-8")
-        )
+        ce_schema = load_schema("cell_evidence.v1.json")
         jsonschema.validate(instance=manifest, schema=ce_schema)
 
     def test_nc_string_edge_cases_and_invalid_inputs(self) -> None:
@@ -698,9 +696,7 @@ class TestCorpusAndPerInput:
         assert files_after - files_before <= 5
         assert validate_cell_evidence(manifest, store=store, corpus_sha256=csha) == []
 
-        ce_schema = json.loads(
-            importlib.resources.files("bathos").joinpath("schemas", "cell_evidence.v1.json").read_text(encoding="utf-8")
-        )
+        ce_schema = load_schema("cell_evidence.v1.json")
         jsonschema.validate(instance=manifest, schema=ce_schema)
 
         graded = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)

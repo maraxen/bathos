@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.resources
 import io
 import json
 import subprocess
@@ -12,6 +11,7 @@ from pathlib import Path
 import jsonschema
 import numpy as np
 import pytest
+from cisternal_core.schemas import load_schema
 
 from bathos.parity.evidence import (
     CellEvidenceError,
@@ -153,9 +153,7 @@ print(manifest["ours_bundle_sha256"])
         assert loaded[0]["cell_id"] == "c1"
         decoded_bundle = decode_npz(store.get_bytes(manifest["ours_bundle_sha256"]))
         assert decoded_bundle["out"] == RawArray(dtype="<f8", shape=(2, 3), data=arr.tobytes("C"))
-        ce_schema = json.loads(
-            importlib.resources.files("bathos").joinpath("schemas", "cell_evidence.v1.json").read_text(encoding="utf-8")
-        )
+        ce_schema = load_schema("cell_evidence.v1.json")
         jsonschema.validate(instance=manifest, schema=ce_schema)
 
     def test_nc_tampered_ours_and_reference_digests_and_missing_blobs(self, tmp_path: Path) -> None:

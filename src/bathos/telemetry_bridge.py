@@ -7,17 +7,17 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
-_ENABLED_VALUES = frozenset({"1", "true", "yes", "all"})
-
 
 def cisternal_cutover_enabled() -> bool:
-    """True when ``CISTERNAL_TELEMETRY`` enables bathos cutover."""
-    raw = os.environ.get("CISTERNAL_TELEMETRY", "").strip().lower()
-    if not raw:
+    """True when cisternal's layered telemetry setting enables bathos spans."""
+    from cisternal.telemetry_setting import TelemetrySettingError, telemetry_setting
+
+    from bathos.telemetry_registration import REGISTRATION
+
+    try:
+        return telemetry_setting("bathos", "spans", registration=REGISTRATION).enabled
+    except TelemetrySettingError:
         return False
-    if raw in _ENABLED_VALUES:
-        return True
-    return raw == "bathos"
 
 
 def init_server_telemetry(
@@ -57,8 +57,15 @@ def init_via_cisternal(
         level = os.environ.get("BTH_LOG_LEVEL") or None
 
     import cisternal
+    from cisternal.shadow.resolution import LogDirOffError, resolve_log_dir
 
-    from bathos.telemetry import _get_default_log_dir, _is_forbidden_runlog_path, task_id_var
+    from bathos.telemetry import (
+        _DEFAULT_LOG_DIR,
+        _get_default_log_dir,
+        _is_forbidden_runlog_path,
+        _safe_fallback_log_dir,
+        task_id_var,
+    )
 
     if log_dir is not None:
         resolved = Path(log_dir).expanduser()
@@ -67,8 +74,15 @@ def init_via_cisternal(
                 f"Refusing to initialize cisternal telemetry inside runlog directory '{resolved}' "
                 "(.bth/log/ or .bth/log-mirror/), violating Hard Invariant B3-3."
             )
-    else:
+    elif _DEFAULT_LOG_DIR is not None:
         resolved = _get_default_log_dir()
+    else:
+        try:
+            candidate = resolve_log_dir(consumer="bathos").path
+        except LogDirOffError:
+            resolved = _get_default_log_dir()
+        else:
+            resolved = _safe_fallback_log_dir() if _is_forbidden_runlog_path(candidate) else candidate
     cisternal.init(
         log_dir=resolved,
         max_bytes=max_bytes,

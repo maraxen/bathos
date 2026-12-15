@@ -46,7 +46,10 @@ dependencies = [
     # 0.1.4: `bth plugin install|update antigravity` (via `agy plugin install`).
     # 0.1.7: cisternal.shadow -- shadow-mode emitters, mode-state TOMLs and
     # `cisternal shadow check` (Bearings AC-9 gate, spec 261104 T7).
-    "cisternal>=0.1.7",
+    # 0.1.16: Ecosystem S1 -- cisternal.telemetry_consumers &
+    # cisternal.provenance_ignore_patterns entry-point discovery, consumer-scoped
+    # resolve_log_dir, and cisternal.telemetry_setting.
+    "cisternal>=0.1.16",
     # WP27/WP49c/WP52/WP54: runtime dependency for cisternal_core.pack, probe, compare[numpy], and v1 parity schemas.
     "cisternal-core[numpy]>=0.1.0",
     # backlog #4702: bathos/cli_cyclopts.py (the real `bth` CLI as of the final
@@ -128,6 +131,12 @@ provenance = "bathos.invariants.checkers.provenance:ProvenanceInvariantPlugin"
 reconstructability = "bathos.invariants.checkers.reconstructability:ReconstructabilityInvariantPlugin"
 categorical = "bathos.invariants.checkers.categorical:CategoricalInvariantPlugin"
 
+[project.entry-points."cisternal.telemetry_consumers"]
+bathos = "bathos.telemetry_registration:REGISTRATION"
+
+[project.entry-points."cisternal.provenance_ignore_patterns"]
+bathos = "bathos.telemetry_registration:PROVENANCE_IGNORE_PATTERNS"
+
 [tool.uv]
 # Prereleases are REQUIRED, not merely tolerated.
 #
@@ -176,7 +185,6 @@ include = [
   "src/bathos/viz/static/VERSIONS.md",
   # `bth plugin install` reads this on wheel installs (no .praxia/ on disk).
   "src/bathos/agent_plugin.json",
-  "src/bathos/schemas/*.json",
   "src/bathos/templates/*.yml",
 ]
 
@@ -216,10 +224,18 @@ root_package = "bathos"
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "bathos core forbids jax, torch, and xtrax"
+name = "bathos core forbids jax, torch, xtrax, affigit, and maraxiom"
 type = "forbidden"
 source_modules = ["bathos"]
-forbidden_modules = ["jax", "torch", "xtrax"]
+forbidden_modules = [
+    "jax",
+    "torch",
+    "xtrax",
+    "affigit",
+    "affigit_core",
+    "affigit_wire",
+    "maraxiom",
+]
 ignore_imports = [
     "bathos.parity.torch_adapter -> torch",
     "bathos.parity.torch_adapter -> torch.**",
