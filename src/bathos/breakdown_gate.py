@@ -374,6 +374,8 @@ def fetch_member_runs(
         for cols in (
             "id, project_slug, outcome, tentative_outcome, sidecar_path, sidecar_sha256, metadata",
             "id, project_slug, outcome, NULL AS tentative_outcome, sidecar_path, sidecar_sha256, metadata",
+            "id, NULL AS project_slug, outcome, tentative_outcome, sidecar_path, sidecar_sha256, metadata",
+            "id, NULL AS project_slug, outcome, NULL AS tentative_outcome, sidecar_path, sidecar_sha256, metadata",
         ):
             try:
                 rows = db.execute(
