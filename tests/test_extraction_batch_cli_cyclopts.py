@@ -417,9 +417,83 @@ class TestPostmortemCyclopts:
             app,
             ["postmortem", "validate", "--path", str(tmp_path / "nope.postmortem.toml")],
         )
-        assert result.exit_code == 0, result.output
+        assert result.exit_code == 1, result.output
         payload = _json(result.output)
         assert payload["validation_ok"] is False
+
+    def test_validate_invalid_postmortem_exits_1_with_json_and_mcp_returns_dict(
+        self, populated_catalog, tmp_path
+    ):
+        from bathos.mcp import postmortem_validate_tool
+
+        run_id = _first_run_id(populated_catalog)
+        bad_pm = tmp_path / "bad.bth.postmortem.toml"
+        bad_pm.write_text(
+            f"""[postmortem]
+run_id = "{run_id}"
+hypothesis_status = "refuted"
+verdict_override = "pass"
+summary = "Hypothesis was refuted by measurement."
+root_cause = "Reference baseline revealed an off-by-one scaling bug."
+""",
+            encoding="utf-8",
+        )
+        # Core/MCP helper returns dict without exiting
+        mcp_out = postmortem_validate_tool(
+            path=str(bad_pm),
+            workspace_root=str(tmp_path),
+            catalog_dir=str(populated_catalog),
+        )
+        assert mcp_out["validation_ok"] is False
+        assert mcp_out["errors"]
+
+        # CLI prints clean JSON and exits 1
+        cli_res = runner.invoke(
+            app,
+            [
+                "postmortem",
+                "validate",
+                "--path",
+                str(bad_pm),
+                "--workspace-root",
+                str(tmp_path),
+                "--catalog-dir",
+                str(populated_catalog),
+            ],
+        )
+        assert cli_res.exit_code == 1, cli_res.output
+        cli_payload = json.loads(cli_res.stdout)
+        assert cli_payload["validation_ok"] is False
+        assert cli_payload["errors"]
+
+    def test_validate_valid_postmortem_exits_0_with_json(self, populated_catalog, tmp_path):
+        run_id = _first_run_id(populated_catalog)
+        good_pm = tmp_path / "good.bth.postmortem.toml"
+        good_pm.write_text(
+            f"""[postmortem]
+run_id = "{run_id}"
+hypothesis_status = "inconclusive"
+summary = "Noise floor exceeded thermal budget during equilibration step."
+root_cause = "Thermostat coupling tau was too small for the 2fs timestep."
+""",
+            encoding="utf-8",
+        )
+        cli_res = runner.invoke(
+            app,
+            [
+                "postmortem",
+                "validate",
+                "--path",
+                str(good_pm),
+                "--workspace-root",
+                str(tmp_path),
+                "--catalog-dir",
+                str(populated_catalog),
+            ],
+        )
+        assert cli_res.exit_code == 0, cli_res.output
+        payload = json.loads(cli_res.stdout)
+        assert payload["validation_ok"] is True
 
 
 class TestRefCyclopts:

@@ -2498,3 +2498,136 @@ def test_p2_8_end_to_end_report_schema_and_verify(
     assert ver_res["verified"] is True
     assert ver_res["result_verified"] is True
     assert ver_res["t0_verified"] is True
+
+
+def test_debt_4097_negative_control_change_emits_uncleared_m_entry_unit() -> None:
+    """#4097 unit: changing [[use]].negative_control emits uncleared route-None AmendmentEntry in M."""
+    from bathos.parity.amendments_g26 import classify_declaration_diff
+
+    old_decl = {
+        "use": [
+            {
+                "id": "score-main",
+                "parity_kind": "within_tolerance",
+                "metric": {"id": "max_abs_diff", "impl": "bathos.parity.metrics:within_tolerance@builtin"},
+                "negative_control": {
+                    "kind": "mutant",
+                    "impl": "tests/parity/mutants.py::mutant_a@111111111111",
+                    "expect": "fail",
+                },
+            }
+        ],
+        "cell_plan": [
+            {
+                "component_id": "model",
+                "use_id": "score-main",
+                "knob_setting": {},
+                "axis_value": {"input": "case_a"},
+                "data_tier": "toy",
+                "pairing": "fixture",
+            }
+        ],
+    }
+    new_decl = {
+        **old_decl,
+        "use": [
+            {
+                **old_decl["use"][0],
+                "negative_control": {
+                    "kind": "mutant",
+                    "impl": "tests/parity/mutants.py::mutant_b@222222222222",
+                    "expect": "fail",
+                },
+            }
+        ],
+    }
+    entries = classify_declaration_diff(old_decl, new_decl)
+    assert len(entries) == 1
+    ent = entries[0]
+    assert ent.entry_id == "use:score-main.negative_control"
+    assert ent.route is None
+    assert ent.status == "uncleared"
+    assert ent.from_baseline_diff is True
+    assert len(ent.scope_cell_ids) == 1
+
+    # Unchanged negative_control emits no entry
+    assert classify_declaration_diff(old_decl, old_decl) == []
+
+
+def test_debt_4097_negative_control_change_stays_uncleared_in_g26_even_with_bears_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4097 G26 integration: changing negative_control after results stays uncleared in M even with amend bears_on."""
+    install_code_key_seed(monkeypatch)
+    fx = _setup_route_p_fixture(tmp_path / "debt_4097", anchor_holdout=True)
+    store, cat, decl_path, env_sha = fx["store"], fx["cat"], fx["decl_path"], fx["env_sha"]
+    cid0, h_pool, t0_ts = fx["cid0"], fx["h_pool"], fx["t0_ts"]
+
+    obs_id = _make_ref_observation(
+        cat=cat,
+        store=store,
+        repo=fx["repo"],
+        run_id="r-ref-obs-4097",
+        bears_on="use:score-main.negative_control",
+        timestamp=t0_ts + timedelta(seconds=10),
+    )
+    _append_amend_judgement(
+        store,
+        "jdg_4097000000000001",
+        obs_id=obs_id,
+        bears_on=["use:score-main.negative_control"],
+    )
+
+    old_nc = 'negative_control = { kind = "mutant", impl = "tests/parity/mutants.py::example_mutant@c4e8a1b93f27", expect = "fail" }'
+    new_nc = 'negative_control = { kind = "mutant", impl = "tests/parity/mutants.py::relaxed_mutant@d5f9b2c04e38", expect = "fail" }'
+    raw_text = decl_path.read_text(encoding="utf-8")
+    assert old_nc in raw_text
+    decl_path.write_text(raw_text.replace(old_nc, new_nc), encoding="utf-8")
+
+    set_ledger_clock(LEDGER_CLOCK + timedelta(minutes=3))
+    amend_parity_record(
+        decl_path,
+        judgement_id="jdg_4097000000000001",
+        parity_store=store,
+        catalog_dir=cat,
+    )
+    t_v2 = LEDGER_CLOCK + timedelta(minutes=4)
+    _write_ev_run(
+        store=store,
+        cat=cat,
+        decl_path=decl_path,
+        record_id="wp55-rp-v1",
+        cell_id=cid0,
+        run_id="r-v2-4097-conf",
+        ours=np.array([1.0], dtype=np.float32),
+        ref=np.array([1.0], dtype=np.float32),
+        timestamp=t_v2,
+        env_sha=env_sha,
+        input_ours=h_pool[0],
+        input_ref=h_pool[0],
+        metadata={
+            "confirmation_of": "use:score-main.negative_control",
+            "heldout_inputs": h_pool[:2],
+        },
+    )
+    _write_ref_reexec_run(
+        cat=cat,
+        store=store,
+        run_id="r-ref-reexec-4097",
+        obs_id=obs_id,
+        confirmation_of="use:score-main.negative_control",
+        heldout_inputs=h_pool[:2],
+        timestamp=t_v2 + timedelta(seconds=2),
+    )
+
+    graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+    nc_entries = [
+        a for a in graded.result["amendments"] if a["entry_id"] == "use:score-main.negative_control"
+    ]
+    assert len(nc_entries) == 1
+    assert nc_entries[0]["route"] is None
+    assert nc_entries[0]["status"] == "uncleared"
+    assert nc_entries[0]["cleared"] is False
+    assert graded.result["clauses"][0]["axes"]["registration"]["value"] == "amended"
+    assert graded.result["dual_display_result"] is not None
+    assert graded.result["dual_display_result"]["basis"] == "registered"

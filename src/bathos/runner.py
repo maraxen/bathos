@@ -26,6 +26,7 @@ import duckdb
 
 from bathos.catalog import write_run
 from bathos.checker import hash_dependency_lock
+from bathos.dependency_provenance import _strip_wrapper_prefix
 from bathos.git import capture_run_git_state, git_state_as_dict
 from bathos.git_pin import (
     MANIFEST_RELPATH_LINE,
@@ -433,68 +434,6 @@ def _check_post_run_parity_store_mismatch(
             )
 
 
-# Command-wrapper prefixes that run the real command after consuming their own options and a fixed
-# number of positionals (debt #2725). name -> (options taking the NEXT token as a value,
-# positionals consumed after the options, `NAME=value` tokens allowed among the options).
-_WRAPPER_SPECS: dict[str, tuple[frozenset[str], int, bool]] = {
-    "env": (frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}), 0, True),
-    "timeout": (frozenset({"-k", "--kill-after", "-s", "--signal"}), 1, False),  # DURATION
-    "nice": (frozenset({"-n", "--adjustment"}), 0, False),
-    "taskset": (frozenset({"-c", "--cpu-list"}), 1, False),  # MASK, unless -c LIST given
-    "stdbuf": (frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}), 0, False),
-    "ionice": (
-        frozenset({"-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid"}),
-        0,
-        False,
-    ),
-    "numactl": (
-        frozenset(
-            {"-N", "--cpunodebind", "-m", "--membind", "-C", "--physcpubind"}
-            | {"-i", "--interleave", "-p", "--preferred"}
-        ),
-        0,
-        False,
-    ),
-    "nohup": (frozenset(), 0, False),
-    "setsid": (frozenset(), 0, False),
-}
-
-
-def _strip_wrapper_prefix(argv: list[str]) -> list[str] | None:
-    """If argv starts with a known command wrapper (env/timeout/nice/taskset/...), return the
-    argv of the wrapped command (possibly empty); None if argv[0] is not a wrapper."""
-    if not argv:
-        return None
-    spec = _WRAPPER_SPECS.get(Path(argv[0]).name.lower())
-    if spec is None:
-        return None
-    value_opts, n_positional, allows_assignments = spec
-    name = Path(argv[0]).name.lower()
-    i = 1
-    has_cpu_list = False
-    while i < len(argv):
-        tok = argv[i]
-        if tok == "--":
-            i += 1
-            continue
-        if tok in value_opts:
-            has_cpu_list = has_cpu_list or (name == "taskset" and tok in ("-c", "--cpu-list"))
-            i += 2
-            continue
-        if tok.startswith("-") and len(tok) > 1:
-            # valueless flag, `--opt=value`, or a joined short form (`-oL`, `-c2`, `-5`)
-            has_cpu_list = has_cpu_list or (
-                name == "taskset" and (tok.startswith("-c") or tok.startswith("--cpu-list"))
-            )
-            i += 1
-            continue
-        if allows_assignments and "=" in tok:
-            i += 1
-            continue
-        break
-    if name == "taskset" and has_cpu_list:
-        n_positional = 0
-    return argv[min(i + n_positional, len(argv)) :]
 
 
 def _find_script_path(argv: list[str], cwd: Path) -> Path | None:

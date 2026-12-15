@@ -16,11 +16,13 @@ import subprocess
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import duckdb
-import pyarrow as pa
 from packaging.version import Version
+
+if TYPE_CHECKING:
+    import duckdb
+    import pyarrow as pa
 
 logger = logging.getLogger(__name__)
 
@@ -369,6 +371,8 @@ _NEG_NUM_RE = re.compile(r"^-\d+(?:\.\d+)?$")
 def _get_pred_con() -> duckdb.DuckDBPyConnection:
     global _PRED_CON
     if _PRED_CON is None:
+        import duckdb
+
         _PRED_CON = duckdb.connect()
     return _PRED_CON
 
@@ -403,6 +407,8 @@ def validate_predicate_expr(condition: str) -> list[str]:
     """
     if not isinstance(condition, str) or not condition.strip():
         return ["predicate expression is empty"]
+    import duckdb
+
     try:
         row = (
             _get_pred_con()
@@ -588,6 +594,8 @@ def _get_run_field(run: Any, field_name: str) -> Any:
 
 def _to_pa_array(node: Any) -> pa.Array:
     """Convert a scalar, list, or nested dict tree into a 1-row PyArrow array."""
+    import pyarrow as pa
+
     if isinstance(node, dict):
         if not node:
             return pa.array(["{}"])
@@ -618,6 +626,8 @@ def evaluate_predicate(condition: str, run: Any) -> tuple[bool, str | None]:
 
     # Evaluate SQL condition using a temporary 1-row PyArrow table in DuckDB
     try:
+        import pyarrow as pa
+
         col_trees: dict[str, Any] = {}
         for col, val in values.items():
             if "." not in col:
@@ -690,6 +700,8 @@ def _read_version_cache(
 
     # 2. Check validity_cache.db:version_cache
     try:
+        import duckdb
+
         from bathos.config import default_catalog_dir
         from bathos.validity import validity_cache_db_path
 
@@ -771,6 +783,9 @@ def _write_version_cache(
             if catalog_dir is not None or "BTH_CATALOG_DIR" in os.environ or db_path.parent.is_dir():
                 db_path.parent.mkdir(parents=True, exist_ok=True)
                 if pkgs:
+                    import duckdb
+                    import pyarrow as pa
+
                     pkg_names = list(pkgs.keys())
                     vers = [pkgs[k][0] for k in pkg_names]
                     comms = [pkgs[k][1] for k in pkg_names]

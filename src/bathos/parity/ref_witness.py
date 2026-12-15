@@ -25,12 +25,26 @@ import csv
 import hashlib
 import importlib.metadata
 import io
+import json
+import os
+import re
 import subprocess
 import zipfile
 from pathlib import Path
 from typing import Any
 
 _CHUNK_BYTES = 1024 * 1024
+_COMMIT_40_RE = re.compile(r"^[0-9a-f]{40}\Z")
+_SIDECAR_FILENAMES = (".cisternal_provenance.json", ".myxcel_provenance.json")
+_SIDECAR_PROVENANCE_SOURCES = frozenset({"cisternal-sidecar", "myxcel-sidecar"})
+_KEEP_GIT_ENV_KEYS = frozenset({"GIT_TERMINAL_PROMPT"})
+
+
+def _scrubbed_git_env() -> dict[str, str]:
+    """Return environment without GIT_* repo/worktree override variables."""
+    return {
+        k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in _KEEP_GIT_ENV_KEYS
+    }
 
 
 def _sha256_file(path: Path) -> str:
@@ -179,9 +193,67 @@ def verify_executable_release(executable_path: Path | str) -> dict[str, Any]:
     }
 
 
+def _verify_checkout_fallback(repo: Path) -> dict[str, Any]:
+    """Fall back to direct cisternal tree-manifest verification when git rev-parse fails (#3952)."""
+    if not repo.is_dir():
+        return {"commit": None, "dirty": None, "status": "failed:not_a_repo"}
+    if os.path.lexists(repo / ".git"):
+        return {"commit": None, "dirty": None, "status": "failed:corrupt_git_checkout"}
+
+    sidecar_path = next((repo / fn for fn in _SIDECAR_FILENAMES if (repo / fn).is_file()), None)
+    if sidecar_path is None:
+        return {"commit": None, "dirty": None, "status": "failed:not_a_repo"}
+
+    try:
+        sidecar_raw = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {"commit": None, "dirty": None, "status": "failed:invalid_sidecar"}
+    if not isinstance(sidecar_raw, dict):
+        return {"commit": None, "dirty": None, "status": "failed:invalid_sidecar"}
+
+    raw_root = sidecar_raw.get("provenance_root")
+    if not isinstance(raw_root, str) or not raw_root.strip():
+        return {"commit": None, "dirty": None, "status": "failed:unverified_root"}
+    try:
+        if Path(raw_root).resolve() != repo.resolve():
+            return {"commit": None, "dirty": None, "status": "failed:provenance_root_mismatch"}
+    except OSError:
+        return {"commit": None, "dirty": None, "status": "failed:unverified_root"}
+
+    try:
+        import cisternal.provenance as _cis_prov
+
+        state = _cis_prov.capture_git_state(repo)
+    except Exception as exc:
+        return {"commit": None, "dirty": None, "status": f"failed:{type(exc).__name__}"}
+
+    source = str(getattr(state, "provenance_source", "") or "")
+    if source not in _SIDECAR_PROVENANCE_SOURCES:
+        reason = f"disallowed_source:{source}" if source else "disallowed_source"
+        return {"commit": None, "dirty": None, "status": f"failed:{reason}"}
+
+    verification = getattr(state, "verification", None)
+    if getattr(state, "code_verified", None) is not True or not getattr(
+        verification, "verified", False
+    ):
+        return {"commit": None, "dirty": None, "status": f"failed:unverified:{source}"}
+
+    commit = str(getattr(state, "hash", "") or "").strip().lower()
+    if not _COMMIT_40_RE.fullmatch(commit):
+        return {"commit": None, "dirty": None, "status": "failed:invalid_head"}
+
+    return {
+        "commit": commit,
+        "dirty": bool(getattr(state, "dirty", False)),
+        "status": "ok",
+        "provenance_source": source,
+    }
+
+
 def verify_checkout_commit(repo_path: Path | str, *, timeout_s: float = 10.0) -> dict[str, Any]:
     """Collect git HEAD commit and dirtiness for a reference checkout. Never raises."""
     repo = Path(repo_path)
+    git_env = _scrubbed_git_env()
     try:
         head_proc = subprocess.run(
             ["git", "-C", str(repo), "rev-parse", "HEAD"],
@@ -189,6 +261,7 @@ def verify_checkout_commit(repo_path: Path | str, *, timeout_s: float = 10.0) ->
             text=True,
             timeout=timeout_s,
             check=False,
+            env=git_env,
         )
     except subprocess.TimeoutExpired:
         return {"commit": None, "dirty": None, "status": "failed:timeout"}
@@ -196,9 +269,9 @@ def verify_checkout_commit(repo_path: Path | str, *, timeout_s: float = 10.0) ->
         return {"commit": None, "dirty": None, "status": f"failed:{type(exc).__name__}"}
 
     if head_proc.returncode != 0:
-        return {"commit": None, "dirty": None, "status": "failed:not_a_repo"}
+        return _verify_checkout_fallback(repo)
     commit = head_proc.stdout.strip().lower()
-    if len(commit) != 40:
+    if not _COMMIT_40_RE.fullmatch(commit):
         return {"commit": None, "dirty": None, "status": "failed:invalid_head"}
 
     try:
@@ -208,6 +281,7 @@ def verify_checkout_commit(repo_path: Path | str, *, timeout_s: float = 10.0) ->
             text=True,
             timeout=timeout_s,
             check=False,
+            env=git_env,
         )
     except subprocess.TimeoutExpired:
         return {"commit": commit, "dirty": None, "status": "failed:status_timeout"}

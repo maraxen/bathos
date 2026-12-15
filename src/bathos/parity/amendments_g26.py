@@ -87,7 +87,6 @@ _USE_NON_CRITERIA_KEYS = frozenset(
         "notes",
         "description",
         "judgement_id",
-        "negative_control",
         "precedent",
         "reference_repro_floor",
         "basis_evidence",
@@ -414,6 +413,24 @@ def _extract_use_diff_entries(
                 )
             )
 
+    if old_u.get("negative_control") != new_u.get("negative_control"):
+        entries.append(
+            AmendmentEntry(
+                entry_id=f"{prefix}:{use_id}.negative_control",
+                kind="negative_control",
+                route=None,
+                status="uncleared",
+                from_baseline_diff=True,
+                scope_cell_ids=scope_cells,
+                record_level=not scope_cells,
+                detail=(
+                    f"use {use_id!r} negative_control changed from "
+                    f"{old_u.get('negative_control')!r} to {new_u.get('negative_control')!r}"
+                ),
+                evidence={},
+            )
+        )
+
     # Check precision_amplification
     old_pa = old_u.get("precision_amplification")
     new_pa = new_u.get("precision_amplification")
@@ -469,6 +486,7 @@ def _extract_use_diff_entries(
             "independent_unit",
             "paired",
             "alternative",
+            "negative_control",
             "precision_amplification",
         ):
             continue

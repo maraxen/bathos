@@ -11,6 +11,8 @@ import sys
 import zipfile
 from pathlib import Path
 
+import pytest
+
 from bathos import git_pin
 from bathos.parity.ref_witness import (
     verify_checkout_commit,
@@ -44,7 +46,9 @@ def _build_synthetic_wheel(
 
     init_bytes = b""
     meta_bytes = f"Metadata-Version: 2.1\nName: {package}\nVersion: {version}\n".encode()
-    wheel_meta_bytes = b"Wheel-Version: 1.0\nGenerator: bathos-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    wheel_meta_bytes = (
+        b"Wheel-Version: 1.0\nGenerator: bathos-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    )
 
     files: dict[str, bytes] = {
         init_rel: init_bytes,
@@ -78,7 +82,14 @@ def _build_synthetic_wheel(
 def test_ref_witness_is_stdlib_only() -> None:
     src = Path(__file__).resolve().parents[1] / "src" / "bathos" / "parity" / "ref_witness.py"
     text = src.read_text(encoding="utf-8")
-    for forbidden in ("import numpy", "import jax", "import torch", "from numpy", "from jax", "from torch"):
+    for forbidden in (
+        "import numpy",
+        "import jax",
+        "import torch",
+        "from numpy",
+        "from jax",
+        "from torch",
+    ):
         assert forbidden not in text
 
 
@@ -93,7 +104,9 @@ def test_a101_wheel_release_match_and_negative_controls(tmp_path: Path, monkeypa
     monkeypatch.syspath_prepend(str(site_dir))
 
     # 1. Matching wheel passes all three checks
-    good = verify_wheel_release(whl_path, package="demo_ref_pkg", version="1.2.3", entry_file=entry_file)
+    good = verify_wheel_release(
+        whl_path, package="demo_ref_pkg", version="1.2.3", entry_file=entry_file
+    )
     assert good["kind"] == "wheel"
     assert good["wheel_sha256"] == expected_whl_sha
     assert good["installed_name"] == "demo_ref_pkg"
@@ -123,7 +136,9 @@ def test_a101_wheel_release_match_and_negative_controls(tmp_path: Path, monkeypa
         module_code=b"def run(x):\n    return x * 2\n",
     )
     monkeypatch.syspath_prepend(str(site_dir2))
-    rewritten = verify_wheel_release(tampered_whl, package="demo_ref_pkg2", version="1.2.3", entry_file=entry2)
+    rewritten = verify_wheel_release(
+        tampered_whl, package="demo_ref_pkg2", version="1.2.3", entry_file=entry2
+    )
     assert rewritten["record_match"] is True
     assert rewritten["wheel_sha256"] != expected_whl_sha
 
@@ -151,7 +166,12 @@ def test_verify_checkout_commit_clean_and_dirty(tmp_path: Path) -> None:
     subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
     (repo / "lib.py").write_text("x = 1\n", encoding="utf-8")
     subprocess.run(["git", "add", "lib.py"], cwd=str(repo), check=True)
-    subprocess.run(["git", "commit", "--no-verify", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "--no-verify", "-m", "init"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(repo), text=True).strip()
 
     clean = verify_checkout_commit(repo)
@@ -172,3 +192,117 @@ def test_a105_pin_copy_and_git_pin_bundle_surfaces_exist() -> None:
     assert git_pin.WIP_REF_PREFIX == "refs/bathos/wip"
     assert json.dumps({"ok": True})  # keep stdlib import active
     assert sys.version_info >= (3, 11)
+
+
+def test_verify_checkout_commit_verified_tree_manifest_fallback(tmp_path: Path) -> None:
+    """#3952: myxcel-pushed directory without .git succeeds via verified v2 sidecar manifest."""
+    from tests._sidecar import write_v2_sidecar
+
+    pushed_dir = tmp_path / "pushed_ref"
+    pushed_dir.mkdir()
+    sha = "A1B2C3D4" * 5
+    write_v2_sidecar(pushed_dir, sha.lower())
+
+    res = verify_checkout_commit(pushed_dir)
+    assert res == {
+        "commit": sha.lower(),
+        "dirty": False,
+        "status": "ok",
+        "provenance_source": "myxcel-sidecar",
+    }
+
+
+def test_verify_checkout_commit_tampered_and_unverified_fallback_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """#3952: tampered v2 manifest or unverified v1 sidecar fails closed without leaking SHA."""
+    from tests._sidecar import PUSHED_FILE, write_v1_sidecar, write_v2_sidecar
+
+    tampered = tmp_path / "tampered_ref"
+    tampered.mkdir()
+    write_v2_sidecar(tampered, "b" * 40)
+    (tampered / PUSHED_FILE).write_text("print('tampered')\n", encoding="utf-8")
+
+    tampered_res = verify_checkout_commit(tampered)
+    assert tampered_res["commit"] is None
+    assert tampered_res["dirty"] is None
+    assert tampered_res["status"].startswith("failed:")
+
+    v1_dir = tmp_path / "v1_unverified_ref"
+    v1_dir.mkdir()
+    write_v1_sidecar(v1_dir, "c" * 40)
+
+    v1_res = verify_checkout_commit(v1_dir)
+    assert v1_res["commit"] is None
+    assert v1_res["dirty"] is None
+    assert v1_res["status"].startswith("failed:")
+
+    # Missing repo directory fails closed even if parent has a sidecar
+    missing_res = verify_checkout_commit(tampered / "missing_subdir")
+    assert missing_res == {"commit": None, "dirty": None, "status": "failed:not_a_repo"}
+
+
+def test_verify_checkout_commit_fails_closed_on_corrupt_git_parent_ascent_and_file_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3952 P1 regressions: corrupt .git + env, parent sidecar ascent, and file paths fail closed."""
+    from tests._sidecar import PUSHED_FILE, write_v2_sidecar
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    ws_sha = "d" * 40
+    write_v2_sidecar(ws, ws_sha)
+
+    # 1. CORRUPT_GIT_ENV: corrupted .git inside env-channel ancestor must fail closed
+    monkeypatch.setenv("MYXCEL_PROVENANCE_SCHEMA", "1")
+    monkeypatch.setenv("MYXCEL_PROVENANCE_STATUS", "git")
+    monkeypatch.setenv("MYXCEL_GIT_SHA", ws_sha)
+    monkeypatch.setenv("MYXCEL_GIT_BRANCH", "main")
+    monkeypatch.setenv("MYXCEL_GIT_DIRTY", "0")
+    monkeypatch.setenv("MYXCEL_PROVENANCE_ROOT", str(ws))
+
+    corrupt_git_dir = ws / "corrupt_git_ref"
+    corrupt_git_dir.mkdir()
+    (corrupt_git_dir / ".git").mkdir()  # empty/corrupt .git dir -> git rev-parse HEAD fails
+    corrupt_res = verify_checkout_commit(corrupt_git_dir)
+    assert corrupt_res == {"commit": None, "dirty": None, "status": "failed:corrupt_git_checkout"}
+
+    # Broken .git symlink/gitfile also fails closed
+    broken_gitlink = ws / "broken_gitlink_ref"
+    broken_gitlink.mkdir()
+    (broken_gitlink / ".git").write_text("gitdir: /nonexistent/git/dir\n", encoding="utf-8")
+    broken_res = verify_checkout_commit(broken_gitlink)
+    assert broken_res == {"commit": None, "dirty": None, "status": "failed:corrupt_git_checkout"}
+
+    # 2. NOGIT_EXCLUDED_SIDECAR: non-git subdir must NOT climb to parent sidecar or env channel
+    nogit_sub = ws / "refs" / "nogit_ref"
+    nogit_sub.mkdir(parents=True)
+    nogit_res = verify_checkout_commit(nogit_sub)
+    assert nogit_res["commit"] is None
+    assert nogit_res["dirty"] is None
+    assert nogit_res["status"].startswith("failed:")
+
+    # Copied sidecar with mismatched provenance_root also fails closed
+    (nogit_sub / ".myxcel_provenance.json").write_text(
+        (ws / ".myxcel_provenance.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    mismatched_root_res = verify_checkout_commit(nogit_sub)
+    assert mismatched_root_res == {
+        "commit": None,
+        "dirty": None,
+        "status": "failed:provenance_root_mismatch",
+    }
+
+    # 3. FILE_PATH_SIDECAR: passing a regular file inside a sidecar-verified directory fails closed
+    file_res = verify_checkout_commit(ws / PUSHED_FILE)
+    assert file_res == {"commit": None, "dirty": None, "status": "failed:not_a_repo"}
+
+    # 4. Env channel cannot hijack a direct sidecar repo either
+    direct_ref = tmp_path / "direct_ref"
+    direct_ref.mkdir()
+    write_v2_sidecar(direct_ref, "e" * 40)
+    monkeypatch.setenv("MYXCEL_PROVENANCE_ROOT", str(direct_ref))
+    env_hijack_res = verify_checkout_commit(direct_ref)
+    assert env_hijack_res["commit"] is None
+    assert env_hijack_res["status"].startswith("failed:disallowed_source:")
