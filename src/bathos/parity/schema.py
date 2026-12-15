@@ -6,6 +6,7 @@ Folds held debts #2322, #2677, #3096 via the spec's declaration schema.
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import math
@@ -14,8 +15,9 @@ import tomllib
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urlparse
 
 STANDARD_VERSION = "1.0.0"
 PROBE_CONTRACT_VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?\Z")
@@ -490,6 +492,425 @@ def canonical_json(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+METRIC_SOURCES = frozenset({"builtin", "entry_point", "file_pinned"})
+METRIC_POOLING_LAYOUTS = frozenset({"stack_axis0", "concat_axis0"})
+RESERVED_METRIC_KWARGS = frozenset(
+    {"ours", "ref", "alpha", "threshold", "delta", "atol", "rtol", "quality_budget", "seed"}
+)
+_SSH_GIT_REPO_RE = re.compile(r"^[^@]+@([^:]+):(.+?)(?:\.git)?/?\Z")
+_PEP440_SPECIFIER_CHARS = frozenset("<>=!~,*")
+
+
+def normalize_repo_url(raw: Any) -> str:
+    """Normalize SSH, HTTPS, or local git repository identifiers for equivalence comparison."""
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if not s:
+        return ""
+    m = _SSH_GIT_REPO_RE.match(s)
+    if m:
+        return f"{m.group(1).lower()}/{m.group(2).strip('/').lower()}"
+    if "://" in s:
+        parsed = urlparse(s)
+        host = (parsed.hostname or "").lower()
+        path = parsed.path.strip("/")
+        if path.endswith(".git"):
+            path = path[:-4]
+        return f"{host}/{path.lower()}" if host else path.lower()
+    if s.endswith(".git"):
+        s = s[:-4]
+    return s.rstrip("/").lower()
+
+
+def _validate_metric_kwarg_value(val: Any, path: str, issues: list[ValidationIssue]) -> Any:
+    if isinstance(val, (datetime.datetime, datetime.date, datetime.time)):
+        issues.append(
+            ValidationIssue(
+                path,
+                "G01_INVALID_METRIC_KWARG_TYPE",
+                f"TOML temporal value {type(val).__name__} is not JSON-serializable in metric kwargs",
+            )
+        )
+        return None
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            issues.append(
+                ValidationIssue(
+                    path,
+                    "G01_INVALID_METRIC_KWARG_TYPE",
+                    f"non-finite float {val!r} is forbidden in metric kwargs",
+                )
+            )
+            return None
+        return val
+    if isinstance(val, (list, tuple)):
+        return [_validate_metric_kwarg_value(item, f"{path}[{idx}]", issues) for idx, item in enumerate(val)]
+    if isinstance(val, Mapping):
+        out: dict[str, Any] = {}
+        for k in sorted(val, key=str):
+            if not isinstance(k, str):
+                issues.append(
+                    ValidationIssue(
+                        path,
+                        "G01_INVALID_METRIC_KWARG_TYPE",
+                        f"metric kwargs nested key must be str, got {type(k).__name__}",
+                    )
+                )
+                continue
+            out[k] = _validate_metric_kwarg_value(val[k], f"{path}.{k}", issues)
+        return out
+    issues.append(
+        ValidationIssue(
+            path,
+            "G01_INVALID_METRIC_KWARG_TYPE",
+            f"unsupported value type {type(val).__name__} in metric kwargs",
+        )
+    )
+    return None
+
+
+def validate_metric_kwargs(
+    raw_kwargs: Any,
+    prefix: str = "use.metric.kwargs",
+    issues: list[ValidationIssue] | None = None,
+) -> dict[str, Any]:
+    """Validate and canonicalize ``[use.metric.kwargs]`` (rejecting temporal & reserved keys)."""
+    sink = issues if issues is not None else []
+    if raw_kwargs is None:
+        return {}
+    if not isinstance(raw_kwargs, Mapping):
+        sink.append(ValidationIssue(prefix, "G01_TYPE", "metric.kwargs must be a table"))
+        return {}
+    out: dict[str, Any] = {}
+    for k in sorted(raw_kwargs, key=str):
+        if not isinstance(k, str) or not k.strip():
+            sink.append(
+                ValidationIssue(prefix, "G01_INVALID_METRIC_KWARG_TYPE", "metric kwargs key must be non-empty str")
+            )
+            continue
+        if k in RESERVED_METRIC_KWARGS:
+            sink.append(
+                ValidationIssue(
+                    f"{prefix}.{k}",
+                    "G01_RESERVED_METRIC_KWARG",
+                    f"metric kwargs key {k!r} is reserved by the grader",
+                )
+            )
+            continue
+        out[k] = _validate_metric_kwarg_value(raw_kwargs[k], f"{prefix}.{k}", sink)
+    return out
+
+
+def parse_use_metric_spec(
+    metric: Mapping[str, Any],
+    *,
+    parity_mode: str = "confirmatory",
+    prefix: str = "use.metric",
+    issues: list[ValidationIssue] | None = None,
+) -> dict[str, Any]:
+    """Parse and validate a ``[use.metric]`` mapping across builtin, entry_point, and file_pinned."""
+    from packaging.utils import canonicalize_name
+    from packaging.version import InvalidVersion, Version
+
+    sink = issues if issues is not None else []
+    metric_id = str(metric.get("id", "")).strip()
+    impl = str(metric.get("impl", "")).strip()
+    raw_source = metric.get("source")
+    if raw_source is not None and (not isinstance(raw_source, str) or raw_source not in METRIC_SOURCES):
+        sink.append(
+            ValidationIssue(
+                f"{prefix}.source",
+                "G01_ENUM",
+                f"metric.source must be one of {sorted(METRIC_SOURCES)}, got {raw_source!r}",
+            )
+        )
+
+    if isinstance(raw_source, str) and raw_source in METRIC_SOURCES:
+        source = raw_source
+    elif impl.startswith("bathos.parity.metrics:"):
+        source = "builtin"
+    elif impl.startswith("file:"):
+        source = "file_pinned"
+    else:
+        source = "entry_point"
+
+    rel_file = ""
+    mod_name = ""
+    attr_name = ""
+    sha_norm = ""
+    pkg_raw = ""
+    pkg_norm = ""
+    version_str = ""
+    ep_name = metric_id
+    wheel_sha = ""
+
+    if source == "builtin":
+        if impl and not impl.startswith("bathos.parity.metrics:"):
+            sink.append(
+                ValidationIssue(
+                    f"{prefix}.impl",
+                    "G01_CONFLICTING_FIELDS",
+                    f"source='builtin' requires 'bathos.parity.metrics:<fn>[@builtin]', got {impl!r}",
+                )
+            )
+    elif source == "file_pinned":
+        if impl and not impl.startswith("file:"):
+            sink.append(
+                ValidationIssue(
+                    f"{prefix}.impl",
+                    "G12_PLUGIN_INVALID_IMPL",
+                    f"file_pinned metric impl must be 'file:<posix/rel/path.py>:<attr>@<64hex>', got {impl!r}",
+                )
+            )
+        elif impl:
+            rest = impl[len("file:") :]
+            if ":" not in rest:
+                sink.append(
+                    ValidationIssue(
+                        f"{prefix}.impl",
+                        "G12_PLUGIN_INVALID_IMPL",
+                        f"file_pinned metric impl missing ':<attr>@<sha256>': {impl!r}",
+                    )
+                )
+            else:
+                rel_file, attr_pin = rest.split(":", 1)
+                attr_raw, has_at, sha_raw = attr_pin.partition("@")
+                attr_name = attr_raw.strip()
+                sha_norm = sha_raw.strip().lower()
+                parts = rel_file.split("/")
+                if (
+                    not rel_file
+                    or rel_file.startswith("/")
+                    or "\\" in rel_file
+                    or not rel_file.endswith(".py")
+                    or any(p in ("", ".", "..") for p in parts)
+                    or PurePosixPath(rel_file).is_absolute()
+                ):
+                    sink.append(
+                        ValidationIssue(
+                            f"{prefix}.impl",
+                            "G12_PLUGIN_INVALID_IMPL",
+                            f"file_pinned path must be relative POSIX .py without '..': {rel_file!r}",
+                        )
+                    )
+                if not attr_name or not attr_name.isidentifier():
+                    sink.append(
+                        ValidationIssue(
+                            f"{prefix}.impl",
+                            "G12_PLUGIN_INVALID_IMPL",
+                            f"file_pinned attr must be a valid Python identifier, got {attr_name!r}",
+                        )
+                    )
+                if not has_at or not is_sha256_hex(sha_norm):
+                    sink.append(
+                        ValidationIssue(
+                            f"{prefix}.impl",
+                            "G12_PLUGIN_INVALID_IMPL",
+                            f"file_pinned metric impl requires @<64hex> sha256 pin, got {impl!r}",
+                        )
+                    )
+        if "file" in metric and metric["file"] is not None:
+            f_val = metric["file"]
+            if not isinstance(f_val, str) or not f_val.strip():
+                sink.append(ValidationIssue(f"{prefix}.file", "G01_TYPE", "metric.file must be a non-empty string"))
+            elif rel_file and f_val.strip() != rel_file:
+                sink.append(
+                    ValidationIssue(
+                        f"{prefix}.file",
+                        "G01_CONFLICTING_FIELDS",
+                        f"metric.file {f_val!r} disagrees with impl path {rel_file!r}",
+                    )
+                )
+        if "attr" in metric and metric["attr"] is not None:
+            a_val = metric["attr"]
+            if not isinstance(a_val, str) or not a_val.strip():
+                sink.append(ValidationIssue(f"{prefix}.attr", "G01_TYPE", "metric.attr must be a non-empty string"))
+            elif attr_name and a_val.strip() != attr_name:
+                sink.append(
+                    ValidationIssue(
+                        f"{prefix}.attr",
+                        "G01_CONFLICTING_FIELDS",
+                        f"metric.attr {a_val!r} disagrees with impl attr {attr_name!r}",
+                    )
+                )
+        if "sha256" in metric and metric["sha256"] is not None:
+            s_val = metric["sha256"]
+            if not isinstance(s_val, str) or not is_sha256_hex(s_val.strip().lower()):
+                sink.append(ValidationIssue(f"{prefix}.sha256", "G01_VALUE", "metric.sha256 must be 64-hex sha256"))
+            elif sha_norm and s_val.strip().lower() != sha_norm:
+                sink.append(
+                    ValidationIssue(
+                        f"{prefix}.sha256",
+                        "G01_CONFLICTING_FIELDS",
+                        f"metric.sha256 {s_val!r} disagrees with impl @sha256 {sha_norm!r}",
+                    )
+                )
+    else:
+        # entry_point
+        if impl.startswith("file:") or impl.startswith("bathos.parity.metrics:"):
+            sink.append(
+                ValidationIssue(
+                    f"{prefix}.impl",
+                    "G01_CONFLICTING_FIELDS",
+                    f"source='entry_point' conflicts with impl {impl!r}",
+                )
+            )
+        elif impl:
+            raw_impl, has_at, sha_raw = impl.partition("@")
+            if ":" not in raw_impl:
+                sink.append(
+                    ValidationIssue(
+                        f"{prefix}.impl",
+                        "G12_PLUGIN_INVALID_IMPL",
+                        f"entry_point metric impl must be '<module>:<attr>@<64hex>', got {impl!r}",
+                    )
+                )
+            else:
+                mod_raw, attr_raw = raw_impl.split(":", 1)
+                mod_name = mod_raw.strip()
+                attr_name = attr_raw.strip()
+                if not mod_name or not attr_name:
+                    sink.append(
+                        ValidationIssue(
+                            f"{prefix}.impl",
+                            "G12_PLUGIN_INVALID_IMPL",
+                            f"entry_point metric impl must have non-empty module and attr, got {impl!r}",
+                        )
+                    )
+                if has_at:
+                    sha_norm = sha_raw.strip().lower()
+                    if not is_sha256_hex(sha_norm):
+                        sink.append(
+                            ValidationIssue(
+                                f"{prefix}.impl",
+                                "G12_PLUGIN_INVALID_IMPL",
+                                f"entry_point metric @sha256 pin must be 64-hex, got {sha_raw!r}",
+                            )
+                        )
+                elif parity_mode == "confirmatory":
+                    sink.append(
+                        ValidationIssue(
+                            f"{prefix}.impl",
+                            "G01_UNPINNED_METRIC",
+                            f"entry_point metric {impl!r} must include @<64hex> pin in confirmatory mode",
+                        )
+                    )
+        if raw_source == "entry_point":
+            _require_fields(metric, prefix, ("package", "version"), sink)
+            _require_nonempty_str_fields(metric, prefix, ("package", "version"), sink)
+        if "package" in metric and metric["package"] is not None:
+            if not _is_nonempty_str(metric["package"]):
+                sink.append(ValidationIssue(f"{prefix}.package", "G01_EMPTY_FIELD", "metric.package must be non-empty"))
+            else:
+                pkg_raw = str(metric["package"]).strip()
+                base_pkg = pkg_raw.partition("[")[0].strip()
+                if not base_pkg:
+                    sink.append(ValidationIssue(f"{prefix}.package", "G01_VALUE", f"invalid metric.package {pkg_raw!r}"))
+                else:
+                    pkg_norm = canonicalize_name(base_pkg)
+        if "version" in metric and metric["version"] is not None:
+            if not _is_nonempty_str(metric["version"]):
+                sink.append(ValidationIssue(f"{prefix}.version", "G01_EMPTY_FIELD", "metric.version must be non-empty"))
+            else:
+                version_str = str(metric["version"]).strip()
+                if any(ch in version_str for ch in _PEP440_SPECIFIER_CHARS):
+                    sink.append(
+                        ValidationIssue(
+                            f"{prefix}.version",
+                            "G01_VALUE",
+                            f"metric.version must be an exact PEP 440 version without specifiers, got {version_str!r}",
+                        )
+                    )
+                else:
+                    try:
+                        Version(version_str)
+                    except InvalidVersion:
+                        sink.append(
+                            ValidationIssue(
+                                f"{prefix}.version",
+                                "G01_VALUE",
+                                f"metric.version must be a valid PEP 440 version, got {version_str!r}",
+                            )
+                        )
+        if "entry_point" in metric and metric["entry_point"] is not None:
+            if not _is_nonempty_str(metric["entry_point"]):
+                sink.append(
+                    ValidationIssue(f"{prefix}.entry_point", "G01_EMPTY_FIELD", "metric.entry_point must be non-empty")
+                )
+            else:
+                ep_name = str(metric["entry_point"]).strip()
+        if "wheel_sha256" in metric and metric["wheel_sha256"] is not None:
+            w_val = metric["wheel_sha256"]
+            if not isinstance(w_val, str) or not is_sha256_hex(w_val.strip().lower()):
+                sink.append(
+                    ValidationIssue(f"{prefix}.wheel_sha256", "G01_VALUE", "metric.wheel_sha256 must be 64-hex sha256")
+                )
+            else:
+                wheel_sha = w_val.strip().lower()
+        if "sha256" in metric and metric["sha256"] is not None:
+            s_val = metric["sha256"]
+            if not isinstance(s_val, str) or not is_sha256_hex(s_val.strip().lower()):
+                sink.append(ValidationIssue(f"{prefix}.sha256", "G01_VALUE", "metric.sha256 must be 64-hex sha256"))
+            elif sha_norm and s_val.strip().lower() != sha_norm:
+                sink.append(
+                    ValidationIssue(
+                        f"{prefix}.sha256",
+                        "G01_CONFLICTING_FIELDS",
+                        f"metric.sha256 {s_val!r} disagrees with impl @sha256 {sha_norm!r}",
+                    )
+                )
+            elif not sha_norm:
+                sha_norm = s_val.strip().lower()
+
+    for opt_bool in ("requires_scipy", "stochastic"):
+        if opt_bool in metric and metric[opt_bool] is not None and not isinstance(metric[opt_bool], bool):
+            sink.append(ValidationIssue(f"{prefix}.{opt_bool}", "G01_TYPE", f"metric.{opt_bool} must be a boolean"))
+
+    pooling_layout = "concat_axis0"
+    if "pooling_layout" in metric and metric["pooling_layout"] is not None:
+        pl = metric["pooling_layout"]
+        if not isinstance(pl, str) or pl not in METRIC_POOLING_LAYOUTS:
+            sink.append(
+                ValidationIssue(
+                    f"{prefix}.pooling_layout",
+                    "G01_ENUM",
+                    f"metric.pooling_layout must be one of {sorted(METRIC_POOLING_LAYOUTS)}, got {pl!r}",
+                )
+            )
+        else:
+            pooling_layout = pl
+
+    kwargs_clean = (
+        validate_metric_kwargs(metric["kwargs"], f"{prefix}.kwargs", sink)
+        if "kwargs" in metric and metric["kwargs"] is not None
+        else {}
+    )
+    kwargs_sha256 = hashlib.sha256(canonical_json(kwargs_clean).encode("utf-8")).hexdigest()
+
+    return {
+        "id": metric_id,
+        "impl": impl,
+        "source": source,
+        "module": mod_name,
+        "file": rel_file,
+        "attr": attr_name,
+        "sha256": sha_norm,
+        "package": pkg_norm or pkg_raw,
+        "package_raw": pkg_raw,
+        "version": version_str,
+        "entry_point": ep_name,
+        "wheel_sha256": wheel_sha,
+        "requires_scipy": bool(metric.get("requires_scipy", False)),
+        "stochastic": bool(metric.get("stochastic", False)),
+        "pooling_layout": pooling_layout,
+        "kwargs": kwargs_clean,
+        "kwargs_sha256": kwargs_sha256,
+    }
+
+
 def compute_cell_id(
     component_id: str,
     use_id: str,
@@ -897,6 +1318,7 @@ def _validate_use_entry(
     issues: list[ValidationIssue],
     *,
     allow_fallback_only_kinds: bool = False,
+    parity_mode: str = "confirmatory",
 ) -> None:
     if not isinstance(use, Mapping):
         issues.append(ValidationIssue(prefix, "G01_TYPE", f"{prefix} must be a table"))
@@ -904,7 +1326,7 @@ def _validate_use_entry(
     _require_fields(
         use,
         prefix,
-        ("id", "purpose", "output_type", "quantity", "parity_kind", "metric", "negative_control", "judgement_id"),
+        ("id", "purpose", "output_type", "quantity", "parity_kind", "metric", "judgement_id"),
         issues,
     )
     _require_nonempty_str_fields(
@@ -939,6 +1361,20 @@ def _validate_use_entry(
     metric = use.get("metric")
     if isinstance(metric, Mapping):
         _require_nonempty_str_fields(metric, f"{prefix}.metric", ("id", "impl"), issues)
+        parsed_metric = parse_use_metric_spec(
+            metric,
+            parity_mode=parity_mode,
+            prefix=f"{prefix}.metric",
+            issues=issues,
+        )
+        if kind in ("bitwise", "within_tolerance", "behavioural") and parsed_metric["source"] != "builtin":
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.metric.impl",
+                    "G10_METRIC_FORBIDDEN_FOR_KIND",
+                    f"custom metric {parsed_metric['impl']!r} is forbidden for parity_kind={kind!r}; only built-in metrics are allowed",
+                )
+            )
         metric_id = str(metric.get("id", "")).strip().lower()
         if metric_id in CORRELATION_RANK_METRICS and kind in PARITY_KINDS and kind != "association":
             issues.append(
@@ -951,13 +1387,79 @@ def _validate_use_entry(
     elif metric is not None:
         issues.append(ValidationIssue(f"{prefix}.metric", "G01_TYPE", "metric must be a table"))
 
-    neg = use.get("negative_control")
-    if isinstance(neg, Mapping):
-        _require_nonempty_str_fields(neg, f"{prefix}.negative_control", ("kind", "impl", "expect"), issues)
-    elif neg is not None:
+    has_neg = "negative_control" in use
+    has_negs = "negative_controls" in use
+    if not has_neg and not has_negs:
         issues.append(
-            ValidationIssue(f"{prefix}.negative_control", "G01_TYPE", "negative_control must be a table")
+            ValidationIssue(
+                f"{prefix}.negative_control",
+                "G01_MISSING_FIELD",
+                f"missing required field '{prefix}.negative_control' or '{prefix}.negative_controls'",
+            )
         )
+    elif has_neg and has_negs:
+        issues.append(
+            ValidationIssue(
+                f"{prefix}.negative_controls",
+                "G01_CONFLICTING_FIELDS",
+                f"{prefix} cannot declare both 'negative_control' and 'negative_controls'",
+            )
+        )
+    if has_neg:
+        neg = use.get("negative_control")
+        if isinstance(neg, Mapping):
+            _require_nonempty_str_fields(neg, f"{prefix}.negative_control", ("kind", "impl", "expect"), issues)
+        else:
+            issues.append(
+                ValidationIssue(f"{prefix}.negative_control", "G01_TYPE", "negative_control must be a table")
+            )
+    if has_negs:
+        negs = use.get("negative_controls")
+        if not isinstance(negs, list):
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.negative_controls",
+                    "G01_TYPE",
+                    "negative_controls must be an array of tables",
+                )
+            )
+        elif not negs:
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.negative_controls",
+                    "G01_EMPTY_FIELD",
+                    "negative_controls must contain at least one entry",
+                )
+            )
+        else:
+            seen_nc_ids: set[str] = set()
+            for nc_idx, nc_item in enumerate(negs):
+                nc_prefix = f"{prefix}.negative_controls[{nc_idx}]"
+                if not isinstance(nc_item, Mapping):
+                    issues.append(ValidationIssue(nc_prefix, "G01_TYPE", "negative_controls entry must be a table"))
+                    continue
+                _require_fields(nc_item, nc_prefix, ("id", "kind", "impl", "expect"), issues)
+                _require_nonempty_str_fields(nc_item, nc_prefix, ("id", "kind", "impl", "expect"), issues)
+                raw_nc_id = nc_item.get("id")
+                if isinstance(raw_nc_id, str) and raw_nc_id.strip():
+                    nc_id = raw_nc_id.strip()
+                    if "__" in nc_id or "/" in nc_id or "\\" in nc_id or ".." in nc_id:
+                        issues.append(
+                            ValidationIssue(
+                                f"{nc_prefix}.id",
+                                "G01_VALUE",
+                                f"negative_controls id {nc_id!r} must not contain '__', '/', '\\\\', or '..'",
+                            )
+                        )
+                    elif nc_id in seen_nc_ids:
+                        issues.append(
+                            ValidationIssue(
+                                f"{nc_prefix}.id",
+                                "G01_DUPLICATE",
+                                f"duplicate negative_controls id {nc_id!r}",
+                            )
+                        )
+                    seen_nc_ids.add(nc_id)
 
     if kind == "association":
         _require_fields(use, prefix, ("pairing_unit", "min_n", "interval", "threshold", "multiplicity"), issues)
@@ -1199,6 +1701,7 @@ def _validate_use_entry(
                     f"{prefix}.precision_amplification.fallback_use",
                     issues,
                     allow_fallback_only_kinds=True,
+                    parity_mode=parity_mode,
                 )
             mut = pa.get("max_useful_tolerance")
             if isinstance(mut, Mapping):
@@ -1345,6 +1848,11 @@ def _check_use_placeholders(use_obj: Any, prefix: str, issues: list[ValidationIs
     neg = use_obj.get("negative_control")
     if isinstance(neg, Mapping):
         _check_pin_placeholder(neg.get("impl"), f"{prefix}.negative_control.impl", issues)
+    negs = use_obj.get("negative_controls")
+    if isinstance(negs, list):
+        for nc_idx, nc_item in enumerate(negs):
+            if isinstance(nc_item, Mapping):
+                _check_pin_placeholder(nc_item.get("impl"), f"{prefix}.negative_controls[{nc_idx}].impl", issues)
     _check_pin_placeholder(use_obj.get("decision_function"), f"{prefix}.decision_function", issues)
 
 
@@ -2550,6 +3058,7 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
         _validate_shared_stages_block(data["shared_stage"], issues)
 
     # [[use]]
+    parity_mode = str((data.get("parity") or {}).get("mode", "confirmatory")).strip() if isinstance(data.get("parity"), Mapping) else "confirmatory"
     uses_by_id: dict[str, Mapping[str, Any]] = {}
     uses = data.get("use")
     any_within_tol = False
@@ -2557,7 +3066,7 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
         if not uses:
             issues.append(ValidationIssue("use", "G01_EMPTY", "at least one [[use]] is required"))
         for idx, use in enumerate(uses):
-            _validate_use_entry(use, f"use[{idx}]", issues)
+            _validate_use_entry(use, f"use[{idx}]", issues, parity_mode=parity_mode)
             if isinstance(use, Mapping):
                 uid = use.get("id")
                 if _is_nonempty_str(uid):
@@ -2764,7 +3273,7 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                         )
                     fb = incompat.get("fallback_use")
                     if fb is not None:
-                        _validate_use_entry(fb, f"{prefix}.incompatibility.fallback_use", issues)
+                        _validate_use_entry(fb, f"{prefix}.incompatibility.fallback_use", issues, parity_mode=parity_mode)
                         if isinstance(fb, Mapping) and fb.get("parity_kind") in PARITY_KINDS:
                             eff_kind = fb.get("parity_kind")
                             eff_use = fb
@@ -3056,7 +3565,7 @@ _FULL_GIT_SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 #: grader ran (the parity store's path and layer) and which library did the comparing (numpy). Grade verify
 #: and report verify both take these from this one definition. Every other field is content.
 ENVIRONMENT_STORE_KEYS: tuple[str, ...] = ("path", "layer")
-ENVIRONMENT_BACKEND_KEYS: tuple[str, ...] = ("numpy_version",)
+ENVIRONMENT_BACKEND_KEYS: tuple[str, ...] = ("numpy_version", "scipy_version")
 
 
 def split_store_environment(store: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:

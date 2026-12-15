@@ -112,10 +112,13 @@ from bathos.parity.grader_env import PARTIALLY_APPLIED, resolve_chained_base_res
 from bathos.parity.grader_env import check_cell as check_cell_env
 from bathos.parity.grader_env import select_tolerance as _select_tolerance
 from bathos.parity.grader_kinds import (
+    _is_custom_metric_use,
+    _mask_keys_from_use,
     apply_holm_multiplicity_to_cells,
     check_fallback_declared_after_results,
     check_g23_use_discrimination,
     check_g25_manifest,
+    check_nonfinite_arrays,
     check_stored_metric_mismatch,
     clopper_pearson_ci,
     collect_nc_run_ids,
@@ -123,10 +126,12 @@ from bathos.parity.grader_kinds import (
     evaluate_g11_cell_tolerances,
     evaluate_non_exact_kind,
     has_valid_input_transform,
+    pool_arrays_for_use,
     resolve_decision_fn,
     resolve_precision_amplification,
     validate_arrays_for_kind,
     validate_kind_declaration_rules,
+    verify_entry_point_metric_installed,
 )
 from bathos.parity.grader_registry import (
     FLAG_NOT_EXPOSED,
@@ -163,11 +168,13 @@ from bathos.parity.schema import (
     ParityValidationError,
     SchemaVersionError,
     ValidationIssue,
+    canonical_json,
     check_schema_version,
     compute_cell_id,
     evidence_run_counts_as_dirty,
     get_probe_contract_version,
     is_sha256_hex,
+    parse_use_metric_spec,
     resolve_authoritative_reference,
     revision11_missing_fields,
     split_store_environment,
@@ -757,11 +764,14 @@ def _reject_non_float_for_kind(
     declared_kind: str,
     use_id: str,
     arrays_map: Mapping[str, np.ndarray | StringArray],
+    *,
+    allow_mask_keys: Sequence[str] = (),
 ) -> None:
     if declared_kind in ("bitwise", "behavioural"):
         return
+    mask_set = {str(k) for k in allow_mask_keys if str(k)}
     for arr_name, val in sorted(arrays_map.items()):
-        if _is_exact_only_value(val):
+        if isinstance(val, StringArray) or getattr(val, "dtype", None) == STRING_DTYPE:
             raise ParityValidationError(
                 [
                     ValidationIssue(
@@ -772,6 +782,172 @@ def _reject_non_float_for_kind(
                     )
                 ]
             )
+        if _is_exact_only_value(val):
+            if arr_name in mask_set or arr_name == "mask" or arr_name.endswith("_mask"):
+                continue
+            raise ParityValidationError(
+                [
+                    ValidationIssue(
+                        f"use[{use_id}]",
+                        "G10_NON_FLOAT_KIND",
+                        f"string/bool/int64 array {arr_name!r} ({_array_dtype_str(val)}) is forbidden under "
+                        f"parity_kind={declared_kind!r}; only bitwise or behavioural apply (§3.4)",
+                    )
+                ]
+            )
+
+
+def _get_scipy_version() -> str:
+    try:
+        import importlib
+
+        scipy_mod = importlib.import_module("scipy")
+        return str(getattr(scipy_mod, "__version__", ""))
+    except ImportError:
+        pass
+    try:
+        import importlib.metadata
+
+        return str(importlib.metadata.version("scipy"))
+    except Exception:
+        return "unavailable"
+
+
+def extract_declared_metrics(declaration: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Extract canonical ``declared_metrics`` metadata keyed by ``use_id`` for non-builtin metrics."""
+    parity_sec = declaration.get("parity")
+    parity_mode = str(parity_sec.get("mode", "confirmatory")).strip() if isinstance(parity_sec, Mapping) else "confirmatory"
+    uses: list[tuple[str, Mapping[str, Any]]] = []
+    for u in declaration.get("use", ()) or ():
+        if isinstance(u, Mapping) and u.get("id"):
+            uses.append((str(u["id"]), u))
+            pa = u.get("precision_amplification")
+            if isinstance(pa, Mapping) and isinstance(pa.get("fallback_use"), Mapping):
+                fb = pa["fallback_use"]
+                uses.append((str(fb.get("id") or u["id"]), fb))
+    for cell in declaration.get("cell_plan", ()) or ():
+        if isinstance(cell, Mapping):
+            inc = cell.get("incompatibility")
+            if isinstance(inc, Mapping) and isinstance(inc.get("fallback_use"), Mapping):
+                fb = inc["fallback_use"]
+                fb_id = str(fb.get("id") or cell.get("use_id") or "")
+                if fb_id:
+                    uses.append((fb_id, fb))
+
+    out: dict[str, dict[str, Any]] = {}
+    for uid, u in sorted(uses, key=lambda item: item[0]):
+        m = u.get("metric")
+        if not isinstance(m, Mapping):
+            continue
+        parsed = parse_use_metric_spec(m, parity_mode=parity_mode, prefix=f"use[{uid}].metric")
+        if parsed["source"] == "builtin":
+            continue
+        entry: dict[str, Any] = {
+            "use_id": uid,
+            "metric_id": parsed["id"],
+            "source": parsed["source"],
+            "impl": parsed["impl"],
+            "sha256": parsed["sha256"],
+            "requires_scipy": bool(parsed["requires_scipy"]),
+            "stochastic": bool(parsed["stochastic"]),
+            "pooling_layout": parsed["pooling_layout"],
+            "kwargs": dict(parsed["kwargs"]),
+            "kwargs_sha256": parsed["kwargs_sha256"],
+        }
+        if parsed["source"] == "entry_point":
+            if parsed["package"]:
+                entry["package"] = parsed["package"]
+            if parsed["version"]:
+                entry["version"] = parsed["version"]
+            if parsed["entry_point"]:
+                entry["entry_point"] = parsed["entry_point"]
+            if parsed["wheel_sha256"]:
+                entry["wheel_sha256"] = parsed["wheel_sha256"]
+        else:
+            entry["file"] = parsed["file"]
+            entry["attr"] = parsed["attr"]
+        out[uid] = entry
+    return out
+
+
+def _collect_repo_roots_for_isolation(declaration: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    target_roots: list[str] = []
+    impl_sec = declaration.get("implementation")
+    if isinstance(impl_sec, Mapping):
+        repo_val = impl_sec.get("repo")
+        if isinstance(repo_val, str) and repo_val.strip():
+            target_roots.append(repo_val.strip())
+    ref_roots: list[str] = []
+    for ref in declaration.get("reference", ()) or ():
+        if isinstance(ref, Mapping):
+            ident = ref.get("identity")
+            if isinstance(ident, Mapping):
+                r_val = ident.get("repo")
+                if isinstance(r_val, str) and r_val.strip():
+                    ref_roots.append(r_val.strip())
+    return target_roots, ref_roots
+
+
+def _check_metric_env_blobs_corroboration(
+    store: ParityStore,
+    declared_metrics: Mapping[str, Mapping[str, Any]],
+    evidence_runs_summary: Sequence[Mapping[str, Any]],
+    manifests: Sequence[Mapping[str, Any]],
+    *,
+    replay: bool,
+) -> None:
+    """If an evidence run's env_blob captured a plugin package, verify its version matches."""
+    from packaging.utils import canonicalize_name
+    from packaging.version import InvalidVersion, Version
+
+    ep_metrics = [
+        m
+        for m in declared_metrics.values()
+        if m.get("source") == "entry_point" and m.get("package") and m.get("version")
+    ]
+    if not ep_metrics:
+        return
+
+    env_shas: set[str] = set()
+    for er in evidence_runs_summary:
+        eb = er.get("env_blob_sha256")
+        if isinstance(eb, str) and is_sha256_hex(eb.strip().lower()):
+            env_shas.add(eb.strip().lower())
+    for m in manifests:
+        reb = m.get("ref_env_blob_sha256")
+        if isinstance(reb, str) and is_sha256_hex(reb.strip().lower()):
+            env_shas.add(reb.strip().lower())
+
+    for sha in sorted(env_shas):
+        if not store.has(sha):
+            continue
+        try:
+            blob = json.loads(store.get_bytes(sha).decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        pkgs = blob.get("packages") if isinstance(blob, Mapping) else None
+        if not isinstance(pkgs, Mapping):
+            continue
+        norm_pkgs = {canonicalize_name(str(k)): str(v) for k, v in pkgs.items() if isinstance(k, str)}
+        for m in ep_metrics:
+            pkg_norm = canonicalize_name(str(m["package"]).partition("[")[0])
+            if pkg_norm not in norm_pkgs:
+                continue
+            env_ver = norm_pkgs[pkg_norm]
+            decl_ver = str(m["version"])
+            mismatch = False
+            try:
+                mismatch = Version(env_ver) != Version(decl_ver)
+            except InvalidVersion:
+                mismatch = env_ver.strip() != decl_ver.strip()
+            if mismatch:
+                msg = (
+                    f"METRIC_ENV_DRIFT: evidence run env_blob {sha[:12]} recorded "
+                    f"{pkg_norm}=={env_ver}, expected declared {decl_ver}"
+                )
+                if replay:
+                    raise ParityVerifyError(msg)
+                raise ParityGradeError(msg)
 
 
 def _finite_or_none(val: float | None) -> float | None:
@@ -1545,9 +1721,10 @@ def _evaluate_per_input_manifest(
             per_input_results[inp_sha] = {"agreed": False, "status": "fixture_mismatch"}
             continue
 
-        _reject_non_float_for_kind(declared_kind, use_id, ours_entries)
-        _reject_non_float_for_kind(declared_kind, use_id, ref_entries)
-        validate_arrays_for_kind(declared_kind, [ours_entries, ref_entries])
+        mask_keys_pi = _mask_keys_from_use(use_obj) if _is_custom_metric_use(use_obj) else ()
+        _reject_non_float_for_kind(declared_kind, use_id, ours_entries, allow_mask_keys=mask_keys_pi)
+        _reject_non_float_for_kind(declared_kind, use_id, ref_entries, allow_mask_keys=mask_keys_pi)
+        validate_arrays_for_kind(declared_kind, [ours_entries, ref_entries], allow_mask_keys=mask_keys_pi)
         ours_batches_nd.append(dict(ours_entries))
         ref_batches_nd.append(dict(ref_entries))
         input_keys_nd.append(inp_sha)
@@ -2125,9 +2302,10 @@ def _evaluate_single_manifest(
             "evidence_level": manifest_ev_level,
         }
 
-    _reject_non_float_for_kind(declared_kind, use_id, ours_arrays)
-    _reject_non_float_for_kind(declared_kind, use_id, ref_arrays)
-    validate_arrays_for_kind(declared_kind, [ours_arrays, ref_arrays])
+    mask_keys_sm = _mask_keys_from_use(use_obj) if _is_custom_metric_use(use_obj) else ()
+    _reject_non_float_for_kind(declared_kind, use_id, ours_arrays, allow_mask_keys=mask_keys_sm)
+    _reject_non_float_for_kind(declared_kind, use_id, ref_arrays, allow_mask_keys=mask_keys_sm)
+    validate_arrays_for_kind(declared_kind, [ours_arrays, ref_arrays], allow_mask_keys=mask_keys_sm)
 
     # Run G11 tolerance validation on declared tolerance even when precision_amplification triggers
     # or when declared_kind == "approximate" with a referenced tolerance.
@@ -2175,20 +2353,47 @@ def _evaluate_single_manifest(
             }
 
     if declared_kind in ("association", "distributional", "approximate"):
-        ev_res = evaluate_non_exact_kind(
-            parity_kind=declared_kind,
-            use=use_obj,
-            ours_arrays=ours_arrays,
-            ref_arrays=ref_arrays,
-            tol=tol_for_cell,
-            evidence_script_paths=ev_paths,
-            evidence_script_shas=ev_shas,
-            allow_all_nonfinite_matching_masks=bug_compatible,
-        )
+        ev_res: dict[str, Any]
+        if _is_custom_metric_use(use_obj):
+            nf_reason = check_nonfinite_arrays(
+                ours_arrays,
+                ref_arrays,
+                allow_all_nonfinite_matching_masks=bug_compatible,
+            )
+            if nf_reason is not None:
+                ev_res = {
+                    "verdict": "inconclusive",
+                    "flags": ["degenerate_capture"],
+                    "metric_values": {"reason": nf_reason},
+                    "p_value": 1.0,
+                }
+            else:
+                ev_res = {
+                    "verdict": "pass",
+                    "flags": [],
+                    "metric_values": {},
+                    "p_value": None,
+                }
+        else:
+            ev_res = evaluate_non_exact_kind(
+                parity_kind=declared_kind,
+                use=use_obj,
+                ours_arrays=ours_arrays,
+                ref_arrays=ref_arrays,
+                tol=tol_for_cell,
+                evidence_script_paths=ev_paths,
+                evidence_script_shas=ev_shas,
+                allow_all_nonfinite_matching_masks=bug_compatible,
+            )
         ev_flags = list(ev_res["flags"])
-        if check_stored_metric_mismatch(manifest.get("witnesses"), ev_res["metric_values"]) and "metric_mismatch" not in ev_flags:
+        if (
+            not _is_custom_metric_use(use_obj)
+            and check_stored_metric_mismatch(manifest.get("witnesses"), ev_res["metric_values"])
+            and "metric_mismatch" not in ev_flags
+        ):
             ev_flags.append("metric_mismatch")
-        ev_mv = dict(ev_res["metric_values"])
+        raw_mv = ev_res.get("metric_values")
+        ev_mv: dict[str, Any] = dict(raw_mv) if isinstance(raw_mv, Mapping) else {}
         ev_abs = _finite_or_none(ev_mv.get("max_abs_diff"))
         ev_rel = _finite_or_none(ev_mv.get("max_rel_diff"))
         out_non_exact = {
@@ -2214,6 +2419,8 @@ def _evaluate_single_manifest(
             "_p_value": ev_res.get("p_value"),
             "_evidence_script_paths": ev_paths,
             "_evidence_script_shas": ev_shas,
+            "_loaded_files": loaded_files,
+            "_witnesses": manifest.get("witnesses"),
         }
         checks_ne = evaluate_manifest_checks(
             manifest=manifest,
@@ -2663,6 +2870,11 @@ def _evaluate_cell(
     cell_ev_levels_out: dict[str, tuple[str, ...]] | None = None,
     run_hooks: bool = True,
     decl_path: Path | None = None,
+    prefer_cas_metrics: bool = False,
+    record_id: str = "",
+    target_repo_roots: Sequence[str | Path] = (),
+    reference_repo_roots: Sequence[str | Path] = (),
+    parity_mode: str = "confirmatory",
 ) -> dict[str, Any]:
     comp_id = str(plan_cell["component_id"])
     use_id = str(plan_cell["use_id"])
@@ -3037,9 +3249,87 @@ def _evaluate_cell(
             "arrays": latest_eval["per_array_metrics"],
         }
 
-        # Pool _raw_pair across ALL per_run_evals for non-exact kinds (P1-6)
+        # Pool _raw_pair across ALL per_run_evals for non-exact kinds (P1-6 + #4109 uniform ND pooling)
         raw_evals = [ev for ev in per_run_evals if isinstance(ev.get("_raw_pair"), tuple)]
-        if len(raw_evals) == 1:
+        is_custom_use = _is_custom_metric_use(effective_use)
+        if is_custom_use and raw_evals:
+            blocking_pool = {
+                "digest_mismatch",
+                "fixture_mismatch",
+                "side_not_invoked",
+                "input_mismatch",
+                "basis_insufficient",
+                "input_quantization_confounded",
+                "legacy_npz_unverified_input_quantization",
+                "metric_mismatch",
+                "degenerate_capture",
+                "crashed",
+            }
+            metric_tbl = effective_use.get("metric")
+            layout = (
+                str(metric_tbl.get("pooling_layout") or "concat_axis0")
+                if isinstance(metric_tbl, Mapping)
+                else "concat_axis0"
+            )
+            if not any(f in blocking_pool for f in flags) and declared_kind in ("association", "distributional", "approximate"):
+                try:
+                    pooled_ours, pooled_ref = pool_arrays_for_use(
+                        [ev["_raw_pair"] for ev in raw_evals],
+                        pooling_layout=layout,
+                    )
+                except ValueError:
+                    verdict = "inconclusive"
+                    achieved_kinds = []
+                    if "input_mismatch" not in flags:
+                        flags = sorted(set(flags) | {"input_mismatch"})
+                else:
+                    if raw_pairs_out is not None and pooled_ours and pooled_ref:
+                        raw_pairs_out[cell_id] = (pooled_ours, pooled_ref)
+                    cell_loaded = [
+                        ev["_loaded_files"]
+                        for ev in raw_evals
+                        if isinstance(ev.get("_loaded_files"), Mapping)
+                    ]
+                    pooled_ev = evaluate_non_exact_kind(
+                        parity_kind=declared_kind,
+                        use=effective_use,
+                        ours_arrays=pooled_ours,
+                        ref_arrays=pooled_ref,
+                        tol=tol_for_pa,
+                        evidence_script_paths=ev_paths_cell,
+                        evidence_script_shas=ev_shas_cell,
+                        allow_all_nonfinite_matching_masks=bug_compatible,
+                        record_root=(decl_path.parent if decl_path is not None else None),
+                        store=store,
+                        prefer_cas_metrics=prefer_cas_metrics,
+                        target_repo_roots=target_repo_roots,
+                        reference_repo_roots=reference_repo_roots,
+                        loaded_files=cell_loaded,
+                        record_id=record_id,
+                        cell_id=cell_id,
+                        parity_mode=parity_mode,
+                    )
+                    base_row["metric_values"].update(dict(pooled_ev["metric_values"]))
+                    if p_values_out is not None and pooled_ev.get("p_value") is not None:
+                        p_values_out[cell_id] = float(pooled_ev["p_value"])
+                    verdict = str(pooled_ev["verdict"])
+                    achieved_kinds = [declared_kind] if verdict == "pass" else []
+                    non_ks = [f for f in flags if f != "kind_shortfall"]
+                    flags = sorted(set(non_ks) | set(pooled_ev["flags"]))
+                    for ev_item in raw_evals:
+                        if (
+                            check_stored_metric_mismatch(ev_item.get("_witnesses"), pooled_ev["metric_values"])
+                            and "metric_mismatch" not in flags
+                        ):
+                            flags = sorted(set(flags) | {"metric_mismatch"})
+                    if len(base_row["run_verdicts"]) == 1:
+                        base_row["run_verdicts"][0]["verdict"] = verdict
+                        base_row["run_verdicts"][0]["flags"] = list(flags)
+            elif isinstance(latest_eval.get("_metric_values_extra"), Mapping):
+                base_row["metric_values"].update(dict(latest_eval["_metric_values_extra"]))
+                if p_values_out is not None and latest_eval.get("_p_value") is not None:
+                    p_values_out[cell_id] = float(latest_eval["_p_value"])
+        elif len(raw_evals) == 1:
             r0 = raw_evals[0]
             if isinstance(r0.get("_metric_values_extra"), Mapping):
                 base_row["metric_values"].update(dict(r0["_metric_values_extra"]))
@@ -3053,8 +3343,8 @@ def _evaluate_cell(
                     *(set(ev["_raw_pair"][0].keys()) & set(ev["_raw_pair"][1].keys()) for ev in raw_evals)
                 )
             )
-            pooled_ours: dict[str, Any] = {}
-            pooled_ref: dict[str, Any] = {}
+            pooled_ours = {}
+            pooled_ref = {}
             for k in common_keys:
                 o_parts = [ev["_raw_pair"][0][k] for ev in raw_evals]
                 r_parts = [ev["_raw_pair"][1][k] for ev in raw_evals]
@@ -3881,6 +4171,28 @@ def _build_result_payload(
         eff_withheld = eff_withheld | frozenset(
             s.strip().lower() for s in portable_context.withheld_shas if isinstance(s, str) and s.strip()
         )
+    declared_metrics = extract_declared_metrics(declaration)
+    target_repo_roots, reference_repo_roots = _collect_repo_roots_for_isolation(declaration)
+    parity_mode_str = str((declaration.get("parity") or {}).get("mode", "confirmatory")).strip() or "confirmatory"
+    prefer_cas_metrics_main = bool(replay or portable_context is not None)
+    if declared_metrics:
+        active_metric_shas = {
+            str(m["sha256"]).strip().lower()
+            for m in declared_metrics.values()
+            if is_sha256_hex(str(m.get("sha256", "")).strip().lower())
+        }
+        withheld_metric_overlap = sorted(active_metric_shas & eff_withheld)
+        if withheld_metric_overlap:
+            raise ParityVerifyError(
+                f"METRIC_ARTIFACT_WITHHELD: cannot withhold active metric artifact sha256 {withheld_metric_overlap}"
+            )
+        if replay or portable_context is not None:
+            for m_uid in sorted(declared_metrics):
+                m_info = declared_metrics[m_uid]
+                if m_info.get("source") == "entry_point":
+                    u_obj = uses_by_id.get(m_uid)
+                    if isinstance(u_obj, Mapping) and isinstance(u_obj.get("metric"), Mapping):
+                        verify_entry_point_metric_installed(u_obj["metric"], parity_mode=parity_mode_str)
     stored_cells_by_id: dict[str, dict[str, Any]] = {}
     stored_ev_runs_by_id: dict[str, dict[str, Any]] = {}
     if isinstance(stored_result, Mapping):
@@ -3960,6 +4272,11 @@ def _build_result_payload(
                 cell_ev_levels_out=cell_ev_levels,
                 run_hooks=False,
                 decl_path=decl_path,
+                prefer_cas_metrics=prefer_cas_metrics_main,
+                record_id=record_id,
+                target_repo_roots=target_repo_roots,
+                reference_repo_roots=reference_repo_roots,
+                parity_mode=parity_mode_str,
             )
         )
     evaluated_cells.sort(key=lambda c: str(c["cell_id"]))
@@ -4001,6 +4318,7 @@ def _build_result_payload(
 
     all_ev_paths = [p for paths, _ in evidence_script_refs_by_cell.values() for p in paths]
     all_ev_shas = [s for _, shas in evidence_script_refs_by_cell.values() for s in shas]
+    all_loaded_files = [lf for lf in loaded_files_cache.values() if isinstance(lf, Mapping)]
     apply_holm_multiplicity_to_cells(
         evaluated_cells,
         uses_by_id,
@@ -4009,6 +4327,14 @@ def _build_result_payload(
         effective_uses_by_cell_id=effective_uses_by_cell_id,
         evidence_script_paths=all_ev_paths,
         evidence_script_shas=all_ev_shas,
+        record_root=(decl_path.parent if decl_path is not None else None),
+        store=store,
+        prefer_cas_metrics=prefer_cas_metrics_main,
+        target_repo_roots=target_repo_roots,
+        reference_repo_roots=reference_repo_roots,
+        loaded_files=all_loaded_files,
+        record_id=record_id,
+        parity_mode=parity_mode_str,
     )
     nc_loaded_files_by_run: dict[str, Mapping[str, Any]] = {}
     for nc_rid in nc_run_ids:
@@ -4035,6 +4361,13 @@ def _build_result_payload(
         nc_loaded_files_by_run_id=nc_loaded_files_by_run,
         judgement_mark=judgement_mark,
         enforce_judgement_mark=True,
+        record_root=(decl_path.parent if decl_path is not None else None),
+        prefer_cas_metrics=prefer_cas_metrics_main,
+        target_repo_roots=target_repo_roots,
+        reference_repo_roots=reference_repo_roots,
+        evidence_script_paths=all_ev_paths,
+        evidence_script_shas=all_ev_shas,
+        parity_mode=parity_mode_str,
     )
 
     all_superseded_runs = sorted(
@@ -4143,6 +4476,14 @@ def _build_result_payload(
         if env_fields.get("bathos_version") is not None:
             er_entry["bathos_version"] = env_fields["bathos_version"]
         evidence_runs_summary.append(er_entry)
+    if declared_metrics:
+        _check_metric_env_blobs_corroboration(
+            store,
+            declared_metrics,
+            evidence_runs_summary,
+            graded_manifests,
+            replay=replay,
+        )
     dirty_evidence_run_ids = sorted(
         {
             str(er["run_id"])
@@ -4404,6 +4745,8 @@ def _build_result_payload(
             first_ev_refs: dict[str, tuple[list[Path], list[str]]] = {}
             first_ev_levels: dict[str, tuple[str, ...]] = {}
             first_cells: list[dict[str, Any]] = []
+            dual_target_roots, dual_ref_roots = _collect_repo_roots_for_isolation(dual_decl)
+            dual_mode_eff = dual_mode or parity_mode_str
             for plan_cell in dual_decl.get("cell_plan", []):
                 uid = str(plan_cell["use_id"])
                 if uid not in first_uses:
@@ -4441,11 +4784,18 @@ def _build_result_payload(
                         evidence_script_refs_out=first_ev_refs,
                         cell_ev_levels_out=first_ev_levels,
                         run_hooks=False,
+                        decl_path=decl_path,
+                        prefer_cas_metrics=True,
+                        record_id=record_id,
+                        target_repo_roots=dual_target_roots,
+                        reference_repo_roots=dual_ref_roots,
+                        parity_mode=dual_mode_eff,
                     )
                 )
             first_cells.sort(key=lambda c: str(c["cell_id"]))
             first_ev_paths = [p for paths, _ in first_ev_refs.values() for p in paths]
             first_ev_shas = [s for _, shas in first_ev_refs.values() for s in shas]
+            first_loaded_files = [lf for lf in loaded_files_cache.values() if isinstance(lf, Mapping)]
             apply_holm_multiplicity_to_cells(
                 first_cells,
                 first_uses,
@@ -4454,6 +4804,14 @@ def _build_result_payload(
                 effective_uses_by_cell_id=first_eff_uses,
                 evidence_script_paths=first_ev_paths,
                 evidence_script_shas=first_ev_shas,
+                record_root=(decl_path.parent if decl_path is not None else None),
+                store=store,
+                prefer_cas_metrics=True,
+                target_repo_roots=dual_target_roots,
+                reference_repo_roots=dual_ref_roots,
+                loaded_files=first_loaded_files,
+                record_id=record_id,
+                parity_mode=dual_mode_eff,
             )
             check_g23_use_discrimination(
                 store,
@@ -4466,6 +4824,13 @@ def _build_result_payload(
                 nc_loaded_files_by_run_id=nc_loaded_files_by_run,
                 judgement_mark=judgement_mark,
                 enforce_judgement_mark=True,
+                record_root=(decl_path.parent if decl_path is not None else None),
+                prefer_cas_metrics=True,
+                target_repo_roots=dual_target_roots,
+                reference_repo_roots=dual_ref_roots,
+                evidence_script_paths=first_ev_paths,
+                evidence_script_shas=first_ev_shas,
+                parity_mode=dual_mode_eff,
             )
             evaluate_g21_record(
                 declaration=dual_decl,
@@ -4584,6 +4949,10 @@ def _build_result_payload(
         grade_inputs["first_proving_result_sha256"] = first_knob_cov_res.proving_result_sha256
     if disc_sha is not None:
         grade_inputs["discrepancies_sha256"] = disc_sha
+    if declared_metrics:
+        grade_inputs["declared_metrics_sha256"] = hashlib.sha256(
+            canonical_json(declared_metrics).encode("utf-8")
+        ).hexdigest()
     if g26.route_p_observation_states:
         grade_inputs["route_p_observation_states"] = dict(sorted(g26.route_p_observation_states.items()))
     if g26.route_p_ref_reexec_states:
@@ -4660,6 +5029,8 @@ def _build_result_payload(
     }
     if all_superseded_runs:
         payload["superseded_run_ids"] = all_superseded_runs
+    if declared_metrics:
+        payload["declared_metrics"] = declared_metrics
     if standalone_receipt is not None and any(rid in standalone_run_ids for rid in referenced_run_ids):
         payload["provenance"] = "standalone"
         payload["self_attested_ordering"] = bool(standalone_receipt.get("self_attested_ordering", False))
@@ -4883,6 +5254,7 @@ def _environment_differences(
 
     pairs = [
         ("numpy", ("grade_inputs", "comparison_backend", "numpy_version")),
+        ("scipy", ("grade_inputs", "comparison_backend", "scipy_version")),
         ("parity_store.path", ("grade_inputs", "parity_store", "path")),
         ("parity_store.layer", ("grade_inputs", "parity_store", "layer")),
     ]
@@ -4892,6 +5264,51 @@ def _environment_differences(
         if replay_val != recorded_val:
             diffs.append((field, replay_val, recorded_val))
     return diffs
+
+
+def _strip_environment_for_compare(
+    replayed: Mapping[str, Any],
+    recorded: Mapping[str, Any],
+    *,
+    allow_plugin_ulp: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    rep_s = _strip_environment(replayed)
+    rec_s = _strip_environment(recorded)
+    if not allow_plugin_ulp:
+        return rep_s, rec_s
+    declared_m = rep_s.get("declared_metrics")
+    if not isinstance(declared_m, Mapping) or not declared_m:
+        return rep_s, rec_s
+    rec_cells = {
+        str(c.get("cell_id")): c
+        for c in rec_s.get("cells", ()) or ()
+        if isinstance(c, Mapping) and c.get("cell_id")
+    }
+    for rc in rep_s.get("cells", ()) or ():
+        if not isinstance(rc, Mapping):
+            continue
+        cid = str(rc.get("cell_id", ""))
+        uid = str(rc.get("use_id", ""))
+        rmv = rc.get("metric_values")
+        ec = rec_cells.get(cid)
+        emv = ec.get("metric_values") if isinstance(ec, Mapping) else None
+        is_plugin_cell = uid in declared_m or (isinstance(rmv, Mapping) and rmv.get("plugin_metric") is True)
+        if not is_plugin_cell or not isinstance(rmv, dict) or not isinstance(emv, Mapping):
+            continue
+        for fk in ("value", "ci_low", "ci_high", "p_value"):
+            rv = rmv.get(fk)
+            ev = emv.get(fk)
+            if (
+                isinstance(rv, (int, float))
+                and not isinstance(rv, bool)
+                and isinstance(ev, (int, float))
+                and not isinstance(ev, bool)
+                and math.isfinite(float(rv))
+                and math.isfinite(float(ev))
+                and abs(float(rv) - float(ev)) <= 1e-12 * max(1.0, abs(float(ev)))
+            ):
+                rmv[fk] = ev
+    return rep_s, rec_s
 
 
 def environment_differs_list(
@@ -5089,7 +5506,10 @@ def grade_parity_record(
             )
         # Always recompute gate_stages and comparison_backend; never trust recorded values on verify.
         replay_gate_stages = effective_gate_stages
-        replay_backend = get_backend_identity()
+        replay_backend = dict(get_backend_identity())
+        decl_metrics_for_backend = extract_declared_metrics(declaration)
+        if any(bool(m.get("requires_scipy")) for m in decl_metrics_for_backend.values()):
+            replay_backend["scipy_version"] = _get_scipy_version()
         # Discover runs fresh from store (respecting only caller-passed evidence_run_ids).
         replay_ev_runs = evidence_run_ids
         if cell_runs is not None:
@@ -5192,10 +5612,14 @@ def grade_parity_record(
             # Same content, different environment: verify passes and reports the environment
             # difference. The stored file is not rewritten.
             env_diffs = _environment_differences(replayed, existing_obj)
+            backend_env_differs = any(field in {"numpy", "scipy"} for field, _, _ in env_diffs)
             stored_is_canonical = serialize_result(existing_obj) == existing_bytes
-            same_content = serialize_result(_strip_environment(replayed)) == serialize_result(
-                _strip_environment(existing_obj)
+            cmp_rep, cmp_rec = _strip_environment_for_compare(
+                replayed,
+                existing_obj,
+                allow_plugin_ulp=backend_env_differs,
             )
+            same_content = serialize_result(cmp_rep) == serialize_result(cmp_rec)
             if env_diffs and same_content and stored_is_canonical:
                 env_only_diffs = environment_differs_list(env_diffs)
                 env_only_note = environment_note(env_only_diffs)
@@ -5265,6 +5689,11 @@ def grade_parity_record(
             skipped_cells=tuple(sorted(skipped_cells_list)),
         )
 
+    fresh_backend = dict(get_backend_identity())
+    fresh_decl_metrics = extract_declared_metrics(declaration)
+    if any(bool(m.get("requires_scipy")) for m in fresh_decl_metrics.values()):
+        fresh_backend["scipy_version"] = _get_scipy_version()
+
     effective_as_of = as_of or datetime.now(UTC).isoformat()
     payload = _build_result_payload(
         declaration=declaration,
@@ -5281,7 +5710,7 @@ def grade_parity_record(
         expected_project_slug=expected_project_slug,
         as_of=effective_as_of,
         gate_stages=effective_gate_stages,
-        comparison_backend=get_backend_identity(),
+        comparison_backend=fresh_backend,
         overlay_hooks=overlay_hooks,
         context_hooks=context_hooks,
         ledger_mark=ledger_mark,

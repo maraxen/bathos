@@ -494,8 +494,11 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
         quals.append("self-attested ordering")
     if parity_meta.get("legacy"):
         quals.append("legacy")
-    if _has_plugin_metric(report_body):
+    has_entry_point, has_file_pinned = _declared_metric_tokens(report_body)
+    if has_entry_point:
         quals.append("plugin metric")
+    if has_file_pinned:
+        quals.append("sha256-pinned metric")
     dirty_k = _dirty_runs_count(report_body)
     if dirty_k > 0:
         quals.append(f"dirty runs ({dirty_k})")
@@ -546,16 +549,57 @@ def _shared_stages_count(report_body: Mapping[str, Any]) -> int:
     return 0
 
 
+def _declared_metric_tokens(report_body: Mapping[str, Any]) -> tuple[bool, bool]:
+    """Return ``(has_entry_point, has_file_pinned)`` for T1 badge qualifiers."""
+    from bathos.parity.schema import parse_use_metric_spec
+
+    has_entry_point = False
+    has_file_pinned = False
+    saw_declared = False
+
+    decl_metrics = report_body.get("declared_metrics")
+    if isinstance(decl_metrics, Mapping) and decl_metrics:
+        for info in decl_metrics.values():
+            if not isinstance(info, Mapping):
+                continue
+            src = str(info.get("source") or "").strip()
+            if src == "entry_point":
+                has_entry_point = True
+                saw_declared = True
+            elif src == "file_pinned":
+                has_file_pinned = True
+                saw_declared = True
+
+    for u in report_body.get("uses", ()) or ():
+        if not isinstance(u, Mapping):
+            continue
+        m = u.get("metric")
+        if not isinstance(m, Mapping):
+            continue
+        parsed = parse_use_metric_spec(m)
+        if parsed["source"] == "entry_point":
+            has_entry_point = True
+            saw_declared = True
+        elif parsed["source"] == "file_pinned":
+            has_file_pinned = True
+            saw_declared = True
+
+    if not saw_declared:
+        # RW1 legacy fallback: cells[*].metric_values["plugin_metric"] is True without declared_metrics
+        parity_meta = report_body.get("parity_metadata", {})
+        if (isinstance(parity_meta, Mapping) and bool(parity_meta.get("has_plugin_metric"))) or any(
+            isinstance(c, Mapping)
+            and isinstance(c.get("metric_values"), Mapping)
+            and c["metric_values"].get("plugin_metric") is True
+            for c in report_body.get("cells", ()) or ()
+        ):
+            has_entry_point = True
+
+    return has_entry_point, has_file_pinned
+
+
 def _has_plugin_metric(report_body: Mapping[str, Any]) -> bool:
-    parity_meta = report_body.get("parity_metadata", {})
-    if isinstance(parity_meta, Mapping) and bool(parity_meta.get("has_plugin_metric")):
-        return True
-    return any(
-        isinstance(c, Mapping)
-        and isinstance(c.get("metric_values"), Mapping)
-        and c["metric_values"].get("plugin_metric") is True
-        for c in report_body.get("cells", [])
-    )
+    return _declared_metric_tokens(report_body)[0]
 
 
 def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
@@ -917,8 +961,19 @@ def validate_badge(
             errors.append("T0 must not contain 'superseded runs (k)' qualifier")
     if parity_meta.get("legacy") and "legacy" not in t1_segs:
         errors.append("T1 missing 'legacy' qualifier")
-    if _has_plugin_metric(report_body) and "plugin metric" not in t1_segs:
+    if "plugin metric" in t0_segs:
+        errors.append("T0 must not contain 'plugin metric' qualifier")
+    if "sha256-pinned metric" in t0_segs:
+        errors.append("T0 must not contain 'sha256-pinned metric' qualifier")
+    has_ep_tok, has_fp_tok = _declared_metric_tokens(report_body)
+    if has_ep_tok and "plugin metric" not in t1_segs:
         errors.append("T1 missing 'plugin metric' qualifier")
+    elif not has_ep_tok and "plugin metric" in t1_segs:
+        errors.append("T1 must not contain 'plugin metric' without entry_point or legacy plugin metric")
+    if has_fp_tok and "sha256-pinned metric" not in t1_segs:
+        errors.append("T1 missing 'sha256-pinned metric' qualifier")
+    elif not has_fp_tok and "sha256-pinned metric" in t1_segs:
+        errors.append("T1 must not contain 'sha256-pinned metric' without file_pinned metric")
 
     cell_counts = report_body.get("cell_counts", {})
     tol_f = int(cell_counts.get("tolerated_failing") or 0) if isinstance(cell_counts, Mapping) else 0
@@ -1110,11 +1165,15 @@ def validate_badge(
                 errors.append(f"T1 must not contain {prefix}...) when count is 0")
 
     # §9.3.4 revision 11 T1 qualifier order:
-    # in-house reference -> dirty runs -> deviations: -> tolerated failing inputs -> shared stages
+    # in-house reference -> plugin metric -> sha256-pinned metric -> dirty runs -> deviations: -> tolerated failing inputs -> shared stages
     r11_checks: list[tuple[str, int]] = []
     for idx, seg in enumerate(t1_segs):
         if seg == "in-house reference":
             r11_checks.append(("in-house reference", idx))
+        elif seg == "plugin metric":
+            r11_checks.append(("plugin metric", idx))
+        elif seg == "sha256-pinned metric":
+            r11_checks.append(("sha256-pinned metric", idx))
         elif re.fullmatch(r"dirty runs \(\d+\)", seg):
             r11_checks.append(("dirty runs", idx))
         elif seg.startswith("deviations:"):
@@ -1125,10 +1184,12 @@ def validate_badge(
             r11_checks.append(("shared stages", idx))
     r11_order = {
         "in-house reference": 0,
-        "dirty runs": 1,
-        "deviations:": 2,
-        "tolerated failing inputs": 3,
-        "shared stages": 4,
+        "plugin metric": 1,
+        "sha256-pinned metric": 2,
+        "dirty runs": 3,
+        "deviations:": 4,
+        "tolerated failing inputs": 5,
+        "shared stages": 6,
     }
     for pos in range(len(r11_checks) - 1):
         name_a, idx_a = r11_checks[pos]

@@ -2801,12 +2801,16 @@ def collect_cell_run_ids(
             store_root = getattr(context, "store_root", None)
             record_id = getattr(context, "record_id", None)
             if store_root is not None and isinstance(record_id, str) and record_id:
-                nc_json = Path(store_root) / "negative_controls" / record_id / f"{uid}.json"
-                if nc_json.is_file():
-                    with contextlib.suppress(OSError, ValueError):
-                        payload = json.loads(nc_json.read_text(encoding="utf-8"))
-                        if isinstance(payload, Mapping):
-                            _extend_run_ids(aux, seen_aux, payload.get("run_id"))
+                nc_dir = Path(store_root) / "negative_controls" / record_id
+                nc_candidates = [nc_dir / f"{uid}.json"]
+                if nc_dir.is_dir():
+                    nc_candidates.extend(sorted(nc_dir.glob(f"{uid}__*.json")))
+                for nc_json in nc_candidates:
+                    if nc_json.is_file():
+                        with contextlib.suppress(OSError, ValueError):
+                            payload = json.loads(nc_json.read_text(encoding="utf-8"))
+                            if isinstance(payload, Mapping):
+                                _extend_run_ids(aux, seen_aux, payload.get("run_id"))
 
     return usable, hidden, aux
 

@@ -9,12 +9,12 @@ description = "Standalone zero-numpy parity runner producing cisternal-core evid
 requires-python = ">=3.13"
 license = { text = "Apache 2.0" }
 dependencies = [
-    "cisternal-core>=0.1.0",
+    "cisternal-core>=0.1.1",
 ]
 
 [project.optional-dependencies]
 compare = [
-    "cisternal-core[numpy]>=0.1.0",
+    "cisternal-core[numpy]>=0.1.1",
 ]
 
 [project.scripts]

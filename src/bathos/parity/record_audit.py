@@ -925,11 +925,50 @@ def _check_runs_env_inputs_and_order(
         reb = m.get("ref_env_blob_sha256")
         if isinstance(reb, str) and reb.strip():
             env_shas.add(reb.strip().lower())
+    loaded_env_blobs: list[tuple[str, Mapping[str, Any]]] = []
     for sha in sorted(env_shas):
         try:
-            store.get_bytes(sha)
+            raw_b = store.get_bytes(sha)
+            parsed_b = json.loads(raw_b.decode("utf-8"))
+            if isinstance(parsed_b, Mapping):
+                loaded_env_blobs.append((sha, parsed_b))
         except (FileNotFoundError, ValueError) as exc:
             _add_break(breaks, "ENV_BLOB_MISSING", f"Environment blob {sha} missing or corrupt: {exc}", sha256=sha)
+        except UnicodeDecodeError as exc:
+            _add_break(breaks, "ENV_BLOB_MISSING", f"Environment blob {sha} invalid UTF-8: {exc}", sha256=sha)
+
+    if isinstance(result_obj, Mapping) and isinstance(result_obj.get("declared_metrics"), Mapping):
+        from packaging.utils import canonicalize_name
+        from packaging.version import InvalidVersion, Version
+
+        for dm_uid, dm in result_obj["declared_metrics"].items():
+            if not isinstance(dm, Mapping) or dm.get("source") != "entry_point":
+                continue
+            pkg = str(dm.get("package") or "").partition("[")[0].strip()
+            ver = str(dm.get("version") or "").strip()
+            if not pkg or not ver:
+                continue
+            pkg_norm = canonicalize_name(pkg)
+            for sha, blob in loaded_env_blobs:
+                pkgs = blob.get("packages")
+                if not isinstance(pkgs, Mapping):
+                    continue
+                norm_pkgs = {canonicalize_name(str(k)): str(v) for k, v in pkgs.items() if isinstance(k, str)}
+                if pkg_norm not in norm_pkgs:
+                    continue
+                env_ver = norm_pkgs[pkg_norm]
+                try:
+                    mismatch = Version(env_ver) != Version(ver)
+                except InvalidVersion:
+                    mismatch = env_ver.strip() != ver.strip()
+                if mismatch:
+                    _add_break(
+                        breaks,
+                        "METRIC_ENV_DRIFT",
+                        f"Use {dm_uid!r} declared {pkg_norm}=={ver}, but env_blob {sha[:12]} recorded {env_ver}",
+                        use_id=dm_uid,
+                        sha256=sha,
+                    )
 
     # Input SHA verification (for any input blob stored in CAS and consistency between manifests and result)
     manifest_by_cell: dict[str, list[Mapping[str, Any]]] = {}
@@ -1272,13 +1311,16 @@ def _check_tier_chain(
         return 0
 
     absent_count = 0
-    for section, sha_key in (
+    audit_sections = [
         ("declarations", "sha256"),
         ("inputs", "sha256"),
         ("arrays", "bundle_sha256"),
         ("sealed_dumps", "dump_sha256"),
         ("env_blobs", "sha256"),
-    ):
+    ]
+    if "metric_artifacts" in t3_manifest:
+        audit_sections.append(("metric_artifacts", "sha256"))
+    for section, sha_key in audit_sections:
         entries = t3_manifest.get(section, [])
         if not isinstance(entries, list):
             _add_break(breaks, "TIER_LINK_BROKEN:T3", f"T3 manifest section {section!r} must be a list")
@@ -1292,6 +1334,8 @@ def _check_tier_chain(
             norm_sha = member_sha.strip().lower() if isinstance(member_sha, str) and member_sha.strip() else ""
             if status == "absent":
                 absent_count += 1
+            elif status == "metadata_only" and section == "metric_artifacts":
+                continue
             elif status == "withheld":
                 if not norm_sha or not isinstance(item.get("reason"), str) or not item["reason"].strip():
                     _add_break(

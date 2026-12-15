@@ -715,48 +715,62 @@ def _evaluate_c4(
             tol_by_use.setdefault(uid, tols_by_id[str(tid).strip()])
 
     for uid in sorted(counted_uses):
-        nc_json, nc_npz = _nc_path(store, record_id, uid)
-        if not nc_json.is_file():
-            issues.append(f"missing negative-control evidence for use {uid!r} at {nc_json}")
-            continue
-        try:
-            nc_data = json.loads(nc_json.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            issues.append(f"corrupt negative-control evidence for use {uid!r}: {exc}")
-            continue
-        if not isinstance(nc_data, Mapping) or not str(nc_data.get("run_id") or "").strip():
-            issues.append(f"negative-control evidence for use {uid!r} missing run_id")
-            continue
-        if int(nc_data.get("n_crashed") or 0) != 0:
-            issues.append(f"negative-control run for use {uid!r} crashed (n_crashed={nc_data.get('n_crashed')})")
-            continue
-        if "n_failed" in nc_data and int(nc_data.get("n_failed") or 0) == 0:
-            issues.append(f"negative-control run for use {uid!r} did not fail (n_failed=0)")
-            continue
-        if nc_data.get("passed") is False:
-            issues.append(f"negative-control run for use {uid!r} failed discrimination check (passed=False)")
-            continue
-        if nc_data.get("discriminated") is False:
-            issues.append(f"negative-control run for use {uid!r} has discriminated=False")
-            continue
-        if nc_data.get("verdict") == "pass":
-            issues.append(f"negative-control run for use {uid!r} passed gating metric instead of failing")
-            continue
-        has_raw_evidence = nc_npz.is_file() or isinstance(nc_data.get("per_input"), Mapping)
-        if uid in uses_by_id and has_raw_evidence:
-            if not _nc_failed_gating_metric(
-                nc_data,
-                nc_npz,
-                use=uses_by_id[uid],
-                tol=tol_by_use.get(uid),
+        use_entry = uses_by_id.get(uid) or {}
+        neg_list = use_entry.get("negative_controls")
+        if isinstance(neg_list, Sequence) and not isinstance(neg_list, (str, bytes)) and neg_list:
+            nc_ids: list[str | None] = [
+                str(item["id"]).strip()
+                for item in neg_list
+                if isinstance(item, Mapping) and isinstance(item.get("id"), str) and item["id"].strip()
+            ]
+        else:
+            nc_ids = [None]
+        for nc_id in nc_ids:
+            nc_json, nc_npz = _nc_path(store, record_id, uid, nc_id=nc_id)
+            nc_label = f"{uid} ({nc_id})" if nc_id is not None else uid
+            if not nc_json.is_file():
+                issues.append(f"missing negative-control evidence for use {nc_label!r} at {nc_json}")
+                continue
+            try:
+                nc_data = json.loads(nc_json.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                issues.append(f"corrupt negative-control evidence for use {nc_label!r}: {exc}")
+                continue
+            if not isinstance(nc_data, Mapping) or not str(nc_data.get("run_id") or "").strip():
+                issues.append(f"negative-control evidence for use {nc_label!r} missing run_id")
+                continue
+            if int(nc_data.get("n_crashed") or 0) != 0:
+                issues.append(f"negative-control run for use {nc_label!r} crashed (n_crashed={nc_data.get('n_crashed')})")
+                continue
+            if "n_failed" in nc_data and int(nc_data.get("n_failed") or 0) == 0:
+                issues.append(f"negative-control run for use {nc_label!r} did not fail (n_failed=0)")
+                continue
+            if nc_data.get("passed") is False:
+                issues.append(f"negative-control run for use {nc_label!r} failed discrimination check (passed=False)")
+                continue
+            if nc_data.get("discriminated") is False:
+                issues.append(f"negative-control run for use {nc_label!r} has discriminated=False")
+                continue
+            if nc_data.get("verdict") == "pass":
+                issues.append(f"negative-control run for use {nc_label!r} passed gating metric instead of failing")
+                continue
+            has_raw_evidence = nc_npz.is_file() or isinstance(nc_data.get("per_input"), Mapping)
+            if uid in uses_by_id and has_raw_evidence:
+                if not _nc_failed_gating_metric(
+                    nc_data,
+                    nc_npz,
+                    use=uses_by_id[uid],
+                    tol=tol_by_use.get(uid),
+                    store=store,
+                    record_id=record_id,
+                ):
+                    issues.append(f"negative-control run for use {nc_label!r} did not fail gating metric as expected")
+            elif not (
+                (isinstance(nc_data.get("n_failed"), int) and nc_data["n_failed"] > 0)
+                or nc_data.get("discriminated") is True
+                or nc_data.get("verdict") == "fail"
             ):
-                issues.append(f"negative-control run for use {uid!r} did not fail gating metric as expected")
-        elif not (
-            (isinstance(nc_data.get("n_failed"), int) and nc_data["n_failed"] > 0)
-            or nc_data.get("discriminated") is True
-            or nc_data.get("verdict") == "fail"
-        ):
-            issues.append(f"negative-control run for use {uid!r} lacks array/per_input failure evidence")
+                issues.append(f"negative-control run for use {nc_label!r} lacks array/per_input failure evidence")
 
     for supp in result_obj.get("supplementary", ()) or ():
         if isinstance(supp, Mapping) and supp.get("ran") is True and supp.get("negative_control_failed") is not True:

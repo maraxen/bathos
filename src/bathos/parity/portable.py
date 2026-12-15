@@ -338,6 +338,26 @@ def export_portable_record(
     withheld_entries: list[dict[str, Any]] = []
     withheld_cas_shas: set[str] = set()
 
+    active_metric_shas: set[str] = set()
+    raw_decl_metrics = result_obj.get("declared_metrics")
+    if isinstance(raw_decl_metrics, Mapping):
+        for dm in raw_decl_metrics.values():
+            if isinstance(dm, Mapping) and isinstance(dm.get("sha256"), str):
+                s = dm["sha256"].strip().lower()
+                if is_sha256_hex(s):
+                    active_metric_shas.add(s)
+    for item in t3_manifest.get("metric_artifacts", ()) or ():
+        if not isinstance(item, Mapping):
+            continue
+        raw_sha = item.get("sha256")
+        sha_norm = raw_sha.strip().lower() if isinstance(raw_sha, str) and raw_sha.strip() else ""
+        if sha_norm and is_sha256_hex(sha_norm):
+            active_metric_shas.add(sha_norm)
+        if item.get("status") == "withheld":
+            raise PortableRecordError(
+                f"METRIC_ARTIFACT_WITHHELD: cannot export record with withheld metric_artifacts member {sha_norm}"
+            )
+
     for section, sha_key in (
         ("declarations", "sha256"),
         ("inputs", "sha256"),
@@ -374,6 +394,10 @@ def export_portable_record(
 
     resolved_withheld_reasons: dict[str, tuple[str, str]] = {}
     for req_sha, reason in sorted(withheld_arg_map.items()):
+        if req_sha in active_metric_shas:
+            raise PortableRecordError(
+                f"METRIC_ARTIFACT_WITHHELD: cannot withhold active metric artifact sha256 {req_sha!r}"
+            )
         if req_sha in known_t3_shas:
             resolved_withheld_reasons[req_sha] = (known_t3_shas[req_sha], reason)
         elif req_sha in canon_to_bundle:
@@ -404,6 +428,26 @@ def export_portable_record(
         if isinstance(dual_sha, str) and is_sha256_hex(dual_sha.strip().lower()):
             cas_shas.add(dual_sha.strip().lower())
 
+    active_metric_shas: set[str] = set()
+    raw_decl_metrics = result_obj.get("declared_metrics")
+    if isinstance(raw_decl_metrics, Mapping):
+        for dm in raw_decl_metrics.values():
+            if isinstance(dm, Mapping) and isinstance(dm.get("sha256"), str):
+                s = dm["sha256"].strip().lower()
+                if is_sha256_hex(s):
+                    active_metric_shas.add(s)
+    for item in t3_manifest.get("metric_artifacts", ()) or ():
+        if not isinstance(item, Mapping):
+            continue
+        raw_sha = item.get("sha256")
+        sha_norm = raw_sha.strip().lower() if isinstance(raw_sha, str) and raw_sha.strip() else ""
+        if sha_norm and is_sha256_hex(sha_norm):
+            active_metric_shas.add(sha_norm)
+        if item.get("status") == "withheld":
+            raise PortableRecordError(
+                f"METRIC_ARTIFACT_WITHHELD: cannot export record with withheld metric_artifacts member {sha_norm}"
+            )
+
     for section, sha_key in (
         ("declarations", "sha256"),
         ("inputs", "sha256"),
@@ -421,6 +465,21 @@ def export_portable_record(
                     cas_shas.add(s)
                     if section == "sealed_dumps":
                         _collect_sealed_dump_case_blobs(store, s, cas_shas)
+    for item in t3_manifest.get("metric_artifacts", ()) or ():
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("status") == "absent":
+            absent_entries.append({"section": "metric_artifacts", **dict(item)})
+            continue
+        if item.get("status") == "present":
+            raw_sha = item.get("sha256")
+            if isinstance(raw_sha, str) and is_sha256_hex(raw_sha.strip().lower()):
+                s = raw_sha.strip().lower()
+                if s in withheld_cas_shas:
+                    raise PortableRecordError(
+                        f"METRIC_ARTIFACT_WITHHELD: cannot withhold active metric artifact sha256 {s!r}"
+                    )
+                cas_shas.add(s)
 
     # Basis-evidence sealed dumps in tolerances
     for tol in declaration.get("tolerance", ()) or ():
@@ -1141,6 +1200,33 @@ def import_portable_record(
     with tempfile.TemporaryDirectory(prefix="bth_portable_import_") as tmp_dir_str:
         staging_dir = Path(tmp_dir_str)
         manifest, staged, expected_members = _stream_verify_tar_to_staging(tar_p, staging_dir)
+
+        rf = manifest["record_files"]
+        staged_withheld = {
+            str(w.get("sha256", "")).strip().lower()
+            for w in manifest.get("withheld", ()) or ()
+            if isinstance(w, Mapping) and w.get("sha256")
+        }
+        if staged_withheld:
+            staged_metric_shas: set[str] = set()
+            for rf_k in ("result", "bundle"):
+                sp_path = staged[str(rf[rf_k]["tar_path"])][0]
+                try:
+                    sp_obj = json.loads(sp_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError, UnicodeDecodeError):
+                    sp_obj = {}
+                if isinstance(sp_obj, Mapping):
+                    for dm in (sp_obj.get("declared_metrics") or {}).values() if isinstance(sp_obj.get("declared_metrics"), Mapping) else ():
+                        if isinstance(dm, Mapping) and isinstance(dm.get("sha256"), str):
+                            staged_metric_shas.add(dm["sha256"].strip().lower())
+                    for ma in sp_obj.get("metric_artifacts") or ():
+                        if isinstance(ma, Mapping) and isinstance(ma.get("sha256"), str):
+                            staged_metric_shas.add(ma["sha256"].strip().lower())
+            overlap_m = sorted(staged_metric_shas & staged_withheld)
+            if overlap_m:
+                raise PortableRecordError(
+                    f"METRIC_ARTIFACT_WITHHELD: portable archive attempts to withhold active metric artifact(s) {overlap_m}"
+                )
 
         record_id = validate_safe_store_segment(str(manifest["record_id"]), "record_id")
         target_out_dir = (

@@ -158,7 +158,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "cisternal", specifier = ">=0.1.16" },
-    { name = "cisternal-core", extras = ["numpy"], specifier = ">=0.1.0" },
+    { name = "cisternal-core", extras = ["numpy"], specifier = ">=0.1.1" },
     { name = "cyclopts", specifier = ">=4.18.0" },
     { name = "duckdb", specifier = ">=2.0.0.dev2610011535" },
     { name = "fastapi", marker = "extra == 'viz'", specifier = ">=0.110" },
@@ -214,8 +214,8 @@ compare = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cisternal-core", specifier = ">=0.1.0" },
-    { name = "cisternal-core", extras = ["numpy"], marker = "extra == 'compare'", specifier = ">=0.1.0" },
+    { name = "cisternal-core", specifier = ">=0.1.1" },
+    { name = "cisternal-core", extras = ["numpy"], marker = "extra == 'compare'", specifier = ">=0.1.1" },
 ]
 provides-extras = ["compare"]
 
@@ -383,11 +383,11 @@ wheels = [
 
 [[package]]
 name = "cisternal-core"
-version = "0.1.0"
+version = "0.1.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/49/20/89895f4403efd42568d3424a2d73def42148fee99bcbd289c5463d226035/cisternal_core-0.1.0.tar.gz", hash = "sha256:082ef4c665f770a2b3fad9feb179403bbe937c9d7f7876f3a5dd5c3cf5ba7e82", size = 80088, upload-time = "2026-12-10T19:39:13.183Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/36/aa/6459a2dfb8530b02e454c2d592bc9e7364fa71c4e28498c9ac58772f3562/cisternal_core-0.1.1.tar.gz", hash = "sha256:1744f5ca1bf266b1c83a6ec7c9d48fb955fb11f3749e8396fff87a0cf403549f", size = 80949, upload-time = "2026-12-15T21:34:30.318Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1f/cc/fede1c49a95ed0cd3edf8a33e4524e2773f2b802cd3ba0f22f5807fb9a4a/cisternal_core-0.1.0-py3-none-any.whl", hash = "sha256:baf49f8f2d0f0c93e92f98a6de6fd55400d75c1a39312ac95dcfb6123b95f7fc", size = 65928, upload-time = "2026-12-10T19:39:12.422Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/65/29662b345b2c32efee9f46cf9d3d3fe0bbcfd1ac9d176545f5d01543d82e/cisternal_core-0.1.1-py3-none-any.whl", hash = "sha256:eae856cb5f28576569194a1237185bd3ef842a5e400545f7996b6c487509930b", size = 65988, upload-time = "2026-12-15T21:34:29.349Z" },
 ]
 
 [package.optional-dependencies]

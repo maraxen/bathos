@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from bathos.parity.corpus import CorpusError, check_corpus_disjointness, load_corpus_list
+from bathos.parity.grader_kinds import resolve_file_pinned_metric_bytes
 from bathos.parity.judgement import load_judgement
 from bathos.parity.ledger import (
     KIND_DECLARATION,
@@ -41,6 +42,7 @@ from bathos.parity.schema import (
     compute_cell_id,
     load_verifier_only_toml,
     parse_base_record_ref,
+    parse_use_metric_spec,
     validate_declaration,
 )
 from bathos.parity.store import (
@@ -439,6 +441,64 @@ def _check_use_precedents(data: Mapping[str, Any], store: ParityStore) -> None:
         raise ParityValidationError(issues)
 
 
+def _anchor_declared_file_pinned_metrics(
+    data: Mapping[str, Any],
+    *,
+    record_root: Path,
+    store: ParityStore,
+) -> None:
+    """Verify and CAS-anchor any ``file_pinned`` metric artifacts referenced by *data*."""
+    parity_sec = data.get("parity")
+    parity_mode = str(parity_sec.get("mode", "confirmatory")).strip() if isinstance(parity_sec, Mapping) else "confirmatory"
+    impl_sec = data.get("implementation")
+    target_roots: list[str] = []
+    if isinstance(impl_sec, Mapping) and isinstance(impl_sec.get("repo"), str) and impl_sec["repo"].strip():
+        target_roots.append(impl_sec["repo"].strip())
+    ref_roots: list[str] = []
+    for ref in data.get("reference", ()) or ():
+        if isinstance(ref, Mapping):
+            ident = ref.get("identity")
+            if isinstance(ident, Mapping) and isinstance(ident.get("repo"), str) and ident["repo"].strip():
+                ref_roots.append(ident["repo"].strip())
+
+    candidate_uses: list[Mapping[str, Any]] = []
+    for u in data.get("use", ()) or ():
+        if isinstance(u, Mapping):
+            candidate_uses.append(u)
+            pa = u.get("precision_amplification")
+            if isinstance(pa, Mapping) and isinstance(pa.get("fallback_use"), Mapping):
+                candidate_uses.append(pa["fallback_use"])
+    for cell in data.get("cell_plan", ()) or ():
+        if isinstance(cell, Mapping):
+            inc = cell.get("incompatibility")
+            if isinstance(inc, Mapping) and isinstance(inc.get("fallback_use"), Mapping):
+                candidate_uses.append(inc["fallback_use"])
+
+    anchored: set[str] = set()
+    for u in candidate_uses:
+        m = u.get("metric")
+        if not isinstance(m, Mapping):
+            continue
+        parsed = parse_use_metric_spec(m, parity_mode=parity_mode)
+        if parsed["source"] != "file_pinned":
+            continue
+        sha = str(parsed["sha256"]).lower()
+        if sha in anchored:
+            continue
+        metric_bytes = resolve_file_pinned_metric_bytes(
+            rel_file=str(parsed["file"]),
+            expected_sha256=sha,
+            requires_scipy=bool(parsed["requires_scipy"]),
+            record_root=record_root,
+            store=store,
+            prefer_cas_metrics=False,
+            target_repo_roots=target_roots,
+            reference_repo_roots=ref_roots,
+        )
+        store.put_bytes(metric_bytes)
+        anchored.add(sha)
+
+
 def declare_parity_record(
     decl_path: Path | str,
     *,
@@ -470,6 +530,7 @@ def declare_parity_record(
     _check_spec_sha256_chain(record_id, data, store)
     _check_chained_record_cycles(record_id, data, store)
     _check_corpus_lists(data, store)
+    _anchor_declared_file_pinned_metrics(data, record_root=path.parent, store=store)
     decl_sha = store.put_bytes(raw_bytes)
     blob_path = store.blob_path(decl_sha)
 

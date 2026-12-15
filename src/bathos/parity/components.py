@@ -686,6 +686,7 @@ def _check_single_array_nondegeneracy(
     expected_value: Any,
     atol: float,
     rtol: float,
+    allow_constant_true_mask: bool = False,
 ) -> list[str]:
     reasons: list[str] = []
     if expected_shape is not None and tuple(arr.shape) != tuple(int(d) for d in expected_shape):
@@ -712,6 +713,9 @@ def _check_single_array_nondegeneracy(
     if arr.size > 1:
         if np.all(arr == 0):
             reasons.append(f"{side}:all_zero")
+        elif allow_constant_true_mask and arr.dtype == np.bool_ and bool(np.all(arr)):
+            # An unpadded all-True boolean mask alongside payload outputs is valid; all-False remains all_zero.
+            pass
         else:
             flat = arr.reshape(-1)
             if (not is_float or np.all(np.isfinite(flat))) and bool(np.all(flat == flat[0])):
@@ -730,6 +734,7 @@ def check_tensor_nondegeneracy(
     atol: float = 0.0,
     rtol: float = 0.0,
     allow_all_nonfinite_matching_masks: bool = False,
+    allow_constant_true_mask: bool = False,
 ) -> NondegeneracyResult:
     """Check shape, dtype, finiteness (relative to ref), and non-constancy for a pair of tensors (§3.5 rule 4)."""
     a = np.asarray(ours)
@@ -755,6 +760,7 @@ def check_tensor_nondegeneracy(
                 expected_value=expected_value,
                 atol=atol,
                 rtol=rtol,
+                allow_constant_true_mask=allow_constant_true_mask,
             )
         )
         reasons.extend(
@@ -767,6 +773,7 @@ def check_tensor_nondegeneracy(
                 expected_value=expected_value,
                 atol=atol,
                 rtol=rtol,
+                allow_constant_true_mask=allow_constant_true_mask,
             )
         )
         # Expected finiteness comes from the reference side (§3.5 rule 4).
@@ -882,6 +889,12 @@ def check_cell_nondegeneracy(
         for name in sorted(o_map):
             o_arr = np.asarray(o_map[name])
             r_arr = np.asarray(r_map[name])
+            is_companion_mask = (
+                len(o_map) > 1
+                and (name == "mask" or name.endswith("_mask"))
+                and o_arr.dtype == np.bool_
+                and r_arr.dtype == np.bool_
+            )
             t_res = check_tensor_nondegeneracy(
                 o_arr,
                 r_arr,
@@ -889,6 +902,7 @@ def check_cell_nondegeneracy(
                 expected_value=eff_expected,
                 atol=atol,
                 rtol=rtol,
+                allow_constant_true_mask=is_companion_mask,
             )
             if t_res.status != "nondegenerate":
                 reasons.extend(f"{name}:{r}" for r in t_res.reasons)

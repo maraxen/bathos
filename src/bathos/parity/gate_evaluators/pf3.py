@@ -534,6 +534,7 @@ def _eval_g12(payload: Mapping[str, Any], disabled: bool) -> bool:
 
             try:
                 site_files = plugin_spec.get("site_files")
+                site_dir: Path | None = None
                 if isinstance(site_files, Mapping):
                     site_dir = tmp / "plugin_site"
                     site_dir.mkdir(parents=True, exist_ok=True)
@@ -542,15 +543,16 @@ def _eval_g12(payload: Mapping[str, Any], disabled: bool) -> bool:
                         fpath.parent.mkdir(parents=True, exist_ok=True)
                         fpath.write_text(str(content), encoding="utf-8")
                     if plugin_spec.get("pin_sha_file"):
-                        target_f = site_dir / str(plugin_spec["pin_sha_file"])
+                        rel_pin = str(plugin_spec["pin_sha_file"])
+                        target_f = site_dir / rel_pin
                         sha = hashlib.sha256(target_f.read_bytes()).hexdigest()
-                        impl = f"{impl}@{sha}"
+                        attr_part = impl.split(":", 1)[1].split("@", 1)[0] if ":" in impl else "metric"
+                        impl = f"file:{rel_pin}:{attr_part}@{sha}"
                     if plugin_spec.get("is_evidence_script_dir"):
                         ev_f = site_dir / str(plugin_spec.get("evidence_script_name", "run_ev.py"))
                         ev_f.write_text("def run():\n    return 1\n", encoding="utf-8")
                         ev_paths.append(ev_f)
                         ev_shas.append(hashlib.sha256(ev_f.read_bytes()).hexdigest())
-                    os.environ["PYTHONPATH"] = f"{site_dir}{os.pathsep}{prev_pp}" if prev_pp else str(site_dir)
 
                 run_plugin_metric_subprocess(
                     impl=impl,
@@ -559,6 +561,7 @@ def _eval_g12(payload: Mapping[str, Any], disabled: bool) -> bool:
                     ref_arrays=ref_arrays,
                     evidence_script_paths=ev_paths,
                     evidence_script_shas=ev_shas,
+                    record_root=site_dir,
                 )
             except (ParityValidationError, ValueError, RuntimeError):
                 return True
