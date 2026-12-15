@@ -1337,7 +1337,15 @@ def _check_tier_chain(
             elif status == "metadata_only" and section == "metric_artifacts":
                 continue
             elif status == "withheld":
-                if not norm_sha or not isinstance(item.get("reason"), str) or not item["reason"].strip():
+                if section == "metric_artifacts":
+                    _add_break(
+                        breaks,
+                        "METRIC_ARTIFACT_WITHHELD",
+                        f"T3 metric_artifacts[{idx}] ({norm_sha or 'unknown'}) cannot be withheld",
+                        section=section,
+                        sha256=norm_sha,
+                    )
+                elif not norm_sha or not isinstance(item.get("reason"), str) or not item["reason"].strip():
                     _add_break(
                         breaks,
                         "TIER_LINK_BROKEN:T3",

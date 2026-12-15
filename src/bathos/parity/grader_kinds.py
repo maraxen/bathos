@@ -107,7 +107,6 @@ _METRIC_ALLOWED_STDLIB = frozenset(
         "json",
         "math",
         "numbers",
-        "operator",
         "re",
         "statistics",
         "struct",
@@ -132,6 +131,10 @@ _METRIC_BANNED_NAMES = frozenset(
         "object",
         "memoryview",
         "breakpoint",
+        "input",
+        "attrgetter",
+        "methodcaller",
+        "itemgetter",
     }
 )
 _METRIC_BANNED_ATTR_PREFIXES = ("f_", "tb_", "gi_", "cr_", "ag_", "co_")
@@ -153,6 +156,7 @@ import io
 import json
 import os
 import random
+import resource
 import sys
 from pathlib import Path
 import numpy as np
@@ -167,22 +171,26 @@ from bathos.parity.npy_stdlib import RawArray, decode_npz
 _ALLOWED_STDLIB = frozenset({
     "__future__", "array", "bisect", "cmath", "collections", "copy",
     "dataclasses", "decimal", "enum", "fractions", "functools", "heapq",
-    "itertools", "json", "math", "numbers", "operator", "re",
+    "itertools", "json", "math", "numbers", "re",
     "statistics", "struct", "typing",
 })
 _BANNED_NAMES = frozenset({
     "eval", "exec", "compile", "__import__", "open", "getattr", "setattr",
     "delattr", "vars", "globals", "locals", "dir", "type", "object",
-    "memoryview", "breakpoint",
+    "memoryview", "breakpoint", "input", "attrgetter", "methodcaller", "itemgetter",
 })
 _BANNED_PREFIXES = ("f_", "tb_", "gi_", "cr_", "ag_", "co_")
 _BANNED_ATTRS = frozenset({"format", "format_map"})
 _BLOCKED_AUDIT_EXACT = frozenset({
-    "open", "os.open", "os.scandir", "os.listdir", "os.stat", "os.lstat",
+    "open", "exec", "compile",
+    "os.open", "os.scandir", "os.listdir", "os.stat", "os.lstat",
     "os.system", "os.popen", "os.fork", "os.posix_spawn",
+    "os.mkdir", "os.rmdir", "os.unlink", "os.remove", "os.rename",
+    "os.replace", "os.chmod", "os.chown", "os.symlink", "os.link", "os.exec",
+    "sys._getframe", "sys.addaudithook", "sys.settrace", "sys.setprofile",
 })
 _BLOCKED_AUDIT_PREFIXES = (
-    "socket.", "urllib.", "http.", "ftplib.", "subprocess.", "ctypes.", "importlib.",
+    "os.", "shutil.", "socket.", "urllib.", "http.", "ftplib.", "subprocess.", "ctypes.", "importlib.",
 )
 
 def _fail(code, msg, exit_code=4):
@@ -466,22 +474,31 @@ if not has_var_kw:
     if missing_kw:
         _fail("G12_PLUGIN_SIGNATURE_ERROR", f"metric {attr_name!r} missing kwargs {missing_kw}", 4)
 
-# Phase B: Call Phase — strip open, enforce RLIMIT_AS, arm deny-all audit hook
-try:
-    import resource
+# Phase B: Call Phase — enforce RLIMIT_AS, strip dangerous builtins, arm deny-all audit hook
+if hasattr(resource, "RLIMIT_AS"):
     limit_bytes = 4096 * 1024 * 1024
     soft, hard = resource.getrlimit(resource.RLIMIT_AS)
     new_soft = limit_bytes if hard == resource.RLIM_INFINITY else min(limit_bytes, hard)
     if soft == resource.RLIM_INFINITY or soft > new_soft:
         resource.setrlimit(resource.RLIMIT_AS, (new_soft, hard))
-except Exception:
-    pass
 
 for _k in ("payload", "metric_source_text", "allowed_dist_records", "_saved_sys_path", "mpath", "origin", "dist_root", "dist_files"):
     globals().pop(_k, None)
 
-if hasattr(builtins, "open"):
-    delattr(builtins, "open")
+_PHASE_B_STRIP_GLOBAL = (
+    "eval", "exec", "compile", "setattr",
+    "vars", "globals", "locals", "dir",
+    "open", "breakpoint", "input", "delattr",
+)
+_PHASE_B_STRIP_METRIC = _PHASE_B_STRIP_GLOBAL + ("getattr",)
+for _bname in _PHASE_B_STRIP_GLOBAL:
+    builtins.__dict__.pop(_bname, None)
+
+_metric_builtins = dict(builtins.__dict__)
+for _bname in _PHASE_B_STRIP_METRIC:
+    _metric_builtins.pop(_bname, None)
+if isinstance(getattr(fn, "__globals__", None), dict):
+    fn.__globals__["__builtins__"] = _metric_builtins
 
 _audit_violations = []
 def _call_audit_hook(event, args):

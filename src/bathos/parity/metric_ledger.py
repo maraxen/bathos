@@ -905,10 +905,9 @@ def lookup_g18_precedent_data(
     unresolved: list[str] = []
     overturned_citations: list[str] = []
     for fid in followed:
-        match = None
-        if use_tuple is not None and fid == use_tuple[0] and use_tuple in tuple_index:
-            match = tuple_index[use_tuple]
-        if match is None:
+        if use_tuple is not None and fid == use_tuple[0]:
+            match = tuple_index.get(use_tuple)
+        else:
             match = index.get(fid)
         if match is None:
             unresolved.append(fid)

@@ -424,7 +424,7 @@ def _extract_use_diff_entries(
             AmendmentEntry(
                 entry_id=f"{prefix}:{use_id}.negative_control",
                 kind="negative_control",
-                route=ROUTE_P,
+                route=None,
                 status="uncleared",
                 from_baseline_diff=True,
                 scope_cell_ids=scope_cells,

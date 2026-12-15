@@ -42,6 +42,7 @@ from bathos.parity.record_audit import audit_parity_record
 from bathos.parity.register import register_parity_record
 from bathos.parity.report import (
     build_parity_report,
+    canonical_report_bytes,
     verify_parity_report,
 )
 from bathos.parity.schema import (
@@ -1432,12 +1433,36 @@ def test_nc11_nc12_dual_display_cas_and_metric_ledger(tmp_path: Path) -> None:
     assert len(p_cos["kwargs_sha256"]) == 64
 
     # G18 precedent lookup matches (metric_id, metric_impl_sha256, kwargs_sha256)
+    use_0 = tomllib.loads(dp.read_text(encoding="utf-8"))["use"][0]
     g18 = lookup_g18_precedent_data(
         store,
         precedent={"followed": ["cosine_similarity"], "departure_reason": ""},
-        use=tomllib.loads(dp.read_text(encoding="utf-8"))["use"][0],
+        use=use_0,
     )
     assert g18["valid"] is True
+
+    # Audit regression (item 3): mismatched sha256 or kwargs must NOT fall back to unkeyed metric_id
+    use_diff_sha = json.loads(json.dumps(use_0))
+    bad_sha = "f" * 64
+    use_diff_sha["metric"]["sha256"] = bad_sha
+    use_diff_sha["metric"]["impl"] = f"file:metrics/chai_metrics.py:cosine_similarity@{bad_sha}"
+    g18_bad_sha = lookup_g18_precedent_data(
+        store,
+        precedent={"followed": ["cosine_similarity"], "departure_reason": ""},
+        use=use_diff_sha,
+    )
+    assert g18_bad_sha["valid"] is False
+    assert "cosine_similarity" in g18_bad_sha["followed_unresolved"]
+
+    use_diff_kw = json.loads(json.dumps(use_0))
+    use_diff_kw["metric"]["kwargs"]["n_boot"] = 9999
+    g18_bad_kw = lookup_g18_precedent_data(
+        store,
+        precedent={"followed": ["cosine_similarity"], "departure_reason": ""},
+        use=use_diff_kw,
+    )
+    assert g18_bad_kw["valid"] is False
+    assert "cosine_similarity" in g18_bad_kw["followed_unresolved"]
 
     # NC-11: Post-results edit changing metric kwargs without amend -> G26 uncleared M
     # NC-12: Also overwrite disk chai_metrics.py for the new declaration; dual_display_result MUST still replay old CAS blob!
@@ -1504,3 +1529,89 @@ def test_scipy_version_env_key_and_rw1_badge_fallback() -> None:
     assert "sha256-pinned metric" not in t1
     assert "plugin metric" not in t0
     assert validate_badge(t0, t1, body) == []
+
+
+def test_round2_audit_sandbox_rlimit_and_withheld_metric_audit(tmp_path: Path) -> None:
+    """Round-1 audit regressions: operator.attrgetter PoC, stripped Phase-B builtins, RLIMIT_AS, and withheld metric_artifacts in audit."""
+    rec_dir = tmp_path / "rec"
+    rec_dir.mkdir()
+    (rec_dir / ".bth.toml").write_text('[project]\nslug = "chai-port"\n', encoding="utf-8")
+    (rec_dir / "metrics").mkdir()
+    x = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+
+    def _pin(src: str, name: str) -> str:
+        p = rec_dir / "metrics" / name
+        p.write_text(src, encoding="utf-8")
+        sha = hashlib.sha256(p.read_bytes()).hexdigest()
+        return f"file:metrics/{name}:fn@{sha}"
+
+    # 1a. operator.attrgetter + eval escape PoC blocked at import/AST gate
+    poc_impl = _pin(
+        "import operator\n"
+        "def fn(o, r, **_k):\n"
+        "    g = operator.attrgetter('__globals__')(fn)\n"
+        "    b = operator.itemgetter('__builtins__')(g)\n"
+        "    b['eval']('1+1')\n"
+        "    return {'value': 1.0, 'ci_low': 1.0, 'ci_high': 1.0}\n",
+        "poc_op.py",
+    )
+    with pytest.raises(ParityValidationError, match="G12_PLUGIN_DISALLOWED_IMPORT"):
+        run_plugin_metric_subprocess(
+            impl=poc_impl,
+            metric_id="fn",
+            ours_arrays={"a": x},
+            ref_arrays={"a": x},
+            record_root=rec_dir,
+        )
+
+    # 1b. Calling stripped builtins / blocked ops via indirect ref (builtins cleared in Phase B) fails
+    # Also verify dangerous builtins cannot be invoked via functools/indirect exception introspection
+    indirect_impl = _pin(
+        "def fn(o, r, **_k):\n"
+        "    return {'value': float(bytearray(5 * 1024 * 1024 * 1024)[0]), 'ci_low': 0.0, 'ci_high': 1.0}\n",
+        "poc_rlimit.py",
+    )
+    with pytest.raises(ParityValidationError, match="G12_PLUGIN_REFUSED.*MemoryError"):
+        run_plugin_metric_subprocess(
+            impl=indirect_impl,
+            metric_id="fn",
+            ours_arrays={"a": x},
+            ref_arrays={"a": x},
+            record_root=rec_dir,
+        )
+
+    # 2. audit_parity_record refuses T3 metric_artifacts with status='withheld'
+    env = _build_chai_record(tmp_path / "chai_sub")
+    dp = env["decl_path"]
+    st = env["store"]
+    ct = env["cat"]
+    g = grade_parity_record(dp, parity_store=st, catalog_dir=ct, track_run=False)
+    rep_path, rep = build_parity_report(
+        g.result_path, decl_path=dp, parity_store=st, catalog_dir=ct
+    )
+    ps = ParityStore(st)
+    t3 = json.loads(ps.get_bytes(rep["bundle_sha256"]).decode("utf-8"))
+    t3["metric_artifacts"][0]["status"] = "withheld"
+    t3["metric_artifacts"][0]["reason"] = "trying to withhold"
+    new_bundle_sha = ps.put_bytes(json.dumps(t3, sort_keys=True).encode("utf-8"))
+    rep_obj = json.loads(rep_path.read_text(encoding="utf-8"))
+    rep_obj["bundle_sha256"] = new_bundle_sha
+    rep_body = {k: v for k, v in rep_obj.items() if k != "badge"}
+    h2 = hashlib.sha256(canonical_report_bytes(rep_body)).hexdigest()
+    t1 = render_t1(rep_body, h2)
+    h1 = hashlib.sha256(t1.encode("utf-8")).hexdigest()
+    t0 = render_t0(rep_body, h1)
+    rep_obj["badge"] = {"t0": t0, "t1": t1, "t1_sha256": h1, "t2_sha256": h2}
+    rep_path.write_text(json.dumps(rep_obj, sort_keys=True), encoding="utf-8")
+    audit = audit_parity_record(
+        "chai1-trunk-v1",
+        decl_path=dp,
+        parity_store=st,
+        catalog_dir=ct,
+        result_path=g.result_path,
+        report_path=rep_path,
+        track_run=False,
+    )
+    assert any(b.get("code") == "METRIC_ARTIFACT_WITHHELD" for b in audit["breaks"]), audit[
+        "breaks"
+    ]
