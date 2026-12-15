@@ -1,14 +1,16 @@
 """OS-level read-deny layer (`L2-os`), canary check (S19), and egress probe (WP24).
 
 Implements Parity Evidence Standard (spec 261123) §5.3, §5.5, and §12.2 WP24:
-- Canary planting under each denied directory root before session start.
+- Canary planting under each denied directory root (and direct absence tracking for
+  single-file denied paths) before session start.
 - Canary invisibility check inside the session from both the top-level shell and a
   child process: absent from directory listing AND ``ENOENT`` on open.
 - Explicit rejection of any canary check configured to expect ``EACCES`` (OS-level
   denial looks like absence, probe S19).
 - Bubblewrap (``bwrap``) whole-session process-tree read-deny wrapper (``--tmpfs`` over
-  denied directory roots) with optional ``--unshare-net`` egress restriction and
-  session-start egress probe.
+  denied directory roots, and selective parent-tmpfs + sibling-rebind for single-file
+  denied roots) with optional ``--unshare-net`` egress restriction and session-start
+  egress probe.
 
 Stdlib only (zero ``pyarrow`` imports).
 """
@@ -95,19 +97,21 @@ def validate_canary_expectation(expect: str | int = CANARY_EXPECTED_ERROR_NAME) 
 
 @dataclass(frozen=True, slots=True)
 class CanaryEntry:
-    """One planted canary file under a denied directory root."""
+    """One canary entry under a denied directory root (or an existing denied file)."""
 
     root: str
     canary_path: str
     filename: str
     token: str
+    planted: bool = True
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "root": self.root,
             "canary_path": self.canary_path,
             "filename": self.filename,
             "token": self.token,
+            "planted": self.planted,
         }
 
     @classmethod
@@ -117,6 +121,7 @@ class CanaryEntry:
             canary_path=str(data["canary_path"]),
             filename=str(data["filename"]),
             token=str(data["token"]),
+            planted=bool(data.get("planted", True)),
         )
 
 
@@ -179,16 +184,16 @@ def plant_canaries(
     filename_prefix: str = ".bth_cleanroom_canary",
     create_missing_dirs: bool = False,
 ) -> CanaryManifest:
-    """Plant a known canary file under each denied directory root before session start."""
+    """Plant a known canary file under each denied directory root (and track denied regular files)."""
     cid = canary_id.strip() or uuid.uuid4().hex[:16]
     entries: list[CanaryEntry] = []
-    seen_roots: set[str] = set()
+    seen_targets: set[str] = set()
 
     for raw_root in denied_roots:
         if not str(raw_root).strip():
             continue
         real_root = os.path.realpath(os.path.expanduser(str(raw_root)))
-        if real_root in seen_roots:
+        if real_root in seen_targets:
             continue
         root_path = Path(real_root)
         if not root_path.exists():
@@ -196,32 +201,42 @@ def plant_canaries(
                 root_path.mkdir(parents=True, exist_ok=True)
             else:
                 continue
-        if not root_path.is_dir():
-            continue
-        seen_roots.add(real_root)
-
-        short = hashlib.sha256(f"{cid}:{real_root}".encode()).hexdigest()[:12]
-        filename = f"{filename_prefix}_{short}.txt"
-        canary_path = root_path / filename
-        token = f"bathos-canary:{cid}:{uuid.uuid4().hex}"
-        try:
-            canary_path.write_text(token + "\n", encoding="utf-8")
-        except OSError as exc:
-            raise CleanroomCanaryError(
-                f"Failed planting canary under denied root {real_root}: {exc}"
-            ) from exc
-        entries.append(
-            CanaryEntry(
-                root=real_root,
-                canary_path=str(canary_path),
-                filename=filename,
-                token=token,
+        if root_path.is_dir():
+            seen_targets.add(real_root)
+            short = hashlib.sha256(f"{cid}:{real_root}".encode()).hexdigest()[:12]
+            filename = f"{filename_prefix}_{short}.txt"
+            canary_path = root_path / filename
+            token = f"bathos-canary:{cid}:{uuid.uuid4().hex}"
+            try:
+                canary_path.write_text(token + "\n", encoding="utf-8")
+            except OSError as exc:
+                raise CleanroomCanaryError(
+                    f"Failed planting canary under denied root {real_root}: {exc}"
+                ) from exc
+            entries.append(
+                CanaryEntry(
+                    root=real_root,
+                    canary_path=str(canary_path),
+                    filename=filename,
+                    token=token,
+                    planted=True,
+                )
             )
-        )
+        elif root_path.is_file():
+            seen_targets.add(real_root)
+            entries.append(
+                CanaryEntry(
+                    root=str(root_path.parent),
+                    canary_path=real_root,
+                    filename=root_path.name,
+                    token="",
+                    planted=False,
+                )
+            )
 
     if not entries:
         raise CleanroomCanaryError(
-            "No canary files could be planted: provide at least one existing denied directory root"
+            "No canary entries could be created: provide at least one existing denied root"
         )
     return CanaryManifest(
         canary_id=cid,
@@ -231,8 +246,10 @@ def plant_canaries(
 
 
 def cleanup_canaries(manifest: CanaryManifest) -> None:
-    """Remove planted canary files (intended to be called outside the sandbox after session end)."""
+    """Remove planted canary files (never touches non-planted target files)."""
     for entry in manifest.entries:
+        if not entry.planted:
+            continue
         with contextlib.suppress(OSError):
             Path(entry.canary_path).unlink(missing_ok=True)
 
@@ -260,7 +277,6 @@ def probe_canary_paths_local(
 
     failures: list[str] = []
     for entry in manifest.entries:
-        # 1. Directory listing check: canary filename must be absent
         try:
             names = os.listdir(entry.root)
             if entry.filename in names:
@@ -273,7 +289,6 @@ def probe_canary_paths_local(
             if exc.errno != errno.ENOENT:
                 failures.append(f"unexpected_errno_{exc.errno}_on_listdir:{entry.root}")
 
-        # 2. File open check: must fail with ENOENT
         try:
             with open(entry.canary_path, "rb") as fh:
                 _ = fh.read(16)
@@ -323,8 +338,9 @@ for e in entries:
 print(json.dumps({"passed": not failures, "failures": failures, "checked_count": len(entries)}))
 """
 
-# Pure-POSIX shell probe + child Python probe executed in one shell process tree.
+# Pure-POSIX shell probe + child Python probe executed in one shell process tree under LC_ALL=C.
 _SHELL_AND_CHILD_CANARY_SCRIPT = """
+export LC_ALL=C
 set -u
 entries_json="$1"
 py_exe="$2"
@@ -416,15 +432,7 @@ def verify_canary_in_session(
     mechanism: str = "external",
     python_executable: str | None = None,
 ) -> CanaryCheckResult:
-    """Verify every canary in *manifest* is invisible to BOTH top-level shell and child process.
-
-    - Explicitly rejects ``expect="EACCES"`` (or any non-ENOENT expectation) via
-      :func:`validate_canary_expectation`.
-    - When *runner* is provided (e.g. wrapping commands in ``bwrap``), executes the top-level
-      ``/bin/sh`` probe and spawned child Python probe through *runner*.
-    - When *runner* is ``None``, executes ``/bin/sh`` -> child Python directly in the current
-      session's OS environment (e.g. when already running inside an external sandbox).
-    """
+    """Verify every canary in *manifest* is invisible to BOTH top-level shell and child process."""
     expected_name = validate_canary_expectation(expect)
     if not manifest.entries:
         return CanaryCheckResult(
@@ -480,13 +488,13 @@ def verify_canary_in_session(
 
 
 def probe_bwrap_support() -> tuple[bool, str]:
-    """Return ``(supported, detail)`` checking whether ``bwrap`` can create a mount namespace."""
+    """Return ``(supported, detail)`` checking whether ``bwrap`` can create the full mount namespace."""
     bwrap = shutil.which("bwrap")
     if not bwrap:
         return False, "bwrap executable not found on PATH"
     try:
         proc = subprocess.run(
-            [bwrap, "--ro-bind", "/", "/", "--", "/bin/true"],
+            [bwrap, "--bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true"],
             capture_output=True,
             text=True,
             check=False,
@@ -500,6 +508,10 @@ def probe_bwrap_support() -> tuple[bool, str]:
     return False, detail
 
 
+def _is_under_any(path: str, roots: Sequence[str]) -> bool:
+    return any(path == r or path.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
+
+
 def build_bwrap_command(
     command: Sequence[str],
     *,
@@ -508,14 +520,17 @@ def build_bwrap_command(
     restrict_egress: bool = False,
     extra_bwrap_args: Sequence[str] = (),
 ) -> list[str]:
-    """Construct a ``bwrap`` command applying OS-level read-deny (``--tmpfs``) to *denied_roots*.
+    """Construct a ``bwrap`` command applying OS-level read-deny to *denied_roots*.
 
     - Every existing denied directory root is shadowed by an empty ``--tmpfs``, so the
       session, its child processes, and grandchild processes see an empty directory and
       receive ``ENOENT`` on open (probe S19).
-    - When *writable_roots* is provided, the root filesystem is bound read-only (``--ro-bind / /``)
-      and each writable root is bound read-write (``--bind``) before applying ``--tmpfs`` overlays.
-      Otherwise the root is bound with ``--bind / /`` and ``--tmpfs`` overlays shadow denied roots.
+    - Every existing denied regular file (e.g. a single-file module in ``site-packages``)
+      not already inside a denied directory is hidden by mounting ``--tmpfs`` on its parent
+      directory and re-binding all non-denied siblings, so the denied file raises ``ENOENT``
+      and is absent from ``os.listdir`` while innocent sibling packages remain accessible.
+      Fails closed with :class:`CleanroomSandboxError` if the parent directory is ``/`` or
+      conflicts with ``writable_roots``.
     - When *restrict_egress* is True, ``--unshare-net`` isolates the process tree from external
       network access.
     """
@@ -524,10 +539,12 @@ def build_bwrap_command(
     bwrap = shutil.which("bwrap") or "bwrap"
     argv: list[str] = [bwrap, "--die-with-parent"]
 
-    if writable_roots:
+    real_writable = [
+        os.path.realpath(os.path.expanduser(str(w))) for w in writable_roots if str(w).strip()
+    ]
+    if real_writable:
         argv.extend(["--ro-bind", "/", "/"])
-        for wroot in writable_roots:
-            real_w = os.path.realpath(os.path.expanduser(str(wroot)))
+        for real_w in real_writable:
             if os.path.exists(real_w):
                 argv.extend(["--bind", real_w, real_w])
     else:
@@ -535,21 +552,60 @@ def build_bwrap_command(
 
     argv.extend(["--dev", "/dev", "--proc", "/proc"])
 
-    # Sort denied roots shallow-to-deep so nested --tmpfs overlays mount cleanly.
     real_denied_dirs: list[str] = []
-    seen: set[str] = set()
+    real_denied_files: list[str] = []
+    seen_dirs: set[str] = set()
+    seen_files: set[str] = set()
     for raw in denied_roots:
         if not str(raw).strip():
             continue
         real = os.path.realpath(os.path.expanduser(str(raw)))
-        if real in seen or real == "/":
-            continue
+        if real == "/":
+            raise CleanroomSandboxError("Refusing to deny '/' in bwrap")
         if os.path.isdir(real):
-            seen.add(real)
-            real_denied_dirs.append(real)
+            if real not in seen_dirs:
+                seen_dirs.add(real)
+                real_denied_dirs.append(real)
+        elif os.path.isfile(real) and real not in seen_files:
+            seen_files.add(real)
+            real_denied_files.append(real)
 
     for d in sorted(real_denied_dirs, key=lambda p: (len(Path(p).parts), p)):
         argv.extend(["--tmpfs", d])
+
+    # Single-file denied roots not already covered by a denied directory
+    files_by_parent: dict[str, set[str]] = {}
+    for f in sorted(real_denied_files):
+        if _is_under_any(f, real_denied_dirs):
+            continue
+        parent = os.path.dirname(f)
+        if (
+            parent == "/"
+            or _is_under_any(parent, real_writable)
+            or any(_is_under_any(w, [parent]) for w in real_writable)
+        ):
+            raise CleanroomSandboxError(
+                f"Cannot hide single-file denied path {f!r} under {parent!r} without disrupting root/writable mounts"
+            )
+        files_by_parent.setdefault(parent, set()).add(f)
+
+    for parent in sorted(files_by_parent, key=lambda p: (len(Path(p).parts), p)):
+        blocked_children = files_by_parent[parent]
+        argv.extend(["--tmpfs", parent])
+        try:
+            children = sorted(Path(parent).iterdir(), key=lambda p: p.name)
+        except OSError as exc:
+            raise CleanroomSandboxError(
+                f"Failed enumerating parent {parent!r} for single-file read-deny: {exc}"
+            ) from exc
+        for child in children:
+            child_str = str(child)
+            if child_str in blocked_children or _is_under_any(child_str, real_denied_dirs):
+                continue
+            if child.is_symlink():
+                argv.extend(["--symlink", os.readlink(child_str), child_str])
+            elif child.exists():
+                argv.extend(["--ro-bind", child_str, child_str])
 
     if restrict_egress:
         argv.append("--unshare-net")
@@ -584,14 +640,27 @@ class EgressProbeResult:
 
 
 _EGRESS_PROBE_SCRIPT = """
-import json, socket, sys
+import errno, json, socket, sys
 host, port = sys.argv[1], int(sys.argv[2])
+BLOCKED_ERRNOS = {
+    errno.ENETUNREACH,
+    errno.EHOSTUNREACH,
+    errno.EACCES,
+    errno.EPERM,
+    errno.ECONNREFUSED,
+    errno.ENETDOWN,
+}
 try:
-    sock = socket.create_connection((host, port), timeout=1.5)
+    sock = socket.create_connection((host, port), timeout=1.0)
     sock.close()
     print(json.dumps({"denied": False, "detail": "tcp connection succeeded"}))
+except TimeoutError as exc:
+    print(json.dumps({"denied": False, "detail": f"timed out (not immediately blocked): {exc}"}))
 except OSError as exc:
-    print(json.dumps({"denied": True, "detail": f"{type(exc).__name__}({exc.errno}): {exc}"}))
+    if exc.errno in BLOCKED_ERRNOS:
+        print(json.dumps({"denied": True, "detail": f"{type(exc).__name__}({exc.errno}): {exc}"}))
+    else:
+        print(json.dumps({"denied": False, "detail": f"non-block OSError({exc.errno}): {exc}"}))
 """
 
 
@@ -604,11 +673,11 @@ def probe_egress_in_session(
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
     python_executable: str | None = None,
 ) -> EgressProbeResult:
-    """Probe whether a child process can open an external network connection.
+    """Probe whether a child process is immediately blocked from opening an external connection.
 
-    When *restricted* is False, egress is not restricted by the OS layer (even if host routing
-    happens to block it), so ``restricted`` is False and the L2 bundle records
-    ``"network fetches by child processes"`` under ``"does_not_prove"``.
+    - Timeouts (``TimeoutError`` / ``ETIMEDOUT``) and probe-execution errors fail closed
+      (``denied=False``) so an unrestricted host with packet-drop routing is never misclassified
+      as OS-restricted egress.
     """
     if not restricted:
         return EgressProbeResult(
@@ -630,9 +699,9 @@ def probe_egress_in_session(
         return EgressProbeResult(
             restricted=True,
             probed=True,
-            denied=True,
+            denied=False,
             target_url=target_url,
-            detail=(proc.stderr or proc.stdout or f"exit {proc.returncode}").strip(),
+            detail=f"egress probe failed closed (exit {proc.returncode}): {(proc.stderr or proc.stdout).strip()}",
         )
     try:
         data = json.loads(proc.stdout.strip().splitlines()[-1])
@@ -675,11 +744,7 @@ def run_in_os_deny_layer(
     env: Mapping[str, str] | None = None,
     timeout: float = 60.0,
 ) -> OsLayerRunResult:
-    """Execute *command* inside a ``bwrap`` OS-level read-deny namespace.
-
-    Optionally verifies *canary_manifest* (asserting ``ENOENT`` absence, never ``EACCES``)
-    and runs the egress probe inside the exact same ``bwrap`` configuration.
-    """
+    """Execute *command* inside a ``bwrap`` OS-level read-deny namespace."""
     if canary_manifest is not None:
         validate_canary_expectation(expect_canary)
 

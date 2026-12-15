@@ -18,7 +18,6 @@ import cyclopts
 from bathos.parity.cleanroom_mcp import (
     POLICY_ERRORS,
     SESSION_ENV,
-    SESSION_ERRORS,
     canary_plant_payload,
     canary_verify_payload,
     error_envelope,
@@ -27,6 +26,7 @@ from bathos.parity.cleanroom_mcp import (
     policy_generate_payload,
     policy_latch_payload,
     seal_payload,
+    session_errors,
 )
 from bathos.parity.cleanroom_os import (
     CANARY_EXPECTED_ERROR_NAME,
@@ -34,7 +34,7 @@ from bathos.parity.cleanroom_os import (
     run_in_os_deny_layer,
 )
 from bathos.parity.cleanroom_policy import evaluate_cleanroom_hook
-from bathos.parity.store import require_parity_store
+from bathos.parity.store import ParityStore, require_parity_store, resolve_parity_store
 
 cleanroom_app = cyclopts.App(
     name="cleanroom",
@@ -46,7 +46,8 @@ policy_app = cyclopts.App(
     help="Generate clean-room deny policies, latch sessions & inspect L2 evidence (WP24).",
 )
 canary_app = cyclopts.App(
-    name="canary", help="Plant and verify clean-room OS-layer canaries (WP24, probe S19)."
+    name="canary",
+    help="Plant and verify clean-room OS-layer canaries (WP24, probe S19).",
 )
 
 cleanroom_app.command(session_app)
@@ -125,7 +126,7 @@ def session_open_cmd(
             opened_by_person=opened_by_person,
             parity_store=parity_store,
         )
-    except SESSION_ERRORS as exc:
+    except session_errors() as exc:
         _fail(exc, json_out=json_out)
         return
     _emit(payload, json_out=json_out, text=payload["session_key"])
@@ -155,7 +156,7 @@ def session_seal_cmd(
             dispatch_records=dispatch_records,
             parity_store=parity_store,
         )
-    except SESSION_ERRORS as exc:
+    except session_errors() as exc:
         _fail(exc, json_out=json_out)
         return
     text = (
@@ -226,7 +227,7 @@ def policy_latch_cmd(
     session_id: str,
     worktree: str = "",
     parity_store: str = "",
-    surface: str = "claude_code",
+    surface: str = "",
     run_probe: bool = True,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
@@ -256,12 +257,16 @@ def policy_hook_eval_cmd(
     payload_file: str = "",
     payload_json: str = "",
     parity_store: str = "",
-    surface: str = "claude_code",
+    surface: str = "",
     cwd: str = "",
     exit_on_deny: bool = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
-    """Evaluate a PreToolUse hook payload against the latched/marked clean-room policy."""
+    """Evaluate a PreToolUse hook payload against the latched/marked clean-room policy.
+
+    Fails closed by emitting Claude Code ``PreToolUse`` deny JSON when policy/store/payload
+    evaluation errors occur.
+    """
     try:
         if payload_file:
             raw: str | dict[str, Any] = Path(payload_file).read_text(encoding="utf-8")
@@ -269,9 +274,15 @@ def policy_hook_eval_cmd(
             raw = payload_json
         else:
             raw = sys.stdin.read()
-        store, _ = (
-            require_parity_store(explicit=parity_store or None) if parity_store else (None, None)
-        )
+
+        store: ParityStore | None = None
+        if parity_store:
+            store, _ = require_parity_store(explicit=parity_store)
+        else:
+            res_store = resolve_parity_store(start_dir=Path(cwd) if cwd else None)
+            if res_store.path is not None:
+                store = ParityStore(res_store.path)
+
         res = evaluate_cleanroom_hook(
             raw,
             store=store,
@@ -279,7 +290,29 @@ def policy_hook_eval_cmd(
             cwd=cwd or None,
         )
     except POLICY_ERRORS as exc:
-        _fail(exc, json_out=json_out)
+        deny_specific = {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": f"Clean-room policy hook failed closed: {exc}",
+        }
+        if json_out:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "active": True,
+                        "allowed": False,
+                        "decision": "deny",
+                        "hookSpecificOutput": deny_specific,
+                        **error_envelope(exc),
+                    },
+                    sort_keys=True,
+                )
+            )
+        else:
+            print(json.dumps({"hookSpecificOutput": deny_specific}, sort_keys=True))
+        if exit_on_deny:
+            raise SystemExit(1) from None
         return
 
     out = {

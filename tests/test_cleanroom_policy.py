@@ -918,3 +918,359 @@ def test_cli_and_mcp_wp24_round_trip(tmp_path: Path) -> None:
     assert mcp_ev["ok"] is True and mcp_ev["level_achieved"] == "L2-hook"
     mcp_plant = cleanroom_canary_plant(session_id="sess-mcp-1", roots=[str(fx["upstream_real"])])
     assert mcp_plant["ok"] is True and len(mcp_plant["entries"]) == 1
+
+
+# --------------------------------------------------------------------------- 6. Audit hardening & edge cases
+
+
+def test_ambient_parity_store_keeps_latch_across_cwd_change_and_hook_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fx = _setup_cleanroom_fixture(tmp_path)
+    monkeypatch.setenv("BTH_PARITY_STORE", str(fx["store"].root))
+
+    # policy_generate_payload resolves ambient BTH_PARITY_STORE without --parity-store
+    gen_res = cleanroom_policy_generate(
+        record="rec-ambient",
+        worktree=str(fx["worktree"]),
+        write_marker=True,
+        upstream_checkout=[str(fx["upstream_real"])],
+        include_default_caches=False,
+    )
+    assert gen_res["ok"] is True
+    assert os.path.realpath(fx["store"].root) in set(gen_res["denied_paths"])
+
+    # Latch in marked worktree
+    latch_res = cleanroom_policy_latch(
+        session_id="sess-ambient-1",
+        worktree=str(fx["worktree"]),
+    )
+    assert latch_res["active"] is True and latch_res["probe_read"]["passed"] is True
+
+    # Mid-session cwd change outside worktree WITH store=None still enforces via BTH_PARITY_STORE!
+    outside = tmp_path / "outside_unmarked"
+    outside.mkdir()
+    hook_res = evaluate_cleanroom_hook(
+        {
+            "session_id": "sess-ambient-1",
+            "tool_name": "Read",
+            "tool_input": {"file_path": str(fx["upstream_real"] / "secret_ref.py")},
+            "cwd": str(outside),
+        }
+    )
+    assert hook_res.active is True and hook_res.allowed is False
+
+    # CLI hook-eval without --parity-store also resolves BTH_PARITY_STORE and denies
+    cli_eval = runner.invoke(
+        cleanroom_app,
+        [
+            "policy",
+            "hook-eval",
+            "--payload-json",
+            json.dumps(
+                {
+                    "session_id": "sess-ambient-1",
+                    "tool_name": "Read",
+                    "tool_input": {"file_path": str(fx["upstream_real"] / "secret_ref.py")},
+                    "cwd": str(outside),
+                }
+            ),
+        ],
+    )
+    assert cli_eval.exit_code == 0, cli_eval.output
+    hook_out = json.loads(cli_eval.stdout)
+    assert hook_out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    # CLI hook-eval fails closed with PreToolUse deny JSON on malformed payload / POLICY_ERRORS
+    cli_err = runner.invoke(
+        cleanroom_app,
+        ["policy", "hook-eval", "--payload-json", "{bad-json"],
+    )
+    assert cli_err.exit_code == 0
+    err_out = json.loads(cli_err.stdout)
+    assert err_out["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+    assert err_out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_marker_surface_not_shadowed_by_default_and_mcp_has_no_override_params(
+    tmp_path: Path,
+) -> None:
+    import inspect
+
+    from bathos.mcp import mcp_cleanroom_policy_evidence_tool, mcp_cleanroom_policy_latch_tool
+
+    assert "surface_wired" not in inspect.signature(mcp_cleanroom_policy_latch_tool).parameters
+    assert "surface_wired" not in inspect.signature(mcp_cleanroom_policy_evidence_tool).parameters
+    assert "os_layer_active" not in inspect.signature(mcp_cleanroom_policy_evidence_tool).parameters
+
+    fx = _setup_cleanroom_fixture(tmp_path)
+    gen = generate_cleanroom_policy(
+        record_id="rec-surf",
+        mode="enforce",
+        worktree=fx["worktree"],
+        upstream_checkouts=[fx["upstream_real"]],
+        include_default_caches=False,
+    )
+    fx["store"].put_bytes(gen.toml_text.encode("utf-8"))
+    write_cleanroom_marker(
+        fx["worktree"],
+        record_id="rec-surf",
+        deny_policy_sha256=gen.sha256,
+        mode="enforce",
+        parity_store=fx["store"].root,
+        surface="cursor",
+    )
+
+    # Default surface="" preserves marker.surface="cursor" and caps at L1
+    latch = latch_cleanroom_session("s-cursor", cwd=fx["worktree"], store=fx["store"])
+    assert latch is not None and latch.surface == "cursor"
+    probe = run_session_start_probe("s-cursor", store=fx["store"])
+    assert not probe.passed and not probe.surface_wired
+    ev = build_l2_evidence_bundle(fx["store"], session_id="s-cursor")
+    assert ev["surface"] == "cursor"
+    assert ev["level_achieved"] == "L1"
+    assert ev["enforced"] is False
+
+
+def test_declaration_extraction_host_slugs_and_hyphenated_static_site_packages(
+    tmp_path: Path,
+) -> None:
+    fx = _setup_cleanroom_fixture(tmp_path)
+    sp = fx["worktree"] / ".venv" / "lib" / "python3.13" / "site-packages"
+    # Hyphenated dist-info with RECORD (no top_level.txt) + .so module
+    hy_dist = sp / "my-upstream-pkg-1.2.3.dist-info"
+    hy_dist.mkdir()
+    hy_mod = sp / "my_upstream_mod"
+    hy_mod.mkdir()
+    (hy_mod / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    so_mod = sp / "my_upstream_c.cpython-313-x86_64-linux-gnu.so"
+    so_mod.write_bytes(b"\x7fELF")
+    (hy_dist / "RECORD").write_text(
+        "my_upstream_mod/__init__.py,sha256=abc,6\n"
+        "my_upstream_c.cpython-313-x86_64-linux-gnu.so,sha256=def,4\n",
+        encoding="utf-8",
+    )
+
+    local_ref = tmp_path / "local_ref_checkout"
+    local_ref.mkdir()
+    decl = {
+        "provenance": {
+            "modules": [
+                {
+                    "module": "impl",
+                    "upstream": "https://codeberg.org/org/full-upstream-url",
+                    "relationship": "clean_room",
+                }
+            ]
+        },
+        "reference": [
+            {
+                "kind": "reference_implementation",
+                "identity": {
+                    "repo": str(local_ref),
+                    "url": "github.example.com/team/private-upstream",
+                    "mirrors": ["https://mirror2.example.net/team/private-upstream.git"],
+                    "package": "my-upstream-pkg:my_upstream_c",
+                },
+            }
+        ],
+    }
+    gen = generate_cleanroom_policy(
+        record_id="rec-decl",
+        worktree=fx["worktree"],
+        declaration=decl,
+        include_default_caches=False,
+    )
+    denied = set(gen.policy.denied_paths)
+    assert os.path.realpath(local_ref) in denied
+    assert os.path.realpath(hy_dist) in denied
+    assert os.path.realpath(hy_mod) in denied
+    assert os.path.realpath(so_mod) in denied
+
+    urls = set(gen.policy.denied_urls)
+    assert "https://codeberg.org/org/full-upstream-url" in urls
+    assert "https://github.example.com/team/private-upstream" in urls
+    assert "git@github.example.com:team/private-upstream.git" in urls
+    assert "https://mirror2.example.net/team/private-upstream" in urls
+
+
+def test_real_interpreter_probe_multi_venv_symlinks_and_cwd_isolation(tmp_path: Path) -> None:
+    wt = _init_repo(tmp_path / "wt", {"README.md": "ok\n"})
+    # Malicious file in CWD that must NOT be imported or probed via -P
+    (wt / "target_mod.py").write_text("raise RuntimeError('MUST_NOT_EXECUTE')\n", encoding="utf-8")
+
+    # Two separate venvs both symlinking python to sys.executable
+    for venv_name, pkg_name in (("venv_a", "pkg_alpha"), ("venv_b", "pkg_beta")):
+        vdir = wt / venv_name
+        (vdir / "bin").mkdir(parents=True)
+        (vdir / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+        py_link = vdir / "bin" / "python"
+        py_link.symlink_to(sys.executable)
+        sp = (
+            vdir
+            / "lib"
+            / f"python{sys.version_info.major}.{sys.version_info.minor}"
+            / "site-packages"
+        )
+        (sp / pkg_name).mkdir(parents=True)
+        (sp / pkg_name / "__init__.py").write_text("VAL = 1\n", encoding="utf-8")
+        di = sp / f"{pkg_name}-0.1.0.dist-info"
+        di.mkdir()
+        (di / "METADATA").write_text(f"Name: {pkg_name}\nVersion: 0.1.0\n", encoding="utf-8")
+        (di / "RECORD").write_text(f"{pkg_name}/__init__.py,sha256=x,7\n", encoding="utf-8")
+
+    gen = generate_cleanroom_policy(
+        record_id="rec-multi-venv",
+        worktree=wt,
+        upstream_packages=["pkg_alpha", "pkg_beta", "target_mod"],
+        include_default_caches=False,
+    )
+    denied = set(gen.policy.denied_paths)
+    pyver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    assert os.path.realpath(wt / "venv_a" / "lib" / pyver / "site-packages" / "pkg_alpha") in denied
+    assert os.path.realpath(wt / "venv_b" / "lib" / pyver / "site-packages" / "pkg_beta") in denied
+    assert os.path.realpath(wt / "target_mod.py") not in denied
+
+
+def test_single_file_denied_root_in_bwrap_and_canary_cleanup(tmp_path: Path) -> None:
+    sp = tmp_path / "site-packages"
+    sp.mkdir()
+    innocent_dir = sp / "innocent_pkg"
+    innocent_dir.mkdir()
+    (innocent_dir / "__init__.py").write_text("ok = True\n", encoding="utf-8")
+    innocent_file = sp / "innocent.py"
+    innocent_file.write_text("ok = True\n", encoding="utf-8")
+    denied_file = sp / "upstream_single.py"
+    denied_file.write_text("SECRET = 1\n", encoding="utf-8")
+
+    cmd = build_bwrap_command(
+        ["/bin/true"],
+        denied_roots=[denied_file],
+        writable_roots=[tmp_path / "other_wt"],
+    )
+    # Parent dir shadowed with tmpfs and innocent siblings restored via --ro-bind
+    assert "--tmpfs" in cmd
+    idx_tmpfs = cmd.index("--tmpfs")
+    assert cmd[idx_tmpfs + 1] == os.path.realpath(sp)
+    assert os.path.realpath(innocent_dir) in cmd
+    assert os.path.realpath(innocent_file) in cmd
+    assert os.path.realpath(denied_file) not in cmd
+
+    # plant_canaries tracks single file with planted=False; cleanup_canaries preserves it!
+    manifest = plant_canaries([denied_file], canary_id="single")
+    assert len(manifest.entries) == 1
+    assert manifest.entries[0].planted is False
+    assert manifest.entries[0].canary_path == os.path.realpath(denied_file)
+    cleanup_canaries(manifest)
+    assert denied_file.is_file()
+
+
+def test_egress_probe_distinguishes_timeout_and_error_from_netns_block() -> None:
+    timeout_res = probe_egress_in_session(
+        restricted=True,
+        runner=lambda c: subprocess.CompletedProcess(
+            c,
+            0,
+            stdout=json.dumps({"denied": False, "detail": "timed out"}) + "\n",
+            stderr="",
+        ),
+    )
+    assert timeout_res.probed is True and timeout_res.denied is False
+
+    err_res = probe_egress_in_session(
+        restricted=True,
+        runner=lambda c: subprocess.CompletedProcess(c, 2, stdout="", stderr="boom"),
+    )
+    assert err_res.probed is True and err_res.denied is False
+
+
+def test_seal_in_marked_worktree_refused_and_latch_tamper_detected(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bathos.parity.cleanroom_session import seal_session
+    from tests.test_cleanroom_session import FIX
+
+    # Open outside marked worktree
+    entry = env.open("implementer", S_A)
+    key = json.loads(entry.payload)["session_key"]
+
+    # Now mark worktree and chdir into it -> seal_session MUST refuse CLEANROOM_SELF_REGISTRATION
+    gen = generate_cleanroom_policy(record_id=RECORD, mode="enforce", include_default_caches=False)
+    env.store.put_bytes(gen.toml_text.encode("utf-8"))
+    write_cleanroom_marker(
+        env.repo, record_id=RECORD, deny_policy_sha256=gen.sha256, mode="enforce"
+    )
+    monkeypatch.chdir(env.repo)
+    with pytest.raises(CleanroomSessionError) as exc:
+        seal_session(
+            env.store,
+            record_id=RECORD,
+            role="implementer",
+            key=key,
+            segment=0,
+            transcript=FIX / "transcript_top_level.jsonl",
+            dispatch_records=FIX / "dispatches.jsonl",
+        )
+    assert exc.value.code == "CLEANROOM_SELF_REGISTRATION"
+
+    # Latch corroboration detects tampered latch JSON vs deny_log.jsonl
+    latch = latch_cleanroom_session("s-corrob", cwd=env.repo, store=env.store)
+    assert latch is not None
+    latch_file = env.store.root / "cleanroom" / "latches" / "s-corrob.json"
+    tampered = json.loads(latch_file.read_text(encoding="utf-8"))
+    tampered["deny_policy_sha256"] = "f" * 64
+    latch_file.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(CleanroomDenyLogError, match="disagrees with deny_log"):
+        from bathos.parity.cleanroom_policy import load_session_latch
+
+        load_session_latch(env.store, "s-corrob")
+
+
+def test_cli_hook_eval_path_imports_zero_pyarrow(tmp_path: Path) -> None:
+    fx = _setup_cleanroom_fixture(tmp_path)
+    gen = generate_cleanroom_policy(
+        record_id="rec-cli-nopa",
+        mode="enforce",
+        worktree=fx["worktree"],
+        upstream_checkouts=[fx["upstream_real"]],
+        include_default_caches=False,
+    )
+    fx["store"].put_bytes(gen.toml_text.encode("utf-8"))
+    write_cleanroom_marker(
+        fx["worktree"],
+        record_id="rec-cli-nopa",
+        deny_policy_sha256=gen.sha256,
+        mode="enforce",
+        parity_store=fx["store"].root,
+    )
+    latch_cleanroom_session("s-cli-nopa", cwd=fx["worktree"], store=fx["store"])
+
+    payload_json = json.dumps(
+        {
+            "session_id": "s-cli-nopa",
+            "tool_name": "Read",
+            "tool_input": {"file_path": str(fx["upstream_real"] / "secret_ref.py")},
+            "cwd": str(tmp_path),
+        }
+    )
+    script = f"""
+import sys
+from bathos.parity.cleanroom_cli import cleanroom_app
+from tests._cyclopts_runner import CyclopticRunner
+res = CyclopticRunner().invoke(
+    cleanroom_app,
+    ["policy", "hook-eval", "--payload-json", {payload_json!r}, "--parity-store", {str(fx["store"].root)!r}],
+)
+assert res.exit_code == 0, res.output
+assert '"permissionDecision": "deny"' in res.stdout
+assert "pyarrow" not in sys.modules, f"pyarrow imported: {{[k for k in sys.modules if 'pyarrow' in k]}}"
+print("CLI_NO_PYARROW_OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=str(Path(__file__).resolve().parent.parent),
+    )
+    assert "CLI_NO_PYARROW_OK" in proc.stdout

@@ -13,8 +13,10 @@ spec 261209 CR-3 AC-3.4:
 from __future__ import annotations
 
 import contextlib
+import csv
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -34,7 +36,6 @@ from cisternal.usage.policy_hook import (
     PolicyDecision,
     canonicalize_path,
     evaluate_policy,
-    load_policy,
     normalize_url,
 )
 
@@ -43,7 +44,7 @@ from bathos.errors import (
     CleanroomMarkerError,
     CleanroomPolicyError,
 )
-from bathos.parity.store import ParityStore, require_parity_store
+from bathos.parity.store import ParityStore, require_parity_store, resolve_parity_store
 
 __all__ = [
     "CLEANROOM_MARKER_FILENAME",
@@ -56,6 +57,7 @@ __all__ = [
     "ProbeReadResult",
     "SessionLatch",
     "build_l2_evidence_bundle",
+    "deny_log_path",
     "evaluate_cleanroom_hook",
     "find_cleanroom_marker",
     "generate_cleanroom_policy",
@@ -65,6 +67,8 @@ __all__ = [
     "load_session_latch",
     "policy_covers_verifier_roots",
     "read_deny_log",
+    "record_canary_result_in_log",
+    "record_egress_probe_in_log",
     "render_policy_toml",
     "run_session_start_probe",
     "write_cleanroom_marker",
@@ -87,7 +91,11 @@ DEFAULT_PACKAGE_CACHES: tuple[str, ...] = (
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 _GH_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_HOST_SLUG_RE = re.compile(
+    r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,}/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?$"
+)
 _SCP_GIT_RE = re.compile(r"^([A-Za-z0-9._-]+)@([A-Za-z0-9.-]+):(.+)$")
+_DIST_NAME_VERSION_RE = re.compile(r"^(.+?)-(\d.*)$")
 _MARKER_ALLOWED_KEYS = frozenset(
     {"record_id", "deny_policy_sha256", "mode", "policy_path", "parity_store", "surface"}
 )
@@ -312,8 +320,12 @@ def write_cleanroom_marker(
 # --------------------------------------------------------------------------- policy generator
 
 
+def _pep503_norm(name: str) -> str:
+    return re.sub(r"[-_.]+", "_", name.strip()).lower()
+
+
 def _pep503_variants(name: str) -> set[str]:
-    norm = re.sub(r"[-_.]+", "_", name.strip()).lower()
+    norm = _pep503_norm(name)
     if not norm:
         return set()
     return {norm, norm.replace("_", "-"), name.strip().lower()}
@@ -360,9 +372,10 @@ def _collect_venv_paths(
     if bin_dir.is_dir():
         for entry in sorted(bin_dir.iterdir()):
             if re.match(r"^python(\d+(\.\d+)?)?$", entry.name) and os.access(entry, os.X_OK):
-                real = _canonical_real(entry)
-                if real not in seen_py:
-                    seen_py.add(real)
+                # Keep distinct venv prefixes even when bin/python symlinks to the same base binary!
+                abs_py = os.path.abspath(entry)
+                if abs_py not in seen_py:
+                    seen_py.add(abs_py)
                     pythons.append(entry)
     for lib_name in ("lib", "lib64"):
         lib_dir = venv_dir / lib_name
@@ -378,13 +391,19 @@ def _collect_venv_paths(
 
 
 _DIST_PROBE_SOURCE = """
-import importlib.metadata, importlib.util, json, os, re, sys
+import importlib.machinery, importlib.metadata, json, os, re, sys
+from urllib.parse import unquote, urlparse
+
+cwd_real = os.path.realpath(os.getcwd())
+sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != cwd_real]
+
 targets = json.loads(os.environ["BTH_CLEANROOM_PROBE_PKGS"])
 norm = lambda s: re.sub(r"[-_.]+", "_", s).lower()
 wanted = {norm(t.split(":", 1)[0]) for t in targets}
 modules = [t.split(":", 1)[1] if ":" in t else t for t in targets]
 paths = set()
-for dist in importlib.metadata.distributions():
+
+for dist in importlib.metadata.distributions(path=sys.path):
     dname = dist.metadata.get("Name") or ""
     if norm(dname) not in wanted:
         continue
@@ -397,25 +416,22 @@ for dist in importlib.metadata.distributions():
                 raw = json.loads(open(durl, encoding="utf-8").read())
                 url = raw.get("url") or ""
                 if url.startswith("file://"):
-                    from urllib.parse import urlparse, unquote
                     p = unquote(urlparse(url).path)
                     if p:
                         paths.add(os.path.realpath(p))
             except Exception:
                 pass
-    files = dist.files or ()
-    for f in files:
+    for f in dist.files or ():
         parts = f.parts
         if not parts:
             continue
         top = parts[0]
-        if top.endswith((".dist-info", ".egg-info")):
+        if top != "..":
             paths.add(os.path.realpath(str(dist.locate_file(top))))
-        elif top != "..":
-            paths.add(os.path.realpath(str(dist.locate_file(top))))
+
 for mod in modules:
     try:
-        spec = importlib.util.find_spec(mod)
+        spec = importlib.machinery.PathFinder.find_spec(mod, path=sys.path)
     except Exception:
         spec = None
     if spec is not None:
@@ -423,6 +439,7 @@ for mod in modules:
             paths.add(os.path.realpath(spec.origin))
         for loc in spec.submodule_search_locations or ():
             paths.add(os.path.realpath(str(loc)))
+
 print(json.dumps(sorted(paths)))
 """
 
@@ -434,13 +451,22 @@ def _probe_interpreter_distributions(python_exe: Path, packages: Sequence[str]) 
     env["BTH_CLEANROOM_PROBE_PKGS"] = json.dumps(list(packages))
     try:
         proc = subprocess.run(
-            [str(python_exe), "-c", _DIST_PROBE_SOURCE],
+            [str(python_exe), "-P", "-c", _DIST_PROBE_SOURCE],
             capture_output=True,
             text=True,
             timeout=15,
             check=False,
             env=env,
         )
+        if proc.returncode != 0:
+            proc = subprocess.run(
+                [str(python_exe), "-c", _DIST_PROBE_SOURCE],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+                env=env,
+            )
     except (OSError, subprocess.SubprocessError):
         return []
     if proc.returncode != 0 or not proc.stdout.strip():
@@ -452,8 +478,17 @@ def _probe_interpreter_distributions(python_exe: Path, packages: Sequence[str]) 
     return [str(p) for p in data if isinstance(p, str) and p]
 
 
+def _dist_prefix_from_stem(stem: str) -> str:
+    m = _DIST_NAME_VERSION_RE.match(stem)
+    if m:
+        return m.group(1)
+    if "-" in stem:
+        return stem.rsplit("-", 1)[0]
+    return stem
+
+
 def _scan_site_packages_static(site_dir: Path, packages: Sequence[str]) -> list[str]:
-    """Static fallback for discovering installed package paths in *site_dir* without running Python."""
+    """Static discovery of installed package paths in *site_dir* without running Python."""
     if not site_dir.is_dir() or not packages:
         return []
     wanted_norms: set[str] = set()
@@ -470,11 +505,10 @@ def _scan_site_packages_static(site_dir: Path, packages: Sequence[str]) -> list[
     for entry in sorted(site_dir.iterdir()):
         name = entry.name
         lower = name.lower()
-        # Match <pkg>-<ver>.dist-info / .egg-info
         if lower.endswith((".dist-info", ".egg-info")):
             stem = lower.rsplit(".", 1)[0]
-            dist_prefix = stem.split("-", 1)[0]
-            if dist_prefix in wanted_norms or re.sub(r"[-_.]+", "_", dist_prefix) in wanted_norms:
+            dist_prefix = _dist_prefix_from_stem(stem)
+            if dist_prefix in wanted_norms or _pep503_norm(dist_prefix) in wanted_norms:
                 found.add(_canonical_real(entry))
                 durl = entry / "direct_url.json"
                 if durl.is_file():
@@ -493,13 +527,30 @@ def _scan_site_packages_static(site_dir: Path, packages: Sequence[str]) -> list[
                         for line in top_txt.read_text(encoding="utf-8").splitlines():
                             mod = line.strip()
                             if mod:
-                                cand_dir = site_dir / mod
-                                cand_py = site_dir / f"{mod}.py"
-                                if cand_dir.exists():
-                                    found.add(_canonical_real(cand_dir))
-                                if cand_py.exists():
-                                    found.add(_canonical_real(cand_py))
+                                for cand in (
+                                    site_dir / mod,
+                                    site_dir / f"{mod}.py",
+                                    *site_dir.glob(f"{mod}.*.so"),
+                                    site_dir / f"{mod}.so",
+                                ):
+                                    if cand.exists():
+                                        found.add(_canonical_real(cand))
                     except OSError:
+                        pass
+                record_file = entry / "RECORD"
+                if record_file.is_file():
+                    try:
+                        reader = csv.reader(io.StringIO(record_file.read_text(encoding="utf-8")))
+                        for row in reader:
+                            if not row or not row[0]:
+                                continue
+                            top_part = Path(row[0]).parts[0]
+                            if top_part in (".", "..", "__pycache__"):
+                                continue
+                            cand = site_dir / top_part
+                            if cand.exists():
+                                found.add(_canonical_real(cand))
+                    except (OSError, ValueError, IndexError):
                         pass
         elif lower.endswith(".pth"):
             if any(v in lower for v in wanted_norms | wanted_modules):
@@ -515,14 +566,19 @@ def _scan_site_packages_static(site_dir: Path, packages: Sequence[str]) -> list[
                 except OSError:
                     pass
         else:
-            stem = lower[:-3] if lower.endswith(".py") else lower
-            if stem in wanted_modules or stem in wanted_norms:
+            if lower.endswith(".py"):
+                stem = lower[:-3]
+            elif lower.endswith((".so", ".pyd")):
+                stem = lower.split(".", 1)[0]
+            else:
+                stem = lower
+            if stem in wanted_modules or _pep503_norm(stem) in wanted_modules | wanted_norms:
                 found.add(_canonical_real(entry))
     return sorted(found)
 
 
 def _expand_repo_url_forms(raw_url: str) -> list[str]:
-    """Expand a repo URL, SCP git remote, or `owner/repo` slug into mirror/clone forms."""
+    """Expand a repo URL, host-prefixed slug, SCP git remote, or `owner/repo` into mirror/clone forms."""
     text = raw_url.strip()
     if not text:
         return []
@@ -537,6 +593,19 @@ def _expand_repo_url_forms(raw_url: str) -> list[str]:
                 f"https://github.com/{owner}/{repo}.git",
                 f"git@github.com:{owner}/{repo}.git",
                 f"ssh://git@github.com/{owner}/{repo}",
+            ]
+        )
+        return out
+
+    if _HOST_SLUG_RE.match(text) and "://" not in text and "@" not in text:
+        host, rest = text.split("/", 1)
+        path = rest[:-4] if rest.endswith(".git") else rest
+        out.extend(
+            [
+                f"https://{host}/{path}",
+                f"https://{host}/{path}.git",
+                f"git@{host}:{path}.git",
+                f"ssh://git@{host}/{path}",
             ]
         )
         return out
@@ -556,10 +625,15 @@ def _expand_repo_url_forms(raw_url: str) -> list[str]:
             )
         return out
 
-    scp = _SCP_GIT_RE.match(text)
-    if scp:
+    if _SCP_GIT_RE.match(text):
         out.append(text)
     return out
+
+
+def _looks_like_url(text: str) -> bool:
+    if "://" in text or _SCP_GIT_RE.match(text) or _HOST_SLUG_RE.match(text):
+        return True
+    return bool(_GH_SLUG_RE.match(text) and not text.startswith(("/", "./", "../", "~")))
 
 
 def _default_cache_paths(home_dir: Path) -> list[str]:
@@ -608,7 +682,13 @@ def _extract_from_declaration(
                 for key in ("repo", "url"):
                     val = ident.get(key)
                     if isinstance(val, str) and val.strip():
-                        urls.append(val.strip())
+                        s = val.strip()
+                        if s.startswith(("/", "./", "../", "~")) or (
+                            not _looks_like_url(s) and os.path.exists(os.path.expanduser(s))
+                        ):
+                            checkouts.append(s)
+                        else:
+                            urls.append(s)
                 mirrors = ident.get("mirrors")
                 if isinstance(mirrors, list):
                     for m in mirrors:
@@ -632,9 +712,10 @@ def _extract_from_declaration(
         for entry in mod_entries:
             up = entry.get("upstream")
             if isinstance(up, str) and up.strip():
-                id_strings.append(up.strip())
-                if "/" in up and "://" not in up and not up.startswith("/"):
-                    urls.append(up.strip())
+                u = up.strip()
+                id_strings.append(u)
+                if _looks_like_url(u):
+                    urls.append(u)
     return checkouts, packages, urls, id_strings
 
 
@@ -712,19 +793,25 @@ def generate_cleanroom_policy(
     # Worktree interpreters + installed distributions of upstream packages
     pythons: list[Path] = []
     site_dirs: list[Path] = []
+    seen_py: set[str] = set()
+    seen_site: set[str] = set()
     wt_path: Path | None = None
     if worktree is not None and str(worktree).strip():
         wt_path = Path(worktree).expanduser().resolve()
         if wt_path.is_dir():
             pythons, site_dirs = _discover_worktree_venvs(wt_path)
+            seen_py.update(os.path.abspath(p) for p in pythons)
+            seen_site.update(_canonical_real(s) for s in site_dirs)
     for interp in extra_interpreters:
         ip = Path(interp).expanduser()
         if ip.exists():
-            pythons.append(ip)
-            # Also infer site-packages next to extra_interpreters if structured as a venv
-            venv_cand = ip.resolve().parent.parent
-            if venv_cand.is_dir():
-                _collect_venv_paths(venv_cand, [], site_dirs, set(), set())
+            abs_ip = os.path.abspath(ip)
+            if abs_ip not in seen_py:
+                seen_py.add(abs_ip)
+                pythons.append(ip)
+            for venv_cand in (ip.parent.parent, ip.resolve().parent.parent):
+                if venv_cand.is_dir():
+                    _collect_venv_paths(venv_cand, [], site_dirs, seen_py, seen_site)
 
     if all_packages:
         for sp in site_dirs:
@@ -781,7 +868,7 @@ def generate_cleanroom_policy(
                 id_strings.add(mod_p.strip())
         else:
             id_strings.add(pkg)
-            norm = re.sub(r"[-_.]+", "_", pkg)
+            norm = _pep503_norm(pkg)
             if norm:
                 id_strings.add(norm)
 
@@ -943,11 +1030,20 @@ class SessionLatch:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SessionLatch:
+        sid = _validate_session_id(str(data["session_id"]))
+        rec_id = data.get("record_id")
+        if not isinstance(rec_id, str) or not rec_id.strip():
+            raise CleanroomDenyLogError("SessionLatch record_id must be a non-empty string")
+        sha = _validate_sha256(
+            data.get("deny_policy_sha256"),
+            field_name="deny_policy_sha256",
+        )
+        mode = _validate_mode(data.get("mode"))
         return cls(
-            session_id=str(data["session_id"]),
-            record_id=str(data["record_id"]),
-            deny_policy_sha256=str(data["deny_policy_sha256"]),
-            mode=str(data["mode"]),
+            session_id=sid,
+            record_id=rec_id.strip(),
+            deny_policy_sha256=sha,
+            mode=mode,
             surface=str(data.get("surface") or ""),
             worktree_root=str(data.get("worktree_root") or ""),
             marker_path=str(data.get("marker_path") or ""),
@@ -975,16 +1071,20 @@ def _resolve_and_verify_policy(
     store: ParityStore,
     policy_override: PathUrlPolicy | None = None,
 ) -> tuple[PathUrlPolicy, bytes]:
-    raw_bytes: bytes | None = None
     if policy_override is not None:
-        text = render_policy_toml(policy_override)
-        raw_bytes = text.encode("utf-8")
-        policy = policy_override
-        actual_sha = policy_override.policy_sha256 or hashlib.sha256(raw_bytes).hexdigest()
+        raw_bytes = render_policy_toml(policy_override).encode("utf-8")
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        doc = tomllib.loads(raw_bytes.decode("utf-8"))
+        policy = PathUrlPolicy.from_dict(doc, policy_sha256=actual_sha)
     elif marker.policy_path is not None and marker.policy_path.is_file():
         raw_bytes = marker.policy_path.read_bytes()
-        policy = load_policy(marker.policy_path)
-        actual_sha = policy.policy_sha256 or hashlib.sha256(raw_bytes).hexdigest()
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        doc = tomllib.loads(raw_bytes.decode("utf-8"))
+        # Always verify against actual file bytes hash (never trust embedded policy_sha256).
+        policy = PathUrlPolicy.from_dict(
+            {k: v for k, v in doc.items() if k != "policy_sha256"},
+            policy_sha256=actual_sha,
+        )
     else:
         try:
             raw_bytes = store.get_bytes(marker.deny_policy_sha256)
@@ -992,9 +1092,12 @@ def _resolve_and_verify_policy(
             raise CleanroomPolicyError(
                 f"Cannot load deny policy {marker.deny_policy_sha256} for marker {marker.marker_path}: {exc}"
             ) from exc
-        doc = tomllib.loads(raw_bytes.decode("utf-8"))
         actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-        policy = PathUrlPolicy.from_dict(doc, policy_sha256=actual_sha)
+        doc = tomllib.loads(raw_bytes.decode("utf-8"))
+        policy = PathUrlPolicy.from_dict(
+            {k: v for k, v in doc.items() if k != "policy_sha256"},
+            policy_sha256=actual_sha,
+        )
 
     if actual_sha != marker.deny_policy_sha256:
         raise CleanroomPolicyError(
@@ -1036,26 +1139,51 @@ def load_session_latch(store: ParityStore, session_id: str) -> SessionLatch | No
     """Return the latched policy binding for *session_id*, or None if unlatched."""
     sid = _validate_session_id(session_id)
     lpath = _latch_path(store, sid)
+    latch_obj: SessionLatch | None = None
     if lpath.is_file():
         try:
             data = json.loads(lpath.read_text(encoding="utf-8"))
-            return SessionLatch.from_dict(data)
-        except (OSError, ValueError, KeyError) as exc:
+            latch_obj = SessionLatch.from_dict(data)
+        except CleanroomDenyLogError:
+            raise
+        except (OSError, ValueError, KeyError, TypeError) as exc:
             raise CleanroomDenyLogError(f"Corrupted session latch {lpath}: {exc}") from exc
-
-    for rec in read_deny_log(store, session_id=sid):
-        if rec.get("event") == "latch":
-            return SessionLatch(
-                session_id=sid,
-                record_id=str(rec.get("record_id") or ""),
-                deny_policy_sha256=str(rec.get("deny_policy_sha256") or ""),
-                mode=str(rec.get("mode") or "enforce"),
-                surface=str(rec.get("surface") or ""),
-                worktree_root=str(rec.get("worktree_root") or ""),
-                marker_path=str(rec.get("marker_path") or ""),
-                policy_path=str(rec.get("policy_path") or ""),
-                latched_at=str(rec.get("timestamp") or ""),
+        if latch_obj.session_id != sid:
+            raise CleanroomDenyLogError(
+                f"Session latch {lpath} session_id {latch_obj.session_id!r} != {sid!r}"
             )
+
+    log_latches = [
+        rec for rec in read_deny_log(store, session_id=sid) if rec.get("event") == "latch"
+    ]
+    if latch_obj is not None and log_latches:
+        first_log = log_latches[0]
+        log_sha = first_log.get("deny_policy_sha256") or first_log.get("policy_sha256")
+        if (
+            log_sha != latch_obj.deny_policy_sha256
+            or first_log.get("record_id") != latch_obj.record_id
+        ):
+            raise CleanroomDenyLogError(
+                f"Session latch {lpath} disagrees with deny_log.jsonl latch entry for {sid!r}"
+            )
+    if latch_obj is not None:
+        return latch_obj
+
+    if log_latches:
+        rec = log_latches[0]
+        return SessionLatch.from_dict(
+            {
+                "session_id": sid,
+                "record_id": rec.get("record_id"),
+                "deny_policy_sha256": rec.get("deny_policy_sha256") or rec.get("policy_sha256"),
+                "mode": rec.get("mode"),
+                "surface": rec.get("surface") or "",
+                "worktree_root": rec.get("worktree_root") or "",
+                "marker_path": rec.get("marker_path") or "",
+                "policy_path": rec.get("policy_path") or "",
+                "latched_at": rec.get("timestamp") or "",
+            }
+        )
     return None
 
 
@@ -1065,7 +1193,7 @@ def latch_cleanroom_session(
     cwd: Path | str | None = None,
     worktree: Path | str | None = None,
     store: ParityStore | None = None,
-    surface: str = "claude_code",
+    surface: str = "",
     agent_id: str = "",
     policy_override: PathUrlPolicy | None = None,
 ) -> SessionLatch | None:
@@ -1107,7 +1235,7 @@ def latch_cleanroom_session(
             f"Stored policy blob hash {stored_sha} != marker {marker.deny_policy_sha256}"
         )
 
-    eff_surface = surface or marker.surface or "claude_code"
+    eff_surface = surface.strip() or marker.surface or "claude_code"
     now = _now_iso()
     latch = SessionLatch(
         session_id=sid,
@@ -1124,6 +1252,7 @@ def latch_cleanroom_session(
     lpath.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(lpath, json.dumps(latch.to_dict(), sort_keys=True, indent=2) + "\n")
 
+    empty_digest = "sha256:" + hashlib.sha256(b"").hexdigest()
     _append_deny_log_record(
         resolved_store,
         {
@@ -1135,10 +1264,12 @@ def latch_cleanroom_session(
             "record_id": marker.record_id,
             "surface": eff_surface,
             "deny_policy_sha256": marker.deny_policy_sha256,
+            "policy_sha256": marker.deny_policy_sha256,
             "mode": policy.mode,
             "decision": "latch",
             "tool": "SessionStart",
-            "arg_digest": "sha256:" + hashlib.sha256(b"").hexdigest(),
+            "arg_digest": empty_digest,
+            "argument_digest": empty_digest,
             "matched_rule": None,
             "reason": None,
             "is_probe": False,
@@ -1163,7 +1294,10 @@ def _load_latched_policy(store: ParityStore, latch: SessionLatch) -> PathUrlPoli
             f"Latched policy blob integrity failure: expected {latch.deny_policy_sha256}, got {actual_sha}"
         )
     doc = tomllib.loads(raw_bytes.decode("utf-8"))
-    policy = PathUrlPolicy.from_dict(doc, policy_sha256=actual_sha)
+    policy = PathUrlPolicy.from_dict(
+        {k: v for k, v in doc.items() if k != "policy_sha256"},
+        policy_sha256=actual_sha,
+    )
     return _policy_with_marker_protection(
         policy, marker_path=latch.marker_path, policy_path=latch.policy_path
     )
@@ -1184,23 +1318,29 @@ def evaluate_cleanroom_hook(
     payload: Mapping[str, Any] | str,
     *,
     store: ParityStore | None = None,
-    surface: str = "claude_code",
+    surface: str = "",
     surface_wired: bool | None = None,
     cwd: str | None = None,
 ) -> HookEvaluationResult:
     """Evaluate a PreToolUse *payload* against the session's latched (or marker) policy.
 
+    - Resolves the parity store via *store*, else ``resolve_parity_store(start_dir=eff_cwd)``
+      so mid-session ``cwd`` changes retain access to the latched session in ``BTH_PARITY_STORE``
+      or configured stores.
     - Unmarked worktrees with no prior session latch are unaffected (``active=False, allowed=True``).
-    - If a session was latched at session start, mid-session ``cwd`` changes outside the worktree
-      keep the latched policy active.
     - Every decision (allow, deny, would_deny) is appended to the parity-store deny log.
     """
     parsed: dict[str, Any] = json.loads(payload) if isinstance(payload, str) else dict(payload)
     session_id = str(parsed.get("session_id") or "").strip()
     eff_cwd = cwd or (str(parsed.get("cwd")) if parsed.get("cwd") else None) or os.getcwd()
 
-    latch: SessionLatch | None = None
     resolved_store = store
+    if resolved_store is None:
+        res = resolve_parity_store(start_dir=Path(eff_cwd))
+        if res.path is not None:
+            resolved_store = ParityStore(res.path)
+
+    latch: SessionLatch | None = None
     if resolved_store is not None and session_id:
         latch = load_session_latch(resolved_store, session_id)
 
@@ -1221,7 +1361,7 @@ def evaluate_cleanroom_hook(
                 session_id,
                 cwd=eff_cwd,
                 store=resolved_store,
-                surface=surface or marker.surface or "claude_code",
+                surface=surface.strip() or marker.surface or "claude_code",
                 agent_id=str(parsed.get("agent_id") or ""),
             )
             assert latch is not None
@@ -1237,11 +1377,10 @@ def evaluate_cleanroom_hook(
         assert resolved_store is not None
         policy = _load_latched_policy(resolved_store, latch)
 
-    eff_surface = (latch.surface if latch else "") or surface or "claude_code"
+    eff_surface = surface.strip() or (latch.surface if latch else "") or "claude_code"
     wired = bool(surface_wired) if surface_wired is not None else is_surface_hook_wired(eff_surface)
 
     if not wired:
-        # Unwired surface: hook cannot enforce; record unwired evaluation if store & session exist
         decision = evaluate_policy(
             parsed,
             PathUrlPolicy(
@@ -1267,10 +1406,12 @@ def evaluate_cleanroom_hook(
                     "record_id": latch.record_id if latch else (policy.record_id or ""),
                     "surface": eff_surface,
                     "deny_policy_sha256": policy.policy_sha256,
+                    "policy_sha256": policy.policy_sha256,
                     "mode": "unwired",
                     "decision": "allow",
                     "tool": decision.tool_name,
                     "arg_digest": decision.argument_digest,
+                    "argument_digest": decision.argument_digest,
                     "matched_rule": decision.matched_rule,
                     "reason": f"surface {eff_surface!r} has no wired policy hook",
                     "is_probe": False,
@@ -1286,6 +1427,7 @@ def evaluate_cleanroom_hook(
 
     decision = evaluate_policy(parsed, policy, cwd=eff_cwd)
     if resolved_store is not None and session_id:
+        pol_sha = latch.deny_policy_sha256 if latch else policy.policy_sha256
         _append_deny_log_record(
             resolved_store,
             {
@@ -1296,11 +1438,13 @@ def evaluate_cleanroom_hook(
                 "agent_type": decision.agent_type,
                 "record_id": latch.record_id if latch else (policy.record_id or ""),
                 "surface": eff_surface,
-                "deny_policy_sha256": latch.deny_policy_sha256 if latch else policy.policy_sha256,
+                "deny_policy_sha256": pol_sha,
+                "policy_sha256": pol_sha,
                 "mode": decision.mode,
                 "decision": decision.decision,
                 "tool": decision.tool_name,
                 "arg_digest": decision.argument_digest,
+                "argument_digest": decision.argument_digest,
                 "matched_rule": decision.matched_rule,
                 "reason": decision.reason,
                 "is_probe": False,
@@ -1336,7 +1480,7 @@ def run_session_start_probe(
     session_id: str,
     *,
     store: ParityStore,
-    surface: str | None = None,
+    surface: str = "",
     agent_id: str = "",
     surface_wired: bool | None = None,
     hook_fn: Callable[[dict[str, Any], PathUrlPolicy], dict[str, Any] | None] | None = None,
@@ -1358,10 +1502,11 @@ def run_session_start_probe(
             f"Latched policy {latch.deny_policy_sha256} for session {sid!r} has no denied_paths to probe"
         )
 
-    eff_surface = surface or latch.surface or "claude_code"
+    eff_surface = surface.strip() or latch.surface or "claude_code"
     wired = bool(surface_wired) if surface_wired is not None else is_surface_hook_wired(eff_surface)
     target = os.path.join(
-        canonicalize_path(policy.denied_paths[0], cwd=latch.worktree_root), ".bth_session_probe"
+        canonicalize_path(policy.denied_paths[0], cwd=latch.worktree_root),
+        ".bth_session_probe",
     )
     probe_payload: dict[str, Any] = {
         "session_id": sid,
@@ -1385,10 +1530,12 @@ def run_session_start_probe(
                 "record_id": latch.record_id,
                 "surface": eff_surface,
                 "deny_policy_sha256": latch.deny_policy_sha256,
+                "policy_sha256": latch.deny_policy_sha256,
                 "mode": policy.mode,
                 "decision": "allow",
                 "tool": "Read",
                 "arg_digest": decision.argument_digest,
+                "argument_digest": decision.argument_digest,
                 "matched_rule": None,
                 "reason": f"surface {eff_surface!r} does not have policy hook wired",
                 "is_probe": True,
@@ -1430,10 +1577,12 @@ def run_session_start_probe(
             "record_id": latch.record_id,
             "surface": eff_surface,
             "deny_policy_sha256": latch.deny_policy_sha256,
+            "policy_sha256": latch.deny_policy_sha256,
             "mode": policy.mode,
             "decision": eff_decision,
             "tool": "Read",
             "arg_digest": decision.argument_digest,
+            "argument_digest": decision.argument_digest,
             "matched_rule": decision.matched_rule,
             "reason": decision.reason,
             "is_probe": True,
@@ -1496,10 +1645,12 @@ def record_canary_result_in_log(
             "record_id": record_id,
             "surface": surface,
             "deny_policy_sha256": deny_policy_sha256,
+            "policy_sha256": deny_policy_sha256,
             "mode": mode,
             "decision": "pass" if passed else "fail",
             "tool": "CanaryProbe",
             "arg_digest": digest,
+            "argument_digest": digest,
             "matched_rule": "canary_enoent" if passed else "canary_visible",
             "reason": "; ".join(failures) if failures else None,
             "is_probe": True,
@@ -1539,10 +1690,12 @@ def record_egress_probe_in_log(
             "record_id": record_id,
             "surface": surface,
             "deny_policy_sha256": deny_policy_sha256,
+            "policy_sha256": deny_policy_sha256,
             "mode": mode,
             "decision": "deny" if (restricted and denied) else "allow",
             "tool": "EgressProbe",
             "arg_digest": digest,
+            "argument_digest": digest,
             "matched_rule": "egress_unshare_net" if (restricted and denied) else None,
             "reason": detail or None,
             "is_probe": True,
@@ -1565,20 +1718,7 @@ def build_l2_evidence_bundle(
     canary_result: Mapping[str, Any] | None = None,
     egress_probe: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build the WP24 L2 evidence bundle for *session_id* from the parity-store deny log (§5.3, §5.5).
-
-    Level rules:
-    - Unlatched session -> ``L1``, ``enforced=False``.
-    - Enforced level (``L2-hook`` / ``L2-os``) requires:
-      1. Wired surface
-      2. Hook running in ``enforce`` mode
-      3. Session-start probe read of a denied path was denied and logged in that session
-    - ``L2-os`` additionally requires:
-      4. OS-level read-deny layer active AND canary check passed (invisible from both top-level
-         shell and child process, returning ENOENT).
-    - When network egress is NOT restricted and probed-denied, ``"network fetches by child processes"``
-      is always recorded under ``"does_not_prove"`` (§5.5).
-    """
+    """Build the WP24 L2 evidence bundle for *session_id* from the parity-store deny log (§5.3, §5.5)."""
     sid = _validate_session_id(session_id)
     latch = load_session_latch(store, sid)
     entries = read_deny_log(store, session_id=sid)
@@ -1621,7 +1761,7 @@ def build_l2_evidence_bundle(
             "does_not_prove": [
                 "That the implementer did not read upstream",
                 "Reads by executed code, child processes and scripts",
-                "Network fetches by child processes",
+                "network fetches by child processes",
             ],
             "deny_log_count": len(entries),
             "deny_count": 0,
@@ -1631,12 +1771,15 @@ def build_l2_evidence_bundle(
     eff_surface = latch.surface or "claude_code"
     wired = bool(surface_wired) if surface_wired is not None else is_surface_hook_wired(eff_surface)
 
+    def _entry_policy_sha(e: Mapping[str, Any]) -> Any:
+        return e.get("deny_policy_sha256") or e.get("policy_sha256")
+
     probe_entries = [
         e
         for e in entries
         if e.get("event") == "probe_read"
         and e.get("is_probe") is True
-        and e.get("deny_policy_sha256") == latch.deny_policy_sha256
+        and _entry_policy_sha(e) == latch.deny_policy_sha256
     ]
     denied_probes = [
         e for e in probe_entries if e.get("decision") == "deny" and e.get("mode") == "enforce"
@@ -1646,12 +1789,10 @@ def build_l2_evidence_bundle(
         denied_probes[-1] if denied_probes else (probe_entries[-1] if probe_entries else None)
     )
 
-    # Canary status: explicit parameter or latest logged canary_check entry
     canary_entries = [
         e
         for e in entries
-        if e.get("event") == "canary_check"
-        and e.get("deny_policy_sha256") == latch.deny_policy_sha256
+        if e.get("event") == "canary_check" and _entry_policy_sha(e) == latch.deny_policy_sha256
     ]
     if canary_result is not None:
         c_checked = True
@@ -1662,7 +1803,7 @@ def build_l2_evidence_bundle(
         c_os_active = bool(
             os_layer_active
             if os_layer_active is not None
-            else canary_result.get("os_layer_active", True)
+            else canary_result.get("os_layer_active", False)
         )
         c_mechanism = str(canary_result.get("mechanism") or ("bwrap" if c_os_active else "none"))
     elif canary_entries:
@@ -1685,15 +1826,13 @@ def build_l2_evidence_bundle(
         c_os_active = bool(os_layer_active) if os_layer_active is not None else False
         c_mechanism = "bwrap" if c_os_active else "none"
 
-    # Egress status: explicit parameter or latest logged egress_probe entry
     egress_entries = [
         e
         for e in entries
-        if e.get("event") == "egress_probe"
-        and e.get("deny_policy_sha256") == latch.deny_policy_sha256
+        if e.get("event") == "egress_probe" and _entry_policy_sha(e) == latch.deny_policy_sha256
     ]
     if egress_probe is not None:
-        egress_probed = bool(egress_probe.get("probed", True))
+        egress_probed = bool(egress_probe.get("probed", False))
         egress_restricted = bool(egress_probe.get("restricted", False))
         egress_denied = bool(egress_probe.get("denied", False))
     elif egress_entries:
@@ -1753,7 +1892,7 @@ def build_l2_evidence_bundle(
             "Human copy-paste",
             "Memorisation",
         ]
-    else:  # L2-os
+    else:
         proves = [
             "L2-hook, and that the session and its child processes could not read the denied roots and package caches, verified by a canary invisible inside the session (ENOENT)"
         ]

@@ -5,20 +5,17 @@ shared with ``bth cleanroom`` CLI subcommands: they return the success payload o
 bodies turn a raise into the MCP envelope ``{"error", "error_code"}``, with codes from
 :data:`bathos.errors.EXCEPTION_TO_CODE`.
 
-Limit on file arguments (``prompt_file``, ``transcript``, ``dispatch_records``, ``worktree``): they are
-paths on the server, chosen by the caller, so the tools are for trusted callers only.
-
-``opened_by``: a person (``opened_by_person``), else the session in ``caller_session_id``, else the
-server process's ``CLAUDE_CODE_SESSION_ID``. With none of them the call is refused.
+Runtime policy/canary/hook paths avoid importing ``pyarrow`` (session ledger imports are
+deferred to session commands/tools).
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from bathos.errors import (
     EXCEPTION_TO_CODE,
@@ -30,8 +27,6 @@ from bathos.errors import (
     CleanroomSandboxError,
     ParityStoreError,
 )
-from bathos.parity.cleanroom_evidence import SessionPair
-from bathos.parity.cleanroom_git import CleanroomGitError
 from bathos.parity.cleanroom_os import (
     CANARY_EXPECTED_ERROR_NAME,
     load_canary_manifest,
@@ -41,6 +36,7 @@ from bathos.parity.cleanroom_os import (
     verify_canary_in_session,
 )
 from bathos.parity.cleanroom_policy import (
+    _atomic_write_text,
     build_l2_evidence_bundle,
     generate_cleanroom_policy,
     latch_cleanroom_session,
@@ -50,34 +46,18 @@ from bathos.parity.cleanroom_policy import (
     run_session_start_probe,
     write_cleanroom_marker,
 )
-from bathos.parity.cleanroom_session import (
-    CleanroomSessionError,
-    open_session,
-    seal_session,
-    session_key,
-)
-from bathos.parity.judgement import JudgementActor
-from bathos.parity.ledger import ParityLedgerError
 from bathos.parity.store import (
     ParityStore,
     ParityStoreConfigError,
     ParityStoreUnavailableError,
     require_parity_store,
+    resolve_parity_store,
 )
+
+if TYPE_CHECKING:
+    from bathos.parity.judgement import JudgementActor
 
 SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
-
-#: Every failure a session command or tool can meet.
-SESSION_ERRORS = (
-    CleanroomSessionError,
-    CleanroomGitError,
-    ParityLedgerError,
-    ParityStoreError,
-    ParityStoreConfigError,
-    ParityStoreUnavailableError,
-    OSError,
-    ValueError,
-)
 
 #: Every failure a WP24 policy, marker, canary, or OS-layer command or tool can meet.
 POLICY_ERRORS = (
@@ -94,12 +74,32 @@ POLICY_ERRORS = (
 )
 
 
+def session_errors() -> tuple[type[Exception], ...]:
+    """Return exception classes raised by CR-1 session commands (lazy-loads ledger/pyarrow)."""
+    from bathos.parity.cleanroom_git import CleanroomGitError
+    from bathos.parity.cleanroom_session import CleanroomSessionError
+    from bathos.parity.ledger import ParityLedgerError
+
+    return (
+        CleanroomSessionError,
+        CleanroomGitError,
+        ParityLedgerError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        OSError,
+        ValueError,
+    )
+
+
 def caller_session(explicit: str = "") -> str:
     """The calling session's id: *explicit*, else the environment."""
     return explicit or os.environ.get(SESSION_ENV, "")
 
 
 def _file_sha256(path: str) -> str:
+    from bathos.parity.cleanroom_session import CleanroomSessionError
+
     try:
         return hashlib.sha256(Path(path).read_bytes()).hexdigest()
     except OSError as exc:
@@ -109,6 +109,9 @@ def _file_sha256(path: str) -> str:
 
 
 def _opened_by(person: str, caller: str) -> JudgementActor:
+    from bathos.parity.cleanroom_session import CleanroomSessionError
+    from bathos.parity.judgement import JudgementActor
+
     if person:
         return JudgementActor(kind="person", name=person)
     if caller:
@@ -120,11 +123,10 @@ def _opened_by(person: str, caller: str) -> JudgementActor:
 
 
 def _prompt_author(person: str, session: str, dispatch: str) -> JudgementActor | None:
-    """The prompt author as an actor: a person, or the session (and dispatch) that wrote the prompt.
+    """The prompt author as an actor: a person, or the session (and dispatch) that wrote the prompt."""
+    from bathos.parity.cleanroom_session import CleanroomSessionError
+    from bathos.parity.judgement import JudgementActor
 
-    Exactly one form may be given. Neither gives ``None`` (``open_session`` refuses that for an
-    implementer).
-    """
     if person and (session or dispatch):
         raise CleanroomSessionError(
             "invalid_input",
@@ -166,11 +168,10 @@ def open_payload(
     caller_session_id: str = "",
     parity_store: str = "",
 ) -> dict[str, Any]:
-    """Run ``open`` and return ``{"ok", "event", "session_key", "record_id", "role", "segment"}``.
+    """Run ``open`` and return ``{"ok", "event", "session_key", "record_id", "role", "segment"}``."""
+    from bathos.parity.cleanroom_evidence import SessionPair
+    from bathos.parity.cleanroom_session import open_session, session_key
 
-    ``prompt_author`` is a person's name; ``prompt_author_session`` (with an optional
-    ``prompt_author_dispatch``) names the session that wrote the prompt. Give one form, not both.
-    """
     caller = caller_session(caller_session_id)
     opened_by = _opened_by(opened_by_person, caller)
     author = _prompt_author(prompt_author, prompt_author_session, prompt_author_dispatch)
@@ -217,6 +218,8 @@ def seal_payload(
     parity_store: str = "",
 ) -> dict[str, Any]:
     """Run ``seal``. ``written`` is false for a repeat seal that adds nothing."""
+    from bathos.parity.cleanroom_session import seal_session
+
     store, _res = require_parity_store(explicit=parity_store or None)
     entry = seal_session(
         store,
@@ -240,6 +243,21 @@ def seal_payload(
 
 
 # --------------------------------------------------------------------------- WP24 policy/canary helpers
+
+
+def _lookup_declaration_for_policy(
+    store: ParityStore | None,
+    record_id: str,
+) -> Mapping[str, Any] | None:
+    if store is None or not (store.root / "ledger").is_dir():
+        return None
+    from bathos.parity.cleanroom_session import CleanroomSessionError, current_declaration
+
+    try:
+        decl, _sha, _pk = current_declaration(store, record_id)
+    except CleanroomSessionError:
+        return None
+    return decl
 
 
 def policy_generate_payload(
@@ -266,10 +284,16 @@ def policy_generate_payload(
     if parity_store:
         store_obj, _ = require_parity_store(explicit=parity_store)
         resolved_store_root = store_obj.root
+    else:
+        res = resolve_parity_store(start_dir=Path(worktree) if worktree else None)
+        if res.path is not None:
+            store_obj = ParityStore(res.path)
+            resolved_store_root = store_obj.root
 
     out_path = Path(output).expanduser().resolve() if output else None
     wt_path = Path(worktree).expanduser().resolve() if worktree else None
     marker_target = (wt_path / ".bathos-cleanroom.toml") if wt_path is not None else None
+    declaration = _lookup_declaration_for_policy(store_obj, record)
 
     generated = generate_cleanroom_policy(
         record_id=record,
@@ -286,12 +310,12 @@ def policy_generate_payload(
         include_default_caches=include_default_caches,
         marker_path=marker_target,
         policy_path=out_path,
+        declaration=declaration,
     )
 
     written_policy = ""
     if out_path is not None:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(generated.toml_text, encoding="utf-8")
+        _atomic_write_text(out_path, generated.toml_text)
         written_policy = str(out_path)
 
     if store_obj is not None:
@@ -333,9 +357,8 @@ def policy_latch_payload(
     session_id: str,
     worktree: str = "",
     parity_store: str = "",
-    surface: str = "claude_code",
+    surface: str = "",
     run_probe: bool = True,
-    surface_wired: bool | None = None,
 ) -> dict[str, Any]:
     """Latch the worktree's `.bathos-cleanroom.toml` policy for *session_id* and optionally run the probe."""
     store, _ = require_parity_store(explicit=parity_store or None)
@@ -361,7 +384,6 @@ def policy_latch_payload(
             session_id,
             store=store,
             surface=latch.surface,
-            surface_wired=surface_wired,
         )
         probe_dict = {
             "passed": probe.passed,
@@ -429,7 +451,7 @@ def canary_verify_payload(
 
     egress_dict: dict[str, Any] | None = None
     if use_bwrap:
-        denied_roots: list[str] = [e.root for e in manifest.entries]
+        denied_roots: list[str] = [e.root if e.planted else e.canary_path for e in manifest.entries]
         denied_roots.extend(roots)
         if policy_path:
             from cisternal.usage.policy_hook import load_policy
@@ -498,31 +520,22 @@ def policy_evidence_payload(
     *,
     session_id: str,
     parity_store: str = "",
-    surface_wired: bool | None = None,
-    os_layer_active: bool | None = None,
 ) -> dict[str, Any]:
     """Compute the WP24 L2 evidence bundle for *session_id* from the parity store."""
     store, _ = require_parity_store(explicit=parity_store or None)
     bundle = build_l2_evidence_bundle(
         store,
         session_id=session_id,
-        surface_wired=surface_wired,
-        os_layer_active=os_layer_active,
     )
     return {"ok": True, **bundle}
 
 
 def error_envelope(exc: Exception) -> dict[str, Any]:
-    """``{"error", "error_code"}``, plus ``refusal_code`` for a session refusal.
-
-    ``error_code`` is the registry's code for the exception class (``invalid_param`` for every
-    ``CleanroomSessionError``); ``refusal_code`` is the refusal's own code, such as
-    ``CLEANROOM_ACTOR_CONFLICT``, so a caller can branch on it.
-    """
+    """``{"error", "error_code"}``, plus ``refusal_code`` for a session refusal."""
     code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.INVALID_PARAM)
     envelope: dict[str, Any] = {"error": str(exc), "error_code": code.value}
-    if isinstance(exc, CleanroomSessionError):
-        envelope["refusal_code"] = exc.code
+    if type(exc).__name__ == "CleanroomSessionError" and hasattr(exc, "code"):
+        envelope["refusal_code"] = str(getattr(exc, "code"))
     return envelope
 
 
@@ -530,7 +543,7 @@ def cleanroom_session_open(**kwargs: Any) -> dict[str, Any]:
     """Tool body for ``cleanroom_session_open``: the ``open`` payload or the error envelope."""
     try:
         return open_payload(**kwargs)
-    except SESSION_ERRORS as exc:
+    except session_errors() as exc:
         return error_envelope(exc)
 
 
@@ -538,7 +551,7 @@ def cleanroom_session_seal(**kwargs: Any) -> dict[str, Any]:
     """Tool body for ``cleanroom_session_seal``: the ``seal`` payload or the error envelope."""
     try:
         return seal_payload(**kwargs)
-    except SESSION_ERRORS as exc:
+    except session_errors() as exc:
         return error_envelope(exc)
 
 

@@ -13332,9 +13332,8 @@ async def mcp_cleanroom_policy_latch_tool(
     session_id: str,
     worktree: str = "",
     parity_store: str = "",
-    surface: str = "claude_code",
+    surface: str = "",
     run_probe: bool = True,
-    surface_wired: bool | None = None,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token
 ) -> dict:
     """Latch `.bathos-cleanroom.toml` policy for a session and run the session-start probe read (WP24)."""
@@ -13346,7 +13345,6 @@ async def mcp_cleanroom_policy_latch_tool(
         parity_store=parity_store,
         surface=surface,
         run_probe=run_probe,
-        surface_wired=surface_wired,
     )
 
 
@@ -13407,8 +13405,6 @@ async def mcp_cleanroom_canary_verify_tool(
 async def mcp_cleanroom_policy_evidence_tool(
     session_id: str,
     parity_store: str = "",
-    surface_wired: bool | None = None,
-    os_layer_active: bool | None = None,
 ) -> dict:
     """Build the WP24 L2 evidence bundle for a clean-room session from the parity store."""
     from bathos.parity.cleanroom_mcp import cleanroom_policy_evidence
@@ -13416,8 +13412,6 @@ async def mcp_cleanroom_policy_evidence_tool(
     return cleanroom_policy_evidence(
         session_id=session_id,
         parity_store=parity_store,
-        surface_wired=surface_wired,
-        os_layer_active=os_layer_active,
     )
 
 
