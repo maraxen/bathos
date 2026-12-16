@@ -105,13 +105,19 @@ def _validate_tar_member_path(raw_name: str, *, pax_path: str | None = None) -> 
         if "\\" in name:
             raise PortableSecurityError(f"Backslash not allowed in tar member path: {name!r}")
         if name.startswith("/") or name.endswith("/"):
-            raise PortableSecurityError(f"Absolute or trailing-slash tar member path forbidden: {name!r}")
+            raise PortableSecurityError(
+                f"Absolute or trailing-slash tar member path forbidden: {name!r}"
+            )
         parts = name.split("/")
         if any(p in ("", ".", "..") for p in parts):
-            raise PortableSecurityError(f"Path traversal or empty segment in tar member path: {name!r}")
+            raise PortableSecurityError(
+                f"Path traversal or empty segment in tar member path: {name!r}"
+            )
         norm = posixpath.normpath(name)
         if norm != name:
-            raise PortableSecurityError(f"Non-canonical tar member path {name!r} (normalized {norm!r})")
+            raise PortableSecurityError(
+                f"Non-canonical tar member path {name!r} (normalized {norm!r})"
+            )
     return raw_name
 
 
@@ -316,7 +322,9 @@ def export_portable_record(
     decl_sha = _sha256_bytes(raw_decl_bytes)
     record_id = validate_safe_store_segment(str(report_obj["record_id"]), "record_id")
 
-    store, _store_res = require_parity_store(explicit=parity_store, start_dir=resolve_start_dir(dpath))
+    store, _store_res = require_parity_store(
+        explicit=parity_store, start_dir=resolve_start_dir(dpath)
+    )
     cat_dir: Path | None = None
     if catalog_dir is not None:
         cat_dir = Path(catalog_dir).resolve()
@@ -370,7 +378,9 @@ def export_portable_record(
                 continue
             status = item.get("status")
             raw_sha = item.get(sha_key)
-            sha_norm = raw_sha.strip().lower() if isinstance(raw_sha, str) and raw_sha.strip() else ""
+            sha_norm = (
+                raw_sha.strip().lower() if isinstance(raw_sha, str) and raw_sha.strip() else ""
+            )
             if sha_norm and is_sha256_hex(sha_norm):
                 known_t3_shas[sha_norm] = section
             if section == "arrays" and isinstance(item.get("canonical_digest"), str) and sha_norm:
@@ -548,7 +558,10 @@ def export_portable_record(
                 if b_decl_dir.is_dir():
                     for meta_file in sorted(b_decl_dir.glob("*.json")):
                         rel = _validate_store_rel_path(meta_file.relative_to(store.root).as_posix())
-                        extra_store_files[rel] = (meta_file.read_bytes(), "chained_base_declaration_meta")
+                        extra_store_files[rel] = (
+                            meta_file.read_bytes(),
+                            "chained_base_declaration_meta",
+                        )
                         if meta_file.name != "first.json" and is_sha256_hex(meta_file.stem.lower()):
                             d_sha = meta_file.stem.lower()
                             if d_sha not in withheld_cas_shas and store.has(d_sha):
@@ -557,12 +570,16 @@ def export_portable_record(
                 base_decl = _load_declaration_blob_by_prefix(store, base_id, base_sha12)
                 if isinstance(base_decl, Mapping):
                     for next_ref in base_decl.get("reference", ()) or ():
-                        if isinstance(next_ref, Mapping) and next_ref.get("kind") == "chained_record":
+                        if (
+                            isinstance(next_ref, Mapping)
+                            and next_ref.get("kind") == "chained_record"
+                        ):
                             chained_queue.append(next_ref)
 
-    # Discrepancies register CAS blob (WP44)
+    # Discrepancies register CAS blob (WP44) & historical pre-results snapshot (#4128)
     disc_doc_for_runs: Mapping[str, Any] | None = None
-    disc_sha_raw = (result_obj.get("grade_inputs") or {}).get("discrepancies_sha256")
+    gi_map = result_obj.get("grade_inputs") or {}
+    disc_sha_raw = gi_map.get("discrepancies_sha256")
     if isinstance(disc_sha_raw, str) and is_sha256_hex(disc_sha_raw.strip().lower()):
         disc_sha = disc_sha_raw.strip().lower()
         if disc_sha not in withheld_cas_shas and store.has(disc_sha):
@@ -571,6 +588,16 @@ def export_portable_record(
                 disc_doc_for_runs = parse_discrepancies_toml(store.get_bytes(disc_sha))
             except Exception:
                 disc_doc_for_runs = None
+    reg_disc_sha_raw = gi_map.get("registered_discrepancies_sha256")
+    if isinstance(reg_disc_sha_raw, str) and is_sha256_hex(reg_disc_sha_raw.strip().lower()):
+        reg_disc_sha = reg_disc_sha_raw.strip().lower()
+        if reg_disc_sha not in withheld_cas_shas and store.has(reg_disc_sha):
+            cas_shas.add(reg_disc_sha)
+    safe_rid_disc = validate_safe_store_segment(record_id, "record_id")
+    snap_jsonl = store.root / "discrepancies" / safe_rid_disc / "snapshots.jsonl"
+    if snap_jsonl.is_file():
+        rel_snap = _validate_store_rel_path(snap_jsonl.relative_to(store.root).as_posix())
+        extra_store_files[rel_snap] = (snap_jsonl.read_bytes(), "discrepancy_snapshots")
 
     # Evidence manifests + blobs for this record
     manifests = load_cell_evidence_for_record(store, record_id)
@@ -593,6 +620,51 @@ def export_portable_record(
             if s not in withheld_cas_shas:
                 cas_shas.add(s)
 
+    # Counterfactual ablation manifests + blobs for this record (#4126)
+    from bathos.parity.attribution import (
+        iter_ablation_index_paths,
+        load_ablation_evidence_for_record,
+    )
+
+    ablation_manifests = load_ablation_evidence_for_record(store, record_id)
+    for ab_idx_path in iter_ablation_index_paths(store, record_id):
+        rel_ab = _validate_store_rel_path(ab_idx_path.relative_to(store.root).as_posix())
+        extra_store_files[rel_ab] = (ab_idx_path.read_bytes(), "ablation_index")
+    for am in ablation_manifests.values():
+        for sha_k in (
+            "manifest_sha256",
+            "ref_env_blob_sha256",
+            "ours_bundle_sha256",
+            "reference_bundle_sha256",
+            "reference_dump_sha256",
+            "corpus_sha256",
+        ):
+            raw_s = am.get(sha_k)
+            if isinstance(raw_s, str) and is_sha256_hex(raw_s.strip().lower()):
+                s = raw_s.strip().lower()
+                if s not in withheld_cas_shas:
+                    cas_shas.add(s)
+        raw_inp = am.get("input_sha256")
+        if isinstance(raw_inp, Mapping):
+            for side_list in raw_inp.values():
+                if isinstance(side_list, Sequence) and not isinstance(side_list, (str, bytes)):
+                    for inp_s in side_list:
+                        if isinstance(inp_s, str) and is_sha256_hex(inp_s.strip().lower()):
+                            s = inp_s.strip().lower()
+                            if s not in withheld_cas_shas:
+                                cas_shas.add(s)
+        raw_pi = am.get("per_input")
+        if isinstance(raw_pi, Mapping):
+            for pi_v in raw_pi.values():
+                if not isinstance(pi_v, Mapping):
+                    continue
+                for side_k in ("ours", "reference"):
+                    sobj = pi_v.get(side_k)
+                    if isinstance(sobj, Mapping) and isinstance(sobj.get("arrays_sha256"), str):
+                        s = sobj["arrays_sha256"].strip().lower()
+                        if is_sha256_hex(s) and s not in withheld_cas_shas:
+                            cas_shas.add(s)
+
     # Declarations metadata for this record
     decl_dir = store.root / "declarations" / record_id
     if decl_dir.is_dir():
@@ -608,6 +680,9 @@ def export_portable_record(
     for m in manifests:
         if m.get("run_id"):
             all_run_ids.add(str(m["run_id"]))
+    for am in ablation_manifests.values():
+        if am.get("run_id"):
+            all_run_ids.add(str(am["run_id"]))
     for rids in (result_obj.get("grade_inputs", {}).get("cell_runs") or {}).values():
         for rid in rids or ():
             all_run_ids.add(str(rid))
@@ -619,6 +694,16 @@ def export_portable_record(
 
     for rid in collect_nc_run_ids(store, record_id):
         all_run_ids.add(str(rid))
+    gi_nc = result_obj.get("grade_inputs") or {}
+    if isinstance(gi_nc, Mapping):
+        for nc_map_key in ("nc_run_ids_by_use", "first_nc_run_ids_by_use"):
+            nc_map = gi_nc.get(nc_map_key)
+            if isinstance(nc_map, Mapping):
+                for rids in nc_map.values():
+                    if isinstance(rids, Sequence) and not isinstance(rids, (str, bytes)):
+                        for rid in rids:
+                            if str(rid).strip():
+                                all_run_ids.add(str(rid).strip())
     for tol in declaration.get("tolerance", ()) or ():
         if isinstance(tol, Mapping) and isinstance(tol.get("basis_evidence"), Mapping):
             b_rid = tol["basis_evidence"].get("run_id")
@@ -729,7 +814,9 @@ def export_portable_record(
                         if is_sha256_hex(dsha):
                             other_decl = tomllib.loads(store.get_bytes(dsha).decode("utf-8"))
                             if pair_identity_key(other_decl) == target_key:
-                                rel = _validate_store_rel_path(mf.relative_to(store.root).as_posix())
+                                rel = _validate_store_rel_path(
+                                    mf.relative_to(store.root).as_posix()
+                                )
                                 extra_store_files[rel] = (mf.read_bytes(), "prior_declaration_meta")
                                 if dsha not in withheld_cas_shas:
                                     cas_shas.add(dsha)
@@ -763,7 +850,9 @@ def export_portable_record(
                     if isinstance(d_reg_id, str) and is_sha256_hex(d_reg_id.strip().lower()):
                         reg_ids.add(d_reg_id.strip().lower())
                 except Exception as exc:
-                    logger.debug("Could not inspect dual declaration %s for registry_id: %s", d_sha_norm, exc)
+                    logger.debug(
+                        "Could not inspect dual declaration %s for registry_id: %s", d_sha_norm, exc
+                    )
     for reg_id in sorted(reg_ids):
         reg_manifest_path = store.root / "registries" / reg_id / "manifest.json"
         if not reg_manifest_path.is_file():
@@ -880,7 +969,9 @@ def export_portable_record(
                 )
             art_p = _resolve_weights_artifact_path(dpath, w_meta["artifact_path"])
             if not art_p.is_file():
-                raise PortableRecordError(f"Weights artifact not found for --include-weights: {art_p}")
+                raise PortableRecordError(
+                    f"Weights artifact not found for --include-weights: {art_p}"
+                )
             w_bytes = art_p.read_bytes()
             actual_w_sha = _sha256_bytes(w_bytes)
             if actual_w_sha != w_meta["artifact_sha256"]:
@@ -939,16 +1030,36 @@ def export_portable_record(
         "ledger_high_water_mark": ledger_mark,
         "judgement_high_water_mark": judgement_mark,
         "record_files": {
-            "declaration": {"tar_path": f"record/{decl_fname}", "filename": decl_fname, "sha256": decl_sha},
-            "result": {"tar_path": f"record/{res_fname}", "filename": res_fname, "sha256": result_sha},
-            "report": {"tar_path": f"record/{rep_fname}", "filename": rep_fname, "sha256": report_sha},
-            "bundle": {"tar_path": f"store/{bundle_rel}", "filename": f"{record_id}.parity.bundle.json", "sha256": bundle_sha},
+            "declaration": {
+                "tar_path": f"record/{decl_fname}",
+                "filename": decl_fname,
+                "sha256": decl_sha,
+            },
+            "result": {
+                "tar_path": f"record/{res_fname}",
+                "filename": res_fname,
+                "sha256": result_sha,
+            },
+            "report": {
+                "tar_path": f"record/{rep_fname}",
+                "filename": rep_fname,
+                "sha256": report_sha,
+            },
+            "bundle": {
+                "tar_path": f"store/{bundle_rel}",
+                "filename": f"{record_id}.parity.bundle.json",
+                "sha256": bundle_sha,
+            },
         },
         "weights": weights_manifest_obj,
         "run_records": [_serialize_run(runs_by_id[rid]) for rid in sorted(runs_by_id)],
-        "validity_records": [_serialize_validity(validity_by_id[rid]) for rid in sorted(validity_by_id)],
+        "validity_records": [
+            _serialize_validity(validity_by_id[rid]) for rid in sorted(validity_by_id)
+        ],
         "run_supersession_edges": [[e, s, r] for e, s, r in relevant_edges],
-        "absent": sorted(absent_entries, key=lambda x: (str(x.get("section", "")), canonical_json(x))),
+        "absent": sorted(
+            absent_entries, key=lambda x: (str(x.get("section", "")), canonical_json(x))
+        ),
         "withheld": withheld_entries,
         "members": manifest_members,
     }
@@ -1016,7 +1127,9 @@ def _validate_manifest_structure(manifest: Any) -> dict[str, Any]:
             raise PortableSecurityError(f"portable_manifest.json withheld[{idx}] invalid sha256")
         reason = w.get("reason")
         if not isinstance(reason, str) or not reason.strip():
-            raise PortableSecurityError(f"portable_manifest.json withheld[{idx}] missing non-empty reason")
+            raise PortableSecurityError(
+                f"portable_manifest.json withheld[{idx}] missing non-empty reason"
+            )
     return manifest
 
 
@@ -1104,7 +1217,9 @@ def _stream_verify_tar_to_staging(
             raise PortableSecurityError(f"portable_manifest.json members[{idx}] missing tar_path")
         tp = _validate_tar_member_path(raw_tp)
         if tp == PORTABLE_MANIFEST_FILENAME:
-            raise PortableSecurityError("portable_manifest.json must not declare itself inside members")
+            raise PortableSecurityError(
+                "portable_manifest.json must not declare itself inside members"
+            )
         if tp in expected_members:
             raise PortableSecurityError(f"Duplicate tar_path in manifest members: {tp!r}")
         exp_sha = str(entry.get("sha256", "")).strip().lower()
@@ -1116,7 +1231,9 @@ def _stream_verify_tar_to_staging(
         s_rel = entry.get("store_rel_path")
         if s_rel is not None:
             if not isinstance(s_rel, str):
-                raise PortableSecurityError(f"Manifest member {tp!r} store_rel_path must be string or null")
+                raise PortableSecurityError(
+                    f"Manifest member {tp!r} store_rel_path must be string or null"
+                )
             norm_rel = _validate_store_rel_path(s_rel)
             parts = norm_rel.split("/")
             if (
@@ -1163,7 +1280,9 @@ def _stream_verify_tar_to_staging(
             raise PortableSecurityError(f"portable_manifest.json record_files.{rf_key} missing")
         tp = _validate_tar_member_path(str(rf_entry.get("tar_path", "")))
         if tp not in expected_members:
-            raise PortableSecurityError(f"record_files.{rf_key} tar_path {tp!r} missing from members")
+            raise PortableSecurityError(
+                f"record_files.{rf_key} tar_path {tp!r} missing from members"
+            )
         if expected_members[tp]["sha256"] != str(manifest[top_sha_key]).lower():
             raise PortableSecurityError(
                 f"record_files.{rf_key} sha256 mismatch against {top_sha_key}"
@@ -1176,9 +1295,16 @@ def _stream_verify_tar_to_staging(
         wtp = weights_obj.get("tar_path")
         wmeta = weights_obj.get("metadata")
         if not isinstance(wtp, str) or wtp not in expected_members:
-            raise PortableSecurityError("Weights marked included=true but tar_path missing from members")
-        if not isinstance(wmeta, Mapping) or expected_members[wtp]["sha256"] != str(wmeta.get("artifact_sha256", "")).lower():
-            raise PortableSecurityError("Included weights tar member sha256 does not match weights.metadata")
+            raise PortableSecurityError(
+                "Weights marked included=true but tar_path missing from members"
+            )
+        if (
+            not isinstance(wmeta, Mapping)
+            or expected_members[wtp]["sha256"] != str(wmeta.get("artifact_sha256", "")).lower()
+        ):
+            raise PortableSecurityError(
+                "Included weights tar member sha256 does not match weights.metadata"
+            )
 
     return manifest, staged, expected_members
 
@@ -1216,7 +1342,11 @@ def import_portable_record(
                 except (OSError, ValueError, UnicodeDecodeError):
                     sp_obj = {}
                 if isinstance(sp_obj, Mapping):
-                    for dm in (sp_obj.get("declared_metrics") or {}).values() if isinstance(sp_obj.get("declared_metrics"), Mapping) else ():
+                    for dm in (
+                        (sp_obj.get("declared_metrics") or {}).values()
+                        if isinstance(sp_obj.get("declared_metrics"), Mapping)
+                        else ()
+                    ):
                         if isinstance(dm, Mapping) and isinstance(dm.get("sha256"), str):
                             staged_metric_shas.add(dm["sha256"].strip().lower())
                     for ma in sp_obj.get("metric_artifacts") or ():
@@ -1235,7 +1365,9 @@ def import_portable_record(
             else (store_root / "imported" / record_id).resolve()
         )
         if out_dir is None and store_root not in target_out_dir.parents:
-            raise PortableSecurityError(f"Imported record directory escapes parity store: {target_out_dir}")
+            raise PortableSecurityError(
+                f"Imported record directory escapes parity store: {target_out_dir}"
+            )
 
         # Pre-check existing immutable / CAS destinations in store_root before writing anything
         store_writes: list[tuple[Path, Path, str]] = []
@@ -1288,16 +1420,14 @@ def import_portable_record(
 
     # Build clean-shell PortableReplayContext and run verify_parity_report
     runs_by_id = {
-        run.id: run
-        for run in (_deserialize_run(r) for r in manifest.get("run_records", []))
+        run.id: run for run in (_deserialize_run(r) for r in manifest.get("run_records", []))
     }
     validity_by_id = {
         v.run_id: v
         for v in (_deserialize_validity(vr) for vr in manifest.get("validity_records", []))
     }
     edges = tuple(
-        (str(e[0]), str(e[1]), str(e[2]))
-        for e in manifest.get("run_supersession_edges", [])
+        (str(e[0]), str(e[1]), str(e[2])) for e in manifest.get("run_supersession_edges", [])
     )
     withheld_reasons = {
         str(w["sha256"]).strip().lower(): str(w["reason"]).strip()
@@ -1364,8 +1494,12 @@ def import_portable_record(
         replay_statement = "replayed from stored arrays; runs not re-executed"
 
     recorded_store = report_obj.get("parity_store", {})
-    recorded_store_path = recorded_store.get("path", "") if isinstance(recorded_store, Mapping) else ""
-    recorded_store_layer = recorded_store.get("layer", "") if isinstance(recorded_store, Mapping) else ""
+    recorded_store_path = (
+        recorded_store.get("path", "") if isinstance(recorded_store, Mapping) else ""
+    )
+    recorded_store_layer = (
+        recorded_store.get("layer", "") if isinstance(recorded_store, Mapping) else ""
+    )
     store_statement = (
         f"recorded parity_store path is the exporter's ({recorded_store_path!r}, layer={recorded_store_layer!r}); "
         f"all imported members reside inside importer's store {display_path(str(store_root))!r}"

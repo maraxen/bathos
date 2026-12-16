@@ -140,6 +140,7 @@ class ClaimFile:
     decision_scope: dict[str, Any] = field(default_factory=dict)  # debt #2199
     formulation: dict[str, Any] = field(default_factory=dict)  # #3315
     has_formulation: bool = False
+    reproduces_defect_acknowledged: bool = False  # #4126
 
     def __post_init__(self) -> None:
         if self.formulation:
@@ -230,6 +231,12 @@ def parse_claim(path: Path) -> ClaimFile:
         dict(raw_formulation) if isinstance(raw_formulation, dict) else raw_formulation
     )
 
+    reproduces_defect_acknowledged = bool(
+        claim_section.get("reproduces_defect_acknowledged")
+        if "reproduces_defect_acknowledged" in claim_section
+        else data.get("reproduces_defect_acknowledged", False)
+    )
+
     return ClaimFile(
         headline=headline,
         kill_condition=kill_condition,
@@ -245,6 +252,7 @@ def parse_claim(path: Path) -> ClaimFile:
         decision_scope=decision_scope,
         formulation=formulation,
         has_formulation=has_explicit_formulation,
+        reproduces_defect_acknowledged=reproduces_defect_acknowledged,
     )
 
 
@@ -1002,6 +1010,59 @@ def _evaluate_parity_record_for_claim(
             flag_reasons.append(f"Parity record '{ref}' regime error: {exc}")
 
     untested = _extract_unprobed_load_bearing_assumptions(declaration, parity_record_ref=ref)
+
+    # Attribution & discrepancy prediction readiness (#4126, §5.4)
+    cells_list = [c for c in (result_obj.get("cells") or ()) if isinstance(c, Mapping)]
+    is_bug_compat_rec = any(bool(c.get("reproduces_defect")) for c in cells_list)
+    attr_block = (
+        result_obj.get("attribution")
+        if isinstance(result_obj.get("attribution"), Mapping)
+        else None
+    )
+    if attr_block is not None:
+        if attr_block.get("verified") is False:
+            refusal_reasons.append(
+                f"Parity record '{ref}' has unverified [[attribution]] arm evidence: "
+                f"{'; '.join(str(e) for e in (attr_block.get('errors') or ())[:3]) or 'verification failed'}"
+            )
+        unexp_cnt = int(attr_block.get("ablation_unexplained_count") or 0)
+        if unexp_cnt > 0:
+            if is_bug_compat_rec:
+                has_ack = bool(getattr(claim, "reproduces_defect_acknowledged", False))
+                if not has_ack and claim is not None:
+                    has_ack = any(
+                        isinstance(a, Mapping)
+                        and (
+                            ref in str(a.get("text", "") or a.get("description", ""))
+                            or "reproduces_defect" in str(a.get("id", "") or a.get("text", ""))
+                        )
+                        for a in (getattr(claim, "assumptions", ()) or ())
+                    )
+                if not has_ack:
+                    flag_reasons.append(
+                        f"Parity record '{ref}' has reproduces_defect with {unexp_cnt} unexplained failure(s) "
+                        "without reproduces_defect_acknowledged = true or matching assumption clause on claim"
+                    )
+            else:
+                flag_reasons.append(
+                    f"Parity record '{ref}' has ablation_unexplained_count={unexp_cnt} (> 0)"
+                )
+
+    adjs_block = (
+        result_obj.get("discrepancy_adjudications")
+        if isinstance(result_obj.get("discrepancy_adjudications"), Mapping)
+        else None
+    )
+    if adjs_block is not None and not is_bug_compat_rec:
+        refuted_ids = sorted(
+            str(did)
+            for did, info in adjs_block.items()
+            if isinstance(info, Mapping) and info.get("adjudication_status") == "refuted"
+        )
+        if refuted_ids:
+            flag_reasons.append(
+                f"Parity record '{ref}' has refuted discrepancy prediction(s): {refuted_ids}"
+            )
 
     flagged = bool(refusal_reasons or flag_reasons)
     if flagged:

@@ -52,6 +52,7 @@ __all__ = [
     "L2_EVIDENCE_SCHEMA_VERSION",
     "WIRED_POLICY_SURFACES",
     "CleanroomMarker",
+    "CleanroomPolicy",
     "GeneratedPolicy",
     "HookEvaluationResult",
     "ProbeReadResult",
@@ -753,6 +754,13 @@ def render_policy_toml(policy: PathUrlPolicy) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class CleanroomPolicy:
+    """Clean-room visibility toggles enforced when redacting discrepancy docs."""
+
+    redact_predicted_cells: bool = True
+
+
+@dataclass(frozen=True, slots=True)
 class GeneratedPolicy:
     """Deterministic generated clean-room deny policy and its SHA-256."""
 
@@ -760,6 +768,7 @@ class GeneratedPolicy:
     toml_text: str
     sha256: str
     verifier_roots: dict[str, str] = field(default_factory=dict)
+    redact_predicted_cells: bool = True
 
 
 def generate_cleanroom_policy(

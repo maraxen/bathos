@@ -74,6 +74,7 @@ from bathos.sidecar import (
     evaluate_invariants,
     evaluate_outcome,
     evaluate_sanity_assertions,
+    evaluate_stage_outcomes,
     is_in_enforced_dir,
     label_names_nonresidual_outcome,
     missing_breakdown_columns,
@@ -786,12 +787,35 @@ def _evaluate_sidecar_outcome(
     succeeded. Any other exception is re-raised, matching the historical behavior of the
     zero-exit-code evaluation path this factors out of.
     """
+    out_label, out_reason, _ = _evaluate_sidecar_outcome_with_metadata(
+        sidecar, metadata, resolved_mode
+    )
+    return out_label, out_reason
+
+
+def _evaluate_sidecar_outcome_with_metadata(
+    sidecar: Sidecar,
+    metadata: str,
+    resolved_mode: str,
+) -> tuple[str, str, str]:
+    """Evaluate ``[stages.<name>.outcomes]`` then top-level ``[outcomes]``, updating metadata (#7096 P2)."""
     try:
         meta = json.loads(metadata)
     except (json.JSONDecodeError, TypeError):
         meta = {}
+    updated_metadata = metadata
     try:
-        return evaluate_outcome(sidecar, meta), ""
+        if getattr(sidecar, "stages", None) and isinstance(meta, dict) and meta:
+            st_outcomes, failed_stage = evaluate_stage_outcomes(sidecar, meta)
+            if st_outcomes:
+                updated_metadata = _with_metadata_key(
+                    updated_metadata, "stage_outcomes", st_outcomes
+                )
+            if failed_stage is not None:
+                updated_metadata = _with_metadata_key(
+                    updated_metadata, "failed_stage", failed_stage
+                )
+        return evaluate_outcome(sidecar, meta), "", updated_metadata
     except SidecarError as e:
         payload = _gate_failure_payload(
             error_code=GateErrorCode.OUTCOME_EVALUATION_ERROR,
@@ -800,7 +824,7 @@ def _evaluate_sidecar_outcome(
             agent_mode=resolved_mode,
         )
         event("run.error", phase="evaluate", exc_type=type(e).__name__, exc_msg=str(e))
-        return "error", json.dumps(dataclasses.asdict(payload))
+        return "error", json.dumps(dataclasses.asdict(payload)), updated_metadata
     except Exception as e:
         event("run.error", phase="evaluate", exc_type=type(e).__name__, exc_msg=str(e))
         raise
@@ -1091,8 +1115,10 @@ def _apply_observation_precedence(
 
     tentative: str | None = None
     reason = ""
-    if sidecar.outcomes:
-        tentative, reason = _evaluate_sidecar_outcome(sidecar, metadata, resolved_mode)
+    if sidecar.outcomes or getattr(sidecar, "stages", None):
+        tentative, reason, metadata = _evaluate_sidecar_outcome_with_metadata(
+            sidecar, metadata, resolved_mode
+        )
         if tentative != "error":
             reason = ""
     return "observed", reason, tentative, metadata
@@ -4086,7 +4112,9 @@ def _run_script_body(
         and not has_epistemic_emission
     ):
         # Exploratory and calibrating runs take the observation precedence below instead (§3.2).
-        outcome, outcome_error_reason = _evaluate_sidecar_outcome(sidecar, metadata, resolved_mode)
+        outcome, outcome_error_reason, metadata = _evaluate_sidecar_outcome_with_metadata(
+            sidecar, metadata, resolved_mode
+        )
 
     # A clean exit whose outcome could not be resolved used to be completely silent.
     if (

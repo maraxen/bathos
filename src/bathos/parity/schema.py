@@ -205,7 +205,9 @@ APPLICABLE_G_CODES: tuple[str, ...] = tuple(
 
 # WP03b closed vocabularies (§3.5, §3.8, §3.9, §3.14.5, §5.1)
 COMPONENT_KINDS = frozenset({"system", "model", "module", "layer", "kernel", "stage", "function"})
-RNG_STRATEGIES = frozenset({"deterministic", "injected_stream", "teacher_forced", "distributional_fallback"})
+RNG_STRATEGIES = frozenset(
+    {"deterministic", "injected_stream", "teacher_forced", "distributional_fallback"}
+)
 RNG_TRANSFORMS = frozenset({"identity", "abs_argsort_order", "inverse_cdf_categorical"})
 CHECK_STATUSES = frozenset({"required", "supplementary"})
 CHECK_KINDS = frozenset({"probe", "invariant", "adversarial_input", "component_split", "metric"})
@@ -244,7 +246,9 @@ class SchemaVersionError(ValueError):
 class SchemaVersionResult:
     """Four-way semantic versioning check result per Spec 261123 §3.15.4."""
 
-    status: str  # compatible | newer_minor_warning | older_major_upgrade_needed | unknown_newer_major
+    status: (
+        str  # compatible | newer_minor_warning | older_major_upgrade_needed | unknown_newer_major
+    )
     declared_version: str
     own_version: str
     can_read: bool
@@ -264,7 +268,9 @@ def get_probe_contract_version() -> str:
     try:
         from bathos.probe_bridge import CONTRACT_VERSION
 
-        if isinstance(CONTRACT_VERSION, str) and PROBE_CONTRACT_VERSION_RE.match(CONTRACT_VERSION.strip()):
+        if isinstance(CONTRACT_VERSION, str) and PROBE_CONTRACT_VERSION_RE.match(
+            CONTRACT_VERSION.strip()
+        ):
             return CONTRACT_VERSION.strip()
     except ImportError:
         pass
@@ -304,7 +310,9 @@ def unregister_schema_upgrader(from_major: int) -> None:
 def parse_semver(version: Any) -> tuple[int, int, int]:
     """Parse ``MAJOR.MINOR.PATCH`` into integer triple or raise :class:`SchemaVersionError`."""
     if not isinstance(version, str):
-        raise SchemaVersionError(f"schema_version must be a MAJOR.MINOR.PATCH string, got {version!r}")
+        raise SchemaVersionError(
+            f"schema_version must be a MAJOR.MINOR.PATCH string, got {version!r}"
+        )
     m = _SEMVER_RE.match(version)
     if m is None:
         raise SchemaVersionError(f"schema_version must match MAJOR.MINOR.PATCH, got {version!r}")
@@ -380,7 +388,11 @@ def upgrade_declaration(
     own_version: str = STANDARD_VERSION,
 ) -> tuple[dict[str, Any], SchemaVersionResult]:
     """Check ``parity.schema_version`` and apply a registered older-major upgrader if needed."""
-    sv = data.get("parity", {}).get("schema_version") if isinstance(data.get("parity"), Mapping) else None
+    sv = (
+        data.get("parity", {}).get("schema_version")
+        if isinstance(data.get("parity"), Mapping)
+        else None
+    )
     res = check_schema_version(sv, own_version=own_version)
     if res.status == "unknown_newer_major":
         raise SchemaVersionError(res.warning or f"Unsupported newer major schema_version {sv!r}")
@@ -547,7 +559,10 @@ def _validate_metric_kwarg_value(val: Any, path: str, issues: list[ValidationIss
             return None
         return val
     if isinstance(val, (list, tuple)):
-        return [_validate_metric_kwarg_value(item, f"{path}[{idx}]", issues) for idx, item in enumerate(val)]
+        return [
+            _validate_metric_kwarg_value(item, f"{path}[{idx}]", issues)
+            for idx, item in enumerate(val)
+        ]
     if isinstance(val, Mapping):
         out: dict[str, Any] = {}
         for k in sorted(val, key=str):
@@ -588,7 +603,11 @@ def validate_metric_kwargs(
     for k in sorted(raw_kwargs, key=str):
         if not isinstance(k, str) or not k.strip():
             sink.append(
-                ValidationIssue(prefix, "G01_INVALID_METRIC_KWARG_TYPE", "metric kwargs key must be non-empty str")
+                ValidationIssue(
+                    prefix,
+                    "G01_INVALID_METRIC_KWARG_TYPE",
+                    "metric kwargs key must be non-empty str",
+                )
             )
             continue
         if k in RESERVED_METRIC_KWARGS:
@@ -619,7 +638,9 @@ def parse_use_metric_spec(
     metric_id = str(metric.get("id", "")).strip()
     impl = str(metric.get("impl", "")).strip()
     raw_source = metric.get("source")
-    if raw_source is not None and (not isinstance(raw_source, str) or raw_source not in METRIC_SOURCES):
+    if raw_source is not None and (
+        not isinstance(raw_source, str) or raw_source not in METRIC_SOURCES
+    ):
         sink.append(
             ValidationIssue(
                 f"{prefix}.source",
@@ -715,7 +736,11 @@ def parse_use_metric_spec(
         if "file" in metric and metric["file"] is not None:
             f_val = metric["file"]
             if not isinstance(f_val, str) or not f_val.strip():
-                sink.append(ValidationIssue(f"{prefix}.file", "G01_TYPE", "metric.file must be a non-empty string"))
+                sink.append(
+                    ValidationIssue(
+                        f"{prefix}.file", "G01_TYPE", "metric.file must be a non-empty string"
+                    )
+                )
             elif rel_file and f_val.strip() != rel_file:
                 sink.append(
                     ValidationIssue(
@@ -727,7 +752,11 @@ def parse_use_metric_spec(
         if "attr" in metric and metric["attr"] is not None:
             a_val = metric["attr"]
             if not isinstance(a_val, str) or not a_val.strip():
-                sink.append(ValidationIssue(f"{prefix}.attr", "G01_TYPE", "metric.attr must be a non-empty string"))
+                sink.append(
+                    ValidationIssue(
+                        f"{prefix}.attr", "G01_TYPE", "metric.attr must be a non-empty string"
+                    )
+                )
             elif attr_name and a_val.strip() != attr_name:
                 sink.append(
                     ValidationIssue(
@@ -739,7 +768,11 @@ def parse_use_metric_spec(
         if "sha256" in metric and metric["sha256"] is not None:
             s_val = metric["sha256"]
             if not isinstance(s_val, str) or not is_sha256_hex(s_val.strip().lower()):
-                sink.append(ValidationIssue(f"{prefix}.sha256", "G01_VALUE", "metric.sha256 must be 64-hex sha256"))
+                sink.append(
+                    ValidationIssue(
+                        f"{prefix}.sha256", "G01_VALUE", "metric.sha256 must be 64-hex sha256"
+                    )
+                )
             elif sha_norm and s_val.strip().lower() != sha_norm:
                 sink.append(
                     ValidationIssue(
@@ -803,17 +836,29 @@ def parse_use_metric_spec(
             _require_nonempty_str_fields(metric, prefix, ("package", "version"), sink)
         if "package" in metric and metric["package"] is not None:
             if not _is_nonempty_str(metric["package"]):
-                sink.append(ValidationIssue(f"{prefix}.package", "G01_EMPTY_FIELD", "metric.package must be non-empty"))
+                sink.append(
+                    ValidationIssue(
+                        f"{prefix}.package", "G01_EMPTY_FIELD", "metric.package must be non-empty"
+                    )
+                )
             else:
                 pkg_raw = str(metric["package"]).strip()
                 base_pkg = pkg_raw.partition("[")[0].strip()
                 if not base_pkg:
-                    sink.append(ValidationIssue(f"{prefix}.package", "G01_VALUE", f"invalid metric.package {pkg_raw!r}"))
+                    sink.append(
+                        ValidationIssue(
+                            f"{prefix}.package", "G01_VALUE", f"invalid metric.package {pkg_raw!r}"
+                        )
+                    )
                 else:
                     pkg_norm = canonicalize_name(base_pkg)
         if "version" in metric and metric["version"] is not None:
             if not _is_nonempty_str(metric["version"]):
-                sink.append(ValidationIssue(f"{prefix}.version", "G01_EMPTY_FIELD", "metric.version must be non-empty"))
+                sink.append(
+                    ValidationIssue(
+                        f"{prefix}.version", "G01_EMPTY_FIELD", "metric.version must be non-empty"
+                    )
+                )
             else:
                 version_str = str(metric["version"]).strip()
                 if any(ch in version_str for ch in _PEP440_SPECIFIER_CHARS):
@@ -838,7 +883,11 @@ def parse_use_metric_spec(
         if "entry_point" in metric and metric["entry_point"] is not None:
             if not _is_nonempty_str(metric["entry_point"]):
                 sink.append(
-                    ValidationIssue(f"{prefix}.entry_point", "G01_EMPTY_FIELD", "metric.entry_point must be non-empty")
+                    ValidationIssue(
+                        f"{prefix}.entry_point",
+                        "G01_EMPTY_FIELD",
+                        "metric.entry_point must be non-empty",
+                    )
                 )
             else:
                 ep_name = str(metric["entry_point"]).strip()
@@ -846,14 +895,22 @@ def parse_use_metric_spec(
             w_val = metric["wheel_sha256"]
             if not isinstance(w_val, str) or not is_sha256_hex(w_val.strip().lower()):
                 sink.append(
-                    ValidationIssue(f"{prefix}.wheel_sha256", "G01_VALUE", "metric.wheel_sha256 must be 64-hex sha256")
+                    ValidationIssue(
+                        f"{prefix}.wheel_sha256",
+                        "G01_VALUE",
+                        "metric.wheel_sha256 must be 64-hex sha256",
+                    )
                 )
             else:
                 wheel_sha = w_val.strip().lower()
         if "sha256" in metric and metric["sha256"] is not None:
             s_val = metric["sha256"]
             if not isinstance(s_val, str) or not is_sha256_hex(s_val.strip().lower()):
-                sink.append(ValidationIssue(f"{prefix}.sha256", "G01_VALUE", "metric.sha256 must be 64-hex sha256"))
+                sink.append(
+                    ValidationIssue(
+                        f"{prefix}.sha256", "G01_VALUE", "metric.sha256 must be 64-hex sha256"
+                    )
+                )
             elif sha_norm and s_val.strip().lower() != sha_norm:
                 sink.append(
                     ValidationIssue(
@@ -866,8 +923,16 @@ def parse_use_metric_spec(
                 sha_norm = s_val.strip().lower()
 
     for opt_bool in ("requires_scipy", "stochastic"):
-        if opt_bool in metric and metric[opt_bool] is not None and not isinstance(metric[opt_bool], bool):
-            sink.append(ValidationIssue(f"{prefix}.{opt_bool}", "G01_TYPE", f"metric.{opt_bool} must be a boolean"))
+        if (
+            opt_bool in metric
+            and metric[opt_bool] is not None
+            and not isinstance(metric[opt_bool], bool)
+        ):
+            sink.append(
+                ValidationIssue(
+                    f"{prefix}.{opt_bool}", "G01_TYPE", f"metric.{opt_bool} must be a boolean"
+                )
+            )
 
     pooling_layout = "concat_axis0"
     if "pooling_layout" in metric and metric["pooling_layout"] is not None:
@@ -1002,7 +1067,9 @@ def _validate_implementation_paths(paths: Any, issues: list[ValidationIssue]) ->
     path = "implementation.paths"
     if not isinstance(paths, list) or not paths:
         issues.append(
-            ValidationIssue(path, "G01_IMPL_PATHS", "[implementation] paths must be a non-empty list of strings")
+            ValidationIssue(
+                path, "G01_IMPL_PATHS", "[implementation] paths must be a non-empty list of strings"
+            )
         )
         return
     seen: set[str] = set()
@@ -1011,7 +1078,9 @@ def _validate_implementation_paths(paths: Any, issues: list[ValidationIssue]) ->
         if problem is None and entry in seen:
             problem = "is a duplicate"
         if problem is not None:
-            issues.append(ValidationIssue(path, "G01_IMPL_PATHS", f"paths[{index}] {problem}: {entry!r}"))
+            issues.append(
+                ValidationIssue(path, "G01_IMPL_PATHS", f"paths[{index}] {problem}: {entry!r}")
+            )
         if isinstance(entry, str):
             seen.add(entry)
 
@@ -1051,7 +1120,10 @@ def _validate_implementation_weights(
         )
 
     if status == "pending_conversion" and "pending_conversion" in allowed_statuses:
-        req_fields: tuple[str, ...] = ("attested_source_checkpoint", "attested_source_checkpoint_sha256")
+        req_fields: tuple[str, ...] = (
+            "attested_source_checkpoint",
+            "attested_source_checkpoint_sha256",
+        )
         opt_fields = _WEIGHTS_PENDING_OPTIONAL_FIELDS
         for forbidden_f in ("artifact_path", "artifact_sha256"):
             if forbidden_f in weights:
@@ -1111,11 +1183,17 @@ def _require_fields(
     for field in fields:
         if field not in tbl or tbl[field] is None:
             issues.append(
-                ValidationIssue(f"{prefix}.{field}", "G01_MISSING_FIELD", f"missing required field '{prefix}.{field}'")
+                ValidationIssue(
+                    f"{prefix}.{field}",
+                    "G01_MISSING_FIELD",
+                    f"missing required field '{prefix}.{field}'",
+                )
             )
         elif isinstance(tbl[field], str) and not tbl[field].strip():
             issues.append(
-                ValidationIssue(f"{prefix}.{field}", "G01_EMPTY_FIELD", f"'{prefix}.{field}' must be non-empty")
+                ValidationIssue(
+                    f"{prefix}.{field}", "G01_EMPTY_FIELD", f"'{prefix}.{field}' must be non-empty"
+                )
             )
 
 
@@ -1128,15 +1206,23 @@ def _require_nonempty_str_fields(
     for field in fields:
         if field not in tbl or tbl[field] is None:
             issues.append(
-                ValidationIssue(f"{prefix}.{field}", "G01_MISSING_FIELD", f"missing required field '{prefix}.{field}'")
+                ValidationIssue(
+                    f"{prefix}.{field}",
+                    "G01_MISSING_FIELD",
+                    f"missing required field '{prefix}.{field}'",
+                )
             )
         elif not isinstance(tbl[field], str):
             issues.append(
-                ValidationIssue(f"{prefix}.{field}", "G01_TYPE", f"'{prefix}.{field}' must be a string")
+                ValidationIssue(
+                    f"{prefix}.{field}", "G01_TYPE", f"'{prefix}.{field}' must be a string"
+                )
             )
         elif not tbl[field].strip():
             issues.append(
-                ValidationIssue(f"{prefix}.{field}", "G01_EMPTY_FIELD", f"'{prefix}.{field}' must be non-empty")
+                ValidationIssue(
+                    f"{prefix}.{field}", "G01_EMPTY_FIELD", f"'{prefix}.{field}' must be non-empty"
+                )
             )
 
 
@@ -1185,7 +1271,11 @@ def resolve_authoritative_reference_from_list(
     Otherwise a single-entry *references* list resolves to ``references[0]``, and a multi-source
     list without ``[reference_set].authoritative`` raises ``ValueError``.
     """
-    if isinstance(references, (str, bytes)) or not isinstance(references, Sequence) or not references:
+    if (
+        isinstance(references, (str, bytes))
+        or not isinstance(references, Sequence)
+        or not references
+    ):
         raise ValueError("declaration must define at least one [[reference]] entry")
     if isinstance(reference_set, Mapping) and "authoritative" in reference_set:
         auth = reference_set.get("authoritative")
@@ -1193,7 +1283,9 @@ def resolve_authoritative_reference_from_list(
             raise ValueError("reference_set.authoritative must be a scalar non-empty string")
         matches = [r for r in references if isinstance(r, Mapping) and r.get("id") == auth]
         if not matches:
-            raise ValueError(f"reference_set.authoritative {auth!r} does not match any [[reference]] id")
+            raise ValueError(
+                f"reference_set.authoritative {auth!r} does not match any [[reference]] id"
+            )
         if len(matches) > 1:
             raise ValueError(f"duplicate [[reference]] id {auth!r}")
         return matches[0]
@@ -1244,7 +1336,11 @@ def _validate_reference_identity(
                 issues,
             )
             asha = identity.get("artifact_sha256")
-            if isinstance(asha, str) and asha.strip() and not _SHA256_HEX_RE.match(asha.strip().lower()):
+            if (
+                isinstance(asha, str)
+                and asha.strip()
+                and not _SHA256_HEX_RE.match(asha.strip().lower())
+            ):
                 issues.append(
                     ValidationIssue(
                         f"{prefix}.identity.artifact_sha256",
@@ -1255,13 +1351,26 @@ def _validate_reference_identity(
         else:
             _require_nonempty_str_fields(identity, f"{prefix}.identity", ("repo", "commit"), issues)
     elif kind == "sealed_dump":
-        _require_nonempty_str_fields(identity, f"{prefix}.identity", ("dump_sha256", "upstream_commit"), issues)
+        _require_nonempty_str_fields(
+            identity, f"{prefix}.identity", ("dump_sha256", "upstream_commit"), issues
+        )
         dsha = identity.get("dump_sha256")
-        if isinstance(dsha, str) and dsha.strip() and not _SHA256_HEX_RE.match(dsha.strip().lower()):
+        if (
+            isinstance(dsha, str)
+            and dsha.strip()
+            and not _SHA256_HEX_RE.match(dsha.strip().lower())
+        ):
             issues.append(
-                ValidationIssue(f"{prefix}.identity.dump_sha256", "G01_VALUE", "dump_sha256 must be 64-hex sha256")
+                ValidationIssue(
+                    f"{prefix}.identity.dump_sha256",
+                    "G01_VALUE",
+                    "dump_sha256 must be 64-hex sha256",
+                )
             )
-        if not (_is_nonempty_str(identity.get("producer_record_id")) or _is_nonempty_str(identity.get("producer_run_id"))):
+        if not (
+            _is_nonempty_str(identity.get("producer_record_id"))
+            or _is_nonempty_str(identity.get("producer_run_id"))
+        ):
             issues.append(
                 ValidationIssue(
                     f"{prefix}.identity.producer_run_id",
@@ -1270,10 +1379,15 @@ def _validate_reference_identity(
                 )
             )
     elif kind == "published_values":
-        _require_nonempty_str_fields(identity, f"{prefix}.identity", ("doi", "locator", "transcription_run_id"), issues)
+        _require_nonempty_str_fields(
+            identity, f"{prefix}.identity", ("doi", "locator", "transcription_run_id"), issues
+        )
     elif kind == "experimental_data":
         _require_nonempty_str_fields(identity, f"{prefix}.identity", ("assay",), issues)
-        if not (_is_nonempty_str(identity.get("accession")) or _is_nonempty_str(identity.get("dataset_sha256"))):
+        if not (
+            _is_nonempty_str(identity.get("accession"))
+            or _is_nonempty_str(identity.get("dataset_sha256"))
+        ):
             issues.append(
                 ValidationIssue(
                     f"{prefix}.identity.accession",
@@ -1284,7 +1398,9 @@ def _validate_reference_identity(
     elif kind == "own_prior_version":
         _require_nonempty_str_fields(identity, f"{prefix}.identity", ("repo", "commit"), issues)
     elif kind == "reference_implementation":
-        _require_nonempty_str_fields(identity, f"{prefix}.identity", ("repo", "commit", "entrypoint"), issues)
+        _require_nonempty_str_fields(
+            identity, f"{prefix}.identity", ("repo", "commit", "entrypoint"), issues
+        )
     elif kind == "chained_record":
         _require_nonempty_str_fields(
             identity,
@@ -1302,13 +1418,67 @@ def _validate_reference_identity(
                 )
             )
         bsha = identity.get("base_result_sha256")
-        if isinstance(bsha, str) and bsha.strip() and not _SHA256_HEX_RE.match(bsha.strip().lower()):
+        if (
+            isinstance(bsha, str)
+            and bsha.strip()
+            and not _SHA256_HEX_RE.match(bsha.strip().lower())
+        ):
             issues.append(
                 ValidationIssue(
                     f"{prefix}.identity.base_result_sha256",
                     "G01_VALUE",
                     "base_result_sha256 must be 64-hex sha256",
                 )
+            )
+
+
+def _validate_nc_expect_fields(
+    nc_obj: Mapping[str, Any],
+    prefix: str,
+    issues: list[ValidationIssue],
+) -> None:
+    from bathos.parity.selectors import (
+        NC_DOMAIN_SCOPES,
+        SelectorSchemaError,
+        validate_cell_selector_syntax,
+    )
+
+    if "expect_cells_mode" in nc_obj and nc_obj["expect_cells_mode"] is not None:
+        ecm = nc_obj["expect_cells_mode"]
+        if ecm not in ("exact", "subset"):
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.expect_cells_mode",
+                    "G01_ENUM",
+                    f"expect_cells_mode must be 'exact' or 'subset', got {ecm!r}",
+                )
+            )
+    if "domain_scope" in nc_obj and nc_obj["domain_scope"] is not None:
+        ds = nc_obj["domain_scope"]
+        if ds not in NC_DOMAIN_SCOPES:
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.domain_scope",
+                    "G01_ENUM",
+                    f"domain_scope must be one of {sorted(NC_DOMAIN_SCOPES)}, got {ds!r}",
+                )
+            )
+    if "expect_cells" in nc_obj and nc_obj["expect_cells"] is not None:
+        ec = nc_obj["expect_cells"]
+        if not isinstance(ec, list) or not ec:
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.expect_cells",
+                    "G01_SELECTOR_INVALID",
+                    "expect_cells must be a non-empty list of cell selector tables",
+                )
+            )
+            return
+        try:
+            validate_cell_selector_syntax(ec, allow_domain_scope=True)
+        except SelectorSchemaError as exc:
+            issues.append(
+                ValidationIssue(f"{prefix}.expect_cells", "G01_SELECTOR_INVALID", str(exc))
             )
 
 
@@ -1348,7 +1518,9 @@ def _validate_use_entry(
 
     kind = use.get("parity_kind")
     if kind is not None and kind not in PARITY_KINDS:
-        issues.append(ValidationIssue(f"{prefix}.parity_kind", "G01_ENUM", f"unknown parity_kind {kind!r}"))
+        issues.append(
+            ValidationIssue(f"{prefix}.parity_kind", "G01_ENUM", f"unknown parity_kind {kind!r}")
+        )
     if allow_fallback_only_kinds and kind not in ("distributional", "behavioural"):
         issues.append(
             ValidationIssue(
@@ -1367,7 +1539,10 @@ def _validate_use_entry(
             prefix=f"{prefix}.metric",
             issues=issues,
         )
-        if kind in ("bitwise", "within_tolerance", "behavioural") and parsed_metric["source"] != "builtin":
+        if (
+            kind in ("bitwise", "within_tolerance", "behavioural")
+            and parsed_metric["source"] != "builtin"
+        ):
             issues.append(
                 ValidationIssue(
                     f"{prefix}.metric.impl",
@@ -1408,10 +1583,15 @@ def _validate_use_entry(
     if has_neg:
         neg = use.get("negative_control")
         if isinstance(neg, Mapping):
-            _require_nonempty_str_fields(neg, f"{prefix}.negative_control", ("kind", "impl", "expect"), issues)
+            _require_nonempty_str_fields(
+                neg, f"{prefix}.negative_control", ("kind", "impl", "expect"), issues
+            )
+            _validate_nc_expect_fields(neg, f"{prefix}.negative_control", issues)
         else:
             issues.append(
-                ValidationIssue(f"{prefix}.negative_control", "G01_TYPE", "negative_control must be a table")
+                ValidationIssue(
+                    f"{prefix}.negative_control", "G01_TYPE", "negative_control must be a table"
+                )
             )
     if has_negs:
         negs = use.get("negative_controls")
@@ -1436,10 +1616,17 @@ def _validate_use_entry(
             for nc_idx, nc_item in enumerate(negs):
                 nc_prefix = f"{prefix}.negative_controls[{nc_idx}]"
                 if not isinstance(nc_item, Mapping):
-                    issues.append(ValidationIssue(nc_prefix, "G01_TYPE", "negative_controls entry must be a table"))
+                    issues.append(
+                        ValidationIssue(
+                            nc_prefix, "G01_TYPE", "negative_controls entry must be a table"
+                        )
+                    )
                     continue
                 _require_fields(nc_item, nc_prefix, ("id", "kind", "impl", "expect"), issues)
-                _require_nonempty_str_fields(nc_item, nc_prefix, ("id", "kind", "impl", "expect"), issues)
+                _require_nonempty_str_fields(
+                    nc_item, nc_prefix, ("id", "kind", "impl", "expect"), issues
+                )
+                _validate_nc_expect_fields(nc_item, nc_prefix, issues)
                 raw_nc_id = nc_item.get("id")
                 if isinstance(raw_nc_id, str) and raw_nc_id.strip():
                     nc_id = raw_nc_id.strip()
@@ -1462,17 +1649,29 @@ def _validate_use_entry(
                     seen_nc_ids.add(nc_id)
 
     if kind == "association":
-        _require_fields(use, prefix, ("pairing_unit", "min_n", "interval", "threshold", "multiplicity"), issues)
+        _require_fields(
+            use, prefix, ("pairing_unit", "min_n", "interval", "threshold", "multiplicity"), issues
+        )
         _require_nonempty_str_fields(use, prefix, ("pairing_unit", "multiplicity"), issues)
         min_n = use.get("min_n")
-        if min_n is not None and (isinstance(min_n, bool) or not isinstance(min_n, int) or min_n < 3):
+        if min_n is not None and (
+            isinstance(min_n, bool) or not isinstance(min_n, int) or min_n < 3
+        ):
             issues.append(
-                ValidationIssue(f"{prefix}.min_n", "G01_MIN_N", f"association min_n must be integer >= 3, got {min_n!r}")
+                ValidationIssue(
+                    f"{prefix}.min_n",
+                    "G01_MIN_N",
+                    f"association min_n must be integer >= 3, got {min_n!r}",
+                )
             )
         mult = use.get("multiplicity")
         if mult is not None and mult not in MULTIPLICITY_VALUES:
             issues.append(
-                ValidationIssue(f"{prefix}.multiplicity", "G01_ENUM", f"multiplicity must be holm|none, got {mult!r}")
+                ValidationIssue(
+                    f"{prefix}.multiplicity",
+                    "G01_ENUM",
+                    f"multiplicity must be holm|none, got {mult!r}",
+                )
             )
         athr = use.get("threshold")
         if athr is not None:
@@ -1505,8 +1704,12 @@ def _validate_use_entry(
                 )
             )
     elif kind == "distributional":
-        _require_fields(use, prefix, ("delta", "independent_unit", "procedure", "alpha", "multiplicity"), issues)
-        _require_nonempty_str_fields(use, prefix, ("independent_unit", "procedure", "multiplicity"), issues)
+        _require_fields(
+            use, prefix, ("delta", "independent_unit", "procedure", "alpha", "multiplicity"), issues
+        )
+        _require_nonempty_str_fields(
+            use, prefix, ("independent_unit", "procedure", "multiplicity"), issues
+        )
         d_delta = use.get("delta")
         if d_delta is not None and (
             isinstance(d_delta, bool)
@@ -1562,7 +1765,11 @@ def _validate_use_entry(
             or not (0.0 < float(thr) <= 1.0)
         ):
             issues.append(
-                ValidationIssue(f"{prefix}.threshold", "G01_VALUE", f"behavioural threshold must be in (0, 1], got {thr!r}")
+                ValidationIssue(
+                    f"{prefix}.threshold",
+                    "G01_VALUE",
+                    f"behavioural threshold must be in (0, 1], got {thr!r}",
+                )
             )
     elif kind == "approximate":
         _require_fields(
@@ -1571,7 +1778,9 @@ def _validate_use_entry(
             ("quality_metric", "quality_budget", "gained_quantity", "gained_measurement"),
             issues,
         )
-        _require_nonempty_str_fields(use, prefix, ("quality_metric", "gained_quantity", "gained_measurement"), issues)
+        _require_nonempty_str_fields(
+            use, prefix, ("quality_metric", "gained_quantity", "gained_measurement"), issues
+        )
 
     if "rejects_with" in use and use["rejects_with"] is not None:
         rw = use["rejects_with"]
@@ -1610,10 +1819,29 @@ def _validate_use_entry(
                         )
                     )
 
-    for opt_bool in ("report_in_scope_refused", "compare_refusal_codes"):
+    for opt_bool in ("report_in_scope_refused", "compare_refusal_codes", "stochastic"):
         if opt_bool in use and use[opt_bool] is not None and not isinstance(use[opt_bool], bool):
             issues.append(
                 ValidationIssue(f"{prefix}.{opt_bool}", "G01_TYPE", f"{opt_bool} must be a boolean")
+            )
+    if use.get("stochastic") is True:
+        has_interval = use.get("interval") is not None and (
+            not isinstance(use.get("interval"), str) or bool(str(use.get("interval")).strip())
+        )
+        raw_min_n = use.get("min_n")
+        has_min_n = (
+            raw_min_n is not None
+            and not isinstance(raw_min_n, bool)
+            and isinstance(raw_min_n, int)
+            and raw_min_n >= 2
+        )
+        if not has_interval and not has_min_n:
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.stochastic",
+                    "G01_MIN_N",
+                    f"{prefix} with stochastic=true requires 'interval' or integer min_n >= 2",
+                )
             )
 
     if "floor_multiple" in use:
@@ -1625,7 +1853,9 @@ def _validate_use_entry(
             or fm <= 0
         ):
             issues.append(
-                ValidationIssue(f"{prefix}.floor_multiple", "G01_VALUE", "floor_multiple must be finite and > 0")
+                ValidationIssue(
+                    f"{prefix}.floor_multiple", "G01_VALUE", "floor_multiple must be finite and > 0"
+                )
             )
         if not _is_nonempty_str(use.get("judgement_id")):
             issues.append(
@@ -1639,7 +1869,9 @@ def _validate_use_entry(
     if "precedent" in use and use["precedent"] is not None:
         prec = use["precedent"]
         if not isinstance(prec, Mapping):
-            issues.append(ValidationIssue(f"{prefix}.precedent", "G01_TYPE", "precedent must be a table"))
+            issues.append(
+                ValidationIssue(f"{prefix}.precedent", "G01_TYPE", "precedent must be a table")
+            )
         else:
             unknown_p = sorted(set(prec) - {"followed", "departure_reason"})
             if unknown_p:
@@ -1775,11 +2007,14 @@ def _is_low_entropy_hex_digest(raw: Any) -> bool:
     if h.startswith("00000000") or h.endswith("00000000"):
         return True
     for unit_len in (2, 4, 8):
-        if len(h) >= unit_len * 2 and len(h) % unit_len == 0 and h == h[:unit_len] * (len(h) // unit_len):
+        if (
+            len(h) >= unit_len * 2
+            and len(h) % unit_len == 0
+            and h == h[:unit_len] * (len(h) // unit_len)
+        ):
             return True
     return any(
-        h[i : i + 8] in _HEX_SEQ_ASC or h[i : i + 8] in _HEX_SEQ_DESC
-        for i in range(len(h) - 7)
+        h[i : i + 8] in _HEX_SEQ_ASC or h[i : i + 8] in _HEX_SEQ_DESC for i in range(len(h) - 7)
     )
 
 
@@ -1852,7 +2087,9 @@ def _check_use_placeholders(use_obj: Any, prefix: str, issues: list[ValidationIs
     if isinstance(negs, list):
         for nc_idx, nc_item in enumerate(negs):
             if isinstance(nc_item, Mapping):
-                _check_pin_placeholder(nc_item.get("impl"), f"{prefix}.negative_controls[{nc_idx}].impl", issues)
+                _check_pin_placeholder(
+                    nc_item.get("impl"), f"{prefix}.negative_controls[{nc_idx}].impl", issues
+                )
     _check_pin_placeholder(use_obj.get("decision_function"), f"{prefix}.decision_function", issues)
 
 
@@ -1892,7 +2129,9 @@ def detect_placeholders(data: Mapping[str, Any]) -> list[ValidationIssue]:
         for idx, ref in enumerate(refs):
             if not isinstance(ref, Mapping):
                 continue
-            _check_jdg_placeholder(ref.get("permitted_use_basis"), f"reference[{idx}].permitted_use_basis", issues)
+            _check_jdg_placeholder(
+                ref.get("permitted_use_basis"), f"reference[{idx}].permitted_use_basis", issues
+            )
             ident = ref.get("identity")
             if not isinstance(ident, Mapping):
                 continue
@@ -1943,10 +2182,14 @@ def detect_placeholders(data: Mapping[str, Any]) -> list[ValidationIssue]:
         for idx, tol in enumerate(tolerances):
             if not isinstance(tol, Mapping):
                 continue
-            _check_jdg_placeholder(tol.get("judgement_id"), f"tolerance[{idx}].judgement_id", issues)
+            _check_jdg_placeholder(
+                tol.get("judgement_id"), f"tolerance[{idx}].judgement_id", issues
+            )
             be = tol.get("basis_evidence")
             if isinstance(be, Mapping):
-                _check_hex_placeholder(be.get("dump_sha256"), f"tolerance[{idx}].basis_evidence.dump_sha256", issues)
+                _check_hex_placeholder(
+                    be.get("dump_sha256"), f"tolerance[{idx}].basis_evidence.dump_sha256", issues
+                )
                 _check_pin_placeholder(
                     be.get("run_id"),
                     f"tolerance[{idx}].basis_evidence.run_id",
@@ -1959,7 +2202,9 @@ def detect_placeholders(data: Mapping[str, Any]) -> list[ValidationIssue]:
         for idx, cell in enumerate(cell_plan):
             if not isinstance(cell, Mapping):
                 continue
-            _check_hex_placeholder(cell.get("corpus_sha256"), f"cell_plan[{idx}].corpus_sha256", issues)
+            _check_hex_placeholder(
+                cell.get("corpus_sha256"), f"cell_plan[{idx}].corpus_sha256", issues
+            )
             incompat = cell.get("incompatibility")
             if isinstance(incompat, Mapping):
                 fb = incompat.get("fallback_use")
@@ -1974,7 +2219,9 @@ def detect_placeholders(data: Mapping[str, Any]) -> list[ValidationIssue]:
                     f"cell_plan[{idx}].incompatibility.discrepancy_id",
                     issues,
                 )
-            _check_pin_placeholder(cell.get("discrepancy_id"), f"cell_plan[{idx}].discrepancy_id", issues)
+            _check_pin_placeholder(
+                cell.get("discrepancy_id"), f"cell_plan[{idx}].discrepancy_id", issues
+            )
             disc_ids = cell.get("discrepancy_ids")
             if isinstance(disc_ids, list):
                 for j, did in enumerate(disc_ids):
@@ -1992,7 +2239,9 @@ def detect_placeholders(data: Mapping[str, Any]) -> list[ValidationIssue]:
 
     ref_set = data.get("reference_set")
     if isinstance(ref_set, Mapping):
-        _check_jdg_placeholder(ref_set.get("authority_judgement"), "reference_set.authority_judgement", issues)
+        _check_jdg_placeholder(
+            ref_set.get("authority_judgement"), "reference_set.authority_judgement", issues
+        )
 
     checks = data.get("check")
     if isinstance(checks, list):
@@ -2004,7 +2253,9 @@ def detect_placeholders(data: Mapping[str, Any]) -> list[ValidationIssue]:
             for ctrl_key in ("positive_control", "negative_control"):
                 ctrl = chk.get(ctrl_key)
                 if isinstance(ctrl, Mapping):
-                    _check_pin_placeholder(ctrl.get("impl"), f"check[{idx}].{ctrl_key}.impl", issues)
+                    _check_pin_placeholder(
+                        ctrl.get("impl"), f"check[{idx}].{ctrl_key}.impl", issues
+                    )
 
     rng = data.get("rng")
     if isinstance(rng, Mapping):
@@ -2014,20 +2265,30 @@ def detect_placeholders(data: Mapping[str, Any]) -> list[ValidationIssue]:
             for uid, entry in uses_rng.items():
                 if isinstance(entry, Mapping):
                     _check_hex_placeholder(
-                        entry.get("stream_bundle_sha256"), f"rng.uses.{uid}.stream_bundle_sha256", issues
+                        entry.get("stream_bundle_sha256"),
+                        f"rng.uses.{uid}.stream_bundle_sha256",
+                        issues,
                     )
         for key, val in rng.items():
-            if key not in ("strategy", "draw_sites", "scheme_mapping", "stream_bundle_sha256", "uses") and isinstance(
-                val, Mapping
-            ):
+            if key not in (
+                "strategy",
+                "draw_sites",
+                "scheme_mapping",
+                "stream_bundle_sha256",
+                "uses",
+            ) and isinstance(val, Mapping):
                 _check_hex_placeholder(
                     val.get("stream_bundle_sha256"), f"rng.{key}.stream_bundle_sha256", issues
                 )
 
     prov = data.get("provenance")
     if isinstance(prov, Mapping):
-        _check_hex_placeholder(prov.get("deny_policy_sha256"), "provenance.deny_policy_sha256", issues)
-        _check_hex_placeholder(prov.get("verifier_only_toml_sha256"), "provenance.verifier_only_toml_sha256", issues)
+        _check_hex_placeholder(
+            prov.get("deny_policy_sha256"), "provenance.deny_policy_sha256", issues
+        )
+        _check_hex_placeholder(
+            prov.get("verifier_only_toml_sha256"), "provenance.verifier_only_toml_sha256", issues
+        )
         specs = prov.get("spec_sha256")
         if isinstance(specs, list):
             for idx, ssha in enumerate(specs):
@@ -2080,11 +2341,27 @@ def _validate_seam_table(seam: Any, prefix: str, issues: list[ValidationIssue]) 
         return
     _require_nonempty_str_fields(seam, prefix, ("adapter",), issues)
     if "locator" not in seam or seam["locator"] is None:
-        issues.append(ValidationIssue(f"{prefix}.locator", "G01_MISSING_FIELD", f"missing required field '{prefix}.locator'"))
+        issues.append(
+            ValidationIssue(
+                f"{prefix}.locator",
+                "G01_MISSING_FIELD",
+                f"missing required field '{prefix}.locator'",
+            )
+        )
     elif not isinstance(seam["locator"], str):
-        issues.append(ValidationIssue(f"{prefix}.locator", "G01_TYPE", f"'{prefix}.locator' must be a string"))
-    if "allow_constant" in seam and seam["allow_constant"] is not None and not isinstance(seam["allow_constant"], bool):
-        issues.append(ValidationIssue(f"{prefix}.allow_constant", "G01_TYPE", "allow_constant must be a boolean"))
+        issues.append(
+            ValidationIssue(f"{prefix}.locator", "G01_TYPE", f"'{prefix}.locator' must be a string")
+        )
+    if (
+        "allow_constant" in seam
+        and seam["allow_constant"] is not None
+        and not isinstance(seam["allow_constant"], bool)
+    ):
+        issues.append(
+            ValidationIssue(
+                f"{prefix}.allow_constant", "G01_TYPE", "allow_constant must be a boolean"
+            )
+        )
 
 
 def _validate_component_tree(
@@ -2095,10 +2372,16 @@ def _validate_component_tree(
 ) -> set[str]:
     comp_ids: set[str] = set()
     if not isinstance(components, list):
-        issues.append(ValidationIssue("component", "G01_TYPE", "[[component]] must be an array of tables"))
+        issues.append(
+            ValidationIssue("component", "G01_TYPE", "[[component]] must be an array of tables")
+        )
         return comp_ids
     if not components:
-        issues.append(ValidationIssue("component", "G01_EMPTY", "[[component]] must not be empty when declared"))
+        issues.append(
+            ValidationIssue(
+                "component", "G01_EMPTY", "[[component]] must not be empty when declared"
+            )
+        )
         return comp_ids
 
     parents: dict[str, str] = {}
@@ -2110,9 +2393,19 @@ def _validate_component_tree(
             continue
         _require_nonempty_str_fields(comp, prefix, ("id", "kind"), issues)
         if "parent" not in comp or comp["parent"] is None:
-            issues.append(ValidationIssue(f"{prefix}.parent", "G01_MISSING_FIELD", f"missing required field '{prefix}.parent'"))
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.parent",
+                    "G01_MISSING_FIELD",
+                    f"missing required field '{prefix}.parent'",
+                )
+            )
         elif not isinstance(comp["parent"], str):
-            issues.append(ValidationIssue(f"{prefix}.parent", "G01_TYPE", f"'{prefix}.parent' must be a string"))
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.parent", "G01_TYPE", f"'{prefix}.parent' must be a string"
+                )
+            )
         elif comp["parent"] == "":
             has_root = True
 
@@ -2120,7 +2413,11 @@ def _validate_component_tree(
         if _is_nonempty_str(cid):
             cid_s = str(cid)
             if cid_s in comp_ids:
-                issues.append(ValidationIssue(f"{prefix}.id", "G01_DUPLICATE", f"duplicate component id {cid_s!r}"))
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.id", "G01_DUPLICATE", f"duplicate component id {cid_s!r}"
+                    )
+                )
             else:
                 comp_ids.add(cid_s)
                 if isinstance(comp.get("parent"), str):
@@ -2128,17 +2425,40 @@ def _validate_component_tree(
 
         ckind = comp.get("kind")
         if ckind is not None and ckind not in COMPONENT_KINDS:
-            issues.append(ValidationIssue(f"{prefix}.kind", "G01_ENUM", f"invalid component kind {ckind!r}"))
+            issues.append(
+                ValidationIssue(f"{prefix}.kind", "G01_ENUM", f"invalid component kind {ckind!r}")
+            )
 
         if "seam" not in comp or comp["seam"] is None:
-            issues.append(ValidationIssue(f"{prefix}.seam", "G01_MISSING_FIELD", f"missing required field '{prefix}.seam'"))
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.seam", "G01_MISSING_FIELD", f"missing required field '{prefix}.seam'"
+                )
+            )
         else:
             _validate_seam_table(comp["seam"], f"{prefix}.seam", issues)
 
         if "order" in comp and comp["order"] is not None:
             order_val = comp["order"]
             if isinstance(order_val, bool) or not isinstance(order_val, int) or order_val < 0:
-                issues.append(ValidationIssue(f"{prefix}.order", "G01_VALUE", "order must be a non-negative integer"))
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.order", "G01_VALUE", "order must be a non-negative integer"
+                    )
+                )
+
+        if (
+            "track_node_graph" in comp
+            and comp["track_node_graph"] is not None
+            and not isinstance(comp["track_node_graph"], bool)
+        ):
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.track_node_graph",
+                    "G01_TYPE",
+                    "track_node_graph must be a boolean",
+                )
+            )
 
         if "reference_seam" in comp and comp["reference_seam"] is not None:
             if is_clean_room:
@@ -2153,7 +2473,13 @@ def _validate_component_tree(
                 _validate_seam_table(comp["reference_seam"], f"{prefix}.reference_seam", issues)
 
     if comp_ids and not has_root:
-        issues.append(ValidationIssue("component", "G01_MISSING_ROOT", "[[component]] must declare at least one root with parent = ''"))
+        issues.append(
+            ValidationIssue(
+                "component",
+                "G01_MISSING_ROOT",
+                "[[component]] must declare at least one root with parent = ''",
+            )
+        )
 
     for cid_s, parent_id in parents.items():
         if parent_id and parent_id not in comp_ids:
@@ -2170,7 +2496,13 @@ def _validate_component_tree(
         cur = cid_s
         while cur:
             if cur in seen:
-                issues.append(ValidationIssue("component", "G01_COMPONENT_CYCLE", f"component parent cycle involving {cur!r}"))
+                issues.append(
+                    ValidationIssue(
+                        "component",
+                        "G01_COMPONENT_CYCLE",
+                        f"component parent cycle involving {cur!r}",
+                    )
+                )
                 break
             seen.add(cur)
             cur = parents.get(cur, "")
@@ -2185,19 +2517,29 @@ def _validate_rng_entry(entry: Any, prefix: str, issues: list[ValidationIssue]) 
     _require_nonempty_str_fields(entry, prefix, ("strategy",), issues)
     strat = entry.get("strategy")
     if isinstance(strat, str) and strat.strip() and strat not in RNG_STRATEGIES:
-        issues.append(ValidationIssue(f"{prefix}.strategy", "G01_ENUM", f"invalid rng strategy {strat!r}"))
+        issues.append(
+            ValidationIssue(f"{prefix}.strategy", "G01_ENUM", f"invalid rng strategy {strat!r}")
+        )
 
     if "stream_bundle_sha256" in entry and entry["stream_bundle_sha256"] is not None:
         sbs = entry["stream_bundle_sha256"]
         if not isinstance(sbs, str) or not is_sha256_hex(sbs):
             issues.append(
-                ValidationIssue(f"{prefix}.stream_bundle_sha256", "G01_VALUE", "stream_bundle_sha256 must be 64-hex sha256")
+                ValidationIssue(
+                    f"{prefix}.stream_bundle_sha256",
+                    "G01_VALUE",
+                    "stream_bundle_sha256 must be 64-hex sha256",
+                )
             )
 
     if "draw_sites" in entry and entry["draw_sites"] is not None:
         sites = entry["draw_sites"]
         if not isinstance(sites, list):
-            issues.append(ValidationIssue(f"{prefix}.draw_sites", "G01_TYPE", "draw_sites must be a list of tables"))
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.draw_sites", "G01_TYPE", "draw_sites must be a list of tables"
+                )
+            )
         else:
             seen_sites: set[str] = set()
             for idx, site in enumerate(sites):
@@ -2210,29 +2552,55 @@ def _validate_rng_entry(entry: Any, prefix: str, issues: list[ValidationIssue]) 
                 sid = site.get("id")
                 if _is_nonempty_str(sid):
                     if sid in seen_sites:
-                        issues.append(ValidationIssue(f"{sp}.id", "G01_DUPLICATE", f"duplicate draw_site id {sid!r}"))
+                        issues.append(
+                            ValidationIssue(
+                                f"{sp}.id", "G01_DUPLICATE", f"duplicate draw_site id {sid!r}"
+                            )
+                        )
                     seen_sites.add(str(sid))
                 shp = site.get("shape")
                 if shp is not None and (
                     not isinstance(shp, list)
-                    or any(isinstance(dim, bool) or not isinstance(dim, int) or dim < 0 for dim in shp)
+                    or any(
+                        isinstance(dim, bool) or not isinstance(dim, int) or dim < 0 for dim in shp
+                    )
                 ):
-                    issues.append(ValidationIssue(f"{sp}.shape", "G01_VALUE", "draw_site shape must be list of non-negative ints"))
+                    issues.append(
+                        ValidationIssue(
+                            f"{sp}.shape",
+                            "G01_VALUE",
+                            "draw_site shape must be list of non-negative ints",
+                        )
+                    )
 
     if "scheme_mapping" in entry and entry["scheme_mapping"] is not None:
         mappings = entry["scheme_mapping"]
         if not isinstance(mappings, list):
-            issues.append(ValidationIssue(f"{prefix}.scheme_mapping", "G01_TYPE", "scheme_mapping must be a list of tables"))
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.scheme_mapping",
+                    "G01_TYPE",
+                    "scheme_mapping must be a list of tables",
+                )
+            )
         else:
             for idx, mp in enumerate(mappings):
                 mp_p = f"{prefix}.scheme_mapping[{idx}]"
                 if not isinstance(mp, Mapping):
-                    issues.append(ValidationIssue(mp_p, "G01_TYPE", "scheme_mapping entry must be a table"))
+                    issues.append(
+                        ValidationIssue(mp_p, "G01_TYPE", "scheme_mapping entry must be a table")
+                    )
                     continue
-                _require_nonempty_str_fields(mp, mp_p, ("reference_site", "our_site", "transform"), issues)
+                _require_nonempty_str_fields(
+                    mp, mp_p, ("reference_site", "our_site", "transform"), issues
+                )
                 tf = mp.get("transform")
                 if isinstance(tf, str) and tf.strip() and tf not in RNG_TRANSFORMS:
-                    issues.append(ValidationIssue(f"{mp_p}.transform", "G01_ENUM", f"invalid rng transform {tf!r}"))
+                    issues.append(
+                        ValidationIssue(
+                            f"{mp_p}.transform", "G01_ENUM", f"invalid rng transform {tf!r}"
+                        )
+                    )
 
 
 def _validate_rng_block(
@@ -2244,26 +2612,48 @@ def _validate_rng_block(
         issues.append(ValidationIssue("rng", "G01_TYPE", "[rng] must be a table"))
         return
     if not rng:
-        issues.append(ValidationIssue("rng.strategy", "G01_MISSING_FIELD", "missing required field 'rng.strategy'"))
+        issues.append(
+            ValidationIssue(
+                "rng.strategy", "G01_MISSING_FIELD", "missing required field 'rng.strategy'"
+            )
+        )
         return
     if "strategy" in rng:
         _validate_rng_entry(rng, "rng", issues)
     uses_tbl = rng.get("uses")
     if uses_tbl is not None:
         if not isinstance(uses_tbl, Mapping) or not uses_tbl:
-            issues.append(ValidationIssue("rng.uses", "G01_TYPE", "rng.uses must be a non-empty table keyed by use_id"))
+            issues.append(
+                ValidationIssue(
+                    "rng.uses", "G01_TYPE", "rng.uses must be a non-empty table keyed by use_id"
+                )
+            )
         else:
             for uid, entry in uses_tbl.items():
                 if uses_by_id and uid not in uses_by_id:
-                    issues.append(ValidationIssue(f"rng.uses.{uid}", "G01_UNKNOWN_USE", f"unknown use_id {uid!r}"))
+                    issues.append(
+                        ValidationIssue(
+                            f"rng.uses.{uid}", "G01_UNKNOWN_USE", f"unknown use_id {uid!r}"
+                        )
+                    )
                 _validate_rng_entry(entry, f"rng.uses.{uid}", issues)
-    per_use_keys = [k for k in rng if k not in ("strategy", "draw_sites", "scheme_mapping", "stream_bundle_sha256", "uses")]
+    per_use_keys = [
+        k
+        for k in rng
+        if k not in ("strategy", "draw_sites", "scheme_mapping", "stream_bundle_sha256", "uses")
+    ]
     if "strategy" not in rng and uses_tbl is None and not per_use_keys:
-        issues.append(ValidationIssue("rng.strategy", "G01_MISSING_FIELD", "missing required field 'rng.strategy'"))
+        issues.append(
+            ValidationIssue(
+                "rng.strategy", "G01_MISSING_FIELD", "missing required field 'rng.strategy'"
+            )
+        )
         return
     for uid in per_use_keys:
         if uses_by_id and uid not in uses_by_id:
-            issues.append(ValidationIssue(f"rng.{uid}", "G01_UNKNOWN_USE", f"unknown use_id {uid!r}"))
+            issues.append(
+                ValidationIssue(f"rng.{uid}", "G01_UNKNOWN_USE", f"unknown use_id {uid!r}")
+            )
         _validate_rng_entry(rng[uid], f"rng.{uid}", issues)
 
 
@@ -2287,31 +2677,55 @@ def _validate_checks_block(checks: Any, issues: list[ValidationIssue]) -> None:
         cid = chk.get("id")
         if _is_nonempty_str(cid):
             if cid in seen_ids:
-                issues.append(ValidationIssue(f"{prefix}.id", "G01_DUPLICATE", f"duplicate check id {cid!r}"))
+                issues.append(
+                    ValidationIssue(f"{prefix}.id", "G01_DUPLICATE", f"duplicate check id {cid!r}")
+                )
             seen_ids.add(str(cid))
         st = chk.get("status")
         if st is not None and st not in CHECK_STATUSES:
-            issues.append(ValidationIssue(f"{prefix}.status", "G01_ENUM", f"invalid check status {st!r}"))
+            issues.append(
+                ValidationIssue(f"{prefix}.status", "G01_ENUM", f"invalid check status {st!r}")
+            )
         kd = chk.get("kind")
         if kd is not None and kd not in CHECK_KINDS:
-            issues.append(ValidationIssue(f"{prefix}.kind", "G01_ENUM", f"invalid check kind {kd!r}"))
+            issues.append(
+                ValidationIssue(f"{prefix}.kind", "G01_ENUM", f"invalid check kind {kd!r}")
+            )
         targets = chk.get("targets")
         if targets is not None and (
-            not isinstance(targets, list) or not targets or any(not _is_nonempty_str(t) for t in targets)
+            not isinstance(targets, list)
+            or not targets
+            or any(not _is_nonempty_str(t) for t in targets)
         ):
-            issues.append(ValidationIssue(f"{prefix}.targets", "G01_VALUE", "targets must be a non-empty list of strings"))
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.targets", "G01_VALUE", "targets must be a non-empty list of strings"
+                )
+            )
         pos = chk.get("positive_control")
         if pos is not None:
             if not isinstance(pos, Mapping):
-                issues.append(ValidationIssue(f"{prefix}.positive_control", "G01_TYPE", "positive_control must be a table"))
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.positive_control", "G01_TYPE", "positive_control must be a table"
+                    )
+                )
             else:
-                _require_nonempty_str_fields(pos, f"{prefix}.positive_control", ("kind", "impl"), issues)
+                _require_nonempty_str_fields(
+                    pos, f"{prefix}.positive_control", ("kind", "impl"), issues
+                )
         neg = chk.get("negative_control")
         if neg is not None:
             if not isinstance(neg, Mapping):
-                issues.append(ValidationIssue(f"{prefix}.negative_control", "G01_TYPE", "negative_control must be a table"))
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.negative_control", "G01_TYPE", "negative_control must be a table"
+                    )
+                )
             else:
-                _require_nonempty_str_fields(neg, f"{prefix}.negative_control", ("kind", "impl", "expect"), issues)
+                _require_nonempty_str_fields(
+                    neg, f"{prefix}.negative_control", ("kind", "impl", "expect"), issues
+                )
         if "proposed_by" in chk and chk["proposed_by"] is not None:
             _require_nonempty_str_fields(chk, prefix, ("proposed_by",), issues)
 
@@ -2338,9 +2752,17 @@ def _validate_provenance_block(prov: Any, issues: list[ValidationIssue]) -> bool
     if "modules" in prov:
         mods_raw = prov["modules"]
         if isinstance(mods_raw, list) and not mods_raw:
-            issues.append(ValidationIssue("provenance.modules", "G01_EMPTY", "provenance.modules must not be empty"))
+            issues.append(
+                ValidationIssue(
+                    "provenance.modules", "G01_EMPTY", "provenance.modules must not be empty"
+                )
+            )
         elif not isinstance(mods_raw, (list, Mapping)):
-            issues.append(ValidationIssue("provenance.modules", "G01_TYPE", "provenance.modules must be a list or table"))
+            issues.append(
+                ValidationIssue(
+                    "provenance.modules", "G01_TYPE", "provenance.modules must be a list or table"
+                )
+            )
 
     for mod_path, entry in modules:
         if not isinstance(entry, Mapping):
@@ -2379,7 +2801,11 @@ def _validate_provenance_block(prov: Any, issues: list[ValidationIssue]) -> bool
         if specs is not None:
             if not isinstance(specs, list) or not specs:
                 issues.append(
-                    ValidationIssue("provenance.spec_sha256", "G01_VALUE", "spec_sha256 must be a non-empty list of 64-hex sha256 strings")
+                    ValidationIssue(
+                        "provenance.spec_sha256",
+                        "G01_VALUE",
+                        "spec_sha256 must be a non-empty list of 64-hex sha256 strings",
+                    )
                 )
             else:
                 seen_specs: set[str] = set()
@@ -2427,7 +2853,11 @@ def _validate_provenance_block(prov: Any, issues: list[ValidationIssue]) -> bool
         impl_sessions = prov.get("implementer_sessions")
         impl_set: set[str] = set()
         if impl_sessions is not None:
-            if not isinstance(impl_sessions, list) or not impl_sessions or any(not _is_nonempty_str(s) for s in impl_sessions):
+            if (
+                not isinstance(impl_sessions, list)
+                or not impl_sessions
+                or any(not _is_nonempty_str(s) for s in impl_sessions)
+            ):
                 issues.append(
                     ValidationIssue(
                         "provenance.implementer_sessions",
@@ -2465,7 +2895,11 @@ def _validate_provenance_block(prov: Any, issues: list[ValidationIssue]) -> bool
 
 def _validate_shared_stages_block(stages: Any, issues: list[ValidationIssue]) -> None:
     if not isinstance(stages, list):
-        issues.append(ValidationIssue("shared_stage", "G01_TYPE", "[[shared_stage]] must be an array of tables"))
+        issues.append(
+            ValidationIssue(
+                "shared_stage", "G01_TYPE", "[[shared_stage]] must be an array of tables"
+            )
+        )
         return
     seen_ids: set[str] = set()
     for idx, st in enumerate(stages):
@@ -2474,11 +2908,17 @@ def _validate_shared_stages_block(stages: Any, issues: list[ValidationIssue]) ->
             issues.append(ValidationIssue(prefix, "G01_TYPE", "shared_stage entry must be a table"))
             continue
         _require_fields(st, prefix, ("id", "name", "library", "version", "produces"), issues)
-        _require_nonempty_str_fields(st, prefix, ("id", "name", "library", "version", "produces"), issues)
+        _require_nonempty_str_fields(
+            st, prefix, ("id", "name", "library", "version", "produces"), issues
+        )
         sid = st.get("id")
         if _is_nonempty_str(sid):
             if sid in seen_ids:
-                issues.append(ValidationIssue(f"{prefix}.id", "G01_DUPLICATE", f"duplicate shared_stage id {sid!r}"))
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.id", "G01_DUPLICATE", f"duplicate shared_stage id {sid!r}"
+                    )
+                )
             seen_ids.add(str(sid))
 
 
@@ -2522,7 +2962,9 @@ def validate_verifier_only_toml(
                 )
 
     if not isinstance(data, Mapping):
-        issues.append(ValidationIssue("verifier_only", "G01_TYPE", "verifier-only TOML must be a table"))
+        issues.append(
+            ValidationIssue("verifier_only", "G01_TYPE", "verifier-only TOML must be a table")
+        )
         return issues
 
     _require_fields(data, "verifier_only", ("verifier_sessions",), issues)
@@ -2570,7 +3012,11 @@ def validate_verifier_only_toml(
         lr = data["live_reference"]
         if not isinstance(lr, Mapping) or not lr:
             issues.append(
-                ValidationIssue("verifier_only.live_reference", "G01_TYPE", "live_reference must be a non-empty table")
+                ValidationIssue(
+                    "verifier_only.live_reference",
+                    "G01_TYPE",
+                    "live_reference must be a non-empty table",
+                )
             )
 
     comp_set = set(component_ids) if component_ids is not None else None
@@ -2578,7 +3024,11 @@ def validate_verifier_only_toml(
         rseam = data["reference_seam"]
         if not isinstance(rseam, Mapping) or not rseam:
             issues.append(
-                ValidationIssue("verifier_only.reference_seam", "G01_TYPE", "reference_seam must be a non-empty table")
+                ValidationIssue(
+                    "verifier_only.reference_seam",
+                    "G01_TYPE",
+                    "reference_seam must be a non-empty table",
+                )
             )
         elif "adapter" in rseam or "locator" in rseam:
             _validate_seam_table(rseam, "verifier_only.reference_seam", issues)
@@ -2597,22 +3047,38 @@ def validate_verifier_only_toml(
     if "component" in data and data["component"] is not None:
         vcomps = data["component"]
         if not isinstance(vcomps, list):
-            issues.append(ValidationIssue("verifier_only.component", "G01_TYPE", "verifier_only.component must be a list of tables"))
+            issues.append(
+                ValidationIssue(
+                    "verifier_only.component",
+                    "G01_TYPE",
+                    "verifier_only.component must be a list of tables",
+                )
+            )
         else:
             for idx, vc in enumerate(vcomps):
                 vp = f"verifier_only.component[{idx}]"
                 if not isinstance(vc, Mapping):
-                    issues.append(ValidationIssue(vp, "G01_TYPE", "verifier_only.component entry must be a table"))
+                    issues.append(
+                        ValidationIssue(
+                            vp, "G01_TYPE", "verifier_only.component entry must be a table"
+                        )
+                    )
                     continue
                 _require_nonempty_str_fields(vc, vp, ("id",), issues)
                 cid = vc.get("id")
                 if comp_set is not None and isinstance(cid, str) and cid not in comp_set:
                     issues.append(
-                        ValidationIssue(f"{vp}.id", "G01_UNKNOWN_COMPONENT", f"unknown component {cid!r}")
+                        ValidationIssue(
+                            f"{vp}.id", "G01_UNKNOWN_COMPONENT", f"unknown component {cid!r}"
+                        )
                     )
                 if "reference_seam" not in vc or vc["reference_seam"] is None:
                     issues.append(
-                        ValidationIssue(f"{vp}.reference_seam", "G01_MISSING_FIELD", f"missing '{vp}.reference_seam'")
+                        ValidationIssue(
+                            f"{vp}.reference_seam",
+                            "G01_MISSING_FIELD",
+                            f"missing '{vp}.reference_seam'",
+                        )
                     )
                 else:
                     _validate_seam_table(vc["reference_seam"], f"{vp}.reference_seam", issues)
@@ -2632,14 +3098,24 @@ def load_verifier_only_toml(
     fpath = Path(path)
     if not fpath.is_file():
         raise ParityValidationError(
-            [ValidationIssue("verifier_only", "G01_MISSING_FILE", f"verifier-only TOML not found: {fpath}")]
+            [
+                ValidationIssue(
+                    "verifier_only", "G01_MISSING_FILE", f"verifier-only TOML not found: {fpath}"
+                )
+            ]
         )
     raw_bytes = fpath.read_bytes()
     try:
         parsed = tomllib.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ParityValidationError(
-            [ValidationIssue("verifier_only", "G01_TOML_PARSE", f"malformed verifier-only TOML {fpath}: {exc}")]
+            [
+                ValidationIssue(
+                    "verifier_only",
+                    "G01_TOML_PARSE",
+                    f"malformed verifier-only TOML {fpath}: {exc}",
+                )
+            ]
         ) from exc
     issues = validate_verifier_only_toml(
         parsed,
@@ -2668,7 +3144,9 @@ def extract_declaration_parity_store(data: Mapping[str, Any]) -> str | None:
     if top_present:
         raw_top = data.get("parity_store")
         if not isinstance(raw_top, str) or not raw_top.strip() or raw_top.strip().lower() == "none":
-            raise ValueError(f"declaration parity_store must be a non-empty path string, got {raw_top!r}")
+            raise ValueError(
+                f"declaration parity_store must be a non-empty path string, got {raw_top!r}"
+            )
         top_val = raw_top.strip()
     if sec_present and isinstance(parity_tbl, Mapping):
         raw_sec = parity_tbl.get("parity_store")
@@ -2684,7 +3162,65 @@ def extract_declaration_parity_store(data: Mapping[str, Any]) -> str | None:
     return top_val if top_val is not None else sec_val
 
 
-def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) -> list[ValidationIssue]:
+def _validate_reference_settings(
+    ref_settings: Any,
+    issues: list[ValidationIssue],
+) -> set[str]:
+    """Validate optional top-level ``[reference_settings.<id>]`` rows (#7096 P1)."""
+    setting_ids: set[str] = set()
+    if not isinstance(ref_settings, Mapping):
+        issues.append(
+            ValidationIssue(
+                "reference_settings",
+                "G01_TYPE",
+                "[reference_settings] must be a table keyed by setting_id",
+            )
+        )
+        return setting_ids
+    for sid, row in ref_settings.items():
+        if not isinstance(sid, str) or not sid.strip():
+            issues.append(
+                ValidationIssue(
+                    "reference_settings",
+                    "G01_VALUE",
+                    "reference_settings key must be a non-empty string",
+                )
+            )
+            continue
+        sid_s = sid.strip()
+        prefix = f"reference_settings.{sid_s}"
+        if not isinstance(row, Mapping):
+            issues.append(ValidationIssue(prefix, "G01_TYPE", f"[{prefix}] must be a table"))
+            continue
+        setting_ids.add(sid_s)
+        if "formula" in row and row["formula"] is not None and not isinstance(row["formula"], str):
+            issues.append(
+                ValidationIssue(f"{prefix}.formula", "G01_TYPE", "formula must be a string")
+            )
+        if (
+            "parameters" in row
+            and row["parameters"] is not None
+            and not isinstance(row["parameters"], Mapping)
+        ):
+            issues.append(
+                ValidationIssue(f"{prefix}.parameters", "G01_TYPE", "parameters must be a table")
+            )
+        if "setting_sha256" in row and row["setting_sha256"] is not None:
+            ssha = row["setting_sha256"]
+            if not isinstance(ssha, str) or not is_sha256_hex(ssha.strip()):
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.setting_sha256",
+                        "G01_VALUE",
+                        f"setting_sha256 must be 64-hex sha256, got {ssha!r}",
+                    )
+                )
+    return setting_ids
+
+
+def validate_declaration(
+    data: Mapping[str, Any], *, allow_draft: bool = False
+) -> list[ValidationIssue]:
     """Validate a parsed parity declaration TOML dict for WP03a + WP03b (G01 + G02 + §3.15.4)."""
     issues: list[ValidationIssue] = []
 
@@ -2697,10 +3233,20 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                 "results_seen is derived, never declared (§3.17.1)",
             )
         )
-    for req_section in ("parity", "implementation", "reference", "registry", "use", "cell_plan", "environment"):
+    for req_section in (
+        "parity",
+        "implementation",
+        "reference",
+        "registry",
+        "use",
+        "cell_plan",
+        "environment",
+    ):
         if req_section not in data:
             issues.append(
-                ValidationIssue(req_section, "G01_MISSING_SECTION", f"missing required section [{req_section}]")
+                ValidationIssue(
+                    req_section, "G01_MISSING_SECTION", f"missing required section [{req_section}]"
+                )
             )
 
     # [parity]
@@ -2759,7 +3305,11 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                         )
                     )
                 elif sv_res.status == "newer_minor_warning":
-                    warnings.warn(sv_res.warning or f"newer minor schema_version {sv!r}", UserWarning, stacklevel=2)
+                    warnings.warn(
+                        sv_res.warning or f"newer minor schema_version {sv!r}",
+                        UserWarning,
+                        stacklevel=2,
+                    )
                 elif sv_res.status == "older_major_upgrade_needed":
                     warnings.warn(
                         f"[{sv_res.label}] {sv_res.warning or f'older major schema_version {sv!r}'}",
@@ -2776,8 +3326,15 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                 )
             )
         if parity.get("prong") is not None and parity.get("prong") not in PRONGS:
-            issues.append(ValidationIssue("parity.prong", "G01_ENUM", f"invalid prong {parity.get('prong')!r}"))
-        if parity.get("layer_under_test") is not None and parity.get("layer_under_test") not in LAYERS_UNDER_TEST:
+            issues.append(
+                ValidationIssue(
+                    "parity.prong", "G01_ENUM", f"invalid prong {parity.get('prong')!r}"
+                )
+            )
+        if (
+            parity.get("layer_under_test") is not None
+            and parity.get("layer_under_test") not in LAYERS_UNDER_TEST
+        ):
             issues.append(
                 ValidationIssue(
                     "parity.layer_under_test",
@@ -2785,7 +3342,10 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                     f"invalid layer_under_test {parity.get('layer_under_test')!r}",
                 )
             )
-        if parity.get("instrumentation") is not None and parity.get("instrumentation") not in INSTRUMENTATIONS:
+        if (
+            parity.get("instrumentation") is not None
+            and parity.get("instrumentation") not in INSTRUMENTATIONS
+        ):
             issues.append(
                 ValidationIssue(
                     "parity.instrumentation",
@@ -2795,12 +3355,24 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
             )
         mode = parity.get("mode") if isinstance(parity.get("mode"), str) else None
         if parity.get("mode") is not None and mode not in MODES:
-            issues.append(ValidationIssue("parity.mode", "G01_ENUM", f"invalid mode {parity.get('mode')!r}"))
-        if parity.get("strictness") is not None and parity.get("strictness") not in STRICTNESS_VALUES:
             issues.append(
-                ValidationIssue("parity.strictness", "G01_ENUM", f"invalid strictness {parity.get('strictness')!r}")
+                ValidationIssue("parity.mode", "G01_ENUM", f"invalid mode {parity.get('mode')!r}")
             )
-        if parity.get("badge_min_tier") is not None and parity.get("badge_min_tier") not in DATA_TIERS:
+        if (
+            parity.get("strictness") is not None
+            and parity.get("strictness") not in STRICTNESS_VALUES
+        ):
+            issues.append(
+                ValidationIssue(
+                    "parity.strictness",
+                    "G01_ENUM",
+                    f"invalid strictness {parity.get('strictness')!r}",
+                )
+            )
+        if (
+            parity.get("badge_min_tier") is not None
+            and parity.get("badge_min_tier") not in DATA_TIERS
+        ):
             issues.append(
                 ValidationIssue(
                     "parity.badge_min_tier",
@@ -2811,9 +3383,15 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
         if "prior_runs" in parity:
             pr_list = parity["prior_runs"]
             if not isinstance(pr_list, list) or any(not isinstance(item, str) for item in pr_list):
-                issues.append(ValidationIssue("parity.prior_runs", "G01_TYPE", "prior_runs must be a list of strings"))
+                issues.append(
+                    ValidationIssue(
+                        "parity.prior_runs", "G01_TYPE", "prior_runs must be a list of strings"
+                    )
+                )
         if "control" in parity and not isinstance(parity["control"], bool):
-            issues.append(ValidationIssue("parity.control", "G01_TYPE", "control must be a boolean"))
+            issues.append(
+                ValidationIssue("parity.control", "G01_TYPE", "control must be a boolean")
+            )
         if "results_seen" in parity:
             issues.append(
                 ValidationIssue(
@@ -2842,7 +3420,11 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                 )
         if "parity_store" in parity:
             raw_ps = parity.get("parity_store")
-            if not isinstance(raw_ps, str) or not raw_ps.strip() or raw_ps.strip().lower() == "none":
+            if (
+                not isinstance(raw_ps, str)
+                or not raw_ps.strip()
+                or raw_ps.strip().lower() == "none"
+            ):
                 issues.append(
                     ValidationIssue(
                         "parity.parity_store",
@@ -2920,7 +3502,9 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
         if "paths" in impl:
             _validate_implementation_paths(impl["paths"], issues)
     elif impl is not None:
-        issues.append(ValidationIssue("implementation", "G01_TYPE", "[implementation] must be a table"))
+        issues.append(
+            ValidationIssue("implementation", "G01_TYPE", "[implementation] must be a table")
+        )
 
     # [[reference]] and [reference_set] (§3.14.1)
     refs = data.get("reference")
@@ -2928,7 +3512,11 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
     has_comparator = False
     if isinstance(refs, list):
         if not refs:
-            issues.append(ValidationIssue("reference", "G01_EMPTY", "at least one [[reference]] entry is required"))
+            issues.append(
+                ValidationIssue(
+                    "reference", "G01_EMPTY", "at least one [[reference]] entry is required"
+                )
+            )
         else:
             for idx, ref in enumerate(refs):
                 prefix = f"reference[{idx}]"
@@ -2948,12 +3536,18 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                 rid = ref.get("id")
                 if _is_nonempty_str(rid):
                     if rid in refs_by_id:
-                        issues.append(ValidationIssue(f"{prefix}.id", "G01_DUPLICATE", f"duplicate reference id {rid!r}"))
+                        issues.append(
+                            ValidationIssue(
+                                f"{prefix}.id", "G01_DUPLICATE", f"duplicate reference id {rid!r}"
+                            )
+                        )
                     else:
                         refs_by_id[str(rid)] = ref
                 role = ref.get("role")
                 if role is not None and role not in REFERENCE_ROLES:
-                    issues.append(ValidationIssue(f"{prefix}.role", "G01_ENUM", f"invalid role {role!r}"))
+                    issues.append(
+                        ValidationIssue(f"{prefix}.role", "G01_ENUM", f"invalid role {role!r}")
+                    )
                 rkind = ref.get("kind")
                 if role == "specification":
                     if rkind is not None:
@@ -2973,7 +3567,11 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                     if rkind is not None:
                         if rkind not in REFERENCE_KINDS:
                             issues.append(
-                                ValidationIssue(f"{prefix}.kind", "G01_ENUM", f"invalid reference kind {rkind!r}")
+                                ValidationIssue(
+                                    f"{prefix}.kind",
+                                    "G01_ENUM",
+                                    f"invalid reference kind {rkind!r}",
+                                )
                             )
                         elif "identity" in ref:
                             _validate_reference_identity(rkind, ref["identity"], prefix, issues)
@@ -2991,7 +3589,9 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                     ih = ref["in_house"]
                     if not isinstance(ih, bool):
                         issues.append(
-                            ValidationIssue(f"{prefix}.in_house", "G01_TYPE", "in_house must be a boolean")
+                            ValidationIssue(
+                                f"{prefix}.in_house", "G01_TYPE", "in_house must be a boolean"
+                            )
                         )
                     elif ih:
                         if role == "specification":
@@ -3036,7 +3636,9 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                     )
                 )
     elif refs is not None:
-        issues.append(ValidationIssue("reference", "G01_TYPE", "[[reference]] must be an array of tables"))
+        issues.append(
+            ValidationIssue("reference", "G01_TYPE", "[[reference]] must be an array of tables")
+        )
 
     # [reference_set] (§3.14.1)
     ref_set = data.get("reference_set")
@@ -3050,9 +3652,13 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
         )
     if "reference_set" in data:
         if not isinstance(ref_set, Mapping):
-            issues.append(ValidationIssue("reference_set", "G01_TYPE", "[reference_set] must be a table"))
+            issues.append(
+                ValidationIssue("reference_set", "G01_TYPE", "[reference_set] must be a table")
+            )
         else:
-            _require_fields(ref_set, "reference_set", ("authoritative", "authority_judgement"), issues)
+            _require_fields(
+                ref_set, "reference_set", ("authoritative", "authority_judgement"), issues
+            )
             auth_val = ref_set.get("authoritative")
             if auth_val is not None and not isinstance(auth_val, str):
                 issues.append(
@@ -3097,12 +3703,18 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
         reg_id = reg.get("registry_id")
         if isinstance(reg_id, str) and reg_id.strip() and not _SHA256_HEX_RE.match(reg_id.strip()):
             issues.append(
-                ValidationIssue("registry.registry_id", "G01_VALUE", f"registry_id must be 64-hex sha256, got {reg_id!r}")
+                ValidationIssue(
+                    "registry.registry_id",
+                    "G01_VALUE",
+                    f"registry_id must be 64-hex sha256, got {reg_id!r}",
+                )
             )
         age = reg.get("drift_status_max_age_days")
         if age is not None and (isinstance(age, bool) or not isinstance(age, int) or age < 0):
             issues.append(
-                ValidationIssue("registry.drift_status_max_age_days", "G01_TYPE", "must be non-negative int")
+                ValidationIssue(
+                    "registry.drift_status_max_age_days", "G01_TYPE", "must be non-negative int"
+                )
             )
     elif reg is not None:
         issues.append(ValidationIssue("registry", "G01_TYPE", "[registry] must be a table"))
@@ -3121,12 +3733,20 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
             is_clean_room=is_clean_room,
         )
 
+    # [reference_settings.*] (#7096 P1)
+    if "reference_settings" in data and data["reference_settings"] is not None:
+        _validate_reference_settings(data["reference_settings"], issues)
+
     # [[shared_stage]] (§3.14.5)
     if "shared_stage" in data:
         _validate_shared_stages_block(data["shared_stage"], issues)
 
     # [[use]]
-    parity_mode = str((data.get("parity") or {}).get("mode", "confirmatory")).strip() if isinstance(data.get("parity"), Mapping) else "confirmatory"
+    parity_mode = (
+        str((data.get("parity") or {}).get("mode", "confirmatory")).strip()
+        if isinstance(data.get("parity"), Mapping)
+        else "confirmatory"
+    )
     uses_by_id: dict[str, Mapping[str, Any]] = {}
     uses = data.get("use")
     any_within_tol = False
@@ -3140,7 +3760,9 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                 if _is_nonempty_str(uid):
                     if uid in uses_by_id:
                         issues.append(
-                            ValidationIssue(f"use[{idx}].id", "G01_DUPLICATE", f"duplicate use id {uid!r}")
+                            ValidationIssue(
+                                f"use[{idx}].id", "G01_DUPLICATE", f"duplicate use id {uid!r}"
+                            )
                         )
                     uses_by_id[str(uid)] = use
                 if use.get("parity_kind") == "within_tolerance":
@@ -3157,7 +3779,9 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
     # [[tolerance]]
     tolerances = data.get("tolerance", [])
     if tolerances is not None and not isinstance(tolerances, list):
-        issues.append(ValidationIssue("tolerance", "G01_TYPE", "[[tolerance]] must be an array of tables"))
+        issues.append(
+            ValidationIssue("tolerance", "G01_TYPE", "[[tolerance]] must be an array of tables")
+        )
         tolerances = []
     for idx, tol in enumerate(tolerances):
         prefix = f"tolerance[{idx}]"
@@ -3173,7 +3797,11 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
             or any(not _is_nonempty_str(item) for item in applies)
         ):
             issues.append(
-                ValidationIssue(f"{prefix}.applies_to", "G01_VALUE", "applies_to must be a non-empty list of strings")
+                ValidationIssue(
+                    f"{prefix}.applies_to",
+                    "G01_VALUE",
+                    "applies_to must be a non-empty list of strings",
+                )
             )
         for num_f in ("atol", "rtol"):
             val = tol.get(num_f)
@@ -3183,10 +3811,16 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                 or not math.isfinite(float(val))
                 or val < 0
             ):
-                issues.append(ValidationIssue(f"{prefix}.{num_f}", "G01_VALUE", f"{num_f} must be finite and >= 0"))
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.{num_f}", "G01_VALUE", f"{num_f} must be finite and >= 0"
+                    )
+                )
         basis = tol.get("basis")
         if basis is not None and basis not in TOLERANCE_BASES:
-            issues.append(ValidationIssue(f"{prefix}.basis", "G01_ENUM", f"invalid tolerance basis {basis!r}"))
+            issues.append(
+                ValidationIssue(f"{prefix}.basis", "G01_ENUM", f"invalid tolerance basis {basis!r}")
+            )
         if basis == "decomposition_floor":
             _require_fields(tol, prefix, ("floor_multiple", "basis_evidence"), issues)
             fm = tol.get("floor_multiple")
@@ -3196,11 +3830,22 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                 or not math.isfinite(float(fm))
                 or fm <= 0
             ):
-                issues.append(ValidationIssue(f"{prefix}.floor_multiple", "G01_VALUE", "must be finite and > 0"))
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.floor_multiple", "G01_VALUE", "must be finite and > 0"
+                    )
+                )
             be = tol.get("basis_evidence")
             if isinstance(be, Mapping):
-                _require_fields(be, f"{prefix}.basis_evidence", ("run_id", "data_tier", "shapes", "dtypes"), issues)
-                _require_nonempty_str_fields(be, f"{prefix}.basis_evidence", ("run_id", "data_tier"), issues)
+                _require_fields(
+                    be,
+                    f"{prefix}.basis_evidence",
+                    ("run_id", "data_tier", "shapes", "dtypes"),
+                    issues,
+                )
+                _require_nonempty_str_fields(
+                    be, f"{prefix}.basis_evidence", ("run_id", "data_tier"), issues
+                )
                 if be.get("data_tier") is not None and be.get("data_tier") not in DATA_TIERS:
                     issues.append(
                         ValidationIssue(
@@ -3228,18 +3873,32 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
     if isinstance(cell_plan, list):
         if not cell_plan:
             issues.append(
-                ValidationIssue("cell_plan", "G01_ZERO_REQUIRED_CELLS", "cell_plan must declare at least one required cell")
+                ValidationIssue(
+                    "cell_plan",
+                    "G01_ZERO_REQUIRED_CELLS",
+                    "cell_plan must declare at least one required cell",
+                )
             )
         seen_cell_ids: set[str] = set()
         for idx, cell in enumerate(cell_plan):
             prefix = f"cell_plan[{idx}]"
             if not isinstance(cell, Mapping):
-                issues.append(ValidationIssue(prefix, "G01_TYPE", "cell_plan entry must be a table"))
+                issues.append(
+                    ValidationIssue(prefix, "G01_TYPE", "cell_plan entry must be a table")
+                )
                 continue
             _require_fields(
                 cell,
                 prefix,
-                ("use_id", "component_id", "knob_setting", "axis_value", "data_tier", "pairing", "pooling_rule"),
+                (
+                    "use_id",
+                    "component_id",
+                    "knob_setting",
+                    "axis_value",
+                    "data_tier",
+                    "pairing",
+                    "pooling_rule",
+                ),
                 issues,
             )
             _require_nonempty_str_fields(
@@ -3251,17 +3910,29 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
             uid = cell.get("use_id")
             use_obj = uses_by_id.get(uid) if isinstance(uid, str) else None
             if uid is not None and use_obj is None:
-                issues.append(ValidationIssue(f"{prefix}.use_id", "G01_UNKNOWN_USE", f"unknown use_id {uid!r}"))
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.use_id", "G01_UNKNOWN_USE", f"unknown use_id {uid!r}"
+                    )
+                )
 
             dt = cell.get("data_tier")
             if dt is not None and dt not in DATA_TIERS:
-                issues.append(ValidationIssue(f"{prefix}.data_tier", "G01_ENUM", f"invalid data_tier {dt!r}"))
+                issues.append(
+                    ValidationIssue(f"{prefix}.data_tier", "G01_ENUM", f"invalid data_tier {dt!r}")
+                )
             pairing = cell.get("pairing")
             if pairing is not None and pairing not in PAIRINGS:
-                issues.append(ValidationIssue(f"{prefix}.pairing", "G01_ENUM", f"invalid pairing {pairing!r}"))
+                issues.append(
+                    ValidationIssue(f"{prefix}.pairing", "G01_ENUM", f"invalid pairing {pairing!r}")
+                )
             pr = cell.get("pooling_rule")
             if pr is not None and pr not in POOLING_RULES:
-                issues.append(ValidationIssue(f"{prefix}.pooling_rule", "G01_ENUM", f"invalid pooling_rule {pr!r}"))
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.pooling_rule", "G01_ENUM", f"invalid pooling_rule {pr!r}"
+                    )
+                )
 
             if "dump_keys" in cell:
                 issues.append(
@@ -3298,12 +3969,16 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
             incompat = cell.get("incompatibility")
             if incompat is not None:
                 if not isinstance(incompat, Mapping):
-                    issues.append(ValidationIssue(f"{prefix}.incompatibility", "G01_TYPE", "must be a table"))
+                    issues.append(
+                        ValidationIssue(f"{prefix}.incompatibility", "G01_TYPE", "must be a table")
+                    )
                 else:
                     icls = incompat.get("class")
                     if icls == "reference_defect":
                         _require_fields(incompat, f"{prefix}.incompatibility", ("class",), issues)
-                        _require_nonempty_str_fields(incompat, f"{prefix}.incompatibility", ("class",), issues)
+                        _require_nonempty_str_fields(
+                            incompat, f"{prefix}.incompatibility", ("class",), issues
+                        )
                         if "evidence" in incompat and incompat["evidence"] is not None:
                             _require_nonempty_str_fields(
                                 incompat, f"{prefix}.incompatibility", ("evidence",), issues
@@ -3323,7 +3998,10 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                             )
                     else:
                         _require_fields(
-                            incompat, f"{prefix}.incompatibility", ("class", "evidence", "fallback_use"), issues
+                            incompat,
+                            f"{prefix}.incompatibility",
+                            ("class", "evidence", "fallback_use"),
+                            issues,
                         )
                         _require_nonempty_str_fields(
                             incompat, f"{prefix}.incompatibility", ("class", "evidence"), issues
@@ -3341,7 +4019,12 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                         )
                     fb = incompat.get("fallback_use")
                     if fb is not None:
-                        _validate_use_entry(fb, f"{prefix}.incompatibility.fallback_use", issues, parity_mode=parity_mode)
+                        _validate_use_entry(
+                            fb,
+                            f"{prefix}.incompatibility.fallback_use",
+                            issues,
+                            parity_mode=parity_mode,
+                        )
                         if isinstance(fb, Mapping) and fb.get("parity_kind") in PARITY_KINDS:
                             eff_kind = fb.get("parity_kind")
                             eff_use = fb
@@ -3363,12 +4046,22 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
 
             # WP59 (§3.4): per_input corpus cell validation (allowed kinds, corpus_sha256, min_n, multiplicity)
             for opt_bool in ("report_in_scope_refused", "compare_refusal_codes"):
-                if opt_bool in cell and cell[opt_bool] is not None and not isinstance(cell[opt_bool], bool):
+                if (
+                    opt_bool in cell
+                    and cell[opt_bool] is not None
+                    and not isinstance(cell[opt_bool], bool)
+                ):
                     issues.append(
-                        ValidationIssue(f"{prefix}.{opt_bool}", "G01_TYPE", f"{opt_bool} must be a boolean")
+                        ValidationIssue(
+                            f"{prefix}.{opt_bool}", "G01_TYPE", f"{opt_bool} must be a boolean"
+                        )
                     )
             if pr == "per_input":
-                if isinstance(eff_kind, str) and eff_kind in PARITY_KINDS and eff_kind not in ("bitwise", "within_tolerance", "behavioural"):
+                if (
+                    isinstance(eff_kind, str)
+                    and eff_kind in PARITY_KINDS
+                    and eff_kind not in ("bitwise", "within_tolerance", "behavioural")
+                ):
                     issues.append(
                         ValidationIssue(
                             f"{prefix}.pooling_rule",
@@ -3395,7 +4088,12 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                     )
                 if isinstance(eff_use, Mapping):
                     min_n_val = eff_use.get("min_n")
-                    if min_n_val is None or isinstance(min_n_val, bool) or not isinstance(min_n_val, int) or min_n_val < 1:
+                    if (
+                        min_n_val is None
+                        or isinstance(min_n_val, bool)
+                        or not isinstance(min_n_val, int)
+                        or min_n_val < 1
+                    ):
                         issues.append(
                             ValidationIssue(
                                 f"{prefix}.use_id",
@@ -3470,10 +4168,21 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
             if dt == "production_shape" and mode == "confirmatory" and not exploratory_flag:
                 has_confirmatory_prod = True
 
-            if all(
-                k in cell
-                for k in ("component_id", "use_id", "knob_setting", "axis_value", "data_tier", "pairing")
-            ) and isinstance(dt, str) and isinstance(pairing, str):
+            if (
+                all(
+                    k in cell
+                    for k in (
+                        "component_id",
+                        "use_id",
+                        "knob_setting",
+                        "axis_value",
+                        "data_tier",
+                        "pairing",
+                    )
+                )
+                and isinstance(dt, str)
+                and isinstance(pairing, str)
+            ):
                 cid = compute_cell_id(
                     str(cell["component_id"]),
                     str(cell["use_id"]),
@@ -3497,7 +4206,42 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                 )
             )
     elif cell_plan is not None:
-        issues.append(ValidationIssue("cell_plan", "G01_TYPE", "[[cell_plan]] must be an array of tables"))
+        issues.append(
+            ValidationIssue("cell_plan", "G01_TYPE", "[[cell_plan]] must be an array of tables")
+        )
+
+    if isinstance(uses, list) and isinstance(cell_plan, list):
+        from bathos.parity.selectors import (
+            SelectorEmptyMatchError,
+            SelectorSchemaError,
+            resolve_cell_selector,
+        )
+
+        for u_idx, u_item in enumerate(uses):
+            if not isinstance(u_item, Mapping) or not _is_nonempty_str(u_item.get("id")):
+                continue
+            uid_s = str(u_item["id"])
+            use_cells = [
+                c for c in cell_plan if isinstance(c, Mapping) and str(c.get("use_id", "")) == uid_s
+            ]
+            nc_items: list[tuple[str, Any]] = []
+            if isinstance(u_item.get("negative_control"), Mapping):
+                nc_items.append((f"use[{u_idx}].negative_control", u_item["negative_control"]))
+            if isinstance(u_item.get("negative_controls"), list):
+                for nc_idx, nc_sub in enumerate(u_item["negative_controls"]):
+                    if isinstance(nc_sub, Mapping):
+                        nc_items.append((f"use[{u_idx}].negative_controls[{nc_idx}]", nc_sub))
+            for nc_p, nc_obj in nc_items:
+                ec = nc_obj.get("expect_cells")
+                if isinstance(ec, list) and ec:
+                    try:
+                        resolve_cell_selector(ec, use_cells, allow_domain_scope=True)
+                    except (SelectorSchemaError, SelectorEmptyMatchError) as exc:
+                        issues.append(
+                            ValidationIssue(
+                                f"{nc_p}.expect_cells", "G01_SELECTOR_INVALID", str(exc)
+                            )
+                        )
 
     if any_within_tol and not tolerances:
         issues.append(
@@ -3511,25 +4255,35 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
     # [[waiver]]
     waivers = data.get("waiver", [])
     if waivers is not None and not isinstance(waivers, list):
-        issues.append(ValidationIssue("waiver", "G01_TYPE", "[[waiver]] must be an array of tables"))
+        issues.append(
+            ValidationIssue("waiver", "G01_TYPE", "[[waiver]] must be an array of tables")
+        )
         waivers = []
     for idx, w in enumerate(waivers):
         prefix = f"waiver[{idx}]"
         if not isinstance(w, Mapping):
             issues.append(ValidationIssue(prefix, "G01_TYPE", "waiver entry must be a table"))
             continue
-        _require_fields(w, prefix, ("cell_selector", "reason_code", "reason_text", "judgement_id"), issues)
-        _require_nonempty_str_fields(w, prefix, ("reason_code", "reason_text", "judgement_id"), issues)
+        _require_fields(
+            w, prefix, ("cell_selector", "reason_code", "reason_text", "judgement_id"), issues
+        )
+        _require_nonempty_str_fields(
+            w, prefix, ("reason_code", "reason_text", "judgement_id"), issues
+        )
         rc = w.get("reason_code")
         if rc is not None and rc not in WAIVER_REASON_CODES:
             issues.append(
-                ValidationIssue(f"{prefix}.reason_code", "G01_ENUM", f"invalid waiver reason_code {rc!r}")
+                ValidationIssue(
+                    f"{prefix}.reason_code", "G01_ENUM", f"invalid waiver reason_code {rc!r}"
+                )
             )
 
     # [[assumption]] (§3.16)
     assumptions = data.get("assumption", [])
     if assumptions is not None and not isinstance(assumptions, list):
-        issues.append(ValidationIssue("assumption", "G01_TYPE", "[[assumption]] must be an array of tables"))
+        issues.append(
+            ValidationIssue("assumption", "G01_TYPE", "[[assumption]] must be an array of tables")
+        )
         assumptions = []
     if has_confirmatory_prod and not assumptions:
         issues.append(
@@ -3549,11 +4303,17 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
         st = a.get("status")
         if st == "probed" and not _is_nonempty_str(a.get("evidence")):
             issues.append(
-                ValidationIssue(f"{prefix}.evidence", "G01_MISSING_FIELD", "probed assumption requires 'evidence'")
+                ValidationIssue(
+                    f"{prefix}.evidence",
+                    "G01_MISSING_FIELD",
+                    "probed assumption requires 'evidence'",
+                )
             )
         elif st == "unprobed" and not _is_nonempty_str(a.get("probe")):
             issues.append(
-                ValidationIssue(f"{prefix}.probe", "G01_MISSING_FIELD", "unprobed assumption requires 'probe'")
+                ValidationIssue(
+                    f"{prefix}.probe", "G01_MISSING_FIELD", "unprobed assumption requires 'probe'"
+                )
             )
         elif st is not None and st not in ("probed", "unprobed"):
             issues.append(ValidationIssue(f"{prefix}.status", "G01_ENUM", f"invalid status {st!r}"))
@@ -3565,17 +4325,29 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
         if "pool_critical" in env:
             pc = env["pool_critical"]
             if not isinstance(pc, list) or any(not isinstance(item, str) for item in pc):
-                issues.append(ValidationIssue("environment.pool_critical", "G01_TYPE", "must be a list of strings"))
+                issues.append(
+                    ValidationIssue(
+                        "environment.pool_critical", "G01_TYPE", "must be a list of strings"
+                    )
+                )
         fw = env.get("frameworks")
         if isinstance(fw, Mapping):
             _require_fields(fw, "environment.frameworks", ("ours", "reference"), issues)
             for side in ("ours", "reference"):
-                if side in fw and (not isinstance(fw[side], list) or any(not isinstance(s, str) for s in fw[side])):
+                if side in fw and (
+                    not isinstance(fw[side], list) or any(not isinstance(s, str) for s in fw[side])
+                ):
                     issues.append(
-                        ValidationIssue(f"environment.frameworks.{side}", "G01_TYPE", f"{side} must be a list of strings")
+                        ValidationIssue(
+                            f"environment.frameworks.{side}",
+                            "G01_TYPE",
+                            f"{side} must be a list of strings",
+                        )
                     )
         elif fw is not None:
-            issues.append(ValidationIssue("environment.frameworks", "G01_TYPE", "frameworks must be a table"))
+            issues.append(
+                ValidationIssue("environment.frameworks", "G01_TYPE", "frameworks must be a table")
+            )
     elif env is not None:
         issues.append(ValidationIssue("environment", "G01_TYPE", "[environment] must be a table"))
 
@@ -3667,7 +4439,9 @@ def revision11_missing_fields(result: Mapping[str, Any]) -> list[str]:
     missing: list[str] = []
     for idx, entry in enumerate(result.get("evidence_runs", []) or []):
         if isinstance(entry, Mapping):
-            missing.extend(f"evidence_runs[{idx}].{key}" for key in missing_evidence_run_fields(entry))
+            missing.extend(
+                f"evidence_runs[{idx}].{key}" for key in missing_evidence_run_fields(entry)
+            )
     counts = result.get("cell_counts")
     if not (isinstance(counts, Mapping) and "dirty_runs" in counts):
         missing.append("cell_counts.dirty_runs")
@@ -3729,19 +4503,32 @@ def validate_result_structure(result: Mapping[str, Any]) -> list[ValidationIssue
     )
     _require_fields(result, "result", required_top, issues)
     _require_nonempty_str_fields(
-        result, "result", ("schema_version", "standard_version", "record_id", "record_sha256", "grader_version"), issues
+        result,
+        "result",
+        ("schema_version", "standard_version", "record_id", "record_sha256", "grader_version"),
+        issues,
     )
     if "bundle_sha256" not in result:
         issues.append(
-            ValidationIssue("result.bundle_sha256", "G01_MISSING_FIELD", "missing required field 'result.bundle_sha256'")
+            ValidationIssue(
+                "result.bundle_sha256",
+                "G01_MISSING_FIELD",
+                "missing required field 'result.bundle_sha256'",
+            )
         )
     if result.get("schema_version") not in (None, "parity_result.v1"):
         issues.append(
-            ValidationIssue("result.schema_version", "RESULT_SCHEMA", "schema_version must be 'parity_result.v1'")
+            ValidationIssue(
+                "result.schema_version",
+                "RESULT_SCHEMA",
+                "schema_version must be 'parity_result.v1'",
+            )
         )
     sv = result.get("standard_version")
     if isinstance(sv, str) and not _SEMVER_RE.match(sv):
-        issues.append(ValidationIssue("result.standard_version", "RESULT_SCHEMA", f"invalid semver {sv!r}"))
+        issues.append(
+            ValidationIssue("result.standard_version", "RESULT_SCHEMA", f"invalid semver {sv!r}")
+        )
     if "probe_contract_version" in result and result.get("probe_contract_version") is not None:
         pcv = result.get("probe_contract_version")
         if not isinstance(pcv, str) or not PROBE_CONTRACT_VERSION_RE.match(pcv):
@@ -3754,41 +4541,100 @@ def validate_result_structure(result: Mapping[str, Any]) -> list[ValidationIssue
             )
     rsha = result.get("record_sha256")
     if isinstance(rsha, str) and not _SHA256_HEX_RE.match(rsha):
-        issues.append(ValidationIssue("result.record_sha256", "RESULT_SCHEMA", f"invalid record_sha256 {rsha!r}"))
+        issues.append(
+            ValidationIssue(
+                "result.record_sha256", "RESULT_SCHEMA", f"invalid record_sha256 {rsha!r}"
+            )
+        )
     prp = result.get("prior_records_on_pair")
     if prp is not None and (isinstance(prp, bool) or not isinstance(prp, int) or prp < 0):
-        issues.append(ValidationIssue("result.prior_records_on_pair", "RESULT_TYPE", "must be non-negative int"))
+        issues.append(
+            ValidationIssue(
+                "result.prior_records_on_pair", "RESULT_TYPE", "must be non-negative int"
+            )
+        )
 
     gi = result.get("grade_inputs")
     if isinstance(gi, Mapping):
-        for k in ("as_of", "target_revisions", "drift_run_id", "ledger_high_water_mark", "gate_stages", "comparison_backend"):
+        for k in (
+            "as_of",
+            "target_revisions",
+            "drift_run_id",
+            "ledger_high_water_mark",
+            "gate_stages",
+            "comparison_backend",
+        ):
             if k not in gi:
-                issues.append(ValidationIssue(f"result.grade_inputs.{k}", "RESULT_MISSING_FIELD", f"missing grade_inputs.{k}"))
+                issues.append(
+                    ValidationIssue(
+                        f"result.grade_inputs.{k}",
+                        "RESULT_MISSING_FIELD",
+                        f"missing grade_inputs.{k}",
+                    )
+                )
         if "parity_store" in gi and gi["parity_store"] is not None:
             ps = gi["parity_store"]
-            if not isinstance(ps, Mapping) or not _is_nonempty_str(ps.get("path")) or not _is_nonempty_str(ps.get("layer")):
-                issues.append(ValidationIssue("result.grade_inputs.parity_store", "RESULT_TYPE", "parity_store must have non-empty path and layer"))
+            if (
+                not isinstance(ps, Mapping)
+                or not _is_nonempty_str(ps.get("path"))
+                or not _is_nonempty_str(ps.get("layer"))
+            ):
+                issues.append(
+                    ValidationIssue(
+                        "result.grade_inputs.parity_store",
+                        "RESULT_TYPE",
+                        "parity_store must have non-empty path and layer",
+                    )
+                )
         if "evidence_run_ids_filter" in gi and gi["evidence_run_ids_filter"] is not None:
             erf = gi["evidence_run_ids_filter"]
             if not isinstance(erf, list) or any(not isinstance(x, str) for x in erf):
-                issues.append(ValidationIssue("result.grade_inputs.evidence_run_ids_filter", "RESULT_TYPE", "evidence_run_ids_filter must be list of strings or null"))
+                issues.append(
+                    ValidationIssue(
+                        "result.grade_inputs.evidence_run_ids_filter",
+                        "RESULT_TYPE",
+                        "evidence_run_ids_filter must be list of strings or null",
+                    )
+                )
         if "overlay_hooks" in gi and gi["overlay_hooks"] is not None:
             oh = gi["overlay_hooks"]
             if not isinstance(oh, list) or any(not isinstance(x, str) for x in oh):
-                issues.append(ValidationIssue("result.grade_inputs.overlay_hooks", "RESULT_TYPE", "overlay_hooks must be list of strings"))
+                issues.append(
+                    ValidationIssue(
+                        "result.grade_inputs.overlay_hooks",
+                        "RESULT_TYPE",
+                        "overlay_hooks must be list of strings",
+                    )
+                )
     elif gi is not None:
-        issues.append(ValidationIssue("result.grade_inputs", "RESULT_TYPE", "grade_inputs must be an object"))
+        issues.append(
+            ValidationIssue("result.grade_inputs", "RESULT_TYPE", "grade_inputs must be an object")
+        )
 
     if "parity_store" in result and result["parity_store"] is not None:
         ps = result["parity_store"]
-        if not isinstance(ps, Mapping) or not _is_nonempty_str(ps.get("path")) or not _is_nonempty_str(ps.get("layer")):
-            issues.append(ValidationIssue("result.parity_store", "RESULT_TYPE", "parity_store must have non-empty path and layer"))
+        if (
+            not isinstance(ps, Mapping)
+            or not _is_nonempty_str(ps.get("path"))
+            or not _is_nonempty_str(ps.get("layer"))
+        ):
+            issues.append(
+                ValidationIssue(
+                    "result.parity_store",
+                    "RESULT_TYPE",
+                    "parity_store must have non-empty path and layer",
+                )
+            )
 
     ev_runs = result.get("evidence_runs")
     if isinstance(ev_runs, list):
         for idx, er in enumerate(ev_runs):
             if not isinstance(er, Mapping):
-                issues.append(ValidationIssue(f"result.evidence_runs[{idx}]", "RESULT_TYPE", "must be an object"))
+                issues.append(
+                    ValidationIssue(
+                        f"result.evidence_runs[{idx}]", "RESULT_TYPE", "must be an object"
+                    )
+                )
                 continue
             for k in (
                 "run_id",
@@ -3800,13 +4646,26 @@ def validate_result_structure(result: Mapping[str, Any]) -> list[ValidationIssue
             ):
                 if k not in er:
                     issues.append(
-                        ValidationIssue(f"result.evidence_runs[{idx}].{k}", "RESULT_MISSING_FIELD", f"missing {k}")
+                        ValidationIssue(
+                            f"result.evidence_runs[{idx}].{k}",
+                            "RESULT_MISSING_FIELD",
+                            f"missing {k}",
+                        )
                     )
             if "git_dirty" in er and not isinstance(er["git_dirty"], bool):
                 issues.append(
-                    ValidationIssue(f"result.evidence_runs[{idx}].git_dirty", "RESULT_TYPE", "git_dirty must be boolean")
+                    ValidationIssue(
+                        f"result.evidence_runs[{idx}].git_dirty",
+                        "RESULT_TYPE",
+                        "git_dirty must be boolean",
+                    )
                 )
-            for str_or_null_key in ("git_hash", "git_provenance_source", "git_group_status", "env_blob_sha256"):
+            for str_or_null_key in (
+                "git_hash",
+                "git_provenance_source",
+                "git_group_status",
+                "env_blob_sha256",
+            ):
                 if (
                     str_or_null_key in er
                     and er[str_or_null_key] is not None
@@ -3828,15 +4687,25 @@ def validate_result_structure(result: Mapping[str, Any]) -> list[ValidationIssue
                     )
                 )
 
-    if "has_dirty_evidence_run" in result and not isinstance(result["has_dirty_evidence_run"], bool):
+    if "has_dirty_evidence_run" in result and not isinstance(
+        result["has_dirty_evidence_run"], bool
+    ):
         issues.append(
-            ValidationIssue("result.has_dirty_evidence_run", "RESULT_TYPE", "has_dirty_evidence_run must be boolean")
+            ValidationIssue(
+                "result.has_dirty_evidence_run",
+                "RESULT_TYPE",
+                "has_dirty_evidence_run must be boolean",
+            )
         )
     if "dirty_evidence_run_ids" in result:
         drids = result["dirty_evidence_run_ids"]
         if not isinstance(drids, list) or any(not isinstance(x, str) for x in drids):
             issues.append(
-                ValidationIssue("result.dirty_evidence_run_ids", "RESULT_TYPE", "dirty_evidence_run_ids must be list of strings")
+                ValidationIssue(
+                    "result.dirty_evidence_run_ids",
+                    "RESULT_TYPE",
+                    "dirty_evidence_run_ids must be list of strings",
+                )
             )
     if "implementation_weights" in result and result["implementation_weights"] is not None:
         _validate_implementation_weights(
@@ -3869,11 +4738,17 @@ def validate_result_structure(result: Mapping[str, Any]) -> list[ValidationIssue
     if isinstance(cells, list):
         for idx, cell in enumerate(cells):
             if not isinstance(cell, Mapping):
-                issues.append(ValidationIssue(f"result.cells[{idx}]", "RESULT_TYPE", "must be an object"))
+                issues.append(
+                    ValidationIssue(f"result.cells[{idx}]", "RESULT_TYPE", "must be an object")
+                )
                 continue
             for ck in required_cell_keys:
                 if ck not in cell:
-                    issues.append(ValidationIssue(f"result.cells[{idx}].{ck}", "RESULT_MISSING_FIELD", f"missing {ck}"))
+                    issues.append(
+                        ValidationIssue(
+                            f"result.cells[{idx}].{ck}", "RESULT_MISSING_FIELD", f"missing {ck}"
+                        )
+                    )
             if cell.get("verdict") not in VERDICTS:
                 issues.append(
                     ValidationIssue(
@@ -3911,24 +4786,41 @@ def validate_result_structure(result: Mapping[str, Any]) -> list[ValidationIssue
             "dirty_runs",
         ):
             if ck not in counts:
-                issues.append(ValidationIssue(f"result.cell_counts.{ck}", "RESULT_MISSING_FIELD", f"missing {ck}"))
+                issues.append(
+                    ValidationIssue(
+                        f"result.cell_counts.{ck}", "RESULT_MISSING_FIELD", f"missing {ck}"
+                    )
+                )
         if "dirty_runs" in counts:
             dr = counts["dirty_runs"]
             if isinstance(dr, bool) or not isinstance(dr, int) or dr < 0:
                 issues.append(
-                    ValidationIssue("result.cell_counts.dirty_runs", "RESULT_TYPE", "dirty_runs must be non-negative int")
+                    ValidationIssue(
+                        "result.cell_counts.dirty_runs",
+                        "RESULT_TYPE",
+                        "dirty_runs must be non-negative int",
+                    )
                 )
 
     clauses = result.get("clauses")
     if isinstance(clauses, list):
         for idx, clause in enumerate(clauses):
             if not isinstance(clause, Mapping):
-                issues.append(ValidationIssue(f"result.clauses[{idx}]", "RESULT_TYPE", "must be an object"))
+                issues.append(
+                    ValidationIssue(f"result.clauses[{idx}]", "RESULT_TYPE", "must be an object")
+                )
                 continue
-            _require_fields(clause, f"result.clauses[{idx}]", ("clause_id", "kinds", "passing", "required", "axes"), issues)
+            _require_fields(
+                clause,
+                f"result.clauses[{idx}]",
+                ("clause_id", "kinds", "passing", "required", "axes"),
+                issues,
+            )
             axes = clause.get("axes")
             if not isinstance(axes, Mapping):
-                issues.append(ValidationIssue(f"result.clauses[{idx}].axes", "RESULT_AXES", "axes missing"))
+                issues.append(
+                    ValidationIssue(f"result.clauses[{idx}].axes", "RESULT_AXES", "axes missing")
+                )
             else:
                 _require_fields(
                     axes,
@@ -3941,14 +4833,22 @@ def validate_result_structure(result: Mapping[str, Any]) -> list[ValidationIssue
     if isinstance(gates, list):
         for idx, g in enumerate(gates):
             if not isinstance(g, Mapping) or "code" not in g or "stage" not in g:
-                issues.append(ValidationIssue(f"result.gates[{idx}]", "RESULT_GATES", "gate must have code and stage"))
+                issues.append(
+                    ValidationIssue(
+                        f"result.gates[{idx}]", "RESULT_GATES", "gate must have code and stage"
+                    )
+                )
 
     badge = result.get("badge")
     if badge is not None:
         if not isinstance(badge, Mapping):
-            issues.append(ValidationIssue("result.badge", "RESULT_TYPE", "badge must be an object or null"))
+            issues.append(
+                ValidationIssue("result.badge", "RESULT_TYPE", "badge must be an object or null")
+            )
         else:
-            _require_nonempty_str_fields(badge, "result.badge", ("t0", "t1", "t1_sha256", "t2_sha256"), issues)
+            _require_nonempty_str_fields(
+                badge, "result.badge", ("t0", "t1", "t1_sha256", "t2_sha256"), issues
+            )
 
     return issues
 
@@ -4069,7 +4969,11 @@ def _schema_type_matches(val: Any, kind: str) -> bool:
     if kind == "integer":
         return isinstance(val, int) and not isinstance(val, bool)
     if kind == "number":
-        return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+        return (
+            isinstance(val, (int, float))
+            and not isinstance(val, bool)
+            and math.isfinite(float(val))
+        )
     if kind == "string":
         return isinstance(val, str)
     if kind == "array":
@@ -4146,7 +5050,9 @@ def _eval_schema_node(
         return
 
     if "$ref" in schema:
-        _eval_schema_node(instance, _resolve_schema_ref(root, str(schema["$ref"])), root, path, issues)
+        _eval_schema_node(
+            instance, _resolve_schema_ref(root, str(schema["$ref"])), root, path, issues
+        )
 
     if "type" in schema:
         spec = schema["type"]
@@ -4311,9 +5217,7 @@ def _eval_schema_node(
         not_issues: list[ValidationIssue] = []
         _eval_schema_node(instance, schema["not"], root, path, not_issues)
         if not not_issues:
-            issues.append(
-                ValidationIssue(path, "SCHEMA_NOT", "matched forbidden 'not' subschema")
-            )
+            issues.append(ValidationIssue(path, "SCHEMA_NOT", "matched forbidden 'not' subschema"))
 
     if "if" in schema and ("then" in schema or "else" in schema):
         if_issues: list[ValidationIssue] = []

@@ -370,16 +370,89 @@ def _deviation_summary_token(report_body: Mapping[str, Any]) -> str | None:
         return None
     defect_n = int(dev_cats.get("defect") or 0)
     policy_n = int(dev_cats.get("policy") or 0)
-    if defect_n + policy_n <= 0:
+    mixed_n = int(dev_cats.get("mixed") or 0)
+    if defect_n + policy_n + mixed_n <= 0:
         return None
     split_parts: list[str] = []
     if defect_n > 0:
         split_parts.append(f"defect {defect_n}")
     if policy_n > 0:
         split_parts.append(f"policy {policy_n}")
+    if mixed_n > 0:
+        split_parts.append(f"mixed {mixed_n}")
     n_aff = int(counts.get("deviation_inputs_affected") or 0)
     n_tot = int(counts.get("deviation_inputs_total") or 0)
     return f"deviations: {', '.join(split_parts)} ({n_aff} of {n_tot} inputs)"
+
+
+def _attribution_summary_token(report_body: Mapping[str, Any]) -> str | None:
+    attr = report_body.get("attribution")
+    if not isinstance(attr, Mapping) or not attr.get("present"):
+        return None
+    explained = int(attr.get("explained_count") or 0)
+    total_fail = int(attr.get("total_baseline_failing") or 0)
+    unexp = int(attr.get("ablation_unexplained_count") or 0)
+    merged_parts: dict[str, int] = {}
+    for suite in attr.get("suites") or ():
+        if not isinstance(suite, Mapping):
+            continue
+        pcounts = suite.get("part_counts")
+        if isinstance(pcounts, Mapping):
+            for k, v in pcounts.items():
+                if str(k) == "ablation_unexplained":
+                    continue
+                merged_parts[str(k)] = merged_parts.get(str(k), 0) + int(v or 0)
+    part_items = [f"{v} {k}" for k, v in sorted(merged_parts.items()) if v > 0]
+    inner = (
+        f"{', '.join(part_items)}, {unexp} unexplained" if part_items else f"{unexp} unexplained"
+    )
+    return f"attribution: {explained}/{total_fail} ({inner})"
+
+
+def _predictions_summary_token(report_body: Mapping[str, Any]) -> str | None:
+    adjs = report_body.get("discrepancy_adjudications")
+    if not isinstance(adjs, Mapping) or not adjs:
+        return None
+    total = len(adjs)
+    status_counts: dict[str, int] = {}
+    bases: set[str] = set()
+    for info in adjs.values():
+        if not isinstance(info, Mapping):
+            continue
+        st = str(info.get("adjudication_status") or "post_hoc")
+        status_counts[st] = status_counts.get(st, 0) + 1
+        pb = str(info.get("prediction_basis") or "")
+        if pb:
+            bases.add(pb)
+    confirmed = status_counts.get("confirmed", 0)
+    if confirmed == total and len(bases) == 1:
+        summary = f"confirmed [{next(iter(bases))}]"
+    else:
+        ordered = ("confirmed", "partial", "refuted", "incomplete", "post_hoc")
+        summary = ", ".join(
+            f"{status_counts[s]} {s}" for s in ordered if status_counts.get(s, 0) > 0
+        )
+    return f"predictions: {confirmed}/{total} ({summary})"
+
+
+def _t0_unexplained_warning_token(report_body: Mapping[str, Any]) -> str | None:
+    attr = report_body.get("attribution")
+    unexp = int(attr.get("ablation_unexplained_count") or 0) if isinstance(attr, Mapping) else 0
+    adjs = report_body.get("discrepancy_adjudications")
+    refuted = (
+        sum(
+            1
+            for a in adjs.values()
+            if isinstance(a, Mapping) and a.get("adjudication_status") == "refuted"
+        )
+        if isinstance(adjs, Mapping)
+        else 0
+    )
+    if unexp > 0:
+        return f"unexplained: {unexp}"
+    if refuted > 0:
+        return f"unexplained: {refuted}"
+    return None
 
 
 def format_prior_records_on_pair(count: int) -> str | None:
@@ -519,6 +592,12 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
     dev_tok = _deviation_summary_token(report_body)
     if dev_tok is not None:
         quals.append(dev_tok)
+    attr_tok = _attribution_summary_token(report_body)
+    if attr_tok is not None:
+        quals.append(attr_tok)
+    pred_tok = _predictions_summary_token(report_body)
+    if pred_tok is not None:
+        quals.append(pred_tok)
     counts = report_body.get("cell_counts", {})
     if isinstance(counts, Mapping):
         tol_f = int(counts.get("tolerated_failing") or 0)
@@ -748,6 +827,9 @@ def render_t0(report_body: Mapping[str, Any], h1_full: str) -> str:
     dev_tok = _deviation_summary_token(report_body)
     if dev_tok is not None:
         parts.append(dev_tok)
+    unexp_tok = _t0_unexplained_warning_token(report_body)
+    if unexp_tok is not None:
+        parts.append(unexp_tok)
 
     ev_level = str(report_body.get("evidence_level", "self_reported"))
     parts.append(_evidence_token(ev_level))
@@ -1001,7 +1083,9 @@ def validate_badge(
     if has_ep_tok and "plugin metric" not in t1_segs:
         errors.append("T1 missing 'plugin metric' qualifier")
     elif not has_ep_tok and "plugin metric" in t1_segs:
-        errors.append("T1 must not contain 'plugin metric' without entry_point or legacy plugin metric")
+        errors.append(
+            "T1 must not contain 'plugin metric' without entry_point or legacy plugin metric"
+        )
     if has_fp_tok and "sha256-pinned metric" not in t1_segs:
         errors.append("T1 missing 'sha256-pinned metric' qualifier")
     elif not has_fp_tok and "sha256-pinned metric" in t1_segs:
@@ -1063,6 +1147,7 @@ def validate_badge(
         else:
             defect_n = dev_cats.get("defect", 0)
             policy_n = dev_cats.get("policy", 0)
+            mixed_n = dev_cats.get("mixed", 0)
             if (
                 not isinstance(defect_n, int)
                 or isinstance(defect_n, bool)
@@ -1070,13 +1155,16 @@ def validate_badge(
                 or not isinstance(policy_n, int)
                 or isinstance(policy_n, bool)
                 or policy_n < 0
+                or not isinstance(mixed_n, int)
+                or isinstance(mixed_n, bool)
+                or mixed_n < 0
             ):
                 errors.append(
-                    "cell_counts.deviations_by_category defect/policy must be non-negative ints"
+                    "cell_counts.deviations_by_category defect/policy/mixed must be non-negative ints"
                 )
-            elif defect_n + policy_n != decl_dev_k:
+            elif defect_n + policy_n + mixed_n != decl_dev_k:
                 errors.append(
-                    f"cell_counts.deviations_by_category sum ({defect_n + policy_n}) != declared_deviations ({decl_dev_k})"
+                    f"cell_counts.deviations_by_category sum ({defect_n + policy_n + mixed_n}) != declared_deviations ({decl_dev_k})"
                 )
             elif decl_dev_k > 0:
                 n_aff = cell_counts.get("deviation_inputs_affected")
@@ -1103,6 +1191,26 @@ def validate_badge(
                             errors.append(
                                 f"{label} has {len(claims)} 'deviations:' segments; expected one"
                             )
+
+    # Attribution / prediction badge token parity (R11, #4126)
+    expected_attr_tok = _attribution_summary_token(report_body)
+    if expected_attr_tok is not None:
+        if expected_attr_tok not in t1_segs:
+            errors.append(f"T1 missing {expected_attr_tok!r} qualifier")
+        if any(s.startswith("attribution:") for s in t0_segs):
+            errors.append("T0 must not contain 'attribution:' qualifier")
+    expected_pred_tok = _predictions_summary_token(report_body)
+    if expected_pred_tok is not None:
+        if expected_pred_tok not in t1_segs:
+            errors.append(f"T1 missing {expected_pred_tok!r} qualifier")
+        if any(s.startswith("predictions:") for s in t0_segs):
+            errors.append("T0 must not contain 'predictions:' qualifier")
+    expected_unexp_tok = _t0_unexplained_warning_token(report_body)
+    if expected_unexp_tok is not None:
+        if expected_unexp_tok not in t0_segs:
+            errors.append(f"T0 missing {expected_unexp_tok!r} warning token")
+    elif any(s.startswith("unexplained:") for s in t0_segs):
+        errors.append("T0 must not contain 'unexplained:' when unexplained == 0")
 
     # Chained base 5-axis floor check (§9.3.2)
     chained_base = report_body.get("chained_base")

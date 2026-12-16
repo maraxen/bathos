@@ -366,7 +366,9 @@ def build_t3_bundle_manifest(
                     "attr": str(m_info.get("attr", "")),
                     "sha256": m_sha,
                     "kwargs_sha256": str(m_info.get("kwargs_sha256", "")),
-                    **_member_status_fields(store, "metric_artifacts", m_sha, member_status_overrides),
+                    **_member_status_fields(
+                        store, "metric_artifacts", m_sha, member_status_overrides
+                    ),
                 }
             )
         else:
@@ -775,6 +777,16 @@ def build_parity_report(
         "provenance": provenance_t2,
         "cell_counts": result["cell_counts"],
         "clauses": result["clauses"],
+        **(
+            {"attribution": result["attribution"]}
+            if isinstance(result.get("attribution"), Mapping)
+            else {}
+        ),
+        **(
+            {"discrepancy_adjudications": result["discrepancy_adjudications"]}
+            if isinstance(result.get("discrepancy_adjudications"), Mapping)
+            else {}
+        ),
         "dual_display_result": result.get("dual_display_result"),
         "gates": result["gates"],
         "prior_records_on_pair": result["prior_records_on_pair"],
@@ -1066,8 +1078,10 @@ def verify_parity_report(
                 if section == "arrays" and isinstance(item.get("canonical_digest"), str)
                 else ""
             )
-            if section == "metric_artifacts" and norm_sha and (
-                status == "withheld" or norm_sha in portable_withheld_reasons
+            if (
+                section == "metric_artifacts"
+                and norm_sha
+                and (status == "withheld" or norm_sha in portable_withheld_reasons)
             ):
                 raise ParityReportVerifyError(
                     f"METRIC_ARTIFACT_WITHHELD: cannot withhold active metric_artifacts member {norm_sha}"
@@ -1468,11 +1482,15 @@ def _build_discrepancies_section(
         entries_out.append(ent_out)
 
     cats = counts.get("deviations_by_category")
-    by_cat = (
-        {"defect": int(cats.get("defect") or 0), "policy": int(cats.get("policy") or 0)}
-        if isinstance(cats, Mapping)
-        else {"defect": 0, "policy": 0}
-    )
+    if isinstance(cats, Mapping):
+        by_cat: dict[str, int] = {
+            "defect": int(cats.get("defect") or 0),
+            "policy": int(cats.get("policy") or 0),
+        }
+        if int(cats.get("mixed") or 0) > 0:
+            by_cat["mixed"] = int(cats.get("mixed") or 0)
+    else:
+        by_cat = {"defect": 0, "policy": 0}
     return {
         "discrepancies_sha256": disc_sha,
         "entries": entries_out,
@@ -1950,12 +1968,16 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
         "",
     ]
     raw_decl_metrics = report.get("declared_metrics")
-    decl_metrics: Mapping[str, Any] = raw_decl_metrics if isinstance(raw_decl_metrics, Mapping) else {}
+    decl_metrics: Mapping[str, Any] = (
+        raw_decl_metrics if isinstance(raw_decl_metrics, Mapping) else {}
+    )
     for u in report.get("uses", []):
         uid = str(u.get("id", ""))
         dm = decl_metrics.get(uid) if isinstance(decl_metrics.get(uid), Mapping) else None
         if dm is not None:
-            pin_s = f"sha256={dm.get('sha256', '')[:12]}" if dm.get("sha256") else dm.get("impl", "")
+            pin_s = (
+                f"sha256={dm.get('sha256', '')[:12]}" if dm.get("sha256") else dm.get("impl", "")
+            )
             kw_s = canonical_json(dm.get("kwargs") or {})
             lines.append(
                 f"- `{u['id']}` ({u['parity_kind']}): {u['purpose']} — metric `{u['metric']['id']}` "

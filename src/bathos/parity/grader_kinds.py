@@ -70,9 +70,28 @@ from bathos.parity.store import (
     validate_safe_store_segment,
 )
 
-_NON_FLOAT_FRIENDLY = frozenset({"str.utf8", "string", "bool", "int", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "complex64", "complex128"})
+_NON_FLOAT_FRIENDLY = frozenset(
+    {
+        "str.utf8",
+        "string",
+        "bool",
+        "int",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "complex64",
+        "complex128",
+    }
+)
 _EXACT_ONLY_KINDS = frozenset({"bitwise", "behavioural"})
-_CORRELATION_METRIC_ALIASES = frozenset(CORRELATION_RANK_METRICS) | frozenset({"compare_pearson", "compare_spearman", "compare_kendall", "compare_association"})
+_CORRELATION_METRIC_ALIASES = frozenset(CORRELATION_RANK_METRICS) | frozenset(
+    {"compare_pearson", "compare_spearman", "compare_kendall", "compare_association"}
+)
 _DEFAULT_FLOOR_MULTIPLE = 4.0
 _HOLM_NON_BLOCKING_FLAGS = frozenset({"kind_shortfall"})
 _PLUGIN_ENV_ALLOWLIST = (
@@ -575,11 +594,20 @@ def _binom_tail_prob(k: int, n: int, p: float, *, upper: bool) -> float:
 
 def clopper_pearson_ci(k: int, n: int, alpha: float = 0.05) -> tuple[float, float]:
     """Exact two-sided (1 - alpha) Clopper-Pearson binomial confidence interval (zero scipy)."""
-    if isinstance(k, bool) or not isinstance(k, int) or isinstance(n, bool) or not isinstance(n, int):
+    if (
+        isinstance(k, bool)
+        or not isinstance(k, int)
+        or isinstance(n, bool)
+        or not isinstance(n, int)
+    ):
         raise ValueError(f"k and n must be integers, got k={k!r}, n={n!r}")
     if n < 1 or k < 0 or k > n:
         raise ValueError(f"require n >= 1 and 0 <= k <= n, got k={k}, n={n}")
-    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(float(alpha)):
+    if (
+        isinstance(alpha, bool)
+        or not isinstance(alpha, (int, float))
+        or not math.isfinite(float(alpha))
+    ):
         raise ValueError(f"alpha must be a finite float in (0, 1), got {alpha!r}")
     alpha_f = float(alpha)
     if not (0.0 < alpha_f < 1.0):
@@ -639,16 +667,40 @@ def validate_finite_number(
 ) -> float:
     """Validate that a numeric scalar is finite (never bool/NaN/inf) and within bounds."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ParityValidationError(_issue("G10_NON_FINITE_PARAMETER", field_name, f"{field_name} must be a finite float, got {value!r}"))
+        raise ParityValidationError(
+            _issue(
+                "G10_NON_FINITE_PARAMETER",
+                field_name,
+                f"{field_name} must be a finite float, got {value!r}",
+            )
+        )
     num = float(value)
     if not math.isfinite(num):
-        raise ParityValidationError(_issue("G10_NON_FINITE_PARAMETER", field_name, f"{field_name} must be finite (got {value!r})"))
+        raise ParityValidationError(
+            _issue(
+                "G10_NON_FINITE_PARAMETER",
+                field_name,
+                f"{field_name} must be finite (got {value!r})",
+            )
+        )
     if positive and num <= 0.0:
-        raise ParityValidationError(_issue("G10_NON_FINITE_PARAMETER", field_name, f"{field_name} must be > 0, got {num}"))
+        raise ParityValidationError(
+            _issue("G10_NON_FINITE_PARAMETER", field_name, f"{field_name} must be > 0, got {num}")
+        )
     if unit_open and not (0.0 < num < 1.0):
-        raise ParityValidationError(_issue("G10_NON_FINITE_PARAMETER", field_name, f"{field_name} must be in (0, 1), got {num}"))
+        raise ParityValidationError(
+            _issue(
+                "G10_NON_FINITE_PARAMETER", field_name, f"{field_name} must be in (0, 1), got {num}"
+            )
+        )
     if bounds is not None and not (bounds[0] <= num <= bounds[1]):
-        raise ParityValidationError(_issue("G10_NON_FINITE_PARAMETER", field_name, f"{field_name} must be in {bounds}, got {num}"))
+        raise ParityValidationError(
+            _issue(
+                "G10_NON_FINITE_PARAMETER",
+                field_name,
+                f"{field_name} must be in {bounds}, got {num}",
+            )
+        )
     return num
 
 
@@ -701,39 +753,68 @@ def validate_kind_declaration_rules(
     metric = use.get("metric")
     if isinstance(metric, Mapping):
         parsed_m = parse_use_metric_spec(metric, prefix=f"use[{uid}].metric")
-        if kind in {"bitwise", "within_tolerance", "behavioural"} and parsed_m["source"] != "builtin":
-            raise ParityValidationError(_issue(
-                "G10_METRIC_FORBIDDEN_FOR_KIND",
-                f"use[{uid}].metric.impl",
-                f"custom metric {impl!r} is forbidden for parity_kind={kind!r}; only built-in metrics are allowed",
-            ))
+        if (
+            kind in {"bitwise", "within_tolerance", "behavioural"}
+            and parsed_m["source"] != "builtin"
+        ):
+            raise ParityValidationError(
+                _issue(
+                    "G10_METRIC_FORBIDDEN_FOR_KIND",
+                    f"use[{uid}].metric.impl",
+                    f"custom metric {impl!r} is forbidden for parity_kind={kind!r}; only built-in metrics are allowed",
+                )
+            )
 
-    if (metric_id in _CORRELATION_METRIC_ALIASES or impl_fn in _CORRELATION_METRIC_ALIASES) and kind != "association":
-        raise ParityValidationError(_issue(
-            "G10_CORRELATION_REQUIRES_ASSOCIATION",
-            f"use[{uid}].metric",
-            f"correlation/rank metric {metric_id or impl!r} requires parity_kind='association', got {kind!r}",
-        ))
+    if (
+        metric_id in _CORRELATION_METRIC_ALIASES or impl_fn in _CORRELATION_METRIC_ALIASES
+    ) and kind != "association":
+        raise ParityValidationError(
+            _issue(
+                "G10_CORRELATION_REQUIRES_ASSOCIATION",
+                f"use[{uid}].metric",
+                f"correlation/rank metric {metric_id or impl!r} requires parity_kind='association', got {kind!r}",
+            )
+        )
 
     declared_dtypes = _extract_declared_dtypes(use, tol)
     for dt in declared_dtypes:
         norm = _normalize_friendly_dtype(dt)
-        if kind not in _EXACT_ONLY_KINDS and (norm in _NON_FLOAT_FRIENDLY or dt in _NON_FLOAT_FRIENDLY):
-            raise ParityValidationError(_issue(
-                "G10_NON_FLOAT_KIND",
-                f"use[{uid}].dtype",
-                f"dtype {dt!r} is only valid under bitwise or behavioural parity_kind, not {kind!r}",
-            ))
+        if kind not in _EXACT_ONLY_KINDS and (
+            norm in _NON_FLOAT_FRIENDLY or dt in _NON_FLOAT_FRIENDLY
+        ):
+            raise ParityValidationError(
+                _issue(
+                    "G10_NON_FLOAT_KIND",
+                    f"use[{uid}].dtype",
+                    f"dtype {dt!r} is only valid under bitwise or behavioural parity_kind, not {kind!r}",
+                )
+            )
 
     if tol is not None:
         if "atol" in tol:
-            atol = validate_finite_number(tol["atol"], field_name=f"tolerance[{tol.get('id')}].atol")
+            atol = validate_finite_number(
+                tol["atol"], field_name=f"tolerance[{tol.get('id')}].atol"
+            )
             if atol < 0.0:
-                raise ParityValidationError(_issue("G10_NON_FINITE_PARAMETER", "tolerance.atol", f"atol must be >= 0, got {atol}"))
+                raise ParityValidationError(
+                    _issue(
+                        "G10_NON_FINITE_PARAMETER",
+                        "tolerance.atol",
+                        f"atol must be >= 0, got {atol}",
+                    )
+                )
         if "rtol" in tol:
-            rtol = validate_finite_number(tol["rtol"], field_name=f"tolerance[{tol.get('id')}].rtol")
+            rtol = validate_finite_number(
+                tol["rtol"], field_name=f"tolerance[{tol.get('id')}].rtol"
+            )
             if rtol < 0.0:
-                raise ParityValidationError(_issue("G10_NON_FINITE_PARAMETER", "tolerance.rtol", f"rtol must be >= 0, got {rtol}"))
+                raise ParityValidationError(
+                    _issue(
+                        "G10_NON_FINITE_PARAMETER",
+                        "tolerance.rtol",
+                        f"rtol must be >= 0, got {rtol}",
+                    )
+                )
 
     if kind == "distributional":
         validate_finite_number(use.get("delta"), field_name=f"use[{uid}].delta", positive=True)
@@ -750,38 +831,68 @@ def validate_kind_declaration_rules(
         thr = _threshold_scalar(use)
         if thr is not None:
             if not (0.0 < thr <= 1.0):
-                raise ParityValidationError(_issue(
-                    "G10_NON_FINITE_PARAMETER", f"use[{uid}].threshold", f"behavioural threshold must be in (0, 1], got {thr}"
-                ))
+                raise ParityValidationError(
+                    _issue(
+                        "G10_NON_FINITE_PARAMETER",
+                        f"use[{uid}].threshold",
+                        f"behavioural threshold must be in (0, 1], got {thr}",
+                    )
+                )
             if thr < 1.0:
                 mult = use.get("multiplicity")
                 if not isinstance(mult, str) or mult.strip() not in {"holm", "none"}:
-                    raise ParityValidationError(_issue(
-                        "G10_BEHAVIOURAL_MULTIPLICITY_REQUIRED",
-                        f"use[{uid}].multiplicity",
-                        f"behavioural use {uid!r} with threshold={thr} < 1.0 must declare multiplicity ('holm' or 'none')",
-                    ))
+                    raise ParityValidationError(
+                        _issue(
+                            "G10_BEHAVIOURAL_MULTIPLICITY_REQUIRED",
+                            f"use[{uid}].multiplicity",
+                            f"behavioural use {uid!r} with threshold={thr} < 1.0 must declare multiplicity ('holm' or 'none')",
+                        )
+                    )
         if use.get("alpha") is not None:
             validate_finite_number(use.get("alpha"), field_name=f"use[{uid}].alpha", unit_open=True)
     elif kind == "approximate":
         if use.get("margin") is not None:
-            validate_finite_number(use.get("margin"), field_name=f"use[{uid}].margin", positive=True)
+            validate_finite_number(
+                use.get("margin"), field_name=f"use[{uid}].margin", positive=True
+            )
         for opt_tol_key in ("atol", "rtol"):
             if use.get(opt_tol_key) is not None:
-                val = validate_finite_number(use.get(opt_tol_key), field_name=f"use[{uid}].{opt_tol_key}")
+                val = validate_finite_number(
+                    use.get(opt_tol_key), field_name=f"use[{uid}].{opt_tol_key}"
+                )
                 if val < 0.0:
-                    raise ParityValidationError(_issue("G10_NON_FINITE_PARAMETER", f"use[{uid}].{opt_tol_key}", f"{opt_tol_key} must be >= 0, got {val}"))
+                    raise ParityValidationError(
+                        _issue(
+                            "G10_NON_FINITE_PARAMETER",
+                            f"use[{uid}].{opt_tol_key}",
+                            f"{opt_tol_key} must be >= 0, got {val}",
+                        )
+                    )
         qb = use.get("quality_budget")
         if isinstance(qb, (int, float, bool)):
             val = validate_finite_number(qb, field_name=f"use[{uid}].quality_budget")
             if val < 0.0:
-                raise ParityValidationError(_issue("G10_NON_FINITE_PARAMETER", f"use[{uid}].quality_budget", f"quality_budget must be >= 0, got {val}"))
+                raise ParityValidationError(
+                    _issue(
+                        "G10_NON_FINITE_PARAMETER",
+                        f"use[{uid}].quality_budget",
+                        f"quality_budget must be >= 0, got {val}",
+                    )
+                )
         elif isinstance(qb, Mapping):
             for bk in ("atol", "rtol", "margin", "max_abs_diff", "threshold"):
                 if qb.get(bk) is not None:
-                    bval = validate_finite_number(qb.get(bk), field_name=f"use[{uid}].quality_budget.{bk}")
+                    bval = validate_finite_number(
+                        qb.get(bk), field_name=f"use[{uid}].quality_budget.{bk}"
+                    )
                     if bk in ("atol", "rtol", "margin", "max_abs_diff") and bval < 0.0:
-                        raise ParityValidationError(_issue("G10_NON_FINITE_PARAMETER", f"use[{uid}].quality_budget.{bk}", f"{bk} must be >= 0, got {bval}"))
+                        raise ParityValidationError(
+                            _issue(
+                                "G10_NON_FINITE_PARAMETER",
+                                f"use[{uid}].quality_budget.{bk}",
+                                f"{bk} must be >= 0, got {bval}",
+                            )
+                        )
 
     # Also validate embedded fallback_use if present
     pa = use.get("precision_amplification")
@@ -791,9 +902,15 @@ def validate_kind_declaration_rules(
             for dt_k, tol_spec in max_ut.items():
                 if isinstance(tol_spec, Mapping):
                     if "atol" in tol_spec:
-                        validate_finite_number(tol_spec["atol"], field_name=f"use[{uid}].precision_amplification.{dt_k}.atol")
+                        validate_finite_number(
+                            tol_spec["atol"],
+                            field_name=f"use[{uid}].precision_amplification.{dt_k}.atol",
+                        )
                     if "rtol" in tol_spec:
-                        validate_finite_number(tol_spec["rtol"], field_name=f"use[{uid}].precision_amplification.{dt_k}.rtol")
+                        validate_finite_number(
+                            tol_spec["rtol"],
+                            field_name=f"use[{uid}].precision_amplification.{dt_k}.rtol",
+                        )
         fb = pa.get("fallback_use")
         if isinstance(fb, Mapping):
             validate_kind_declaration_rules(decl, fb, None)
@@ -812,33 +929,41 @@ def validate_arrays_for_kind(
     for amap in array_maps:
         for key, arr in amap.items():
             if isinstance(arr, StringArray) or getattr(arr, "dtype", None) == STRING_DTYPE:
-                raise ParityValidationError(_issue(
-                    "G10_NON_FLOAT_KIND",
-                    f"arrays.{key}",
-                    f"string array {key!r} cannot be graded under parity_kind={parity_kind!r}; use 'bitwise' or 'behavioural'",
-                ))
+                raise ParityValidationError(
+                    _issue(
+                        "G10_NON_FLOAT_KIND",
+                        f"arrays.{key}",
+                        f"string array {key!r} cannot be graded under parity_kind={parity_kind!r}; use 'bitwise' or 'behavioural'",
+                    )
+                )
             np_arr = np.asarray(arr)
             kind_char = np_arr.dtype.kind
             if kind_char in {"U", "S", "O"}:
-                raise ParityValidationError(_issue(
-                    "G10_NON_FLOAT_KIND",
-                    f"arrays.{key}",
-                    f"string/object array {key!r} cannot be graded under parity_kind={parity_kind!r}",
-                ))
+                raise ParityValidationError(
+                    _issue(
+                        "G10_NON_FLOAT_KIND",
+                        f"arrays.{key}",
+                        f"string/object array {key!r} cannot be graded under parity_kind={parity_kind!r}",
+                    )
+                )
             if kind_char in {"b", "i", "u"}:
                 if key in mask_key_set or key == "mask" or key.endswith("_mask"):
                     continue
-                raise ParityValidationError(_issue(
-                    "G10_NON_FLOAT_KIND",
-                    f"arrays.{key}",
-                    f"integer/boolean dtype {np_arr.dtype} for {key!r} is forbidden under {parity_kind!r} (no silent cast to float)",
-                ))
+                raise ParityValidationError(
+                    _issue(
+                        "G10_NON_FLOAT_KIND",
+                        f"arrays.{key}",
+                        f"integer/boolean dtype {np_arr.dtype} for {key!r} is forbidden under {parity_kind!r} (no silent cast to float)",
+                    )
+                )
             if kind_char == "c":
-                raise ParityValidationError(_issue(
-                    "G10_NON_FLOAT_KIND",
-                    f"arrays.{key}",
-                    f"complex dtype {np_arr.dtype} for {key!r} is forbidden under {parity_kind!r} (no silent cast to real)",
-                ))
+                raise ParityValidationError(
+                    _issue(
+                        "G10_NON_FLOAT_KIND",
+                        f"arrays.{key}",
+                        f"complex dtype {np_arr.dtype} for {key!r} is forbidden under {parity_kind!r} (no silent cast to real)",
+                    )
+                )
 
 
 def check_nonfinite_arrays(
@@ -862,16 +987,26 @@ def check_nonfinite_arrays(
 
 
 def _has_fallback_spec(decl: Mapping[str, Any]) -> bool:
-    if isinstance(decl.get("incompatibility"), Mapping) and decl["incompatibility"].get("fallback_use"):
+    if isinstance(decl.get("incompatibility"), Mapping) and decl["incompatibility"].get(
+        "fallback_use"
+    ):
         return True
     for cell in decl.get("cell_plan") or []:
-        if isinstance(cell, Mapping) and isinstance(cell.get("incompatibility"), Mapping) and cell["incompatibility"].get("fallback_use"):
+        if (
+            isinstance(cell, Mapping)
+            and isinstance(cell.get("incompatibility"), Mapping)
+            and cell["incompatibility"].get("fallback_use")
+        ):
             return True
     for use in decl.get("uses") or decl.get("use") or []:
         if isinstance(use, Mapping):
-            if isinstance(use.get("incompatibility"), Mapping) and use["incompatibility"].get("fallback_use"):
+            if isinstance(use.get("incompatibility"), Mapping) and use["incompatibility"].get(
+                "fallback_use"
+            ):
                 return True
-            if isinstance(use.get("precision_amplification"), Mapping) and use["precision_amplification"].get("fallback_use"):
+            if isinstance(use.get("precision_amplification"), Mapping) and use[
+                "precision_amplification"
+            ].get("fallback_use"):
                 return True
     return False
 
@@ -903,11 +1038,13 @@ def check_fallback_declared_after_results(
     for r_sha in result_decl_shas:
         had_fb = _parsed_has_fallback(r_sha)
         if had_fb is False:
-            raise ParityValidationError(_issue(
-                "G10_FALLBACK_AFTER_RESULTS",
-                "incompatibility.fallback_use",
-                f"fallback_use / precision_amplification on record {record_id!r} was declared after results already ran against {r_sha[:12]}",
-            ))
+            raise ParityValidationError(
+                _issue(
+                    "G10_FALLBACK_AFTER_RESULTS",
+                    "incompatibility.fallback_use",
+                    f"fallback_use / precision_amplification on record {record_id!r} was declared after results already ran against {r_sha[:12]}",
+                )
+            )
 
     # 2. Also inspect ledger declaration chain timestamps vs first_result_ts.
     prior_without_fallback = False
@@ -919,12 +1056,18 @@ def check_fallback_declared_after_results(
             continue
         if not had_fb and (entry.appended_at <= first_result_ts or entry.supersedes == ""):
             prior_without_fallback = True
-        if had_fb and prior_without_fallback and (entry.appended_at > first_result_ts or bool(entry.supersedes)):
-            raise ParityValidationError(_issue(
-                "G10_FALLBACK_AFTER_RESULTS",
-                "incompatibility.fallback_use",
-                f"fallback_use / precision_amplification on record {record_id!r} was declared after first result ({first_result_ts})",
-            ))
+        if (
+            had_fb
+            and prior_without_fallback
+            and (entry.appended_at > first_result_ts or bool(entry.supersedes))
+        ):
+            raise ParityValidationError(
+                _issue(
+                    "G10_FALLBACK_AFTER_RESULTS",
+                    "incompatibility.fallback_use",
+                    f"fallback_use / precision_amplification on record {record_id!r} was declared after first result ({first_result_ts})",
+                )
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -977,7 +1120,10 @@ def decisions_equal(dec_o: Any, dec_r: Any) -> bool:
             if a.shape != b.shape:
                 return False
             if a.dtype == object or b.dtype == object:
-                return all(decisions_equal(x, y) for x, y in zip(a.ravel().tolist(), b.ravel().tolist(), strict=True))
+                return all(
+                    decisions_equal(x, y)
+                    for x, y in zip(a.ravel().tolist(), b.ravel().tolist(), strict=True)
+                )
             return bool(np.array_equal(a, b, equal_nan=False))
         if isinstance(dec_o, Mapping) or isinstance(dec_r, Mapping):
             if not (isinstance(dec_o, Mapping) and isinstance(dec_r, Mapping)):
@@ -1089,7 +1235,8 @@ def _matching_side_calls(
     return [
         c
         for c in calls
-        if str(c.get("side", "")) == side and (input_sha is None or str(c.get("input_sha256", "")) == input_sha)
+        if str(c.get("side", "")) == side
+        and (input_sha is None or str(c.get("input_sha256", "")) == input_sha)
     ]
 
 
@@ -1162,7 +1309,12 @@ def check_g25_manifest(
     if isinstance(in_map, Mapping):
         o_in = [str(x) for x in (in_map.get("ours") or [])]
         r_in = [str(x) for x in (in_map.get("reference") or [])]
-        if o_in and r_in and o_in != r_in and not has_valid_input_transform(manifest, use, ours_inputs=o_in, ref_inputs=r_in):
+        if (
+            o_in
+            and r_in
+            and o_in != r_in
+            and not has_valid_input_transform(manifest, use, ours_inputs=o_in, ref_inputs=r_in)
+        ):
             return {"verdict": "inconclusive", "flags": ["input_mismatch"]}
 
     # 2. Sealed dump member key presence
@@ -1180,7 +1332,11 @@ def check_g25_manifest(
 
     calls = [c for c in (manifest.get("compared_calls") or []) if isinstance(c, Mapping)]
     sides_to_check = ("ours",) if sealed_ref else ("ours", "reference")
-    eff_rejection_sides = set(rejection_sides) if rejection_sides is not None else (set(sides_to_check) if rejection_mode else set())
+    eff_rejection_sides = (
+        set(rejection_sides)
+        if rejection_sides is not None
+        else (set(sides_to_check) if rejection_mode else set())
+    )
 
     for side in sides_to_check:
         matches = _matching_side_calls(calls, side, input_sha=input_sha)
@@ -1190,7 +1346,9 @@ def check_g25_manifest(
         if side == "ours":
             for c in matches:
                 entry = c.get("entry")
-                if isinstance(entry, Mapping) and not _ours_entry_file_matches_loaded(entry, loaded_files):
+                if isinstance(entry, Mapping) and not _ours_entry_file_matches_loaded(
+                    entry, loaded_files
+                ):
                     return {"verdict": "fail", "flags": ["digest_mismatch"]}
 
         outcomes = [str(c.get("outcome", "")) for c in matches]
@@ -1209,7 +1367,12 @@ def check_g25_manifest(
                 exit_matched = bool(exit_str) and (
                     exit_str in allowed_exc or f"exit_status={exit_str}" in allowed_exc
                 )
-                if allowed_exc and exc_name not in allowed_exc and short_exc not in allowed_exc and not exit_matched:
+                if (
+                    allowed_exc
+                    and exc_name not in allowed_exc
+                    and short_exc not in allowed_exc
+                    and not exit_matched
+                ):
                     return {"verdict": "fail", "flags": ["crashed"], "crashed": True}
             continue
 
@@ -1220,7 +1383,11 @@ def check_g25_manifest(
         returned_recs = [c for c in matches if str(c.get("outcome", "")) == "returned"]
         for c in returned_recs:
             out_sha = str(c.get("output_sha256") or "").strip()
-            if not out_sha or out_sha.startswith("failed:") or (expected_digests and out_sha not in expected_digests):
+            if (
+                not out_sha
+                or out_sha.startswith("failed:")
+                or (expected_digests and out_sha not in expected_digests)
+            ):
                 return {"verdict": "fail", "flags": ["digest_mismatch"]}
         if not returned_recs:
             if any(o == "raised" for o in outcomes):
@@ -1271,7 +1438,7 @@ def _strip_arm_prefix(key: str) -> str:
         case_prefix, leaf = "", key
     for prefix in ("f32_", "f64_", "f16_", "bf16_", "float32_", "float64_"):
         if leaf.startswith(prefix):
-            return f"{case_prefix}/{leaf[len(prefix):]}" if case_prefix else leaf[len(prefix):]
+            return f"{case_prefix}/{leaf[len(prefix) :]}" if case_prefix else leaf[len(prefix) :]
     return key
 
 
@@ -1280,7 +1447,11 @@ def _sealed_dump_has_f64_arm(manifest: Mapping[str, Any], arrays: Mapping[str, A
     if isinstance(arms, Mapping) and ("f64" in arms or "float64" in arms):
         return True
     for k, arr in arrays.items():
-        if not isinstance(arr, StringArray) and np.asarray(arr).dtype == np.float64 and "_x" not in k:
+        if (
+            not isinstance(arr, StringArray)
+            and np.asarray(arr).dtype == np.float64
+            and "_x" not in k
+        ):
             return True
     return False
 
@@ -1353,7 +1524,7 @@ def _measure_ref_arm_floor_from_dump(
             continue
         leaf = k.split("/", 1)[-1]
         if leaf.startswith("f32_") and not leaf.endswith("_x"):
-            partner = k[: -len(leaf)] + "f64_" + leaf[len("f32_"):]
+            partner = k[: -len(leaf)] + "f64_" + leaf[len("f32_") :]
             if partner in arrays:
                 found_pair = True
                 lo_arr = np.asarray(arrays[k], dtype=np.float64)
@@ -1455,7 +1626,9 @@ def _basis_run_order_ok(
         try:
             from bathos.query import get_run
 
-            run_obj = get_run(run_id, catalog_dir=catalog_dir, allow_cool_fallback=True, include_superseded=True)
+            run_obj = get_run(
+                run_id, catalog_dir=catalog_dir, allow_cool_fallback=True, include_superseded=True
+            )
         except Exception:
             run_obj = None
     if run_obj is None:
@@ -1487,20 +1660,34 @@ def evaluate_g11_cell_tolerances(
     basis = str(tol.get("basis", "")).strip()
     tol_id = str(tol.get("id", "<unknown>"))
     if basis == "static_error_bound":
-        raise ParityValidationError(_issue("G11_NOT_SUPPORTED", f"tolerance[{tol_id}].basis", "static_error_bound is not_supported"))
+        raise ParityValidationError(
+            _issue(
+                "G11_NOT_SUPPORTED",
+                f"tolerance[{tol_id}].basis",
+                "static_error_bound is not_supported",
+            )
+        )
     if basis == "published_precision":
         be = tol.get("basis_evidence")
         if not isinstance(be, Mapping):
             return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
-        has_source = any(isinstance(be.get(k), str) and bool(be[k].strip()) for k in ("citation", "source"))
-        has_artifact = any(isinstance(be.get(k), str) and bool(be[k].strip()) for k in ("run_id", "dump_sha256"))
+        has_source = any(
+            isinstance(be.get(k), str) and bool(be[k].strip()) for k in ("citation", "source")
+        )
+        has_artifact = any(
+            isinstance(be.get(k), str) and bool(be[k].strip()) for k in ("run_id", "dump_sha256")
+        )
         has_bound = any(k in be for k in ("unit", "max_atol", "max_rtol", "decimal_places"))
         if not ((has_source and has_bound) or has_artifact):
             return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
 
         cell_tier = str(cell.get("data_tier", "")).strip()
         basis_tier = str(be.get("data_tier", "")).strip()
-        if basis_tier and cell_tier and DATA_TIER_RANK.get(basis_tier, -1) < DATA_TIER_RANK.get(cell_tier, 999):
+        if (
+            basis_tier
+            and cell_tier
+            and DATA_TIER_RANK.get(basis_tier, -1) < DATA_TIER_RANK.get(cell_tier, 999)
+        ):
             return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
 
         atol = float(tol.get("atol", 0.0))
@@ -1595,7 +1782,9 @@ def evaluate_g11_cell_tolerances(
     # Check basis tier & shape/dtype coverage against citing cell
     cell_tier = str(cell.get("data_tier", "")).strip()
     basis_tier = str(be.get("data_tier", "")).strip()
-    if not basis_tier or (cell_tier and DATA_TIER_RANK.get(basis_tier, -1) < DATA_TIER_RANK.get(cell_tier, 999)):
+    if not basis_tier or (
+        cell_tier and DATA_TIER_RANK.get(basis_tier, -1) < DATA_TIER_RANK.get(cell_tier, 999)
+    ):
         return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
 
     basis_shapes = be.get("shapes")
@@ -1624,7 +1813,9 @@ def evaluate_g11_cell_tolerances(
         basis_json = store.root / "basis_evidence" / f"{safe_rid}.json"
 
     cache_key = f"{dump_sha}:{case or ''}:{run_id}"
-    measured: dict[str, Any] | None = floor_cache.get(cache_key) if floor_cache is not None else None
+    measured: dict[str, Any] | None = (
+        floor_cache.get(cache_key) if floor_cache is not None else None
+    )
     if measured is None:
         if basis_json is not None and basis_json.exists():
             try:
@@ -1633,10 +1824,15 @@ def evaluate_g11_cell_tolerances(
                 return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
             if not isinstance(loaded_b, Mapping):
                 return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
-            if str(loaded_b.get("run_id") or "") != run_id or loaded_b.get("has_f64_arm") is not True:
+            if (
+                str(loaded_b.get("run_id") or "") != run_id
+                or loaded_b.get("has_f64_arm") is not True
+            ):
                 return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
             b_tier = str(loaded_b.get("data_tier") or "").strip()
-            if not b_tier or (cell_tier and DATA_TIER_RANK.get(b_tier, -1) < DATA_TIER_RANK.get(cell_tier, 999)):
+            if not b_tier or (
+                cell_tier and DATA_TIER_RANK.get(b_tier, -1) < DATA_TIER_RANK.get(cell_tier, 999)
+            ):
                 return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
             b_shapes = loaded_b.get("shapes")
             if not b_shapes or (ours_arrays and not _shapes_cover(b_shapes, ours_arrays)):
@@ -1644,9 +1840,15 @@ def evaluate_g11_cell_tolerances(
             b_dtypes = loaded_b.get("dtypes")
             if b_dtypes is None or not _dtypes_cover(b_dtypes, norm_dt, ours_arrays):
                 return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
-            if not _is_non_bool_finite_number(loaded_b.get("floor_atol")) or float(loaded_b["floor_atol"]) < 0.0:
+            if (
+                not _is_non_bool_finite_number(loaded_b.get("floor_atol"))
+                or float(loaded_b["floor_atol"]) < 0.0
+            ):
                 return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
-            if not _is_non_bool_finite_number(loaded_b.get("floor_rtol")) or float(loaded_b["floor_rtol"]) < 0.0:
+            if (
+                not _is_non_bool_finite_number(loaded_b.get("floor_rtol"))
+                or float(loaded_b["floor_rtol"]) < 0.0
+            ):
                 return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
             if not _basis_run_order_ok(
                 run_id,
@@ -1689,7 +1891,11 @@ def evaluate_g11_cell_tolerances(
     floor_rtol = float(measured["floor_rtol"])
     eps_dtype = float(_FLOAT_EPS.get(norm_dt, 2.0**-23))
 
-    mult_raw = use.get("floor_multiple") if use.get("floor_multiple") is not None else tol.get("floor_multiple")
+    mult_raw = (
+        use.get("floor_multiple")
+        if use.get("floor_multiple") is not None
+        else tol.get("floor_multiple")
+    )
     floor_multiple = float(mult_raw) if mult_raw is not None else _DEFAULT_FLOOR_MULTIPLE
     max_atol = floor_multiple * max(floor_atol, eps_dtype)
     max_rtol = floor_multiple * max(floor_rtol, eps_dtype)
@@ -1697,16 +1903,23 @@ def evaluate_g11_cell_tolerances(
     atol = float(tol.get("atol", 0.0))
     rtol = float(tol.get("rtol", 0.0))
     if atol > max_atol + 1e-18 or rtol > max_rtol + 1e-18:
-        raise ParityValidationError(_issue(
-            "G11_TOLERANCE_EXCEEDS_FLOOR",
-            f"tolerance[{tol_id}]",
-            f"declared tolerance (atol={atol}, rtol={rtol}) exceeds {floor_multiple}x max(ref_floor=({floor_atol}, {floor_rtol}), eps={eps_dtype}) = ({max_atol}, {max_rtol})",
-        ))
+        raise ParityValidationError(
+            _issue(
+                "G11_TOLERANCE_EXCEEDS_FLOOR",
+                f"tolerance[{tol_id}]",
+                f"declared tolerance (atol={atol}, rtol={rtol}) exceeds {floor_multiple}x max(ref_floor=({floor_atol}, {floor_rtol}), eps={eps_dtype}) = ({max_atol}, {max_rtol})",
+            )
+        )
 
     return {
         "verdict": None,
         "flags": [],
-        "floor": {"floor_atol": floor_atol, "floor_rtol": floor_rtol, "eps": eps_dtype, "floor_multiple": floor_multiple},
+        "floor": {
+            "floor_atol": floor_atol,
+            "floor_rtol": floor_rtol,
+            "eps": eps_dtype,
+            "floor_multiple": floor_multiple,
+        },
     }
 
 
@@ -1793,11 +2006,15 @@ def resolve_precision_amplification(
             "no_f64_arm": True,
         }
 
-    dtype_raw = str(tol.get("dtype", "float32") if isinstance(tol, Mapping) else "float32").strip().lower()
+    dtype_raw = (
+        str(tol.get("dtype", "float32") if isinstance(tol, Mapping) else "float32").strip().lower()
+    )
     norm_dt = _normalize_friendly_dtype(dtype_raw)
     eps_dtype = float(_FLOAT_EPS.get(norm_dt, 2.0**-23))
     max_ut_map = pa.get("max_useful_tolerance") or {}
-    ut_spec = max_ut_map.get(dtype_raw) or max_ut_map.get(norm_dt) or next(iter(max_ut_map.values()), {})
+    ut_spec = (
+        max_ut_map.get(dtype_raw) or max_ut_map.get(norm_dt) or next(iter(max_ut_map.values()), {})
+    )
     max_atol = float(ut_spec.get("atol", math.inf))
     max_rtol = float(ut_spec.get("rtol", math.inf))
     floor_atol = float(measured["floor_atol"] or 0.0)
@@ -1856,17 +2073,29 @@ def validate_metric_source_ast(
                 root = alias.name.split(".", 1)[0]
                 if root not in allowed_roots:
                     raise ParityValidationError(
-                        _issue("G12_PLUGIN_DISALLOWED_IMPORT", field, f"disallowed import {alias.name!r}")
+                        _issue(
+                            "G12_PLUGIN_DISALLOWED_IMPORT",
+                            field,
+                            f"disallowed import {alias.name!r}",
+                        )
                     )
         elif isinstance(node, ast.ImportFrom):
             if node.level != 0 or not node.module:
                 raise ParityValidationError(
-                    _issue("G12_PLUGIN_DISALLOWED_IMPORT", field, "relative imports are forbidden in metrics")
+                    _issue(
+                        "G12_PLUGIN_DISALLOWED_IMPORT",
+                        field,
+                        "relative imports are forbidden in metrics",
+                    )
                 )
             root = node.module.split(".", 1)[0]
             if root not in allowed_roots:
                 raise ParityValidationError(
-                    _issue("G12_PLUGIN_DISALLOWED_IMPORT", field, f"disallowed import from {node.module!r}")
+                    _issue(
+                        "G12_PLUGIN_DISALLOWED_IMPORT",
+                        field,
+                        f"disallowed import from {node.module!r}",
+                    )
                 )
         elif isinstance(node, ast.Attribute):
             if (
@@ -1875,22 +2104,34 @@ def validate_metric_source_ast(
                 or node.attr in _METRIC_BANNED_ATTR_EXACT
             ):
                 raise ParityValidationError(
-                    _issue("G12_PLUGIN_UNSAFE_AST", field, f"disallowed attribute access '.{node.attr}'")
+                    _issue(
+                        "G12_PLUGIN_UNSAFE_AST",
+                        field,
+                        f"disallowed attribute access '.{node.attr}'",
+                    )
                 )
         elif isinstance(node, ast.Name):
-            if node.id in _METRIC_BANNED_NAMES or (node.id.startswith("__") and node.id.endswith("__")):
+            if node.id in _METRIC_BANNED_NAMES or (
+                node.id.startswith("__") and node.id.endswith("__")
+            ):
                 raise ParityValidationError(
                     _issue("G12_PLUGIN_UNSAFE_AST", field, f"disallowed identifier {node.id!r}")
                 )
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             if node.name.startswith("__") and node.name.endswith("__"):
                 raise ParityValidationError(
-                    _issue("G12_PLUGIN_UNSAFE_AST", field, f"disallowed dunder definition {node.name!r}")
+                    _issue(
+                        "G12_PLUGIN_UNSAFE_AST",
+                        field,
+                        f"disallowed dunder definition {node.name!r}",
+                    )
                 )
         elif isinstance(node, ast.arg):
             if node.arg.startswith("__") and node.arg.endswith("__"):
                 raise ParityValidationError(
-                    _issue("G12_PLUGIN_UNSAFE_AST", field, f"disallowed dunder argument {node.arg!r}")
+                    _issue(
+                        "G12_PLUGIN_UNSAFE_AST", field, f"disallowed dunder argument {node.arg!r}"
+                    )
                 )
         elif isinstance(node, ast.JoinedStr):
             for fv in node.values:
@@ -1947,7 +2188,12 @@ def _git_toplevel_and_remotes(path: Path) -> tuple[Path | None, set[str]]:
 
 def _is_stdlib_or_site_path(p: Path) -> bool:
     s = str(p)
-    return "site-packages" in s or "dist-packages" in s or s.startswith(sys.prefix) or s.startswith(sys.base_prefix)
+    return (
+        "site-packages" in s
+        or "dist-packages" in s
+        or s.startswith(sys.prefix)
+        or s.startswith(sys.base_prefix)
+    )
 
 
 def collect_forbidden_metric_roots(
@@ -1962,7 +2208,9 @@ def collect_forbidden_metric_roots(
     forbidden_dirs: set[Path] = set()
     forbidden_files: set[Path] = set()
     forbidden_inodes: set[tuple[int, int]] = set()
-    forbidden_shas: set[str] = {str(s).strip().lower() for s in evidence_script_shas if str(s).strip()}
+    forbidden_shas: set[str] = {
+        str(s).strip().lower() for s in evidence_script_shas if str(s).strip()
+    }
     forbidden_remotes: set[str] = set()
 
     def _add_file(fp: Path) -> None:
@@ -2110,7 +2358,11 @@ def resolve_file_pinned_metric_bytes(
     exp_sha = expected_sha256.strip().lower()
     if not is_sha256_hex(exp_sha):
         raise ParityValidationError(
-            _issue("G12_PLUGIN_INVALID_IMPL", "use.metric.impl", f"invalid sha256 pin {expected_sha256!r}")
+            _issue(
+                "G12_PLUGIN_INVALID_IMPL",
+                "use.metric.impl",
+                f"invalid sha256 pin {expected_sha256!r}",
+            )
         )
 
     rel_parts = PurePosixPath(rel_file).parts
@@ -2122,7 +2374,11 @@ def resolve_file_pinned_metric_bytes(
         or any(p in ("", ".", "..") for p in rel_parts)
     ):
         raise ParityValidationError(
-            _issue("G12_PLUGIN_INVALID_IMPL", "use.metric.impl", f"unsafe file_pinned path {rel_file!r}")
+            _issue(
+                "G12_PLUGIN_INVALID_IMPL",
+                "use.metric.impl",
+                f"unsafe file_pinned path {rel_file!r}",
+            )
         )
 
     metric_bytes: bytes
@@ -2145,7 +2401,11 @@ def resolve_file_pinned_metric_bytes(
                 st = cur.lstat()
             except OSError as exc:
                 raise ParityValidationError(
-                    _issue("G12_PLUGIN_REFUSED", "use.metric.impl", f"file_pinned metric missing: {cur} ({exc})")
+                    _issue(
+                        "G12_PLUGIN_REFUSED",
+                        "use.metric.impl",
+                        f"file_pinned metric missing: {cur} ({exc})",
+                    )
                 ) from exc
             if stat.S_ISLNK(st.st_mode):
                 raise ParityValidationError(
@@ -2158,7 +2418,11 @@ def resolve_file_pinned_metric_bytes(
         resolved = cur.resolve(strict=True)
         if root_res not in resolved.parents:
             raise ParityValidationError(
-                _issue("G12_PLUGIN_INVALID_IMPL", "use.metric.impl", f"file_pinned path escapes record_root: {resolved}")
+                _issue(
+                    "G12_PLUGIN_INVALID_IMPL",
+                    "use.metric.impl",
+                    f"file_pinned path escapes record_root: {resolved}",
+                )
             )
         metric_bytes = resolved.read_bytes()
         forbidden = collect_forbidden_metric_roots(
@@ -2173,7 +2437,11 @@ def resolve_file_pinned_metric_bytes(
         metric_bytes = store.get_bytes(exp_sha)
     else:
         raise ParityValidationError(
-            _issue("G12_PLUGIN_REFUSED", "use.metric.impl", f"cannot resolve file_pinned metric {rel_file!r}")
+            _issue(
+                "G12_PLUGIN_REFUSED",
+                "use.metric.impl",
+                f"cannot resolve file_pinned metric {rel_file!r}",
+            )
         )
 
     actual_sha = hashlib.sha256(metric_bytes).hexdigest()
@@ -2189,7 +2457,11 @@ def resolve_file_pinned_metric_bytes(
         src_text = metric_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ParityValidationError(
-            _issue("G12_PLUGIN_UNSAFE_AST", "use.metric.impl", f"file_pinned metric is not UTF-8: {exc}")
+            _issue(
+                "G12_PLUGIN_UNSAFE_AST",
+                "use.metric.impl",
+                f"file_pinned metric is not UTF-8: {exc}",
+            )
         ) from exc
     validate_metric_source_ast(src_text, requires_scipy=requires_scipy)
     return metric_bytes
@@ -2215,9 +2487,7 @@ def pool_arrays_for_use(
     """Uniformly pool raw array maps across >= 1 runs preserving ND tensor axes."""
     if not raw_pairs:
         return {}, {}
-    common_keys = sorted(
-        set.intersection(*(set(o.keys()) & set(r.keys()) for o, r in raw_pairs))
-    )
+    common_keys = sorted(set.intersection(*(set(o.keys()) & set(r.keys()) for o, r in raw_pairs)))
     if not common_keys:
         raise ValueError("no common array keys across pooled runs")
     pooled_ours: dict[str, Any] = {}
@@ -2225,7 +2495,10 @@ def pool_arrays_for_use(
     for k in common_keys:
         o_parts = [o[k] for o, _r in raw_pairs]
         r_parts = [r[k] for _o, r in raw_pairs]
-        for side_name, parts, out_map in (("ours", o_parts, pooled_ours), ("ref", r_parts, pooled_ref)):
+        for side_name, parts, out_map in (
+            ("ours", o_parts, pooled_ours),
+            ("ref", r_parts, pooled_ref),
+        ):
             if all(isinstance(p, StringArray) for p in parts):
                 out_map[k] = StringArray.from_sequence([s for p in parts for s in p.to_list()])
             elif any(isinstance(p, StringArray) for p in parts):
@@ -2242,7 +2515,9 @@ def pool_arrays_for_use(
                         raise ValueError(f"concat_axis0 requires ndim >= 1 for {side_name}.{k}")
                     tail_shape = arrs[0].shape[1:]
                     if any(a.ndim != arrs[0].ndim or a.shape[1:] != tail_shape for a in arrs[1:]):
-                        raise ValueError(f"concat_axis0 trailing shape mismatch for {side_name}.{k}")
+                        raise ValueError(
+                            f"concat_axis0 trailing shape mismatch for {side_name}.{k}"
+                        )
                     out_map[k] = np.concatenate(arrs, axis=0)
     return pooled_ours, pooled_ref
 
@@ -2294,7 +2569,9 @@ def run_plugin_metric_subprocess(
     spec_dict.setdefault("id", metric_id)
     spec_dict.setdefault("impl", impl)
     issues: list[ValidationIssue] = []
-    parsed = parse_use_metric_spec(spec_dict, parity_mode=parity_mode, prefix="use.metric", issues=issues)
+    parsed = parse_use_metric_spec(
+        spec_dict, parity_mode=parity_mode, prefix="use.metric", issues=issues
+    )
     if issues:
         raise ParityValidationError(issues)
 
@@ -2387,12 +2664,20 @@ def run_plugin_metric_subprocess(
             )
         except subprocess.TimeoutExpired as exc:
             raise ParityValidationError(
-                _issue("G12_PLUGIN_REFUSED", "use.metric.impl", f"plugin metric {impl!r} timed out after 30s")
+                _issue(
+                    "G12_PLUGIN_REFUSED",
+                    "use.metric.impl",
+                    f"plugin metric {impl!r} timed out after 30s",
+                )
             ) from exc
 
     if proc.returncode != 0:
         err_code = "G12_PLUGIN_REFUSED"
-        err_msg = proc.stdout.strip() or proc.stderr.strip() or f"plugin subprocess failed with code {proc.returncode}"
+        err_msg = (
+            proc.stdout.strip()
+            or proc.stderr.strip()
+            or f"plugin subprocess failed with code {proc.returncode}"
+        )
         try:
             err_obj = json.loads(proc.stdout)
             if isinstance(err_obj, Mapping) and err_obj.get("error"):
@@ -2407,18 +2692,30 @@ def run_plugin_metric_subprocess(
         out = json.loads(proc.stdout)
     except ValueError as exc:
         raise ParityValidationError(
-            _issue("G12_PLUGIN_REFUSED", "use.metric.impl", f"plugin metric produced invalid JSON: {exc}")
+            _issue(
+                "G12_PLUGIN_REFUSED",
+                "use.metric.impl",
+                f"plugin metric produced invalid JSON: {exc}",
+            )
         ) from exc
     if not isinstance(out, Mapping) or not isinstance(out.get("result"), Mapping):
         raise ParityValidationError(
-            _issue("G12_PLUGIN_REFUSED", "use.metric.impl", "plugin metric output missing 'result' dict")
+            _issue(
+                "G12_PLUGIN_REFUSED",
+                "use.metric.impl",
+                "plugin metric output missing 'result' dict",
+            )
         )
     res = dict(out["result"])
     if res.get("undefined") is True:
         reason = res.get("reason")
         if not isinstance(reason, str) or not reason.strip():
             raise ParityValidationError(
-                _issue("G12_PLUGIN_REFUSED", "use.metric.impl", "plugin metric returned undefined=true without non-empty reason")
+                _issue(
+                    "G12_PLUGIN_REFUSED",
+                    "use.metric.impl",
+                    "plugin metric returned undefined=true without non-empty reason",
+                )
             )
         res.setdefault("plugin_metric", True)
         res.setdefault("metric_id", metric_id)
@@ -2426,35 +2723,66 @@ def run_plugin_metric_subprocess(
 
     if "value" not in res or not _is_non_bool_finite_number(res["value"]):
         raise ParityValidationError(
-            _issue("G12_PLUGIN_REFUSED", "use.metric.impl", "plugin metric result missing finite 'value'")
+            _issue(
+                "G12_PLUGIN_REFUSED",
+                "use.metric.impl",
+                "plugin metric result missing finite 'value'",
+            )
         )
     if require_ci:
         for req_key in ("ci_low", "ci_high"):
             if req_key not in res or not _is_non_bool_finite_number(res[req_key]):
                 raise ParityValidationError(
-                    _issue("G12_PLUGIN_REFUSED", "use.metric.impl", f"plugin metric result missing finite {req_key!r}")
+                    _issue(
+                        "G12_PLUGIN_REFUSED",
+                        "use.metric.impl",
+                        f"plugin metric result missing finite {req_key!r}",
+                    )
                 )
-    elif ("ci_low" in res and res["ci_low"] is not None) or ("ci_high" in res and res["ci_high"] is not None):
+    elif ("ci_low" in res and res["ci_low"] is not None) or (
+        "ci_high" in res and res["ci_high"] is not None
+    ):
         for req_key in ("ci_low", "ci_high"):
             if req_key not in res or not _is_non_bool_finite_number(res[req_key]):
                 raise ParityValidationError(
-                    _issue("G12_PLUGIN_REFUSED", "use.metric.impl", f"plugin metric partial interval missing finite {req_key!r}")
+                    _issue(
+                        "G12_PLUGIN_REFUSED",
+                        "use.metric.impl",
+                        f"plugin metric partial interval missing finite {req_key!r}",
+                    )
                 )
-    if res.get("ci_low") is not None and res.get("ci_high") is not None and float(res["ci_low"]) > float(res["ci_high"]):
+    if (
+        res.get("ci_low") is not None
+        and res.get("ci_high") is not None
+        and float(res["ci_low"]) > float(res["ci_high"])
+    ):
         raise ParityValidationError(
-            _issue("G12_PLUGIN_REFUSED", "use.metric.impl", "plugin metric returned ci_low > ci_high")
+            _issue(
+                "G12_PLUGIN_REFUSED", "use.metric.impl", "plugin metric returned ci_low > ci_high"
+            )
         )
-    if require_p_value and (res.get("p_value") is None or not _is_non_bool_finite_number(res["p_value"])):
+    if require_p_value and (
+        res.get("p_value") is None or not _is_non_bool_finite_number(res["p_value"])
+    ):
         raise ParityValidationError(
-            _issue("G12_PLUGIN_REFUSED", "use.metric.impl", "plugin metric missing finite p_value required for holm")
+            _issue(
+                "G12_PLUGIN_REFUSED",
+                "use.metric.impl",
+                "plugin metric missing finite p_value required for holm",
+            )
         )
     if (
         "p_value" in res
         and res["p_value"] is not None
-        and (not _is_non_bool_finite_number(res["p_value"]) or not (0.0 <= float(res["p_value"]) <= 1.0))
+        and (
+            not _is_non_bool_finite_number(res["p_value"])
+            or not (0.0 <= float(res["p_value"]) <= 1.0)
+        )
     ):
         raise ParityValidationError(
-            _issue("G12_PLUGIN_REFUSED", "use.metric.impl", "plugin metric returned invalid p_value")
+            _issue(
+                "G12_PLUGIN_REFUSED", "use.metric.impl", "plugin metric returned invalid p_value"
+            )
         )
     res.setdefault("plugin_metric", True)
     res.setdefault("metric_id", metric_id)
@@ -2475,7 +2803,12 @@ def check_stored_metric_mismatch(
         if k not in recomputed:
             continue
         r_val = recomputed[k]
-        if isinstance(s_val, (int, float)) and not isinstance(s_val, bool) and isinstance(r_val, (int, float)) and not isinstance(r_val, bool):
+        if (
+            isinstance(s_val, (int, float))
+            and not isinstance(s_val, bool)
+            and isinstance(r_val, (int, float))
+            and not isinstance(r_val, bool)
+        ):
             if math.isfinite(float(s_val)) and math.isfinite(float(r_val)):
                 if not math.isclose(float(s_val), float(r_val), rel_tol=1e-6, abs_tol=1e-9):
                     return True
@@ -2489,7 +2822,9 @@ def check_stored_metric_mismatch(
 # ---------------------------------------------------------------------------
 
 
-def _flatten_pair(ours_arrays: Mapping[str, Any], ref_arrays: Mapping[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+def _flatten_pair(
+    ours_arrays: Mapping[str, Any], ref_arrays: Mapping[str, Any]
+) -> tuple[np.ndarray, np.ndarray]:
     keys = sorted(set(ours_arrays) & set(ref_arrays))
     if not keys:
         return np.array([], dtype=np.float64), np.array([], dtype=np.float64)
@@ -2526,7 +2861,9 @@ def _eval_builtin_metric_result(
             return compare_spearman(o_flat, r_flat, alpha=alpha, threshold=thr, ci_method=ci_method)
         if fn_name == "compare_kendall":
             return compare_kendall(o_flat, r_flat, alpha=alpha, threshold=thr, ci_method=ci_method)
-        return compare_association(o_flat, r_flat, method=method, alpha=alpha, threshold=thr, ci_method=ci_method)
+        return compare_association(
+            o_flat, r_flat, method=method, alpha=alpha, threshold=thr, ci_method=ci_method
+        )
 
     if parity_kind == "distributional":
         delta = float(use["delta"])
@@ -2537,7 +2874,11 @@ def _eval_builtin_metric_result(
             return compare_ci_within_margin(o_flat, r_flat, delta=delta, alpha=alpha)
         return compare_distributional(o_flat, r_flat, procedure=proc, delta=delta, alpha=alpha)
 
-    raise ParityValidationError(_issue("G10_UNSUPPORTED_KIND", "use.parity_kind", f"unsupported non-exact kind {parity_kind!r}"))
+    raise ParityValidationError(
+        _issue(
+            "G10_UNSUPPORTED_KIND", "use.parity_kind", f"unsupported non-exact kind {parity_kind!r}"
+        )
+    )
 
 
 def verify_entry_point_metric_installed(
@@ -2598,26 +2939,42 @@ def verify_entry_point_metric_installed(
     dist = ep.dist
     if dist is None:
         raise ParityValidationError(
-            _issue("METRIC_PLUGIN_UNAVAILABLE", "use.metric", f"entry_point {ep_decl!r} has no distribution")
+            _issue(
+                "METRIC_PLUGIN_UNAVAILABLE",
+                "use.metric",
+                f"entry_point {ep_decl!r} has no distribution",
+            )
         )
     ep_mod_name = str(ep.value).partition(":")[0].strip()
     spec = importlib.util.find_spec(ep_mod_name)
     if spec is None or spec.origin is None:
         raise ParityValidationError(
-            _issue("METRIC_PLUGIN_UNAVAILABLE", "use.metric", f"entry_point module {ep_mod_name!r} has no origin")
+            _issue(
+                "METRIC_PLUGIN_UNAVAILABLE",
+                "use.metric",
+                f"entry_point module {ep_mod_name!r} has no origin",
+            )
         )
     origin = Path(spec.origin).resolve(strict=True)
     dist_root = Path(str(dist.locate_file(""))).resolve(strict=True)
     dist_files = {(dist_root / str(f)).resolve() for f in (dist.files or ())}
     if origin not in dist_files:
         raise ParityValidationError(
-            _issue("G12_PLUGIN_REFUSED", "use.metric", f"entry_point origin {origin} is not owned by {dist.metadata['Name']}")
+            _issue(
+                "G12_PLUGIN_REFUSED",
+                "use.metric",
+                f"entry_point origin {origin} is not owned by {dist.metadata['Name']}",
+            )
         )
     origin_bytes = origin.read_bytes()
     origin_sha = hashlib.sha256(origin_bytes).hexdigest()
     if expected_sha and origin_sha != expected_sha:
         raise ParityValidationError(
-            _issue("G12_PLUGIN_REFUSED", "use.metric", f"entry_point sha256 mismatch: expected {expected_sha}, got {origin_sha}")
+            _issue(
+                "G12_PLUGIN_REFUSED",
+                "use.metric",
+                f"entry_point sha256 mismatch: expected {expected_sha}, got {origin_sha}",
+            )
         )
     rec_txt = dist.read_text("RECORD")
     rec_map: dict[Path, str] = {}
@@ -2628,10 +2985,16 @@ def verify_entry_point_metric_installed(
                     rec_map[(dist_root / row[0]).resolve()] = row[1][len("sha256=") :].rstrip("=")
                 except OSError:
                     continue
-    exp_b64 = base64.urlsafe_b64encode(hashlib.sha256(origin_bytes).digest()).rstrip(b"=").decode("ascii")
+    exp_b64 = (
+        base64.urlsafe_b64encode(hashlib.sha256(origin_bytes).digest()).rstrip(b"=").decode("ascii")
+    )
     if origin not in rec_map or rec_map[origin] != exp_b64:
         raise ParityValidationError(
-            _issue("G12_PLUGIN_REFUSED", "use.metric", f"entry_point origin {origin.name} failed .dist-info/RECORD verification")
+            _issue(
+                "G12_PLUGIN_REFUSED",
+                "use.metric",
+                f"entry_point origin {origin.name} failed .dist-info/RECORD verification",
+            )
         )
     du_raw = dist.read_text("direct_url.json")
     if du_raw:
@@ -2648,10 +3011,18 @@ def verify_entry_point_metric_installed(
                 )
             )
         if wheel_sha_decl:
-            arch_sha = str(((du.get("archive_info") or {}).get("hashes") or {}).get("sha256") or "").strip().lower()
+            arch_sha = (
+                str(((du.get("archive_info") or {}).get("hashes") or {}).get("sha256") or "")
+                .strip()
+                .lower()
+            )
             if arch_sha and arch_sha != wheel_sha_decl:
                 raise ParityValidationError(
-                    _issue("G12_PLUGIN_REFUSED", "use.metric", f"entry_point wheel_sha256 mismatch: expected {wheel_sha_decl}, got {arch_sha}")
+                    _issue(
+                        "G12_PLUGIN_REFUSED",
+                        "use.metric",
+                        f"entry_point wheel_sha256 mismatch: expected {wheel_sha_decl}, got {arch_sha}",
+                    )
                 )
 
 
@@ -2757,7 +3128,11 @@ def evaluate_approximate_kind(
                 metric_id=metric_id or str(use.get("quality_metric") or "approximate"),
                 ours_arrays=ours_arrays,
                 ref_arrays=ref_arrays,
-                kwargs={"atol": atol, "rtol": rtol, "quality_budget": qb if not isinstance(qb, Mapping) else dict(qb_map)},
+                kwargs={
+                    "atol": atol,
+                    "rtol": rtol,
+                    "quality_budget": qb if not isinstance(qb, Mapping) else dict(qb_map),
+                },
                 evidence_script_paths=evidence_script_paths,
                 evidence_script_shas=evidence_script_shas,
                 metric_spec=metric_tbl,
@@ -2820,7 +3195,12 @@ def evaluate_approximate_kind(
         else:
             verdict = "fail"
             flags = ["kind_shortfall"]
-        return {"verdict": verdict, "flags": flags, "metric_values": plugin_res, "p_value": plugin_res.get("p_value")}
+        return {
+            "verdict": verdict,
+            "flags": flags,
+            "metric_values": plugin_res,
+            "p_value": plugin_res.get("p_value"),
+        }
 
     common = sorted(set(ours_arrays) & set(ref_arrays))
     if not common:
@@ -2945,7 +3325,11 @@ def evaluate_non_exact_kind(
             return {
                 "verdict": "inconclusive",
                 "flags": ["degenerate_capture"],
-                "metric_values": {"metric_id": metric_id or "plugin", "alpha_adjusted": eff_alpha, "reason": nf_reason},
+                "metric_values": {
+                    "metric_id": metric_id or "plugin",
+                    "alpha_adjusted": eff_alpha,
+                    "reason": nf_reason,
+                },
                 "p_value": 1.0,
             }
         require_p = str(use.get("multiplicity", "")).strip() == "holm"
@@ -2955,7 +3339,11 @@ def evaluate_non_exact_kind(
                 metric_id=metric_id or "plugin",
                 ours_arrays=ours_arrays,
                 ref_arrays=ref_arrays,
-                kwargs={"alpha": eff_alpha, "threshold": _threshold_scalar(use), "delta": use.get("delta")},
+                kwargs={
+                    "alpha": eff_alpha,
+                    "threshold": _threshold_scalar(use),
+                    "delta": use.get("delta"),
+                },
                 evidence_script_paths=evidence_script_paths,
                 evidence_script_shas=evidence_script_shas,
                 metric_spec=metric_tbl,
@@ -2975,7 +3363,11 @@ def evaluate_non_exact_kind(
             return {
                 "verdict": "inconclusive",
                 "flags": ["statistic_undefined"],
-                "metric_values": {"metric_id": metric_id or "plugin", "error": str(exc), "alpha_adjusted": eff_alpha},
+                "metric_values": {
+                    "metric_id": metric_id or "plugin",
+                    "error": str(exc),
+                    "alpha_adjusted": eff_alpha,
+                },
                 "p_value": 1.0,
             }
         if plugin_res.get("undefined") is True:
@@ -3017,7 +3409,12 @@ def evaluate_non_exact_kind(
         plugin_res["alpha_adjusted"] = eff_alpha
         if val is not None:
             plugin_res["value"] = float(val)
-        return {"verdict": verdict, "flags": flags, "metric_values": plugin_res, "p_value": plugin_res.get("p_value")}
+        return {
+            "verdict": verdict,
+            "flags": flags,
+            "metric_values": plugin_res,
+            "p_value": plugin_res.get("p_value"),
+        }
 
     try:
         mres = _eval_builtin_metric_result(
@@ -3099,10 +3496,17 @@ def evaluate_non_exact_kind(
         }
     delta = float(use["delta"])
     if mres.equivalent or (
-        mres.ci_low is not None and mres.ci_high is not None and mres.ci_low >= -delta and mres.ci_high <= delta
+        mres.ci_low is not None
+        and mres.ci_high is not None
+        and mres.ci_low >= -delta
+        and mres.ci_high <= delta
     ):
         verdict = "pass"
-    elif mres.ci_low is not None and mres.ci_high is not None and (mres.ci_low > delta or mres.ci_high < -delta):
+    elif (
+        mres.ci_low is not None
+        and mres.ci_high is not None
+        and (mres.ci_low > delta or mres.ci_high < -delta)
+    ):
         verdict = "fail"
         flags_out.append("kind_shortfall")
     else:
@@ -3160,7 +3564,10 @@ def _recompute_cell_at_alpha(
         if ci_lo >= thr:
             verdict = "pass"
             flags = [f for f in cell.get("flags", []) if f != "kind_shortfall"]
-            achieved = sorted(set(cell.get("achieved_kinds") or []) | {"behavioural"}, key=PARITY_KINDS_ORDER.index)
+            achieved = sorted(
+                set(cell.get("achieved_kinds") or []) | {"behavioural"},
+                key=PARITY_KINDS_ORDER.index,
+            )
         elif ci_hi < thr:
             verdict = "fail"
             flags = sorted(set(cell.get("flags", [])) | {"kind_shortfall"})
@@ -3229,7 +3636,9 @@ def apply_holm_multiplicity_to_cells(
         flags = list(cell.get("flags") or [])
         if any(f not in _HOLM_NON_BLOCKING_FLAGS for f in flags):
             continue
-        if verdict not in {"pass", "inconclusive"} and not (verdict == "fail" and set(flags) <= {"kind_shortfall"}):
+        if verdict not in {"pass", "inconclusive"} and not (
+            verdict == "fail" and set(flags) <= {"kind_shortfall"}
+        ):
             # A measured kind_shortfall failure belongs to the tested Holm family size m,
             # though _recompute_cell_at_alpha refuses to recompute or upgrade any fail cell.
             continue
@@ -3273,7 +3682,15 @@ def apply_holm_multiplicity_to_cells(
             if c.get("declared_kind") == "behavioural":
                 cnt = c.get("input_counts") or {}
                 thr = float(_threshold_scalar(use) or 1.0)
-                return clopper_pearson_p_value(int(cnt.get("agreeing", 0)), int(cnt.get("total", 1)), thr, alternative="greater") * 2.0
+                return (
+                    clopper_pearson_p_value(
+                        int(cnt.get("agreeing", 0)),
+                        int(cnt.get("total", 1)),
+                        thr,
+                        alternative="greater",
+                    )
+                    * 2.0
+                )
             mv = c.get("metric_values") or {}
             p_raw = mv.get("p_value")
             return float(p_raw) if p_raw is not None else 1.0
@@ -3339,6 +3756,7 @@ def _nc_path(
     record_id: str,
     use_id: str,
     nc_id: str | None = None,
+    nc_run_id: str | None = None,
 ) -> tuple[Path, Path]:
     safe_rid = validate_safe_store_segment(record_id, "record_id")
     safe_uid = validate_safe_store_segment(use_id.replace("/", "_"), "use_id")
@@ -3354,7 +3772,48 @@ def _nc_path(
         stem = f"{safe_uid}__{safe_ncid}"
     else:
         stem = safe_uid
+    if nc_run_id is not None:
+        safe_ncrid = validate_safe_store_segment(str(nc_run_id).strip(), "nc_run_id")
+        stem = f"{stem}.{safe_ncrid}"
     return d / f"{stem}.json", d / f"{stem}.arrays.npz"
+
+
+def _is_nc_snapshot_path(path: Path, payload: Mapping[str, Any]) -> bool:
+    nc_rid = str(payload.get("nc_run_id") or "").strip()
+    if not nc_rid or not path.name.endswith(".json"):
+        return False
+    stem = path.name[:-5]
+    return stem.endswith(f".{nc_rid}")
+
+
+def _pack_nc_cell_arrays(
+    packed: dict[str, Any],
+    cell_arrays: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    keys_by_cell: dict[str, dict[str, Any]] = {}
+    for cid, sides in cell_arrays.items():
+        cid_s = str(cid).strip()
+        if not cid_s or not isinstance(sides, Mapping):
+            continue
+        cell_keys: dict[str, Any] = {}
+        for side_in, prefix in (("ours", "ours"), ("ref", "ref"), ("reference", "ref")):
+            if side_in not in sides or sides[side_in] is None:
+                continue
+            val = sides[side_in]
+            out_side = "ours" if prefix == "ours" else "ref"
+            if isinstance(val, Mapping):
+                sub_keys: dict[str, str] = {}
+                for k, arr in val.items():
+                    npz_k = f"{prefix}__{cid_s}__{k}"
+                    packed[npz_k] = arr
+                    sub_keys[str(k)] = npz_k
+                cell_keys[out_side] = sub_keys
+            else:
+                npz_k = f"{prefix}__{cid_s}"
+                packed[npz_k] = val
+                cell_keys[out_side] = npz_k
+        keys_by_cell[cid_s] = cell_keys
+    return keys_by_cell
 
 
 def write_negative_control_evidence(
@@ -3371,10 +3830,19 @@ def write_negative_control_evidence(
     n_crashed: int = 0,
     defect_location: str = "implementation",
     nc_id: str | None = None,
+    nc_run_id: str | None = None,
+    tested_cell_ids: Sequence[str] | None = None,
+    cell_specs: Sequence[Mapping[str, Any]] | None = None,
+    cell_arrays: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> Path:
-    """Persist negative-control run evidence for G23 discrimination verification."""
+    """Persist negative-control run evidence and immutable snapshot for G23 verification."""
     st = store if isinstance(store, ParityStore) else ParityStore(store)
+    eff_nc_run_id = str(nc_run_id or run_id).strip()
+    validate_safe_store_segment(eff_nc_run_id, "nc_run_id")
+
     json_p, npz_p = _nc_path(st, record_id, use_id, nc_id=nc_id)
+    snap_json_p, snap_npz_p = _nc_path(st, record_id, use_id, nc_id=nc_id, nc_run_id=eff_nc_run_id)
+
     packed: dict[str, Any] = {}
     if ours_arrays:
         for k, v in ours_arrays.items():
@@ -3382,8 +3850,57 @@ def write_negative_control_evidence(
     if reference_arrays:
         for k, v in reference_arrays.items():
             packed[f"ref__{k}"] = v
-    if packed:
-        atomic_write_bytes(npz_p, encode_npz(packed))
+
+    array_keys_by_cell: dict[str, dict[str, Any]] = {}
+    if cell_arrays:
+        array_keys_by_cell = _pack_nc_cell_arrays(packed, cell_arrays)
+
+    norm_specs: list[dict[str, Any]] | None = None
+    if cell_specs is not None:
+        norm_specs = []
+        for cs in cell_specs:
+            if not isinstance(cs, Mapping):
+                continue
+            item = dict(cs)
+            cid_s = str(item.get("cell_id") or "").strip()
+            if cid_s and "array_keys" not in item and cid_s in array_keys_by_cell:
+                item["array_keys"] = array_keys_by_cell[cid_s]
+            norm_specs.append(item)
+    elif array_keys_by_cell:
+        calls_by_cid: dict[str, list[dict[str, Any]]] = {}
+        for cc in compared_calls:
+            if isinstance(cc, Mapping) and cc.get("cell_id"):
+                calls_by_cid.setdefault(str(cc["cell_id"]), []).append(dict(cc))
+        norm_specs = []
+        for cid_s in sorted(array_keys_by_cell):
+            spec_item: dict[str, Any] = {
+                "cell_id": cid_s,
+                "array_keys": array_keys_by_cell[cid_s],
+            }
+            if cid_s in calls_by_cid:
+                spec_item["compared_calls"] = calls_by_cid[cid_s]
+            norm_specs.append(spec_item)
+
+    norm_tested: list[str] | None = None
+    if tested_cell_ids is not None:
+        norm_tested = sorted({str(c).strip() for c in tested_cell_ids if str(c).strip()})
+    elif norm_specs is not None:
+        norm_tested = sorted(
+            {
+                str(cs.get("cell_id") or "").strip()
+                for cs in norm_specs
+                if str(cs.get("cell_id") or "").strip()
+            }
+        )
+
+    npz_bytes = encode_npz(packed) if packed else None
+    if npz_bytes is not None:
+        if snap_npz_p.exists() and snap_npz_p.read_bytes() != npz_bytes:
+            raise ValueError(
+                f"Immutable NC archive snapshot already exists with different arrays: {snap_npz_p}"
+            )
+        atomic_write_bytes(snap_npz_p, npz_bytes)
+        atomic_write_bytes(npz_p, npz_bytes)
 
     payload: dict[str, Any] = {
         "schema": "bathos.parity.negative_control.v1",
@@ -3391,14 +3908,23 @@ def write_negative_control_evidence(
         "use_id": use_id,
         **({"nc_id": nc_id} if nc_id is not None else {}),
         "run_id": run_id,
+        "nc_run_id": eff_nc_run_id,
         "actor": dict(actor),
         "n_crashed": int(n_crashed),
         "defect_location": str(defect_location),
         "compared_calls": [dict(c) for c in compared_calls],
         "has_npz": bool(packed),
         "per_input": dict(per_input) if per_input is not None else None,
+        **({"tested_cell_ids": norm_tested} if norm_tested is not None else {}),
+        **({"cell_specs": norm_specs} if norm_specs is not None else {}),
     }
-    atomic_write_json(json_p, payload)
+    json_bytes = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if snap_json_p.exists() and snap_json_p.read_bytes() != json_bytes:
+        raise ValueError(
+            f"Immutable NC archive snapshot already exists with different payload: {snap_json_p}"
+        )
+    atomic_write_bytes(snap_json_p, json_bytes)
+    atomic_write_bytes(json_p, json_bytes)
     return json_p
 
 
@@ -3422,9 +3948,47 @@ def _choose_metric_actor_for_use(
         return None
 
 
-def _nc_failed_gating_metric(
-    nc_payload: Mapping[str, Any],
-    npz_path: Path,
+def _per_input_fails_use_rule(
+    per_input: Mapping[str, Any],
+    *,
+    use: Mapping[str, Any],
+) -> bool:
+    total = len(per_input)
+    agree = sum(
+        1
+        for entry in per_input.values()
+        if isinstance(entry, Mapping) and entry.get("agreed") is True
+    )
+    kind = str(use.get("parity_kind", ""))
+    if kind == "behavioural":
+        thr = float(_threshold_scalar(use) or 1.0)
+        if thr >= 1.0:
+            return agree < total
+        _, ci_hi = clopper_pearson_ci(agree, max(1, total), alpha=float(use.get("alpha", 0.05)))
+        return ci_hi < thr
+    return agree < total
+
+
+def _decode_nc_npz(npz_path: Path) -> dict[str, Any] | None:
+    if not npz_path.exists():
+        return None
+    try:
+        decoded_npz = decode_npz(npz_path.read_bytes())
+    except (ValueError, zipfile.BadZipFile, EOFError, OSError):
+        return None
+    return {
+        k: (
+            np.frombuffer(v.data, dtype=np.dtype(v.dtype).newbyteorder("<")).reshape(v.shape)
+            if isinstance(v, RawArray)
+            else v
+        )
+        for k, v in decoded_npz.items()
+    }
+
+
+def _arrays_fail_use_rule(
+    ours_arrays: Mapping[str, Any],
+    ref_arrays: Mapping[str, Any],
     *,
     use: Mapping[str, Any],
     tol: Mapping[str, Any] | None,
@@ -3439,54 +4003,9 @@ def _nc_failed_gating_metric(
     record_id: str = "",
     parity_mode: str = "confirmatory",
 ) -> bool:
-    is_custom = _is_custom_metric_use(use)
-    per_input = nc_payload.get("per_input")
-    if not is_custom and isinstance(per_input, Mapping) and per_input:
-        total = len(per_input)
-        agree = sum(
-            1
-            for entry in per_input.values()
-            if isinstance(entry, Mapping) and entry.get("agreed") is True
-        )
-        kind = str(use.get("parity_kind", ""))
-        if kind == "behavioural":
-            thr = float(_threshold_scalar(use) or 1.0)
-            if thr >= 1.0:
-                return agree < total
-            _, ci_hi = clopper_pearson_ci(agree, max(1, total), alpha=float(use.get("alpha", 0.05)))
-            return ci_hi < thr
-        return agree < total
-
-    if not npz_path.exists():
-        return False
-    try:
-        decoded_npz = decode_npz(npz_path.read_bytes())
-    except (ValueError, zipfile.BadZipFile, EOFError, OSError):
-        return False
-    raw = {
-        k: (np.frombuffer(v.data, dtype=np.dtype(v.dtype).newbyteorder("<")).reshape(v.shape) if isinstance(v, RawArray) else v)
-        for k, v in decoded_npz.items()
-    }
-    ours_arrays = {k[len("ours__"):]: v for k, v in raw.items() if k.startswith("ours__")}
-    ref_arrays = {k[len("ref__"):]: v for k, v in raw.items() if k.startswith("ref__")}
     if not ours_arrays or not ref_arrays:
         return False
-
-    nc_calls = nc_payload.get("compared_calls")
-    if isinstance(nc_calls, Sequence) and not isinstance(nc_calls, (str, bytes)) and nc_calls:
-        g25_res = check_g25_manifest(
-            nc_payload,
-            ours_arrays=ours_arrays,
-            ref_arrays=ref_arrays,
-            dump_arrays=None,
-            ref_dump_keys={},
-            use=use,
-            is_sealed_ref=False,
-            loaded_files=loaded_files,
-        )
-        if g25_res.get("flags"):
-            return False
-
+    is_custom = _is_custom_metric_use(use)
     kind = str(use.get("parity_kind", ""))
     if kind == "bitwise":
         for k in sorted(set(ours_arrays) & set(ref_arrays)):
@@ -3498,7 +4017,9 @@ def _nc_failed_gating_metric(
         rtol = float(tol.get("rtol", 1e-5)) if isinstance(tol, Mapping) else 1e-5
         for k in sorted(set(ours_arrays) & set(ref_arrays)):
             try:
-                if not compare_within_tolerance(ours_arrays[k], ref_arrays[k], atol=atol, rtol=rtol).within_tolerance:
+                if not compare_within_tolerance(
+                    ours_arrays[k], ref_arrays[k], atol=atol, rtol=rtol
+                ).within_tolerance:
                     return True
             except ParityMetricError:
                 return True
@@ -3512,8 +4033,12 @@ def _nc_failed_gating_metric(
             common = sorted(set(ours_arrays) & set(ref_arrays))
             if not common:
                 return False
-            o_val = ours_arrays[common[0]] if len(common) == 1 else {k: ours_arrays[k] for k in common}
-            r_val = ref_arrays[common[0]] if len(common) == 1 else {k: ref_arrays[k] for k in common}
+            o_val = (
+                ours_arrays[common[0]] if len(common) == 1 else {k: ours_arrays[k] for k in common}
+            )
+            r_val = (
+                ref_arrays[common[0]] if len(common) == 1 else {k: ref_arrays[k] for k in common}
+            )
             try:
                 dec_o = dec(o_val)
                 dec_r = dec(r_val)
@@ -3528,9 +4053,15 @@ def _nc_failed_gating_metric(
     eval_ref = ref_arrays
     if is_custom:
         metric_tbl = use.get("metric")
-        layout = str(metric_tbl.get("pooling_layout") or "concat_axis0") if isinstance(metric_tbl, Mapping) else "concat_axis0"
+        layout = (
+            str(metric_tbl.get("pooling_layout") or "concat_axis0")
+            if isinstance(metric_tbl, Mapping)
+            else "concat_axis0"
+        )
         try:
-            eval_ours, eval_ref = pool_arrays_for_use([(ours_arrays, ref_arrays)], pooling_layout=layout)
+            eval_ours, eval_ref = pool_arrays_for_use(
+                [(ours_arrays, ref_arrays)], pooling_layout=layout
+            )
         except ValueError:
             return False
     try:
@@ -3556,24 +4087,470 @@ def _nc_failed_gating_metric(
     return ev["verdict"] == "fail"
 
 
-def collect_nc_run_ids(store: ParityStore, record_id: str) -> list[str]:
-    """Return every negative-control run_id recorded under *record_id*."""
+def _nc_failed_gating_metric(
+    nc_payload: Mapping[str, Any],
+    npz_path: Path,
+    *,
+    use: Mapping[str, Any],
+    tol: Mapping[str, Any] | None,
+    loaded_files: Mapping[str, Any] | None = None,
+    record_root: Path | None = None,
+    store: ParityStore | None = None,
+    prefer_cas_metrics: bool = False,
+    target_repo_roots: Sequence[str | Path] = (),
+    reference_repo_roots: Sequence[str | Path] = (),
+    evidence_script_paths: Sequence[Path] = (),
+    evidence_script_shas: Sequence[str] = (),
+    record_id: str = "",
+    parity_mode: str = "confirmatory",
+) -> bool:
+    is_custom = _is_custom_metric_use(use)
+    per_input = nc_payload.get("per_input")
+    if not is_custom and isinstance(per_input, Mapping) and per_input:
+        return _per_input_fails_use_rule(per_input, use=use)
+
+    raw = _decode_nc_npz(npz_path)
+    if raw is None:
+        return False
+    ours_arrays = {k[len("ours__") :]: v for k, v in raw.items() if k.startswith("ours__")}
+    ref_arrays = {k[len("ref__") :]: v for k, v in raw.items() if k.startswith("ref__")}
+    if not ours_arrays or not ref_arrays:
+        return False
+
+    nc_calls = nc_payload.get("compared_calls")
+    if isinstance(nc_calls, Sequence) and not isinstance(nc_calls, (str, bytes)) and nc_calls:
+        g25_res = check_g25_manifest(
+            nc_payload,
+            ours_arrays=ours_arrays,
+            ref_arrays=ref_arrays,
+            dump_arrays=None,
+            ref_dump_keys={},
+            use=use,
+            is_sealed_ref=False,
+            loaded_files=loaded_files,
+        )
+        if g25_res.get("flags"):
+            return False
+
+    return _arrays_fail_use_rule(
+        ours_arrays,
+        ref_arrays,
+        use=use,
+        tol=tol,
+        loaded_files=loaded_files,
+        record_root=record_root,
+        store=store,
+        prefer_cas_metrics=prefer_cas_metrics,
+        target_repo_roots=target_repo_roots,
+        reference_repo_roots=reference_repo_roots,
+        evidence_script_paths=evidence_script_paths,
+        evidence_script_shas=evidence_script_shas,
+        record_id=record_id,
+        parity_mode=parity_mode,
+    )
+
+
+def _iter_active_nc_payloads(
+    store: ParityStore, record_id: str
+) -> list[tuple[Path, Mapping[str, Any]]]:
     safe_rid = validate_safe_store_segment(record_id, "record_id")
     nc_dir = store.root / "negative_controls" / safe_rid
     if not nc_dir.is_dir():
         return []
-    rids: list[str] = []
+    out: list[tuple[Path, Mapping[str, Any]]] = []
     for p in sorted(nc_dir.glob("*.json")):
         try:
             payload = json.loads(p.read_text(encoding="utf-8"))
         except (ValueError, UnicodeDecodeError, OSError):
             continue
-        if not isinstance(payload, Mapping):
+        if not isinstance(payload, Mapping) or _is_nc_snapshot_path(p, payload):
             continue
+        out.append((p, payload))
+    return out
+
+
+def collect_nc_run_ids(store: ParityStore, record_id: str) -> list[str]:
+    """Return every active negative-control run_id recorded under *record_id*."""
+    rids: list[str] = []
+    for _p, payload in _iter_active_nc_payloads(store, record_id):
         rid = str(payload.get("run_id") or "").strip()
         if rid and rid not in rids:
             rids.append(rid)
     return rids
+
+
+def collect_nc_run_ids_by_use(store: ParityStore, record_id: str) -> dict[str, list[str]]:
+    """Return active negative-control run_ids keyed by ``use_id``."""
+    by_use: dict[str, list[str]] = {}
+    for _p, payload in _iter_active_nc_payloads(store, record_id):
+        uid = str(payload.get("use_id") or "").strip()
+        rid = str(payload.get("nc_run_id") or payload.get("run_id") or "").strip()
+        if uid and rid:
+            bucket = by_use.setdefault(uid, [])
+            if rid not in bucket:
+                bucket.append(rid)
+    return by_use
+
+
+def _apply_slice_spec(arr: Any, slice_spec: Any) -> Any:
+    if not isinstance(slice_spec, Mapping):
+        return arr
+    np_arr = np.asarray(arr)
+    axis = int(slice_spec.get("axis", 0))
+    if "indices" in slice_spec and isinstance(slice_spec["indices"], Sequence):
+        idx = list(slice_spec["indices"])
+        return np.take(np_arr, idx, axis=axis)
+    if "start" in slice_spec or "stop" in slice_spec:
+        start = slice_spec.get("start")
+        stop = slice_spec.get("stop")
+        sl = slice(
+            int(start) if start is not None else None, int(stop) if stop is not None else None
+        )
+        slicer: list[Any] = [slice(None)] * np_arr.ndim
+        if np_arr.ndim > 0:
+            slicer[axis] = sl
+            return np_arr[tuple(slicer)]
+    return np_arr
+
+
+def _extract_cell_nc_arrays(
+    cid: str,
+    cell_spec: Mapping[str, Any] | None,
+    raw_npz: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    if not raw_npz:
+        return {}, {}
+    slice_spec = cell_spec.get("cell_slice_spec") if isinstance(cell_spec, Mapping) else None
+
+    def _pick_side(side_key: str, npz_prefix: str) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        ak = cell_spec.get("array_keys") if isinstance(cell_spec, Mapping) else None
+        if isinstance(ak, Mapping) and side_key in ak:
+            spec_val = ak[side_key]
+            if isinstance(spec_val, str) and spec_val in raw_npz:
+                out["value"] = _apply_slice_spec(raw_npz[spec_val], slice_spec)
+                return out
+            if isinstance(spec_val, Mapping):
+                for local_k, npz_k in spec_val.items():
+                    if str(npz_k) in raw_npz:
+                        out[str(local_k)] = _apply_slice_spec(raw_npz[str(npz_k)], slice_spec)
+                if out:
+                    return out
+            if isinstance(spec_val, Sequence) and not isinstance(spec_val, (str, bytes)):
+                for npz_k in spec_val:
+                    if str(npz_k) in raw_npz:
+                        out[str(npz_k)] = _apply_slice_spec(raw_npz[str(npz_k)], slice_spec)
+                if out:
+                    return out
+
+        direct_k = f"{npz_prefix}__{cid}"
+        if direct_k in raw_npz:
+            out["value"] = _apply_slice_spec(raw_npz[direct_k], slice_spec)
+            return out
+        sub_prefix = f"{npz_prefix}__{cid}__"
+        for k, v in raw_npz.items():
+            if k.startswith(sub_prefix):
+                out[k[len(sub_prefix) :]] = _apply_slice_spec(v, slice_spec)
+        if out:
+            return out
+
+        if isinstance(slice_spec, Mapping):
+            s_key = slice_spec.get(f"{side_key}_key") or slice_spec.get("key")
+            if isinstance(s_key, str):
+                cand_k = s_key if s_key in raw_npz else f"{npz_prefix}__{s_key}"
+                if cand_k in raw_npz:
+                    out[s_key] = _apply_slice_spec(raw_npz[cand_k], slice_spec)
+                    return out
+        return out
+
+    return _pick_side("ours", "ours"), _pick_side("ref", "ref")
+
+
+def _verify_nc_cell_g25(
+    *,
+    cid: str,
+    nc_payload: Mapping[str, Any],
+    cell_spec: Mapping[str, Any] | None,
+    cell_ours: Mapping[str, Any],
+    cell_ref: Mapping[str, Any],
+    raw_npz: Mapping[str, Any] | None,
+    use: Mapping[str, Any],
+    loaded_files: Mapping[str, Any] | None,
+) -> bool:
+    cs_calls = cell_spec.get("compared_calls") if isinstance(cell_spec, Mapping) else None
+    top_calls = nc_payload.get("compared_calls")
+    cid_top_calls = (
+        [c for c in top_calls if isinstance(c, Mapping) and str(c.get("cell_id", "")) == cid]
+        if isinstance(top_calls, Sequence) and not isinstance(top_calls, (str, bytes))
+        else []
+    )
+    if isinstance(cs_calls, Sequence) and not isinstance(cs_calls, (str, bytes)) and cs_calls:
+        g25_res = check_g25_manifest(
+            {
+                "compared_calls": cs_calls,
+                "input_sha256": (cell_spec or {}).get("input_sha256")
+                or nc_payload.get("input_sha256"),
+            },
+            ours_arrays=cell_ours,
+            ref_arrays=cell_ref,
+            dump_arrays=None,
+            ref_dump_keys={},
+            use=use,
+            is_sealed_ref=False,
+            loaded_files=loaded_files,
+        )
+        if g25_res.get("flags"):
+            return False
+    elif cid_top_calls:
+        g25_res = check_g25_manifest(
+            {"compared_calls": cid_top_calls, "input_sha256": nc_payload.get("input_sha256")},
+            ours_arrays=cell_ours,
+            ref_arrays=cell_ref,
+            dump_arrays=None,
+            ref_dump_keys={},
+            use=use,
+            is_sealed_ref=False,
+            loaded_files=loaded_files,
+        )
+        if g25_res.get("flags"):
+            return False
+    elif (
+        isinstance(top_calls, Sequence)
+        and not isinstance(top_calls, (str, bytes))
+        and top_calls
+        and raw_npz
+    ):
+        ours_all = {k[len("ours__") :]: v for k, v in raw_npz.items() if k.startswith("ours__")}
+        ref_all = {k[len("ref__") :]: v for k, v in raw_npz.items() if k.startswith("ref__")}
+        g25_res = check_g25_manifest(
+            nc_payload,
+            ours_arrays=ours_all,
+            ref_arrays=ref_all,
+            dump_arrays=None,
+            ref_dump_keys={},
+            use=use,
+            is_sealed_ref=False,
+            loaded_files=loaded_files,
+        )
+        if g25_res.get("flags"):
+            return False
+
+    slice_spec = cell_spec.get("cell_slice_spec") if isinstance(cell_spec, Mapping) else None
+    if isinstance(slice_spec, Mapping):
+        for digest_k, arrs in (("ours_digest", cell_ours), ("ref_digest", cell_ref)):
+            exp_d = slice_spec.get(digest_k)
+            if (
+                isinstance(exp_d, str)
+                and exp_d.strip()
+                and exp_d.strip() not in expected_output_digests(arrs)
+            ):
+                return False
+        if isinstance(slice_spec.get("digest"), str) and slice_spec["digest"].strip():
+            d_val = slice_spec["digest"].strip()
+            if d_val not in (
+                expected_output_digests(cell_ours) | expected_output_digests(cell_ref)
+            ):
+                return False
+    return True
+
+
+def _use_declares_expect_cells(use_obj: Mapping[str, Any]) -> bool:
+    neg = use_obj.get("negative_control")
+    if isinstance(neg, Mapping) and neg.get("expect_cells") is not None:
+        return True
+    negs = use_obj.get("negative_controls")
+    if isinstance(negs, Sequence) and not isinstance(negs, (str, bytes)):
+        return any(
+            isinstance(item, Mapping) and item.get("expect_cells") is not None for item in negs
+        )
+    return False
+
+
+def _evaluate_expect_cells_for_nc(
+    *,
+    nc_payload: Mapping[str, Any] | None,
+    npz_path: Path | None,
+    nc_spec: Mapping[str, Any],
+    eff_use: Mapping[str, Any],
+    use_cells: Sequence[Mapping[str, Any]],
+    tols_by_id: Mapping[str, Mapping[str, Any]],
+    nc_valid_header: bool,
+    loaded_files: Mapping[str, Any] | None,
+    record_root: Path | None,
+    store: ParityStore,
+    prefer_cas_metrics: bool,
+    target_repo_roots: Sequence[str | Path],
+    reference_repo_roots: Sequence[str | Path],
+    evidence_script_paths: Sequence[Path],
+    evidence_script_shas: Sequence[str],
+    record_id: str,
+    parity_mode: str,
+) -> tuple[bool, list[str], dict[str, Any]]:
+    from bathos.parity.selectors import (
+        SelectorEmptyMatchError,
+        SelectorSchemaError,
+        resolve_cell_selector,
+    )
+
+    raw_expect = nc_spec.get("expect_cells")
+    if raw_expect is None:
+        return False, ["nc_expect_cells_mismatch"], {"error": "expect_cells missing"}
+    expect_mode = str(nc_spec.get("expect_cells_mode") or "exact").strip()
+    domain_scope = str(nc_spec.get("domain_scope") or "").strip()
+    if not domain_scope and isinstance(raw_expect, Sequence):
+        for item in raw_expect:
+            if isinstance(item, Mapping) and isinstance(item.get("domain_scope"), str):
+                domain_scope = str(item["domain_scope"]).strip()
+                break
+    if not domain_scope:
+        domain_scope = "agreeing_only"
+
+    fail_flags: list[str] = []
+    try:
+        resolved_expect = set(resolve_cell_selector(raw_expect, use_cells, allow_domain_scope=True))
+    except (SelectorSchemaError, SelectorEmptyMatchError) as exc:
+        return False, ["nc_expect_cells_mismatch"], {"error": str(exc)}
+
+    if domain_scope == "agreeing_only":
+        domain_ids = {str(c["cell_id"]) for c in use_cells if str(c.get("verdict", "")) == "pass"}
+    else:
+        domain_ids = {
+            str(c["cell_id"])
+            for c in use_cells
+            if str(c.get("verdict", "")) not in {"waived", "not_covered", "not_run"}
+        }
+
+    if resolved_expect and not domain_ids:
+        fail_flags.append("nc_empty_domain")
+    if domain_scope == "agreeing_only" and (resolved_expect - domain_ids):
+        fail_flags.append("nc_expect_includes_baseline_fail")
+    if fail_flags:
+        return (
+            False,
+            fail_flags,
+            {
+                "expected_cells": sorted(resolved_expect),
+                "domain_cells": sorted(domain_ids),
+                "domain_scope": domain_scope,
+            },
+        )
+
+    if not nc_valid_header or not isinstance(nc_payload, Mapping):
+        return (
+            False,
+            ["use_not_discriminated"],
+            {
+                "expected_cells": sorted(resolved_expect),
+                "domain_cells": sorted(domain_ids),
+            },
+        )
+
+    cell_specs_list = [
+        cs
+        for cs in (nc_payload.get("cell_specs") or ())
+        if isinstance(cs, Mapping) and cs.get("cell_id")
+    ]
+    cell_specs_by_id = {str(cs["cell_id"]): cs for cs in cell_specs_list}
+    raw_tested = nc_payload.get("tested_cell_ids")
+    if isinstance(raw_tested, Sequence) and not isinstance(raw_tested, (str, bytes)):
+        tested_ids = {str(x).strip() for x in raw_tested if str(x).strip()}
+    else:
+        tested_ids = set(cell_specs_by_id)
+
+    missing_domain = sorted(domain_ids - tested_ids)
+    if missing_domain:
+        return (
+            False,
+            ["nc_incomplete_domain"],
+            {
+                "expected_cells": sorted(resolved_expect),
+                "domain_cells": sorted(domain_ids),
+                "missing_domain": missing_domain,
+            },
+        )
+
+    raw_npz = _decode_nc_npz(npz_path) if npz_path is not None else None
+    cell_by_id = {str(c["cell_id"]): c for c in use_cells}
+    observed_failed: set[str] = set()
+    is_custom = _is_custom_metric_use(eff_use)
+
+    for cid in sorted(domain_ids):
+        cs = cell_specs_by_id.get(cid)
+        cell_row = cell_by_id[cid]
+        tid = cell_row.get("tolerance_ref") or cell_row.get("tolerance_id")
+        cell_tol = tols_by_id.get(str(tid)) if tid else None
+        cell_ours, cell_ref = _extract_cell_nc_arrays(cid, cs, raw_npz)
+        cs_per_input = cs.get("per_input") if isinstance(cs, Mapping) else None
+
+        if not _verify_nc_cell_g25(
+            cid=cid,
+            nc_payload=nc_payload,
+            cell_spec=cs,
+            cell_ours=cell_ours,
+            cell_ref=cell_ref,
+            raw_npz=raw_npz,
+            use=eff_use,
+            loaded_files=loaded_files,
+        ):
+            return (
+                False,
+                ["use_not_discriminated"],
+                {
+                    "expected_cells": sorted(resolved_expect),
+                    "domain_cells": sorted(domain_ids),
+                    "g25_failed_cell": cid,
+                },
+            )
+
+        if cell_ours and cell_ref:
+            failed = _arrays_fail_use_rule(
+                cell_ours,
+                cell_ref,
+                use=eff_use,
+                tol=cell_tol,
+                loaded_files=loaded_files,
+                record_root=record_root,
+                store=store,
+                prefer_cas_metrics=prefer_cas_metrics,
+                target_repo_roots=target_repo_roots,
+                reference_repo_roots=reference_repo_roots,
+                evidence_script_paths=evidence_script_paths,
+                evidence_script_shas=evidence_script_shas,
+                record_id=record_id,
+                parity_mode=parity_mode,
+            )
+        elif not is_custom and isinstance(cs_per_input, Mapping) and cs_per_input:
+            failed = _per_input_fails_use_rule(cs_per_input, use=eff_use)
+        else:
+            return (
+                False,
+                ["nc_incomplete_domain"],
+                {
+                    "expected_cells": sorted(resolved_expect),
+                    "domain_cells": sorted(domain_ids),
+                    "missing_evidence_cell": cid,
+                },
+            )
+
+        if failed:
+            observed_failed.add(cid)
+
+    obs_in_domain = observed_failed & domain_ids
+    missing_cells = sorted(resolved_expect - obs_in_domain)
+    extra_cells = sorted(obs_in_domain - resolved_expect)
+    ok = not missing_cells if expect_mode == "subset" else not missing_cells and not extra_cells
+    diag = {
+        "expected_cells": sorted(resolved_expect),
+        "domain_cells": sorted(domain_ids),
+        "observed_failed_cells": sorted(obs_in_domain),
+        "missing_cells": missing_cells,
+        "extra_cells": extra_cells,
+        "expect_cells_mode": expect_mode,
+        "domain_scope": domain_scope,
+    }
+    if not ok:
+        return False, ["nc_expect_cells_mismatch"], diag
+    return True, [], diag
 
 
 def check_g23_use_discrimination(
@@ -3595,65 +4572,124 @@ def check_g23_use_discrimination(
     evidence_script_paths: Sequence[Path] = (),
     evidence_script_shas: Sequence[str] = (),
     parity_mode: str = "confirmatory",
+    pinned_nc_run_ids_by_use: Mapping[str, Sequence[str]] | None = None,
+    g23_diagnostics_out: dict[str, Any] | None = None,
 ) -> None:
     """Verify every cell's active use has a discriminating, terminal, independent negative control."""
     use_tol_map: dict[str, Mapping[str, Any] | None] = {}
+    cells_by_use: dict[str, list[dict[str, Any]]] = {}
     for c in cells:
-        uid = str(c.get("use_id", ""))
+        uid_row = str(c.get("use_id", ""))
+        cells_by_use.setdefault(uid_row, []).append(c)
         tid = c.get("tolerance_ref") or c.get("tolerance_id")
         if tid and str(tid) in tols_by_id:
-            use_tol_map.setdefault(uid, tols_by_id[str(tid)])
+            use_tol_map.setdefault(uid_row, tols_by_id[str(tid)])
 
     checked: dict[str, bool] = {}
+    failure_flags_by_use: dict[str, list[str]] = {}
+    has_expect_by_use: dict[str, bool] = {}
+
     for c in cells:
         verdict = str(c.get("verdict", ""))
-        if verdict not in {"pass", "inconclusive", "not_run"}:
-            continue
         cid = str(c["cell_id"])
-        eff_use = (effective_uses_by_cell_id or {}).get(cid) or uses_by_id.get(str(c.get("use_id", "")))
+        eff_use = (effective_uses_by_cell_id or {}).get(cid) or uses_by_id.get(
+            str(c.get("use_id", ""))
+        )
         if not isinstance(eff_use, Mapping):
             continue
         uid = str(eff_use.get("id") or c.get("use_id", ""))
+        has_expect = _use_declares_expect_cells(eff_use)
+        has_expect_by_use[uid] = has_expect
+
+        if not has_expect and verdict not in {"pass", "inconclusive", "not_run"}:
+            continue
+        if has_expect and verdict in {"waived", "not_covered"}:
+            continue
+
         if uid not in checked:
             neg_list = eff_use.get("negative_controls")
             if isinstance(neg_list, Sequence) and not isinstance(neg_list, (str, bytes)):
-                nc_ids: list[str | None] = [
-                    str(item["id"]).strip()
-                    for item in neg_list
-                    if isinstance(item, Mapping) and isinstance(item.get("id"), str) and item["id"].strip()
-                ]
-                invalid_list = len(nc_ids) != len(neg_list) or not nc_ids
+                nc_specs: list[tuple[str | None, Mapping[str, Any]]] = []
+                invalid_list = False
+                for item in neg_list:
+                    if (
+                        isinstance(item, Mapping)
+                        and isinstance(item.get("id"), str)
+                        and item["id"].strip()
+                    ):
+                        nc_specs.append((str(item["id"]).strip(), item))
+                    else:
+                        invalid_list = True
+                if not nc_specs:
+                    invalid_list = True
             else:
-                nc_ids = [None]
+                neg_single = eff_use.get("negative_control")
+                nc_specs = [(None, neg_single if isinstance(neg_single, Mapping) else {})]
                 invalid_list = False
 
             ok = not invalid_list
+            use_fail_flags: list[str] = []
             cm_actor = _choose_metric_actor_for_use(
                 store,
                 eff_use,
                 judgement_mark=judgement_mark,
                 enforce_judgement_mark=enforce_judgement_mark,
             )
+            pinned_rids = list((pinned_nc_run_ids_by_use or {}).get(uid) or ())
             if ok:
-                for nc_id in nc_ids:
+                for nc_idx, (nc_id, nc_spec) in enumerate(nc_specs):
+                    pinned_rid = (
+                        pinned_rids[nc_idx]
+                        if nc_idx < len(pinned_rids)
+                        else (
+                            pinned_rids[0] if len(pinned_rids) == 1 and len(nc_specs) == 1 else None
+                        )
+                    )
                     one_ok = False
                     try:
-                        json_p, npz_p = _nc_path(store, record_id, uid, nc_id=nc_id)
+                        json_p, npz_p = _nc_path(
+                            store, record_id, uid, nc_id=nc_id, nc_run_id=pinned_rid
+                        )
+                        if pinned_rid is not None and not json_p.exists():
+                            # Legacy fallback if snapshot predated write_negative_control_evidence snapshot emission
+                            alt_json, alt_npz = _nc_path(store, record_id, uid, nc_id=nc_id)
+                            if alt_json.exists():
+                                try:
+                                    alt_obj = json.loads(alt_json.read_text(encoding="utf-8"))
+                                except (ValueError, UnicodeDecodeError, OSError):
+                                    alt_obj = None
+                                if (
+                                    isinstance(alt_obj, Mapping)
+                                    and str(
+                                        alt_obj.get("nc_run_id") or alt_obj.get("run_id") or ""
+                                    ).strip()
+                                    == pinned_rid
+                                ):
+                                    json_p, npz_p = alt_json, alt_npz
                     except ValueError:
                         json_p, npz_p = None, None
+
+                    nc_obj: Mapping[str, Any] | None = None
+                    header_ok = False
+                    nc_lf: Mapping[str, Any] | None = None
                     if json_p is not None and npz_p is not None and json_p.exists():
                         try:
-                            nc = json.loads(json_p.read_text(encoding="utf-8"))
+                            parsed_nc = json.loads(json_p.read_text(encoding="utf-8"))
                         except (ValueError, UnicodeDecodeError, OSError):
-                            nc = None
-                        if isinstance(nc, Mapping):
-                            nc_run_id = str(nc.get("run_id") or "").strip()
-                            run_ok = bool(nc_run_id) and (terminal_run_ids is None or nc_run_id in terminal_run_ids)
+                            parsed_nc = None
+                        if isinstance(parsed_nc, Mapping):
+                            nc_obj = parsed_nc
+                            nc_run_id = str(nc_obj.get("run_id") or "").strip()
+                            run_ok = bool(nc_run_id) and (
+                                terminal_run_ids is None or nc_run_id in terminal_run_ids
+                            )
                             try:
-                                crash_ok = int(nc.get("n_crashed", 0)) == 0
+                                crash_ok = int(nc_obj.get("n_crashed", 0)) == 0
                             except (TypeError, ValueError):
                                 crash_ok = False
-                            defect_ok = str(nc.get("defect_location", "implementation")) not in {
+                            defect_ok = str(
+                                nc_obj.get("defect_location", "implementation")
+                            ) not in {
                                 "evidence_script_output",
                                 "script_output_only",
                                 "evidence_only",
@@ -3661,38 +4697,71 @@ def check_g23_use_discrimination(
                             actor_ok = False
                             if cm_actor is not None:
                                 try:
-                                    nc_actor = parse_actor(nc.get("actor"))
+                                    nc_actor = parse_actor(nc_obj.get("actor"))
                                     actor_ok = not same_actor(nc_actor, cm_actor)
                                 except JudgementError:
                                     actor_ok = False
-                            if run_ok and crash_ok and defect_ok and actor_ok:
-                                nc_lf = (nc_loaded_files_by_run_id or {}).get(nc_run_id)
-                                one_ok = _nc_failed_gating_metric(
-                                    nc,
-                                    npz_p,
-                                    use=eff_use,
-                                    tol=use_tol_map.get(uid) or use_tol_map.get(str(c.get("use_id", ""))),
-                                    loaded_files=nc_lf,
-                                    record_root=record_root,
-                                    store=store,
-                                    prefer_cas_metrics=prefer_cas_metrics,
-                                    target_repo_roots=target_repo_roots,
-                                    reference_repo_roots=reference_repo_roots,
-                                    evidence_script_paths=evidence_script_paths,
-                                    evidence_script_shas=evidence_script_shas,
-                                    record_id=record_id,
-                                    parity_mode=parity_mode,
-                                )
+                            header_ok = bool(run_ok and crash_ok and defect_ok and actor_ok)
+                            nc_lf = (nc_loaded_files_by_run_id or {}).get(nc_run_id)
+
+                    if nc_spec.get("expect_cells") is not None:
+                        use_cells_list = cells_by_use.get(str(c.get("use_id", "")), [])
+                        one_ok, item_flags, diag = _evaluate_expect_cells_for_nc(
+                            nc_payload=nc_obj,
+                            npz_path=npz_p,
+                            nc_spec=nc_spec,
+                            eff_use=eff_use,
+                            use_cells=use_cells_list,
+                            tols_by_id=tols_by_id,
+                            nc_valid_header=header_ok,
+                            loaded_files=nc_lf,
+                            record_root=record_root,
+                            store=store,
+                            prefer_cas_metrics=prefer_cas_metrics,
+                            target_repo_roots=target_repo_roots,
+                            reference_repo_roots=reference_repo_roots,
+                            evidence_script_paths=evidence_script_paths,
+                            evidence_script_shas=evidence_script_shas,
+                            record_id=record_id,
+                            parity_mode=parity_mode,
+                        )
+                        if g23_diagnostics_out is not None:
+                            g23_diagnostics_out[uid if nc_id is None else f"{uid}::{nc_id}"] = diag
+                        for fl in item_flags:
+                            if fl not in use_fail_flags:
+                                use_fail_flags.append(fl)
+                    elif header_ok and nc_obj is not None and npz_p is not None:
+                        one_ok = _nc_failed_gating_metric(
+                            nc_obj,
+                            npz_p,
+                            use=eff_use,
+                            tol=use_tol_map.get(uid) or use_tol_map.get(str(c.get("use_id", ""))),
+                            loaded_files=nc_lf,
+                            record_root=record_root,
+                            store=store,
+                            prefer_cas_metrics=prefer_cas_metrics,
+                            target_repo_roots=target_repo_roots,
+                            reference_repo_roots=reference_repo_roots,
+                            evidence_script_paths=evidence_script_paths,
+                            evidence_script_shas=evidence_script_shas,
+                            record_id=record_id,
+                            parity_mode=parity_mode,
+                        )
+
                     if not one_ok:
                         ok = False
                         break
             checked[uid] = ok
+            failure_flags_by_use[uid] = use_fail_flags
 
         if not checked[uid]:
             flags = list(c.get("flags") or [])
             if "use_not_discriminated" not in flags:
                 flags.append("use_not_discriminated")
+            for fl in failure_flags_by_use.get(uid, ()):
+                if fl not in flags:
+                    flags.append(fl)
             c["flags"] = sorted(flags)
-            if verdict == "pass":
+            if verdict in ("pass", "declared_deviation"):
                 c["verdict"] = "inconclusive"
                 c["achieved_kinds"] = []

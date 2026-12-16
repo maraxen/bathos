@@ -84,21 +84,22 @@ _TAUTOLOGY_RE = re.compile(r"^\s*(?:true|1\s*==?\s*1|0\s*==?\s*0)\s*$", re.IGNOR
 _CONTRADICTION_RE = re.compile(r"^\s*(?:false|1\s*==?\s*0|0\s*==?\s*1)\s*$", re.IGNORECASE)
 _IDENT_PAT = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
 _NUM_PAT = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
-_CMP_LEFT_RE = re.compile(
-    rf"^\s*({_IDENT_PAT})\s*(<=|>=|<>|!=|==|=|<|>)\s*({_NUM_PAT})\s*$"
-)
-_CMP_RIGHT_RE = re.compile(
-    rf"^\s*({_NUM_PAT})\s*(<=|>=|<>|!=|==|=|<|>)\s*({_IDENT_PAT})\s*$"
-)
+_CMP_LEFT_RE = re.compile(rf"^\s*({_IDENT_PAT})\s*(<=|>=|<>|!=|==|=|<|>)\s*({_NUM_PAT})\s*$")
+_CMP_RIGHT_RE = re.compile(rf"^\s*({_NUM_PAT})\s*(<=|>=|<>|!=|==|=|<|>)\s*({_IDENT_PAT})\s*$")
 _IS_NULL_RE = re.compile(rf"^\s*({_IDENT_PAT})\s+IS\s+(NOT\s+)?NULL\s*$", re.IGNORECASE)
-_BOOL_EQ_RE = re.compile(
-    rf"^\s*({_IDENT_PAT})\s*(==|=|!=|<>)\s*(true|false)\s*$", re.IGNORECASE
-)
-_STR_EQ_RE = re.compile(
-    rf"^\s*({_IDENT_PAT})\s*(==|=|!=|<>)\s*'((?:''|[^'])*)'\s*$", re.IGNORECASE
-)
+_BOOL_EQ_RE = re.compile(rf"^\s*({_IDENT_PAT})\s*(==|=|!=|<>)\s*(true|false)\s*$", re.IGNORECASE)
+_STR_EQ_RE = re.compile(rf"^\s*({_IDENT_PAT})\s*(==|=|!=|<>)\s*'((?:''|[^'])*)'\s*$", re.IGNORECASE)
 
-_FLIP_OP = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "=": "=", "==": "==", "!=": "!=", "<>": "<>"}
+_FLIP_OP = {
+    "<": ">",
+    "<=": ">=",
+    ">": "<",
+    ">=": "<=",
+    "=": "=",
+    "==": "==",
+    "!=": "!=",
+    "<>": "<>",
+}
 
 
 @dataclass
@@ -241,7 +242,9 @@ class _ParsedConjunction:
     is_tautology: bool = False
     is_empty: bool = False
     num: dict[str, _NumConstraint] = field(default_factory=dict)
-    eq: dict[str, set[tuple[str, Any]]] = field(default_factory=dict)  # col -> {("eq", val) | ("neq", val)}
+    eq: dict[str, set[tuple[str, Any]]] = field(
+        default_factory=dict
+    )  # col -> {("eq", val) | ("neq", val)}
     nullness: dict[str, bool] = field(default_factory=dict)  # True=IS NULL, False=IS NOT NULL
 
     def subsumes(self, candidate: _ParsedConjunction) -> bool:
@@ -613,8 +616,7 @@ def check_outcome_partition_gaps(sidecar: Sidecar) -> list[str]:
             max_len = max(len(v) for v in field_candidates.values())
             for k in range(max_len):
                 row_vals = [
-                    field_candidates[f][min(k, len(field_candidates[f]) - 1)]
-                    for f in referenced
+                    field_candidates[f][min(k, len(field_candidates[f]) - 1)] for f in referenced
                 ]
                 key = tuple(row_vals)
                 if key not in seen_keys:
@@ -845,7 +847,9 @@ def validate_result_against_sidecar(
         )
         errors.append(err)
         if sidecar_path:
-            event("sidecar.validate_error", path=str(sidecar_path), field="result", reason=err.message)
+            event(
+                "sidecar.validate_error", path=str(sidecar_path), field="result", reason=err.message
+            )
         return errors, None
 
     if sidecar.result_schema:
@@ -876,9 +880,7 @@ def validate_result_against_sidecar(
             if not spec.condition or "${" in spec.condition:
                 continue
             try:
-                val = _condition_value(
-                    spec.condition, result, result_schema=sidecar.result_schema
-                )
+                val = _condition_value(spec.condition, result, result_schema=sidecar.result_schema)
             except Exception as e:
                 eval_errored = True
                 errors.append(
@@ -1228,9 +1230,7 @@ def validate_popper_block(
     alt = sidecar.popper_alt_pass_rate
     threshold = sidecar.popper_stopping_threshold
 
-    validate_discrete = (
-        sidecar.popper_continuous is None or null is not None or alt is not None
-    )
+    validate_discrete = sidecar.popper_continuous is None or null is not None or alt is not None
     if validate_discrete:
         # null_pass_rate range
         if null is None or not (0 < null < 1):
@@ -1383,9 +1383,7 @@ def validate_popper_block(
             )
         if sigma1 is None or not math.isfinite(sigma1) or sigma1 <= 0:
             std_field = (
-                "popper.continuous.alt_std"
-                if cont.alt_std is not None
-                else "popper.continuous.std"
+                "popper.continuous.alt_std" if cont.alt_std is not None else "popper.continuous.std"
             )
             _record_validation_error(
                 errors,
@@ -1680,7 +1678,9 @@ def _validate_assertion_map(
     warnings: list[str] | None = None,
 ) -> None:
     """Validate `{name: InvariantSpec}` entries (`[invariants.*]` or `[sanity.assertions.*]`)."""
-    schema_keys = _collect_schema_field_names(sidecar.result_schema) if sidecar.result_schema else set()
+    schema_keys = (
+        _collect_schema_field_names(sidecar.result_schema) if sidecar.result_schema else set()
+    )
 
     for name, spec in assertions.items():
         if not spec.condition.strip():
@@ -2263,9 +2263,7 @@ def _bound_in_condition_literals(bound: float, condition: str) -> bool:
 _PROVENANCE_META_KEYS = frozenset(
     {"defining_source", "convention", "measures", "question_needs", "blind_spots"}
 )
-_NUMERIC_LITERAL_RE = re.compile(
-    r"(?<![A-Za-z0-9_])[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
-)
+_NUMERIC_LITERAL_RE = re.compile(r"(?<![A-Za-z0-9_])[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
 
 
 def validate_result_schema_meta(
@@ -2727,9 +2725,15 @@ def validate_estimand_and_nulls(
                         )
                     )
                 else:
-                    norm_outcomes = [" ".join(r.outcome.strip().split()).lower() for r in null.decision_table]
-                    norm_actions = [" ".join(r.action.strip().split()).lower() for r in null.decision_table]
-                    if any(not o or not a for o, a in zip(norm_outcomes, norm_actions, strict=True)):
+                    norm_outcomes = [
+                        " ".join(r.outcome.strip().split()).lower() for r in null.decision_table
+                    ]
+                    norm_actions = [
+                        " ".join(r.action.strip().split()).lower() for r in null.decision_table
+                    ]
+                    if any(
+                        not o or not a for o, a in zip(norm_outcomes, norm_actions, strict=True)
+                    ):
                         errors.append(
                             ValidationError(
                                 f"{where}.decision_table",
@@ -2764,7 +2768,9 @@ def validate_estimand_and_nulls(
                         )
                     )
 
-                has_power_basis = bool(null.power_basis and not is_placeholder_text(null.power_basis))
+                has_power_basis = bool(
+                    null.power_basis and not is_placeholder_text(null.power_basis)
+                )
                 if null.power_basis and is_placeholder_text(null.power_basis):
                     errors.append(
                         ValidationError(
@@ -2945,7 +2951,9 @@ def validate_assumptions_block(
                                     )
                                 )
                         except Exception as exc:
-                            logger.debug("Could not resolve validity for probe run %s: %s", p_run.id, exc)
+                            logger.debug(
+                                "Could not resolve validity for probe run %s: %s", p_run.id, exc
+                            )
         elif assump.status == "unverified":
             if assump.probe:
                 errors.append(
@@ -2964,7 +2972,9 @@ def validate_assumptions_block(
                 )
             else:
                 waiver_note = f" [waived: {assump.waiver}]" if has_waiver else ""
-                warnings.append(f"{where}: unverified assumption {aid!r} ({assump.claim}){waiver_note}")
+                warnings.append(
+                    f"{where}: unverified assumption {aid!r} ({assump.claim}){waiver_note}"
+                )
 
     return errors, warnings
 
@@ -3185,7 +3195,6 @@ def validate_outputs_write_isolation(
     return errors
 
 
-
 def _apply_stoichiometry_and_reagents(
     sidecar: Sidecar,
     sidecar_path: Path | None,
@@ -3224,6 +3233,7 @@ def _apply_stoichiometry_and_reagents(
                 field=err.field,
                 reason=err.message,
             )
+
 
 def _extract_result_field(data: dict[str, Any], field_path: str) -> tuple[bool, Any]:
     """Resolve top-level or dotted ``field_path`` from ``data``. Returns ``(found, value)``."""
@@ -3430,7 +3440,9 @@ def validate_holdout_and_observation(
 
     if sidecar.kind != SidecarKind.EXPERIMENT:
         if holdout is not None:
-            errors.append(ValidationError("holdout", "[holdout] is only valid on [experiment] sidecars"))
+            errors.append(
+                ValidationError("holdout", "[holdout] is only valid on [experiment] sidecars")
+            )
         if obs_id:
             errors.append(
                 ValidationError(
@@ -3468,7 +3480,9 @@ def validate_holdout_and_observation(
 
         if not has_placeholder:
             if not holdout.kind:
-                errors.append(ValidationError("holdout.kind", "[holdout] requires a non-empty 'kind'"))
+                errors.append(
+                    ValidationError("holdout.kind", "[holdout] requires a non-empty 'kind'")
+                )
             elif holdout.kind in FORBIDDEN_HOLDOUT_KINDS:
                 errors.append(
                     ValidationError(
@@ -3520,7 +3534,10 @@ def validate_holdout_and_observation(
             if (
                 effective_rank == 0
                 and epistemic_class in ("confirmatory", "legacy")
-                and not (holdout.kind == "held_out_split" and holdout.unit not in HOLDOUT_SPLIT_UNIT_RANKS)
+                and not (
+                    holdout.kind == "held_out_split"
+                    and holdout.unit not in HOLDOUT_SPLIT_UNIT_RANKS
+                )
             ):
                 errors.append(
                     ValidationError(
@@ -4658,11 +4675,7 @@ def validate_port_provenance_block(
 
     unknown = tuple(getattr(pp, "unknown_keys", ()) or ())
     if unknown:
-        hint = (
-            " (use UK spelling 'licence', not 'license')"
-            if "license" in unknown
-            else ""
-        )
+        hint = " (use UK spelling 'licence', not 'license')" if "license" in unknown else ""
         _record_validation_error(
             errors,
             sidecar_path,
@@ -4955,7 +4968,7 @@ def validate_sidecar(
             )
 
     # Must have outcomes (confirmatory/legacy always; exploratory/calibrating only when present)
-    if not sidecar.outcomes and not outcomes_optional:
+    if not sidecar.outcomes and not outcomes_optional and not getattr(sidecar, "stages", None):
         errors.append(ValidationError("outcomes", "No [outcomes] section found"))
         if sidecar_path:
             event(
@@ -5110,6 +5123,37 @@ def validate_sidecar(
                     field=err.field,
                     reason=err.message,
                 )
+
+    # Validate [stages.<name>.outcomes.<verdict>] against [stages.<name>.result_schema] (#7096 P2)
+    for st_name, st_spec in (getattr(sidecar, "stages", None) or {}).items():
+        st_schema = st_spec.result_schema or sidecar.result_schema
+        for st_label, st_out in st_spec.outcomes.items():
+            f_prefix = f"stages.{st_name}.outcomes.{st_label}"
+            if st_label in RESERVED_OUTCOME_LABELS:
+                errors.append(
+                    ValidationError(
+                        f_prefix,
+                        f"{st_label!r} is a reserved outcome label — choose a different outcome name",
+                    )
+                )
+            if not st_out.condition:
+                errors.append(ValidationError(f_prefix, "Missing 'condition' field"))
+            if not st_out.decision:
+                errors.append(ValidationError(f_prefix, "Missing 'decision' field"))
+            if not st_out.reasoning:
+                errors.append(ValidationError(f_prefix, "Missing 'reasoning' field"))
+            for sql_field, expr in (
+                ("condition", st_out.condition),
+                ("adversarial_check", st_out.adversarial_check),
+            ):
+                if expr and "${" not in expr:
+                    sql_err = _validate_sql_condition(expr, st_schema)
+                    if sql_err is not None and sql_field == "condition":
+                        errors.append(
+                            ValidationError(
+                                f"{f_prefix}.{sql_field}", f"DuckDB parse error: {sql_err}"
+                            )
+                        )
 
     # Probe synthetic boundary inputs against [outcomes] to surface partition gaps (#2224)
     if sidecar.outcomes and not any(

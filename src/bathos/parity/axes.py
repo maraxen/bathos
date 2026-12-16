@@ -515,18 +515,21 @@ def compute_axes_and_clauses(
     cell_counts["tolerated_total"] = len(tolerated_total_keys)
 
     if decl_dev_cnt > 0 and any(
-        c.get("deviation_category") in ("defect", "policy")
+        c.get("deviation_category") in ("defect", "policy", "mixed")
         for c in all_counted
         if c.get("verdict") == "declared_deviation"
     ):
         deviations_by_category: dict[str, int] = {"defect": 0, "policy": 0}
+        mixed_cnt = 0
         total_input_keys: set[Any] = set()
         affected_input_keys: set[Any] = set()
         for c in all_counted:
             v = c.get("verdict")
             if v == "declared_deviation":
                 cat = str(c.get("deviation_category") or "").strip().lower()
-                if cat in deviations_by_category:
+                if cat == "mixed":
+                    mixed_cnt += 1
+                elif cat in deviations_by_category:
                     deviations_by_category[cat] += 1
             pir = c.get("per_input_results")
             if isinstance(pir, Mapping) and pir:
@@ -574,6 +577,8 @@ def compute_axes_and_clauses(
                     total_input_keys.add(inp_key)
                     if v == "declared_deviation":
                         affected_input_keys.add(inp_key)
+        if mixed_cnt > 0:
+            deviations_by_category["mixed"] = mixed_cnt
         cell_counts["deviations_by_category"] = deviations_by_category
         cell_counts["deviation_inputs_affected"] = len(affected_input_keys)
         cell_counts["deviation_inputs_total"] = len(total_input_keys)

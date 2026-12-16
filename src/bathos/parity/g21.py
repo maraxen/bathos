@@ -14,8 +14,13 @@ from typing import Any
 
 from bathos.parity.discrepancy import (
     DEVIATION_CATEGORIES,
+    PREDICTION_BASES,
     REFERENCE_DEFECT_BEHAVIOURS,
+    attribution_entry_sha256,
+    discrepancy_entry_sha256,
     extract_discrepancy_evidence_roles,
+    find_linked_attributions,
+    hypothesis_sha256,
     verify_published_values_transcription,
 )
 from bathos.parity.grader_core import GradeContext, _aware
@@ -27,8 +32,13 @@ from bathos.parity.judgement import (
     validate_recorded_judgement,
     validate_recorded_judgement_without_actor_check,
 )
-from bathos.parity.ledger import KIND_DISCREPANCY
+from bathos.parity.ledger import KIND_ATTRIBUTION, KIND_DISCREPANCY
 from bathos.parity.schema import compute_cell_id, is_sha256_hex
+from bathos.parity.selectors import (
+    SelectorEmptyMatchError,
+    SelectorSchemaError,
+    resolve_cell_selector,
+)
 from bathos.parity.store import ParityStore
 from bathos.schema import Run
 
@@ -38,6 +48,10 @@ FLAG_TRANSCRIPTION_UNVERIFIED = "transcription_unverified"
 FLAG_DEVIATION_UNEVIDENCED = "deviation_unevidenced"
 FLAG_DEVIATION_AFTER_RESULTS = "deviation_declared_after_results"
 FLAG_UNDECLARED_PAPER_CODE_GAP = "undeclared_paper_code_gap"
+FLAG_DISCREPANCY_BASIS_MISMATCH = "discrepancy_basis_mismatch"
+FLAG_PREDICTION_REFUTED = "prediction_refuted"
+FLAG_DISCREPANCY_CELL_LINK_MISMATCH = "discrepancy_cell_link_mismatch"
+FLAG_ATTRIBUTION_UNVERIFIED = "attribution_unverified"
 
 _DISPATCH_RE = re.compile(r"^dsp_[0-9a-f]{16}$")
 
@@ -190,7 +204,9 @@ def _check_authority_judgement(
     subj = rec.subject.strip()
     choice = rec.choice.strip()
     ref_ids = {
-        str(r["id"]) for r in refs if isinstance(r, Mapping) and isinstance(r.get("id"), str) and r["id"].strip()
+        str(r["id"])
+        for r in refs
+        if isinstance(r, Mapping) and isinstance(r.get("id"), str) and r["id"].strip()
     }
 
     # Subject must target this record_id (not another record) and must not target a different source.
@@ -207,7 +223,10 @@ def _check_authority_judgement(
 
     # Choice (or explicit subject source tag) must confirm auth_id, and never select another source.
     other_refs = ref_ids - {auth_id}
-    if any(other == choice or f"source:{other}" in subj or f"reference:{other}" in subj for other in other_refs):
+    if any(
+        other == choice or f"source:{other}" in subj or f"reference:{other}" in subj
+        for other in other_refs
+    ):
         return False, FLAG_AUTHORITY_JUDGEMENT_INVALID
     if not (
         auth_id == choice
@@ -403,6 +422,274 @@ def _check_route_p_clearing(
     return total_heldout >= min_floor
 
 
+def _run_script_fingerprints(run: Run | None) -> set[str]:
+    """Return script path / sha256 identifiers for detecting reused prior arm runs."""
+    if run is None:
+        return set()
+    fps: set[str] = set()
+    argv = getattr(run, "argv", None) or ()
+    for tok in argv:
+        if (
+            isinstance(tok, str)
+            and tok
+            and tok not in ("bth", "run", "python", "python3")
+            and not tok.startswith("-")
+            and ("/" in tok or tok.endswith((".py", ".sh", ".rs", ".jl")))
+        ):
+            fps.add(f"script:{tok}")
+    if not fps:
+        cmd = str(getattr(run, "command", "") or "").strip()
+        if cmd:
+            fps.add(f"cmd:{cmd}")
+    meta = _parse_metadata_dict(getattr(run, "metadata", None))
+    for k in ("script_path", "script_sha256", "evidence_script_sha256"):
+        v = meta.get(k)
+        if isinstance(v, str) and v.strip():
+            fps.add(f"{k}:{v.strip()}")
+    return fps
+
+
+def _verify_discrepancy_basis(
+    *,
+    entry: Mapping[str, Any],
+    discrepancy_doc: Mapping[str, Any] | None,
+    grade_context: GradeContext,
+    all_runs_by_id: Mapping[str, Run],
+    clock_runs_by_id: Mapping[str, Run],
+    results_start: datetime | None,
+    first_has_prior_runs: bool,
+    cell_evidence_run_ids: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Verify ledger freeze, prediction_basis hash integrity, and dual-clock invariants (§4.1–§4.2)."""
+    entry_id = str(entry.get("id", "")).strip()
+    created_id = str(entry.get("created", "")).strip()
+    raw_pb = entry.get("prediction_basis")
+    entry_pb = str(raw_pb).strip() if isinstance(raw_pb, str) else ""
+
+    disc_ledger_entry = None
+    if (
+        created_id
+        and grade_context.ledger_high_water_mark is not None
+        and created_id <= grade_context.ledger_high_water_mark
+    ):
+        disc_ledger_entry = next(
+            (
+                e
+                for e in grade_context.ledger_entries
+                if e.entry_id == created_id
+                and e.kind == KIND_DISCREPANCY
+                and e.record_id == grade_context.record_id
+            ),
+            None,
+        )
+
+    pl: dict[str, Any] = {}
+    if disc_ledger_entry is not None:
+        try:
+            loaded_pl = json.loads(disc_ledger_entry.payload)
+            if isinstance(loaded_pl, dict):
+                pl = loaded_pl
+        except (ValueError, TypeError):
+            pl = {}
+        if str(pl.get("discrepancy_id", "")) != entry_id:
+            disc_ledger_entry = None
+            pl = {}
+
+    frozen_pb = str(pl.get("prediction_basis") or entry_pb or "").strip()
+    raw_frozen_pcells = pl.get("resolved_predicted_cell_ids")
+    frozen_pcells: list[str] = (
+        sorted({str(c) for c in raw_frozen_pcells if str(c)})
+        if isinstance(raw_frozen_pcells, Sequence)
+        and not isinstance(raw_frozen_pcells, (str, bytes))
+        else []
+    )
+
+    if disc_ledger_entry is None:
+        basis_ok = frozen_pb not in ("pre_results", "pre_ablation")
+        return {
+            "ok": basis_ok,
+            "basis_flag": None if basis_ok else FLAG_DISCREPANCY_BASIS_MISMATCH,
+            "frozen_basis": frozen_pb,
+            "frozen_predicted_cell_ids": frozen_pcells,
+            "disc_ledger_entry": None,
+            "created_at": None,
+            "pre_results_ok": False,
+            "pre_ablation_ok": False,
+        }
+
+    created_at = _aware(disc_ledger_entry.appended_at)
+    cell_runs = [
+        clock_runs_by_id[str(rid)] for rid in cell_evidence_run_ids if str(rid) in clock_runs_by_id
+    ]
+    cell_first_start = min((_aware(r.timestamp) for r in cell_runs), default=None)
+    pre_results_ok = (
+        not first_has_prior_runs
+        and (results_start is None or created_at < results_start)
+        and (cell_first_start is None or created_at < cell_first_start)
+    )
+
+    current_entry_sha = discrepancy_entry_sha256(entry)
+    ledger_entry_sha = str(
+        pl.get("entry_sha256") or disc_ledger_entry.declaration_sha256 or ""
+    ).strip()
+
+    if pl.get("prediction_basis") and entry_pb and str(pl["prediction_basis"]) != entry_pb:
+        return {
+            "ok": False,
+            "basis_flag": FLAG_DISCREPANCY_BASIS_MISMATCH,
+            "frozen_basis": frozen_pb,
+            "frozen_predicted_cell_ids": frozen_pcells,
+            "disc_ledger_entry": disc_ledger_entry,
+            "created_at": created_at,
+            "pre_results_ok": False,
+            "pre_ablation_ok": False,
+        }
+
+    if frozen_pb == "pre_results":
+        hash_ok = current_entry_sha == disc_ledger_entry.declaration_sha256 and (
+            not ledger_entry_sha or current_entry_sha == ledger_entry_sha
+        )
+        ok = hash_ok and pre_results_ok
+        return {
+            "ok": ok,
+            "basis_flag": None if ok else FLAG_DISCREPANCY_BASIS_MISMATCH,
+            "frozen_basis": frozen_pb,
+            "frozen_predicted_cell_ids": frozen_pcells,
+            "disc_ledger_entry": disc_ledger_entry,
+            "created_at": created_at,
+            "pre_results_ok": ok,
+            "pre_ablation_ok": False,
+        }
+
+    if frozen_pb == "pre_ablation":
+        linked_attrs = (
+            find_linked_attributions(discrepancy_doc, entry_id)
+            if isinstance(discrepancy_doc, Mapping)
+            else []
+        )
+        frozen_hyp_sha = str(pl.get("hypothesis_sha256") or "").strip()
+        current_hyp_sha = hypothesis_sha256(
+            entry,
+            resolved_predicted_cell_ids=frozen_pcells,
+            linked_attributions=linked_attrs,
+        )
+        hyp_ok = bool(frozen_hyp_sha) and current_hyp_sha == frozen_hyp_sha
+
+        has_stage_b = bool(
+            entry.get("our_test_run_id")
+            or entry.get("reproduction_run_id")
+            or entry.get("effect")
+            or any(
+                isinstance(arm, Mapping) and bool(arm.get("run_id"))
+                for attr in linked_attrs
+                for arm in (attr.get("arms") or [])
+            )
+            or (ledger_entry_sha and current_entry_sha != ledger_entry_sha)
+        )
+        stage_b_ok = True
+        if has_stage_b:
+            attr_entries = [
+                e
+                for e in grade_context.ledger_entries
+                if e.kind == KIND_ATTRIBUTION
+                and e.record_id == grade_context.record_id
+                and (
+                    grade_context.ledger_high_water_mark is None
+                    or e.entry_id <= grade_context.ledger_high_water_mark
+                )
+            ]
+            latest_attr_pl: dict[str, Any] | None = None
+            for ae in attr_entries:
+                try:
+                    apl = json.loads(ae.payload)
+                except (ValueError, TypeError):
+                    apl = {}
+                if isinstance(apl, dict) and str(apl.get("discrepancy_id", "")) == entry_id:
+                    latest_attr_pl = apl
+            expected_attr_sha = attribution_entry_sha256(entry, linked_attrs)
+            if latest_attr_pl is None or (
+                str(latest_attr_pl.get("hypothesis_sha256", "")) != frozen_hyp_sha
+                or str(latest_attr_pl.get("entry_sha256", "")) != current_entry_sha
+                or str(latest_attr_pl.get("attribution_sha256", "")) != expected_attr_sha
+            ):
+                stage_b_ok = False
+
+        # Uncached run clock: baseline results must exist and T2 < min(arm_first_start)
+        arm_run_ids: list[str] = []
+        for attr in linked_attrs:
+            for arm in attr.get("arms") or []:
+                if isinstance(arm, Mapping) and arm.get("run_id"):
+                    arm_run_ids.append(str(arm["run_id"]).strip())
+        test_run_ids = list(arm_run_ids)
+        for rk in ("our_test_run_id", "reproduction_run_id"):
+            rv = entry.get(rk)
+            if isinstance(rv, str) and rv.strip():
+                test_run_ids.append(rv.strip())
+
+        clock_ok = results_start is not None
+        if clock_ok:
+            arm_script_fps: set[str] = set()
+            cited_timestamps: list[datetime] = []
+            for rid in test_run_ids:
+                r_obj = clock_runs_by_id.get(rid) or all_runs_by_id.get(rid)
+                if r_obj is None or r_obj.status != "completed":
+                    clock_ok = False
+                    break
+                cited_timestamps.append(_aware(r_obj.timestamp))
+                if rid in arm_run_ids:
+                    arm_script_fps.update(_run_script_fingerprints(r_obj))
+            if clock_ok and arm_script_fps:
+                seen_pool = list(clock_runs_by_id.values()) + list(all_runs_by_id.values())
+                for cand in seen_pool:
+                    if cand is None or cand.status != "completed":
+                        continue
+                    if _run_script_fingerprints(cand) & arm_script_fps:
+                        cited_timestamps.append(_aware(cand.timestamp))
+            if clock_ok and cited_timestamps:
+                min_arm_start = min(cited_timestamps)
+                if not (created_at < min_arm_start):
+                    clock_ok = False
+
+        ok = hyp_ok and stage_b_ok and clock_ok
+        return {
+            "ok": ok,
+            "basis_flag": None if ok else FLAG_DISCREPANCY_BASIS_MISMATCH,
+            "frozen_basis": frozen_pb,
+            "frozen_predicted_cell_ids": frozen_pcells,
+            "disc_ledger_entry": disc_ledger_entry,
+            "created_at": created_at,
+            "pre_results_ok": ok and pre_results_ok,
+            "pre_ablation_ok": ok,
+        }
+
+    # post_hoc or legacy omitted prediction_basis
+    if frozen_pb == "post_hoc":
+        hash_ok = current_entry_sha == disc_ledger_entry.declaration_sha256 and (
+            not ledger_entry_sha or current_entry_sha == ledger_entry_sha
+        )
+        return {
+            "ok": hash_ok,
+            "basis_flag": None if hash_ok else FLAG_DISCREPANCY_BASIS_MISMATCH,
+            "frozen_basis": frozen_pb,
+            "frozen_predicted_cell_ids": frozen_pcells,
+            "disc_ledger_entry": disc_ledger_entry,
+            "created_at": created_at,
+            "pre_results_ok": False,
+            "pre_ablation_ok": False,
+        }
+
+    return {
+        "ok": True,
+        "basis_flag": None,
+        "frozen_basis": frozen_pb,
+        "frozen_predicted_cell_ids": frozen_pcells,
+        "disc_ledger_entry": disc_ledger_entry,
+        "created_at": created_at,
+        "pre_results_ok": pre_results_ok,
+        "pre_ablation_ok": False,
+    }
+
+
 def _satisfies_317_6(
     *,
     entry: Mapping[str, Any],
@@ -417,54 +704,34 @@ def _satisfies_317_6(
     judgement_mark: str | None,
     results_start: datetime | None,
     first_has_prior_runs: bool,
+    discrepancy_doc: Mapping[str, Any] | None = None,
 ) -> bool:
     """Evaluate the §3.17.6 predicate: anchored before results OR complete route-P clearing."""
-    entry_id = str(entry.get("id", "")).strip()
-    created_id = str(entry.get("created", "")).strip()
-    if not created_id or grade_context.ledger_high_water_mark is None:
-        return False
-    if created_id > grade_context.ledger_high_water_mark:
-        return False
-
-    disc_ledger_entry = next(
-        (
-            e
-            for e in grade_context.ledger_entries
-            if e.entry_id == created_id
-            and e.kind == KIND_DISCREPANCY
-            and e.record_id == grade_context.record_id
-        ),
-        None,
+    basis = _verify_discrepancy_basis(
+        entry=entry,
+        discrepancy_doc=discrepancy_doc,
+        grade_context=grade_context,
+        all_runs_by_id=runs_by_id,
+        clock_runs_by_id=clock_runs_by_id,
+        results_start=results_start,
+        first_has_prior_runs=first_has_prior_runs,
+        cell_evidence_run_ids=cell_row.get("evidence_run_ids", ()),
     )
-    if disc_ledger_entry is None:
+    if not basis["ok"]:
         return False
-    try:
-        pl = json.loads(disc_ledger_entry.payload)
-    except (ValueError, TypeError):
-        pl = {}
-    if str(pl.get("discrepancy_id", "")) != entry_id:
+    if basis["disc_ledger_entry"] is None or basis["created_at"] is None:
         return False
-
-    created_at = _aware(disc_ledger_entry.appended_at)
-    cell_runs = [
-        clock_runs_by_id[str(rid)]
-        for rid in cell_row.get("evidence_run_ids", [])
-        if str(rid) in clock_runs_by_id
-    ]
-    cell_first_start = min((_aware(r.timestamp) for r in cell_runs), default=None)
-
-    anchored_pre_results = (
-        not first_has_prior_runs
-        and (results_start is None or created_at < results_start)
-        and (cell_first_start is None or created_at < cell_first_start)
-    )
-    if anchored_pre_results:
+    frozen_pb = str(basis["frozen_basis"])
+    if basis["pre_results_ok"]:
         return True
+    if frozen_pb == "pre_results":
+        # Falsely labelled pre_results after results never degrades into Route P
+        return False
 
     return _check_route_p_clearing(
-        entry_id=entry_id,
-        created_id=created_id,
-        created_at=created_at,
+        entry_id=str(entry.get("id", "")).strip(),
+        created_id=str(entry.get("created", "")).strip(),
+        created_at=basis["created_at"],
         declaration=declaration,
         first_decl=first_decl,
         cell_row=cell_row,
@@ -475,7 +742,9 @@ def _satisfies_317_6(
     )
 
 
-def _fail_cell(cell_row: dict[str, Any], flag: str, *, discrepancy_ids: list[str] | None = None) -> None:
+def _fail_cell(
+    cell_row: dict[str, Any], flag: str, *, discrepancy_ids: list[str] | None = None
+) -> None:
     cell_row["verdict"] = "fail"
     if flag not in cell_row["flags"]:
         cell_row["flags"].append(flag)
@@ -497,17 +766,24 @@ def evaluate_g21_record(
     judgement_mark: str | None,
     results_start: datetime | None,
     first_has_prior_runs: bool,
+    baseline_manifests_by_cell: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    effective_uses_by_cell_id: Mapping[str, Mapping[str, Any]] | None = None,
+    tols_by_id: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run first-class G21 checks over *evaluated_cells* in place."""
     expected_slug_norm = expected_project_slug.strip().lower()
     refs = declaration.get("reference", [])
     ref_ids = frozenset(
-        str(r["id"]) for r in refs if isinstance(r, Mapping) and isinstance(r.get("id"), str) and r["id"].strip()
+        str(r["id"])
+        for r in refs
+        if isinstance(r, Mapping) and isinstance(r.get("id"), str) and r["id"].strip()
     )
     spec_source_ids = frozenset(
         str(r["id"])
         for r in refs
-        if isinstance(r, Mapping) and r.get("role") == "specification" and isinstance(r.get("id"), str)
+        if isinstance(r, Mapping)
+        and r.get("role") == "specification"
+        and isinstance(r.get("id"), str)
     )
 
     # 1. [reference_set] authority judgement gate (§3.14.1)
@@ -551,7 +827,11 @@ def evaluate_g21_record(
     entries_by_id: dict[str, Mapping[str, Any]] = {}
     if isinstance(discrepancy_doc, Mapping):
         for entry in discrepancy_doc.get("discrepancy", []):
-            if isinstance(entry, Mapping) and isinstance(entry.get("id"), str) and entry["id"].strip():
+            if (
+                isinstance(entry, Mapping)
+                and isinstance(entry.get("id"), str)
+                and entry["id"].strip()
+            ):
                 entries_by_id[entry["id"].strip()] = entry
 
     normal_passing_cell_ids = frozenset(
@@ -561,18 +841,91 @@ def evaluate_g21_record(
         and not collect_plan_cell_discrepancy_ids(plan_by_cell_id.get(str(c["cell_id"]), {}))
         and not (
             isinstance(plan_by_cell_id.get(str(c["cell_id"]), {}).get("incompatibility"), Mapping)
-            and plan_by_cell_id[str(c["cell_id"])]["incompatibility"].get("class") == "reference_defect"
+            and plan_by_cell_id[str(c["cell_id"])]["incompatibility"].get("class")
+            == "reference_defect"
         )
     )
 
     is_black_box = str(declaration.get("parity", {}).get("instrumentation", "")) == "black_box"
 
+    # Pre-resolve discrepancy bases, predicted_cells, and [[cell_plan]] link consistency (§4.1–§4.3)
+    all_plan_cells = [
+        dict(pc) for pc in declaration.get("cell_plan", []) if isinstance(pc, Mapping)
+    ]
+    cells_by_id: dict[str, dict[str, Any]] = {str(c["cell_id"]): c for c in evaluated_cells}
+
+    inline_cited_by_did: dict[str, set[str]] = {}
+    for cid_p, pc in plan_by_cell_id.items():
+        for pdid in collect_plan_cell_discrepancy_ids(pc):
+            inline_cited_by_did.setdefault(pdid, set()).add(cid_p)
+
+    basis_info_by_did: dict[str, dict[str, Any]] = {}
+    link_mismatch_cids: set[str] = set()
+    predicted_links_by_cid: dict[str, list[str]] = {}
+
+    for did, entry in entries_by_id.items():
+        disk_pcells: list[str] = []
+        if "predicted_cells" in entry and all_plan_cells:
+            try:
+                disk_pcells = resolve_cell_selector(
+                    entry["predicted_cells"], all_plan_cells, allow_domain_scope=False
+                )
+            except (SelectorSchemaError, SelectorEmptyMatchError):
+                disk_pcells = []
+
+        # Collect evidence_run_ids across cited or predicted cells for pre_results clock check
+        rel_cids = set(inline_cited_by_did.get(did, ())) | set(disk_pcells)
+        rel_ev_rids: list[str] = []
+        for rcid in sorted(rel_cids):
+            crow = cells_by_id.get(rcid)
+            if crow is not None:
+                rel_ev_rids.extend(str(r) for r in (crow.get("evidence_run_ids") or ()))
+
+        binfo = _verify_discrepancy_basis(
+            entry=entry,
+            discrepancy_doc=discrepancy_doc,
+            grade_context=grade_context,
+            all_runs_by_id=all_runs_by_id,
+            clock_runs_by_id=clock_runs_by_id,
+            results_start=results_start,
+            first_has_prior_runs=first_has_prior_runs,
+            cell_evidence_run_ids=rel_ev_rids,
+        )
+        basis_info_by_did[did] = binfo
+        eff_pcells = list(binfo["frozen_predicted_cell_ids"]) or disk_pcells
+        inline_set = inline_cited_by_did.get(did, set())
+        if "predicted_cells" in entry and inline_set and inline_set != set(eff_pcells):
+            link_mismatch_cids.update(inline_set ^ set(eff_pcells))
+            link_mismatch_cids.update(inline_set)
+
+        for pcid in binfo["frozen_predicted_cell_ids"] or disk_pcells:
+            predicted_links_by_cid.setdefault(pcid, []).append(did)
+
+        if not binfo["ok"] and binfo["basis_flag"] == FLAG_DISCREPANCY_BASIS_MISMATCH:
+            for fail_cid in sorted(rel_cids):
+                crow = cells_by_id.get(fail_cid)
+                if crow is not None and crow.get("verdict") not in ("waived", "not_covered"):
+                    _fail_cell(crow, FLAG_DISCREPANCY_BASIS_MISMATCH, discrepancy_ids=[did])
+
+    for bad_cid in sorted(link_mismatch_cids):
+        crow = cells_by_id.get(bad_cid)
+        if crow is not None and crow.get("verdict") not in ("waived", "not_covered"):
+            _fail_cell(crow, FLAG_DISCREPANCY_CELL_LINK_MISMATCH)
+
     for cell_row in evaluated_cells:
         cid = str(cell_row["cell_id"])
         plan_cell = plan_by_cell_id.get(cid, {})
         incompat = plan_cell.get("incompatibility")
-        is_ref_defect = isinstance(incompat, Mapping) and incompat.get("class") == "reference_defect"
+        is_ref_defect = (
+            isinstance(incompat, Mapping) and incompat.get("class") == "reference_defect"
+        )
         cited_ids = collect_plan_cell_discrepancy_ids(plan_cell)
+        if (
+            not cited_ids
+            and cid in predicted_links_by_cid
+            and (is_ref_defect or cell_row.get("verdict") == "fail")
+        ):
+            cited_ids = sorted(set(predicted_links_by_cid[cid]))
 
         if not is_ref_defect and not cited_ids:
             continue
@@ -581,8 +934,181 @@ def evaluate_g21_record(
         if existing_flags & _HARD_FAIL_FLAGS:
             continue
 
-        if len(cited_ids) != 1:
+        if cid in link_mismatch_cids:
+            _fail_cell(cell_row, FLAG_DISCREPANCY_CELL_LINK_MISMATCH, discrepancy_ids=cited_ids)
+            continue
+
+        if len(cited_ids) == 0:
             _fail_cell(cell_row, FLAG_DEVIATION_UNEVIDENCED, discrepancy_ids=cited_ids)
+            continue
+
+        if len(cited_ids) > 1:
+            raw_attrs_doc = (
+                discrepancy_doc.get("attribution") if isinstance(discrepancy_doc, Mapping) else None
+            )
+            matching_suite = False
+            if isinstance(raw_attrs_doc, Sequence) and not isinstance(raw_attrs_doc, (str, bytes)):
+                cited_set = set(cited_ids)
+                for attr_s in raw_attrs_doc:
+                    if not isinstance(attr_s, Mapping):
+                        continue
+                    suite_causes = {
+                        str(x).strip() for x in (attr_s.get("causes") or ()) if str(x).strip()
+                    }
+                    if cited_set <= suite_causes:
+                        matching_suite = True
+                        break
+            if not matching_suite:
+                _fail_cell(cell_row, FLAG_ATTRIBUTION_UNVERIFIED, discrepancy_ids=cited_ids)
+                if FLAG_DEVIATION_UNEVIDENCED not in cell_row["flags"]:
+                    cell_row["flags"].append(FLAG_DEVIATION_UNEVIDENCED)
+                continue
+
+            missing_dids = [d for d in cited_ids if d not in entries_by_id]
+            if missing_dids:
+                flag = (
+                    FLAG_UNDECLARED_PAPER_CODE_GAP if is_black_box else FLAG_DEVIATION_UNEVIDENCED
+                )
+                _fail_cell(cell_row, flag, discrepancy_ids=cited_ids)
+                continue
+
+            has_bug_compat = False
+            basis_mismatch_hit = False
+            all_ev_ok = True
+            all_317_6_ok = True
+            cats_found: set[str] = set()
+            bug_compat_did = ""
+
+            for d_sub in cited_ids:
+                e_sub = entries_by_id[d_sub]
+                cb_sub = _verify_discrepancy_basis(
+                    entry=e_sub,
+                    discrepancy_doc=discrepancy_doc,
+                    grade_context=grade_context,
+                    all_runs_by_id=all_runs_by_id,
+                    clock_runs_by_id=clock_runs_by_id,
+                    results_start=results_start,
+                    first_has_prior_runs=first_has_prior_runs,
+                    cell_evidence_run_ids=cell_row.get("evidence_run_ids", ()),
+                )
+                if not cb_sub["ok"] and cb_sub["basis_flag"] == FLAG_DISCREPANCY_BASIS_MISMATCH:
+                    basis_mismatch_hit = True
+                    break
+
+                k_sub = str(e_sub.get("kind", "")).strip()
+                wf_sub = str(e_sub.get("we_follow", "")).strip()
+                is_entry_bug_compat = (
+                    is_ref_defect and str(incompat.get("behaviour", "")).strip() == "bug_compatible"
+                ) or str(e_sub.get("behaviour", "")).strip() == "bug_compatible"
+                if is_entry_bug_compat:
+                    has_bug_compat = True
+                    if not bug_compat_did:
+                        bug_compat_did = d_sub
+                    continue
+
+                if k_sub == "code_defect":
+                    if not wf_sub or wf_sub == "neither" or (ref_ids and wf_sub not in ref_ids):
+                        all_ev_ok = False
+                        break
+                    ev_ok_s, _ = _check_three_evidence_items(
+                        entry=e_sub,
+                        cell_row=cell_row,
+                        runs_by_id=all_runs_by_id,
+                        expected_slug_norm=expected_slug_norm,
+                        normal_passing_cell_ids=normal_passing_cell_ids,
+                    )
+                    if not ev_ok_s:
+                        all_ev_ok = False
+                        break
+                elif k_sub == "policy_difference":
+                    reason_s = str(e_sub.get("reason", "")).strip()
+                    if (
+                        wf_sub != "neither"
+                        or not reason_s
+                        or not _validate_format_citation(e_sub, spec_source_ids=spec_source_ids)
+                    ):
+                        all_ev_ok = False
+                        break
+                    ev_ok_s, our_run_s = _check_three_evidence_items(
+                        entry=e_sub,
+                        cell_row=cell_row,
+                        runs_by_id=all_runs_by_id,
+                        expected_slug_norm=expected_slug_norm,
+                        normal_passing_cell_ids=normal_passing_cell_ids,
+                    )
+                    if not ev_ok_s or our_run_s is None:
+                        all_ev_ok = False
+                        break
+                    t_actor = resolve_test_run_actor(our_run_s)
+                    jid_s = str(e_sub.get("judgement_id", "")).strip()
+                    if t_actor is None or not jid_s or judgement_mark is None:
+                        all_ev_ok = False
+                        break
+                    try:
+                        validate_recorded_judgement(
+                            store.root,
+                            jid_s,
+                            "resolve_discrepancy",
+                            not_actor=t_actor,
+                            up_to=judgement_mark,
+                        )
+                    except JudgementError:
+                        all_ev_ok = False
+                        break
+                else:
+                    all_ev_ok = False
+                    break
+
+                if not _satisfies_317_6(
+                    entry=e_sub,
+                    declaration=declaration,
+                    first_decl=first_decl,
+                    cell_row=cell_row,
+                    store=store,
+                    grade_context=grade_context,
+                    runs_by_id=all_runs_by_id,
+                    clock_runs_by_id=clock_runs_by_id,
+                    expected_slug_norm=expected_slug_norm,
+                    judgement_mark=judgement_mark,
+                    results_start=results_start,
+                    first_has_prior_runs=first_has_prior_runs,
+                    discrepancy_doc=discrepancy_doc,
+                ):
+                    all_317_6_ok = False
+
+                cats_found.add(DEVIATION_CATEGORIES.get(k_sub, "defect"))
+
+            if basis_mismatch_hit:
+                _fail_cell(cell_row, FLAG_DISCREPANCY_BASIS_MISMATCH, discrepancy_ids=cited_ids)
+                continue
+            if has_bug_compat:
+                cell_row["verdict"] = "fail"
+                cell_row["reproduces_defect"] = bug_compat_did
+                cell_row["discrepancy_ids"] = list(cited_ids)
+                continue
+            if not all_ev_ok:
+                _fail_cell(cell_row, FLAG_DEVIATION_UNEVIDENCED, discrepancy_ids=cited_ids)
+                continue
+            if not all_317_6_ok:
+                _fail_cell(cell_row, FLAG_DEVIATION_AFTER_RESULTS, discrepancy_ids=cited_ids)
+                continue
+            if not (existing_flags & _BLOCKING_INCONCLUSIVE_FLAGS) and cell_row.get(
+                "verdict"
+            ) not in (
+                "inconclusive",
+                "contested",
+                "waived",
+                "not_covered",
+            ):
+                cell_row["verdict"] = "declared_deviation"
+                if "kind_shortfall" in cell_row["flags"]:
+                    cell_row["flags"] = [f for f in cell_row["flags"] if f != "kind_shortfall"]
+            cell_row["deviation_category"] = (
+                "mixed"
+                if len(cats_found) >= 2
+                else (next(iter(cats_found)) if cats_found else "defect")
+            )
+            cell_row["discrepancy_ids"] = list(cited_ids)
             continue
 
         did = cited_ids[0]
@@ -590,6 +1116,20 @@ def evaluate_g21_record(
         if entry is None:
             flag = FLAG_UNDECLARED_PAPER_CODE_GAP if is_black_box else FLAG_DEVIATION_UNEVIDENCED
             _fail_cell(cell_row, flag, discrepancy_ids=[did])
+            continue
+
+        cell_basis = _verify_discrepancy_basis(
+            entry=entry,
+            discrepancy_doc=discrepancy_doc,
+            grade_context=grade_context,
+            all_runs_by_id=all_runs_by_id,
+            clock_runs_by_id=clock_runs_by_id,
+            results_start=results_start,
+            first_has_prior_runs=first_has_prior_runs,
+            cell_evidence_run_ids=cell_row.get("evidence_run_ids", ()),
+        )
+        if not cell_basis["ok"] and cell_basis["basis_flag"] == FLAG_DISCREPANCY_BASIS_MISMATCH:
+            _fail_cell(cell_row, FLAG_DISCREPANCY_BASIS_MISMATCH, discrepancy_ids=[did])
             continue
 
         kind = str(entry.get("kind", "")).strip()
@@ -600,7 +1140,12 @@ def evaluate_g21_record(
             if behaviour not in REFERENCE_DEFECT_BEHAVIOURS:
                 _fail_cell(cell_row, FLAG_DEVIATION_UNEVIDENCED, discrepancy_ids=[did])
                 continue
-            if kind != "code_defect" or not we_follow or we_follow == "neither" or (ref_ids and we_follow not in ref_ids):
+            if (
+                kind != "code_defect"
+                or not we_follow
+                or we_follow == "neither"
+                or (ref_ids and we_follow not in ref_ids)
+            ):
                 _fail_cell(cell_row, FLAG_DEVIATION_UNEVIDENCED, discrepancy_ids=[did])
                 continue
             if behaviour == "bug_compatible":
@@ -633,11 +1178,15 @@ def evaluate_g21_record(
                 judgement_mark=judgement_mark,
                 results_start=results_start,
                 first_has_prior_runs=first_has_prior_runs,
+                discrepancy_doc=discrepancy_doc,
             ):
-                _fail_cell(cell_row, FLAG_DEVIATION_AFTER_RESULTS, discrepancy_ids=[did])
+                fail_flag = cell_basis["basis_flag"] or FLAG_DEVIATION_AFTER_RESULTS
+                _fail_cell(cell_row, fail_flag, discrepancy_ids=[did])
                 continue
 
-            if not (existing_flags & _BLOCKING_INCONCLUSIVE_FLAGS) and cell_row.get("verdict") not in ("inconclusive", "contested", "waived", "not_covered"):
+            if not (existing_flags & _BLOCKING_INCONCLUSIVE_FLAGS) and cell_row.get(
+                "verdict"
+            ) not in ("inconclusive", "contested", "waived", "not_covered"):
                 cell_row["verdict"] = "declared_deviation"
                 if "kind_shortfall" in cell_row["flags"]:
                     cell_row["flags"] = [f for f in cell_row["flags"] if f != "kind_shortfall"]
@@ -695,11 +1244,15 @@ def evaluate_g21_record(
                 judgement_mark=judgement_mark,
                 results_start=results_start,
                 first_has_prior_runs=first_has_prior_runs,
+                discrepancy_doc=discrepancy_doc,
             ):
-                _fail_cell(cell_row, FLAG_DEVIATION_AFTER_RESULTS, discrepancy_ids=[did])
+                fail_flag = cell_basis["basis_flag"] or FLAG_DEVIATION_AFTER_RESULTS
+                _fail_cell(cell_row, fail_flag, discrepancy_ids=[did])
                 continue
 
-            if not (existing_flags & _BLOCKING_INCONCLUSIVE_FLAGS) and cell_row.get("verdict") not in ("inconclusive", "contested", "waived", "not_covered"):
+            if not (existing_flags & _BLOCKING_INCONCLUSIVE_FLAGS) and cell_row.get(
+                "verdict"
+            ) not in ("inconclusive", "contested", "waived", "not_covered"):
                 cell_row["verdict"] = "declared_deviation"
                 if "kind_shortfall" in cell_row["flags"]:
                     cell_row["flags"] = [f for f in cell_row["flags"] if f != "kind_shortfall"]
@@ -732,8 +1285,10 @@ def evaluate_g21_record(
                 judgement_mark=judgement_mark,
                 results_start=results_start,
                 first_has_prior_runs=first_has_prior_runs,
+                discrepancy_doc=discrepancy_doc,
             ):
-                _fail_cell(cell_row, FLAG_DEVIATION_AFTER_RESULTS, discrepancy_ids=[did])
+                fail_flag = cell_basis["basis_flag"] or FLAG_DEVIATION_AFTER_RESULTS
+                _fail_cell(cell_row, fail_flag, discrepancy_ids=[did])
                 continue
             cell_row["verdict"] = "declared_deviation"
             if "kind_shortfall" in cell_row["flags"]:
@@ -745,9 +1300,186 @@ def evaluate_g21_record(
         # Any other entry kind (contradiction / omission / ambiguity / un-incompat code_defect) on a deviation cell
         _fail_cell(cell_row, FLAG_DEVIATION_UNEVIDENCED, discrepancy_ids=[did])
 
+    # 3b. Counterfactual [[attribution]] evaluation (#4126)
+    from bathos.parity.attribution import evaluate_attribution_suites
+
+    uses_map = {
+        str(u["id"]): u
+        for u in (declaration.get("use") or ())
+        if isinstance(u, Mapping) and isinstance(u.get("id"), str)
+    }
+    attr_res = evaluate_attribution_suites(
+        declaration=declaration,
+        discrepancy_doc=discrepancy_doc,
+        evaluated_cells=evaluated_cells,
+        store=store,
+        all_runs_by_id=all_runs_by_id,
+        clock_runs_by_id=clock_runs_by_id,
+        baseline_manifests_by_cell=baseline_manifests_by_cell or {},
+        effective_uses_by_cell_id=effective_uses_by_cell_id or {},
+        uses_by_id=uses_map,
+        tols_by_id=tols_by_id or {},
+        expected_project_slug=expected_project_slug,
+        record_id=grade_context.record_id,
+        parity_mode=str(declaration.get("parity", {}).get("mode", "confirmatory")),
+    )
+    if attr_res.get("present") and not attr_res.get("verified"):
+        for s_item in attr_res.get("suites") or ():
+            if not isinstance(s_item, Mapping) or s_item.get("verified"):
+                continue
+            s_causes = {str(x) for x in (s_item.get("causes") or ())}
+            for crow in evaluated_cells:
+                c_dids = {str(x) for x in (crow.get("discrepancy_ids") or ())}
+                if (c_dids & s_causes or crow.get("reproduces_defect") in s_causes) and crow.get(
+                    "verdict"
+                ) != "waived":
+                    if FLAG_ATTRIBUTION_UNVERIFIED not in crow["flags"]:
+                        crow["flags"].append(FLAG_ATTRIBUTION_UNVERIFIED)
+                    if not crow.get("reproduces_defect"):
+                        crow["verdict"] = "fail"
+
+    # 4. Deterministic causal prediction adjudication (§4.3)
+    adjudications: dict[str, dict[str, Any]] = {}
+    has_prediction_metadata = any(
+        isinstance(e, Mapping) and ("prediction_basis" in e or "predicted_cells" in e)
+        for e in entries_by_id.values()
+    )
+    if has_prediction_metadata:
+        non_waived_cids = {
+            str(c["cell_id"])
+            for c in evaluated_cells
+            if c.get("verdict") not in ("waived", "not_covered")
+        }
+        has_attr_suites = bool(attr_res.get("present") and attr_res.get("verified"))
+        attr_cause_cells = attr_res.get("cause_attributed_cells") or {}
+        for did in sorted(entries_by_id):
+            entry = entries_by_id[did]
+            binfo = basis_info_by_did[did]
+            frozen_pb = str(binfo["frozen_basis"] or entry.get("prediction_basis") or "post_hoc")
+            P = set(binfo["frozen_predicted_cell_ids"])
+            attributed_cids = {
+                str(c["cell_id"])
+                for c in evaluated_cells
+                if did in (c.get("discrepancy_ids") or ()) or c.get("reproduces_defect") == did
+            }
+            target_cids = (P | attributed_cids) & non_waived_cids
+            has_incomplete = any(
+                cells_by_id[tcid].get("verdict") in ("inconclusive", "not_run")
+                for tcid in target_cids
+                if tcid in cells_by_id
+            )
+
+            adj_flags: list[str] = []
+            if not binfo["ok"] and binfo["basis_flag"]:
+                adj_flags.append(str(binfo["basis_flag"]))
+
+            if has_incomplete:
+                adjudications[did] = {
+                    "discrepancy_id": did,
+                    "prediction_basis": frozen_pb,
+                    "adjudication_status": "incomplete",
+                    "predicted_cell_ids": sorted(P),
+                    "flags": adj_flags,
+                }
+                continue
+
+            if frozen_pb == "post_hoc" or "predicted_cells" not in entry or not P:
+                adjudications[did] = {
+                    "discrepancy_id": did,
+                    "prediction_basis": "post_hoc"
+                    if frozen_pb not in PREDICTION_BASES
+                    else frozen_pb,
+                    "adjudication_status": "post_hoc",
+                    "predicted_cell_ids": sorted(P),
+                    "flags": adj_flags,
+                }
+                continue
+
+            # Compute F_cause over non-waived failing/attributed cells
+            if has_attr_suites and did in attr_cause_cells:
+                F_cause = {str(x) for x in attr_cause_cells[did]} & non_waived_cids
+            else:
+                F_cause = set()
+                for cid_k in non_waived_cids:
+                    crow = cells_by_id[cid_k]
+                    ver = crow.get("verdict")
+                    c_dids = {str(x) for x in (crow.get("discrepancy_ids") or ())}
+                    is_failed = (
+                        ver in ("fail", "declared_deviation")
+                        or crow.get("reproduces_defect") == did
+                    )
+                    if not is_failed:
+                        continue
+                    if (
+                        did in c_dids
+                        or crow.get("reproduces_defect") == did
+                        or (len(entries_by_id) == 1 and not has_attr_suites and not c_dids)
+                    ):
+                        F_cause.add(cid_k)
+
+            if F_cause == P:
+                adjudications[did] = {
+                    "discrepancy_id": did,
+                    "prediction_basis": frozen_pb,
+                    "adjudication_status": "confirmed",
+                    "predicted_cell_ids": sorted(P),
+                    "observed_cell_ids": sorted(F_cause),
+                    "precision": 1.0,
+                    "recall": 1.0,
+                    "unpredicted_failures": [],
+                    "overpredicted_cells": [],
+                    "flags": adj_flags,
+                }
+            elif P & F_cause:
+                unpred = sorted(F_cause - P)
+                overpred = sorted(P - F_cause)
+                prec = len(P & F_cause) / len(P)
+                rec = len(P & F_cause) / len(F_cause)
+                for ucid in unpred:
+                    ucrow = cells_by_id.get(ucid)
+                    if ucrow is not None:
+                        _fail_cell(ucrow, "unpredicted_failure", discrepancy_ids=[did])
+                adjudications[did] = {
+                    "discrepancy_id": did,
+                    "prediction_basis": frozen_pb,
+                    "adjudication_status": "partial",
+                    "predicted_cell_ids": sorted(P),
+                    "observed_cell_ids": sorted(F_cause),
+                    "precision": prec,
+                    "recall": rec,
+                    "unpredicted_failures": unpred,
+                    "overpredicted_cells": overpred,
+                    "flags": adj_flags,
+                }
+            else:
+                if FLAG_PREDICTION_REFUTED not in adj_flags:
+                    adj_flags.append(FLAG_PREDICTION_REFUTED)
+                for rcid in sorted(P | attributed_cids):
+                    rcrow = cells_by_id.get(rcid)
+                    if rcrow is None or rcrow.get("verdict") in ("waived", "not_covered"):
+                        continue
+                    if FLAG_PREDICTION_REFUTED not in rcrow["flags"]:
+                        rcrow["flags"].append(FLAG_PREDICTION_REFUTED)
+                    if rcrow.get("verdict") == "declared_deviation":
+                        rcrow["verdict"] = "fail"
+                adjudications[did] = {
+                    "discrepancy_id": did,
+                    "prediction_basis": frozen_pb,
+                    "adjudication_status": "refuted",
+                    "predicted_cell_ids": sorted(P),
+                    "observed_cell_ids": sorted(F_cause),
+                    "precision": 0.0,
+                    "recall": 0.0,
+                    "unpredicted_failures": sorted(F_cause),
+                    "overpredicted_cells": sorted(P),
+                    "flags": adj_flags,
+                }
+
     return {
         "authority_ok": True,
         "authority_flag": None,
         "transcription_ok": trans_ok,
         "transcription_reasons": trans_reasons,
+        **({"adjudications": adjudications} if adjudications else {}),
+        **({"attribution": attr_res} if attr_res.get("present") else {}),
     }

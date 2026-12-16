@@ -344,6 +344,8 @@ class BlastRadiusReport:
     #: skipped because the catalog was locked, and sidecar/manifest texts that were
     #: only partly searched. Does not change what `unaffected_run_ids` means.
     warnings: list[str] = field(default_factory=list)
+    #: Standalone parity record IDs implicated by ``parity_setting`` anchors (#7096 P5).
+    affected_records: list[str] = field(default_factory=list)
 
     @property
     def unverifiable_run_ids(self) -> list[str]:
@@ -847,9 +849,7 @@ def _assess_sidecar_run(
     return "unaffected", None
 
 
-def _one_way_path_sources(
-    run: Run, art_path: str, ctx: _MatchContext
-) -> dict[str, list[str]]:
+def _one_way_path_sources(run: Run, art_path: str, ctx: _MatchContext) -> dict[str, list[str]]:
     """One-way path-boundary-aware search for *art_path* across run fields and sidecar/manifest texts."""
     art_norm = posixpath.normpath(art_path.replace("\\", "/"))
     if not art_norm or art_norm == ".":
@@ -878,9 +878,7 @@ def _one_way_path_sources(
     return {art_path: labels} if labels else {}
 
 
-def _one_way_digest_sources(
-    run: Run, art_digest: str, ctx: _MatchContext
-) -> dict[str, list[str]]:
+def _one_way_digest_sources(run: Run, art_digest: str, ctx: _MatchContext) -> dict[str, list[str]]:
     """One-way hex-boundary search for *art_digest* across run fields and sidecar/manifest texts."""
     hex_part = art_digest.lower().removeprefix("sha256:").strip()
     if len(hex_part) < 4:
@@ -1042,7 +1040,9 @@ def _resolve_instrument_spec(
         try:
             spec_obj = SpecifierSet(spec_str, prereleases=True)
         except InvalidSpecifier as exc:
-            raise ValueError(f"malformed instrument version specifier {instrument!r}: {exc}") from exc
+            raise ValueError(
+                f"malformed instrument version specifier {instrument!r}: {exc}"
+            ) from exc
         if not len(spec_obj):
             raise ValueError(f"malformed instrument version specifier {instrument!r}")
         return pkg, None, spec_obj, None
@@ -1429,9 +1429,7 @@ def _strip_anchor_prefix(raw: str, prefix: str) -> str:
     return val
 
 
-def _resolve_parity_store_obj(
-    parity_store: Path | str | None, project_root: Path
-) -> Any | None:
+def _resolve_parity_store_obj(parity_store: Path | str | None, project_root: Path) -> Any | None:
     from bathos.errors import ParityStoreError
     from bathos.parity.store import ParityStore, ParityStoreConfigError, resolve_parity_store
 
@@ -1620,7 +1618,10 @@ def _assess_declaration_anchor_run(
             if not isinstance(tol, Mapping):
                 continue
             basis_ev = tol.get("basis_evidence")
-            if isinstance(basis_ev, Mapping) and str(basis_ev.get("run_id") or "").strip() == target:
+            if (
+                isinstance(basis_ev, Mapping)
+                and str(basis_ev.get("run_id") or "").strip() == target
+            ):
                 return (
                     "affected",
                     BlastRadiusMatch(
@@ -2060,6 +2061,7 @@ def assess_blast_radius(
     tolerance_basis: str | None = None,
     package: str | None = None,
     import_closure: str | None = None,
+    parity_setting: str | None = None,
     parity_store: Path | str | None = None,
     where: str | None = None,
     project: str | None = None,
@@ -2111,13 +2113,14 @@ def assess_blast_radius(
             tolerance_basis,
             package,
             import_closure,
+            parity_setting,
         )
     ) + int(dependency)
     if n_anchors != 1:
         raise ValueError(
             "assess_blast_radius requires exactly one of commit, commit_range, files, "
             "dependency=True, sidecar, input_artifact, instrument, reference, registry, "
-            f"tolerance_basis, package, or import_closure (got {n_anchors})"
+            f"tolerance_basis, package, import_closure, or parity_setting (got {n_anchors})"
         )
 
     where_clean: str | None = None
@@ -2156,6 +2159,9 @@ def assess_blast_radius(
     pkg_ver: str | None = None
     pkg_spec: SpecifierSet | None = None
     imp_module = ""
+    ps_record_id = ""
+    ps_setting_id = ""
+    ps_discrepancy_id = ""
 
     if dependency:
         anchor_kind = "dependency"
@@ -2194,7 +2200,11 @@ def assess_blast_radius(
         sidecar_is_sha = bool(_HEX_DIGEST_RE.fullmatch(sidecar_base))
         if not sidecar_is_sha:
             changed_files = [sidecar_base]
-            cand = Path(sidecar_base) if Path(sidecar_base).is_absolute() else project_root / sidecar_base
+            cand = (
+                Path(sidecar_base)
+                if Path(sidecar_base).is_absolute()
+                else project_root / sidecar_base
+            )
             if cand.is_file():
                 with contextlib.suppress(OSError):
                     sidecar_disk_sha = hashlib.sha256(cand.read_bytes()).hexdigest()
@@ -2244,6 +2254,24 @@ def assess_blast_radius(
         if not imp_module:
             raise ValueError("import_closure anchor must be non-empty")
         anchor_kind, anchor_value = "import_closure", imp_module
+    elif parity_setting is not None:
+        raw_ps = _strip_anchor_prefix(parity_setting, "parity_setting")
+        if not raw_ps:
+            raise ValueError("parity_setting anchor must be non-empty")
+        anchor_kind, anchor_value = "parity_setting", raw_ps
+        if "@" in raw_ps:
+            head_ps, _, ps_discrepancy_id = raw_ps.partition("@")
+            ps_discrepancy_id = ps_discrepancy_id.strip()
+        else:
+            head_ps = raw_ps
+        if ":" in head_ps:
+            ps_record_id, _, ps_setting_id = head_ps.partition(":")
+            ps_record_id = ps_record_id.strip()
+            ps_setting_id = ps_setting_id.strip()
+        elif head_ps.startswith("D-") or head_ps.startswith("D_") or head_ps.startswith("disc"):
+            ps_discrepancy_id = head_ps.strip()
+        else:
+            ps_setting_id = head_ps.strip()
     else:
         assert instrument is not None
         raw_instrument = instrument.strip()
@@ -2305,7 +2333,15 @@ def assess_blast_radius(
     ctx = _MatchContext(project_root)
     store_obj = (
         _resolve_parity_store_obj(parity_store, project_root)
-        if anchor_kind in ("reference", "registry", "tolerance_basis", "package", "import_closure")
+        if anchor_kind
+        in (
+            "reference",
+            "registry",
+            "tolerance_basis",
+            "package",
+            "import_closure",
+            "parity_setting",
+        )
         else None
     )
     decl_cache: dict[str, tuple[dict[str, Any] | None, str | None]] = {}
@@ -2316,9 +2352,120 @@ def assess_blast_radius(
     unverifiable: list[BlastRadiusMatch] = []
     unaffected_run_ids: list[str] = []
     instrument_pkg_recorded_count = 0
+    affected_records_set: set[str] = set()
+
+    # Resolve affected standalone parity records + runs for parity_setting anchors (#7096 P5)
+    matched_parity_run_ids: dict[str, str] = {}
+    if anchor_kind == "parity_setting" and store_obj is not None:
+        from bathos.parity.ledger import KIND_DECLARATION, KIND_DISCREPANCY, read_entries
+
+        ledger_entries = read_entries(store_obj.root)
+        rec_ids_seen: set[str] = set()
+        for le in ledger_entries:
+            if le.record_id:
+                rec_ids_seen.add(le.record_id)
+        results_dir = store_obj.root / "results"
+        if results_dir.is_dir():
+            for rf in sorted(results_dir.glob("*.json")):
+                rec_ids_seen.add(rf.stem)
+
+        for rid_cand in sorted(rec_ids_seen):
+            if ps_record_id and rid_cand != ps_record_id:
+                continue
+            decl_matched = False
+            disc_matched = False
+            for le in ledger_entries:
+                if le.record_id != rid_cand:
+                    continue
+                if (
+                    le.kind == KIND_DECLARATION
+                    and le.declaration_sha256
+                    and store_obj.has(le.declaration_sha256)
+                ):
+                    with contextlib.suppress(Exception):
+                        d_obj = tomllib.loads(
+                            store_obj.get_bytes(le.declaration_sha256).decode("utf-8")
+                        )
+                        rs = d_obj.get("reference_settings")
+                        if ps_setting_id and isinstance(rs, Mapping) and ps_setting_id in rs:
+                            decl_matched = True
+                if le.kind == KIND_DISCREPANCY and isinstance(le.payload, Mapping):
+                    did_l = str(le.payload.get("discrepancy_id") or "")
+                    d_sid = str(le.payload.get("setting_id") or "")
+                    if ps_discrepancy_id and did_l == ps_discrepancy_id:
+                        disc_matched = True
+                    if ps_setting_id and d_sid == ps_setting_id:
+                        disc_matched = True
+            res_file = results_dir / f"{rid_cand}.json"
+            res_obj: Mapping[str, Any] = {}
+            if res_file.is_file():
+                with contextlib.suppress(Exception):
+                    res_obj = json.loads(res_file.read_text(encoding="utf-8"))
+            if not decl_matched and isinstance(res_obj.get("pin_sets"), Mapping):
+                rs_pin = res_obj["pin_sets"].get("reference_settings")
+                if ps_setting_id and isinstance(rs_pin, Mapping) and ps_setting_id in rs_pin:
+                    decl_matched = True
+            if not disc_matched and ps_discrepancy_id:
+                for crow in res_obj.get("cells") or ():
+                    if isinstance(crow, Mapping) and ps_discrepancy_id in (
+                        crow.get("discrepancy_ids") or ()
+                    ):
+                        disc_matched = True
+                        break
+            hit = (
+                decl_matched
+                or disc_matched
+                or (bool(ps_record_id) and not ps_setting_id and not ps_discrepancy_id)
+            )
+            if hit:
+                affected_records_set.add(rid_cand)
+                reason_ps = f"parity_setting anchor {anchor_value!r} matched record {rid_cand!r}"
+                for er in res_obj.get("evidence_runs") or ():
+                    if isinstance(er, Mapping) and er.get("run_id"):
+                        matched_parity_run_ids[str(er["run_id"])] = reason_ps
+                for crow in res_obj.get("cells") or ():
+                    if isinstance(crow, Mapping):
+                        for ev_r in crow.get("evidence_run_ids") or ():
+                            if ev_r:
+                                matched_parity_run_ids[str(ev_r)] = reason_ps
+                gi = res_obj.get("grade_inputs")
+                if isinstance(gi, Mapping):
+                    nc_map = gi.get("nc_run_ids_by_use")
+                    if isinstance(nc_map, Mapping):
+                        for ncs in nc_map.values():
+                            for nc_r in ncs or ():
+                                matched_parity_run_ids[str(nc_r)] = reason_ps
+        for mr_id, mr_reason in sorted(matched_parity_run_ids.items()):
+            if all(r.id != mr_id for r in all_runs):
+                affected.append(
+                    BlastRadiusMatch(
+                        run_id=mr_id,
+                        git_hash="",
+                        command="bth parity",
+                        campaign_id="",
+                        matched_files=[],
+                        reason=mr_reason,
+                    )
+                )
 
     for run in all_runs:
         camp_id = run.campaign_id or campaign_by_run.get(run.id, "")
+        if anchor_kind == "parity_setting":
+            if run.id in matched_parity_run_ids:
+                affected.append(
+                    BlastRadiusMatch(
+                        run_id=run.id,
+                        git_hash=run.git_hash,
+                        command=run.command,
+                        campaign_id=camp_id,
+                        matched_files=[],
+                        reason=matched_parity_run_ids[run.id],
+                    )
+                )
+            else:
+                unaffected_run_ids.append(run.id)
+            continue
+
         if anchor_kind == "dependency":
             if not run.dependency_lock_sha256:
                 unverifiable.append(
@@ -2538,8 +2685,7 @@ def assess_blast_radius(
                     campaign_id=camp_id,
                     matched_files=matched_files,
                     reason=(
-                        f"{touch}; git_hash {run.git_hash[:9]} "
-                        f"predates fix boundary {boundary}"
+                        f"{touch}; git_hash {run.git_hash[:9]} predates fix boundary {boundary}"
                     ),
                 )
             )
@@ -2556,7 +2702,13 @@ def assess_blast_radius(
                     "or a runtime-read input is invisible here. Zero matches is "
                     "unverified, not clean."
                 )
-    elif anchor_kind == "input_artifact" and art_path and not matched_anywhere and not affected and not unverifiable:
+    elif (
+        anchor_kind == "input_artifact"
+        and art_path
+        and not matched_anywhere
+        and not affected
+        and not unverifiable
+    ):
         warnings.append(
             f"input_artifact anchor '{anchor_value}' matched no run's command/argv/sidecar/"
             "manifest/metadata. bathos records no runtime file reads unless declared or "
@@ -2567,7 +2719,12 @@ def assess_blast_radius(
             f"sidecar anchor '{anchor_value}' matched no run's sidecar_path or sidecar_sha256. "
             "Zero matches is unverified if runs predated sidecar recording."
         )
-    elif anchor_kind == "instrument" and all_runs and instrument_pkg_recorded_count == 0 and not affected:
+    elif (
+        anchor_kind == "instrument"
+        and all_runs
+        and instrument_pkg_recorded_count == 0
+        and not affected
+    ):
         warnings.append(
             f"no run recorded dependency_provenance for '{inst_pkg}' ({inst_ver_key}); "
             f"if '{inst_pkg}' was not listed in [provenance] track_packages, zero matches "
@@ -2600,6 +2757,7 @@ def assess_blast_radius(
         unverifiable=unverifiable,
         unaffected_run_ids=unaffected_run_ids,
         warnings=warnings,
+        affected_records=sorted(affected_records_set),
     )
 
 
@@ -2713,6 +2871,25 @@ def _flag_blast_radius_impl(
                 match_reason=match.reason,
             )
             records.append(append_ledger_record(record, catalog_dir, con=con))
+        for rec_id in getattr(report, "affected_records", ()) or ():
+            if log_mode:
+                rec_from_state = fold_blast_radius_state(catalog_dir, "parity_record", rec_id)
+            else:
+                if con is None:
+                    con = _connect(catalog_dir)
+                rec_from_state = _fold_state_using_conn(con, "parity_record", rec_id)
+            prec_record = BlastRadiusRecord(
+                entity_type="parity_record",
+                entity_id=rec_id,
+                to_state="affected",
+                from_state=rec_from_state,
+                anchor_kind=report.anchor_kind,
+                anchor_value=report.anchor_value,
+                matched_files="[]",
+                shadow_verdict=None,
+                match_reason=f"parity_setting anchor {report.anchor_value!r} implicates parity_record {rec_id!r}",
+            )
+            records.append(append_ledger_record(prec_record, catalog_dir, con=con))
     finally:
         if con is not None:
             con.close()
@@ -2931,9 +3108,7 @@ def propagate_to_claims(
 # decided whether to run at all, making this function dead code in production).
 SHADOW_KEYWORDS = ("fix", "fixes", "fixed", "bug", "bugfix", "hotfix", "regression", "patch")
 
-_FIX_LIKE_KEYWORD_PATTERN = re.compile(
-    r"\b(" + "|".join(SHADOW_KEYWORDS) + r")\b", re.IGNORECASE
-)
+_FIX_LIKE_KEYWORD_PATTERN = re.compile(r"\b(" + "|".join(SHADOW_KEYWORDS) + r")\b", re.IGNORECASE)
 
 
 def identify_fix_like_keyword(commit_message: str) -> str | None:
