@@ -2801,7 +2801,7 @@ def stepback_show_cmd(
     catalog_dir: str = "",
     workspace_root: str = "",
     format: str = "json",
-    json_output: bool = False,  # noqa: ARG001
+    json_output: bool = False,
 ) -> None:
     """Show details of a step-back review or reviews in a campaign."""
     cat_p, ws_p = _stepback_cli_paths(catalog_dir, workspace_root)
@@ -2817,11 +2817,25 @@ def stepback_show_cmd(
 
         try:
             brief_md = render_advisor_brief(target_camp, catalog_dir=cat_p, workspace_root=ws_p)
-            print(brief_md)
-            return
         except Exception as e:
             print(f"Error: {e}", file=sys.stderr)
             raise SystemExit(1) from None
+        if json_output:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "campaign_id": target_camp,
+                        "brief_markdown": brief_md,
+                        "format": "brief",
+                    },
+                    indent=2,
+                    default=str,
+                )
+            )
+        else:
+            print(brief_md)
+        return
 
     from bathos.stepback.engine import show_stepback
 
@@ -2917,10 +2931,10 @@ def stepback_brief_cmd(
 
     if json_output:
         status_entry = format_project_status_entry(
-            campaign_id, catalog_dir=cat_p, include_nominal=True
+            campaign_id, catalog_dir=cat_p, include_nominal=True, workspace_root=ws_p
         )
         advisor_entry = format_project_status_entry(
-            campaign_id, catalog_dir=cat_p, include_nominal=False
+            campaign_id, catalog_dir=cat_p, include_nominal=False, workspace_root=ws_p
         )
         payload = {
             "ok": True,

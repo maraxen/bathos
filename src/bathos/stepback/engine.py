@@ -1474,7 +1474,7 @@ def list_stepback(
     *,
     status: str | None = None,
     catalog_dir: Path | str | None = None,
-    workspace_root: Path | None = None,
+    workspace_root: Path | str | None = None,
     db: Any | None = None,
 ) -> dict[str, Any]:
     """List step-back reviews and escalations across the catalog (or one campaign).
@@ -1489,6 +1489,7 @@ def list_stepback(
             "all, active, open, resolved, snoozed, superseded"
         )
 
+    ws_root = _resolve_ws(workspace_root)
     cat_dir, con, owns_db = resolve_catalog_and_db(catalog_dir, db, read_only=True)
     try:
         filter_cid = campaign_id.strip() if campaign_id else None
@@ -1500,7 +1501,7 @@ def list_stepback(
         all_reviews = list_reviews(
             campaign_id=filter_cid,
             catalog_dir=cat_dir,
-            workspace_root=workspace_root,
+            workspace_root=ws_root,
             db=con,
         )
         all_escalations = list_escalations(

@@ -513,6 +513,20 @@ def test_workspace_root_parity_status_and_trigger_accept_both_roots(camp, tmp_pa
     assert res["ok"] is True and res["dry_run"] is True and res["advisory"] is None
 
 
+def test_list_stepback_normalizes_string_workspace_root(camp, tmp_path):
+    ws = tmp_path / "ws_str"
+    ws.mkdir()
+    _record(camp, scores=GOOD, rationales=RATIONALES, evidence=_cites(camp["runs"]))
+
+    res_str = list_stepback(camp["id"], catalog_dir=camp["cat"], workspace_root=str(ws))
+    assert res_str["ok"] is True
+    assert res_str["review_count"] == 1
+
+    res_blank = list_stepback(camp["id"], catalog_dir=camp["cat"], workspace_root="   ")
+    assert res_blank["ok"] is True
+    assert res_blank["review_count"] == 1
+
+
 def test_trigger_escalation_requires_new_run_for_hold(camp):
     """A Level 1 warning does not become a hold just because it is evaluated again."""
     save_escalation_cool(

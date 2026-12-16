@@ -722,3 +722,94 @@ async def test_pivot_anchor_resolve_without_pivot_leaves_anchor_real(env: Surfac
     )
     assert res["ok"] is True, res
     assert get_escalation_state(env.campaign_id, catalog_dir=env.catalog_dir).pivot_anchor_run_id is None
+
+
+# ---------------------------------------------------------------------------
+# Wave 3 polish regressions: brief workspace_root forwarding & show json flags
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_stepback_brief_forwards_workspace_root_to_status_entry_mcp(
+    env: SurfaceEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """stepback_brief forwards workspace_root to both format_project_status_entry calls."""
+    brief_rec = _Recorder()
+    status_rec = _Recorder()
+    monkeypatch.setattr(f"{BRIEF}.render_advisor_brief", lambda *a, **k: (brief_rec(*a, **k), "# brief")[1])
+    monkeypatch.setattr(
+        f"{BRIEF}.format_project_status_entry", lambda *a, **k: (status_rec(*a, **k), "entry")[1]
+    )
+
+    res = await bmcp.stepback_brief(
+        campaign_id=env.campaign_id, workspace_root=env.ws, catalog_dir=env.cat
+    )
+    assert res["ok"] is True
+    assert len(status_rec.calls) == 2
+    for _args, kw in status_rec.calls:
+        assert Path(kw["workspace_root"]) == Path(env.ws).resolve()
+    assert [kw["include_nominal"] for _args, kw in status_rec.calls] == [True, False]
+
+
+def test_stepback_brief_forwards_workspace_root_to_status_entry_cli(
+    env: SurfaceEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """bth stepback brief --json-output forwards workspace_root to format_project_status_entry."""
+    status_rec = _Recorder()
+    monkeypatch.setattr(f"{BRIEF}.render_advisor_brief", lambda *_a, **_k: "# brief")
+    monkeypatch.setattr(
+        f"{BRIEF}.format_project_status_entry", lambda *a, **k: (status_rec(*a, **k), "entry")[1]
+    )
+
+    res = _cli(
+        "brief", env.campaign_id, "--json-output", "--catalog-dir", env.cat, "--workspace-root", env.ws
+    )
+    assert res.exit_code == 0, res.output
+    assert len(status_rec.calls) == 2
+    for _args, kw in status_rec.calls:
+        assert Path(kw["workspace_root"]) == Path(env.ws)
+
+
+@pytest.mark.anyio
+async def test_stepback_show_json_format_mcp_real(env: SurfaceEnv) -> None:
+    """REAL-ENGINE. stepback_show honours json_format while preserving existing keys."""
+    res_json = await bmcp.stepback_show(
+        campaign_id=env.campaign_id,
+        json_format=True,
+        workspace_root=env.ws,
+        catalog_dir=env.cat,
+    )
+    assert res_json["ok"] is True
+    assert "reviews" in res_json
+    parsed = json.loads(res_json["json"])
+    assert parsed["ok"] is True
+    assert parsed["reviews"] == res_json["reviews"]
+
+    res_brief = await bmcp.stepback_show(
+        campaign_id=env.campaign_id,
+        format="brief",
+        json_format=True,
+        workspace_root=env.ws,
+        catalog_dir=env.cat,
+    )
+    assert res_brief["ok"] is True
+    assert res_brief["format"] == "brief"
+    assert "# Advisor Brief:" in res_brief["brief_markdown"]
+    parsed_brief = json.loads(res_brief["json"])
+    assert parsed_brief["format"] == "brief"
+    assert parsed_brief["campaign_id"] == env.campaign_id
+
+
+def test_stepback_show_json_output_cli_real(env: SurfaceEnv) -> None:
+    """REAL-ENGINE. bth stepback show --format brief --json-output emits JSON rather than raw markdown."""
+    scope = ["--catalog-dir", env.cat, "--workspace-root", env.ws]
+    res_json = _cli("show", "--campaign", env.campaign_id, "--format", "brief", "--json-output", *scope)
+    assert res_json.exit_code == 0, res_json.output
+    payload = json.loads(res_json.stdout)
+    assert payload["ok"] is True
+    assert payload["format"] == "brief"
+    assert "# Advisor Brief:" in payload["brief_markdown"]
+
+    res_md = _cli("show", "--campaign", env.campaign_id, "--format", "brief", *scope)
+    assert res_md.exit_code == 0, res_md.output
+    assert res_md.stdout.lstrip().startswith("# Advisor Brief:")
