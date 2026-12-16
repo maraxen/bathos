@@ -830,7 +830,7 @@ def test_grade_parity_record_emits_bathos_fields_conditionally(
 
     from bathos.parity.evidence import write_cell_evidence
     from bathos.parity.schema import compute_cell_id
-    from tests._parity_compared_calls import both_sides
+    from tests._parity_compared_calls import matching_both_sides
     from tests._parity_env_seed import install_code_key_seed
     from tests._parity_judgements import install_declare_seed, render_test_declaration
 
@@ -878,15 +878,17 @@ def test_grade_parity_record_emits_bathos_fields_conditionally(
             metadata=meta_json,
         )
         write_run(run, cat)
+        ours_arr = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
+        ref_arr = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
         write_cell_evidence(
             store=store,
             record_id="demo-record-v1",
             cell_id=cell_id,
             run_id=run_id,
-            ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
+            ours_arrays=ours_arr,
+            reference_arrays=ref_arr,
             input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
-            compared_calls=both_sides(),
+            compared_calls=matching_both_sides(ours_arr, ref_arr),
         )
         return grade_parity_record(
             decl_path,

@@ -2146,6 +2146,36 @@ def load_verifier_only_toml(
     return parsed
 
 
+def extract_declaration_parity_store(data: Mapping[str, Any]) -> str | None:
+    """Return the declared ``parity_store`` path string from top-level or ``[parity]``, or ``None``."""
+    top_present = "parity_store" in data and data.get("parity_store") is not None
+    parity_tbl = data.get("parity")
+    sec_present = (
+        isinstance(parity_tbl, Mapping)
+        and "parity_store" in parity_tbl
+        and parity_tbl.get("parity_store") is not None
+    )
+    top_val: str | None = None
+    sec_val: str | None = None
+    if top_present:
+        raw_top = data.get("parity_store")
+        if not isinstance(raw_top, str) or not raw_top.strip() or raw_top.strip().lower() == "none":
+            raise ValueError(f"declaration parity_store must be a non-empty path string, got {raw_top!r}")
+        top_val = raw_top.strip()
+    if sec_present and isinstance(parity_tbl, Mapping):
+        raw_sec = parity_tbl.get("parity_store")
+        if not isinstance(raw_sec, str) or not raw_sec.strip() or raw_sec.strip().lower() == "none":
+            raise ValueError(
+                f"declaration [parity].parity_store must be a non-empty path string, got {raw_sec!r}"
+            )
+        sec_val = raw_sec.strip()
+    if top_val is not None and sec_val is not None and top_val != sec_val:
+        raise ValueError(
+            f"declaration top-level parity_store {top_val!r} disagrees with [parity].parity_store {sec_val!r}"
+        )
+    return top_val if top_val is not None else sec_val
+
+
 def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) -> list[ValidationIssue]:
     """Validate a parsed parity declaration TOML dict for WP03a + WP03b (G01 + G02 + §3.15.4)."""
     issues: list[ValidationIssue] = []
@@ -2302,8 +2332,46 @@ def validate_declaration(data: Mapping[str, Any], *, allow_draft: bool = False) 
                         "[amendment] is required when parity.supersedes is set (§3.2)",
                     )
                 )
+        if "parity_store" in parity:
+            raw_ps = parity.get("parity_store")
+            if not isinstance(raw_ps, str) or not raw_ps.strip() or raw_ps.strip().lower() == "none":
+                issues.append(
+                    ValidationIssue(
+                        "parity.parity_store",
+                        "G01_TYPE",
+                        "parity_store must be a non-empty path string",
+                    )
+                )
     elif parity is not None:
         issues.append(ValidationIssue("parity", "G01_TYPE", "[parity] must be a table"))
+
+    if "parity_store" in data:
+        raw_top_ps = data.get("parity_store")
+        if (
+            not isinstance(raw_top_ps, str)
+            or not raw_top_ps.strip()
+            or raw_top_ps.strip().lower() == "none"
+        ):
+            issues.append(
+                ValidationIssue(
+                    "parity_store",
+                    "G01_TYPE",
+                    "parity_store must be a non-empty path string",
+                )
+            )
+        elif (
+            isinstance(parity, Mapping)
+            and isinstance(parity.get("parity_store"), str)
+            and parity["parity_store"].strip()
+            and raw_top_ps.strip() != parity["parity_store"].strip()
+        ):
+            issues.append(
+                ValidationIssue(
+                    "parity_store",
+                    "G01_CONFLICT",
+                    "top-level parity_store disagrees with parity.parity_store",
+                )
+            )
 
     # [implementation]
     impl = data.get("implementation")

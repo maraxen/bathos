@@ -520,15 +520,19 @@ class TestWP03bSchemaVersioning:
         declare_parity_record(decl_path_m, parity_store=store_m)
         run = _anchored(decl_path_m, "run-min-1")
         write_run(run, cat_m)
+        ours_arr = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
+        ref_arr = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
         write_cell_evidence(
             store=store_m,
             record_id="demo-record-v1",
             cell_id=_cell_id(decl_m, 0),
             run_id="run-min-1",
-            ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
+            ours_arrays=ours_arr,
+            reference_arrays=ref_arr,
             input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
-            compared_calls=keyed_both_sides(store_m, "run-min-1"),
+            compared_calls=keyed_both_sides(
+                store_m, "run-min-1", ours_arrays=ours_arr, ref_arrays=ref_arr
+            ),
             witnesses={
                 "reference_checkout": {
                     "commit": decl_m["reference"][0]["identity"]["commit"],

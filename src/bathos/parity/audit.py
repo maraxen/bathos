@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from bathos.errors import AuditUsageError
 from bathos.parity.declare import ParityDeclareError
 from bathos.parity.grader import _count_prior_records_on_pair
 from bathos.parity.judgement import judgement_root, verify_judgement_chain
@@ -446,7 +447,26 @@ def audit_parity_store(
     result_paths: Sequence[Path | str] | None = None,
 ) -> dict[str, Any]:
     """Audit a parity store's ledger, judgement chain, declaration blobs, index, and tail anchors."""
+    if parity_store is not None and not str(parity_store).strip():
+        raise AuditUsageError("Parity store directory path must not be empty (--parity-store)")
+    explicit_store = (
+        parity_store is not None
+        and bool(str(parity_store).strip())
+        and str(parity_store).strip().lower() != "none"
+    )
     store, _res = require_parity_store(explicit=parity_store, start_dir=start_dir)
+    if explicit_store and not store.root.is_dir():
+        raise AuditUsageError(f"Parity store directory not found: {store.root}")
+    if result_paths is not None:
+        raw_items = list(result_paths)
+        if not raw_items:
+            raise AuditUsageError("--result-paths must contain at least one result file path")
+        for raw_p in raw_items:
+            if not str(raw_p).strip():
+                raise AuditUsageError("Empty path in --result-paths")
+            rp = Path(raw_p).resolve()
+            if not rp.is_file():
+                raise AuditUsageError(f"Result path not found or not a file: {rp}")
     findings: list[dict[str, Any]] = []
 
     # (a) Declaration ledger chain integrity

@@ -16,6 +16,7 @@ nor that a record is bound to this run or to the declared entry callable (G25, W
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -100,10 +101,9 @@ def _build_array_descriptor(norm_name: str, value: Any, *, member_prefix: str = 
     }
 
 
-def _store_array_bundle(
-    store: ParityStore,
+def _prepare_array_bundle(
     arrays: Mapping[str, Any],
-) -> tuple[str, dict[str, dict[str, Any]]]:
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     if not arrays:
         raise CellEvidenceError("At least one array is required to build a cell-evidence bundle")
     coerced: dict[str, Any] = {}
@@ -121,9 +121,186 @@ def _store_array_bundle(
         coerced[norm_name] = val_obj
         descriptors[norm_name] = desc
     _check_string_key_collisions(list(coerced.keys()), str_keys)
+    return coerced, descriptors
+
+
+def _store_array_bundle(
+    store: ParityStore,
+    arrays: Mapping[str, Any],
+) -> tuple[str, dict[str, dict[str, Any]]]:
+    coerced, descriptors = _prepare_array_bundle(arrays)
     npz_bytes = encode_npz(coerced)
     bundle_sha = store.put_bytes(npz_bytes)
     return bundle_sha, descriptors
+
+
+def _array_tag_digest(canonical_digest: str) -> str:
+    tag = ["array", canonical_digest]
+    raw = json.dumps(tag, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _expected_output_digests_from_descriptors(
+    descriptors: Mapping[str, Mapping[str, Any]],
+) -> set[str]:
+    """Pure-stdlib counterpart of ``grader_kinds.expected_output_digests`` over descriptors."""
+    if not descriptors:
+        return set()
+    items = sorted(
+        ((str(k), _array_tag_digest(str(meta["canonical_digest"]))) for k, meta in descriptors.items()),
+        key=lambda kv: kv[0],
+    )
+    map_bytes = json.dumps(
+        ["map", items],
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("ascii")
+    map_digest = hashlib.sha256(map_bytes).hexdigest()
+    if len(descriptors) == 1:
+        only_cdig = str(next(iter(descriptors.values()))["canonical_digest"])
+        return {only_cdig, _array_tag_digest(only_cdig), map_digest}
+    return {map_digest}
+
+
+def _check_shape_against_descriptors(
+    rec_shape: Any,
+    descriptors: Mapping[str, Mapping[str, Any]],
+    *,
+    label: str,
+) -> None:
+    expected_shapes = {
+        str(k): [int(d) for d in meta["shape"]] for k, meta in descriptors.items()
+    }
+    if isinstance(rec_shape, list):
+        if len(descriptors) != 1:
+            raise CellEvidenceError(
+                f"{label}: output shape {rec_shape} does not match stored multi-array keys "
+                f"{sorted(descriptors)} (shape mismatch)"
+            )
+        stored_shape = next(iter(expected_shapes.values()))
+        if [int(d) for d in rec_shape] != stored_shape:
+            raise CellEvidenceError(
+                f"{label}: output shape mismatch (compared_call shape={rec_shape} != "
+                f"stored cell array shape={stored_shape})"
+            )
+    elif isinstance(rec_shape, Mapping):
+        rec_map = {str(k): v for k, v in rec_shape.items()}
+        if set(rec_map.keys()) != set(expected_shapes.keys()):
+            raise CellEvidenceError(
+                f"{label}: output shape mismatch (compared_call keys={sorted(rec_map)} != "
+                f"stored cell array keys={sorted(expected_shapes)})"
+            )
+        for k, exp_s in expected_shapes.items():
+            got_s = rec_map.get(k)
+            if not isinstance(got_s, list) or [int(d) for d in got_s] != exp_s:
+                raise CellEvidenceError(
+                    f"{label}: output shape mismatch for {k!r} "
+                    f"(compared_call shape={got_s} != stored cell array shape={exp_s})"
+                )
+
+
+def _validate_compared_call_runtime_g25(
+    *,
+    compared_calls: Sequence[Mapping[str, Any]],
+    ours_desc: Mapping[str, Mapping[str, Any]] | None,
+    ref_desc: Mapping[str, Mapping[str, Any]] | None,
+    norm_per_input: Mapping[str, Mapping[str, Any]] | None,
+) -> None:
+    """Enforce run-time G25 digest/shape consistency before storing cell evidence (#4123)."""
+    if norm_per_input is None:
+        for side, desc_map in (("ours", ours_desc), ("reference", ref_desc)):
+            if desc_map is None:
+                continue
+            expected_digests = _expected_output_digests_from_descriptors(desc_map)
+            exp_shapes = {str(k): list(m["shape"]) for k, m in desc_map.items()}
+            for idx, rec in enumerate(compared_calls):
+                if not isinstance(rec, Mapping) or rec.get("side") != side:
+                    continue
+                if rec.get("outcome") != "returned":
+                    continue
+                label = f"Run-time G25 check failed for side {side!r} (compared_calls[{idx}])"
+                if rec.get("output_shape") is not None:
+                    _check_shape_against_descriptors(rec.get("output_shape"), desc_map, label=label)
+                out_sha = str(rec.get("output_sha256") or "").strip()
+                if out_sha not in expected_digests:
+                    raise CellEvidenceError(
+                        f"{label}: output digest mismatch ({out_sha!r} not in expected stored cell array "
+                        f"digests {sorted(expected_digests)}; stored shapes={exp_shapes})"
+                    )
+        return
+
+    for side in ("ours", "reference"):
+        side_seen = any(side in entry for entry in norm_per_input.values())
+        if not side_seen:
+            continue
+        accepted_by_input: dict[str, Mapping[str, Mapping[str, Any]]] = {}
+        rejected_inputs: set[str] = set()
+        all_accepted_digests: set[str] = set()
+        digest_to_descs: dict[str, list[Mapping[str, Mapping[str, Any]]]] = {}
+        for inp_sha, entry in norm_per_input.items():
+            side_obj = entry.get(side)
+            if not isinstance(side_obj, Mapping):
+                continue
+            if side_obj.get("status") == "accepted" and isinstance(side_obj.get("arrays"), Mapping):
+                desc_map = side_obj["arrays"]
+                accepted_by_input[inp_sha] = desc_map
+                for exp_digest in _expected_output_digests_from_descriptors(desc_map):
+                    all_accepted_digests.add(exp_digest)
+                    digest_to_descs.setdefault(exp_digest, []).append(desc_map)
+            else:
+                rejected_inputs.add(inp_sha)
+
+        for idx, rec in enumerate(compared_calls):
+            if not isinstance(rec, Mapping) or rec.get("side") != side:
+                continue
+            if rec.get("outcome") != "returned":
+                continue
+            label = f"Run-time G25 check failed for side {side!r} (compared_calls[{idx}])"
+            rec_inp = str(rec.get("input_sha256") or "").strip()
+            if rec_inp in rejected_inputs:
+                raise CellEvidenceError(
+                    f"{label}: returned record for non-accepted input {rec_inp!r} (digest mismatch)"
+                )
+            if rec_inp in accepted_by_input:
+                desc_map = accepted_by_input[rec_inp]
+                if rec.get("output_shape") is not None:
+                    _check_shape_against_descriptors(rec.get("output_shape"), desc_map, label=label)
+                expected_digests = _expected_output_digests_from_descriptors(desc_map)
+                out_sha = str(rec.get("output_sha256") or "").strip()
+                if out_sha not in expected_digests:
+                    exp_shapes = {str(k): list(m["shape"]) for k, m in desc_map.items()}
+                    raise CellEvidenceError(
+                        f"{label}: output digest mismatch for input {rec_inp!r} ({out_sha!r} not in "
+                        f"expected {sorted(expected_digests)}; stored shapes={exp_shapes})"
+                    )
+            else:
+                if not accepted_by_input:
+                    raise CellEvidenceError(
+                        f"{label}: returned record present when no per_input.{side} entries are accepted "
+                        "(digest mismatch)"
+                    )
+                out_sha = str(rec.get("output_sha256") or "").strip()
+                if out_sha not in all_accepted_digests:
+                    raise CellEvidenceError(
+                        f"{label}: output digest mismatch ({out_sha!r} does not match any stored "
+                        f"per_input.{side} array digest)"
+                    )
+                if rec.get("output_shape") is not None:
+                    matching_descs = digest_to_descs.get(out_sha, [])
+                    last_shape_err: CellEvidenceError | None = None
+                    matched_shape = False
+                    for candidate_desc in matching_descs:
+                        try:
+                            _check_shape_against_descriptors(
+                                rec.get("output_shape"), candidate_desc, label=label
+                            )
+                            matched_shape = True
+                            break
+                        except CellEvidenceError as exc:
+                            last_shape_err = exc
+                    if matching_descs and not matched_shape and last_shape_err is not None:
+                        raise last_shape_err
 
 
 def _safe_evidence_dir(store: ParityStore, record_id: str) -> Path:
@@ -277,14 +454,16 @@ def write_cell_evidence(
     ref_bundle_sha: str | None = None
     ref_desc: dict[str, dict[str, Any]] | None = None
     norm_per_input: dict[str, dict[str, Any]] | None = None
+    packed_ours: dict[str, Any] = {}
+    packed_ref: dict[str, Any] = {}
+    coerced_ours: dict[str, Any] | None = None
+    coerced_ref: dict[str, Any] | None = None
 
     if per_input is not None:
         if ours_arrays is not None or reference_arrays is not None:
             raise CellEvidenceError("Cannot pass both per_input and top-level ours_arrays/reference_arrays")
         if not isinstance(per_input, Mapping) or not per_input:
             raise CellEvidenceError("per_input must be a non-empty mapping keyed by input sha256")
-        packed_ours: dict[str, Any] = {}
-        packed_ref: dict[str, Any] = {}
         norm_per_input = {}
         has_ref_side: bool | None = None
         for inp_sha in sorted(per_input):
@@ -315,16 +494,67 @@ def write_cell_evidence(
                     field_label=f"per_input[{inp_sha}].input_shapes",
                 )
             norm_per_input[inp_sha] = norm_entry
+    else:
+        if ours_arrays is None:
+            raise CellEvidenceError("ours_arrays is required when per_input is not provided")
+        coerced_ours, ours_desc = _prepare_array_bundle(ours_arrays)
+        if reference_arrays is not None:
+            coerced_ref, ref_desc = _prepare_array_bundle(reference_arrays)
+
+    # Validate compared-call presence, shape, corpus/input_shapes, and run-time G25 BEFORE any store writes (#4123).
+    if not isinstance(compared_calls, list):
+        raise CellEvidenceError("compared_calls must be a list of compared-call records")
+    pre_manifest: dict[str, Any] = {
+        "ours_arrays": ours_desc,
+        "compared_calls": list(compared_calls),
+    }
+    if ref_desc is not None:
+        pre_manifest["reference_arrays"] = ref_desc
+    if norm_per_input is not None:
+        pre_manifest["per_input"] = norm_per_input
+    if reference_dump_sha256 is not None:
+        pre_manifest["reference_dump_sha256"] = str(reference_dump_sha256)
+    pre_cc_errors = compared_call_messages(pre_manifest)
+    if pre_cc_errors:
+        raise CellEvidenceError("Invalid cell_evidence.v1 manifest: " + "; ".join(pre_cc_errors))
+    norm_top_input_shapes: dict[str, int] | None = None
+    if input_shapes is not None:
+        norm_top_input_shapes = _normalize_input_shapes(input_shapes, field_label="input_shapes")
+    if corpus_sha256 is not None and norm_per_input is not None:
+        if not _HEX64_RE.match(corpus_sha256):
+            raise CellEvidenceError(f"Invalid cell_evidence.v1 manifest: invalid corpus_sha256: {corpus_sha256!r}")
+        try:
+            corpus_set = set(load_corpus_list(parity_store, corpus_sha256))
+        except CorpusError as exc:
+            raise CellEvidenceError(
+                f"Invalid cell_evidence.v1 manifest: failed to load corpus_sha256 {corpus_sha256}: {exc}"
+            ) from exc
+        bad_corpus_inputs = [inp for inp in norm_per_input if inp not in corpus_set]
+        if bad_corpus_inputs:
+            raise CellEvidenceError(
+                "Invalid cell_evidence.v1 manifest: "
+                + "; ".join(
+                    f"per_input contains input {inp} outside declared corpus_sha256 {corpus_sha256}"
+                    for inp in bad_corpus_inputs
+                )
+            )
+    _validate_compared_call_runtime_g25(
+        compared_calls=compared_calls,
+        ours_desc=ours_desc,
+        ref_desc=ref_desc,
+        norm_per_input=norm_per_input,
+    )
+
+    if per_input is not None:
         if packed_ours:
             ours_bundle_sha = parity_store.put_bytes(encode_npz(packed_ours))
         if packed_ref:
             ref_bundle_sha = parity_store.put_bytes(encode_npz(packed_ref))
     else:
-        if ours_arrays is None:
-            raise CellEvidenceError("ours_arrays is required when per_input is not provided")
-        ours_bundle_sha, ours_desc = _store_array_bundle(parity_store, ours_arrays)
-        if reference_arrays is not None:
-            ref_bundle_sha, ref_desc = _store_array_bundle(parity_store, reference_arrays)
+        if coerced_ours is not None:
+            ours_bundle_sha = parity_store.put_bytes(encode_npz(coerced_ours))
+        if coerced_ref is not None:
+            ref_bundle_sha = parity_store.put_bytes(encode_npz(coerced_ref))
 
     norm_inputs = {
         "ours": [str(x) for x in input_sha256.get("ours", [])],
@@ -362,8 +592,8 @@ def write_cell_evidence(
         manifest["ref_env_blob_sha256"] = str(ref_env_blob_sha256)
     if evidence_level is not None:
         manifest["evidence_level"] = str(evidence_level)
-    if input_shapes is not None:
-        manifest["input_shapes"] = _normalize_input_shapes(input_shapes, field_label="input_shapes")
+    if norm_top_input_shapes is not None:
+        manifest["input_shapes"] = norm_top_input_shapes
 
     errors = validate_cell_evidence(manifest, store=parity_store, corpus_sha256=corpus_sha256)
     if errors:

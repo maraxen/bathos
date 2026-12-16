@@ -69,7 +69,7 @@ def _identity(v):
 cc_records = []
 for side in ("ours", "reference"):
     with compared_call(side=side, frameworks=["none"]) as cc:
-        cc.call(_identity, x_f32)
+        cc.call(_identity, y_f32)
     cc_records.extend(cc.records)
 
 _ev_sha, ev_res = ev.write_cell_evidence(

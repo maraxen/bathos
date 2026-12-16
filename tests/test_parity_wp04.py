@@ -64,7 +64,7 @@ from bathos.runlog.writer import reset_writers_for_test
 from bathos.schema import Run
 from tests._cyclopts_runner import CyclopticRunner
 from tests._parity_clock import freeze_ledger_clock
-from tests._parity_compared_calls import both_sides, matching_both_sides, seed_passing_nc
+from tests._parity_compared_calls import matching_both_sides, seed_passing_nc
 from tests._parity_env_seed import install_code_key_seed, without_declared_frameworks
 from tests._parity_judgements import install_declare_seed, render_test_declaration
 
@@ -193,15 +193,19 @@ def _setup_graded_fixture(
             ),
             cat,
         )
+        from tests._parity_compared_calls import matching_both_sides
+
+        ours_arr = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
+        ref_arr = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
         write_cell_evidence(
             store=store,
             record_id=record_id,
             cell_id=cid,
             run_id="r-ev-1",
-            ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-            reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
+            ours_arrays=ours_arr,
+            reference_arrays=ref_arr,
             input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
-            compared_calls=both_sides(),
+            compared_calls=matching_both_sides(ours_arr, ref_arr),
         )
 
     graded = grade_parity_record(

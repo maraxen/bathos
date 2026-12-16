@@ -11500,10 +11500,15 @@ def parity_amend_tool(
     project_root: str = "",
 ) -> dict:
     """Amend a parity declaration with ``[amendment]`` and append a superseding ledger entry (WP04)."""
+    from bathos.errors import AuditUsageError
     from bathos.parity.amend import amend_parity_record
 
     if not declaration_path:
         raise ValueError("declaration_path is required")
+    if catalog_dir and not catalog_dir.strip():
+        raise AuditUsageError("Catalog directory path must not be empty (--catalog-dir)")
+    if parity_store and not parity_store.strip():
+        raise AuditUsageError("Parity store directory path must not be empty (--parity-store)")
     ws = _require_project_root(project_root)
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     dpath = Path(declaration_path)
@@ -11531,7 +11536,7 @@ def parity_amend_tool(
         derived_from_observation=derived_from_observation or None,
         phase=phase or None,
         parity_store=pstore if parity_store else None,
-        catalog_dir=cat_dir,
+        catalog_dir=cat_dir if catalog_dir or cat_dir.is_dir() else None,
         output_path=opath if output_path else None,
         judgement_store=jstore if judgement_store else None,
     )
@@ -11979,26 +11984,44 @@ def parity_audit_tool(
     decl_path: str = "",
     report_path: str = "",
     catalog_dir: str = "",
+    force_regression_reason: str | None = None,
     json_output: bool = False,
 ) -> dict:
     """Audit parity store integrity (no target) or a single parity record (WP02 / WP29a)."""
-    from bathos.errors import EXCEPTION_TO_CODE
+    from bathos.errors import EXCEPTION_TO_CODE, AuditUsageError
     from bathos.parity.audit import audit_parity_store
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.record_audit import (
-        AuditUsageError,
         ParityRecordAuditError,
         audit_parity_record,
     )
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
 
     start_dir = _require_project_root(project_root).resolve()
+    if catalog_dir and not catalog_dir.strip():
+        code = EXCEPTION_TO_CODE.get("AuditUsageError", BathosErrorCode.INVALID_PARAM)
+        return {
+            "ok": False,
+            "error": "Catalog directory path must not be empty (--catalog-dir)",
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+            "exit_code": 2,
+        }
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=start_dir)
+    if catalog_dir.strip() and not Path(cat_dir).resolve().is_dir():
+        code = EXCEPTION_TO_CODE.get("AuditUsageError", BathosErrorCode.INVALID_PARAM)
+        return {
+            "ok": False,
+            "error": f"Catalog directory not found: {Path(cat_dir).resolve()}",
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+            "exit_code": 2,
+        }
     if target.strip():
         try:
             verdict = audit_parity_record(
                 target.strip(),
-                result_paths=result_paths or None,
+                result_paths=result_paths,
                 cell=cell or None,
                 decl_path=decl_path or None,
                 report_path=report_path or None,
@@ -12006,6 +12029,8 @@ def parity_audit_tool(
                 catalog_dir=cat_dir,
                 start_dir=start_dir,
                 track_run=True,
+                force_regression_reason=force_regression_reason,
+                _require_catalog_exists=bool(catalog_dir.strip()),
             )
         except AuditUsageError as exc:
             code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.INVALID_PARAM)
@@ -12067,6 +12092,15 @@ def parity_audit_tool(
             start_dir=start_dir,
             result_paths=result_paths,
         )
+    except AuditUsageError as exc:
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.INVALID_PARAM)
+        return {
+            "ok": False,
+            "error": str(exc),
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+            "exit_code": 2,
+        }
     except (
         ParityLedgerError,
         ParityStoreConfigError,
@@ -12117,6 +12151,7 @@ async def mcp_parity_audit_tool(
     decl_path: str = "",
     report_path: str = "",
     catalog_dir: str = "",
+    force_regression_reason: str | None = None,
     json_output: bool = False,
 ) -> dict:
     """Audit parity store integrity (no target) or a single parity record (WP02 / WP29a)."""
@@ -12129,6 +12164,7 @@ async def mcp_parity_audit_tool(
         decl_path=decl_path,
         report_path=report_path,
         catalog_dir=catalog_dir,
+        force_regression_reason=force_regression_reason,
         json_output=json_output,
     )
 
@@ -12236,13 +12272,21 @@ def parity_stale_tool(
     project_root: str = "",
 ) -> dict:
     """Assess unified per-cell pin staleness for a parity record (WP45)."""
-    from bathos.errors import EXCEPTION_TO_CODE, ParityStaleError
+    from bathos.errors import EXCEPTION_TO_CODE, AuditUsageError, ParityStaleError
     from bathos.parity.pins import assess_record_staleness
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
 
     try:
         if not record:
             raise ValueError("record is required")
+        if catalog_dir and not catalog_dir.strip():
+            raise AuditUsageError("Catalog directory path must not be empty (--catalog-dir)")
+        if parity_store and not parity_store.strip():
+            raise AuditUsageError("Parity store directory path must not be empty (--parity-store)")
+        if decl_path and not decl_path.strip():
+            raise AuditUsageError("Declaration path must not be empty (--decl-path)")
+        if result_path and not result_path.strip():
+            raise AuditUsageError("Result path must not be empty (--result-path)")
         ws = _require_project_root(project_root)
         cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
         res = assess_record_staleness(
@@ -12262,10 +12306,19 @@ def parity_stale_tool(
                 if parity_store and not Path(parity_store).is_absolute()
                 else (parity_store or None)
             ),
-            catalog_dir=cat_dir,
+            catalog_dir=cat_dir if catalog_dir or cat_dir.is_dir() else None,
             against_rev=against or None,
             reference_heads=reference_heads,
         )
+    except AuditUsageError as exc:
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.INVALID_PARAM)
+        return {
+            "ok": False,
+            "error": str(exc),
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+            "exit_code": 2,
+        }
     except (
         ParityStaleError,
         ParityStoreConfigError,
@@ -12338,6 +12391,16 @@ def parity_readiness_tool(
             raise ValueError(
                 f"bar is required and must be one of {sorted(VALID_BARS)}, got {bar!r}"
             )
+        if catalog_dir and not catalog_dir.strip():
+            raise AuditUsageError("Catalog directory path must not be empty (--catalog-dir)")
+        if parity_store and not parity_store.strip():
+            raise AuditUsageError("Parity store directory path must not be empty (--parity-store)")
+        if decl_path and not decl_path.strip():
+            raise AuditUsageError("Declaration path must not be empty (--decl-path)")
+        if result_path and not result_path.strip():
+            raise AuditUsageError("Result path must not be empty (--result-path)")
+        if report_path and not report_path.strip():
+            raise AuditUsageError("Report path must not be empty (--report-path)")
         ws = _require_project_root(project_root)
         cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
         bar_lit: Literal["preprint", "submission"] = "preprint" if bar == "preprint" else "submission"
@@ -12354,7 +12417,7 @@ def parity_readiness_tool(
                 if parity_store and not Path(parity_store).is_absolute()
                 else (parity_store or None)
             ),
-            catalog_dir=cat_dir,
+            catalog_dir=cat_dir if catalog_dir or cat_dir.is_dir() else None,
             decl_path=(
                 (ws / decl_path).resolve()
                 if decl_path and not Path(decl_path).is_absolute()
@@ -12381,12 +12444,20 @@ def parity_readiness_tool(
             reference_heads=reference_heads,
             start_dir=ws,
         )
+    except AuditUsageError as exc:
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.INVALID_PARAM)
+        return {
+            "ok": False,
+            "error": str(exc),
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+            "exit_code": 2,
+        }
     except (
         ParityReadinessError,
         ParityStaleError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
-        AuditUsageError,
         GateLadderConfigError,
         OSError,
         ValueError,

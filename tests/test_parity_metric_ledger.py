@@ -39,7 +39,7 @@ from bathos.parity.store import ParityStore
 from bathos.schema import Run
 from tests._cyclopts_runner import CyclopticRunner
 from tests._parity_clock import LEDGER_CLOCK
-from tests._parity_compared_calls import both_sides
+from tests._parity_compared_calls import matching_both_sides
 
 runner = CyclopticRunner()
 
@@ -226,15 +226,17 @@ def _register_clean_record(
             pc["data_tier"],
             pc["pairing"],
         )
+        ours_arr = {"scores": np.array([1.0], dtype=np.float32)}
+        ref_arr = {"scores": np.array([1.0], dtype=np.float32)}
         write_cell_evidence(
             store=store_dir,
             record_id=record_id,
             cell_id=cid,
             run_id=rid,
-            ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
-            reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
+            ours_arrays=ours_arr,
+            reference_arrays=ref_arr,
             input_sha256={"ours": [in_o], "reference": [in_r]},
-            compared_calls=both_sides(),
+            compared_calls=matching_both_sides(ours_arr, ref_arr),
         )
 
     grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
@@ -464,18 +466,20 @@ def test_wp15_od16_graduation_report_and_ncs(tmp_path: Path) -> None:
                 pc["data_tier"],
                 pc["pairing"],
             )
+            ours_1t = {"scores": np.array([1.0], dtype=np.float32)}
+            ref_1t = {"scores": np.array([1.0], dtype=np.float32)}
             write_cell_evidence(
                 store=shared_store,
                 record_id=rid_rec,
                 cell_id=cid,
                 run_id=f"run-1t-{i}",
-                ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
-                reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
+                ours_arrays=ours_1t,
+                reference_arrays=ref_1t,
                 input_sha256={
                     "ours": [hashlib.sha256(f"ds-o-{i}".encode()).hexdigest()],
                     "reference": [hashlib.sha256(f"ds-r-{i}".encode()).hexdigest()],
                 },
-                compared_calls=both_sides(),
+                compared_calls=matching_both_sides(ours_1t, ref_1t),
             )
         grade_parity_record(decl_path, parity_store=shared_store, catalog_dir=cat_dir, track_run=False)
         register_parity_record(decl_path, parity_store=shared_store, catalog_dir=cat_dir)
@@ -543,15 +547,17 @@ def test_wp15_od16_graduation_report_and_ncs(tmp_path: Path) -> None:
                 pc["data_tier"],
                 pc["pairing"],
             )
+            ours_sd = {"scores": np.array([1.0], dtype=np.float32)}
+            ref_sd = {"scores": np.array([1.0], dtype=np.float32)}
             write_cell_evidence(
                 store=shared_store2,
                 record_id=rid_rec,
                 cell_id=cid,
                 run_id=f"run-sd-{idx}",
-                ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
-                reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
+                ours_arrays=ours_sd,
+                reference_arrays=ref_sd,
                 input_sha256={"ours": ["c" * 64], "reference": ["d" * 64]},
-                compared_calls=both_sides(),
+                compared_calls=matching_both_sides(ours_sd, ref_sd),
             )
         grade_parity_record(decl_path, parity_store=shared_store2, catalog_dir=cat_dir, track_run=False)
         register_parity_record(decl_path, parity_store=shared_store2, catalog_dir=cat_dir)
@@ -619,18 +625,20 @@ def test_wp15_od16_graduation_report_and_ncs(tmp_path: Path) -> None:
                 pc["data_tier"],
                 pc["pairing"],
             )
+            ours_ok = {"scores": np.array([1.0], dtype=np.float32)}
+            ref_ok = {"scores": np.array([1.0], dtype=np.float32)}
             write_cell_evidence(
                 store=shared_store3,
                 record_id=rid_rec,
                 cell_id=cid,
                 run_id=f"run-ok-{idx}",
-                ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
-                reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
+                ours_arrays=ours_ok,
+                reference_arrays=ref_ok,
                 input_sha256={
                     "ours": [hashlib.sha256(f"ok-o-{idx}".encode()).hexdigest()],
                     "reference": [hashlib.sha256(f"ok-r-{idx}".encode()).hexdigest()],
                 },
-                compared_calls=both_sides(),
+                compared_calls=matching_both_sides(ours_ok, ref_ok),
             )
         grade_parity_record(decl_path, parity_store=shared_store3, catalog_dir=cat_dir, track_run=False)
         register_parity_record(decl_path, parity_store=shared_store3, catalog_dir=cat_dir)

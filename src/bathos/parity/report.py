@@ -1492,7 +1492,7 @@ def _build_provenance_section(
 
 
 def _build_audit_section(*, record_id: str, store: ParityStore) -> Any:
-    """Read anchored WP29a audit record from ``<store>/audits/<record_id>.json`` when present."""
+    """Read anchored WP29a audit record from ``<store>/audits/<record_id>.json`` (pointer.v1 or legacy)."""
     try:
         seg = validate_safe_store_segment(record_id, "record_id")
     except ValueError:
@@ -1504,9 +1504,35 @@ def _build_audit_section(*, record_id: str, store: ParityStore) -> Any:
         obj = json.loads(audit_file.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return "not computed"
-    if not isinstance(obj, Mapping) or obj.get("schema_version") != "parity_audit_record.v1":
+    if not isinstance(obj, Mapping) or str(obj.get("record_id", "")) != record_id:
         return "not computed"
-    if str(obj.get("record_id", "")) != record_id:
+    sv = obj.get("schema_version")
+    if sv == "parity_audit_pointer.v1":
+        audit_sha = str(obj.get("audit_sha256") or "").strip().lower()
+        if not audit_sha:
+            return "not computed"
+        resolved_obj: Mapping[str, Any] | None = None
+        hist_file = store.root / "audits" / seg / f"{audit_sha}.json"
+        if hist_file.is_file():
+            try:
+                loaded = json.loads(hist_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, Mapping):
+                    resolved_obj = loaded
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                return "not computed"
+        elif store.has(audit_sha):
+            try:
+                loaded = json.loads(store.get_bytes(audit_sha).decode("utf-8"))
+                if isinstance(loaded, Mapping):
+                    resolved_obj = loaded
+            except (FileNotFoundError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
+                return "not computed"
+        if resolved_obj is None or resolved_obj.get("schema_version") != "parity_audit_record.v1":
+            return "not computed"
+        if str(resolved_obj.get("record_id", "")) != record_id:
+            return "not computed"
+        obj = dict(resolved_obj, audit_sha256=resolved_obj.get("audit_sha256") or audit_sha)
+    elif sv != "parity_audit_record.v1":
         return "not computed"
     return {
         "schema_version": str(obj.get("schema_version")),

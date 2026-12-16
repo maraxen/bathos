@@ -191,14 +191,27 @@ def _resolve_store_path_arg(raw: str, cwd: Path) -> Path | None:
     return p.resolve() if p.is_absolute() else (cwd / p).resolve()
 
 
-def _extract_argv_parity_store(argv: Sequence[str], cwd: Path) -> Path | None:
+def _extract_all_argv_parity_stores(argv: Sequence[str], cwd: Path) -> list[tuple[str, Path | None]]:
+    """Return ``(raw_value, resolved_path_or_None)`` for every ``--parity-store`` flag in *argv*."""
     args = list(argv[1:]) if len(argv) > 1 else []
-    for idx, tok in enumerate(args):
+    found: list[tuple[str, Path | None]] = []
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
         if tok.startswith("--parity-store="):
-            return _resolve_store_path_arg(tok.split("=", 1)[1], cwd)
-        if tok == "--parity-store" and idx + 1 < len(args):
-            return _resolve_store_path_arg(args[idx + 1], cwd)
-    return None
+            raw_val = tok.split("=", 1)[1]
+            found.append((raw_val, _resolve_store_path_arg(raw_val, cwd)))
+        elif tok == "--parity-store" and idx + 1 < len(args):
+            raw_val = args[idx + 1]
+            found.append((raw_val, _resolve_store_path_arg(raw_val, cwd)))
+            idx += 1
+        idx += 1
+    return found
+
+
+def _extract_argv_parity_store(argv: Sequence[str], cwd: Path) -> Path | None:
+    found = _extract_all_argv_parity_stores(argv, cwd)
+    return found[-1][1] if found else None
 
 
 def _extract_store_from_evidence_path(raw_path: str | Path, cwd: Path) -> Path | None:
@@ -337,16 +350,16 @@ def _check_pre_run_parity_store_mismatch(
                     warned_pairs=warned_pairs,
                 )
 
-    arg_store = _extract_argv_parity_store(argv, cwd)
-    if arg_store is not None and arg_store != env_store_path:
-        _emit_parity_store_mismatch(
-            run_id=run_id,
-            env_store_path=env_store_path,
-            env_store_source=env_store_source,
-            target_store_path=arg_store,
-            target_source="script --parity-store argument",
-            warned_pairs=warned_pairs,
-        )
+    for _raw_arg, arg_store in _extract_all_argv_parity_stores(argv, cwd):
+        if arg_store is not None and arg_store != env_store_path:
+            _emit_parity_store_mismatch(
+                run_id=run_id,
+                env_store_path=env_store_path,
+                env_store_source=env_store_source,
+                target_store_path=arg_store,
+                target_source="script --parity-store argument",
+                warned_pairs=warned_pairs,
+            )
 
     if (
         not warned_pairs
@@ -365,6 +378,84 @@ def _check_pre_run_parity_store_mismatch(
         )
 
 
+def _resolve_enforced_declaration_parity_store(
+    *,
+    cwd: Path,
+    argv: Sequence[str],
+    bundle_path: Path | None,
+    sidecar: Any,
+    no_sidecar: bool,
+) -> tuple[Path | None, str | None]:
+    """Resolve and enforce `[parity].parity_store` / top-level `parity_store` from the bound declaration (#4122)."""
+    if no_sidecar or sidecar is None or not sidecar.parity_declaration or bundle_path is None:
+        return None, None
+    decl_path = (bundle_path.parent / sidecar.parity_declaration).resolve()
+    if not decl_path.is_file():
+        return None, None
+
+    from bathos.errors import ParityStoreError
+    from bathos.parity.schema import extract_declaration_parity_store
+    from bathos.parity.store import ParityStoreConfigError, resolve_parity_store
+
+    try:
+        decl_data = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+        raw_decl_store = extract_declaration_parity_store(decl_data)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError) as exc:
+        return None, f"Invalid parity declaration {decl_path} while resolving parity_store: {exc}"
+
+    if raw_decl_store is None:
+        return None, None
+
+    declared_store = _resolve_store_path_arg(raw_decl_store, decl_path.parent)
+    if declared_store is None:
+        return None, f"Declared parity_store in {decl_path} could not be resolved: {raw_decl_store!r}"
+    if declared_store.exists() and not declared_store.is_dir():
+        return None, f"Declared parity_store {declared_store} in {decl_path} is not a directory"
+
+    try:
+        resolve_parity_store(explicit=str(declared_store), start_dir=decl_path.parent)
+    except (ParityStoreError, ParityStoreConfigError) as exc:
+        return None, str(exc)
+
+    if "BTH_PARITY_STORE" in os.environ:
+        raw_env = os.environ["BTH_PARITY_STORE"].strip()
+        if not raw_env or raw_env.lower() == "none":
+            return (
+                None,
+                f"Parity store mismatch (fail-closed): declaration {decl_path} requires "
+                f"parity_store={declared_store}, but BTH_PARITY_STORE is disabled/empty ({raw_env!r}). "
+                f"Unset BTH_PARITY_STORE or set BTH_PARITY_STORE={declared_store}.",
+            )
+        env_path = _resolve_store_path_arg(raw_env, cwd)
+        if env_path != declared_store:
+            return (
+                None,
+                f"Parity store mismatch (fail-closed): BTH_PARITY_STORE={env_path} differs from "
+                f"declaration {decl_path} parity_store={declared_store}. "
+                f"Unset BTH_PARITY_STORE or set BTH_PARITY_STORE={declared_store}.",
+            )
+    else:
+        cfg_store_path, cfg_source = _resolve_env_parity_store(cwd)
+        if cfg_store_path is not None and cfg_store_path != declared_store:
+            return (
+                None,
+                f"Parity store mismatch (fail-closed): {cfg_source} resolved {cfg_store_path}, which "
+                f"differs from declaration {decl_path} parity_store={declared_store}. "
+                f"Set BTH_PARITY_STORE={declared_store} or align the store configuration.",
+            )
+
+    for raw_arg, arg_store in _extract_all_argv_parity_stores(argv, cwd):
+        if arg_store is None or arg_store != declared_store:
+            return (
+                None,
+                f"Parity store mismatch (fail-closed): script --parity-store={raw_arg!r} "
+                f"(resolved={arg_store}) differs from declaration {decl_path} "
+                f"parity_store={declared_store}.",
+            )
+
+    return declared_store, None
+
+
 def _check_post_run_parity_store_mismatch(
     *,
     run_id: str,
@@ -375,13 +466,15 @@ def _check_post_run_parity_store_mismatch(
     env_store_path: Path | None,
     env_store_source: str,
     warned_pairs: set[tuple[Path | None, Path | None]],
-) -> None:
+) -> list[tuple[Path | None, str]]:
+    mismatches: list[tuple[Path | None, str]] = []
     if evidence_stores_temp_path.is_file():
         with suppress(OSError):
             lines = evidence_stores_temp_path.read_text(encoding="utf-8").splitlines()
             for raw_line in lines:
                 ev_store = _resolve_store_path_arg(raw_line, cwd)
                 if ev_store is not None and ev_store != env_store_path:
+                    mismatches.append((ev_store, "written cell evidence"))
                     _emit_parity_store_mismatch(
                         run_id=run_id,
                         env_store_path=env_store_path,
@@ -399,6 +492,7 @@ def _check_post_run_parity_store_mismatch(
             if isinstance(raw_store, str) and raw_store.strip():
                 res_store = _resolve_store_path_arg(raw_store, cwd)
                 if res_store is not None and res_store != env_store_path:
+                    mismatches.append((res_store, f"result {key}"))
                     _emit_parity_store_mismatch(
                         run_id=run_id,
                         env_store_path=env_store_path,
@@ -412,6 +506,7 @@ def _check_post_run_parity_store_mismatch(
             if isinstance(val, str) and val.strip():
                 inferred = _extract_store_from_evidence_path(val, cwd)
                 if inferred is not None and inferred != env_store_path:
+                    mismatches.append((inferred, f"result {key}"))
                     _emit_parity_store_mismatch(
                         run_id=run_id,
                         env_store_path=env_store_path,
@@ -424,6 +519,7 @@ def _check_post_run_parity_store_mismatch(
     for out_p in output_paths:
         inferred = _extract_store_from_evidence_path(out_p, cwd)
         if inferred is not None and inferred != env_store_path:
+            mismatches.append((inferred, "output evidence path"))
             _emit_parity_store_mismatch(
                 run_id=run_id,
                 env_store_path=env_store_path,
@@ -432,6 +528,7 @@ def _check_post_run_parity_store_mismatch(
                 target_source="output evidence path",
                 warned_pairs=warned_pairs,
             )
+    return mismatches
 
 
 
@@ -2598,6 +2695,47 @@ def _run_script_impl(
                 )
             return 1
 
+    enforced_decl_store, decl_store_err = _resolve_enforced_declaration_parity_store(
+        cwd=cwd,
+        argv=argv,
+        bundle_path=bundle.path if bundle and bundle.found else None,
+        sidecar=sidecar,
+        no_sidecar=no_sidecar,
+    )
+    if decl_store_err is not None:
+        ps_hint = RESOLUTION_HINTS[BathosErrorCode.PARITY_STORE_ERROR]
+        event(
+            "run.parity_store_mismatch",
+            phase="pre_probe",
+            enforced=True,
+            error_code=BathosErrorCode.PARITY_STORE_ERROR.value,
+            error=decl_store_err,
+        )
+        print(
+            json.dumps(
+                {
+                    "error_code": BathosErrorCode.PARITY_STORE_ERROR.value,
+                    "error": decl_store_err,
+                    "resolution_hint": ps_hint,
+                }
+            ),
+            file=sys.stderr,
+        )
+        collected = run_advisories_var.get(None)
+        if collected is not None:
+            collected.append(
+                {
+                    "code": BathosErrorCode.PARITY_STORE_ERROR.value,
+                    "message": decl_store_err,
+                    "resolution_hint": ps_hint,
+                }
+            )
+        return 1
+
+    run_env = os.environ.copy()
+    if enforced_decl_store is not None:
+        run_env["BTH_PARITY_STORE"] = str(enforced_decl_store)
+
     # Probe only once the gates have let the run through: a refused run must not first spend
     # up to probe_timeout_s (or a `uv run` sync) describing an environment it will never use.
     # Runtime-environment capture (WP12a, spec 261123 §6) is default-on, never fails the run,
@@ -2622,6 +2760,7 @@ def _run_script_impl(
         deadline=env_deadline,
         allow_off=epistemic_class == "exploratory",
         tracked_packages=tracked_packages,
+        environ=run_env,
     )
     if env_capture is not None:
         dependency_provenance = env_capture.dependency_provenance
@@ -2845,7 +2984,7 @@ def _run_script_impl(
                 collected.append({"code": "input_digests_invalid", "message": err_msg})
             return 1
         try:
-            store_res = resolve_parity_store(start_dir=cwd)
+            store_res = resolve_parity_store(start_dir=cwd, env=run_env)
             parity_store_obj = (
                 ParityStore(
                     store_res.path,
@@ -2901,6 +3040,7 @@ def _run_script_impl(
         parity_declaration=sidecar.parity_declaration if sidecar is not None else "",
         parity_binding_error=sidecar.parity_binding_error if sidecar is not None else "",
         budget_s=sidecar.anchor_timeout_s if sidecar is not None else DEFAULT_ANCHOR_TIMEOUT_S,
+        parity_store=enforced_decl_store,
     )
     event("run.prereg_status", status=prereg.status, reason=prereg.reason)
     if sidecar is not None and (sidecar.parity_record or sidecar.parity_binding_error):
@@ -3026,7 +3166,11 @@ def _run_script_impl(
                 reason=str(e),
             )
 
-    env_store_path, env_store_source = _resolve_env_parity_store(cwd)
+    if enforced_decl_store is not None:
+        env_store_path: Path | None = enforced_decl_store
+        env_store_source = "declaration:parity_store"
+    else:
+        env_store_path, env_store_source = _resolve_env_parity_store(cwd)
     warned_store_pairs: set[tuple[Path | None, Path | None]] = set()
     _check_pre_run_parity_store_mismatch(
         run_id=run.id,
@@ -3339,7 +3483,7 @@ def _run_script_impl(
     evidence_stores_temp_path = results_temp_dir / f"{run.id}.bth-evidence-stores.txt"
 
     # Set up environment with results path and per-run output directory
-    env = os.environ.copy()
+    env = run_env.copy()
     env["BTH_RESULTS_PATH"] = str(results_temp_path)
     env["BTH_PROGRESS_PATH"] = str(progress_temp_path)
     env["BTH_EVIDENCE_STORES_PATH"] = str(evidence_stores_temp_path)
@@ -3395,7 +3539,7 @@ def _run_script_impl(
     from bathos.parity.exit_shim import prepare_shim, shim_gate
 
     shim_skip = shim_gate(
-        env_capture_on=env_completeness_value != OFF, argv=argv, cwd=cwd, environ=os.environ
+        env_capture_on=env_completeness_value != OFF, argv=argv, cwd=cwd, environ=run_env
     )
     if shim_skip is None:
         shim_dir, shim_status = prepare_shim(results_temp_dir, run.id, env)
@@ -3518,7 +3662,7 @@ def _run_script_impl(
             shim_dir,
             run_id=run.id,
             cwd=cwd,
-            environ=os.environ,
+            environ=run_env,
             hash_budget_s=env_settings.shim_hash_budget_s,
         )
     except (Exception, KeyboardInterrupt) as merge_error:
@@ -3530,7 +3674,7 @@ def _run_script_impl(
                 run_id=run.id,
                 fields=fields_from_pin(pin, dirty=git.dirty),
                 cwd=cwd,
-                environ=os.environ,
+                environ=run_env,
             )
         except (Exception, KeyboardInterrupt) as copy_error:
             pin_copy_status = f"failed:{type(copy_error).__name__}"
@@ -3543,7 +3687,7 @@ def _run_script_impl(
     result_emission = _read_result_emission(results_temp_path, script_path, output_paths, cwd=cwd)
     metadata = result_emission.content
 
-    _check_post_run_parity_store_mismatch(
+    post_store_mismatches = _check_post_run_parity_store_mismatch(
         run_id=run.id,
         cwd=cwd,
         evidence_stores_temp_path=evidence_stores_temp_path,
@@ -3553,6 +3697,25 @@ def _run_script_impl(
         env_store_source=env_store_source,
         warned_pairs=warned_store_pairs,
     )
+    if enforced_decl_store is not None and post_store_mismatches:
+        mismatch_desc = "; ".join(f"{src}={p}" for p, src in post_store_mismatches)
+        post_err = (
+            f"Parity store mismatch (fail-closed): child wrote evidence to {mismatch_desc}, "
+            f"which differs from declaration parity_store={enforced_decl_store}."
+        )
+        print(
+            json.dumps(
+                {
+                    "error_code": BathosErrorCode.PARITY_STORE_ERROR.value,
+                    "error": post_err,
+                    "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.PARITY_STORE_ERROR],
+                }
+            ),
+            file=sys.stderr,
+        )
+        if exit_code == 0:
+            exit_code = 1
+            status = "failed"
 
     # #3619: record a structured missing_field warning when an emitted payload omits one or more
     # declared [result_schema] columns (bound as NULL during outcome evaluation).

@@ -46,16 +46,16 @@ def _compared_call_entry(x):
     return x
 
 
-def both_sides() -> list[dict]:
+def both_sides(ours_value: object = 0, ref_value: object = 0) -> list[dict]:
     """Records for ours and reference, from the real API.
 
     Defined here rather than imported from tests/: cisternal loads this file as a standalone
     enforcer module (resolve_enforcer_symbol), where the `tests` package is not importable.
     """
     records: list[dict] = []
-    for side in ("ours", "reference"):
+    for side, val in (("ours", ours_value), ("reference", ref_value)):
         with compared_call(side=side, frameworks=["none"]) as cc:
-            cc.call(_compared_call_entry, 0)
+            cc.call(_compared_call_entry, val)
         records.extend(cc.records)
     return records
 
@@ -395,14 +395,17 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
         ),
         cat,
     )
+    ours_arr = {"scores": np.array([1.0], dtype=np.float32)}
+    ref_arr = {"scores": np.array([1.0], dtype=np.float32)}
     write_cell_evidence(
         store=store,
         record_id="wp17-stage-v1",
         cell_id=cid,
         run_id="r-wp17",
-        ours_arrays={"scores": np.array([1.0], dtype=np.float32)},
-        reference_arrays={"scores": np.array([1.0], dtype=np.float32)},
-        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]}, compared_calls=both_sides(),
+        ours_arrays=ours_arr,
+        reference_arrays=ref_arr,
+        input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},
+        compared_calls=both_sides(ours_arr["scores"], ref_arr["scores"]),
     )
 
     ms_dir = tmp_path / "mode_state"

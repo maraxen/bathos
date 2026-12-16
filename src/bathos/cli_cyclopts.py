@@ -3289,8 +3289,14 @@ app.command(registry_app)
 
 
 def _emit_parity_cli_error(exc: Exception, *, json_out: bool) -> None:
-    from bathos.errors import EXCEPTION_TO_CODE, BathosErrorCode, ParityBackendVersionMismatchError
+    from bathos.errors import (
+        EXCEPTION_TO_CODE,
+        AuditUsageError,
+        BathosErrorCode,
+        ParityBackendVersionMismatchError,
+    )
 
+    exit_code = 2 if isinstance(exc, AuditUsageError) else 1
     if json_out:
         payload: dict[str, object] = {"ok": False, "error": str(exc)}
         code = EXCEPTION_TO_CODE.get(type(exc).__name__)
@@ -3304,7 +3310,7 @@ def _emit_parity_cli_error(exc: Exception, *, json_out: bool) -> None:
         print(json.dumps(payload))
     else:
         print(f"Error: {exc}", file=sys.stderr)
-    raise SystemExit(1) from None
+    raise SystemExit(exit_code) from None
 
 
 @parity_app.command(name="where")

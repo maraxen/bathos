@@ -958,7 +958,11 @@ frameworks = {{ ours = ["jax"], reference = ["torch"] }}
     )
     ours_in_sha = put_input_bytes(store, b"ours-1ubq").sha256
     ref_in_sha = put_input_bytes(store, b"ref-1ubq").sha256
-    calls = keyed_both_sides(store_dir, run_id, package="aminx")
+    ours_arr = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
+    ref_arr = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
+    calls = keyed_both_sides(
+        store_dir, run_id, package="aminx", ours_arrays=ours_arr, ref_arrays=ref_arr
+    )
     for rec in calls:
         rec["runtime_versions"] = {"ours": "none", "reference": "none"}
     write_cell_evidence(
@@ -966,8 +970,8 @@ frameworks = {{ ours = ["jax"], reference = ["torch"] }}
         record_id=record_id,
         cell_id=cid,
         run_id=run_id,
-        ours_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
-        reference_arrays={"scores": np.array([1.0, 2.0], dtype=np.float32)},
+        ours_arrays=ours_arr,
+        reference_arrays=ref_arr,
         input_sha256={"ours": [ours_in_sha], "reference": [ref_in_sha]},
         ref_env_blob_sha256=env_sha,
         witnesses={

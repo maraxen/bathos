@@ -32,7 +32,12 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
-from bathos.parity.npy_stdlib import StringArray, canonical_array_digest, coerce_to_raw_array
+from bathos.parity.npy_stdlib import (
+    RawArray,
+    StringArray,
+    canonical_array_digest,
+    coerce_to_raw_array,
+)
 from bathos.parity.pathdisplay import path_for_record
 
 logger = logging.getLogger(__name__)
@@ -153,6 +158,8 @@ def _array_digest(value: Any) -> str:
     """
     if isinstance(value, StringArray):
         return value.canonical_digest()
+    if isinstance(value, RawArray):
+        return canonical_array_digest(value.dtype, value.shape, value.data)
     dtype = getattr(value, "dtype", None)
     shape = getattr(value, "shape", None)
     if dtype is None or shape is None:
@@ -173,6 +180,24 @@ def _array_digest(value: Any) -> str:
     if not view.c_contiguous:
         view = memoryview(value.tobytes(order="C"))
     return canonical_array_digest(dtype_str, [int(d) for d in shape], view.cast("B"))
+
+
+def _extract_output_shape(value: Any) -> list[int] | dict[str, Any] | None:
+    """Extract pure-Python shape(s) for array or array-mapping call outputs."""
+    if isinstance(value, StringArray):
+        return [int(d) for d in value.shape]
+    dtype = getattr(value, "dtype", None)
+    shape = getattr(value, "shape", None)
+    if dtype is not None and shape is not None:
+        return [int(d) for d in shape]
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            sub = _extract_output_shape(v)
+            if sub is not None:
+                out[str(k)] = sub
+        return out if out else None
+    return None
 
 
 def _is_deferred(result: Any) -> bool:
@@ -1034,10 +1059,17 @@ class CompareCallSession:
             # A generator or coroutine has no output yet. Documented: outcome "deferred", no digest.
             self._append(base, outcome="deferred", output_sha256=None, rng_check=rng_payload)
         else:
+            out_shape_raw = _safe(lambda: _extract_output_shape(result))
+            out_shape = (
+                None
+                if isinstance(out_shape_raw, str) and out_shape_raw.startswith("failed:")
+                else out_shape_raw
+            )
             self._append(
                 base,
                 outcome="returned",
                 output_sha256=_safe(lambda: digest_value(result)),
+                output_shape=out_shape,
                 rng_check=rng_payload,
             )
         return result
@@ -1100,6 +1132,7 @@ class CompareCallSession:
         *,
         outcome: str,
         output_sha256: Any,
+        output_shape: list[int] | dict[str, Any] | None = None,
         exc: BaseException | None = None,
         exit_status: int | None = None,
         rng_check: dict[str, Any] | None = None,
@@ -1109,6 +1142,8 @@ class CompareCallSession:
             record = dict(base)
             record["outcome"] = outcome
             record["output_sha256"] = output_sha256
+            if output_shape is not None:
+                record["output_shape"] = output_shape
             if exc is not None:
                 record["exception"] = _scrub(type(exc).__qualname__, "exception")
             if exit_status is not None:

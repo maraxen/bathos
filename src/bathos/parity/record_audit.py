@@ -31,7 +31,7 @@ from typing import Any
 from bathos.anchor import register_anchor
 from bathos.catalog import write_run
 from bathos.config import default_catalog_dir
-from bathos.errors import ParityVerifyError
+from bathos.errors import AuditUsageError, ParityVerifyError
 from bathos.git import capture_git_state
 from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.evidence import load_cell_evidence_for_record
@@ -84,8 +84,8 @@ class ParityRecordAuditError(RuntimeError):
     """Base error for record-level parity audit failures."""
 
 
-class AuditUsageError(ValueError):
-    """Raised when ``bth parity audit <target>`` is given invalid usage (e.g. a report file -> exit 2)."""
+class AuditRegressionError(ParityRecordAuditError):
+    """Raised when moving an audit pointer would regress checked tiers, checks, or cell coverage (#4119)."""
 
 
 def record_dispatch_actor(
@@ -186,6 +186,18 @@ def _discover_result_from_report(rep_p: Path, record_id: str) -> Path | None:
     return None
 
 
+def _require_explicit_file(value: Path | str | None, *, flag: str, label: str) -> Path | None:
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        raise AuditUsageError(f"{label} path must not be empty ({flag})")
+    p = Path(raw).resolve()
+    if not p.is_file():
+        raise AuditUsageError(f"{label} path not found or not a file: {p}")
+    return p
+
+
 def _resolve_audit_inputs(
     target: str | Path,
     *,
@@ -214,11 +226,17 @@ def _resolve_audit_inputs(
         )
 
     res_obj: dict[str, Any] | None = None
-    res_p: Path | None = Path(result_path).resolve() if result_path else None
-    d_p: Path | None = Path(decl_path).resolve() if decl_path else None
-    rep_p: Path | None = Path(report_path).resolve() if report_path else None
+    res_p = _require_explicit_file(result_path, flag="--result-path", label="Result")
+    d_p = _require_explicit_file(decl_path, flag="--decl-path", label="Declaration")
+    rep_p = _require_explicit_file(report_path, flag="--report-path", label="Report")
 
-    looks_like_path = cand.exists() or raw_target.endswith((".json", ".toml")) or "/" in raw_target or "\\" in raw_target
+    looks_like_path = (
+        cand.exists()
+        or cand.is_symlink()
+        or raw_target.endswith((".json", ".toml"))
+        or "/" in raw_target
+        or "\\" in raw_target
+    )
     if cand.is_file():
         resolved_cand = cand.resolve()
         if resolved_cand.suffix == ".toml":
@@ -249,20 +267,36 @@ def _resolve_audit_inputs(
             raise AuditUsageError(str(exc)) from exc
 
     anchor_dir = resolve_start_dir(d_p or res_p or rep_p or start_dir)
+    if parity_store is not None and not str(parity_store).strip():
+        raise AuditUsageError("Parity store directory path must not be empty (--parity-store)")
+    explicit_store = (
+        parity_store is not None
+        and bool(str(parity_store).strip())
+        and str(parity_store).strip().lower() != "none"
+    )
     store, _ = require_parity_store(explicit=parity_store, start_dir=anchor_dir)
+    if explicit_store and not store.root.is_dir():
+        raise AuditUsageError(f"Parity store directory not found: {store.root}")
 
-    if res_p is None and result_paths:
-        explicit_paths = [Path(p).resolve() for p in result_paths if str(p).strip()]
-        if explicit_paths:
-            matched: list[tuple[Path, dict[str, Any]]] = []
-            for ep in explicit_paths:
-                if not ep.is_file():
-                    raise AuditUsageError(f"Result path not found: {ep}")
-                parsed_ep = _load_json_mapping(ep, label="result")
-                if _is_report_payload(parsed_ep):
-                    raise AuditUsageError(f"Result path {ep} is a report file, not a result file")
-                if len(explicit_paths) == 1 or str(parsed_ep.get("record_id", "")) == record_id:
-                    matched.append((ep, parsed_ep))
+    if result_paths is not None:
+        raw_items = list(result_paths)
+        if not raw_items:
+            raise AuditUsageError("--result-paths must contain at least one result file path")
+        explicit_paths: list[Path] = []
+        for raw_p in raw_items:
+            if not str(raw_p).strip():
+                raise AuditUsageError("Empty path in --result-paths")
+            explicit_paths.append(Path(raw_p).resolve())
+        matched: list[tuple[Path, dict[str, Any]]] = []
+        for ep in explicit_paths:
+            if not ep.is_file():
+                raise AuditUsageError(f"Result path not found or not a file: {ep}")
+            parsed_ep = _load_json_mapping(ep, label="result")
+            if _is_report_payload(parsed_ep):
+                raise AuditUsageError(f"Result path {ep} is a report file, not a result file")
+            if len(explicit_paths) == 1 or str(parsed_ep.get("record_id", "")) == record_id:
+                matched.append((ep, parsed_ep))
+        if res_p is None and explicit_paths:
             if len(matched) == 1:
                 res_p, res_obj = matched[0]
             elif not matched:
@@ -1230,8 +1264,10 @@ def _check_tier_chain(
     breaks: list[dict[str, Any]],
     downgrades: list[dict[str, Any]],
 ) -> int:
-    if report_path is None or not report_path.is_file():
+    if report_path is None:
         return 0
+    if not report_path.is_file():
+        raise AuditUsageError(f"Report path not found or not a file: {report_path}")
     try:
         report = json.loads(report_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -1330,6 +1366,171 @@ def _check_tier_chain(
     return absent_count
 
 
+def _load_existing_audit_pointer(
+    store: ParityStore,
+    record_id: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None, bytes | None]:
+    """Read ``audits/<record_id>.json`` supporting both ``parity_audit_pointer.v1`` and legacy ``parity_audit_record.v1``."""
+    seg = validate_safe_store_segment(record_id, "record_id")
+    pointer_file = store.root / "audits" / f"{seg}.json"
+    if not pointer_file.is_file():
+        return None, None, None, None
+    try:
+        raw_bytes = pointer_file.read_bytes()
+        obj = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ParityRecordAuditError(f"Existing audit pointer {pointer_file} is unreadable: {exc}") from exc
+    if not isinstance(obj, Mapping):
+        raise ParityRecordAuditError(f"Existing audit pointer {pointer_file} must be a JSON object")
+    sv = obj.get("schema_version")
+    if sv == "parity_audit_pointer.v1":
+        if str(obj.get("record_id", "")) != record_id:
+            raise ParityRecordAuditError(
+                f"Audit pointer {pointer_file} record_id {obj.get('record_id')!r} != {record_id!r}"
+            )
+        prev_sha = str(obj.get("audit_sha256") or "").strip().lower()
+        if not _HEX64_RE.match(prev_sha):
+            raise ParityRecordAuditError(f"Audit pointer {pointer_file} missing valid audit_sha256")
+        hist_file = store.root / "audits" / seg / f"{prev_sha}.json"
+        audit_obj: dict[str, Any] | None = None
+        if hist_file.is_file():
+            try:
+                loaded = json.loads(hist_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, Mapping):
+                    audit_obj = dict(loaded)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ParityRecordAuditError(f"Audit history file {hist_file} unreadable: {exc}") from exc
+        elif store.has(prev_sha):
+            try:
+                loaded = json.loads(store.get_bytes(prev_sha).decode("utf-8"))
+                if isinstance(loaded, Mapping):
+                    audit_obj = dict(loaded)
+            except (FileNotFoundError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ParityRecordAuditError(f"Audit CAS blob {prev_sha} unreadable: {exc}") from exc
+        if audit_obj is None:
+            audit_obj = dict(obj)
+        return dict(obj), audit_obj, prev_sha, None
+    if sv == "parity_audit_record.v1":
+        if str(obj.get("record_id", "")) != record_id:
+            raise ParityRecordAuditError(
+                f"Legacy audit record {pointer_file} record_id {obj.get('record_id')!r} != {record_id!r}"
+            )
+        legacy_sha = str(obj.get("audit_sha256") or "").strip().lower()
+        if not _HEX64_RE.match(legacy_sha):
+            legacy_sha = hashlib.sha256(raw_bytes).hexdigest()
+        return None, dict(obj), legacy_sha, raw_bytes
+    raise ParityRecordAuditError(f"Unsupported audit pointer schema_version {sv!r} at {pointer_file}")
+
+
+def _coverage_from_audit(
+    audit_obj: Mapping[str, Any],
+) -> tuple[set[str], set[str], set[str], str | None, int | None]:
+    raw_tiers = audit_obj.get("tiers_checked")
+    if isinstance(raw_tiers, list):
+        tiers = {str(t) for t in raw_tiers if str(t).strip()}
+    else:
+        # Infer tier-chain coverage for legacy parity_audit_record.v1 payloads.
+        has_t_signal = int(audit_obj.get("absent_member_count") or 0) > 0 or any(
+            isinstance(item, Mapping)
+            and (
+                str(item.get("code", "")).startswith("TIER_LINK_BROKEN:")
+                or str(item.get("code", "")) == "BUNDLE_MEMBER_ABSENT"
+            )
+            for item in [*(audit_obj.get("breaks") or ()), *(audit_obj.get("downgrades") or ())]
+        )
+        tiers = {"T0", "T1", "T2", "T3"} if has_t_signal else set()
+
+    raw_checks = audit_obj.get("checks_run")
+    if isinstance(raw_checks, list):
+        checks = {str(c) for c in raw_checks if str(c).strip()}
+    else:
+        checks = {"declaration_ledger", "runs_env_inputs", "amendments_registry"}
+        if audit_obj.get("result_sha256"):
+            checks.add("result_file")
+        if tiers:
+            checks.add("tier_chain")
+        if audit_obj.get("cleanroom_links") is not None:
+            checks.add("cleanroom_links")
+
+    raw_sub = audit_obj.get("subchecks_run")
+    if isinstance(raw_sub, list):
+        subchecks = {str(s) for s in raw_sub if str(s).strip()}
+    else:
+        subchecks = {"declaration_ledger_chain", "runs_terminal_and_order", "env_blobs", "input_shas", "amendments"}
+        if audit_obj.get("result_sha256"):
+            subchecks.add("result_payload")
+        if tiers:
+            subchecks.update({"tier_t0_t1_t2", "tier_t3"})
+        if audit_obj.get("cleanroom_links") is not None:
+            subchecks.update({"cleanroom_deny_log", "cleanroom_l3_audit"})
+
+    raw_cf = audit_obj.get("cell_filter")
+    cell_filter = str(raw_cf).strip() if isinstance(raw_cf, str) and raw_cf.strip() else None
+    raw_cc = audit_obj.get("cells_checked")
+    cells_checked = raw_cc if isinstance(raw_cc, int) and not isinstance(raw_cc, bool) else None
+    return checks, tiers, subchecks, cell_filter, cells_checked
+
+
+def _check_pointer_regression(
+    *,
+    prev_audit_obj: Mapping[str, Any] | None,
+    checks_run: Sequence[str],
+    tiers_checked: Sequence[str],
+    subchecks_run: Sequence[str],
+    cell_filter: str | None,
+    cells_checked: int,
+    force_regression_reason: str | None,
+) -> dict[str, Any] | None:
+    if prev_audit_obj is None:
+        return None
+    prev_checks, prev_tiers, prev_subchecks, prev_cf, prev_cc = _coverage_from_audit(prev_audit_obj)
+    missing_tiers = sorted(prev_tiers - set(tiers_checked))
+    missing_checks = sorted(prev_checks - set(checks_run))
+    missing_subchecks = sorted(prev_subchecks - set(subchecks_run))
+    cell_filter_regressed = (
+        (prev_cf is None and cell_filter is not None)
+        or (prev_cf is not None and cell_filter is not None and prev_cf != cell_filter)
+    )
+    cells_count_regressed = prev_cc is not None and cells_checked < prev_cc
+
+    if not (
+        missing_tiers
+        or missing_checks
+        or missing_subchecks
+        or cell_filter_regressed
+        or cells_count_regressed
+    ):
+        return None
+
+    details: dict[str, Any] = {
+        "missing_tiers": missing_tiers,
+        "missing_checks": missing_checks,
+        "missing_subchecks": missing_subchecks,
+        "previous_cell_filter": prev_cf,
+        "new_cell_filter": cell_filter,
+        "previous_cells_checked": prev_cc,
+        "new_cells_checked": cells_checked,
+    }
+    if force_regression_reason is None:
+        parts: list[str] = []
+        if missing_tiers:
+            parts.append(f"omitted tiers={missing_tiers}")
+        if missing_checks:
+            parts.append(f"omitted checks={missing_checks}")
+        if missing_subchecks:
+            parts.append(f"omitted subchecks={missing_subchecks}")
+        if cell_filter_regressed:
+            parts.append(f"cell_filter narrowed/changed ({prev_cf!r} -> {cell_filter!r})")
+        if cells_count_regressed:
+            parts.append(f"cells_checked decreased ({prev_cc} -> {cells_checked})")
+        raise AuditRegressionError(
+            "Refusing to move audit pointer to an audit with reduced coverage ("
+            + "; ".join(parts)
+            + "). Re-run with full coverage or pass --force-regression-reason with a non-empty reason."
+        )
+    return details
+
+
 def _anchor_audit_record(
     *,
     store: ParityStore,
@@ -1339,17 +1540,107 @@ def _anchor_audit_record(
     decl_path: Path | None,
     track_run: bool,
     target_arg: str,
-) -> tuple[str, Path, str | None]:
+    prev_pointer: Mapping[str, Any] | None = None,
+    prev_audit: Mapping[str, Any] | None = None,
+    prev_sha: str | None = None,
+    prev_legacy_bytes: bytes | None = None,
+    force_regression_reason: str | None = None,
+) -> tuple[str, Path, Path, str | None, int]:
     raw_bytes = (canonical_json(payload) + "\n").encode("utf-8")
     audit_sha = store.put_bytes(raw_bytes)
     seg = validate_safe_store_segment(record_id, "record_id")
-    audit_file = store.root / "audits" / f"{seg}.json"
-    atomic_write_json(audit_file, dict(payload, audit_sha256=audit_sha))
+    history_file = store.root / "audits" / seg / f"{audit_sha}.json"
+    full_record = dict(payload, audit_sha256=audit_sha)
+    atomic_write_json(history_file, full_record)
+
+    history_entries: list[dict[str, Any]] = []
+    if prev_pointer is not None and isinstance(prev_pointer.get("history"), list):
+        history_entries = [dict(h) for h in prev_pointer["history"] if isinstance(h, Mapping)]
+    elif prev_audit is not None and prev_sha is not None:
+        legacy_hist_file = store.root / "audits" / seg / f"{prev_sha}.json"
+        if not legacy_hist_file.exists():
+            if prev_legacy_bytes is not None:
+                legacy_hist_file.parent.mkdir(parents=True, exist_ok=True)
+                legacy_hist_file.write_bytes(prev_legacy_bytes)
+            else:
+                atomic_write_json(legacy_hist_file, dict(prev_audit))
+        if not store.has(prev_sha):
+            if (
+                prev_legacy_bytes is not None
+                and hashlib.sha256(prev_legacy_bytes).hexdigest() == prev_sha
+            ):
+                store.put_bytes(prev_legacy_bytes)
+            else:
+                canon_without_sha = (
+                    canonical_json({k: v for k, v in prev_audit.items() if k != "audit_sha256"})
+                    + "\n"
+                ).encode("utf-8")
+                if hashlib.sha256(canon_without_sha).hexdigest() == prev_sha:
+                    store.put_bytes(canon_without_sha)
+        p_checks, p_tiers, p_sub, p_cf, p_cc = _coverage_from_audit(prev_audit)
+        history_entries.append(
+            {
+                "audit_sha256": prev_sha,
+                "previous_audit_sha256": prev_audit.get("previous_audit_sha256"),
+                "audit_path": f"audits/{seg}/{prev_sha}.json",
+                "audited_at": prev_audit.get("audited_at"),
+                "ok": bool(prev_audit.get("ok")),
+                "exit_code": int(prev_audit.get("exit_code", 0)),
+                "checks_run": sorted(p_checks),
+                "tiers_checked": sorted(p_tiers),
+                "subchecks_run": sorted(p_sub),
+                "cells_checked": p_cc,
+                "cell_filter": p_cf,
+                "legacy": True,
+            }
+        )
+
+    new_hist_entry: dict[str, Any] = {
+        "audit_sha256": audit_sha,
+        "previous_audit_sha256": prev_sha,
+        "audit_path": f"audits/{seg}/{audit_sha}.json",
+        "audited_at": payload.get("audited_at"),
+        "ok": bool(payload.get("ok")),
+        "exit_code": int(payload.get("exit_code", 0)),
+        "checks_run": list(payload.get("checks_run") or ()),
+        "tiers_checked": list(payload.get("tiers_checked") or ()),
+        "subchecks_run": list(payload.get("subchecks_run") or ()),
+        "cells_checked": payload.get("cells_checked"),
+        "cell_filter": payload.get("cell_filter"),
+    }
+    if force_regression_reason is not None:
+        new_hist_entry["force_regression_reason"] = force_regression_reason
+    history_entries.append(new_hist_entry)
+
+    pointer_file = store.root / "audits" / f"{seg}.json"
+    pointer_payload: dict[str, Any] = {
+        "schema_version": "parity_audit_pointer.v1",
+        "record_id": record_id,
+        "audit_sha256": audit_sha,
+        "audit_path": str(history_file),
+        "audit_relpath": f"audits/{seg}/{audit_sha}.json",
+        "previous_audit_sha256": prev_sha,
+        "ok": bool(payload.get("ok")),
+        "exit_code": int(payload.get("exit_code", 0)),
+        "declaration_sha256": payload.get("declaration_sha256"),
+        "result_sha256": payload.get("result_sha256"),
+        "checks_run": list(payload.get("checks_run") or ()),
+        "tiers_checked": list(payload.get("tiers_checked") or ()),
+        "subchecks_run": list(payload.get("subchecks_run") or ()),
+        "cells_checked": payload.get("cells_checked"),
+        "cell_filter": payload.get("cell_filter"),
+        "audited_at": payload.get("audited_at"),
+        "history_count": len(history_entries),
+        "history": history_entries,
+    }
+    if force_regression_reason is not None:
+        pointer_payload["force_regression_reason"] = force_regression_reason
+    atomic_write_json(pointer_file, pointer_payload)
 
     with contextlib.suppress(Exception):
         register_anchor(
             cat_dir,
-            str(audit_file),
+            str(history_file),
             audit_sha,
             "parity_audit",
             label=record_id,
@@ -1388,11 +1679,12 @@ def _anchor_audit_record(
             exit_code=exit_code,
             status="completed" if exit_code == 0 else "failed",
             outcome="pass" if exit_code == 0 else "fail",
-            output_paths=[str(audit_file)],
+            output_paths=[str(history_file), str(pointer_file)],
             metadata=json.dumps(
                 {
                     "record_id": record_id,
                     "audit_sha256": audit_sha,
+                    "previous_audit_sha256": prev_sha,
                     "breaks_count": len(payload["breaks"]),
                     "downgrades_count": len(payload["downgrades"]),
                 },
@@ -1402,7 +1694,7 @@ def _anchor_audit_record(
         )
         write_run(run, cat_dir)
         audit_run_id = run.id
-    return audit_sha, audit_file, audit_run_id
+    return audit_sha, history_file, pointer_file, audit_run_id, len(history_entries)
 
 
 def _mapping_flag_enabled(val: Any) -> bool:
@@ -1566,8 +1858,16 @@ def audit_parity_record(
     start_dir: Path | None = None,
     known_dispatch_ids: Collection[str] | None = None,
     track_run: bool = True,
+    force_regression_reason: str | None = None,
+    _require_catalog_exists: bool | None = None,
 ) -> dict[str, Any]:
     """Audit a single parity record's provenance links and T0-T3 tier chain (WP29a)."""
+    norm_force_reason: str | None = None
+    if force_regression_reason is not None:
+        if not isinstance(force_regression_reason, str) or not force_regression_reason.strip():
+            raise AuditUsageError("force_regression_reason must be a non-empty string")
+        norm_force_reason = force_regression_reason.strip()
+
     store, record_id, result_obj, resolved_res_p, resolved_decl_p, resolved_rep_p = _resolve_audit_inputs(
         target,
         parity_store=parity_store,
@@ -1577,7 +1877,14 @@ def audit_parity_record(
         report_path=report_path,
         start_dir=start_dir,
     )
+    if catalog_dir is not None and not str(catalog_dir).strip():
+        raise AuditUsageError("Catalog directory path must not be empty (--catalog-dir)")
     cat_dir = _resolve_catalog_dir(catalog_dir)
+    require_cat = (catalog_dir is not None) if _require_catalog_exists is None else _require_catalog_exists
+    if require_cat and not cat_dir.is_dir():
+        raise AuditUsageError(f"Catalog directory not found: {cat_dir}")
+
+    norm_cell_filter = cell.strip() if isinstance(cell, str) and cell.strip() else None
 
     breaks: list[dict[str, Any]] = []
     downgrades: list[dict[str, Any]] = []
@@ -1599,7 +1906,7 @@ def audit_parity_record(
         decl_sha=decl_sha,
         matched_entry=matched_entry,
         result_obj=result_obj,
-        cell_filter=cell.strip() if isinstance(cell, str) and cell.strip() else None,
+        cell_filter=norm_cell_filter,
         breaks=breaks,
         decl_path=resolved_decl_p,
         result_path=resolved_res_p,
@@ -1640,6 +1947,61 @@ def audit_parity_record(
         breaks=breaks,
     )
 
+    tier_chain_checked = resolved_rep_p is not None and resolved_rep_p.is_file()
+    checks_run_set = {"declaration_ledger", "runs_env_inputs", "amendments_registry"}
+    subchecks_set = {
+        "declaration_ledger_chain",
+        "runs_terminal_and_order",
+        "env_blobs",
+        "input_shas",
+        "amendments",
+    }
+    if result_obj is not None:
+        checks_run_set.add("result_file")
+        subchecks_set.add("result_payload")
+    if declaration is not None:
+        checks_run_set.add("judgements_actors")
+        subchecks_set.update({"judgement_chain", "actors", "transcripts"})
+        if isinstance(declaration.get("registry"), Mapping):
+            subchecks_set.add("registry_drift")
+    if resolved_decl_p is not None:
+        subchecks_set.add("declaration_toml")
+    if tier_chain_checked:
+        checks_run_set.add("tier_chain")
+        subchecks_set.update({"tier_t0_t1_t2", "tier_t3"})
+        tiers_checked = ["T0", "T1", "T2", "T3"]
+    else:
+        tiers_checked = []
+    if cleanroom_links is not None:
+        checks_run_set.add("cleanroom_links")
+        subchecks_set.update({"cleanroom_deny_log", "cleanroom_l3_audit"})
+
+    checks_run = sorted(checks_run_set)
+    subchecks_run = sorted(subchecks_set)
+    raw_cells = result_obj.get("cells") if isinstance(result_obj, Mapping) else None
+    if isinstance(raw_cells, list):
+        cells_checked = sum(
+            1
+            for c in raw_cells
+            if isinstance(c, Mapping)
+            and (norm_cell_filter is None or str(c.get("cell_id", "")) == norm_cell_filter)
+        )
+    else:
+        cells_checked = 0
+
+    prev_pointer, prev_audit, prev_sha, prev_legacy_bytes = _load_existing_audit_pointer(
+        store, record_id
+    )
+    regression_details = _check_pointer_regression(
+        prev_audit_obj=prev_audit,
+        checks_run=checks_run,
+        tiers_checked=tiers_checked,
+        subchecks_run=subchecks_run,
+        cell_filter=norm_cell_filter,
+        cells_checked=cells_checked,
+        force_regression_reason=norm_force_reason,
+    )
+
     ok = len(breaks) == 0
     exit_code = 0 if ok else 1
     result_sha = (
@@ -1655,17 +2017,31 @@ def audit_parity_record(
         "record_id": record_id,
         "declaration_sha256": decl_sha,
         "result_sha256": result_sha,
-        "cell_filter": cell.strip() if isinstance(cell, str) and cell.strip() else None,
+        "cell_filter": norm_cell_filter,
+        "cells_checked": cells_checked,
+        "checks_run": checks_run,
+        "tiers_checked": tiers_checked,
+        "subchecks_run": subchecks_run,
+        "previous_audit_sha256": prev_sha,
         "breaks": breaks,
         "downgrades": downgrades,
         "superseded_runs": superseded_runs_info,
         "superseded_runs_count": len(superseded_runs_info),
         "absent_member_count": absent_count,
         **({"cleanroom_links": cleanroom_links} if cleanroom_links is not None else {}),
+        **(
+            {
+                "force_regression_reason": norm_force_reason,
+                "regressed_from_audit_sha256": prev_sha,
+                **({"regression_details": regression_details} if regression_details is not None else {}),
+            }
+            if norm_force_reason is not None
+            else {}
+        ),
         "audited_at": datetime.now(UTC).isoformat(),
     }
 
-    audit_sha, audit_file, audit_run_id = _anchor_audit_record(
+    audit_sha, history_file, pointer_file, audit_run_id, history_count = _anchor_audit_record(
         store=store,
         cat_dir=cat_dir,
         record_id=record_id,
@@ -1673,8 +2049,15 @@ def audit_parity_record(
         decl_path=resolved_decl_p,
         track_run=track_run,
         target_arg=str(target),
+        prev_pointer=prev_pointer,
+        prev_audit=prev_audit,
+        prev_sha=prev_sha,
+        prev_legacy_bytes=prev_legacy_bytes,
+        force_regression_reason=norm_force_reason,
     )
     audit_payload["audit_sha256"] = audit_sha
-    audit_payload["audit_path"] = str(audit_file)
+    audit_payload["audit_path"] = str(history_file)
+    audit_payload["audit_pointer_path"] = str(pointer_file)
     audit_payload["audit_run_id"] = audit_run_id
+    audit_payload["history_count"] = history_count
     return audit_payload

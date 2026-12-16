@@ -47,7 +47,7 @@ from bathos.parity.shared_stages import (
 from bathos.parity.store import ParityStore
 from bathos.schema import Run
 from tests._parity_clock import freeze_ledger_clock
-from tests._parity_compared_calls import both_sides, seed_passing_nc
+from tests._parity_compared_calls import seed_passing_nc
 from tests._parity_env_seed import (
     install_code_key_seed,
     keyed_both_sides,
@@ -607,7 +607,11 @@ class TestSectionsAndPerComponentDetailWP30b:
             "evidence_runs": [{"run_id": "r-sp", "env_blob_sha256": ours_sha}],
             "cells": [{"cell_id": "c1", "cell_evidence_sha256": "e1"}],
         }
-        cc_records = both_sides()
+        from tests._parity_compared_calls import matching_both_sides
+
+        ours_arr = {"y": np.array([1.0], dtype=np.float32)}
+        ref_arr = {"y": np.array([1.0], dtype=np.float32)}
+        cc_records = matching_both_sides(ours_arr, ref_arr)
         for rec in cc_records:
             rec["pid"] = 1234
         write_cell_evidence(
@@ -615,8 +619,8 @@ class TestSectionsAndPerComponentDetailWP30b:
             record_id="sp-rec-v1",
             cell_id="c1",
             run_id="r-sp",
-            ours_arrays={"y": np.array([1.0], dtype=np.float32)},
-            reference_arrays={"y": np.array([1.0], dtype=np.float32)},
+            ours_arrays=ours_arr,
+            reference_arrays=ref_arr,
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
             compared_calls=cc_records,
         )
