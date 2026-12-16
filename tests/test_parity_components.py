@@ -78,11 +78,41 @@ def _cell(
 class TestComponentTreeValidation:
     def test_valid_nested_tree_post_order_and_node_roles(self) -> None:
         comps = [
-            {"id": "model", "parent": "", "kind": "model", "order": 0, "seam": {"adapter": "x", "locator": ""}},
-            {"id": "encoder", "parent": "model", "kind": "module", "order": 0, "seam": {"adapter": "x", "locator": "enc"}},
-            {"id": "proj", "parent": "encoder", "kind": "layer", "order": 0, "seam": {"adapter": "x", "locator": "enc.proj"}},
-            {"id": "attn", "parent": "encoder", "kind": "layer", "order": 1, "seam": {"adapter": "x", "locator": "enc.attn"}},
-            {"id": "decoder", "parent": "model", "kind": "module", "order": 1, "seam": {"adapter": "x", "locator": "dec"}},
+            {
+                "id": "model",
+                "parent": "",
+                "kind": "model",
+                "order": 0,
+                "seam": {"adapter": "x", "locator": ""},
+            },
+            {
+                "id": "encoder",
+                "parent": "model",
+                "kind": "module",
+                "order": 0,
+                "seam": {"adapter": "x", "locator": "enc"},
+            },
+            {
+                "id": "proj",
+                "parent": "encoder",
+                "kind": "layer",
+                "order": 0,
+                "seam": {"adapter": "x", "locator": "enc.proj"},
+            },
+            {
+                "id": "attn",
+                "parent": "encoder",
+                "kind": "layer",
+                "order": 1,
+                "seam": {"adapter": "x", "locator": "enc.attn"},
+            },
+            {
+                "id": "decoder",
+                "parent": "model",
+                "kind": "module",
+                "order": 1,
+                "seam": {"adapter": "x", "locator": "dec"},
+            },
         ]
         tree = validate_component_tree(comps)
         assert tree.execution_order == ("proj", "attn", "encoder", "decoder", "model")
@@ -118,24 +148,72 @@ class TestComponentTreeValidation:
         with pytest.raises(ComponentTreeError, match="root"):
             validate_component_tree(
                 [
-                    {"id": "a", "parent": "b", "kind": "module", "order": 0, "seam": {"adapter": "x", "locator": "a"}},
-                    {"id": "b", "parent": "a", "kind": "module", "order": 0, "seam": {"adapter": "x", "locator": "b"}},
+                    {
+                        "id": "a",
+                        "parent": "b",
+                        "kind": "module",
+                        "order": 0,
+                        "seam": {"adapter": "x", "locator": "a"},
+                    },
+                    {
+                        "id": "b",
+                        "parent": "a",
+                        "kind": "module",
+                        "order": 0,
+                        "seam": {"adapter": "x", "locator": "b"},
+                    },
                 ]
             )
         with pytest.raises(ComponentTreeError, match="cycle"):
             validate_component_tree(
                 [
-                    {"id": "root", "parent": "", "kind": "model", "order": 0, "seam": {"adapter": "x", "locator": ""}},
-                    {"id": "a", "parent": "b", "kind": "module", "order": 0, "seam": {"adapter": "x", "locator": "a"}},
-                    {"id": "b", "parent": "a", "kind": "module", "order": 0, "seam": {"adapter": "x", "locator": "b"}},
+                    {
+                        "id": "root",
+                        "parent": "",
+                        "kind": "model",
+                        "order": 0,
+                        "seam": {"adapter": "x", "locator": ""},
+                    },
+                    {
+                        "id": "a",
+                        "parent": "b",
+                        "kind": "module",
+                        "order": 0,
+                        "seam": {"adapter": "x", "locator": "a"},
+                    },
+                    {
+                        "id": "b",
+                        "parent": "a",
+                        "kind": "module",
+                        "order": 0,
+                        "seam": {"adapter": "x", "locator": "b"},
+                    },
                 ]
             )
         with pytest.raises(ComponentTreeError, match="duplicate.*order"):
             validate_component_tree(
                 [
-                    {"id": "model", "parent": "", "kind": "model", "order": 0, "seam": {"adapter": "x", "locator": ""}},
-                    {"id": "c1", "parent": "model", "kind": "stage", "order": 0, "seam": {"adapter": "x", "locator": "c1"}},
-                    {"id": "c2", "parent": "model", "kind": "stage", "order": 0, "seam": {"adapter": "x", "locator": "c2"}},
+                    {
+                        "id": "model",
+                        "parent": "",
+                        "kind": "model",
+                        "order": 0,
+                        "seam": {"adapter": "x", "locator": ""},
+                    },
+                    {
+                        "id": "c1",
+                        "parent": "model",
+                        "kind": "stage",
+                        "order": 0,
+                        "seam": {"adapter": "x", "locator": "c1"},
+                    },
+                    {
+                        "id": "c2",
+                        "parent": "model",
+                        "kind": "stage",
+                        "order": 0,
+                        "seam": {"adapter": "x", "locator": "c2"},
+                    },
                 ]
             )
 
@@ -193,11 +271,15 @@ class TestFirstDivergenceLocator:
             _cell("comp_4", "fail"),
             _cell("model", "fail"),
         ]
-        ctrl = run_localisation_control(tree, control_cells, planted_component="comp_2", use_id="forward")
+        ctrl = run_localisation_control(
+            tree, control_cells, planted_component="comp_2", use_id="forward"
+        )
         assert ctrl.passed is True
         assert ctrl.located_component == "comp_2"
 
-        result = locate_first_divergence(tree, control_cells, localisation_control=ctrl, use_id="forward")
+        result = locate_first_divergence(
+            tree, control_cells, localisation_control=ctrl, use_id="forward"
+        )
         assert result.status == "located"
         assert result.component_id == "comp_2"
         assert result.localisation_control_passed is True
@@ -212,15 +294,21 @@ class TestFirstDivergenceLocator:
             _cell("model", "fail"),
         ]
         # No control supplied
-        res_missing = locate_first_divergence(tree, cells, localisation_control=None, use_id="forward")
+        res_missing = locate_first_divergence(
+            tree, cells, localisation_control=None, use_id="forward"
+        )
         assert res_missing.status == "not_defined"
         assert res_missing.component_id is None
         assert res_missing.localisation_control_passed is False
 
         # Failed control supplied (planted at comp_3, but comp_2 failed first -> mismatch)
-        bad_ctrl = run_localisation_control(tree, cells, planted_component="comp_3", use_id="forward")
+        bad_ctrl = run_localisation_control(
+            tree, cells, planted_component="comp_3", use_id="forward"
+        )
         assert bad_ctrl.passed is False
-        res_failed = locate_first_divergence(tree, cells, localisation_control=bad_ctrl, use_id="forward")
+        res_failed = locate_first_divergence(
+            tree, cells, localisation_control=bad_ctrl, use_id="forward"
+        )
         assert res_failed.status == "not_defined"
         assert res_failed.component_id is None
         assert res_failed.localisation_control_passed is False
@@ -228,7 +316,12 @@ class TestFirstDivergenceLocator:
     def test_no_cells_for_use_returns_not_defined_and_all_pass_returns_none(self) -> None:
         tree = validate_component_tree(_chain_components())
         ctrl = {"status": "pass", "planted_component": "comp_2", "located_component": "comp_2"}
-        no_use = locate_first_divergence(tree, [_cell("comp_1", "pass", use_id="other")], localisation_control=ctrl, use_id="forward")
+        no_use = locate_first_divergence(
+            tree,
+            [_cell("comp_1", "pass", use_id="other")],
+            localisation_control=ctrl,
+            use_id="forward",
+        )
         assert no_use.status == "not_defined"
         assert no_use.component_id is None
 
@@ -240,6 +333,235 @@ class TestFirstDivergenceLocator:
         )
         assert all_pass.status == "none"
         assert all_pass.component_id is None
+
+    def test_debt_4144_disjoint_single_component_slices_do_not_falsely_locate_alphabetically(
+        self,
+    ) -> None:
+        # Stages in execution order: pair_counts (0), q_ij (1), s_ij (2), integer (3).
+        # Alphabetical member axis_value puts integer ("int.A_C") before pair_counts ("pair.AA").
+        tree = validate_component_tree(
+            [
+                {
+                    "id": "system",
+                    "parent": "",
+                    "kind": "system",
+                    "order": 0,
+                    "seam": {"adapter": "x", "locator": ""},
+                },
+                {
+                    "id": "pair_counts",
+                    "parent": "system",
+                    "kind": "stage",
+                    "order": 0,
+                    "seam": {"adapter": "x", "locator": "pair"},
+                },
+                {
+                    "id": "q_ij",
+                    "parent": "system",
+                    "kind": "stage",
+                    "order": 1,
+                    "seam": {"adapter": "x", "locator": "q"},
+                },
+                {
+                    "id": "s_ij",
+                    "parent": "system",
+                    "kind": "stage",
+                    "order": 2,
+                    "seam": {"adapter": "x", "locator": "s"},
+                },
+                {
+                    "id": "integer",
+                    "parent": "system",
+                    "kind": "stage",
+                    "order": 3,
+                    "seam": {"adapter": "x", "locator": "int"},
+                },
+            ]
+        )
+        ctrl = {
+            "status": "pass",
+            "planted_component": "pair_counts",
+            "located_component": "pair_counts",
+        }
+        cells = [
+            {
+                "cell_id": "c_int",
+                "component_id": "integer",
+                "use_id": "u1",
+                "knob_setting": {"k": 1},
+                "axis_value": {"member": "int.A_C"},
+                "verdict": "fail",
+            },
+            {
+                "cell_id": "c_pair",
+                "component_id": "pair_counts",
+                "use_id": "u1",
+                "knob_setting": {"k": 1},
+                "axis_value": {"member": "pair.AA"},
+                "verdict": "fail",
+            },
+            {
+                "cell_id": "c_q",
+                "component_id": "q_ij",
+                "use_id": "u1",
+                "knob_setting": {"k": 1},
+                "axis_value": {"member": "q.AA"},
+                "verdict": "pass",
+            },
+            {
+                "cell_id": "c_s",
+                "component_id": "s_ij",
+                "use_id": "u1",
+                "knob_setting": {"k": 1},
+                "axis_value": {"member": "s.AA"},
+                "verdict": "pass",
+            },
+        ]
+
+        res = locate_first_divergence(tree, cells, localisation_control=ctrl, use_id="u1")
+        assert res.status == "not_defined"
+        assert res.component_id is None
+        assert res.reason == "no_cross_component_slice"
+        assert res.localisation_control_passed is True
+        assert res.earliest_failing_component == "pair_counts"
+        assert res.component_order_mode == "per_component_execution_order"
+        as_dict = res.to_dict()
+        assert as_dict["status"] == "not_defined"
+        assert as_dict["component_id"] is None
+        assert as_dict["earliest_failing_component"] == "pair_counts"
+
+    def test_debt_4144_mixed_single_and_multi_component_slices(self) -> None:
+        tree = validate_component_tree(
+            [
+                {
+                    "id": "system",
+                    "parent": "",
+                    "kind": "system",
+                    "order": 0,
+                    "seam": {"adapter": "x", "locator": ""},
+                },
+                {
+                    "id": "pair_counts",
+                    "parent": "system",
+                    "kind": "stage",
+                    "order": 0,
+                    "seam": {"adapter": "x", "locator": "pair"},
+                },
+                {
+                    "id": "integer",
+                    "parent": "system",
+                    "kind": "stage",
+                    "order": 1,
+                    "seam": {"adapter": "x", "locator": "int"},
+                },
+            ]
+        )
+        ctrl = {
+            "status": "pass",
+            "planted_component": "pair_counts",
+            "located_component": "pair_counts",
+        }
+
+        # Alphabetically earlier 1-component slice fails for integer, while shared slice fails at pair_counts
+        mixed_cells = [
+            {
+                "cell_id": "c_single",
+                "component_id": "integer",
+                "use_id": "u1",
+                "knob_setting": {},
+                "axis_value": {"member": "a_single"},
+                "verdict": "fail",
+            },
+            {
+                "cell_id": "c_shared_int",
+                "component_id": "integer",
+                "use_id": "u1",
+                "knob_setting": {},
+                "axis_value": {"member": "b_shared"},
+                "verdict": "fail",
+            },
+            {
+                "cell_id": "c_shared_pair",
+                "component_id": "pair_counts",
+                "use_id": "u1",
+                "knob_setting": {},
+                "axis_value": {"member": "b_shared"},
+                "verdict": "fail",
+            },
+        ]
+        res = locate_first_divergence(tree, mixed_cells, localisation_control=ctrl, use_id="u1")
+        assert res.status == "located"
+        assert res.component_id == "pair_counts"
+        assert res.reason == "first_fail_in_execution_order"
+        assert res.cell_id == "c_shared_pair"
+
+        # If the shared slice passes all components while a 1-component slice fails -> not_defined
+        mixed_pass_shared = [
+            mixed_cells[0],
+            {**mixed_cells[1], "verdict": "pass"},
+            {**mixed_cells[2], "verdict": "pass"},
+        ]
+        res_unlocated = locate_first_divergence(
+            tree, mixed_pass_shared, localisation_control=ctrl, use_id="u1"
+        )
+        assert res_unlocated.status == "not_defined"
+        assert res_unlocated.component_id is None
+        assert res_unlocated.reason == "no_cross_component_slice"
+        assert res_unlocated.earliest_failing_component == "integer"
+
+    def test_debt_4144_duplicate_same_component_in_slice_is_not_cross_component(self) -> None:
+        tree = validate_component_tree(
+            [
+                {
+                    "id": "system",
+                    "parent": "",
+                    "kind": "system",
+                    "order": 0,
+                    "seam": {"adapter": "x", "locator": ""},
+                },
+                {
+                    "id": "pair_counts",
+                    "parent": "system",
+                    "kind": "stage",
+                    "order": 0,
+                    "seam": {"adapter": "x", "locator": "pair"},
+                },
+                {
+                    "id": "integer",
+                    "parent": "system",
+                    "kind": "stage",
+                    "order": 1,
+                    "seam": {"adapter": "x", "locator": "int"},
+                },
+            ]
+        )
+        ctrl = {
+            "status": "pass",
+            "planted_component": "pair_counts",
+            "located_component": "pair_counts",
+        }
+        cells = [
+            {
+                "cell_id": "c1",
+                "component_id": "integer",
+                "use_id": "u1",
+                "knob_setting": {},
+                "axis_value": {"member": "same"},
+                "verdict": "fail",
+            },
+            {
+                "cell_id": "c2",
+                "component_id": "integer",
+                "use_id": "u1",
+                "knob_setting": {},
+                "axis_value": {"member": "same"},
+                "verdict": "fail",
+            },
+        ]
+        res = locate_first_divergence(tree, cells, localisation_control=ctrl, use_id="u1")
+        assert res.status == "not_defined"
+        assert res.component_id is None
+        assert res.reason == "no_cross_component_slice"
 
 
 class TestNondegeneracy:
@@ -319,14 +641,26 @@ class TestNondegeneracy:
 
     def test_check_cell_nondegeneracy_combines_tensor_and_multi_input_scalar_checks(self) -> None:
         res_deg = check_cell_nondegeneracy(
-            ours_batches=[{"loss": np.array([0.5], dtype=np.float32)}, {"loss": np.array([0.5], dtype=np.float32)}],
-            ref_batches=[{"loss": np.array([0.5], dtype=np.float32)}, {"loss": np.array([0.5], dtype=np.float32)}],
+            ours_batches=[
+                {"loss": np.array([0.5], dtype=np.float32)},
+                {"loss": np.array([0.5], dtype=np.float32)},
+            ],
+            ref_batches=[
+                {"loss": np.array([0.5], dtype=np.float32)},
+                {"loss": np.array([0.5], dtype=np.float32)},
+            ],
             input_keys=["a", "b"],
         )
         assert res_deg.status == "degenerate"
         res_ok = check_cell_nondegeneracy(
-            ours_batches=[{"loss": np.array([0.5], dtype=np.float32)}, {"loss": np.array([1.5], dtype=np.float32)}],
-            ref_batches=[{"loss": np.array([0.5], dtype=np.float32)}, {"loss": np.array([1.5], dtype=np.float32)}],
+            ours_batches=[
+                {"loss": np.array([0.5], dtype=np.float32)},
+                {"loss": np.array([1.5], dtype=np.float32)},
+            ],
+            ref_batches=[
+                {"loss": np.array([0.5], dtype=np.float32)},
+                {"loss": np.array([1.5], dtype=np.float32)},
+            ],
             input_keys=["a", "b"],
         )
         assert res_ok.status == "nondegenerate"

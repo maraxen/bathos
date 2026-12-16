@@ -192,6 +192,7 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     RUN_BUNDLE_TAMPERED = "run_bundle_tampered"
     RUN_BUNDLE_UNSAFE_PATH = "run_bundle_unsafe_path"
     RUN_IMPORT_CONFLICT = "run_import_conflict"
+    LEGACY_CATALOG_CANNOT_INGEST = "legacy_catalog_cannot_ingest_log"
     REMOTE_OUTPUTS_UNDECLARED = "remote_outputs_undeclared"
     REMOTE_LAUNCH_FAILED = "remote_launch_failed"
 
@@ -462,6 +463,7 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.RUN_BUNDLE_TAMPERED: "Bundle digest or content check failed; do not trust or import this archive -- re-export a fresh bundle from the source host.",
     BathosErrorCode.RUN_BUNDLE_UNSAFE_PATH: "Bundle contains an unsafe member path, link, special file, or exceeds archive limits; reject the archive and re-export from a trusted source.",
     BathosErrorCode.RUN_IMPORT_CONFLICT: "Incoming run events conflict with existing records in the local catalog (equivocation on eid, genesis, terminal status, or run_end hashes); inspect `bth show` and resolve before retrying.",
+    BathosErrorCode.LEGACY_CATALOG_CANNOT_INGEST: "Target catalog is in legacy (cool/warm) mode and cannot ingest `.bth/log/imported/` events. Run `bth migrate --to-log` on that catalog directory or target a log-mode catalog with `--catalog-dir`.",
     BathosErrorCode.REMOTE_OUTPUTS_UNDECLARED: "Declare [outputs] roots in the sidecar, pass --output-paths, or set BTH_OUTPUT_DIR before launching remotely (or pass --bth-allow-unbound-outputs).",
     BathosErrorCode.REMOTE_LAUNCH_FAILED: "Verify SSH connectivity (`bth remote test <name>`), remote `bth` availability, and [remotes.<name>] config in .bth.toml; if the job already started remotely, recover via `bth sync --pull --remote-name <remote> --run <run_id>`.",
     # Closing verification & 1-unit closing dry-run (#6871).
@@ -855,6 +857,7 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "RunBundleTamperedError": BathosErrorCode.RUN_BUNDLE_TAMPERED,
     "RunBundleUnsafePathError": BathosErrorCode.RUN_BUNDLE_UNSAFE_PATH,
     "RunImportConflictError": BathosErrorCode.RUN_IMPORT_CONFLICT,
+    "RunBundleLegacyCatalogError": BathosErrorCode.LEGACY_CATALOG_CANNOT_INGEST,
     "RemoteOutputsUndeclaredError": BathosErrorCode.REMOTE_OUTPUTS_UNDECLARED,
     "RemoteLaunchError": BathosErrorCode.REMOTE_LAUNCH_FAILED,
     # Closing verification & 1-unit closing dry-run (#6871)
@@ -1416,6 +1419,10 @@ class ParityAmendError(BathosError):
 
 class RunBundleInvalidError(BathosError):
     """Bundle is malformed, unsupported version, non-finite JSON, or missing required data."""
+
+
+class RunBundleLegacyCatalogError(RunBundleInvalidError):
+    """Target catalog is in legacy (non-log) mode and cannot ingest imported bundle events."""
 
 
 class RunBundleTamperedError(BathosError):
