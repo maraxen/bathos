@@ -2463,6 +2463,7 @@ def register_claim(
     allow_mixed_estimand: str = "",
     formulation: Any = None,
     require_formulation: bool = False,
+    allow_ignored_reason: str | None = None,
 ) -> None:
     """Register a claim file with a campaign.
 
@@ -2492,6 +2493,32 @@ def register_claim(
 
     if not abs_path.exists():
         raise FileNotFoundError(f"Claim file not found at {abs_path}")
+
+    from bathos.doctor import check_claim_path_not_ignored
+    from bathos.errors import ClaimPathIgnoredError
+    from bathos.git_pin import repo_root
+
+    ignored_waiver = ""
+    hit = check_claim_path_not_ignored(abs_path, workspace_root)
+    if hit is not None:
+        waiver_clean = (allow_ignored_reason or "").strip()
+        repo = repo_root(workspace_root)
+        if repo is not None:
+            try:
+                rel_claim = abs_path.resolve().relative_to(repo.resolve()).as_posix()
+            except ValueError:
+                rel_claim = str(rel_path)
+        else:
+            rel_claim = str(rel_path)
+        if not waiver_clean:
+            source_label = hit.raw_source_path or hit.source
+            rule_desc = f"{source_label}:{hit.line_number}:{hit.pattern}"
+            raise ClaimPathIgnoredError(
+                f"Cannot register claim {rel_claim!r}: path is gitignored by {rule_desc}, "
+                "which prevents committing the claim tamper anchor. Run `bth doctor --fix-ignores` "
+                "(or narrow your ignore rule) or pass --allow-ignored-reason '<rationale>'."
+            )
+        ignored_waiver = waiver_clean
 
     parsed_claim = parse_claim(abs_path)
 
@@ -2752,17 +2779,28 @@ def register_claim(
                     write_campaign_cool(refreshed, catalog_dir)
 
         # AC-25: campaign.claim_bound (Union Gate tamper anchor)
+        claim_bound_data: dict[str, Any] = {
+            "claim_path": str(rel_path),
+            "claim_sha256": claim_sha256,
+        }
+        if ignored_waiver:
+            claim_bound_data["claim_path_ignored_waiver"] = ignored_waiver
         emit_or_legacy(
             kind="campaign.claim_bound",
             entity=[full_id],
-            data={"claim_path": str(rel_path), "claim_sha256": claim_sha256},
+            data=claim_bound_data,
             legacy_write=_claim_bound_legacy_write,
             cwd=workspace_root,
         )
 
-    event(
-        "claim.register", campaign_id=full_id, claim_path=str(rel_path), claim_sha256=claim_sha256
-    )
+    register_event_kwargs: dict[str, Any] = {
+        "campaign_id": full_id,
+        "claim_path": str(rel_path),
+        "claim_sha256": claim_sha256,
+    }
+    if ignored_waiver:
+        register_event_kwargs["claim_path_ignored_waiver"] = ignored_waiver
+    event("claim.register", **register_event_kwargs)
 
     # BP-2: advisory-only synthetic_recovery gate check at register time. This is NOT a hard
     # block -- register has no run-history context to judge downgrade severity from -- it just

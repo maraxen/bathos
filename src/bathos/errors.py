@@ -329,6 +329,11 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     PARITY_REGRADE_ERROR = "parity_regrade_error"
     PARITY_SUPERSEDE_ERROR = "parity_supersede_error"
 
+    # Unified .bth/ provenance taxonomy (#4146) & pristine-worktree cited runs (#4134).
+    PROVENANCE_PATH_IGNORED = "provenance_path_ignored"
+    DIRTY_WORKING_TREE = "dirty_working_tree"
+    BTH_DOCTOR_ERROR = "bth_doctor_error"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -572,6 +577,10 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.PARITY_RECORD_CONFIG_ERROR: "Check `[parity.records.<id>]` in `.bth.toml` (allowed keys: store, catalog, declaration, project_root) or pass flags explicitly.",
     BathosErrorCode.PARITY_REGRADE_ERROR: "Inspect the `report diff` changes shown and re-run `bth parity regrade` with `--accept-changes --reason '<why>'` if intentional.",
     BathosErrorCode.PARITY_SUPERSEDE_ERROR: "Specify `--record <id>` (or `--decl-path`), provide a non-empty `--reason` when recording edges, and ensure replacement runs are strictly later.",
+    # Unified .bth/ provenance taxonomy (#4146) & pristine-worktree cited runs (#4134).
+    BathosErrorCode.PROVENANCE_PATH_IGNORED: "Narrow `.git/info/exclude` or `.gitignore` (run `bth doctor --fix-ignores`) so committed `.bth/` provenance paths can be tracked.",
+    BathosErrorCode.DIRTY_WORKING_TREE: "Clean tracked/untracked files shown, update `.git/info/exclude` (`bth doctor --fix-ignores`), or run with `--bth-pristine`.",
+    BathosErrorCode.BTH_DOCTOR_ERROR: "Inspect reported rules from `git check-ignore -v` (edit `.gitignore` or global excludes manually if outside `.git/info/exclude`).",
 }
 
 
@@ -973,6 +982,12 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "ParityRecordConfigError": BathosErrorCode.PARITY_RECORD_CONFIG_ERROR,
     "ParityRegradeError": BathosErrorCode.PARITY_REGRADE_ERROR,
     "ParitySupersedeError": BathosErrorCode.PARITY_SUPERSEDE_ERROR,
+    # Unified .bth/ provenance taxonomy (#4146) & pristine-worktree cited runs (#4134).
+    "ClaimPathIgnoredError": BathosErrorCode.PROVENANCE_PATH_IGNORED,
+    "DirtyWorkingTreeError": BathosErrorCode.DIRTY_WORKING_TREE,
+    "PristineRequiresCommittedCodeError": BathosErrorCode.DIRTY_WORKING_TREE,
+    "PristineUnsupportedError": BathosErrorCode.INVALID_PARAM,
+    "BthDoctorError": BathosErrorCode.BTH_DOCTOR_ERROR,
 }
 
 
@@ -2073,3 +2088,33 @@ class ParitySupersedeError(BathosError):
     """Raised when `bth parity supersede` cannot resolve runs/edges or is missing a reason (#4124)."""
 
     code: BathosErrorCode = BathosErrorCode.PARITY_SUPERSEDE_ERROR
+
+
+class ClaimPathIgnoredError(BathosError):
+    """Raised when `bth claim register` targets a gitignored claim path without an explicit waiver (#4146)."""
+
+    code: BathosErrorCode = BathosErrorCode.PROVENANCE_PATH_IGNORED
+
+
+class DirtyWorkingTreeError(BathosError):
+    """Raised when preflight cleanliness or pristine-worktree constraints fail (#4134)."""
+
+    code: BathosErrorCode = BathosErrorCode.DIRTY_WORKING_TREE
+
+
+class PristineRequiresCommittedCodeError(DirtyWorkingTreeError):
+    """Raised when `--bth-pristine` is invoked with uncommitted code/sidecar or no valid HEAD (#4134)."""
+
+    code: BathosErrorCode = BathosErrorCode.DIRTY_WORKING_TREE
+
+
+class PristineUnsupportedError(BathosError):
+    """Raised when `--bth-pristine` is combined with unsupported modes like `--bth-on-remote` (#4134)."""
+
+    code: BathosErrorCode = BathosErrorCode.INVALID_PARAM
+
+
+class BthDoctorError(BathosError):
+    """Raised when `bth doctor --fix-ignores` cannot repair unfixable ignore rules outside info/exclude (#4146)."""
+
+    code: BathosErrorCode = BathosErrorCode.BTH_DOCTOR_ERROR

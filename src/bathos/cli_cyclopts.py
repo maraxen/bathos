@@ -102,6 +102,7 @@ wire(
         "run",
         "verify",
         "lint",
+        "doctor",
         # top-level singletons, extracted (Milestone 2)
         "cite_run",
         "verify_citations",
@@ -1164,6 +1165,9 @@ def submit(
     wait: bool = False,
     then_pull: bool = False,
     then_sync: bool = False,
+    bth_pristine: Annotated[
+        bool, cyclopts.Parameter(name=("--bth-pristine", "--pristine"))
+    ] = False,
 ) -> None:
     """Submit a command to the cluster using a configured preset.
 
@@ -1427,6 +1431,21 @@ def submit(
             resolved_submit_cid = submit_campaign_arg
 
     submit_script_path = existing_py[0] if existing_py else None
+    if bth_pristine:
+        from bathos.errors import DirtyWorkingTreeError
+        from bathos.pristine import validate_submit_pristine
+
+        try:
+            validate_submit_pristine(
+                project_root=cfg_path.parent,
+                command=tokenized_cmd,
+                script_path=submit_script_path,
+                sidecar_path=sidecar_path,
+                push_first=push_first,
+            )
+        except DirtyWorkingTreeError as exc:
+            print(f"BLOCKED [dirty_working_tree]: {exc}", file=sys.stderr)
+            raise SystemExit(1) from None
     submit_sidecar_sha = ""
     if sidecar_path and sidecar_path.is_file():
         import hashlib as _hashlib
@@ -1591,6 +1610,7 @@ def submit(
         require_parity_ring=req_ring,
         require_capabilities=req_caps,
         require_commit=req_commit,
+        pristine=bth_pristine,
     )
     try:
         result = submit_job(

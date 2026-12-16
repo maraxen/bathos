@@ -230,20 +230,30 @@ def test_manifest_appends_rather_than_overwrites(tmp_path: Path):
 
 
 def test_detects_ignored_provenance_paths(tmp_path: Path):
-    """A bare `.bth/` ignore rule silently discards claims and the ref manifest."""
+    """A bare `.bth/` ignore rule silently discards claims and the authoring ledger."""
     _init_repo(tmp_path)
     (tmp_path / ".gitignore").write_text(".bth/\n")
 
     ignored = ignored_provenance_paths(tmp_path)
     assert ".bth/claims" in ignored
-    assert ".bth/refs" in ignored
+    assert ".bth/refs/authoring.jsonl" in ignored
+    assert ".bth/findings" in ignored
 
 
 def test_narrowed_ignore_rule_is_accepted(tmp_path: Path):
+    """Explicit bookkeeping excludes (and `!.bth/refs/authoring.jsonl`) leave all committed provenance trackable."""
     _init_repo(tmp_path)
-    (tmp_path / ".gitignore").write_text(".bth/*\n!.bth/claims/\n!.bth/refs/\n")
+    (tmp_path / ".gitignore").write_text("/.bth/refs/*\n!.bth/refs/authoring.jsonl\n")
+    ensure_bookkeeping_ignored(tmp_path)
 
     assert ignored_provenance_paths(tmp_path) == ()
+
+    # Old partial negation `.bth/*` + `!.bth/claims/` + `!.bth/refs/` still leaves other committed_provenance ignored.
+    (tmp_path / ".gitignore").write_text(".bth/*\n!.bth/claims/\n!.bth/refs/\n")
+    ignored = ignored_provenance_paths(tmp_path)
+    assert ".bth/findings" in ignored
+    assert ".bth/claims" not in ignored
+    assert ".bth/refs/authoring.jsonl" not in ignored
 
 
 def test_uncommitted_diff_is_recoverable_after_the_worktree_moves_on(tmp_path: Path):
@@ -828,7 +838,9 @@ def test_ensure_manifest_ignored_appends_only_the_missing_lines_when_manifest_al
     assert ensure_manifest_ignored(tmp_path) is True
 
     exclude = _exclude_file(tmp_path).read_text().splitlines()
-    assert "/.bth/refs/manifest.jsonl" not in exclude  # already ignored by .gitignore: not duplicated
+    assert (
+        "/.bth/refs/manifest.jsonl" not in exclude
+    )  # already ignored by .gitignore: not duplicated
     for line in ("/.bth/refs/.manifest.lock", "/.bth/log/", "/outputs/provenance/"):
         assert exclude.count(line) == 1
 
@@ -895,13 +907,22 @@ def _is_ignored(repo: Path, rel: str) -> bool:
     )
 
 
-def test_bookkeeping_line_set_covers_the_four_paths():
-    assert set(BOOKKEEPING_IGNORE_LINES) == {
-        "/.bth/refs/manifest.jsonl",
-        "/.bth/refs/.manifest.lock",
-        "/.bth/log/",
-        "/outputs/provenance/",
-    }
+def test_bookkeeping_line_set_covers_all_registry_paths():
+    from bathos.git_pin import BTH_PATH_ROLES
+
+    expected = {
+        spec.ignore_line
+        for spec in BTH_PATH_ROLES
+        if spec.role in ("local_bookkeeping", "runtime_cache") and spec.ignore_line is not None
+    } | {"/outputs/provenance/"}
+    assert set(BOOKKEEPING_IGNORE_LINES) == expected
+    assert "/.bth/obligations/" in expected
+    assert "/.bth/cache/" in expected
+    assert "/.bth/catalog/" in expected
+    assert "/.bth/dispatches.jsonl" in expected
+    assert "/.bth/remote_launch" in expected
+    assert "/.bth/archive_proposals/" in expected
+    assert "/.bth/charter.draft.toml" in expected
 
 
 def test_ensure_bookkeeping_ignored_adds_each_missing_line_once(tmp_path: Path):

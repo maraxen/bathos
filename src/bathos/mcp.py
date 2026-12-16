@@ -5174,6 +5174,11 @@ def run_tool(
     deciding_check_for: str = "",
     inputs: list[str] | None = None,
     project_root: str | None = None,
+    require_clean: bool = False,
+    allow_dirty_reason: str = "",
+    pristine: bool = False,
+    pristine_root: str = "",
+    pristine_share: list[str] | None = None,
 ) -> dict:
     """Run a script and record provenance.
 
@@ -5219,6 +5224,13 @@ def run_tool(
     ws_root = _require_project_root(project_root, require_exists=True)
 
     if on_remote:
+        if pristine:
+            return {
+                "ok": False,
+                "error": "--bth-pristine cannot be combined with --bth-on-remote; push a clean commit and run remotely instead.",
+                "error_code": BathosErrorCode.INVALID_PARAM.value,
+                "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+            }
         from bathos.errors import RemoteLaunchError, RemoteOutputsUndeclaredError
         from bathos.remote_run import launch_remote_run
 
@@ -5325,7 +5337,13 @@ def run_tool(
     # run_script (invalid sidecar, gate-check failure) bail before a Run is ever
     # constructed/persisted, and thus never touch run_uuid_var themselves — without
     # this reset a failed call in the same context could report a prior call's ID.
-    from bathos.errors import RemoteLaunchError, RemoteOutputsUndeclaredError
+    from bathos.errors import (
+        EXCEPTION_TO_CODE,
+        DirtyWorkingTreeError,
+        PristineUnsupportedError,
+        RemoteLaunchError,
+        RemoteOutputsUndeclaredError,
+    )
     from bathos.runner import run_outcome_var
 
     run_uuid_var.set(None)
@@ -5341,6 +5359,16 @@ def run_tool(
     extra_run_kwargs: dict[str, Any] = {}
     if norm_inputs:
         extra_run_kwargs["inputs"] = norm_inputs
+    if require_clean:
+        extra_run_kwargs["require_clean"] = True
+    if allow_dirty_reason:
+        extra_run_kwargs["allow_dirty_reason"] = allow_dirty_reason
+    if pristine:
+        extra_run_kwargs["pristine"] = True
+    if pristine_root:
+        extra_run_kwargs["pristine_root"] = pristine_root
+    if pristine_share:
+        extra_run_kwargs["pristine_share"] = list(pristine_share)
     try:
         exit_code = run_script(
             argv=argv,
@@ -5365,6 +5393,14 @@ def run_tool(
             **extra_run_kwargs,
         )
         outcome_pair = run_outcome_var.get(None)
+    except (PristineUnsupportedError, DirtyWorkingTreeError) as exc:
+        err_code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.DIRTY_WORKING_TREE)
+        return {
+            "ok": False,
+            "error": str(exc),
+            "error_code": err_code.value,
+            "resolution_hint": RESOLUTION_HINTS[err_code],
+        }
     except RemoteOutputsUndeclaredError as exc:
         return {
             "ok": False,
@@ -5406,7 +5442,7 @@ def run_tool(
 
     # #3097 Propagate pre-execution or post-execution epistemic blocks/errors cleanly
     if exit_code != 0:
-        ep_codes = {
+        refusal_codes = {
             BathosErrorCode.EPISTEMIC_OUTCOME_INVALID.value,
             BathosErrorCode.ESCALATION_PACKET_NOT_FOUND.value,
             BathosErrorCode.ESCALATION_PACKET_INVALID.value,
@@ -5414,17 +5450,23 @@ def run_tool(
             BathosErrorCode.EPISTEMIC_UNDECIDABLE_BLOCKED.value,
             BathosErrorCode.EPISTEMIC_SCOPE_BLOCKED.value,
             BathosErrorCode.CAPABILITY_SKEW.value,
+            BathosErrorCode.DIRTY_WORKING_TREE.value,
         }
-        ep_adv = next((a for a in advisories if a.get("code") in ep_codes), None)
+        ep_adv = next((a for a in advisories if a.get("code") in refusal_codes), None)
         if ep_adv is not None:
             response["ok"] = False
             response["error_code"] = ep_adv["code"]
-            response["error"] = ep_adv.get("message", "Epistemic gate refused run")
+            response["error"] = ep_adv.get("message", "Gate refused run")
             response["resolution_hint"] = ep_adv.get("resolution_hint", "")
+            if "cleanliness" in ep_adv:
+                response["cleanliness"] = ep_adv["cleanliness"]
         elif outcome_pair is not None and outcome_pair[1]:
             with contextlib.suppress(Exception):
                 parsed_reason = json.loads(outcome_pair[1])
-                if isinstance(parsed_reason, dict) and parsed_reason.get("error_code") in ep_codes:
+                if (
+                    isinstance(parsed_reason, dict)
+                    and parsed_reason.get("error_code") in refusal_codes
+                ):
                     ec = parsed_reason["error_code"]
                     response["ok"] = False
                     response["error_code"] = ec
@@ -5471,6 +5513,11 @@ def run_cli_tool(
     deciding_check_for: str = "",
     inputs: list[str] | None = None,
     bth_project_root: str = "",
+    bth_require_clean: bool = False,
+    bth_allow_dirty_reason: str = "",
+    bth_pristine: bool = False,
+    bth_pristine_root: str = "",
+    bth_pristine_share: list[str] | None = None,
 ) -> dict:
     """CLI-facing wrapper over run_tool: propagates the run script's own exit
     code as the `bth run` process's exit code (matching the shipped Typer
@@ -5516,6 +5563,11 @@ def run_cli_tool(
         deciding_check_for=deciding_check_for,
         inputs=inputs,
         project_root=bth_project_root or None,
+        require_clean=bth_require_clean,
+        allow_dirty_reason=bth_allow_dirty_reason,
+        pristine=bth_pristine,
+        pristine_root=bth_pristine_root,
+        pristine_share=bth_pristine_share,
     )
     print(json.dumps(result, indent=2, default=str))
     raise SystemExit(1 if result.get("error") else result.get("exit_code", 0))
@@ -7466,6 +7518,11 @@ async def mcp_run_tool(
     deciding_check_for: str = "",
     inputs: list[str] | None = None,
     project_root: str | None = None,
+    require_clean: bool = False,
+    allow_dirty_reason: str = "",
+    pristine: bool = False,
+    pristine_root: str = "",
+    pristine_share: list[str] | None = None,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Run a script and record provenance.
@@ -7493,6 +7550,11 @@ async def mcp_run_tool(
         deciding_check_for=deciding_check_for,
         inputs=inputs,
         project_root=project_root,
+        require_clean=require_clean,
+        allow_dirty_reason=allow_dirty_reason,
+        pristine=pristine,
+        pristine_root=pristine_root,
+        pristine_share=pristine_share,
     )
 
 
@@ -8243,6 +8305,7 @@ def _claim_register_sync(
     ack_suspect: str = "",
     ack_unverifiable: str = "",
     allow_mixed_estimand: str = "",
+    allow_ignored_reason: str = "",
 ) -> dict:
     """Register a claim; always close the DuckDB write connection."""
     from bathos.campaigns import connect_catalog_db
@@ -8271,6 +8334,7 @@ def _claim_register_sync(
                 ack_suspect=ack_suspect,
                 ack_unverifiable=ack_unverifiable,
                 allow_mixed_estimand=allow_mixed_estimand,
+                allow_ignored_reason=allow_ignored_reason,
             )
             return {
                 "ok": True,
@@ -8350,6 +8414,7 @@ def claim_register_tool(
     ack_suspect: str = "",
     ack_unverifiable: str = "",
     allow_mixed_estimand: str = "",
+    allow_ignored_reason: str = "",
 ) -> dict:
     """Register a claim TOML file with a campaign (path + SHA256 anchor).
 
@@ -8375,6 +8440,7 @@ def claim_register_tool(
         ack_suspect=ack_suspect,
         ack_unverifiable=ack_unverifiable,
         allow_mixed_estimand=allow_mixed_estimand,
+        allow_ignored_reason=allow_ignored_reason,
     )
 
 
@@ -8438,6 +8504,7 @@ async def claim_register(
     ack_suspect: str = "",
     ack_unverifiable: str = "",
     allow_mixed_estimand: str = "",
+    allow_ignored_reason: str = "",
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Register a claim TOML file with a campaign (path + SHA256 anchor).
@@ -8452,6 +8519,7 @@ async def claim_register(
         ack_suspect=ack_suspect,
         ack_unverifiable=ack_unverifiable,
         allow_mixed_estimand=allow_mixed_estimand,
+        allow_ignored_reason=allow_ignored_reason,
     )
 
 
@@ -10250,6 +10318,46 @@ async def mcp_repair_tool(
         dry_run=dry_run,
         apply=apply,
         acknowledge_warm_loss=acknowledge_warm_loss,
+    )
+
+
+@cisternal.tool(registry="bathos-cli", name="doctor", cli_name="doctor")
+def doctor_tool(
+    fix_ignores: bool = False,
+    dry_run: bool = False,
+    ignore_outputs: bool = False,
+    project_root: str = "",
+) -> dict:
+    """Inspect `.bth/` ignore hygiene and optionally repair `.git/info/exclude`."""
+    from bathos.doctor import run_doctor
+
+    root = _resolve_project_root(project_root or None)
+    return run_doctor(
+        fix_ignores=fix_ignores,
+        dry_run=dry_run,
+        ignore_outputs=ignore_outputs,
+        project_root=root,
+    )
+
+
+@cisternal.tool(registry="bathos", name="doctor")
+@traced_tool
+@require_write_token
+async def mcp_doctor_tool(
+    fix_ignores: bool = False,
+    dry_run: bool = False,
+    ignore_outputs: bool = False,
+    project_root: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
+) -> dict:
+    """Inspect `.bth/` ignore hygiene and optionally repair `.git/info/exclude`.
+
+    Requires token= (~/.bth/mcp_token) except over stdio (debt #619, #2841)."""
+    return doctor_tool(
+        fix_ignores=fix_ignores,
+        dry_run=dry_run,
+        ignore_outputs=ignore_outputs,
+        project_root=project_root,
     )
 
 
@@ -15055,6 +15163,7 @@ _WIRED = wire(
         "get_run_parents",
         "verify",
         "lint",
+        "doctor",
         "repair_scan",
         "repair",
         "reference_list",
