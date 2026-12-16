@@ -323,6 +323,10 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     CLEANROOM_AUDIT_ERROR = "cleanroom_audit_error"
     # Parity record audit pointer regression refusal (#4119).
     PARITY_AUDIT_REGRESSION = "parity_audit_regression"
+    # Parity ergonomics (#4120, #4121, #4124).
+    PARITY_RECORD_CONFIG_ERROR = "parity_record_config_error"
+    PARITY_REGRADE_ERROR = "parity_regrade_error"
+    PARITY_SUPERSEDE_ERROR = "parity_supersede_error"
 
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
@@ -562,6 +566,10 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.CLEANROOM_AUDIT_ERROR: "Check the parity record declaration, worktree path, deny policy, transcript archive, and parity store before re-running `bth cleanroom audit`.",
     # Parity record audit pointer regression refusal (#4119).
     BathosErrorCode.PARITY_AUDIT_REGRESSION: "Re-run `bth parity audit` with full tier/check coverage (including --report-path and without --cell), or pass --force-regression-reason with a non-empty justification to override the pointer.",
+    # Parity ergonomics (#4120, #4121, #4124).
+    BathosErrorCode.PARITY_RECORD_CONFIG_ERROR: "Check `[parity.records.<id>]` in `.bth.toml` (allowed keys: store, catalog, declaration, project_root) or pass flags explicitly.",
+    BathosErrorCode.PARITY_REGRADE_ERROR: "Inspect the `report diff` changes shown and re-run `bth parity regrade` with `--accept-changes --reason '<why>'` if intentional.",
+    BathosErrorCode.PARITY_SUPERSEDE_ERROR: "Specify `--record <id>` (or `--decl-path`), provide a non-empty `--reason` when recording edges, and ensure replacement runs are strictly later.",
 }
 
 
@@ -958,6 +966,10 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "CleanroomDenyLogError": BathosErrorCode.CLEANROOM_DENY_LOG_ERROR,
     # Parity WP25 clean-room trace audit & leak scan
     "CleanroomAuditError": BathosErrorCode.CLEANROOM_AUDIT_ERROR,
+    # Parity ergonomics (#4120, #4121, #4124)
+    "ParityRecordConfigError": BathosErrorCode.PARITY_RECORD_CONFIG_ERROR,
+    "ParityRegradeError": BathosErrorCode.PARITY_REGRADE_ERROR,
+    "ParitySupersedeError": BathosErrorCode.PARITY_SUPERSEDE_ERROR,
 }
 
 
@@ -2036,3 +2048,21 @@ class MarginBurnUnattestedError(RatchetError):
     """Margin-burn ratchet gate failed without valid justification or acknowledgment."""
 
     code: BathosErrorCode = BathosErrorCode.MARGIN_BURN_UNATTESTED
+
+
+class ParityRecordConfigError(BathosError, ValueError):
+    """Raised when `[parity.records.<id>]` in `.bth.toml` is missing or malformed (#4121)."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_RECORD_CONFIG_ERROR
+
+
+class ParityRegradeError(BathosError):
+    """Raised when `bth parity regrade` fails validation or refuses unaccepted diff changes (#4120)."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_REGRADE_ERROR
+
+
+class ParitySupersedeError(BathosError):
+    """Raised when `bth parity supersede` cannot resolve runs/edges or is missing a reason (#4124)."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_SUPERSEDE_ERROR

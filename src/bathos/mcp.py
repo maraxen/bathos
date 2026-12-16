@@ -580,7 +580,15 @@ def _shape_error(tool_name: str, code: BathosErrorCode, exc: BaseException) -> d
         "error": str(exc),
         "resolution_hint": RESOLUTION_HINTS.get(code, ""),
     }
-    for attr in ("run_id", "state", "defect_id", "reason", "replacement_id", "estimand_markers", "conflicting_runs"):
+    for attr in (
+        "run_id",
+        "state",
+        "defect_id",
+        "reason",
+        "replacement_id",
+        "estimand_markers",
+        "conflicting_runs",
+    ):
         val = getattr(exc, attr, None)
         if val is not None:
             envelope[attr] = val
@@ -822,9 +830,14 @@ def _get_catalog_dir(
 
     # Trigger AmbiguousWorkspaceRootError or resolve MCP/env/CLI root fail-closed.
     resolved_root = _resolve_project_root(None) if exp is None else exp
-    if exp is None and resolved_root is not None and _workspace_context_source() in (
-        "explicit_arg",
-        "mcp_root",
+    if (
+        exp is None
+        and resolved_root is not None
+        and _workspace_context_source()
+        in (
+            "explicit_arg",
+            "mcp_root",
+        )
     ):
         config_path = find_project_config(resolved_root)
         if config_path:
@@ -877,12 +890,7 @@ def _get_hidden_count(cat_dir: Path) -> int:
         from bathos.index import connect_read
 
         con = connect_read(cat_dir, read_only=True)
-        tables = {
-            r[0]
-            for r in con.execute(
-                "SELECT table_name FROM duckdb_tables()"
-            ).fetchall()
-        }
+        tables = {r[0] for r in con.execute("SELECT table_name FROM duckdb_tables()").fetchall()}
         if "validity_cache" in tables:
             row = con.execute(
                 "SELECT count(*) FROM validity_cache WHERE validity_state IN ('void', 'affected', 'superseded', 'archived')"
@@ -955,9 +963,7 @@ def list_runs_tool(
             else (r.toolchain_version_source or "unknown"),
             "validity_state": v_map[r.id].state if r.id in v_map else "current",
             "estimand_marker": v_map[r.id].estimand_marker if r.id in v_map else None,
-            "distance": compute_distance_from_present(r, v_map[r.id])
-            if r.id in v_map
-            else None,
+            "distance": compute_distance_from_present(r, v_map[r.id]) if r.id in v_map else None,
         }
         for r in runs
     ]
@@ -986,9 +992,7 @@ def list_runs_tool(
 # cyclopts/Annotated. Mutating __annotations__ after the def stores the
 # already-evaluated object instead, restoring the old Typer `ls` command's
 # -n/-p short-flag aliases.
-list_runs_tool.__annotations__["limit"] = Annotated[
-    int, cyclopts.Parameter(name=["--limit", "-n"])
-]
+list_runs_tool.__annotations__["limit"] = Annotated[int, cyclopts.Parameter(name=["--limit", "-n"])]
 list_runs_tool.__annotations__["project"] = Annotated[
     str, cyclopts.Parameter(name=["--project", "-p"])
 ]
@@ -1056,9 +1060,7 @@ def find_runs_tool(
             else (r.toolchain_version_source or "unknown"),
             "validity_state": v_map[r.id].state if r.id in v_map else "current",
             "estimand_marker": v_map[r.id].estimand_marker if r.id in v_map else None,
-            "distance": compute_distance_from_present(r, v_map[r.id])
-            if r.id in v_map
-            else None,
+            "distance": compute_distance_from_present(r, v_map[r.id]) if r.id in v_map else None,
         }
         for r in runs
     ]
@@ -1343,11 +1345,7 @@ def run_sql_tool(
     res = {"rows": rows_json, "count": len(rows_json), "hidden_count": hidden_count, "notice": None}
     from bathos.query import _RAW_RUNS_RE
 
-    if (
-        _RAW_RUNS_RE.search(sql)
-        and hidden_count > 0
-        and not (include_superseded or allow_hidden)
-    ):
+    if _RAW_RUNS_RE.search(sql) and hidden_count > 0 and not (include_superseded or allow_hidden):
         res["notice"] = (
             f"Query targets unmuted history via table 'runs' ({hidden_count} void/affected/superseded/archived runs present). "
             "Query 'runs_current' for current results, or pass --include-superseded (alias: --allow-hidden) to suppress this notice."
@@ -1466,9 +1464,7 @@ def defect_declare_tool(
         doc["schema_version"] = "1.0.0"
         doc["package"] = package
         doc["ecosystem"] = (
-            "GIT"
-            if (commit_introduced or commit_fixed) and not (introduced or fixed)
-            else "PyPI"
+            "GIT" if (commit_introduced or commit_fixed) and not (introduced or fixed) else "PyPI"
         )
         doc["entries"] = [entry_data]
 
@@ -1578,7 +1574,9 @@ async def mcp_defect_list_tool(
 # ── Findings & Supersession (spec 261106 Phase 2) ───────────────────────────
 
 
-@cisternal.tool(registry="bathos-cli", name="finding_create", cli_group="findings", cli_name="create")
+@cisternal.tool(
+    registry="bathos-cli", name="finding_create", cli_group="findings", cli_name="create"
+)
 def finding_create_tool(
     question_slug: str,
     question: str,
@@ -1644,7 +1642,9 @@ async def mcp_finding_create_tool(
     )
 
 
-@cisternal.tool(registry="bathos-cli", name="finding_update", cli_group="findings", cli_name="update")
+@cisternal.tool(
+    registry="bathos-cli", name="finding_update", cli_group="findings", cli_name="update"
+)
 def finding_update_tool(
     slug_or_id: str,
     status: str = "",
@@ -1817,7 +1817,9 @@ async def mcp_finding_list_tool(
     )
 
 
-@cisternal.tool(registry="bathos-cli", name="supersede_edge_add", cli_group="supersede", cli_name="add")
+@cisternal.tool(
+    registry="bathos-cli", name="supersede_edge_add", cli_group="supersede", cli_name="add"
+)
 def supersede_edge_add_tool(
     entity_type: str,
     entity_id: str,
@@ -2325,7 +2327,9 @@ async def mcp_avenue_list_tool(
     )
 
 
-@cisternal.tool(registry="bathos-cli", name="avenue_validate", cli_group="avenue", cli_name="validate")
+@cisternal.tool(
+    registry="bathos-cli", name="avenue_validate", cli_group="avenue", cli_name="validate"
+)
 def avenue_validate_tool(
     check_links: bool = False,
     project_root: str = "",
@@ -2345,7 +2349,9 @@ def avenue_validate_tool(
     if not report.ok:
         out["error_code"] = BathosErrorCode.AVENUE_VALIDATION_ERROR.value
     else:
-        out["message"] = f"Closures valid ({report.count} avenue(s), {len(report.warnings)} warning(s))"
+        out["message"] = (
+            f"Closures valid ({report.count} avenue(s), {len(report.warnings)} warning(s))"
+        )
     return out
 
 
@@ -2386,7 +2392,11 @@ def direction_check_tool(
     resolved_root = _require_project_root(project_root)
     ws_root = _resolve_root(resolved_root)
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=resolved_root)
-    slug = project_slug or _resolve_project_slug(ws_root) or _get_project_slug(project_root=resolved_root)
+    slug = (
+        project_slug
+        or _resolve_project_slug(ws_root)
+        or _get_project_slug(project_root=resolved_root)
+    )
     try:
         res = check_headroom_before_screen(
             project_slug=slug,
@@ -2409,7 +2419,9 @@ def direction_check_tool(
             "ok": False,
             "error": str(exc) or type(exc).__name__,
             "error_code": code.value if isinstance(code, Enum) else str(code),
-            "resolution_hint": RESOLUTION_HINTS.get(code, "") if isinstance(code, BathosErrorCode) else "",
+            "resolution_hint": RESOLUTION_HINTS.get(code, "")
+            if isinstance(code, BathosErrorCode)
+            else "",
         }
 
 
@@ -2500,9 +2512,7 @@ def direction_rollup_tool(
     ws_root = _require_project_root(project_root)
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws_root)
     if avenue_id.strip():
-        rollup = build_avenue_rollup(
-            avenue_id.strip(), project_root=ws_root, catalog_dir=cat_dir
-        )
+        rollup = build_avenue_rollup(avenue_id.strip(), project_root=ws_root, catalog_dir=cat_dir)
         return {"ok": True, "avenue": rollup}
     rollups = list_avenue_rollups(project_root=ws_root, catalog_dir=cat_dir)
     return {"ok": True, "avenues": rollups, "count": len(rollups)}
@@ -2647,7 +2657,9 @@ def direction_bind_tool(
                 "ok": False,
                 "error": str(exc) or type(exc).__name__,
                 "error_code": code.value if isinstance(code, Enum) else str(code),
-                "resolution_hint": RESOLUTION_HINTS.get(code, "") if isinstance(code, BathosErrorCode) else "",
+                "resolution_hint": RESOLUTION_HINTS.get(code, "")
+                if isinstance(code, BathosErrorCode)
+                else "",
             }
 
         rec = DirectionCampaignRecord(
@@ -2825,7 +2837,9 @@ async def mcp_telemetry_rotate_tool(
 # ============================================================================
 
 
-@cisternal.tool(registry="bathos-cli", name="resolve_pin", cli_group="query", cli_name="resolve-pin")
+@cisternal.tool(
+    registry="bathos-cli", name="resolve_pin", cli_group="query", cli_name="resolve-pin"
+)
 def resolve_pin_tool(
     run_id: str = "",
     output_path: str = "",
@@ -2853,7 +2867,9 @@ def resolve_pin_tool(
     return dataclasses.asdict(pin)
 
 
-@cisternal.tool(registry="bathos-cli", name="get_trust_state", cli_group="query", cli_name="trust-state")
+@cisternal.tool(
+    registry="bathos-cli", name="get_trust_state", cli_group="query", cli_name="trust-state"
+)
 def get_trust_state_tool(
     content_hash: str = "",
     catalog_dir: str = "",
@@ -2879,7 +2895,9 @@ def get_trust_state_tool(
     }
 
 
-@cisternal.tool(registry="bathos-cli", name="query_attestation", cli_group="query", cli_name="attestation")
+@cisternal.tool(
+    registry="bathos-cli", name="query_attestation", cli_group="query", cli_name="attestation"
+)
 def query_attestation_tool(
     content_hash: str = "",
     min_strength: str = "",
@@ -2988,7 +3006,9 @@ def figure_lookup_tool(
     return {"figures": figures, "count": len(figures)}
 
 
-@cisternal.tool(registry="bathos-cli", name="list_candidates", cli_group="query", cli_name="candidates")
+@cisternal.tool(
+    registry="bathos-cli", name="list_candidates", cli_group="query", cli_name="candidates"
+)
 def list_candidates_tool(
     campaign_id: str = "",
     catalog_dir: str = "",
@@ -3096,25 +3116,22 @@ def blast_radius_assess_tool(
         propagate_to_claims,
     )
 
-    n = (
-        sum(
-            bool(x)
-            for x in (
-                commit,
-                commit_range,
-                files,
-                sidecar,
-                input_artifact,
-                instrument,
-                reference,
-                registry,
-                tolerance_basis,
-                package,
-                import_closure,
-            )
+    n = sum(
+        bool(x)
+        for x in (
+            commit,
+            commit_range,
+            files,
+            sidecar,
+            input_artifact,
+            instrument,
+            reference,
+            registry,
+            tolerance_basis,
+            package,
+            import_closure,
         )
-        + int(dependency)
-    )
+    ) + int(dependency)
     if n != 1:
         return {
             "error": (
@@ -4023,7 +4040,9 @@ def _eval_stoichiometry_sidecar(
                 "path": str(path),
                 "ok": False,
                 "status": "error",
-                "errors": ["[stoichiometry] table required when --check-stoichiometry is requested"],
+                "errors": [
+                    "[stoichiometry] table required when --check-stoichiometry is requested"
+                ],
                 "warnings": [],
             },
             False,
@@ -4239,9 +4258,7 @@ def _classify_discovered_toml(
             "and forbidden in config, artifact, stub, or submit-config TOML files"
         )
     if "direction" in data:
-        is_cfg = discovered_path.name == ".bth.toml" and bool(
-            set(data) & PROJECT_CONFIG_TABLES
-        )
+        is_cfg = discovered_path.name == ".bth.toml" and bool(set(data) & PROJECT_CONFIG_TABLES)
         if is_cfg:
             from bathos.config import parse_direction_config
             from bathos.errors import DirectionConfigError
@@ -4272,14 +4289,10 @@ def _classify_discovered_toml(
             )
 
     top_keys = set(data)
-    is_project_cfg = discovered_path.name == ".bth.toml" and bool(
-        top_keys & PROJECT_CONFIG_TABLES
-    )
+    is_project_cfg = discovered_path.name == ".bth.toml" and bool(top_keys & PROJECT_CONFIG_TABLES)
     is_artifact = is_named_non_sidecar or bool(top_keys & NON_SIDECAR_ARTIFACT_TABLES)
     is_archive_stub = (
-        discovered_path.name != ".bth.toml"
-        and not data
-        and parse_stub(discovered_path) is not None
+        discovered_path.name != ".bth.toml" and not data and parse_stub(discovered_path) is not None
     )
     is_submit_config = (
         discovered_path.name != ".bth.toml"
@@ -4472,9 +4485,7 @@ def check_tool(
                     catalog_dir=cat_dir,
                 )
                 for err in p_errs:
-                    premise_structural_errors.append(
-                        f"{target_path}: {err.field}: {err.message}"
-                    )
+                    premise_structural_errors.append(f"{target_path}: {err.field}: {err.message}")
                 for f in p_finds:
                     premise_findings.append(
                         {
@@ -4520,7 +4531,11 @@ def check_tool(
                 premise_structural_errors.extend(entry.get("errors", []))
             premise_findings.extend(p_finds)
 
-        if check_stoichiometry and stoichiometry_checked_count == 0 and stoichiometry_failure_count == 0:
+        if (
+            check_stoichiometry
+            and stoichiometry_checked_count == 0
+            and stoichiometry_failure_count == 0
+        ):
             stoichiometry_failure_count = 1
             stoich_zero_error = (
                 f"No sidecar files declaring [stoichiometry] or [reagents] found under {proj_root}"
@@ -5522,9 +5537,7 @@ def run_cli_tool(
 # parser rejects any leading-hyphen token (e.g. `--lr`) as an unrecognized
 # option before it ever reaches this function -- the exact `bth run
 # --script-path x --lr 0.01` regression this restores passthrough for.
-run_cli_tool.__annotations__["args"] = Annotated[
-    str, cyclopts.Parameter(allow_leading_hyphen=True)
-]
+run_cli_tool.__annotations__["args"] = Annotated[str, cyclopts.Parameter(allow_leading_hyphen=True)]
 
 
 @cisternal.tool(
@@ -5605,9 +5618,7 @@ def campaign_create_tool(
     from bathos.runlog.emit import unit_of_work
 
     parsed_scope_n: int | str | None = (
-        int(scope_n.strip())
-        if scope_n.strip().isdigit()
-        else (scope_n.strip() or None)
+        int(scope_n.strip()) if scope_n.strip().isdigit() else (scope_n.strip() or None)
     )
 
     # One unit of work: connecting and creating see the same mode (#2843).
@@ -5759,9 +5770,7 @@ def campaign_review_tool(
 
     db = connect_catalog_db(cat_dir, read_only=True)
     try:
-        review = review_campaign(
-            db, campaign_id, catalog_dir=cat_dir, workspace_root=ws_root
-        )
+        review = review_campaign(db, campaign_id, catalog_dir=cat_dir, workspace_root=ws_root)
         return review
     finally:
         if db is not None:
@@ -5831,7 +5840,9 @@ def campaign_approval_status_tool(
                 unrun_cnt = it.get("unrun_sensitivity_count", 0)
                 prem_str = f" premises={prem_cnt}(unrun_sens={unrun_cnt})" if prem_cnt else ""
                 reason_str = f" :: {'; '.join(it['reasons'])}" if it.get("reasons") else ""
-                lines.append(f"  - [{st}] {cid} (batch={b}{exp_str}{tag_str}{prem_str}){reason_str}")
+                lines.append(
+                    f"  - [{st}] {cid} (batch={b}{exp_str}{tag_str}{prem_str}){reason_str}"
+                )
             out["message"] = "\n".join(lines)
     return out
 
@@ -6055,7 +6066,9 @@ def campaign_attest_parity_tool(
     if parity_run_id and parity_record:
         return {"error": "Specify either parity_run_id or parity_record, not both"}
 
-    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=_normalize_root_arg(workspace_root))
+    cat_dir = _get_catalog_dir(
+        catalog_dir or None, project_root=_normalize_root_arg(workspace_root)
+    )
     ws = _resolve_live_workspace_root(workspace_root)
 
     from bathos.campaigns import CampaignError, connect_catalog_db
@@ -6900,11 +6913,16 @@ def _lock_call(project_root: str, fn, *args, **kwargs) -> dict:
         return fn(root, *args, **kwargs)
     except LockAdminError as e:
         return _lock_error(e)
-    except (OSError, subprocess.SubprocessError) as e:  # a git call that timed out or could not start
+    except (
+        OSError,
+        subprocess.SubprocessError,
+    ) as e:  # a git call that timed out or could not start
         return _lock_error(LockAdminError(BathosErrorCode.INTERNAL, f"{type(e).__name__}: {e}"))
 
 
-@cisternal.tool(registry="bathos-cli", name="lock_materialize", cli_group="lock", cli_name="materialize")
+@cisternal.tool(
+    registry="bathos-cli", name="lock_materialize", cli_group="lock", cli_name="materialize"
+)
 def lock_materialize_tool(run_id: str = "", project_root: str = "", apply: bool = False) -> dict:
     """Write a run's lock ref (refs/bathos/locks/<run_id>) to its G19 path so it can be committed.
 
@@ -7855,7 +7873,9 @@ def _previous_amendments(cat_dir: Path, run_id: str) -> list[dict]:
     return [a for a in recorded if isinstance(a, dict)] if isinstance(recorded, list) else []
 
 
-@cisternal.tool(registry="bathos-cli", name="postmortem_get", cli_group="postmortem", cli_name="show")
+@cisternal.tool(
+    registry="bathos-cli", name="postmortem_get", cli_group="postmortem", cli_name="show"
+)
 def postmortem_get_tool(
     run_id: str = "",
     campaign_id: str = "",
@@ -8016,10 +8036,14 @@ async def postmortem_get(
     Pass exactly one of run_id / campaign_id. Returns the parsed postmortem fields or an
     error dict if not found.
     """
-    return postmortem_get_tool(run_id=run_id, campaign_id=campaign_id, workspace_root=workspace_root)
+    return postmortem_get_tool(
+        run_id=run_id, campaign_id=campaign_id, workspace_root=workspace_root
+    )
 
 
-@cisternal.tool(registry="bathos-cli", name="claim_scaffold", cli_group="claim", cli_name="scaffold")
+@cisternal.tool(
+    registry="bathos-cli", name="claim_scaffold", cli_group="claim", cli_name="scaffold"
+)
 def claim_scaffold_tool(
     campaign_id: str,
     catalog_dir: str | None = None,
@@ -8053,7 +8077,9 @@ def claim_scaffold_tool(
         db.close()
 
 
-@cisternal.tool(registry="bathos-cli", name="claim_validate", cli_group="claim", cli_name="validate")
+@cisternal.tool(
+    registry="bathos-cli", name="claim_validate", cli_group="claim", cli_name="validate"
+)
 def claim_validate_tool(
     path: str,
     catalog_dir: str | None = None,
@@ -8312,7 +8338,9 @@ def _claim_register_sync(
             db.close()
 
 
-@cisternal.tool(registry="bathos-cli", name="claim_register", cli_group="claim", cli_name="register")
+@cisternal.tool(
+    registry="bathos-cli", name="claim_register", cli_group="claim", cli_name="register"
+)
 def claim_register_tool(
     path: str,
     campaign_id: str,
@@ -9152,7 +9180,9 @@ def list_outputs_tool(
     return {"run_id": run_id, "files": files, "live": live}
 
 
-@cisternal.tool(registry="bathos-cli", name="outputs_summary", cli_group="outputs", cli_name="summary")
+@cisternal.tool(
+    registry="bathos-cli", name="outputs_summary", cli_group="outputs", cli_name="summary"
+)
 def outputs_summary_tool(
     workspace_root: str | None = None,
     project: str | None = None,
@@ -9898,7 +9928,9 @@ def verify_tool(
             ledger_warnings.insert(0, f"{ledger.entries_checked} ledger entries checked")
         results = [
             *results,
-            _AuthoringVerifyResult(ok=ledger.ok, warnings=ledger_warnings, errors=list(ledger.errors)),
+            _AuthoringVerifyResult(
+                ok=ledger.ok, warnings=ledger_warnings, errors=list(ledger.errors)
+            ),
         ]
 
     payload = {
@@ -9969,11 +10001,7 @@ def lint_tool(
     # shared) doesn't silently suppress this warning here.
     catalog_dir = _get_catalog_dir(None, project_root=root)
     slug = soft_project_slug(root)
-    issues.extend(
-        check_archival_candidates(
-            root.resolve(), catalog_dir, project_slug=slug
-        )
-    )
+    issues.extend(check_archival_candidates(root.resolve(), catalog_dir, project_slug=slug))
 
     from bathos.doc_store import find_overridden_decision_docs
     from bathos.linter import LintIssue
@@ -10818,9 +10846,7 @@ async def stepback_brief(
 
     ws = _require_project_root(_coalesce_root(project_root, workspace_root))
     cat_arg = _get_catalog_dir(catalog_dir or None, project_root=ws)
-    brief_md = render_advisor_brief(
-        campaign_id=campaign_id, catalog_dir=cat_arg, workspace_root=ws
-    )
+    brief_md = render_advisor_brief(campaign_id=campaign_id, catalog_dir=cat_arg, workspace_root=ws)
     status_entry = format_project_status_entry(
         campaign_id=campaign_id, catalog_dir=cat_arg, include_nominal=True
     )
@@ -10973,6 +10999,7 @@ async def charter_confirm(
     raise CharterAgentConfirmRefusedError(
         "Charter confirmation is strictly human-only; autonomous agents calling via MCP are unconditionally refused."
     )
+
 
 # ---------------------------------------------------------------------------
 # Bearings MCP Tools (spec 261104, slice 2)
@@ -11316,8 +11343,7 @@ def appraise_tool(
         if not json_output:
             out["message"] = (
                 "\n".join(
-                    f"{row['side']}: {row['other_label']} ({row['count']})"
-                    for row in summary
+                    f"{row['side']}: {row['other_label']} ({row['count']})" for row in summary
                 )
                 if summary
                 else "No 'other' appraisal labels recorded."
@@ -11360,8 +11386,7 @@ def appraise_tool(
         if not json_output:
             out["message"] = (
                 "\n".join(
-                    f"{r['id']} ref={r['ref']} depth={r['read_depth']} "
-                    f"appraiser={r['appraiser']}"
+                    f"{r['id']} ref={r['ref']} depth={r['read_depth']} appraiser={r['appraiser']}"
                     for r in rows
                 )
                 if rows
@@ -11445,31 +11470,46 @@ def parity_register_tool(
     campaign_id: str = "",
     grade_run_id: str = "",
     project_root: str = "",
+    record: str = "",
 ) -> dict:
     """Validate, verify (``grade --verify``), and durably anchor a parity record (WP04)."""
+    from bathos.parity.record_config import resolve_record_options
     from bathos.parity.register import register_parity_record
 
-    if not declaration_path:
-        raise ValueError("declaration_path is required")
     ws = _require_project_root(project_root)
-    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
-    dpath = Path(declaration_path)
+    resolved = resolve_record_options(
+        record or None,
+        parity_store=parity_store or None,
+        catalog_dir=catalog_dir or None,
+        decl_path=declaration_path or None,
+        project_root=project_root or None,
+        start_dir=ws,
+    )
+    eff_decl = resolved.declaration or ""
+    if not eff_decl:
+        raise ValueError(
+            "declaration_path or record (with [parity.records.<id>].declaration) is required"
+        )
+    eff_ws = Path(resolved.project_root).resolve() if resolved.project_root else ws
+    cat_dir = _get_catalog_dir(resolved.catalog, project_root=eff_ws)
+    dpath = Path(eff_decl)
     if not dpath.is_absolute():
-        dpath = (ws / dpath).resolve()
+        dpath = (eff_ws / dpath).resolve()
     rpath = (
         Path(result_path)
         if not result_path or Path(result_path).is_absolute()
-        else (ws / result_path).resolve()
+        else (eff_ws / result_path).resolve()
     )
+    eff_store = resolved.store or ""
     pstore = (
-        Path(parity_store)
-        if not parity_store or Path(parity_store).is_absolute()
-        else (ws / parity_store).resolve()
+        Path(eff_store)
+        if not eff_store or Path(eff_store).is_absolute()
+        else (eff_ws / eff_store).resolve()
     )
     res = register_parity_record(
         dpath,
         result_path=rpath if result_path else None,
-        parity_store=pstore if parity_store else None,
+        parity_store=pstore if eff_store else None,
         catalog_dir=cat_dir,
         campaign_id=campaign_id or None,
         grade_run_id=grade_run_id or None,
@@ -11485,6 +11525,7 @@ def parity_register_tool(
         "anchor": dataclasses.asdict(res.anchor),
         "ledger_entry_id": res.ledger_entry.entry_id if res.ledger_entry is not None else None,
         "environment_differences": list(res.environment_differences),
+        **({"resolved": resolved.to_dict()} if record.strip() or resolved.from_config else {}),
     }
 
 
@@ -11499,6 +11540,7 @@ async def mcp_parity_register_tool(
     campaign_id: str = "",
     grade_run_id: str = "",
     project_root: str = "",
+    record: str = "",
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token
 ) -> dict:
     """Validate, verify (``grade --verify``), and durably anchor a parity record (WP04).
@@ -11512,6 +11554,7 @@ async def mcp_parity_register_tool(
         campaign_id=campaign_id,
         grade_run_id=grade_run_id,
         project_root=project_root,
+        record=record,
     )
 
 
@@ -11526,36 +11569,51 @@ def parity_amend_tool(
     judgement_store: str = "",
     output_path: str = "",
     project_root: str = "",
+    record: str = "",
 ) -> dict:
     """Amend a parity declaration with ``[amendment]`` and append a superseding ledger entry (WP04)."""
     from bathos.errors import AuditUsageError
     from bathos.parity.amend import amend_parity_record
+    from bathos.parity.record_config import resolve_record_options
 
-    if not declaration_path:
-        raise ValueError("declaration_path is required")
     if catalog_dir and not catalog_dir.strip():
         raise AuditUsageError("Catalog directory path must not be empty (--catalog-dir)")
     if parity_store and not parity_store.strip():
         raise AuditUsageError("Parity store directory path must not be empty (--parity-store)")
     ws = _require_project_root(project_root)
-    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
-    dpath = Path(declaration_path)
+    resolved = resolve_record_options(
+        record or None,
+        parity_store=parity_store or None,
+        catalog_dir=catalog_dir or None,
+        decl_path=declaration_path or None,
+        project_root=project_root or None,
+        start_dir=ws,
+    )
+    eff_decl = resolved.declaration or ""
+    if not eff_decl:
+        raise ValueError(
+            "declaration_path or record (with [parity.records.<id>].declaration) is required"
+        )
+    eff_ws = Path(resolved.project_root).resolve() if resolved.project_root else ws
+    cat_dir = _get_catalog_dir(resolved.catalog, project_root=eff_ws)
+    dpath = Path(eff_decl)
     if not dpath.is_absolute():
-        dpath = (ws / dpath).resolve()
+        dpath = (eff_ws / dpath).resolve()
+    eff_store = resolved.store or ""
     pstore = (
-        Path(parity_store)
-        if not parity_store or Path(parity_store).is_absolute()
-        else (ws / parity_store).resolve()
+        Path(eff_store)
+        if not eff_store or Path(eff_store).is_absolute()
+        else (eff_ws / eff_store).resolve()
     )
     opath = (
         Path(output_path)
         if not output_path or Path(output_path).is_absolute()
-        else (ws / output_path).resolve()
+        else (eff_ws / output_path).resolve()
     )
     jstore = (
         Path(judgement_store)
         if not judgement_store or Path(judgement_store).is_absolute()
-        else (ws / judgement_store).resolve()
+        else (eff_ws / judgement_store).resolve()
     )
     res = amend_parity_record(
         dpath,
@@ -11563,8 +11621,8 @@ def parity_amend_tool(
         reason=reason or None,
         derived_from_observation=derived_from_observation or None,
         phase=phase or None,
-        parity_store=pstore if parity_store else None,
-        catalog_dir=cat_dir if catalog_dir or cat_dir.is_dir() else None,
+        parity_store=pstore if eff_store else None,
+        catalog_dir=cat_dir if (resolved.catalog or cat_dir.is_dir()) else None,
         output_path=opath if output_path else None,
         judgement_store=jstore if judgement_store else None,
     )
@@ -11584,6 +11642,7 @@ def parity_amend_tool(
         "reason": res.reason,
         "derived_from_observation": res.derived_from_observation,
         "phase": res.phase,
+        **({"resolved": resolved.to_dict()} if record.strip() or resolved.from_config else {}),
     }
 
 
@@ -11601,6 +11660,7 @@ async def mcp_parity_amend_tool(
     judgement_store: str = "",
     output_path: str = "",
     project_root: str = "",
+    record: str = "",
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token
 ) -> dict:
     """Amend a parity declaration with ``[amendment]`` and append a superseding ledger entry (WP04).
@@ -11617,6 +11677,7 @@ async def mcp_parity_amend_tool(
         judgement_store=judgement_store,
         output_path=output_path,
         project_root=project_root,
+        record=record,
     )
 
 
@@ -11740,7 +11801,11 @@ def parity_discrepancies_register_tool(
         OSError,
         ValueError,
     ) as exc:
-        default_code = BathosErrorCode.INVALID_PARAM if isinstance(exc, ValueError) else BathosErrorCode.CATALOG_ERROR
+        default_code = (
+            BathosErrorCode.INVALID_PARAM
+            if isinstance(exc, ValueError)
+            else BathosErrorCode.CATALOG_ERROR
+        )
         code = EXCEPTION_TO_CODE.get(type(exc).__name__, default_code)
         return {
             "ok": False,
@@ -12005,6 +12070,7 @@ async def mcp_parity_metrics_graduation_report_tool(
 @cisternal.tool(registry="bathos-cli", name="parity_audit", cli_group="parity", cli_name="audit")
 def parity_audit_tool(
     target: str = "",
+    record: str = "",
     parity_store: str = "",
     project_root: str = "",
     result_paths: list[str] | None = None,
@@ -12016,16 +12082,16 @@ def parity_audit_tool(
     json_output: bool = False,
 ) -> dict:
     """Audit parity store integrity (no target) or a single parity record (WP02 / WP29a)."""
-    from bathos.errors import EXCEPTION_TO_CODE, AuditUsageError
+    from bathos.errors import EXCEPTION_TO_CODE, AuditUsageError, ParityRecordConfigError
     from bathos.parity.audit import audit_parity_store
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.record_audit import (
         ParityRecordAuditError,
         audit_parity_record,
     )
+    from bathos.parity.record_config import looks_like_path_target, resolve_record_options
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
 
-    start_dir = _require_project_root(project_root).resolve()
     if catalog_dir and not catalog_dir.strip():
         code = EXCEPTION_TO_CODE.get("AuditUsageError", BathosErrorCode.INVALID_PARAM)
         return {
@@ -12035,7 +12101,35 @@ def parity_audit_tool(
             "resolution_hint": RESOLUTION_HINTS.get(code, ""),
             "exit_code": 2,
         }
-    cat_dir = _get_catalog_dir(catalog_dir or None, project_root=start_dir)
+    eff_rec = record.strip() or (
+        target.strip() if target.strip() and not looks_like_path_target(target) else ""
+    )
+    ws = _require_project_root(project_root).resolve()
+    try:
+        resolved = resolve_record_options(
+            eff_rec or None,
+            parity_store=parity_store or None,
+            catalog_dir=catalog_dir or None,
+            decl_path=decl_path or None,
+            project_root=project_root or None,
+            start_dir=ws,
+        )
+    except ParityRecordConfigError as exc:
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.INVALID_PARAM)
+        return {
+            "ok": False,
+            "error": str(exc),
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+            "exit_code": 2,
+        }
+
+    start_dir = (
+        _require_project_root(resolved.project_root).resolve()
+        if (not project_root and resolved.project_root)
+        else ws
+    )
+    cat_dir = _get_catalog_dir(resolved.catalog, project_root=start_dir)
     if catalog_dir.strip() and not Path(cat_dir).resolve().is_dir():
         code = EXCEPTION_TO_CODE.get("AuditUsageError", BathosErrorCode.INVALID_PARAM)
         return {
@@ -12045,15 +12139,19 @@ def parity_audit_tool(
             "resolution_hint": RESOLUTION_HINTS.get(code, ""),
             "exit_code": 2,
         }
-    if target.strip():
+    eff_target = target.strip() or record.strip()
+    eff_store = resolved.store or None
+    eff_decl = resolved.declaration or None
+
+    if eff_target:
         try:
             verdict = audit_parity_record(
-                target.strip(),
+                eff_target,
                 result_paths=result_paths,
                 cell=cell or None,
-                decl_path=decl_path or None,
+                decl_path=eff_decl,
                 report_path=report_path or None,
-                parity_store=parity_store or None,
+                parity_store=eff_store,
                 catalog_dir=cat_dir,
                 start_dir=start_dir,
                 track_run=True,
@@ -12088,7 +12186,9 @@ def parity_audit_tool(
 
         if not verdict["ok"]:
             code = BathosErrorCode.CATALOG_ERROR
-            summary = "; ".join(f["message"] for f in verdict["breaks"]) or "Parity record audit failed"
+            summary = (
+                "; ".join(f["message"] for f in verdict["breaks"]) or "Parity record audit failed"
+            )
             verdict["error_code"] = code.value
             verdict["error"] = summary
             verdict["resolution_hint"] = RESOLUTION_HINTS.get(code, "")
@@ -12097,26 +12197,29 @@ def parity_audit_tool(
                 verdict["print_json_on_error"] = True
             return verdict
 
+        if record.strip() or resolved.from_config:
+            verdict["resolved"] = resolved.to_dict()
         if not json_output:
             dg_note = (
-                f", downgrades={len(verdict['downgrades'])}"
-                if verdict.get("downgrades")
-                else ""
+                f", downgrades={len(verdict['downgrades'])}" if verdict.get("downgrades") else ""
             )
             sup_note = (
                 f", superseded_runs={len(verdict['superseded_runs'])}"
                 if verdict.get("superseded_runs")
                 else ""
             )
+            res_prefix = (
+                f"{resolved.format_summary()}\n" if (record.strip() or resolved.from_config) else ""
+            )
             verdict["message"] = (
-                f"OK: parity record {verdict['record_id']} clean "
+                f"{res_prefix}OK: parity record {verdict['record_id']} clean "
                 f"(breaks=0{dg_note}{sup_note}, audit_sha256={str(verdict.get('audit_sha256', ''))[:12]})"
             )
         return verdict
 
     try:
         verdict = audit_parity_store(
-            parity_store=parity_store or None,
+            parity_store=eff_store,
             start_dir=start_dir,
             result_paths=result_paths,
         )
@@ -12146,7 +12249,9 @@ def parity_audit_tool(
 
     if not verdict["ok"]:
         code = BathosErrorCode.CATALOG_ERROR
-        summary = "; ".join(f["message"] for f in verdict["findings"]) or "Parity store audit failed"
+        summary = (
+            "; ".join(f["message"] for f in verdict["findings"]) or "Parity store audit failed"
+        )
         verdict["error_code"] = code.value
         verdict["error"] = summary
         verdict["resolution_hint"] = RESOLUTION_HINTS.get(code, "")
@@ -12172,6 +12277,7 @@ parity_audit_tool.__annotations__["json_output"] = Annotated[
 @traced_tool
 async def mcp_parity_audit_tool(
     target: str = "",
+    record: str = "",
     parity_store: str = "",
     project_root: str = "",
     result_paths: list[str] | None = None,
@@ -12185,6 +12291,7 @@ async def mcp_parity_audit_tool(
     """Audit parity store integrity (no target) or a single parity record (WP02 / WP29a)."""
     return parity_audit_tool(
         target=target,
+        record=record,
         parity_store=parity_store,
         project_root=project_root,
         result_paths=result_paths,
@@ -12253,21 +12360,53 @@ def parity_report_diff_tool(
     report_a: str = "",
     report_b: str = "",
     project_root: str = "",
+    record: str = "",
+    decl_path: str = "",
 ) -> dict:
     """Compare two ``parity_report.v1`` JSON reports and return structured cell/metric/kind/overlay diffs (WP30b)."""
-    from bathos.errors import EXCEPTION_TO_CODE
+    from bathos.errors import EXCEPTION_TO_CODE, ParityRecordConfigError
+    from bathos.parity.record_config import discover_record_reports, resolve_record_options
     from bathos.parity.report_diff import ParityReportDiffError, diff_parity_report_files
 
     ws = _require_project_root(project_root)
     try:
-        if not report_a.strip() or not report_b.strip():
-            raise ParityReportDiffError("report_a and report_b are required")
-        pa = Path(report_a)
-        pb = Path(report_b)
-        ra = pa if pa.is_absolute() else (ws / pa).resolve()
-        rb = pb if pb.is_absolute() else (ws / pb).resolve()
+        resolved = resolve_record_options(
+            record or None,
+            decl_path=decl_path or None,
+            project_root=project_root or None,
+            start_dir=ws,
+        )
+        eff_ws = Path(resolved.project_root).resolve() if resolved.project_root else ws
+        eff_a = report_a.strip()
+        eff_b = report_b.strip()
+        if (not eff_a or not eff_b) and resolved.declaration:
+            found_reps = [
+                p
+                for _, p in discover_record_reports(Path(resolved.declaration), resolved.record_id)
+            ]
+            if not eff_a and not eff_b:
+                if len(found_reps) < 2:
+                    raise ParityReportDiffError(
+                        f"Need at least two reports for record {resolved.record_id!r} to diff (found {len(found_reps)})"
+                    )
+                eff_a = str(found_reps[-2])
+                eff_b = str(found_reps[-1])
+            elif eff_a and not eff_b:
+                if not found_reps:
+                    raise ParityReportDiffError(
+                        f"No report found for record {resolved.record_id!r} to diff against {eff_a}"
+                    )
+                eff_b = str(found_reps[-1])
+        if not eff_a or not eff_b:
+            raise ParityReportDiffError(
+                "report_a and report_b (or record with two reports) are required"
+            )
+        pa = Path(eff_a)
+        pb = Path(eff_b)
+        ra = pa if pa.is_absolute() else (eff_ws / pa).resolve()
+        rb = pb if pb.is_absolute() else (eff_ws / pb).resolve()
         diff = diff_parity_report_files(ra, rb)
-    except (ParityReportDiffError, OSError, ValueError) as exc:
+    except (ParityRecordConfigError, ParityReportDiffError, OSError, ValueError) as exc:
         code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.PARITY_REPORT_DIFF_ERROR)
         return {
             "ok": False,
@@ -12275,7 +12414,11 @@ def parity_report_diff_tool(
             "error_code": code.value,
             "resolution_hint": RESOLUTION_HINTS.get(code, ""),
         }
-    return {"ok": True, **diff}
+    return {
+        "ok": True,
+        **diff,
+        **({"resolved": resolved.to_dict()} if record.strip() or resolved.from_config else {}),
+    }
 
 
 @cisternal.tool(registry="bathos", name="parity_report_diff")
@@ -12284,9 +12427,17 @@ async def mcp_parity_report_diff_tool(
     report_a: str = "",
     report_b: str = "",
     project_root: str = "",
+    record: str = "",
+    decl_path: str = "",
 ) -> dict:
     """Compare two ``parity_report.v1`` JSON reports and return structured cell/metric/kind/overlay diffs (WP30b)."""
-    return parity_report_diff_tool(report_a=report_a, report_b=report_b, project_root=project_root)
+    return parity_report_diff_tool(
+        report_a=report_a,
+        report_b=report_b,
+        project_root=project_root,
+        record=record,
+        decl_path=decl_path,
+    )
 
 
 def parity_stale_tool(
@@ -12300,8 +12451,14 @@ def parity_stale_tool(
     project_root: str = "",
 ) -> dict:
     """Assess unified per-cell pin staleness for a parity record (WP45)."""
-    from bathos.errors import EXCEPTION_TO_CODE, AuditUsageError, ParityStaleError
+    from bathos.errors import (
+        EXCEPTION_TO_CODE,
+        AuditUsageError,
+        ParityRecordConfigError,
+        ParityStaleError,
+    )
     from bathos.parity.pins import assess_record_staleness
+    from bathos.parity.record_config import looks_like_path_target, resolve_record_options
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
 
     try:
@@ -12316,23 +12473,35 @@ def parity_stale_tool(
         if result_path and not result_path.strip():
             raise AuditUsageError("Result path must not be empty (--result-path)")
         ws = _require_project_root(project_root)
-        cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
+        cfg_record = None if looks_like_path_target(record) else record
+        resolved = resolve_record_options(
+            cfg_record,
+            parity_store=parity_store or None,
+            catalog_dir=catalog_dir or None,
+            decl_path=decl_path or None,
+            project_root=project_root or None,
+            start_dir=ws,
+        )
+        eff_ws = Path(resolved.project_root).resolve() if resolved.project_root else ws
+        cat_dir = _get_catalog_dir(resolved.catalog, project_root=eff_ws)
+        eff_decl = resolved.declaration or ""
+        eff_store = resolved.store or ""
         res = assess_record_staleness(
             record,
             decl_path=(
-                (ws / decl_path).resolve()
-                if decl_path and not Path(decl_path).is_absolute()
-                else (decl_path or None)
+                (eff_ws / eff_decl).resolve()
+                if eff_decl and not Path(eff_decl).is_absolute()
+                else (eff_decl or None)
             ),
             result_path=(
-                (ws / result_path).resolve()
+                (eff_ws / result_path).resolve()
                 if result_path and not Path(result_path).is_absolute()
                 else (result_path or None)
             ),
             parity_store=(
-                (ws / parity_store).resolve()
-                if parity_store and not Path(parity_store).is_absolute()
-                else (parity_store or None)
+                (eff_ws / eff_store).resolve()
+                if eff_store and not Path(eff_store).is_absolute()
+                else (eff_store or None)
             ),
             catalog_dir=cat_dir if catalog_dir or cat_dir.is_dir() else None,
             against_rev=against or None,
@@ -12348,6 +12517,7 @@ def parity_stale_tool(
             "exit_code": 2,
         }
     except (
+        ParityRecordConfigError,
         ParityStaleError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
@@ -12361,7 +12531,11 @@ def parity_stale_tool(
             "error_code": code.value,
             "resolution_hint": RESOLUTION_HINTS.get(code, ""),
         }
-    return {"ok": True, **res}
+    return {
+        "ok": True,
+        **res,
+        **({"resolved": resolved.to_dict()} if resolved.from_config else {}),
+    }
 
 
 @cisternal.tool(registry="bathos", name="parity_stale")
@@ -12406,10 +12580,16 @@ def parity_readiness_tool(
     project_root: str = "",
 ) -> dict:
     """Evaluate C1-C11 case-study readiness at preprint or submission bar (WP50)."""
-    from bathos.errors import EXCEPTION_TO_CODE, ParityReadinessError, ParityStaleError
+    from bathos.errors import (
+        EXCEPTION_TO_CODE,
+        ParityReadinessError,
+        ParityRecordConfigError,
+        ParityStaleError,
+    )
     from bathos.parity.gate_ladder import GateLadderConfigError
     from bathos.parity.readiness import VALID_BARS, evaluate_readiness
     from bathos.parity.record_audit import AuditUsageError
+    from bathos.parity.record_config import looks_like_path_target, resolve_record_options
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
 
     try:
@@ -12430,39 +12610,53 @@ def parity_readiness_tool(
         if report_path and not report_path.strip():
             raise AuditUsageError("Report path must not be empty (--report-path)")
         ws = _require_project_root(project_root)
-        cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
-        bar_lit: Literal["preprint", "submission"] = "preprint" if bar == "preprint" else "submission"
+        cfg_record = None if looks_like_path_target(record) else record
+        resolved = resolve_record_options(
+            cfg_record,
+            parity_store=parity_store or None,
+            catalog_dir=catalog_dir or None,
+            decl_path=decl_path or None,
+            project_root=project_root or None,
+            start_dir=ws,
+        )
+        eff_ws = Path(resolved.project_root).resolve() if resolved.project_root else ws
+        cat_dir = _get_catalog_dir(resolved.catalog, project_root=eff_ws)
+        eff_store = resolved.store or ""
+        eff_decl = resolved.declaration or ""
+        bar_lit: Literal["preprint", "submission"] = (
+            "preprint" if bar == "preprint" else "submission"
+        )
         res = evaluate_readiness(
             record,
             bar=bar_lit,
             write_table=(
-                (ws / write_table).resolve()
+                (eff_ws / write_table).resolve()
                 if write_table and not Path(write_table).is_absolute()
                 else (write_table or None)
             ),
             parity_store=(
-                (ws / parity_store).resolve()
-                if parity_store and not Path(parity_store).is_absolute()
-                else (parity_store or None)
+                (eff_ws / eff_store).resolve()
+                if eff_store and not Path(eff_store).is_absolute()
+                else (eff_store or None)
             ),
             catalog_dir=cat_dir if catalog_dir or cat_dir.is_dir() else None,
             decl_path=(
-                (ws / decl_path).resolve()
-                if decl_path and not Path(decl_path).is_absolute()
-                else (decl_path or None)
+                (eff_ws / eff_decl).resolve()
+                if eff_decl and not Path(eff_decl).is_absolute()
+                else (eff_decl or None)
             ),
             result_path=(
-                (ws / result_path).resolve()
+                (eff_ws / result_path).resolve()
                 if result_path and not Path(result_path).is_absolute()
                 else (result_path or None)
             ),
             report_path=(
-                (ws / report_path).resolve()
+                (eff_ws / report_path).resolve()
                 if report_path and not Path(report_path).is_absolute()
                 else (report_path or None)
             ),
             mode_state_dir=(
-                (ws / mode_state_dir).resolve()
+                (eff_ws / mode_state_dir).resolve()
                 if mode_state_dir and not Path(mode_state_dir).is_absolute()
                 else (mode_state_dir or None)
             ),
@@ -12470,7 +12664,7 @@ def parity_readiness_tool(
             gate_nc_status=gate_nc_status or None,
             against_rev=against or None,
             reference_heads=reference_heads,
-            start_dir=ws,
+            start_dir=eff_ws,
         )
     except AuditUsageError as exc:
         code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.INVALID_PARAM)
@@ -12482,6 +12676,7 @@ def parity_readiness_tool(
             "exit_code": 2,
         }
     except (
+        ParityRecordConfigError,
         ParityReadinessError,
         ParityStaleError,
         ParityStoreConfigError,
@@ -12586,9 +12781,7 @@ def parity_history_tool(
         store_hint = eff_store or (env_store if env_store.lower() != "none" else "")
         if store_hint:
             store_path = Path(store_hint).expanduser()
-            start_dir = (
-                store_path.resolve() if store_path.is_dir() else store_path.resolve().parent
-            )
+            start_dir = store_path.resolve() if store_path.is_dir() else store_path.resolve().parent
         else:
             ambient_root = _resolve_project_root(None, fallback_cwd=False)
             if ambient_root is None:
@@ -12601,12 +12794,25 @@ def parity_history_tool(
                     ),
                 )
             if not ambient_root.is_dir():
-                raise FileNotFoundError(
-                    errno.ENOENT, os.strerror(errno.ENOENT), str(ambient_root)
-                )
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(ambient_root))
             start_dir = ambient_root.resolve()
 
     try:
+        resolved_rec = None
+        if record_id.strip():
+            from bathos.parity.record_config import resolve_record_options
+
+            resolved_rec = resolve_record_options(
+                record_id.strip(),
+                parity_store=eff_store,
+                catalog_dir=catalog_dir or None,
+                project_root=project_root or None,
+                start_dir=start_dir,
+            )
+            eff_store = resolved_rec.store
+            eff_cat = resolved_rec.catalog
+        else:
+            eff_cat = catalog_dir or None
         if bool(rev_a.strip()) ^ bool(rev_b.strip()):
             raise ValueError("Provide both rev_a and rev_b to diff history revisions")
         if rev_a.strip() and rev_b.strip():
@@ -12616,7 +12822,7 @@ def parity_history_tool(
                 tool=tool,
                 reference=reference,
                 parity_store=eff_store,
-                catalog_dir=catalog_dir or None,
+                catalog_dir=eff_cat,
                 start_dir=start_dir,
             )
         else:
@@ -12625,7 +12831,7 @@ def parity_history_tool(
                 reference=reference,
                 record_id=record_id,
                 parity_store=eff_store,
-                catalog_dir=catalog_dir or None,
+                catalog_dir=eff_cat,
                 start_dir=start_dir,
             )
     except (
@@ -12696,6 +12902,208 @@ async def mcp_parity_ledger_backfill_tool(
         parity_store=parity_store,
         project_root=project_root,
         json_output=json_output,
+    )
+
+
+def parity_regrade_tool(
+    record: str = "",
+    decl_path: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    mode_state_dir: str = "",
+    previous_report: str = "",
+    accept_changes: bool = False,
+    reason: str = "",
+    as_of: str = "",
+    no_track: bool = False,
+    project_root: str = "",
+) -> dict:
+    """Grade to a new versioned result, build report, diff against previous report, and audit (#4120)."""
+    from bathos.errors import (
+        EXCEPTION_TO_CODE,
+        ParityRecordConfigError,
+        ParityRegradeError,
+        ParityStoreError,
+    )
+    from bathos.parity.badge import BadgeValidationError, ReportLintError
+    from bathos.parity.declare import ParityDeclareError
+    from bathos.parity.evidence import CellEvidenceError
+    from bathos.parity.gate_ladder import GateLadderConfigError
+    from bathos.parity.grader import ParityGradeError, ParityVerifyError
+    from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.record_audit import AuditUsageError, ParityRecordAuditError
+    from bathos.parity.regrade import regrade_parity_record
+    from bathos.parity.report import ParityReportVerifyError
+    from bathos.parity.report_diff import ParityReportDiffError
+    from bathos.parity.schema import ParityValidationError
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+
+    ws = _resolve_project_root(project_root)
+    try:
+        res = regrade_parity_record(
+            record=record,
+            decl_path=decl_path or None,
+            parity_store=parity_store or None,
+            catalog_dir=catalog_dir or None,
+            mode_state_dir=mode_state_dir or None,
+            previous_report=previous_report or None,
+            accept_changes=accept_changes,
+            reason=reason,
+            as_of=as_of or None,
+            track_run=not no_track,
+            project_root=str(ws) if ws is not None else (project_root or None),
+        )
+    except (
+        ParityRegradeError,
+        ParityRecordConfigError,
+        ParityDeclareError,
+        ParityLedgerError,
+        ParityGradeError,
+        ParityVerifyError,
+        ParityValidationError,
+        ParityReportVerifyError,
+        ParityReportDiffError,
+        ParityRecordAuditError,
+        AuditUsageError,
+        CellEvidenceError,
+        GateLadderConfigError,
+        BadgeValidationError,
+        ReportLintError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        FileNotFoundError,
+        OSError,
+        ValueError,
+    ) as exc:
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.PARITY_REGRADE_ERROR)
+        return {
+            "ok": False,
+            "error": str(exc),
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+        }
+    out = res.to_dict()
+    out["message"] = res.format_summary()
+    return out
+
+
+@cisternal.tool(registry="bathos", name="parity_regrade")
+@traced_tool
+async def mcp_parity_regrade_tool(
+    record: str = "",
+    decl_path: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    mode_state_dir: str = "",
+    previous_report: str = "",
+    accept_changes: bool = False,
+    reason: str = "",
+    as_of: str = "",
+    no_track: bool = False,
+    project_root: str = "",
+) -> dict:
+    """Grade to a new versioned result, build report, diff against previous report, and audit (#4120)."""
+    return parity_regrade_tool(
+        record=record,
+        decl_path=decl_path,
+        parity_store=parity_store,
+        catalog_dir=catalog_dir,
+        mode_state_dir=mode_state_dir,
+        previous_report=previous_report,
+        accept_changes=accept_changes,
+        reason=reason,
+        as_of=as_of,
+        no_track=no_track,
+        project_root=project_root,
+    )
+
+
+def parity_supersede_tool(
+    record: str = "",
+    decl_path: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    project_root: str = "",
+    apply: bool = False,
+    from_runs: list[str] | None = None,
+    to_run: str = "",
+    reason: str = "",
+) -> dict:
+    """List evidence runs, propose run->run supersession edges, and optionally record edges (#4124)."""
+    from bathos.campaign_edges import CycleRejectedError
+    from bathos.errors import (
+        EXCEPTION_TO_CODE,
+        ParityRecordConfigError,
+        ParityStoreError,
+        ParitySupersedeError,
+        SupersededTargetNotFoundError,
+    )
+    from bathos.parity.declare import ParityDeclareError
+    from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
+    from bathos.parity.supersede import supersede_parity_runs
+
+    ws = _resolve_project_root(project_root)
+    try:
+        rep = supersede_parity_runs(
+            record=record,
+            decl_path=decl_path or None,
+            parity_store=parity_store or None,
+            catalog_dir=catalog_dir or None,
+            project_root=str(ws) if ws is not None else (project_root or None),
+            apply=apply,
+            from_runs=tuple(from_runs or ()),
+            to_run=to_run,
+            reason=reason,
+        )
+    except (
+        ParitySupersedeError,
+        ParityRecordConfigError,
+        ParityDeclareError,
+        ParityLedgerError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        CycleRejectedError,
+        SupersededTargetNotFoundError,
+        OSError,
+        ValueError,
+    ) as exc:
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.PARITY_SUPERSEDE_ERROR)
+        return {
+            "ok": False,
+            "error": str(exc),
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+        }
+    return rep.to_dict()
+
+
+@cisternal.tool(registry="bathos", name="parity_supersede")
+@traced_tool
+async def mcp_parity_supersede_tool(
+    record: str = "",
+    decl_path: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    project_root: str = "",
+    apply: bool = False,
+    from_runs: list[str] | None = None,
+    to_run: str = "",
+    reason: str = "",
+) -> dict:
+    """List evidence runs, propose run->run supersession edges, and optionally record edges (#4124)."""
+    return parity_supersede_tool(
+        record=record,
+        decl_path=decl_path,
+        parity_store=parity_store,
+        catalog_dir=catalog_dir,
+        project_root=project_root,
+        apply=apply,
+        from_runs=from_runs,
+        to_run=to_run,
+        reason=reason,
     )
 
 
@@ -13853,7 +14261,9 @@ def verdict_get_tool(
     banners = list(d.get("supersession_banners") or [])
     claims = list(d.get("superseded_claims") or [])
     banner_prefix = "\n".join(b["banner_text"] for b in banners if b.get("banner_text"))
-    base_msg = f"{d['id']}: outcome={d['outcome'] or '—'} closure_strength={d['closure_strength'] or '—'}"
+    base_msg = (
+        f"{d['id']}: outcome={d['outcome'] or '—'} closure_strength={d['closure_strength'] or '—'}"
+    )
     msg = f"{banner_prefix}\n{base_msg}" if banner_prefix else base_msg
     return {
         "ok": True,
@@ -14191,7 +14601,12 @@ def escalation_create_tool(
                 workspace_root=ws,
                 force=force,
             )
-        return {"ok": True, "packet": created, "id": created["id"], "path": created.get("_path", "")}
+        return {
+            "ok": True,
+            "packet": created,
+            "id": created["id"],
+            "path": created.get("_path", ""),
+        }
     except EpistemicError as exc:
         return _epistemic_error_dict(exc)
 
@@ -14279,9 +14694,7 @@ def escalation_show_tool(
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     try:
         pkt = load_escalation_packet(packet_id, workspace_root=ws, validate=True)
-        eff = effective_blocked_scope(
-            pkt, catalog_dir=cat_dir, workspace_root=ws
-        )
+        eff = effective_blocked_scope(pkt, catalog_dir=cat_dir, workspace_root=ws)
         return {"ok": True, "packet": pkt, "effective_blocked_scope": eff}
     except EpistemicError as exc:
         return _epistemic_error_dict(exc)
@@ -14711,6 +15124,8 @@ _WIRED = wire(
         "parity_readiness",
         "parity_report_diff",
         "parity_history",
+        "parity_regrade",
+        "parity_supersede",
         "closing_verify",
         "closing_dry_run",
         # closure register (#3350)

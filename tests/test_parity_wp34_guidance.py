@@ -222,7 +222,7 @@ class TestWP34StandaloneParityReportSkill:
     def test_parity_report_cli_commands_exist_in_live_apps(self) -> None:
         from bathos_parity_runner.cli import build_parser
 
-        planned_unimplemented = {("cleanroom", "audit")}
+        planned_unimplemented: set[tuple[str, str]] = set()
         md_files = [
             PARITY_REPORT_DIR / "SKILL.md",
             *sorted((PARITY_REPORT_DIR / "references").glob("*.md")),

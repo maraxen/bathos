@@ -204,3 +204,51 @@ def test_refuses_non_canonical_spacing(parity_db, tmp_path, two_parity_claim):
             db=parity_db,
             workspace_root=tmp_path,
         )
+
+
+def test_refuses_single_empty_parity_record_when_other_confound_unbound(
+    parity_db, tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression (#4093): unbound_rec == 1 must still refuse when another confound block is unbound."""
+    claim_text = TWO_PARITY_CLAIM.replace('parity_run_id = ""', 'parity_record = ""', 1).replace(
+        'parity_run_id = ""\n', ""
+    )
+    claim_path = tmp_path / "two_parity_rec.claim.toml"
+    claim_path.write_text(claim_text, encoding="utf-8")
+
+    parity_db.execute(
+        "INSERT INTO campaigns (id, project_slug, name, mode, status, started_at, claim_path) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            CAMPAIGN_ID,
+            "test",
+            CAMPAIGN_ID,
+            "confirmation",
+            "open",
+            datetime.now(UTC).isoformat(),
+            claim_path.name,
+        ],
+    )
+    register_claim(Path(claim_path.name), CAMPAIGN_ID, parity_db, tmp_path, force=False)
+    parity_db.commit()
+
+    import bathos.claim as claim_mod
+
+    monkeypatch.setattr(
+        claim_mod, "_resolve_parity_record_bundle", lambda *_a, **_kw: {"record_id": "rec-1"}
+    )
+    monkeypatch.setattr(
+        claim_mod,
+        "_evaluate_parity_record_for_claim",
+        lambda *_a, **_kw: {"refusal_reasons": [], "flag_reasons": [], "passed": True},
+    )
+
+    before = claim_path.read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot determine which"):
+        attest_parity(
+            campaign_id=CAMPAIGN_ID,
+            parity_record="rec-1@abcdef123456",
+            db=parity_db,
+            workspace_root=tmp_path,
+        )
+    assert claim_path.read_text(encoding="utf-8") == before
