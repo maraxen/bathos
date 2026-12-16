@@ -94,15 +94,14 @@ def _portable_submit_sidecar(sidecar: str, project_root: Path | None) -> str:
     return str(sidecar)
 
 
-def _inject_sidecar_for_bth_run(tokens: list[str], sidecar_arg: str) -> list[str]:
-    """Forward ``--sidecar <path>`` to an inner ``bth run`` command when not already specified."""
+def _find_bth_run_idx(tokens: list[str]) -> int | None:
     if not tokens:
-        return tokens
-    run_idx: int | None = None
+        return None
+    if len(tokens) == 1 and any(ch in tokens[0] for ch in (" ", "\t", "\n", ";", "&", "|")):
+        return None
     for i, tok in enumerate(tokens):
         if Path(tok).name == "bth" and i + 1 < len(tokens) and tokens[i + 1] == "run":
-            run_idx = i + 1
-            break
+            return i + 1
         if (
             i + 2 < len(tokens)
             and Path(tok).name in ("python", "python3")
@@ -111,8 +110,13 @@ def _inject_sidecar_for_bth_run(tokens: list[str], sidecar_arg: str) -> list[str
             and i + 3 < len(tokens)
             and tokens[i + 3] == "run"
         ):
-            run_idx = i + 3
-            break
+            return i + 3
+    return None
+
+
+def _inject_sidecar_for_bth_run(tokens: list[str], sidecar_arg: str) -> list[str]:
+    """Forward ``--sidecar <arg>`` into an inner ``bth run`` command when not already given."""
+    run_idx = _find_bth_run_idx(tokens)
     if run_idx is None:
         return tokens
 
@@ -128,6 +132,22 @@ def _inject_sidecar_for_bth_run(tokens: list[str], sidecar_arg: str) -> list[str
         j += 1
 
     return [*tokens[: run_idx + 1], "--sidecar", sidecar_arg, *tokens[run_idx + 1 :]]
+
+
+def _inject_pristine_for_bth_run(tokens: list[str]) -> list[str]:
+    """Forward ``--bth-pristine`` into an inner ``bth run`` command when not already given."""
+    run_idx = _find_bth_run_idx(tokens)
+    if run_idx is None:
+        return tokens
+    j = run_idx + 1
+    while j < len(tokens):
+        t = tokens[j]
+        if t == "--":
+            break
+        if t in ("--bth-pristine", "--no-bth-pristine"):
+            return tokens
+        j += 1
+    return [*tokens[: run_idx + 1], "--bth-pristine", *tokens[run_idx + 1 :]]
 
 
 def _is_python_token(token: str) -> bool:
@@ -197,7 +217,9 @@ def _resolve_parity_probe_requirements(
     raw_caps = parity.get("required_capabilities")
     caps = (
         tuple(c.strip() for c in raw_caps)
-        if isinstance(raw_caps, list) and raw_caps and all(isinstance(c, str) and c.strip() for c in raw_caps)
+        if isinstance(raw_caps, list)
+        and raw_caps
+        and all(isinstance(c, str) and c.strip() for c in raw_caps)
         else PARITY_CAPABILITIES
     )
     commit = get_bathos_identity().commit
@@ -213,6 +235,7 @@ def build_submit_command(
     require_parity_ring: int | None = None,
     require_capabilities: Sequence[str] | None = None,
     require_commit: str | None = None,
+    pristine: bool = False,
 ) -> str:
     """Build the shell command string passed to ``myxcel submit-job --command``.
 
@@ -225,6 +248,8 @@ def build_submit_command(
     if sidecar:
         portable = _portable_submit_sidecar(sidecar, project_root)
         tokens = _inject_sidecar_for_bth_run(tokens, portable)
+    if pristine:
+        tokens = _inject_pristine_for_bth_run(tokens)
 
     is_single_string = len(tokens) == 1 and any(
         ch in tokens[0] for ch in (" ", "\t", "\n", ";", "&", "|")
@@ -738,9 +763,8 @@ def _lookup_submit_records(catalog_dir: Path) -> list[dict[str, Any]]:
             d = tbl.to_pydict()
             n = tbl.num_rows
             for i in range(n):
-                jid = (
-                    (d.get("slurm_job_id", [None] * n)[i] or "")
-                    or (d.get("myxcel_job_id", [None] * n)[i] or "")
+                jid = (d.get("slurm_job_id", [None] * n)[i] or "") or (
+                    d.get("myxcel_job_id", [None] * n)[i] or ""
                 )
                 rows.append(
                     {
