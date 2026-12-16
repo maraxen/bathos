@@ -2017,32 +2017,32 @@ def _check_cleanroom_links(
                             session_id=sid,
                         )
 
-            imp_sids: set[str] = {
-                str(e.get("session_id") or "").strip()
-                for e in log_entries
-                if str(e.get("session_id") or "").strip()
-            }
-            if isinstance(cr_audit, Mapping):
-                for sess in cr_audit.get("sessions") or ():
-                    if (
-                        isinstance(sess, Mapping)
-                        and str(sess.get("role") or "implementer").strip() == "implementer"
-                        and str(sess.get("session_id") or "").strip()
-                    ):
-                        imp_sids.add(str(sess["session_id"]).strip())
-            return {
-                "deny_log_path": str(log_path),
-                "deny_log_entry_count": len(log_entries),
-                "cleanroom_audit_path": str(cr_audit_path),
-                "cleanroom_audit_sha256": (
-                    cr_audit.get("sha256") if isinstance(cr_audit, Mapping) else None
-                ),
-                "level_achieved": (
-                    cr_audit.get("level_achieved") if isinstance(cr_audit, Mapping) else None
-                ),
-                "l3": cr_audit.get("l3") if isinstance(cr_audit, Mapping) else None,
-                "implementer_sessions": sorted(imp_sids),
-            }
+    imp_sids: set[str] = {
+        str(e.get("session_id") or "").strip()
+        for e in log_entries
+        if str(e.get("session_id") or "").strip()
+    }
+    if isinstance(cr_audit, Mapping):
+        for sess in cr_audit.get("sessions") or ():
+            if (
+                isinstance(sess, Mapping)
+                and str(sess.get("role") or "implementer").strip() == "implementer"
+                and str(sess.get("session_id") or "").strip()
+            ):
+                imp_sids.add(str(sess["session_id"]).strip())
+    return {
+        "deny_log_path": str(log_path),
+        "deny_log_entry_count": len(log_entries),
+        "cleanroom_audit_path": str(cr_audit_path),
+        "cleanroom_audit_sha256": (
+            cr_audit.get("sha256") if isinstance(cr_audit, Mapping) else None
+        ),
+        "level_achieved": (
+            cr_audit.get("level_achieved") if isinstance(cr_audit, Mapping) else None
+        ),
+        "l3": cr_audit.get("l3") if isinstance(cr_audit, Mapping) else None,
+        "implementer_sessions": sorted(imp_sids),
+    }
 
 
 def _check_negative_controls(
