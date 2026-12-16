@@ -4186,6 +4186,14 @@ def _build_result_payload(
                 if isinstance(arm, Mapping) and arm.get("run_id"):
                     r_arm = aux_runs_by_id.get(str(arm["run_id"]).strip())
                     arm_script_fps.update(_run_script_fingerprints(r_arm))
+        for disc_e in discrepancy_doc.get("discrepancy") or ():
+            if not isinstance(disc_e, Mapping):
+                continue
+            for rk in ("our_test_run_id", "reproduction_run_id"):
+                rv = disc_e.get(rk)
+                if isinstance(rv, str) and rv.strip():
+                    r_disc = aux_runs_by_id.get(rv.strip())
+                    arm_script_fps.update(_run_script_fingerprints(r_disc))
         if arm_script_fps and catalog_dir.is_dir():
             for cand in list_runs(
                 catalog_dir,
@@ -6066,7 +6074,7 @@ def grade_parity_record(
                 )
             replay_disc_sha = raw_disc_sha.strip().lower()
 
-        has_reg_disc_key = "registered_discrepancies_sha256" in recorded_inputs
+        has_reg_disc_pin = "registered_discrepancies_sha256" in recorded_inputs
         raw_reg_disc_sha = recorded_inputs.get("registered_discrepancies_sha256")
         replay_reg_disc_sha: str | None = None
         if raw_reg_disc_sha is not None:
@@ -6141,7 +6149,7 @@ def grade_parity_record(
             recorded_first_proving_sha256=replay_first_proving_sha256,
             recorded_discrepancies_sha256=replay_disc_sha,
             recorded_registered_discrepancies_sha256=replay_reg_disc_sha,
-            has_recorded_registered_discrepancies_key=has_reg_disc_key,
+            has_recorded_registered_discrepancies_key=has_reg_disc_pin,
             recorded_nc_run_ids_by_use=replay_nc_run_ids_by_use,
             recorded_first_nc_run_ids_by_use=replay_first_nc_run_ids_by_use,
             reexec_meta_out=reexec_meta if reexecute else None,

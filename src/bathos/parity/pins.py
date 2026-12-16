@@ -2842,20 +2842,25 @@ def evaluate_g22_record(
     """Apply deterministic G22 pin checks during grading over ``R ∪ D`` (never mutates verdicts except fail-closed GRAPH_KEY_UNAVAILABLE)."""
     _ = declaration
     for cell in evaluated_cells:
-        if cell.get("verdict") not in R_AND_D_VERDICTS:
-            continue
         pin_set = cell.get("pin_set")
-        if not isinstance(pin_set, Mapping):
-            continue
-        overlays = cell.setdefault("overlays", [])
-        if pin_set.get("graph_key_unavailable"):
+        if (
+            isinstance(pin_set, Mapping)
+            and pin_set.get("graph_key_unavailable")
+            and cell.get("verdict") not in ("waived", "not_covered")
+        ):
             flags = cell.setdefault("flags", [])
             if isinstance(flags, list) and "graph_key_unavailable" not in flags:
                 flags.append("graph_key_unavailable")
             cell["verdict"] = "fail"
+            overlays = cell.setdefault("overlays", [])
             ov_ng = format_stale_overlay("node_graph", "graph_key", "unavailable")
             if ov_ng not in overlays:
                 overlays.append(ov_ng)
+        if cell.get("verdict") not in R_AND_D_VERDICTS:
+            continue
+        if not isinstance(pin_set, Mapping):
+            continue
+        overlays = cell.setdefault("overlays", [])
         incomp = pin_set.get("incomparable_reasons") or ()
         if incomp:
             for reason in incomp:
@@ -3430,7 +3435,7 @@ def query_cell_blast_radius_flags(
             for rec in fold_active_blast_anchors(prec_records):
                 if rec.to_state == "unverifiable" and not usable_rids:
                     continue
-                if rec.anchor_kind == "parity_setting" and cell_dids:
+                if rec.anchor_kind == "parity_setting":
                     _, val = _anchor_key(rec)
                     if "@" in val:
                         target_did = val.rsplit("@", 1)[1].strip()

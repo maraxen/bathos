@@ -290,8 +290,8 @@ def _decode_npz_arrays(raw: bytes) -> dict[str, Any]:
 def _decode_manifest_side(
     store: ParityStore, manifest: Mapping[str, Any], side: str
 ) -> dict[str, Any]:
-    key = "ours_bundle_sha256" if side == "ours" else "reference_bundle_sha256"
-    sha = manifest.get(key)
+    bundle_field = "ours_bundle_sha256" if side == "ours" else "reference_bundle_sha256"
+    sha = manifest.get(bundle_field)
     if not isinstance(sha, str) or not is_sha256_hex(sha):
         return {}
     try:
@@ -407,6 +407,7 @@ def compute_counterfactual_partition(
         _record_label(oos_cid, "ablation_unexplained", ())
 
     k = len(cause_list)
+    missing_k2_arm = False
     if mode == "single_cause" or k == 1:
         single_c = cause_list[0] if cause_list else ""
         for cid in sorted(f_base):
@@ -422,24 +423,35 @@ def compute_counterfactual_partition(
         c_a, c_b = cause_list[0], cause_list[1]
         arm_wo_a = arm_by_fixed.get(frozenset({c_a}))
         arm_wo_b = arm_by_fixed.get(frozenset({c_b}))
-        f_wo_a = (
-            arm_failing_by_id.get(str(arm_wo_a.get("id", "")), set()) if arm_wo_a else set(f_base)
-        )
-        f_wo_b = (
-            arm_failing_by_id.get(str(arm_wo_b.get("id", "")), set()) if arm_wo_b else set(f_base)
-        )
+        missing_k2_arm = arm_wo_a is None or arm_wo_b is None
+        f_wo_a = arm_failing_by_id.get(str(arm_wo_a.get("id", "")), set()) if arm_wo_a else None
+        f_wo_b = arm_failing_by_id.get(str(arm_wo_b.get("id", "")), set()) if arm_wo_b else None
         for cid in sorted(f_base):
+            if clean_arm is None:
+                _record_label(cid, "ablation_unexplained", ())
+                continue
             in_clean = cid in f_clean
-            in_a = cid in f_wo_a
-            in_b = cid in f_wo_b
             if in_clean:
-                if not in_a or not in_b:
-                    # One defect's fix cleared it before a masking conflict re-broke fix_all
-                    exposed = [c for c, broken in ((c_a, in_a), (c_b, in_b)) if not broken]
+                exposed: list[str] = []
+                if f_wo_a is not None and cid not in f_wo_a:
+                    exposed.append(c_a)
+                if f_wo_b is not None and cid not in f_wo_b:
+                    exposed.append(c_b)
+                if exposed:
                     _record_label(cid, "masking_conflict_in_fix_all", exposed)
                 else:
                     _record_label(cid, "ablation_unexplained", ())
+            elif missing_k2_arm:
+                assert f_wo_a is None or f_wo_b is None
+                _record_label(
+                    cid,
+                    f"joint_undifferentiated({','.join(sorted((c_a, c_b)))})",
+                    [c_a, c_b],
+                )
             else:
+                assert f_wo_a is not None and f_wo_b is not None
+                in_a = cid in f_wo_a
+                in_b = cid in f_wo_b
                 if not in_a and in_b:
                     _record_label(cid, f"{c_a}_alone", [c_a])
                 elif in_a and not in_b:
@@ -457,6 +469,9 @@ def compute_counterfactual_partition(
                 single_fail_sets[c_i] = set(arm_failing_by_id.get(str(arm_i.get("id", "")), set()))
 
         for cid in sorted(f_base):
+            if clean_arm is None:
+                _record_label(cid, "ablation_unexplained", ())
+                continue
             if cid in f_clean:
                 fixed_one = [c_i for c_i, fset in single_fail_sets.items() if cid not in fset]
                 if fixed_one:
@@ -537,6 +552,7 @@ def compute_counterfactual_partition(
         "explained_count": max(0, explained_count),
         "total_baseline_failing": len(f_base_all),
         "ablation_unexplained_count": ablation_unexplained_count,
+        "incomplete_arms": bool(clean_arm is None or missing_k2_arm),
         "cell_labels": cell_labels,
         "part_counts": dict(sorted(part_counts.items())),
         "newly_broken_by": newly_broken_by,
@@ -727,6 +743,24 @@ def evaluate_attribution_suites(
                     ),
                     None,
                 )
+
+        if mode == "counterfactual" and causes:
+            all_c_set = frozenset(causes)
+            fixed_sets = {
+                all_c_set - frozenset(str(x) for x in (arm.get("active_causes") or ()))
+                for arm in arms
+                if str(arm.get("id") or "").strip() not in ("", "baseline")
+            }
+            if all_c_set not in fixed_sets:
+                suite_errors.append(
+                    f"[[attribution]] {sid!r} counterfactual suite missing clean fix_all arm"
+                )
+            if len(causes) == 2:
+                missing_single = [c for c in causes if frozenset({c}) not in fixed_sets]
+                if missing_single:
+                    suite_errors.append(
+                        f"[[attribution]] {sid!r} counterfactual k=2 suite missing single-cause removal arm(s): {missing_single}"
+                    )
 
         if suite_errors:
             all_errors.extend(suite_errors)

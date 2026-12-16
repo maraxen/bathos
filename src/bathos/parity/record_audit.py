@@ -2017,16 +2017,32 @@ def _check_cleanroom_links(
                             session_id=sid,
                         )
 
-    return {
-        "deny_log_path": str(log_path),
-        "deny_log_entry_count": len(log_entries),
-        "cleanroom_audit_path": str(cr_audit_path),
-        "cleanroom_audit_sha256": (
-            cr_audit.get("sha256") if isinstance(cr_audit, Mapping) else None
-        ),
-        "level_achieved": cr_audit.get("level_achieved") if isinstance(cr_audit, Mapping) else None,
-        "l3": cr_audit.get("l3") if isinstance(cr_audit, Mapping) else None,
-    }
+            imp_sids: set[str] = {
+                str(e.get("session_id") or "").strip()
+                for e in log_entries
+                if str(e.get("session_id") or "").strip()
+            }
+            if isinstance(cr_audit, Mapping):
+                for sess in cr_audit.get("sessions") or ():
+                    if (
+                        isinstance(sess, Mapping)
+                        and str(sess.get("role") or "implementer").strip() == "implementer"
+                        and str(sess.get("session_id") or "").strip()
+                    ):
+                        imp_sids.add(str(sess["session_id"]).strip())
+            return {
+                "deny_log_path": str(log_path),
+                "deny_log_entry_count": len(log_entries),
+                "cleanroom_audit_path": str(cr_audit_path),
+                "cleanroom_audit_sha256": (
+                    cr_audit.get("sha256") if isinstance(cr_audit, Mapping) else None
+                ),
+                "level_achieved": (
+                    cr_audit.get("level_achieved") if isinstance(cr_audit, Mapping) else None
+                ),
+                "l3": cr_audit.get("l3") if isinstance(cr_audit, Mapping) else None,
+                "implementer_sessions": sorted(imp_sids),
+            }
 
 
 def _check_negative_controls(
@@ -2140,7 +2156,7 @@ def _check_negative_controls(
             )
             return rid_found
         try:
-            _decode_nc_npz(npz_p)
+            decoded_nc = _decode_nc_npz(npz_p)
         except Exception as exc:
             _add_break(
                 breaks,
@@ -2149,6 +2165,15 @@ def _check_negative_controls(
                 path=str(npz_p),
                 run_id=rid_found,
             )
+        else:
+            if decoded_nc is None:
+                _add_break(
+                    breaks,
+                    "NC_EVIDENCE_UNVERIFIED",
+                    f"Negative control evidence arrays corrupt or truncated at {npz_p}",
+                    path=str(npz_p),
+                    run_id=rid_found,
+                )
         return rid_found
 
     if nc_dir.is_dir():
@@ -2250,6 +2275,7 @@ def _check_discrepancies_and_attributions(
     result_obj: Mapping[str, Any] | None,
     cleanroom_links: Mapping[str, Any] | None,
     breaks: list[dict[str, Any]],
+    cat_dir: Path | None = None,
 ) -> bool:
     """Verify discrepancy/judgement integrity, Stage-A/B ledger chains, and clean-room redaction (#4128)."""
     from bathos.parity.discrepancy import (
@@ -2510,6 +2536,31 @@ def _check_discrepancies_and_attributions(
                 f"Ablation evidence tampered or missing for record {record_id!r}: {exc}",
             )
             ab_manifests = {}
+        arm_run_ids: list[str] = []
+        for attr_s in discrepancy_doc.get("attribution") or ():
+            if not isinstance(attr_s, Mapping):
+                continue
+            for arm in attr_s.get("arms") or ():
+                if not isinstance(arm, Mapping):
+                    continue
+                aid = str(arm.get("id") or "").strip()
+                if aid == "baseline":
+                    continue
+                rid = str(arm.get("run_id") or "").strip()
+                if rid and rid not in arm_run_ids:
+                    arm_run_ids.append(rid)
+        arm_runs_by_id = (
+            _load_runs_by_id(cat_dir, arm_run_ids) if (cat_dir is not None and arm_run_ids) else {}
+        )
+        imp_sessions = (
+            {
+                str(s).strip()
+                for s in (cleanroom_links.get("implementer_sessions") or ())
+                if str(s).strip()
+            }
+            if isinstance(cleanroom_links, Mapping)
+            else set()
+        )
         for attr_s in discrepancy_doc.get("attribution") or ():
             if not isinstance(attr_s, Mapping):
                 continue
@@ -2527,6 +2578,45 @@ def _check_discrepancies_and_attributions(
                         "DISCREPANCY_JUDGEMENT_INVALID",
                         f"Attribution suite {sid!r} arm {aid!r} (run_id={rid!r}) missing ablations/ manifest",
                     )
+                    continue
+                if cat_dir is not None:
+                    r_obj = arm_runs_by_id.get(rid)
+                    if r_obj is None or getattr(r_obj, "status", None) != "completed":
+                        _add_break(
+                            breaks,
+                            "DISCREPANCY_JUDGEMENT_INVALID",
+                            f"Attribution suite {sid!r} arm {aid!r} run {rid!r} missing or non-completed in catalog",
+                            run_id=rid,
+                        )
+                        continue
+                    if imp_sessions:
+                        raw_meta = getattr(r_obj, "metadata", None)
+                        meta_d: dict[str, Any] = {}
+                        if isinstance(raw_meta, Mapping):
+                            meta_d = dict(raw_meta)
+                        elif isinstance(raw_meta, str) and raw_meta.strip():
+                            with contextlib.suppress(ValueError, TypeError):
+                                loaded_m = json.loads(raw_meta)
+                                if isinstance(loaded_m, Mapping):
+                                    meta_d = dict(loaded_m)
+                        raw_actor = meta_d.get("actor")
+                        actor_m: Mapping[str, Any] = (
+                            raw_actor if isinstance(raw_actor, Mapping) else {}
+                        )
+                        arm_sess = str(
+                            getattr(r_obj, "agent_session", None)
+                            or meta_d.get("session_id")
+                            or actor_m.get("session_id")
+                            or ""
+                        ).strip()
+                        if arm_sess and arm_sess in imp_sessions:
+                            _add_break(
+                                breaks,
+                                "DISCREPANCY_JUDGEMENT_INVALID",
+                                f"Attribution suite {sid!r} arm {aid!r} run {rid!r} executed in clean-room implementer session {arm_sess!r}",
+                                run_id=rid,
+                                session_id=arm_sess,
+                            )
 
     return True
 
@@ -2656,6 +2746,7 @@ def audit_parity_record(
         result_obj=result_obj,
         cleanroom_links=cleanroom_links,
         breaks=breaks,
+        cat_dir=cat_dir,
     )
 
     tier_chain_checked = resolved_rep_p is not None and resolved_rep_p.is_file()

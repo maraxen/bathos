@@ -3793,11 +3793,17 @@ def _attest_parity_impl(
         )
 
     claim = parse_claim(abs_claim_path)
-    parity_confounds = [c for c in claim.confounds if "reference_parity" in c]
+    parity_confounds = [
+        c for c in claim.confounds if isinstance(c, Mapping) and "reference_parity" in c
+    ]
     if not parity_confounds:
         raise ValueError(
             f"Campaign {campaign_id}'s claim has no [confounds.reference_parity] block"
         )
+
+    def _ref_parity_map(confound: Mapping[str, Any]) -> Mapping[str, Any]:
+        ref_parity = confound.get("reference_parity")
+        return ref_parity if isinstance(ref_parity, Mapping) else {}
 
     cat_dir = _infer_catalog_dir(db, catalog_dir, workspace_root)
 
@@ -3805,8 +3811,9 @@ def _attest_parity_impl(
         unbound_confounds = [
             c
             for c in parity_confounds
-            if not (c.get("reference_parity") or {}).get("parity_record")
-            and not (c.get("reference_parity") or {}).get("parity_run_id")
+            if isinstance(c.get("reference_parity"), Mapping)
+            and not _ref_parity_map(c).get("parity_record")
+            and not _ref_parity_map(c).get("parity_run_id")
         ]
         target_confound = (
             unbound_confounds[0] if len(unbound_confounds) == 1 else parity_confounds[0]
@@ -3883,8 +3890,9 @@ def _attest_parity_impl(
         unbound_confounds = [
             c
             for c in parity_confounds
-            if not (c.get("reference_parity") or {}).get("parity_run_id")
-            and not (c.get("reference_parity") or {}).get("parity_record")
+            if isinstance(c.get("reference_parity"), Mapping)
+            and not _ref_parity_map(c).get("parity_run_id")
+            and not _ref_parity_map(c).get("parity_record")
         ]
         target_confound = (
             unbound_confounds[0] if len(unbound_confounds) == 1 else parity_confounds[0]

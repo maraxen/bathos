@@ -7104,19 +7104,24 @@ def check_umbrella_discrepancy(
     project_root: Path,
     *,
     parity_store: Path | str | None = None,
+    catalog_dir: Path | str | None = None,
 ) -> list[LintIssue]:
     """Fail if a ``code_defect`` lacks locations or spans non-adjacent locations without judgement (#4126)."""
+    from bathos.config import default_catalog_dir
     from bathos.parity.discrepancy import (
         DISCREPANCY_SUFFIX,
         DiscrepancyError,
         load_discrepancies,
         normalize_locations,
     )
+    from bathos.parity.g21 import resolve_test_run_actor
     from bathos.parity.judgement import (
         JudgementError,
+        validate_recorded_judgement,
         validate_recorded_judgement_without_actor_check,
     )
     from bathos.parity.store import resolve_parity_store
+    from bathos.query import get_run
 
     issues: list[LintIssue] = []
     if not project_root.is_dir():
@@ -7129,6 +7134,10 @@ def check_umbrella_discrepancy(
             store_path = res.path
     except Exception:
         store_path = Path(parity_store) if parity_store is not None else None
+
+    cat_path = Path(catalog_dir) if catalog_dir is not None else default_catalog_dir()
+    if not cat_path.is_dir():
+        cat_path = None
 
     disc_files = sorted(iter_project_files(project_root, DISCREPANCY_SUFFIX))
     for dpath in disc_files:
@@ -7176,12 +7185,36 @@ def check_umbrella_discrepancy(
             jid = str(entry.get("judgement_id") or "").strip()
             waived = False
             if jid and store_path is not None:
+                test_actor = None
+                if cat_path is not None:
+                    for rk in ("our_test_run_id", "reproduction_run_id"):
+                        rid = str(entry.get(rk) or "").strip()
+                        if not rid:
+                            continue
+                        with suppress(Exception):
+                            r_obj = get_run(
+                                rid,
+                                catalog_dir=cat_path,
+                                allow_cool_fallback=True,
+                                include_superseded=True,
+                            )
+                            test_actor = resolve_test_run_actor(r_obj)
+                            if test_actor is not None:
+                                break
                 try:
-                    validate_recorded_judgement_without_actor_check(
-                        store_path,
-                        jid,
-                        "resolve_discrepancy",
-                    )
+                    if test_actor is not None:
+                        validate_recorded_judgement(
+                            store_path,
+                            jid,
+                            "resolve_discrepancy",
+                            not_actor=test_actor,
+                        )
+                    else:
+                        validate_recorded_judgement_without_actor_check(
+                            store_path,
+                            jid,
+                            "resolve_discrepancy",
+                        )
                     waived = True
                 except JudgementError:
                     waived = False

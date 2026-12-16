@@ -618,6 +618,8 @@ def register_discrepancies(
                     "kind": str(entry.get("kind", "")),
                     "we_follow": str(entry.get("we_follow", "")),
                 }
+                if isinstance(entry.get("setting_id"), str) and entry["setting_id"].strip():
+                    payload_a["setting_id"] = entry["setting_id"].strip()
                 if decl_sha:
                     payload_a["decl_sha256"] = decl_sha
                 ledger_entry = append_discrepancy_entry(
@@ -678,6 +680,8 @@ def register_discrepancies(
             "kind": str(entry.get("kind", "")),
             "we_follow": str(entry.get("we_follow", "")),
         }
+        if isinstance(entry.get("setting_id"), str) and entry["setting_id"].strip():
+            payload_reg["setting_id"] = entry["setting_id"].strip()
         if pb:
             payload_reg["prediction_basis"] = pb
         if resolved_pcells:
@@ -1174,7 +1178,7 @@ def check_redacted_discrepancy_leaks(
                 if (
                     isinstance(at_val, str)
                     and at_val.strip()
-                    and (is_comp or not comp_set or _FILE_LINE_LOCATOR_RE.search(at_val))
+                    and (is_comp or _FILE_LINE_LOCATOR_RE.search(at_val))
                 ):
                     leaks.append(
                         f"{did}.locations[{lidx}].{loc_key}: leaked code locator {at_val!r}"

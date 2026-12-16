@@ -1021,3 +1021,104 @@ delta_acc = "float"
         assert any(f.startswith("blast_radius:parity_setting:") for f in c_br["flags"])
     finally:
         uninstall_blast_radius_overlay(hook)
+
+
+def test_p5_parity_setting_ledger_payload_and_passing_cell_isolation(tmp_path: Path) -> None:
+    from bathos.parity.pins import evaluate_g22_record
+
+    repo = tmp_path / "repo_ps"
+    _init_repo(repo)
+    store_dir = tmp_path / "store_ps"
+    cat_dir = tmp_path / "cat_ps"
+    init_catalog(cat_dir)
+    seed_default_test_registry(store_dir)
+    seed_scaffold_judgements(store_dir)
+    auth_jid = _seed_auth(store_dir, "rec-7096-ps", "jdg_7096500000000001")
+    decl_p = repo / "rec-7096-ps.parity.bth.toml"
+    decl_p.write_text(
+        _base_decl_toml(
+            "rec-7096-ps",
+            auth_jid=auth_jid,
+            extra_sections='[reference_settings.gap_penalty]\nformula = "affine"\nclip = true\n',
+        ),
+        encoding="utf-8",
+    )
+    declare_parity_record(decl_p, parity_store=store_dir)
+    disc_p = repo / "rec-7096-ps.discrepancies.bth.toml"
+    disc_p.write_text(
+        f"""
+[[discrepancy]]
+id = "D-GAP-LEDGER"
+topic = "Gap clip setting"
+kind = "policy_difference"
+we_follow = "neither"
+reason = "Setting clip differs"
+setting_id = "gap_penalty"
+[discrepancy.format_citation]
+source = "spec-p"
+version = "1.0"
+section = "3.1"
+sha256 = "{_SPEC_SHA}"
+""",
+        encoding="utf-8",
+    )
+    register_discrepancies(
+        disc_p, record_id="rec-7096-ps", parity_store=store_dir, decl_path=decl_p
+    )
+
+    # Match purely via KIND_DISCREPANCY JSON payload (`setting_id` + `discrepancy_id`) without results/<id>.json!
+    br_by_did = assess_blast_radius(
+        cat_dir,
+        repo,
+        parity_setting="D-GAP-LEDGER",
+        parity_store=store_dir,
+    )
+    assert "rec-7096-ps" in br_by_did.affected_records
+
+    br_scoped = assess_blast_radius(
+        cat_dir,
+        repo,
+        parity_setting="rec-7096-ps:gap_penalty@D-GAP-LEDGER",
+        parity_store=store_dir,
+    )
+    flag_blast_radius(br_scoped, cat_dir)
+
+    class _Ctx:
+        record_id = "rec-7096-ps"
+
+    # Passing cell WITHOUT D-GAP-LEDGER (`discrepancy_ids = []`) MUST NOT be contaminated!
+    flags_pass, saw_pass = query_cell_blast_radius_flags(
+        {"cell_id": "cid-pass", "verdict": "pass", "evidence_run_ids": []},
+        catalog_dir=cat_dir,
+        validity_map={},
+        context=_Ctx(),  # type: ignore[arg-type]
+    )
+    assert flags_pass == []
+    assert saw_pass is False
+
+    # Cell linked to D-GAP-LEDGER IS flagged!
+    flags_hit, saw_hit = query_cell_blast_radius_flags(
+        {
+            "cell_id": "cid-hit",
+            "verdict": "declared_deviation",
+            "discrepancy_ids": ["D-GAP-LEDGER"],
+            "evidence_run_ids": [],
+        },
+        catalog_dir=cat_dir,
+        validity_map={},
+        context=_Ctx(),  # type: ignore[arg-type]
+    )
+    assert saw_hit is True
+    assert any(f.startswith("blast_radius:parity_setting:") for f in flags_hit)
+
+    # G22 checks graph_key_unavailable even on inconclusive cells
+    cell_inc = {
+        "cell_id": "cid-inc",
+        "verdict": "inconclusive",
+        "flags": [],
+        "overlays": [],
+        "pin_set": {"graph_key_unavailable": True},
+    }
+    evaluate_g22_record(evaluated_cells=[cell_inc], declaration={}, store=ParityStore(store_dir))
+    assert cell_inc["verdict"] == "fail"
+    assert "graph_key_unavailable" in cell_inc["flags"]

@@ -1286,3 +1286,131 @@ label = "Counterfactual explains all 30"
     claim_ack = parse_claim(claim_p)
     ev_ack = _evaluate_parity_record_for_claim({**bundle, "result": res_mod}, claim=claim_ack)
     assert not any("reproduces_defect_acknowledged" in f for f in ev_ack["flag_reasons"])
+
+
+def test_k2_missing_arms_and_umbrella_waiver_not_actor_enforcement(tmp_path: Path) -> None:
+    from bathos.parity.attribution import evaluate_attribution_suites
+
+    # 1. k == 2 missing wo_b MUST yield joint_undifferentiated (NEVER only_jointly / *_alone)
+    #    and missing clean_arm MUST yield ablation_unexplained (NEVER masking_conflict_in_fix_all).
+    p_no_clean = compute_counterfactual_partition(
+        suite_id="s-nc",
+        mode="counterfactual",
+        causes=["C1", "C2"],
+        scope_cell_ids=["c1"],
+        baseline_failing_cell_ids=["c1"],
+        arms=[
+            {"id": "baseline", "active_causes": ["C1", "C2"]},
+            {"id": "wo_1", "active_causes": ["C2"]},
+        ],
+        arm_failing_by_id={"wo_1": set()},
+    )
+    assert p_no_clean["cell_labels"]["c1"] == "ablation_unexplained"
+    assert p_no_clean["incomplete_arms"] is True
+
+    p_no_b = compute_counterfactual_partition(
+        suite_id="s-nb",
+        mode="counterfactual",
+        causes=["C1", "C2"],
+        scope_cell_ids=["c1", "c2"],
+        baseline_failing_cell_ids=["c1", "c2"],
+        arms=[
+            {"id": "baseline", "active_causes": ["C1", "C2"]},
+            {"id": "wo_1", "active_causes": ["C2"]},
+            {"id": "fix_all", "active_causes": []},
+        ],
+        arm_failing_by_id={"wo_1": {"c2"}, "fix_all": set()},
+    )
+    assert p_no_b["cell_labels"]["c1"] == "joint_undifferentiated(C1,C2)"
+    assert p_no_b["cell_labels"]["c2"] == "joint_undifferentiated(C1,C2)"
+    assert p_no_b["incomplete_arms"] is True
+
+    # evaluate_attribution_suites marks k == 2 counterfactual suite missing a removal arm unverified
+    ev_incomp = evaluate_attribution_suites(
+        declaration={"cell_plan": [], "use": [{"id": "u1"}], "reference": []},
+        discrepancy_doc={
+            "attribution": [
+                {
+                    "id": "s-inc",
+                    "mode": "counterfactual",
+                    "causes": ["C1", "C2"],
+                    "scope": [{"use_id": "u1"}],
+                    "arms": [
+                        {"id": "baseline", "active_causes": ["C1", "C2"]},
+                        {"id": "fix_all", "active_causes": []},
+                    ],
+                }
+            ]
+        },
+        evaluated_cells=[],
+        store=ParityStore(tmp_path / "st_empty"),
+        all_runs_by_id={},
+        clock_runs_by_id={},
+        baseline_manifests_by_cell={},
+        effective_uses_by_cell_id={},
+        uses_by_id={},
+        tols_by_id={},
+        expected_project_slug="demo",
+        record_id="rec-x",
+        parity_mode="confirmatory",
+    )
+    assert ev_incomp["verified"] is False
+    assert any("missing" in err for err in ev_incomp["errors"])
+
+    # 2. Umbrella code_defect waiver judgement with same actor as our_test_run_id is rejected
+    repo = tmp_path / "repo_umb"
+    git_sha = _init_repo(repo)
+    store_dir = tmp_path / "store_umb"
+    cat_dir = tmp_path / "cat_umb"
+    init_catalog(cat_dir)
+    seed_default_test_registry(store_dir)
+    seed_scaffold_judgements(store_dir)
+    decl_p = repo / "rec-umb.parity.bth.toml"
+    decl_p.write_text("[parity]\nrecord_id = 'rec-umb'\n", encoding="utf-8")
+    env_sha = complete_reference_env_blob(store_dir)
+    _write_run(
+        cat_dir,
+        decl_p,
+        "run-umb-test",
+        ts=LEDGER_CLOCK + timedelta(minutes=2),
+        env_sha=env_sha,
+        git_hash=git_sha,
+    )
+    same_actor_jid = "jdg_4126900000000001"
+    append_judgement(
+        store_dir,
+        {
+            "id": same_actor_jid,
+            "step": "resolve_discrepancy",
+            "subject": "discrepancy:D-UMB",
+            "choice": "Accept combined defect",
+            "rationale": "Self-approved by runner actor.",
+            "wrong_if": "sites separate",
+            "alternatives": [{"option": "split", "why_set_aside": "convenient"}],
+            "actor": _ACTOR_RUNNER,
+            "created_at": LEDGER_CLOCK.isoformat(),
+        },
+    )
+    disc_p = repo / "rec-umb.discrepancies.bth.toml"
+    disc_p.write_text(
+        f"""
+[[discrepancy]]
+id = "D-UMB"
+topic = "Combined locations"
+kind = "code_defect"
+we_follow = "spec-p"
+our_test_run_id = "run-umb-test"
+judgement_id = "{same_actor_jid}"
+[[discrepancy.locations]]
+source = "ref-c"
+at = "src/a.py:10"
+says = "site a"
+[[discrepancy.locations]]
+source = "ref-c"
+at = "src/b.py:50"
+says = "site b"
+""",
+        encoding="utf-8",
+    )
+    issues = check_umbrella_discrepancy(repo, parity_store=store_dir, catalog_dir=cat_dir)
+    assert any(i.issue == "parity_umbrella_discrepancy" for i in issues)

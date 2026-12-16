@@ -1267,3 +1267,291 @@ section = "2.1"
     )
     assert aud_bad["ok"] is False
     assert any(b["code"] == "DISCREPANCY_JUDGEMENT_INVALID" for b in aud_bad["breaks"])
+
+
+def test_audit_fixes_214_pre_ablation_arm_required_cleanroom_isolation_and_empty_comp_leaks(
+    tmp_path: Path,
+) -> None:
+    # 1. Empty comparator_sources: non-file:line section locators preserved by redact MUST pass leak check
+    doc_sec = {
+        "discrepancy": [
+            {
+                "id": "D-SEC",
+                "topic": "Paper formula note",
+                "kind": "policy_difference",
+                "we_follow": "neither",
+                "reason": "Spec unclear",
+                "locations": [
+                    {"source": "spec-p", "at": "Section 3.2 Eq. 4", "says": "use log base 2"}
+                ],
+            }
+        ]
+    }
+    red_sec = redact_discrepancies_for_implementer(doc_sec, comparator_sources=())
+    assert red_sec.document["discrepancy"][0]["locations"][0]["at"] == "Section 3.2 Eq. 4"
+    assert check_redacted_discrepancy_leaks(red_sec.document, comparator_sources=()) == []
+
+    # File:line locators ARE still stripped and caught when comparator_sources is empty
+    doc_fl = {
+        "discrepancy": [
+            {
+                "id": "D-FL",
+                "topic": "Line leak",
+                "kind": "code_defect",
+                "we_follow": "spec-p",
+                "locations": [{"source": "ref-c", "at": "src/impl.py:42", "says": "line 42"}],
+            }
+        ]
+    }
+    red_fl = redact_discrepancies_for_implementer(doc_fl, comparator_sources=())
+    assert "at" not in red_fl.document["discrepancy"][0]["locations"][0]
+    assert check_redacted_discrepancy_leaks(doc_fl, comparator_sources=())
+
+    # 2. pre_ablation discrepancy WITHOUT any pinned [[attribution.arms]].run_id MUST fail closed!
+    repo = tmp_path / "repo_noarm"
+    git_sha = _init_repo(repo)
+    store_dir = tmp_path / "store_noarm"
+    cat_dir = tmp_path / "cat_noarm"
+    init_catalog(cat_dir)
+    seed_default_test_registry(store_dir)
+    seed_scaffold_judgements(store_dir)
+    env_sha = complete_reference_env_blob(store_dir)
+    auth_jid = _seed_auth_judgement(store_dir, "rec-4128-noarm", "jdg_4128900000000001")
+    decl_p = repo / "rec-4128-noarm.parity.bth.toml"
+    disc_p = repo / "rec-4128-noarm.discrepancies.bth.toml"
+    decl_p.write_text(
+        _decl_toml(
+            "rec-4128-noarm",
+            pairs=("A-A", "A-N"),
+            auth_jid=auth_jid,
+            incompat_by_pair={
+                "A-N": 'incompatibility = { class = "reference_defect", behaviour = "bug_compatible", discrepancy_id = "D-NOARM" }'
+            },
+        ),
+        encoding="utf-8",
+    )
+    declare_parity_record(decl_p, parity_store=store_dir)
+    cids = _cids(decl_p)
+    eq_arr = np.array([1.0, 2.0], dtype=np.float32)
+    diff_arr = np.array([5.0, 6.0], dtype=np.float32)
+    t1 = LEDGER_CLOCK + timedelta(minutes=5)
+    _write_run(cat_dir, decl_p, "run-base", ts=t1, env_sha=env_sha, git_hash=git_sha)
+    _seed_ev(
+        store_dir,
+        record_id="rec-4128-noarm",
+        cell_id=cids["A-A"],
+        run_id="run-base",
+        ours=eq_arr,
+        ref=eq_arr,
+        env_sha=env_sha,
+    )
+    _seed_ev(
+        store_dir,
+        record_id="rec-4128-noarm",
+        cell_id=cids["A-N"],
+        run_id="run-base",
+        ours=eq_arr,
+        ref=diff_arr,
+        env_sha=env_sha,
+    )
+    _seed_passing_nc(
+        store_dir,
+        cat_dir,
+        decl_p,
+        record_id="rec-4128-noarm",
+        run_id="nc-noarm",
+        ts=t1 + timedelta(seconds=10),
+        env_sha=env_sha,
+        git_hash=git_sha,
+        cell_id=cids["A-A"],
+    )
+    set_ledger_clock(LEDGER_CLOCK + timedelta(minutes=10))
+    disc_p.write_text(
+        """
+[[discrepancy]]
+id = "D-NOARM"
+topic = "No pinned arm"
+kind = "code_defect"
+we_follow = "spec-p"
+prediction_basis = "pre_ablation"
+[[discrepancy.locations]]
+source = "ref-c"
+at = "src/ref.py:42"
+says = "truncation"
+[[discrepancy.predicted_cells]]
+use_id = "u-bit"
+axis_values = [{ pair = "A-N" }]
+""",
+        encoding="utf-8",
+    )
+    register_discrepancies(
+        disc_p, record_id="rec-4128-noarm", parity_store=store_dir, decl_path=decl_p
+    )
+    res_noarm = tmp_path / "res_noarm.json"
+    g_noarm = grade_parity_record(
+        decl_p, parity_store=store_dir, catalog_dir=cat_dir, output_path=res_noarm
+    )
+    c_an = next(c for c in g_noarm.result["cells"] if c["cell_id"] == cids["A-N"])
+    assert FLAG_DISCREPANCY_BASIS_MISMATCH in c_an["flags"]
+
+    # 3. audit_parity_record enforces cleanroom session isolation on [[attribution.arms]].run_id
+    from bathos.parity.cleanroom_audit import (
+        CLEANROOM_AUDIT_SCHEMA_VERSION,
+        _canonical_json,
+        _sha256_canonical,
+        cleanroom_audit_path,
+    )
+    from bathos.parity.cleanroom_policy import _append_deny_log_record
+
+    repo_cr = tmp_path / "repo_cr_iso"
+    git_cr = _init_repo(repo_cr)
+    st_cr = tmp_path / "store_cr_iso"
+    cat_cr = tmp_path / "cat_cr_iso"
+    init_catalog(cat_cr)
+    seed_default_test_registry(st_cr)
+    seed_scaffold_judgements(st_cr)
+    env_cr = complete_reference_env_blob(st_cr)
+    auth_cr = _seed_auth_judgement(st_cr, "rec-4128-criso", "jdg_4128900000000002")
+    decl_cr = repo_cr / "rec-4128-criso.parity.bth.toml"
+    disc_cr = repo_cr / "rec-4128-criso.discrepancies.bth.toml"
+    decl_cr.write_text(
+        _decl_toml(
+            "rec-4128-criso",
+            pairs=("A-A", "A-N"),
+            auth_jid=auth_cr,
+            incompat_by_pair={
+                "A-N": 'incompatibility = { class = "reference_defect", behaviour = "bug_compatible", discrepancy_id = "D-CR" }'
+            },
+            extra_top='[provenance]\nclean_room = true\nclean_room_level = "L2-hook"\n',
+        ),
+        encoding="utf-8",
+    )
+    declare_parity_record(decl_cr, parity_store=st_cr)
+    cids_cr = _cids(decl_cr)
+    _write_run(cat_cr, decl_cr, "run-cr-base", ts=t1, env_sha=env_cr, git_hash=git_cr)
+    _seed_ev(
+        st_cr,
+        record_id="rec-4128-criso",
+        cell_id=cids_cr["A-A"],
+        run_id="run-cr-base",
+        ours=eq_arr,
+        ref=eq_arr,
+        env_sha=env_cr,
+    )
+    _seed_ev(
+        st_cr,
+        record_id="rec-4128-criso",
+        cell_id=cids_cr["A-N"],
+        run_id="run-cr-base",
+        ours=eq_arr,
+        ref=diff_arr,
+        env_sha=env_cr,
+    )
+    _seed_passing_nc(
+        st_cr,
+        cat_cr,
+        decl_cr,
+        record_id="rec-4128-criso",
+        run_id="nc-cr",
+        ts=t1 + timedelta(seconds=10),
+        env_sha=env_cr,
+        git_hash=git_cr,
+        cell_id=cids_cr["A-A"],
+    )
+    # Arm run executed inside the clean-room implementer session!
+    _write_run(
+        cat_cr,
+        decl_cr,
+        "run-arm-in-imp",
+        ts=t1 + timedelta(minutes=6),
+        env_sha=env_cr,
+        git_hash=git_cr,
+        script_rel="scripts/arm_fix.py",
+    )
+    st_cr_obj = ParityStore(st_cr)
+    for pair_k in ("A-A", "A-N"):
+        cid_k = cids_cr[pair_k]
+        in_k = put_input_bytes(st_cr_obj, f"in-{cid_k}".encode()).sha256
+        write_ablation_evidence(
+            store=st_cr,
+            record_id="rec-4128-criso",
+            arm_id="fix_all",
+            cell_id=cid_k,
+            run_id="run-arm-in-imp",
+            ours_arrays={"scores": eq_arr},
+            reference_arrays={"scores": eq_arr},
+            input_sha256={"ours": [in_k], "reference": [in_k]},
+            compared_calls=matching_both_sides({"scores": eq_arr}, {"scores": eq_arr}),
+            witnesses={
+                "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+            },
+            ref_env_blob_sha256=env_cr,
+        )
+    disc_cr.write_text(
+        """
+[[discrepancy]]
+id = "D-CR"
+topic = "Truncated"
+kind = "code_defect"
+we_follow = "spec-p"
+[[discrepancy.locations]]
+source = "ref-c"
+at = "src/ref.py:12"
+says = "trunc"
+[[attribution]]
+id = "attr-cr"
+mode = "counterfactual"
+causes = ["D-CR"]
+scope = [{ use_id = "u-bit" }]
+[[attribution.arms]]
+id = "baseline"
+active_causes = ["D-CR"]
+run_ref = "run:baseline"
+[[attribution.arms]]
+id = "fix_all"
+active_causes = []
+run_id = "run-arm-in-imp"
+""",
+        encoding="utf-8",
+    )
+    register_discrepancies(
+        disc_cr, record_id="rec-4128-criso", parity_store=st_cr, decl_path=decl_cr
+    )
+    _append_deny_log_record(
+        st_cr_obj,
+        {
+            "record_id": "rec-4128-criso",
+            "session_id": _ACTOR_RUNNER["session_id"],
+            "rule_id": "CR-TEST",
+            "tool": "Read",
+            "target": "ref/x.py",
+        },
+    )
+    cr_body = {
+        "schema_version": CLEANROOM_AUDIT_SCHEMA_VERSION,
+        "record_id": "rec-4128-criso",
+        "sessions": [{"session_id": _ACTOR_RUNNER["session_id"], "role": "implementer"}],
+        "level_achieved": "L2-hook",
+        "l3": {"passed": True},
+    }
+    cr_sha = _sha256_canonical(cr_body)
+    st_cr_obj.put_bytes((_canonical_json(cr_body) + "\n").encode("utf-8"))
+    cr_idx_p = cleanroom_audit_path(st_cr_obj, "rec-4128-criso")
+    cr_idx_p.parent.mkdir(parents=True, exist_ok=True)
+    cr_idx_p.write_text(json.dumps({**cr_body, "sha256": cr_sha}, sort_keys=True), encoding="utf-8")
+    res_cr = tmp_path / "res_cr.json"
+    grade_parity_record(decl_cr, parity_store=st_cr, catalog_dir=cat_cr, output_path=res_cr)
+    aud_cr = audit_parity_record(
+        "rec-4128-criso",
+        decl_path=decl_cr,
+        result_path=res_cr,
+        parity_store=st_cr,
+        catalog_dir=cat_cr,
+        known_dispatch_ids={_ACTOR_RUNNER["dispatch_id"], _ACTOR_NC["dispatch_id"]},
+        track_run=False,
+    )
+    assert aud_cr["ok"] is False
+    assert any(
+        b["code"] == "DISCREPANCY_JUDGEMENT_INVALID" and "implementer session" in b["message"]
+        for b in aud_cr["breaks"]
+    )

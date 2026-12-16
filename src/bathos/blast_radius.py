@@ -2389,13 +2389,18 @@ def assess_blast_radius(
                         rs = d_obj.get("reference_settings")
                         if ps_setting_id and isinstance(rs, Mapping) and ps_setting_id in rs:
                             decl_matched = True
-                if le.kind == KIND_DISCREPANCY and isinstance(le.payload, Mapping):
-                    did_l = str(le.payload.get("discrepancy_id") or "")
-                    d_sid = str(le.payload.get("setting_id") or "")
-                    if ps_discrepancy_id and did_l == ps_discrepancy_id:
-                        disc_matched = True
-                    if ps_setting_id and d_sid == ps_setting_id:
-                        disc_matched = True
+                if le.kind == KIND_DISCREPANCY and le.payload:
+                    pl_obj: Any = le.payload
+                    if isinstance(pl_obj, str):
+                        with contextlib.suppress(ValueError, TypeError):
+                            pl_obj = json.loads(pl_obj)
+                    if isinstance(pl_obj, Mapping):
+                        did_l = str(pl_obj.get("discrepancy_id") or "")
+                        d_sid = str(pl_obj.get("setting_id") or "")
+                        if ps_discrepancy_id and did_l == ps_discrepancy_id:
+                            disc_matched = True
+                        if ps_setting_id and d_sid == ps_setting_id:
+                            disc_matched = True
             res_file = results_dir / f"{rid_cand}.json"
             res_obj: Mapping[str, Any] = {}
             if res_file.is_file():

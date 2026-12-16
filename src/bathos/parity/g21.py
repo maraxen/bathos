@@ -21,6 +21,7 @@ from bathos.parity.discrepancy import (
     extract_discrepancy_evidence_roles,
     find_linked_attributions,
     hypothesis_sha256,
+    normalize_locations,
     verify_published_values_transcription,
 )
 from bathos.parity.grader_core import GradeContext, _aware
@@ -626,7 +627,7 @@ def _verify_discrepancy_basis(
             if isinstance(rv, str) and rv.strip():
                 test_run_ids.append(rv.strip())
 
-        clock_ok = results_start is not None
+        clock_ok = results_start is not None and bool(arm_run_ids)
         if clock_ok:
             arm_script_fps: set[str] = set()
             cited_timestamps: list[datetime] = []
@@ -636,7 +637,7 @@ def _verify_discrepancy_basis(
                     clock_ok = False
                     break
                 cited_timestamps.append(_aware(r_obj.timestamp))
-                if rid in arm_run_ids:
+                if rid in test_run_ids:
                     arm_script_fps.update(_run_script_fingerprints(r_obj))
             if clock_ok and arm_script_fps:
                 seen_pool = list(clock_runs_by_id.values()) + list(all_runs_by_id.values())
@@ -750,6 +751,86 @@ def _fail_cell(
         cell_row["flags"].append(flag)
     if discrepancy_ids is not None:
         cell_row["discrepancy_ids"] = list(discrepancy_ids)
+
+
+_UMBRELLA_LOC_LINE_RE = re.compile(r"^(.*?):L?(\d+)(?:@.*)?$")
+_UMBRELLA_TEXT_REF_RE = re.compile(
+    r"\b([A-Za-z0-9_./-]+\.(?:py|pyi|pyx|c|cc|cpp|h|hpp|rs|js|ts|go|jl)):L?(\d+)\b"
+)
+
+
+def _has_umbrella_locations(entry: Mapping[str, Any]) -> bool:
+    locs = normalize_locations(entry.get("locations"))
+    coords_by_file: dict[tuple[str, str], list[int | None]] = {}
+    for loc in locs:
+        src = str(loc.get("source") or "").strip()
+        at_val = str(loc.get("at") or "").strip()
+        if not at_val:
+            continue
+        m = _UMBRELLA_LOC_LINE_RE.match(at_val)
+        if m:
+            coords_by_file.setdefault((src, m.group(1).strip()), []).append(int(m.group(2)))
+        else:
+            coords_by_file.setdefault((src, at_val), []).append(None)
+    if len(coords_by_file) >= 2:
+        return True
+    for lines in coords_by_file.values():
+        nums = [n for n in lines if n is not None]
+        if len(nums) >= 2 and (max(nums) - min(nums) > 10):
+            return True
+    text_coords: dict[str, list[int]] = {}
+    txt = f"{entry.get('topic') or ''}\n{entry.get('reason') or ''}"
+    for m in _UMBRELLA_TEXT_REF_RE.finditer(txt):
+        text_coords.setdefault(m.group(1), []).append(int(m.group(2)))
+    if len(text_coords) >= 2:
+        return True
+    return any(len(nums) >= 2 and (max(nums) - min(nums) > 10) for nums in text_coords.values())
+
+
+def _check_umbrella_waiver_judgement(
+    *,
+    entry: Mapping[str, Any],
+    store: ParityStore,
+    runs_by_id: Mapping[str, Run],
+    cell_row: Mapping[str, Any],
+    judgement_mark: str | None,
+) -> bool:
+    """Enforce ``resolve_discrepancy`` judgement + ``not_actor`` on umbrella ``code_defect`` entries."""
+    if not _has_umbrella_locations(entry):
+        return True
+    jid = str(entry.get("judgement_id") or "").strip()
+    if not jid:
+        return False
+    roles = extract_discrepancy_evidence_roles(entry)
+    test_actor: JudgementActor | None = None
+    for cand_rid in (
+        roles["our_test_run_id"],
+        roles["reproduction_run_id"],
+        *(str(r) for r in (cell_row.get("evidence_run_ids") or ())),
+    ):
+        if cand_rid and cand_rid in runs_by_id:
+            test_actor = resolve_test_run_actor(runs_by_id[cand_rid])
+            if test_actor is not None:
+                break
+    try:
+        if test_actor is not None:
+            validate_recorded_judgement(
+                store.root,
+                jid,
+                "resolve_discrepancy",
+                not_actor=test_actor,
+                up_to=judgement_mark,
+            )
+        else:
+            validate_recorded_judgement_without_actor_check(
+                store.root,
+                jid,
+                "resolve_discrepancy",
+                up_to=judgement_mark,
+            )
+        return True
+    except JudgementError:
+        return False
 
 
 def evaluate_g21_record(
@@ -1010,6 +1091,15 @@ def evaluate_g21_record(
                     if not wf_sub or wf_sub == "neither" or (ref_ids and wf_sub not in ref_ids):
                         all_ev_ok = False
                         break
+                    if not _check_umbrella_waiver_judgement(
+                        entry=e_sub,
+                        store=store,
+                        runs_by_id=all_runs_by_id,
+                        cell_row=cell_row,
+                        judgement_mark=judgement_mark,
+                    ):
+                        all_ev_ok = False
+                        break
                     ev_ok_s, _ = _check_three_evidence_items(
                         entry=e_sub,
                         cell_row=cell_row,
@@ -1154,6 +1244,15 @@ def evaluate_g21_record(
                 continue
 
             # corrected
+            if not _check_umbrella_waiver_judgement(
+                entry=entry,
+                store=store,
+                runs_by_id=all_runs_by_id,
+                cell_row=cell_row,
+                judgement_mark=judgement_mark,
+            ):
+                _fail_cell(cell_row, FLAG_DEVIATION_UNEVIDENCED, discrepancy_ids=[did])
+                continue
             ev_ok, _our_run = _check_three_evidence_items(
                 entry=entry,
                 cell_row=cell_row,
@@ -1262,6 +1361,15 @@ def evaluate_g21_record(
 
         # Black-box paper-followed failure (§3.14.4)
         if is_black_box and we_follow in spec_source_ids and cell_row.get("verdict") == "fail":
+            if kind == "code_defect" and not _check_umbrella_waiver_judgement(
+                entry=entry,
+                store=store,
+                runs_by_id=all_runs_by_id,
+                cell_row=cell_row,
+                judgement_mark=judgement_mark,
+            ):
+                _fail_cell(cell_row, FLAG_DEVIATION_UNEVIDENCED, discrepancy_ids=[did])
+                continue
             ev_ok, _our_run = _check_three_evidence_items(
                 entry=entry,
                 cell_row=cell_row,

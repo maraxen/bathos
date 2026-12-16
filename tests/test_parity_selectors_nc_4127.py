@@ -1119,3 +1119,84 @@ def test_nc_weakening_classifies_route_p(tmp_path: Path) -> None:
     assert len(nc_am) == 1
     assert nc_am[0]["route"] == "P"
     assert nc_am[0]["status"] == "uncleared"
+
+
+def test_record_audit_rejects_truncated_nc_arrays_npz(tmp_path: Path) -> None:
+    from bathos.parity.record_audit import audit_parity_record
+
+    repo = tmp_path / "repo_nc_trunc"
+    git_sha = _init_repo(repo)
+    store_dir = tmp_path / "store_nc_trunc"
+    cat_dir = tmp_path / "cat_nc_trunc"
+    init_catalog(cat_dir)
+    seed_default_test_registry(store_dir)
+    seed_scaffold_judgements(store_dir)
+    env_sha = complete_reference_env_blob(store_dir)
+    decl_p = repo / "rec-4127-trunc.parity.bth.toml"
+    decl_p.write_text(
+        _multi_pair_decl_toml(
+            "rec-4127-trunc",
+            pairs=("A-A",),
+            nc_block='negative_control = { kind = "threshold_shift", impl = "nc.py::m@abc", expect = "fail" }',
+        ),
+        encoding="utf-8",
+    )
+    declare_parity_record(decl_p, parity_store=store_dir)
+    cid = compute_cell_id("model", "u-bit", {}, {"pair": "A-A"}, "toy", "fixture")
+    t_ev = LEDGER_CLOCK + timedelta(minutes=2)
+    _write_completed_run(cat_dir, decl_p, "run-ev", ts=t_ev, env_sha=env_sha, git_hash=git_sha)
+    eq_arr = np.array([1.0, 2.0], dtype=np.float32)
+    diff_arr = np.array([5.0, 6.0], dtype=np.float32)
+    st = ParityStore(store_dir)
+    in_sha = put_input_bytes(st, b"in-aa").sha256
+    write_cell_evidence(
+        store=store_dir,
+        record_id="rec-4127-trunc",
+        cell_id=cid,
+        run_id="run-ev",
+        ours_arrays={"scores": eq_arr},
+        reference_arrays={"scores": eq_arr},
+        input_sha256={"ours": [in_sha], "reference": [in_sha]},
+        compared_calls=matching_both_sides({"scores": eq_arr}, {"scores": eq_arr}),
+        witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+        ref_env_blob_sha256=env_sha,
+    )
+    _write_completed_run(
+        cat_dir,
+        decl_p,
+        "nc-run-1",
+        ts=t_ev + timedelta(seconds=5),
+        env_sha=env_sha,
+        git_hash=git_sha,
+    )
+    write_negative_control_evidence(
+        store=store_dir,
+        record_id="rec-4127-trunc",
+        use_id="u-bit",
+        run_id="nc-run-1",
+        actor=_ACTOR_NC,
+        cell_arrays={cid: {"ours": diff_arr, "ref": eq_arr}},
+        cell_specs=[
+            {
+                "cell_id": cid,
+                "compared_calls": matching_both_sides({"scores": diff_arr}, {"scores": eq_arr}),
+            }
+        ],
+    )
+    res_p = tmp_path / "res_trunc.json"
+    grade_parity_record(decl_p, parity_store=store_dir, catalog_dir=cat_dir, output_path=res_p)
+
+    # Corrupt/truncate the .arrays.npz file — _decode_nc_npz returns None and audit MUST fail closed!
+    npz_file = store_dir / "negative_controls" / "rec-4127-trunc" / "u-bit.arrays.npz"
+    npz_file.write_bytes(b"PK\x03\x04truncated")
+    aud = audit_parity_record(
+        "rec-4127-trunc",
+        decl_path=decl_p,
+        result_path=res_p,
+        parity_store=store_dir,
+        catalog_dir=cat_dir,
+        known_dispatch_ids={_ACTOR_RUNNER["dispatch_id"], _ACTOR_NC["dispatch_id"]},
+        track_run=False,
+    )
+    assert aud["ok"] is False
+    assert any(b["code"] == "NC_EVIDENCE_UNVERIFIED" for b in aud["breaks"])
