@@ -51,7 +51,7 @@ dependencies = [
     # resolve_log_dir, and cisternal.telemetry_setting.
     "cisternal>=0.1.16",
     # WP27/WP49c/WP52/WP54: runtime dependency for cisternal_core.pack, probe, compare[numpy], and v1 parity schemas.
-    "cisternal-core[numpy]>=0.1.0",
+    "cisternal-core[numpy]>=0.1.1",
     # backlog #4702: bathos/cli_cyclopts.py (the real `bth` CLI as of the final
     # cutover) wires directly against cisternal's cyclopts-based wire() --
     # declared here since it's imported directly, not just pulled in

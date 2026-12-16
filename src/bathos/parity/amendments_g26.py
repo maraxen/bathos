@@ -28,7 +28,6 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, TypeIs
-from urllib.parse import urlparse
 
 import numpy as np
 
@@ -44,7 +43,9 @@ from bathos.parity.ledger import KIND_DECLARATION, KIND_DISCREPANCY
 from bathos.parity.schema import (
     DATA_TIER_RANK,
     STANDARD_POOL_CRITICAL_1_0_0,
+    canonical_json,
     compute_cell_id,
+    normalize_repo_url,
 )
 from bathos.parity.sealed_dump import SealedDumpError, compute_sealed_dump_floor
 from bathos.parity.store import ParityStore
@@ -156,24 +157,7 @@ def _as_mapping(val: Any) -> Mapping[str, Any]:
 
 
 def _norm_repo(raw: Any) -> str:
-    if not isinstance(raw, str):
-        return ""
-    s = raw.strip()
-    if not s:
-        return ""
-    m = _SSH_GIT_RE.match(s)
-    if m:
-        return f"{m.group(1).lower()}/{m.group(2).strip('/').lower()}"
-    if "://" in s:
-        parsed = urlparse(s)
-        host = (parsed.hostname or "").lower()
-        path = parsed.path.strip("/")
-        if path.endswith(".git"):
-            path = path[:-4]
-        return f"{host}/{path.lower()}" if host else path.lower()
-    if s.endswith(".git"):
-        s = s[:-4]
-    return s.rstrip("/").lower()
+    return normalize_repo_url(raw)
 
 
 def _repos_equal(a: Any, b: Any) -> bool:
@@ -228,11 +212,33 @@ def _waiver_key(w: Mapping[str, Any]) -> tuple[Any, ...]:
 def _normalize_metric(metric: Any) -> Any:
     if not isinstance(metric, Mapping):
         return metric
-    return {
-        k: v
-        for k, v in metric.items()
-        if k not in ("description", "notes", "purpose")
-    }
+    out: dict[str, Any] = {}
+    for k, v in metric.items():
+        if k in ("description", "notes", "purpose"):
+            continue
+        if k == "kwargs" and isinstance(v, Mapping):
+            try:
+                out[k] = json.loads(canonical_json(dict(v)))
+            except (TypeError, ValueError):
+                out[k] = dict(v)
+        else:
+            out[k] = v
+    return out
+
+
+def _normalize_negative_controls(use_obj: Mapping[str, Any]) -> Any:
+    if "negative_controls" in use_obj:
+        raw_list = use_obj.get("negative_controls")
+        if not isinstance(raw_list, Sequence) or isinstance(raw_list, (str, bytes)):
+            return ("plural", raw_list)
+        norm_items = [
+            dict(item) if isinstance(item, Mapping) else item
+            for item in raw_list
+        ]
+        norm_items.sort(key=lambda x: str(x.get("id", "")) if isinstance(x, Mapping) else str(x))
+        return ("plural", norm_items)
+    neg = use_obj.get("negative_control")
+    return ("singular", dict(neg) if isinstance(neg, Mapping) else neg)
 
 
 def _extract_use_diff_entries(
@@ -413,7 +419,7 @@ def _extract_use_diff_entries(
                 )
             )
 
-    if old_u.get("negative_control") != new_u.get("negative_control"):
+    if _normalize_negative_controls(old_u) != _normalize_negative_controls(new_u):
         entries.append(
             AmendmentEntry(
                 entry_id=f"{prefix}:{use_id}.negative_control",
@@ -424,8 +430,8 @@ def _extract_use_diff_entries(
                 scope_cell_ids=scope_cells,
                 record_level=not scope_cells,
                 detail=(
-                    f"use {use_id!r} negative_control changed from "
-                    f"{old_u.get('negative_control')!r} to {new_u.get('negative_control')!r}"
+                    f"use {use_id!r} negative control(s) changed from "
+                    f"{_normalize_negative_controls(old_u)!r} to {_normalize_negative_controls(new_u)!r}"
                 ),
                 evidence={},
             )
@@ -487,6 +493,7 @@ def _extract_use_diff_entries(
             "paired",
             "alternative",
             "negative_control",
+            "negative_controls",
             "precision_amplification",
         ):
             continue

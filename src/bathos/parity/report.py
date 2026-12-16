@@ -29,7 +29,12 @@ from bathos.parity.badge import (
 from bathos.parity.declare import _load_declaration_blob_by_prefix, load_parsed_declaration
 from bathos.parity.discrepancy import parse_discrepancies_toml
 from bathos.parity.evidence import load_cell_evidence_for_record
-from bathos.parity.grader import CellOverlayHook, environment_note, grade_parity_record
+from bathos.parity.grader import (
+    CellOverlayHook,
+    environment_note,
+    extract_declared_metrics,
+    grade_parity_record,
+)
 from bathos.parity.grader_env import resolve_chained_base_result
 from bathos.parity.judgement import JudgementError, load_judgement
 from bathos.parity.pathdisplay import display_path
@@ -319,6 +324,48 @@ def build_t3_bundle_manifest(
     grade_run_id = result.get("grade_run_id") or result.get("grade_inputs", {}).get("grade_run_id")
     grade_runs_entries = [{"run_id": str(grade_run_id), "status": "present"}] if grade_run_id else []
 
+    raw_decl_metrics = result.get("declared_metrics")
+    declared_metrics_map = (
+        dict(raw_decl_metrics)
+        if isinstance(raw_decl_metrics, Mapping)
+        else extract_declared_metrics(declaration)
+    )
+    metric_artifacts_entries: list[dict[str, Any]] = []
+    for m_uid in sorted(declared_metrics_map):
+        m_info = declared_metrics_map[m_uid]
+        if not isinstance(m_info, Mapping):
+            continue
+        m_sha = str(m_info.get("sha256") or "").strip().lower()
+        m_src = str(m_info.get("source") or "").strip()
+        if m_src == "file_pinned":
+            metric_artifacts_entries.append(
+                {
+                    "use_id": m_uid,
+                    "metric_id": str(m_info.get("metric_id", "")),
+                    "source": "file_pinned",
+                    "file": str(m_info.get("file", "")),
+                    "attr": str(m_info.get("attr", "")),
+                    "sha256": m_sha,
+                    "kwargs_sha256": str(m_info.get("kwargs_sha256", "")),
+                    **_member_status_fields(store, "metric_artifacts", m_sha, member_status_overrides),
+                }
+            )
+        else:
+            art_ep: dict[str, Any] = {
+                "use_id": m_uid,
+                "metric_id": str(m_info.get("metric_id", "")),
+                "source": "entry_point",
+                "package": str(m_info.get("package", "")),
+                "version": str(m_info.get("version", "")),
+                "entry_point": str(m_info.get("entry_point", "")),
+                "sha256": m_sha,
+                "kwargs_sha256": str(m_info.get("kwargs_sha256", "")),
+                "status": "metadata_only",
+            }
+            if m_info.get("wheel_sha256"):
+                art_ep["wheel_sha256"] = str(m_info["wheel_sha256"])
+            metric_artifacts_entries.append(art_ep)
+
     manifest: dict[str, Any] = {
         "schema_version": "parity_bundle.v1",
         "record_id": record_id,
@@ -354,6 +401,8 @@ def build_t3_bundle_manifest(
         "judgements": judgements_entries,
         "ledger_high_water_mark": result.get("grade_inputs", {}).get("ledger_high_water_mark"),
     }
+    if metric_artifacts_entries:
+        manifest["metric_artifacts"] = metric_artifacts_entries
     effective_store_meta = store_meta if store_meta is not None else result.get("parity_store")
     if isinstance(effective_store_meta, Mapping):
         copied_meta = dict(effective_store_meta)
@@ -665,6 +714,11 @@ def build_parity_report(
             "evidence_runs": ev_runs,
         },
         "uses": list(declaration.get("use", [])),
+        **(
+            {"declared_metrics": dict(result["declared_metrics"])}
+            if isinstance(result.get("declared_metrics"), Mapping) and result["declared_metrics"]
+            else {}
+        ),
         "tolerances": list(tolerances),
         "waivers": list(declaration.get("waiver", [])),
         "components": components_t2,
@@ -925,13 +979,16 @@ def verify_parity_report(
     withheld_counted_keys: set[tuple[str, str]] = set()
     withheld_details: list[dict[str, Any]] = []
     member_status_overrides: dict[tuple[str, str], dict[str, Any]] = {}
-    for section, sha_key in (
+    t3_sections = [
         ("declarations", "sha256"),
         ("inputs", "sha256"),
         ("arrays", "bundle_sha256"),
         ("sealed_dumps", "dump_sha256"),
         ("env_blobs", "sha256"),
-    ):
+    ]
+    if "metric_artifacts" in t3_manifest:
+        t3_sections.append(("metric_artifacts", "sha256"))
+    for section, sha_key in t3_sections:
         entries = t3_manifest.get(section, [])
         if not isinstance(entries, list):
             raise ParityReportVerifyError(f"TIER_LINK_BROKEN:T3 manifest {section!r} must be a list")
@@ -948,8 +1005,16 @@ def verify_parity_report(
                 if section == "arrays" and isinstance(item.get("canonical_digest"), str)
                 else ""
             )
+            if section == "metric_artifacts" and norm_sha and (
+                status == "withheld" or norm_sha in portable_withheld_reasons
+            ):
+                raise ParityReportVerifyError(
+                    f"METRIC_ARTIFACT_WITHHELD: cannot withhold active metric_artifacts member {norm_sha}"
+                )
             if status == "absent":
                 absent_count += 1
+            elif status == "metadata_only" and section == "metric_artifacts":
+                continue
             elif status == "withheld":
                 if not norm_sha:
                     raise ParityReportVerifyError(
@@ -1771,10 +1836,22 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
         "## Uses",
         "",
     ]
+    raw_decl_metrics = report.get("declared_metrics")
+    decl_metrics: Mapping[str, Any] = raw_decl_metrics if isinstance(raw_decl_metrics, Mapping) else {}
     for u in report.get("uses", []):
-        lines.append(
-            f"- `{u['id']}` ({u['parity_kind']}): {u['purpose']} — metric `{u['metric']['id']}`"
-        )
+        uid = str(u.get("id", ""))
+        dm = decl_metrics.get(uid) if isinstance(decl_metrics.get(uid), Mapping) else None
+        if dm is not None:
+            pin_s = f"sha256={dm.get('sha256', '')[:12]}" if dm.get("sha256") else dm.get("impl", "")
+            kw_s = canonical_json(dm.get("kwargs") or {})
+            lines.append(
+                f"- `{u['id']}` ({u['parity_kind']}): {u['purpose']} — metric `{u['metric']['id']}` "
+                f"[source={dm.get('source')}, {pin_s}, kwargs=`{kw_s}`]"
+            )
+        else:
+            lines.append(
+                f"- `{u['id']}` ({u['parity_kind']}): {u['purpose']} — metric `{u['metric']['id']}`"
+            )
 
     lines.extend(["", "## Cell Verdict Matrix", "", "| cell_id | component | use | tier | pairing | kind | verdict | max_abs_diff | flags |", "|---|---|---|---|---|---|---|---|---|"])
     for c in cells:

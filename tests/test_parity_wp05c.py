@@ -1638,38 +1638,27 @@ class TestG12MetricRecomputationAndPlugins:
         assert cell["metric_values"]["max_abs_diff"] == pytest.approx(0.05, abs=1e-6)
 
     def test_plugin_metric_isolated_subprocess_and_refuses_evidence_script(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path
     ) -> None:
-        # Build a real isolated plugin package + fake jax package on disk in plugin_site/
-        plugin_site = tmp_path / "plugin_site"
-        plugin_site.mkdir()
-        (plugin_site / "jax").mkdir()
-        (plugin_site / "jax" / "__init__.py").write_text("JAX_SENTINEL = 'child_only'\n", encoding="utf-8")
-        (plugin_site / "my_plugin_metric.py").write_text(
-            "import jax\nimport numpy as np\n"
+        repo = tmp_path / "repo"
+        _init_repo(repo)
+        metrics_dir = repo / "metrics"
+        metrics_dir.mkdir()
+        plugin_file = metrics_dir / "my_plugin_metric.py"
+        plugin_file.write_text(
+            "import numpy as np\n"
             "def custom_assoc(ours, ref, **_kw):\n"
             "    a = np.asarray(ours['scores'], dtype=np.float64).ravel()\n"
             "    b = np.asarray(ref['scores'], dtype=np.float64).ravel()\n"
             "    r = float(np.corrcoef(a, b)[0, 1])\n"
-            "    return {'value': r, 'ci_low': max(-1.0, r - 0.02), 'ci_high': min(1.0, r + 0.02), 'jax_loaded': jax.JAX_SENTINEL}\n",
+            "    return {'value': r, 'ci_low': max(-1.0, r - 0.02), 'ci_high': min(1.0, r + 0.02)}\n",
             encoding="utf-8",
         )
-        dist_info = plugin_site / "my_plugin_metric-0.1.0.dist-info"
-        dist_info.mkdir()
-        (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: my-plugin-metric\nVersion: 0.1.0\n", encoding="utf-8")
-        (dist_info / "entry_points.txt").write_text(
-            "[bathos.parity_metrics]\ncustom_assoc = my_plugin_metric:custom_assoc\n",
-            encoding="utf-8",
-        )
-        plugin_sha = hashlib.sha256((plugin_site / "my_plugin_metric.py").read_bytes()).hexdigest()
+        plugin_sha = hashlib.sha256(plugin_file.read_bytes()).hexdigest()
 
-        # Parent process MUST NOT have jax or my_plugin_metric loaded!
-        assert "jax" not in sys.modules
+        # Parent process MUST NOT have my_plugin_metric loaded!
         assert "my_plugin_metric" not in sys.modules
-        monkeypatch.setenv("PYTHONPATH", str(plugin_site))
 
-        repo = tmp_path / "repo"
-        _init_repo(repo)
         store = tmp_path / "store"
         cat = tmp_path / "cat"
         init_catalog(cat)
@@ -1679,7 +1668,7 @@ class TestG12MetricRecomputationAndPlugins:
             'parity_kind = "association"\npairing_unit = "items"\nmin_n = 5\ninterval = "plugin"\n'
             'threshold = 0.8\nmultiplicity = "none"\n'
             f'judgement_id = "{SCAFFOLD_USE_JUDGEMENT}"\n'
-            f'metric = {{ id = "custom_assoc", impl = "my_plugin_metric:custom_assoc@{plugin_sha}" }}\n'
+            f'metric = {{ id = "custom_assoc", source = "file_pinned", impl = "file:metrics/my_plugin_metric.py:custom_assoc@{plugin_sha}", file = "metrics/my_plugin_metric.py", attr = "custom_assoc", sha256 = "{plugin_sha}" }}\n'
             'negative_control = { kind = "mutant", impl = "m.py::m@abc", expect = "fail" }\n'
             'precedent = { followed = [], departure_reason = "first" }\n'
         )
@@ -1695,7 +1684,7 @@ class TestG12MetricRecomputationAndPlugins:
                 'data_tier = "toy"\npairing = "fixture"\npooling_rule = "all_runs"\n'
             ),
         )
-        declare_parity_record(dp, parity_store=store)
+        declare_parity_record(dp, parity_store=store, repo_root=repo)
         seed_default_test_registry(store)
         decl = tomllib.loads(dp.read_text(encoding="utf-8"))
         cid = _cell_id(decl)
@@ -1721,7 +1710,6 @@ class TestG12MetricRecomputationAndPlugins:
         assert cell["verdict"] == "pass"
         assert cell["metric_values"]["plugin_metric"] is True
         # Parent bathos sys.modules MUST remain completely untouched!
-        assert "jax" not in sys.modules
         assert "my_plugin_metric" not in sys.modules
 
         # NC: plugin metric defined in the evidence script's directory / file -> REFUSED!
@@ -1730,23 +1718,20 @@ class TestG12MetricRecomputationAndPlugins:
         ev_script = ev_dir / "run_ev.py"
         ev_script.write_text("def ev_fn(x):\n    return x\n", encoding="utf-8")
         plug_in_ev = ev_dir / "bad_plugin.py"
-        plug_in_ev.write_text("def custom_assoc(o, r, **_k):\n    return {'value': 1.0, 'ci_low': 1.0, 'ci_high': 1.0}\n", encoding="utf-8")
-        bad_dist = ev_dir / "bad_plugin-0.1.0.dist-info"
-        bad_dist.mkdir()
-        (bad_dist / "METADATA").write_text("Metadata-Version: 2.1\nName: bad-plugin\nVersion: 0.1.0\n", encoding="utf-8")
-        (bad_dist / "entry_points.txt").write_text(
-            "[bathos.parity_metrics]\nbad_assoc = bad_plugin:custom_assoc\n",
+        plug_in_ev.write_text(
+            "def custom_assoc(o, r, **_k):\n    return {'value': 1.0, 'ci_low': 1.0, 'ci_high': 1.0}\n",
             encoding="utf-8",
         )
-        monkeypatch.setenv("PYTHONPATH", str(ev_dir))
+        bad_sha = hashlib.sha256(plug_in_ev.read_bytes()).hexdigest()
         from bathos.parity.grader_kinds import run_plugin_metric_subprocess
 
         with pytest.raises((ParityValidationError, RuntimeError, ValueError)):
             run_plugin_metric_subprocess(
-                impl="bad_plugin:custom_assoc",
+                impl=f"file:bad_plugin.py:custom_assoc@{bad_sha}",
                 metric_id="bad_assoc",
                 ours_arrays={"scores": x},
                 ref_arrays={"scores": y},
+                record_root=ev_dir,
                 evidence_script_paths=[ev_script],
                 evidence_script_shas=[hashlib.sha256(ev_script.read_bytes()).hexdigest()],
             )
@@ -2631,7 +2616,7 @@ class TestWP05cAdversarialRemediation:
         assert g_p.result["cells"][0]["verdict"] == "inconclusive", repr(g_p.result["cells"][0])
         assert "use_not_discriminated" in g_p.result["cells"][0]["flags"]
 
-    def test_p1_5_plugin_refusals_and_badge_label(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_p1_5_plugin_refusals_and_badge_label(self, tmp_path: Path) -> None:
         from bathos.parity.badge import render_t0, render_t1, validate_badge
         from bathos.parity.grader_kinds import run_plugin_metric_subprocess
 
@@ -2644,20 +2629,31 @@ class TestWP05cAdversarialRemediation:
             encoding="utf-8",
         )
         psha = hashlib.sha256((site / "unreg_plugin.py").read_bytes()).hexdigest()
-        monkeypatch.setenv("PYTHONPATH", str(site))
         x = np.array([1.0, 2.0, 3.0], dtype=np.float32)
 
         # Unregistered & unpinned -> refused
-        with pytest.raises(ParityValidationError, match="G12_PLUGIN_REFUSED"):
+        with pytest.raises(ParityValidationError, match="G01_UNPINNED_METRIC|G12_PLUGIN_REFUSED"):
             run_plugin_metric_subprocess(impl="unreg_plugin:ok_m", metric_id="ok_m", ours_arrays={"a": x}, ref_arrays={"a": x})
 
         # Pinned but NaN -> refused (allow_nan=False)
         with pytest.raises(ParityValidationError, match="G12_PLUGIN_REFUSED"):
-            run_plugin_metric_subprocess(impl=f"unreg_plugin:nan_m@{psha}", metric_id="nan_m", ours_arrays={"a": x}, ref_arrays={"a": x})
+            run_plugin_metric_subprocess(
+                impl=f"file:plug_site/unreg_plugin.py:nan_m@{psha}",
+                metric_id="nan_m",
+                ours_arrays={"a": x},
+                ref_arrays={"a": x},
+                record_root=tmp_path,
+            )
 
         # Pinned but missing CI -> refused
         with pytest.raises(ParityValidationError, match="G12_PLUGIN_REFUSED"):
-            run_plugin_metric_subprocess(impl=f"unreg_plugin:noci_m@{psha}", metric_id="noci_m", ours_arrays={"a": x}, ref_arrays={"a": x})
+            run_plugin_metric_subprocess(
+                impl=f"file:plug_site/unreg_plugin.py:noci_m@{psha}",
+                metric_id="noci_m",
+                ours_arrays={"a": x},
+                ref_arrays={"a": x},
+                record_root=tmp_path,
+            )
 
         # Badge emits "plugin metric" qualifier in T1
         decl = tomllib.loads(render_test_declaration("p15-badge-v1", impl_name="aminx"))

@@ -35,6 +35,7 @@ from bathos.parity.ledger import (
     read_entries,
     verify_chain,
 )
+from bathos.parity.schema import canonical_json, is_sha256_hex, parse_use_metric_spec
 from bathos.parity.store import ParityStore, require_parity_store
 
 logger = logging.getLogger(__name__)
@@ -157,11 +158,51 @@ def _parse_payload(entry: ParityLedgerEntry) -> dict[str, Any]:
         return {}
 
 
-def _sha256_impl_if_path(impl: str, *, decl_path: Path | None) -> str:
+def _sha256_impl_if_path(
+    impl: str,
+    *,
+    decl_path: Path | None,
+    store: ParityStore | None = None,
+) -> str:
     cand = impl.strip()
-    if not cand or ":" in cand:
-        # module:func reference -> hash the identifier deterministically if not a filesystem path
-        return hashlib.sha256(cand.encode("utf-8")).hexdigest() if cand else ""
+    if not cand:
+        return ""
+    if cand.startswith("file:"):
+        rest = cand[len("file:") :]
+        rel_path, sep, attr_pin = rest.partition(":")
+        _attr, has_at, sha_raw = attr_pin.partition("@")
+        sha_norm = sha_raw.strip().lower()
+        if has_at and is_sha256_hex(sha_norm):
+            if decl_path is not None:
+                p = (decl_path.parent / rel_path).resolve()
+                if p.is_file():
+                    return hashlib.sha256(p.read_bytes()).hexdigest()
+            if store is not None and store.has(sha_norm):
+                return sha_norm
+            return sha_norm
+        if sep and decl_path is not None:
+            p = (decl_path.parent / rel_path).resolve()
+            if p.is_file():
+                return hashlib.sha256(p.read_bytes()).hexdigest()
+    if ":" in cand:
+        if cand.startswith("bathos.parity.metrics:"):
+            return hashlib.sha256(cand.encode("utf-8")).hexdigest()
+        raw_impl, has_at, sha_raw = cand.partition("@")
+        if has_at and is_sha256_hex(sha_raw.strip().lower()):
+            return sha_raw.strip().lower()
+        mod_name = raw_impl.split(":", 1)[0].strip()
+        if mod_name:
+            try:
+                import importlib.util
+
+                spec = importlib.util.find_spec(mod_name)
+                if spec is not None and spec.origin is not None:
+                    orig = Path(spec.origin)
+                    if orig.is_file():
+                        return hashlib.sha256(orig.read_bytes()).hexdigest()
+            except Exception as exc:
+                logger.debug("Could not inspect origin for %s: %s", mod_name, exc)
+        return hashlib.sha256(cand.encode("utf-8")).hexdigest()
     p = Path(cand)
     if not p.is_absolute() and decl_path is not None:
         p = (decl_path.parent / p).resolve()
@@ -280,6 +321,10 @@ def append_metric_choice_entry(
     session_id: str = "",
     discriminated: bool | None = None,
     outcome: str = "unknown",
+    source_kind: str = "",
+    package: str = "",
+    version: str = "",
+    kwargs_sha256: str = "",
 ) -> ParityLedgerEntry:
     """Append a metric-choice entry ONLY when backed by a registered parity record."""
     store = _resolve_store(parity_store)
@@ -301,6 +346,10 @@ def append_metric_choice_entry(
         "metric_id": metric_id,
         "metric_impl": metric_impl,
         "metric_impl_sha256": metric_impl_sha256,
+        "source_kind": source_kind,
+        "package": package,
+        "version": version,
+        "kwargs_sha256": kwargs_sha256,
         "threshold": threshold,
         "threshold_basis": threshold_basis,
         "judgement_id": judgement_id,
@@ -433,7 +482,12 @@ def derive_metric_entries_on_register(
         metric_tbl = use.get("metric", {}) if isinstance(use.get("metric"), Mapping) else {}
         metric_id = str(metric_tbl.get("id", "")).strip()
         metric_impl = str(metric_tbl.get("impl", "")).strip()
-        metric_impl_sha = _sha256_impl_if_path(metric_impl, decl_path=decl_path)
+        metric_impl_sha = _sha256_impl_if_path(metric_impl, decl_path=decl_path, store=store)
+        parsed_m = parse_use_metric_spec(metric_tbl) if metric_tbl else {}
+        kwargs_sha = str(parsed_m.get("kwargs_sha256") or hashlib.sha256(canonical_json({}).encode("utf-8")).hexdigest())
+        source_kind = str(parsed_m.get("source") or "")
+        pkg_name = str(parsed_m.get("package") or "")
+        pkg_ver = str(parsed_m.get("version") or "")
         threshold, basis = _extract_use_threshold(use, declaration)
         precedent = _extract_use_precedent(store, use)
         sess = _extract_session_for_use(
@@ -467,6 +521,10 @@ def derive_metric_entries_on_register(
             session_id=sess,
             discriminated=discriminated,
             outcome=outcome,
+            source_kind=source_kind,
+            package=pkg_name,
+            version=pkg_ver,
+            kwargs_sha256=kwargs_sha,
         )
         created_entries.append(entry)
     return created_entries
@@ -820,7 +878,20 @@ def lookup_g18_precedent_data(
 
     all_rows = query_metric_precedents(store, include_seeds=True)
     index: dict[str, dict[str, Any]] = {}
+    tuple_index: dict[tuple[str, str, str], dict[str, Any]] = {}
+    use_tuple: tuple[str, str, str] | None = None
+    if isinstance(use, Mapping) and isinstance(use.get("metric"), Mapping):
+        pm = parse_use_metric_spec(use["metric"])
+        if pm["id"] and pm["sha256"]:
+            use_tuple = (str(pm["id"]), str(pm["sha256"]), str(pm["kwargs_sha256"]))
     for row in all_rows:
+        tkey = (
+            str(row.get("metric_id") or "").strip(),
+            str(row.get("metric_impl_sha256") or "").strip().lower(),
+            str(row.get("kwargs_sha256") or "").strip().lower(),
+        )
+        if tkey[0] and tkey[1]:
+            tuple_index.setdefault(tkey, row)
         for key in (
             row.get("precedent_id"),
             row.get("entry_id"),
@@ -834,7 +905,10 @@ def lookup_g18_precedent_data(
     unresolved: list[str] = []
     overturned_citations: list[str] = []
     for fid in followed:
-        match = index.get(fid)
+        if use_tuple is not None and fid == use_tuple[0]:
+            match = tuple_index.get(use_tuple)
+        else:
+            match = index.get(fid)
         if match is None:
             unresolved.append(fid)
         else:

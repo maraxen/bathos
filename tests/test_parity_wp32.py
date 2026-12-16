@@ -494,8 +494,8 @@ def test_acceptance_reference_via_two_adapters_ingest_grade_control_passes(
 def test_nc_core_import_graph_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
     pyproject = tomllib.loads((RUNNER_PKG_DIR / "pyproject.toml").read_text(encoding="utf-8"))
     deps = pyproject["project"]["dependencies"]
-    assert deps == ["cisternal-core>=0.1.0"]
-    assert pyproject["project"]["optional-dependencies"]["compare"] == ["cisternal-core[numpy]>=0.1.0"]
+    assert deps == ["cisternal-core>=0.1.1"]
+    assert pyproject["project"]["optional-dependencies"]["compare"] == ["cisternal-core[numpy]>=0.1.1"]
 
     forbidden = {"numpy", "bathos", "jax", "torch", "xtrax", "pyarrow", "duckdb", "scipy", "jsonschema", "pydantic"}
     allowed_top = set(sys.stdlib_module_names) | {"cisternal_core", "bathos_parity_runner", "__future__"}

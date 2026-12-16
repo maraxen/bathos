@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import ast
+import base64
+import contextlib
+import csv
+import hashlib
 import importlib
+import io
 import json
 import math
 import os
+import stat
 import subprocess
 import sys
+import tempfile
 import zipfile
 from collections.abc import Callable, Collection, Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import numpy as np
@@ -46,6 +54,8 @@ from bathos.parity.schema import (
     ParityValidationError,
     ValidationIssue,
     is_sha256_hex,
+    normalize_repo_url,
+    parse_use_metric_spec,
 )
 from bathos.parity.sealed_dump import (
     SealedDumpError,
@@ -67,7 +77,6 @@ _DEFAULT_FLOOR_MULTIPLE = 4.0
 _HOLM_NON_BLOCKING_FLAGS = frozenset({"kind_shortfall"})
 _PLUGIN_ENV_ALLOWLIST = (
     "PATH",
-    "PYTHONPATH",
     "HOME",
     "TMPDIR",
     "TEMP",
@@ -77,68 +86,443 @@ _PLUGIN_ENV_ALLOWLIST = (
     "LC_CTYPE",
     "VIRTUAL_ENV",
     "CONDA_PREFIX",
-    "PYTHONHOME",
-    "PYTHONNOUSERSITE",
     "SYSTEMROOT",
 )
 
+_METRIC_ALLOWED_STDLIB = frozenset(
+    {
+        "__future__",
+        "array",
+        "bisect",
+        "cmath",
+        "collections",
+        "copy",
+        "dataclasses",
+        "decimal",
+        "enum",
+        "fractions",
+        "functools",
+        "heapq",
+        "itertools",
+        "json",
+        "math",
+        "numbers",
+        "re",
+        "statistics",
+        "struct",
+        "typing",
+    }
+)
+_METRIC_BANNED_NAMES = frozenset(
+    {
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "open",
+        "getattr",
+        "setattr",
+        "delattr",
+        "vars",
+        "globals",
+        "locals",
+        "dir",
+        "type",
+        "object",
+        "memoryview",
+        "breakpoint",
+        "input",
+        "attrgetter",
+        "methodcaller",
+        "itemgetter",
+    }
+)
+_METRIC_BANNED_ATTR_PREFIXES = ("f_", "tb_", "gi_", "cr_", "ag_", "co_")
+_METRIC_BANNED_ATTR_EXACT = frozenset({"format", "format_map"})
+
 _PLUGIN_CHILD_CODE = r"""
+import ast
+import base64
+import builtins
+import csv
+import hashlib
 import importlib
+import importlib.abc
+import importlib.machinery
 import importlib.metadata
 import importlib.util
-import hashlib
+import inspect
+import io
 import json
+import os
+import random
+import resource
 import sys
 from pathlib import Path
 import numpy as np
+import numpy.fft  # noqa: F401
+import numpy.linalg  # noqa: F401
+import numpy.ma  # noqa: F401
+import numpy.matrixlib  # noqa: F401
+import numpy.polynomial  # noqa: F401
+import numpy.random  # noqa: F401
 from bathos.parity.npy_stdlib import RawArray, decode_npz
+
+_ALLOWED_STDLIB = frozenset({
+    "__future__", "array", "bisect", "cmath", "collections", "copy",
+    "dataclasses", "decimal", "enum", "fractions", "functools", "heapq",
+    "itertools", "json", "math", "numbers", "re",
+    "statistics", "struct", "typing",
+})
+_BANNED_NAMES = frozenset({
+    "eval", "exec", "compile", "__import__", "open", "getattr", "setattr",
+    "delattr", "vars", "globals", "locals", "dir", "type", "object",
+    "memoryview", "breakpoint", "input", "attrgetter", "methodcaller", "itemgetter",
+})
+_BANNED_PREFIXES = ("f_", "tb_", "gi_", "cr_", "ag_", "co_")
+_BANNED_ATTRS = frozenset({"format", "format_map"})
+_BLOCKED_AUDIT_EXACT = frozenset({
+    "open", "exec", "compile",
+    "os.open", "os.scandir", "os.listdir", "os.stat", "os.lstat",
+    "os.system", "os.popen", "os.fork", "os.posix_spawn",
+    "os.mkdir", "os.rmdir", "os.unlink", "os.remove", "os.rename",
+    "os.replace", "os.chmod", "os.chown", "os.symlink", "os.link", "os.exec",
+    "sys._getframe", "sys.addaudithook", "sys.settrace", "sys.setprofile",
+})
+_BLOCKED_AUDIT_PREFIXES = (
+    "os.", "shutil.", "socket.", "urllib.", "http.", "ftplib.", "subprocess.", "ctypes.", "importlib.",
+)
+
+def _fail(code, msg, exit_code=4):
+    print(json.dumps({"error_code": code, "error": msg}))
+    sys.exit(exit_code)
+
+def _check_ast(src, requires_scipy):
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as exc:
+        _fail("G12_PLUGIN_UNSAFE_AST", f"metric syntax error: {exc}", 4)
+    allowed_roots = _ALLOWED_STDLIB | {"numpy"} | ({"scipy"} if requires_scipy else set())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                if root not in allowed_roots:
+                    _fail("G12_PLUGIN_DISALLOWED_IMPORT", f"disallowed import {alias.name!r}", 4)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level != 0 or not node.module:
+                _fail("G12_PLUGIN_DISALLOWED_IMPORT", "relative imports are forbidden in metrics", 4)
+            root = node.module.split(".", 1)[0]
+            if root not in allowed_roots:
+                _fail("G12_PLUGIN_DISALLOWED_IMPORT", f"disallowed import from {node.module!r}", 4)
+        elif isinstance(node, ast.Attribute):
+            if (node.attr.startswith("__") and node.attr.endswith("__")) or node.attr.startswith(_BANNED_PREFIXES) or node.attr in _BANNED_ATTRS:
+                _fail("G12_PLUGIN_UNSAFE_AST", f"disallowed attribute access '.{node.attr}'", 4)
+        elif isinstance(node, ast.Name):
+            if node.id in _BANNED_NAMES or (node.id.startswith("__") and node.id.endswith("__")):
+                _fail("G12_PLUGIN_UNSAFE_AST", f"disallowed identifier {node.id!r}", 4)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name.startswith("__") and node.name.endswith("__"):
+                _fail("G12_PLUGIN_UNSAFE_AST", f"disallowed dunder definition {node.name!r}", 4)
+        elif isinstance(node, ast.arg):
+            if node.arg.startswith("__") and node.arg.endswith("__"):
+                _fail("G12_PLUGIN_UNSAFE_AST", f"disallowed dunder argument {node.arg!r}", 4)
+        elif isinstance(node, ast.JoinedStr):
+            for fv in node.values:
+                if isinstance(fv, ast.FormattedValue) and fv.format_spec is not None:
+                    for sub in ast.walk(fv.format_spec):
+                        if isinstance(sub, (ast.Attribute, ast.Subscript)):
+                            _fail("G12_PLUGIN_UNSAFE_AST", "attribute/subscript in f-string format_spec is forbidden", 4)
 
 def _to_obj(v):
     if isinstance(v, RawArray):
-        return np.frombuffer(v.data, dtype=np.dtype(v.dtype).newbyteorder("<")).reshape(v.shape)
+        arr = np.frombuffer(v.data, dtype=np.dtype(v.dtype).newbyteorder("<")).reshape(v.shape).copy()
+        arr.setflags(write=False)
+        return arr
     return v
 
+def _parse_record_hashes(dist):
+    out = {}
+    try:
+        rec_txt = dist.read_text("RECORD")
+    except Exception:
+        rec_txt = None
+    if not rec_txt:
+        return out
+    dist_root = Path(dist.locate_file("")).resolve()
+    for row in csv.reader(io.StringIO(rec_txt)):
+        if len(row) >= 2 and row[1].startswith("sha256="):
+            try:
+                p = (dist_root / row[0]).resolve()
+            except Exception:
+                continue
+            out[p] = row[1][len("sha256="):].rstrip("=")
+    return out
+
 payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-module_name, attr_name = payload["module_name"], payload["attr_name"]
-registered = False
-try:
-    for ep in importlib.metadata.entry_points(group="bathos.parity_metrics"):
-        ep_mod, _, ep_attr = str(getattr(ep, "value", "")).partition(":")
-        ep_attr = ep_attr.split()[0] if ep_attr else ""
-        if ep_mod.strip() == module_name and ep_attr.strip() == attr_name:
-            registered = True
-            break
-except Exception:
-    registered = False
+source_kind = payload.get("source_kind", "entry_point")
+requires_scipy = bool(payload.get("requires_scipy", False))
+attr_name = payload["attr_name"]
+expected_sha = payload.get("expected_sha256") or ""
 
-expected_sha = payload.get("expected_sha256")
-if not registered and not expected_sha:
-    print(json.dumps({"error": f"plugin metric {module_name}:{attr_name} refused: must be registered in bathos.parity_metrics or carry @sha256 pin"}))
-    sys.exit(4)
-
-spec = importlib.util.find_spec(module_name)
-if spec is None or spec.origin is None:
-    print(json.dumps({"error": f"plugin module {module_name!r} could not be resolved"}))
-    sys.exit(2)
-origin = Path(spec.origin).resolve()
-ev_dirs = [Path(p).resolve().parent for p in payload.get("evidence_script_paths", [])]
-ev_files = {Path(p).resolve() for p in payload.get("evidence_script_paths", [])}
-ev_shas = set(payload.get("evidence_script_shas", []))
-origin_sha = hashlib.sha256(origin.read_bytes()).hexdigest()
-if origin in ev_files or origin.parent in ev_dirs or origin_sha in ev_shas:
-    print(json.dumps({"error": f"plugin metric {module_name}:{attr_name} refused: resides in or matches evidence script"}))
-    sys.exit(3)
-if expected_sha and origin_sha != expected_sha:
-    print(json.dumps({"error": f"plugin metric sha256 mismatch: expected {expected_sha}, got {origin_sha}"}))
-    sys.exit(4)
-mod = importlib.import_module(module_name)
-fn = getattr(mod, attr_name)
 ours = {k: _to_obj(v) for k, v in decode_npz(Path(payload["ours_npz"]).read_bytes()).items()}
 ref = {k: _to_obj(v) for k, v in decode_npz(Path(payload["ref_npz"]).read_bytes()).items()}
-res = fn(ours, ref, **(payload.get("kwargs") or {}))
+eff_kwargs = dict(payload.get("kwargs") or {})
+if payload.get("stochastic") and "seed" in payload:
+    seed_val = int(payload["seed"])
+    eff_kwargs["seed"] = seed_val
+    random.seed(seed_val)
+    np.random.seed(seed_val & 0xFFFFFFFF)
+
+if requires_scipy:
+    try:
+        import scipy  # noqa: F401
+        for _sp_sub in (
+            "scipy.linalg",
+            "scipy.stats",
+            "scipy.spatial",
+            "scipy.spatial.distance",
+            "scipy.optimize",
+            "scipy.special",
+        ):
+            try:
+                importlib.import_module(_sp_sub)
+            except Exception:
+                pass
+    except ImportError as exc:
+        _fail("G12_PLUGIN_REFUSED", f"requires_scipy=true but scipy is unavailable: {exc}", 4)
+
+allowed_dist_records = {}
+ep_mod_name = payload.get("module_name") or ""
+metric_source_text = None
+
+if source_kind == "file_pinned":
+    mpath = Path(payload["metric_file_path"]).resolve(strict=True)
+    mbytes = mpath.read_bytes()
+    actual_sha = hashlib.sha256(mbytes).hexdigest()
+    if expected_sha and actual_sha != expected_sha:
+        _fail("G12_PLUGIN_REFUSED", f"file_pinned sha256 mismatch: expected {expected_sha}, got {actual_sha}", 4)
+    metric_source_text = mbytes.decode("utf-8")
+    _check_ast(metric_source_text, requires_scipy)
+else:
+    from packaging.utils import canonicalize_name
+    from packaging.version import Version
+    pkg_decl = str(payload.get("package") or "").partition("[")[0].strip()
+    ver_decl = str(payload.get("version") or "").strip()
+    ep_decl = str(payload.get("entry_point") or payload.get("metric_id") or "").strip()
+    wheel_sha_decl = str(payload.get("wheel_sha256") or "").strip().lower()
+    parity_mode = str(payload.get("parity_mode") or "confirmatory")
+    matches = []
+    for ep in importlib.metadata.entry_points(group="bathos.parity_metrics"):
+        if ep.dist is None:
+            continue
+        ep_mod, _, ep_attr = str(getattr(ep, "value", "")).partition(":")
+        ep_attr = ep_attr.split()[0] if ep_attr else ""
+        if pkg_decl:
+            dist_name = canonicalize_name(str(ep.dist.metadata.get("Name") or ""))
+            if dist_name != canonicalize_name(pkg_decl):
+                continue
+        if ver_decl:
+            try:
+                if Version(str(ep.dist.version)) != Version(ver_decl):
+                    continue
+            except Exception:
+                continue
+        if ep_decl and (pkg_decl or payload.get("entry_point")):
+            if ep.name != ep_decl:
+                continue
+        if ep_mod_name and ep_mod.strip() != ep_mod_name:
+            continue
+        if attr_name and ep_attr.strip() != attr_name:
+            continue
+        matches.append(ep)
+    if len(matches) != 1:
+        _fail("METRIC_PLUGIN_UNAVAILABLE", f"entry_point {ep_decl!r} ({pkg_decl}=={ver_decl}) unavailable or ambiguous (matches={len(matches)})", 4)
+    ep = matches[0]
+    ep_mod_name = str(ep.value).partition(":")[0].strip()
+    attr_name = str(ep.value).partition(":")[2].split()[0].strip()
+    spec = importlib.util.find_spec(ep_mod_name)
+    if spec is None or spec.origin is None:
+        _fail("METRIC_PLUGIN_UNAVAILABLE", f"entry_point module {ep_mod_name!r} has no origin", 2)
+    origin = Path(spec.origin).resolve(strict=True)
+    dist_root = Path(ep.dist.locate_file("")).resolve(strict=True)
+    dist_files = {(dist_root / f).resolve() for f in (ep.dist.files or ())}
+    if origin not in dist_files:
+        _fail("G12_PLUGIN_REFUSED", f"entry_point origin {origin} is not owned by distribution {ep.dist.metadata['Name']}", 3)
+    origin_bytes = origin.read_bytes()
+    origin_sha = hashlib.sha256(origin_bytes).hexdigest()
+    if expected_sha and origin_sha != expected_sha:
+        _fail("G12_PLUGIN_REFUSED", f"entry_point sha256 mismatch: expected {expected_sha}, got {origin_sha}", 4)
+    rec_map = _parse_record_hashes(ep.dist)
+    exp_b64 = base64.urlsafe_b64encode(hashlib.sha256(origin_bytes).digest()).rstrip(b"=").decode("ascii")
+    if origin not in rec_map or rec_map[origin] != exp_b64:
+        _fail("G12_PLUGIN_REFUSED", f"entry_point origin {origin.name} failed .dist-info/RECORD verification", 4)
+    try:
+        du_raw = ep.dist.read_text("direct_url.json")
+    except Exception:
+        du_raw = None
+    if du_raw:
+        du = json.loads(du_raw)
+        is_editable = bool((du.get("dir_info") or {}).get("editable")) or (
+            str(du.get("url", "")).startswith("file://") and "dir_info" in du
+        )
+        if is_editable and parity_mode == "confirmatory":
+            _fail("G12_PLUGIN_EDITABLE_FORBIDDEN", f"editable entry_point package {ep.dist.metadata['Name']!r} is forbidden in confirmatory mode", 4)
+        if wheel_sha_decl:
+            arch_sha = str(((du.get("archive_info") or {}).get("hashes") or {}).get("sha256") or "").strip().lower()
+            if arch_sha and arch_sha != wheel_sha_decl:
+                _fail("G12_PLUGIN_REFUSED", f"entry_point wheel_sha256 mismatch: expected {wheel_sha_decl}, got {arch_sha}", 4)
+    if origin.suffix == ".py":
+        _check_ast(origin_bytes.decode("utf-8"), requires_scipy)
+    allowed_dist_records = rec_map
+
+# Save refs needed for load phase before pruning sys.modules & locking meta_path
+_path_finder = importlib.machinery.PathFinder
+_builtin_importer = importlib.machinery.BuiltinImporter
+_frozen_importer = importlib.machinery.FrozenImporter
+_import_module = importlib.import_module
+_inspect_sig = inspect.signature
+_inspect_param = inspect.Parameter
+_json_dumps = json.dumps
+_saved_sys_path = list(sys.path)
+_allowed_roots = _ALLOWED_STDLIB | {"numpy"} | ({"scipy"} if requires_scipy else set())
+# Allow NumPy/SciPy internal C/stdlib helpers (e.g., `warnings` inside np.linalg/np.percentile)
+# at runtime without permitting user metric code to import them (AST check enforces `_ALLOWED_STDLIB`).
+_runtime_allowed_roots = _allowed_roots | {"warnings", "contextlib", "weakref", "threading"}
+
+class _AllowlistFinder(importlib.abc.MetaPathFinder):
+    def __init__(self, dist_records, saved_sys_path):
+        self._dist_records = dict(dist_records)
+        self._saved_sys_path = list(saved_sys_path)
+
+    def find_spec(self, fullname, path=None, target=None):
+        root = fullname.split(".", 1)[0]
+        if root in _runtime_allowed_roots:
+            for imp in (_builtin_importer, _frozen_importer):
+                sp = imp.find_spec(fullname, path, target)
+                if sp is not None:
+                    return sp
+            return _path_finder.find_spec(fullname, path or self._saved_sys_path, target)
+        if self._dist_records:
+            sp = _path_finder.find_spec(fullname, path or self._saved_sys_path, target)
+            if sp is not None and sp.origin is not None:
+                try:
+                    orig = Path(sp.origin).resolve(strict=True)
+                except Exception:
+                    return None
+                if orig in self._dist_records:
+                    actual_b64 = base64.urlsafe_b64encode(hashlib.sha256(orig.read_bytes()).digest()).rstrip(b"=").decode("ascii")
+                    if actual_b64 == self._dist_records[orig]:
+                        return sp
+        return None
+
+_PRUNE_PREFIXES = (
+    "bathos", "cisternal", "cisternal_core", "packaging", "tempfile",
+    "pathlib", "shutil", "subprocess", "socket", "ssl", "http", "urllib",
+    "ftplib", "ctypes", "importlib", "pkgutil", "inspect", "traceback",
+    "linecache", "tokenize", "zipfile", "tarfile", "pickle", "marshal",
+    "ast", "os", "io",
+)
+for mod_k in list(sys.modules):
+    if any(mod_k == p or mod_k.startswith(p + ".") for p in _PRUNE_PREFIXES):
+        sys.modules.pop(mod_k, None)
+
+sys.meta_path[:] = [_AllowlistFinder(allowed_dist_records, _saved_sys_path)]
+sys.path_importer_cache.clear()
+sys.path[:] = []
+
+_orig_import = builtins.__import__
+def _make_guarded_import(allowed_roots, dist_records, orig_import):
+    def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if level != 0:
+            raise ImportError(f"G12_PLUGIN_DISALLOWED_IMPORT: relative import {name!r} forbidden")
+        root = str(name).split(".", 1)[0]
+        if root not in allowed_roots and not dist_records:
+            raise ImportError(f"G12_PLUGIN_DISALLOWED_IMPORT: import of {name!r} forbidden")
+        return orig_import(name, globals, locals, fromlist, level)
+    return _guarded_import
+builtins.__import__ = _make_guarded_import(_runtime_allowed_roots, allowed_dist_records, _orig_import)
+
+if source_kind == "file_pinned":
+    ns = {"__name__": "__bth_metric__"}
+    code = compile(metric_source_text, "<file_pinned>", "exec")
+    exec(code, ns)
+    if attr_name not in ns:
+        _fail("G12_PLUGIN_REFUSED", f"file_pinned module missing attribute {attr_name!r}", 4)
+    fn = ns[attr_name]
+else:
+    mod = _import_module(ep_mod_name)
+    fn = getattr(mod, attr_name)
+
+if not callable(fn):
+    _fail("G12_PLUGIN_SIGNATURE_ERROR", f"metric {attr_name!r} is not callable", 4)
+sig = _inspect_sig(fn)
+pos_params = [
+    p for p in sig.parameters.values()
+    if p.kind in (_inspect_param.POSITIONAL_ONLY, _inspect_param.POSITIONAL_OR_KEYWORD)
+]
+has_var_pos = any(p.kind == _inspect_param.VAR_POSITIONAL for p in sig.parameters.values())
+if not has_var_pos and len(pos_params) < 2:
+    _fail("G12_PLUGIN_SIGNATURE_ERROR", f"metric {attr_name!r} must accept >= 2 positional args (ours, ref)", 4)
+has_var_kw = any(p.kind == _inspect_param.VAR_KEYWORD for p in sig.parameters.values())
+if not has_var_kw:
+    kw_names = {
+        p.name for p in sig.parameters.values()
+        if p.kind in (_inspect_param.POSITIONAL_OR_KEYWORD, _inspect_param.KEYWORD_ONLY)
+    }
+    missing_kw = [k for k in eff_kwargs if k not in kw_names]
+    if missing_kw:
+        _fail("G12_PLUGIN_SIGNATURE_ERROR", f"metric {attr_name!r} missing kwargs {missing_kw}", 4)
+
+# Phase B: Call Phase — enforce RLIMIT_AS, strip dangerous builtins, arm deny-all audit hook
+if hasattr(resource, "RLIMIT_AS"):
+    limit_bytes = 4096 * 1024 * 1024
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    new_soft = limit_bytes if hard == resource.RLIM_INFINITY else min(limit_bytes, hard)
+    if soft == resource.RLIM_INFINITY or soft > new_soft:
+        resource.setrlimit(resource.RLIMIT_AS, (new_soft, hard))
+
+for _k in ("payload", "metric_source_text", "allowed_dist_records", "_saved_sys_path", "mpath", "origin", "dist_root", "dist_files"):
+    globals().pop(_k, None)
+
+_PHASE_B_STRIP_GLOBAL = (
+    "eval", "exec", "compile", "setattr",
+    "vars", "globals", "locals", "dir",
+    "open", "breakpoint", "input", "delattr",
+)
+_PHASE_B_STRIP_METRIC = _PHASE_B_STRIP_GLOBAL + ("getattr",)
+for _bname in _PHASE_B_STRIP_GLOBAL:
+    builtins.__dict__.pop(_bname, None)
+
+_metric_builtins = dict(builtins.__dict__)
+for _bname in _PHASE_B_STRIP_METRIC:
+    _metric_builtins.pop(_bname, None)
+if isinstance(getattr(fn, "__globals__", None), dict):
+    fn.__globals__["__builtins__"] = _metric_builtins
+
+_audit_violations = []
+def _call_audit_hook(event, args):
+    if event in _BLOCKED_AUDIT_EXACT or any(event.startswith(p) for p in _BLOCKED_AUDIT_PREFIXES):
+        _audit_violations.append(event)
+        raise PermissionError(f"G12_PLUGIN_SANDBOX_VIOLATION: blocked {event}")
+
+sys.addaudithook(_call_audit_hook)
+
+try:
+    res = fn(ours, ref, **eff_kwargs)
+except Exception as exc:
+    if _audit_violations:
+        _fail("G12_PLUGIN_REFUSED", f"sandbox audit violation during metric call: {_audit_violations[0]}", 7)
+    if type(exc).__name__ == "ParityMetricError":
+        print(_json_dumps({"result": {"undefined": True, "reason": str(exc) or "ParityMetricError"}}, allow_nan=False))
+        sys.exit(0)
+    _fail("G12_PLUGIN_REFUSED", f"metric raised {type(exc).__name__}: {exc}", 5)
+
+if _audit_violations:
+    _fail("G12_PLUGIN_REFUSED", f"sandbox audit violation during metric call: {_audit_violations[0]}", 7)
+
 if not isinstance(res, dict):
-    print(json.dumps({"error": f"plugin metric must return a dict, got {type(res).__name__}"}))
-    sys.exit(5)
+    _fail("G12_PLUGIN_REFUSED", f"plugin metric must return a dict, got {type(res).__name__}", 5)
 clean = {}
 for k, v in res.items():
     if isinstance(v, (bool, int, float, str)) or v is None:
@@ -148,10 +532,9 @@ for k, v in res.items():
     else:
         clean[k] = str(v)
 try:
-    print(json.dumps({"result": clean}, allow_nan=False))
+    print(_json_dumps({"result": clean}, allow_nan=False))
 except (ValueError, TypeError) as exc:
-    print(json.dumps({"error": f"plugin metric returned non-JSON-finite result: {exc}"}))
-    sys.exit(6)
+    _fail("G12_PLUGIN_REFUSED", f"plugin metric returned non-JSON-finite result: {exc}", 6)
 """
 
 
@@ -315,6 +698,16 @@ def validate_kind_declaration_rules(
     metric_id, impl = _metric_id_and_impl(use)
     impl_fn = impl.split("@", 1)[0].split(":")[-1].strip().lower() if impl else ""
 
+    metric = use.get("metric")
+    if isinstance(metric, Mapping):
+        parsed_m = parse_use_metric_spec(metric, prefix=f"use[{uid}].metric")
+        if kind in {"bitwise", "within_tolerance", "behavioural"} and parsed_m["source"] != "builtin":
+            raise ParityValidationError(_issue(
+                "G10_METRIC_FORBIDDEN_FOR_KIND",
+                f"use[{uid}].metric.impl",
+                f"custom metric {impl!r} is forbidden for parity_kind={kind!r}; only built-in metrics are allowed",
+            ))
+
     if (metric_id in _CORRELATION_METRIC_ALIASES or impl_fn in _CORRELATION_METRIC_ALIASES) and kind != "association":
         raise ParityValidationError(_issue(
             "G10_CORRELATION_REQUIRES_ASSOCIATION",
@@ -406,10 +799,16 @@ def validate_kind_declaration_rules(
             validate_kind_declaration_rules(decl, fb, None)
 
 
-def validate_arrays_for_kind(parity_kind: str, array_maps: Sequence[Mapping[str, Any]]) -> None:
+def validate_arrays_for_kind(
+    parity_kind: str,
+    array_maps: Sequence[Mapping[str, Any]],
+    *,
+    allow_mask_keys: Collection[str] = (),
+) -> None:
     """Reject non-float arrays under tolerance/distributional/association and prevent silent int64/complex casts."""
     if parity_kind in _EXACT_ONLY_KINDS:
         return
+    mask_key_set = {str(k) for k in allow_mask_keys if str(k)}
     for amap in array_maps:
         for key, arr in amap.items():
             if isinstance(arr, StringArray) or getattr(arr, "dtype", None) == STRING_DTYPE:
@@ -427,6 +826,8 @@ def validate_arrays_for_kind(parity_kind: str, array_maps: Sequence[Mapping[str,
                     f"string/object array {key!r} cannot be graded under parity_kind={parity_kind!r}",
                 ))
             if kind_char in {"b", "i", "u"}:
+                if key in mask_key_set or key == "mask" or key.endswith("_mask"):
+                    continue
                 raise ParityValidationError(_issue(
                     "G10_NON_FLOAT_KIND",
                     f"arrays.{key}",
@@ -438,6 +839,26 @@ def validate_arrays_for_kind(parity_kind: str, array_maps: Sequence[Mapping[str,
                     f"arrays.{key}",
                     f"complex dtype {np_arr.dtype} for {key!r} is forbidden under {parity_kind!r} (no silent cast to real)",
                 ))
+
+
+def check_nonfinite_arrays(
+    ours_arrays: Mapping[str, Any],
+    ref_arrays: Mapping[str, Any],
+    *,
+    allow_all_nonfinite_matching_masks: bool = False,
+) -> str | None:
+    """Return a degeneracy reason if any numeric array contains NaN/Inf (unless matching bug_compatible)."""
+    if allow_all_nonfinite_matching_masks:
+        return None
+    for side, amap in (("ours", ours_arrays), ("ref", ref_arrays)):
+        for key in sorted(amap):
+            arr = amap[key]
+            if isinstance(arr, StringArray) or getattr(arr, "dtype", None) == STRING_DTYPE:
+                continue
+            np_arr = np.asarray(arr)
+            if np.issubdtype(np_arr.dtype, np.floating) and not np.all(np.isfinite(np_arr)):
+                return f"non-finite values in {side} array {key!r}"
+    return None
 
 
 def _has_fallback_spec(decl: Mapping[str, Any]) -> bool:
@@ -1415,6 +1836,437 @@ def resolve_precision_amplification(
 # ---------------------------------------------------------------------------
 
 
+def validate_metric_source_ast(
+    source_text: str,
+    *,
+    requires_scipy: bool = False,
+    field: str = "use.metric.impl",
+) -> None:
+    """Enforce closed import allowlist and hardened AST dunder/frame/format blocklist."""
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError as exc:
+        raise ParityValidationError(
+            _issue("G12_PLUGIN_UNSAFE_AST", field, f"metric syntax error: {exc}")
+        ) from exc
+    allowed_roots = _METRIC_ALLOWED_STDLIB | {"numpy"} | ({"scipy"} if requires_scipy else set())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                if root not in allowed_roots:
+                    raise ParityValidationError(
+                        _issue("G12_PLUGIN_DISALLOWED_IMPORT", field, f"disallowed import {alias.name!r}")
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            if node.level != 0 or not node.module:
+                raise ParityValidationError(
+                    _issue("G12_PLUGIN_DISALLOWED_IMPORT", field, "relative imports are forbidden in metrics")
+                )
+            root = node.module.split(".", 1)[0]
+            if root not in allowed_roots:
+                raise ParityValidationError(
+                    _issue("G12_PLUGIN_DISALLOWED_IMPORT", field, f"disallowed import from {node.module!r}")
+                )
+        elif isinstance(node, ast.Attribute):
+            if (
+                (node.attr.startswith("__") and node.attr.endswith("__"))
+                or node.attr.startswith(_METRIC_BANNED_ATTR_PREFIXES)
+                or node.attr in _METRIC_BANNED_ATTR_EXACT
+            ):
+                raise ParityValidationError(
+                    _issue("G12_PLUGIN_UNSAFE_AST", field, f"disallowed attribute access '.{node.attr}'")
+                )
+        elif isinstance(node, ast.Name):
+            if node.id in _METRIC_BANNED_NAMES or (node.id.startswith("__") and node.id.endswith("__")):
+                raise ParityValidationError(
+                    _issue("G12_PLUGIN_UNSAFE_AST", field, f"disallowed identifier {node.id!r}")
+                )
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name.startswith("__") and node.name.endswith("__"):
+                raise ParityValidationError(
+                    _issue("G12_PLUGIN_UNSAFE_AST", field, f"disallowed dunder definition {node.name!r}")
+                )
+        elif isinstance(node, ast.arg):
+            if node.arg.startswith("__") and node.arg.endswith("__"):
+                raise ParityValidationError(
+                    _issue("G12_PLUGIN_UNSAFE_AST", field, f"disallowed dunder argument {node.arg!r}")
+                )
+        elif isinstance(node, ast.JoinedStr):
+            for fv in node.values:
+                if isinstance(fv, ast.FormattedValue) and fv.format_spec is not None:
+                    for sub in ast.walk(fv.format_spec):
+                        if isinstance(sub, (ast.Attribute, ast.Subscript)):
+                            raise ParityValidationError(
+                                _issue(
+                                    "G12_PLUGIN_UNSAFE_AST",
+                                    field,
+                                    "attribute/subscript in f-string format_spec is forbidden",
+                                )
+                            )
+
+
+def _git_toplevel_and_remotes(path: Path) -> tuple[Path | None, set[str]]:
+    top: Path | None = None
+    remotes: set[str] = set()
+    probe = path if path.is_dir() else path.parent
+    if not probe.exists():
+        return None, remotes
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(probe), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            top = Path(res.stdout.strip()).resolve()
+    except OSError:
+        return None, remotes
+    if top is not None:
+        try:
+            r2 = subprocess.run(
+                ["git", "-C", str(top), "remote", "-v"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if r2.returncode == 0:
+                for line in r2.stdout.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        norm = normalize_repo_url(parts[1])
+                        if norm:
+                            remotes.add(norm)
+        except OSError:
+            pass
+    return top, remotes
+
+
+def _is_stdlib_or_site_path(p: Path) -> bool:
+    s = str(p)
+    return "site-packages" in s or "dist-packages" in s or s.startswith(sys.prefix) or s.startswith(sys.base_prefix)
+
+
+def collect_forbidden_metric_roots(
+    *,
+    evidence_script_paths: Sequence[Path] = (),
+    evidence_script_shas: Sequence[str] = (),
+    target_repo_roots: Sequence[str | Path] = (),
+    reference_repo_roots: Sequence[str | Path] = (),
+    loaded_files: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
+) -> tuple[set[Path], set[Path], set[tuple[int, int]], set[str], set[str]]:
+    """Collect forbidden (dirs, files, inodes, sha256s, git_remotes) for file_pinned metric isolation."""
+    forbidden_dirs: set[Path] = set()
+    forbidden_files: set[Path] = set()
+    forbidden_inodes: set[tuple[int, int]] = set()
+    forbidden_shas: set[str] = {str(s).strip().lower() for s in evidence_script_shas if str(s).strip()}
+    forbidden_remotes: set[str] = set()
+
+    def _add_file(fp: Path) -> None:
+        try:
+            res = fp.resolve(strict=True)
+        except OSError:
+            return
+        forbidden_files.add(res)
+        try:
+            st = res.stat()
+            forbidden_inodes.add((st.st_dev, st.st_ino))
+        except OSError:
+            pass
+        if res.is_file():
+            with contextlib.suppress(OSError):
+                forbidden_shas.add(hashlib.sha256(res.read_bytes()).hexdigest())
+
+    for raw_ep in evidence_script_paths:
+        ep = Path(raw_ep)
+        _add_file(ep)
+        try:
+            cur = ep.resolve().parent
+        except OSError:
+            cur = ep.parent
+        forbidden_dirs.add(cur)
+        while (cur / "__init__.py").is_file():
+            forbidden_dirs.add(cur)
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+
+    def _add_repo_spec(raw: str | Path) -> None:
+        s = str(raw).strip()
+        if not s:
+            return
+        if s.startswith("file://"):
+            s = s[len("file://") :]
+        cand = Path(s)
+        if cand.exists():
+            res = cand.resolve()
+            if res.is_file():
+                _add_file(res)
+                res = res.parent
+            forbidden_dirs.add(res)
+            top, rems = _git_toplevel_and_remotes(res)
+            if top is not None:
+                forbidden_dirs.add(top)
+            forbidden_remotes.update(rems)
+        else:
+            norm = normalize_repo_url(s)
+            if norm:
+                forbidden_remotes.add(norm)
+
+    ws_env = os.environ.get("BTH_WORKSPACE_ROOT", "").strip()
+    if ws_env:
+        _add_repo_spec(ws_env)
+    for item in target_repo_roots:
+        _add_repo_spec(item)
+    for item in reference_repo_roots:
+        _add_repo_spec(item)
+
+    lf_list: list[Mapping[str, Any]] = []
+    if isinstance(loaded_files, Mapping):
+        lf_list = [loaded_files]
+    elif isinstance(loaded_files, Sequence):
+        lf_list = [x for x in loaded_files if isinstance(x, Mapping)]
+    for lf in lf_list:
+        for mod_row in lf.get("modules") or ():
+            if not isinstance(mod_row, Mapping):
+                continue
+            raw_p = mod_row.get("path")
+            if isinstance(raw_p, str) and raw_p.strip():
+                mp = Path(raw_p.strip()).expanduser()
+                if mp.is_file() and not _is_stdlib_or_site_path(mp):
+                    _add_file(mp)
+                    m_sha = mod_row.get("sha256")
+                    if isinstance(m_sha, str) and is_sha256_hex(m_sha.strip().lower()):
+                        forbidden_shas.add(m_sha.strip().lower())
+
+    return forbidden_dirs, forbidden_files, forbidden_inodes, forbidden_shas, forbidden_remotes
+
+
+def _check_path_not_in_forbidden_roots(
+    metric_path: Path,
+    metric_bytes: bytes,
+    *,
+    forbidden: tuple[set[Path], set[Path], set[tuple[int, int]], set[str], set[str]],
+) -> None:
+    f_dirs, f_files, f_inodes, f_shas, f_remotes = forbidden
+    resolved = metric_path.resolve(strict=True)
+    if resolved in f_files or any(d == resolved or d in resolved.parents for d in f_dirs):
+        raise ParityValidationError(
+            _issue(
+                "G12_PLUGIN_BOUNDARY_VIOLATION",
+                "use.metric.impl",
+                f"file_pinned metric {resolved} resides inside forbidden evidence/target/reference root",
+            )
+        )
+    st = resolved.stat()
+    if (st.st_dev, st.st_ino) in f_inodes:
+        raise ParityValidationError(
+            _issue(
+                "G12_PLUGIN_BOUNDARY_VIOLATION",
+                "use.metric.impl",
+                f"file_pinned metric {resolved} shares inode with forbidden file",
+            )
+        )
+    digest = hashlib.sha256(metric_bytes).hexdigest()
+    if digest in f_shas:
+        raise ParityValidationError(
+            _issue(
+                "G12_PLUGIN_BOUNDARY_VIOLATION",
+                "use.metric.impl",
+                f"file_pinned metric {resolved} sha256 matches forbidden evidence/target/reference file",
+            )
+        )
+    if f_remotes:
+        _top, metric_remotes = _git_toplevel_and_remotes(resolved.parent)
+        overlap = metric_remotes & f_remotes
+        if overlap:
+            raise ParityValidationError(
+                _issue(
+                    "G12_PLUGIN_BOUNDARY_VIOLATION",
+                    "use.metric.impl",
+                    f"file_pinned metric {resolved} git remote {sorted(overlap)} matches target/reference checkout",
+                )
+            )
+
+
+def resolve_file_pinned_metric_bytes(
+    *,
+    rel_file: str,
+    expected_sha256: str,
+    requires_scipy: bool = False,
+    record_root: Path | None = None,
+    store: ParityStore | None = None,
+    prefer_cas_metrics: bool = False,
+    evidence_script_paths: Sequence[Path] = (),
+    evidence_script_shas: Sequence[str] = (),
+    target_repo_roots: Sequence[str | Path] = (),
+    reference_repo_roots: Sequence[str | Path] = (),
+    loaded_files: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
+) -> bytes:
+    """Resolve, boundary-check, sha-verify, and AST-check a ``file_pinned`` metric."""
+    exp_sha = expected_sha256.strip().lower()
+    if not is_sha256_hex(exp_sha):
+        raise ParityValidationError(
+            _issue("G12_PLUGIN_INVALID_IMPL", "use.metric.impl", f"invalid sha256 pin {expected_sha256!r}")
+        )
+
+    rel_parts = PurePosixPath(rel_file).parts
+    if (
+        not rel_file
+        or rel_file.startswith("/")
+        or "\\" in rel_file
+        or not rel_file.endswith(".py")
+        or any(p in ("", ".", "..") for p in rel_parts)
+    ):
+        raise ParityValidationError(
+            _issue("G12_PLUGIN_INVALID_IMPL", "use.metric.impl", f"unsafe file_pinned path {rel_file!r}")
+        )
+
+    metric_bytes: bytes
+    if prefer_cas_metrics:
+        if store is None or not store.has(exp_sha):
+            raise ParityValidationError(
+                _issue(
+                    "G12_PLUGIN_REFUSED",
+                    "use.metric.impl",
+                    f"file_pinned metric CAS blob {exp_sha} not found in store",
+                )
+            )
+        metric_bytes = store.get_bytes(exp_sha)
+    elif record_root is not None:
+        root_res = record_root.resolve()
+        cur = root_res
+        for seg in rel_parts:
+            cur = cur / seg
+            try:
+                st = cur.lstat()
+            except OSError as exc:
+                raise ParityValidationError(
+                    _issue("G12_PLUGIN_REFUSED", "use.metric.impl", f"file_pinned metric missing: {cur} ({exc})")
+                ) from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise ParityValidationError(
+                    _issue(
+                        "G12_PLUGIN_BOUNDARY_VIOLATION",
+                        "use.metric.impl",
+                        f"file_pinned metric path contains symlink: {cur}",
+                    )
+                )
+        resolved = cur.resolve(strict=True)
+        if root_res not in resolved.parents:
+            raise ParityValidationError(
+                _issue("G12_PLUGIN_INVALID_IMPL", "use.metric.impl", f"file_pinned path escapes record_root: {resolved}")
+            )
+        metric_bytes = resolved.read_bytes()
+        forbidden = collect_forbidden_metric_roots(
+            evidence_script_paths=evidence_script_paths,
+            evidence_script_shas=evidence_script_shas,
+            target_repo_roots=target_repo_roots,
+            reference_repo_roots=reference_repo_roots,
+            loaded_files=loaded_files,
+        )
+        _check_path_not_in_forbidden_roots(resolved, metric_bytes, forbidden=forbidden)
+    elif store is not None and store.has(exp_sha):
+        metric_bytes = store.get_bytes(exp_sha)
+    else:
+        raise ParityValidationError(
+            _issue("G12_PLUGIN_REFUSED", "use.metric.impl", f"cannot resolve file_pinned metric {rel_file!r}")
+        )
+
+    actual_sha = hashlib.sha256(metric_bytes).hexdigest()
+    if actual_sha != exp_sha:
+        raise ParityValidationError(
+            _issue(
+                "G12_PLUGIN_REFUSED",
+                "use.metric.impl",
+                f"file_pinned metric sha256 mismatch: expected {exp_sha}, got {actual_sha}",
+            )
+        )
+    try:
+        src_text = metric_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ParityValidationError(
+            _issue("G12_PLUGIN_UNSAFE_AST", "use.metric.impl", f"file_pinned metric is not UTF-8: {exc}")
+        ) from exc
+    validate_metric_source_ast(src_text, requires_scipy=requires_scipy)
+    return metric_bytes
+
+
+def derive_metric_seed(
+    *,
+    record_id: str,
+    cell_id: str,
+    metric_sha256: str,
+    kwargs_sha256: str,
+) -> int:
+    """Derive deterministic 128-bit integer seed for stochastic declared metrics."""
+    token = f"{record_id}:{cell_id}:{metric_sha256}:{kwargs_sha256}".encode()
+    return int.from_bytes(hashlib.sha256(token).digest()[:16], "big")
+
+
+def pool_arrays_for_use(
+    raw_pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
+    *,
+    pooling_layout: str = "concat_axis0",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Uniformly pool raw array maps across >= 1 runs preserving ND tensor axes."""
+    if not raw_pairs:
+        return {}, {}
+    common_keys = sorted(
+        set.intersection(*(set(o.keys()) & set(r.keys()) for o, r in raw_pairs))
+    )
+    if not common_keys:
+        raise ValueError("no common array keys across pooled runs")
+    pooled_ours: dict[str, Any] = {}
+    pooled_ref: dict[str, Any] = {}
+    for k in common_keys:
+        o_parts = [o[k] for o, _r in raw_pairs]
+        r_parts = [r[k] for _o, r in raw_pairs]
+        for side_name, parts, out_map in (("ours", o_parts, pooled_ours), ("ref", r_parts, pooled_ref)):
+            if all(isinstance(p, StringArray) for p in parts):
+                out_map[k] = StringArray.from_sequence([s for p in parts for s in p.to_list()])
+            elif any(isinstance(p, StringArray) for p in parts):
+                raise ValueError(f"mixed StringArray and numeric arrays for {side_name}.{k}")
+            else:
+                arrs = [np.asarray(p) for p in parts]
+                if pooling_layout == "stack_axis0":
+                    ref_shape = arrs[0].shape
+                    if any(a.shape != ref_shape for a in arrs[1:]):
+                        raise ValueError(f"stack_axis0 shape mismatch for {side_name}.{k}")
+                    out_map[k] = np.stack(arrs, axis=0)
+                else:
+                    if any(a.ndim < 1 for a in arrs):
+                        raise ValueError(f"concat_axis0 requires ndim >= 1 for {side_name}.{k}")
+                    tail_shape = arrs[0].shape[1:]
+                    if any(a.ndim != arrs[0].ndim or a.shape[1:] != tail_shape for a in arrs[1:]):
+                        raise ValueError(f"concat_axis0 trailing shape mismatch for {side_name}.{k}")
+                    out_map[k] = np.concatenate(arrs, axis=0)
+    return pooled_ours, pooled_ref
+
+
+def _compute_ref_scale(
+    ref_arrays: Mapping[str, Any],
+    *,
+    mask_keys: Collection[str] = (),
+) -> float:
+    mask_set = set(mask_keys)
+    scales: list[float] = []
+    for k in sorted(ref_arrays):
+        if k in mask_set:
+            continue
+        arr = np.asarray(ref_arrays[k])
+        if arr.dtype.kind == "b" or not np.issubdtype(arr.dtype, np.number):
+            continue
+        f = arr.astype(np.float64, copy=False)
+        if f.size == 0 or not np.all(np.isfinite(f)):
+            continue
+        scales.append(float(np.sqrt(np.mean(f * f))))
+    return max(scales) if scales else 0.0
+
+
 def run_plugin_metric_subprocess(
     *,
     impl: str,
@@ -1424,23 +2276,69 @@ def run_plugin_metric_subprocess(
     kwargs: Mapping[str, Any] | None = None,
     evidence_script_paths: Sequence[Path] = (),
     evidence_script_shas: Sequence[str] = (),
+    metric_spec: Mapping[str, Any] | None = None,
+    record_root: Path | None = None,
+    store: ParityStore | None = None,
+    prefer_cas_metrics: bool = False,
+    target_repo_roots: Sequence[str | Path] = (),
+    reference_repo_roots: Sequence[str | Path] = (),
+    loaded_files: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
+    record_id: str = "",
+    cell_id: str = "",
+    parity_mode: str = "confirmatory",
+    require_ci: bool = True,
+    require_p_value: bool = False,
 ) -> dict[str, Any]:
-    """Execute a third-party plugin metric in an isolated child Python subprocess."""
-    import tempfile
+    """Execute a declared entry_point or file_pinned metric in a two-phase hardened Python subprocess."""
+    spec_dict: dict[str, Any] = dict(metric_spec or {})
+    spec_dict.setdefault("id", metric_id)
+    spec_dict.setdefault("impl", impl)
+    issues: list[ValidationIssue] = []
+    parsed = parse_use_metric_spec(spec_dict, parity_mode=parity_mode, prefix="use.metric", issues=issues)
+    if issues:
+        raise ParityValidationError(issues)
 
-    raw_impl, has_pin, expected_sha = impl.partition("@")
-    if ":" not in raw_impl:
-        raise ParityValidationError(_issue("G12_PLUGIN_INVALID_IMPL", "use.metric.impl", f"plugin impl must be module:attr[@sha256], got {impl!r}"))
-    module_name, attr_name = raw_impl.split(":", 1)
-    if not module_name.strip() or not attr_name.strip():
-        raise ParityValidationError(_issue("G12_PLUGIN_INVALID_IMPL", "use.metric.impl", f"plugin impl must be module:attr[@sha256], got {impl!r}"))
-    norm_pin: str | None = None
-    if has_pin:
-        norm_pin = expected_sha.strip().lower()
-        if not is_sha256_hex(norm_pin):
-            raise ParityValidationError(_issue("G12_PLUGIN_INVALID_IMPL", "use.metric.impl", f"plugin impl @sha256 pin must be 64-hex, got {expected_sha!r}"))
+    source_kind = str(parsed["source"])
+    requires_scipy = bool(parsed["requires_scipy"])
+    stochastic = bool(parsed["stochastic"])
+    declared_kwargs = dict(parsed["kwargs"])
+    kwargs_sha = str(parsed["kwargs_sha256"])
+    effective_kwargs = {**dict(kwargs or {}), **declared_kwargs}
+
+    metric_bytes: bytes | None = None
+    if source_kind == "file_pinned":
+        metric_bytes = resolve_file_pinned_metric_bytes(
+            rel_file=str(parsed["file"]),
+            expected_sha256=str(parsed["sha256"]),
+            requires_scipy=requires_scipy,
+            record_root=record_root,
+            store=store,
+            prefer_cas_metrics=prefer_cas_metrics,
+            evidence_script_paths=evidence_script_paths,
+            evidence_script_shas=evidence_script_shas,
+            target_repo_roots=target_repo_roots,
+            reference_repo_roots=reference_repo_roots,
+            loaded_files=loaded_files,
+        )
+        metric_sha = str(parsed["sha256"])
+    else:
+        metric_sha = str(parsed["sha256"])
+
+    seed_val: int | None = None
+    if stochastic:
+        seed_val = derive_metric_seed(
+            record_id=record_id,
+            cell_id=cell_id,
+            metric_sha256=metric_sha,
+            kwargs_sha256=kwargs_sha,
+        )
 
     sanitized_env = {k: os.environ[k] for k in _PLUGIN_ENV_ALLOWLIST if k in os.environ}
+    sanitized_env["OMP_NUM_THREADS"] = "1"
+    sanitized_env["OPENBLAS_NUM_THREADS"] = "1"
+    sanitized_env["MKL_NUM_THREADS"] = "1"
+    sanitized_env["NUMEXPR_NUM_THREADS"] = "1"
+    sanitized_env["PYTHONHASHSEED"] = "0"
 
     with tempfile.TemporaryDirectory(prefix="bth_plugin_") as tmp_dir:
         tmp = Path(tmp_dir)
@@ -1449,28 +2347,41 @@ def run_plugin_metric_subprocess(
         cfg_p = tmp / "req.json"
         ours_p.write_bytes(encode_npz(dict(ours_arrays)))
         ref_p.write_bytes(encode_npz(dict(ref_arrays)))
-        cfg_p.write_text(
-            json.dumps(
-                {
-                    "module_name": module_name.strip(),
-                    "attr_name": attr_name.strip(),
-                    "metric_id": metric_id,
-                    "expected_sha256": norm_pin,
-                    "ours_npz": str(ours_p),
-                    "ref_npz": str(ref_p),
-                    "kwargs": dict(kwargs or {}),
-                    "evidence_script_paths": [str(p) for p in evidence_script_paths],
-                    "evidence_script_shas": list(evidence_script_shas),
-                }
-            ),
-            encoding="utf-8",
-        )
+        staged_metric_p: Path | None = None
+        if metric_bytes is not None:
+            staged_metric_p = tmp / "staged_metric.py"
+            staged_metric_p.write_bytes(metric_bytes)
+
+        req_payload: dict[str, Any] = {
+            "source_kind": source_kind,
+            "module_name": str(parsed["module"]),
+            "attr_name": str(parsed["attr"]),
+            "metric_id": metric_id,
+            "expected_sha256": metric_sha,
+            "package": str(parsed["package_raw"] or parsed["package"]),
+            "version": str(parsed["version"]),
+            "entry_point": str(parsed["entry_point"]),
+            "wheel_sha256": str(parsed["wheel_sha256"]),
+            "requires_scipy": requires_scipy,
+            "stochastic": stochastic,
+            "parity_mode": parity_mode,
+            "ours_npz": str(ours_p),
+            "ref_npz": str(ref_p),
+            "kwargs": effective_kwargs,
+        }
+        if staged_metric_p is not None:
+            req_payload["metric_file_path"] = str(staged_metric_p)
+        if seed_val is not None:
+            req_payload["seed"] = seed_val
+
+        cfg_p.write_text(json.dumps(req_payload), encoding="utf-8")
         try:
             proc = subprocess.run(
-                [sys.executable, "-c", _PLUGIN_CHILD_CODE, str(cfg_p)],
+                [sys.executable, "-E", "-s", "-P", "-c", _PLUGIN_CHILD_CODE, str(cfg_p)],
                 capture_output=True,
                 text=True,
                 env=sanitized_env,
+                cwd=str(tmp),
                 timeout=30,
                 check=False,
             )
@@ -1478,9 +2389,20 @@ def run_plugin_metric_subprocess(
             raise ParityValidationError(
                 _issue("G12_PLUGIN_REFUSED", "use.metric.impl", f"plugin metric {impl!r} timed out after 30s")
             ) from exc
+
     if proc.returncode != 0:
+        err_code = "G12_PLUGIN_REFUSED"
         err_msg = proc.stdout.strip() or proc.stderr.strip() or f"plugin subprocess failed with code {proc.returncode}"
-        raise ParityValidationError(_issue("G12_PLUGIN_REFUSED", "use.metric.impl", err_msg))
+        try:
+            err_obj = json.loads(proc.stdout)
+            if isinstance(err_obj, Mapping) and err_obj.get("error"):
+                err_msg = str(err_obj["error"])
+                if isinstance(err_obj.get("error_code"), str) and err_obj["error_code"].strip():
+                    err_code = str(err_obj["error_code"]).strip()
+        except ValueError:
+            pass
+        raise ParityValidationError(_issue(err_code, "use.metric.impl", err_msg))
+
     try:
         out = json.loads(proc.stdout)
     except ValueError as exc:
@@ -1492,14 +2414,39 @@ def run_plugin_metric_subprocess(
             _issue("G12_PLUGIN_REFUSED", "use.metric.impl", "plugin metric output missing 'result' dict")
         )
     res = dict(out["result"])
-    for req_key in ("value", "ci_low", "ci_high"):
-        if req_key not in res or not _is_non_bool_finite_number(res[req_key]):
+    if res.get("undefined") is True:
+        reason = res.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
             raise ParityValidationError(
-                _issue("G12_PLUGIN_REFUSED", "use.metric.impl", f"plugin metric result missing finite {req_key!r}")
+                _issue("G12_PLUGIN_REFUSED", "use.metric.impl", "plugin metric returned undefined=true without non-empty reason")
             )
-    if float(res["ci_low"]) > float(res["ci_high"]):
+        res.setdefault("plugin_metric", True)
+        res.setdefault("metric_id", metric_id)
+        return res
+
+    if "value" not in res or not _is_non_bool_finite_number(res["value"]):
+        raise ParityValidationError(
+            _issue("G12_PLUGIN_REFUSED", "use.metric.impl", "plugin metric result missing finite 'value'")
+        )
+    if require_ci:
+        for req_key in ("ci_low", "ci_high"):
+            if req_key not in res or not _is_non_bool_finite_number(res[req_key]):
+                raise ParityValidationError(
+                    _issue("G12_PLUGIN_REFUSED", "use.metric.impl", f"plugin metric result missing finite {req_key!r}")
+                )
+    elif ("ci_low" in res and res["ci_low"] is not None) or ("ci_high" in res and res["ci_high"] is not None):
+        for req_key in ("ci_low", "ci_high"):
+            if req_key not in res or not _is_non_bool_finite_number(res[req_key]):
+                raise ParityValidationError(
+                    _issue("G12_PLUGIN_REFUSED", "use.metric.impl", f"plugin metric partial interval missing finite {req_key!r}")
+                )
+    if res.get("ci_low") is not None and res.get("ci_high") is not None and float(res["ci_low"]) > float(res["ci_high"]):
         raise ParityValidationError(
             _issue("G12_PLUGIN_REFUSED", "use.metric.impl", "plugin metric returned ci_low > ci_high")
+        )
+    if require_p_value and (res.get("p_value") is None or not _is_non_bool_finite_number(res["p_value"])):
+        raise ParityValidationError(
+            _issue("G12_PLUGIN_REFUSED", "use.metric.impl", "plugin metric missing finite p_value required for holm")
         )
     if (
         "p_value" in res
@@ -1593,6 +2540,152 @@ def _eval_builtin_metric_result(
     raise ParityValidationError(_issue("G10_UNSUPPORTED_KIND", "use.parity_kind", f"unsupported non-exact kind {parity_kind!r}"))
 
 
+def verify_entry_point_metric_installed(
+    metric_spec: Mapping[str, Any],
+    *,
+    parity_mode: str = "confirmatory",
+) -> None:
+    """Verify an ``entry_point`` metric distribution, origin, RECORD, and editable policy."""
+    import importlib.metadata
+    import importlib.util
+
+    from packaging.utils import canonicalize_name
+    from packaging.version import Version
+
+    parsed = parse_use_metric_spec(metric_spec, parity_mode=parity_mode, prefix="use.metric")
+    if parsed["source"] != "entry_point":
+        return
+    pkg_decl = str(parsed["package_raw"] or parsed["package"] or "").partition("[")[0].strip()
+    ver_decl = str(parsed["version"] or "").strip()
+    ep_decl = str(parsed["entry_point"] or parsed["id"] or "").strip()
+    mod_name = str(parsed["module"] or "").strip()
+    attr_name = str(parsed["attr"] or "").strip()
+    expected_sha = str(parsed["sha256"] or "").strip().lower()
+    wheel_sha_decl = str(parsed["wheel_sha256"] or "").strip().lower()
+
+    matches = []
+    for ep in importlib.metadata.entry_points(group="bathos.parity_metrics"):
+        if ep.dist is None:
+            continue
+        ep_mod, _, ep_attr = str(getattr(ep, "value", "")).partition(":")
+        ep_attr = ep_attr.split()[0] if ep_attr else ""
+        if pkg_decl:
+            dist_name = canonicalize_name(str(ep.dist.metadata.get("Name") or ""))
+            if dist_name != canonicalize_name(pkg_decl):
+                continue
+        if ver_decl:
+            try:
+                if Version(str(ep.dist.version)) != Version(ver_decl):
+                    continue
+            except Exception:
+                continue
+        if ep_decl and (pkg_decl or metric_spec.get("entry_point")) and ep.name != ep_decl:
+            continue
+        if mod_name and ep_mod.strip() != mod_name:
+            continue
+        if attr_name and ep_attr.strip() != attr_name:
+            continue
+        matches.append(ep)
+    if len(matches) != 1:
+        raise ParityValidationError(
+            _issue(
+                "METRIC_PLUGIN_UNAVAILABLE",
+                "use.metric",
+                f"entry_point {ep_decl!r} ({pkg_decl}=={ver_decl}) unavailable or ambiguous (matches={len(matches)})",
+            )
+        )
+    ep = matches[0]
+    dist = ep.dist
+    if dist is None:
+        raise ParityValidationError(
+            _issue("METRIC_PLUGIN_UNAVAILABLE", "use.metric", f"entry_point {ep_decl!r} has no distribution")
+        )
+    ep_mod_name = str(ep.value).partition(":")[0].strip()
+    spec = importlib.util.find_spec(ep_mod_name)
+    if spec is None or spec.origin is None:
+        raise ParityValidationError(
+            _issue("METRIC_PLUGIN_UNAVAILABLE", "use.metric", f"entry_point module {ep_mod_name!r} has no origin")
+        )
+    origin = Path(spec.origin).resolve(strict=True)
+    dist_root = Path(str(dist.locate_file(""))).resolve(strict=True)
+    dist_files = {(dist_root / str(f)).resolve() for f in (dist.files or ())}
+    if origin not in dist_files:
+        raise ParityValidationError(
+            _issue("G12_PLUGIN_REFUSED", "use.metric", f"entry_point origin {origin} is not owned by {dist.metadata['Name']}")
+        )
+    origin_bytes = origin.read_bytes()
+    origin_sha = hashlib.sha256(origin_bytes).hexdigest()
+    if expected_sha and origin_sha != expected_sha:
+        raise ParityValidationError(
+            _issue("G12_PLUGIN_REFUSED", "use.metric", f"entry_point sha256 mismatch: expected {expected_sha}, got {origin_sha}")
+        )
+    rec_txt = dist.read_text("RECORD")
+    rec_map: dict[Path, str] = {}
+    if rec_txt:
+        for row in csv.reader(io.StringIO(rec_txt)):
+            if len(row) >= 2 and row[1].startswith("sha256="):
+                try:
+                    rec_map[(dist_root / row[0]).resolve()] = row[1][len("sha256=") :].rstrip("=")
+                except OSError:
+                    continue
+    exp_b64 = base64.urlsafe_b64encode(hashlib.sha256(origin_bytes).digest()).rstrip(b"=").decode("ascii")
+    if origin not in rec_map or rec_map[origin] != exp_b64:
+        raise ParityValidationError(
+            _issue("G12_PLUGIN_REFUSED", "use.metric", f"entry_point origin {origin.name} failed .dist-info/RECORD verification")
+        )
+    du_raw = dist.read_text("direct_url.json")
+    if du_raw:
+        du = json.loads(du_raw)
+        is_editable = bool((du.get("dir_info") or {}).get("editable")) or (
+            str(du.get("url", "")).startswith("file://") and "dir_info" in du
+        )
+        if is_editable and parity_mode == "confirmatory":
+            raise ParityValidationError(
+                _issue(
+                    "G12_PLUGIN_EDITABLE_FORBIDDEN",
+                    "use.metric",
+                    f"editable entry_point package {dist.metadata['Name']!r} is forbidden in confirmatory mode",
+                )
+            )
+        if wheel_sha_decl:
+            arch_sha = str(((du.get("archive_info") or {}).get("hashes") or {}).get("sha256") or "").strip().lower()
+            if arch_sha and arch_sha != wheel_sha_decl:
+                raise ParityValidationError(
+                    _issue("G12_PLUGIN_REFUSED", "use.metric", f"entry_point wheel_sha256 mismatch: expected {wheel_sha_decl}, got {arch_sha}")
+                )
+
+
+def _mask_keys_from_use(use: Mapping[str, Any]) -> tuple[str, ...]:
+    metric = use.get("metric")
+    if not isinstance(metric, Mapping):
+        return ()
+    kwargs = metric.get("kwargs")
+    if not isinstance(kwargs, Mapping):
+        return ()
+    mk = kwargs.get("mask_key")
+    return (str(mk),) if isinstance(mk, str) and mk.strip() else ()
+
+
+def _is_custom_metric_use(use: Mapping[str, Any]) -> bool:
+    _mid, impl = _metric_id_and_impl(use)
+    return bool(impl and not impl.startswith("bathos.parity.metrics:"))
+
+
+def _check_min_n_violation(use: Mapping[str, Any], plugin_res: Mapping[str, Any]) -> str | None:
+    raw_min_n = use.get("min_n")
+    raw_n = plugin_res.get("n")
+    if raw_min_n is None or raw_n is None or isinstance(raw_n, bool):
+        return None
+    try:
+        n_val = int(raw_n)
+        min_val = int(raw_min_n)
+    except (TypeError, ValueError):
+        return None
+    if n_val < min_val:
+        return f"sample size n={n_val} < declared min_n={min_val}"
+    return None
+
+
 def evaluate_approximate_kind(
     *,
     use: Mapping[str, Any],
@@ -1602,9 +2695,19 @@ def evaluate_approximate_kind(
     evidence_script_paths: Sequence[Path] = (),
     evidence_script_shas: Sequence[str] = (),
     allow_all_nonfinite_matching_masks: bool = False,
+    record_root: Path | None = None,
+    store: ParityStore | None = None,
+    prefer_cas_metrics: bool = False,
+    target_repo_roots: Sequence[str | Path] = (),
+    reference_repo_roots: Sequence[str | Path] = (),
+    loaded_files: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
+    record_id: str = "",
+    cell_id: str = "",
+    parity_mode: str = "confirmatory",
 ) -> dict[str, Any]:
     """Grade ``approximate`` trade-off parity cells against tolerance / quality_budget."""
-    validate_arrays_for_kind("approximate", [ours_arrays, ref_arrays])
+    mask_keys = _mask_keys_from_use(use)
+    validate_arrays_for_kind("approximate", [ours_arrays, ref_arrays], allow_mask_keys=mask_keys)
     qb = use.get("quality_budget")
     qb_map = qb if isinstance(qb, Mapping) else {}
 
@@ -1634,26 +2737,89 @@ def evaluate_approximate_kind(
         rtol = 0.0
 
     metric_id, impl = _metric_id_and_impl(use)
+    metric_tbl = use.get("metric") if isinstance(use.get("metric"), Mapping) else None
     if impl and not impl.startswith("bathos.parity.metrics:"):
-        plugin_res = run_plugin_metric_subprocess(
-            impl=impl,
-            metric_id=metric_id or str(use.get("quality_metric") or "approximate"),
-            ours_arrays=ours_arrays,
-            ref_arrays=ref_arrays,
-            kwargs={"atol": atol, "rtol": rtol, "quality_budget": qb if not isinstance(qb, Mapping) else dict(qb_map)},
-            evidence_script_paths=evidence_script_paths,
-            evidence_script_shas=evidence_script_shas,
+        nf_reason = check_nonfinite_arrays(
+            ours_arrays,
+            ref_arrays,
+            allow_all_nonfinite_matching_masks=allow_all_nonfinite_matching_masks,
         )
+        if nf_reason is not None:
+            return {
+                "verdict": "inconclusive",
+                "flags": ["degenerate_capture"],
+                "metric_values": {"metric_id": metric_id or "approximate", "reason": nf_reason},
+                "p_value": 1.0,
+            }
+        try:
+            plugin_res = run_plugin_metric_subprocess(
+                impl=impl,
+                metric_id=metric_id or str(use.get("quality_metric") or "approximate"),
+                ours_arrays=ours_arrays,
+                ref_arrays=ref_arrays,
+                kwargs={"atol": atol, "rtol": rtol, "quality_budget": qb if not isinstance(qb, Mapping) else dict(qb_map)},
+                evidence_script_paths=evidence_script_paths,
+                evidence_script_shas=evidence_script_shas,
+                metric_spec=metric_tbl,
+                record_root=record_root,
+                store=store,
+                prefer_cas_metrics=prefer_cas_metrics,
+                target_repo_roots=target_repo_roots,
+                reference_repo_roots=reference_repo_roots,
+                loaded_files=loaded_files,
+                record_id=record_id,
+                cell_id=cell_id,
+                parity_mode=parity_mode,
+                require_ci=False,
+                require_p_value=False,
+            )
+        except ParityMetricError as exc:
+            return {
+                "verdict": "inconclusive",
+                "flags": ["statistic_undefined"],
+                "metric_values": {"metric_id": metric_id or "approximate", "error": str(exc)},
+                "p_value": 1.0,
+            }
+        if plugin_res.get("undefined") is True:
+            return {
+                "verdict": "inconclusive",
+                "flags": ["statistic_undefined"],
+                "metric_values": plugin_res,
+                "p_value": 1.0,
+            }
+        min_n_err = _check_min_n_violation(use, plugin_res)
+        if min_n_err is not None:
+            return {
+                "verdict": "inconclusive",
+                "flags": ["statistic_undefined"],
+                "metric_values": {**plugin_res, "reason": min_n_err},
+                "p_value": 1.0,
+            }
+
+        if rtol == 0.0:
+            bound = atol
+        else:
+            ref_scale = _compute_ref_scale(ref_arrays, mask_keys=mask_keys)
+            bound = atol + rtol * ref_scale
+        ci_lo = plugin_res.get("ci_low")
         ci_hi = plugin_res.get("ci_high")
         val = plugin_res.get("value")
-        verdict = "fail"
-        flags: list[str] = ["kind_shortfall"]
-        bound = atol if atol > 0.0 else float(use.get("margin") or 0.0)
-        if (ci_hi is not None and float(ci_hi) <= bound) or (
-            val is not None and ci_hi is None and float(val) <= bound
-        ):
+        if ci_lo is not None and ci_hi is not None:
+            if float(ci_hi) <= bound:
+                verdict = "pass"
+                flags: list[str] = []
+            elif float(ci_lo) > bound:
+                verdict = "fail"
+                flags = ["kind_shortfall"]
+            else:
+                verdict = "inconclusive"
+                flags = []
+        elif val is not None and float(val) <= bound:
             verdict = "pass"
             flags = []
+        else:
+            verdict = "fail"
+            flags = ["kind_shortfall"]
         return {"verdict": verdict, "flags": flags, "metric_values": plugin_res, "p_value": plugin_res.get("p_value")}
 
     common = sorted(set(ours_arrays) & set(ref_arrays))
@@ -1733,6 +2899,15 @@ def evaluate_non_exact_kind(
     evidence_script_paths: Sequence[Path] = (),
     evidence_script_shas: Sequence[str] = (),
     allow_all_nonfinite_matching_masks: bool = False,
+    record_root: Path | None = None,
+    store: ParityStore | None = None,
+    prefer_cas_metrics: bool = False,
+    target_repo_roots: Sequence[str | Path] = (),
+    reference_repo_roots: Sequence[str | Path] = (),
+    loaded_files: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
+    record_id: str = "",
+    cell_id: str = "",
+    parity_mode: str = "confirmatory",
 ) -> dict[str, Any]:
     """Grade association, distributional, or approximate evidence (built-in or isolated plugin)."""
     if parity_kind == "approximate":
@@ -1744,21 +2919,81 @@ def evaluate_non_exact_kind(
             evidence_script_paths=evidence_script_paths,
             evidence_script_shas=evidence_script_shas,
             allow_all_nonfinite_matching_masks=allow_all_nonfinite_matching_masks,
+            record_root=record_root,
+            store=store,
+            prefer_cas_metrics=prefer_cas_metrics,
+            target_repo_roots=target_repo_roots,
+            reference_repo_roots=reference_repo_roots,
+            loaded_files=loaded_files,
+            record_id=record_id,
+            cell_id=cell_id,
+            parity_mode=parity_mode,
         )
-    validate_arrays_for_kind(parity_kind, [ours_arrays, ref_arrays])
+    mask_keys = _mask_keys_from_use(use)
+    validate_arrays_for_kind(parity_kind, [ours_arrays, ref_arrays], allow_mask_keys=mask_keys)
     eff_alpha = float(alpha if alpha is not None else use.get("alpha", 0.05))
     metric_id, impl = _metric_id_and_impl(use)
+    metric_tbl = use.get("metric") if isinstance(use.get("metric"), Mapping) else None
 
     if impl and not impl.startswith("bathos.parity.metrics:"):
-        plugin_res = run_plugin_metric_subprocess(
-            impl=impl,
-            metric_id=metric_id or "plugin",
-            ours_arrays=ours_arrays,
-            ref_arrays=ref_arrays,
-            kwargs={"alpha": eff_alpha, "threshold": _threshold_scalar(use), "delta": use.get("delta")},
-            evidence_script_paths=evidence_script_paths,
-            evidence_script_shas=evidence_script_shas,
+        nf_reason = check_nonfinite_arrays(
+            ours_arrays,
+            ref_arrays,
+            allow_all_nonfinite_matching_masks=allow_all_nonfinite_matching_masks,
         )
+        if nf_reason is not None:
+            return {
+                "verdict": "inconclusive",
+                "flags": ["degenerate_capture"],
+                "metric_values": {"metric_id": metric_id or "plugin", "alpha_adjusted": eff_alpha, "reason": nf_reason},
+                "p_value": 1.0,
+            }
+        require_p = str(use.get("multiplicity", "")).strip() == "holm"
+        try:
+            plugin_res = run_plugin_metric_subprocess(
+                impl=impl,
+                metric_id=metric_id or "plugin",
+                ours_arrays=ours_arrays,
+                ref_arrays=ref_arrays,
+                kwargs={"alpha": eff_alpha, "threshold": _threshold_scalar(use), "delta": use.get("delta")},
+                evidence_script_paths=evidence_script_paths,
+                evidence_script_shas=evidence_script_shas,
+                metric_spec=metric_tbl,
+                record_root=record_root,
+                store=store,
+                prefer_cas_metrics=prefer_cas_metrics,
+                target_repo_roots=target_repo_roots,
+                reference_repo_roots=reference_repo_roots,
+                loaded_files=loaded_files,
+                record_id=record_id,
+                cell_id=cell_id,
+                parity_mode=parity_mode,
+                require_ci=(parity_kind in {"association", "distributional"}),
+                require_p_value=require_p,
+            )
+        except ParityMetricError as exc:
+            return {
+                "verdict": "inconclusive",
+                "flags": ["statistic_undefined"],
+                "metric_values": {"metric_id": metric_id or "plugin", "error": str(exc), "alpha_adjusted": eff_alpha},
+                "p_value": 1.0,
+            }
+        if plugin_res.get("undefined") is True:
+            plugin_res.setdefault("alpha_adjusted", eff_alpha)
+            return {
+                "verdict": "inconclusive",
+                "flags": ["statistic_undefined"],
+                "metric_values": plugin_res,
+                "p_value": 1.0,
+            }
+        min_n_err = _check_min_n_violation(use, plugin_res)
+        if min_n_err is not None:
+            return {
+                "verdict": "inconclusive",
+                "flags": ["statistic_undefined"],
+                "metric_values": {**plugin_res, "alpha_adjusted": eff_alpha, "reason": min_n_err},
+                "p_value": 1.0,
+            }
         val = plugin_res.get("value")
         ci_lo = plugin_res.get("ci_low")
         ci_hi = plugin_res.get("ci_high")
@@ -1779,7 +3014,7 @@ def evaluate_non_exact_kind(
                 elif float(ci_lo) > delta or float(ci_hi) < -delta:
                     verdict = "fail"
                     flags.append("kind_shortfall")
-        plugin_res.setdefault("alpha_adjusted", eff_alpha)
+        plugin_res["alpha_adjusted"] = eff_alpha
         if val is not None:
             plugin_res["value"] = float(val)
         return {"verdict": verdict, "flags": flags, "metric_values": plugin_res, "p_value": plugin_res.get("p_value")}
@@ -1902,6 +3137,14 @@ def _recompute_cell_at_alpha(
     *,
     evidence_script_paths: Sequence[Path] = (),
     evidence_script_shas: Sequence[str] = (),
+    record_root: Path | None = None,
+    store: ParityStore | None = None,
+    prefer_cas_metrics: bool = False,
+    target_repo_roots: Sequence[str | Path] = (),
+    reference_repo_roots: Sequence[str | Path] = (),
+    loaded_files: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
+    record_id: str = "",
+    parity_mode: str = "confirmatory",
 ) -> dict[str, Any]:
     if str(cell.get("verdict", "")) not in {"pass", "inconclusive"}:
         return {}
@@ -1940,6 +3183,15 @@ def _recompute_cell_at_alpha(
         alpha=alpha_adj,
         evidence_script_paths=evidence_script_paths,
         evidence_script_shas=evidence_script_shas,
+        record_root=record_root,
+        store=store,
+        prefer_cas_metrics=prefer_cas_metrics,
+        target_repo_roots=target_repo_roots,
+        reference_repo_roots=reference_repo_roots,
+        loaded_files=loaded_files,
+        record_id=record_id,
+        cell_id=str(cell.get("cell_id", "")),
+        parity_mode=parity_mode,
     )
     achieved = [kind] if ev["verdict"] == "pass" else []
     non_ks_flags = [f for f in cell.get("flags", []) if f != "kind_shortfall"]
@@ -1960,6 +3212,14 @@ def apply_holm_multiplicity_to_cells(
     effective_uses_by_cell_id: Mapping[str, Mapping[str, Any]] | None = None,
     evidence_script_paths: Sequence[Path] = (),
     evidence_script_shas: Sequence[str] = (),
+    record_root: Path | None = None,
+    store: ParityStore | None = None,
+    prefer_cas_metrics: bool = False,
+    target_repo_roots: Sequence[str | Path] = (),
+    reference_repo_roots: Sequence[str | Path] = (),
+    loaded_files: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
+    record_id: str = "",
+    parity_mode: str = "confirmatory",
 ) -> None:
     """Apply step-down Holm adjustment in-place per use_id where multiplicity == 'holm'."""
     groups: dict[str, list[dict[str, Any]]] = {}
@@ -2030,6 +3290,14 @@ def apply_holm_multiplicity_to_cells(
                 raw_pairs_by_cell_id.get(cid),
                 evidence_script_paths=evidence_script_paths,
                 evidence_script_shas=evidence_script_shas,
+                record_root=record_root,
+                store=store,
+                prefer_cas_metrics=prefer_cas_metrics,
+                target_repo_roots=target_repo_roots,
+                reference_repo_roots=reference_repo_roots,
+                loaded_files=loaded_files,
+                record_id=record_id,
+                parity_mode=parity_mode,
             )
             if upd.get("verdict") == "pass":
                 c.update(upd)
@@ -2048,6 +3316,14 @@ def apply_holm_multiplicity_to_cells(
                     raw_pairs_by_cell_id.get(cid),
                     evidence_script_paths=evidence_script_paths,
                     evidence_script_shas=evidence_script_shas,
+                    record_root=record_root,
+                    store=store,
+                    prefer_cas_metrics=prefer_cas_metrics,
+                    target_repo_roots=target_repo_roots,
+                    reference_repo_roots=reference_repo_roots,
+                    loaded_files=loaded_files,
+                    record_id=record_id,
+                    parity_mode=parity_mode,
                 )
                 if upd:
                     c.update(upd)
@@ -2058,14 +3334,27 @@ def apply_holm_multiplicity_to_cells(
 # ---------------------------------------------------------------------------
 
 
-def _nc_path(store: ParityStore, record_id: str, use_id: str) -> tuple[Path, Path]:
+def _nc_path(
+    store: ParityStore,
+    record_id: str,
+    use_id: str,
+    nc_id: str | None = None,
+) -> tuple[Path, Path]:
     safe_rid = validate_safe_store_segment(record_id, "record_id")
     safe_uid = validate_safe_store_segment(use_id.replace("/", "_"), "use_id")
     nc_root = (store.root / "negative_controls").resolve()
     d = (nc_root / safe_rid).resolve()
     if d != nc_root / safe_rid or nc_root not in d.parents:
         raise ValueError(f"Unsafe negative_controls directory for record_id={record_id!r}")
-    return d / f"{safe_uid}.json", d / f"{safe_uid}.arrays.npz"
+    if nc_id is not None:
+        raw_nc = str(nc_id).strip()
+        if "__" in raw_nc:
+            raise ValueError(f"Unsafe nc_id {nc_id!r}: '__' is forbidden")
+        safe_ncid = validate_safe_store_segment(raw_nc.replace("/", "_"), "nc_id")
+        stem = f"{safe_uid}__{safe_ncid}"
+    else:
+        stem = safe_uid
+    return d / f"{stem}.json", d / f"{stem}.arrays.npz"
 
 
 def write_negative_control_evidence(
@@ -2081,10 +3370,11 @@ def write_negative_control_evidence(
     compared_calls: Sequence[Mapping[str, Any]] = (),
     n_crashed: int = 0,
     defect_location: str = "implementation",
+    nc_id: str | None = None,
 ) -> Path:
     """Persist negative-control run evidence for G23 discrimination verification."""
     st = store if isinstance(store, ParityStore) else ParityStore(store)
-    json_p, npz_p = _nc_path(st, record_id, use_id)
+    json_p, npz_p = _nc_path(st, record_id, use_id, nc_id=nc_id)
     packed: dict[str, Any] = {}
     if ours_arrays:
         for k, v in ours_arrays.items():
@@ -2099,6 +3389,7 @@ def write_negative_control_evidence(
         "schema": "bathos.parity.negative_control.v1",
         "record_id": record_id,
         "use_id": use_id,
+        **({"nc_id": nc_id} if nc_id is not None else {}),
         "run_id": run_id,
         "actor": dict(actor),
         "n_crashed": int(n_crashed),
@@ -2138,9 +3429,19 @@ def _nc_failed_gating_metric(
     use: Mapping[str, Any],
     tol: Mapping[str, Any] | None,
     loaded_files: Mapping[str, Any] | None = None,
+    record_root: Path | None = None,
+    store: ParityStore | None = None,
+    prefer_cas_metrics: bool = False,
+    target_repo_roots: Sequence[str | Path] = (),
+    reference_repo_roots: Sequence[str | Path] = (),
+    evidence_script_paths: Sequence[Path] = (),
+    evidence_script_shas: Sequence[str] = (),
+    record_id: str = "",
+    parity_mode: str = "confirmatory",
 ) -> bool:
+    is_custom = _is_custom_metric_use(use)
     per_input = nc_payload.get("per_input")
-    if isinstance(per_input, Mapping) and per_input:
+    if not is_custom and isinstance(per_input, Mapping) and per_input:
         total = len(per_input)
         agree = sum(
             1
@@ -2223,8 +3524,33 @@ def _nc_failed_gating_metric(
             if not compare_bitwise(ours_arrays[k], ref_arrays[k]).equal:
                 return True
         return False
+    eval_ours = ours_arrays
+    eval_ref = ref_arrays
+    if is_custom:
+        metric_tbl = use.get("metric")
+        layout = str(metric_tbl.get("pooling_layout") or "concat_axis0") if isinstance(metric_tbl, Mapping) else "concat_axis0"
+        try:
+            eval_ours, eval_ref = pool_arrays_for_use([(ours_arrays, ref_arrays)], pooling_layout=layout)
+        except ValueError:
+            return False
     try:
-        ev = evaluate_non_exact_kind(parity_kind=kind, use=use, ours_arrays=ours_arrays, ref_arrays=ref_arrays, tol=tol)
+        ev = evaluate_non_exact_kind(
+            parity_kind=kind,
+            use=use,
+            ours_arrays=eval_ours,
+            ref_arrays=eval_ref,
+            tol=tol,
+            evidence_script_paths=evidence_script_paths,
+            evidence_script_shas=evidence_script_shas,
+            record_root=record_root,
+            store=store,
+            prefer_cas_metrics=prefer_cas_metrics,
+            target_repo_roots=target_repo_roots,
+            reference_repo_roots=reference_repo_roots,
+            loaded_files=loaded_files,
+            record_id=record_id,
+            parity_mode=parity_mode,
+        )
     except (ParityValidationError, ParityMetricError):
         return False
     return ev["verdict"] == "fail"
@@ -2262,6 +3588,13 @@ def check_g23_use_discrimination(
     nc_loaded_files_by_run_id: Mapping[str, Mapping[str, Any]] | None = None,
     judgement_mark: str | None = None,
     enforce_judgement_mark: bool = False,
+    record_root: Path | None = None,
+    prefer_cas_metrics: bool = False,
+    target_repo_roots: Sequence[str | Path] = (),
+    reference_repo_roots: Sequence[str | Path] = (),
+    evidence_script_paths: Sequence[Path] = (),
+    evidence_script_shas: Sequence[str] = (),
+    parity_mode: str = "confirmatory",
 ) -> None:
     """Verify every cell's active use has a discriminating, terminal, independent negative control."""
     use_tol_map: dict[str, Mapping[str, Any] | None] = {}
@@ -2282,50 +3615,77 @@ def check_g23_use_discrimination(
             continue
         uid = str(eff_use.get("id") or c.get("use_id", ""))
         if uid not in checked:
-            ok = False
-            try:
-                json_p, npz_p = _nc_path(store, record_id, uid)
-            except ValueError:
-                json_p, npz_p = None, None
-            if json_p is not None and npz_p is not None and json_p.exists():
-                try:
-                    nc = json.loads(json_p.read_text(encoding="utf-8"))
-                except (ValueError, UnicodeDecodeError, OSError):
-                    nc = None
-                if isinstance(nc, Mapping):
-                    nc_run_id = str(nc.get("run_id") or "").strip()
-                    run_ok = bool(nc_run_id) and (terminal_run_ids is None or nc_run_id in terminal_run_ids)
+            neg_list = eff_use.get("negative_controls")
+            if isinstance(neg_list, Sequence) and not isinstance(neg_list, (str, bytes)):
+                nc_ids: list[str | None] = [
+                    str(item["id"]).strip()
+                    for item in neg_list
+                    if isinstance(item, Mapping) and isinstance(item.get("id"), str) and item["id"].strip()
+                ]
+                invalid_list = len(nc_ids) != len(neg_list) or not nc_ids
+            else:
+                nc_ids = [None]
+                invalid_list = False
+
+            ok = not invalid_list
+            cm_actor = _choose_metric_actor_for_use(
+                store,
+                eff_use,
+                judgement_mark=judgement_mark,
+                enforce_judgement_mark=enforce_judgement_mark,
+            )
+            if ok:
+                for nc_id in nc_ids:
+                    one_ok = False
                     try:
-                        crash_ok = int(nc.get("n_crashed", 0)) == 0
-                    except (TypeError, ValueError):
-                        crash_ok = False
-                    defect_ok = str(nc.get("defect_location", "implementation")) not in {
-                        "evidence_script_output",
-                        "script_output_only",
-                        "evidence_only",
-                    }
-                    cm_actor = _choose_metric_actor_for_use(
-                        store,
-                        eff_use,
-                        judgement_mark=judgement_mark,
-                        enforce_judgement_mark=enforce_judgement_mark,
-                    )
-                    actor_ok = False
-                    if cm_actor is not None:
+                        json_p, npz_p = _nc_path(store, record_id, uid, nc_id=nc_id)
+                    except ValueError:
+                        json_p, npz_p = None, None
+                    if json_p is not None and npz_p is not None and json_p.exists():
                         try:
-                            nc_actor = parse_actor(nc.get("actor"))
-                            actor_ok = not same_actor(nc_actor, cm_actor)
-                        except JudgementError:
+                            nc = json.loads(json_p.read_text(encoding="utf-8"))
+                        except (ValueError, UnicodeDecodeError, OSError):
+                            nc = None
+                        if isinstance(nc, Mapping):
+                            nc_run_id = str(nc.get("run_id") or "").strip()
+                            run_ok = bool(nc_run_id) and (terminal_run_ids is None or nc_run_id in terminal_run_ids)
+                            try:
+                                crash_ok = int(nc.get("n_crashed", 0)) == 0
+                            except (TypeError, ValueError):
+                                crash_ok = False
+                            defect_ok = str(nc.get("defect_location", "implementation")) not in {
+                                "evidence_script_output",
+                                "script_output_only",
+                                "evidence_only",
+                            }
                             actor_ok = False
-                    if run_ok and crash_ok and defect_ok and actor_ok:
-                        nc_lf = (nc_loaded_files_by_run_id or {}).get(nc_run_id)
-                        ok = _nc_failed_gating_metric(
-                            nc,
-                            npz_p,
-                            use=eff_use,
-                            tol=use_tol_map.get(uid) or use_tol_map.get(str(c.get("use_id", ""))),
-                            loaded_files=nc_lf,
-                        )
+                            if cm_actor is not None:
+                                try:
+                                    nc_actor = parse_actor(nc.get("actor"))
+                                    actor_ok = not same_actor(nc_actor, cm_actor)
+                                except JudgementError:
+                                    actor_ok = False
+                            if run_ok and crash_ok and defect_ok and actor_ok:
+                                nc_lf = (nc_loaded_files_by_run_id or {}).get(nc_run_id)
+                                one_ok = _nc_failed_gating_metric(
+                                    nc,
+                                    npz_p,
+                                    use=eff_use,
+                                    tol=use_tol_map.get(uid) or use_tol_map.get(str(c.get("use_id", ""))),
+                                    loaded_files=nc_lf,
+                                    record_root=record_root,
+                                    store=store,
+                                    prefer_cas_metrics=prefer_cas_metrics,
+                                    target_repo_roots=target_repo_roots,
+                                    reference_repo_roots=reference_repo_roots,
+                                    evidence_script_paths=evidence_script_paths,
+                                    evidence_script_shas=evidence_script_shas,
+                                    record_id=record_id,
+                                    parity_mode=parity_mode,
+                                )
+                    if not one_ok:
+                        ok = False
+                        break
             checked[uid] = ok
 
         if not checked[uid]:
