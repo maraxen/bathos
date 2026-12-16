@@ -3578,12 +3578,15 @@ def parity_validate_cmd(
     *,
     record: str = "",
     draft: bool = False,
+    check_clamping: Annotated[bool, cyclopts.Parameter(name="--check-clamping")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Validate a ``*.parity.bth.toml`` declaration against WP03a schema/G01/G02 rules."""
     from bathos.errors import ParityRecordConfigError
     from bathos.parity.declare import ParityDeclareError, load_parsed_declaration
+    from bathos.parity.refusal_probe import check_declaration_parameter_clamping
     from bathos.parity.schema import detect_placeholders, validate_declaration
+    from bathos.parity.store import resolve_start_dir
 
     try:
         resolved = _resolve_parity_record_for_cli(
@@ -3602,6 +3605,9 @@ def parity_validate_cmd(
         return
 
     issues = validate_declaration(data, allow_draft=draft)
+    if check_clamping:
+        repo_root = resolve_start_dir(Path(eff_decl))
+        issues.extend(check_declaration_parameter_clamping(data, repo_root=repo_root))
     placeholders = detect_placeholders(data) if draft else []
 
     if json_out:
@@ -4162,7 +4168,13 @@ def parity_register_cmd(
         "result_path": str(res.result_path),
         "grade_run_id": res.grade_run_id,
         "anchor_kind": res.anchor.kind,
-        "ledger_entry_id": res.ledger_entry.entry_id if res.ledger_entry is not None else None,
+        "ledger_entry_id": res.registered_ledger_entry_id
+        or (res.ledger_entry.entry_id if res.ledger_entry is not None else None),
+        "result_file_ledger_entry_id": None,
+        "registration_note": (
+            "Result JSON retains ledger_entry_id=null to preserve result_sha256 and "
+            "`bth parity grade --verify` replay invariants; query via `bth parity where-registered`."
+        ),
         "environment_differences": list(res.environment_differences),
     }
     if json_out:
@@ -4174,10 +4186,85 @@ def parity_register_cmd(
             else ""
         )
         run_note = f" grade_run={res.grade_run_id}" if res.grade_run_id else ""
+        ledger_note = (
+            f" ledger={payload['ledger_entry_id']}" if payload["ledger_entry_id"] else ""
+        )
         print(
             f"registered {res.record_id}: decl={res.declaration_sha256[:12]} "
-            f"result={res.result_sha256[:12]}{run_note}{env_note}"
+            f"result={res.result_sha256[:12]}{ledger_note}{run_note}{env_note}"
         )
+        print(
+            "note: result JSON keeps ledger_entry_id=null to preserve result_sha256 / --verify; "
+            "run `bth parity where-registered <result>` to inspect registration.",
+            file=sys.stderr,
+        )
+
+
+@parity_app.command(name="where-registered")
+def parity_where_registered_cmd(
+    path: str = "",
+    *,
+    record: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Look up registration state (ledger, anchor, store metadata) for a parity result or declaration (#4157)."""
+    from bathos.errors import ParityRecordConfigError, ParityRegisterError, ParityStoreError
+    from bathos.parity.register import where_registered
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
+
+    try:
+        resolved = _resolve_parity_record_for_cli(
+            record,
+            parity_store=parity_store,
+            catalog_dir=catalog_dir,
+            decl_path=path if path and not path.endswith(".json") else "",
+            project_root=str(Path(path).resolve().parent) if path else "",
+            json_out=json_out,
+        )
+        target: str | None = path or (resolved.declaration or None)
+        if not target and not record:
+            raise ParityRecordConfigError(
+                "path (result JSON or declaration TOML) or --record <id> is required"
+            )
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            info = where_registered(
+                target,
+                record_id=record or None,
+                parity_store=resolved.store,
+                catalog_dir=resolved.catalog,
+            )
+    except (
+        ParityRecordConfigError,
+        ParityRegisterError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        ValueError,
+        OSError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+
+    if json_out:
+        print(json.dumps(info, indent=2, sort_keys=True))
+        return
+
+    status = "REGISTERED" if info["registered"] else "UNREGISTERED"
+    ledger = info["ledger_entry_id"] or "none"
+    decl_sha = (info["declaration_sha256"] or "")[:12] or "none"
+    res_sha = (info["result_sha256"] or "")[:12] or "none"
+    print(
+        f"{status} {info['record_id']}: decl={decl_sha} result={res_sha} "
+        f"ledger={ledger} anchor={info['anchor_registered']}"
+    )
+    print(f"note: {info['note']}")
 
 
 @parity_app.command(name="ingest")
@@ -4242,7 +4329,12 @@ def parity_amend_cmd(
     allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
-    """Write a new amended declaration version with ``[amendment]`` and ledger entry (WP04)."""
+    """Write a new amended declaration version with ``[amendment]`` and ledger entry (WP04).
+
+    Existing evidence runs tied to the prior declaration SHA will grade as
+    ``not_run`` / ``ordering_other_version`` under the amended declaration until
+    re-run under the new sidecar link or superseded.
+    """
     from bathos.errors import ParityAmendError, ParityRecordConfigError, ParityStoreError
     from bathos.parity.amend import amend_parity_record
     from bathos.parity.declare import ParityDeclareError
@@ -4310,6 +4402,12 @@ def parity_amend_cmd(
         "reason": res.reason,
         "derived_from_observation": res.derived_from_observation,
         "phase": res.phase,
+        "prior_evidence_run_count": len(res.prior_evidence_run_ids),
+        "prior_evidence_run_ids": list(res.prior_evidence_run_ids),
+        "prior_evidence_effect": (
+            "not_run / ordering_other_version" if res.prior_evidence_run_ids else None
+        ),
+        "warning": res.evidence_warning,
     }
     if json_out:
         print(json.dumps(payload, indent=2, sort_keys=True))
@@ -4318,6 +4416,8 @@ def parity_amend_cmd(
             f"amended {res.record_id}: sha256={res.declaration_sha256[:12]} "
             f"supersedes={res.supersedes} ledger={res.ledger_entry.entry_id}"
         )
+        if res.evidence_warning:
+            print(res.evidence_warning, file=sys.stderr)
 
 
 parity_report_app = cyclopts.App(

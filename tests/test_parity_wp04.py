@@ -1109,3 +1109,262 @@ class TestWP04PreResultsAmend:
                 parity_store=store,
                 catalog_dir=cat,
             )
+
+
+class TestParityQuickwins4157And4156:
+    def test_4157_register_preserves_result_sha_and_where_registered_finds_entry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("BTH_MCP_TOKEN_PATH", str(tmp_path / "mcp_token"))
+        token = mcp_auth.get_or_create_token()
+        repo, store, cat, decl_path, result_path, _gid = _setup_graded_fixture(tmp_path)
+
+        before_bytes = result_path.read_bytes()
+        before_sha = hashlib.sha256(before_bytes).hexdigest()
+        assert json.loads(before_bytes.decode("utf-8"))["ledger_entry_id"] is None
+
+        # Unregistered result reports registered=False cleanly
+        unreg = runner.invoke(
+            app,
+            [
+                "parity",
+                "where-registered",
+                str(result_path),
+                "--parity-store",
+                str(store),
+                "--catalog-dir",
+                str(cat),
+                "--json",
+            ],
+        )
+        assert unreg.exit_code == 0, unreg.output
+        unreg_json = json.loads(unreg.output)
+        assert unreg_json["ok"] is True
+        assert unreg_json["registered"] is False
+        assert unreg_json["result_file_ledger_entry_id"] is None
+
+        # Register via CLI
+        reg1 = runner.invoke(
+            app,
+            [
+                "parity",
+                "register",
+                str(decl_path),
+                "--result-path",
+                str(result_path),
+                "--parity-store",
+                str(store),
+                "--catalog-dir",
+                str(cat),
+                "--json",
+            ],
+        )
+        assert reg1.exit_code == 0, reg1.output
+        reg1_json = json.loads(reg1.output)
+        entry_id = reg1_json["ledger_entry_id"]
+        assert entry_id is not None
+        assert reg1_json["result_file_ledger_entry_id"] is None
+        assert "where-registered" in reg1_json["registration_note"]
+
+        # Result file on disk is byte-identical so result_sha256 & grade --verify hold
+        assert result_path.read_bytes() == before_bytes
+        assert hashlib.sha256(result_path.read_bytes()).hexdigest() == before_sha
+        verify_res = grade_parity_record(
+            decl_path,
+            parity_store=store,
+            catalog_dir=cat,
+            output_path=result_path,
+            verify=True,
+            track_run=False,
+        )
+        assert verify_res.verified is True
+
+        # Store registration metadata persists ledger_entry_id
+        reg_meta = json.loads((store / "registrations" / "demo-wp04-v1.json").read_text())
+        assert reg_meta["ledger_entry_id"] == entry_id
+
+        # Idempotent re-register still surfaces the real ledger_entry_id
+        reg2 = runner.invoke(
+            app,
+            [
+                "parity",
+                "register",
+                str(decl_path),
+                "--result-path",
+                str(result_path),
+                "--parity-store",
+                str(store),
+                "--catalog-dir",
+                str(cat),
+                "--json",
+            ],
+        )
+        assert reg2.exit_code == 0, reg2.output
+        reg2_json = json.loads(reg2.output)
+        assert reg2_json["ledger_entry_id"] == entry_id
+
+        # CLI `bth parity where-registered <result>` finds the registration
+        where_cli = runner.invoke(
+            app,
+            [
+                "parity",
+                "where-registered",
+                str(result_path),
+                "--parity-store",
+                str(store),
+                "--catalog-dir",
+                str(cat),
+                "--json",
+            ],
+        )
+        assert where_cli.exit_code == 0, where_cli.output
+        where_json = json.loads(where_cli.output)
+        assert where_json["registered"] is True
+        assert where_json["ledger_entry_id"] == entry_id
+        assert where_json["ledger_registered"] is True
+        assert where_json["anchor_registered"] is True
+        assert where_json["meta_registered"] is True
+        assert where_json["result_sha256"] == before_sha
+        assert where_json["result_file_ledger_entry_id"] is None
+
+        # MCP `parity_where_registered` & `parity_register` mirror this cleanly
+        from bathos.mcp import mcp_parity_where_registered_tool
+
+        where_mcp = asyncio.run(
+            mcp_parity_where_registered_tool(
+                target_path=str(result_path),
+                parity_store=str(store),
+                catalog_dir=str(cat),
+                project_root=str(repo),
+            )
+        )
+        assert where_mcp["ok"] is True
+        assert where_mcp["registered"] is True
+        assert where_mcp["ledger_entry_id"] == entry_id
+
+        reg_mcp = asyncio.run(
+            mcp_parity_register_tool(
+                declaration_path=str(decl_path),
+                result_path=str(result_path),
+                parity_store=str(store),
+                catalog_dir=str(cat),
+                project_root=str(repo),
+                token=token,
+            )
+        )
+        assert reg_mcp["ok"] is True
+        assert reg_mcp["ledger_entry_id"] == entry_id
+
+    def test_4156_amend_warns_about_prior_sha_evidence_runs_cli_and_mcp(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("BTH_MCP_TOKEN_PATH", str(tmp_path / "mcp_token"))
+        token = mcp_auth.get_or_create_token()
+        repo, store, cat, decl_path, _res_path, _gid = _setup_graded_fixture(tmp_path)
+
+        _append_amend_judgement(
+            store,
+            judgement_id="jdg_4156000000000001",
+            rationale="Amend with prior evidence runs present",
+            observed=["obs_4156_001"],
+        )
+
+        # CLI JSON output includes structured fields and explicit warning
+        cli_json = runner.invoke(
+            app,
+            [
+                "parity",
+                "amend",
+                str(decl_path),
+                "--judgement-id",
+                "jdg_4156000000000001",
+                "--parity-store",
+                str(store),
+                "--catalog-dir",
+                str(cat),
+                "--json",
+            ],
+        )
+        assert cli_json.exit_code == 0, cli_json.output
+        payload = json.loads(cli_json.output)
+        assert payload["ok"] is True
+        assert payload["prior_evidence_run_count"] == 1
+        assert payload["prior_evidence_run_ids"] == ["r-ev-1"]
+        assert payload["prior_evidence_effect"] == "not_run / ordering_other_version"
+        assert "r-ev-1" in payload["warning"]
+        assert "ordering_other_version" in payload["warning"]
+        assert "not_run" in payload["warning"]
+
+        # Non-JSON CLI text output also prints the warning
+        _append_amend_judgement(
+            store,
+            judgement_id="jdg_4156000000000002",
+            rationale="Second amend for text CLI output",
+            observed=["obs_4156_002"],
+            supersedes="jdg_4156000000000001",
+        )
+        decl_path.write_text(
+            decl_path.read_text(encoding="utf-8") + "\n# second edit\n",
+            encoding="utf-8",
+        )
+        cli_text = runner.invoke(
+            app,
+            [
+                "parity",
+                "amend",
+                str(decl_path),
+                "--judgement-id",
+                "jdg_4156000000000002",
+                "--parity-store",
+                str(store),
+                "--catalog-dir",
+                str(cat),
+            ],
+        )
+        assert cli_text.exit_code == 0, cli_text.output
+        assert "WARNING:" in cli_text.output
+        assert "r-ev-1" in cli_text.output
+        assert "ordering_other_version" in cli_text.output
+
+        # MCP response includes the same structured fields & warning
+        _append_amend_judgement(
+            store,
+            judgement_id="jdg_4156000000000003",
+            rationale="Third amend for MCP output",
+            observed=["obs_4156_003"],
+            supersedes="jdg_4156000000000002",
+        )
+        decl_path.write_text(
+            decl_path.read_text(encoding="utf-8") + "\n# third edit\n",
+            encoding="utf-8",
+        )
+        mcp_res = asyncio.run(
+            mcp_parity_amend_tool(
+                declaration_path=str(decl_path),
+                judgement_id="jdg_4156000000000003",
+                parity_store=str(store),
+                catalog_dir=str(cat),
+                project_root=str(repo),
+                token=token,
+            )
+        )
+        assert mcp_res["ok"] is True
+        assert mcp_res["prior_evidence_run_count"] == 1
+        assert mcp_res["prior_evidence_run_ids"] == ["r-ev-1"]
+        assert mcp_res["prior_evidence_effect"] == "not_run / ordering_other_version"
+        assert "ordering_other_version" in mcp_res["warning"]
+
+    def test_4156_pre_results_amend_with_no_evidence_emits_no_warning(
+        self, tmp_path: Path
+    ) -> None:
+        _repo, store, cat, decl_path, _res_path, _gid = _setup_graded_fixture(
+            tmp_path, record_id="demo-noev-v1", with_evidence=False
+        )
+        res = amend_parity_record(
+            decl_path,
+            reason="Pre-results adjustment before any runs",
+            parity_store=store,
+            catalog_dir=cat,
+        )
+        assert res.prior_evidence_run_ids == ()
+        assert res.evidence_warning is None
