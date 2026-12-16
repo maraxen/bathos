@@ -775,6 +775,7 @@ def test_fallback_middleware_mixed_fileurl_roots_fails_closed_as_ambiguous(
         ("observe", {"list_all": True}),
         ("appraise", {"list_all": True}),
         ("parity_register", {"declaration_path": "decl.toml"}),
+        ("parity_where_registered", {"target_path": "res.json"}),
         ("parity_amend", {"declaration_path": "decl.toml"}),
         ("parity_checklist_import", {"checklist_path": "check.json"}),
         ("parity_discrepancies_register", {"discrepancies_path": "disc.toml", "record_id": "r1"}),

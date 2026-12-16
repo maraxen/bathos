@@ -17,6 +17,7 @@ Implements Spec 261123 §3.17.1-§3.17.4, §10.2, and §12.2 WP04:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tomllib
 from collections.abc import Mapping
@@ -27,6 +28,7 @@ from typing import Any
 
 import tomlkit
 
+from bathos.catalog import read_runs
 from bathos.config import default_catalog_dir
 from bathos.errors import AuditUsageError, ParityAmendError
 from bathos.parity.amendments_g26 import classify_declaration_diff
@@ -73,6 +75,9 @@ from bathos.parity.store import (
     resolve_start_dir,
     validate_safe_store_segment,
 )
+from bathos.query import list_runs
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -93,6 +98,8 @@ class AmendResult:
     derived_from_observation: str
     phase: str = "post_results"
     classified_changes: tuple[dict[str, Any], ...] = ()
+    prior_evidence_run_ids: tuple[str, ...] = ()
+    evidence_warning: str | None = None
 
 
 def _resolve_catalog_dir(catalog_dir: Path | str | None) -> Path:
@@ -262,6 +269,97 @@ def _derive_results_seen(
     return False
 
 
+def _collect_prior_evidence_runs(
+    *,
+    store: ParityStore,
+    catalog_dir: Path,
+    record_id: str,
+    declaration: Mapping[str, Any],
+    result_path: Path,
+    new_sha: str,
+    prev_decl_sha: str,
+) -> tuple[str, ...]:
+    """Return existing evidence run IDs tied to a prior declaration SHA (#4156).
+
+    Those runs will grade as ``not_run`` / ``ordering_other_version`` under *new_sha*
+    until re-run under the amended declaration or superseded.
+    """
+    if new_sha == prev_decl_sha:
+        return ()
+
+    manifest_run_ids: set[str] = set()
+    for m in load_cell_evidence_for_record(store, record_id):
+        rid = str(m.get("run_id") or "").strip()
+        if rid:
+            manifest_run_ids.add(rid)
+
+    run_decl_shas: dict[str, str] = {}
+    superseded_run_ids: set[str] = set()
+
+    if result_path.is_file():
+        try:
+            res_obj = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            res_obj = None
+        if isinstance(res_obj, Mapping):
+            for sup_rid in res_obj.get("superseded_run_ids") or ():
+                if isinstance(sup_rid, str) and sup_rid.strip():
+                    superseded_run_ids.add(sup_rid.strip())
+            for ev in res_obj.get("evidence_runs") or ():
+                if not isinstance(ev, Mapping):
+                    continue
+                ev_rid = str(ev.get("run_id") or "").strip()
+                if not ev_rid:
+                    continue
+                if ev.get("validity_state") == "superseded":
+                    superseded_run_ids.add(ev_rid)
+                    continue
+                ev_sha = str(ev.get("declaration_blob_sha256") or "").strip()
+                if ev_sha:
+                    run_decl_shas[ev_rid] = ev_sha
+
+    if catalog_dir.is_dir():
+        try:
+            for run in list_runs(catalog_dir, limit=10_000, include_superseded=True):
+                rid = str(getattr(run, "id", "") or "").strip()
+                sha = str(getattr(run, "declaration_blob_sha256", "") or "").strip()
+                if rid and sha:
+                    run_decl_shas[rid] = sha
+        except Exception as exc:
+            logger.debug("Warm list_runs scan skipped during amend for %s: %s", record_id, exc)
+        try:
+            for run in read_runs(catalog_dir):
+                rid = str(getattr(run, "id", "") or "").strip()
+                sha = str(getattr(run, "declaration_blob_sha256", "") or "").strip()
+                if rid and sha:
+                    run_decl_shas[rid] = sha
+        except Exception as exc:
+            logger.debug("Cool read_runs scan skipped during amend for %s: %s", record_id, exc)
+
+    affected: set[str] = set()
+    for rid in manifest_run_ids:
+        if rid in superseded_run_ids:
+            continue
+        cited = run_decl_shas.get(rid)
+        if cited == new_sha:
+            continue
+        affected.add(rid)
+
+    for rid, cited in run_decl_shas.items():
+        if rid in superseded_run_ids:
+            continue
+        if cited == prev_decl_sha and rid in manifest_run_ids:
+            affected.add(rid)
+
+    prior_runs = declaration.get("parity", {}).get("prior_runs", [])
+    if isinstance(prior_runs, list):
+        for pr in prior_runs:
+            if isinstance(pr, str) and pr.strip() and pr.strip() not in superseded_run_ids:
+                affected.add(pr.strip())
+
+    return tuple(sorted(affected))
+
+
 def _has_declared_results_seen(data: Mapping[str, Any]) -> bool:
     if "results_seen" in data:
         return True
@@ -295,7 +393,7 @@ def amend_parity_record(
         cat_check = Path(raw_cat).resolve()
         if not cat_check.is_dir():
             raise AuditUsageError(f"Catalog directory not found: {cat_check}")
-    _ = _resolve_catalog_dir(catalog_dir)
+    cat_dir = _resolve_catalog_dir(catalog_dir)
     dpath = Path(decl_path).resolve()
     if result_path is not None:
         raw_rp = str(result_path).strip()
@@ -539,6 +637,24 @@ def amend_parity_record(
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
             classified = ()
 
+    prior_evidence_run_ids = _collect_prior_evidence_runs(
+        store=store,
+        catalog_dir=cat_dir,
+        record_id=record_id,
+        declaration=updated_data,
+        result_path=res_path,
+        new_sha=new_sha,
+        prev_decl_sha=prev_decl_sha,
+    )
+    evidence_warning: str | None = None
+    if prior_evidence_run_ids:
+        evidence_warning = (
+            f"WARNING: {len(prior_evidence_run_ids)} existing evidence run(s) "
+            f"({', '.join(prior_evidence_run_ids)}) cite prior declaration {prev_decl_sha[:12]} "
+            f"and will grade as not_run / ordering_other_version under amended declaration "
+            f"{new_sha[:12]}; re-run under the new declaration or supersede them."
+        )
+
     return AmendResult(
         record_id=record_id,
         declaration_sha256=new_sha,
@@ -554,4 +670,6 @@ def amend_parity_record(
         derived_from_observation=eff_obs,
         phase=eff_phase,
         classified_changes=classified,
+        prior_evidence_run_ids=prior_evidence_run_ids,
+        evidence_warning=evidence_warning,
     )

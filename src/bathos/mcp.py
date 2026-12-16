@@ -6123,9 +6123,10 @@ def campaign_attest_parity_tool(
     )
     ws = _resolve_live_workspace_root(workspace_root)
 
-    from bathos.campaigns import CampaignError, connect_catalog_db
-    from bathos.claim import attest_parity
+    from bathos.campaigns import CampaignError, _resolve_campaign_id, connect_catalog_db
+    from bathos.claim import attest_parity, parse_claim, resolve_claim_path
     from bathos.errors import BathosError
+    from bathos.parity.cleanroom_claim import validate_attest_parity_claim
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.store import ParityStoreConfigError, ParityStoreUnavailableError
     from bathos.runlog.emit import unit_of_work
@@ -6137,6 +6138,19 @@ def campaign_attest_parity_tool(
         if db is None:
             return {"error": f"Catalog database not found at {cat_dir / 'bathos.db'}"}
         try:
+            try:
+                resolved_cid = _resolve_campaign_id(db, campaign_id, catalog_dir=cat_dir)
+                row = db.execute(
+                    "SELECT claim_path FROM campaigns WHERE id = ?", [resolved_cid]
+                ).fetchone()
+                if row and row[0]:
+                    abs_claim_path = resolve_claim_path(str(row[0]), ws)
+                    if abs_claim_path.is_file():
+                        target_err = validate_attest_parity_claim(parse_claim(abs_claim_path))
+                        if target_err is not None:
+                            return {"error": target_err}
+            except (CampaignError, ValueError):
+                pass
             attest_parity(
                 campaign_id,
                 parity_run_id,
@@ -11631,10 +11645,87 @@ def parity_register_tool(
         "result_path": str(res.result_path),
         "grade_run_id": res.grade_run_id,
         "anchor": dataclasses.asdict(res.anchor),
-        "ledger_entry_id": res.ledger_entry.entry_id if res.ledger_entry is not None else None,
+        "ledger_entry_id": res.registered_ledger_entry_id
+        or (res.ledger_entry.entry_id if res.ledger_entry is not None else None),
+        "result_file_ledger_entry_id": None,
+        "registration_note": (
+            "Result JSON retains ledger_entry_id=null to preserve result_sha256 and "
+            "`bth parity grade --verify` replay invariants; query via `parity_where_registered`."
+        ),
         "environment_differences": list(res.environment_differences),
         **({"resolved": resolved.to_dict()} if record.strip() or resolved.from_config else {}),
     }
+
+
+def parity_where_registered_tool(
+    target_path: str = "",
+    record: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    project_root: str = "",
+) -> dict:
+    """Look up registration state (ledger, anchor, store metadata) for a parity result or declaration (#4157)."""
+    from bathos.parity.record_config import resolve_record_options
+    from bathos.parity.register import where_registered
+
+    ws = _require_project_root(project_root)
+    is_json_target = bool(target_path and target_path.strip().lower().endswith(".json"))
+    resolved = resolve_record_options(
+        record or None,
+        parity_store=parity_store or None,
+        catalog_dir=catalog_dir or None,
+        decl_path=(target_path if target_path and not is_json_target else None),
+        project_root=project_root or None,
+        start_dir=ws,
+    )
+    eff_ws = Path(resolved.project_root).resolve() if resolved.project_root else ws
+    cat_dir = _get_catalog_dir(resolved.catalog, project_root=eff_ws)
+    eff_target: Path | None = None
+    if target_path.strip():
+        tp = Path(target_path.strip())
+        eff_target = tp if tp.is_absolute() else (eff_ws / tp).resolve()
+    elif resolved.declaration:
+        dp = Path(resolved.declaration)
+        eff_target = dp if dp.is_absolute() else (eff_ws / dp).resolve()
+    if eff_target is None and not record.strip():
+        raise ValueError(
+            "target_path or record (with [parity.records.<id>].declaration) is required"
+        )
+    eff_store = resolved.store or ""
+    pstore = (
+        Path(eff_store)
+        if not eff_store or Path(eff_store).is_absolute()
+        else (eff_ws / eff_store).resolve()
+    )
+    info = where_registered(
+        eff_target,
+        record_id=record.strip() or None,
+        parity_store=pstore if eff_store else None,
+        catalog_dir=cat_dir,
+        start_dir=eff_ws,
+    )
+    if record.strip() or resolved.from_config:
+        info["resolved"] = resolved.to_dict()
+    return info
+
+
+@cisternal.tool(registry="bathos", name="parity_where_registered")
+@traced_tool
+async def mcp_parity_where_registered_tool(
+    target_path: str = "",
+    record: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    project_root: str = "",
+) -> dict:
+    """Look up registration state (ledger, anchor, store metadata) for a parity result or declaration (#4157)."""
+    return parity_where_registered_tool(
+        target_path=target_path,
+        record=record,
+        parity_store=parity_store,
+        catalog_dir=catalog_dir,
+        project_root=project_root,
+    )
 
 
 @cisternal.tool(registry="bathos", name="parity_register")
@@ -11750,6 +11841,12 @@ def parity_amend_tool(
         "reason": res.reason,
         "derived_from_observation": res.derived_from_observation,
         "phase": res.phase,
+        "prior_evidence_run_count": len(res.prior_evidence_run_ids),
+        "prior_evidence_run_ids": list(res.prior_evidence_run_ids),
+        "prior_evidence_effect": (
+            "not_run / ordering_other_version" if res.prior_evidence_run_ids else None
+        ),
+        "warning": res.evidence_warning,
         **({"resolved": resolved.to_dict()} if record.strip() or resolved.from_config else {}),
     }
 
@@ -15218,6 +15315,7 @@ _WIRED = wire(
         "observe",
         "appraise",
         "parity_register",
+        "parity_where_registered",
         "parity_amend",
         "parity_checklist_import",
         "parity_discrepancies_register",

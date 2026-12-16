@@ -471,6 +471,13 @@ def open_session(
             )
         wt = Path(worktree) if worktree is not None else Path.cwd()
         try:
+            toplevel = cg.worktree_toplevel(wt)
+            if wt.resolve() != toplevel:
+                raise CleanroomSessionError(
+                    "worktree_nested",
+                    f"worktree {wt} is a subdirectory of enclosing repository {toplevel}; "
+                    "pass an isolated worktree root",
+                )
             head = cg.head_commit(wt)
             dirty = cg.dirty_paths(wt, paths)
             if dirty:
