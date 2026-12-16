@@ -355,12 +355,12 @@ To prevent the step-back review mechanism itself from becoming a rubber-stamp ri
 
 ## 8. CLI & FastMCP Tool Reference
 
-### CLI Commands (`bth stepback <subcommand>`)
-Every subcommand takes `--catalog-dir` and `--workspace-root` (blank = resolve from the current workspace).
+### CLI Commands
+Every `bth stepback` subcommand (`status`, `trigger`, `run`, `record`, `review`, `snooze`, `brief`, `show`, `list`, `escalate`, `resolve`) takes `--catalog-dir` and `--workspace-root` (blank = resolve from the current workspace).
 - `bth stepback status <campaign-id> [--verbose]` — View level, active triggers, reviews, snooze state.
 - `bth stepback trigger <campaign-id> [--window 5] [--dry-run]` — Evaluate the 5 trajectory triggers only.
 - `bth stepback run <campaign-id> [--mode auto] [--reviewer-id <id>]` — Evaluate triggers and dispatch a reviewer, minting a dispatch ticket.
-- `bth stepback record <campaign-id> --path-kind <rubric|open_analysis|hybrid> --rationales <json> --dispatch-ticket-id <id> ...` — Record an evaluation (`review` is an alias).
+- `bth stepback record <campaign-id> --path-kind <rubric|open_analysis|hybrid> --rationales <json> --dispatch-ticket-id <id> ...` — Record an evaluation (alias: `bth stepback review <campaign-id> ...`).
 - `bth stepback snooze <campaign-id> --trigger <name> --runs <n> --rationale <str>` — Snooze non-L3 trigger.
 - `bth stepback brief <campaign-id>` — Render advisor-ready Markdown brief.
 - `bth stepback show [<review-id>] [--campaign <id>] [--format json|brief]` — Inspect reviews and escalation history.

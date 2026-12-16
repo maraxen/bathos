@@ -10749,7 +10749,7 @@ async def stepback_escalate(
 async def stepback_show(
     campaign_id: str | None = None,
     review_id: str | None = None,
-    json_format: bool = False,  # noqa: ARG001 -- MCP always returns a structured dict
+    json_format: bool = False,
     format: str = "json",
     workspace_root: str = "",
     project_root: str = "",
@@ -10768,21 +10768,27 @@ async def stepback_show(
         brief_md = render_advisor_brief(
             campaign_id=campaign_id, catalog_dir=cat_dir, workspace_root=ws
         )
-        return {
+        res: dict[str, Any] = {
             "ok": True,
             "campaign_id": campaign_id,
             "brief_markdown": brief_md,
             "format": "brief",
         }
+        if json_format:
+            res["json"] = json.dumps(res, indent=2, default=str)
+        return res
 
     from bathos.stepback.engine import show_stepback
 
-    return show_stepback(
+    res = show_stepback(
         campaign_id=campaign_id,
         review_id=review_id,
         catalog_dir=cat_dir,
         workspace_root=ws,
     )
+    if json_format:
+        res["json"] = json.dumps(res, indent=2, default=str)
+    return res
 
 
 @cisternal.tool(registry="bathos")
@@ -10862,10 +10868,16 @@ async def stepback_brief(
         campaign_id=campaign_id, catalog_dir=cat_arg, workspace_root=ws
     )
     status_entry = format_project_status_entry(
-        campaign_id=campaign_id, catalog_dir=cat_arg, include_nominal=True
+        campaign_id=campaign_id,
+        catalog_dir=cat_arg,
+        include_nominal=True,
+        workspace_root=ws,
     )
     advisor_status_entry = format_project_status_entry(
-        campaign_id=campaign_id, catalog_dir=cat_arg, include_nominal=False
+        campaign_id=campaign_id,
+        catalog_dir=cat_arg,
+        include_nominal=False,
+        workspace_root=ws,
     )
     return {
         "ok": True,

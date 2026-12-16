@@ -212,7 +212,9 @@ def render_advisor_brief(
         duration_hours = total_duration_s / 3600.0
 
         # Status matrix entry
-        status_entry = format_project_status_entry(full_id, catalog_dir=cat_dir, db=con)
+        status_entry = format_project_status_entry(
+            full_id, catalog_dir=cat_dir, db=con, workspace_root=ws_root
+        )
 
         level_names = {
             0: "Nominal (Level 0)",
