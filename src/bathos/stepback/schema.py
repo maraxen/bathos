@@ -272,6 +272,35 @@ def build_input_snapshot(
 
 
 @dataclass
+class DispatchTicket:
+    """Server-minted dispatch ticket for one blind step-back review (spec 261027 §2.2).
+
+    The server, never the reviewing client, supplies `dispatched_at` (UTC) and the reviewer
+    attribution. A review that cites a ticket inherits both; a ticket binds one campaign and is
+    consumed by the first review recorded against it.
+    """
+    ticket_id: str  # disp_<12-hex>
+    campaign_id: str
+    project_slug: str
+    dispatched_at: str  # ISO-8601 UTC, server clock
+    reviewer_mode: str  # selected blind reviewer mode (e.g. 'rubric', 'pre_mortem', 'hybrid')
+    reviewer_id: str | None = None
+    review_path: str = "rubric"  # 'rubric', 'open_analysis', 'hybrid'
+    active_triggers: list[str] = field(default_factory=list)
+    status: str = "open"  # 'open', 'consumed'
+    consumed_by_review_id: str | None = None
+    consumed_at: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DispatchTicket:
+        return cls(**dict(data))
+
+
+@dataclass
 class StepBackEvaluation:
     """Post-hoc downstream outcome evaluation of a step-back review."""
     evaluation_id: str  # eval_<12-hex>

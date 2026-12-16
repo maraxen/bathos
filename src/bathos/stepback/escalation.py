@@ -17,6 +17,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import cisternal
+
 from bathos.errors import (
     EscalationLevelInvalidError,
     StepBackAgentOverrideRefusedError,
@@ -169,6 +171,8 @@ def transition_escalation(
     interactive_tty: bool | None = None,
     independent_review: bool = False,
     agent_mode: bool | None = None,
+    pivot_anchor_run_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> tuple[EscalationState, EscalationRecord]:
     """Execute a state transition for campaign escalation state.
 
@@ -178,6 +182,9 @@ def transition_escalation(
 
     `agent_mode` lets a caller force agent treatment (e.g. the FastMCP surface)
     regardless of environment variables; None falls back to env detection.
+
+    `pivot_anchor_run_id` records a post-pivot anchor (spec 9.3): the new record carries it and
+    increments the review epoch, and trigger windows then ignore runs up to the anchor.
     """
     target_level = validate_level(target_level)
     from_level = state.current_level
@@ -187,6 +194,12 @@ def transition_escalation(
     # If de-escalating from Level 3, apply strict human chair gates
     if from_level == 3 and target_level < 3:
         if agent_detected:
+            if hasattr(cisternal, "codepath"):
+                cisternal.codepath(
+                    "stepback.escalation.l3_agent_refused",
+                    regime="l3_agent_refused",
+                    guard_class="invariant",
+                )
             raise StepBackAgentOverrideRefusedError(
                 "Autonomous agents are strictly forbidden from overriding or resolving Level 3 Human Chair escalations"
             )
@@ -206,6 +219,12 @@ def transition_escalation(
     # authorized human at a TTY / with a chair token, may lift it.
     if from_level == 2 and target_level < 2 and not independent_review:
         if agent_detected:
+            if hasattr(cisternal, "codepath"):
+                cisternal.codepath(
+                    "stepback.escalation.l2_agent_discharge_refused",
+                    regime="l2_agent_discharge_refused",
+                    guard_class="invariant",
+                )
             raise StepBackUnauthorizedChairError(
                 "Only an independent approving review can discharge a Level 2 hold when acting as an agent"
             )
@@ -224,6 +243,12 @@ def transition_escalation(
     )
     if not permitted:
         if agent_detected and from_level == 3:
+            if hasattr(cisternal, "codepath"):
+                cisternal.codepath(
+                    "stepback.escalation.l3_agent_refused_matrix",
+                    regime="l3_agent_refused",
+                    guard_class="invariant",
+                )
             raise StepBackAgentOverrideRefusedError(msg)
         raise StepBackUnauthorizedChairError(msg)
 
@@ -243,7 +268,13 @@ def transition_escalation(
         trigger_reason=reason,
         review_epoch=state.review_epoch,
         pivot_anchor_run_id=state.pivot_anchor_run_id,
+        metadata=dict(metadata or {}),
     )
+    if pivot_anchor_run_id:
+        esc_record.pivot_anchor_run_id = pivot_anchor_run_id
+        esc_record.review_epoch = state.review_epoch + 1
+        state.pivot_anchor_run_id = pivot_anchor_run_id
+        state.review_epoch = esc_record.review_epoch
 
     # If de-escalating, record resolution on old state
     if from_level > target_level:
@@ -261,6 +292,13 @@ def transition_escalation(
     else:
         state.active_escalation_id = None
         state.active_triggers = []
+
+    if from_level != target_level and hasattr(cisternal, "codepath"):
+        cisternal.codepath(
+            "stepback.escalation.transition",
+            regime=f"l{from_level}_to_l{target_level}",
+            guard_class="none",
+        )
 
     return state, esc_record
 

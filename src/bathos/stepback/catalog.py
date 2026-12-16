@@ -24,8 +24,10 @@ from typing import Any
 import duckdb
 
 from bathos.stepback.schema import (
+    DispatchTicket,
     EscalationRecord,
     EscalationState,
+    EscalationStatus,
     StepBackReview,
 )
 from bathos.telemetry import event
@@ -219,6 +221,90 @@ def load_escalation_cool(path: Path) -> EscalationRecord:
     """Load an escalation record from a cool JSON file."""
     data = json.loads(path.read_text(encoding="utf-8"))
     return EscalationRecord.from_dict(data)
+
+
+def mark_escalation_superseded(
+    esc: EscalationRecord,
+    superseded_by: str,
+    catalog_dir: Path,
+) -> EscalationRecord:
+    """Rewrite `esc` in the cool tier as `EscalationStatus.SUPERSEDED`.
+
+    The record keeps its id (and so overrides any warm-tier copy of it in `list_escalations`)
+    and names the escalation that replaced it. No telemetry event: this is bookkeeping on a
+    transition that was already reported when the replacing record was saved.
+    """
+    if esc.status == EscalationStatus.SUPERSEDED.value:
+        return esc
+    esc.status = EscalationStatus.SUPERSEDED.value
+    esc.metadata = {**(esc.metadata or {}), "superseded_by": superseded_by}
+    target = catalog_dir / "stepback" / "escalations" / f"{esc.campaign_id}_{esc.escalation_id}.json"
+    _atomic_write_json(target, esc.to_dict())
+    return esc
+
+
+def supersede_active_escalations(
+    campaign_id: str,
+    new_escalation_id: str,
+    catalog_dir: Path,
+    db: duckdb.DuckDBPyConnection | None = None,
+) -> list[str]:
+    """Mark every other `active` escalation of the campaign as superseded by the new one.
+
+    Returns the ids that were superseded. Snoozed and resolved records are left alone.
+    """
+    superseded: list[str] = []
+    for esc in list_escalations(campaign_id=campaign_id, catalog_dir=catalog_dir, db=db):
+        if esc.campaign_id != campaign_id or esc.escalation_id == new_escalation_id:
+            continue
+        if esc.status != EscalationStatus.ACTIVE.value:
+            continue
+        mark_escalation_superseded(esc, new_escalation_id, catalog_dir)
+        superseded.append(esc.escalation_id)
+    return superseded
+
+
+def save_dispatch_ticket(ticket: DispatchTicket, catalog_dir: Path) -> Path:
+    """Persist a dispatch ticket atomically to `<catalog_dir>/stepback/dispatches/`."""
+    target = catalog_dir / "stepback" / "dispatches" / f"{ticket.campaign_id}_{ticket.ticket_id}.json"
+    _atomic_write_json(target, ticket.to_dict())
+    return target
+
+
+def list_dispatch_tickets(
+    campaign_id: str | None = None,
+    catalog_dir: Path | None = None,
+) -> list[DispatchTicket]:
+    """List cool-tier dispatch tickets, oldest first, optionally for one campaign."""
+    if catalog_dir is None:
+        return []
+    disp_dir = catalog_dir / "stepback" / "dispatches"
+    if not disp_dir.exists():
+        return []
+    tickets: list[DispatchTicket] = []
+    for p in sorted(disp_dir.glob("*.json")):
+        try:
+            ticket = DispatchTicket.from_dict(json.loads(p.read_text(encoding="utf-8")))
+        except Exception:
+            continue
+        if campaign_id is None or ticket.campaign_id == campaign_id:
+            tickets.append(ticket)
+    tickets.sort(key=lambda t: str(t.dispatched_at))
+    return tickets
+
+
+def get_dispatch_ticket(
+    ticket_id: str,
+    catalog_dir: Path | None = None,
+) -> DispatchTicket | None:
+    """Retrieve a dispatch ticket by its full id (prefixes of >= 8 chars are accepted)."""
+    wanted = (ticket_id or "").strip()
+    if not wanted:
+        return None
+    for ticket in list_dispatch_tickets(catalog_dir=catalog_dir):
+        if ticket.ticket_id == wanted or (len(wanted) >= 8 and ticket.ticket_id.startswith(wanted)):
+            return ticket
+    return None
 
 
 def iter_cool_reviews(catalog_dir: Path, workspace_root: Path | None = None) -> list[Path]:
@@ -438,6 +524,60 @@ def get_escalation(
     return None
 
 
+def _parse_utc(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=UTC)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+class _SnoozeClock:
+    """Decides whether a snooze record's run/epoch window is still open."""
+
+    def __init__(
+        self,
+        campaign_id: str,
+        catalog_dir: Path | None,
+        db: duckdb.DuckDBPyConnection | None,
+    ) -> None:
+        self._campaign_id = campaign_id
+        self._catalog_dir = catalog_dir
+        self._db = db
+        self._now = datetime.now(UTC)
+        self._runs: int | None = None
+        self._runs_known = False
+
+    def _run_count(self) -> int | None:
+        if not self._runs_known:
+            self._runs_known = True
+            try:
+                from bathos.campaigns import union_campaign_member_ids
+
+                self._runs = len(
+                    union_campaign_member_ids(self._db, self._campaign_id, self._catalog_dir)
+                )
+            except Exception as exc:
+                logger.debug("Could not count runs for snooze expiry on %s: %s", self._campaign_id, exc)
+                self._runs = None
+        return self._runs
+
+    def is_active(self, meta: dict[str, Any]) -> bool:
+        until_epoch = _parse_utc(meta.get("snooze_until_epoch"))
+        if until_epoch is not None and self._now > until_epoch:
+            return False
+        until_runs = meta.get("snooze_until_runs")
+        if until_runs is not None:
+            current = self._run_count()
+            if current is not None and current > int(until_runs):
+                return False
+        return True
+
+
 def get_escalation_state(
     campaign_id: str,
     catalog_dir: Path | None = None,
@@ -448,6 +588,7 @@ def get_escalation_state(
     reviews = list_reviews(campaign_id=campaign_id, catalog_dir=catalog_dir, db=db)
 
     state = EscalationState(campaign_id=campaign_id)
+    snooze_clock = _SnoozeClock(campaign_id, catalog_dir, db)
 
     if reviews:
         latest_rev = reviews[-1]
@@ -475,8 +616,21 @@ def get_escalation_state(
             if esc.pivot_anchor_run_id:
                 state.pivot_anchor_run_id = esc.pivot_anchor_run_id
             snoozed_trigger = (esc.metadata or {}).get("snooze_trigger_name") or esc.trigger_name
-            if snoozed_trigger and snoozed_trigger in active_triggers:
+            # A snooze only pauses its trigger for its run/epoch window; once either bound
+            # has passed it no longer hides the trigger (same bounds the evaluator applies).
+            if (
+                snoozed_trigger
+                and snoozed_trigger in active_triggers
+                and snooze_clock.is_active(esc.metadata or {})
+            ):
                 active_triggers.remove(snoozed_trigger)
+            continue
+
+        if esc.status == EscalationStatus.SUPERSEDED.value:
+            # Replaced by a later record, which carries the level; keep only the epoch/anchor.
+            state.review_epoch = max(state.review_epoch, esc.review_epoch)
+            if esc.pivot_anchor_run_id:
+                state.pivot_anchor_run_id = esc.pivot_anchor_run_id
             continue
 
         state.current_level = esc.level
@@ -487,8 +641,12 @@ def get_escalation_state(
 
         if esc.status == "active" and esc.level > 0:
             state.active_escalation_id = esc.escalation_id
-            if esc.trigger_name and esc.trigger_name not in active_triggers:
-                active_triggers.append(esc.trigger_name)
+            fired_names = list((esc.metadata or {}).get("active_triggers") or [])
+            if esc.trigger_name:
+                fired_names.append(esc.trigger_name)
+            for name in fired_names:
+                if name and name not in active_triggers:
+                    active_triggers.append(name)
         elif esc.status == "resolved" or esc.level == 0:
             state.active_escalation_id = None
             active_triggers = []

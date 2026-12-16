@@ -93,6 +93,41 @@ run_outcome_var: ContextVar[tuple[str, str] | None] = ContextVar(
 )
 
 
+def _slurm_array_task_count() -> int | None:
+    """Size of the SLURM array this run belongs to, if it is an array task (else None)."""
+    raw = os.environ.get("SLURM_ARRAY_TASK_COUNT", "").strip()
+    if not raw:
+        return None
+    try:
+        count = int(raw)
+    except ValueError:
+        return None
+    return count if count > 0 else None
+
+
+def _stepback_after_run(campaign_id: str | None, catalog_dir: Path, cwd: Path | None) -> None:
+    """Post-run step-back trigger evaluation for the run's campaign (FR-12, Decision D1).
+
+    Advisory and non-blocking: a failure here is logged and ignored so it can never change a
+    run's exit code or lose a persisted run. An array task passes the array size as
+    `proposed_tasks`, which feeds the scale-up trigger.
+    """
+    if not campaign_id:
+        return
+    try:
+        from bathos.campaigns import run_stepback_triggers_nonblocking
+
+        run_stepback_triggers_nonblocking(
+            campaign_id,
+            catalog_dir,
+            cwd=cwd,
+            proposed_tasks=_slurm_array_task_count(),
+            source="runner_completion",
+        )
+    except Exception as exc:  # pragma: no cover - the helper already swallows; belt and braces
+        logger.warning("post-run step-back evaluation skipped for campaign %s: %s", campaign_id, exc)
+
+
 def _lookup_campaign(catalog_dir: Path, campaign_id: str):
     """Best-effort read-only campaign lookup returning ``(campaign, error)``."""
     import duckdb
@@ -1956,6 +1991,8 @@ def run_script(
             deciding_check_for=deciding_check_for,
             inputs=inputs,
         )
+    # After the unit of work exits (the log-mode index is folded by then): non-blocking.
+    _stepback_after_run(campaign_id, catalog_dir, effective_cwd)
     return exit_code
 
 
