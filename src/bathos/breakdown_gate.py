@@ -372,8 +372,10 @@ def fetch_member_runs(
     if wanted and db is not None:
         marks = ", ".join("?" for _ in wanted)
         for cols in (
-            "id, outcome, tentative_outcome, sidecar_path, sidecar_sha256, metadata",
-            "id, outcome, NULL AS tentative_outcome, sidecar_path, sidecar_sha256, metadata",
+            "id, project_slug, outcome, tentative_outcome, sidecar_path, sidecar_sha256, metadata",
+            "id, project_slug, outcome, NULL AS tentative_outcome, sidecar_path, sidecar_sha256, metadata",
+            "id, NULL AS project_slug, outcome, tentative_outcome, sidecar_path, sidecar_sha256, metadata",
+            "id, NULL AS project_slug, outcome, NULL AS tentative_outcome, sidecar_path, sidecar_sha256, metadata",
         ):
             try:
                 rows = db.execute(
@@ -382,11 +384,12 @@ def fetch_member_runs(
                 ).fetchall()
             except duckdb.Error:
                 continue
-            for rid, outcome, tentative, sidecar_path, sha, metadata in rows:
+            for rid, project_slug, outcome, tentative, sidecar_path, sha, metadata in rows:
                 if log_mode:
                     metadata = _run_finished_metadata(db, rid) or metadata
                 found[rid] = SimpleNamespace(
                     id=rid,
+                    project_slug=project_slug or "",
                     outcome=outcome,
                     tentative_outcome=tentative,
                     sidecar_path=sidecar_path or "",

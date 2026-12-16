@@ -468,6 +468,9 @@ def lint_project(
     # Direction Checks (#3353): [direction] validation, non-sidecar rejection, and catalog health
     issues.extend(check_direction_checks(project_root))
 
+    # Fractional Margin-Burn Ratchets (#4023): [ratchet] config/sidecar validation & baseline lint
+    issues.extend(check_ratchet_checks(project_root))
+
     # Epistemic outcomes, escalation packets, and S3/S8 step-back drift (#3097)
     issues.extend(check_epistemic_outcomes(project_root))
     issues.extend(check_escalation_packets(project_root))
@@ -4513,6 +4516,183 @@ def check_direction_checks(project_root: Path, catalog_dir: Path | None = None) 
                     )
         except Exception as exc:
             logger.debug("Could not compute direction catalog checks: %s", exc)
+
+    return issues
+
+
+def check_ratchet_checks(project_root: Path, catalog_dir: Path | None = None) -> list[LintIssue]:
+    """Lint `.bth.toml [ratchet]`, sidecar `[ratchet]` blocks, and missing optimization baselines (#4023)."""
+    from bathos.artifact_archive import parse_stub
+    from bathos.config import parse_ratchet_config
+    from bathos.direction import _has_catalog_content
+    from bathos.errors import RatchetConfigError
+    from bathos.ratchet import effective_ratchet_block
+    from bathos.sidecar import (
+        SidecarError,
+        SidecarKind,
+        expand_breakdown_aggregates,
+        is_parity_or_discrepancy_toml,
+        parse_sidecar,
+    )
+    from bathos.stoichiometry import (
+        NON_SIDECAR_ARTIFACT_TABLES,
+        PROJECT_CONFIG_TABLES,
+        SIDECAR_KIND_TABLES,
+        SUBMIT_CONFIG_SIDECAR_TABLES,
+    )
+    from bathos.validate import validate_ratchet_block
+    from bathos.walk import iter_project_files
+
+    issues: list[LintIssue] = []
+    cat_dir = catalog_dir if catalog_dir is not None else _resolve_lint_catalog_dir(project_root)
+    readable_cat = cat_dir if _has_catalog_content(cat_dir) else None
+
+    seen_paths: set[Path] = set()
+    candidates: list[Path] = list(iter_project_sidecars(project_root))
+    for extra in iter_project_files(
+        project_root, _SIDECAR_SUFFIX, event_name="lint.boundary_pruned"
+    ):
+        if extra not in candidates:
+            candidates.append(extra)
+    root_cfg = project_root / ".bth.toml"
+    if root_cfg.is_file() and root_cfg not in candidates:
+        candidates.insert(0, root_cfg)
+
+    for toml_path in candidates:
+        resolved = toml_path.resolve()
+        if resolved in seen_paths:
+            continue
+        seen_paths.add(resolved)
+
+        try:
+            data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+
+        top_keys = set(data)
+        has_kind = any(k in data for k in SIDECAR_KIND_TABLES)
+        is_named_non_sidecar = (
+            is_parity_or_discrepancy_toml(toml_path)
+            or toml_path.name in {"claim.bth.toml", "parity.bth.toml"}
+            or toml_path.name.endswith((".attestation.bth.toml", ".bth.lock.toml"))
+        )
+        is_project_cfg = toml_path.name == ".bth.toml" and (
+            "project" in data or (not has_kind and bool(top_keys & PROJECT_CONFIG_TABLES))
+        )
+        is_artifact = is_named_non_sidecar or (
+            bool(top_keys & NON_SIDECAR_ARTIFACT_TABLES) and not has_kind
+        )
+        is_archive_stub = (
+            toml_path.name != ".bth.toml" and not data and parse_stub(toml_path) is not None
+        )
+        is_submit_config = (
+            toml_path.name != ".bth.toml"
+            and bool(data)
+            and top_keys <= SUBMIT_CONFIG_SIDECAR_TABLES
+        )
+
+        if is_project_cfg:
+            if "ratchet" in data:
+                try:
+                    parse_ratchet_config(data["ratchet"])
+                except RatchetConfigError as exc:
+                    issues.append(
+                        LintIssue(
+                            path=toml_path,
+                            directory=toml_path.parent.name,
+                            issue="ratchet_config_invalid",
+                            severity=IssueSeverity.ERROR,
+                            detail=str(exc),
+                        )
+                    )
+            continue
+
+        if is_artifact or is_archive_stub or is_submit_config:
+            if "ratchet" in data:
+                issues.append(
+                    LintIssue(
+                        path=toml_path,
+                        directory=toml_path.parent.name,
+                        issue="ratchet_invalid_location",
+                        severity=IssueSeverity.ERROR,
+                        detail=(
+                            f"{toml_path.name} cannot declare [ratchet]; "
+                            "declare [ratchet] only in experiment/benchmark/validation sidecars "
+                            "or project .bth.toml"
+                        ),
+                    )
+                )
+            continue
+
+        if not has_kind:
+            continue
+
+        try:
+            sidecar = parse_sidecar(toml_path)
+        except SidecarError as exc:
+            if "ratchet" in data:
+                issues.append(
+                    LintIssue(
+                        path=toml_path,
+                        directory=toml_path.parent.name,
+                        issue="ratchet_invalid",
+                        severity=IssueSeverity.ERROR,
+                        detail=str(exc),
+                    )
+                )
+            continue
+
+        if sidecar.ratchet is not None:
+            rb_errors = validate_ratchet_block(
+                sidecar,
+                sidecar_path=toml_path,
+                catalog_dir=readable_cat,
+                workspace_root=project_root,
+            )
+            for err in rb_errors:
+                issues.append(
+                    LintIssue(
+                        path=toml_path,
+                        directory=toml_path.parent.name,
+                        issue="ratchet_invalid",
+                        severity=IssueSeverity.ERROR,
+                        detail=f"{err.field}: {err.message}",
+                    )
+                )
+
+            eff = effective_ratchet_block(sidecar)
+            if eff is not None and eff.objective and eff.gates and not eff.baseline_ref:
+                issues.append(
+                    LintIssue(
+                        path=toml_path,
+                        directory=toml_path.parent.name,
+                        issue="ratchet_baseline_missing",
+                        severity=IssueSeverity.WARNING,
+                        detail=(
+                            f"Optimization objective {eff.objective!r} with ratchet gates omits "
+                            "baseline_ref; margin burn cannot be computed against a baseline"
+                        ),
+                    )
+                )
+        elif sidecar.kind == SidecarKind.BENCHMARK:
+            has_bounds = any(
+                agg.bound is not None for agg in expand_breakdown_aggregates(sidecar)[0].values()
+            )
+            if sidecar.metric.strip() and has_bounds and not sidecar.baseline_ref.strip():
+                issues.append(
+                    LintIssue(
+                        path=toml_path,
+                        directory=toml_path.parent.name,
+                        issue="ratchet_baseline_missing",
+                        severity=IssueSeverity.WARNING,
+                        detail=(
+                            f"Benchmark metric {sidecar.metric!r} with [breakdown] bounds omits "
+                            "baseline_ref; add baseline_ref and [ratchet] to track margin burn"
+                        ),
+                    )
+                )
 
     return issues
 

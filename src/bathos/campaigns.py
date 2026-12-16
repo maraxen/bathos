@@ -1754,6 +1754,7 @@ def conclude_campaign(
     ack_unverifiable: str = "",
     allow_mixed_estimand: str = "",
     ack_unresolved_arms: str = "",
+    ack_margin_burn: str = "",
     strict_direction: bool | None = None,
     deciding_check: str = "",
     deciding_check_cost: Any = None,
@@ -1780,6 +1781,7 @@ def conclude_campaign(
             ack_unverifiable=ack_unverifiable,
             allow_mixed_estimand=allow_mixed_estimand,
             ack_unresolved_arms=ack_unresolved_arms,
+            ack_margin_burn=ack_margin_burn,
             strict_direction=strict_direction,
             deciding_check=deciding_check,
             deciding_check_cost=deciding_check_cost,
@@ -1802,6 +1804,7 @@ def _conclude_campaign_impl(
     ack_unverifiable: str = "",
     allow_mixed_estimand: str = "",
     ack_unresolved_arms: str = "",
+    ack_margin_burn: str = "",
     strict_direction: bool | None = None,
     deciding_check: str = "",
     deciding_check_cost: Any = None,
@@ -1899,6 +1902,7 @@ def _conclude_campaign_impl(
     # Union Gate below already resolved membership -- avoids a second identical
     # catalog scan (warm campaign_runs union cool-tier parquet) for the same call.
     precomputed_member_ids: list[str] | None = None
+    precomputed_gate_runs: dict[str, Any] | None = None
 
     from bathos.runlog.emit import current_mode as _current_mode
 
@@ -2204,6 +2208,7 @@ def _conclude_campaign_impl(
         gate_runs = fetch_member_runs(
             db, members, catalog_dir, cool_runs=cool_runs, log_mode=gate_log_mode
         )
+        precomputed_gate_runs = gate_runs
         gate_findings = check_runs(gate_runs, workspace_root, db=db, log_mode=gate_log_mode)
         # D6: a near-bound member needs a discharged fork record that says it is cited
         gate_findings += check_near_bound(gate_runs, workspace_root, db=db, log_mode=gate_log_mode)
@@ -2673,6 +2678,139 @@ def _conclude_campaign_impl(
                     "(exploration mode, no downgrade)"
                 )
 
+    # ── MARGIN-BURN RATCHET GATE (#4023) ─────────────────────────────────
+    exempt_margin_burn_run_ids: set[str] = set()
+    try:
+        from bathos.breakdown_gate import fetch_member_runs
+        from bathos.direction import is_placeholder_waiver
+        from bathos.errors import MarginBurnUnattestedError
+        from bathos.index import record_acknowledgment
+        from bathos.obligations import discharge
+        from bathos.ratchet import evaluate_campaign_ratchets
+
+        rb_ws_root = (
+            Path(workspace_root).expanduser().resolve()
+            if workspace_root is not None
+            else resolve_workspace(Path.cwd()).fs_root
+        )
+        rb_member_ids = (
+            precomputed_member_ids
+            if precomputed_member_ids is not None
+            else union_campaign_member_ids(db, full_id, catalog_dir)
+        )
+        rb_log_mode = _log_mode(catalog_dir)
+        rb_fetched = (
+            precomputed_gate_runs
+            if precomputed_gate_runs is not None
+            else (
+                fetch_member_runs(db, rb_member_ids, catalog_dir, log_mode=rb_log_mode)
+                if rb_member_ids
+                else {}
+            )
+        )
+        rb_runs = [r for r in rb_fetched.values() if r is not None]
+        ratchet_summary = evaluate_campaign_ratchets(
+            rb_runs,
+            catalog_dir=catalog_dir,
+            workspace_root=rb_ws_root,
+            db=db,
+            log_mode=rb_log_mode,
+        )
+        for pr in ratchet_summary.get("pareto_runs", []):
+            if pr.get("justified"):
+                exempt_margin_burn_run_ids.add(str(pr["run_id"]))
+                discharge(
+                    rb_ws_root,
+                    f"run_{pr['run_id']}_margin_burn",
+                    "campaign_conclude:ratchet_justification",
+                )
+
+        unattested_burn = ratchet_summary.get("unattested_burn_runs", [])
+        if ratchet_summary.get("active") and unattested_burn:
+            eff_rb_mode = campaign_mode
+            if eff_rb_mode is None and catalog_dir is not None:
+                cool_c = next(
+                    (c for c in read_cool_campaigns(catalog_dir) if c.id == full_id), None
+                )
+                if cool_c is not None:
+                    eff_rb_mode = cool_c.mode
+            unattested_ids = [str(r["run_id"]) for r in unattested_burn]
+            ids_str = ", ".join(rid[:8] for rid in unattested_ids[:5])
+            details = "; ".join(
+                f"{r['run_id'][:8]} ({r['status']}: {r['reason']})" for r in unattested_burn[:5]
+            )
+            is_exempt = outcome_label in EPISTEMIC_OUTCOME_LABELS or is_negative_outcome(
+                outcome_label, negative_outcome_pattern
+            )
+            if is_exempt:
+                print(
+                    f"WARNING: Margin-burn ratchet unattested on {ids_str} ({details}); "
+                    f"preserving non-downgraded outcome {outcome_label!r}"
+                )
+            elif eff_rb_mode in ("confirmation", "sequential"):
+                ack_mb_clean = (ack_margin_burn or "").strip()
+                if ack_mb_clean and is_placeholder_waiver(ack_mb_clean):
+                    raise MarginBurnUnattestedError(
+                        f"Placeholder --ack-margin-burn rationale {ack_mb_clean!r} rejected for "
+                        f"campaign {full_id[:8]}: {details}"
+                    )
+                if ack_mb_clean or force_verdict:
+                    ack_reason = ack_mb_clean or "force_verdict=True"
+                    record_acknowledgment(
+                        catalog_dir,
+                        kind="validity.acknowledged",
+                        entity_type="campaign",
+                        entity_id=full_id,
+                        run_ids=unattested_ids,
+                        surface="campaign_conclude",
+                        reason=ack_reason,
+                    )
+                    event(
+                        "ratchet.burn_acknowledged",
+                        campaign_id=full_id,
+                        run_ids=unattested_ids,
+                        reason=ack_reason,
+                        force_verdict=bool(force_verdict),
+                    )
+                    if claim_path_rel and force_verdict and not ack_mb_clean:
+
+                        def _rb_bypass_legacy_write() -> None:
+                            db.execute(
+                                "UPDATE campaigns SET claim_mode='bypassed' WHERE id=?",
+                                [full_id],
+                            )
+
+                        emit_or_legacy(
+                            kind="campaign.claim_bypassed",
+                            entity=[full_id],
+                            data={"claim_mode": "bypassed"},
+                            legacy_write=_rb_bypass_legacy_write,
+                            cwd=rb_ws_root,
+                        )
+                    for rid in unattested_ids:
+                        exempt_margin_burn_run_ids.add(rid)
+                        discharge(
+                            rb_ws_root,
+                            f"run_{rid}_margin_burn",
+                            "campaign_conclude:ack_margin_burn",
+                        )
+                    print(f"Margin-burn ratchet acknowledged ({ack_reason}) for run(s) {ids_str}")
+                else:
+                    print(
+                        f"Margin-burn ratchet gate (margin_burn_unattested): verdict downgraded to "
+                        f"'confounded' — unattested run(s) {ids_str}: {details}"
+                    )
+                    outcome_label = "confounded"
+            elif eff_rb_mode == "exploration":
+                print(
+                    f"WARNING: Margin-burn ratchet unresolved for run(s) {ids_str} — {details} "
+                    "(exploration mode, no downgrade)"
+                )
+    except MarginBurnUnattestedError:
+        raise
+    except Exception as e:
+        print(f"WARNING: could not evaluate margin-burn ratchet gate: {e}")
+
     # ── OBLIGATION GATE (D1: conclude is the only binding site) ──────────────────────────
     # Runs outside a campaign never reach here, which is the accepted cost §5 names: an
     # exploratory campaign that is never concluded never pays, and Signal 11 is what makes
@@ -2696,7 +2834,11 @@ def _conclude_campaign_impl(
                 "SELECT run_id FROM campaign_runs WHERE campaign_id = ?", [full_id]
             ).fetchall()
         ]
-        open_obs = list_obligations_for_scope(workspace_root, {full_id, *member_ids})
+        open_obs = [
+            ob
+            for ob in list_obligations_for_scope(workspace_root, {full_id, *member_ids})
+            if not (ob.trigger == "margin_burn" and ob.entity_id in exempt_margin_burn_run_ids)
+        ]
     except Exception as e:
         print(f"WARNING: could not read the obligation ledger: {e}")
         open_obs = []
@@ -3341,6 +3483,38 @@ def review_campaign(
     except Exception:
         direction_data = {}
 
+    ratchet_data: dict[str, Any] = {}
+    try:
+        from bathos.breakdown_gate import fetch_member_runs
+        from bathos.ratchet import evaluate_campaign_ratchets
+
+        rb_log_mode = _log_mode(catalog_dir)
+        rb_fetched = (
+            fetch_member_runs(db, member_run_ids, catalog_dir, log_mode=rb_log_mode)
+            if member_run_ids
+            else {}
+        )
+        rb_runs = [r for r in rb_fetched.values() if r is not None]
+        ratchet_summary = evaluate_campaign_ratchets(
+            rb_runs,
+            catalog_dir=catalog_dir,
+            workspace_root=verdict_workspace_root,
+            db=db,
+            log_mode=rb_log_mode,
+        )
+        ratchet_data = {
+            "runs_evaluated": ratchet_summary["runs_evaluated"],
+            "max_margin_burn": ratchet_summary["max_margin_burn"],
+            "max_utilization": ratchet_summary["max_utilization"],
+            "worst_run_id": ratchet_summary["worst_run_id"],
+            "headroom_tradeoff_count": ratchet_summary["headroom_tradeoff_count"],
+            "deferred_count": ratchet_summary["deferred_count"],
+            "unattested_burn_runs": ratchet_summary["unattested_burn_runs"],
+            "pareto_runs": ratchet_summary["pareto_runs"],
+        }
+    except Exception:
+        ratchet_data = {}
+
     epistemic_blockers: dict[str, Any] = {
         "open_escalation_packets": [],
         "unresolved_undecidable_runs": [],
@@ -3418,6 +3592,7 @@ def review_campaign(
         "assumption_waivers": me_audit.assumption_waivers,
         "unverified_assumptions": me_audit.unverified_assumptions,
         "direction": direction_data,
+        "ratchet": ratchet_data,
         "epistemic_blockers": epistemic_blockers,
         "open_escalation_packets": open_escalation_packets,
     }

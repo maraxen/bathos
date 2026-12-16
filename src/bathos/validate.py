@@ -3239,20 +3239,33 @@ def _extract_result_field(data: dict[str, Any], field_path: str) -> tuple[bool, 
     return False, None
 
 
+_FOLDED_RESULT_CONTROL_KEYS: frozenset[str] = frozenset(
+    {"epistemic_outcome", "deciding_check_for", "parity_regime", "ratchet", "reaped"}
+)
+
+
 def read_run_result_metadata(
     run: Any, catalog_dir: Path | None, *, db: Any = None
 ) -> dict[str, Any]:
     """Read a run's emitted result JSON dict from ``run.metadata`` or log-mode ``run.finished``."""
     raw_meta = getattr(run, "metadata", None)
+    inline_meta: dict[str, Any] = {}
     if isinstance(raw_meta, dict) and raw_meta:
-        return raw_meta
-    if isinstance(raw_meta, str) and raw_meta.strip() and raw_meta.strip() != "{}":
+        inline_meta = raw_meta
+    elif isinstance(raw_meta, str) and raw_meta.strip() and raw_meta.strip() != "{}":
         try:
             parsed = json.loads(raw_meta)
             if isinstance(parsed, dict) and parsed:
-                return parsed
+                inline_meta = parsed
         except (json.JSONDecodeError, TypeError):
             pass
+
+    # If inline_meta already holds non-folded keys (legacy/warm/cool run or already fetched from
+    # run.finished), return it directly without an extra DB lookup. When inline_meta is empty or
+    # carries only keys folded into idx.runs.metadata by fold_run (`ratchet`, `epistemic_outcome`,
+    # etc.), fall through to read the full emitted result payload from `run.finished` (#4023).
+    if inline_meta and not (set(inline_meta) <= _FOLDED_RESULT_CONTROL_KEYS):
+        return inline_meta
 
     # In log mode (BTH_LOG_MODE=1), fold_run does not copy run.finished.data.metadata
     # into idx.runs.metadata; read it from the run.finished event when available.
@@ -3282,15 +3295,15 @@ def read_run_result_metadata(
                             if isinstance(m, str) and m.strip():
                                 parsed_m = json.loads(m)
                                 if isinstance(parsed_m, dict):
-                                    return parsed_m
+                                    return {**inline_meta, **parsed_m}
                             elif isinstance(m, dict):
-                                return m
+                                return {**inline_meta, **m}
                 finally:
                     if owns_con:
                         con.close()
         except Exception as exc:
             logger.debug("Could not read result metadata from events db for %s: %s", run_id, exc)
-    return {}
+    return inline_meta
 
 
 def check_calibration_source_ref(
@@ -4078,6 +4091,281 @@ def validate_direction_block(
     return errors
 
 
+def validate_ratchet_block(
+    sidecar: Sidecar,
+    sidecar_path: Path | None = None,
+    *,
+    catalog_dir: Path | None = None,
+    workspace_root: Path | None = None,
+) -> list[ValidationError]:
+    """Validate optional `[ratchet]` block and `[breakdown]` gate collisions (#4023)."""
+    ratchet = getattr(sidecar, "ratchet", None)
+    if ratchet is None:
+        return []
+
+    from bathos.direction import (
+        _resolve_project_slug,
+        _resolve_root,
+        is_placeholder_owner,
+        is_placeholder_waiver,
+    )
+    from bathos.ratchet import resolve_ratchet_baseline, resolve_ratchet_gates
+    from bathos.sidecar import (
+        RATCHET_GATE_OPS,
+        RATCHET_OBJECTIVE_DIRECTIONS,
+        SidecarKind,
+        _finite_number,
+    )
+
+    errors: list[ValidationError] = []
+    if sidecar.kind not in (
+        SidecarKind.EXPERIMENT,
+        SidecarKind.BENCHMARK,
+        SidecarKind.VALIDATION,
+    ):
+        errors.append(
+            ValidationError(
+                "ratchet",
+                f"[ratchet] is only allowed on [experiment], [benchmark], or [validation] "
+                f"sidecars, not [{sidecar.kind.value}]",
+            )
+        )
+        return errors
+
+    ws_root = workspace_root
+    if ws_root is None and sidecar_path is not None:
+        cur = Path(sidecar_path).resolve().parent
+        for parent in (cur, *cur.parents):
+            if (parent / ".bth.toml").is_file():
+                ws_root = parent
+                break
+    if ws_root is None:
+        ws_root = _resolve_root(None)
+
+    def _num(val: object, field: str) -> float | None:
+        parsed = _finite_number(val)
+        if parsed is None:
+            errors.append(ValidationError(field, f"{field} must be a finite number (not bool)"))
+        return parsed
+
+    burn_warn = _num(ratchet.max_margin_burn_warn, "ratchet.max_margin_burn_warn")
+    burn_gate = _num(ratchet.max_margin_burn_gate, "ratchet.max_margin_burn_gate")
+    if burn_warn is not None and burn_warn < 0.0:
+        errors.append(
+            ValidationError(
+                "ratchet.max_margin_burn_warn",
+                f"max_margin_burn_warn must be >= 0.0, got {burn_warn}",
+            )
+        )
+    if burn_gate is not None and burn_gate <= 0.0:
+        errors.append(
+            ValidationError(
+                "ratchet.max_margin_burn_gate",
+                f"max_margin_burn_gate must be > 0.0, got {burn_gate}",
+            )
+        )
+    if burn_warn is not None and burn_gate is not None and burn_warn > burn_gate:
+        errors.append(
+            ValidationError(
+                "ratchet.max_margin_burn_warn",
+                f"max_margin_burn_warn ({burn_warn}) cannot exceed max_margin_burn_gate ({burn_gate})",
+            )
+        )
+
+    util_warn = _num(ratchet.max_utilization_warn, "ratchet.max_utilization_warn")
+    if util_warn is not None and not (0.0 < util_warn <= 1.0):
+        errors.append(
+            ValidationError(
+                "ratchet.max_utilization_warn",
+                f"max_utilization_warn must be in (0.0, 1.0], got {util_warn}",
+            )
+        )
+    if ratchet.max_utilization_gate is not None:
+        util_gate = _num(ratchet.max_utilization_gate, "ratchet.max_utilization_gate")
+        if util_gate is not None and (
+            util_gate > 1.0 or (util_warn is not None and util_gate < util_warn) or util_gate <= 0.0
+        ):
+            errors.append(
+                ValidationError(
+                    "ratchet.max_utilization_gate",
+                    f"max_utilization_gate ({util_gate}) must satisfy max_utilization_warn <= max_utilization_gate <= 1.0",
+                )
+            )
+
+    rem_warn: float | None = None
+    if ratchet.max_remaining_burn_warn is not None:
+        rem_warn = _num(ratchet.max_remaining_burn_warn, "ratchet.max_remaining_burn_warn")
+        if rem_warn is not None and not (0.0 <= rem_warn <= 1.0):
+            errors.append(
+                ValidationError(
+                    "ratchet.max_remaining_burn_warn",
+                    f"max_remaining_burn_warn must be in [0.0, 1.0], got {rem_warn}",
+                )
+            )
+    rem_gate: float | None = None
+    if ratchet.max_remaining_burn_gate is not None:
+        rem_gate = _num(ratchet.max_remaining_burn_gate, "ratchet.max_remaining_burn_gate")
+        if rem_gate is not None and not (0.0 < rem_gate <= 1.0):
+            errors.append(
+                ValidationError(
+                    "ratchet.max_remaining_burn_gate",
+                    f"max_remaining_burn_gate must be in (0.0, 1.0], got {rem_gate}",
+                )
+            )
+    if rem_warn is not None and rem_gate is not None and rem_warn > rem_gate:
+        errors.append(
+            ValidationError(
+                "ratchet.max_remaining_burn_warn",
+                f"max_remaining_burn_warn ({rem_warn}) cannot exceed max_remaining_burn_gate ({rem_gate})",
+            )
+        )
+
+    if ratchet.objective_direction not in RATCHET_OBJECTIVE_DIRECTIONS:
+        errors.append(
+            ValidationError(
+                "ratchet.objective_direction",
+                f"objective_direction must be one of {sorted(RATCHET_OBJECTIVE_DIRECTIONS)}, got {ratchet.objective_direction!r}",
+            )
+        )
+
+    schema = sidecar.result_schema or {}
+    for g_key, gate in ratchet.gates.items():
+        where = f"ratchet.gates.{g_key}"
+        if gate.op not in RATCHET_GATE_OPS:
+            errors.append(
+                ValidationError(
+                    f"{where}.op",
+                    f"gate op must be one of {sorted(RATCHET_GATE_OPS)}, got {gate.op!r}",
+                )
+            )
+            continue
+        if gate.op in ("upper", "lower"):
+            if gate.lower is not None or gate.upper is not None:
+                errors.append(
+                    ValidationError(
+                        where,
+                        f"op={gate.op!r} forbids 'lower' and 'upper' (use 'limit')",
+                    )
+                )
+            lim = _finite_number(gate.limit)
+            if lim is None:
+                errors.append(
+                    ValidationError(f"{where}.limit", f"op={gate.op!r} requires a finite 'limit'")
+                )
+            elif gate.safe_origin is not None:
+                ref0 = _finite_number(gate.safe_origin)
+                if ref0 is None:
+                    errors.append(
+                        ValidationError(
+                            f"{where}.safe_origin", "safe_origin must be a finite number"
+                        )
+                    )
+                elif gate.op == "upper" and ref0 >= lim:
+                    errors.append(
+                        ValidationError(
+                            f"{where}.safe_origin",
+                            f"safe_origin ({ref0}) must be < limit ({lim}) for op='upper'",
+                        )
+                    )
+                elif gate.op == "lower" and ref0 <= lim:
+                    errors.append(
+                        ValidationError(
+                            f"{where}.safe_origin",
+                            f"safe_origin ({ref0}) must be > limit ({lim}) for op='lower'",
+                        )
+                    )
+        else:  # two_sided
+            if gate.limit is not None:
+                errors.append(
+                    ValidationError(
+                        where,
+                        "op='two_sided' forbids 'limit' (use 'lower' and 'upper')",
+                    )
+                )
+            lo = _finite_number(gate.lower)
+            hi = _finite_number(gate.upper)
+            if lo is None or hi is None:
+                errors.append(
+                    ValidationError(where, "op='two_sided' requires finite 'lower' and 'upper'")
+                )
+            elif lo >= hi:
+                errors.append(
+                    ValidationError(
+                        where,
+                        f"op='two_sided' requires lower ({lo}) < upper ({hi})",
+                    )
+                )
+            elif gate.safe_origin is not None:
+                ref0 = _finite_number(gate.safe_origin)
+                if ref0 is None or not (lo < ref0 < hi):
+                    errors.append(
+                        ValidationError(
+                            f"{where}.safe_origin",
+                            f"safe_origin ({gate.safe_origin!r}) must satisfy lower ({lo}) < safe_origin < upper ({hi})",
+                        )
+                    )
+
+        if schema and gate.metric in schema:
+            declared_type = schema.get(gate.metric)
+            if declared_type not in ("int", "float"):
+                errors.append(
+                    ValidationError(
+                        f"{where}.metric",
+                        f"gate metric {gate.metric!r} has non-numeric [result_schema] type {declared_type!r}; expected 'int' or 'float'",
+                    )
+                )
+
+    resolved_gates, conflicts = resolve_ratchet_gates(sidecar)
+    for c_field, c_msg in conflicts:
+        errors.append(ValidationError(c_field, c_msg))
+    if not resolved_gates and not conflicts:
+        errors.append(
+            ValidationError(
+                "ratchet.gates",
+                "[ratchet] requires at least one [ratchet.gates.<col>] entry or a [breakdown.aggregates.<col>] with `bound`",
+            )
+        )
+
+    has_just = bool((ratchet.justification or "").strip())
+    has_owner = bool((ratchet.justification_owner or "").strip())
+    if has_just or has_owner:
+        if is_placeholder_waiver(ratchet.justification):
+            errors.append(
+                ValidationError(
+                    "ratchet.justification",
+                    "placeholder or empty [ratchet].justification is not allowed when justification is set",
+                )
+            )
+        if is_placeholder_owner(ratchet.justification_owner):
+            errors.append(
+                ValidationError(
+                    "ratchet.justification_owner",
+                    "[ratchet].justification requires a non-placeholder human/PI justification_owner",
+                )
+            )
+
+    eff_baseline_ref = (ratchet.baseline_ref or "").strip()
+    if not eff_baseline_ref and sidecar.kind == SidecarKind.BENCHMARK:
+        eff_baseline_ref = (sidecar.baseline_ref or "").strip()
+    if eff_baseline_ref and catalog_dir is not None:
+        import os
+
+        allow_deferred = os.environ.get("BTH_NO_INGEST") == "1" or bool(
+            os.environ.get("SLURM_JOB_ID", "").strip()
+        )
+        b_status, _b_run, _b_res, b_reason = resolve_ratchet_baseline(
+            eff_baseline_ref,
+            catalog_dir,
+            project_slug=_resolve_project_slug(ws_root),
+            workspace_root=ws_root,
+            allow_deferred=allow_deferred,
+        )
+        if b_status == "invalid":
+            errors.append(ValidationError("ratchet.baseline_ref", b_reason))
+
+    return errors
+
+
 def validate_parity_regime_block(
     sidecar: Sidecar,
     sidecar_path: Path | None = None,
@@ -4586,6 +4874,14 @@ def validate_sidecar(
                     gate_ready=gate_ready or direction_gate_ready,
                 )
             )
+            errors.extend(
+                validate_ratchet_block(
+                    sidecar,
+                    sidecar_path=sidecar_path,
+                    catalog_dir=catalog_dir,
+                    workspace_root=workspace_root,
+                )
+            )
             return ValidationResult(ok=False, errors=errors, warnings=warnings)
 
     # Source placeholder guard applies to every class: an unfilled template is never a source.
@@ -4677,6 +4973,14 @@ def validate_sidecar(
                 catalog_dir=catalog_dir,
                 workspace_root=workspace_root,
                 gate_ready=gate_ready or direction_gate_ready,
+            )
+        )
+        errors.extend(
+            validate_ratchet_block(
+                sidecar,
+                sidecar_path=sidecar_path,
+                catalog_dir=catalog_dir,
+                workspace_root=workspace_root,
             )
         )
         return ValidationResult(ok=False, errors=errors, warnings=warnings)
@@ -4977,6 +5281,16 @@ def validate_sidecar(
             catalog_dir=catalog_dir,
             workspace_root=workspace_root,
             gate_ready=gate_ready or direction_gate_ready,
+        )
+    )
+
+    # Validate [ratchet] margin-burn declarations (#4023)
+    errors.extend(
+        validate_ratchet_block(
+            sidecar,
+            sidecar_path=sidecar_path,
+            catalog_dir=catalog_dir,
+            workspace_root=workspace_root,
         )
     )
 

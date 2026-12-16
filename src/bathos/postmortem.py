@@ -470,6 +470,7 @@ def validate_postmortem(
     if postmortem.format == 2:
         _validate_amendments(postmortem, run_lookup, errors, warnings, postmortem_path)
     _validate_fork(postmortem, errors, postmortem_path)
+    _validate_margin_burn_discharge(postmortem, errors, postmortem_path)
     _validate_failure_taxonomy(
         postmortem, run_lookup, errors, warnings, postmortem_path, strict_taxonomy=strict_taxonomy
     )
@@ -515,6 +516,22 @@ def _validate_fork(
     if not any(oid.endswith("_near_bound") for oid in postmortem.discharges):
         return
     for message in fork_problems(postmortem):
+        errors.append(ValidationError(message))
+        if postmortem_path:
+            event("postmortem.validate_error", path=str(postmortem_path), reason=message)
+
+
+def _validate_margin_burn_discharge(
+    postmortem: Postmortem, errors: list[ValidationError], postmortem_path: Path | None
+) -> None:
+    """Require non-placeholder summary or [fork].reason when discharging `*_margin_burn` (#4023)."""
+    if not any(oid.endswith("_margin_burn") for oid in postmortem.discharges):
+        return
+    from bathos.direction import is_placeholder_waiver
+
+    fork_reason = str((postmortem.fork or {}).get("reason", "") or "")
+    if is_placeholder_waiver(postmortem.summary) and is_placeholder_waiver(fork_reason):
+        message = "discharging a margin_burn obligation requires a non-placeholder summary or [fork].reason"
         errors.append(ValidationError(message))
         if postmortem_path:
             event("postmortem.validate_error", path=str(postmortem_path), reason=message)

@@ -638,6 +638,40 @@ def render_campaign_review(
                 dir_table.add_row("Avenue Circling", c_txt)
             console.print(dir_table)
 
+    # Margin-Burn & Headroom Ratchet (#4023)
+    ratchet = review.get("ratchet") or {}
+    if isinstance(ratchet, dict) and (ratchet.get("runs_evaluated") or 0) > 0:
+        rb_table = Table(title="Margin-Burn & Headroom Ratchet")
+        rb_table.add_column("Run", style="cyan")
+        rb_table.add_column("Status")
+        rb_table.add_column("Pareto Quadrant")
+        rb_table.add_column("Objective Gain")
+        rb_table.add_column("Max Margin Burn")
+        rb_table.add_column("Max Utilization")
+        rb_table.add_column("Burned Gates")
+        for pr in ratchet.get("pareto_runs", []):
+            rel_gain = pr.get("objective_rel_gain")
+            gain_str = f"{rel_gain:+.1%}" if isinstance(rel_gain, (int, float)) else "—"
+            burn = pr.get("max_margin_burn")
+            burn_str = f"{burn:+.3f}" if isinstance(burn, (int, float)) else "—"
+            util = pr.get("max_utilization")
+            util_str = f"{util:.3f}" if isinstance(util, (int, float)) else "—"
+            burned = pr.get("burned_gates") or []
+            burned_str = (
+                ", ".join(f"{bg.get('metric', '?')}({bg.get('gate_status', '?')})" for bg in burned)
+                or "—"
+            )
+            rb_table.add_row(
+                Text(str(pr.get("run_id", ""))[:8]),
+                Text(str(pr.get("status", ""))),
+                Text(str(pr.get("pareto_quadrant", ""))),
+                Text(gain_str),
+                Text(burn_str),
+                Text(util_str),
+                Text(burned_str),
+            )
+        console.print(rb_table)
+
 
 def _get_status_color(status: str) -> str:
     """Return Rich color style for status."""

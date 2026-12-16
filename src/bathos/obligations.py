@@ -53,6 +53,7 @@ TRIGGERS = frozenset(
         "adversarial_check_fired",  # (3) the selected branch's stricter bar evaluated FALSE
         "citation_contradicted",  # (4) a [review] 'supports' entry the outcome contradicted
         "near_bound",  # (5) a run's worst-case aggregate sits at its declared bound (spec 261026 D6)
+        "margin_burn",  # (6) a run breached or exceeded its fractional margin-burn ratchet (#4023)
     }
 )
 

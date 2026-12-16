@@ -4138,6 +4138,14 @@ def _classify_discovered_toml(
                 parse_direction_config(data["direction"])
             except DirectionConfigError as exc:
                 return _fail(f"{discovered_path}: {exc}")
+        if "ratchet" in data:
+            from bathos.config import parse_ratchet_config
+            from bathos.errors import RatchetConfigError
+
+            try:
+                parse_ratchet_config(data["ratchet"])
+            except RatchetConfigError as exc:
+                return _fail(f"{discovered_path}: {exc}")
 
     is_named_non_sidecar = (
         is_parity_or_discrepancy_toml(discovered_path)
@@ -4246,6 +4254,21 @@ def _classify_discovered_toml(
             return _fail(
                 f"{discovered_path}: [direction] is restricted to experiment/benchmark/validation "
                 "sidecars and forbidden in artifact, stub, or submit-config TOML files"
+            )
+    if "ratchet" in data:
+        is_cfg = discovered_path.name == ".bth.toml" and bool(set(data) & PROJECT_CONFIG_TABLES)
+        if is_cfg:
+            from bathos.config import parse_ratchet_config
+            from bathos.errors import RatchetConfigError
+
+            try:
+                parse_ratchet_config(data["ratchet"])
+            except RatchetConfigError as exc:
+                return _fail(f"{discovered_path}: {exc}")
+        else:
+            return _fail(
+                f"{discovered_path}: [ratchet] is restricted to experiment/benchmark/validation "
+                "sidecars (or project .bth.toml) and forbidden in artifact, stub, or submit-config TOML files"
             )
 
     top_keys = set(data)
@@ -5857,6 +5880,7 @@ def campaign_conclude_tool(
     ack_unverifiable: str = "",
     allow_mixed_estimand: str = "",
     ack_unresolved_arms: str = "",
+    ack_margin_burn: str = "",
     strict_direction: bool = False,
     deciding_check: str = "",
     deciding_check_cost: str | dict[str, Any] | None = None,
@@ -5936,6 +5960,7 @@ def campaign_conclude_tool(
                         ack_unverifiable=ack_unverifiable,
                         allow_mixed_estimand=allow_mixed_estimand,
                         ack_unresolved_arms=ack_unresolved_arms,
+                        ack_margin_burn=ack_margin_burn,
                         strict_direction=True if strict_direction else None,
                         deciding_check=deciding_check,
                         deciding_check_cost=parsed_cost,
@@ -7571,6 +7596,7 @@ async def mcp_campaign_conclude_tool(
     ack_unverifiable: str = "",
     allow_mixed_estimand: str = "",
     ack_unresolved_arms: str = "",
+    ack_margin_burn: str = "",
     strict_direction: bool = False,
     deciding_check: str = "",
     deciding_check_cost: str | dict[str, Any] | None = None,
@@ -7593,6 +7619,7 @@ async def mcp_campaign_conclude_tool(
         ack_unverifiable=ack_unverifiable,
         allow_mixed_estimand=allow_mixed_estimand,
         ack_unresolved_arms=ack_unresolved_arms,
+        ack_margin_burn=ack_margin_burn,
         strict_direction=strict_direction,
         deciding_check=deciding_check,
         deciding_check_cost=deciding_check_cost,
@@ -8978,6 +9005,7 @@ def validate_sidecar_tool(
     cat_dir = _get_catalog_dir(None)
     needs_catalog = bool(
         sidecar.derived_from_observation
+        or (sidecar.ratchet is not None and bool(sidecar.ratchet.baseline_ref))
         or any(
             (src := parse_source(s.source)) is not None and src.kind == "run"
             for s in sidecar.outcomes.values()
