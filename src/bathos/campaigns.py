@@ -626,6 +626,7 @@ def add_run_to_campaign(
     catalog_dir: Path | None = None,
     *,
     cwd: Path | None = None,
+    proposed_tasks: int | list[object] | str | None = None,
 ) -> None:
     """Add run to campaign (idempotent). For sequential campaigns, computes e-value and applies threshold lock.
 
@@ -637,9 +638,15 @@ def add_run_to_campaign(
     membership is the union of `campaign.run_added`, `campaign_run.imported`,
     and `run.started.data.campaign_id`). `cwd` resolves the runlog project/root
     when the flag is on (defaults to `Path.cwd()` via `resolve_log_root`).
+
+    Once the run is attached, the step-back triggers are evaluated for the campaign
+    (FR-12, Decision D1): a fired trigger raises an advisory level and prints a warning, and
+    never blocks or fails the add. `proposed_tasks` is the array/batch size being launched,
+    for the scale-up trigger.
     """
     from bathos.runlog.emit import current_mode, unit_of_work
 
+    hook_db = None
     with unit_of_work(catalog_dir):
         # Flag on, the legacy `bathos.db` a caller hands in is frozen at
         # cut-over: campaigns and runs recorded since then live only in the
@@ -650,12 +657,10 @@ def add_run_to_campaign(
                 _fold_pending_events(catalog_dir)
                 read_db = connect_read(catalog_dir)
                 try:
-                    return _add_run_to_campaign_impl(
-                        read_db, campaign_id, run_id, catalog_dir, cwd=cwd
-                    )
+                    _add_run_to_campaign_impl(read_db, campaign_id, run_id, catalog_dir, cwd=cwd)
                 finally:
                     read_db.close()
-        if db is None and catalog_dir is not None:
+        elif db is None and catalog_dir is not None:
             prepare_catalog_for_conclude(catalog_dir)
             owned_db = connect_catalog_db(catalog_dir, read_only=False)
             if owned_db is None:
@@ -664,12 +669,69 @@ def add_run_to_campaign(
                     "run `bth compact` first"
                 )
             try:
-                return _add_run_to_campaign_impl(
-                    owned_db, campaign_id, run_id, catalog_dir, cwd=cwd
-                )
+                _add_run_to_campaign_impl(owned_db, campaign_id, run_id, catalog_dir, cwd=cwd)
             finally:
                 owned_db.close()
-        return _add_run_to_campaign_impl(db, campaign_id, run_id, catalog_dir, cwd=cwd)
+        else:
+            _add_run_to_campaign_impl(db, campaign_id, run_id, catalog_dir, cwd=cwd)
+            # A connection the caller still holds open is the only one DuckDB lets us read on.
+            hook_db = db
+    run_stepback_triggers_nonblocking(
+        campaign_id,
+        catalog_dir,
+        db=hook_db,
+        cwd=cwd,
+        proposed_tasks=proposed_tasks,
+        source="add_run_to_campaign",
+    )
+
+
+def run_stepback_triggers_nonblocking(
+    campaign_id: str,
+    catalog_dir: Path | None,
+    *,
+    db=None,
+    cwd: Path | None = None,
+    proposed_tasks: int | list[object] | str | None = None,
+    source: str = "lifecycle",
+) -> dict[str, Any] | None:
+    """Evaluate the campaign's step-back triggers at a lifecycle seam; never raises.
+
+    Run completion and `campaign add` call this (FR-12, Decision D1: advisory, non-blocking).
+    Any failure -- no catalog to persist to, an unreadable sidecar, a broken index -- is logged and
+    swallowed, so it can never fail the run or the add that triggered it. Returns the engine
+    result, or None when nothing was evaluated.
+    """
+    if catalog_dir is None or not campaign_id:
+        return None
+    try:
+        from bathos.stepback.engine import run_stepback_triggers
+
+        res = run_stepback_triggers(
+            campaign_id,
+            catalog_dir=catalog_dir,
+            db=db,
+            workspace_root=cwd,
+            proposed_tasks=proposed_tasks,
+            require_sidecar=False,
+        )
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "step-back trigger evaluation (%s) skipped for campaign %s: %s",
+            source,
+            str(campaign_id)[:8],
+            exc,
+        )
+        return None
+    if res.get("escalated"):
+        level = res.get("escalation_level")
+        print(
+            f"WARNING: step-back triggers fired on campaign {str(res.get('campaign_id', campaign_id))[:8]}"
+            f" ({', '.join(res.get('active_triggers') or []) or 'no named trigger'}): "
+            f"advisory raised to Level {level}. Review with `bth stepback review`.",
+            file=sys.stderr,
+        )
+    return res
 
 
 def _unimported_legacy_run(catalog_dir: Path | None, run_id: str) -> bool:
@@ -1064,10 +1126,12 @@ def _add_run_to_campaign_impl(
     # ── STEPBACK REVIEW & ESCALATION LIFECYCLE HOOK (Decision D1) ───────────────
     # Non-blocking advisory warning by default; blocks only when opt-in enforce=true.
     from bathos.stepback.catalog import get_escalation_state
+    from bathos.stepback.escalation import get_execution_advisory
 
     try:
         esc_state = get_escalation_state(campaign_id, catalog_dir=catalog_dir, db=db)
-        if esc_state.current_level > 0:
+        advisory = get_execution_advisory(campaign_id, esc_state)
+        if advisory is not None:
             level_label = {
                 1: "Advisory Warning (Level 1)",
                 2: "Step-Back Hold (Level 2)",
@@ -1079,11 +1143,7 @@ def _add_run_to_campaign_impl(
                 file=sys.stderr,
             )
 
-            enforce = os.environ.get("BTH_STEP_BACK_ENFORCE", "").strip().lower() in (
-                "1",
-                "true",
-                "yes",
-            )
+            enforce = bool(advisory["blocked"])
             if not enforce and resolved_sidecar is not None:
                 stepback_cfg = getattr(resolved_sidecar, "stepback", {})
                 if isinstance(stepback_cfg, dict):
@@ -1738,6 +1798,61 @@ def _run_campaign_conclude_hooks(
             hook(payload)
         except Exception as e:
             print(f"WARNING: campaign_conclude_hook '{hook_ep.name}' failed: {e}")
+
+
+def evaluate_campaign_stepback_outcomes(
+    db, campaign_id: str, catalog_dir: Path | None
+) -> list[dict[str, Any]]:
+    """Downstream outcome of each step-back review the campaign received (FR-12).
+
+    For every review filed on the campaign, scores what the campaign's *later* runs did with
+    `evaluate_downstream_outcomes`. Recorded at conclude so the review's advice can be audited
+    against what actually happened. Never raises: an unreadable catalog just yields no entries.
+    """
+    try:
+        from bathos.stepback.analysis import evaluate_downstream_outcomes
+        from bathos.stepback.catalog import list_reviews
+        from bathos.stepback.engine import (
+            _as_utc,
+            _run_id,
+            _run_timestamps,
+            member_runs_chronological,
+        )
+
+        reviews = [
+            r for r in list_reviews(catalog_dir=catalog_dir, db=db) if r.campaign_id == campaign_id
+        ]
+        if not reviews:
+            return []
+        members = union_campaign_member_ids(db, campaign_id, catalog_dir)
+        runs = member_runs_chronological(db, members, catalog_dir) if members else []
+        stamps = _run_timestamps(db, [rid for rid in (_run_id(r) for r in runs) if rid], catalog_dir)
+        outcomes: list[dict[str, Any]] = []
+        for review in reviews:
+            reviewed_at = _as_utc(review.created_at)
+            later = [
+                r
+                for r in runs
+                if reviewed_at is not None
+                and stamps.get(_run_id(r)) is not None
+                and stamps[_run_id(r)] > reviewed_at
+            ]
+            ev = evaluate_downstream_outcomes(review, later)
+            outcomes.append(
+                {
+                    "review_id": ev.review_id,
+                    "recommendation": review.recommendation,
+                    "subsequent_runs_count": ev.subsequent_runs_count,
+                    "excess_spend_avoided": ev.excess_spend_avoided,
+                    "predictive_validity": ev.predictive_validity,
+                    "trajectory_slope": ev.trajectory_slope,
+                    "vacuous_pass_intercepted": ev.vacuous_pass_intercepted,
+                }
+            )
+        return outcomes
+    except Exception as exc:
+        logging.getLogger(__name__).debug("step-back outcome evaluation skipped for %s: %s", campaign_id, exc)
+        return []
 
 
 def conclude_campaign(
@@ -2876,6 +2991,7 @@ def _conclude_campaign_impl(
     # unless force_verdict is specified (which logs stepback_status = "bypassed").
     # Exploration campaigns emit a prominent warning banner without downgrade.
     from bathos.stepback.catalog import get_escalation_state
+    from bathos.stepback.escalation import check_conclude_posture
 
     esc_state = get_escalation_state(full_id, catalog_dir=catalog_dir, db=db)
     stepback_bypassed = False
@@ -2887,23 +3003,27 @@ def _conclude_campaign_impl(
             cool_c = next((c for c in read_cool_campaigns(catalog_dir) if c.id == full_id), None)
             if cool_c is not None:
                 eff_mode = cool_c.mode
-        if eff_mode in ("confirmation", "sequential"):
-            if force_verdict:
+        if eff_mode in CAMPAIGN_MODES:
+            should_downgrade, downgraded_verdict, posture = check_conclude_posture(
+                {"mode": eff_mode}, esc_state, force_verdict=force_verdict
+            )
+            if posture == "bypassed":
                 print(
                     f"WARNING: Step-back review {level_name} is active on campaign {full_id[:8]}! "
                     "Bypassed via --force-verdict."
                 )
                 stepback_bypassed = True
-            else:
+            elif should_downgrade and downgraded_verdict:
                 print(f"Step-back review gate: Campaign {full_id[:8]} has an active {level_name}")
-                print("Step-back review gate: verdict downgraded to 'confounded'")
-                outcome_label = "confounded"
+                print(f"Step-back review gate: verdict downgraded to '{downgraded_verdict}'")
+                outcome_label = downgraded_verdict
                 stepback_downgraded = True
-        elif eff_mode == "exploration":
-            print(
-                f"WARNING: Campaign {full_id[:8]} has an active step-back {level_name} at conclusion "
-                "(exploration mode, no downgrade)"
-            )
+            elif posture == "warning_unaddressed":
+                print(
+                    f"WARNING: Campaign {full_id[:8]} has an active step-back {level_name} at conclusion "
+                    "(exploration mode, no downgrade)"
+                )
+    stepback_outcomes = evaluate_campaign_stepback_outcomes(db, full_id, catalog_dir)
 
     # OBLIGATION TRIGGER 2 (§5.2): the campaign concluded 'confounded' — whether the
     # researcher labelled it so directly, or one of the gates above downgraded it. Opened
@@ -2989,6 +3109,8 @@ def _conclude_campaign_impl(
         "negative_check": negative_check,
         "stepback_status": "bypassed" if stepback_bypassed else ("hold_downgraded" if stepback_downgraded else "nominal"),
     }
+    if stepback_outcomes:
+        concluded_data["stepback_outcomes"] = stepback_outcomes
     if validated_epistemic is not None:
         concluded_data["epistemic_outcome"] = validated_epistemic
 
