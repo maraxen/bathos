@@ -71,6 +71,15 @@ def seed_passing_nc(
     if not cat.exists():
         init_catalog(cat)
     rid = nc_run_id or f"nc-{record_id}-{use_id}"
+    if (
+        nc_run_id is None
+        and decl_sha is None
+        and ours_arr is None
+        and ref_arr is None
+        and per_input is None
+        and (Path(store) / "negative_controls" / record_id / f"{use_id}.{rid}.json").exists()
+    ):
+        return
     write_run(
         Run(
             id=rid,
