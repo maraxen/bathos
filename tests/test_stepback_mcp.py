@@ -206,10 +206,13 @@ async def test_mcp_stepback_record_path_a_rubric(mcp_test_env):
     }
 
     # Record review with independent reviewer
+    # Path A on a campaign with member runs needs a rationale per dimension and 2 resolvable citations.
     res = await stepback_record(
         campaign_id=camp_id,
         path_kind="rubric",
         scores=scores,
+        rationales={dim: f"checked primary records for {dim}" for dim in scores},
+        evidence=["run:run_mcp_1", "run:run_mcp_2"],
         reviewer_id="independent_reviewer_1",
     )
     assert res["ok"] is True

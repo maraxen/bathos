@@ -2467,6 +2467,46 @@ stepback_app = cyclopts.App(name="stepback", help="Step-back review and escalati
 app.command(stepback_app)
 
 
+def _stepback_cli_paths(catalog_dir: str, workspace_root: str) -> tuple[Path | None, Path | None]:
+    """Normalise the optional ``--catalog-dir`` / ``--workspace-root`` strings to Paths."""
+    cat_p = Path(catalog_dir) if catalog_dir else None
+    ws_p = Path(workspace_root) if workspace_root else None
+    return cat_p, ws_p
+
+
+def _parse_stepback_str_map(raw: str, what: str) -> dict[str, str] | None:
+    """Parse ``--rationales``: a JSON object, a path to a JSON file, or ``dim=text;dim=text``."""
+    if not raw:
+        return None
+    text = raw
+    try:
+        if len(raw) < 260 and Path(raw).is_file():
+            text = Path(raw).read_text(encoding="utf-8")
+    except OSError:
+        pass
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+        out: dict[str, str] = {}
+        for pair in text.split(";"):
+            if "=" in pair:
+                k, v = pair.split("=", 1)
+                if k.strip():
+                    out[k.strip()] = v.strip()
+        if out:
+            return out
+        print(
+            f"Error: --{what} must be a JSON object, a JSON file path, or 'dim=text;dim=text'",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from None
+    if not isinstance(parsed, dict):
+        print(f"Error: --{what} must be a JSON object mapping dimension -> text", file=sys.stderr)
+        raise SystemExit(1)
+    return {str(k): str(v) for k, v in parsed.items()}
+
+
 @stepback_app.command(name="status")
 def stepback_status_cmd(
     campaign_id: str,
@@ -2479,8 +2519,7 @@ def stepback_status_cmd(
     """Query current step-back review and escalation status for a campaign."""
     from bathos.stepback.engine import get_stepback_status
 
-    cat_p = Path(catalog_dir) if catalog_dir else None
-    ws_p = Path(workspace_root) if workspace_root else None
+    cat_p, ws_p = _stepback_cli_paths(catalog_dir, workspace_root)
     try:
         res = get_stepback_status(
             campaign_id, catalog_dir=cat_p, verbose=verbose, workspace_root=ws_p
@@ -2505,6 +2544,12 @@ def stepback_status_cmd(
         print(f"  Latest Verdict:   {res['latest_recommendation']}")
 
 
+def _print_stepback_trigger_result(campaign_id: str, res: dict[str, object], *, title: str) -> None:
+    print(f"{title}: Campaign '{campaign_id}'")
+    print(f"  Fired:           {res['fired']}")
+    print(f"  Active Triggers: {', '.join(res['active_triggers']) if res['active_triggers'] else 'none'}")
+
+
 @stepback_app.command(name="run")
 def stepback_run_cmd(
     campaign_id: str,
@@ -2513,13 +2558,52 @@ def stepback_run_cmd(
     workspace_root: str = "",
     window: int = 5,
     dry_run: bool = False,
+    mode: str = "auto",
+    reviewer_id: str = "",
     json_output: bool = False,
 ) -> None:
-    """Evaluate event triggers for a campaign and report active triggers."""
+    """Evaluate triggers and dispatch a reviewer (mints a server-side dispatch ticket)."""
+    from bathos.stepback.engine import dispatch_stepback_run
+
+    cat_p, ws_p = _stepback_cli_paths(catalog_dir, workspace_root)
+    try:
+        res = dispatch_stepback_run(
+            campaign_id,
+            mode=mode,
+            reviewer_id=reviewer_id or None,
+            window=window,
+            dry_run=dry_run,
+            workspace_root=ws_p,
+            catalog_dir=cat_p,
+            json_format=json_output,
+        )
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        raise SystemExit(1) from None
+
+    if json_output:
+        print(json.dumps(res, indent=2, default=str))
+        return
+
+    _print_stepback_trigger_result(campaign_id, res, title="Event Trigger Evaluation")
+    if res.get("dispatch_ticket_id"):
+        print(f"  Dispatch Ticket: {res['dispatch_ticket_id']} (dispatched_at={res.get('dispatched_at')})")
+
+
+@stepback_app.command(name="trigger")
+def stepback_trigger_cmd(
+    campaign_id: str,
+    *,
+    catalog_dir: str = "",
+    workspace_root: str = "",
+    window: int = 5,
+    dry_run: bool = False,
+    json_output: bool = False,
+) -> None:
+    """Evaluate event triggers for a campaign without dispatching a reviewer."""
     from bathos.stepback.engine import run_stepback_triggers
 
-    cat_p = Path(catalog_dir) if catalog_dir else None
-    ws_p = Path(workspace_root) if workspace_root else None
+    cat_p, ws_p = _stepback_cli_paths(catalog_dir, workspace_root)
     try:
         res = run_stepback_triggers(
             campaign_id,
@@ -2536,30 +2620,7 @@ def stepback_run_cmd(
         print(json.dumps(res, indent=2, default=str))
         return
 
-    print(f"Event Trigger Evaluation: Campaign '{campaign_id}'")
-    print(f"  Fired:           {res['fired']}")
-    print(f"  Active Triggers: {', '.join(res['active_triggers']) if res['active_triggers'] else 'none'}")
-
-
-@stepback_app.command(name="trigger")
-def stepback_trigger_cmd(
-    campaign_id: str,
-    *,
-    catalog_dir: str = "",
-    workspace_root: str = "",
-    window: int = 5,
-    dry_run: bool = False,
-    json_output: bool = False,
-) -> None:
-    """Evaluate event triggers for a campaign (alias for 'run')."""
-    stepback_run_cmd(
-        campaign_id,
-        catalog_dir=catalog_dir,
-        workspace_root=workspace_root,
-        window=window,
-        dry_run=dry_run,
-        json_output=json_output,
-    )
+    _print_stepback_trigger_result(campaign_id, res, title="Event Trigger Evaluation")
 
 
 @stepback_app.command(name="record")
@@ -2575,13 +2636,16 @@ def stepback_record_cmd(
     recommendation: str = "",
     reviewer_id: str = "",
     reviewer_kind: str = "human",
+    rationales: str = "",
+    dispatch_ticket_id: str = "",
     catalog_dir: str = "",
+    workspace_root: str = "",
     json_output: bool = False,
 ) -> None:
     """Record a completed step-back review."""
     from bathos.stepback.engine import record_stepback_review
 
-    cat_p = Path(catalog_dir) if catalog_dir else None
+    cat_p, ws_p = _stepback_cli_paths(catalog_dir, workspace_root)
 
     # Parse scores
     scores_dict: dict[str, int] | None = None
@@ -2620,6 +2684,8 @@ def stepback_record_cmd(
     if evidence:
         evidence_list = [e.strip() for e in evidence.split(",") if e.strip()]
 
+    rationales_dict = _parse_stepback_str_map(rationales, "rationales")
+
     try:
         res = record_stepback_review(
             campaign_id,
@@ -2632,7 +2698,10 @@ def stepback_record_cmd(
             reviewer_id=reviewer_id or None,
             reviewer_kind=reviewer_kind,
             recommendation=recommendation or None,
+            rationales=rationales_dict,
+            dispatch_ticket_id=dispatch_ticket_id or None,
             catalog_dir=cat_p,
+            workspace_root=ws_p,
         )
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -2661,7 +2730,10 @@ def stepback_review_cmd(
     recommendation: str = "",
     reviewer_id: str = "",
     reviewer_kind: str = "human",
+    rationales: str = "",
+    dispatch_ticket_id: str = "",
     catalog_dir: str = "",
+    workspace_root: str = "",
     json_output: bool = False,
 ) -> None:
     """Record a completed step-back review (alias for 'record')."""
@@ -2676,7 +2748,10 @@ def stepback_review_cmd(
         recommendation=recommendation,
         reviewer_id=reviewer_id,
         reviewer_kind=reviewer_kind,
+        rationales=rationales,
+        dispatch_ticket_id=dispatch_ticket_id,
         catalog_dir=catalog_dir,
+        workspace_root=workspace_root,
         json_output=json_output,
     )
 
@@ -2688,18 +2763,20 @@ def stepback_escalate_cmd(
     *,
     reason: str = "",
     catalog_dir: str = "",
+    workspace_root: str = "",
     json_output: bool = False,
 ) -> None:
     """Escalate a campaign to a specified level (1, 2, or 3)."""
     from bathos.stepback.engine import escalate_stepback
 
-    cat_p = Path(catalog_dir) if catalog_dir else None
+    cat_p, ws_p = _stepback_cli_paths(catalog_dir, workspace_root)
     try:
         res = escalate_stepback(
             campaign_id,
             target_level=target_level,
             reason=reason or f"Escalated via CLI to Level {target_level}",
             catalog_dir=cat_p,
+            workspace_root=ws_p,
             opened_by_kind="human",
         )
     except Exception as e:
@@ -2722,11 +2799,12 @@ def stepback_show_cmd(
     *,
     campaign: str = "",
     catalog_dir: str = "",
+    workspace_root: str = "",
     format: str = "json",
     json_output: bool = False,  # noqa: ARG001
 ) -> None:
     """Show details of a step-back review or reviews in a campaign."""
-    cat_p = Path(catalog_dir) if catalog_dir else None
+    cat_p, ws_p = _stepback_cli_paths(catalog_dir, workspace_root)
     rev_id = review_id or None
     camp_id = campaign or None
 
@@ -2738,7 +2816,7 @@ def stepback_show_cmd(
         from bathos.stepback.brief import render_advisor_brief
 
         try:
-            brief_md = render_advisor_brief(target_camp, catalog_dir=cat_p)
+            brief_md = render_advisor_brief(target_camp, catalog_dir=cat_p, workspace_root=ws_p)
             print(brief_md)
             return
         except Exception as e:
@@ -2752,6 +2830,7 @@ def stepback_show_cmd(
             campaign_id=camp_id,
             review_id=rev_id,
             catalog_dir=cat_p,
+            workspace_root=ws_p,
         )
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -2766,6 +2845,7 @@ def stepback_list_cmd(
     status: str = "",
     campaign_id: str = "",
     catalog_dir: str = "",
+    workspace_root: str = "",
     json_output: Annotated[
         bool, cyclopts.Parameter(name=("--json", "--json-output"))
     ] = False,
@@ -2773,12 +2853,13 @@ def stepback_list_cmd(
     """List step-back reviews and escalations across all campaigns in the catalog."""
     from bathos.stepback.engine import list_stepback
 
-    cat_p = Path(catalog_dir) if catalog_dir else None
+    cat_p, ws_p = _stepback_cli_paths(catalog_dir, workspace_root)
     try:
         res = list_stepback(
             campaign_id=campaign_id or None,
             status=status or None,
             catalog_dir=cat_p,
+            workspace_root=ws_p,
         )
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -2825,8 +2906,7 @@ def stepback_brief_cmd(
     """Render an 8-section Markdown brief for advisor/committee review."""
     from bathos.stepback.brief import format_project_status_entry, render_advisor_brief
 
-    cat_p = Path(catalog_dir) if catalog_dir else None
-    ws_p = Path(workspace_root) if workspace_root else None
+    cat_p, ws_p = _stepback_cli_paths(catalog_dir, workspace_root)
     try:
         brief_md = render_advisor_brief(
             campaign_id, catalog_dir=cat_p, workspace_root=ws_p
@@ -2866,6 +2946,7 @@ def stepback_snooze_cmd(
     rationale: str = "",
     reviewer_id: str = "",
     catalog_dir: str = "",
+    workspace_root: str = "",
     json_output: bool = False,
 ) -> None:
     """Snooze/acknowledge a step-back event trigger for a bounded run and epoch window."""
@@ -2878,7 +2959,7 @@ def stepback_snooze_cmd(
 
     from bathos.stepback.engine import snooze_stepback_trigger
 
-    cat_p = Path(catalog_dir) if catalog_dir else None
+    cat_p, ws_p = _stepback_cli_paths(catalog_dir, workspace_root)
     try:
         res = snooze_stepback_trigger(
             campaign_id,
@@ -2888,6 +2969,7 @@ def stepback_snooze_cmd(
             rationale=rationale,
             reviewer_id=reviewer_id or None,
             catalog_dir=cat_p,
+            workspace_root=ws_p,
         )
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -2903,7 +2985,6 @@ def stepback_snooze_cmd(
     )
 
 
-
 @stepback_app.command(name="resolve")
 def stepback_resolve_cmd(
     campaign_id: str = "",
@@ -2911,19 +2992,22 @@ def stepback_resolve_cmd(
     escalation_id: str = "",
     deescalate_to: int = 0,
     note: str = "",
+    pivot: bool = False,
     as_human_chair: bool = False,
     chair_token: str = "",
     catalog_dir: str = "",
+    workspace_root: str = "",
     json_output: bool = False,
 ) -> None:
     """Resolve or de-escalate an active campaign escalation.
 
     Level 3 resolution requires interactive TTY or valid chair token (~/.bth/chair_token).
     Autonomous agent environments are strictly forbidden from overriding Level 3.
+    ``--pivot`` anchors the pivot at the campaign's latest member run.
     """
     from bathos.stepback.engine import resolve_stepback
 
-    cat_p = Path(catalog_dir) if catalog_dir else None
+    cat_p, ws_p = _stepback_cli_paths(catalog_dir, workspace_root)
     camp_id = campaign_id or None
     esc_id = escalation_id or None
 
@@ -2933,10 +3017,12 @@ def stepback_resolve_cmd(
             escalation_id=esc_id,
             deescalate_to=deescalate_to,
             note=note,
+            pivot=pivot,
             as_human_chair=as_human_chair,
             chair_token=chair_token or None,
             interactive_tty=sys.stdin.isatty(),
             catalog_dir=cat_p,
+            workspace_root=ws_p,
             strict_agent_refusal=False,
         )
     except Exception as e:

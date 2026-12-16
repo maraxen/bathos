@@ -326,6 +326,67 @@ def _format_epistemic_blockers(
     return alerts, rechecks, summary
 
 
+_STEPBACK_LEVEL_NAMES = {1: "L1 advisory", 2: "L2 HOLD", 3: "L3 HUMAN CHAIR"}
+_STEPBACK_HOLD_LINE_CAP = 3
+
+
+def _format_stepback_holds(
+    catalog_dir: Path | str | None, main_root: Path
+) -> tuple[list[str], dict[str, Any]]:
+    """Return (alert_lines, summary) for active step-back L1-L3 holds.
+
+    Highest level first, at most ``_STEPBACK_HOLD_LINE_CAP`` lines (plus one overflow line), each
+    kept short so the holds fit the session-start byte budget alongside defect/escalation alerts.
+    The level comes from ``get_escalation_state`` -- the same reconstruction ``bth stepback status``
+    uses -- so a snoozed, resolved or superseded escalation does not surface as a live hold.
+    """
+    summary: dict[str, Any] = {"active_holds": 0, "max_level": 0, "by_level": {}}
+    try:
+        from bathos.config import default_catalog_dir, find_project_config, load_project_config
+        from bathos.stepback.catalog import get_escalation_state, list_escalations, list_reviews
+
+        if catalog_dir is not None:
+            cat_dir = Path(catalog_dir)
+        else:
+            cfg_path = find_project_config(main_root)
+            cat_dir = load_project_config(cfg_path).catalog_dir if cfg_path else default_catalog_dir()
+
+        campaign_ids = {e.campaign_id for e in list_escalations(catalog_dir=cat_dir)}
+        campaign_ids |= {r.campaign_id for r in list_reviews(catalog_dir=cat_dir, workspace_root=main_root)}
+        held: list[tuple[int, str, list[str]]] = []
+        for cid in sorted(campaign_ids):
+            state = get_escalation_state(cid, catalog_dir=cat_dir)
+            level = int(getattr(state, "current_level", 0) or 0)
+            if level < 1:
+                continue
+            held.append((level, cid, list(getattr(state, "active_triggers", []) or [])))
+    except Exception as exc:
+        logger.debug("Step-back hold scan unavailable: %s", exc)
+        return [], summary
+
+    held.sort(key=lambda h: (-h[0], h[1]))
+    by_level: dict[str, int] = {}
+    for level, _cid, _trig in held:
+        by_level[str(level)] = by_level.get(str(level), 0) + 1
+    summary = {
+        "active_holds": len(held),
+        "max_level": held[0][0] if held else 0,
+        "by_level": by_level,
+    }
+
+    lines: list[str] = []
+    for level, cid, triggers in held[:_STEPBACK_HOLD_LINE_CAP]:
+        trig = _truncate_text(", ".join(triggers), 40) if triggers else "review-derived"
+        lines.append(
+            f"! STEPBACK {_STEPBACK_LEVEL_NAMES.get(level, f'L{level}')}: campaign {cid[:8]} ({trig})"
+            f" — bth stepback status {cid[:8]}"
+        )
+    extra = len(held) - len(lines)
+    if extra > 0:
+        lines.append(f"! STEPBACK +{extra} more active hold(s) — bth stepback list")
+    return lines, summary
+
+
 def generate_session_start_cache(
     catalog_dir: Path | str | None = None,
     workspace_root: Path | None = None,
@@ -343,7 +404,10 @@ def generate_session_start_cache(
     alerts = _format_defect_alerts(registries)
     rechecks, settled, open_items = _format_findings(catalog_dir, main_root)
     ep_alerts, ep_rechecks, ep_summary = _format_epistemic_blockers(catalog_dir, main_root)
-    alerts = ep_alerts + alerts
+    sb_alerts, sb_summary = _format_stepback_holds(catalog_dir, main_root)
+    # Escalations first, then step-back holds, then defect-range alerts; the byte cap trims
+    # from the tail of the priority order, so a hold is never displaced by lower-priority lines.
+    alerts = ep_alerts + sb_alerts + alerts
     rechecks = ep_rechecks + rechecks
 
     avenue_lines: list[str] = []
@@ -393,4 +457,5 @@ def generate_session_start_cache(
         "branch_warning_count": len(branch_warnings),
         "avenue_summary": avenue_summary,
         "epistemic_summary": ep_summary,
+        "stepback_summary": sb_summary,
     }

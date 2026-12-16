@@ -203,6 +203,17 @@ def test_cli_stepback_record_rubric(cli_test_env):
         "resource_efficiency": 5,
         "risk_confound_surface": 5,
     })
+    # Path A on a campaign with member runs needs a rationale per dimension and 2 resolvable citations.
+    rationales = json.dumps({
+        dim: f"checked primary records for {dim}"
+        for dim in (
+            "question_validity",
+            "empirical_progress",
+            "theoretical_grounding",
+            "resource_efficiency",
+            "risk_confound_surface",
+        )
+    })
 
     res = runner.invoke(
         app,
@@ -214,6 +225,10 @@ def test_cli_stepback_record_rubric(cli_test_env):
             "rubric",
             "--scores",
             scores,
+            "--rationales",
+            rationales,
+            "--evidence",
+            "run:run_cli_1,run:run_cli_2",
             "--reviewer-id",
             "external_expert",
             "--catalog-dir",
