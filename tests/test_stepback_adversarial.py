@@ -145,12 +145,24 @@ class TestHumanChairInvariance(unittest.TestCase):
                     escalation_id="esc_l3_test",
                     campaign_id=self.camp_id,
                     deescalate_to=0,
-                    as_human_chair=True,  # Even if agent spoofingly sets as_human_chair=True
                 )
             )
             self.assertFalse(res["ok"])
             self.assertEqual(res["error_code"], "stepback_agent_override_refused")
             self.assertIn("strictly forbidden", res["error"].lower())
+
+            # The MCP tool exposes no human-chair claim at all (FR-13): a spoofed attempt is
+            # rejected as an unknown argument, never as a pass.
+            spoof = asyncio.run(
+                mcp_stepback_resolve(
+                    escalation_id="esc_l3_test",
+                    campaign_id=self.camp_id,
+                    deescalate_to=0,
+                    as_human_chair=True,
+                    chair_token="spoofed",
+                )
+            )
+            self.assertFalse(spoof["ok"])
 
             # Verify escalation state remains active Level 3
             state = get_escalation_state(self.camp_id, catalog_dir=self.cat_dir)

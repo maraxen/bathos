@@ -112,3 +112,29 @@ event    = "SessionStart"
 matcher  = ".*"
 script   = "bth-session-start-hook"
 surfaces = ["claude"]
+
+
+# Tool families and CLI verbs for the guidance-coverage lints in cisternal's assets validator
+# (cisternal.assets.validate). Declaring a family lets the validator check that every tool in it
+# is reachable from a skill (the family's covering skill lists it in `covers_families`) and that
+# skills do not quote tool names that are not declared. Keys are `<mcp server>/<tool>`, the same
+# canonical form cisternal's usage telemetry records.
+[families]
+stepback = [
+  "bathos/stepback_status",
+  "bathos/stepback_trigger",
+  "bathos/stepback_run",
+  "bathos/stepback_record",
+  "bathos/stepback_review",
+  "bathos/stepback_escalate",
+  "bathos/stepback_show",
+  "bathos/stepback_list",
+  "bathos/stepback_resolve",
+  "bathos/stepback_brief",
+  "bathos/stepback_snooze",
+]
+
+# `bth stepback <subcommand>` -> the MCP tool that implements the same operation.
+[verbs.stepback]
+description = "Step-back review and escalation: detect a stalled campaign, dispatch an independent reviewer, record the review, escalate or resolve the hold."
+subcommands = { status = "bathos/stepback_status", trigger = "bathos/stepback_trigger", run = "bathos/stepback_run", record = "bathos/stepback_record", review = "bathos/stepback_review", escalate = "bathos/stepback_escalate", show = "bathos/stepback_show", list = "bathos/stepback_list", resolve = "bathos/stepback_resolve", brief = "bathos/stepback_brief", snooze = "bathos/stepback_snooze" }
