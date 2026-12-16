@@ -115,7 +115,11 @@ def validate_component_tree(
     require_distinct_sibling_orders: bool = True,
 ) -> ComponentTree:
     """Validate ``[[component]]`` structure, acyclicity, leaf/composite roles, and execution order."""
-    if not isinstance(components, Sequence) or isinstance(components, (str, bytes)) or not components:
+    if (
+        not isinstance(components, Sequence)
+        or isinstance(components, (str, bytes))
+        or not components
+    ):
         raise ComponentTreeError("[[component]] must be a non-empty sequence of tables")
 
     raw_by_id: dict[str, Mapping[str, Any]] = {}
@@ -135,7 +139,9 @@ def validate_component_tree(
 
         kind = comp.get("kind")
         if not isinstance(kind, str) or kind not in COMPONENT_KINDS:
-            raise ComponentTreeError(f"component[{idx}].kind {kind!r} must be one of {sorted(COMPONENT_KINDS)}")
+            raise ComponentTreeError(
+                f"component[{idx}].kind {kind!r} must be one of {sorted(COMPONENT_KINDS)}"
+            )
 
         parent = comp.get("parent")
         if not isinstance(parent, str):
@@ -144,8 +150,14 @@ def validate_component_tree(
             raise ComponentTreeError(f"component {cid!r} has a self-referential parent cycle")
 
         seam = comp.get("seam")
-        if not isinstance(seam, Mapping) or not isinstance(seam.get("adapter"), str) or not seam["adapter"].strip():
-            raise ComponentTreeError(f"component[{idx}].seam must be a table with non-empty 'adapter'")
+        if (
+            not isinstance(seam, Mapping)
+            or not isinstance(seam.get("adapter"), str)
+            or not seam["adapter"].strip()
+        ):
+            raise ComponentTreeError(
+                f"component[{idx}].seam must be a table with non-empty 'adapter'"
+            )
         if not isinstance(seam.get("locator"), str):
             raise ComponentTreeError(f"component[{idx}].seam.locator must be a string")
 
@@ -209,7 +221,8 @@ def validate_component_tree(
 
     roots = tuple(sorted(roots_unsorted, key=lambda cid: (orders[cid], cid)))
     sorted_children = {
-        cid: tuple(sorted(chs, key=lambda ch: (orders[ch], ch))) for cid, chs in children_map.items()
+        cid: tuple(sorted(chs, key=lambda ch: (orders[ch], ch)))
+        for cid, chs in children_map.items()
     }
 
     depths: dict[str, int] = {}
@@ -354,14 +367,18 @@ def detect_consistency_flags(
         knob_setting = rep.get("knob_setting")
         axis_value = rep.get("axis_value")
 
-        comp_status = {cid: _component_verdict_summary(by_comp.get(cid, ())) for cid in tree.execution_order}
+        comp_status = {
+            cid: _component_verdict_summary(by_comp.get(cid, ())) for cid in tree.execution_order
+        }
 
         for cid in tree.execution_order:
             if not tree.is_composite(cid):
                 continue
             status = comp_status[cid]
             if status == "pass":
-                failing_desc = tuple(d for d in tree.descendants(cid) if comp_status.get(d) == "fail")
+                failing_desc = tuple(
+                    d for d in tree.descendants(cid) if comp_status.get(d) == "fail"
+                )
                 if failing_desc:
                     flags.append(
                         ConsistencyFlag(
@@ -431,9 +448,11 @@ class FirstDivergenceResult:
     cell_id: str | None = None
     order_index: int | None = None
     localisation_control_passed: bool = False
+    earliest_failing_component: str | None = None
+    component_order_mode: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "status": self.status,
             "component_id": self.component_id,
             "reason": self.reason,
@@ -444,6 +463,11 @@ class FirstDivergenceResult:
             "order_index": self.order_index,
             "localisation_control_passed": self.localisation_control_passed,
         }
+        if self.earliest_failing_component is not None:
+            out["earliest_failing_component"] = self.earliest_failing_component
+        if self.component_order_mode is not None:
+            out["component_order_mode"] = self.component_order_mode
+        return out
 
 
 _UNSET = object()
@@ -497,7 +521,9 @@ def run_localisation_control(
 ) -> LocalisationControlResult:
     """Verify the locator reports *planted_component* on a planted-perturbation control trace."""
     if planted_component not in tree.nodes:
-        raise ComponentTreeError(f"planted_component {planted_component!r} is not in component tree")
+        raise ComponentTreeError(
+            f"planted_component {planted_component!r} is not in component tree"
+        )
     scoped = _filter_slice_cells(
         control_cells,
         use_id=use_id,
@@ -607,11 +633,18 @@ def locate_first_divergence(
         )
 
     # Group by exact slice if knob_setting/axis_value weren't pinned, walking in deterministic slice order.
+    # A slice can only establish execution-order first divergence when it compares >= 2 distinct components.
     slices: dict[tuple[str, str, str], list[Mapping[str, Any]]] = {}
     for c in tree_cells:
         slices.setdefault(_slice_key(c), []).append(c)
 
-    for skey in sorted(slices):
+    cross_component_slices = [
+        skey
+        for skey in sorted(slices)
+        if len({str(c.get("component_id", "")) for c in slices[skey]}) >= 2
+    ]
+
+    for skey in cross_component_slices:
         slice_cells = slices[skey]
         cid, fail_cell, order_idx = _scan_first_fail(tree, slice_cells)
         if cid is not None and fail_cell is not None:
@@ -622,10 +655,36 @@ def locate_first_divergence(
                 use_id=str(fail_cell.get("use_id", "")),
                 knob_setting=fail_cell.get("knob_setting"),
                 axis_value=fail_cell.get("axis_value"),
-                cell_id=str(fail_cell.get("cell_id")) if fail_cell.get("cell_id") is not None else None,
+                cell_id=str(fail_cell.get("cell_id"))
+                if fail_cell.get("cell_id") is not None
+                else None,
                 order_index=order_idx,
                 localisation_control_passed=True,
             )
+
+    earliest_cid, earliest_cell, earliest_idx = _scan_first_fail(tree, tree_cells)
+    if not cross_component_slices or earliest_cid is not None:
+        rep = earliest_cell if earliest_cell is not None else tree_cells[0]
+        distinct_uses = {str(c.get("use_id", "")) for c in tree_cells}
+        resolved_use_id = (
+            use_id
+            if use_id is not None
+            else (str(rep.get("use_id", "")) if len(distinct_uses) == 1 else None)
+        )
+        return FirstDivergenceResult(
+            status="not_defined",
+            component_id=None,
+            reason="no_cross_component_slice",
+            use_id=resolved_use_id,
+            knob_setting=rep.get("knob_setting") if len(slices) == 1 else None,
+            axis_value=rep.get("axis_value") if len(slices) == 1 else None,
+            order_index=earliest_idx,
+            localisation_control_passed=True,
+            earliest_failing_component=earliest_cid,
+            component_order_mode=(
+                "per_component_execution_order" if earliest_cid is not None else None
+            ),
+        )
 
     rep = tree_cells[0]
     return FirstDivergenceResult(
@@ -690,8 +749,14 @@ def _check_single_array_nondegeneracy(
 ) -> list[str]:
     reasons: list[str] = []
     if expected_shape is not None and tuple(arr.shape) != tuple(int(d) for d in expected_shape):
-        reasons.append(f"{side}:shape_mismatch:{tuple(arr.shape)}!={tuple(int(d) for d in expected_shape)}")
-    if expected_dtype is not None and str(arr.dtype) != str(expected_dtype) and arr.dtype.str != str(expected_dtype):
+        reasons.append(
+            f"{side}:shape_mismatch:{tuple(arr.shape)}!={tuple(int(d) for d in expected_shape)}"
+        )
+    if (
+        expected_dtype is not None
+        and str(arr.dtype) != str(expected_dtype)
+        and arr.dtype.str != str(expected_dtype)
+    ):
         reasons.append(f"{side}:dtype_mismatch:{arr.dtype}!={expected_dtype}")
     if arr.size == 0:
         reasons.append(f"{side}:empty_array")
@@ -826,7 +891,9 @@ def check_scalar_across_inputs(
 
     if allow_constant:
         if expected_value is None:
-            return NondegeneracyResult(status="degenerate", reasons=("allow_constant_missing_expected_value",))
+            return NondegeneracyResult(
+                status="degenerate", reasons=("allow_constant_missing_expected_value",)
+            )
         for idx, (a, b) in enumerate(zip(ours_arrs, ref_arrs, strict=True)):
             if not _matches_expected_scalar(a, expected_value, atol=atol, rtol=rtol):
                 reasons.append(f"ours:constant_expected_value_mismatch_at_{idx}")
