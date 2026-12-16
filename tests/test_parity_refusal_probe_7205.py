@@ -207,5 +207,109 @@ class TestOutOfRangeRefusalProbe:
         assert report.ok is False
         assert report.cases[0].passed is False
         assert report.cases[0].refused is False
+        assert report.verbatim_forwarding_ok is False
         assert len(report.clamping_findings) == 1
         assert report.to_dict()["ok"] is False
+
+    def test_signature_mismatch_type_error_is_not_classified_as_refusal(self) -> None:
+        def wrong_arity_harness(radius: float, missing_required: float) -> float:
+            return radius + missing_required
+
+        report = run_out_of_range_refusal_probe(
+            wrong_arity_harness,
+            cases=[
+                RefusalProbeCase(name="wrong_kw", params={"radius": -1.0, "n_segments": 8}),
+            ],
+        )
+        assert report.ok is False
+        assert report.verbatim_forwarding_ok is False
+        assert len(report.cases) == 1
+        assert report.cases[0].passed is False
+        assert report.cases[0].refused is False
+        assert "signature mismatch" in report.cases[0].reason
+
+        def single_arg_harness(expected_only_this: float) -> float:
+            return expected_only_this
+
+        report_kw = run_out_of_range_refusal_probe(
+            single_arg_harness,
+            cases=[RefusalProbeCase(name="wrong_kw_explicit", params={"radius": -1.0})],
+            call_mode="kwargs",
+        )
+        assert report_kw.ok is False
+        assert report_kw.cases[0].refused is False
+        assert "signature mismatch" in report_kw.cases[0].reason
+
+    def test_clamp_min_max_methods_and_branch_taint_merging(self) -> None:
+        src = """
+def kernel(params, flag):
+    if flag:
+        val = params["r"]
+    else:
+        val = 1.0
+    a = val.clamp_min(0.0)
+    b = val.clamp_max_(1.0)
+    return a, b
+"""
+        findings = detect_silent_clamping_in_source(
+            src,
+            parameter_names=("params",),
+            entrypoint_names=("kernel",),
+        )
+        callees = {f.callee for f in findings}
+        assert ".clamp_min" in callees
+        assert ".clamp_max_" in callees
+
+    def test_nested_declaration_catches_helper_module_clamping_via_cli(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
+        impl_dir = tmp_path / "src" / "impl"
+        impl_dir.mkdir(parents=True)
+        (impl_dir / "helpers.py").write_text(
+            "def clamp_radius(r):\n    return max(0.01, r)\n",
+            encoding="utf-8",
+        )
+        (impl_dir / "api.py").write_text(
+            "from .helpers import clamp_radius\n\n"
+            "def run_bench(radius):\n"
+            "    return clamp_radius(radius)\n",
+            encoding="utf-8",
+        )
+
+        decl_dir = tmp_path / "parity" / "sub"
+        decl_dir.mkdir(parents=True)
+        decl_text = (
+            render_test_declaration("nested-clamp-v1")
+            .replace("third_party = false", 'third_party = false\npaths = ["src/impl"]')
+            .replace(
+                'id = "main"',
+                'id = "main"\nimplementation_seam = "src/impl/api.py:run_bench"',
+            )
+        )
+        decl_path = decl_dir / "rec.parity.bth.toml"
+        decl_path.write_text(decl_text, encoding="utf-8")
+
+        res = runner.invoke(
+            app, ["parity", "validate", str(decl_path), "--check-clamping", "--json"]
+        )
+        assert res.exit_code == 1, res.output
+        payload = json.loads(res.output)
+        assert payload["ok"] is False
+        assert any(
+            i["code"] == PARITY_SILENT_CLAMPING_CODE and "helpers.py" in i["path"]
+            for i in payload["issues"]
+        ), payload
+
+        # Non-existent [implementation].paths must fail rather than silent false pass
+        missing_decl = decl_dir / "missing.parity.bth.toml"
+        missing_decl.write_text(
+            decl_text.replace('paths = ["src/impl"]', 'paths = ["src/does_not_exist"]'),
+            encoding="utf-8",
+        )
+        res_missing = runner.invoke(
+            app, ["parity", "validate", str(missing_decl), "--check-clamping", "--json"]
+        )
+        assert res_missing.exit_code == 1
+        missing_payload = json.loads(res_missing.output)
+        assert any(i["code"] == PARITY_SILENT_CLAMPING_CODE for i in missing_payload["issues"])

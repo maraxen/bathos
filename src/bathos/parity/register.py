@@ -651,6 +651,10 @@ def where_registered(
             else:
                 if isinstance(cand, dict):
                     parsed_json = cand
+                elif is_json:
+                    raise ParityRegisterError(
+                        f"Malformed result JSON {tpath}: expected JSON object"
+                    )
         if parsed_json is not None:
             target_kind = "result"
             target_result_sha = raw_sha

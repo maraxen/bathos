@@ -1368,3 +1368,22 @@ class TestParityQuickwins4157And4156:
         )
         assert res.prior_evidence_run_ids == ()
         assert res.evidence_warning is None
+
+    def test_4157_where_registered_rejects_non_object_json_cleanly(
+        self, tmp_path: Path
+    ) -> None:
+        from bathos.parity.register import where_registered
+
+        bad_json = tmp_path / "array.JSON"
+        bad_json.write_text("[]\n", encoding="utf-8")
+        with pytest.raises(ParityRegisterError, match="expected JSON object"):
+            where_registered(bad_json, catalog_dir=tmp_path / "cat")
+
+        cli_res = runner.invoke(
+            app,
+            ["parity", "where-registered", str(bad_json), "--json"],
+        )
+        assert cli_res.exit_code == 1
+        payload = json.loads(cli_res.output)
+        assert payload["ok"] is False
+        assert "expected JSON object" in payload["error"]

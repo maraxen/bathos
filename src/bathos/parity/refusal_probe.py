@@ -12,7 +12,6 @@ Provides:
 from __future__ import annotations
 
 import ast
-import contextlib
 import copy
 import inspect
 import logging
@@ -29,7 +28,9 @@ logger = logging.getLogger(__name__)
 PARITY_SILENT_CLAMPING_CODE = "PARITY_SILENT_CLAMPING"
 
 _ARRAY_MODULE_ROOTS = frozenset({"numpy", "jax", "torch"})
-_CLIP_METHOD_NAMES = frozenset({"clip", "clamp", "clamp_"})
+_CLIP_METHOD_NAMES = frozenset(
+    {"clip", "clamp", "clamp_", "clamp_min", "clamp_max", "clamp_min_", "clamp_max_"}
+)
 _BUILTIN_CLAMP_NAMES = frozenset({"min", "max"})
 _DEFAULT_REFUSAL_EXCEPTIONS: tuple[type[BaseException], ...] = (
     ValueError,
@@ -247,7 +248,7 @@ def _scan_stmt_block(
     fn_aliases: Mapping[str, str],
     findings: list[ClampingFinding],
     entrypoint_filter: set[str] | None,
-) -> None:
+) -> set[str]:
     local_tracked = set(tracked)
     for stmt in stmts:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -346,28 +347,14 @@ def _scan_stmt_block(
             if _root_identifiers(stmt.value) & local_tracked:
                 local_tracked.update(_target_names(stmt.target))
 
-        # Recurse into control-flow bodies with current taint
+        # Recurse into control-flow bodies and merge post-branch taint aliases back.
+        branch_tracked: set[str] = set()
         for child_body_attr in ("body", "orelse", "finalbody"):
             child = getattr(stmt, child_body_attr, None)
             if isinstance(child, list) and child:
-                _scan_stmt_block(
-                    child,
-                    path_str=path_str,
-                    lines=lines,
-                    function_name=function_name,
-                    tracked=local_tracked,
-                    explicit_filter=explicit_filter,
-                    mod_aliases=mod_aliases,
-                    fn_aliases=fn_aliases,
-                    findings=findings,
-                    entrypoint_filter=entrypoint_filter,
-                )
-        handlers = getattr(stmt, "handlers", None)
-        if isinstance(handlers, list):
-            for h in handlers:
-                if isinstance(h, ast.ExceptHandler):
+                branch_tracked.update(
                     _scan_stmt_block(
-                        h.body,
+                        child,
                         path_str=path_str,
                         lines=lines,
                         function_name=function_name,
@@ -378,6 +365,27 @@ def _scan_stmt_block(
                         findings=findings,
                         entrypoint_filter=entrypoint_filter,
                     )
+                )
+        handlers = getattr(stmt, "handlers", None)
+        if isinstance(handlers, list):
+            for h in handlers:
+                if isinstance(h, ast.ExceptHandler):
+                    branch_tracked.update(
+                        _scan_stmt_block(
+                            h.body,
+                            path_str=path_str,
+                            lines=lines,
+                            function_name=function_name,
+                            tracked=local_tracked,
+                            explicit_filter=explicit_filter,
+                            mod_aliases=mod_aliases,
+                            fn_aliases=fn_aliases,
+                            findings=findings,
+                            entrypoint_filter=entrypoint_filter,
+                        )
+                    )
+        local_tracked.update(branch_tracked)
+    return local_tracked
 
 
 def detect_silent_clamping_in_source(
@@ -486,25 +494,32 @@ def _extract_declaration_seams_and_params(
     declaration: Mapping[str, Any],
     *,
     repo_root: Path,
-) -> tuple[list[Path], set[str], set[str]]:
-    """Collect candidate Python files, entrypoint symbols, and parameter names from a declaration."""
+) -> tuple[list[Path], set[str], list[ValidationIssue]]:
+    """Collect candidate Python files, parameter names, and missing-path issues from *declaration*."""
     files: list[Path] = []
     seen_files: set[Path] = set()
-    entrypoints: set[str] = set()
     params: set[str] = set()
+    missing_issues: list[ValidationIssue] = []
 
-    def _add_path(raw: str) -> None:
+    def _add_path(raw: str, *, field_path: str) -> None:
         clean = raw.strip()
         if not clean:
             return
         if ":" in clean and not Path(clean).is_absolute():
-            mod_part, _, attr_part = clean.partition(":")
-            if attr_part.strip():
-                entrypoints.add(attr_part.strip().split(".")[-1])
+            mod_part, _, _attr_part = clean.partition(":")
             clean = mod_part.strip()
         cand = Path(clean)
         if not cand.is_absolute():
             cand = (repo_root / cand).resolve()
+        if not cand.exists():
+            missing_issues.append(
+                ValidationIssue(
+                    field_path,
+                    PARITY_SILENT_CLAMPING_CODE,
+                    f"Declared implementation path does not exist under {repo_root}: {raw!r}",
+                )
+            )
+            return
         if cand.is_dir():
             for py in sorted(cand.rglob("*.py")):
                 rp = py.resolve()
@@ -519,17 +534,17 @@ def _extract_declaration_seams_and_params(
 
     impl = declaration.get("implementation")
     if isinstance(impl, Mapping):
-        for p in impl.get("paths") or ():
+        for idx, p in enumerate(impl.get("paths") or ()):
             if isinstance(p, str):
-                _add_path(p)
+                _add_path(p, field_path=f"implementation.paths[{idx}]")
 
-    for comp in declaration.get("component") or ():
+    for idx, comp in enumerate(declaration.get("component") or ()):
         if not isinstance(comp, Mapping):
             continue
         for key in ("implementation_seam", "entrypoint"):
             val = comp.get(key)
             if isinstance(val, str):
-                _add_path(val)
+                _add_path(val, field_path=f"component[{idx}].{key}")
 
     for cell in declaration.get("cell_plan") or ():
         if not isinstance(cell, Mapping):
@@ -541,7 +556,7 @@ def _extract_declaration_seams_and_params(
                     if isinstance(k, str) and k.strip():
                         params.add(k.strip())
 
-    return files, entrypoints, params
+    return files, params, missing_issues
 
 
 def check_declaration_parameter_clamping(
@@ -550,9 +565,13 @@ def check_declaration_parameter_clamping(
     repo_root: Path | str,
     parameter_names: Collection[str] | None = None,
 ) -> list[ValidationIssue]:
-    """Scan Python implementation/seam files named by *declaration* for silent clamping."""
+    """Scan all Python implementation/seam files named by *declaration* for silent clamping.
+
+    Scans every function across declared ``[implementation].paths`` and component seam
+    files (not just top-level entrypoint symbols) so helper-module clamping is never skipped.
+    """
     root = Path(repo_root).resolve()
-    files, entrypoints, decl_params = _extract_declaration_seams_and_params(
+    files, decl_params, missing_issues = _extract_declaration_seams_and_params(
         declaration, repo_root=root
     )
     eff_params: set[str] | None
@@ -561,12 +580,12 @@ def check_declaration_parameter_clamping(
     else:
         eff_params = None
 
-    issues: list[ValidationIssue] = []
+    issues: list[ValidationIssue] = list(missing_issues)
     for fpath in files:
         findings = scan_file_for_silent_clamping(
             fpath,
             parameter_names=eff_params,
-            entrypoint_names=entrypoints or None,
+            entrypoint_names=None,
         )
         for finding in findings:
             issues.append(finding.to_validation_issue())
@@ -576,27 +595,27 @@ def check_declaration_parameter_clamping(
 # --------------------------------------------------------------------------- refusal probe harness
 
 
-def _invoke_harness(
+def _bind_harness_args(
     harness: Callable[..., Any],
     params: Mapping[str, Any],
     *,
     call_mode: Literal["auto", "mapping", "kwargs"],
-) -> Any:
+) -> inspect.BoundArguments:
     copied = copy.deepcopy(dict(params))
-    if call_mode == "mapping":
-        return harness(copied)
-    if call_mode == "kwargs":
-        return harness(**copied)
     sig = inspect.signature(harness)
+    if call_mode == "mapping":
+        return sig.bind(copied)
+    if call_mode == "kwargs":
+        return sig.bind(**copied)
+
     positional = [
         p
         for p in sig.parameters.values()
         if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     ]
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-    if len(positional) == 1 and not has_var_kw and positional[0].name not in copied:
-        return harness(copied)
-    return harness(**copied)
+    use_mapping = len(positional) == 1 and not has_var_kw and positional[0].name not in copied
+    return sig.bind(copied) if use_mapping else sig.bind(**copied)
 
 
 def verify_verbatim_parameter_forwarding(
@@ -608,10 +627,16 @@ def verify_verbatim_parameter_forwarding(
 ) -> tuple[bool, str]:
     """Verify *harness* forwards *params* verbatim to its inner target without silent clamping."""
     expected = copy.deepcopy(dict(params))
-    with contextlib.suppress(Exception):
+    try:
+        bound = _bind_harness_args(harness, expected, call_mode=call_mode)
+    except TypeError as exc:
+        return False, f"harness signature mismatch: {exc}"
+    try:
+        harness(*bound.args, **bound.kwargs)
+    except Exception as exc:
         # Even if the inner target subsequently refuses out-of-range parameters, the spy
         # records what reached it prior to refusal.
-        _invoke_harness(harness, expected, call_mode=call_mode)
+        logger.debug("Forwarding probe target raised after receiving params: %s", exc)
     observed = dict(spy_reader())
     mismatches: list[str] = []
     for key, exp_val in expected.items():
@@ -635,6 +660,7 @@ def run_out_of_range_refusal_probe(
     source_files: Sequence[str | Path] = (),
     parameter_names: Collection[str] | None = None,
     entrypoint_names: Collection[str] | None = None,
+    spy_reader: Callable[[], Mapping[str, Any]] | None = None,
 ) -> RefusalProbeReport:
     """Run negative-control out-of-range refusal probes and optional AST clamping scan (#7205).
 
@@ -643,11 +669,13 @@ def run_out_of_range_refusal_probe(
     """
     baseline_checked = baseline_params is not None
     baseline_ok = True
+    baseline_mutated = False
     baseline_reason = ""
     if baseline_params is not None:
         snapshot = copy.deepcopy(dict(baseline_params))
         try:
-            _invoke_harness(harness, baseline_params, call_mode=call_mode)
+            b_bound = _bind_harness_args(harness, baseline_params, call_mode=call_mode)
+            harness(*b_bound.args, **b_bound.kwargs)
         except Exception as exc:
             baseline_ok = False
             baseline_reason = (
@@ -655,12 +683,28 @@ def run_out_of_range_refusal_probe(
             )
         if dict(baseline_params) != snapshot:
             baseline_ok = False
+            baseline_mutated = True
             baseline_reason = "Harness mutated baseline parameter mapping in place"
 
     case_results: list[RefusalProbeCaseResult] = []
+    forwarding_mismatches: list[str] = []
     for case in cases:
         try:
-            out = _invoke_harness(harness, case.params, call_mode=call_mode)
+            bound = _bind_harness_args(harness, case.params, call_mode=call_mode)
+        except TypeError as exc:
+            case_results.append(
+                RefusalProbeCaseResult(
+                    name=case.name,
+                    passed=False,
+                    refused=False,
+                    error_type="TypeError",
+                    error_message=str(exc),
+                    reason=f"harness signature mismatch: {exc}",
+                )
+            )
+            continue
+        try:
+            out = harness(*bound.args, **bound.kwargs)
         except BaseException as exc:  # noqa: BLE001 - inspect exact refusal exception class
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
@@ -704,6 +748,13 @@ def run_out_of_range_refusal_probe(
                 )
             )
 
+        if spy_reader is not None:
+            fwd_ok, fwd_msg = verify_verbatim_parameter_forwarding(
+                harness, case.params, spy_reader=spy_reader, call_mode=call_mode
+            )
+            if not fwd_ok:
+                forwarding_mismatches.append(f"{case.name}: {fwd_msg}")
+
     clamping_findings: list[ClampingFinding] = []
     for sf in source_files:
         clamping_findings.extend(
@@ -715,7 +766,11 @@ def run_out_of_range_refusal_probe(
         )
 
     cases_ok = all(c.passed for c in case_results)
-    ok = baseline_ok and cases_ok and not clamping_findings
+    all_refused = all(c.refused for c in case_results)
+    verbatim_forwarding_ok = (
+        not clamping_findings and not baseline_mutated and all_refused and not forwarding_mismatches
+    )
+    ok = baseline_ok and cases_ok and not clamping_findings and not forwarding_mismatches
     parts: list[str] = []
     if not baseline_ok:
         parts.append(baseline_reason)
@@ -724,6 +779,8 @@ def run_out_of_range_refusal_probe(
         parts.append(f"refusal probe failed on {failed_names}")
     if clamping_findings:
         parts.append(f"{len(clamping_findings)} silent clamping finding(s)")
+    if forwarding_mismatches:
+        parts.append(f"forwarding mismatch: {'; '.join(forwarding_mismatches)}")
     summary = "OK: refusal probe passed" if ok else "; ".join(parts)
 
     return RefusalProbeReport(
@@ -732,7 +789,7 @@ def run_out_of_range_refusal_probe(
         baseline_checked=baseline_checked,
         baseline_ok=baseline_ok,
         clamping_findings=tuple(clamping_findings),
-        verbatim_forwarding_ok=True,
+        verbatim_forwarding_ok=verbatim_forwarding_ok,
         summary=summary,
     )
 

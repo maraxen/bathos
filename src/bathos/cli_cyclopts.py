@@ -3586,7 +3586,7 @@ def parity_validate_cmd(
     from bathos.parity.declare import ParityDeclareError, load_parsed_declaration
     from bathos.parity.refusal_probe import check_declaration_parameter_clamping
     from bathos.parity.schema import detect_placeholders, validate_declaration
-    from bathos.parity.store import resolve_start_dir
+    from bathos.workspace import resolve_workspace
 
     try:
         resolved = _resolve_parity_record_for_cli(
@@ -3606,7 +3606,9 @@ def parity_validate_cmd(
 
     issues = validate_declaration(data, allow_draft=draft)
     if check_clamping:
-        repo_root = resolve_start_dir(Path(eff_decl))
+        decl_resolved = Path(eff_decl).resolve()
+        ws = resolve_workspace(decl_resolved.parent)
+        repo_root = ws.fs_root if ws.fs_root.is_dir() else decl_resolved.parent
         issues.extend(check_declaration_parameter_clamping(data, repo_root=repo_root))
     placeholders = detect_placeholders(data) if draft else []
 
@@ -4224,7 +4226,7 @@ def parity_where_registered_cmd(
             record,
             parity_store=parity_store,
             catalog_dir=catalog_dir,
-            decl_path=path if path and not path.endswith(".json") else "",
+            decl_path=path if path and not path.strip().lower().endswith(".json") else "",
             project_root=str(Path(path).resolve().parent) if path else "",
             json_out=json_out,
         )
