@@ -20,6 +20,7 @@ import logging
 import math
 import os
 import re
+import shlex
 import subprocess
 from dataclasses import dataclass
 from datetime import date
@@ -339,9 +340,7 @@ def check_requires(
                 else GateErrorCode.SIDECAR_INVALID
             )
         )
-        return RequiresOutcome(
-            "block", error_code, unmet, " ; ".join(hints), waiver_reason
-        )
+        return RequiresOutcome("block", error_code, unmet, " ; ".join(hints), waiver_reason)
 
     if not unmet:
         return _pass(waiver_reason)
@@ -418,3 +417,173 @@ def preflight(
         today=today,
         enforce_stat005=True,
     )
+
+
+_MAINT_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_MAINT_CONTROL_TOKENS = frozenset({";", "&&", "||", "|", "&", ";;", "|&"})
+_MAINT_FORBIDDEN_EXECUTABLES = frozenset(
+    {
+        "python",
+        "python3",
+        "bash",
+        "sh",
+        "zsh",
+        "dash",
+        "fish",
+        "srun",
+        "sbatch",
+        "myxcel",
+        "eval",
+        "exec",
+        "xargs",
+        "source",
+        ".",
+    }
+)
+_MAINT_DIAGNOSTICS = frozenset({"nvidia-smi", "lscpu", "module", "which", "hostname"})
+_MAINT_PIP_SUBCMDS = frozenset({"install", "uninstall", "list", "show"})
+_MAINT_UV_PIP_SUBCMDS = frozenset({"install", "sync", "uninstall", "list", "show"})
+_MAINT_UV_TOOL_SUBCMDS = frozenset({"install", "upgrade", "uninstall"})
+_MAINT_UV_SINGLE_SUBCMDS = frozenset({"sync", "venv", "cache"})
+_MAINT_BTH_SUBCMDS = frozenset({"capability-probe", "--version", "verify"})
+_MAINT_UV_BOOL_FLAGS = frozenset(
+    {
+        "--offline",
+        "--no-cache",
+        "--quiet",
+        "-q",
+        "--verbose",
+        "-v",
+        "--no-progress",
+        "--native-tls",
+        "--no-config",
+        "--frozen",
+        "--locked",
+    }
+)
+_MAINT_UV_VALUE_FLAGS = frozenset({"--directory", "--project", "--python", "--color"})
+_MAINT_PIP_FLAGS = frozenset(
+    {"-q", "--quiet", "-v", "--verbose", "--no-input", "--disable-pip-version-check"}
+)
+
+
+_MAINT_HAZARD_SUBSTRINGS = ("$(", "${", "<(", ">(", "(", ")", "`", "<<")
+
+
+def _split_shell_segments(command_text: str) -> list[list[str]] | None:
+    """Split *command_text* into per-command token lists, returning None on parse hazard."""
+    if not command_text or not command_text.strip():
+        return None
+    if any(hazard in command_text for hazard in _MAINT_HAZARD_SUBSTRINGS):
+        return None
+
+    segments: list[list[str]] = []
+    for line in command_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        try:
+            tokens = list(lexer)
+        except ValueError:
+            return None
+
+        current: list[str] = []
+        expect_segment = False
+        for tok in tokens:
+            if tok in ("(", ")"):
+                return None
+            if tok in _MAINT_CONTROL_TOKENS or (tok and set(tok) <= set(";&|")):
+                if not current:
+                    return None
+                segments.append(current)
+                current = []
+                expect_segment = tok in ("&&", "||", "|", "|&")
+            else:
+                current.append(tok)
+                expect_segment = False
+        if expect_segment:
+            return None
+        if current:
+            segments.append(current)
+    return segments or None
+
+
+_PY_REF_RE = re.compile(r"\.py(?:$|[:,'\"()<>])")
+
+
+def _token_references_py(token: str) -> bool:
+    cleaned = token.strip("\"'()<>").rstrip(":,")
+    lower = cleaned.lower()
+    return lower.endswith(".py") or ".py:" in lower or bool(_PY_REF_RE.search(token.lower()))
+
+
+def _is_uv_maintenance_segment(args: list[str]) -> bool:
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok in _MAINT_UV_BOOL_FLAGS:
+            i += 1
+            continue
+        if any(tok.startswith(f + "=") for f in _MAINT_UV_VALUE_FLAGS):
+            i += 1
+            continue
+        if tok in _MAINT_UV_VALUE_FLAGS:
+            if i + 1 >= len(args):
+                return False
+            i += 2
+            continue
+        if tok.startswith("-"):
+            return False
+        break
+    sub = args[i:]
+    if not sub:
+        return False
+    if sub[0] == "tool":
+        return len(sub) >= 2 and sub[1] in _MAINT_UV_TOOL_SUBCMDS
+    if sub[0] == "pip":
+        return len(sub) >= 2 and sub[1] in _MAINT_UV_PIP_SUBCMDS
+    if sub[0] == "python":
+        return len(sub) >= 2 and sub[1] == "install"
+    return sub[0] in _MAINT_UV_SINGLE_SUBCMDS
+
+
+def _is_maintenance_segment(tokens: list[str]) -> bool:
+    if any(_token_references_py(tok) for tok in tokens):
+        return False
+    idx = 0
+    while idx < len(tokens) and _MAINT_ENV_ASSIGN_RE.match(tokens[idx]):
+        idx += 1
+    if idx >= len(tokens):
+        return False
+    cmd_tok = tokens[idx]
+    if "$" in cmd_tok:
+        return False
+    cmd = os.path.basename(cmd_tok)
+    if cmd in _MAINT_FORBIDDEN_EXECUTABLES or cmd.startswith("python3"):
+        return False
+    args = tokens[idx + 1 :]
+    if cmd == "uv":
+        return _is_uv_maintenance_segment(args)
+    if cmd in ("pip", "pip3"):
+        j = 0
+        while j < len(args) and args[j] in _MAINT_PIP_FLAGS:
+            j += 1
+        return j < len(args) and args[j] in _MAINT_PIP_SUBCMDS
+    if cmd == "bth":
+        return bool(args) and args[0] in _MAINT_BTH_SUBCMDS
+    return cmd in _MAINT_DIAGNOSTICS
+
+
+def is_maintenance_command_exempt(command_text: str) -> bool:
+    """Return True iff EVERY shell segment is an allowlisted maintenance/packaging command (#4083).
+
+    Fail-closed anti-smuggling rule: returns False if parsing fails, command substitution is
+    present, any segment invokes ``python``/``python3``/``bash``/``sh``/``srun`` or references
+    a ``.py`` file, or any single segment falls outside the narrow maintenance allowlist.
+    """
+    segments = _split_shell_segments(command_text)
+    if not segments:
+        return False
+    return all(_is_maintenance_segment(seg) for seg in segments)

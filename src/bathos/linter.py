@@ -430,6 +430,7 @@ def lint_project(
         # Unmeasured prose data-quality/filtering claims (#2662) and factor coverage declarations (#2200)
         issues.extend(check_unmeasured_data_quality_claims(project_root))
         issues.extend(check_factor_coverage_lint(project_root))
+        issues.extend(check_anti_dilution_and_decomposition(project_root))
 
         # Unit of independence (#3094) and source/batch confound (#3095) checks
         issues.extend(check_unit_of_independence(project_root))
@@ -4295,6 +4296,62 @@ def check_factor_coverage_lint(project_root: Path) -> list[LintIssue]:
                             ),
                         )
                     )
+    return issues
+
+
+def check_anti_dilution_and_decomposition(project_root: Path) -> list[LintIssue]:
+    """Read-only anti-dilution & orthogonal component-decomposition advisories (#4024)."""
+    from bathos.invariants.seams import propose_orthogonal_axes
+    from bathos.sidecar import parse_sidecar
+    from bathos.validate import validate_composite_sidecar_advisories
+
+    issues: list[LintIssue] = []
+    composite_sidecars: list[tuple[Path, Any]] = []
+    for sidecar_path in iter_project_sidecars(project_root):
+        if sidecar_path.name == ".bth.toml":
+            continue
+        try:
+            sidecar = parse_sidecar(sidecar_path)
+        except Exception:
+            continue
+        advisories = validate_composite_sidecar_advisories(sidecar, sidecar_path)
+        for msg in advisories:
+            issues.append(
+                LintIssue(
+                    path=sidecar_path,
+                    directory=sidecar_path.parent.name,
+                    issue="anti_dilution_decomposition_advisory",
+                    severity=IssueSeverity.WARNING,
+                    detail=msg,
+                )
+            )
+        n_factors = len(sidecar.declared_levels)
+        n_aggs = len(sidecar.breakdown.aggregates) if sidecar.breakdown is not None else 0
+        has_per_factor = any(k.startswith("per_") for k in sidecar.result_schema)
+        if ((n_factors >= 2 and not has_per_factor) or n_aggs >= 2) and not sidecar.claim_isolates:
+            composite_sidecars.append((sidecar_path, sidecar))
+
+    if composite_sidecars:
+        scan_root = project_root / "src" if (project_root / "src").is_dir() else project_root
+        axes = propose_orthogonal_axes(scan_root, target_package=project_root.name or "project")
+        distinct_categories = {
+            a["category"] for a in axes if a.get("category") != "coupling_warning"
+        }
+        if len(axes) >= 2 and len(distinct_categories) >= 2:
+            axis_names = ", ".join(f"{a['axis']} ({a['category']})" for a in axes[:5])
+            for sidecar_path, _sidecar in composite_sidecars:
+                issues.append(
+                    LintIssue(
+                        path=sidecar_path,
+                        directory=sidecar_path.parent.name,
+                        issue="orthogonal_seam_decomposition_advisory",
+                        severity=IssueSeverity.WARNING,
+                        detail=(
+                            f"Candidate orthogonal seams discovered across {scan_root.name}: "
+                            f"{axis_names}; consider isolating axes in [experiment].claim_isolates or per-factor outputs"
+                        ),
+                    )
+                )
     return issues
 
 

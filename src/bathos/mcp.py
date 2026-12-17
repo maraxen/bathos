@@ -5179,6 +5179,7 @@ def run_tool(
     pristine: bool = False,
     pristine_root: str = "",
     pristine_share: list[str] | None = None,
+    heldout_fast_path: bool = False,
 ) -> dict:
     """Run a script and record provenance.
 
@@ -5228,6 +5229,13 @@ def run_tool(
             return {
                 "ok": False,
                 "error": "--bth-pristine cannot be combined with --bth-on-remote; push a clean commit and run remotely instead.",
+                "error_code": BathosErrorCode.INVALID_PARAM.value,
+                "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+            }
+        if heldout_fast_path:
+            return {
+                "ok": False,
+                "error": "--heldout-fast-path cannot be combined with --bth-on-remote.",
                 "error_code": BathosErrorCode.INVALID_PARAM.value,
                 "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
             }
@@ -5369,6 +5377,8 @@ def run_tool(
         extra_run_kwargs["pristine_root"] = pristine_root
     if pristine_share:
         extra_run_kwargs["pristine_share"] = list(pristine_share)
+    if heldout_fast_path:
+        extra_run_kwargs["heldout_fast_path"] = True
     try:
         exit_code = run_script(
             argv=argv,
@@ -5518,6 +5528,7 @@ def run_cli_tool(
     bth_pristine: bool = False,
     bth_pristine_root: str = "",
     bth_pristine_share: list[str] | None = None,
+    heldout_fast_path: bool = False,
 ) -> dict:
     """CLI-facing wrapper over run_tool: propagates the run script's own exit
     code as the `bth run` process's exit code (matching the shipped Typer
@@ -5568,6 +5579,7 @@ def run_cli_tool(
         pristine=bth_pristine,
         pristine_root=bth_pristine_root,
         pristine_share=bth_pristine_share,
+        heldout_fast_path=heldout_fast_path,
     )
     print(json.dumps(result, indent=2, default=str))
     raise SystemExit(1 if result.get("error") else result.get("exit_code", 0))
@@ -7537,6 +7549,7 @@ async def mcp_run_tool(
     pristine: bool = False,
     pristine_root: str = "",
     pristine_share: list[str] | None = None,
+    heldout_fast_path: bool = False,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Run a script and record provenance.
@@ -7569,6 +7582,7 @@ async def mcp_run_tool(
         pristine=pristine,
         pristine_root=pristine_root,
         pristine_share=pristine_share,
+        heldout_fast_path=heldout_fast_path,
     )
 
 

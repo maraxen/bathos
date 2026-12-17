@@ -235,6 +235,18 @@ BTH_PATH_ROLES: tuple[BthPathSpec, ...] = (
         ignore_line=None,
         probe_relpath=".bth/ARCHIVE_INDEX.md",
     ),
+    BthPathSpec(
+        relpath=".bth/alias_map.toml",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/alias_map.toml",
+    ),
+    BthPathSpec(
+        relpath=".bth/registry",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/registry/alias_map.toml",
+    ),
     # local_bookkeeping (auto-ignored in .git/info/exclude before capture_run_git_state)
     BthPathSpec(
         relpath=".bth/refs/manifest.jsonl",

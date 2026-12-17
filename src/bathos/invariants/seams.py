@@ -100,6 +100,55 @@ class _ParsedFile:
     loaded_value_context: set[str]
 
 
+def _resolve_import_from(
+    node: ast.ImportFrom,
+    rel_consumer: Path,
+    target_package: str,
+) -> tuple[str, str] | None:
+    """Resolve ``ast.ImportFrom`` (absolute or relative) to ``(producer_pkg, producer_module)``.
+
+    Returns None when the import is strictly within the same top-level package without
+    crossing any submodule boundary.
+    """
+    consumer_parts = list(rel_consumer.with_suffix("").parts)
+    consumer_pkg = consumer_parts[0] if len(consumer_parts) > 1 else target_package
+
+    if node.level == 0:
+        if not node.module:
+            return None
+        mod_parts = node.module.split(".")
+        producer_pkg = mod_parts[0]
+        if producer_pkg == consumer_pkg and len(mod_parts) == 1:
+            return None
+        return producer_pkg, node.module
+
+    # Relative import (`from . import foo`, `from .sub import bar`, `from ..other import baz`).
+    pkg_parts = consumer_parts[:-1]
+    ascend = node.level - 1
+    if ascend > len(pkg_parts):
+        base_parts: list[str] = []
+    else:
+        base_parts = pkg_parts[: len(pkg_parts) - ascend]
+    mod_parts = base_parts + (node.module.split(".") if node.module else [])
+    if not mod_parts:
+        return None
+    producer_pkg = mod_parts[0]
+    producer_module = ".".join(mod_parts)
+    if producer_pkg == consumer_pkg and len(mod_parts) <= 1 and not node.module:
+        # `from . import sym` at package root stays within the single-segment package root
+        # unless the imported name itself represents a submodule/config crossing; allow if
+        # `len(pkg_parts) > 1` (submodule relative import) and skip only top-level same-pkg.
+        return None
+    return producer_pkg, producer_module
+
+
+def _iter_import_nodes(tree: ast.AST) -> list[ast.Import | ast.ImportFrom]:
+    """Collect import statements across top-level and nested scopes in source order."""
+    nodes = [n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))]
+    nodes.sort(key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0)))
+    return nodes
+
+
 @cisternal.tool(registry="bathos.invariants", name="derive_seams")
 def derive_seams(config: InvariantsConfig) -> list[dict[str, Any]]:
     """Derive value-flow seam rows across ``config.target_source_root`` via AST analysis."""
@@ -117,7 +166,7 @@ def derive_seams(config: InvariantsConfig) -> list[dict[str, Any]]:
                 continue
             try:
                 content = p.read_text(encoding="utf-8")
-            except OSError as e:
+            except (OSError, UnicodeDecodeError) as e:
                 raise RuntimeError(f"Failed to read source file {p}: {e}") from e
 
             try:
@@ -139,51 +188,60 @@ def derive_seams(config: InvariantsConfig) -> list[dict[str, Any]]:
                 rel_consumer.parts[0] if len(rel_consumer.parts) > 1 else config.target_package
             )
 
-            for node in tree.body:
+            for node in _iter_import_nodes(tree):
+                candidates: list[tuple[str, str, str, str]] = []
                 if isinstance(node, ast.ImportFrom):
-                    if not node.module:
+                    resolved = _resolve_import_from(node, rel_consumer, config.target_package)
+                    if resolved is None:
                         continue
-                    producer_pkg = node.module.split(".")[0]
-                    if producer_pkg == consumer_pkg and len(node.module.split(".")) == 1:
-                        continue
-
+                    producer_pkg, producer_mod = resolved
                     for alias in node.names:
                         symbol = alias.name
                         asname = alias.asname or symbol
-
-                        if asname not in parsed.loaded_broad:
-                            cisternal.emit_event(
-                                "bathos.invariants.seam_demoted_unreferenced",
-                                consumer=str(rel_consumer),
-                                symbol=symbol,
-                                asname=asname,
-                            )
+                        candidates.append((producer_pkg, producer_mod, symbol, asname))
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        mod_parts = alias.name.split(".")
+                        producer_pkg = mod_parts[0]
+                        if producer_pkg == consumer_pkg and len(mod_parts) == 1:
                             continue
+                        asname = alias.asname or mod_parts[0]
+                        candidates.append((producer_pkg, alias.name, alias.name, asname))
 
-                        if asname not in parsed.loaded_value_context:
-                            cisternal.emit_event(
-                                "bathos.invariants.seam_demoted_annotation_only",
-                                consumer=str(rel_consumer),
-                                symbol=symbol,
-                                asname=asname,
-                            )
-                            continue
-
-                        category = _classify_category(symbol, config.classification_vocabulary)
-                        seam_id = f"SEAM-{seam_counter:04d}"
-                        seam_counter += 1
-
-                        raw_seams.append(
-                            {
-                                "id": seam_id,
-                                "producer_package": producer_pkg,
-                                "consumer_package": consumer_pkg,
-                                "crossing_category": category,
-                                "producer_modules": [node.module],
-                                "consumer_modules": [str(rel_consumer)],
-                                "member_pairs": [(symbol, asname)],
-                            }
+                for producer_pkg, producer_mod, symbol, asname in candidates:
+                    if asname not in parsed.loaded_broad:
+                        cisternal.emit_event(
+                            "bathos.invariants.seam_demoted_unreferenced",
+                            consumer=str(rel_consumer),
+                            symbol=symbol,
+                            asname=asname,
                         )
+                        continue
+
+                    if asname not in parsed.loaded_value_context:
+                        cisternal.emit_event(
+                            "bathos.invariants.seam_demoted_annotation_only",
+                            consumer=str(rel_consumer),
+                            symbol=symbol,
+                            asname=asname,
+                        )
+                        continue
+
+                    category = _classify_category(symbol, config.classification_vocabulary)
+                    seam_id = f"SEAM-{seam_counter:04d}"
+                    seam_counter += 1
+
+                    raw_seams.append(
+                        {
+                            "id": seam_id,
+                            "producer_package": producer_pkg,
+                            "consumer_package": consumer_pkg,
+                            "crossing_category": category,
+                            "producer_modules": [producer_mod],
+                            "consumer_modules": [str(rel_consumer)],
+                            "member_pairs": [(symbol, asname)],
+                        }
+                    )
 
         if len(raw_seams) > config.max_seams_threshold:
             fanout: dict[str, int] = defaultdict(int)
@@ -205,3 +263,73 @@ def derive_seams(config: InvariantsConfig) -> list[dict[str, Any]]:
 
         cisternal.emit_event("bathos.invariants.seams_derived", count=len(raw_seams))
         return raw_seams
+
+
+def propose_orthogonal_axes(
+    source_root: Path,
+    *,
+    target_package: str = "",
+    max_seams_threshold: int = 500,
+) -> list[dict[str, Any]]:
+    """Read-only advisory: group derived value-flow seams into candidate orthogonal axes (#4024).
+
+    Never mutates sidecars or configuration files. Returns a deterministic list of axis dicts
+    with ``axis``, ``category``, ``producer_modules``, ``consumer_modules``, and ``symbols``.
+    """
+    if not source_root.exists():
+        return []
+    pkg_name = target_package.strip() or source_root.name or "project"
+    cfg = InvariantsConfig(
+        target_package=pkg_name,
+        target_source_root=source_root,
+        max_seams_threshold=max_seams_threshold,
+    )
+    try:
+        seams = derive_seams(cfg)
+    except SeamExplosionError as exc:
+        return [
+            {
+                "axis": "seam_explosion",
+                "category": "coupling_warning",
+                "producer_modules": [],
+                "consumer_modules": [],
+                "symbols": [],
+                "detail": str(exc),
+            }
+        ]
+    except (FileNotFoundError, RuntimeError):
+        return []
+
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    for seam in seams:
+        category = str(seam.get("crossing_category", "configuration"))
+        producers = [str(m) for m in seam.get("producer_modules", []) if str(m)]
+        consumers = [str(m) for m in seam.get("consumer_modules", []) if str(m)]
+        symbols = [str(p[0]) for p in seam.get("member_pairs", []) if p]
+        axis_key = producers[0] if producers else str(seam.get("producer_package", "unknown"))
+        bucket = grouped.setdefault(
+            (axis_key, category),
+            {
+                "axis": axis_key,
+                "category": category,
+                "producer_modules": set(),
+                "consumer_modules": set(),
+                "symbols": set(),
+            },
+        )
+        bucket["producer_modules"].update(producers)
+        bucket["consumer_modules"].update(consumers)
+        bucket["symbols"].update(symbols)
+
+    axes: list[dict[str, Any]] = []
+    for (_axis_key, _category), bucket in sorted(grouped.items()):
+        axes.append(
+            {
+                "axis": bucket["axis"],
+                "category": bucket["category"],
+                "producer_modules": sorted(bucket["producer_modules"]),
+                "consumer_modules": sorted(bucket["consumer_modules"]),
+                "symbols": sorted(bucket["symbols"]),
+            }
+        )
+    return axes

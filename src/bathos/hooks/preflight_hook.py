@@ -42,6 +42,32 @@ BASH_TOOL = "Bash"
 MCP_SUBMIT = re.compile(r"^mcp__.*__submit_job$")
 ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 WRAPPERS = {"env", "nohup", "time", "exec", "nice", "sudo", "timeout", "command", "builtin"}
+_WRAPPER_VALUE_FLAGS = {
+    "-u",
+    "--unset",
+    "-n",
+    "--adjustment",
+    "-s",
+    "--signal",
+    "-k",
+    "--kill-after",
+    "-C",
+    "--chdir",
+}
+_UV_VALUE_FLAGS = {
+    "--from",
+    "--with",
+    "--with-editable",
+    "--python",
+    "--directory",
+    "--project",
+    "--index-url",
+    "--extra-index-url",
+    "--find-links",
+    "--color",
+}
+_PYTHON_VALUE_FLAGS = {"-W", "-X"}
+_MYXCEL_BOOL_FLAGS = {"-v", "--verbose", "-q", "--quiet", "--json", "--debug", "--dry-run"}
 CONTROL = {";", "&&", "||", "|", "&", "(", ")", ";;", "|&"}
 MYXCEL_SUBMIT = {"submit-job", "submit_job"}
 
@@ -73,19 +99,81 @@ def _segment_tokens(text: str) -> list[list[str]]:
     return segments
 
 
+def _skip_launcher_flags(tokens: list[str], i: int, value_flags: set[str]) -> int:
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            return i + 1
+        if tok in value_flags:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        break
+    return i
+
+
 def _command_word_index(tokens: list[str]) -> int | None:
-    """Index of the command word in a segment, skipping env assignments and plain wrappers."""
+    """Index of the command word in a segment, skipping env assignments and launchers."""
     i = 0
     while i < len(tokens):
         tok = tokens[i]
         base = os.path.basename(tok)
-        if ENV_ASSIGN.match(tok) or base in WRAPPERS:
+        if ENV_ASSIGN.match(tok):
             i += 1
             continue
+        if base in WRAPPERS:
+            i += 1
+            i = _skip_launcher_flags(tokens, i, _WRAPPER_VALUE_FLAGS)
+            # `timeout <duration> <cmd>` / `nice -10 <cmd>` positional argument
+            if (
+                base == "timeout"
+                and i < len(tokens)
+                and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", tokens[i])
+            ):
+                i += 1
+            continue
         if base == "uv" and i + 1 < len(tokens) and tokens[i + 1] == "run":
-            i += 2
+            i = _skip_launcher_flags(tokens, i + 2, _UV_VALUE_FLAGS)
+            continue
+        if (
+            base == "uv"
+            and i + 2 < len(tokens)
+            and tokens[i + 1] == "tool"
+            and tokens[i + 2] == "run"
+        ):
+            i = _skip_launcher_flags(tokens, i + 3, _UV_VALUE_FLAGS)
+            continue
+        if base == "uvx":
+            i = _skip_launcher_flags(tokens, i + 1, _UV_VALUE_FLAGS)
             continue
         return i
+    return None
+
+
+def _myxcel_subcommand_index(tokens: list[str], start: int) -> int | None:
+    """Find the `myxcel` subcommand index in `tokens[start:]`, handling pre-subcommand flags."""
+    k = start
+    while k < len(tokens):
+        tok = tokens[k]
+        if tok == "--":
+            return None
+        if tok in MYXCEL_SUBMIT:
+            return k
+        if tok.startswith("-"):
+            if (
+                "=" not in tok
+                and tok not in _MYXCEL_BOOL_FLAGS
+                and k + 1 < len(tokens)
+                and not tokens[k + 1].startswith("-")
+                and tokens[k + 1] not in MYXCEL_SUBMIT
+            ):
+                k += 2
+            else:
+                k += 1
+            continue
+        return None
     return None
 
 
@@ -96,15 +184,45 @@ def _job_command_for_segment(tokens: list[str]) -> str | None:
         return None
     word = os.path.basename(tokens[idx])
     if word == "sbatch":
-        return " ".join(shlex.quote(t) for t in tokens[idx:])
-    if word == "myxcel" and idx + 1 < len(tokens) and tokens[idx + 1] in MYXCEL_SUBMIT:
-        rest = tokens[idx + 2 :]
+        rest = tokens[idx + 1 :]
         for j, tok in enumerate(rest):
-            if tok == "--command" and j + 1 < len(rest):
+            if tok == "--wrap" and j + 1 < len(rest):
                 return rest[j + 1]
-            if tok.startswith("--command="):
+            if tok.startswith("--wrap="):
                 return tok.split("=", 1)[1]
-        return " ".join(shlex.quote(t) for t in rest)
+        return " ".join(shlex.quote(t) for t in tokens[idx:])
+
+    myxcel_args_start: int | None = None
+    if word == "myxcel":
+        myxcel_args_start = idx + 1
+    elif word == "python" or word.startswith("python3"):
+        # Walk explicitly so `-m` is not skipped as an opaque flag.
+        k = idx + 1
+        while k < len(tokens):
+            tok = tokens[k]
+            if tok == "-m" and k + 1 < len(tokens):
+                mod = tokens[k + 1]
+                if mod == "myxcel" or mod.startswith("myxcel."):
+                    myxcel_args_start = k + 2
+                break
+            if tok in _PYTHON_VALUE_FLAGS:
+                k += 2
+                continue
+            if tok.startswith("-") and tok != "--":
+                k += 1
+                continue
+            break
+
+    if myxcel_args_start is not None:
+        sub_idx = _myxcel_subcommand_index(tokens, myxcel_args_start)
+        if sub_idx is not None:
+            rest = tokens[sub_idx + 1 :]
+            for j, tok in enumerate(rest):
+                if tok == "--command" and j + 1 < len(rest):
+                    return rest[j + 1]
+                if tok.startswith("--command="):
+                    return tok.split("=", 1)[1]
+            return " ".join(shlex.quote(t) for t in rest)
     return None
 
 

@@ -939,6 +939,7 @@ def _preflight_command(command_text: str, json_output: bool) -> None:
     from datetime import date
 
     from bathos.config import EnforcementConfigError, load_requires_enforce_after
+    from bathos.requires_gate import is_maintenance_command_exempt
     from bathos.requires_gate import preflight as run_preflight
     from bathos.sidecar import is_in_enforced_dir
 
@@ -957,7 +958,7 @@ def _preflight_command(command_text: str, json_output: bool) -> None:
     unresolved = not existing_py or any(
         is_in_enforced_dir(p) and not p.with_suffix(".bth.toml").exists() for p in existing_py
     )
-    if not pairs and unresolved:
+    if not pairs and unresolved and not is_maintenance_command_exempt(command_text):
         try:
             cutoff = load_requires_enforce_after(Path.cwd())
         except EnforcementConfigError as e:
@@ -1257,6 +1258,7 @@ def submit(
     from datetime import date
 
     from bathos.config import EnforcementConfigError, load_requires_enforce_after
+    from bathos.requires_gate import is_maintenance_command_exempt
     from bathos.requires_gate import preflight as requires_preflight
     from bathos.sidecar import is_in_enforced_dir
 
@@ -1286,8 +1288,11 @@ def submit(
                     "(requires_enforce_after is active)",
                     file=sys.stderr,
                 )
+                hint = "pass --sidecar PATH (no sidecar could be found from the command)"
+                if is_maintenance_command_exempt(" ".join(command)):
+                    hint += "; for cluster package/tool deployment without a sidecar, use myxcel submit-job directly"
                 print(
-                    "  hint: pass --sidecar PATH (no sidecar could be found from the command)",
+                    f"  hint: {hint}",
                     file=sys.stderr,
                 )
                 raise SystemExit(1)
@@ -4208,9 +4213,7 @@ def parity_register_cmd(
             else ""
         )
         run_note = f" grade_run={res.grade_run_id}" if res.grade_run_id else ""
-        ledger_note = (
-            f" ledger={payload['ledger_entry_id']}" if payload["ledger_entry_id"] else ""
-        )
+        ledger_note = f" ledger={payload['ledger_entry_id']}" if payload["ledger_entry_id"] else ""
         print(
             f"registered {res.record_id}: decl={res.declaration_sha256[:12]} "
             f"result={res.result_sha256[:12]}{ledger_note}{run_note}{env_note}"
