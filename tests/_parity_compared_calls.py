@@ -66,12 +66,13 @@ def seed_passing_nc(
 
     from bathos.catalog import init_catalog, write_run
     from bathos.parity.grader_kinds import write_negative_control_evidence
+    from bathos.parity.store import ParityStore
     from bathos.schema import Run
 
     if not cat.exists():
         init_catalog(cat)
     rid = nc_run_id or f"nc-{record_id}-{use_id}"
-    store_root = Path(getattr(store, "root", store))
+    store_root = store.root if isinstance(store, ParityStore) else Path(store)
     if (
         nc_run_id is None
         and decl_sha is None
