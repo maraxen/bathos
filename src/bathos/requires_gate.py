@@ -467,11 +467,14 @@ _MAINT_PIP_FLAGS = frozenset(
 )
 
 
+_MAINT_HAZARD_SUBSTRINGS = ("$(", "${", "<(", ">(", "(", ")", "`", "<<")
+
+
 def _split_shell_segments(command_text: str) -> list[list[str]] | None:
     """Split *command_text* into per-command token lists, returning None on parse hazard."""
     if not command_text or not command_text.strip():
         return None
-    if "$(" in command_text or "`" in command_text or "<<" in command_text:
+    if any(hazard in command_text for hazard in _MAINT_HAZARD_SUBSTRINGS):
         return None
 
     segments: list[list[str]] = []
@@ -507,10 +510,13 @@ def _split_shell_segments(command_text: str) -> list[list[str]] | None:
     return segments or None
 
 
+_PY_REF_RE = re.compile(r"\.py(?:$|[:,'\"()<>])")
+
+
 def _token_references_py(token: str) -> bool:
-    cleaned = token.strip("\"'").rstrip(":,")
+    cleaned = token.strip("\"'()<>").rstrip(":,")
     lower = cleaned.lower()
-    return lower.endswith(".py") or ".py:" in lower
+    return lower.endswith(".py") or ".py:" in lower or bool(_PY_REF_RE.search(token.lower()))
 
 
 def _is_uv_maintenance_segment(args: list[str]) -> bool:

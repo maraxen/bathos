@@ -4327,7 +4327,8 @@ def check_anti_dilution_and_decomposition(project_root: Path) -> list[LintIssue]
             )
         n_factors = len(sidecar.declared_levels)
         n_aggs = len(sidecar.breakdown.aggregates) if sidecar.breakdown is not None else 0
-        if (n_factors >= 2 or n_aggs >= 2) and not sidecar.claim_isolates:
+        has_per_factor = any(k.startswith("per_") for k in sidecar.result_schema)
+        if ((n_factors >= 2 and not has_per_factor) or n_aggs >= 2) and not sidecar.claim_isolates:
             composite_sidecars.append((sidecar_path, sidecar))
 
     if composite_sidecars:

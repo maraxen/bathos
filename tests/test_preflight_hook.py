@@ -339,6 +339,11 @@ def test_preflight_command_allows_maintenance_allowlist_under_enforcement(
         "uv tool install --force . && sh deploy.sh",
         "uv tool install --force . && srun hostname",
         "uv tool install $(python evil.py)",
+        "uv tool install <(python evil.py)",
+        "nvidia-smi <(bash -c id)",
+        "uv tool install foo >(python evil.py)",
+        "uv tool install (python evil.py)",
+        "uv tool install ${HOME}/evil.py",
         "uv tool install --force evil.py",
         "uv run python -m pip list",
         "python -m pip install foo",
@@ -440,3 +445,18 @@ def test_submit_maintenance_command_still_blocked_with_targeted_hint(tmp_path, m
     assert "myxcel submit-job" in result.stderr
     mock_push.assert_not_called()
     mock_submit.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "hazard_cmd",
+    [
+        "uv tool install <(python evil.py)",
+        "nvidia-smi <(bash -c id)",
+        "uv tool install foo >(python evil.py)",
+        "uv tool install (python evil.py)",
+    ],
+)
+def test_is_maintenance_command_exempt_rejects_process_sub_and_parens(hazard_cmd):
+    from bathos.requires_gate import is_maintenance_command_exempt
+
+    assert is_maintenance_command_exempt(hazard_cmd) is False

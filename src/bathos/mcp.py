@@ -5232,6 +5232,13 @@ def run_tool(
                 "error_code": BathosErrorCode.INVALID_PARAM.value,
                 "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
             }
+        if heldout_fast_path:
+            return {
+                "ok": False,
+                "error": "--heldout-fast-path cannot be combined with --bth-on-remote.",
+                "error_code": BathosErrorCode.INVALID_PARAM.value,
+                "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+            }
         from bathos.errors import RemoteLaunchError, RemoteOutputsUndeclaredError
         from bathos.remote_run import launch_remote_run
 

@@ -201,13 +201,18 @@ def test_holdout_fast_path_auto_populates_heldout_inputs_and_blocks_overlap(
         encoding="utf-8",
     )
     sc_path = tmp_path / "scripts" / "benchmarks" / "bench_holdout.bth.toml"
+    dev_file = data_dir / "dev_corpus.bin"
+    dev_file.write_bytes(b"dev-only-corpus")
     sc_path.write_text(
         textwrap.dedent("""
             [benchmark]
-            baseline_ref = "nonexistent_ref"
+            baseline_ref = ""
             metric = "ns_per_day"
             regression_threshold = 0.05
             target = "> 50"
+
+            [parity]
+            inputs = ["../../data/dev_corpus.bin"]
 
             [holdout]
             kind = "held_out_split"
@@ -383,3 +388,108 @@ def test_holdout_fast_path_rejects_commit_drift_and_unmet_floor(
     val = validate_sidecar(parse_sidecar(sc_path), sc_path)
     assert not val.ok
     assert any("exceeds [holdout].pool size" in e.message for e in val.errors)
+
+
+def test_holdout_fast_path_fails_closed_on_missing_anchor_or_failed_ref_reexec(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from bathos.mcp import run_tool
+    from bathos.protocol_parity import verify_holdout_overlap_and_fast_path
+
+    cat = tmp_path / "catalog"
+    _setup_project(tmp_path, cat, monkeypatch)
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    h1 = data_dir / "h1.bin"
+    h1.write_bytes(b"holdout-1")
+    h1_sha = hashlib.sha256(h1.read_bytes()).hexdigest()
+
+    script = tmp_path / "scripts" / "benchmarks" / "bench_failclosed.py"
+    _write_bench_script(script)
+    sc_path = tmp_path / "scripts" / "benchmarks" / "bench_failclosed.bth.toml"
+    sc_path.write_text(
+        textwrap.dedent("""
+            [benchmark]
+            baseline_ref = ""
+            metric = "ns_per_day"
+            regression_threshold = 0.05
+            target = "> 50"
+
+            [holdout]
+            kind = "held_out_split"
+            unit = "system"
+            pool = ["../../data/h1.bin"]
+            floor = 1
+
+            [outcomes.pass]
+            condition = "ns_per_day >= 50"
+            decision = "accept"
+            reasoning = "ok"
+
+            [outcomes.fail]
+            condition = "ns_per_day < 50"
+            decision = "reject"
+            reasoning = "slow"
+            is_residual = true
+
+            [result_schema]
+            ns_per_day = "float"
+        """),
+        encoding="utf-8",
+    )
+    sc = parse_sidecar(sc_path)
+
+    # 1. Explicit derived_from anchor that is missing from catalog fails closed
+    res_missing_anchor = verify_holdout_overlap_and_fast_path(
+        sidecar=sc,
+        sidecar_dir=sc_path.parent,
+        catalog_dir=cat,
+        project_slug="p4025",
+        run_input_digests=json.dumps([h1_sha]),
+        git_hash="deadbeef",
+        heldout_fast_path=True,
+        derived_from="missing-anchor-run",
+    )
+    assert res_missing_anchor.ok is False
+    assert res_missing_anchor.verified is False
+    assert any("could not be resolved" in e for e in res_missing_anchor.errors)
+
+    # 2. Failed/missing reference re-execution fails closed and never yields verified=True
+    res_bad_reexec = verify_holdout_overlap_and_fast_path(
+        sidecar=sc,
+        sidecar_dir=sc_path.parent,
+        catalog_dir=cat,
+        project_slug="p4025",
+        run_input_digests=json.dumps([h1_sha]),
+        git_hash="deadbeef",
+        heldout_fast_path=True,
+        linked_obs_run_id="missing-obs-run",
+    )
+    assert res_bad_reexec.ok is False
+    assert res_bad_reexec.verified is False
+    assert res_bad_reexec.valid_ref_reexec is False
+
+    # 3. Runner also rejects missing derived_from without persisting holdout_verified=True
+    rc_bad = run_script(
+        argv=[sys.executable, str(script)],
+        project_slug="p4025",
+        catalog_dir=cat,
+        output_paths=[],
+        tags=[],
+        cwd=tmp_path,
+        derived_from="missing-anchor-run",
+        heldout_fast_path=True,
+    )
+    assert rc_bad == 1
+    assert read_runs(cat) == []
+
+    # 4. MCP run_tool rejects heldout_fast_path combined with on_remote
+    remote_err = run_tool(
+        script_path=str(script),
+        project_root=str(tmp_path),
+        on_remote="engaging",
+        heldout_fast_path=True,
+    )
+    assert remote_err["ok"] is False
+    assert remote_err["error_code"] == "invalid_param"

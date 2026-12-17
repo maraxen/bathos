@@ -208,3 +208,53 @@ def test_runner_records_anti_dilution_and_linter_advises_on_composite_sidecar(
     issue_codes = {i.issue for i in issues}
     assert "anti_dilution_decomposition_advisory" in issue_codes
     assert "orthogonal_seam_decomposition_advisory" in issue_codes
+
+
+def test_seams_handles_non_utf8_and_linter_respects_per_factor(tmp_path: Path) -> None:
+    (tmp_path / ".bth.toml").write_text(
+        f'[project]\nslug = "nonutf8"\nroot = "{tmp_path}"\n', encoding="utf-8"
+    )
+    src_pkg = tmp_path / "src" / "pkg"
+    src_pkg.mkdir(parents=True)
+    (src_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (src_pkg / "bad_bytes.py").write_bytes(b"\xff\xfe\x00\x00")
+    (src_pkg / "good.py").write_text(
+        "from ext_cfg import ModelConfig\nfrom ext_data import TokenAlphabet\n_ = (ModelConfig, TokenAlphabet)\n",
+        encoding="utf-8",
+    )
+
+    assert propose_orthogonal_axes(src_pkg) == []
+
+    # Valid UTF-8 dir with per_<factor> in result_schema suppresses orthogonal_seam_decomposition_advisory
+    (src_pkg / "bad_bytes.py").unlink()
+    exp_dir = tmp_path / "scripts" / "experiments"
+    exp_dir.mkdir(parents=True)
+    (exp_dir / "decomposed.bth.toml").write_text(
+        textwrap.dedent("""
+            [experiment]
+            hypothesis = "Already decomposed by factor"
+            stage_name = "exploration"
+
+            [factors.declared_levels]
+            length_bin = ["short", "long"]
+            precision = ["fp32", "bf16"]
+
+            [outcomes.pass]
+            condition = "score > 0.5"
+            decision = "accept"
+            reasoning = "r"
+
+            [outcomes.fail]
+            condition = "score <= 0.5"
+            decision = "reject"
+            reasoning = "r"
+            is_residual = true
+
+            [result_schema]
+            score = "float"
+            per_length_bin = "str"
+        """),
+        encoding="utf-8",
+    )
+    issues = check_anti_dilution_and_decomposition(tmp_path)
+    assert not any(i.issue == "orthogonal_seam_decomposition_advisory" for i in issues)

@@ -166,7 +166,7 @@ def derive_seams(config: InvariantsConfig) -> list[dict[str, Any]]:
                 continue
             try:
                 content = p.read_text(encoding="utf-8")
-            except OSError as e:
+            except (OSError, UnicodeDecodeError) as e:
                 raise RuntimeError(f"Failed to read source file {p}: {e}") from e
 
             try:

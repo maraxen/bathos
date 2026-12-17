@@ -14,11 +14,12 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from bathos.registry.alias_map import load_alias_map
-from bathos.registry.models import AliasEntry
 from bathos.sidecar import Sidecar
+
+if TYPE_CHECKING:
+    from bathos.registry.models import AliasEntry
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,8 @@ def discover_project_alias_map(project_root: Path | None) -> list[AliasEntry]:
     """Load project ``alias_map.toml`` if present under ``.bth/``; else return ``[]``."""
     if project_root is None:
         return []
+    from bathos.registry.alias_map import load_alias_map
+
     for rel in (".bth/alias_map.toml", ".bth/registry/alias_map.toml"):
         candidate = project_root / rel
         if candidate.is_file():
@@ -486,48 +489,67 @@ def verify_holdout_overlap_and_fast_path(
 
     # Verify anchor commit SHA parity and reference re-execution invariance on fast-path.
     valid_ref_reexec: bool | None = None
-    if heldout_fast_path and catalog_dir is not None and catalog_dir.exists():
-        from bathos.query import get_run
-
+    if heldout_fast_path:
         anchor_ref = (derived_from or "").strip() or (sidecar.baseline_ref or "").strip()
-        if anchor_ref:
-            try:
-                anchor_run = get_run(
-                    anchor_ref, catalog_dir, allow_cool_fallback=True, include_superseded=True
-                )
-            except Exception:
-                anchor_run = None
-            if anchor_run is not None:
-                anchor_sha = (getattr(anchor_run, "git_hash", "") or "").strip()
-                if (
-                    anchor_sha
-                    and anchor_sha != "unknown"
-                    and git_hash
-                    and git_hash != "unknown"
-                    and anchor_sha != git_hash
-                ):
-                    errors.append(
-                        f"held-out fast-path commit mismatch: HEAD {git_hash[:8]} != anchored "
-                        f"run {anchor_run.id[:8]} ({anchor_sha[:8]})"
-                    )
-
         repro_ref = (
             sidecar.reproduction.reproduces_run.strip()
             if sidecar.reproduction and sidecar.reproduction.reproduces_run
             else ""
         ) or (linked_obs_run_id or "")
-        if repro_ref:
-            try:
-                ref_run = get_run(
-                    repro_ref, catalog_dir, allow_cool_fallback=True, include_superseded=True
-                )
-            except Exception:
-                ref_run = None
-            if ref_run is not None and ref_run.status == "completed" and ref_run.exit_code == 0:
-                ref_digests = _parse_digest_set(getattr(ref_run, "input_digests", None))
-                valid_ref_reexec = not bool(check_digests & ref_digests)
-            else:
-                valid_ref_reexec = False
+
+        if (anchor_ref or repro_ref) and (catalog_dir is None or not catalog_dir.exists()):
+            errors.append(
+                "held-out fast-path cannot verify anchored/reference run without an accessible catalog"
+            )
+        elif catalog_dir is not None and catalog_dir.exists():
+            from bathos.query import get_run
+
+            if anchor_ref:
+                try:
+                    anchor_run = get_run(
+                        anchor_ref, catalog_dir, allow_cool_fallback=True, include_superseded=True
+                    )
+                except Exception:
+                    anchor_run = None
+                if anchor_run is None:
+                    errors.append(
+                        f"held-out fast-path anchor run {anchor_ref!r} could not be resolved in catalog"
+                    )
+                else:
+                    anchor_sha = (getattr(anchor_run, "git_hash", "") or "").strip()
+                    if (
+                        anchor_sha
+                        and anchor_sha != "unknown"
+                        and git_hash
+                        and git_hash != "unknown"
+                        and anchor_sha != git_hash
+                    ):
+                        errors.append(
+                            f"held-out fast-path commit mismatch: HEAD {git_hash[:8]} != anchored "
+                            f"run {anchor_run.id[:8]} ({anchor_sha[:8]})"
+                        )
+
+            if repro_ref:
+                try:
+                    ref_run = get_run(
+                        repro_ref, catalog_dir, allow_cool_fallback=True, include_superseded=True
+                    )
+                except Exception:
+                    ref_run = None
+                if ref_run is None or ref_run.status != "completed" or ref_run.exit_code != 0:
+                    valid_ref_reexec = False
+                    errors.append(
+                        f"held-out fast-path reference run {repro_ref!r} is missing or did not complete cleanly"
+                    )
+                else:
+                    ref_digests = _parse_digest_set(getattr(ref_run, "input_digests", None))
+                    if bool(check_digests & ref_digests):
+                        valid_ref_reexec = False
+                        errors.append(
+                            f"held-out fast-path reference run {ref_run.id[:8]} overlaps held-out pool inputs"
+                        )
+                    else:
+                        valid_ref_reexec = True
 
     verified = (
         (not errors)

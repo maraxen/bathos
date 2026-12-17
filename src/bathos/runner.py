@@ -1959,6 +1959,10 @@ def run_script(
             raise PristineUnsupportedError(
                 "--bth-pristine cannot be combined with --bth-on-remote; push a clean commit and run remotely instead."
             )
+        if heldout_fast_path:
+            from bathos.errors import RemoteLaunchError
+
+            raise RemoteLaunchError("--heldout-fast-path cannot be combined with --bth-on-remote.")
         from bathos.remote_run import launch_remote_run
 
         res = launch_remote_run(
@@ -3266,8 +3270,9 @@ def _run_script_body(
             if collected is not None:
                 collected.append({"code": "heldout_fast_path_rejected", "message": fp_msg})
             return 1
-        if not cli_inputs and not sidecar_inputs and not sidecar_corpus_file:
+        if not cli_inputs:
             sidecar_inputs = list(sidecar.holdout.pool)
+            sidecar_corpus_file = None
         run_env["BTH_HELDOUT_FAST_PATH"] = "1"
         run_env["BTH_HELDOUT_POOL"] = json.dumps(list(sidecar.holdout.pool))
 
@@ -3391,8 +3396,25 @@ def _run_script_body(
 
     # Debt #4025 Part A: automatic baseline-protocol parity verification against cited baseline_ref
     # / requires_pass_stem without duplicating hyperparameter tables in every sidecar.
+    # Guard import so ordinary runs with no baseline/reproduction ref never import parity modules.
     protocol_parity_dict: dict[str, Any] | None = None
-    if sidecar is not None and not no_sidecar:
+    has_baseline_protocol_ref = bool(
+        sidecar is not None
+        and not no_sidecar
+        and (
+            (sidecar.baseline_ref or "").strip()
+            or (sidecar.ratchet is not None and sidecar.ratchet.baseline_ref.strip())
+            or (
+                sidecar.reproduction is not None
+                and (
+                    sidecar.reproduction.reproduces_run.strip()
+                    or sidecar.reproduction.requires_pass_stem.strip()
+                )
+            )
+        )
+    )
+    if has_baseline_protocol_ref:
+        assert sidecar is not None
         from bathos.protocol_parity import check_baseline_protocol_parity
 
         pp_res = check_baseline_protocol_parity(
@@ -4368,6 +4390,7 @@ def _run_script_body(
     from bathos.errors import ProbeIngestError
     from bathos.probe_ingest import ingest_probe_records
 
+    probe_ingest = None
     try:
         probe_ingest = ingest_probe_records(
             bth_output_dir,
@@ -4711,7 +4734,11 @@ def _run_script_body(
             if (sidecar is not None and sidecar.breakdown is not None and exit_code == 0)
             else []
         )
-        probe_list = probe_ingest.to_metadata_list() if probe_ingest.records else []
+        probe_list = (
+            probe_ingest.to_metadata_list()
+            if (probe_ingest is not None and probe_ingest.records)
+            else []
+        )
         anti_dilution = compute_anti_dilution_diagnostics(
             _parse_result_dict(metadata),
             sidecar=sidecar,
