@@ -1658,7 +1658,12 @@ def scan_spec_leaks(
             for lidx, loc in enumerate(entry.get("locations") or ()):
                 if not isinstance(loc, Mapping):
                     continue
-                for loc_field, skind in (("says", "discrepancy_says"), ("at", "discrepancy_at")):
+                for loc_field, skind in (
+                    ("says", "discrepancy_says"),
+                    ("quote", "discrepancy_says"),
+                    ("at", "discrepancy_at"),
+                    ("locator", "discrepancy_at"),
+                ):
                     lval = loc.get(loc_field)
                     if isinstance(lval, str) and lval.strip():
                         raw_hits.extend(
@@ -1672,6 +1677,61 @@ def scan_spec_leaks(
                                 upstream_ngrams=up_ngrams,
                             )
                         )
+
+            def _scan_nested_text(root_val: Any, root_loc: str, skind: str) -> None:
+                stack: list[tuple[str, Any]] = [(root_loc, root_val)]
+                while stack:
+                    loc_path, cur = stack.pop()
+                    if isinstance(cur, str) and cur.strip():
+                        raw_hits.extend(
+                            _scan_text_block(
+                                text=cur,
+                                source_kind=skind,
+                                location=loc_path,
+                                basenames=basenames,
+                                rel_paths=rel_paths,
+                                identifiers=id_set,
+                                upstream_ngrams=up_ngrams,
+                            )
+                        )
+                    elif isinstance(cur, Mapping):
+                        for ck, cv in cur.items():
+                            stack.append((f"{loc_path}.{ck}", cv))
+                    elif isinstance(cur, list):
+                        for ci, cv in enumerate(cur):
+                            stack.append((f"{loc_path}[{ci}]", cv))
+
+            for extra_key, skind in (
+                ("predicted_cells", "discrepancy_predicted_cells"),
+                ("setting", "discrepancy_setting"),
+            ):
+                extra_val = entry.get(extra_key)
+                if extra_val is not None:
+                    _scan_nested_text(extra_val, f"{did}.{extra_key}", skind)
+        raw_attrs = discrepancy_doc.get("attribution")
+        if isinstance(raw_attrs, list):
+            for aidx, attr in enumerate(raw_attrs):
+                stack = [(f"attribution[{aidx}]", attr)]
+                while stack:
+                    loc_path, cur = stack.pop()
+                    if isinstance(cur, str) and cur.strip():
+                        raw_hits.extend(
+                            _scan_text_block(
+                                text=cur,
+                                source_kind="discrepancy_attribution",
+                                location=loc_path,
+                                basenames=basenames,
+                                rel_paths=rel_paths,
+                                identifiers=id_set,
+                                upstream_ngrams=up_ngrams,
+                            )
+                        )
+                    elif isinstance(cur, Mapping):
+                        for ck, cv in cur.items():
+                            stack.append((f"{loc_path}.{ck}", cv))
+                    elif isinstance(cur, list):
+                        for ci, cv in enumerate(cur):
+                            stack.append((f"{loc_path}[{ci}]", cv))
 
     # Deduplicate and sort deterministically (A24)
     deduped: dict[tuple[str, str, str, str], dict[str, Any]] = {}

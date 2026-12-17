@@ -192,6 +192,7 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     RUN_BUNDLE_TAMPERED = "run_bundle_tampered"
     RUN_BUNDLE_UNSAFE_PATH = "run_bundle_unsafe_path"
     RUN_IMPORT_CONFLICT = "run_import_conflict"
+    LEGACY_CATALOG_CANNOT_INGEST = "legacy_catalog_cannot_ingest_log"
     REMOTE_OUTPUTS_UNDECLARED = "remote_outputs_undeclared"
     REMOTE_LAUNCH_FAILED = "remote_launch_failed"
 
@@ -323,6 +324,29 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     CLEANROOM_AUDIT_ERROR = "cleanroom_audit_error"
     # Parity record audit pointer regression refusal (#4119).
     PARITY_AUDIT_REGRESSION = "parity_audit_regression"
+    # Parity ergonomics (#4120, #4121, #4124).
+    PARITY_RECORD_CONFIG_ERROR = "parity_record_config_error"
+    PARITY_REGRADE_ERROR = "parity_regrade_error"
+    PARITY_SUPERSEDE_ERROR = "parity_supersede_error"
+    # Parity attribution & traceability (#4126, #4127, #4128, #7096).
+    SELECTOR_INVALID = "selector_invalid"
+    NC_EXPECT_CELLS_FAILED = "nc_expect_cells_failed"
+    NC_EVIDENCE_UNVERIFIED = "nc_evidence_unverified"
+    DISCREPANCY_BASIS_MISMATCH = "discrepancy_basis_mismatch"
+    FLAG_PREDICTION_REFUTED = "flag_prediction_refuted"
+    DISCREPANCY_JUDGEMENT_INVALID = "discrepancy_judgement_invalid"
+    FLAG_ATTRIBUTION_UNVERIFIED = "flag_attribution_unverified"
+    CODE_DEFECT_NO_LOCATIONS = "code_defect_no_locations"
+    PARITY_UMBRELLA_DISCREPANCY = "parity_umbrella_discrepancy"
+    SETTING_DEVIATION_UNDECLARED = "setting_deviation_undeclared"
+    NODE_GRAPH_CHANGED = "node_graph_changed"
+    GRAPH_KEY_UNAVAILABLE = "graph_key_unavailable"
+    SINGLE_SEED_CONTRAST_UNSCATTERED = "single_seed_contrast_unscattered"
+
+    # Unified .bth/ provenance taxonomy (#4146) & pristine-worktree cited runs (#4134).
+    PROVENANCE_PATH_IGNORED = "provenance_path_ignored"
+    DIRTY_WORKING_TREE = "dirty_working_tree"
+    BTH_DOCTOR_ERROR = "bth_doctor_error"
 
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
@@ -458,6 +482,7 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.RUN_BUNDLE_TAMPERED: "Bundle digest or content check failed; do not trust or import this archive -- re-export a fresh bundle from the source host.",
     BathosErrorCode.RUN_BUNDLE_UNSAFE_PATH: "Bundle contains an unsafe member path, link, special file, or exceeds archive limits; reject the archive and re-export from a trusted source.",
     BathosErrorCode.RUN_IMPORT_CONFLICT: "Incoming run events conflict with existing records in the local catalog (equivocation on eid, genesis, terminal status, or run_end hashes); inspect `bth show` and resolve before retrying.",
+    BathosErrorCode.LEGACY_CATALOG_CANNOT_INGEST: "Target catalog is in legacy (cool/warm) mode and cannot ingest `.bth/log/imported/` events. Run `bth migrate --to-log` on that catalog directory or target a log-mode catalog with `--catalog-dir`.",
     BathosErrorCode.REMOTE_OUTPUTS_UNDECLARED: "Declare [outputs] roots in the sidecar, pass --output-paths, or set BTH_OUTPUT_DIR before launching remotely (or pass --bth-allow-unbound-outputs).",
     BathosErrorCode.REMOTE_LAUNCH_FAILED: "Verify SSH connectivity (`bth remote test <name>`), remote `bth` availability, and [remotes.<name>] config in .bth.toml; if the job already started remotely, recover via `bth sync --pull --remote-name <remote> --run <run_id>`.",
     # Closing verification & 1-unit closing dry-run (#6871).
@@ -562,6 +587,28 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.CLEANROOM_AUDIT_ERROR: "Check the parity record declaration, worktree path, deny policy, transcript archive, and parity store before re-running `bth cleanroom audit`.",
     # Parity record audit pointer regression refusal (#4119).
     BathosErrorCode.PARITY_AUDIT_REGRESSION: "Re-run `bth parity audit` with full tier/check coverage (including --report-path and without --cell), or pass --force-regression-reason with a non-empty justification to override the pointer.",
+    # Parity ergonomics (#4120, #4121, #4124).
+    BathosErrorCode.PARITY_RECORD_CONFIG_ERROR: "Check `[parity.records.<id>]` in `.bth.toml` (allowed keys: store, catalog, declaration, project_root) or pass flags explicitly.",
+    BathosErrorCode.PARITY_REGRADE_ERROR: "Inspect the `report diff` changes shown and re-run `bth parity regrade` with `--accept-changes --reason '<why>'` if intentional.",
+    BathosErrorCode.PARITY_SUPERSEDE_ERROR: "Specify `--record <id>` (or `--decl-path`), provide a non-empty `--reason` when recording edges, and ensure replacement runs are strictly later.",
+    # Unified .bth/ provenance taxonomy (#4146) & pristine-worktree cited runs (#4134).
+    BathosErrorCode.PROVENANCE_PATH_IGNORED: "Narrow `.git/info/exclude` or `.gitignore` (run `bth doctor --fix-ignores`) so committed `.bth/` provenance paths can be tracked.",
+    BathosErrorCode.DIRTY_WORKING_TREE: "Clean tracked/untracked files shown, update `.git/info/exclude` (`bth doctor --fix-ignores`), or run with `--bth-pristine`.",
+    BathosErrorCode.BTH_DOCTOR_ERROR: "Inspect reported rules from `git check-ignore -v` (edit `.gitignore` or global excludes manually if outside `.git/info/exclude`).",
+    # Parity attribution & traceability (#4126, #4127, #4128, #7096).
+    BathosErrorCode.SELECTOR_INVALID: "Fix the cell selector keys/types (`cell_ids`, `use_id`, `component_id`, `knob_setting`, `axis_value`/`axis_values`, `data_tier`, `pairing`) and ensure every selector matches at least one planned cell.",
+    BathosErrorCode.NC_EXPECT_CELLS_FAILED: "Ensure negative control evidence tests the complete required domain, recomputes failures matching expect_cells, and does not include baseline-failing cells under domain_scope='agreeing_only'.",
+    BathosErrorCode.NC_EVIDENCE_UNVERIFIED: "Ensure active negative_controls/<record>/<use_id>.json and all pinned nc_run_ids_by_use / first_nc_run_ids_by_use snapshots exist, are untampered, and link to completed runs.",
+    BathosErrorCode.DISCREPANCY_BASIS_MISMATCH: "Match the discrepancy's frozen ledger entry for its declared prediction_basis (full discrepancy_entry_sha256 for pre_results/post_hoc; hypothesis_sha256 before arm runs and Stage-B KIND_ATTRIBUTION for pre_ablation).",
+    BathosErrorCode.FLAG_PREDICTION_REFUTED: "A pre-registered pre_ablation or pre_results discrepancy prediction achieved zero recall (all predicted cells agreed); investigate the discrepancy or re-register as post_hoc.",
+    BathosErrorCode.DISCREPANCY_JUDGEMENT_INVALID: "Ensure discrepancy/waiver judgements exist in the record's judgements ledger, have valid non-empty hashes, and satisfy clean-room redaction parity.",
+    BathosErrorCode.FLAG_ATTRIBUTION_UNVERIFIED: "Provide a valid [[attribution]] suite with pinned run_id per non-baseline arm passing G24/G25/G06/G07 and matching baseline inputs/reference.",
+    BathosErrorCode.CODE_DEFECT_NO_LOCATIONS: "Add at least one [[discrepancy.locations]] entry (source, at, says) for every code_defect discrepancy.",
+    BathosErrorCode.PARITY_UMBRELLA_DISCREPANCY: "Split multi-location code_defect entries into separate defect-level discrepancies or attach a resolve_discrepancy judgement.",
+    BathosErrorCode.SETTING_DEVIATION_UNDECLARED: "Declare a linked [[discrepancy]] (kind='policy_difference' or 'code_defect') with setting_id='<id>' before mutating [reference_settings.<id>].",
+    BathosErrorCode.NODE_GRAPH_CHANGED: "Inspect the changed compared_call node graph pins and either link a [[discrepancy]] or record a clean-refactor amend judgement.",
+    BathosErrorCode.GRAPH_KEY_UNAVAILABLE: "Ensure every compared_call under [[component]] with track_node_graph=true emits coverage='graph_key' rather than file_hash/WASM fallback.",
+    BathosErrorCode.SINGLE_SEED_CONTRAST_UNSCATTERED: "Provide [provenance].n_seeds >= 2, cite dispersion (scatter_ref/sigma_est/se_est), or mark [experiment].deterministic = true for comparative/stochastic sidecars.",
 }
 
 
@@ -847,6 +894,7 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "RunBundleTamperedError": BathosErrorCode.RUN_BUNDLE_TAMPERED,
     "RunBundleUnsafePathError": BathosErrorCode.RUN_BUNDLE_UNSAFE_PATH,
     "RunImportConflictError": BathosErrorCode.RUN_IMPORT_CONFLICT,
+    "RunBundleLegacyCatalogError": BathosErrorCode.LEGACY_CATALOG_CANNOT_INGEST,
     "RemoteOutputsUndeclaredError": BathosErrorCode.REMOTE_OUTPUTS_UNDECLARED,
     "RemoteLaunchError": BathosErrorCode.REMOTE_LAUNCH_FAILED,
     # Closing verification & 1-unit closing dry-run (#6871)
@@ -958,6 +1006,22 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "CleanroomDenyLogError": BathosErrorCode.CLEANROOM_DENY_LOG_ERROR,
     # Parity WP25 clean-room trace audit & leak scan
     "CleanroomAuditError": BathosErrorCode.CLEANROOM_AUDIT_ERROR,
+    # Parity ergonomics (#4120, #4121, #4124)
+    "ParityRecordConfigError": BathosErrorCode.PARITY_RECORD_CONFIG_ERROR,
+    "ParityRegradeError": BathosErrorCode.PARITY_REGRADE_ERROR,
+    "ParitySupersedeError": BathosErrorCode.PARITY_SUPERSEDE_ERROR,
+    # Unified .bth/ provenance taxonomy (#4146) & pristine-worktree cited runs (#4134).
+    "ClaimPathIgnoredError": BathosErrorCode.PROVENANCE_PATH_IGNORED,
+    "DirtyWorkingTreeError": BathosErrorCode.DIRTY_WORKING_TREE,
+    "PristineRequiresCommittedCodeError": BathosErrorCode.DIRTY_WORKING_TREE,
+    "PristineUnsupportedError": BathosErrorCode.INVALID_PARAM,
+    "BthDoctorError": BathosErrorCode.BTH_DOCTOR_ERROR,
+    # Parity attribution & traceability (#4126, #4127, #4128, #7096).
+    "SelectorSchemaError": BathosErrorCode.SELECTOR_INVALID,
+    "SelectorEmptyMatchError": BathosErrorCode.SELECTOR_INVALID,
+    "DiscrepancyCellLinkMismatchError": BathosErrorCode.SELECTOR_INVALID,
+    "CodeDefectMissingLocationsError": BathosErrorCode.CODE_DEFECT_NO_LOCATIONS,
+    "AttributionError": BathosErrorCode.FLAG_ATTRIBUTION_UNVERIFIED,
 }
 
 
@@ -1404,6 +1468,10 @@ class ParityAmendError(BathosError):
 
 class RunBundleInvalidError(BathosError):
     """Bundle is malformed, unsupported version, non-finite JSON, or missing required data."""
+
+
+class RunBundleLegacyCatalogError(RunBundleInvalidError):
+    """Target catalog is in legacy (non-log) mode and cannot ingest imported bundle events."""
 
 
 class RunBundleTamperedError(BathosError):
@@ -2036,3 +2104,51 @@ class MarginBurnUnattestedError(RatchetError):
     """Margin-burn ratchet gate failed without valid justification or acknowledgment."""
 
     code: BathosErrorCode = BathosErrorCode.MARGIN_BURN_UNATTESTED
+
+
+class ParityRecordConfigError(BathosError, ValueError):
+    """Raised when `[parity.records.<id>]` in `.bth.toml` is missing or malformed (#4121)."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_RECORD_CONFIG_ERROR
+
+
+class ParityRegradeError(BathosError):
+    """Raised when `bth parity regrade` fails validation or refuses unaccepted diff changes (#4120)."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_REGRADE_ERROR
+
+
+class ParitySupersedeError(BathosError):
+    """Raised when `bth parity supersede` cannot resolve runs/edges or is missing a reason (#4124)."""
+
+    code: BathosErrorCode = BathosErrorCode.PARITY_SUPERSEDE_ERROR
+
+
+class ClaimPathIgnoredError(BathosError):
+    """Raised when `bth claim register` targets a gitignored claim path without an explicit waiver (#4146)."""
+
+    code: BathosErrorCode = BathosErrorCode.PROVENANCE_PATH_IGNORED
+
+
+class DirtyWorkingTreeError(BathosError):
+    """Raised when preflight cleanliness or pristine-worktree constraints fail (#4134)."""
+
+    code: BathosErrorCode = BathosErrorCode.DIRTY_WORKING_TREE
+
+
+class PristineRequiresCommittedCodeError(DirtyWorkingTreeError):
+    """Raised when `--bth-pristine` is invoked with uncommitted code/sidecar or no valid HEAD (#4134)."""
+
+    code: BathosErrorCode = BathosErrorCode.DIRTY_WORKING_TREE
+
+
+class PristineUnsupportedError(BathosError):
+    """Raised when `--bth-pristine` is combined with unsupported modes like `--bth-on-remote` (#4134)."""
+
+    code: BathosErrorCode = BathosErrorCode.INVALID_PARAM
+
+
+class BthDoctorError(BathosError):
+    """Raised when `bth doctor --fix-ignores` cannot repair unfixable ignore rules outside info/exclude (#4146)."""
+
+    code: BathosErrorCode = BathosErrorCode.BTH_DOCTOR_ERROR

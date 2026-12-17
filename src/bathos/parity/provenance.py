@@ -34,9 +34,7 @@ _SPDX_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-+]*$")
 _VERIFIER_ONLY_PROVENANCE_KEYS = frozenset(
     {"verifier_sessions", "live_reference", "verifier_only_toml_path"}
 )
-_VERIFIER_ONLY_IDENTITY_KEYS = frozenset(
-    {"entrypoint", "checkout", "local_path", "command", "env"}
-)
+_VERIFIER_ONLY_IDENTITY_KEYS = frozenset({"entrypoint", "checkout", "local_path", "command", "env"})
 _CLEANROOM_MARKER_KEYS = frozenset(
     {
         "spec_sha256",
@@ -119,9 +117,19 @@ class ScannedProvenance:
 
 
 def _is_clean_room_decl(data: Mapping[str, Any]) -> bool:
+    parity = data.get("parity")
+    if isinstance(parity, Mapping) and bool(parity.get("clean_room")):
+        return True
+    refs = data.get("reference")
+    if isinstance(refs, list) and any(
+        isinstance(r, Mapping) and bool(r.get("clean_room_required")) for r in refs
+    ):
+        return True
     prov = data.get("provenance")
     if not isinstance(prov, Mapping):
         return False
+    if bool(prov.get("clean_room")):
+        return True
     if any(k in prov for k in _CLEANROOM_MARKER_KEYS):
         return True
     mods = prov.get("modules")
@@ -154,6 +162,14 @@ def project_implementer_view(data: Mapping[str, Any]) -> dict[str, Any]:
             prov.pop(secret_key, None)
 
     if clean_room:
+        projected.pop("reference_settings", None)
+        cell_plans = projected.get("cell_plan")
+        if isinstance(cell_plans, list):
+            for plan in cell_plans:
+                if isinstance(plan, dict):
+                    plan.pop("discrepancy_id", None)
+                    plan.pop("discrepancy_ids", None)
+                    plan.pop("incompatibility", None)
         comps = projected.get("component")
         if isinstance(comps, list):
             for comp in comps:
@@ -396,7 +412,9 @@ def _scan_rust_quoted_string(source: str, idx: int) -> tuple[int, int] | None:
     n = len(source)
     if source[idx] == '"':
         pos = idx + 1
-    elif source.startswith(('b"', 'c"'), idx) and (idx == 0 or not (source[idx - 1].isalnum() or source[idx - 1] == "_")):
+    elif source.startswith(('b"', 'c"'), idx) and (
+        idx == 0 or not (source[idx - 1].isalnum() or source[idx - 1] == "_")
+    ):
         pos = idx + 2
     else:
         return None
@@ -436,7 +454,12 @@ def _scan_rust_char_literal(source: str, idx: int) -> int | None:
                 return pos + 1
             pos += 1
         return None
-    if idx + 2 < n and source[idx + 1] != "'" and source[idx + 1] != "\n" and source[idx + 2] == "'":
+    if (
+        idx + 2 < n
+        and source[idx + 1] != "'"
+        and source[idx + 1] != "\n"
+        and source[idx + 2] == "'"
+    ):
         return idx + 3
     return None
 
@@ -529,7 +552,9 @@ def _parse_rust_kv_fields(text: str) -> dict[str, str | None]:
             break
         m = _RUST_KV_KEY_RE.match(stripped[pos:])
         if m is None:
-            raise ValueError(f"unexpected token in @provenance header near {stripped[pos:pos + 24]!r}")
+            raise ValueError(
+                f"unexpected token in @provenance header near {stripped[pos : pos + 24]!r}"
+            )
         key = m.group(1)
         pos += m.end()
         if pos >= n:
@@ -655,7 +680,10 @@ def parse_rust_provenance(
                     if (
                         next_cleaned
                         and not re.match(r"^@provenance(?:\b|$)", next_cleaned)
-                        and (_RUST_KV_KEY_RE.match(next_cleaned) or (parts and parts[0].lstrip().startswith("{")))
+                        and (
+                            _RUST_KV_KEY_RE.match(next_cleaned)
+                            or (parts and parts[0].lstrip().startswith("{"))
+                        )
                     ):
                         parts.append(next_cleaned)
                     j += 1
@@ -664,9 +692,11 @@ def parse_rust_provenance(
                     break
                 if re.match(r"^@provenance(?:\b|$)", next_cleaned):
                     break
-                if _RUST_KV_KEY_RE.match(next_cleaned) or (
-                    parts and parts[0].lstrip().startswith("{")
-                ) or (not parts and next_cleaned.startswith("{")):
+                if (
+                    _RUST_KV_KEY_RE.match(next_cleaned)
+                    or (parts and parts[0].lstrip().startswith("{"))
+                    or (not parts and next_cleaned.startswith("{"))
+                ):
                     parts.append(next_cleaned)
                     prev_line = next_line
                     j += 1
@@ -766,7 +796,9 @@ def scan_repo_provenance(
     ext_tuple = tuple(extensions)
     if not ext_tuple:
         return records, errors
-    for src_path in iter_project_files(root, ext_tuple, event_name="lint.provenance_boundary_pruned"):
+    for src_path in iter_project_files(
+        root, ext_tuple, event_name="lint.provenance_boundary_pruned"
+    ):
         if _is_excluded_scan_path(root, src_path, exclude_tests=exclude_tests):
             continue
         try:
@@ -841,7 +873,9 @@ def detect_undeclared_port_cues(
     """Detect port-origin phrasing in docstrings and comments (zero-import AST/tokenizer or Rust comment scan)."""
     hits: list[tuple[int, str]] = []
     seen_lines: set[int] = set()
-    for lineno, text in _iter_docstrings_and_comments(source, tree=tree, path=path, language=language):
+    for lineno, text in _iter_docstrings_and_comments(
+        source, tree=tree, path=path, language=language
+    ):
         for cue_name, pattern in _PORT_CUE_PATTERNS:
             m = pattern.search(text)
             if m is not None and lineno not in seen_lines:
@@ -860,7 +894,9 @@ def find_cleanroom_source_contradictions(
 ) -> list[tuple[int, str]]:
     """Find upstream implementation leaks (file:line refs, copied/ported cues) in clean-room code."""
     hits: list[tuple[int, str]] = []
-    for lineno, text in _iter_docstrings_and_comments(source, tree=tree, path=path, language=language):
+    for lineno, text in _iter_docstrings_and_comments(
+        source, tree=tree, path=path, language=language
+    ):
         for cue_name, pattern in _CLEANROOM_UPSTREAM_REF_PATTERNS:
             m = pattern.search(text)
             if m is not None:

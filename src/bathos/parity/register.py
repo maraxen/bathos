@@ -86,6 +86,7 @@ class RegisterResult:
     anchor: AnchorRecord
     ledger_entry: ParityLedgerEntry | None
     environment_differences: tuple[str, ...] = ()
+    registered_ledger_entry_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +100,7 @@ class RegisteredParityRecord:
     grade_run_id: str | None
     anchor: AnchorRecord
     declaration: dict[str, Any]
+    ledger_entry_id: str | None = None
 
 
 def _resolve_catalog_dir(catalog_dir: Path | str | None) -> Path:
@@ -307,7 +309,6 @@ def register_parity_record(
         ):
             if grade_inputs.get(hw_key) is not None:
                 reg_payload[hw_key] = grade_inputs[hw_key]
-    atomic_write_json(_registration_meta_path(store, record_id), reg_payload)
 
     ledger_entry = append_registration_once(
         store.root,
@@ -318,6 +319,21 @@ def register_parity_record(
         payload=reg_payload,
         store=store,
     )
+    eff_entry_id = ledger_entry.entry_id if ledger_entry is not None else None
+    if eff_entry_id is None:
+        existing_reg = _lookup_registration_from_store(
+            store,
+            record_id=record_id,
+            decl_sha=decl_sha,
+            result_sha=result_sha,
+        )
+        if existing_reg is not None:
+            eff_entry_id = existing_reg.get("ledger_entry_id")
+    if eff_entry_id is not None:
+        reg_payload["ledger_entry_id"] = eff_entry_id
+    # Store registration metadata separately from the result file so result_sha256 and
+    # `bth parity grade --verify` byte-replay invariants stay intact (#4157).
+    atomic_write_json(_registration_meta_path(store, record_id), reg_payload)
     refresh_index(store.root, persist=True, store=store)
 
     # WP15: derive one metric-choice ledger entry per [[use]] on registration.
@@ -329,7 +345,7 @@ def register_parity_record(
         result=verified_result,
         record_id=record_id,
         declaration_sha256=decl_sha,
-        registration_entry_id=ledger_entry.entry_id if ledger_entry is not None else None,
+        registration_entry_id=eff_entry_id,
         decl_path=dpath,
     )
 
@@ -343,6 +359,7 @@ def register_parity_record(
         anchor=anchor,
         ledger_entry=ledger_entry,
         environment_differences=env_diffs,
+        registered_ledger_entry_id=eff_entry_id,
     )
 
 
@@ -385,35 +402,85 @@ def _find_parity_anchors(
     return list(found.values())
 
 
+def _lookup_registration_from_store(
+    store: ParityStore,
+    *,
+    record_id: str,
+    decl_sha: str | None = None,
+    result_sha: str | None = None,
+) -> dict[str, Any] | None:
+    """Look up matching registration info from the parity ledger or ``registrations/`` metadata."""
+    ledger_match: dict[str, Any] | None = None
+    for entry in reversed(read_entries(store.root)):
+        if entry.kind != KIND_REGISTRATION or entry.record_id != record_id:
+            continue
+        if decl_sha is not None and entry.declaration_sha256 != decl_sha:
+            continue
+        try:
+            payload = json.loads(entry.payload)
+        except (ValueError, TypeError):
+            payload = {}
+        if not isinstance(payload, Mapping):
+            payload = {}
+        if result_sha is not None and payload.get("result_sha256") != result_sha:
+            continue
+        ledger_match = {
+            "ledger_entry_id": entry.entry_id,
+            "declaration_sha256": entry.declaration_sha256,
+            "result_sha256": payload.get("result_sha256"),
+            "decl_path": payload.get("decl_path"),
+            "result_path": payload.get("result_path"),
+            "grade_run_id": payload.get("grade_run_id"),
+            "campaign_id": payload.get("campaign_id"),
+            "registered_at": payload.get("registered_at") or entry.appended_at,
+            "source": "ledger",
+        }
+        break
+
+    reg_file = _registration_meta_path(store, record_id)
+    meta_match: dict[str, Any] | None = None
+    if reg_file.is_file():
+        try:
+            meta = json.loads(reg_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            meta = {}
+        if (
+            isinstance(meta, Mapping)
+            and (decl_sha is None or meta.get("declaration_sha256") == decl_sha)
+            and (result_sha is None or meta.get("result_sha256") == result_sha)
+        ):
+            meta_match = {
+                "ledger_entry_id": meta.get("ledger_entry_id"),
+                "declaration_sha256": meta.get("declaration_sha256"),
+                "result_sha256": meta.get("result_sha256"),
+                "decl_path": meta.get("decl_path"),
+                "result_path": meta.get("result_path"),
+                "grade_run_id": meta.get("grade_run_id"),
+                "campaign_id": meta.get("campaign_id"),
+                "registered_at": meta.get("registered_at"),
+                "source": "registrations_meta",
+            }
+
+    if ledger_match is not None:
+        if meta_match is not None:
+            for k in ("grade_run_id", "decl_path", "result_path", "campaign_id", "registered_at"):
+                if not ledger_match.get(k) and meta_match.get(k):
+                    ledger_match[k] = meta_match[k]
+        return ledger_match
+    return meta_match
+
+
 def _lookup_grade_run_id_from_store(
     store: ParityStore,
     *,
     record_id: str,
     decl_sha: str,
 ) -> str | None:
-    for entry in reversed(read_entries(store.root)):
-        if (
-            entry.kind == KIND_REGISTRATION
-            and entry.record_id == record_id
-            and entry.declaration_sha256 == decl_sha
-        ):
-            try:
-                payload = json.loads(entry.payload)
-            except (ValueError, TypeError):
-                payload = {}
-            gid = payload.get("grade_run_id")
-            if isinstance(gid, str) and gid.strip():
-                return gid
-    reg_file = _registration_meta_path(store, record_id)
-    if reg_file.is_file():
-        try:
-            meta = json.loads(reg_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
-            meta = {}
-        if meta.get("declaration_sha256") == decl_sha:
-            gid = meta.get("grade_run_id")
-            if isinstance(gid, str) and gid.strip():
-                return gid
+    info = _lookup_registration_from_store(store, record_id=record_id, decl_sha=decl_sha)
+    if info is not None:
+        gid = info.get("grade_run_id")
+        if isinstance(gid, str) and gid.strip():
+            return gid
     return None
 
 
@@ -486,6 +553,7 @@ def read_registered_parity_record(
     eff_record_id = anchor.label or str(declaration["parity"]["record_id"])
 
     resolved_grade_run_id: str | None = None
+    resolved_ledger_entry_id: str | None = None
     if parity_store is not None:
         store_obj, _ = require_parity_store(explicit=parity_store, start_dir=resolve_start_dir(target_path))
         if store_obj.has(anchor.sha256):
@@ -505,18 +573,28 @@ def read_registered_parity_record(
                     expected_sha256=anchor.sha256,
                     decl_path=str(target_path),
                 )
-        resolved_grade_run_id = _lookup_grade_run_id_from_store(
+        reg_info = _lookup_registration_from_store(
             store_obj, record_id=eff_record_id, decl_sha=anchor.sha256
         )
+        if reg_info is not None:
+            gid = reg_info.get("grade_run_id")
+            resolved_grade_run_id = str(gid) if isinstance(gid, str) and gid.strip() else None
+            lid = reg_info.get("ledger_entry_id")
+            resolved_ledger_entry_id = str(lid) if isinstance(lid, str) and lid.strip() else None
     else:
         res = resolve_parity_store(start_dir=resolve_start_dir(target_path))
         if res.path is not None:
             store_obj = ParityStore(res.path, max_files=res.max_files, max_bytes=res.max_bytes)
             if store_obj.has(anchor.sha256):
                 store_obj.get_bytes(anchor.sha256)
-            resolved_grade_run_id = _lookup_grade_run_id_from_store(
+            reg_info = _lookup_registration_from_store(
                 store_obj, record_id=eff_record_id, decl_sha=anchor.sha256
             )
+            if reg_info is not None:
+                gid = reg_info.get("grade_run_id")
+                resolved_grade_run_id = str(gid) if isinstance(gid, str) and gid.strip() else None
+                lid = reg_info.get("ledger_entry_id")
+                resolved_ledger_entry_id = str(lid) if isinstance(lid, str) and lid.strip() else None
 
     return RegisteredParityRecord(
         record_id=eff_record_id,
@@ -526,4 +604,191 @@ def read_registered_parity_record(
         grade_run_id=resolved_grade_run_id,
         anchor=anchor,
         declaration=declaration,
+        ledger_entry_id=resolved_ledger_entry_id,
     )
+
+
+def where_registered(
+    target: Path | str | None = None,
+    *,
+    record_id: str | None = None,
+    parity_store: Path | str | None = None,
+    catalog_dir: Path | str | None = None,
+    start_dir: Path | None = None,
+    anchor_store: AnchorStore | None = None,
+) -> dict[str, Any]:
+    """Look up registration state for a parity result JSON, declaration TOML, or record ID (#4157).
+
+    Parity result JSON files retain ``ledger_entry_id: null`` at rest so ``result_sha256`` and
+    ``bth parity grade --verify`` byte-replay invariants are preserved. Registration is recorded in
+    the parity ledger (``kind='registration'``), ``registrations/<record_id>.json``, and the
+    catalog ``parity_record`` anchor.
+    """
+    if target is None and not (record_id and record_id.strip()):
+        raise ParityRegisterError("Provide a result/declaration path or record_id")
+
+    target_kind = "record_id"
+    eff_record_id = record_id.strip() if isinstance(record_id, str) and record_id.strip() else ""
+    target_decl_sha: str | None = None
+    target_result_sha: str | None = None
+    result_file_ledger_entry_id: Any = None
+    tpath: Path | None = None
+
+    if target is not None:
+        tpath = Path(target).resolve()
+        if not tpath.is_file():
+            raise ParityRegisterError(f"Target file not found: {tpath}")
+        raw_bytes = tpath.read_bytes()
+        raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+        is_json = tpath.suffix.lower() == ".json"
+        parsed_json: dict[str, Any] | None = None
+        if is_json or raw_bytes.lstrip().startswith(b"{"):
+            try:
+                cand = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                if is_json:
+                    raise ParityRegisterError(f"Malformed result JSON {tpath}: {exc}") from exc
+            else:
+                if isinstance(cand, dict):
+                    parsed_json = cand
+                elif is_json:
+                    raise ParityRegisterError(
+                        f"Malformed result JSON {tpath}: expected JSON object"
+                    )
+        if parsed_json is not None:
+            target_kind = "result"
+            target_result_sha = raw_sha
+            json_rid = parsed_json.get("record_id")
+            if isinstance(json_rid, str) and json_rid.strip():
+                eff_record_id = eff_record_id or json_rid.strip()
+            json_sha = parsed_json.get("record_sha256")
+            if isinstance(json_sha, str) and json_sha.strip():
+                target_decl_sha = json_sha.strip()
+            result_file_ledger_entry_id = parsed_json.get("ledger_entry_id")
+        else:
+            target_kind = "declaration"
+            target_decl_sha = raw_sha
+            try:
+                decl_obj = tomllib.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+                raise ParityRegisterError(f"Malformed declaration TOML {tpath}: {exc}") from exc
+            decl_rid = (
+                decl_obj.get("parity", {}).get("record_id")
+                if isinstance(decl_obj, dict) and isinstance(decl_obj.get("parity"), Mapping)
+                else None
+            )
+            if isinstance(decl_rid, str) and decl_rid.strip():
+                eff_record_id = eff_record_id or decl_rid.strip()
+
+    if not eff_record_id:
+        raise ParityRegisterError("Could not determine record_id from target or arguments")
+    eff_record_id = validate_safe_store_segment(eff_record_id, "record_id")
+
+    cat_dir = _resolve_catalog_dir(catalog_dir)
+    anchors = _find_parity_anchors(cat_dir, anchor_store=anchor_store)
+    matching_anchors = [
+        a
+        for a in anchors
+        if a.label == eff_record_id
+        and (target_decl_sha is None or a.sha256 == target_decl_sha)
+        and (target_result_sha is None or a.content_hash == target_result_sha)
+    ]
+    matched_anchor = (
+        max(matching_anchors, key=lambda a: (a.anchored_at, a.sha256))
+        if matching_anchors
+        else None
+    )
+
+    store_obj: ParityStore | None = None
+    eff_start = (
+        start_dir
+        if start_dir is not None
+        else (resolve_start_dir(tpath) if tpath is not None else Path.cwd())
+    )
+    if parity_store is not None:
+        store_obj, _ = require_parity_store(explicit=parity_store, start_dir=eff_start)
+    else:
+        res = resolve_parity_store(start_dir=eff_start)
+        if res.path is not None and res.path.is_dir():
+            store_obj = ParityStore(res.path, max_files=res.max_files, max_bytes=res.max_bytes)
+
+    ledger_info: dict[str, Any] | None = None
+    meta_registered = False
+    if store_obj is not None:
+        ledger_info = _lookup_registration_from_store(
+            store_obj,
+            record_id=eff_record_id,
+            decl_sha=target_decl_sha,
+            result_sha=target_result_sha,
+        )
+        reg_file = _registration_meta_path(store_obj, eff_record_id)
+        if reg_file.is_file():
+            try:
+                rm = json.loads(reg_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                rm = {}
+            if (
+                isinstance(rm, Mapping)
+                and (target_decl_sha is None or rm.get("declaration_sha256") == target_decl_sha)
+                and (target_result_sha is None or rm.get("result_sha256") == target_result_sha)
+            ):
+                meta_registered = True
+
+    ledger_entry_id = (
+        str(ledger_info["ledger_entry_id"])
+        if ledger_info is not None and ledger_info.get("ledger_entry_id")
+        else None
+    )
+    ledger_registered = ledger_info is not None and ledger_info.get("source") == "ledger"
+    anchor_registered = matched_anchor is not None
+    registered = bool(anchor_registered or ledger_registered or meta_registered)
+
+    resolved_decl_sha = (
+        target_decl_sha
+        or (matched_anchor.sha256 if matched_anchor is not None else None)
+        or (str(ledger_info["declaration_sha256"]) if ledger_info and ledger_info.get("declaration_sha256") else None)
+    )
+    resolved_res_sha = (
+        target_result_sha
+        or (matched_anchor.content_hash if matched_anchor is not None and matched_anchor.content_hash else None)
+        or (str(ledger_info["result_sha256"]) if ledger_info and ledger_info.get("result_sha256") else None)
+    )
+
+    note = (
+        "Result JSON files retain ledger_entry_id=null so result_sha256 and `bth parity grade --verify` "
+        "replay invariants remain intact; registration is recorded in the parity ledger, "
+        "store registrations metadata, and catalog parity_record anchor."
+    )
+
+    return {
+        "ok": True,
+        "registered": registered,
+        "target_kind": target_kind,
+        "target_path": str(tpath) if tpath is not None else None,
+        "record_id": eff_record_id,
+        "declaration_sha256": resolved_decl_sha,
+        "result_sha256": resolved_res_sha,
+        "ledger_entry_id": ledger_entry_id,
+        "ledger_registered": ledger_registered,
+        "anchor_registered": anchor_registered,
+        "meta_registered": meta_registered,
+        "registered_at": ledger_info.get("registered_at") if ledger_info else (matched_anchor.anchored_at if matched_anchor else None),
+        "grade_run_id": ledger_info.get("grade_run_id") if ledger_info else None,
+        "decl_path": (ledger_info.get("decl_path") if ledger_info else None) or (matched_anchor.path if matched_anchor else None),
+        "result_path": ledger_info.get("result_path") if ledger_info else None,
+        "campaign_id": (ledger_info.get("campaign_id") if ledger_info else None) or (matched_anchor.campaign_id if matched_anchor else None),
+        "anchor": (
+            {
+                "kind": matched_anchor.kind,
+                "label": matched_anchor.label,
+                "sha256": matched_anchor.sha256,
+                "content_hash": matched_anchor.content_hash,
+                "anchored_at": matched_anchor.anchored_at,
+                "path": matched_anchor.path,
+            }
+            if matched_anchor is not None
+            else None
+        ),
+        "result_file_ledger_entry_id": result_file_ledger_entry_id,
+        "note": note,
+    }

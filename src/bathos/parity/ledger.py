@@ -65,6 +65,7 @@ MAX_APPEND_ATTEMPTS = 1000
 KIND_DECLARATION = "declaration"
 KIND_REGISTRATION = "registration"
 KIND_DISCREPANCY = "discrepancy"
+KIND_ATTRIBUTION = "attribution"
 KIND_CLEANROOM_SESSION = "cleanroom_session"
 KIND_INVARIANT_FINDING = "invariant_finding"
 
@@ -379,8 +380,10 @@ def append_entry(
             if is_dup:
                 return None
         tail = high_water_mark(root)
-        if dedupe_check is not None and tail is not None and (
-            entries is None or not entries or entries[-1].entry_id != tail
+        if (
+            dedupe_check is not None
+            and tail is not None
+            and (entries is None or not entries or entries[-1].entry_id != tail)
         ):
             entries = read_entries(root)
             is_dup, effective_supersedes = dedupe_check(entries)
@@ -388,7 +391,9 @@ def append_entry(
                 return None
             tail = entries[-1].entry_id if entries else None
         seq = 1 if tail is None else int(tail) + 1
-        prev_hash = GENESIS_HASH if tail is None else _read_entry_file(_entry_path(root, tail)).entry_hash
+        prev_hash = (
+            GENESIS_HASH if tail is None else _read_entry_file(_entry_path(root, tail)).entry_hash
+        )
         fields: dict[str, Any] = {
             "entry_id": format_entry_id(seq),
             "kind": kind,
@@ -411,7 +416,9 @@ def append_entry(
             _note_claim_retry()
             continue
         return entry
-    raise ParityLedgerAppendError(f"could not claim a free entry id under {root} after {MAX_APPEND_ATTEMPTS} tries")
+    raise ParityLedgerAppendError(
+        f"could not claim a free entry id under {root} after {MAX_APPEND_ATTEMPTS} tries"
+    )
 
 
 def update_entry(store_root: Path | str, entry_id: str, **_changes: Any) -> None:
@@ -443,7 +450,9 @@ def _verify_and_read_entries(
         want = format_entry_id(seq)
         if present != want:
             return (
-                ChainVerdict(False, seq - 1, want, f"missing entry {want} (next on disk is {present})"),
+                ChainVerdict(
+                    False, seq - 1, want, f"missing entry {want} (next on disk is {present})"
+                ),
                 entries,
             )
         try:
@@ -459,7 +468,9 @@ def _verify_and_read_entries(
             )
         if entry_hash_of(asdict(entry)) != entry.entry_hash:
             return (
-                ChainVerdict(False, seq - 1, want, "entry_hash does not match this entry's content"),
+                ChainVerdict(
+                    False, seq - 1, want, "entry_hash does not match this entry's content"
+                ),
                 entries,
             )
         if entry.prev_hash != expected_prev:
@@ -509,7 +520,9 @@ def pair_identity_key(declaration: Mapping[str, Any]) -> tuple[str, str, str]:
     share one definition. An empty repo means "no pair" and counts as zero.
     """
     impl_repo = str(declaration.get("implementation", {}).get("repo", "")).strip()
-    primary_ref = resolve_authoritative_reference(declaration) if declaration.get("reference") else {}
+    primary_ref = (
+        resolve_authoritative_reference(declaration) if declaration.get("reference") else {}
+    )
     ref_kind = str(primary_ref.get("kind", "")).strip()
     ref_identity = primary_ref.get("identity", {})
     ident_json = canonical_json(ref_identity) if isinstance(ref_identity, Mapping) else "{}"
@@ -715,12 +728,15 @@ def refresh_index(
         if not persist:
             return stored
         assert decl_digest is not None
-        if _coverage_gap_cache_matches(
-            stored.get("coverage_gap_cache"),
-            tail_id=tail,
-            tail_hash=tail_hash,
-            decl_digest=decl_digest,
-        ) is not None:
+        if (
+            _coverage_gap_cache_matches(
+                stored.get("coverage_gap_cache"),
+                tail_id=tail,
+                tail_hash=tail_hash,
+                decl_digest=decl_digest,
+            )
+            is not None
+        ):
             return stored
         idx = stored
     if persist:
@@ -757,7 +773,10 @@ def _scan_order_meta_path(store_root: Path | str, record_id: str, sha: str) -> P
     rec_dir = Path(store_root) / "declarations" / record_id
     first = rec_dir / "first.json"
     try:
-        if first.is_file() and json.loads(first.read_text(encoding="utf-8")).get("declaration_sha256") == sha:
+        if (
+            first.is_file()
+            and json.loads(first.read_text(encoding="utf-8")).get("declaration_sha256") == sha
+        ):
             return first
     except (OSError, UnicodeDecodeError, ValueError, AttributeError):
         pass
@@ -771,7 +790,9 @@ def _verify_ledgered_blob(store: ParityStore, entry: ParityLedgerEntry) -> None:
         tomllib.loads(raw.decode("utf-8"))
     except (FileNotFoundError, ValueError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         meta = _scan_order_meta_path(store.root, entry.record_id, entry.declaration_sha256)
-        raise PriorDeclarationBlobError(prior_blob_error_message(entry.declaration_sha256, meta, exc)) from exc
+        raise PriorDeclarationBlobError(
+            prior_blob_error_message(entry.declaration_sha256, meta, exc)
+        ) from exc
 
 
 def ledger_coverage_gap(
@@ -831,18 +852,27 @@ def check_index_against_scan(
     if gaps:
         rid, sha = gaps[0]
         return IndexVerdict(
-            False, 0, rid, f"{len(gaps)} declaration version(s) with no ledger entry; first is {rid} {sha}"
+            False,
+            0,
+            rid,
+            f"{len(gaps)} declaration version(s) with no ledger entry; first is {rid} {sha}",
         )
     stored = _read_index(root)
     if stored is not None:
         mark = stored["high_water"]
         mark_entry = next((e for e in entries if e.entry_id == mark), None)
-        if mark is None or (mark_entry is not None and mark_entry.entry_hash == stored.get("high_water_hash")):
+        if mark is None or (
+            mark_entry is not None and mark_entry.entry_hash == stored.get("high_water_hash")
+        ):
             # The file claims to be the ledger as of its mark: its pairs must be exactly that.
             as_of: dict[str, list[str]] = {}
             _fold_into_pairs(
                 as_of,
-                [e for e in entries if e.kind == KIND_DECLARATION and mark is not None and e.entry_id <= mark],
+                [
+                    e
+                    for e in entries
+                    if e.kind == KIND_DECLARATION and mark is not None and e.entry_id <= mark
+                ],
             )
             if _normalised(stored["pairs"]) != _normalised(as_of):
                 return IndexVerdict(
@@ -864,8 +894,10 @@ def check_index_against_scan(
             meta = _scan_order_meta_path(root, rid, sha)
             return IndexVerdict(False, checked, rid, prior_blob_error_message(sha, meta, exc))
         key = pair_identity_key(decl)
-        indexed = 0 if not key[0] else sum(
-            1 for other in idx["pairs"].get(pair_key_string(key), []) if other != rid
+        indexed = (
+            0
+            if not key[0]
+            else sum(1 for other in idx["pairs"].get(pair_key_string(key), []) if other != rid)
         )
         scanned = scan_count(store, decl, rid)
         checked += 1
@@ -1007,7 +1039,9 @@ def append_registration_once(
                     existing_payload = {}
                 if existing_payload.get("result_sha256") == result_sha256:
                     return True, ""
-        prior = max((e for e in entries if e.record_id == record_id), key=lambda e: e.entry_id, default=None)
+        prior = max(
+            (e for e in entries if e.record_id == record_id), key=lambda e: e.entry_id, default=None
+        )
         return False, prior.entry_id if prior is not None else ""
 
     lock_root = store_root.root if isinstance(store_root, ParityStore) else store_root
@@ -1050,6 +1084,35 @@ def append_discrepancy_entry(
             kind=KIND_DISCREPANCY,
             record_id=record_id,
             declaration_sha256=discrepancy_sha256,
+            pair_key=pair_key,
+            payload=body,
+            supersedes=supersedes,
+            store=store,
+        )
+
+
+def append_attribution_entry(
+    store_root: Path | str | ParityStore,
+    *,
+    record_id: str,
+    discrepancy_id: str,
+    attribution_sha256: str,
+    pair_key: str = "",
+    payload: Mapping[str, Any] | None = None,
+    supersedes: str = "",
+    store: ParityStore | None = None,
+) -> ParityLedgerEntry:
+    """Append a Stage-B ``attribution`` ledger entry for ``pre_ablation`` discrepancies."""
+    body = dict(payload or {})
+    body.setdefault("discrepancy_id", discrepancy_id)
+    body.setdefault("attribution_sha256", attribution_sha256)
+    lock_root = store_root.root if isinstance(store_root, ParityStore) else store_root
+    with ledger_lock(lock_root):
+        return append_entry(
+            store_root,
+            kind=KIND_ATTRIBUTION,
+            record_id=record_id,
+            declaration_sha256=attribution_sha256,
             pair_key=pair_key,
             payload=body,
             supersedes=supersedes,

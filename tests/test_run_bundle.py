@@ -9,6 +9,8 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
+import subprocess
 import tarfile
 import uuid
 from pathlib import Path
@@ -18,13 +20,17 @@ import pytest
 import zstandard
 
 from bathos.catalog import write_run
+from bathos.cli_cyclopts import app
 from bathos.errors import (
+    BathosErrorCode,
     RunBundleInvalidError,
+    RunBundleLegacyCatalogError,
     RunBundleTamperedError,
     RunBundleUnsafePathError,
     RunImportConflictError,
 )
 from bathos.index import connect_read, index_db_path
+from bathos.mcp import bundle_import_tool
 from bathos.output_tiers.reference import PHASE_ADOPTED, PHASE_RUN_END, hash_file
 from bathos.query import get_run, latest_import_receipt, resolve_local_sidecar_path
 from bathos.run_bundle import export_run_bundle, import_run_bundle, verify_run_bundle
@@ -33,13 +39,16 @@ from bathos.runlog.ingest import _refold_run, reconcile_campaign_runs, run_inges
 from bathos.runlog.mode import cutover_marker_path
 from bathos.runlog.project_id import assign_project_id, read_project_id, register_main_root
 from bathos.schema import Run
+from tests._cyclopts_runner import CyclopticRunner
 from tests.runlog.conftest import make_git_repo, write_bth_toml
 
 
 def _init_log_catalog(cat_dir: Path) -> None:
     cat_dir.mkdir(parents=True, exist_ok=True)
     cutover_marker_path(cat_dir).write_text(
-        json.dumps({"at": "2026-11-25T00:00:00Z", "bathos": "test", "attempt": "1", "segments": []}),
+        json.dumps(
+            {"at": "2026-11-25T00:00:00Z", "bathos": "test", "attempt": "1", "segments": []}
+        ),
         encoding="utf-8",
     )
 
@@ -363,9 +372,7 @@ def test_ac1_bundle_round_trip_and_full_causal_closure(tmp_path: Path, monkeypat
     run_ingest(src_cat)
 
     bundle_path = tmp_path / "run.bthbundle"
-    exp = export_run_bundle(
-        run_id[:8], bundle_path, include_outputs=True, catalog_dir=src_cat
-    )
+    exp = export_run_bundle(run_id[:8], bundle_path, include_outputs=True, catalog_dir=src_cat)
     assert exp["ok"] is True
     assert exp["run_id"] == run_id
     assert exp["outputs_count"] == 1
@@ -394,7 +401,9 @@ def test_ac1_bundle_round_trip_and_full_causal_closure(tmp_path: Path, monkeypat
 
     con = connect_read(dst_cat, wire_validity=False)
     try:
-        assert con.execute("SELECT id, outcome, sidecar_sha256, imported_from_host, import_method, bundle_sha256 FROM runs").fetchone() == (
+        assert con.execute(
+            "SELECT id, outcome, sidecar_sha256, imported_from_host, import_method, bundle_sha256 FROM runs"
+        ).fetchone() == (
             run_id,
             "pass",
             sc_sha,
@@ -561,7 +570,9 @@ def test_connect_read_pre_upgrade_index_lacking_import_receipts(tmp_path: Path):
     con = duckdb.connect(str(db_path))
     try:
         # Minimal pre-upgrade tables without import_receipts
-        con.execute("CREATE TABLE runs (id VARCHAR PRIMARY KEY, project_slug VARCHAR, status VARCHAR)")
+        con.execute(
+            "CREATE TABLE runs (id VARCHAR PRIMARY KEY, project_slug VARCHAR, status VARCHAR)"
+        )
         con.execute("CREATE TABLE events (eid VARCHAR PRIMARY KEY, kind VARCHAR)")
         con.execute("CREATE TABLE quarantine (file VARCHAR)")
         con.execute("CREATE TABLE ingest_watermarks (root_kind VARCHAR)")
@@ -654,7 +665,9 @@ def test_ac6_idempotent_replay_and_incremental_adopt(tmp_path: Path, monkeypatch
 
     con = connect_read(dst_cat, wire_validity=False)
     try:
-        adopted_json = con.execute("SELECT adopted_outputs FROM runs WHERE id = ?", [run_id]).fetchone()[0]
+        adopted_json = con.execute(
+            "SELECT adopted_outputs FROM runs WHERE id = ?", [run_id]
+        ).fetchone()[0]
         assert adopted_json is not None
         adopted_list = json.loads(adopted_json)
         assert [a["relpath"] for a in adopted_list] == ["outputs/extra.csv"]
@@ -690,7 +703,9 @@ def test_ac7_resolve_local_sidecar_path_checkout_then_cache(tmp_path: Path, monk
 
     run_obj = get_run(run_id, dst_cat)
     assert run_obj is not None
-    assert resolve_local_sidecar_path(run_obj, dst_cat, worktree_root=dst_repo) == local_sc.resolve()
+    assert (
+        resolve_local_sidecar_path(run_obj, dst_cat, worktree_root=dst_repo) == local_sc.resolve()
+    )
 
     # Modify local sidecar -> SHA-256 mismatch -> falls back to imported_sidecars cache?
     # Wait: when local checkout matched at import time, imported_sidecars wasn't written;
@@ -706,7 +721,9 @@ def test_ac7_resolve_local_sidecar_path_checkout_then_cache(tmp_path: Path, monk
     assert resolve_local_sidecar_path(run_obj2, dst_cat2) == cached_path.resolve()
 
 
-def test_ac9_external_campaign_ref_preserves_campaign_id_without_siblings(tmp_path: Path, monkeypatch):
+def test_ac9_external_campaign_ref_preserves_campaign_id_without_siblings(
+    tmp_path: Path, monkeypatch
+):
     monkeypatch.setenv("HOME", str(tmp_path / "home_src"))
     src_cat = tmp_path / "cat_src"
     _init_log_catalog(src_cat)
@@ -768,9 +785,7 @@ def test_ac9_external_campaign_ref_preserves_campaign_id_without_siblings(tmp_pa
         assert con.execute("SELECT count(*) FROM campaigns").fetchone()[0] == 0
         assert con.execute("SELECT count(*) FROM campaign_runs").fetchone()[0] == 0
         assert (
-            con.execute(
-                "SELECT count(*) FROM events WHERE kind LIKE 'campaign%'"
-            ).fetchone()[0]
+            con.execute("SELECT count(*) FROM events WHERE kind LIKE 'campaign%'").fetchone()[0]
             == 0
         )
     finally:
@@ -780,7 +795,9 @@ def test_ac9_external_campaign_ref_preserves_campaign_id_without_siblings(tmp_pa
     con_rw = duckdb.connect(str(index_db_path(dst_cat)))
     try:
         reconcile_campaign_runs(con_rw)
-        assert con_rw.execute("SELECT campaign_id FROM runs WHERE id = ?", [r1]).fetchone() == (cid,)
+        assert con_rw.execute("SELECT campaign_id FROM runs WHERE id = ?", [r1]).fetchone() == (
+            cid,
+        )
     finally:
         con_rw.close()
 
@@ -793,7 +810,9 @@ def test_ac9_external_campaign_ref_preserves_campaign_id_without_siblings(tmp_pa
     con2 = connect_read(dst_cat2, wire_validity=False)
     try:
         assert con2.execute("SELECT id, name FROM campaigns").fetchall() == [(cid, "c1")]
-        assert con2.execute("SELECT campaign_id, run_id FROM campaign_runs").fetchall() == [(cid, r1)]
+        assert con2.execute("SELECT campaign_id, run_id FROM campaign_runs").fetchall() == [
+            (cid, r1)
+        ]
     finally:
         con2.close()
 
@@ -841,8 +860,16 @@ def test_nc1_tampered_metadata_and_nan_refused_zero_writes(tmp_path: Path, monke
         m_dict["manifest.json"] = (man_info, json.dumps(man).encode())
         return list(m_dict.values())
 
-    _rewrite_tar_zst(orig, tampered_meta, lambda ms: _mutate_writer_with_events_sha(ms, forge_partial_digests=False))
-    _rewrite_tar_zst(orig, forged_partial_digest, lambda ms: _mutate_writer_with_events_sha(ms, forge_partial_digests=True))
+    _rewrite_tar_zst(
+        orig,
+        tampered_meta,
+        lambda ms: _mutate_writer_with_events_sha(ms, forge_partial_digests=False),
+    )
+    _rewrite_tar_zst(
+        orig,
+        forged_partial_digest,
+        lambda ms: _mutate_writer_with_events_sha(ms, forge_partial_digests=True),
+    )
 
     monkeypatch.setenv("HOME", str(tmp_path / "home_dst"))
     dst_cat = tmp_path / "cat_dst"
@@ -918,7 +945,13 @@ def test_nc2_same_eid_envelope_conflict_in_ingest_and_import(tmp_path: Path, mon
     src_cat2 = tmp_path / "cat_src2"
     _init_log_catalog(src_cat2)
     repo2, pid2 = _setup_repo(tmp_path / "repo2")
-    ev_other = dict(ev1, main_root=str(repo2), worktree_root=str(repo2), project_id=pid2, ts="2026-11-25T12:00:00Z")
+    ev_other = dict(
+        ev1,
+        main_root=str(repo2),
+        worktree_root=str(repo2),
+        project_id=pid2,
+        ts="2026-11-25T12:00:00Z",
+    )
     _write_seg(repo2, "seg1.jsonl", [ev_other])
     run_ingest(src_cat2)
     b_conf = tmp_path / "conf.bthbundle"
@@ -957,7 +990,9 @@ def test_nc3_distinct_eid_genesis_terminal_run_end_equivocation(tmp_path: Path, 
         return out
 
     # 1. Conflicting genesis (command differs)
-    b_gen = _export_variant("gen", lambda evs: evs[0]["data"].update({"command": "python other.py"}))
+    b_gen = _export_variant(
+        "gen", lambda evs: evs[0]["data"].update({"command": "python other.py"})
+    )
     # 2. Conflicting terminal (outcome differs)
     b_term = _export_variant("term", lambda evs: evs[1]["data"].update({"outcome": "fail"}))
     # 3. Conflicting run_end output hash
@@ -989,9 +1024,7 @@ def test_nc4_missing_or_tampered_sidecar_and_outputs(tmp_path: Path, monkeypatch
 
     # Export with allow_missing_sidecar=True -> import refuses without allow_missing_sidecar=True
     b_no_sc = tmp_path / "allowed_no_sc.bthbundle"
-    export_run_bundle(
-        run_id, b_no_sc, allow_missing_sidecar=True, catalog_dir=src_cat
-    )
+    export_run_bundle(run_id, b_no_sc, allow_missing_sidecar=True, catalog_dir=src_cat)
     monkeypatch.setenv("HOME", str(tmp_path / "home_dst"))
     dst_cat = tmp_path / "cat_dst"
     _init_log_catalog(dst_cat)
@@ -1054,7 +1087,9 @@ def test_nc4_missing_or_tampered_sidecar_and_outputs(tmp_path: Path, monkeypatch
     _rewrite_tar_zst(
         b_with_sc,
         b_missing_blob,
-        lambda ms: [(info, data) for info, data in ms if not info.name.startswith("blobs/outputs/")],
+        lambda ms: [
+            (info, data) for info, data in ms if not info.name.startswith("blobs/outputs/")
+        ],
     )
     with pytest.raises(RunBundleTamperedError, match="Output blobs mismatch"):
         import_run_bundle(b_missing_blob, catalog_dir=dst_cat_sc)
@@ -1178,7 +1213,9 @@ def _build_signed_bundle(
 ) -> None:
     ev_bytes = b"".join(canonical_json_bytes(ev) + b"\n" for ev in events)
     ev_sha = hashlib.sha256(ev_bytes).hexdigest()
-    ev_digests = {str(ev["eid"]): hashlib.sha256(canonical_json_bytes(ev)).hexdigest() for ev in events}
+    ev_digests = {
+        str(ev["eid"]): hashlib.sha256(canonical_json_bytes(ev)).hexdigest() for ev in events
+    }
     from bathos.output_tiers.reference import reference_hashes
 
     refs = reference_hashes(events)
@@ -1211,7 +1248,11 @@ def _build_signed_bundle(
         "event_digests": ev_digests,
         "sidecar": {"included": False, "recorded_path": "", "sha256": "", "missing_reason": None},
         "outputs": outputs_manifest,
-        "campaign_context": {"campaign_id": None, "external_campaign_ref": None, "with_campaign": False},
+        "campaign_context": {
+            "campaign_id": None,
+            "external_campaign_ref": None,
+            "with_campaign": False,
+        },
         "git": {"git_hash": "", "git_branch": "", "git_dirty": False, "git_bundle_included": False},
     }
     if manifest_overrides:
@@ -1282,14 +1323,21 @@ def test_blocker1_run_id_and_sidecar_sha_path_traversal_rejected(tmp_path: Path,
         run_id="safe-run-1",
         events=[bad_sc_ev],
         manifest_overrides={
-            "sidecar": {"included": False, "recorded_path": "", "sha256": "../../evil", "missing_reason": "unavailable"}
+            "sidecar": {
+                "included": False,
+                "recorded_path": "",
+                "sha256": "../../evil",
+                "missing_reason": "unavailable",
+            }
         },
     )
     with pytest.raises(RunBundleUnsafePathError, match="Unsafe sidecar_sha256"):
         import_run_bundle(b_sc, allow_missing_sidecar=True, catalog_dir=dst_cat)
 
 
-def test_blocker2_pre_upgrade_index_lacking_envelope_sha_and_extra_keys(tmp_path: Path, monkeypatch):
+def test_blocker2_pre_upgrade_index_lacking_envelope_sha_and_extra_keys(
+    tmp_path: Path, monkeypatch
+):
     monkeypatch.setenv("HOME", str(tmp_path / "home_src"))
     src_cat = tmp_path / "cat_src"
     _init_log_catalog(src_cat)
@@ -1324,7 +1372,11 @@ def test_blocker2_pre_upgrade_index_lacking_envelope_sha_and_extra_keys(tmp_path
         existing_ev = build_envelope(
             kind="run.remote_dispatched",
             entity=[run_id],
-            data={"id": run_id, "sidecar_sha256": events[0]["data"]["sidecar_sha256"], "git_hash": "abc1234"},
+            data={
+                "id": run_id,
+                "sidecar_sha256": events[0]["data"]["sidecar_sha256"],
+                "git_hash": "abc1234",
+            },
             main_root=src_repo,
             worktree_root=src_repo,
             project="proj",
@@ -1365,7 +1417,9 @@ def test_blocker2_pre_upgrade_index_lacking_envelope_sha_and_extra_keys(tmp_path
     _init_log_catalog(dst_cat2)
     con2 = duckdb.connect(str(index_db_path(dst_cat2)))
     try:
-        con2.execute("CREATE TABLE runs (id VARCHAR PRIMARY KEY, project_slug VARCHAR, status VARCHAR)")
+        con2.execute(
+            "CREATE TABLE runs (id VARCHAR PRIMARY KEY, project_slug VARCHAR, status VARCHAR)"
+        )
         con2.execute(
             "CREATE TABLE events ("
             "eid VARCHAR PRIMARY KEY, v INTEGER, kind VARCHAR, entity_key VARCHAR, "
@@ -1452,7 +1506,13 @@ def test_major3_smuggled_multi_run_events_rejected_and_campaign_equivocation(
     ev_foreign_oc = build_envelope(
         kind="output_copy.recorded",
         entity=["smuggled-run", "copy-1"],
-        data={"copy_id": "copy-1", "run_id": "smuggled-run", "tier": "cold", "profile": "s3", "path": "/x"},
+        data={
+            "copy_id": "copy-1",
+            "run_id": "smuggled-run",
+            "tier": "cold",
+            "profile": "s3",
+            "path": "/x",
+        },
         main_root=repo,
         worktree_root=repo,
         project="proj",
@@ -1470,7 +1530,14 @@ def test_major3_smuggled_multi_run_events_rejected_and_campaign_equivocation(
     ev_foreign_camp = build_envelope(
         kind="campaign.created",
         entity=["camp-smug"],
-        data={"id": "camp-smug", "project_slug": "proj", "name": "c", "mode": "exploration", "status": "open", "started_at": "2026-11-25T10:00:00Z"},
+        data={
+            "id": "camp-smug",
+            "project_slug": "proj",
+            "name": "c",
+            "mode": "exploration",
+            "status": "open",
+            "started_at": "2026-11-25T10:00:00Z",
+        },
         main_root=repo,
         worktree_root=repo,
         project="proj",
@@ -1492,7 +1559,14 @@ def test_major3_smuggled_multi_run_events_rejected_and_campaign_equivocation(
     ev_camp_conflict = build_envelope(
         kind="campaign.created",
         entity=["camp-smug"],
-        data={"id": "camp-smug", "project_slug": "proj", "name": "DIFFERENT", "mode": "confirmation", "status": "open", "started_at": "2026-11-25T10:00:00Z"},
+        data={
+            "id": "camp-smug",
+            "project_slug": "proj",
+            "name": "DIFFERENT",
+            "mode": "confirmation",
+            "status": "open",
+            "started_at": "2026-11-25T10:00:00Z",
+        },
         main_root=repo,
         worktree_root=repo,
         project="proj",
@@ -1619,8 +1693,20 @@ def test_minor_external_root_symlink_check_and_limit_zero_boundary_and_legacy_pr
             data={
                 "phase": PHASE_RUN_END,
                 "output_metadata": [
-                    {"path": str(b1), "relpath": "outputs/a.bin", "size_bytes": 10, "sha256": hash_file(b1), "phase": PHASE_RUN_END},
-                    {"path": str(b2), "relpath": "outputs/b.bin", "size_bytes": 1, "sha256": hash_file(b2), "phase": PHASE_RUN_END},
+                    {
+                        "path": str(b1),
+                        "relpath": "outputs/a.bin",
+                        "size_bytes": 10,
+                        "sha256": hash_file(b1),
+                        "phase": PHASE_RUN_END,
+                    },
+                    {
+                        "path": str(b2),
+                        "relpath": "outputs/b.bin",
+                        "size_bytes": 1,
+                        "sha256": hash_file(b2),
+                        "phase": PHASE_RUN_END,
+                    },
                 ],
             },
             main_root=blob_repo,
@@ -1636,7 +1722,9 @@ def test_minor_external_root_symlink_check_and_limit_zero_boundary_and_legacy_pr
     _write_seg(blob_repo, "seg1.jsonl", evs_blob)
     run_ingest(blob_cat)
     b_two = tmp_path / "two_blobs.bthbundle"
-    export_run_bundle("blob-run-1", b_two, include_outputs=True, allow_missing_sidecar=True, catalog_dir=blob_cat)
+    export_run_bundle(
+        "blob-run-1", b_two, include_outputs=True, allow_missing_sidecar=True, catalog_dir=blob_cat
+    )
     with pytest.raises(RunBundleUnsafePathError, match="max_output_bytes"):
         verify_run_bundle(b_two, allow_missing_sidecar=True, max_output_bytes=10)
 
@@ -1685,3 +1773,175 @@ def test_minor_external_root_symlink_check_and_limit_zero_boundary_and_legacy_pr
     b_leg = tmp_path / "leg_proj_a.bthbundle"
     exp_leg = export_run_bundle("shared-", b_leg, project="proj-a", catalog_dir=leg_cat)
     assert exp_leg["run_id"] == "shared-1111"
+
+
+def test_debt_4136_legacy_catalog_refuses_live_and_dry_run_without_orphans(
+    tmp_path: Path, monkeypatch
+) -> None:
+    src_home = tmp_path / "home_src"
+    monkeypatch.setenv("HOME", str(src_home))
+    src_cat = tmp_path / "cat_src"
+    _init_log_catalog(src_cat)
+    src_repo, pid = _setup_repo(tmp_path / "src_repo")
+    run_id = "legacy-refuse-0001"
+    events, _, _ = _make_sample_run_events(repo=src_repo, pid=pid, run_id=run_id)
+    _write_seg(src_repo, "seg1.jsonl", events)
+    run_ingest(src_cat)
+    bundle = tmp_path / "legacy_refuse.bthbundle"
+    export_run_bundle(run_id, bundle, catalog_dir=src_cat)
+
+    dst_home = tmp_path / "home_dst"
+    monkeypatch.setenv("HOME", str(dst_home))
+    dst_cat = tmp_path / "cat_legacy"
+    dst_cat.mkdir(parents=True)  # No cutover.json -> legacy catalog
+    dst_repo, _ = _setup_repo(tmp_path / "dst_repo")
+
+    # Both dry_run=True and live mode must fail closed with RunBundleLegacyCatalogError
+    for dry in (True, False):
+        with pytest.raises(RunBundleLegacyCatalogError, match="bth migrate --to-log") as exc_info:
+            import_run_bundle(
+                bundle,
+                worktree_root=dst_repo,
+                catalog_dir=dst_cat,
+                dry_run=dry,
+            )
+        assert str(dst_cat) in str(exc_info.value)
+        assert isinstance(exc_info.value, RunBundleInvalidError)
+
+    # Tool / MCP wrapper returns structured ok=False error payload
+    for dry in (True, False):
+        tool_res = bundle_import_tool(
+            bundle_path=str(bundle),
+            worktree_root=str(dst_repo),
+            catalog_dir=str(dst_cat),
+            dry_run=dry,
+        )
+        assert tool_res["ok"] is False
+        assert tool_res["error_code"] == BathosErrorCode.LEGACY_CATALOG_CANNOT_INGEST.value
+        assert "bth migrate --to-log" in tool_res["error"]
+        assert str(dst_cat) in tool_res["error"]
+
+    # CLI exits non-zero for both live and --dry-run
+    runner = CyclopticRunner()
+    for extra_args in (["--dry-run"], []):
+        cli_res = runner.invoke(
+            app,
+            [
+                "bundle",
+                "import",
+                "--bundle-path",
+                str(bundle),
+                "--catalog-dir",
+                str(dst_cat),
+                "--worktree-root",
+                str(dst_repo),
+                *extra_args,
+            ],
+        )
+        assert cli_res.exit_code != 0
+        assert "bth migrate --to-log" in cli_res.output
+
+    # Zero orphaned .bth/log/imported/ files or cached sidecars written anywhere
+    assert not (dst_repo / ".bth" / "log" / "imported").exists()
+    assert not (dst_home / ".bth" / "log" / "imported").exists()
+    assert not (dst_cat / "imported_sidecars").exists()
+    assert get_run(run_id, dst_cat, allow_cool_fallback=True, include_superseded=True) is None
+
+
+def test_debt_4136_log_mode_happy_path_and_linked_worktree_sandbox_fallback(
+    tmp_path: Path, monkeypatch
+) -> None:
+    src_home = tmp_path / "home_src"
+    monkeypatch.setenv("HOME", str(src_home))
+    src_cat = tmp_path / "cat_src"
+    _init_log_catalog(src_cat)
+    src_repo, pid = _setup_repo(tmp_path / "src_repo")
+    run_id = "wt-sandbox-0001"
+    events, _, _ = _make_sample_run_events(repo=src_repo, pid=pid, run_id=run_id)
+    _write_seg(src_repo, "seg1.jsonl", events)
+    run_ingest(src_cat)
+    bundle = tmp_path / "wt_sandbox.bthbundle"
+    export_run_bundle(run_id, bundle, catalog_dir=src_cat)
+
+    # Happy path with log-mode catalog
+    dst_home = tmp_path / "home_dst"
+    monkeypatch.setenv("HOME", str(dst_home))
+    dst_cat = tmp_path / "cat_log"
+    _init_log_catalog(dst_cat)
+    imp_ok = import_run_bundle(bundle, catalog_dir=dst_cat)
+    assert imp_ok["ok"] is True
+    assert imp_ok["status"] == "imported"
+    assert imp_ok["catalog_dir"] == str(dst_cat)
+    assert imp_ok["readable_catalog_dir"] == str(dst_cat)
+    assert get_run(run_id, dst_cat, allow_cool_fallback=True, include_superseded=True) is not None
+
+    # Linked worktree whose main checkout is unwritable (simulating a worktree sandbox)
+    wt_home = tmp_path / "home_wt"
+    monkeypatch.setenv("HOME", str(wt_home))
+    wt_cat = tmp_path / "cat_wt"
+    _init_log_catalog(wt_cat)
+
+    main_repo = make_git_repo(tmp_path / "main_checkout")
+    write_bth_toml(main_repo, slug="proj")
+    assign_project_id(main_repo)
+    subprocess.run(
+        ["git", "add", ".bth.toml"],
+        cwd=main_repo,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "commit", "-m", "add bth toml"],
+        cwd=main_repo,
+        check=True,
+        capture_output=True,
+    )
+    wt_repo = tmp_path / "linked_worktree"
+    subprocess.run(
+        ["git", "worktree", "add", "-b", "wt-branch", str(wt_repo)],
+        cwd=main_repo,
+        check=True,
+        capture_output=True,
+    )
+
+    # Make main_repo read-only so writing to main_repo/.bth/log/imported would fail
+    main_bth = main_repo / ".bth"
+    main_bth.mkdir(parents=True, exist_ok=True)
+    os.chmod(main_bth, 0o555)
+    try:
+        imp_wt = import_run_bundle(bundle, worktree_root=wt_repo, catalog_dir=wt_cat)
+        assert imp_wt["ok"] is True
+        assert imp_wt["status"] == "imported"
+        assert imp_wt["local_worktree_root"] == str(wt_repo.resolve())
+        assert imp_wt["readable_catalog_dir"] == str(wt_cat)
+        assert not (main_bth / "log" / "imported").exists()
+        assert (
+            get_run(run_id, wt_cat, allow_cool_fallback=True, include_superseded=True) is not None
+        )
+
+        # Idempotent replay also finds the fallback receipt
+        replay = import_run_bundle(bundle, worktree_root=wt_repo, catalog_dir=wt_cat)
+        assert replay["ok"] is True
+        assert replay["status"] == "already_present"
+        assert replay["readable_catalog_dir"] == str(wt_cat)
+
+        # Even if HOME/.bth is also unwritable, worktree_root fallback + extra_roots succeeds
+        wt_cat2 = tmp_path / "cat_wt2"
+        _init_log_catalog(wt_cat2)
+        wt_home2 = tmp_path / "home_wt2"
+        (wt_home2 / ".bth").mkdir(parents=True, exist_ok=True)
+        os.chmod(wt_home2 / ".bth", 0o555)
+        monkeypatch.setenv("HOME", str(wt_home2))
+        try:
+            imp_wt2 = import_run_bundle(bundle, worktree_root=wt_repo, catalog_dir=wt_cat2)
+            assert imp_wt2["ok"] is True
+            assert imp_wt2["status"] == "imported"
+            assert Path(imp_wt2["imported_log_path"]).is_relative_to(wt_repo.resolve())
+            assert (
+                get_run(run_id, wt_cat2, allow_cool_fallback=True, include_superseded=True)
+                is not None
+            )
+        finally:
+            os.chmod(wt_home2 / ".bth", 0o755)
+    finally:
+        os.chmod(main_bth, 0o755)

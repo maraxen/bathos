@@ -232,3 +232,35 @@ def check_independence_claim(
     # trusted and the claim stays refused.
     logger.warning("cleanroom_assessment entry present for run %s but not yet evaluable", run_id)
     return _refused(no_assessment)
+
+
+def validate_attest_parity_claim(claim: Any) -> str | None:
+    """Validate `[confounds.reference_parity]` mappings and target selection prior to ``attest_parity`` (#4081).
+
+    Returns an error string when a confound has a non-mapping ``reference_parity`` or when
+    target selection among multiple bound ``reference_parity`` confounds is ambiguous;
+    otherwise returns ``None``.
+    """
+    confounds = getattr(claim, "confounds", ()) or ()
+    parity_confounds: list[Mapping[str, Any]] = []
+    for confound in confounds:
+        if not isinstance(confound, Mapping) or "reference_parity" not in confound:
+            continue
+        ref_par = confound.get("reference_parity")
+        if not isinstance(ref_par, Mapping):
+            return "[confounds.reference_parity] must be a table"
+        parity_confounds.append(confound)
+
+    if len(parity_confounds) > 1:
+        unbound = [
+            c
+            for c in parity_confounds
+            if not (c.get("reference_parity") or {}).get("parity_record")
+            and not (c.get("reference_parity") or {}).get("parity_run_id")
+        ]
+        if not unbound:
+            return (
+                f"Claim has {len(parity_confounds)} bound [confounds.reference_parity] blocks; "
+                "attest_parity cannot determine which block to update."
+            )
+    return None

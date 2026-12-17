@@ -152,7 +152,11 @@ def build_t3_bundle_manifest(
         m
         for m in all_manifests
         if str(m.get("run_id", "")) in graded_run_ids
-        and (not graded_ev_shas or str(m.get("manifest_sha256", "")) in graded_ev_shas or str(m.get("run_id", "")) in graded_run_ids)
+        and (
+            not graded_ev_shas
+            or str(m.get("manifest_sha256", "")) in graded_ev_shas
+            or str(m.get("run_id", "")) in graded_run_ids
+        )
     ]
 
     inputs_entries: list[dict[str, Any]] = []
@@ -203,9 +207,8 @@ def build_t3_bundle_manifest(
     for m in manifests:
         m_rid = str(m.get("run_id", ""))
         m_cid = str(m.get("cell_id", ""))
-        m_is_superseded = (
-            m_rid in globally_superseded_run_ids
-            or m_rid in cell_superseded.get(m_cid, set())
+        m_is_superseded = m_rid in globally_superseded_run_ids or m_rid in cell_superseded.get(
+            m_cid, set()
         )
         ref_env = m.get("ref_env_blob_sha256")
         if not m_is_superseded and isinstance(ref_env, str) and ref_env:
@@ -244,7 +247,12 @@ def build_t3_bundle_manifest(
                     continue
                 seen_arrays.add(akey)
                 bundle_sha = str(
-                    m.get("ours_bundle_sha256" if arr_side_key == "ours_arrays" else "reference_bundle_sha256") or ""
+                    m.get(
+                        "ours_bundle_sha256"
+                        if arr_side_key == "ours_arrays"
+                        else "reference_bundle_sha256"
+                    )
+                    or ""
                 )
                 arrays_entries.append(
                     {
@@ -254,7 +262,9 @@ def build_t3_bundle_manifest(
                         "dtype": meta.get("dtype"),
                         "shape": meta.get("shape"),
                         "bundle_sha256": bundle_sha,
-                        **_member_status_fields(store, "arrays", bundle_sha, member_status_overrides),
+                        **_member_status_fields(
+                            store, "arrays", bundle_sha, member_status_overrides
+                        ),
                     }
                 )
 
@@ -276,7 +286,9 @@ def build_t3_bundle_manifest(
                 {
                     "sha256": dual_sha,
                     "role": "first_declared",
-                    **_member_status_fields(store, "declarations", dual_sha, member_status_overrides),
+                    **_member_status_fields(
+                        store, "declarations", dual_sha, member_status_overrides
+                    ),
                 }
             )
 
@@ -313,16 +325,23 @@ def build_t3_bundle_manifest(
     )
     env_blobs_entries = (
         [
-            {"sha256": sha, **_member_status_fields(store, "env_blobs", sha, member_status_overrides)}
+            {
+                "sha256": sha,
+                **_member_status_fields(store, "env_blobs", sha, member_status_overrides),
+            }
             for sha in sorted(env_blob_shas)
         ]
         if env_blob_shas
         else [{"status": "absent"}]
     )
-    compared_calls_out = compared_calls_entries if compared_calls_entries else [{"status": "absent"}]
+    compared_calls_out = (
+        compared_calls_entries if compared_calls_entries else [{"status": "absent"}]
+    )
 
     grade_run_id = result.get("grade_run_id") or result.get("grade_inputs", {}).get("grade_run_id")
-    grade_runs_entries = [{"run_id": str(grade_run_id), "status": "present"}] if grade_run_id else []
+    grade_runs_entries = (
+        [{"run_id": str(grade_run_id), "status": "present"}] if grade_run_id else []
+    )
 
     raw_decl_metrics = result.get("declared_metrics")
     declared_metrics_map = (
@@ -347,7 +366,9 @@ def build_t3_bundle_manifest(
                     "attr": str(m_info.get("attr", "")),
                     "sha256": m_sha,
                     "kwargs_sha256": str(m_info.get("kwargs_sha256", "")),
-                    **_member_status_fields(store, "metric_artifacts", m_sha, member_status_overrides),
+                    **_member_status_fields(
+                        store, "metric_artifacts", m_sha, member_status_overrides
+                    ),
                 }
             )
         else:
@@ -377,7 +398,9 @@ def build_t3_bundle_manifest(
             [
                 {
                     "dump_sha256": ref_dump_sha,
-                    **_member_status_fields(store, "sealed_dumps", ref_dump_sha, member_status_overrides),
+                    **_member_status_fields(
+                        store, "sealed_dumps", ref_dump_sha, member_status_overrides
+                    ),
                 }
             ]
             if ref_dump_sha
@@ -386,7 +409,9 @@ def build_t3_bundle_manifest(
         "evidence_runs": [
             {
                 "run_id": r["run_id"],
-                "status": "present" if r.get("status") not in ("untracked_fixture", "unknown", None, "") else "absent",
+                "status": "present"
+                if r.get("status") not in ("untracked_fixture", "unknown", None, "")
+                else "absent",
                 "validity_state": r.get("validity_state", "current"),
                 "declaration_blob_sha256": r.get("declaration_blob_sha256"),
                 "env_blob_sha256": r.get("env_blob_sha256"),
@@ -395,7 +420,9 @@ def build_t3_bundle_manifest(
         ],
         "grade_runs": grade_runs_entries,
         "pilot_runs": [],
-        "prior_runs": [{"run_id": rid} for rid in sorted(declaration.get("parity", {}).get("prior_runs", []))],
+        "prior_runs": [
+            {"run_id": rid} for rid in sorted(declaration.get("parity", {}).get("prior_runs", []))
+        ],
         "env_blobs": env_blobs_entries,
         "compared_calls": compared_calls_out,
         "judgements": judgements_entries,
@@ -474,7 +501,7 @@ def build_parity_report(
     if missing_rev11:
         raise ParityReportVerifyError(
             f"Result lacks the revision 11 fields {missing_rev11}: it was recorded before they existed, and "
-            "the spec gives no migration rule. Regenerate the result with `bth parity grade`; no report is "
+            "the spec gives no migration rule. Regenerate the result with `bth parity regrade`; no report is "
             "built from it."
         )
 
@@ -510,7 +537,9 @@ def build_parity_report(
     if on_verified is not None:
         on_verified(replay.environment_note, list(replay.environment_differs))
 
-    store, store_res = require_parity_store(explicit=parity_store, start_dir=resolve_start_dir(dpath))
+    store, store_res = require_parity_store(
+        explicit=parity_store, start_dir=resolve_start_dir(dpath)
+    )
     store_meta = (
         dict(pinned_store_meta)
         if pinned_store_meta is not None
@@ -535,7 +564,10 @@ def build_parity_report(
         if not isinstance(weights_sec, Mapping):
             raise ParityReportVerifyError("[implementation.weights] must be a table")
         raw_status = weights_sec.get("source_checkpoint_status")
-        if not isinstance(raw_status, str) or raw_status not in WEIGHTS_CHECKPOINT_STATUSES_GRADABLE:
+        if (
+            not isinstance(raw_status, str)
+            or raw_status not in WEIGHTS_CHECKPOINT_STATUSES_GRADABLE
+        ):
             raise ParityReportVerifyError(
                 f"[implementation.weights].source_checkpoint_status invalid: {raw_status!r} "
                 f"(expected one of {sorted(WEIGHTS_CHECKPOINT_STATUSES_GRADABLE)})"
@@ -589,7 +621,9 @@ def build_parity_report(
         evidence_level = "self_reported"
     else:
         evidence_level = "none"
-    reference_self_reported = any(c.get("reference_source") == "evidence_bundle" for c in cells_sorted)
+    reference_self_reported = any(
+        c.get("reference_source") == "evidence_bundle" for c in cells_sorted
+    )
     registry_unverified = any(
         "registry_unverified" in (c.get("flags") or ()) for c in cells_sorted
     ) or bool(result.get("grade_inputs", {}).get("registry_unverified"))
@@ -611,7 +645,9 @@ def build_parity_report(
         if "staleness" in opt
         else build_staleness_report_section(result=result, declaration=declaration, store=store)
     )
-    components_t2 = list(result.get("components", [])) or [{"id": "model", "parent": "", "kind": "model"}]
+    components_t2 = list(result.get("components", [])) or [
+        {"id": "model", "parent": "", "kind": "model"}
+    ]
     consistency_flags_t2 = list(result.get("consistency_flags") or [])
     first_divergence_t2: Any = (
         "not computed" if result.get("first_divergence") is None else result["first_divergence"]
@@ -643,9 +679,7 @@ def build_parity_report(
         else _build_audit_section(record_id=str(result["record_id"]), store=store)
     )
     amendments_t2 = (
-        opt["amendments"]
-        if "amendments" in opt
-        else _build_amendments_section(result=result)
+        opt["amendments"] if "amendments" in opt else _build_amendments_section(result=result)
     )
     # Report body WITHOUT badge (§9.3.3 no hash cycle)
     probe_ver = result.get("probe_contract_version")
@@ -683,18 +717,22 @@ def build_parity_report(
             ),
             **({"legacy": True} if is_legacy else {}),
             **({"registry_unverified": True} if registry_unverified else {}),
-            **(
-                {"self_attested_ordering": True}
-                if result.get("self_attested_ordering")
-                else {}
-            ),
+            **({"self_attested_ordering": True} if result.get("self_attested_ordering") else {}),
         },
         **(
-            {"what_this_run_can_and_cannot_establish": dict(result["what_this_run_can_and_cannot_establish"])}
+            {
+                "what_this_run_can_and_cannot_establish": dict(
+                    result["what_this_run_can_and_cannot_establish"]
+                )
+            }
             if isinstance(result.get("what_this_run_can_and_cannot_establish"), Mapping)
             else {}
         ),
-        **({"implementation_weights": implementation_weights} if implementation_weights is not None else {}),
+        **(
+            {"implementation_weights": implementation_weights}
+            if implementation_weights is not None
+            else {}
+        ),
         "tool": {
             "name": impl_sec.get("name"),
             "repo": impl_sec.get("repo"),
@@ -739,6 +777,16 @@ def build_parity_report(
         "provenance": provenance_t2,
         "cell_counts": result["cell_counts"],
         "clauses": result["clauses"],
+        **(
+            {"attribution": result["attribution"]}
+            if isinstance(result.get("attribution"), Mapping)
+            else {}
+        ),
+        **(
+            {"discrepancy_adjudications": result["discrepancy_adjudications"]}
+            if isinstance(result.get("discrepancy_adjudications"), Mapping)
+            else {}
+        ),
         "dual_display_result": result.get("dual_display_result"),
         "gates": result["gates"],
         "prior_records_on_pair": result["prior_records_on_pair"],
@@ -802,7 +850,9 @@ def verify_report_tier_chain_in_memory(report: Mapping[str, Any]) -> None:
         except SchemaVersionError as exc:
             raise ParityReportVerifyError(f"REPORT_SCHEMA: {exc}") from exc
         if not sv_res.can_read:
-            raise ParityReportVerifyError(sv_res.warning or f"Unsupported newer major standard_version {std_ver!r}")
+            raise ParityReportVerifyError(
+                sv_res.warning or f"Unsupported newer major standard_version {std_ver!r}"
+            )
         if sv_res.warning:
             warnings.warn(sv_res.warning, UserWarning, stacklevel=2)
     badge = report.get("badge")
@@ -865,7 +915,9 @@ def _discover_companion_result_path(rpath: Path, report: Mapping[str, Any]) -> P
     return None
 
 
-def _discover_companion_decl_path(rpath: Path, res_p: Path | None, report: Mapping[str, Any]) -> Path | None:
+def _discover_companion_decl_path(
+    rpath: Path, res_p: Path | None, report: Mapping[str, Any]
+) -> Path | None:
     if rpath.name.endswith(".parity.report.json"):
         stem = rpath.name[: -len(".parity.report.json")]
         cand_decl = rpath.parent / f"{stem}.parity.bth.toml"
@@ -894,7 +946,10 @@ def _discover_companion_decl_path(rpath: Path, res_p: Path | None, report: Mappi
                 obj = tomllib.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, tomllib.TOMLDecodeError):
                 continue
-            if isinstance(obj, Mapping) and str(obj.get("parity", {}).get("record_id", "")) == expected_rid:
+            if (
+                isinstance(obj, Mapping)
+                and str(obj.get("parity", {}).get("record_id", "")) == expected_rid
+            ):
                 id_matches.append(cand)
     if len(id_matches) == 1:
         return id_matches[0]
@@ -936,8 +991,16 @@ def verify_parity_report(
         )
     verify_report_tier_chain_in_memory(report)
 
-    res_p: Path | None = Path(result_path).resolve() if result_path is not None else _discover_companion_result_path(rpath, report)
-    dpath: Path | None = Path(decl_path).resolve() if decl_path is not None else _discover_companion_decl_path(rpath, res_p, report)
+    res_p: Path | None = (
+        Path(result_path).resolve()
+        if result_path is not None
+        else _discover_companion_result_path(rpath, report)
+    )
+    dpath: Path | None = (
+        Path(decl_path).resolve()
+        if decl_path is not None
+        else _discover_companion_decl_path(rpath, res_p, report)
+    )
 
     if res_p is None:
         raise ParityReportVerifyError(
@@ -960,7 +1023,9 @@ def verify_parity_report(
             f"TIER_LINK_BROKEN:T3 bundle {bundle_sha} missing or corrupt in store {store.root}: {exc}"
         ) from exc
     if not isinstance(t3_manifest, Mapping):
-        raise ParityReportVerifyError(f"TIER_LINK_BROKEN:T3 bundle {bundle_sha} must be a JSON object")
+        raise ParityReportVerifyError(
+            f"TIER_LINK_BROKEN:T3 bundle {bundle_sha} must be a JSON object"
+        )
 
     portable_withheld_reasons: dict[str, str] = {}
     if portable_context is not None:
@@ -968,7 +1033,9 @@ def verify_parity_report(
         if isinstance(raw_reasons, Mapping):
             for k, v in raw_reasons.items():
                 if isinstance(k, str) and k.strip():
-                    portable_withheld_reasons[k.strip().lower()] = str(v) if isinstance(v, str) else ""
+                    portable_withheld_reasons[k.strip().lower()] = (
+                        str(v) if isinstance(v, str) else ""
+                    )
         for s in getattr(portable_context, "withheld_shas", ()) or ():
             if isinstance(s, str) and s.strip():
                 portable_withheld_reasons.setdefault(s.strip().lower(), "")
@@ -991,7 +1058,9 @@ def verify_parity_report(
     for section, sha_key in t3_sections:
         entries = t3_manifest.get(section, [])
         if not isinstance(entries, list):
-            raise ParityReportVerifyError(f"TIER_LINK_BROKEN:T3 manifest {section!r} must be a list")
+            raise ParityReportVerifyError(
+                f"TIER_LINK_BROKEN:T3 manifest {section!r} must be a list"
+            )
         for idx, item in enumerate(entries):
             if not isinstance(item, Mapping):
                 raise ParityReportVerifyError(
@@ -999,14 +1068,20 @@ def verify_parity_report(
                 )
             status = item.get("status")
             member_sha = item.get(sha_key)
-            norm_sha = member_sha.strip().lower() if isinstance(member_sha, str) and member_sha.strip() else ""
+            norm_sha = (
+                member_sha.strip().lower()
+                if isinstance(member_sha, str) and member_sha.strip()
+                else ""
+            )
             canon_dig = (
                 str(item.get("canonical_digest", "")).strip().lower()
                 if section == "arrays" and isinstance(item.get("canonical_digest"), str)
                 else ""
             )
-            if section == "metric_artifacts" and norm_sha and (
-                status == "withheld" or norm_sha in portable_withheld_reasons
+            if (
+                section == "metric_artifacts"
+                and norm_sha
+                and (status == "withheld" or norm_sha in portable_withheld_reasons)
             ):
                 raise ParityReportVerifyError(
                     f"METRIC_ARTIFACT_WITHHELD: cannot withhold active metric_artifacts member {norm_sha}"
@@ -1030,8 +1105,13 @@ def verify_parity_report(
                     withheld_shas.add(canon_dig)
                 if (section, norm_sha) not in withheld_counted_keys:
                     withheld_counted_keys.add((section, norm_sha))
-                    withheld_details.append({"section": section, "sha256": norm_sha, "reason": reason.strip()})
-                member_status_overrides[(section, norm_sha)] = {"status": "withheld", "reason": reason}
+                    withheld_details.append(
+                        {"section": section, "sha256": norm_sha, "reason": reason.strip()}
+                    )
+                member_status_overrides[(section, norm_sha)] = {
+                    "status": "withheld",
+                    "reason": reason,
+                }
             elif status == "present":
                 if not norm_sha:
                     raise ParityReportVerifyError(
@@ -1053,7 +1133,11 @@ def verify_parity_report(
                     if (section, norm_sha) not in withheld_counted_keys:
                         withheld_counted_keys.add((section, norm_sha))
                         withheld_details.append(
-                            {"section": section, "sha256": norm_sha, "reason": matched_reason.strip()}
+                            {
+                                "section": section,
+                                "sha256": norm_sha,
+                                "reason": matched_reason.strip(),
+                            }
                         )
                     member_status_overrides[(section, norm_sha)] = {"status": "present"}
                 else:
@@ -1130,7 +1214,9 @@ def verify_parity_report(
             result=result_obj,
             declaration=decl_obj,
             store=store,
-            store_meta=report.get("parity_store") if isinstance(report.get("parity_store"), Mapping) else None,
+            store_meta=report.get("parity_store")
+            if isinstance(report.get("parity_store"), Mapping)
+            else None,
             write=False,
             member_status_overrides=member_status_overrides or None,
         )
@@ -1140,7 +1226,9 @@ def verify_parity_report(
             )
 
         try:
-            rebuild_opt = {"audit": "not computed"} if report.get("audit") == "not computed" else None
+            rebuild_opt = (
+                {"audit": "not computed"} if report.get("audit") == "not computed" else None
+            )
             _rebuilt_path, rebuilt_report = build_parity_report(
                 res_p,
                 decl_path=dpath,
@@ -1275,7 +1363,9 @@ def _build_chained_lineage(
         cur_rev = str(cur_impl.get("revision") or "").strip() or _impl_rev_from_result(cur_res)
         base_repo = str(base_impl.get("repo") or "").strip() or None
         base_res_map = base_res_obj if isinstance(base_res_obj, Mapping) else None
-        base_rev = str(base_impl.get("revision") or "").strip() or _impl_rev_from_result(base_res_map)
+        base_rev = str(base_impl.get("revision") or "").strip() or _impl_rev_from_result(
+            base_res_map
+        )
         if cur_repo and base_repo and cur_rev and base_rev:
             if cur_repo == base_repo and cur_rev == base_rev:
                 agr = "agree"
@@ -1285,7 +1375,11 @@ def _build_chained_lineage(
                 note = f"repo/revision differs ({cur_repo}@{cur_rev} vs {base_repo}@{base_rev})"
         else:
             agr = "unknown"
-            note = "base declaration metadata unavailable in store" if base_decl is None else "repo/revision not fully pinned"
+            note = (
+                "base declaration metadata unavailable in store"
+                if base_decl is None
+                else "repo/revision not fully pinned"
+            )
         hop: dict[str, Any] = {
             "base_record": base_rec_str,
             "base_result_sha256": base_res_sha or None,
@@ -1311,9 +1405,15 @@ def _build_discrepancies_section(
     store: ParityStore,
 ) -> dict[str, Any]:
     """Build structured T2 ``discrepancies`` payload from graded result and CAS register."""
-    grade_inputs = result.get("grade_inputs", {}) if isinstance(result.get("grade_inputs"), Mapping) else {}
+    grade_inputs = (
+        result.get("grade_inputs", {}) if isinstance(result.get("grade_inputs"), Mapping) else {}
+    )
     raw_disc_sha = grade_inputs.get("discrepancies_sha256")
-    disc_sha = str(raw_disc_sha).strip().lower() if isinstance(raw_disc_sha, str) and raw_disc_sha.strip() else None
+    disc_sha = (
+        str(raw_disc_sha).strip().lower()
+        if isinstance(raw_disc_sha, str) and raw_disc_sha.strip()
+        else None
+    )
     disc_doc: Mapping[str, Any] | None = None
     if disc_sha and store.has(disc_sha):
         try:
@@ -1351,7 +1451,11 @@ def _build_discrepancies_section(
         measured = eff.get("measured") if isinstance(eff, Mapping) else entry.get("measured")
         linked = cells_by_did.get(eid, [])
         judge_actor: Any = None
-        jid = str(entry.get("judgement_id", "")).strip() if isinstance(entry.get("judgement_id"), str) else ""
+        jid = (
+            str(entry.get("judgement_id", "")).strip()
+            if isinstance(entry.get("judgement_id"), str)
+            else ""
+        )
         if jid:
             try:
                 j_obj = load_judgement(store.root, jid, up_to=jmark_str)
@@ -1365,7 +1469,11 @@ def _build_discrepancies_section(
             "measured": measured,
             **({"not_measured_note": "effect not measured"} if measured is False else {}),
             **({"reason": entry.get("reason")} if entry.get("reason") is not None else {}),
-            **({"format_citation": entry.get("format_citation")} if entry.get("format_citation") is not None else {}),
+            **(
+                {"format_citation": entry.get("format_citation")}
+                if entry.get("format_citation") is not None
+                else {}
+            ),
             **({"judgement_id": jid} if jid else {}),
             **({"judge_actor": judge_actor} if judge_actor is not None else {}),
             "linked_cell_ids": [str(c.get("cell_id", "")) for c in linked],
@@ -1374,11 +1482,15 @@ def _build_discrepancies_section(
         entries_out.append(ent_out)
 
     cats = counts.get("deviations_by_category")
-    by_cat = (
-        {"defect": int(cats.get("defect") or 0), "policy": int(cats.get("policy") or 0)}
-        if isinstance(cats, Mapping)
-        else {"defect": 0, "policy": 0}
-    )
+    if isinstance(cats, Mapping):
+        by_cat: dict[str, int] = {
+            "defect": int(cats.get("defect") or 0),
+            "policy": int(cats.get("policy") or 0),
+        }
+        if int(cats.get("mixed") or 0) > 0:
+            by_cat["mixed"] = int(cats.get("mixed") or 0)
+    else:
+        by_cat = {"defect": 0, "policy": 0}
     return {
         "discrepancies_sha256": disc_sha,
         "entries": entries_out,
@@ -1421,7 +1533,9 @@ def _build_component_details(
         if not isinstance(comp, Mapping):
             continue
         cid = str(comp.get("id", ""))
-        comp_cells = [c for c in cells if isinstance(c, Mapping) and str(c.get("component_id", "")) == cid]
+        comp_cells = [
+            c for c in cells if isinstance(c, Mapping) and str(c.get("component_id", "")) == cid
+        ]
         vcounts: dict[str, int] = {v: 0 for v in verdict_order}
         max_diffs: list[float] = []
         for c in comp_cells:
@@ -1543,7 +1657,9 @@ def _build_provenance_section(
         "clean_room": _is_clean_room_decl(declaration),
         "level_claimed": prov.get("level_claimed"),
         "level_achieved": level_achieved,
-        "spec_sha256": list(prov.get("spec_sha256", [])) if isinstance(prov.get("spec_sha256"), list) else [],
+        "spec_sha256": list(prov.get("spec_sha256", []))
+        if isinstance(prov.get("spec_sha256"), list)
+        else [],
         "spec_author": prov.get("spec_author"),
         "deny_policy_sha256": prov.get("deny_policy_sha256"),
         "verifier_only_toml_sha256": prov.get("verifier_only_toml_sha256"),
@@ -1617,7 +1733,9 @@ def _build_amendments_section(*, result: Mapping[str, Any]) -> Any:
     """Surface WP55 amendment records defensively when present/active, else ``not computed``."""
     raw_am = result.get("amendments")
     g26_active = any(
-        isinstance(g, Mapping) and g.get("code") == "G26" and g.get("stage") not in (None, "not_active")
+        isinstance(g, Mapping)
+        and g.get("code") == "G26"
+        and g.get("stage") not in (None, "not_active")
         for g in (result.get("gates") or ())
     )
     if not g26_active and not raw_am:
@@ -1639,7 +1757,11 @@ def _build_amendments_section(*, result: Mapping[str, Any]) -> Any:
             if clr is not None and "clearing_state" not in entry:
                 entry["clearing_state"] = clr
             if "scope_cell_ids" in item and "scope" not in entry:
-                entry["scope"] = list(item["scope_cell_ids"]) if isinstance(item["scope_cell_ids"], Sequence) else item["scope_cell_ids"]
+                entry["scope"] = (
+                    list(item["scope_cell_ids"])
+                    if isinstance(item["scope_cell_ids"], Sequence)
+                    else item["scope_cell_ids"]
+                )
             if "detail" in item and "rationale" not in entry:
                 entry["rationale"] = item["detail"]
             normalized.append(entry)
@@ -1656,7 +1778,11 @@ def _format_discrepancies_summary(val: Any) -> str:
         if isinstance(summary, Mapping):
             tot = int(summary.get("total_entries") or 0)
             dd = int(summary.get("declared_deviations") or 0)
-            cats = summary.get("by_category") if isinstance(summary.get("by_category"), Mapping) else {}
+            cats = (
+                summary.get("by_category")
+                if isinstance(summary.get("by_category"), Mapping)
+                else {}
+            )
             d_n = int(cats.get("defect") or 0)
             p_n = int(cats.get("policy") or 0)
             txt = f"{tot} entries, {dd} declared deviations (defect={d_n}, policy={p_n})"
@@ -1691,7 +1817,12 @@ def _format_amendments_summary(val: Any) -> str:
         parts = []
         for item in val:
             if isinstance(item, Mapping):
-                aid = item.get("entry_id") or item.get("amendment_id") or item.get("id") or "amendment"
+                aid = (
+                    item.get("entry_id")
+                    or item.get("amendment_id")
+                    or item.get("id")
+                    or "amendment"
+                )
                 cls = item.get("kind") or item.get("evidence_class") or "unspecified"
                 clr = item.get("status") or item.get("clearing_state") or "unspecified"
                 route = item.get("route")
@@ -1837,12 +1968,16 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
         "",
     ]
     raw_decl_metrics = report.get("declared_metrics")
-    decl_metrics: Mapping[str, Any] = raw_decl_metrics if isinstance(raw_decl_metrics, Mapping) else {}
+    decl_metrics: Mapping[str, Any] = (
+        raw_decl_metrics if isinstance(raw_decl_metrics, Mapping) else {}
+    )
     for u in report.get("uses", []):
         uid = str(u.get("id", ""))
         dm = decl_metrics.get(uid) if isinstance(decl_metrics.get(uid), Mapping) else None
         if dm is not None:
-            pin_s = f"sha256={dm.get('sha256', '')[:12]}" if dm.get("sha256") else dm.get("impl", "")
+            pin_s = (
+                f"sha256={dm.get('sha256', '')[:12]}" if dm.get("sha256") else dm.get("impl", "")
+            )
             kw_s = canonical_json(dm.get("kwargs") or {})
             lines.append(
                 f"- `{u['id']}` ({u['parity_kind']}): {u['purpose']} — metric `{u['metric']['id']}` "
@@ -1853,7 +1988,15 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
                 f"- `{u['id']}` ({u['parity_kind']}): {u['purpose']} — metric `{u['metric']['id']}`"
             )
 
-    lines.extend(["", "## Cell Verdict Matrix", "", "| cell_id | component | use | tier | pairing | kind | verdict | max_abs_diff | flags |", "|---|---|---|---|---|---|---|---|---|"])
+    lines.extend(
+        [
+            "",
+            "## Cell Verdict Matrix",
+            "",
+            "| cell_id | component | use | tier | pairing | kind | verdict | max_abs_diff | flags |",
+            "|---|---|---|---|---|---|---|---|---|",
+        ]
+    )
     for c in cells:
         ktxt = format_kind_set(
             [c["declared_kind"]],
@@ -1873,7 +2016,9 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
     for c in _worst_cells(cells):
         max_abs = c.get("metric_values", {}).get("max_abs_diff")
         abs_s = f"{max_abs:.3e}" if isinstance(max_abs, (int, float)) else "n/a"
-        lines.append(f"- `{c['cell_id']}` (`{c['use_id']}`): **{c['verdict']}** (max_abs_diff={abs_s})")
+        lines.append(
+            f"- `{c['cell_id']}` (`{c['use_id']}`): **{c['verdict']}** (max_abs_diff={abs_s})"
+        )
 
     comp_details = _resolved_component_details(report)
     lines.extend(
@@ -1888,7 +2033,14 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
     )
     for cd in comp_details:
         vcounts = cd.get("verdict_counts") or {}
-        flags_txt = ", ".join(str(f.get("flag")) for f in (cd.get("consistency_flags") or ()) if isinstance(f, Mapping)) or "none"
+        flags_txt = (
+            ", ".join(
+                str(f.get("flag"))
+                for f in (cd.get("consistency_flags") or ())
+                if isinstance(f, Mapping)
+            )
+            or "none"
+        )
         fd_note = " [first_divergence]" if cd.get("is_first_divergence") else ""
         lines.append(
             f"- `{cd['id']}` (role={cd.get('role')}, kind={cd.get('kind')}, parent={cd.get('parent') or 'root'}){fd_note}: "
@@ -1900,7 +2052,9 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
     lines.extend(["", "## Shared Stages", ""])
     if isinstance(ss_obj, Mapping):
         if int(ss_obj.get("declared_count") or 0) == 0:
-            lines.append(f"- {ss_obj.get('statement') or 'No shared stages declared (this is not a claim that none exists).'}")
+            lines.append(
+                f"- {ss_obj.get('statement') or 'No shared stages declared (this is not a claim that none exists).'}"
+            )
         else:
             for st in ss_obj.get("stages") or ():
                 if not isinstance(st, Mapping):
@@ -2016,7 +2170,7 @@ def render_report_html(report: Mapping[str, Any]) -> str:
         abs_s = f"{max_abs:.3e}" if isinstance(max_abs, (int, float)) else "—"
         flags_s = ", ".join(c.get("flags", [])) or "—"
         rows_html.append(
-            f"<tr style=\"background:{bg}\">"
+            f'<tr style="background:{bg}">'
             f"<td><code>{_e(c['cell_id'])}</code></td>"
             f"<td><code>{_e(c['component_id'])}</code></td>"
             f"<td><code>{_e(c['use_id'])}</code></td>"
@@ -2093,7 +2247,7 @@ def render_report_html(report: Mapping[str, Any]) -> str:
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Comparison Report: {_e(report['record_id'])}</title>
+<title>Comparison Report: {_e(report["record_id"])}</title>
 <style>
 body {{ font-family: system-ui, sans-serif; margin: 2rem; color: #111; }}
 code {{ background: #f4f4f6; padding: 0.1rem 0.3rem; border-radius: 3px; }}
@@ -2104,24 +2258,24 @@ th {{ background: #f6f8fa; }}
 </style>
 </head>
 <body>
-<h1>Comparison Report: <code>{_e(report['record_id'])}</code></h1>
-<div class="badge"><strong>T0:</strong> {_e(badge['t0'])}</div>
-<div class="badge"><strong>T1:</strong> {_e(badge['t1'])}</div>
+<h1>Comparison Report: <code>{_e(report["record_id"])}</code></h1>
+<div class="badge"><strong>T0:</strong> {_e(badge["t0"])}</div>
+<div class="badge"><strong>T1:</strong> {_e(badge["t1"])}</div>
 <ul>
-  <li><strong>T2 Body SHA-256:</strong> <code>{_e(badge['t2_sha256'])}</code></li>
-  <li><strong>T3 Bundle SHA-256:</strong> <code>{_e(report['bundle_sha256'])}</code></li>
-  <li><strong>Versions:</strong> standard <code>{_e(report.get('standard_version', '1.0.0'))}</code>, probe contract <code>{_e(report.get('probe_contract_version', get_probe_contract_version()))}</code></li>
-  <li><strong>Evidence level:</strong> {_e(report.get('evidence_level', 'self_reported'))}</li>
-  <li><strong>Implementation:</strong> <code>{_e(tool['name'])}@{_e(impl_rev_disp)}</code></li>
-  <li><strong>Coverage:</strong> {_e(counts['passing'])}/{_e(counts['required'])} passing (not_run={_e(counts['not_run'])}, not_covered={_e(counts['not_covered'])}, waived={_e(counts['waived'])})</li>
-  <li><strong>Gates:</strong> {_e(_render_gates_summary(report['gates']))}</li>
-  <li><strong>Prior records on pair:</strong> {_e(_format_prior_records_summary(report['prior_records_on_pair']))}</li>
-  <li><strong>Discrepancies:</strong> {_e(_format_discrepancies_summary(report['discrepancies']))}</li>
-  <li><strong>Staleness:</strong> {_e(_format_staleness_summary(report['staleness']))}</li>
-  <li><strong>Amendments:</strong> {_e(_format_amendments_summary(report.get('amendments', 'not computed')))}</li>
-  <li><strong>Audit:</strong> {_e(_format_audit_summary(report.get('audit', 'not computed')))}</li>
-  <li><strong>Provenance:</strong> {_e(_format_provenance_summary(report.get('provenance', 'not computed')))}</li>
-  <li><strong>Metric Ledger:</strong> {_e(_format_metric_ledger_summary(report.get('metric_ledger', 'not computed')))}</li>
+  <li><strong>T2 Body SHA-256:</strong> <code>{_e(badge["t2_sha256"])}</code></li>
+  <li><strong>T3 Bundle SHA-256:</strong> <code>{_e(report["bundle_sha256"])}</code></li>
+  <li><strong>Versions:</strong> standard <code>{_e(report.get("standard_version", "1.0.0"))}</code>, probe contract <code>{_e(report.get("probe_contract_version", get_probe_contract_version()))}</code></li>
+  <li><strong>Evidence level:</strong> {_e(report.get("evidence_level", "self_reported"))}</li>
+  <li><strong>Implementation:</strong> <code>{_e(tool["name"])}@{_e(impl_rev_disp)}</code></li>
+  <li><strong>Coverage:</strong> {_e(counts["passing"])}/{_e(counts["required"])} passing (not_run={_e(counts["not_run"])}, not_covered={_e(counts["not_covered"])}, waived={_e(counts["waived"])})</li>
+  <li><strong>Gates:</strong> {_e(_render_gates_summary(report["gates"]))}</li>
+  <li><strong>Prior records on pair:</strong> {_e(_format_prior_records_summary(report["prior_records_on_pair"]))}</li>
+  <li><strong>Discrepancies:</strong> {_e(_format_discrepancies_summary(report["discrepancies"]))}</li>
+  <li><strong>Staleness:</strong> {_e(_format_staleness_summary(report["staleness"]))}</li>
+  <li><strong>Amendments:</strong> {_e(_format_amendments_summary(report.get("amendments", "not computed")))}</li>
+  <li><strong>Audit:</strong> {_e(_format_audit_summary(report.get("audit", "not computed")))}</li>
+  <li><strong>Provenance:</strong> {_e(_format_provenance_summary(report.get("provenance", "not computed")))}</li>
+  <li><strong>Metric Ledger:</strong> {_e(_format_metric_ledger_summary(report.get("metric_ledger", "not computed")))}</li>
   {weights_prov_html}
 </ul>
 <h2>Cell Verdict Matrix</h2>
@@ -2134,7 +2288,7 @@ th {{ background: #f6f8fa; }}
 <h2>Five Worst Cells</h2>
 <ul>{worst_html}</ul>
 <h2>Per-Component Detail</h2>
-<p><strong>First divergence:</strong> {_e(_format_first_divergence_summary(report.get('first_divergence', 'not computed')))} | <strong>Consistency flags:</strong> {_e(len(report.get('consistency_flags') or ()))}</p>
+<p><strong>First divergence:</strong> {_e(_format_first_divergence_summary(report.get("first_divergence", "not computed")))} | <strong>Consistency flags:</strong> {_e(len(report.get("consistency_flags") or ()))}</p>
 <ul>{comp_details_html}</ul>
 <h2>Shared Stages</h2>
 {ss_html}
@@ -2194,11 +2348,19 @@ def validate_report_structure(report: Mapping[str, Any]) -> list[ValidationIssue
     for key in required_top:
         if key not in report or report[key] is None:
             issues.append(
-                ValidationIssue(f"report.{key}", "REPORT_MISSING_FIELD", f"missing required field 'report.{key}'")
+                ValidationIssue(
+                    f"report.{key}",
+                    "REPORT_MISSING_FIELD",
+                    f"missing required field 'report.{key}'",
+                )
             )
     if report.get("schema_version") not in (None, REPORT_SCHEMA_VERSION):
         issues.append(
-            ValidationIssue("report.schema_version", "REPORT_SCHEMA", f"schema_version must be {REPORT_SCHEMA_VERSION!r}")
+            ValidationIssue(
+                "report.schema_version",
+                "REPORT_SCHEMA",
+                f"schema_version must be {REPORT_SCHEMA_VERSION!r}",
+            )
         )
     std_ver = report.get("standard_version")
     if isinstance(std_ver, str):
@@ -2206,7 +2368,11 @@ def validate_report_structure(report: Mapping[str, Any]) -> list[ValidationIssue
             sv_res = check_schema_version(std_ver)
         except SchemaVersionError:
             issues.append(
-                ValidationIssue("report.standard_version", "REPORT_SCHEMA", f"invalid standard_version {std_ver!r}")
+                ValidationIssue(
+                    "report.standard_version",
+                    "REPORT_SCHEMA",
+                    f"invalid standard_version {std_ver!r}",
+                )
             )
         else:
             if not sv_res.can_read:
@@ -2230,7 +2396,11 @@ def validate_report_structure(report: Mapping[str, Any]) -> list[ValidationIssue
     rset = report.get("reference_set")
     if rset is not None:
         if not isinstance(rset, Mapping):
-            issues.append(ValidationIssue("report.reference_set", "REPORT_TYPE", "reference_set must be an object"))
+            issues.append(
+                ValidationIssue(
+                    "report.reference_set", "REPORT_TYPE", "reference_set must be an object"
+                )
+            )
         else:
             for rk in ("authoritative", "authority_judgement"):
                 if not isinstance(rset.get(rk), str) or not str(rset.get(rk)).strip():
@@ -2243,27 +2413,49 @@ def validate_report_structure(report: Mapping[str, Any]) -> list[ValidationIssue
                     )
     for hex_key in ("record_sha256", "result_sha256", "bundle_sha256"):
         val = report.get(hex_key)
-        if val is not None and (not isinstance(val, str) or len(val) != 64 or any(c not in "0123456789abcdef" for c in val)):
+        if val is not None and (
+            not isinstance(val, str)
+            or len(val) != 64
+            or any(c not in "0123456789abcdef" for c in val)
+        ):
             issues.append(
-                ValidationIssue(f"report.{hex_key}", "REPORT_SHA256", f"{hex_key} must be a 64-char lowercase hex string")
+                ValidationIssue(
+                    f"report.{hex_key}",
+                    "REPORT_SHA256",
+                    f"{hex_key} must be a 64-char lowercase hex string",
+                )
             )
     badge = report.get("badge")
     if isinstance(badge, Mapping):
         for bk in ("t0", "t1", "t1_sha256", "t2_sha256"):
             if not isinstance(badge.get(bk), str) or not str(badge.get(bk)).strip():
-                issues.append(ValidationIssue(f"report.badge.{bk}", "REPORT_BADGE", f"badge.{bk} must be non-empty string"))
+                issues.append(
+                    ValidationIssue(
+                        f"report.badge.{bk}", "REPORT_BADGE", f"badge.{bk} must be non-empty string"
+                    )
+                )
     elif badge is not None:
         issues.append(ValidationIssue("report.badge", "REPORT_TYPE", "badge must be an object"))
     tool = report.get("tool")
     if isinstance(tool, Mapping):
         for tk in ("name", "repo", "revision", "licence"):
             if not isinstance(tool.get(tk), str) or not str(tool.get(tk)).strip():
-                issues.append(ValidationIssue(f"report.tool.{tk}", "REPORT_TOOL", f"tool.{tk} must be non-empty string"))
+                issues.append(
+                    ValidationIssue(
+                        f"report.tool.{tk}", "REPORT_TOOL", f"tool.{tk} must be non-empty string"
+                    )
+                )
     gen = report.get("generator")
     if isinstance(gen, Mapping):
         for gk in ("name", "version", "schema"):
             if not isinstance(gen.get(gk), str) or not str(gen.get(gk)).strip():
-                issues.append(ValidationIssue(f"report.generator.{gk}", "REPORT_GEN", f"generator.{gk} must be non-empty string"))
+                issues.append(
+                    ValidationIssue(
+                        f"report.generator.{gk}",
+                        "REPORT_GEN",
+                        f"generator.{gk} must be non-empty string",
+                    )
+                )
     ps = report.get("parity_store")
     if ps is not None and (
         not isinstance(ps, Mapping)
@@ -2272,16 +2464,32 @@ def validate_report_structure(report: Mapping[str, Any]) -> list[ValidationIssue
         or not isinstance(ps.get("layer"), str)
         or not str(ps.get("layer")).strip()
     ):
-        issues.append(ValidationIssue("report.parity_store", "REPORT_STORE", "parity_store must have non-empty path and layer"))
+        issues.append(
+            ValidationIssue(
+                "report.parity_store",
+                "REPORT_STORE",
+                "parity_store must have non-empty path and layer",
+            )
+        )
     pmeta = report.get("parity_metadata")
     if isinstance(pmeta, Mapping):
         for bool_k in ("weights_attested_only", "has_dirty_evidence_run", "in_house_only"):
-            if bool_k in pmeta and pmeta[bool_k] is not None and not isinstance(pmeta[bool_k], bool):
+            if (
+                bool_k in pmeta
+                and pmeta[bool_k] is not None
+                and not isinstance(pmeta[bool_k], bool)
+            ):
                 issues.append(
-                    ValidationIssue(f"report.parity_metadata.{bool_k}", "REPORT_TYPE", f"{bool_k} must be boolean")
+                    ValidationIssue(
+                        f"report.parity_metadata.{bool_k}",
+                        "REPORT_TYPE",
+                        f"{bool_k} must be boolean",
+                    )
                 )
         w_st = pmeta.get("weights_status")
-        if w_st is not None and (not isinstance(w_st, str) or w_st not in WEIGHTS_CHECKPOINT_STATUSES_GRADABLE):
+        if w_st is not None and (
+            not isinstance(w_st, str) or w_st not in WEIGHTS_CHECKPOINT_STATUSES_GRADABLE
+        ):
             issues.append(
                 ValidationIssue(
                     "report.parity_metadata.weights_status",
@@ -2290,7 +2498,9 @@ def validate_report_structure(report: Mapping[str, Any]) -> list[ValidationIssue
                 )
             )
         drids = pmeta.get("dirty_evidence_run_ids")
-        if drids is not None and (not isinstance(drids, list) or any(not isinstance(x, str) for x in drids)):
+        if drids is not None and (
+            not isinstance(drids, list) or any(not isinstance(x, str) for x in drids)
+        ):
             issues.append(
                 ValidationIssue(
                     "report.parity_metadata.dirty_evidence_run_ids",

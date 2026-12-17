@@ -31,6 +31,7 @@ from bathos.git import capture_run_git_state, git_state_as_dict
 from bathos.git_pin import (
     MANIFEST_RELPATH_LINE,
     ensure_bookkeeping_ignored,
+    ignored_committed_provenance_paths,
     pin_result_as_dict,
     pin_run,
 )
@@ -38,6 +39,7 @@ from bathos.git_pin import repo_root as git_repo_root
 from bathos.lock_config import LockConfigError, resolve_lock_settings, select_lock_repo
 from bathos.lock_ref import write_lock_ref
 from bathos.prereg import (
+    AgentMode,
     GateErrorCode,
     SidecarBundle,
     _gate_failure_payload,
@@ -72,6 +74,7 @@ from bathos.sidecar import (
     evaluate_invariants,
     evaluate_outcome,
     evaluate_sanity_assertions,
+    evaluate_stage_outcomes,
     is_in_enforced_dir,
     label_names_nonresidual_outcome,
     missing_breakdown_columns,
@@ -88,9 +91,7 @@ logger = logging.getLogger(__name__)
 
 # Set by run_script before returning so MCP / CLI JSON callers (`run_tool` / `run_cli_tool`)
 # can surface the resolved outcome and outcome_error_reason without re-querying the catalog.
-run_outcome_var: ContextVar[tuple[str, str] | None] = ContextVar(
-    "bathos_run_outcome", default=None
-)
+run_outcome_var: ContextVar[tuple[str, str] | None] = ContextVar("bathos_run_outcome", default=None)
 
 
 def _slurm_array_task_count() -> int | None:
@@ -226,7 +227,9 @@ def _resolve_store_path_arg(raw: str, cwd: Path) -> Path | None:
     return p.resolve() if p.is_absolute() else (cwd / p).resolve()
 
 
-def _extract_all_argv_parity_stores(argv: Sequence[str], cwd: Path) -> list[tuple[str, Path | None]]:
+def _extract_all_argv_parity_stores(
+    argv: Sequence[str], cwd: Path
+) -> list[tuple[str, Path | None]]:
     """Return ``(raw_value, resolved_path_or_None)`` for every ``--parity-store`` flag in *argv*."""
     args = list(argv[1:]) if len(argv) > 1 else []
     found: list[tuple[str, Path | None]] = []
@@ -256,7 +259,11 @@ def _extract_store_from_evidence_path(raw_path: str | Path, cwd: Path) -> Path |
     for idx, part in enumerate(parts):
         if part == "evidence" and idx > 0:
             candidate = Path(*parts[:idx])
-            if (candidate / "evidence").is_dir() or (candidate / "declarations").is_dir() or (candidate / "ledger").is_dir():
+            if (
+                (candidate / "evidence").is_dir()
+                or (candidate / "declarations").is_dir()
+                or (candidate / "ledger").is_dir()
+            ):
                 return candidate
     return None
 
@@ -335,7 +342,12 @@ def _check_pre_run_parity_store_mismatch(
 ) -> None:
     from bathos.parity.store import ParityStoreConfigError, resolve_parity_store, resolve_start_dir
 
-    if not no_sidecar and sidecar is not None and sidecar.parity_declaration and bundle_path is not None:
+    if (
+        not no_sidecar
+        and sidecar is not None
+        and sidecar.parity_declaration
+        and bundle_path is not None
+    ):
         decl_path = (bundle_path.parent / sidecar.parity_declaration).resolve()
         try:
             decl_res = resolve_parity_store(start_dir=resolve_start_dir(decl_path), env=os.environ)
@@ -352,12 +364,22 @@ def _check_pre_run_parity_store_mismatch(
                     target_source="script declaration",
                     warned_pairs=warned_pairs,
                 )
-        if getattr(prereg, "store_mismatch", False) and decl_res is not None and decl_res.path is not None:
+        if (
+            getattr(prereg, "store_mismatch", False)
+            and decl_res is not None
+            and decl_res.path is not None
+        ):
             try:
-                sc_res = resolve_parity_store(start_dir=resolve_start_dir(bundle_path), env=os.environ)
+                sc_res = resolve_parity_store(
+                    start_dir=resolve_start_dir(bundle_path), env=os.environ
+                )
             except (ParityStoreConfigError, OSError):
                 sc_res = None
-            if sc_res is not None and sc_res.path is not None and sc_res.path.resolve() != decl_res.path.resolve():
+            if (
+                sc_res is not None
+                and sc_res.path is not None
+                and sc_res.path.resolve() != decl_res.path.resolve()
+            ):
                 _emit_parity_store_mismatch(
                     run_id=run_id,
                     env_store_path=sc_res.path.resolve(),
@@ -443,7 +465,10 @@ def _resolve_enforced_declaration_parity_store(
 
     declared_store = _resolve_store_path_arg(raw_decl_store, decl_path.parent)
     if declared_store is None:
-        return None, f"Declared parity_store in {decl_path} could not be resolved: {raw_decl_store!r}"
+        return (
+            None,
+            f"Declared parity_store in {decl_path} could not be resolved: {raw_decl_store!r}",
+        )
     if declared_store.exists() and not declared_store.is_dir():
         return None, f"Declared parity_store {declared_store} in {decl_path} is not a directory"
 
@@ -564,8 +589,6 @@ def _check_post_run_parity_store_mismatch(
                 warned_pairs=warned_pairs,
             )
     return mismatches
-
-
 
 
 def _find_script_path(argv: list[str], cwd: Path) -> Path | None:
@@ -799,12 +822,35 @@ def _evaluate_sidecar_outcome(
     succeeded. Any other exception is re-raised, matching the historical behavior of the
     zero-exit-code evaluation path this factors out of.
     """
+    out_label, out_reason, _ = _evaluate_sidecar_outcome_with_metadata(
+        sidecar, metadata, resolved_mode
+    )
+    return out_label, out_reason
+
+
+def _evaluate_sidecar_outcome_with_metadata(
+    sidecar: Sidecar,
+    metadata: str,
+    resolved_mode: str,
+) -> tuple[str, str, str]:
+    """Evaluate ``[stages.<name>.outcomes]`` then top-level ``[outcomes]``, updating metadata (#7096 P2)."""
     try:
         meta = json.loads(metadata)
     except (json.JSONDecodeError, TypeError):
         meta = {}
+    updated_metadata = metadata
     try:
-        return evaluate_outcome(sidecar, meta), ""
+        if getattr(sidecar, "stages", None) and isinstance(meta, dict) and meta:
+            st_outcomes, failed_stage = evaluate_stage_outcomes(sidecar, meta)
+            if st_outcomes:
+                updated_metadata = _with_metadata_key(
+                    updated_metadata, "stage_outcomes", st_outcomes
+                )
+            if failed_stage is not None:
+                updated_metadata = _with_metadata_key(
+                    updated_metadata, "failed_stage", failed_stage
+                )
+        return evaluate_outcome(sidecar, meta), "", updated_metadata
     except SidecarError as e:
         payload = _gate_failure_payload(
             error_code=GateErrorCode.OUTCOME_EVALUATION_ERROR,
@@ -813,7 +859,7 @@ def _evaluate_sidecar_outcome(
             agent_mode=resolved_mode,
         )
         event("run.error", phase="evaluate", exc_type=type(e).__name__, exc_msg=str(e))
-        return "error", json.dumps(dataclasses.asdict(payload))
+        return "error", json.dumps(dataclasses.asdict(payload)), updated_metadata
     except Exception as e:
         event("run.error", phase="evaluate", exc_type=type(e).__name__, exc_msg=str(e))
         raise
@@ -1104,8 +1150,10 @@ def _apply_observation_precedence(
 
     tentative: str | None = None
     reason = ""
-    if sidecar.outcomes:
-        tentative, reason = _evaluate_sidecar_outcome(sidecar, metadata, resolved_mode)
+    if sidecar.outcomes or getattr(sidecar, "stages", None):
+        tentative, reason, metadata = _evaluate_sidecar_outcome_with_metadata(
+            sidecar, metadata, resolved_mode
+        )
         if tentative != "error":
             reason = ""
     return "observed", reason, tentative, metadata
@@ -1177,11 +1225,7 @@ def _emit_unresolved_outcome_warning(
 ) -> None:
     """Emit telemetry + stderr WARNING + MCP advisory for an unresolved/error outcome."""
     event("run.outcome_unresolved", outcome=outcome_label, reason=reason)
-    msg = (
-        warning_text[len("WARNING: ") :]
-        if warning_text.startswith("WARNING: ")
-        else warning_text
-    )
+    msg = warning_text[len("WARNING: ") :] if warning_text.startswith("WARNING: ") else warning_text
     _advise("outcome_unresolved", msg, outcome=outcome_label, reason=reason)
 
 
@@ -1261,7 +1305,9 @@ def _write_lock_fallback(lock_dir: Path, project_slug: str, run_id: str, body: b
     ``lock_dir``, so a hostile or odd slug (``../..``, an absolute path) cannot write elsewhere.
     """
     root = lock_dir.resolve()
-    target = (root / _safe_component(project_slug) / f"{_safe_component(run_id)}.bth.lock.toml").resolve()
+    target = (
+        root / _safe_component(project_slug) / f"{_safe_component(run_id)}.bth.lock.toml"
+    ).resolve()
     if not target.is_relative_to(root):
         raise OSError(f"lock path {target} escapes lock_dir {root}")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -1625,9 +1671,7 @@ def _run_sanity_preflight(
         return SanityPreflightResult(
             ok=False,
             violated=[],
-            reason=(
-                f"[sanity] pre-flight command {sanity_argv!r} exited with code {exit_code}"
-            ),
+            reason=(f"[sanity] pre-flight command {sanity_argv!r} exited with code {exit_code}"),
         )
 
     meta = _parse_result_dict(raw)
@@ -1928,6 +1972,11 @@ def run_script(
     coverage_validation: bool = False,
     deciding_check_for: str | None = None,
     inputs: Sequence[str] | None = None,
+    require_clean: bool = False,
+    allow_dirty_reason: str = "",
+    pristine: bool = False,
+    pristine_root: str = "",
+    pristine_share: Sequence[str] | None = None,
 ) -> int:
     """Public entry point: one call is one `bth run` unit of work (runlog
     Mode section). `unit_of_work()` fixes the log-mode flag for the whole
@@ -1937,6 +1986,12 @@ def run_script(
     init_telemetry()
     effective_cwd = Path.cwd() if cwd is None else cwd
     if on_remote:
+        if pristine:
+            from bathos.errors import PristineUnsupportedError
+
+            raise PristineUnsupportedError(
+                "--bth-pristine cannot be combined with --bth-on-remote; push a clean commit and run remotely instead."
+            )
         from bathos.remote_run import launch_remote_run
 
         res = launch_remote_run(
@@ -1990,6 +2045,11 @@ def run_script(
             coverage_validation=coverage_validation,
             deciding_check_for=deciding_check_for,
             inputs=inputs,
+            require_clean=require_clean,
+            allow_dirty_reason=allow_dirty_reason,
+            pristine=pristine,
+            pristine_root=pristine_root,
+            pristine_share=pristine_share,
         )
     # After the unit of work exits (the log-mode index is folded by then): non-blocking.
     _stepback_after_run(campaign_id, catalog_dir, effective_cwd)
@@ -2017,6 +2077,11 @@ def _run_script_impl(
     coverage_validation: bool = False,
     deciding_check_for: str | None = None,
     inputs: Sequence[str] | None = None,
+    require_clean: bool = False,
+    allow_dirty_reason: str = "",
+    pristine: bool = False,
+    pristine_root: str = "",
+    pristine_share: Sequence[str] | None = None,
 ) -> int:
     cwd = Path.cwd() if cwd is None else cwd
     # Resolve the lock/ignore settings FIRST, before any run record or event is written: a malformed config or an
@@ -2270,6 +2335,217 @@ def _run_script_impl(
         else None,
     )
 
+    durable_root = cwd
+    orig_script_path = script_path
+    orig_bundle = bundle
+
+    # #4146: Ensure bookkeeping paths are ignored in `.git/info/exclude` STRICTLY BEFORE
+    # cleanliness assessment and `capture_run_git_state`, so pre-existing bookkeeping files
+    # never poison `git_dirty` on run #1.
+    preflight_ignore_failures: list[tuple[Path, str]] = []
+    for ignore_root in _bookkeeping_roots(orig_script_path, durable_root):
+        for ignore_line, ignored in ensure_bookkeeping_ignored(
+            ignore_root, ignore_outputs=lock_settings.ignore_outputs
+        ).items():
+            if not ignored:
+                preflight_ignore_failures.append((ignore_root, ignore_line))
+                print(
+                    f"warning: could not ensure {ignore_line} is ignored in {ignore_root} -- a "
+                    "future run's git-dirty state may be polluted by this run's own provenance "
+                    "bookkeeping. Check .gitignore for a rule (e.g. a `!` negation) that "
+                    "un-ignores it.",
+                    file=sys.stderr,
+                )
+
+    for prov_root in _bookkeeping_roots(orig_script_path, durable_root):
+        ignored_prov = ignored_committed_provenance_paths(prov_root)
+        if ignored_prov:
+            event(
+                "run.preflight_provenance_ignored",
+                cwd=str(prov_root),
+                paths=[h.probe_path for h in ignored_prov],
+            )
+        break
+
+    # #4134: Preflight cleanliness attribution + `--bth-pristine` isolated execution.
+    from bathos.errors import RESOLUTION_HINTS, BathosErrorCode, PristineUnsupportedError
+    from bathos.pristine import (
+        PristineContext,
+        assess_tree_cleanliness,
+        cleanup_pristine_worktree,
+        format_cleanliness_summary,
+        load_run_pristine_config,
+        prepare_pristine_worktree,
+        should_refuse_dirty,
+    )
+
+    try:
+        run_pristine_cfg = load_run_pristine_config(durable_root)
+    except PristineUnsupportedError as exc:
+        hint = RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM]
+        print(
+            json.dumps(
+                {
+                    "error_code": BathosErrorCode.INVALID_PARAM.value,
+                    "error": str(exc),
+                    "resolution_hint": hint,
+                }
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    effective_pristine = pristine or run_pristine_cfg.default_pristine
+    cleanliness_root = (
+        git_repo_root(orig_script_path.parent)
+        if orig_script_path is not None
+        else git_repo_root(durable_root)
+    ) or durable_root
+    cleanliness_report = assess_tree_cleanliness(cleanliness_root)
+    is_cited_run = bool(
+        resolved_campaign_id or (sidecar is not None and not no_sidecar and sidecar.parity_record)
+    )
+    if (not effective_pristine or require_clean) and should_refuse_dirty(
+        cleanliness_report,
+        require_clean=require_clean,
+        config=run_pristine_cfg,
+        is_cited=is_cited_run,
+        allow_dirty_reason=allow_dirty_reason,
+    ):
+        summary = format_cleanliness_summary(cleanliness_report)
+        dirty_msg = (
+            f"Refusing run on dirty working tree ({summary}). "
+            "Clean/commit changes, run `bth doctor --fix-ignores`, or pass --bth-pristine."
+        )
+        dirty_code = BathosErrorCode.DIRTY_WORKING_TREE.value
+        dirty_hint = RESOLUTION_HINTS[BathosErrorCode.DIRTY_WORKING_TREE]
+        event(
+            "run.preflight_dirty_refused",
+            error_code=dirty_code,
+            summary=summary,
+            cleanliness=cleanliness_report.as_dict(),
+        )
+        print(
+            json.dumps(
+                {
+                    "error_code": dirty_code,
+                    "error": dirty_msg,
+                    "resolution_hint": dirty_hint,
+                    "cleanliness": cleanliness_report.as_dict(),
+                }
+            ),
+            file=sys.stderr,
+        )
+        collected = run_advisories_var.get(None)
+        if collected is not None:
+            collected.append(
+                {
+                    "code": dirty_code,
+                    "message": dirty_msg,
+                    "resolution_hint": dirty_hint,
+                    "cleanliness": cleanliness_report.as_dict(),
+                }
+            )
+        return 1
+
+    pristine_ctx: PristineContext | None = None
+    exec_root = durable_root
+    run_id_pre: str | None = None
+    if effective_pristine:
+        declared_out_roots = list(sidecar.outputs.roots) if sidecar and sidecar.outputs else []
+        run_id_pre = str(uuid.uuid4())
+        pristine_ctx = prepare_pristine_worktree(
+            durable_root=durable_root,
+            argv=argv,
+            script_path=script_path,
+            sidecar_path=bundle.path if bundle and bundle.found else None,
+            run_id=run_id_pre,
+            project_slug=project_slug,
+            base_env=os.environ.copy(),
+            pristine_root=pristine_root or None,
+            cli_share_untracked=list(pristine_share or ()),
+            declared_output_roots=declared_out_roots,
+            allow_dirty_reason=allow_dirty_reason,
+        )
+        argv = pristine_ctx.argv
+        script_path = pristine_ctx.script_path
+        if bundle is not None and bundle.found and pristine_ctx.sidecar_path is not None:
+            bundle = dataclasses.replace(bundle, path=pristine_ctx.sidecar_path)
+        exec_root = pristine_ctx.exec_root
+
+    try:
+        return _run_script_body(
+            argv=argv,
+            project_slug=project_slug,
+            catalog_dir=catalog_dir,
+            output_paths=output_paths,
+            tags=tags,
+            cwd=exec_root,
+            durable_root=durable_root,
+            orig_script_path=orig_script_path,
+            orig_bundle=orig_bundle,
+            script_path=script_path,
+            script_sha256_val=script_sha256_val,
+            bundle=bundle,
+            sidecar=sidecar,
+            no_sidecar=no_sidecar,
+            allow_stale=allow_stale,
+            derived_from=derived_from,
+            resolved_campaign_id=resolved_campaign_id,
+            is_confirmatory_campaign=is_confirmatory_campaign,
+            component_id=component_id,
+            component_sidecar_sha256=component_sidecar_sha256,
+            seed=seed,
+            from_observation=from_observation,
+            allow_unbound_outputs=allow_unbound_outputs,
+            coverage_validation=coverage_validation,
+            deciding_check_for=deciding_check_for,
+            inputs=inputs,
+            lock_settings=lock_settings,
+            resolved_mode=resolved_mode,
+            pristine_ctx=pristine_ctx,
+            run_id_pre=run_id_pre,
+            preflight_ignore_failures=preflight_ignore_failures,
+        )
+    finally:
+        if pristine_ctx is not None:
+            cleanup_pristine_worktree(pristine_ctx.src_repo, pristine_ctx.exec_root)
+
+
+def _run_script_body(
+    *,
+    argv: list[str],
+    project_slug: str,
+    catalog_dir: Path,
+    output_paths: list[str],
+    tags: list[str],
+    cwd: Path,
+    durable_root: Path,
+    orig_script_path: Path | None,
+    orig_bundle: SidecarBundle | None,
+    script_path: Path | None,
+    script_sha256_val: str,
+    bundle: SidecarBundle | None,
+    sidecar: Sidecar | None,
+    no_sidecar: bool,
+    allow_stale: bool,
+    derived_from: str | None,
+    resolved_campaign_id: str | None,
+    is_confirmatory_campaign: bool,
+    component_id: str | None,
+    component_sidecar_sha256: str | None,
+    seed: int | None,
+    from_observation: str | None,
+    allow_unbound_outputs: bool,
+    coverage_validation: bool,
+    deciding_check_for: str | None,
+    inputs: Sequence[str] | None,
+    lock_settings: Any,
+    resolved_mode: AgentMode,
+    pristine_ctx: Any,
+    run_id_pre: str | None,
+    preflight_ignore_failures: list[tuple[Path, str]],
+) -> int:
     # Git provenance (hash/branch/dirty and the lock file's git_sha) comes from the checkout
     # the executed script lives in, not necessarily the run's cwd (backlog #5609).
     git = capture_run_git_state(script_path, cwd)
@@ -2450,9 +2726,7 @@ def _run_script_impl(
 
         obs_errors: list[str] = []
         if cli_obs_id and (no_sidecar or sidecar is None):
-            obs_errors.append(
-                "--from-observation requires a sidecar declaring [holdout]"
-            )
+            obs_errors.append("--from-observation requires a sidecar declaring [holdout]")
         elif cli_obs_id or sidecar_obs_id:
             try:
                 obs_cli = (
@@ -2492,7 +2766,7 @@ def _run_script_impl(
                 bundle.path if bundle and bundle.found else None,
                 epistemic_class,
                 catalog_dir=catalog_dir,
-                project_root=cwd,
+                project_root=durable_root,
                 errors=val_errs,
             )
             obs_errors.extend(f"[{e.field}] {e.message}" for e in val_errs)
@@ -2525,7 +2799,10 @@ def _run_script_impl(
                 from bathos.query import get_run
 
                 src_run = get_run(
-                    linked_obs.run_id, catalog_dir, allow_cool_fallback=True, include_superseded=True
+                    linked_obs.run_id,
+                    catalog_dir,
+                    allow_cool_fallback=True,
+                    include_superseded=True,
                 )
                 if src_run is not None and list(src_run.argv or []) == list(argv):
                     warn_msg = (
@@ -2535,7 +2812,11 @@ def _run_script_impl(
                     print(warn_msg, file=sys.stderr)
                     _advise("holdout_same_argv", warn_msg)
             except Exception as exc:
-                logger.debug("Could not compare argv against observation source run %s: %s", linked_obs.run_id, exc)
+                logger.debug(
+                    "Could not compare argv against observation source run %s: %s",
+                    linked_obs.run_id,
+                    exc,
+                )
 
     # Option E (spec 261125 §8.1): remote launches refuse to start without declared outputs unless
     # --bth-allow-unbound-outputs is explicitly passed.
@@ -2559,8 +2840,8 @@ def _run_script_impl(
         try:
             _check_outputs_write_isolation(
                 declared_roots=declared_sidecar_roots,
-                fs_root=resolve_workspace(cwd).fs_root,
-                cwd=cwd,
+                fs_root=resolve_workspace(durable_root).fs_root,
+                cwd=durable_root,
                 argv=argv,
                 catalog_dir=catalog_dir,
                 lock_dir=lock_settings.lock_dir,
@@ -2611,9 +2892,9 @@ def _run_script_impl(
 
     try:
         try:
-            ep_ws_root = resolve_workspace(cwd).fs_root
+            ep_ws_root = resolve_workspace(durable_root).fs_root
         except OSError:
-            ep_ws_root = cwd
+            ep_ws_root = durable_root
         check_epistemic_blockers_for_run(
             workspace_root=ep_ws_root,
             catalog_dir=catalog_dir,
@@ -2733,7 +3014,7 @@ def _run_script_impl(
             return 1
 
     enforced_decl_store, decl_store_err = _resolve_enforced_declaration_parity_store(
-        cwd=cwd,
+        cwd=durable_root,
         argv=argv,
         bundle_path=bundle.path if bundle and bundle.found else None,
         sidecar=sidecar,
@@ -2770,6 +3051,9 @@ def _run_script_impl(
         return 1
 
     run_env = os.environ.copy()
+    if pristine_ctx is not None:
+        run_env.update(pristine_ctx.env_overrides)
+        run_env.pop("BTH_WORKSPACE_ROOT", None)
     if enforced_decl_store is not None:
         run_env["BTH_PARITY_STORE"] = str(enforced_decl_store)
 
@@ -2855,12 +3139,8 @@ def _run_script_impl(
                     )
             else:
                 bathos_grp = env_capture.blob.get("bathos")
-                child_info = (
-                    bathos_grp.get("child") if isinstance(bathos_grp, dict) else None
-                )
-                child_status = (
-                    child_info.get("status") if isinstance(child_info, dict) else None
-                )
+                child_info = bathos_grp.get("child") if isinstance(bathos_grp, dict) else None
+                child_status = child_info.get("status") if isinstance(child_info, dict) else None
                 if not isinstance(child_info, dict):
                     if epistemic_class == "confirmatory":
                         check2_errors.append("missing child bathos probe data in env_capture")
@@ -2953,6 +3233,9 @@ def _run_script_impl(
         os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("BTH_AGENT_SESSION") or None
     )
     initial_meta: dict[str, object] = {"bathos": bathos_id}
+    if pristine_ctx is not None:
+        initial_meta["pristine_worktree"] = True
+        initial_meta["pristine_exec_root"] = str(cwd)
     if requires_waiver_reason:
         initial_meta["requires_waiver"] = {"reason": requires_waiver_reason}
     if linked_obs is not None:
@@ -3021,7 +3304,7 @@ def _run_script_impl(
                 collected.append({"code": "input_digests_invalid", "message": err_msg})
             return 1
         try:
-            store_res = resolve_parity_store(start_dir=cwd, env=run_env)
+            store_res = resolve_parity_store(start_dir=durable_root, env=run_env)
             parity_store_obj = (
                 ParityStore(
                     store_res.path,
@@ -3034,7 +3317,9 @@ def _run_script_impl(
             combined: list[str] = []
             if sidecar_inputs or sidecar_corpus_file:
                 sidecar_base = (
-                    bundle.path.parent if (bundle is not None and bundle.found and bundle.path) else cwd
+                    bundle.path.parent
+                    if (bundle is not None and bundle.found and bundle.path)
+                    else cwd
                 )
                 sc_json = capture_run_input_digests(
                     sidecar_inputs,
@@ -3094,7 +3379,7 @@ def _run_script_impl(
         initial_coverage_run_type = sidecar.calibrate.probe_kind
 
     run = Run(
-        id=validated_run_id if validated_run_id is not None else str(uuid.uuid4()),
+        id=validated_run_id if validated_run_id is not None else (run_id_pre or str(uuid.uuid4())),
         project_slug=project_slug,
         command=" ".join(argv),
         argv=argv,
@@ -3266,41 +3551,24 @@ def _run_script_impl(
         # Declared, load-bearing paths. bathos cannot discover UNdeclared inputs, but it can refuse
         # to let a declared one be silently omitted from the snapshot because the repo ignores it.
         declared = [str(p) for p in output_paths]
-        if script_path is not None:
-            declared.append(str(script_path))
-        if bundle and bundle.path:
-            declared.append(str(bundle.path))
+        if orig_script_path is not None:
+            declared.append(str(orig_script_path))
+        if orig_bundle and orig_bundle.path:
+            declared.append(str(orig_bundle.path))
 
-        # Debt #1943: ensure the run manifest (.bth/refs/manifest.jsonl) is ignored (via the
-        # untracked .git/info/exclude, never the tracked .gitignore) BEFORE pin_run appends. Otherwise the manifest write itself -- which
-        # happens on every run -- is what makes the NEXT run's git-dirty capture see an
-        # uncommitted change, even on an otherwise-clean tree.
-        # Spec 261026 P2: the same for every bookkeeping path, in the script's repo AND in cwd's
-        # repo when they differ (`pin_run` and the manifest still live under cwd; the lock ref
-        # and script outputs follow the script).
-        for ignore_root in _bookkeeping_roots(script_path, cwd):
-            for ignore_line, ignored in ensure_bookkeeping_ignored(
-                ignore_root, ignore_outputs=lock_settings.ignore_outputs
-            ).items():
-                if ignored:
-                    continue
-                event(
-                    "run.manifest_gitignore_warning"
-                    if ignore_line == MANIFEST_RELPATH_LINE
-                    else "run.bookkeeping_gitignore_warning",
-                    run_uuid=run.id,
-                    cwd=str(ignore_root),
-                    path=ignore_line,
-                )
-                print(
-                    f"warning: could not ensure {ignore_line} is ignored in {ignore_root} -- a "
-                    "future run's git-dirty state may be polluted by this run's own provenance "
-                    "bookkeeping. Check .gitignore for a rule (e.g. a `!` negation) that "
-                    "un-ignores it.",
-                    file=sys.stderr,
-                )
+        # Preflight already called `ensure_bookkeeping_ignored` before `capture_run_git_state`.
+        # Emit telemetry for any unignorable paths recorded there, and ensure idempotency on durable_root.
+        for ignore_root, ignore_line in preflight_ignore_failures:
+            event(
+                "run.manifest_gitignore_warning"
+                if ignore_line == MANIFEST_RELPATH_LINE
+                else "run.bookkeeping_gitignore_warning",
+                run_uuid=run.id,
+                cwd=str(ignore_root),
+                path=ignore_line,
+            )
 
-        legacy_roots = _bookkeeping_roots(script_path, cwd)
+        legacy_roots = _bookkeeping_roots(orig_script_path, durable_root)
         if legacy_roots:
             _warn_legacy_bookkeeping_once(legacy_roots[0])
 
@@ -3309,7 +3577,7 @@ def _run_script_impl(
             git_hash=git.hash,
             git_branch=git.branch,
             dirty=git.dirty,
-            cwd=cwd,
+            cwd=durable_root,
             declared_paths=declared,
         )
         event("run.pinned", run_uuid=run.id, **pin_result_as_dict(pin))
@@ -3321,7 +3589,8 @@ def _run_script_impl(
             print(
                 "warning: these provenance paths are gitignored, so anything written there will "
                 f"never be committed: {', '.join(pin.ignored_provenance_paths)}. "
-                "Narrow the ignore rule (e.g. `.bth/*` plus `!.bth/claims/` and `!.bth/refs/`).",
+                "Run 'bth doctor --fix-ignores' (or narrow the ignore rule in .gitignore) so "
+                "committed provenance paths under .bth/ remain trackable.",
                 file=sys.stderr,
             )
         if pin.ignored_declared_paths:
@@ -3353,8 +3622,9 @@ def _run_script_impl(
                 kind="run.started",
                 entity=[run.id],
                 data=pending_started,
-                cwd=cwd,
+                cwd=durable_root,
                 hard_fail=True,
+                worktree_root=durable_root,
             )
         except RunLogNotLaunchedError as e:
             event("run.error", phase="persist", exc_type=type(e).__name__, exc_msg=str(e))
@@ -3377,7 +3647,7 @@ def _run_script_impl(
             differential=sidecar.differential,
             argv=argv,
             cwd=cwd,
-            base_env=os.environ.copy(),
+            base_env=run_env.copy(),
             results_temp_dir=results_temp_dir,
             run_id=run.id,
         )
@@ -3406,7 +3676,8 @@ def _run_script_impl(
                     kind="run.finished",
                     entity=[run.id],
                     data=run_event_data(run),
-                    cwd=cwd,
+                    cwd=durable_root,
+                    worktree_root=durable_root,
                 )
                 finish_exit_code = apply_run_finished_exit_semantics(finish_exit_code, outcome)
             else:
@@ -3431,7 +3702,7 @@ def _run_script_impl(
             sanity=sidecar.sanity,
             argv=argv,
             cwd=cwd,
-            base_env=os.environ.copy(),
+            base_env=run_env.copy(),
             results_temp_dir=results_temp_dir,
             run_id=run.id,
             catalog_dir=catalog_dir,
@@ -3475,7 +3746,8 @@ def _run_script_impl(
                     kind="run.finished",
                     entity=[run.id],
                     data=run_event_data(run),
-                    cwd=cwd,
+                    cwd=durable_root,
+                    worktree_root=durable_root,
                 )
                 finish_exit_code = apply_run_finished_exit_semantics(finish_exit_code, outcome)
             else:
@@ -3502,7 +3774,11 @@ def _run_script_impl(
     if bundle and bundle.found:
         try:
             manifest_sha256, manifest_path = _write_manifest(
-                run, bundle.path, bundle.sha256, catalog_dir, cwd=cwd
+                run,
+                orig_bundle.path if orig_bundle and orig_bundle.path else bundle.path,
+                bundle.sha256,
+                catalog_dir,
+                cwd=durable_root,
             )
             # Update run object with manifest info
             run.manifest_sha256 = manifest_sha256
@@ -3524,14 +3800,14 @@ def _run_script_impl(
     env["BTH_RESULTS_PATH"] = str(results_temp_path)
     env["BTH_PROGRESS_PATH"] = str(progress_temp_path)
     env["BTH_EVIDENCE_STORES_PATH"] = str(evidence_stores_temp_path)
-    bth_output_dir = cwd / "outputs" / run.id[:8]
+    bth_output_dir = durable_root / "outputs" / run.id[:8]
     bth_output_dir.mkdir(parents=True, exist_ok=True)
     env["BTH_OUTPUT_DIR"] = str(bth_output_dir)
-    if git_repo_root(cwd) is not None and not lock_settings.ignore_outputs:
+    if git_repo_root(durable_root) is not None and not lock_settings.ignore_outputs:
         try:
             chk_outputs = subprocess.run(
                 ["git", "check-ignore", "-q", "--no-index", f"outputs/{run.id[:8]}/probe"],
-                cwd=cwd,
+                cwd=durable_root,
                 capture_output=True,
                 text=True,
             )
@@ -3542,7 +3818,7 @@ def _run_script_impl(
             event(
                 "run.outputs_unignored_warning",
                 run_uuid=run.id,
-                cwd=str(cwd),
+                cwd=str(durable_root),
                 path=f"outputs/{run.id[:8]}",
             )
             warn_msg = (
@@ -3550,7 +3826,7 @@ def _run_script_impl(
                 "will leave the working tree dirty for subsequent runs (triggering dirty_runs in "
                 "parity grading). Add `/outputs/` to .gitignore (or set `[lock] ignore_outputs = true` "
                 "in .bth.toml), and supersede any stale/failed runs with "
-                f"`bth supersede add run {run.id} run <clean_run_id> \"<reason>\"`."
+                f'`bth supersede add run {run.id} run <clean_run_id> "<reason>"`.'
             )
             collected = run_advisories_var.get(None)
             if collected is not None:
@@ -3663,7 +3939,8 @@ def _run_script_impl(
                 kind="run.finished",
                 entity=[run.id],
                 data=run_event_data(run),
-                cwd=cwd,
+                cwd=durable_root,
+                worktree_root=durable_root,
             )
             _notify_if_slurm_ingest_skipped(run.id)
             return apply_run_finished_exit_semantics(spawn_exit_code, finish_outcome)
@@ -3698,7 +3975,7 @@ def _run_script_impl(
         shim_merge_status = finish_shim(
             shim_dir,
             run_id=run.id,
-            cwd=cwd,
+            cwd=durable_root,
             environ=run_env,
             hash_budget_s=env_settings.shim_hash_budget_s,
         )
@@ -3710,7 +3987,7 @@ def _run_script_impl(
             pin_copy_status = store_pin_copy(
                 run_id=run.id,
                 fields=fields_from_pin(pin, dirty=git.dirty),
-                cwd=cwd,
+                cwd=durable_root,
                 environ=run_env,
             )
         except (Exception, KeyboardInterrupt) as copy_error:
@@ -3872,7 +4149,9 @@ def _run_script_impl(
         and not has_epistemic_emission
     ):
         # Exploratory and calibrating runs take the observation precedence below instead (§3.2).
-        outcome, outcome_error_reason = _evaluate_sidecar_outcome(sidecar, metadata, resolved_mode)
+        outcome, outcome_error_reason, metadata = _evaluate_sidecar_outcome_with_metadata(
+            sidecar, metadata, resolved_mode
+        )
 
     # A clean exit whose outcome could not be resolved used to be completely silent.
     if (
@@ -4070,20 +4349,22 @@ def _run_script_impl(
     # #3097 Post-guard epistemic outcome finalization: runs after [sanity], [invariants], and
     # synthetic_guard regardless of whether sidecar is None, never overriding failed/invalid runs.
     validated_epistemic_payload: dict[str, Any] | None = None
-    if has_epistemic_emission and exit_code == 0 and outcome not in (
-        "error",
-        "invalid_measurement",
-        "invariant_fail",
+    if (
+        has_epistemic_emission
+        and exit_code == 0
+        and outcome
+        not in (
+            "error",
+            "invalid_measurement",
+            "invariant_fail",
+        )
     ):
         from bathos.epistemic import validate_epistemic_outcome_payload
 
         raw_ep = pre_epistemic_dict.get("epistemic_outcome")
         if isinstance(raw_ep, dict):
             ep_label = str(
-                raw_ep.get("outcome_label")
-                or raw_ep.get("label")
-                or raw_ep.get("outcome")
-                or ""
+                raw_ep.get("outcome_label") or raw_ep.get("label") or raw_ep.get("outcome") or ""
             ).strip()
             ep_payload: dict[str, Any] = dict(raw_ep)
         elif isinstance(raw_ep, str):
@@ -4097,7 +4378,7 @@ def _run_script_impl(
             validated_epistemic_payload = validate_epistemic_outcome_payload(
                 ep_label,
                 ep_payload,
-                workspace_root=resolve_workspace(cwd).fs_root,
+                workspace_root=resolve_workspace(durable_root).fs_root,
             )
             outcome = ep_label
             outcome_error_reason = ""
@@ -4159,7 +4440,7 @@ def _run_script_impl(
                 catalog_dir,
                 sidecar=sidecar,
                 result_dict=_parse_result_dict(metadata),
-                workspace_root=cwd,
+                workspace_root=durable_root,
             )
             cal_summary_path = bth_output_dir / "calibration_probe_summary.json"
             cal_summary_path.write_text(
@@ -4267,6 +4548,9 @@ def _run_script_impl(
         metadata = _with_metadata_key(metadata, "port_provenance", port_prov_meta)
     # #6928: unconditionally preserve launcher bathos identity across script result writes & env_capture="off".
     metadata = _with_metadata_key(metadata, "bathos", bathos_id)
+    if pristine_ctx is not None:
+        metadata = _with_metadata_key(metadata, "pristine_worktree", True)
+        metadata = _with_metadata_key(metadata, "pristine_exec_root", str(cwd))
 
     explicit_run_label = _resolve_explicit_run_label(tags)
     parsed_result_dict = _parse_result_dict(metadata)
@@ -4297,9 +4581,9 @@ def _run_script_impl(
             from bathos.workspace import resolve_workspace
 
             try:
-                ratchet_ws_root = resolve_workspace(cwd).fs_root
+                ratchet_ws_root = resolve_workspace(durable_root).fs_root
             except Exception:
-                ratchet_ws_root = cwd
+                ratchet_ws_root = durable_root
             try:
                 ratchet_cfg = load_ratchet_config(ratchet_ws_root)
             except Exception:
@@ -4368,7 +4652,7 @@ def _run_script_impl(
             from bathos.sidecar import is_failure_outcome
             from bathos.workspace import resolve_workspace
 
-            ws_root = resolve_workspace(cwd).fs_root
+            ws_root = resolve_workspace(durable_root).fs_root
             # Exploratory and calibrating runs record an observation, not a verdict, so no
             # outcome_failed obligation opens whatever the tentative label or invalid_measurement
             # (spec §3.2, C5).
@@ -4409,7 +4693,7 @@ def _run_script_impl(
             from bathos.sidecar import near_bound
             from bathos.workspace import resolve_workspace
 
-            nb_root = resolve_workspace(cwd).fs_root
+            nb_root = resolve_workspace(durable_root).fs_root
             if trigger_enabled("near_bound", nb_root):
                 hits = near_bound(sidecar, _parse_result_dict(metadata))
                 if hits:
@@ -4430,7 +4714,7 @@ def _run_script_impl(
             from bathos.obligations import maybe_open, open_obligation
             from bathos.workspace import resolve_workspace
 
-            rb_root = ratchet_ws_root or resolve_workspace(cwd).fs_root
+            rb_root = ratchet_ws_root or resolve_workspace(durable_root).fs_root
             if ratchet_eval.status in {
                 "warn",
                 "gate_exceeded",
@@ -4478,6 +4762,20 @@ def _run_script_impl(
                 exc_msg=str(e),
             )
 
+    if pristine_ctx is not None:
+        from bathos.pristine import harvest_pristine_outputs
+
+        declared_roots_for_harvest = (
+            list(sidecar.outputs.roots) if sidecar and sidecar.outputs else []
+        )
+        output_paths = harvest_pristine_outputs(
+            durable_root=durable_root,
+            exec_root=cwd,
+            output_paths=output_paths,
+            declared_roots=declared_roots_for_harvest,
+        )
+        run = dataclasses.replace(run, output_paths=output_paths)
+
     if current_mode():
         # run.outputs_hashed (new at run end, flag-on only -- legacy leaves
         # output_metadata to be recomputed at compact, so there is no legacy
@@ -4497,8 +4795,8 @@ def _run_script_impl(
         outputs_payload = run_end_payload(
             output_paths,
             declared_roots,
-            fs_root=resolve_workspace(cwd).fs_root,
-            cwd=cwd,
+            fs_root=resolve_workspace(durable_root).fs_root,
+            cwd=durable_root,
             include=declared_include,
             exclude=declared_exclude,
         )
@@ -4529,8 +4827,9 @@ def _run_script_impl(
                 kind="run.outputs_hashed",
                 entity=[run.id],
                 data=outputs_payload,
-                cwd=cwd,
+                cwd=durable_root,
                 hard_fail=bool(declared_roots),
+                worktree_root=durable_root,
             )
         except RunLogNotLaunchedError as e:
             # Not swallowed: the command exits non-zero. run.finished is still written so the
@@ -4545,7 +4844,8 @@ def _run_script_impl(
             kind="run.finished",
             entity=[run.id],
             data=run_event_data(run),
-            cwd=cwd,
+            cwd=durable_root,
+            worktree_root=durable_root,
         )
         if validated_epistemic_payload is not None:
             emit_event(
@@ -4555,7 +4855,8 @@ def _run_script_impl(
                     "outcome": outcome,
                     "epistemic_outcome": validated_epistemic_payload,
                 },
-                cwd=cwd,
+                cwd=durable_root,
+                worktree_root=durable_root,
             )
         exit_code = apply_run_finished_exit_semantics(exit_code, finish_outcome)
     else:
@@ -4604,11 +4905,13 @@ def _run_script_impl(
                 linked_obs.id,
                 "promoted",
                 reason=f"promoted by confirmatory run {run.id}",
-                project_root=cwd,
+                project_root=durable_root,
                 catalog_dir=catalog_dir,
             )
         except Exception as e:  # pragma: no cover - never discard a persisted run
-            event("run.error", phase="observation_promote", exc_type=type(e).__name__, exc_msg=str(e))
+            event(
+                "run.error", phase="observation_promote", exc_type=type(e).__name__, exc_msg=str(e)
+            )
 
     run_outcome_var.set((run.outcome, run.outcome_error_reason))
     _notify_if_slurm_ingest_skipped(run.id)

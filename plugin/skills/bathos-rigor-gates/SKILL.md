@@ -21,7 +21,7 @@ bathos-campaigns. A confirmation campaign with no `[obligations]`/`[claim]` flag
 `bth campaign conclude` runs these checks in this order, when a claim is registered
 (confirmation/sequential mode only unless noted):
 
-0. **Negative-check hedging** (BP-3) — before anything else runs, if `--outcome` is
+0. **Negative-check hedging** (BP-3) — before anything else runs, if `--outcome-label` (or positional `OUTCOME-LABEL`) is
    negative-sounding and a claim is registered, `--negative-check` is required or the command
    refuses outright (see Negative-Outcome Hedging below)
 1. Parity confound check (bathos-literature-parity)
@@ -37,8 +37,9 @@ bathos-campaigns. A confirmation campaign with no `[obligations]`/`[claim]` flag
 7. **Obligation Gate** — any open obligation on the campaign or its member runs
 7.5. **Step-Back Review & Escalation Gate (Decision D1)** — if an active Level 2 Hold or Level 3
    Human Chair Escalation exists: for confirmation/sequential campaigns, outcome is downgraded to
-   `"confounded"` unless `--force-verdict` / `--force` is supplied (which records a `bypassed`
-   state); for exploration campaigns, prints a warning banner with no downgrade (see below)
+   `"confounded"` on CLI/MCP `bth campaign conclude` (Python `conclude_campaign(..., force_verdict=True)`
+   is the internal override recording `stepback_status = "bypassed"`, not exposed on CLI/MCP); for
+   exploration campaigns, prints a warning banner with no downgrade (see below)
 8. **Obligation trigger 2** (`campaign_confounded`) — opened *after* step 7 and 7.5, so a downgrade can't
    trigger an obligation that then downgrades itself
 
@@ -175,8 +176,8 @@ If `true`, `bth claim validate` errors unless at least one clause carries `posit
 ## Synthetic-Recovery Gate (`bth gate`)
 
 ```bash
-bth gate stamp my_invariant_test --result pass     # after YOUR test passes, at current git HEAD
-bth gate status my_invariant_test --guard src/model/loss.py --guard src/model/train.py
+bth gate stamp my_invariant_test pass                # or --gate-name ... --result pass, at current git HEAD
+bth gate status my_invariant_test --guards src/model/loss.py src/model/train.py
 ```
 
 `status` reports `UNKNOWN` (never stamped) / `RED` (last result `fail`) / `STALE` (last result
@@ -198,7 +199,7 @@ Controlled at conclude iff `gate_state == "GREEN"` — anything else fails close
 
 **Multi-file cross-path equivalence guards:** when a gate protects cross-path equivalence (e.g.
 two feature extractors and their equivalence test suite), list every implementation file and the
-test file together in `guards` (and pass `--guard` for each path on `bth gate status`):
+test file together in `guards` (and pass `--guards` on `bth gate status`, or `guards=[...]` on MCP `gate_status`):
 
 ```toml
 [confounds.synthetic_recovery]
@@ -214,12 +215,12 @@ absent from `<sha>` or dirty in the working tree and `gate_state` fails closed t
 
 ## Negative-Outcome Hedging (`--negative-check`)
 
-When a claim is registered and `--outcome` matches the negative-outcome vocabulary
+When a claim is registered and `--outcome-label` (or positional `OUTCOME-LABEL`) matches the negative-outcome vocabulary
 (`fail(ed)?|falsified|void|no-?go|not-a-fair-test|dead-?end|reversed|null|neutral|marginal`,
 overridable via `.bth.toml [claim] negative_outcome_pattern`), `bth campaign conclude` requires:
 
 ```bash
-bth campaign conclude <campaign-id> --outcome no-go \
+bth campaign conclude <campaign-id> no-go \
   --negative-check "ruled out via 3 independent seeds at 2x the planned effect size; not a power failure"
 ```
 
@@ -234,7 +235,7 @@ Shipped rule cards (`agent_assets/corpus/<domain>/<ID>_<slug>.md`) across design
 bth ref list                          # every card, one line each, severity + title
 bth ref show DSGN-001                 # full card
 bth ref search "positive control"     # substring match
-bth ref applicable <script> [--show-context]
+bth ref applicable <script> [--catalog-dir <dir>]
 ```
 
 `applicable` evaluates every card's `applies_when` (DuckDB scalar SQL) against a context row
@@ -242,7 +243,7 @@ built from the script's sidecar. A malformed card is skipped and reported, never
 `source_check` on a card is documentation, not enforcement — a card wired into `bth lint` will
 independently surface there too; `bth ref applicable` itself never blocks anything.
 
-## Multi-Parent Campaign/Run DAG (library-only — no CLI/MCP surface yet)
+## Multi-Parent Campaign/Run DAG (`bth lineage --graph` + `bathos.campaign_edges`)
 
 ```python
 from bathos.campaign_edges import add_run_edge, get_run_parents, CycleRejectedError
@@ -254,11 +255,9 @@ get_run_parents(db, "run_b")   # -> ["run_a"]
 Additive alongside the existing single-parent `parent_campaign_id`/`parent_run_id` columns.
 Cycles (including self-loops) rejected via `CycleRejectedError`.
 
-**Verified gap — not wired to anything user-facing today.** Neither `bth lineage --format prov`
-nor the `lineage_prov` MCP tool passes `run_parent_edges` into `format_prov_json` — today's
-output is always single-parent regardless of what's recorded. `bth lineage --format dot` is
-listed in `--help` but **not implemented** (`exit 1`, "dot format not yet implemented"). Reading
-multi-parent edges requires calling the Python functions directly.
+**CLI & MCP multi-parent query:** Pass `--graph` to `bth lineage <run-id> --graph` (or `graph=True`
+on MCP `lineage_prov`) to traverse the full multi-parent ancestor DAG (`run_edges` + `parent_run_id`)
+with explicit cycle detection and reporting. Adding new `run_edges` remains a Python API (`add_run_edge`).
 
 ## Statistical Battery (`bathos[stats]`, library-only) and `capability_probe`
 
@@ -305,8 +304,8 @@ In accordance with bathos Decision **D1** (`src/bathos/obligations.py`: obligati
 
 3. **Conclusion Verdict Downgrade**:
    - At `bth campaign conclude`:
-     - **Confirmation & Sequential Campaigns**: If an unaddressed Level 2 Hold or Level 3 Escalation is active, the campaign's conclusion outcome is automatically downgraded to `"confounded"`, regardless of the user-supplied `--outcome`.
-     - **Bypass Mechanism**: Passing `--force-verdict` (or `--force`) overrides the downgrade and allows conclusion under the specified outcome, while logging `stepback_status = "bypassed"` in the catalog record.
+     - **Confirmation & Sequential Campaigns**: If an unaddressed Level 2 Hold or Level 3 Escalation is active, the campaign's conclusion outcome is automatically downgraded to `"confounded"`, regardless of the user-supplied `--outcome-label`.
+     - **Bypass Mechanism**: On the Python API (`bathos.campaigns.conclude_campaign(..., force_verdict=True)`), passing `force_verdict=True` overrides the downgrade and logs `stepback_status = "bypassed"` in the catalog record (neither `--force-verdict` nor `--force` is exposed on `bth campaign conclude` CLI or MCP `campaign_conclude`).
      - **Exploration Campaigns**: Never downgraded; emits an advisory warning banner.
 
 ## The Blind Reviewer Protocol
@@ -365,9 +364,6 @@ Reviewers are prompted with targeted domain diagnostic inquiries that written ru
   end-to-end live.
 - AC-23's exact validation error text was read from source, not triggered live.
 - `capability_probe`'s exact MCP return shape was read from source, not called live.
-- (Pre-existing bug in a *different* skill, flagged here since found during this research, not
-  fixed here): `bathos-campaigns` documents `bth campaign conclude --force-verdict`, but the real
-  flag is `--force` — see that skill's own edit plan, Finding 6b.
 
 ## Related
 

@@ -25,10 +25,13 @@ never existed, and two runs in five cited a commit that is simply gone.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import fcntl
 import os
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
 from cisternal.provenance.durable import (
     DEFAULT_MAX_SNAPSHOT_BYTES,
@@ -48,7 +51,6 @@ from cisternal.provenance.durable import (
 from cisternal.provenance.durable import append_manifest as _append_manifest
 from cisternal.provenance.durable import export_bundle as _export_bundle
 from cisternal.provenance.durable import ignored_declared_paths as _ignored_declared_paths
-from cisternal.provenance.durable import ignored_provenance_paths as _ignored_provenance_paths
 from cisternal.provenance.durable import import_bundles as _import_bundles
 from cisternal.provenance.durable import manifest_candidates as _manifest_candidates
 from cisternal.provenance.durable import manifest_entry as _manifest_entry
@@ -84,36 +86,278 @@ PROVENANCE_PATHS = (".bth/claims", ".bth/refs")
 # (`refs/bathos/runs/<id>`), which lives in `.git` and cares nothing about `.gitignore`.
 # `.bth/claims` is unaffected: it holds authored, reviewed content (claim-tier
 # pre-registrations) with its own PROVENANCE_PATHS warning path, unchanged here.
+# Spec 261026 P2 / Debt #4146: canonical registry of every project-local `.bth/*` subpath
+# and its provenance role.
+BthPathRole = Literal[
+    "committed_provenance",
+    "local_bookkeeping",
+    "runtime_cache",
+    "forbidden_in_repo",
+]
+
+
+@dataclasses.dataclass(frozen=True)
+class BthPathSpec:
+    relpath: str
+    role: BthPathRole
+    ignore_line: str | None
+    probe_relpath: str | None
+    legacy_note: str = ""
+
+
+BTH_PATH_ROLES: tuple[BthPathSpec, ...] = (
+    # committed_provenance (MUST NEVER be auto-ignored)
+    BthPathSpec(
+        relpath=".bth/claims",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/claims/probe.claim.toml",
+    ),
+    BthPathSpec(
+        relpath=".bth/refs/authoring.jsonl",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/refs/authoring.jsonl",
+    ),
+    BthPathSpec(
+        relpath=".bth/findings",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/findings/probe.toml",
+    ),
+    BthPathSpec(
+        relpath=".bth/postmortems",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/postmortems/probe.toml",
+    ),
+    BthPathSpec(
+        relpath=".bth/instruments",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/instruments/probe.toml",
+    ),
+    BthPathSpec(
+        relpath=".bth/closures.toml",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/closures.toml",
+    ),
+    BthPathSpec(
+        relpath=".bth/closures",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/closures/probe.toml",
+    ),
+    BthPathSpec(
+        relpath=".bth/closure.toml",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/closure.toml",
+        legacy_note="legacy alias",
+    ),
+    BthPathSpec(
+        relpath=".bth/avenues",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/avenues/probe.toml",
+        legacy_note="legacy alias",
+    ),
+    BthPathSpec(
+        relpath=".bth/charter.toml",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/charter.toml",
+    ),
+    BthPathSpec(
+        relpath=".bth/verdicts",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/verdicts/probe.toml",
+    ),
+    BthPathSpec(
+        relpath=".bth/stepback/reviews",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/stepback/reviews/probe.json",
+    ),
+    BthPathSpec(
+        relpath=".bth/corrections",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/corrections/probe.toml",
+    ),
+    BthPathSpec(
+        relpath=".bth/corrections.toml",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/corrections.toml",
+    ),
+    BthPathSpec(
+        relpath=".bth/attestations",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/attestations/probe.toml",
+    ),
+    BthPathSpec(
+        relpath=".bth/escalations",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/escalations/probe.toml",
+    ),
+    BthPathSpec(
+        relpath=".bth/docs",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/docs/probe.md",
+    ),
+    BthPathSpec(
+        relpath=".bth/specs",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/specs/probe.md",
+    ),
+    BthPathSpec(
+        relpath=".bth/synthetic_recovery_ledger.json",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/synthetic_recovery_ledger.json",
+    ),
+    BthPathSpec(
+        relpath=".bth/hooks",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/hooks/pre-commit",
+    ),
+    BthPathSpec(
+        relpath=".bth/ARCHIVE_INDEX.md",
+        role="committed_provenance",
+        ignore_line=None,
+        probe_relpath=".bth/ARCHIVE_INDEX.md",
+    ),
+    # local_bookkeeping (auto-ignored in .git/info/exclude before capture_run_git_state)
+    BthPathSpec(
+        relpath=".bth/refs/manifest.jsonl",
+        role="local_bookkeeping",
+        ignore_line="/.bth/refs/manifest.jsonl",
+        probe_relpath=".bth/refs/manifest.jsonl",
+    ),
+    BthPathSpec(
+        relpath=".bth/refs/.manifest.lock",
+        role="local_bookkeeping",
+        ignore_line="/.bth/refs/.manifest.lock",
+        probe_relpath=".bth/refs/.manifest.lock",
+    ),
+    BthPathSpec(
+        relpath=".bth/log",
+        role="local_bookkeeping",
+        ignore_line="/.bth/log/",
+        probe_relpath=".bth/log/runs/probe.jsonl",
+    ),
+    BthPathSpec(
+        relpath=".bth/obligations",
+        role="local_bookkeeping",
+        ignore_line="/.bth/obligations/",
+        probe_relpath=".bth/obligations/probe.json",
+    ),
+    BthPathSpec(
+        relpath=".bth/catalog",
+        role="local_bookkeeping",
+        ignore_line="/.bth/catalog/",
+        probe_relpath=".bth/catalog/probe.parquet",
+    ),
+    BthPathSpec(
+        relpath=".bth/dispatches.jsonl",
+        role="local_bookkeeping",
+        ignore_line="/.bth/dispatches.jsonl",
+        probe_relpath=".bth/dispatches.jsonl",
+    ),
+    BthPathSpec(
+        relpath=".bth/remote_launch",
+        role="local_bookkeeping",
+        ignore_line="/.bth/remote_launch",
+        probe_relpath=".bth/remote_launch",
+    ),
+    BthPathSpec(
+        relpath=".bth/archive_proposals",
+        role="local_bookkeeping",
+        ignore_line="/.bth/archive_proposals/",
+        probe_relpath=".bth/archive_proposals/probe.json",
+    ),
+    # runtime_cache (auto-ignored identically to local_bookkeeping)
+    BthPathSpec(
+        relpath=".bth/cache",
+        role="runtime_cache",
+        ignore_line="/.bth/cache/",
+        probe_relpath=".bth/cache/session_start.json",
+    ),
+    BthPathSpec(
+        relpath=".bth/charter.draft.toml",
+        role="runtime_cache",
+        ignore_line="/.bth/charter.draft.toml",
+        probe_relpath=".bth/charter.draft.toml",
+    ),
+    # forbidden_in_repo (registered for AST completeness; never auto-ignored or created)
+    BthPathSpec(
+        relpath=".bth/telemetry",
+        role="forbidden_in_repo",
+        ignore_line=None,
+        probe_relpath=None,
+        legacy_note="forbidden [outputs].roots overlap; telemetry.py writes only under ~/.bth/",
+    ),
+    BthPathSpec(
+        relpath=".bth/parity",
+        role="forbidden_in_repo",
+        ignore_line=None,
+        probe_relpath=None,
+        legacy_note="forbidden in-repo parity store path",
+    ),
+    BthPathSpec(
+        relpath=".bth/parity_store",
+        role="forbidden_in_repo",
+        ignore_line=None,
+        probe_relpath=None,
+        legacy_note="forbidden in-repo parity store path",
+    ),
+)
+
 MANIFEST_GITIGNORE_LINES = ("/.bth/refs/manifest.jsonl", "/.bth/refs/.manifest.lock")
 MANIFEST_RELPATH_LINE = MANIFEST_GITIGNORE_LINES[0]
 
-# Spec 261026 P2: every path `bth run` writes that is bookkeeping rather than authored content.
-# `/.bth/log/` is the run log (`bth init` ignores it via `ensure_log_ignored`; old projects never ran
-# that), `/outputs/provenance/` is the SLURM / BTH_FORCE_PROVENANCE_EXPORT bundle export. Lock files
-# are deliberately absent so a materialized lock can be committed. `/outputs/` itself is opt-in
-# (`ignore_outputs`) because existing projects may track files there.
-BOOKKEEPING_IGNORE_LINES = (
-    *MANIFEST_GITIGNORE_LINES,
-    "/.bth/log/",
+OUTPUTS_IGNORE_LINE = "/outputs/"
+BOOKKEEPING_IGNORE_LINES: tuple[str, ...] = (
+    *(
+        spec.ignore_line
+        for spec in BTH_PATH_ROLES
+        if spec.role in ("local_bookkeeping", "runtime_cache") and spec.ignore_line is not None
+    ),
     "/outputs/provenance/",
 )
-OUTPUTS_IGNORE_LINE = "/outputs/"
 # One representative path per line, for `git check-ignore --no-index`.
-_BOOKKEEPING_PROBES = {
-    "/.bth/refs/manifest.jsonl": ".bth/refs/manifest.jsonl",
-    "/.bth/refs/.manifest.lock": ".bth/refs/.manifest.lock",
-    "/.bth/log/": ".bth/log/runs/probe.jsonl",
+_BOOKKEEPING_PROBES: dict[str, str] = {
+    **{
+        spec.ignore_line: spec.probe_relpath
+        for spec in BTH_PATH_ROLES
+        if spec.role in ("local_bookkeeping", "runtime_cache")
+        and spec.ignore_line is not None
+        and spec.probe_relpath is not None
+    },
     "/outputs/provenance/": "outputs/provenance/probe.json",
-    "/outputs/": "outputs/probe/result.json",
+    OUTPUTS_IGNORE_LINE: "outputs/probe/result.json",
 }
 
 EXPORT_DIRNAME = Path("outputs") / "provenance"
 
 __all__ = [
+    "AUTHORING_RELPATH",
     "BOOKKEEPING_IGNORE_LINES",
+    "BTH_PATH_ROLES",
+    "BthExcludeReport",
+    "BthPathRole",
+    "BthPathSpec",
     "DEFAULT_MAX_SNAPSHOT_BYTES",
     "EXPORT_DIRNAME",
-    "AUTHORING_RELPATH",
+    "IgnoredRuleHit",
     "MANIFEST_GITIGNORE_LINES",
     "MANIFEST_RELPATH",
     "OUTPUTS_IGNORE_LINE",
@@ -131,9 +375,11 @@ __all__ = [
     "ensure_bookkeeping_ignored",
     "ensure_manifest_ignored",
     "export_bundle",
+    "ignored_committed_provenance_paths",
     "ignored_declared_paths",
     "ignored_provenance_paths",
     "import_bundles",
+    "inspect_bth_excludes",
     "manifest_candidates",
     "manifest_entry",
     "pin_result_as_dict",
@@ -147,8 +393,174 @@ __all__ = [
 ]
 
 
+@dataclasses.dataclass(frozen=True)
+class IgnoredRuleHit:
+    """One rule match returned by ``git check-ignore -v --no-index``."""
+
+    probe_path: str
+    source: str
+    line_number: int
+    pattern: str
+    raw_source_path: str
+
+    @property
+    def is_negation(self) -> bool:
+        return self.pattern.startswith("!")
+
+
+@dataclasses.dataclass(frozen=True)
+class BthExcludeReport:
+    """Result of inspecting ``committed_provenance`` and bookkeeping exclude rules."""
+
+    repo_root: Path | None
+    exclude_file: Path | None
+    ignored_provenance: tuple[IgnoredRuleHit, ...]
+    missing_bookkeeping: tuple[str, ...]
+    unignorable_bookkeeping: tuple[IgnoredRuleHit, ...]
+
+    @property
+    def ok(self) -> bool:
+        return (
+            not self.ignored_provenance
+            and not self.missing_bookkeeping
+            and not self.unignorable_bookkeeping
+        )
+
+
+def _resolve_exclude_file(root: Path) -> Path | None:
+    try:
+        git_path = subprocess.run(
+            ["git", "rev-parse", "--git-path", "info/exclude"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return None
+    if git_path.returncode != 0 or not git_path.stdout.strip():
+        return None
+    exclude = Path(git_path.stdout.strip())
+    if not exclude.is_absolute():
+        exclude = root / exclude
+    return exclude
+
+
+def _run_check_ignore_verbose(root: Path, probes: Sequence[str]) -> dict[str, IgnoredRuleHit]:
+    """Run one batched ``git check-ignore -v -z --no-index --stdin`` over *probes*."""
+    if not probes:
+        return {}
+    stdin_bytes = b"".join(p.encode("utf-8") + b"\x00" for p in probes)
+    try:
+        result = subprocess.run(
+            ["git", "check-ignore", "-v", "-z", "--no-index", "--stdin"],
+            cwd=root,
+            input=stdin_bytes,
+            capture_output=True,
+        )
+    except OSError:
+        return {}
+    if result.returncode not in (0, 1):
+        return {}
+    parts = result.stdout.decode("utf-8", errors="replace").split("\x00")
+    hits: dict[str, IgnoredRuleHit] = {}
+    # Each matched record is 4 NUL-terminated fields: source, linenum, pattern, pathname.
+    for i in range(0, len(parts) - 3, 4):
+        raw_source, line_str, pattern, pathname = parts[i : i + 4]
+        if not pathname:
+            continue
+        try:
+            lineno = int(line_str)
+        except ValueError:
+            lineno = 0
+        if raw_source:
+            src_path = Path(raw_source)
+            resolved_source = str(
+                src_path.resolve() if src_path.is_absolute() else (root / src_path).resolve()
+            )
+        else:
+            resolved_source = ""
+        hits[pathname] = IgnoredRuleHit(
+            probe_path=pathname,
+            source=resolved_source,
+            line_number=lineno,
+            pattern=pattern,
+            raw_source_path=raw_source,
+        )
+    return hits
+
+
+def inspect_bth_excludes(repo_root_path: Path, *, ignore_outputs: bool = False) -> BthExcludeReport:
+    """Inspect ``.bth/`` provenance and bookkeeping exclude state in one batched git call."""
+    root = repo_root(repo_root_path)
+    if root is None:
+        return BthExcludeReport(
+            repo_root=None,
+            exclude_file=None,
+            ignored_provenance=(),
+            missing_bookkeeping=(),
+            unignorable_bookkeeping=(),
+        )
+    exclude_file = _resolve_exclude_file(root)
+
+    prov_specs = [
+        spec
+        for spec in BTH_PATH_ROLES
+        if spec.role == "committed_provenance" and spec.probe_relpath is not None
+    ]
+    bookkeeping_lines = (
+        *BOOKKEEPING_IGNORE_LINES,
+        *((OUTPUTS_IGNORE_LINE,) if ignore_outputs else ()),
+    )
+    probes = [spec.probe_relpath for spec in prov_specs if spec.probe_relpath is not None] + [
+        _BOOKKEEPING_PROBES[line] for line in bookkeeping_lines
+    ]
+    hits = _run_check_ignore_verbose(root, probes)
+
+    ignored_prov: list[IgnoredRuleHit] = []
+    for spec in prov_specs:
+        assert spec.probe_relpath is not None
+        hit = hits.get(spec.probe_relpath)
+        if hit is not None and not hit.is_negation:
+            ignored_prov.append(hit)
+
+    missing_bk: list[str] = []
+    unignorable_bk: list[IgnoredRuleHit] = []
+    for line in bookkeeping_lines:
+        probe = _BOOKKEEPING_PROBES[line]
+        hit = hits.get(probe)
+        if hit is None:
+            missing_bk.append(line)
+        elif hit.is_negation:
+            missing_bk.append(line)
+            unignorable_bk.append(hit)
+
+    return BthExcludeReport(
+        repo_root=root,
+        exclude_file=exclude_file,
+        ignored_provenance=tuple(ignored_prov),
+        missing_bookkeeping=tuple(missing_bk),
+        unignorable_bookkeeping=tuple(unignorable_bk),
+    )
+
+
+def ignored_committed_provenance_paths(cwd: Path) -> tuple[IgnoredRuleHit, ...]:
+    """Return rule hits for any ``committed_provenance`` path currently gitignored."""
+    return inspect_bth_excludes(cwd).ignored_provenance
+
+
 def ignored_provenance_paths(cwd: Path) -> tuple[str, ...]:
-    return _ignored_provenance_paths(cwd, PROVENANCE_PATHS)
+    """Return normalized ``committed_provenance`` relpaths currently gitignored."""
+    probe_to_relpath = {
+        spec.probe_relpath: spec.relpath
+        for spec in BTH_PATH_ROLES
+        if spec.role == "committed_provenance" and spec.probe_relpath is not None
+    }
+    out: list[str] = []
+    for hit in ignored_committed_provenance_paths(cwd):
+        rel = probe_to_relpath.get(hit.probe_path, hit.probe_path)
+        if rel not in out:
+            out.append(rel)
+    return tuple(out)
 
 
 def _append_exclude_lines(exclude: Path, pending: list[str]) -> None:
@@ -184,7 +596,9 @@ def _append_exclude_lines(exclude: Path, pending: list[str]) -> None:
             fcntl.flock(guard, fcntl.LOCK_UN)
 
 
-def ensure_bookkeeping_ignored(repo_root_path: Path, *, ignore_outputs: bool = False) -> dict[str, bool]:
+def ensure_bookkeeping_ignored(
+    repo_root_path: Path, *, ignore_outputs: bool = False
+) -> dict[str, bool]:
     """Best-effort: make sure each bookkeeping path is ignored before `bth run` writes to it.
 
     Covers projects initialized before `bth init` ignored these paths
@@ -210,41 +624,27 @@ def ensure_bookkeeping_ignored(repo_root_path: Path, *, ignore_outputs: bool = F
         return {}
 
     lines = (*BOOKKEEPING_IGNORE_LINES, *((OUTPUTS_IGNORE_LINE,) if ignore_outputs else ()))
+    probe_map = {line: _BOOKKEEPING_PROBES[line] for line in lines}
+    initial_hits = _run_check_ignore_verbose(root, list(probe_map.values()))
 
-    def _is_ignored(line: str) -> bool:
-        try:
-            result = subprocess.run(
-                ["git", "check-ignore", "-q", "--no-index", _BOOKKEEPING_PROBES[line]],
-                cwd=root,
-                capture_output=True,
-                text=True,
-            )
-        except OSError:
-            return False
-        return result.returncode == 0
+    def _hit_is_ignored(hits: dict[str, IgnoredRuleHit], line: str) -> bool:
+        hit = hits.get(probe_map[line])
+        return hit is not None and not hit.is_negation
 
     # `/outputs/` first: when it is ignored, `/outputs/provenance/` is already covered and needs no line.
     ordered = sorted(lines, key=lambda line: line != OUTPUTS_IGNORE_LINE)
-    pending = [line for line in ordered if not _is_ignored(line)]
+    pending = [line for line in ordered if not _hit_is_ignored(initial_hits, line)]
     if pending:
-        try:
-            git_path = subprocess.run(
-                ["git", "rev-parse", "--git-path", "info/exclude"],
-                cwd=root,
-                capture_output=True,
-                text=True,
-            )
-        except OSError:
-            git_path = None
-        if git_path is not None and git_path.returncode == 0 and git_path.stdout.strip():
-            exclude = Path(git_path.stdout.strip())
-            if not exclude.is_absolute():
-                exclude = root / exclude
+        exclude = _resolve_exclude_file(root)
+        if exclude is not None:
             # best-effort; the authoritative check below still runs
             with contextlib.suppress(OSError):
                 _append_exclude_lines(exclude, pending)
 
-    return {line: _is_ignored(line) for line in lines}
+    final_hits = (
+        _run_check_ignore_verbose(root, list(probe_map.values())) if pending else initial_hits
+    )
+    return {line: _hit_is_ignored(final_hits, line) for line in lines}
 
 
 def ensure_manifest_ignored(cwd: Path) -> bool:
@@ -343,7 +743,7 @@ def pin_run(
         if root is not None:
             effective_export_dir = root / EXPORT_DIRNAME
 
-    return _pin_run(
+    res = _pin_run(
         run_id,
         git_hash,
         git_branch,
@@ -352,7 +752,7 @@ def pin_run(
         declared_paths=declared_paths,
         max_snapshot_bytes=max_snapshot_bytes,
         export_dir=effective_export_dir,
-        provenance_paths=PROVENANCE_PATHS,
+        provenance_paths=(),
         run_ref_prefix=RUN_REF_PREFIX,
         wip_ref_prefix=WIP_REF_PREFIX,
         manifest_relpath=MANIFEST_RELPATH,
@@ -360,3 +760,4 @@ def pin_run(
         identity_email="bathos@localhost",
         commit_message_template="bathos worktree snapshot for run {run_id}",
     )
+    return dataclasses.replace(res, ignored_provenance_paths=ignored_provenance_paths(cwd))

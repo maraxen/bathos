@@ -2482,6 +2482,11 @@ def _conclude_campaign_impl(
                         f"WARNING: Parity confound '{confound['label']}' is uncontrolled{detail} "
                         "(exploration mode, no downgrade)"
                     )
+            else:
+                # Existing parity policy (#4081): when campaign_mode is None (or not one of the
+                # gated/exploration modes), CR-8 independence refusals are still printed above,
+                # and outcome_label is not downgraded.
+                pass
 
         # REVIEW COVERAGE GATE (build-order step 3, spec §4)
         # Every hypothesis and confound must be covered by >=1 [review] entry naming it.

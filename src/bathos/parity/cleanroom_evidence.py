@@ -138,6 +138,19 @@ def version_findings(evidence: Mapping[str, Any]) -> tuple[str, ...]:
     return ()
 
 
+def dispatch_findings(evidence: Mapping[str, Any]) -> tuple[str, ...]:
+    """``("dispatch_records_truncated",)`` when the dispatch-records JSONL had a truncated or
+    unparsable last non-empty line; changes no state."""
+    if evidence.get("dispatch_last_line_truncated") is True:
+        return ("dispatch_records_truncated",)
+    return ()
+
+
+def evidence_findings(evidence: Mapping[str, Any]) -> tuple[str, ...]:
+    """All non-state-changing findings on *evidence* (transcript version + dispatch truncation)."""
+    return version_findings(evidence) + dispatch_findings(evidence)
+
+
 # --------------------------------------------------------------------------- dispatch records
 
 
@@ -220,14 +233,18 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _read_dispatch_lines(
+def _scan_dispatch_lines(
     records: Path, dispatch_id: str
-) -> tuple[list[tuple[dict, bytes]], list[tuple[dict, bytes]]]:
-    """(mints, joins) for *dispatch_id*, one pass over the file; malformed lines and lines whose
-    ``kind`` is neither ``mint`` nor ``join`` are ignored. Each item is (record, raw line bytes
-    without the newline)."""
+) -> tuple[list[tuple[dict, bytes]], list[tuple[dict, bytes]], bool]:
+    """(mints, joins, last_line_truncated) for *dispatch_id* in one pass over *records*.
+
+    Malformed intermediate lines and lines whose ``kind`` is neither ``mint`` nor ``join`` are
+    ignored for matching, while a malformed/non-object final non-empty line sets
+    ``last_line_truncated=True`` so truncated JSONL tails are surfaced as a finding (#4081).
+    """
     mints: list[tuple[dict, bytes]] = []
     joins: list[tuple[dict, bytes]] = []
+    last_line_truncated = False
     with open(records, "rb") as fh:
         for raw in fh:
             line = raw.rstrip(b"\r\n")
@@ -236,14 +253,29 @@ def _read_dispatch_lines(
             try:
                 rec = json.loads(line)
             except ValueError:
+                last_line_truncated = True
                 continue
-            if not isinstance(rec, dict) or rec.get("dispatch_id") != dispatch_id:
+            if not isinstance(rec, dict):
+                last_line_truncated = True
+                continue
+            last_line_truncated = False
+            if rec.get("dispatch_id") != dispatch_id:
                 continue
             kind = rec.get("kind")
             if kind == "mint":
                 mints.append((rec, line))
             elif kind == "join":
                 joins.append((rec, line))
+    return mints, joins, last_line_truncated
+
+
+def _read_dispatch_lines(
+    records: Path, dispatch_id: str
+) -> tuple[list[tuple[dict, bytes]], list[tuple[dict, bytes]]]:
+    """(mints, joins) for *dispatch_id*, one pass over the file; malformed lines and lines whose
+    ``kind`` is neither ``mint`` nor ``join`` are ignored. Each item is (record, raw line bytes
+    without the newline)."""
+    mints, joins, _truncated = _scan_dispatch_lines(records, dispatch_id)
     return mints, joins
 
 
@@ -251,15 +283,25 @@ def _read_meta(
     records: Path, join_rec: Mapping[str, Any]
 ) -> tuple[int | None, bool | None, str | None]:
     """(spawn_depth, parent_agent_id_present, meta_sha256); the first two are None when the meta file
-    cannot be read or parsed, or lacks an integer ``spawnDepth``."""
+    cannot be read or parsed, lacks an integer ``spawnDepth``, or escapes *records*' directory."""
     meta_path = join_rec.get("meta_path")
-    if not isinstance(meta_path, str) or not meta_path:
+    if not isinstance(meta_path, str) or not meta_path.strip():
         return None, None, None
-    p = Path(meta_path)
-    if not p.is_absolute():
-        p = records.parent / p
     try:
-        data = p.read_bytes()
+        base = Path(records).resolve().parent
+        raw_p = Path(meta_path)
+        cand = (raw_p if raw_p.is_absolute() else base / raw_p).resolve()
+    except (OSError, ValueError):
+        return None, None, None
+    if not cand.is_relative_to(base) or cand == base:
+        logger.warning(
+            "Refusing meta_path outside dispatch records directory %s: %s",
+            base,
+            meta_path,
+        )
+        return None, None, None
+    try:
+        data = cand.read_bytes()
     except OSError:
         return None, None, None
     sha = _sha256(data)
@@ -320,12 +362,17 @@ def _evidence_from_facts(
     join_count: int | None = None
     mints: list[tuple[dict, bytes]] = []
     joins: list[tuple[dict, bytes]] = []
+    last_line_truncated = False
     if dispatch_records is not None:
         try:
-            mints, joins = _read_dispatch_lines(Path(dispatch_records), pair.dispatch_id)
+            mints, joins, last_line_truncated = _scan_dispatch_lines(
+                Path(dispatch_records), pair.dispatch_id
+            )
             mint_count, join_count = len(mints), len(joins)
         except OSError as exc:
             logger.warning("dispatch records %s unreadable: %s", dispatch_records, exc)
+    if last_line_truncated:
+        evidence["dispatch_last_line_truncated"] = True
     evidence["mint_count"] = mint_count
     evidence["join_count"] = join_count
     evidence["transcript_agent_match"] = None

@@ -49,7 +49,7 @@ def matching_both_sides(
 
 
 def seed_passing_nc(
-    store: Path,
+    store: Path | Any,
     cat: Path,
     record_id: str,
     use_id: str = "score-main",
@@ -66,11 +66,22 @@ def seed_passing_nc(
 
     from bathos.catalog import init_catalog, write_run
     from bathos.parity.grader_kinds import write_negative_control_evidence
+    from bathos.parity.store import ParityStore
     from bathos.schema import Run
 
     if not cat.exists():
         init_catalog(cat)
     rid = nc_run_id or f"nc-{record_id}-{use_id}"
+    store_root = store.root if isinstance(store, ParityStore) else Path(store)
+    if (
+        nc_run_id is None
+        and decl_sha is None
+        and ours_arr is None
+        and ref_arr is None
+        and per_input is None
+        and (store_root / "negative_controls" / record_id / f"{use_id}.{rid}.json").exists()
+    ):
+        return
     write_run(
         Run(
             id=rid,

@@ -5,7 +5,7 @@ import logging
 import math
 import re
 import tomllib
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
@@ -483,6 +483,8 @@ def lint_project(
     issues.extend(check_parity_layer_scope(project_root))
     issues.extend(check_port_provenance(project_root))
     issues.extend(check_parity_guidance_example_blocks(project_root))
+    issues.extend(check_umbrella_discrepancy(project_root))
+    issues.extend(check_single_seed_contrast_scatter(project_root))
 
     return issues
 
@@ -7052,3 +7054,247 @@ def check_parity_guidance_example_blocks(project_root: Path) -> list[LintIssue]:
         )
         for v in result.violations
     ]
+
+
+_UMBRELLA_LOC_LINE_RE = re.compile(r"^(.*?):L?(\d+)(?:@.*)?$")
+_UMBRELLA_TEXT_REF_RE = re.compile(
+    r"\b([A-Za-z0-9_./-]+\.(?:py|pyi|pyx|c|cc|cpp|h|hpp|rs|js|ts|go|jl)):L?(\d+)\b"
+)
+
+
+def _has_non_adjacent_refs(
+    locs: Sequence[Mapping[str, Any]],
+    topic: str,
+    reason: str,
+) -> tuple[bool, str]:
+    coords_by_file: dict[tuple[str, str], list[int | None]] = {}
+    for loc in locs:
+        src = str(loc.get("source") or "").strip()
+        at_val = str(loc.get("at") or "").strip()
+        if not at_val:
+            continue
+        m = _UMBRELLA_LOC_LINE_RE.match(at_val)
+        if m:
+            coords_by_file.setdefault((src, m.group(1).strip()), []).append(int(m.group(2)))
+        else:
+            coords_by_file.setdefault((src, at_val), []).append(None)
+
+    if len(coords_by_file) >= 2:
+        return True, f"distinct locations {sorted(k[1] for k in coords_by_file)}"
+    for (_, fpath), lines in coords_by_file.items():
+        nums = [n for n in lines if n is not None]
+        if len(nums) >= 2 and (max(nums) - min(nums) > 10):
+            return True, f"non-adjacent lines in {fpath} ({min(nums)}..{max(nums)}, gap > 10)"
+
+    text_coords: dict[str, list[int]] = {}
+    for m in _UMBRELLA_TEXT_REF_RE.finditer(f"{topic}\n{reason}"):
+        text_coords.setdefault(m.group(1), []).append(int(m.group(2)))
+    if len(text_coords) >= 2:
+        return True, f"distinct file:line refs in prose {sorted(text_coords)}"
+    for fpath, nums in text_coords.items():
+        if len(nums) >= 2 and (max(nums) - min(nums) > 10):
+            return (
+                True,
+                f"non-adjacent file:line refs in prose for {fpath} ({min(nums)}..{max(nums)})",
+            )
+    return False, ""
+
+
+def check_umbrella_discrepancy(
+    project_root: Path,
+    *,
+    parity_store: Path | str | None = None,
+    catalog_dir: Path | str | None = None,
+) -> list[LintIssue]:
+    """Fail if a ``code_defect`` lacks locations or spans non-adjacent locations without judgement (#4126)."""
+    from bathos.config import default_catalog_dir
+    from bathos.parity.discrepancy import (
+        DISCREPANCY_SUFFIX,
+        DiscrepancyError,
+        load_discrepancies,
+        normalize_locations,
+    )
+    from bathos.parity.g21 import resolve_test_run_actor
+    from bathos.parity.judgement import (
+        JudgementError,
+        validate_recorded_judgement,
+        validate_recorded_judgement_without_actor_check,
+    )
+    from bathos.parity.store import resolve_parity_store
+    from bathos.query import get_run
+
+    issues: list[LintIssue] = []
+    if not project_root.is_dir():
+        return issues
+
+    store_path: Path | None = None
+    try:
+        res = resolve_parity_store(explicit=parity_store, start_dir=project_root)
+        if res.path is not None and res.path.is_dir():
+            store_path = res.path
+    except Exception:
+        store_path = Path(parity_store) if parity_store is not None else None
+
+    cat_path = Path(catalog_dir) if catalog_dir is not None else default_catalog_dir()
+    if not cat_path.is_dir():
+        cat_path = None
+
+    disc_files = sorted(iter_project_files(project_root, DISCREPANCY_SUFFIX))
+    for dpath in disc_files:
+        try:
+            _, doc = load_discrepancies(dpath)
+        except DiscrepancyError as exc:
+            issues.append(
+                LintIssue(
+                    path=dpath,
+                    directory="parity",
+                    issue="discrepancy_parse_error",
+                    severity=IssueSeverity.ERROR,
+                    detail=str(exc),
+                )
+            )
+            continue
+
+        for entry in doc.get("discrepancy", ()):
+            if not isinstance(entry, Mapping):
+                continue
+            if str(entry.get("kind") or "").strip() != "code_defect":
+                continue
+            did = str(entry.get("id") or "<unknown>").strip()
+            locs = normalize_locations(entry.get("locations"))
+            if not locs:
+                issues.append(
+                    LintIssue(
+                        path=dpath,
+                        directory="parity",
+                        issue="code_defect_no_locations",
+                        severity=IssueSeverity.ERROR,
+                        detail=f"CODE_DEFECT_NO_LOCATIONS: discrepancy {did!r} (kind='code_defect') has no [[discrepancy.locations]]",
+                    )
+                )
+                continue
+
+            is_umbrella, reason_detail = _has_non_adjacent_refs(
+                locs,
+                str(entry.get("topic") or ""),
+                str(entry.get("reason") or ""),
+            )
+            if not is_umbrella:
+                continue
+
+            jid = str(entry.get("judgement_id") or "").strip()
+            waived = False
+            if jid and store_path is not None:
+                test_actor = None
+                if cat_path is not None:
+                    for rk in ("our_test_run_id", "reproduction_run_id"):
+                        rid = str(entry.get(rk) or "").strip()
+                        if not rid:
+                            continue
+                        with suppress(Exception):
+                            r_obj = get_run(
+                                rid,
+                                catalog_dir=cat_path,
+                                allow_cool_fallback=True,
+                                include_superseded=True,
+                            )
+                            test_actor = resolve_test_run_actor(r_obj)
+                            if test_actor is not None:
+                                break
+                try:
+                    if test_actor is not None:
+                        validate_recorded_judgement(
+                            store_path,
+                            jid,
+                            "resolve_discrepancy",
+                            not_actor=test_actor,
+                        )
+                    else:
+                        validate_recorded_judgement_without_actor_check(
+                            store_path,
+                            jid,
+                            "resolve_discrepancy",
+                        )
+                    waived = True
+                except JudgementError:
+                    waived = False
+            if not waived:
+                issues.append(
+                    LintIssue(
+                        path=dpath,
+                        directory="parity",
+                        issue="parity_umbrella_discrepancy",
+                        severity=IssueSeverity.ERROR,
+                        detail=(
+                            f"PARITY_UMBRELLA_DISCREPANCY: discrepancy {did!r} combines {reason_detail}; "
+                            "split into separate defect entries or waive with a resolve_discrepancy judgement"
+                        ),
+                    )
+                )
+    return issues
+
+
+_COMPARATIVE_REF_COL_RE = re.compile(
+    r"\b(?:ref|reference|baseline|contrast|delta|diff)_[a-zA-Z0-9_]*\b"
+)
+_NUMERIC_CMP_RE = re.compile(r"(?:<=|>=|<|>)\s*-?\d+(?:\.\d+)?")
+
+
+def _is_comparative_or_stochastic_sidecar(sidecar: Any) -> bool:
+    if getattr(sidecar, "deterministic", False):
+        return False
+    if getattr(sidecar, "differential", None) is not None:
+        return True
+    if getattr(sidecar, "stochastic", False):
+        return True
+    if getattr(sidecar, "kind", None) is None or sidecar.kind.value != "experiment":
+        return False
+    for spec in (getattr(sidecar, "outcomes", None) or {}).values():
+        cond = str(getattr(spec, "condition", "") or "")
+        if not cond or not _NUMERIC_CMP_RE.search(cond):
+            continue
+        if _COMPARATIVE_REF_COL_RE.search(cond):
+            return True
+    return False
+
+
+def check_single_seed_contrast_scatter(project_root: Path) -> list[LintIssue]:
+    """Fail if comparative/stochastic sidecars lack multi-seed or cited dispersion (#7096 P3)."""
+    from bathos.sidecar import parse_sidecar
+
+    issues: list[LintIssue] = []
+    if not project_root.is_dir():
+        return issues
+
+    for sidecar_path in iter_project_sidecars(project_root):
+        if sidecar_path.name == ".bth.toml":
+            continue
+        try:
+            sidecar = parse_sidecar(sidecar_path)
+        except Exception:
+            continue
+        if not _is_comparative_or_stochastic_sidecar(sidecar):
+            continue
+
+        n_seeds = getattr(sidecar, "provenance_n_seeds", None)
+        has_multi_seed = isinstance(n_seeds, int) and not isinstance(n_seeds, bool) and n_seeds >= 2
+        has_dispersion = bool(
+            getattr(sidecar, "provenance_scatter_ref", "")
+            or getattr(sidecar, "provenance_sigma_est", None) is not None
+            or getattr(sidecar, "provenance_se_est", None) is not None
+        )
+        if not (has_multi_seed or has_dispersion):
+            issues.append(
+                LintIssue(
+                    path=sidecar_path,
+                    directory="design",
+                    issue="single_seed_contrast_unscattered",
+                    severity=IssueSeverity.ERROR,
+                    detail=(
+                        "SINGLE_SEED_CONTRAST_UNSCATTERED: comparative or stochastic sidecar "
+                        "requires [provenance].n_seeds >= 2 or cited dispersion "
+                        "(scatter_ref, sigma_est, or se_est), unless [experiment].deterministic = true"
+                    ),
+                )
+            )
+    return issues

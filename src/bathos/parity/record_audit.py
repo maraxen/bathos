@@ -54,7 +54,9 @@ from bathos.parity.judgement import (
     judgement_root,
 )
 from bathos.parity.ledger import (
+    KIND_ATTRIBUTION,
     KIND_DECLARATION,
+    KIND_DISCREPANCY,
     ParityLedgerEntry,
     ParityLedgerError,
     read_entries,
@@ -103,7 +105,9 @@ def record_dispatch_actor(
     )
     did = dispatch_id.strip()
     if not _DISPATCH_RE.match(did):
-        raise AuditUsageError(f"Invalid dispatch_id {dispatch_id!r}; expected dsp_<16 lowercase hex>")
+        raise AuditUsageError(
+            f"Invalid dispatch_id {dispatch_id!r}; expected dsp_<16 lowercase hex>"
+        )
     seg = validate_safe_store_segment(did, "dispatch_id")
     target = store.root / "dispatches" / f"{seg}.json"
     payload = {
@@ -300,7 +304,9 @@ def _resolve_audit_inputs(
             if len(matched) == 1:
                 res_p, res_obj = matched[0]
             elif not matched:
-                raise AuditUsageError(f"No entry in --result-paths matches parity record {record_id!r}")
+                raise AuditUsageError(
+                    f"No entry in --result-paths matches parity record {record_id!r}"
+                )
             else:
                 raise AuditUsageError(
                     f"Multiple entries in --result-paths match parity record {record_id!r}"
@@ -315,7 +321,11 @@ def _resolve_audit_inputs(
         if res_p is None:
             candidates: list[Path] = []
             if d_p is not None:
-                stem = d_p.name[: -len(".parity.bth.toml")] if d_p.name.endswith(".parity.bth.toml") else d_p.stem
+                stem = (
+                    d_p.name[: -len(".parity.bth.toml")]
+                    if d_p.name.endswith(".parity.bth.toml")
+                    else d_p.stem
+                )
                 candidates.append(d_p.parent / f"{stem}.parity.result.json")
             candidates.append(store.root / "results" / f"{record_id}.result.json")
             candidates.append(store.root / "results" / f"{record_id}.parity.result.json")
@@ -368,7 +378,9 @@ def _resolve_audit_inputs(
         decl_dir = store.root / "declarations" / record_id
         has_ledger = any(e.record_id == record_id for e in read_entries(store.root))
         if not decl_dir.is_dir() and not has_ledger:
-            raise AuditUsageError(f"No parity record, result, or declaration found for {record_id!r}")
+            raise AuditUsageError(
+                f"No parity record, result, or declaration found for {record_id!r}"
+            )
 
     return store, record_id, res_obj, res_p, d_p, rep_p
 
@@ -415,7 +427,14 @@ def _load_known_dispatches(
                 pass
     for jsonl in (
         store.root / "dispatches.jsonl",
-        *([project_root / ".bth" / "dispatches.jsonl", project_root / ".praxia" / "dispatches.jsonl"] if project_root else []),
+        *(
+            [
+                project_root / ".bth" / "dispatches.jsonl",
+                project_root / ".praxia" / "dispatches.jsonl",
+            ]
+            if project_root
+            else []
+        ),
     ):
         if jsonl.is_file():
             for line in jsonl.read_text(encoding="utf-8").splitlines():
@@ -447,7 +466,12 @@ def _check_declaration_and_ledger(
             raw_bytes, declaration = load_parsed_declaration(decl_path)
             decl_sha = hashlib.sha256(raw_bytes).hexdigest()
         except Exception as exc:
-            _add_break(breaks, "SHA_MISMATCH", f"Declaration {decl_path} unreadable or invalid: {exc}", path=str(decl_path))
+            _add_break(
+                breaks,
+                "SHA_MISMATCH",
+                f"Declaration {decl_path} unreadable or invalid: {exc}",
+                path=str(decl_path),
+            )
 
     try:
         chain_verdict = verify_chain(store.root)
@@ -464,7 +488,9 @@ def _check_declaration_and_ledger(
         return declaration, decl_sha, [], None
 
     all_entries = read_entries(store.root)
-    decl_entries = [e for e in all_entries if e.kind == KIND_DECLARATION and e.record_id == record_id]
+    decl_entries = [
+        e for e in all_entries if e.kind == KIND_DECLARATION and e.record_id == record_id
+    ]
     if not decl_entries:
         _add_break(
             breaks,
@@ -482,7 +508,9 @@ def _check_declaration_and_ledger(
 
     matched_entry: ParityLedgerEntry | None = None
     if decl_sha is not None:
-        matched_entry = next((e for e in reversed(decl_entries) if e.declaration_sha256 == decl_sha), None)
+        matched_entry = next(
+            (e for e in reversed(decl_entries) if e.declaration_sha256 == decl_sha), None
+        )
         if matched_entry is None:
             _add_break(
                 breaks,
@@ -492,7 +520,9 @@ def _check_declaration_and_ledger(
                 actual_sha256=decl_sha,
             )
     elif expected_sha is not None:
-        matched_entry = next((e for e in reversed(decl_entries) if e.declaration_sha256 == expected_sha), None)
+        matched_entry = next(
+            (e for e in reversed(decl_entries) if e.declaration_sha256 == expected_sha), None
+        )
         if matched_entry is None:
             _add_break(
                 breaks,
@@ -543,7 +573,12 @@ def _check_declaration_and_ledger(
                 if declaration is None:
                     declaration = tomllib.loads(blob_bytes.decode("utf-8"))
                     decl_sha = sha_to_verify
-            except (FileNotFoundError, ValueError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+            except (
+                FileNotFoundError,
+                ValueError,
+                UnicodeDecodeError,
+                tomllib.TOMLDecodeError,
+            ) as exc:
                 _add_break(
                     breaks,
                     "SHA_MISMATCH",
@@ -567,7 +602,11 @@ def _check_declaration_and_ledger(
                 )
             else:
                 hw_idx, hw_entry = entry_pos[hw_id]
-                if isinstance(hw_hash, str) and hw_hash.strip() and hw_entry.entry_hash != hw_hash.strip():
+                if (
+                    isinstance(hw_hash, str)
+                    and hw_hash.strip()
+                    and hw_entry.entry_hash != hw_hash.strip()
+                ):
                     _add_break(
                         breaks,
                         "SHA_MISMATCH",
@@ -638,7 +677,11 @@ def _check_runs_env_inputs_and_order(
     result_path: Path | None = None,
     start_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
-    cells = [c for c in (result_obj.get("cells") or ()) if isinstance(c, Mapping)] if isinstance(result_obj, Mapping) else []
+    cells = (
+        [c for c in (result_obj.get("cells") or ()) if isinstance(c, Mapping)]
+        if isinstance(result_obj, Mapping)
+        else []
+    )
     if cell_filter:
         cells = [c for c in cells if str(c.get("cell_id", "")) == cell_filter]
 
@@ -665,9 +708,7 @@ def _check_runs_env_inputs_and_order(
 
     all_runs_by_id = _load_runs_by_id(cat_dir, candidate_run_ids) if candidate_run_ids else {}
     validity_by_id = (
-        resolve_validity(list(all_runs_by_id.keys()), catalog_dir=cat_dir)
-        if all_runs_by_id
-        else {}
+        resolve_validity(list(all_runs_by_id.keys()), catalog_dir=cat_dir) if all_runs_by_id else {}
     )
     run_supersession_edges = _load_run_supersession_edges(cat_dir) if candidate_run_ids else []
     expected_slug_norm = _resolve_audit_project_slug(
@@ -768,7 +809,12 @@ def _check_runs_env_inputs_and_order(
         if rid not in runs_by_id and rid in standalone_runs:
             runs_by_id[rid] = standalone_runs[rid]
         if rid not in runs_by_id:
-            _add_break(breaks, "RUN_MISSING", f"Evidence run {rid!r} missing from catalog {cat_dir}", run_id=rid)
+            _add_break(
+                breaks,
+                "RUN_MISSING",
+                f"Evidence run {rid!r} missing from catalog {cat_dir}",
+                run_id=rid,
+            )
 
     # Terminal status, ledger ordering, and declaration_blob_sha256 verification
     entry_dt = _parse_iso_utc(matched_entry.appended_at) if matched_entry is not None else None
@@ -785,9 +831,9 @@ def _check_runs_env_inputs_and_order(
             standalone_canon_sha = raw_cs.strip().lower()
     decl_canon_sha = (
         hashlib.sha256(
-            json.dumps(dict(declaration), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-                "utf-8"
-            )
+            json.dumps(
+                dict(declaration), sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
         )
         .hexdigest()
         .lower()
@@ -795,7 +841,11 @@ def _check_runs_env_inputs_and_order(
         else None
     )
 
-    decl_mode = str(declaration.get("parity", {}).get("mode", "")) if isinstance(declaration, Mapping) else ""
+    decl_mode = (
+        str(declaration.get("parity", {}).get("mode", ""))
+        if isinstance(declaration, Mapping)
+        else ""
+    )
     for rid, run in runs_by_id.items():
         run_status = getattr(run, "status", None)
         if run_status != "completed":
@@ -936,7 +986,8 @@ def _check_runs_env_inputs_and_order(
     active_manifests = [
         m
         for m in manifests
-        if str(m.get("run_id") or "").strip() not in cell_superseded_by_cell.get(str(m.get("cell_id", "")), set())
+        if str(m.get("run_id") or "").strip()
+        not in cell_superseded_by_cell.get(str(m.get("cell_id", "")), set())
         and str(m.get("run_id") or "").strip() not in globally_superseded_set
     ]
     env_shas: set[str] = set()
@@ -967,9 +1018,19 @@ def _check_runs_env_inputs_and_order(
             if isinstance(parsed_b, Mapping):
                 loaded_env_blobs.append((sha, parsed_b))
         except (FileNotFoundError, ValueError) as exc:
-            _add_break(breaks, "ENV_BLOB_MISSING", f"Environment blob {sha} missing or corrupt: {exc}", sha256=sha)
+            _add_break(
+                breaks,
+                "ENV_BLOB_MISSING",
+                f"Environment blob {sha} missing or corrupt: {exc}",
+                sha256=sha,
+            )
         except UnicodeDecodeError as exc:
-            _add_break(breaks, "ENV_BLOB_MISSING", f"Environment blob {sha} invalid UTF-8: {exc}", sha256=sha)
+            _add_break(
+                breaks,
+                "ENV_BLOB_MISSING",
+                f"Environment blob {sha} invalid UTF-8: {exc}",
+                sha256=sha,
+            )
 
     if isinstance(result_obj, Mapping) and isinstance(result_obj.get("declared_metrics"), Mapping):
         from packaging.utils import canonicalize_name
@@ -987,7 +1048,9 @@ def _check_runs_env_inputs_and_order(
                 pkgs = blob.get("packages")
                 if not isinstance(pkgs, Mapping):
                     continue
-                norm_pkgs = {canonicalize_name(str(k)): str(v) for k, v in pkgs.items() if isinstance(k, str)}
+                norm_pkgs = {
+                    canonicalize_name(str(k)): str(v) for k, v in pkgs.items() if isinstance(k, str)
+                }
                 if pkg_norm not in norm_pkgs:
                     continue
                 env_ver = norm_pkgs[pkg_norm]
@@ -1048,7 +1111,12 @@ def _check_runs_env_inputs_and_order(
             try:
                 store.get_bytes(sha)
             except ValueError as exc:
-                _add_break(breaks, "INPUT_SHA_MISMATCH", f"Input blob {sha} failed SHA verification: {exc}", sha256=sha)
+                _add_break(
+                    breaks,
+                    "INPUT_SHA_MISMATCH",
+                    f"Input blob {sha} failed SHA verification: {exc}",
+                    sha256=sha,
+                )
 
     superseded_runs_info: list[dict[str, Any]] = []
     for rid in sorted(globally_superseded_set):
@@ -1113,7 +1181,12 @@ def _check_judgements_actors_and_transcripts(
     seen_jids: set[str] = set()
     for block_path, raw_jid in req_blocks:
         if not isinstance(raw_jid, str) or not raw_jid.strip():
-            _add_break(breaks, "JUDGEMENT_MISSING", f"{block_path} is missing judgement_id", field=block_path)
+            _add_break(
+                breaks,
+                "JUDGEMENT_MISSING",
+                f"{block_path} is missing judgement_id",
+                field=block_path,
+            )
             continue
         jid = raw_jid.strip()
         if jid not in raw_by_id:
@@ -1144,13 +1217,10 @@ def _check_judgements_actors_and_transcripts(
             alts = jdata.get("alternatives")
             if not isinstance(alts, list) or not alts:
                 incomplete_keys.append("alternatives")
-        if (
-            step == AMEND_STEP
-            and (
-                not jdata.get("observed")
-                or not jdata.get("evidence")
-                or not str(jdata.get("why_original_wrong", "")).strip()
-            )
+        if step == AMEND_STEP and (
+            not jdata.get("observed")
+            or not jdata.get("evidence")
+            or not str(jdata.get("why_original_wrong", "")).strip()
         ):
             incomplete_keys.append("amend_fields")
 
@@ -1167,7 +1237,12 @@ def _check_judgements_actors_and_transcripts(
         # Actor / dispatch resolution
         actor = jdata.get("actor")
         if not isinstance(actor, Mapping):
-            _add_break(breaks, "ACTOR_UNRESOLVED", f"Judgement {jid!r} missing actor object", judgement_id=jid)
+            _add_break(
+                breaks,
+                "ACTOR_UNRESOLVED",
+                f"Judgement {jid!r} missing actor object",
+                judgement_id=jid,
+            )
         else:
             akind = str(actor.get("kind", "")).strip()
             aname = str(actor.get("name", "")).strip()
@@ -1201,7 +1276,12 @@ def _check_judgements_actors_and_transcripts(
         if isinstance(trace, Mapping):
             t_path = trace.get("transcript_source_path")
             t_sha = trace.get("transcript_archive_sha256")
-            if isinstance(t_path, str) and t_path.strip() and isinstance(t_sha, str) and t_sha.strip():
+            if (
+                isinstance(t_path, str)
+                and t_path.strip()
+                and isinstance(t_sha, str)
+                and t_sha.strip()
+            ):
                 try:
                     actual_sha, _disp = hash_transcript(t_path)
                     if actual_sha != t_sha.strip().lower():
@@ -1267,7 +1347,11 @@ def _check_amendments_and_registry(
         gi = result_obj.get("grade_inputs", {}) if isinstance(result_obj, Mapping) else {}
         as_of = str(gi.get("as_of") or datetime.now(UTC).isoformat())
         drift_rid = gi.get("drift_run_id") if isinstance(gi.get("drift_run_id"), str) else None
-        drift_sha = gi.get("drift_result_sha256") if isinstance(gi.get("drift_result_sha256"), str) else None
+        drift_sha = (
+            gi.get("drift_result_sha256")
+            if isinstance(gi.get("drift_result_sha256"), str)
+            else None
+        )
         mode = str(declaration.get("parity", {}).get("mode", ""))
         try:
             reg_check = evaluate_registry_drift(
@@ -1286,7 +1370,13 @@ def _check_amendments_and_registry(
                 reason="drift_missing_or_tampered",
             )
             return
-        if mode == "confirmatory" and reg_check.reason != "verified" or mode != "confirmatory" and reg_check.drift_record is not None and reg_check.reason != "verified":
+        if (
+            mode == "confirmatory"
+            and reg_check.reason != "verified"
+            or mode != "confirmatory"
+            and reg_check.drift_record is not None
+            and reg_check.reason != "verified"
+        ):
             _add_break(
                 breaks,
                 "REGISTRY_UNVERIFIED",
@@ -1320,7 +1410,9 @@ def _check_tier_chain(
         verify_report_tier_chain_in_memory(report)
     except ParityReportVerifyError as exc:
         msg = str(exc)
-        code = msg.split(" ", 1)[0] if msg.startswith("TIER_LINK_BROKEN:") else "TIER_LINK_BROKEN:T2"
+        code = (
+            msg.split(" ", 1)[0] if msg.startswith("TIER_LINK_BROKEN:") else "TIER_LINK_BROKEN:T2"
+        )
         _add_break(breaks, code, msg)
         return 0
 
@@ -1340,10 +1432,16 @@ def _check_tier_chain(
     try:
         t3_manifest = json.loads(store.get_bytes(bundle_sha).decode("utf-8"))
     except (FileNotFoundError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        _add_break(breaks, "TIER_LINK_BROKEN:T3", f"T3 bundle manifest {bundle_sha} missing or corrupt: {exc}")
+        _add_break(
+            breaks,
+            "TIER_LINK_BROKEN:T3",
+            f"T3 bundle manifest {bundle_sha} missing or corrupt: {exc}",
+        )
         return 0
     if not isinstance(t3_manifest, Mapping):
-        _add_break(breaks, "TIER_LINK_BROKEN:T3", f"T3 bundle manifest {bundle_sha} must be a JSON object")
+        _add_break(
+            breaks, "TIER_LINK_BROKEN:T3", f"T3 bundle manifest {bundle_sha} must be a JSON object"
+        )
         return 0
 
     absent_count = 0
@@ -1359,15 +1457,23 @@ def _check_tier_chain(
     for section, sha_key in audit_sections:
         entries = t3_manifest.get(section, [])
         if not isinstance(entries, list):
-            _add_break(breaks, "TIER_LINK_BROKEN:T3", f"T3 manifest section {section!r} must be a list")
+            _add_break(
+                breaks, "TIER_LINK_BROKEN:T3", f"T3 manifest section {section!r} must be a list"
+            )
             continue
         for idx, item in enumerate(entries):
             if not isinstance(item, Mapping):
-                _add_break(breaks, "TIER_LINK_BROKEN:T3", f"T3 manifest {section}[{idx}] must be an object")
+                _add_break(
+                    breaks, "TIER_LINK_BROKEN:T3", f"T3 manifest {section}[{idx}] must be an object"
+                )
                 continue
             status = item.get("status")
             member_sha = item.get(sha_key)
-            norm_sha = member_sha.strip().lower() if isinstance(member_sha, str) and member_sha.strip() else ""
+            norm_sha = (
+                member_sha.strip().lower()
+                if isinstance(member_sha, str) and member_sha.strip()
+                else ""
+            )
             if status == "absent":
                 absent_count += 1
             elif status == "metadata_only" and section == "metric_artifacts":
@@ -1381,7 +1487,11 @@ def _check_tier_chain(
                         section=section,
                         sha256=norm_sha,
                     )
-                elif not norm_sha or not isinstance(item.get("reason"), str) or not item["reason"].strip():
+                elif (
+                    not norm_sha
+                    or not isinstance(item.get("reason"), str)
+                    or not item["reason"].strip()
+                ):
                     _add_break(
                         breaks,
                         "TIER_LINK_BROKEN:T3",
@@ -1389,7 +1499,11 @@ def _check_tier_chain(
                     )
             elif status == "present":
                 if not norm_sha:
-                    _add_break(breaks, "TIER_LINK_BROKEN:T3", f"T3 present member {section}[{idx}] missing {sha_key}")
+                    _add_break(
+                        breaks,
+                        "TIER_LINK_BROKEN:T3",
+                        f"T3 present member {section}[{idx}] missing {sha_key}",
+                    )
                     continue
                 try:
                     store.get_bytes(norm_sha)
@@ -1431,7 +1545,9 @@ def _load_existing_audit_pointer(
         raw_bytes = pointer_file.read_bytes()
         obj = json.loads(raw_bytes.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ParityRecordAuditError(f"Existing audit pointer {pointer_file} is unreadable: {exc}") from exc
+        raise ParityRecordAuditError(
+            f"Existing audit pointer {pointer_file} is unreadable: {exc}"
+        ) from exc
     if not isinstance(obj, Mapping):
         raise ParityRecordAuditError(f"Existing audit pointer {pointer_file} must be a JSON object")
     sv = obj.get("schema_version")
@@ -1451,14 +1567,18 @@ def _load_existing_audit_pointer(
                 if isinstance(loaded, Mapping):
                     audit_obj = dict(loaded)
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise ParityRecordAuditError(f"Audit history file {hist_file} unreadable: {exc}") from exc
+                raise ParityRecordAuditError(
+                    f"Audit history file {hist_file} unreadable: {exc}"
+                ) from exc
         elif store.has(prev_sha):
             try:
                 loaded = json.loads(store.get_bytes(prev_sha).decode("utf-8"))
                 if isinstance(loaded, Mapping):
                     audit_obj = dict(loaded)
             except (FileNotFoundError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise ParityRecordAuditError(f"Audit CAS blob {prev_sha} unreadable: {exc}") from exc
+                raise ParityRecordAuditError(
+                    f"Audit CAS blob {prev_sha} unreadable: {exc}"
+                ) from exc
         if audit_obj is None:
             audit_obj = dict(obj)
         return dict(obj), audit_obj, prev_sha, None
@@ -1471,7 +1591,9 @@ def _load_existing_audit_pointer(
         if not _HEX64_RE.match(legacy_sha):
             legacy_sha = hashlib.sha256(raw_bytes).hexdigest()
         return None, dict(obj), legacy_sha, raw_bytes
-    raise ParityRecordAuditError(f"Unsupported audit pointer schema_version {sv!r} at {pointer_file}")
+    raise ParityRecordAuditError(
+        f"Unsupported audit pointer schema_version {sv!r} at {pointer_file}"
+    )
 
 
 def _coverage_from_audit(
@@ -1508,7 +1630,13 @@ def _coverage_from_audit(
     if isinstance(raw_sub, list):
         subchecks = {str(s) for s in raw_sub if str(s).strip()}
     else:
-        subchecks = {"declaration_ledger_chain", "runs_terminal_and_order", "env_blobs", "input_shas", "amendments"}
+        subchecks = {
+            "declaration_ledger_chain",
+            "runs_terminal_and_order",
+            "env_blobs",
+            "input_shas",
+            "amendments",
+        }
         if audit_obj.get("result_sha256"):
             subchecks.add("result_payload")
         if tiers:
@@ -1539,9 +1667,8 @@ def _check_pointer_regression(
     missing_tiers = sorted(prev_tiers - set(tiers_checked))
     missing_checks = sorted(prev_checks - set(checks_run))
     missing_subchecks = sorted(prev_subchecks - set(subchecks_run))
-    cell_filter_regressed = (
-        (prev_cf is None and cell_filter is not None)
-        or (prev_cf is not None and cell_filter is not None and prev_cf != cell_filter)
+    cell_filter_regressed = (prev_cf is None and cell_filter is not None) or (
+        prev_cf is not None and cell_filter is not None and prev_cf != cell_filter
     )
     cells_count_regressed = prev_cc is not None and cells_checked < prev_cc
 
@@ -1705,8 +1832,13 @@ def _anchor_audit_record(
         ws = resolve_workspace(anchor_dir)
         try:
             git_state = capture_git_state(ws.fs_root)
-            git_hash = str(getattr(git_state, "git_hash", None) or getattr(git_state, "commit", "failed:not_a_repo"))
-            git_branch = str(getattr(git_state, "git_branch", None) or getattr(git_state, "branch", "unknown"))
+            git_hash = str(
+                getattr(git_state, "git_hash", None)
+                or getattr(git_state, "commit", "failed:not_a_repo")
+            )
+            git_branch = str(
+                getattr(git_state, "git_branch", None) or getattr(git_state, "branch", "unknown")
+            )
             git_dirty = bool(getattr(git_state, "git_dirty", getattr(git_state, "dirty", False)))
         except Exception:
             git_hash = "failed:not_a_repo"
@@ -1885,6 +2017,19 @@ def _check_cleanroom_links(
                             session_id=sid,
                         )
 
+    imp_sids: set[str] = {
+        str(e.get("session_id") or "").strip()
+        for e in log_entries
+        if str(e.get("session_id") or "").strip()
+    }
+    if isinstance(cr_audit, Mapping):
+        for sess in cr_audit.get("sessions") or ():
+            if (
+                isinstance(sess, Mapping)
+                and str(sess.get("role") or "implementer").strip() == "implementer"
+                and str(sess.get("session_id") or "").strip()
+            ):
+                imp_sids.add(str(sess["session_id"]).strip())
     return {
         "deny_log_path": str(log_path),
         "deny_log_entry_count": len(log_entries),
@@ -1892,9 +2037,588 @@ def _check_cleanroom_links(
         "cleanroom_audit_sha256": (
             cr_audit.get("sha256") if isinstance(cr_audit, Mapping) else None
         ),
-        "level_achieved": cr_audit.get("level_achieved") if isinstance(cr_audit, Mapping) else None,
+        "level_achieved": (
+            cr_audit.get("level_achieved") if isinstance(cr_audit, Mapping) else None
+        ),
         "l3": cr_audit.get("l3") if isinstance(cr_audit, Mapping) else None,
+        "implementer_sessions": sorted(imp_sids),
     }
+
+
+def _check_negative_controls(
+    *,
+    store: ParityStore,
+    cat_dir: Path,
+    record_id: str,
+    declaration: Mapping[str, Any] | None,
+    result_obj: Mapping[str, Any] | None,
+    breaks: list[dict[str, Any]],
+) -> bool:
+    """Verify active NC pointer files and pinned ``nc_run_ids_by_use`` / ``first_nc_run_ids_by_use``."""
+    from bathos.parity.grader_kinds import _decode_nc_npz, _is_nc_snapshot_path, _nc_path
+
+    safe_rid = validate_safe_store_segment(record_id, "record_id")
+    nc_dir = store.root / "negative_controls" / safe_rid
+    gi = result_obj.get("grade_inputs") if isinstance(result_obj, Mapping) else None
+    gi_map = gi if isinstance(gi, Mapping) else {}
+    nc_by_use = gi_map.get("nc_run_ids_by_use")
+    first_nc_by_use = gi_map.get("first_nc_run_ids_by_use")
+
+    has_expect_cells = False
+    nc_ids_by_use: dict[str, list[str]] = {}
+    if isinstance(declaration, Mapping):
+        for u in declaration.get("use") or ():
+            if not isinstance(u, Mapping):
+                continue
+            uid = str(u.get("id") or "").strip()
+            nc_ids: list[str] = []
+            neg = u.get("negative_control")
+            if isinstance(neg, Mapping):
+                if neg.get("expect_cells") is not None:
+                    has_expect_cells = True
+                if isinstance(neg.get("id"), str) and neg["id"].strip():
+                    nc_ids.append(neg["id"].strip())
+            negs = u.get("negative_controls")
+            if isinstance(negs, list):
+                for n in negs:
+                    if isinstance(n, Mapping):
+                        if n.get("expect_cells") is not None:
+                            has_expect_cells = True
+                        if isinstance(n.get("id"), str) and n["id"].strip():
+                            nc_ids.append(n["id"].strip())
+            if uid and nc_ids:
+                nc_ids_by_use[uid] = nc_ids
+
+    if (
+        not nc_dir.is_dir()
+        and not isinstance(nc_by_use, Mapping)
+        and not isinstance(first_nc_by_use, Mapping)
+        and not has_expect_cells
+    ):
+        return False
+
+    referenced_rids: set[str] = set()
+
+    def _verify_nc_pair(
+        json_p: Path, npz_p: Path, *, expected_rid: str | None = None
+    ) -> str | None:
+        if not json_p.is_file():
+            _add_break(
+                breaks,
+                "NC_EVIDENCE_UNVERIFIED",
+                f"Negative control evidence JSON missing at {json_p}",
+                path=str(json_p),
+            )
+            return None
+        try:
+            payload = json.loads(json_p.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            _add_break(
+                breaks,
+                "NC_EVIDENCE_UNVERIFIED",
+                f"Negative control evidence JSON unreadable at {json_p}: {exc}",
+                path=str(json_p),
+            )
+            return None
+        if not isinstance(payload, Mapping):
+            _add_break(
+                breaks,
+                "NC_EVIDENCE_UNVERIFIED",
+                f"Negative control evidence JSON at {json_p} must be an object",
+                path=str(json_p),
+            )
+            return None
+        rid_found = str(payload.get("nc_run_id") or payload.get("run_id") or "").strip()
+        if not rid_found:
+            _add_break(
+                breaks,
+                "NC_EVIDENCE_UNVERIFIED",
+                f"Negative control evidence JSON at {json_p} missing nc_run_id/run_id",
+                path=str(json_p),
+            )
+            return None
+        if expected_rid is not None and rid_found != expected_rid:
+            _add_break(
+                breaks,
+                "NC_EVIDENCE_UNVERIFIED",
+                f"Negative control evidence at {json_p} has nc_run_id={rid_found!r}, expected {expected_rid!r}",
+                path=str(json_p),
+                run_id=rid_found,
+            )
+            return rid_found
+        if not npz_p.is_file():
+            _add_break(
+                breaks,
+                "NC_EVIDENCE_UNVERIFIED",
+                f"Negative control evidence arrays missing at {npz_p}",
+                path=str(npz_p),
+                run_id=rid_found,
+            )
+            return rid_found
+        try:
+            decoded_nc = _decode_nc_npz(npz_p)
+        except Exception as exc:
+            _add_break(
+                breaks,
+                "NC_EVIDENCE_UNVERIFIED",
+                f"Negative control evidence arrays unreadable at {npz_p}: {exc}",
+                path=str(npz_p),
+                run_id=rid_found,
+            )
+        else:
+            if decoded_nc is None:
+                _add_break(
+                    breaks,
+                    "NC_EVIDENCE_UNVERIFIED",
+                    f"Negative control evidence arrays corrupt or truncated at {npz_p}",
+                    path=str(npz_p),
+                    run_id=rid_found,
+                )
+        return rid_found
+
+    if nc_dir.is_dir():
+        for jp in sorted(nc_dir.glob("*.json")):
+            if jp.name.startswith("."):
+                continue
+            try:
+                raw_pl = json.loads(jp.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                raw_pl = None
+            if isinstance(raw_pl, Mapping) and _is_nc_snapshot_path(jp, raw_pl):
+                continue
+            npz_p = jp.with_suffix(".arrays.npz")
+            rid_f = _verify_nc_pair(jp, npz_p)
+            if rid_f:
+                referenced_rids.add(rid_f)
+
+    for map_key, raw_map in (
+        ("nc_run_ids_by_use", nc_by_use),
+        ("first_nc_run_ids_by_use", first_nc_by_use),
+    ):
+        if raw_map is None:
+            continue
+        if not isinstance(raw_map, Mapping):
+            _add_break(
+                breaks,
+                "NC_EVIDENCE_UNVERIFIED",
+                f"grade_inputs.{map_key} must be a mapping",
+            )
+            continue
+        for uid, rids in sorted(raw_map.items()):
+            if not isinstance(rids, Sequence) or isinstance(rids, (str, bytes)):
+                _add_break(
+                    breaks,
+                    "NC_EVIDENCE_UNVERIFIED",
+                    f"grade_inputs.{map_key}[{uid!r}] must be a list of run IDs",
+                )
+                continue
+            nc_ids = nc_ids_by_use.get(str(uid), [])
+            for idx, raw_rid in enumerate(rids):
+                nc_rid = str(raw_rid or "").strip()
+                if not nc_rid:
+                    _add_break(
+                        breaks,
+                        "NC_EVIDENCE_UNVERIFIED",
+                        f"grade_inputs.{map_key}[{uid!r}] contains empty nc_run_id",
+                    )
+                    continue
+                nc_id = (
+                    nc_ids[idx] if idx < len(nc_ids) else (nc_ids[0] if len(nc_ids) == 1 else None)
+                )
+                try:
+                    snap_j, snap_npz = _nc_path(
+                        store, record_id, str(uid), nc_id=nc_id, nc_run_id=nc_rid
+                    )
+                    if not snap_j.is_file():
+                        act_j, act_npz = _nc_path(store, record_id, str(uid), nc_id=nc_id)
+                        if act_j.is_file():
+                            snap_j, snap_npz = act_j, act_npz
+                except ValueError as exc:
+                    _add_break(
+                        breaks,
+                        "NC_EVIDENCE_UNVERIFIED",
+                        f"Unsafe NC pointer in grade_inputs.{map_key}[{uid!r}]: {exc}",
+                    )
+                    continue
+                found_rid = _verify_nc_pair(snap_j, snap_npz, expected_rid=nc_rid)
+                if found_rid:
+                    referenced_rids.add(found_rid)
+
+    if referenced_rids and cat_dir.is_dir():
+        runs_map = _load_runs_by_id(cat_dir, sorted(referenced_rids))
+        standalone_runs, _ = _load_standalone_runs(store, record_id=record_id)
+        for rid in sorted(referenced_rids):
+            r_obj = runs_map.get(rid) or standalone_runs.get(rid)
+            if r_obj is None:
+                _add_break(
+                    breaks,
+                    "NC_EVIDENCE_UNVERIFIED",
+                    f"Negative control run {rid!r} missing from catalog {cat_dir}",
+                    run_id=rid,
+                )
+            elif getattr(r_obj, "status", None) != "completed":
+                _add_break(
+                    breaks,
+                    "NC_EVIDENCE_UNVERIFIED",
+                    f"Negative control run {rid!r} has non-terminal status {getattr(r_obj, 'status', None)!r}",
+                    run_id=rid,
+                )
+    return True
+
+
+def _check_discrepancies_and_attributions(
+    *,
+    store: ParityStore,
+    record_id: str,
+    declaration: Mapping[str, Any] | None,
+    decl_path: Path | None,
+    result_obj: Mapping[str, Any] | None,
+    cleanroom_links: Mapping[str, Any] | None,
+    breaks: list[dict[str, Any]],
+    cat_dir: Path | None = None,
+) -> bool:
+    """Verify discrepancy/judgement integrity, Stage-A/B ledger chains, and clean-room redaction (#4128)."""
+    from bathos.parity.discrepancy import (
+        DiscrepancyError,
+        attribution_entry_sha256,
+        discover_discrepancies_path,
+        discrepancy_entry_sha256,
+        find_linked_attributions,
+        hypothesis_sha256,
+        load_discrepancies,
+        parse_discrepancies_toml,
+        redact_discrepancies_for_implementer,
+    )
+    from bathos.parity.judgement import (
+        JudgementError,
+        validate_recorded_judgement_without_actor_check,
+    )
+    from bathos.parity.schema import is_sha256_hex
+
+    gi = result_obj.get("grade_inputs") if isinstance(result_obj, Mapping) else None
+    gi_map = gi if isinstance(gi, Mapping) else {}
+    raw_disc_sha = gi_map.get("discrepancies_sha256")
+    raw_reg_disc_sha = gi_map.get("registered_discrepancies_sha256")
+    l_mark = str(gi_map.get("ledger_high_water_mark") or "").strip() or None
+    j_mark = str(gi_map.get("judgement_high_water_mark") or "").strip() or None
+
+    gates = result_obj.get("gates") if isinstance(result_obj, Mapping) else ()
+    g21_active = isinstance(gates, Sequence) and any(
+        isinstance(g, Mapping) and g.get("code") == "G21" and g.get("stage") != "not_active"
+        for g in gates
+    )
+    disk_disc_path = discover_discrepancies_path(decl_path) if decl_path is not None else None
+    has_any_disc = bool(raw_disc_sha or raw_reg_disc_sha or disk_disc_path is not None)
+    if not has_any_disc and not g21_active:
+        return False
+
+    discrepancy_doc: dict[str, Any] | None = None
+    for sha_key, raw_sha in (
+        ("discrepancies_sha256", raw_disc_sha),
+        ("registered_discrepancies_sha256", raw_reg_disc_sha),
+    ):
+        if raw_sha is None:
+            continue
+        if not isinstance(raw_sha, str) or not is_sha256_hex(raw_sha.strip().lower()):
+            _add_break(
+                breaks,
+                "DISCREPANCY_JUDGEMENT_INVALID",
+                f"grade_inputs.{sha_key} has invalid SHA-256 {raw_sha!r}",
+            )
+            continue
+        norm_sha = raw_sha.strip().lower()
+        if not store.has(norm_sha):
+            _add_break(
+                breaks,
+                "DISCREPANCY_JUDGEMENT_INVALID",
+                f"Missing CAS blob for grade_inputs.{sha_key} ({norm_sha})",
+            )
+            continue
+        try:
+            parsed = parse_discrepancies_toml(store.get_bytes(norm_sha))
+        except DiscrepancyError as exc:
+            _add_break(
+                breaks,
+                "DISCREPANCY_JUDGEMENT_INVALID",
+                f"Unparseable CAS discrepancies blob for grade_inputs.{sha_key}: {exc}",
+            )
+            continue
+        if sha_key == "discrepancies_sha256" and discrepancy_doc is None:
+            discrepancy_doc = parsed
+
+    if discrepancy_doc is None and disk_disc_path is not None:
+        try:
+            _, discrepancy_doc = load_discrepancies(disk_disc_path)
+        except DiscrepancyError as exc:
+            _add_break(
+                breaks,
+                "DISCREPANCY_JUDGEMENT_INVALID",
+                f"Unparseable discrepancies file {disk_disc_path}: {exc}",
+                path=str(disk_disc_path),
+            )
+            return True
+
+    if discrepancy_doc is None:
+        return bool(raw_disc_sha or raw_reg_disc_sha)
+
+    entries = discrepancy_doc.get("discrepancy") or ()
+    has_attr = bool(discrepancy_doc.get("attribution"))
+    if not entries and not has_attr:
+        return bool(raw_disc_sha or raw_reg_disc_sha)
+
+    try:
+        ledger_entries = read_entries(store.root)
+    except ParityLedgerError:
+        ledger_entries = []
+
+    disc_ledger_by_eid: dict[str, tuple[ParityLedgerEntry, dict[str, Any]]] = {}
+    attr_ledger_by_did: dict[str, list[dict[str, Any]]] = {}
+    for le in ledger_entries:
+        if le.record_id != record_id:
+            continue
+        if l_mark is not None and le.entry_id > l_mark:
+            continue
+        try:
+            pl = json.loads(le.payload)
+        except (ValueError, TypeError):
+            pl = {}
+        if not isinstance(pl, dict):
+            pl = {}
+        if le.kind == KIND_DISCREPANCY:
+            disc_ledger_by_eid[le.entry_id] = (le, pl)
+        elif le.kind == KIND_ATTRIBUTION:
+            did_pl = str(pl.get("discrepancy_id", "")).strip()
+            if did_pl:
+                attr_ledger_by_did.setdefault(did_pl, []).append(pl)
+
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        did = str(entry.get("id", "")).strip()
+        kind = str(entry.get("kind", "")).strip()
+        jid = str(entry.get("judgement_id", "")).strip()
+        if jid:
+            try:
+                validate_recorded_judgement_without_actor_check(
+                    store.root,
+                    jid,
+                    "resolve_discrepancy",
+                    up_to=j_mark,
+                )
+            except JudgementError as exc:
+                _add_break(
+                    breaks,
+                    "DISCREPANCY_JUDGEMENT_INVALID",
+                    f"Discrepancy {did!r} judgement_id {jid!r} failed validation: {exc}",
+                    discrepancy_id=did,
+                    judgement_id=jid,
+                )
+        elif kind == "policy_difference":
+            _add_break(
+                breaks,
+                "DISCREPANCY_JUDGEMENT_INVALID",
+                f"Discrepancy {did!r} has kind='policy_difference' without required judgement_id",
+                discrepancy_id=did,
+            )
+
+        created_id = str(entry.get("created", "")).strip()
+        pb = str(entry.get("prediction_basis", "")).strip()
+        if created_id:
+            rec_pair = disc_ledger_by_eid.get(created_id)
+            if rec_pair is None or str(rec_pair[1].get("discrepancy_id", "")) != did:
+                _add_break(
+                    breaks,
+                    "DISCREPANCY_JUDGEMENT_INVALID",
+                    f"Discrepancy {did!r} created={created_id!r} missing from KIND_DISCREPANCY ledger",
+                    discrepancy_id=did,
+                )
+                continue
+            le, pl = rec_pair
+            frozen_pb = str(pl.get("prediction_basis") or pb or "").strip()
+            if frozen_pb == "pre_ablation":
+                linked_attrs = find_linked_attributions(discrepancy_doc, did)
+                raw_pcells = pl.get("resolved_predicted_cell_ids") or ()
+                frozen_pcells = (
+                    [str(c) for c in raw_pcells]
+                    if isinstance(raw_pcells, Sequence) and not isinstance(raw_pcells, (str, bytes))
+                    else []
+                )
+                cur_hyp = hypothesis_sha256(
+                    entry,
+                    resolved_predicted_cell_ids=frozen_pcells,
+                    linked_attributions=linked_attrs,
+                )
+                if cur_hyp != str(pl.get("hypothesis_sha256", "")):
+                    _add_break(
+                        breaks,
+                        "DISCREPANCY_JUDGEMENT_INVALID",
+                        f"Discrepancy {did!r} hypothesis_sha256 diverged from Stage-A freeze {created_id!r}",
+                        discrepancy_id=did,
+                    )
+                cur_entry_sha = discrepancy_entry_sha256(entry)
+                has_stage_b = bool(
+                    entry.get("our_test_run_id")
+                    or entry.get("reproduction_run_id")
+                    or entry.get("effect")
+                    or any(
+                        isinstance(arm, Mapping) and bool(arm.get("run_id"))
+                        for attr in linked_attrs
+                        for arm in (attr.get("arms") or ())
+                    )
+                    or (pl.get("entry_sha256") and cur_entry_sha != pl.get("entry_sha256"))
+                )
+                if has_stage_b:
+                    attr_pls = attr_ledger_by_did.get(did, [])
+                    exp_attr_sha = attribution_entry_sha256(entry, linked_attrs)
+                    if not attr_pls or (
+                        str(attr_pls[-1].get("hypothesis_sha256", ""))
+                        != str(pl.get("hypothesis_sha256", ""))
+                        or str(attr_pls[-1].get("entry_sha256", "")) != cur_entry_sha
+                        or str(attr_pls[-1].get("attribution_sha256", "")) != exp_attr_sha
+                    ):
+                        _add_break(
+                            breaks,
+                            "DISCREPANCY_JUDGEMENT_INVALID",
+                            f"Discrepancy {did!r} Stage-B KIND_ATTRIBUTION ledger entry missing or mismatched",
+                            discrepancy_id=did,
+                        )
+            elif frozen_pb in ("pre_results", "post_hoc"):
+                cur_entry_sha = discrepancy_entry_sha256(entry)
+                if cur_entry_sha != le.declaration_sha256 or (
+                    pl.get("entry_sha256") and cur_entry_sha != str(pl.get("entry_sha256"))
+                ):
+                    _add_break(
+                        breaks,
+                        "DISCREPANCY_JUDGEMENT_INVALID",
+                        f"Discrepancy {did!r} entry_sha256 diverged from KIND_DISCREPANCY freeze {created_id!r}",
+                        discrepancy_id=did,
+                    )
+
+    if _record_is_clean_room(declaration, result_obj):
+        try:
+            view = redact_discrepancies_for_implementer(
+                discrepancy_doc,
+                references=(
+                    declaration.get("reference") or () if isinstance(declaration, Mapping) else ()
+                ),
+            )
+        except DiscrepancyError as exc:
+            _add_break(
+                breaks,
+                "DISCREPANCY_JUDGEMENT_INVALID",
+                f"Clean-room discrepancy redaction leak detected: {exc}",
+            )
+        else:
+            if isinstance(cleanroom_links, Mapping):
+                l3 = cleanroom_links.get("l3")
+                if isinstance(l3, Mapping):
+                    expected_impl_sha = l3.get("implementer_view_sha256")
+                    if (
+                        isinstance(expected_impl_sha, str)
+                        and expected_impl_sha.strip()
+                        and expected_impl_sha.strip() != view.implementer_view_sha256
+                    ):
+                        _add_break(
+                            breaks,
+                            "DISCREPANCY_JUDGEMENT_INVALID",
+                            f"Clean-room L3 implementer_view_sha256 {expected_impl_sha!r} != {view.implementer_view_sha256!r}",
+                        )
+
+    if has_attr:
+        from bathos.parity.attribution import AttributionError, load_ablation_evidence_for_record
+
+        try:
+            ab_manifests = load_ablation_evidence_for_record(store, record_id)
+        except AttributionError as exc:
+            _add_break(
+                breaks,
+                "DISCREPANCY_JUDGEMENT_INVALID",
+                f"Ablation evidence tampered or missing for record {record_id!r}: {exc}",
+            )
+            ab_manifests = {}
+        arm_run_ids: list[str] = []
+        for attr_s in discrepancy_doc.get("attribution") or ():
+            if not isinstance(attr_s, Mapping):
+                continue
+            for arm in attr_s.get("arms") or ():
+                if not isinstance(arm, Mapping):
+                    continue
+                aid = str(arm.get("id") or "").strip()
+                if aid == "baseline":
+                    continue
+                rid = str(arm.get("run_id") or "").strip()
+                if rid and rid not in arm_run_ids:
+                    arm_run_ids.append(rid)
+        arm_runs_by_id = (
+            _load_runs_by_id(cat_dir, arm_run_ids) if (cat_dir is not None and arm_run_ids) else {}
+        )
+        imp_sessions = (
+            {
+                str(s).strip()
+                for s in (cleanroom_links.get("implementer_sessions") or ())
+                if str(s).strip()
+            }
+            if isinstance(cleanroom_links, Mapping)
+            else set()
+        )
+        for attr_s in discrepancy_doc.get("attribution") or ():
+            if not isinstance(attr_s, Mapping):
+                continue
+            sid = str(attr_s.get("id") or "").strip()
+            for arm in attr_s.get("arms") or ():
+                if not isinstance(arm, Mapping):
+                    continue
+                aid = str(arm.get("id") or "").strip()
+                if aid == "baseline":
+                    continue
+                rid = str(arm.get("run_id") or "").strip()
+                if not rid or not any(a == aid and r == rid for (a, _c, r) in ab_manifests):
+                    _add_break(
+                        breaks,
+                        "DISCREPANCY_JUDGEMENT_INVALID",
+                        f"Attribution suite {sid!r} arm {aid!r} (run_id={rid!r}) missing ablations/ manifest",
+                    )
+                    continue
+                if cat_dir is not None:
+                    r_obj = arm_runs_by_id.get(rid)
+                    if r_obj is None or getattr(r_obj, "status", None) != "completed":
+                        _add_break(
+                            breaks,
+                            "DISCREPANCY_JUDGEMENT_INVALID",
+                            f"Attribution suite {sid!r} arm {aid!r} run {rid!r} missing or non-completed in catalog",
+                            run_id=rid,
+                        )
+                        continue
+                    if imp_sessions:
+                        raw_meta = getattr(r_obj, "metadata", None)
+                        meta_d: dict[str, Any] = {}
+                        if isinstance(raw_meta, Mapping):
+                            meta_d = dict(raw_meta)
+                        elif isinstance(raw_meta, str) and raw_meta.strip():
+                            with contextlib.suppress(ValueError, TypeError):
+                                loaded_m = json.loads(raw_meta)
+                                if isinstance(loaded_m, Mapping):
+                                    meta_d = dict(loaded_m)
+                        raw_actor = meta_d.get("actor")
+                        actor_m: Mapping[str, Any] = (
+                            raw_actor if isinstance(raw_actor, Mapping) else {}
+                        )
+                        arm_sess = str(
+                            getattr(r_obj, "agent_session", None)
+                            or meta_d.get("session_id")
+                            or actor_m.get("session_id")
+                            or ""
+                        ).strip()
+                        if arm_sess and arm_sess in imp_sessions:
+                            _add_break(
+                                breaks,
+                                "DISCREPANCY_JUDGEMENT_INVALID",
+                                f"Attribution suite {sid!r} arm {aid!r} run {rid!r} executed in clean-room implementer session {arm_sess!r}",
+                                run_id=rid,
+                                session_id=arm_sess,
+                            )
+
+    return True
 
 
 def audit_parity_record(
@@ -1920,19 +2644,23 @@ def audit_parity_record(
             raise AuditUsageError("force_regression_reason must be a non-empty string")
         norm_force_reason = force_regression_reason.strip()
 
-    store, record_id, result_obj, resolved_res_p, resolved_decl_p, resolved_rep_p = _resolve_audit_inputs(
-        target,
-        parity_store=parity_store,
-        decl_path=decl_path,
-        result_path=result_path,
-        result_paths=result_paths,
-        report_path=report_path,
-        start_dir=start_dir,
+    store, record_id, result_obj, resolved_res_p, resolved_decl_p, resolved_rep_p = (
+        _resolve_audit_inputs(
+            target,
+            parity_store=parity_store,
+            decl_path=decl_path,
+            result_path=result_path,
+            result_paths=result_paths,
+            report_path=report_path,
+            start_dir=start_dir,
+        )
     )
     if catalog_dir is not None and not str(catalog_dir).strip():
         raise AuditUsageError("Catalog directory path must not be empty (--catalog-dir)")
     cat_dir = _resolve_catalog_dir(catalog_dir)
-    require_cat = (catalog_dir is not None) if _require_catalog_exists is None else _require_catalog_exists
+    require_cat = (
+        (catalog_dir is not None) if _require_catalog_exists is None else _require_catalog_exists
+    )
     if require_cat and not cat_dir.is_dir():
         raise AuditUsageError(f"Catalog directory not found: {cat_dir}")
 
@@ -1965,7 +2693,9 @@ def audit_parity_record(
         start_dir=start_dir,
     )
 
-    project_root = resolve_workspace(resolved_decl_p.parent).fs_root if resolved_decl_p is not None else None
+    project_root = (
+        resolve_workspace(resolved_decl_p.parent).fs_root if resolved_decl_p is not None else None
+    )
     _check_judgements_actors_and_transcripts(
         store=store,
         declaration=declaration,
@@ -1999,6 +2729,26 @@ def audit_parity_record(
         breaks=breaks,
     )
 
+    nc_checked = _check_negative_controls(
+        store=store,
+        cat_dir=cat_dir,
+        record_id=record_id,
+        declaration=declaration,
+        result_obj=result_obj,
+        breaks=breaks,
+    )
+
+    disc_checked = _check_discrepancies_and_attributions(
+        store=store,
+        record_id=record_id,
+        declaration=declaration,
+        decl_path=resolved_decl_p,
+        result_obj=result_obj,
+        cleanroom_links=cleanroom_links,
+        breaks=breaks,
+        cat_dir=cat_dir,
+    )
+
     tier_chain_checked = resolved_rep_p is not None and resolved_rep_p.is_file()
     checks_run_set = {"declaration_ledger", "runs_env_inputs", "amendments_registry"}
     subchecks_set = {
@@ -2027,6 +2777,10 @@ def audit_parity_record(
     if cleanroom_links is not None:
         checks_run_set.add("cleanroom_links")
         subchecks_set.update({"cleanroom_deny_log", "cleanroom_l3_audit"})
+    if nc_checked:
+        subchecks_set.add("nc_evidence")
+    if disc_checked:
+        subchecks_set.add("discrepancies_judgements")
 
     checks_run = sorted(checks_run_set)
     subchecks_run = sorted(subchecks_set)
@@ -2085,7 +2839,11 @@ def audit_parity_record(
             {
                 "force_regression_reason": norm_force_reason,
                 "regressed_from_audit_sha256": prev_sha,
-                **({"regression_details": regression_details} if regression_details is not None else {}),
+                **(
+                    {"regression_details": regression_details}
+                    if regression_details is not None
+                    else {}
+                ),
             }
             if norm_force_reason is not None
             else {}

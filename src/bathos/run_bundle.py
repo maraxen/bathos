@@ -40,6 +40,7 @@ import zstandard
 from bathos.config import default_catalog_dir, find_project_config, load_project_config
 from bathos.errors import (
     RunBundleInvalidError,
+    RunBundleLegacyCatalogError,
     RunBundleTamperedError,
     RunBundleUnsafePathError,
     RunImportConflictError,
@@ -229,7 +230,11 @@ def _probe_sidecar_bytes(
     if _SAFE_SHA256_RE.fullmatch(sidecar_sha256):
         candidates.extend(
             [
-                Path.home() / ".bth" / "sidecar-cache" / sidecar_sha256[:2] / f"{sidecar_sha256}.bth.toml",
+                Path.home()
+                / ".bth"
+                / "sidecar-cache"
+                / sidecar_sha256[:2]
+                / f"{sidecar_sha256}.bth.toml",
                 Path.home() / ".bth" / "sidecar-cache" / f"{sidecar_sha256}.bth.toml",
                 catalog_dir / "sidecars" / "snapshots" / f"{sidecar_sha256}.bth.toml",
             ]
@@ -264,7 +269,9 @@ def _probe_sidecar_bytes(
             if lookup.data is not None and _sha256_bytes(lookup.data) == sidecar_sha256:
                 return lookup.data, None
         except Exception as exc:
-            logger.debug("Could not resolve sidecar bytes from lock_ref for run %s: %s", run_id, exc)
+            logger.debug(
+                "Could not resolve sidecar bytes from lock_ref for run %s: %s", run_id, exc
+            )
 
     return None, None
 
@@ -794,9 +801,7 @@ def export_run_bundle(
         try:
             run_row = _resolve_log_run_row(con, run_id, project)
             events = _collect_log_causal_closure(con, run_row, with_campaign=with_campaign)
-            campaign_ctx = _build_campaign_context_log(
-                con, run_row, with_campaign=with_campaign
-            )
+            campaign_ctx = _build_campaign_context_log(con, run_row, with_campaign=with_campaign)
         finally:
             con.close()
         source_mode = "log"
@@ -844,9 +849,7 @@ def export_run_bundle(
         "included": sidecar_bytes is not None,
         "recorded_path": sc_path,
         "sha256": sc_sha,
-        "missing_reason": (
-            None if (sidecar_bytes is not None or not sc_sha) else "unavailable"
-        ),
+        "missing_reason": (None if (sidecar_bytes is not None or not sc_sha) else "unavailable"),
     }
 
     # Build events.jsonl + canonical event digests
@@ -886,9 +889,7 @@ def export_run_bundle(
                 if ep.is_file():
                     blob_file = ep
             if blob_file is None:
-                raise RunBundleInvalidError(
-                    f"Output blob missing for run {full_run_id}: {relpath}"
-                )
+                raise RunBundleInvalidError(f"Output blob missing for run {full_run_id}: {relpath}")
             payload = blob_file.read_bytes()
             actual_sha = _sha256_bytes(payload)
             if actual_sha != entry.sha256:
@@ -1045,9 +1046,7 @@ def _open_tar_stream(raw_fh: Any):
     return None, tarfile.open(fileobj=raw_fh, mode="r:")
 
 
-def _read_and_validate_archive(
-    bundle_path: Path, *, max_output_bytes: int
-) -> dict[str, bytes]:
+def _read_and_validate_archive(bundle_path: Path, *, max_output_bytes: int) -> dict[str, bytes]:
     if not bundle_path.is_file():
         raise RunBundleInvalidError(f"Bundle file does not exist: {bundle_path}")
 
@@ -1278,15 +1277,16 @@ def _verify_bundle_in_memory(
                         f"{ev_kind!r} for entity={ev_entity!r}"
                     )
             elif ev_kind.startswith("output_copy."):
-                if not (isinstance(ev_entity, list) and len(ev_entity) >= 1 and ev_entity[0] == run_id):
+                if not (
+                    isinstance(ev_entity, list) and len(ev_entity) >= 1 and ev_entity[0] == run_id
+                ):
                     raise RunBundleInvalidError(
                         f"Single-run bundle for {run_id!r} cannot contain foreign output_copy event "
                         f"{ev_kind!r} for entity={ev_entity!r}"
                     )
-            elif (
-                ev_kind in (_CAMPAIGN_EVENT_KINDS | {"campaign.run_added", "campaign_run.imported"})
-                or ev_kind.startswith("campaign_edge.")
-            ):
+            elif ev_kind in (
+                _CAMPAIGN_EVENT_KINDS | {"campaign.run_added", "campaign_run.imported"}
+            ) or ev_kind.startswith("campaign_edge."):
                 raise RunBundleInvalidError(
                     f"Single-run bundle without campaign context cannot contain campaign event {ev_kind!r}"
                 )
@@ -1315,20 +1315,30 @@ def _verify_bundle_in_memory(
 
     if sidecar_included:
         if sidecar_bytes is None:
-            raise RunBundleTamperedError("manifest.sidecar.included is true but sidecar.bth.toml missing")
+            raise RunBundleTamperedError(
+                "manifest.sidecar.included is true but sidecar.bth.toml missing"
+            )
         actual_sc_sha = _sha256_bytes(sidecar_bytes)
         if actual_sc_sha != sidecar_meta.get("sha256"):
-            raise RunBundleTamperedError("sidecar.bth.toml SHA-256 mismatch against manifest.sidecar.sha256")
+            raise RunBundleTamperedError(
+                "sidecar.bth.toml SHA-256 mismatch against manifest.sidecar.sha256"
+            )
         if run_sidecar_sha and actual_sc_sha != run_sidecar_sha:
-            raise RunBundleTamperedError("sidecar.bth.toml SHA-256 mismatch against run.sidecar_sha256")
+            raise RunBundleTamperedError(
+                "sidecar.bth.toml SHA-256 mismatch against run.sidecar_sha256"
+            )
     elif sidecar_bytes is not None:
-        raise RunBundleTamperedError("sidecar.bth.toml present in archive but manifest.sidecar.included is false")
+        raise RunBundleTamperedError(
+            "sidecar.bth.toml present in archive but manifest.sidecar.included is false"
+        )
 
     # Resolve local checkout sidecar first by SHA-256
     local_sidecar_path: Path | None = None
     if run_sidecar_sha:
         if sidecar_meta.get("sha256") and sidecar_meta.get("sha256") != run_sidecar_sha:
-            raise RunBundleTamperedError("manifest.sidecar.sha256 disagrees with run.sidecar_sha256")
+            raise RunBundleTamperedError(
+                "manifest.sidecar.sha256 disagrees with run.sidecar_sha256"
+            )
         _found_bytes, local_sidecar_path = _probe_sidecar_bytes(
             sidecar_path=run_sidecar_path,
             sidecar_sha256=run_sidecar_sha,
@@ -1363,9 +1373,7 @@ def _verify_bundle_in_memory(
         manifest_out_map[rel] = (item.get("sha256"), item.get("size_bytes"), item.get("phase"))
 
     if manifest_out_map != expected_out_map:
-        raise RunBundleTamperedError(
-            "manifest.outputs does not match reference_hashes(events)"
-        )
+        raise RunBundleTamperedError("manifest.outputs does not match reference_hashes(events)")
 
     include_outputs = bool(manifest.get("include_outputs"))
     blob_members = {
@@ -1458,10 +1466,7 @@ def _load_catalog_events_for_equivocation(
         return {}, []
     con = connect_read(cd, wire_validity=False)
     try:
-        event_cols = {
-            str(r[1])
-            for r in con.execute("PRAGMA table_info('events')").fetchall()
-        }
+        event_cols = {str(r[1]) for r in con.execute("PRAGMA table_info('events')").fetchall()}
         has_env_sha = "envelope_sha256" in event_cols
         has_extra = "extra_keys" in event_cols
         env_expr = "envelope_sha256" if has_env_sha else "NULL::VARCHAR AS envelope_sha256"
@@ -1526,9 +1531,7 @@ def _load_catalog_events_for_equivocation(
 
         existing_entity_events: list[dict[str, Any]] = []
         for key in keys_to_load:
-            existing_entity_events.extend(
-                _fetch_events_by_key(con, key, has_extra_keys=has_extra)
-            )
+            existing_entity_events.extend(_fetch_events_by_key(con, key, has_extra_keys=has_extra))
         return existing_digests, existing_entity_events
     finally:
         con.close()
@@ -1603,7 +1606,11 @@ def _check_events_equivocation(
         if not isinstance(ent, list):
             continue
         if (
-            (kind in _RUN_KINDS or kind == "run.remote_dispatched" or kind in ("campaign.created", "campaign.imported"))
+            (
+                kind in _RUN_KINDS
+                or kind == "run.remote_dispatched"
+                or kind in ("campaign.created", "campaign.imported")
+            )
             and len(ent) == 1
         ) or (kind == "output_copy.recorded" and len(ent) == 2):
             entity_keys.append([str(x) for x in ent])
@@ -1707,9 +1714,7 @@ def _check_events_equivocation(
                 inc_camp = _campaign_genesis_signature(ev)
                 for ex in prior_camp:
                     if _campaign_genesis_signature(ex) != inc_camp:
-                        raise RunImportConflictError(
-                            f"Conflicting {kind} event for campaign {cid}"
-                        )
+                        raise RunImportConflictError(f"Conflicting {kind} event for campaign {cid}")
 
         if len(ent_key) == 2 and kind == "output_copy.recorded":
             prior_copies = existing_by_ent_kind.get((ent_key, "output_copy.recorded"), [])
@@ -1724,9 +1729,7 @@ def _check_events_equivocation(
     return new_events, skipped_eids
 
 
-def _check_equivocation(
-    cd: Path, vb: _VerifiedBundle
-) -> tuple[list[dict[str, Any]], list[str]]:
+def _check_equivocation(cd: Path, vb: _VerifiedBundle) -> tuple[list[dict[str, Any]], list[str]]:
     return _check_events_equivocation(
         cd,
         run_id=vb.run_id,
@@ -1843,6 +1846,34 @@ def _check_git_commit_local(git_hash: str, root: Path | None) -> bool:
         return False
 
 
+def _import_target_candidates(
+    vb: _VerifiedBundle,
+    *,
+    safe_host: str,
+    safe_slug: str,
+) -> list[tuple[Path, bool, bool]]:
+    """Ordered ``(target_dir, is_main_root, needs_extra_root)`` candidates for bundle import.
+
+    Prefers the resolved main checkout's ``.bth/log/imported/<host>`` per D1 when
+    writable; falls back to ``~/.bth/log/imported/<slug>/<host>`` (automatically
+    scanned by ``discover_roots``), and finally to ``local_worktree_root`` (via
+    ``extra_roots``) when an explicit worktree sandbox cannot reach the main checkout.
+    """
+    candidates: list[tuple[Path, bool, bool]] = []
+    if vb.local_main_root is not None:
+        candidates.append(
+            (vb.local_main_root / ".bth" / "log" / "imported" / safe_host, True, False)
+        )
+    candidates.append(
+        (Path.home() / ".bth" / "log" / "imported" / safe_slug / safe_host, False, False)
+    )
+    if vb.local_worktree_root is not None and vb.local_worktree_root != vb.local_main_root:
+        candidates.append(
+            (vb.local_worktree_root / ".bth" / "log" / "imported" / safe_host, False, True)
+        )
+    return candidates
+
+
 def import_run_bundle(
     bundle_path: str | Path,
     *,
@@ -1858,6 +1889,19 @@ def import_run_bundle(
 ) -> dict[str, Any]:
     """Verify and import a `bathos.bundle.v1` archive into the local catalog."""
     cd = Path(catalog_dir) if catalog_dir is not None else default_catalog_dir()
+    if not is_log_mode(cd):
+        raise RunBundleLegacyCatalogError(
+            f"Cannot import run bundle into legacy (non-log-mode) catalog {cd}: "
+            "no cutover.json marker is present, so imported `.bth/log/imported/` events "
+            "cannot be ingested or read by this catalog. Run `bth migrate --to-log` on "
+            f"{cd} or pass a log-mode catalog with `--catalog-dir`."
+        )
+    if os.environ.get("SLURM_JOB_ID") or os.environ.get("BTH_NO_INGEST") == "1":
+        raise RunBundleInvalidError(
+            f"Cannot import run bundle into catalog {cd} while SLURM_JOB_ID or BTH_NO_INGEST=1 "
+            "is set because run_ingest cannot run to make the imported run readable."
+        )
+
     vb = _verify_bundle_in_memory(
         bundle_path,
         allow_missing_sidecar=allow_missing_sidecar,
@@ -1896,6 +1940,8 @@ def import_run_bundle(
             "bundle_sha256": vb.bundle_sha256,
             "new_events": len(new_events),
             "skipped_existing": len(skipped_eids),
+            "catalog_dir": str(cd),
+            "readable_catalog_dir": str(cd),
             "local_sidecar_path": str(resolved_sidecar_path) if resolved_sidecar_path else None,
             "local_worktree_root": (
                 str(vb.local_worktree_root) if vb.local_worktree_root else None
@@ -1912,33 +1958,42 @@ def import_run_bundle(
     # Idempotent replay when all events already exist and receipt is on disk
     safe_host = _sanitize_path_segment(vb.origin_host, "remote")
     safe_slug = _sanitize_path_segment(vb.manifest.get("project_slug"), "_unaffiliated")
-    if vb.local_main_root is not None:
-        target_dir = vb.local_main_root / ".bth" / "log" / "imported" / safe_host
-    else:
-        target_dir = Path.home() / ".bth" / "log" / "imported" / safe_slug / safe_host
-
     stem = f"{vb.run_id}.{vb.bundle_sha256[:12]}"
-    jsonl_path = target_dir / f"{stem}.jsonl"
-    receipt_path = target_dir / f"{stem}.receipt.json"
+    candidates = _import_target_candidates(vb, safe_host=safe_host, safe_slug=safe_slug)
 
-    if not new_events and receipt_path.is_file():
-        return {
-            "ok": True,
-            "status": "already_present",
-            "run_id": vb.run_id,
-            "origin_host": vb.origin_host,
-            "bundle_sha256": vb.bundle_sha256,
-            "new_events": 0,
-            "skipped_existing": len(skipped_eids),
-            "local_sidecar_path": str(resolved_sidecar_path) if resolved_sidecar_path else None,
-            "local_worktree_root": (
-                str(vb.local_worktree_root) if vb.local_worktree_root else None
-            ),
-            "extracted_outputs": extracted,
-        }
+    if not new_events:
+        for cand_dir, _, _ in candidates:
+            cand_receipt = cand_dir / f"{stem}.receipt.json"
+            try:
+                has_receipt = cand_receipt.is_file()
+            except OSError:
+                has_receipt = False
+            if has_receipt:
+                return {
+                    "ok": True,
+                    "status": "already_present",
+                    "run_id": vb.run_id,
+                    "origin_host": vb.origin_host,
+                    "bundle_sha256": vb.bundle_sha256,
+                    "new_events": 0,
+                    "skipped_existing": len(skipped_eids),
+                    "catalog_dir": str(cd),
+                    "readable_catalog_dir": str(cd),
+                    "local_sidecar_path": (
+                        str(resolved_sidecar_path) if resolved_sidecar_path else None
+                    ),
+                    "local_worktree_root": (
+                        str(vb.local_worktree_root) if vb.local_worktree_root else None
+                    ),
+                    "extracted_outputs": extracted,
+                }
 
     # Cache verified sidecar bytes if not already matched in local checkout
-    if cached_sidecar_path is not None and vb.sidecar_bytes is not None and not cached_sidecar_path.is_file():
+    if (
+        cached_sidecar_path is not None
+        and vb.sidecar_bytes is not None
+        and not cached_sidecar_path.is_file()
+    ):
         _atomic_write_bytes(cached_sidecar_path, vb.sidecar_bytes, readonly=True)
 
     git_hash = str((vb.manifest.get("git") or {}).get("git_hash") or "")
@@ -1966,18 +2021,48 @@ def import_run_bundle(
             allow_missing_sidecar and vb.sidecar_bytes is None and run_sidecar_sha
         ),
     }
+    receipt_bytes = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
-    if vb.local_main_root is not None:
-        with contextlib.suppress(Exception):
-            register_main_root(vb.local_main_root)
+    extra_roots: list[tuple[str, str, Path]] | None = None
+    last_os_err: OSError | None = None
+    wrote_dir: Path | None = None
+    for cand_dir, is_main_root, needs_extra_root in candidates:
+        jsonl_path = cand_dir / f"{stem}.jsonl"
+        receipt_path = cand_dir / f"{stem}.receipt.json"
+        wrote_jsonl = False
+        try:
+            _atomic_write_bytes(jsonl_path, vb.events_bytes)
+            wrote_jsonl = True
+            _atomic_write_bytes(receipt_path, receipt_bytes)
+        except OSError as exc:
+            last_os_err = exc
+            if wrote_jsonl:
+                with contextlib.suppress(OSError):
+                    jsonl_path.unlink(missing_ok=True)
+            logger.warning(
+                "run_bundle: could not write imported bundle to %s (%s); trying fallback",
+                cand_dir,
+                exc,
+            )
+            continue
+        wrote_dir = cand_dir
+        if is_main_root and vb.local_main_root is not None:
+            with contextlib.suppress(Exception):
+                register_main_root(vb.local_main_root)
+        if needs_extra_root and vb.local_worktree_root is not None:
+            extra_roots = [("imported", f"{vb.local_worktree_root}::{safe_host}", cand_dir)]
+        break
 
-    _atomic_write_bytes(jsonl_path, vb.events_bytes)
-    _atomic_write_bytes(
-        receipt_path,
-        (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-    )
+    if wrote_dir is None:
+        assert last_os_err is not None
+        raise last_os_err
 
-    report = run_ingest(cd)
+    report = run_ingest(cd, extra_roots=extra_roots)
+    if not report.ran:
+        raise RunBundleInvalidError(
+            f"Catalog {cd} did not ingest imported bundle events (run_ingest returned ran=False); "
+            f"ensure {cd} is in log mode (`bth migrate --to-log`)."
+        )
     status = "already_present" if not new_events and report.new_events == 0 else "imported"
     return {
         "ok": True,
@@ -1987,10 +2072,11 @@ def import_run_bundle(
         "bundle_sha256": vb.bundle_sha256,
         "new_events": len(new_events),
         "skipped_existing": len(skipped_eids),
+        "catalog_dir": str(cd),
+        "readable_catalog_dir": str(cd),
+        "imported_log_path": str(wrote_dir / f"{stem}.jsonl"),
         "local_sidecar_path": str(resolved_sidecar_path) if resolved_sidecar_path else None,
-        "local_worktree_root": (
-            str(vb.local_worktree_root) if vb.local_worktree_root else None
-        ),
+        "local_worktree_root": (str(vb.local_worktree_root) if vb.local_worktree_root else None),
         "extracted_outputs": extracted,
     }
 

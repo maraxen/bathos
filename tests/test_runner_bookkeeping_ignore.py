@@ -64,6 +64,8 @@ def _run(script: Path, cwd: Path, catalog: Path) -> int:
 
 
 def test_run_ignores_every_bookkeeping_path(tmp_path: Path):
+    from bathos.git_pin import BTH_PATH_ROLES
+
     repo = tmp_path / "repo"
     repo.mkdir()
     script = _repo(repo)
@@ -71,6 +73,12 @@ def test_run_ignores_every_bookkeeping_path(tmp_path: Path):
     assert _run(script, repo, tmp_path / "cat") == 0
 
     exclude = _exclude(repo)
+    expected = {
+        spec.ignore_line
+        for spec in BTH_PATH_ROLES
+        if spec.role in ("local_bookkeeping", "runtime_cache") and spec.ignore_line is not None
+    } | {"/outputs/provenance/"}
+    assert set(BOOKKEEPING_IGNORE_LINES) == expected
     for line in BOOKKEEPING_IGNORE_LINES:
         assert line in exclude
     assert OUTPUTS_IGNORE_LINE not in exclude

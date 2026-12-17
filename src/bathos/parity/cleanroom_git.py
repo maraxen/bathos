@@ -27,6 +27,7 @@ __all__ = [
     "refs_snapshot",
     "safe_text",
     "scrubbed_git_env",
+    "worktree_toplevel",
 ]
 
 
@@ -202,6 +203,11 @@ def head_commit(worktree: Path) -> str:
     """The commit at HEAD of ``worktree``."""
     worktree = _require_repo(worktree)
     return _resolve(worktree, "HEAD")
+
+
+def worktree_toplevel(worktree: Path) -> Path:
+    """Return the resolved git working tree root containing *worktree*."""
+    return _require_repo(worktree).resolve()
 
 
 def dirty_paths(worktree: Path, paths: Sequence[str]) -> tuple[str, ...]:

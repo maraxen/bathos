@@ -6,7 +6,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from bathos.catalog import init_catalog
-from bathos.git_pin import MANIFEST_GITIGNORE_LINES, OUTPUTS_IGNORE_LINE
+from bathos.git_pin import (
+    BOOKKEEPING_IGNORE_LINES,
+    OUTPUTS_IGNORE_LINE,
+    ensure_bookkeeping_ignored,
+)
 from bathos.runlog.project_id import mint_project_id
 
 SCRIPT_DIRS = [
@@ -41,14 +45,29 @@ id = "{project_id}"
 # projects get it; an existing project opts in with `ignore_outputs = true` (-> info/exclude).
 _GITIGNORE_ENTRIES: tuple[str, ...] = (
     "scripts/scratch/",
-    *MANIFEST_GITIGNORE_LINES,
+    *BOOKKEEPING_IGNORE_LINES,
     OUTPUTS_IGNORE_LINE,
     "__pycache__/",
 )
 
+_NON_BOOKKEEPING_GITIGNORE_ENTRIES: tuple[str, ...] = (
+    "scripts/scratch/",
+    OUTPUTS_IGNORE_LINE,
+    "__pycache__/",
+)
+
+
+def _norm_gitignore_entry(entry: str) -> str:
+    return entry.strip().strip("/")
+
+
 _EQUIVALENT_GITIGNORE_ENTRIES: dict[str, frozenset[str]] = {
     OUTPUTS_IGNORE_LINE: frozenset({OUTPUTS_IGNORE_LINE, "outputs/", "outputs", "/outputs"}),
     "__pycache__/": frozenset({"__pycache__/", "/__pycache__/", "__pycache__", "**/__pycache__/"}),
+    **{
+        line: frozenset({line, line.lstrip("/"), line.rstrip("/"), line.strip("/")})
+        for line in BOOKKEEPING_IGNORE_LINES
+    },
 }
 
 
@@ -76,19 +95,37 @@ def _load_env_sh_template() -> str:
     return pkg.read_text(encoding="utf-8")
 
 
-def _ensure_gitignore_entries(project_root: Path, entries: tuple[str, ...]) -> list[str]:
+def _ensure_gitignore_entries(
+    project_root: Path,
+    entries: tuple[str, ...],
+    *,
+    fresh_repo: bool | None = None,
+) -> list[str]:
     """Append any of `entries` missing from `.gitignore`, preserving everything else.
 
+    When *fresh_repo* is explicitly False and ``.gitignore`` already exists, no tracked
+    ``.gitignore`` mutations are made; bookkeeping paths belong in ``.git/info/exclude``.
     Returns the entries that were newly added (empty if all were already present).
     """
     gitignore = project_root / ".gitignore"
-    existing = gitignore.read_text() if gitignore.exists() else ""
+    existed = gitignore.exists()
+    if fresh_repo is False and existed:
+        return []
+    existing = gitignore.read_text() if existed else ""
     # Whole-line match: a substring test would treat `outputs/provenance/` as already covering `outputs/`.
-    present = {line.strip() for line in existing.splitlines()}
+    present = {
+        line.strip()
+        for line in existing.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    present_norm = {_norm_gitignore_entry(line) for line in present}
     missing = [
         e
         for e in entries
-        if not (_EQUIVALENT_GITIGNORE_ENTRIES.get(e, frozenset({e})) & present)
+        if not (
+            (_EQUIVALENT_GITIGNORE_ENTRIES.get(e, frozenset({e})) & present)
+            or _norm_gitignore_entry(e) in present_norm
+        )
     ]
     if missing:
         with open(gitignore, "a") as f:
@@ -241,8 +278,14 @@ def init_project(
         remote_root=remote_root,
     )
 
-    # .gitignore
-    _ensure_gitignore_entries(project_root, _GITIGNORE_ENTRIES)
+    # .gitignore: apply full bookkeeping lines only when `.gitignore` is newly created;
+    # on existing `.gitignore` / re-`init`, write bookkeeping lines to `.git/info/exclude`.
+    gitignore_existed = (project_root / ".gitignore").exists()
+    if not gitignore_existed:
+        _ensure_gitignore_entries(project_root, _GITIGNORE_ENTRIES, fresh_repo=True)
+    elif report.created:
+        _ensure_gitignore_entries(project_root, _NON_BOOKKEEPING_GITIGNORE_ENTRIES, fresh_repo=True)
+    ensure_bookkeeping_ignored(project_root)
 
     # D3: .bth/log/ must be gitignored before any run can append to it.
     from bathos.runlog.resolve import ensure_log_ignored

@@ -102,6 +102,7 @@ wire(
         "run",
         "verify",
         "lint",
+        "doctor",
         # top-level singletons, extracted (Milestone 2)
         "cite_run",
         "verify_citations",
@@ -335,7 +336,9 @@ def escalate_resolve_cmd(
     except BathosError as exc:
         code = getattr(exc, "code", None)
         if not isinstance(code, BathosErrorCode):
-            code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.STEPBACK_UNAUTHORIZED_CHAIR)
+            code = EXCEPTION_TO_CODE.get(
+                type(exc).__name__, BathosErrorCode.STEPBACK_UNAUTHORIZED_CHAIR
+            )
         print(f"Error [{code.value}]: {exc}", file=sys.stderr)
         hint = RESOLUTION_HINTS.get(code)
         if hint:
@@ -1162,6 +1165,9 @@ def submit(
     wait: bool = False,
     then_pull: bool = False,
     then_sync: bool = False,
+    bth_pristine: Annotated[
+        bool, cyclopts.Parameter(name=("--bth-pristine", "--pristine"))
+    ] = False,
 ) -> None:
     """Submit a command to the cluster using a configured preset.
 
@@ -1357,8 +1363,7 @@ def submit(
 
             if result["satisfied"] is False and result["tier_enforced"]:
                 print(
-                    f"PARITY_PREREQUISITE_UNMET: no passing parity run for "
-                    f"'{parity_stem}' found",
+                    f"PARITY_PREREQUISITE_UNMET: no passing parity run for '{parity_stem}' found",
                     file=sys.stderr,
                 )
                 raise SystemExit(1)
@@ -1417,13 +1422,30 @@ def submit(
 
             c_db = connect_catalog_db(cat_dir, read_only=True)
             try:
-                resolved_submit_cid = _resolve_campaign_id(c_db, submit_campaign_arg, catalog_dir=cat_dir)
+                resolved_submit_cid = _resolve_campaign_id(
+                    c_db, submit_campaign_arg, catalog_dir=cat_dir
+                )
             finally:
                 c_db.close()
         if not resolved_submit_cid:
             resolved_submit_cid = submit_campaign_arg
 
     submit_script_path = existing_py[0] if existing_py else None
+    if bth_pristine:
+        from bathos.errors import DirtyWorkingTreeError
+        from bathos.pristine import validate_submit_pristine
+
+        try:
+            validate_submit_pristine(
+                project_root=cfg_path.parent,
+                command=tokenized_cmd,
+                script_path=submit_script_path,
+                sidecar_path=sidecar_path,
+                push_first=push_first,
+            )
+        except DirtyWorkingTreeError as exc:
+            print(f"BLOCKED [dirty_working_tree]: {exc}", file=sys.stderr)
+            raise SystemExit(1) from None
     submit_sidecar_sha = ""
     if sidecar_path and sidecar_path.is_file():
         import hashlib as _hashlib
@@ -1469,9 +1491,7 @@ def submit(
                     target_stems.add(sc_file.name[: -len(".bth.toml")])
             if submit_script_path is not None:
                 target_stems.add(submit_script_path.stem)
-            pilot_runs = [
-                r for r in all_cat_runs if target_stems and r.get("stem") in target_stems
-            ]
+            pilot_runs = [r for r in all_cat_runs if target_stems and r.get("stem") in target_stems]
         scale_res = evaluate_scale_up(
             {"runs": pilot_runs},
             proposed_tasks=array,
@@ -1590,6 +1610,7 @@ def submit(
         require_parity_ring=req_ring,
         require_capabilities=req_caps,
         require_commit=req_commit,
+        pristine=bth_pristine,
     )
     try:
         result = submit_job(
@@ -1688,9 +1709,7 @@ def submit(
                 resolution = resolve_log_root(Path.cwd())
                 if not resolution.unaffiliated:
                     pid = read_project_id(resolution.main_root / ".bth.toml")
-                    pull_res = pull_cluster_log(
-                        cluster.remote, config, resolution.main_root, pid
-                    )
+                    pull_res = pull_cluster_log(cluster.remote, config, resolution.main_root, pid)
                     for failure in pull_res.failures:
                         print(
                             f"Warning: cluster log {failure['label']} pull failed: {failure['error']}",
@@ -2404,9 +2423,7 @@ def capability_probe_cmd(
     require_parity_ring: Annotated[
         int | None, cyclopts.Parameter(name="--require-parity-ring")
     ] = None,
-    require_capabilities: Annotated[
-        str, cyclopts.Parameter(name="--require-capabilities")
-    ] = "",
+    require_capabilities: Annotated[str, cyclopts.Parameter(name="--require-capabilities")] = "",
     require_commit: Annotated[str, cyclopts.Parameter(name="--require-commit")] = "",
     json_output: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
@@ -2538,7 +2555,9 @@ def stepback_status_cmd(
     print(f"Step-Back Status: Campaign '{res['campaign_id']}'")
     print(f"  Escalation Level: {lvl} ({lvl_name})")
     print(f"  Hold Active:      {res['hold_active']}")
-    print(f"  Active Triggers:  {', '.join(res['active_triggers']) if res['active_triggers'] else 'none'}")
+    print(
+        f"  Active Triggers:  {', '.join(res['active_triggers']) if res['active_triggers'] else 'none'}"
+    )
     print(f"  Review Count:     {res['review_count']}")
     if res["latest_recommendation"]:
         print(f"  Latest Verdict:   {res['latest_recommendation']}")
@@ -2922,9 +2941,7 @@ def stepback_brief_cmd(
 
     cat_p, ws_p = _stepback_cli_paths(catalog_dir, workspace_root)
     try:
-        brief_md = render_advisor_brief(
-            campaign_id, catalog_dir=cat_p, workspace_root=ws_p
-        )
+        brief_md = render_advisor_brief(campaign_id, catalog_dir=cat_p, workspace_root=ws_p)
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         raise SystemExit(1) from None
@@ -3195,11 +3212,14 @@ def charter_pivot_cmd(
         f"Pivot recorded: charter updated and unconfirmed (sha256={res['charter_sha256_after'][:16]})"
     )
 
+
 # ---------------------------------------------------------------------------
 # Bearings CLI (spec 261104, slice 2)
 # ---------------------------------------------------------------------------
 
-bearings_app = cyclopts.App(name="bearings", help="Blind packet, reading record and charter comparison.")
+bearings_app = cyclopts.App(
+    name="bearings", help="Blind packet, reading record and charter comparison."
+)
 app.command(bearings_app)
 
 
@@ -3305,7 +3325,9 @@ def bearings_compare_cmd(
         raise SystemExit(1) from None
     print(json.dumps(res, indent=2))
     if shadow_packet_dir:
-        _emit_shadow_comparison(root, cat, reading_id, res, Path(shadow_packet_dir), shadow_arm, mapper_version)
+        _emit_shadow_comparison(
+            root, cat, reading_id, res, Path(shadow_packet_dir), shadow_arm, mapper_version
+        )
 
 
 def _emit_shadow_comparison(
@@ -3322,12 +3344,18 @@ def _emit_shadow_comparison(
     from bathos.charter import _resolve_catalog_dir, _resolve_project_slug
 
     if not mapper_version:
-        print("shadow: --mapper-version is required to record a shadow verdict; none recorded", file=sys.stderr)
+        print(
+            "shadow: --mapper-version is required to record a shadow verdict; none recorded",
+            file=sys.stderr,
+        )
         return
     try:
         pipe = bs.ensure_shadow_pipeline(start=root, catalog_dir=cat)
         if not pipe["active"]:
-            print(f"shadow: no shadow log configured ({pipe['source']}); none recorded", file=sys.stderr)
+            print(
+                f"shadow: no shadow log configured ({pipe['source']}); none recorded",
+                file=sys.stderr,
+            )
             return
         charter = bs._confirmed_charter(root, cat)
         if charter is None:
@@ -3339,7 +3367,13 @@ def _emit_shadow_comparison(
             print(f"shadow: reading {reading_id} not found; none recorded", file=sys.stderr)
             return
         payload = bs.comparison_payload(
-            root, packet_dir, reading, comparison, charter[1], charter_sha256=charter[0], project=slug
+            root,
+            packet_dir,
+            reading,
+            comparison,
+            charter[1],
+            charter_sha256=charter[0],
+            project=slug,
         )
         ok = bs.emit_comparison(payload, arm=arm, mapper_version=mapper_version)
         print(f"shadow: raw verdict {'recorded' if ok else 'not recorded'}", file=sys.stderr)
@@ -3364,9 +3398,15 @@ def bearings_shadow_check_cmd(
 
     from bathos.bearings import shadow as bs
 
-    msd = Path(mode_state_dir) if mode_state_dir else Path(__file__).resolve().parents[2] / ".praxia" / "mode_state"
+    msd = (
+        Path(mode_state_dir)
+        if mode_state_dir
+        else Path(__file__).resolve().parents[2] / ".praxia" / "mode_state"
+    )
     if not (msd / f"{bs.GATE_FEATURES[0]}.toml").is_file():
-        print(f"Error: no Bearings mode-state files in {msd}; pass --mode-state-dir", file=sys.stderr)
+        print(
+            f"Error: no Bearings mode-state files in {msd}; pass --mode-state-dir", file=sys.stderr
+        )
         raise SystemExit(3)
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3413,25 +3453,58 @@ def _emit_parity_cli_error(exc: Exception, *, json_out: bool) -> None:
     raise SystemExit(exit_code) from None
 
 
+def _resolve_parity_record_for_cli(
+    record: str,
+    *,
+    parity_store: str = "",
+    catalog_dir: str = "",
+    decl_path: str = "",
+    project_root: str = "",
+    json_out: bool = False,
+    stdout_is_json: bool = False,
+):
+    from bathos.parity.record_config import resolve_record_options
+
+    resolved = resolve_record_options(
+        record or None,
+        parity_store=parity_store or None,
+        catalog_dir=catalog_dir or None,
+        decl_path=decl_path or None,
+        project_root=project_root or None,
+    )
+    if resolved.from_config and not json_out:
+        stream = sys.stderr if stdout_is_json else sys.stdout
+        print(resolved.format_summary(), file=stream)
+    return resolved
+
+
 @parity_app.command(name="where")
 def parity_where_cmd(
     path: str = "",
     *,
+    record: str = "",
     parity_store: str = "",
     allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Print the resolved parity-store path and which configuration layer decided."""
-    from bathos.errors import ParityStoreError
+    from bathos.errors import ParityRecordConfigError, ParityStoreError
     from bathos.parity.store import ParityStoreConfigError, resolve_parity_store, resolve_start_dir
 
     try:
+        resolved = _resolve_parity_record_for_cli(
+            record,
+            parity_store=parity_store,
+            project_root=path,
+            json_out=json_out,
+        )
+        eff_path = path or (resolved.project_root or "")
         res = resolve_parity_store(
-            explicit=parity_store or None,
-            start_dir=resolve_start_dir(path) if path else None,
+            explicit=resolved.store,
+            start_dir=resolve_start_dir(eff_path) if eff_path else None,
             allow_in_repo=allow_in_repo_store,
         )
-    except (ParityStoreConfigError, ParityStoreError) as exc:
+    except (ParityRecordConfigError, ParityStoreConfigError, ParityStoreError) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
         return
 
@@ -3449,6 +3522,7 @@ def parity_where_cmd(
 def parity_sync_cmd(
     remote: str = "",
     *,
+    record: str = "",
     parity_store: str = "",
     remote_store: str = "",
     allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
@@ -3456,7 +3530,7 @@ def parity_sync_cmd(
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Sync out-of-repo parity store with a remote (push declarations/ledger/judgements, pull evidence+blobs)."""
-    from bathos.errors import ParityStoreError
+    from bathos.errors import ParityRecordConfigError, ParityStoreError
     from bathos.parity.store import (
         ParityBundleIntegrityError,
         ParityStoreConfigError,
@@ -3465,14 +3539,20 @@ def parity_sync_cmd(
     from bathos.parity.sync import sync_parity_store
 
     try:
+        resolved = _resolve_parity_record_for_cli(
+            record,
+            parity_store=parity_store,
+            json_out=json_out,
+        )
         res = sync_parity_store(
             remote,
-            parity_store=parity_store or None,
+            parity_store=resolved.store,
             remote_store=remote_store or None,
             allow_in_repo=allow_in_repo_store,
             dry_run=dry_run,
         )
     except (
+        ParityRecordConfigError,
         ParityStoreError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
@@ -3508,6 +3588,7 @@ def parity_sync_cmd(
 def parity_capture_ref_env_cmd(
     *,
     python: str,
+    record: str = "",
     parity_store: str = "",
     cwd: str = "",
     require_complete: bool = False,
@@ -3515,7 +3596,7 @@ def parity_capture_ref_env_cmd(
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Probe a reference Python interpreter and store its ``env_blob/1`` in the parity store."""
-    from bathos.errors import ParityStoreError
+    from bathos.errors import ParityRecordConfigError, ParityStoreError
     from bathos.parity.env_capture_ref import (
         ReferenceEnvCaptureError,
         capture_reference_env_blob,
@@ -3527,10 +3608,18 @@ def parity_capture_ref_env_cmd(
         resolve_start_dir,
     )
 
-    eff_cwd = Path(cwd) if cwd else Path.cwd()
     try:
+        resolved = _resolve_parity_record_for_cli(
+            record,
+            parity_store=parity_store,
+            project_root=cwd,
+            json_out=json_out,
+        )
+        eff_cwd = (
+            Path(cwd or resolved.project_root) if (cwd or resolved.project_root) else Path.cwd()
+        )
         res = resolve_parity_store(
-            explicit=parity_store or None,
+            explicit=resolved.store,
             start_dir=resolve_start_dir(str(eff_cwd)),
             allow_in_repo=allow_in_repo_store,
         )
@@ -3544,6 +3633,7 @@ def parity_capture_ref_env_cmd(
         )
     except (
         ReferenceEnvCaptureError,
+        ParityRecordConfigError,
         ParityStoreError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
@@ -3605,29 +3695,48 @@ def parity_lint_guidance_cmd(
 
 @parity_app.command(name="validate")
 def parity_validate_cmd(
-    declaration_path: str,
+    declaration_path: str = "",
     *,
+    record: str = "",
     draft: bool = False,
+    check_clamping: Annotated[bool, cyclopts.Parameter(name="--check-clamping")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Validate a ``*.parity.bth.toml`` declaration against WP03a schema/G01/G02 rules."""
+    from bathos.errors import ParityRecordConfigError
     from bathos.parity.declare import ParityDeclareError, load_parsed_declaration
+    from bathos.parity.refusal_probe import check_declaration_parameter_clamping
     from bathos.parity.schema import detect_placeholders, validate_declaration
+    from bathos.workspace import resolve_workspace
 
     try:
-        _raw, data = load_parsed_declaration(Path(declaration_path))
-    except ParityDeclareError as exc:
+        resolved = _resolve_parity_record_for_cli(
+            record,
+            decl_path=declaration_path,
+            json_out=json_out,
+        )
+        if not resolved.declaration:
+            raise ParityRecordConfigError(
+                "declaration_path or --record <id> (with [parity.records.<id>].declaration) is required"
+            )
+        eff_decl = resolved.declaration
+        _raw, data = load_parsed_declaration(Path(eff_decl))
+    except (ParityRecordConfigError, ParityDeclareError) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
+        return
 
     issues = validate_declaration(data, allow_draft=draft)
+    if check_clamping:
+        decl_resolved = Path(eff_decl).resolve()
+        ws = resolve_workspace(decl_resolved.parent)
+        repo_root = ws.fs_root if ws.fs_root.is_dir() else decl_resolved.parent
+        issues.extend(check_declaration_parameter_clamping(data, repo_root=repo_root))
     placeholders = detect_placeholders(data) if draft else []
 
     if json_out:
         payload: dict[str, object] = {
             "ok": len(issues) == 0,
-            "issues": [
-                {"path": i.path, "code": i.code, "message": i.message} for i in issues
-            ],
+            "issues": [{"path": i.path, "code": i.code, "message": i.message} for i in issues],
         }
         if draft:
             payload["draft"] = True
@@ -3651,15 +3760,16 @@ def parity_validate_cmd(
         raise SystemExit(1)
     if not json_out:
         if draft:
-            print(f"OK (draft): {declaration_path} structurally valid ({len(placeholders)} placeholder(s))")
+            print(f"OK (draft): {eff_decl} structurally valid ({len(placeholders)} placeholder(s))")
         else:
-            print(f"OK: {declaration_path} valid")
+            print(f"OK: {eff_decl} valid")
 
 
 @parity_app.command(name="declare")
 def parity_declare_cmd(
-    declaration_path: str,
+    declaration_path: str = "",
     *,
+    record: str = "",
     parity_store: str = "",
     verifier_toml: str = "",
     require_verifier_toml: bool = False,
@@ -3667,7 +3777,7 @@ def parity_declare_cmd(
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Validate a declaration and store its content-addressed blob + HEAD commit."""
-    from bathos.errors import ParityStoreError
+    from bathos.errors import ParityRecordConfigError, ParityStoreError
     from bathos.parity.declare import ParityDeclareError, declare_parity_record
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.schema import ParityValidationError
@@ -3678,14 +3788,25 @@ def parity_declare_cmd(
     )
 
     try:
+        resolved = _resolve_parity_record_for_cli(
+            record,
+            parity_store=parity_store,
+            decl_path=declaration_path,
+            json_out=json_out,
+        )
+        if not resolved.declaration:
+            raise ParityRecordConfigError(
+                "declaration_path or --record <id> (with [parity.records.<id>].declaration) is required"
+            )
         with allow_in_repo_parity_store(allow_in_repo_store):
             res = declare_parity_record(
-                declaration_path,
-                parity_store=parity_store or None,
+                resolved.declaration,
+                parity_store=resolved.store,
                 verifier_toml=verifier_toml or None,
                 require_verifier_toml=require_verifier_toml,
             )
     except (
+        ParityRecordConfigError,
         ParityDeclareError,
         ParityLedgerError,
         ParityValidationError,
@@ -3752,8 +3873,9 @@ def parity_scaffold_cmd(
 
 @parity_app.command(name="grade")
 def parity_grade_cmd(
-    declaration_path: str,
+    declaration_path: str = "",
     *,
+    record: str = "",
     parity_store: str = "",
     catalog_dir: str = "",
     mode_state_dir: str = "",
@@ -3766,12 +3888,17 @@ def parity_grade_cmd(
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Grade a parity record declaration against stored ``cell_evidence.v1`` (WP05d)."""
-    from bathos.errors import ParityReexecuteError, ParityStoreError
+    from bathos.errors import ParityRecordConfigError, ParityReexecuteError, ParityStoreError
     from bathos.parity.badge import format_kind_set
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
     from bathos.parity.gate_ladder import GateLadderConfigError
-    from bathos.parity.grader import ParityGradeError, ParityVerifyError, grade_parity_record
+    from bathos.parity.grader import (
+        ParityGradeError,
+        ParityVerifyError,
+        find_stale_declaration_pooled_runs,
+        grade_parity_record,
+    )
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.schema import ParityValidationError
     from bathos.parity.sealed_dump import SealedDumpError
@@ -3782,11 +3909,22 @@ def parity_grade_cmd(
     )
 
     try:
+        resolved = _resolve_parity_record_for_cli(
+            record,
+            parity_store=parity_store,
+            catalog_dir=catalog_dir,
+            decl_path=declaration_path,
+            json_out=json_out,
+        )
+        if not resolved.declaration:
+            raise ParityRecordConfigError(
+                "declaration_path or --record <id> (with [parity.records.<id>].declaration) is required"
+            )
         with allow_in_repo_parity_store(allow_in_repo_store):
             res = grade_parity_record(
-                declaration_path,
-                parity_store=parity_store or None,
-                catalog_dir=catalog_dir or None,
+                resolved.declaration,
+                parity_store=resolved.store,
+                catalog_dir=resolved.catalog,
                 mode_state_dir=mode_state_dir or None,
                 as_of=as_of or None,
                 output_path=out or None,
@@ -3795,6 +3933,7 @@ def parity_grade_cmd(
                 track_run=not no_track,
             )
     except (
+        ParityRecordConfigError,
         ParityDeclareError,
         ParityLedgerError,
         ParityGradeError,
@@ -3851,18 +3990,227 @@ def parity_grade_cmd(
                 f"{cl['axes']['result']['value']} {ktxt} {cl['passing']}/{cl['required']}"
             )
         is_prov = (not clauses) or any(
-            cl.get("axes", {}).get("assurance", {}).get("value") == "PROVISIONAL"
-            for cl in clauses
+            cl.get("axes", {}).get("assurance", {}).get("value") == "PROVISIONAL" for cl in clauses
         )
         prov_prefix = "PROVISIONAL · " if is_prov else ""
         summary = "; ".join(clause_parts) if clause_parts else "NO RESULT 0/0"
         print(f"graded {res.record_id}: {prov_prefix}{summary} -> {res.result_path}")
+        for sp in find_stale_declaration_pooled_runs(res.result):
+            print(
+                f"WARNING: pooled run {sp['run_id']} cites declaration "
+                f"{sp['declaration_blob_sha256'][:12]} != current "
+                f"{sp['current_declaration_sha256'][:12]} "
+                f"(cells: {', '.join(sp['cell_ids'])}); "
+                f"run `bth parity supersede --record {res.record_id}` to review."
+            )
+
+
+@parity_app.command(name="regrade")
+def parity_regrade_cmd(
+    record: str = "",
+    *,
+    decl_path: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    mode_state_dir: str = "",
+    project_root: str = "",
+    previous_report: str = "",
+    accept_changes: bool = False,
+    reason: str = "",
+    as_of: str = "",
+    no_track: bool = False,
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Grade to a new versioned result, build report, diff against previous report, and audit (#4120)."""
+    from bathos.errors import (
+        ParityRecordConfigError,
+        ParityRegradeError,
+        ParityStoreError,
+    )
+    from bathos.parity.badge import BadgeValidationError, ReportLintError
+    from bathos.parity.declare import ParityDeclareError
+    from bathos.parity.evidence import CellEvidenceError
+    from bathos.parity.gate_ladder import GateLadderConfigError
+    from bathos.parity.grader import ParityGradeError, ParityVerifyError
+    from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.record_audit import AuditUsageError, ParityRecordAuditError
+    from bathos.parity.regrade import regrade_parity_record
+    from bathos.parity.report import ParityReportVerifyError
+    from bathos.parity.report_diff import ParityReportDiffError
+    from bathos.parity.schema import ParityValidationError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
+
+    try:
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            res = regrade_parity_record(
+                record=record,
+                decl_path=decl_path or None,
+                parity_store=parity_store or None,
+                catalog_dir=catalog_dir or None,
+                mode_state_dir=mode_state_dir or None,
+                previous_report=previous_report or None,
+                accept_changes=accept_changes,
+                reason=reason,
+                as_of=as_of or None,
+                track_run=not no_track,
+                project_root=project_root or None,
+            )
+    except (
+        ParityRegradeError,
+        ParityRecordConfigError,
+        ParityDeclareError,
+        ParityLedgerError,
+        ParityGradeError,
+        ParityVerifyError,
+        ParityValidationError,
+        ParityReportVerifyError,
+        ParityReportDiffError,
+        ParityRecordAuditError,
+        AuditUsageError,
+        CellEvidenceError,
+        GateLadderConfigError,
+        BadgeValidationError,
+        ReportLintError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        FileNotFoundError,
+        OSError,
+        ValueError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+
+    if json_out:
+        print(json.dumps(res.to_dict(), indent=2, sort_keys=True))
+    else:
+        if res.resolved_options.from_config or record.strip():
+            print(res.resolved_options.format_summary())
+        print(res.format_summary())
+        for sp in res.stale_declaration_pooled_runs:
+            print(
+                f"WARNING: pooled run {sp['run_id']} cites declaration "
+                f"{sp['declaration_blob_sha256'][:12]} != current "
+                f"{sp['current_declaration_sha256'][:12]} "
+                f"(cells: {', '.join(sp['cell_ids'])}); "
+                f"run `bth parity supersede --record {res.record_id}` to review."
+            )
+
+
+@parity_app.command(name="supersede")
+def parity_supersede_cmd(
+    record: str = "",
+    *,
+    decl_path: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    project_root: str = "",
+    apply: bool = False,
+    from_run: Annotated[list[str] | None, cyclopts.Parameter(name="--from-run")] = None,
+    to_run: str = "",
+    reason: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """List a record's evidence runs, propose run->run supersession edges, and record edges (#4124)."""
+    from bathos.campaign_edges import CycleRejectedError
+    from bathos.errors import (
+        ParityRecordConfigError,
+        ParityStoreError,
+        ParitySupersedeError,
+        SupersededTargetNotFoundError,
+    )
+    from bathos.parity.declare import ParityDeclareError
+    from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
+    from bathos.parity.supersede import supersede_parity_runs
+
+    try:
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            rep = supersede_parity_runs(
+                record=record,
+                decl_path=decl_path or None,
+                parity_store=parity_store or None,
+                catalog_dir=catalog_dir or None,
+                project_root=project_root or None,
+                apply=apply,
+                from_runs=tuple(from_run or ()),
+                to_run=to_run,
+                reason=reason,
+            )
+    except (
+        ParitySupersedeError,
+        ParityRecordConfigError,
+        ParityDeclareError,
+        ParityLedgerError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        CycleRejectedError,
+        SupersededTargetNotFoundError,
+        OSError,
+        ValueError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+
+    if json_out:
+        print(json.dumps(rep.to_dict(), indent=2, sort_keys=True))
+        return
+
+    if rep.resolved_options.from_config or record.strip():
+        print(rep.resolved_options.format_summary())
+    cur_sha_disp = rep.current_declaration_sha256[:12] if rep.current_declaration_sha256 else "none"
+    print(
+        f"parity supersede {rep.record_id}: current_decl={cur_sha_disp}, mode={rep.mode}, "
+        f"runs={len(rep.evidence_runs)}"
+    )
+    for row in rep.evidence_runs:
+        dsha = str(row.get("declaration_sha256") or "none")[:12]
+        csha = str(row.get("code_sha") or "unknown")[:12]
+        trig = f" triggers={','.join(row['triggers'])}" if row.get("triggers") else ""
+        print(
+            f"  - {row['run_id']}: decl={dsha} code={csha} status={row['status']} "
+            f"pooling={row['current_pooling']}{trig}"
+        )
+    if rep.proposed_edges:
+        print(f"proposed edges ({len(rep.proposed_edges)}):")
+        for pe in rep.proposed_edges:
+            print(
+                f"  - {pe['entity_id']} -> {pe['superseded_by_id']} "
+                f"(cells={','.join(pe['cell_ids'])}; triggers={','.join(pe['triggers'])})"
+            )
+    else:
+        print("proposed edges: none")
+    if rep.unpaired_candidates:
+        print(f"unpaired candidates ({len(rep.unpaired_candidates)}):")
+        for uc in rep.unpaired_candidates:
+            print(
+                f"  - {uc['run_id']} (triggers={','.join(uc['triggers'])}; no strictly later healthy run)"
+            )
+    if rep.recorded_edges:
+        print(f"recorded edges ({len(rep.recorded_edges)}):")
+        for re_edge in rep.recorded_edges:
+            print(
+                f"  - {re_edge['entity_id']} -> {re_edge['superseded_by_id']} "
+                f"(id={re_edge['id']}, reason={re_edge['reason']!r})"
+            )
 
 
 @parity_app.command(name="register")
 def parity_register_cmd(
-    declaration_path: str,
+    declaration_path: str = "",
     *,
+    record: str = "",
     result_path: str = "",
     parity_store: str = "",
     catalog_dir: str = "",
@@ -3875,6 +4223,7 @@ def parity_register_cmd(
     from bathos.errors import (
         ParityAnchorShaMismatchError,
         ParityBackendVersionMismatchError,
+        ParityRecordConfigError,
         ParityRegisterError,
         ParityStoreError,
         ParityVerifyError,
@@ -3893,16 +4242,28 @@ def parity_register_cmd(
     )
 
     try:
+        resolved = _resolve_parity_record_for_cli(
+            record,
+            parity_store=parity_store,
+            catalog_dir=catalog_dir,
+            decl_path=declaration_path,
+            json_out=json_out,
+        )
+        if not resolved.declaration:
+            raise ParityRecordConfigError(
+                "declaration_path or --record <id> (with [parity.records.<id>].declaration) is required"
+            )
         with allow_in_repo_parity_store(allow_in_repo_store):
             res = register_parity_record(
-                declaration_path,
+                resolved.declaration,
                 result_path=result_path or None,
-                parity_store=parity_store or None,
-                catalog_dir=catalog_dir or None,
+                parity_store=resolved.store,
+                catalog_dir=resolved.catalog,
                 campaign_id=campaign_id or None,
                 grade_run_id=grade_run_id or None,
             )
     except (
+        ParityRecordConfigError,
         ParityRegisterError,
         ParityAnchorShaMismatchError,
         ParityDeclareError,
@@ -3930,7 +4291,13 @@ def parity_register_cmd(
         "result_path": str(res.result_path),
         "grade_run_id": res.grade_run_id,
         "anchor_kind": res.anchor.kind,
-        "ledger_entry_id": res.ledger_entry.entry_id if res.ledger_entry is not None else None,
+        "ledger_entry_id": res.registered_ledger_entry_id
+        or (res.ledger_entry.entry_id if res.ledger_entry is not None else None),
+        "result_file_ledger_entry_id": None,
+        "registration_note": (
+            "Result JSON retains ledger_entry_id=null to preserve result_sha256 and "
+            "`bth parity grade --verify` replay invariants; query via `bth parity where-registered`."
+        ),
         "environment_differences": list(res.environment_differences),
     }
     if json_out:
@@ -3942,10 +4309,85 @@ def parity_register_cmd(
             else ""
         )
         run_note = f" grade_run={res.grade_run_id}" if res.grade_run_id else ""
+        ledger_note = (
+            f" ledger={payload['ledger_entry_id']}" if payload["ledger_entry_id"] else ""
+        )
         print(
             f"registered {res.record_id}: decl={res.declaration_sha256[:12]} "
-            f"result={res.result_sha256[:12]}{run_note}{env_note}"
+            f"result={res.result_sha256[:12]}{ledger_note}{run_note}{env_note}"
         )
+        print(
+            "note: result JSON keeps ledger_entry_id=null to preserve result_sha256 / --verify; "
+            "run `bth parity where-registered <result>` to inspect registration.",
+            file=sys.stderr,
+        )
+
+
+@parity_app.command(name="where-registered")
+def parity_where_registered_cmd(
+    path: str = "",
+    *,
+    record: str = "",
+    parity_store: str = "",
+    catalog_dir: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Look up registration state (ledger, anchor, store metadata) for a parity result or declaration (#4157)."""
+    from bathos.errors import ParityRecordConfigError, ParityRegisterError, ParityStoreError
+    from bathos.parity.register import where_registered
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+    )
+
+    try:
+        resolved = _resolve_parity_record_for_cli(
+            record,
+            parity_store=parity_store,
+            catalog_dir=catalog_dir,
+            decl_path=path if path and not path.strip().lower().endswith(".json") else "",
+            project_root=str(Path(path).resolve().parent) if path else "",
+            json_out=json_out,
+        )
+        target: str | None = path or (resolved.declaration or None)
+        if not target and not record:
+            raise ParityRecordConfigError(
+                "path (result JSON or declaration TOML) or --record <id> is required"
+            )
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            info = where_registered(
+                target,
+                record_id=record or None,
+                parity_store=resolved.store,
+                catalog_dir=resolved.catalog,
+            )
+    except (
+        ParityRecordConfigError,
+        ParityRegisterError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        ValueError,
+        OSError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+
+    if json_out:
+        print(json.dumps(info, indent=2, sort_keys=True))
+        return
+
+    status = "REGISTERED" if info["registered"] else "UNREGISTERED"
+    ledger = info["ledger_entry_id"] or "none"
+    decl_sha = (info["declaration_sha256"] or "")[:12] or "none"
+    res_sha = (info["result_sha256"] or "")[:12] or "none"
+    print(
+        f"{status} {info['record_id']}: decl={decl_sha} result={res_sha} "
+        f"ledger={ledger} anchor={info['anchor_registered']}"
+    )
+    print(f"note: {info['note']}")
 
 
 @parity_app.command(name="ingest")
@@ -3996,8 +4438,9 @@ def parity_ingest_cmd(
 
 @parity_app.command(name="amend")
 def parity_amend_cmd(
-    declaration_path: str,
+    declaration_path: str = "",
     *,
+    record: str = "",
     judgement_id: str = "",
     reason: str = "",
     derived_from_observation: str = "",
@@ -4009,8 +4452,13 @@ def parity_amend_cmd(
     allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
-    """Write a new amended declaration version with ``[amendment]`` and ledger entry (WP04)."""
-    from bathos.errors import ParityAmendError, ParityStoreError
+    """Write a new amended declaration version with ``[amendment]`` and ledger entry (WP04).
+
+    Existing evidence runs tied to the prior declaration SHA will grade as
+    ``not_run`` / ``ordering_other_version`` under the amended declaration until
+    re-run under the new sidecar link or superseded.
+    """
+    from bathos.errors import ParityAmendError, ParityRecordConfigError, ParityStoreError
     from bathos.parity.amend import amend_parity_record
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.judgement import JudgementError
@@ -4023,19 +4471,31 @@ def parity_amend_cmd(
     )
 
     try:
+        resolved = _resolve_parity_record_for_cli(
+            record,
+            parity_store=parity_store,
+            catalog_dir=catalog_dir,
+            decl_path=declaration_path,
+            json_out=json_out,
+        )
+        if not resolved.declaration:
+            raise ParityRecordConfigError(
+                "declaration_path or --record <id> (with [parity.records.<id>].declaration) is required"
+            )
         with allow_in_repo_parity_store(allow_in_repo_store):
             res = amend_parity_record(
-                declaration_path,
+                resolved.declaration,
                 judgement_id=judgement_id or None,
                 reason=reason or None,
                 derived_from_observation=derived_from_observation or None,
                 phase=phase or None,
-                parity_store=parity_store or None,
-                catalog_dir=catalog_dir or None,
+                parity_store=resolved.store,
+                catalog_dir=resolved.catalog,
                 output_path=out or None,
                 judgement_store=judgement_store or None,
             )
     except (
+        ParityRecordConfigError,
         ParityAmendError,
         ParityDeclareError,
         ParityLedgerError,
@@ -4065,6 +4525,12 @@ def parity_amend_cmd(
         "reason": res.reason,
         "derived_from_observation": res.derived_from_observation,
         "phase": res.phase,
+        "prior_evidence_run_count": len(res.prior_evidence_run_ids),
+        "prior_evidence_run_ids": list(res.prior_evidence_run_ids),
+        "prior_evidence_effect": (
+            "not_run / ordering_other_version" if res.prior_evidence_run_ids else None
+        ),
+        "warning": res.evidence_warning,
     }
     if json_out:
         print(json.dumps(payload, indent=2, sort_keys=True))
@@ -4073,16 +4539,21 @@ def parity_amend_cmd(
             f"amended {res.record_id}: sha256={res.declaration_sha256[:12]} "
             f"supersedes={res.supersedes} ledger={res.ledger_entry.entry_id}"
         )
+        if res.evidence_warning:
+            print(res.evidence_warning, file=sys.stderr)
 
 
-parity_report_app = cyclopts.App(name="report", help="Parity report generation and rendering (WP30a).")
+parity_report_app = cyclopts.App(
+    name="report", help="Parity report generation and rendering (WP30a)."
+)
 parity_app.command(parity_report_app)
 
 
 @parity_report_app.command(name="build")
 def parity_report_build_cmd(
-    result_path: str,
+    result_path: str = "",
     *,
+    record: str = "",
     decl_path: str = "",
     parity_store: str = "",
     catalog_dir: str = "",
@@ -4092,12 +4563,13 @@ def parity_report_build_cmd(
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Build T2 parity report JSON, T3 bundle manifest, and T0/T1 badges from a result JSON."""
-    from bathos.errors import ParityStoreError
+    from bathos.errors import ParityRecordConfigError, ParityStoreError
     from bathos.parity.badge import BadgeValidationError, ReportLintError
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
     from bathos.parity.gate_ladder import GateLadderConfigError
     from bathos.parity.grader import ParityGradeError, ParityVerifyError
+    from bathos.parity.record_config import discover_record_results
     from bathos.parity.report import ParityReportVerifyError, build_parity_report
     from bathos.parity.schema import ParityValidationError
     from bathos.parity.store import (
@@ -4111,17 +4583,34 @@ def parity_report_build_cmd(
             print(note, file=sys.stderr if json_out else sys.stdout)
 
     try:
+        resolved = _resolve_parity_record_for_cli(
+            record,
+            parity_store=parity_store,
+            catalog_dir=catalog_dir,
+            decl_path=decl_path,
+            json_out=json_out,
+        )
+        eff_res_path = result_path
+        if not eff_res_path and resolved.declaration:
+            found_res = discover_record_results(Path(resolved.declaration), resolved.record_id)
+            if found_res:
+                eff_res_path = str(found_res[-1][1])
+        if not eff_res_path:
+            raise ParityRecordConfigError(
+                "result_path or --record <id> (with an existing result JSON) is required"
+            )
         with allow_in_repo_parity_store(allow_in_repo_store):
             out_p, report = build_parity_report(
-                result_path,
-                decl_path=decl_path or None,
-                parity_store=parity_store or None,
-                catalog_dir=catalog_dir or None,
+                eff_res_path,
+                decl_path=resolved.declaration,
+                parity_store=resolved.store,
+                catalog_dir=resolved.catalog,
                 mode_state_dir=mode_state_dir or None,
                 output_path=out or None,
                 on_verified=_on_verified,
             )
     except (
+        ParityRecordConfigError,
         FileNotFoundError,
         OSError,
         json.JSONDecodeError,
@@ -4153,8 +4642,9 @@ def parity_report_build_cmd(
 
 @parity_report_app.command(name="verify")
 def parity_report_verify_cmd(
-    report_path: str,
+    report_path: str = "",
     *,
+    record: str = "",
     result_path: str = "",
     decl_path: str = "",
     parity_store: str = "",
@@ -4164,12 +4654,13 @@ def parity_report_verify_cmd(
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Verify full T0 -> T1 -> T2 -> T3 parity report chain and optional result/declaration replay."""
-    from bathos.errors import ParityStoreError
+    from bathos.errors import ParityRecordConfigError, ParityStoreError
     from bathos.parity.badge import BadgeValidationError
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
     from bathos.parity.gate_ladder import GateLadderConfigError
     from bathos.parity.grader import ParityGradeError, ParityVerifyError
+    from bathos.parity.record_config import discover_record_reports
     from bathos.parity.report import ParityReportVerifyError, verify_parity_report
     from bathos.parity.schema import ParityValidationError
     from bathos.parity.store import (
@@ -4179,16 +4670,33 @@ def parity_report_verify_cmd(
     )
 
     try:
+        resolved = _resolve_parity_record_for_cli(
+            record,
+            parity_store=parity_store,
+            catalog_dir=catalog_dir,
+            decl_path=decl_path,
+            json_out=json_out,
+        )
+        eff_report_path = report_path
+        if not eff_report_path and resolved.declaration:
+            found_reps = discover_record_reports(Path(resolved.declaration), resolved.record_id)
+            if found_reps:
+                eff_report_path = str(found_reps[-1][1])
+        if not eff_report_path:
+            raise ParityRecordConfigError(
+                "report_path or --record <id> (with an existing report JSON) is required"
+            )
         with allow_in_repo_parity_store(allow_in_repo_store):
             info = verify_parity_report(
-                report_path,
+                eff_report_path,
                 result_path=result_path or None,
-                decl_path=decl_path or None,
-                parity_store=parity_store or None,
-                catalog_dir=catalog_dir or None,
+                decl_path=resolved.declaration,
+                parity_store=resolved.store,
+                catalog_dir=resolved.catalog,
                 mode_state_dir=mode_state_dir or None,
             )
     except (
+        ParityRecordConfigError,
         FileNotFoundError,
         OSError,
         json.JSONDecodeError,
@@ -4211,7 +4719,9 @@ def parity_report_verify_cmd(
 
     if not info.get("result_verified"):
         _emit_parity_cli_error(
-            ParityReportVerifyError("Report verification did not complete result/declaration replay"),
+            ParityReportVerifyError(
+                "Report verification did not complete result/declaration replay"
+            ),
             json_out=json_out,
         )
 
@@ -4221,9 +4731,7 @@ def parity_report_verify_cmd(
         if info.get("environment_note"):
             print(info["environment_note"])
         withheld_part = (
-            f", withheld={info['withheld_members']}"
-            if info.get("withheld_members")
-            else ""
+            f", withheld={info['withheld_members']}" if info.get("withheld_members") else ""
         )
         print(
             f"VERIFIED: {info['report_path']} "
@@ -4231,27 +4739,43 @@ def parity_report_verify_cmd(
             f"absent={info['absent_members']}{withheld_part}, result_verified={info['result_verified']})"
         )
         if info.get("skipped_cells"):
-            print(
-                f"skipped array replay for withheld cell(s): {', '.join(info['skipped_cells'])}"
-            )
+            print(f"skipped array replay for withheld cell(s): {', '.join(info['skipped_cells'])}")
 
 
 @parity_report_app.command(name="render")
 def parity_report_render_cmd(
-    report_path: str,
+    report_path: str = "",
     *,
+    record: str = "",
     format: str = "md",
     out: str = "",
 ) -> None:
     """Render a ``parity_report.v1`` JSON file to Markdown or HTML (reads only JSON)."""
+    from bathos.errors import ParityRecordConfigError
     from bathos.parity.badge import ReportLintError
+    from bathos.parity.record_config import discover_record_reports
     from bathos.parity.report import (
         ParityReportVerifyError,
         render_report_html,
         render_report_markdown,
     )
 
-    rpath = Path(report_path)
+    try:
+        resolved = _resolve_parity_record_for_cli(record, json_out=False, stdout_is_json=True)
+        eff_report = report_path
+        if not eff_report and resolved.declaration:
+            found_reps = discover_record_reports(Path(resolved.declaration), resolved.record_id)
+            if found_reps:
+                eff_report = str(found_reps[-1][1])
+        if not eff_report:
+            raise ParityRecordConfigError(
+                "report_path or --record <id> (with an existing report JSON) is required"
+            )
+    except ParityRecordConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
+
+    rpath = Path(eff_report)
     if not rpath.is_file():
         print(f"Error: report file not found: {rpath}", file=sys.stderr)
         raise SystemExit(1)
@@ -4286,18 +4810,59 @@ def parity_report_render_cmd(
 
 @parity_report_app.command(name="diff")
 def parity_report_diff_cmd(
-    report_a: str,
-    report_b: str,
+    report_a: str = "",
+    report_b: str = "",
     *,
+    record: str = "",
+    decl_path: str = "",
     out: str = "",
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Compare two ``parity_report.v1`` JSON files and emit cell/verdict/overlay/kind/metric diffs as JSON (WP30b)."""
+    from bathos.errors import ParityRecordConfigError
+    from bathos.parity.record_config import discover_record_reports
     from bathos.parity.report_diff import ParityReportDiffError, diff_parity_report_files
 
     try:
-        diff = diff_parity_report_files(report_a, report_b)
-    except (ParityReportDiffError, OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        resolved = _resolve_parity_record_for_cli(
+            record,
+            decl_path=decl_path,
+            json_out=json_out,
+            stdout_is_json=True,
+        )
+        eff_a = report_a
+        eff_b = report_b
+        if (not eff_a or not eff_b) and resolved.declaration:
+            found_reps = [
+                p
+                for _, p in discover_record_reports(Path(resolved.declaration), resolved.record_id)
+            ]
+            if not eff_a and not eff_b:
+                if len(found_reps) < 2:
+                    raise ParityReportDiffError(
+                        f"Need at least two reports for record {resolved.record_id!r} to diff (found {len(found_reps)})"
+                    )
+                eff_a = str(found_reps[-2])
+                eff_b = str(found_reps[-1])
+            elif eff_a and not eff_b:
+                if not found_reps:
+                    raise ParityReportDiffError(
+                        f"No report found for record {resolved.record_id!r} to diff against {eff_a}"
+                    )
+                eff_b = str(found_reps[-1])
+        if not eff_a or not eff_b:
+            raise ParityReportDiffError(
+                "report_a and report_b (or --record <id> with two reports) are required"
+            )
+        diff = diff_parity_report_files(eff_a, eff_b)
+    except (
+        ParityRecordConfigError,
+        ParityReportDiffError,
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+    ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
 
     rendered = json.dumps(diff, indent=2, sort_keys=True) + "\n"
@@ -4311,8 +4876,9 @@ def parity_report_diff_cmd(
 
 @parity_app.command(name="export")
 def parity_export_cmd(
-    report_path: str,
+    report_path: str = "",
     *,
+    record: str = "",
     out: str = "",
     result_path: str = "",
     decl_path: str = "",
@@ -4324,12 +4890,13 @@ def parity_export_cmd(
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Export a verified parity record into a deterministic portable PAX ``.tar`` (WP58)."""
-    from bathos.errors import ParityStoreError
+    from bathos.errors import ParityRecordConfigError, ParityStoreError
     from bathos.parity.badge import BadgeValidationError
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
     from bathos.parity.grader import ParityGradeError, ParityVerifyError
     from bathos.parity.portable import PortableRecordError, export_portable_record
+    from bathos.parity.record_config import discover_record_reports
     from bathos.parity.report import ParityReportVerifyError
     from bathos.parity.schema import ParityValidationError
     from bathos.parity.store import (
@@ -4339,7 +4906,9 @@ def parity_export_cmd(
     )
 
     if not out.strip():
-        _emit_parity_cli_error(ValueError("--out <file> is required for bth parity export"), json_out=json_out)
+        _emit_parity_cli_error(
+            ValueError("--out <file> is required for bth parity export"), json_out=json_out
+        )
 
     withheld_map: dict[str, str] = {}
     for raw_item in withheld or ():
@@ -4356,18 +4925,35 @@ def parity_export_cmd(
         withheld_map[sha_part.strip()] = reason_part.strip()
 
     try:
+        resolved = _resolve_parity_record_for_cli(
+            record,
+            parity_store=parity_store,
+            catalog_dir=catalog_dir,
+            decl_path=decl_path,
+            json_out=json_out,
+        )
+        eff_report = report_path
+        if not eff_report and resolved.declaration:
+            found_reps = discover_record_reports(Path(resolved.declaration), resolved.record_id)
+            if found_reps:
+                eff_report = str(found_reps[-1][1])
+        if not eff_report:
+            raise ParityRecordConfigError(
+                "report_path or --record <id> (with an existing report JSON) is required"
+            )
         with allow_in_repo_parity_store(allow_in_repo_store):
             info = export_portable_record(
-                report_path,
+                eff_report,
                 out,
                 result_path=result_path or None,
-                decl_path=decl_path or None,
-                parity_store=parity_store or None,
-                catalog_dir=catalog_dir or None,
+                decl_path=resolved.declaration,
+                parity_store=resolved.store,
+                catalog_dir=resolved.catalog,
                 include_weights=include_weights,
                 withheld_members=withheld_map or None,
             )
     except (
+        ParityRecordConfigError,
         FileNotFoundError,
         OSError,
         json.JSONDecodeError,
@@ -4603,7 +5189,9 @@ parity_app.command(parity_metrics_app)
 
 def _emit_metrics_rows(rows: list[dict[str, object]], *, json_out: bool, label: str) -> None:
     if json_out:
-        print(json.dumps({"ok": True, "count": len(rows), "entries": rows}, indent=2, sort_keys=True))
+        print(
+            json.dumps({"ok": True, "count": len(rows), "entries": rows}, indent=2, sort_keys=True)
+        )
     else:
         print(f"{label}: {len(rows)} entry(ies)")
         for row in rows:
@@ -4894,12 +5482,14 @@ def parity_stale_cmd(
     catalog_dir: str = "",
     decl_path: str = "",
     result_path: str = "",
+    project_root: str = "",
     allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Assess unified per-cell pin staleness for a parity record against target revisions (WP45)."""
-    from bathos.errors import ParityStaleError, ParityStoreError
+    from bathos.errors import ParityRecordConfigError, ParityStaleError, ParityStoreError
     from bathos.parity.pins import assess_record_staleness
+    from bathos.parity.record_config import looks_like_path_target
     from bathos.parity.store import (
         ParityStoreConfigError,
         ParityStoreUnavailableError,
@@ -4907,17 +5497,27 @@ def parity_stale_cmd(
     )
 
     try:
+        cfg_record = "" if looks_like_path_target(record) else record
+        resolved = _resolve_parity_record_for_cli(
+            cfg_record,
+            parity_store=parity_store,
+            catalog_dir=catalog_dir,
+            decl_path=decl_path,
+            project_root=project_root,
+            json_out=json_out,
+        )
         with allow_in_repo_parity_store(allow_in_repo_store):
             res = assess_record_staleness(
                 record,
-                decl_path=decl_path or None,
+                decl_path=resolved.declaration,
                 result_path=result_path or None,
-                parity_store=parity_store or None,
-                catalog_dir=catalog_dir or None,
+                parity_store=resolved.store,
+                catalog_dir=resolved.catalog,
                 against_rev=against or None,
                 reference_heads=list(reference_head) if reference_head else None,
             )
     except (
+        ParityRecordConfigError,
         ParityStaleError,
         ParityStoreError,
         ParityStoreConfigError,
@@ -4948,6 +5548,7 @@ def parity_readiness_cmd(
     result_path: str = "",
     report_path: str = "",
     mode_state_dir: str = "",
+    project_root: str = "",
     ci_status: str = "",
     gate_nc_status: Annotated[str, cyclopts.Parameter(name="--gate-nc-status")] = "",
     against: str = "",
@@ -4956,10 +5557,16 @@ def parity_readiness_cmd(
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """Evaluate C1-C11 case-study readiness at --bar preprint|submission (WP50)."""
-    from bathos.errors import ParityReadinessError, ParityStaleError, ParityStoreError
+    from bathos.errors import (
+        ParityReadinessError,
+        ParityRecordConfigError,
+        ParityStaleError,
+        ParityStoreError,
+    )
     from bathos.parity.gate_ladder import GateLadderConfigError
     from bathos.parity.readiness import evaluate_readiness
     from bathos.parity.record_audit import AuditUsageError
+    from bathos.parity.record_config import looks_like_path_target
     from bathos.parity.store import (
         ParityStoreConfigError,
         ParityStoreUnavailableError,
@@ -4967,14 +5574,23 @@ def parity_readiness_cmd(
     )
 
     try:
+        cfg_record = "" if looks_like_path_target(record) else record
+        resolved = _resolve_parity_record_for_cli(
+            cfg_record,
+            parity_store=parity_store,
+            catalog_dir=catalog_dir,
+            decl_path=decl_path,
+            project_root=project_root,
+            json_out=json_out,
+        )
         with allow_in_repo_parity_store(allow_in_repo_store):
             res = evaluate_readiness(
                 record,
                 bar=bar,
                 write_table=write_table or None,
-                parity_store=parity_store or None,
-                catalog_dir=catalog_dir or None,
-                decl_path=decl_path or None,
+                parity_store=resolved.store,
+                catalog_dir=resolved.catalog,
+                decl_path=resolved.declaration,
                 result_path=result_path or None,
                 report_path=report_path or None,
                 mode_state_dir=mode_state_dir or None,
@@ -4984,6 +5600,7 @@ def parity_readiness_cmd(
                 reference_heads=list(reference_head) if reference_head else None,
             )
     except (
+        ParityRecordConfigError,
         ParityReadinessError,
         ParityStaleError,
         ParityStoreError,
@@ -5048,7 +5665,7 @@ def parity_history_cmd(
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
     """List immutable parity record versions in chronological order with badges (WP47)."""
-    from bathos.errors import ParityStoreError
+    from bathos.errors import ParityRecordConfigError, ParityStoreError
     from bathos.parity.history import ParityHistoryError, query_parity_history
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.schema import SchemaVersionError
@@ -5059,15 +5676,22 @@ def parity_history_cmd(
     )
 
     try:
+        resolved = _resolve_parity_record_for_cli(
+            record,
+            parity_store=parity_store,
+            catalog_dir=catalog_dir,
+            json_out=json_out,
+        )
         with allow_in_repo_parity_store(allow_in_repo_store):
             res = query_parity_history(
                 tool=tool,
                 reference=reference,
                 record_id=record,
-                parity_store=parity_store or None,
-                catalog_dir=catalog_dir or None,
+                parity_store=resolved.store,
+                catalog_dir=resolved.catalog,
             )
     except (
+        ParityRecordConfigError,
         ParityHistoryError,
         ParityLedgerError,
         SchemaVersionError,
@@ -5092,7 +5716,9 @@ def parity_history_cmd(
         badge_t0 = (rec.get("badge") or {}).get("t0") or "(no badge)"
         label_suffix = f" [{rec['schema_label']}]" if rec.get("schema_label") else ""
         ref_rel = f" ref={rec['reference_release']}" if rec.get("reference_release") else ""
-        print(f"- {rec['revision']} (tool={rec['tool'] or 'unknown'}{ref_rel}){label_suffix}: {badge_t0}")
+        print(
+            f"- {rec['revision']} (tool={rec['tool'] or 'unknown'}{ref_rel}){label_suffix}: {badge_t0}"
+        )
 
 
 @parity_history_app.command(name="diff")
@@ -5164,9 +5790,7 @@ def parity_history_diff_cmd(
                     f"{reg['from']} -> {reg['to']}"
                 )
             else:
-                print(
-                    f"  - REGRESSION clause {reg['clause_id']}: {reg['from']} -> {reg['to']}"
-                )
+                print(f"  - REGRESSION clause {reg['clause_id']}: {reg['from']} -> {reg['to']}")
     else:
         print("regressions: none")
     print(rendered, end="")

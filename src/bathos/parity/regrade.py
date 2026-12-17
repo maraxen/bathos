@@ -1,0 +1,355 @@
+"""One-command parity regrade workflow (`bth parity regrade`, #4120).
+
+Grades a parity record to a new versioned result path, builds a matching versioned report,
+runs ``report diff`` against the previous report (when one exists), stops/refuses on any
+verdict, flag, or kind change unless ``--accept-changes`` is passed with a non-empty
+reason, then runs ``audit_parity_record`` and returns a concise structured summary.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from bathos.errors import ParityRegradeError
+from bathos.parity.declare import load_parsed_declaration
+from bathos.parity.grader import find_stale_declaration_pooled_runs, grade_parity_record
+from bathos.parity.record_audit import audit_parity_record
+from bathos.parity.record_config import (
+    ResolvedRecordOptions,
+    discover_record_reports,
+    next_versioned_paths,
+    resolve_record_options,
+)
+from bathos.parity.report import build_parity_report
+from bathos.parity.report_diff import diff_parity_report_files
+
+
+@dataclass(frozen=True)
+class RegradeResult:
+    """Structured outcome of ``regrade_parity_record``."""
+
+    record_id: str
+    decl_path: Path
+    result_path: Path
+    report_path: Path
+    previous_report_path: Path | None
+    resolved_options: ResolvedRecordOptions
+    grade_result: dict[str, Any]
+    report: dict[str, Any]
+    diff: dict[str, Any] | None
+    blocking_changes: dict[str, list[dict[str, Any]]]
+    changes_accepted: bool
+    accept_reason: str | None
+    audit: dict[str, Any]
+    stale_declaration_pooled_runs: list[dict[str, Any]]
+
+    def to_dict(self) -> dict[str, Any]:
+        diff_summary = self.diff.get("summary") if isinstance(self.diff, dict) else None
+        return {
+            "ok": True,
+            "record_id": self.record_id,
+            "decl_path": str(self.decl_path),
+            "result_path": str(self.result_path),
+            "report_path": str(self.report_path),
+            "previous_report_path": (
+                str(self.previous_report_path) if self.previous_report_path is not None else None
+            ),
+            "resolved": self.resolved_options.to_dict(),
+            "badge": dict(self.report.get("badge") or {}),
+            "diff_summary": diff_summary,
+            "blocking_changes": self.blocking_changes,
+            "changes_accepted": self.changes_accepted,
+            "accept_reason": self.accept_reason,
+            "stale_declaration_pooled_runs": self.stale_declaration_pooled_runs,
+            "audit": {
+                "ok": bool(self.audit.get("ok")),
+                "audit_sha256": self.audit.get("audit_sha256"),
+                "breaks_count": len(self.audit.get("breaks") or ()),
+                "downgrades_count": len(self.audit.get("downgrades") or ()),
+                "superseded_runs_count": len(self.audit.get("superseded_runs") or ()),
+            },
+        }
+
+    def format_summary(self) -> str:
+        t0 = str((self.report.get("badge") or {}).get("t0") or "")
+        audit_sha = str(self.audit.get("audit_sha256") or "")[:12]
+        if self.previous_report_path is None:
+            diff_txt = "no previous report"
+        elif any(self.blocking_changes.values()):
+            parts = [
+                f"{k}={len(v)}"
+                for k, v in self.blocking_changes.items()
+                if isinstance(v, list) and v
+            ]
+            diff_txt = f"accepted ({', '.join(parts)}; reason={self.accept_reason!r})"
+        else:
+            diff_txt = "no blocking changes"
+        return (
+            f"regraded {self.record_id}: result={self.result_path}, report={self.report_path}, "
+            f"diff={diff_txt}, audit=ok (sha256={audit_sha}) | {t0}"
+        )
+
+
+_BADGE_TRAILER_RE = re.compile(r" · T[12] [0-9a-f]+$")
+_BLOCKING_CHANGE_KEYS: tuple[str, ...] = (
+    "verdict_changes",
+    "flag_changes",
+    "kind_changes",
+    "added_cells",
+    "removed_cells",
+    "overlay_changes",
+    "clause_axis_changes",
+    "badge_changes",
+    "dual_display_changes",
+    "gate_changes",
+)
+
+
+def _strip_badge_trailer(text: Any) -> str:
+    if not isinstance(text, str):
+        return ""
+    return _BADGE_TRAILER_RE.sub("", text)
+
+
+def _diff_gates(prev_gates: Any, new_gates: Any) -> list[dict[str, Any]]:
+    if prev_gates == new_gates:
+        return []
+    if isinstance(prev_gates, Mapping) and isinstance(new_gates, Mapping):
+        changes: list[dict[str, Any]] = []
+        for gcode in sorted(set(prev_gates) | set(new_gates)):
+            if prev_gates.get(gcode) != new_gates.get(gcode):
+                changes.append(
+                    {
+                        "gate": str(gcode),
+                        "from": prev_gates.get(gcode),
+                        "to": new_gates.get(gcode),
+                    }
+                )
+        return changes or [{"from": prev_gates, "to": new_gates}]
+    return [{"from": prev_gates, "to": new_gates}]
+
+
+def _extract_blocking_changes(
+    diff: dict[str, Any] | None,
+    *,
+    prev_report: Mapping[str, Any] | None = None,
+    new_report: Mapping[str, Any] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    blocking: dict[str, list[dict[str, Any]]] = {k: [] for k in _BLOCKING_CHANGE_KEYS}
+    if diff:
+        for key in (
+            "verdict_changes",
+            "flag_changes",
+            "kind_changes",
+            "added_cells",
+            "removed_cells",
+            "overlay_changes",
+            "clause_axis_changes",
+        ):
+            blocking[key] = list(diff.get(key) or ())
+    if prev_report is not None and new_report is not None:
+        prev_badge = prev_report.get("badge")
+        new_badge = new_report.get("badge")
+        prev_b = prev_badge if isinstance(prev_badge, Mapping) else {}
+        new_b = new_badge if isinstance(new_badge, Mapping) else {}
+        for field in ("t0", "t1"):
+            va = prev_b.get(field)
+            vb = new_b.get(field)
+            if _strip_badge_trailer(va) != _strip_badge_trailer(vb):
+                blocking["badge_changes"].append({"field": field, "from": va, "to": vb})
+        prev_dual = prev_report.get("dual_display_result")
+        new_dual = new_report.get("dual_display_result")
+        if prev_dual != new_dual:
+            blocking["dual_display_changes"].append({"from": prev_dual, "to": new_dual})
+        blocking["gate_changes"] = _diff_gates(prev_report.get("gates"), new_report.get("gates"))
+    return blocking
+
+
+def _format_change_details(blocking: dict[str, list[dict[str, Any]]]) -> str:
+    parts: list[str] = []
+    for key in _BLOCKING_CHANGE_KEYS:
+        items = blocking.get(key) or []
+        if not items:
+            continue
+        labels: list[str] = []
+        for it in items[:5]:
+            lbl = it.get("cell_id") or it.get("clause_id") or it.get("gate") or it.get("field")
+            if lbl:
+                labels.append(str(lbl))
+        sample = ", ".join(labels)
+        suffix = "..." if len(items) > 5 else ""
+        if sample:
+            parts.append(f"{key}={len(items)} [{sample}{suffix}]")
+        else:
+            parts.append(f"{key}={len(items)}")
+    return "; ".join(parts)
+
+
+def regrade_parity_record(
+    record: str = "",
+    *,
+    decl_path: str | Path | None = None,
+    parity_store: str | Path | None = None,
+    catalog_dir: str | Path | None = None,
+    mode_state_dir: str | Path | None = None,
+    previous_report: str | Path | None = None,
+    accept_changes: bool = False,
+    reason: str = "",
+    as_of: str | None = None,
+    track_run: bool = True,
+    project_root: str | Path | None = None,
+) -> RegradeResult:
+    """Grade to a new versioned result, build report, diff against prior report, and audit."""
+    clean_reason = reason.strip()
+    if accept_changes and not clean_reason:
+        raise ParityRegradeError(
+            "--accept-changes requires a non-empty --reason explaining why verdict/flag/kind changes are accepted"
+        )
+
+    rec_arg = record.strip() or None
+    if rec_arg is None and not (decl_path and str(decl_path).strip()):
+        raise ParityRegradeError(
+            "regrade requires a record id (via positional <record> or --record <id>) or --decl-path"
+        )
+
+    resolved = resolve_record_options(
+        rec_arg,
+        parity_store=parity_store,
+        catalog_dir=catalog_dir,
+        decl_path=decl_path,
+        project_root=project_root,
+    )
+    if not resolved.declaration:
+        raise ParityRegradeError(
+            f"Cannot locate declaration for record {rec_arg!r}: set [parity.records.{rec_arg}].declaration "
+            "in .bth.toml or pass --decl-path"
+        )
+
+    dpath = Path(resolved.declaration).expanduser().resolve()
+    if not dpath.is_file():
+        raise ParityRegradeError(f"Declaration file not found: {dpath}")
+
+    _raw, decl_data = load_parsed_declaration(dpath)
+    decl_record_id = str(decl_data.get("parity", {}).get("record_id") or "").strip()
+    if rec_arg is not None and decl_record_id and rec_arg != decl_record_id:
+        raise ParityRegradeError(
+            f"Record id {rec_arg!r} does not match declaration record_id {decl_record_id!r} in {dpath}"
+        )
+    eff_record_id = decl_record_id or (rec_arg or "")
+    if not eff_record_id:
+        raise ParityRegradeError(f"Declaration {dpath} is missing [parity].record_id")
+
+    prev_report_path: Path | None = None
+    if previous_report is not None and str(previous_report).strip():
+        prev_cand = Path(previous_report).expanduser().resolve()
+        if not prev_cand.is_file():
+            raise ParityRegradeError(f"Previous report file not found: {prev_cand}")
+        prev_report_path = prev_cand
+    else:
+        prior_reports = discover_record_reports(dpath, eff_record_id)
+        if prior_reports:
+            prev_report_path = prior_reports[-1][1]
+
+    new_result_path, new_report_path = next_versioned_paths(dpath, eff_record_id)
+
+    eff_store = resolved.store
+    eff_cat = resolved.catalog
+    with tempfile.TemporaryDirectory(
+        dir=dpath.parent, prefix=f".{eff_record_id}.regrade."
+    ) as stage_dir_str:
+        stage_dir = Path(stage_dir_str)
+        staged_result_path = stage_dir / new_result_path.name
+        staged_report_path = stage_dir / new_report_path.name
+        grade_res = grade_parity_record(
+            dpath,
+            parity_store=eff_store,
+            catalog_dir=eff_cat,
+            mode_state_dir=mode_state_dir,
+            as_of=as_of,
+            output_path=staged_result_path,
+            verify=False,
+            reexecute=False,
+            track_run=track_run,
+        )
+
+        staged_built_path, report = build_parity_report(
+            grade_res.result_path,
+            decl_path=dpath,
+            parity_store=eff_store,
+            catalog_dir=eff_cat,
+            mode_state_dir=mode_state_dir,
+            output_path=staged_report_path,
+            write=True,
+        )
+
+        diff: dict[str, Any] | None = None
+        prev_report_obj: Mapping[str, Any] | None = None
+        if prev_report_path is not None:
+            diff = diff_parity_report_files(prev_report_path, staged_built_path)
+            prev_loaded = json.loads(prev_report_path.read_text(encoding="utf-8"))
+            if isinstance(prev_loaded, Mapping):
+                prev_report_obj = prev_loaded
+        blocking = _extract_blocking_changes(diff, prev_report=prev_report_obj, new_report=report)
+        has_blocking = any(blocking.values())
+        if has_blocking and not accept_changes:
+            detail = _format_change_details(blocking)
+            raise ParityRegradeError(
+                f"Refusing regrade of {eff_record_id}: report diff against {prev_report_path} detected "
+                f"changes ({detail}). Pass --accept-changes --reason '<why>' to accept "
+                f"and run audit (no new versioned artifacts were written)."
+            )
+
+        os.replace(grade_res.result_path, new_result_path)
+        os.replace(staged_built_path, new_report_path)
+
+    audit_start_dir = (
+        Path(resolved.project_root).resolve() if resolved.project_root else dpath.parent
+    )
+    try:
+        audit_res = audit_parity_record(
+            eff_record_id,
+            result_path=new_result_path,
+            decl_path=dpath,
+            report_path=new_report_path,
+            parity_store=eff_store,
+            catalog_dir=eff_cat,
+            start_dir=audit_start_dir,
+            track_run=track_run,
+        )
+        if not audit_res.get("ok"):
+            breaks = (
+                "; ".join(str(b.get("message", "")) for b in (audit_res.get("breaks") or ()))
+                or "audit failed"
+            )
+            raise ParityRegradeError(
+                f"Regrade audit failed for {eff_record_id} ({new_report_path}): {breaks}"
+            )
+    except Exception:
+        new_result_path.unlink(missing_ok=True)
+        new_report_path.unlink(missing_ok=True)
+        raise
+
+    stale_pooled = find_stale_declaration_pooled_runs(grade_res.result)
+    return RegradeResult(
+        record_id=eff_record_id,
+        decl_path=dpath,
+        result_path=new_result_path,
+        report_path=new_report_path,
+        previous_report_path=prev_report_path,
+        resolved_options=resolved,
+        grade_result=grade_res.result,
+        report=report,
+        diff=diff,
+        blocking_changes=blocking,
+        changes_accepted=bool(accept_changes and has_blocking),
+        accept_reason=clean_reason if (accept_changes and clean_reason) else None,
+        audit=audit_res,
+        stale_declaration_pooled_runs=stale_pooled,
+    )

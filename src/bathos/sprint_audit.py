@@ -1237,6 +1237,7 @@ def sprint_audit(hours: int = 24) -> dict:
                     "AND status NOT IN ('abandoned','open')"
                 ).fetchall()
                 from bathos.claim import parity_confound_check, parse_claim
+                from bathos.parity.cleanroom_claim import claims_independence
 
                 for cname, cid, claim_path_rel in confirmation_with_claims:
                     abs_claim_path = project_root / claim_path_rel
@@ -1256,7 +1257,9 @@ def sprint_audit(hours: int = 24) -> dict:
                         )
                         continue
 
-                    has_reference_parity = any("reference_parity" in c for c in claim.confounds)
+                    has_reference_parity = any(
+                        "reference_parity" in c or claims_independence(c) for c in claim.confounds
+                    )
                     if not has_reference_parity:
                         continue
 
