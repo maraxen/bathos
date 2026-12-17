@@ -122,6 +122,33 @@ def test_level_3_human_chair_authorization_gates(monkeypatch: pytest.MonkeyPatch
     assert new_state2.current_level == 1
     assert record2.deescalated_to == 1
 
+    # Interactive TTY alone (with as_human_chair=False, matching CLI default) -> succeeds
+    state_tty = EscalationState(campaign_id="camp_01", current_level=3, status="escalated")
+    new_state_tty, record_tty = transition_escalation(
+        state_tty,
+        target_level=0,
+        reason="Interactive TTY resolution without explicit flag",
+        as_human_chair=False,
+        interactive_tty=True,
+    )
+    assert new_state_tty.current_level == 0
+    assert record_tty.resolved_by == "human_chair"
+    assert record_tty.resolved_kind == "chair"
+
+    # Valid chair token alone (with as_human_chair=False, interactive_tty=False) -> succeeds
+    state_tok = EscalationState(campaign_id="camp_01", current_level=3, status="escalated")
+    new_state_tok, record_tok = transition_escalation(
+        state_tok,
+        target_level=0,
+        reason="Chair token without explicit flag",
+        as_human_chair=False,
+        chair_token="secret_chair_token_123",
+        interactive_tty=False,
+    )
+    assert new_state_tok.current_level == 0
+    assert record_tok.resolved_by == "human_chair"
+    assert record_tok.resolved_kind == "chair"
+
 
 def test_decision_d1_execution_advisory(monkeypatch: pytest.MonkeyPatch):
     state0 = EscalationState(campaign_id="camp_01", current_level=0)

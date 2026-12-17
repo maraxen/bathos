@@ -98,12 +98,22 @@ class TestBathosImportBoundary:
         assert hits[0][2] == expected_mod
 
     def test_pyproject_pins_cisternal_0116_and_forbids_siblings(self) -> None:
+        from packaging.requirements import Requirement
+        from packaging.version import Version
+
         data = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         deps: list[str] = list(data["project"]["dependencies"])
-        assert any(d.startswith("cisternal>=0.1.16") for d in deps), deps
-        assert any(d.startswith("cisternal-core") for d in deps), deps
+        cisternal_reqs = [Requirement(d) for d in deps if Requirement(d).name.lower() == "cisternal"]
+        assert cisternal_reqs, deps
+        assert any(
+            (spec.operator in {">=", "==", "~="} and Version(spec.version) >= Version("0.1.18"))
+            or (spec.operator == ">" and Version(spec.version) >= Version("0.1.17"))
+            for req in cisternal_reqs
+            for spec in req.specifier
+        ), deps
+        assert any(Requirement(d).name.lower() == "cisternal-core" for d in deps), deps
         for dep in deps:
-            pkg = dep.split("[", 1)[0].split(">", 1)[0].split("<", 1)[0].split("=", 1)[0].strip()
+            pkg = Requirement(dep).name.lower()
             assert pkg not in {"affigit", "affigit-core", "affigit-wire", "maraxiom", "xtrax"}, dep
 
 

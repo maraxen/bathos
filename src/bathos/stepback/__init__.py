@@ -194,6 +194,7 @@ __all__ = [
     # Engine
     "get_stepback_status",
     "run_stepback_triggers",
+    "dispatch_stepback_run",
     "record_stepback_review",
     "escalate_stepback",
     "show_stepback",
@@ -201,6 +202,7 @@ __all__ = [
 ]
 
 from bathos.stepback.engine import (
+    dispatch_stepback_run,
     escalate_stepback,
     get_stepback_status,
     record_stepback_review,

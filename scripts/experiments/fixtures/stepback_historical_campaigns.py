@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 NOW = datetime(2026, 10, 27, 12, 0, 0, tzinfo=UTC)
+RETROSPECTIVE_PROVENANCE = "rig_run"
 
 
 def get_historical_campaign_fixtures() -> list[dict[str, Any]]:
@@ -229,5 +230,10 @@ def get_historical_campaign_fixtures() -> list[dict[str, Any]]:
         ],
     }
     fixtures.append(camp_ctrl4)
+
+    for camp in fixtures:
+        camp.setdefault("provenance", RETROSPECTIVE_PROVENANCE)
+        for run in camp.get("runs", []):
+            run.setdefault("provenance", RETROSPECTIVE_PROVENANCE)
 
     return fixtures

@@ -463,15 +463,111 @@ def signal_stepback_unvarying_verdicts(
         )
 
 
+class _CampaignEvidenceResolver:
+    """Resolve a review's citations against its campaign's live member runs.
+
+    Opens the catalog once (warm tier or folded index, with cool-tier fallbacks inside the
+    campaign helpers) and caches each campaign's membership. A campaign that cannot be found, or
+    that has no member runs left to resolve against, is *unverifiable* -- it falls back to the
+    ``parse_citation`` syntax check and is never charged as rot.
+    """
+
+    def __init__(self, catalog_dir: Path | None) -> None:
+        self._cat = catalog_dir
+        self._con: Any = None
+        self._opened = False
+        self._cache: dict[str, tuple[Any, list[Any]] | None] = {}
+
+    def _connection(self) -> Any:
+        if not self._opened:
+            self._opened = True
+            if self._cat is not None and catalog_readable(self._cat):
+                try:
+                    self._con = connect_read(self._cat, read_only=True)
+                except Exception:
+                    logger.warning("citation resolution: warm tier unreadable", exc_info=True)
+        return self._con
+
+    def close(self) -> None:
+        if self._con is not None:
+            try:
+                self._con.close()
+            finally:
+                self._con = None
+
+    def campaign(self, campaign_id: str) -> tuple[Any, list[Any]] | None:
+        """(campaign, member_runs) or None when the campaign cannot be resolved."""
+        if campaign_id in self._cache:
+            return self._cache[campaign_id]
+        resolved: tuple[Any, list[Any]] | None = None
+        if self._cat is not None:
+            try:
+                from bathos.breakdown_gate import fetch_member_runs
+                from bathos.campaigns import get_campaign, union_campaign_member_ids
+
+                con = self._connection()
+                camp = get_campaign(con, campaign_id, catalog_dir=self._cat)
+                if camp is not None:
+                    members = union_campaign_member_ids(con, camp.id, self._cat)
+                    found = fetch_member_runs(con, members, self._cat, log_mode=is_log_mode(self._cat))
+                    runs = [r for r in found.values() if r is not None] if members else []
+                    if runs:
+                        resolved = (camp, runs)
+            except Exception as exc:
+                logger.debug("Could not resolve campaign %s for citation check: %s", campaign_id, exc)
+        self._cache[campaign_id] = resolved
+        return resolved
+
+
+def _syntactically_valid_citations(cited: list[str]) -> list[str]:
+    from bathos.stepback.analysis import parse_citation
+
+    out: list[str] = []
+    for c in cited:
+        try:
+            kind, ref = parse_citation(c)
+        except Exception as exc:
+            logger.debug("Could not parse citation %r: %s", c, exc)
+            continue
+        if kind != "unknown" and bool(ref.strip()):
+            out.append(c)
+    return out
+
+
+def _resolved_citation_counts(review: Any, resolver: _CampaignEvidenceResolver) -> tuple[int, int, bool]:
+    """(distinct resolved citations, syntactically valid citations, verified-live?) for a review."""
+    syntactic = _syntactically_valid_citations(list(review.cited_evidence))
+    distinct_syntactic = list(dict.fromkeys(c.strip() for c in syntactic))
+    ctx = resolver.campaign(review.campaign_id)
+    if ctx is None:
+        return len(distinct_syntactic), len(distinct_syntactic), False
+    camp, runs = ctx
+    try:
+        from bathos.stepback.analysis import validate_campaign_evidence
+
+        valid, _invalid = validate_campaign_evidence(
+            distinct_syntactic, camp, runs, min_citations=0, raise_on_invalid=False
+        )
+    except Exception as exc:
+        logger.debug("Live citation check failed for review %s: %s", review.review_id, exc)
+        return len(distinct_syntactic), len(distinct_syntactic), False
+    return len(set(valid)), len(distinct_syntactic), True
+
+
 def signal_stepback_low_evidence_rate(
-    project_slug: str, db_path: Path, catalog_dir: Path | None = None  # noqa: ARG001 -- kept for API stability
+    project_slug: str, db_path: Path, catalog_dir: Path | None = None
 ) -> SignalResult:
     """Signal 16: stepback_low_evidence_rate (spec 261027 Section 6.2).
 
     Flags if > 15% of reviews lack >= 2 valid primary citations when total reviews >= 3.
+    Citations are resolved *live* against the review's campaign (member runs, sidecars, claim
+    clause, git commits) rather than only parsed, so a citation that no longer resolves
+    (citation rot: hidden/deleted runs, a re-pointed claim) counts as missing evidence and is
+    reported separately as ``rot``. A review whose campaign cannot be resolved is judged on
+    citation syntax alone.
     """
+    resolver: _CampaignEvidenceResolver | None = None
     try:
-        from bathos.stepback.analysis import parse_citation
         from bathos.stepback.catalog import list_reviews
 
         reviews = list_reviews(catalog_dir=catalog_dir)
@@ -485,20 +581,25 @@ def signal_stepback_low_evidence_rate(
                 message=f"Project {project_slug}: insufficient step-back reviews ({n_reviews} < 3)",
             )
 
+        resolver = _CampaignEvidenceResolver(catalog_dir or db_path.parent)
         low_ev_count = 0
+        rot_reviews = 0
+        rot_citations = 0
         for r in proj_reviews:
-            valid_citations = 0
-            for c in r.cited_evidence:
-                try:
-                    kind, ref = parse_citation(c)
-                    if kind != "unknown" and bool(ref.strip()):
-                        valid_citations += 1
-                except Exception as exc:
-                    logger.debug("Could not parse citation %r in low-evidence check: %s", c, exc)
-            if valid_citations < 2:
+            resolved, syntactic, live = _resolved_citation_counts(r, resolver)
+            if live and resolved < syntactic:
+                rot_reviews += 1
+                rot_citations += syntactic - resolved
+            if resolved < 2:
                 low_ev_count += 1
 
         rate = low_ev_count / n_reviews
+        rot_note = (
+            f"; citation rot: {rot_citations} citation(s) in {rot_reviews}/{n_reviews} review(s) "
+            "no longer resolve against their campaign"
+            if rot_reviews
+            else ""
+        )
         if rate > 0.15:
             return SignalResult(
                 signal="stepback_low_evidence_rate",
@@ -506,7 +607,18 @@ def signal_stepback_low_evidence_rate(
                 level="WARNING",
                 message=(
                     f"Project {project_slug}: stepback_low_evidence_rate {rate:.1%} > 15% "
-                    f"({low_ev_count}/{n_reviews} reviews lack >= 2 valid citations)"
+                    f"({low_ev_count}/{n_reviews} reviews lack >= 2 valid citations){rot_note}"
+                ),
+            )
+        if rot_reviews:
+            return SignalResult(
+                signal="stepback_low_evidence_rate",
+                value=rate,
+                level="WARNING",
+                message=(
+                    f"Project {project_slug}: stepback citation rot detected — "
+                    f"{rot_citations} citation(s) in {rot_reviews}/{n_reviews} review(s) "
+                    "no longer resolve against their campaign"
                 ),
             )
         return SignalResult(
@@ -522,6 +634,68 @@ def signal_stepback_low_evidence_rate(
             level="INFO",
             message=f"error computing stepback_low_evidence_rate: {e}",
         )
+    finally:
+        if resolver is not None:
+            resolver.close()
+
+
+def _parse_run_time(ts: Any) -> datetime | None:
+    if isinstance(ts, datetime):
+        return ts if ts.tzinfo else ts.replace(tzinfo=UTC)
+    if isinstance(ts, str) and ts.strip():
+        try:
+            parsed = datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    return None
+
+
+def _runs_since(con: Any, catalog_dir: Path, campaign_id: str, since: datetime) -> int:
+    """Count a campaign's member runs recorded after ``since``, warm *and* uncompacted cool tier."""
+    try:
+        from bathos.campaigns import get_campaign, union_campaign_member_ids
+
+        full_id = campaign_id
+        try:
+            camp = get_campaign(con, campaign_id, catalog_dir=catalog_dir)
+            if camp is not None:
+                full_id = camp.id
+        except Exception as exc:
+            logger.debug("Could not resolve campaign %s prefix: %s", campaign_id, exc)
+        members = list(dict.fromkeys(union_campaign_member_ids(con, full_id, catalog_dir)))
+        if not members:
+            return 0
+
+        stamps: dict[str, datetime] = {}
+        if con is not None:
+            marks = ", ".join("?" for _ in members)
+            for column in ("timestamp", "started_at"):
+                try:
+                    rows = con.execute(
+                        f"SELECT id, {column} FROM runs WHERE id IN ({marks})",  # noqa: S608
+                        members,
+                    ).fetchall()
+                except Exception:
+                    continue
+                for rid, ts in rows:
+                    parsed = _parse_run_time(ts)
+                    if parsed is not None:
+                        stamps[str(rid)] = parsed
+                break
+        missing = {rid for rid in members if rid not in stamps}
+        if missing:
+            from bathos.catalog import read_runs
+
+            for run in read_runs(catalog_dir):
+                if run.id in missing:
+                    parsed = _parse_run_time(getattr(run, "timestamp", None))
+                    if parsed is not None:
+                        stamps[run.id] = parsed
+        return sum(1 for ts in stamps.values() if ts > since)
+    except Exception as exc:
+        logger.warning("Failed to count subsequent runs for campaign %s: %s", campaign_id, exc)
+        return 0
 
 
 def signal_stepback_ignored_escalations(
@@ -599,28 +773,13 @@ def signal_stepback_ignored_escalations(
         try:
             for esc in proj_escs:
                 opened_dt = datetime.fromisoformat(esc.opened_at.replace("Z", "+00:00"))
+                if opened_dt.tzinfo is None:
+                    opened_dt = opened_dt.replace(tzinfo=UTC)
                 age_days = (now - opened_dt).total_seconds() / 86400.0
 
-                subsequent_runs = 0
-                if con is not None:
-                    try:
-                        row = con.execute(
-                            """
-                            SELECT COUNT(*) FROM runs r
-                            JOIN campaign_runs cr ON r.id = cr.run_id
-                            WHERE (cr.campaign_id = ? OR cr.campaign_id LIKE ?)
-                            AND r.timestamp > ?
-                            """,
-                            [esc.campaign_id, f"{esc.campaign_id}%", esc.opened_at],
-                        ).fetchone()
-                        if row:
-                            subsequent_runs = row[0]
-                    except Exception as e:
-                        logging.getLogger(__name__).warning(
-                            "Failed to count subsequent runs for escalation %s: %s",
-                            esc.escalation_id,
-                            e,
-                        )
+                # Warm campaign_runs unioned with uncompacted cool-tier runs: a campaign that
+                # has not been compacted must not look like it ignored nothing.
+                subsequent_runs = _runs_since(con, target_cat, esc.campaign_id, opened_dt)
 
                 if age_days > 7.0 or subsequent_runs >= 3:
                     ignored_count += 1
@@ -659,7 +818,8 @@ def signal_stepback_turnaround_anomalies(
     """Signal 18: stepback_turnaround_anomalies (spec 261027 Section 6.4).
 
     Flags automated agent reviews completed in < 2.0s or with > 500 words and 0 telemetry catalog reads.
-    Gated by presence of dispatched_at timestamp and telemetry enabled.
+    An agent review with no ``dispatched_at`` has no server-minted dispatch ticket (it bypassed
+    ``stepback_run``, so its turnaround is unverifiable): it is flagged, never skipped.
     """
     try:
         if os.environ.get("BTH_NO_TELEMETRY") == "1":
@@ -674,15 +834,15 @@ def signal_stepback_turnaround_anomalies(
         from bathos.stepback.catalog import list_reviews
 
         reviews = list_reviews(catalog_dir=catalog_dir)
-        agent_reviews = [
+        all_agent_reviews = [
             r
             for r in reviews
-            if (not r.project_slug or r.project_slug == project_slug)
-            and r.reviewer_kind == "agent"
-            and r.dispatched_at is not None
+            if (not r.project_slug or r.project_slug == project_slug) and r.reviewer_kind == "agent"
         ]
+        unminted = [r for r in all_agent_reviews if r.dispatched_at is None]
+        agent_reviews = [r for r in all_agent_reviews if r.dispatched_at is not None]
 
-        if not agent_reviews:
+        if not all_agent_reviews:
             return SignalResult(
                 signal="stepback_turnaround_anomalies",
                 value=0.0,
@@ -690,9 +850,9 @@ def signal_stepback_turnaround_anomalies(
                 message=f"Project {project_slug}: no agent reviews with dispatch timestamps",
             )
 
-        anomaly_count = 0
+        anomaly_count = len(unminted)
         for r in agent_reviews:
-            if r.dispatched_at is None:
+            if not r.dispatched_at:
                 continue
             t_disp = datetime.fromisoformat(r.dispatched_at.replace("Z", "+00:00"))
             t_creat = datetime.fromisoformat(r.created_at.replace("Z", "+00:00"))
@@ -720,6 +880,12 @@ def signal_stepback_turnaround_anomalies(
                         anomaly_count += 1
 
         if anomaly_count > 0:
+            unminted_note = (
+                f"; {len(unminted)} agent review(s) have no server-minted dispatched_at "
+                "(unticketed, turnaround unverifiable)"
+                if unminted
+                else ""
+            )
             return SignalResult(
                 signal="stepback_turnaround_anomalies",
                 value=float(anomaly_count),
@@ -727,6 +893,7 @@ def signal_stepback_turnaround_anomalies(
                 message=(
                     f"Project {project_slug}: stepback_turnaround_anomalies detected — "
                     f"{anomaly_count} automated review(s) completed in < 2.0s or with > 500 words and 0 catalog reads"
+                    f"{unminted_note}"
                 ),
             )
         return SignalResult(

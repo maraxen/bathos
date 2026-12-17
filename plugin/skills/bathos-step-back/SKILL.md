@@ -1,11 +1,31 @@
 ---
 name: bathos-step-back
-description: System-evaluated step-back reviews, 5-dimension rubric (Path A), 5 cognitive modes (Path B), blind reviewer protocol, and advisor committee escalation ladder for bathos campaigns
-when_to_use: "Triggers: stepback, step-back review, bth stepback, advisor brief, committee escalation, campaign hold, rubric evaluation, pre-mortem, outsider read, steelman-the-stop, blind reviewer, repeated_marginal, near_bound, entropy_collapse, metric_plateau, campaign staleness, decision D1."
+description: "Independent step-back review when a campaign is going nowhere: marginal results, flat metrics, doubts about pivoting. Trigger checks, blind rubric and analysis reviews, holds, and human chair escalation"
+when_to_use: "Use when: results keep being marginal; the same metric plateaus or barely moves run after run; you are tweaking hyperparameters in a loop; you are asking \"should I pivot / keep going / stop?\"; results sit right at the pass/fail threshold; outcomes have collapsed to one label; a campaign has gone quiet; session start shows a STEPBACK hold; or you need an advisor brief. Also: stepback, step-back review, bth stepback, campaign hold, pre-mortem, blind reviewer."
 ---
 # bathos-step-back
 
 Systematized advisor / committee review and trajectory escalation for bathos campaigns. Assumes familiarity with campaign organization in **bathos-campaigns** and rigor gates in **bathos-rigor-gates**.
+
+## When to Use: Symptom Index
+
+Start from what you are seeing, not from the trigger names. Each row is a natural research symptom, the system trigger that detects it, and the first move.
+
+| What you are noticing | Detector | First move |
+|---|---|---|
+| "Results keep being marginal" / "another small tweak, another near-miss" | `repeated_marginal` | `bth stepback trigger <campaign-id>`, then a blind review (Path A rubric) |
+| "Same metric plateau" / "the number barely moves any more" | `metric_plateau` | `stepback_trigger`, then Path B `outsider` or `steelman_the_stop` |
+| "Should I pivot, keep going, or stop?" | any trigger, or none (ask for a review directly) | `stepback_run` to dispatch a reviewer, then `stepback_record` with the ticket |
+| "Everything is landing right at the threshold" | `near_bound` | Path A rubric, watch the Risk & Confound dimension |
+| "Every run gives the same outcome label" | `entropy_collapse` | Path B `pre_mortem` on what the sweep is not varying |
+| "This campaign has gone quiet / burning compute without new clauses" | `stale` | `stepback_status`, then resolve, snooze with a rationale, or conclude |
+| Session start prints `! STEPBACK L2 HOLD ...` | existing escalation | `bth stepback status <id>`, read the brief, file an independent review |
+| Session start prints `! STEPBACK L3 HUMAN CHAIR ...` | Level 3 | Stop. An agent cannot resolve this; tell the human chair |
+| "Is my reviewer rubber-stamping?" | Signals 15-18 | `bth sprint-audit` |
+
+If none of these fit but you are unsure the work is still worth doing, that is the case this skill exists for: ask for a review rather than carrying on.
+
+---
 
 ## Core Philosophy: Outward & Upward
 
@@ -92,7 +112,7 @@ Step-back triggers run on system event hooks (after runs complete in `runner.py`
 bth stepback trigger <campaign-id>
 bth stepback trigger <campaign-id> --window 5 --dry-run
 ```
-MCP: `stepback_trigger(campaign_id="<campaign-id>", window=5, dry_run=False)`.
+MCP: `stepback_trigger(campaign_id="<campaign-id>", window=5, dry_run=False)`. `stepback_trigger` only *evaluates* triggers. To get a reviewer dispatched, call `stepback_run` (CLI `bth stepback run`), which evaluates the same triggers and also mints a server-side **dispatch ticket** (`dispatch_ticket_id`, `dispatched_at`, `reviewer_mode`). Pass that `dispatch_ticket_id` to `stepback_record`: the review's `dispatched_at` and reviewer attribution are bound to the ticket, not to anything the reviewer claims. A review recorded without a ticket has `dispatched_at = null` and is flagged by Signal 18.
 
 ### Snooze & Acknowledge Semantics
 When an intentional sweep triggers a non-L3 warning, acknowledge and snooze it:
@@ -169,13 +189,17 @@ else:  # All dimensions s >= 3
 ```
 
 ### Recording Path A Reviews
+Path A needs a **rationale for every dimension** and at least **2 distinct citations that resolve against the campaign's member runs** (whenever the campaign has one or more member runs). Scores with no reasons, or citations that point at nothing the campaign produced, are refused.
 ```bash
 bth stepback record <campaign-id> \
-  --path rubric \
+  --path-kind rubric \
   --scores '{"question_validity": 4, "empirical_progress": 2, "theoretical_grounding": 4, "resource_efficiency": 3, "risk_confound_surface": 3}' \
-  --evidence '["run:run_1234abcd", "sidecar:scripts/experiments/opt.bth.toml#outcomes.pass"]' \
-  --reviewer-id "critic_agent_1"
+  --rationales '{"question_validity": "Branch point in the plan", "empirical_progress": "Last 4 runs within noise", "theoretical_grounding": "...", "resource_efficiency": "...", "risk_confound_surface": "..."}' \
+  --evidence 'run:1234abcd,sidecar:scripts/experiments/opt.bth.toml#outcomes.pass' \
+  --dispatch-ticket-id <ticket from stepback_run> \
+  --reviewer-id critic_agent_1
 ```
+MCP: `stepback_record(campaign_id=..., scores={...}, rationales={...}, evidence=[...], dispatch_ticket_id=..., reviewer_id=...)`.
 
 ---
 
@@ -208,13 +232,15 @@ Path B reviews **cannot** consist of unsupported prose or summary recitation. Ev
 ### Recording Path B Reviews
 ```bash
 bth stepback record <campaign-id> \
-  --path open_analysis \
+  --path-kind open_analysis \
   --mode pre_mortem \
   --recommendation PIVOT \
-  --text "If this campaign fails, it will be due to treating simulation replicates as independent experiments. In run_1234, between-replica spread was used as uncertainty, inflating confidence by 5.7x." \
-  --evidence '["run:run_1234abcd", "sidecar:scripts/experiments/md.bth.toml#outcomes.marginal"]' \
-  --reviewer-id "critic_agent_1"
+  --narrative '{"failure_story": "If this campaign fails it will be because replicates were treated as independent experiments (run 1234abcd: between-replica spread used as uncertainty)."}' \
+  --evidence 'run:1234abcd,sidecar:scripts/experiments/md.bth.toml#outcomes.marginal' \
+  --dispatch-ticket-id <ticket from stepback_run> \
+  --reviewer-id critic_agent_1
 ```
+The 2-citation resolution gate applies to Path A, Path B, and `hybrid` reviews alike.
 
 ---
 
@@ -268,7 +294,8 @@ The escalation state machine manages campaign governance across four levels:
 
 ### Human Chair Invariance (Iron Law)
 An autonomous agent can **NEVER** close, resolve, or de-escalate a Level 3 escalation.
-- FastMCP tool `stepback_resolve` **unconditionally refuses** Level 3 resolutions (`STEPBACK_AGENT_OVERRIDE_REFUSED`).
+- FastMCP tool `stepback_resolve` **unconditionally refuses** Level 3 resolutions (`STEPBACK_AGENT_OVERRIDE_REFUSED`). It takes no chair token and no human-chair flag; there is nothing an agent can pass to lift a Level 3.
+- `stepback_resolve(..., pivot=True)` (CLI `--pivot`) records the pivot anchor at the campaign's latest member run when you resolve a hold with an approved pivot, so later triggers only see post-pivot runs.
 - CLI `bth stepback resolve` requires an interactive TTY session (`sys.stdin.isatty()`) or a secure human chair token (`~/.bth/chair_token`, 0600 permissions).
 - Any environment containing agent session markers (`BTH_AGENT_MODE=1`, `CLAUDE_AGENT`, etc.) is rejected.
 
@@ -313,42 +340,46 @@ The brief exports a concise status snippet feeding `PROJECT_STATUS.advisor.md`:
 To prevent the step-back review mechanism itself from becoming a rubber-stamp ritual, `bth sprint-audit` tracks four surveillance meta-signals:
 
 - **Signal 15 (`stepback_unvarying_verdicts`)**: Detects reviewers exhibiting zero score variance ($\sigma_S^2 < 0.005$) or 100% identical recommendations over $N \ge 4$ reviews.
-- **Signal 16 (`stepback_low_evidence_rate`)**: Flags when $> 15\%$ of reviews cite fewer than 2 valid catalog records or suffer from post-review citation rot.
-- **Signal 17 (`stepback_ignored_escalations`)**: Identifies active Level 2/3 holds that remain unresolved after $> 7$ days or where $\ge 3$ subsequent runs were launched without acknowledgment.
-- **Signal 18 (`stepback_turnaround_anomalies`)**: Flags automated agent reviews completed in $< 2.0$ seconds or with 0 database reads, verified via `dispatched_at` telemetry timestamps.
+- **Signal 16 (`stepback_low_evidence_rate`)**: Flags when $> 15\%$ of reviews cite fewer than 2 valid catalog records, and separately flags **citation rot**: citations resolved live against the review's campaign, so a cited run, sidecar, claim clause or commit that no longer resolves counts as missing evidence.
+- **Signal 17 (`stepback_ignored_escalations`)**: Identifies active Level 2/3 holds that remain unresolved after $> 7$ days or where $\ge 3$ subsequent runs were launched without acknowledgment (warm and not-yet-compacted cool-tier runs both count).
+- **Signal 18 (`stepback_turnaround_anomalies`)**: Flags automated agent reviews completed in $< 2.0$ seconds or with 0 database reads, verified via `dispatched_at` telemetry timestamps. An agent review with **no** server-minted `dispatched_at` (recorded without a `stepback_run` ticket) is flagged too, not skipped.
 
 ---
 
 ## 8. CLI & FastMCP Tool Reference
 
-### CLI Commands (`bth stepback <subcommand>`)
+### CLI Commands
+Every `bth stepback` subcommand (`status`, `trigger`, `run`, `record`, `review`, `snooze`, `brief`, `show`, `list`, `escalate`, `resolve`) takes `--catalog-dir` and `--workspace-root` (blank = resolve from the current workspace).
 - `bth stepback status <campaign-id> [--verbose]` — View level, active triggers, reviews, snooze state.
-- `bth stepback trigger <campaign-id> [--window 5] [--dry-run]` — Evaluate 5 trajectory triggers.
-- `bth stepback run <campaign-id>` — Orchestrate trigger check, escalation, and reviewer dispatch.
-- `bth stepback record <campaign-id> --path <rubric|open_analysis> ...` — Record an evaluation.
+- `bth stepback trigger <campaign-id> [--window 5] [--dry-run]` — Evaluate the 5 trajectory triggers only.
+- `bth stepback run <campaign-id> [--mode auto] [--reviewer-id <id>]` — Evaluate triggers and dispatch a reviewer, minting a dispatch ticket.
+- `bth stepback record <campaign-id> --path-kind <rubric|open_analysis|hybrid> --rationales <json> --dispatch-ticket-id <id> ...` — Record an evaluation (alias: `bth stepback review <campaign-id> ...`).
 - `bth stepback snooze <campaign-id> --trigger <name> --runs <n> --rationale <str>` — Snooze non-L3 trigger.
 - `bth stepback brief <campaign-id>` — Render advisor-ready Markdown brief.
-- `bth stepback show <campaign-id> [--format json|brief]` — Inspect reviews and escalation history.
-- `bth stepback escalate <campaign-id> --target-level <1|2|3> --reason <str>` — Escalate level.
-- `bth stepback resolve <campaign-id> [--deescalate-to 0] --note <str>` — Resolve escalation (L0-L2).
+- `bth stepback show [<review-id>] [--campaign <id>] [--format json|brief]` — Inspect reviews and escalation history.
+- `bth stepback list [--status <s>] [--campaign-id <id>]` — List reviews and escalations across the catalog.
+- `bth stepback escalate <campaign-id> <target-level> --reason <str>` — Escalate level.
+- `bth stepback resolve <campaign-id> [--deescalate-to 0] [--pivot] --note <str>` — Resolve escalation (L3 needs a human TTY or chair token).
 
 ### FastMCP Tools
-- `stepback_status(campaign_id: str, verbose: bool = False) -> dict`
-- `stepback_trigger(campaign_id: str, window: int = 5, dry_run: bool = False) -> dict`
-- `stepback_run(campaign_id: str, window: int = 5, dry_run: bool = False) -> dict`
-- `stepback_record(...) -> dict`
-- `stepback_review(...) -> dict`
-- `stepback_snooze(campaign_id: str, trigger_name: str, runs_window: int = 5, epoch_hours: int = 24, rationale: str = "") -> dict`
-- `stepback_brief(campaign_id: str) -> dict`
-- `stepback_show(campaign_id: str, format: str = "json") -> dict`
-- `stepback_escalate(campaign_id: str, target_level: int, reason: str) -> dict`
-- `stepback_resolve(campaign_id: str, deescalate_to: int = 0, note: str = "") -> dict` *(Refuses L3)*
+All eleven tools accept `workspace_root`, `project_root` and `catalog_dir` (all optional).
+- `stepback_status(campaign_id, verbose=False)`
+- `stepback_trigger(campaign_id, window=5, dry_run=False)`
+- `stepback_run(campaign_id, window=5, dry_run=False, mode="auto", reviewer_id=None, json_format=False)` — returns `dispatch_ticket_id`, `dispatched_at`, `reviewer_mode`.
+- `stepback_record(campaign_id, path_kind="rubric", scores=None, rationales=None, evidence=None, dispatch_ticket_id=None, reviewer_id=None, recommendation=None, ...)`
+- `stepback_review(...)` — alias of `stepback_record`.
+- `stepback_snooze(campaign_id, trigger_name, runs_window=5, epoch_hours=24, rationale="")`
+- `stepback_brief(campaign_id)`
+- `stepback_show(campaign_id=None, review_id=None, format="json")`
+- `stepback_list(campaign_id=None, status=None)`
+- `stepback_escalate(campaign_id, target_level, reason)`
+- `stepback_resolve(campaign_id=None, escalation_id=None, deescalate_to=0, note="", pivot=False)` *(Refuses L3)*
 
 ### Error Codes (`BathosErrorCode`)
 - `STEPBACK_NOT_FOUND`: Review or escalation record does not exist.
 - `STEPBACK_TRIGGER_FAILED`: Trigger computation encountered numerical or data error.
 - `STEPBACK_RUBRIC_INVALID`: Rubric dimension score out of range (1–5) or unanchored.
-- `STEPBACK_INSUFFICIENT_EVIDENCE`: Review cites fewer than 2 valid primary catalog records.
+- `STEPBACK_INSUFFICIENT_EVIDENCE`: Review cites fewer than 2 valid primary catalog records, or a Path A score has no rationale.
 - `REVIEWER_CONFLICT_OF_INTEREST`: Reviewer is campaign author or run operator.
 - `STEPBACK_AGENT_OVERRIDE_REFUSED`: Autonomous agent attempted to resolve Level 3 escalation.
 - `STEPBACK_SNOOZE_INVALID`: Attempted to snooze Level 3 or exceeded maximum snooze bounds.

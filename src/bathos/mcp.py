@@ -10735,7 +10735,7 @@ async def stepback_trigger(
     catalog_dir: str = "",
     project_root: str = "",
 ) -> dict:
-    """Evaluate event triggers for a campaign and report active triggers."""
+    """Evaluate event triggers for a campaign and report active triggers (no dispatch ticket)."""
     from bathos.stepback.engine import run_stepback_triggers
 
     ws = _require_project_root(_coalesce_root(project_root, workspace_root))
@@ -10755,22 +10755,32 @@ async def stepback_run(
     campaign_id: str,
     window: int = 5,
     dry_run: bool = False,
-    reviewer_id: str | None = None,  # noqa: ARG001 -- Spec Section 7.1 signature parity
+    mode: str = "auto",
+    reviewer_id: str | None = None,
+    json_format: bool = False,
     workspace_root: str = "",
     catalog_dir: str = "",
     project_root: str = "",
 ) -> dict:
-    """Run step-back evaluation triggers for a campaign (alias for stepback_trigger)."""
-    from bathos.stepback.engine import run_stepback_triggers
+    """Evaluate triggers and dispatch a reviewer, minting a server-side dispatch ticket.
+
+    The returned ``dispatch_ticket_id`` / ``dispatched_at`` are server-minted; pass
+    ``dispatch_ticket_id`` to ``stepback_record`` so the review's dispatch time and reviewer
+    attribution are bound to this ticket rather than to caller-supplied claims.
+    """
+    from bathos.stepback.engine import dispatch_stepback_run
 
     ws = _require_project_root(_coalesce_root(project_root, workspace_root))
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
-    return run_stepback_triggers(
-        campaign_id=campaign_id,
-        catalog_dir=cat_dir,
+    return dispatch_stepback_run(
+        campaign_id,
+        mode=mode,
+        reviewer_id=reviewer_id,
         window=window,
         dry_run=dry_run,
         workspace_root=ws,
+        catalog_dir=cat_dir,
+        json_format=json_format,
     )
 
 
@@ -10790,14 +10800,22 @@ async def stepback_record(
     dissents: list[dict[str, Any]] | None = None,
     input_snapshot_sha256: str | None = None,
     dispatched_at: str | None = None,
+    rationales: dict[str, str] | None = None,
+    dispatch_ticket_id: str | None = None,
+    workspace_root: str = "",
     project_root: str = "",
     catalog_dir: str = "",
 ) -> dict:
-    """Execute and record a full step-back review."""
+    """Execute and record a full step-back review.
+
+    Path A (rubric/hybrid) requires a non-empty per-dimension ``rationales`` entry and at
+    least two campaign-resolvable citations whenever the campaign has member runs.
+    """
     from bathos.stepback.engine import record_stepback_review
 
-    ws = _require_project_root(project_root)
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
+    # `strict_evidence` is an internal-only fixture override and is deliberately not a tool arg.
     return record_stepback_review(
         campaign_id=campaign_id,
         path_kind=path_kind,
@@ -10813,6 +10831,9 @@ async def stepback_record(
         input_snapshot_sha256=input_snapshot_sha256,
         catalog_dir=cat_dir,
         dispatched_at=dispatched_at,
+        rationales=rationales,
+        dispatch_ticket_id=dispatch_ticket_id,
+        workspace_root=ws,
         force_agent=True,
     )
 
@@ -10833,6 +10854,9 @@ async def stepback_review(
     dissents: list[dict[str, Any]] | None = None,
     input_snapshot_sha256: str | None = None,
     dispatched_at: str | None = None,
+    rationales: dict[str, str] | None = None,
+    dispatch_ticket_id: str | None = None,
+    workspace_root: str = "",
     project_root: str = "",
     catalog_dir: str = "",
 ) -> dict:
@@ -10851,6 +10875,9 @@ async def stepback_review(
         dissents=dissents,
         input_snapshot_sha256=input_snapshot_sha256,
         dispatched_at=dispatched_at,
+        rationales=rationales,
+        dispatch_ticket_id=dispatch_ticket_id,
+        workspace_root=workspace_root,
         project_root=project_root,
         catalog_dir=catalog_dir,
     )
@@ -10862,19 +10889,21 @@ async def stepback_escalate(
     campaign_id: str,
     target_level: int,
     reason: str,
+    workspace_root: str = "",
     project_root: str = "",
     catalog_dir: str = "",
 ) -> dict:
     """Escalate a campaign to a target level."""
     from bathos.stepback.engine import escalate_stepback
 
-    ws = _require_project_root(project_root)
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     return escalate_stepback(
         campaign_id=campaign_id,
         target_level=target_level,
         reason=reason,
         catalog_dir=cat_dir,
+        workspace_root=ws,
         opened_by_kind="agent",
     )
 
@@ -10884,13 +10913,14 @@ async def stepback_escalate(
 async def stepback_show(
     campaign_id: str | None = None,
     review_id: str | None = None,
-    json_format: bool = False,  # noqa: ARG001
+    json_format: bool = False,
     format: str = "json",
+    workspace_root: str = "",
     project_root: str = "",
     catalog_dir: str = "",
 ) -> dict:
     """Show details of a step-back review or campaign reviews."""
-    ws = _require_project_root(project_root)
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     if format == "brief":
         if not campaign_id:
@@ -10902,16 +10932,27 @@ async def stepback_show(
         brief_md = render_advisor_brief(
             campaign_id=campaign_id, catalog_dir=cat_dir, workspace_root=ws
         )
-        return {
+        res: dict[str, Any] = {
             "ok": True,
             "campaign_id": campaign_id,
             "brief_markdown": brief_md,
             "format": "brief",
         }
+        if json_format:
+            res["json"] = json.dumps(res, indent=2, default=str)
+        return res
 
     from bathos.stepback.engine import show_stepback
 
-    return show_stepback(campaign_id=campaign_id, review_id=review_id, catalog_dir=cat_dir)
+    res = show_stepback(
+        campaign_id=campaign_id,
+        review_id=review_id,
+        catalog_dir=cat_dir,
+        workspace_root=ws,
+    )
+    if json_format:
+        res["json"] = json.dumps(res, indent=2, default=str)
+    return res
 
 
 @cisternal.tool(registry="bathos")
@@ -10920,12 +10961,13 @@ async def stepback_list(
     campaign_id: str | None = None,
     status: str | None = None,
     catalog_dir: str | None = None,
+    workspace_root: str = "",
     project_root: str = "",
 ) -> dict:
     """List step-back reviews and escalations across the catalog with optional filters."""
     from bathos.stepback.engine import list_stepback
 
-    ws = _require_project_root(project_root)
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     return list_stepback(
         campaign_id=campaign_id or None,
@@ -10942,8 +10984,8 @@ async def stepback_resolve(
     escalation_id: str | None = None,
     deescalate_to: int = 0,
     note: str = "",
-    as_human_chair: bool = False,
-    chair_token: str | None = None,
+    pivot: bool = False,
+    workspace_root: str = "",
     project_root: str = "",
     catalog_dir: str = "",
 ) -> dict:
@@ -10951,20 +10993,24 @@ async def stepback_resolve(
 
     INVIOLABLE HUMAN CHAIR INVARIANCE:
     In FastMCP, callers are autonomous agents. Any attempt to resolve Level 3
-    is strictly and unconditionally refused.
+    is strictly and unconditionally refused; this tool exposes no chair token or
+    human-chair override, and ``strict_agent_refusal`` is always True.
+
+    ``pivot=True`` anchors the campaign's pivot (``pivot_anchor_run_id``) at its latest
+    member run when the hold is resolved.
     """
     from bathos.stepback.engine import resolve_stepback
 
-    ws = _require_project_root(project_root)
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     return resolve_stepback(
         campaign_id=campaign_id,
         escalation_id=escalation_id,
         deescalate_to=deescalate_to,
         note=note,
-        as_human_chair=as_human_chair,
-        chair_token=chair_token,
+        pivot=pivot,
         catalog_dir=cat_dir,
+        workspace_root=ws,
         strict_agent_refusal=True,
     )
 
@@ -10984,10 +11030,16 @@ async def stepback_brief(
     cat_arg = _get_catalog_dir(catalog_dir or None, project_root=ws)
     brief_md = render_advisor_brief(campaign_id=campaign_id, catalog_dir=cat_arg, workspace_root=ws)
     status_entry = format_project_status_entry(
-        campaign_id=campaign_id, catalog_dir=cat_arg, include_nominal=True
+        campaign_id=campaign_id,
+        catalog_dir=cat_arg,
+        include_nominal=True,
+        workspace_root=ws,
     )
     advisor_status_entry = format_project_status_entry(
-        campaign_id=campaign_id, catalog_dir=cat_arg, include_nominal=False
+        campaign_id=campaign_id,
+        catalog_dir=cat_arg,
+        include_nominal=False,
+        workspace_root=ws,
     )
     return {
         "ok": True,
@@ -11009,6 +11061,7 @@ async def stepback_snooze(
     epoch_hours: float = 24.0,
     rationale: str = "",
     reviewer_id: str | None = None,
+    workspace_root: str = "",
     project_root: str = "",
     catalog_dir: str = "",
 ) -> dict:
@@ -11020,7 +11073,7 @@ async def stepback_snooze(
     if not eff_trigger:
         raise StepBackInvalidSchemaError("Either trigger_name or trigger must be provided")
 
-    ws = _require_project_root(project_root)
+    ws = _require_project_root(_coalesce_root(project_root, workspace_root))
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
     eff_runs = runs if runs is not None else runs_window
 
@@ -11032,7 +11085,7 @@ async def stepback_snooze(
         rationale=rationale,
         reviewer_id=reviewer_id,
         catalog_dir=cat_dir,
-        cwd=ws,
+        workspace_root=ws,
     )
 
 

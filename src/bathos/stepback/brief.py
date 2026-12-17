@@ -38,6 +38,7 @@ def format_project_status_entry(
     db: Any | None = None,
     *,
     include_nominal: bool = True,
+    workspace_root: Path | str | None = None,
 ) -> str:
     """Format structured status string feeding the 'End / reconsider' column of PROJECT_STATUS.advisor.md.
 
@@ -51,6 +52,11 @@ def format_project_status_entry(
     - L3: [ESCALATE L3: Human Chair disposition required; <reason>]
     """
     cat_dir, con, owns_db = resolve_catalog_and_db(catalog_dir, db, read_only=True)
+    ws_root = (
+        Path(workspace_root).expanduser().resolve()
+        if workspace_root is not None and str(workspace_root).strip()
+        else None
+    )
     try:
         camp = get_campaign(con, campaign_id, catalog_dir=cat_dir)
         if camp is None:
@@ -59,7 +65,11 @@ def format_project_status_entry(
 
         state = get_escalation_state(full_id, catalog_dir=cat_dir, db=con)
         escalations = list_escalations(campaign_id=full_id, catalog_dir=cat_dir, db=con)
-        reviews = [r for r in list_reviews(catalog_dir=cat_dir) if r.campaign_id == full_id]
+        reviews = [
+            r
+            for r in list_reviews(catalog_dir=cat_dir, workspace_root=ws_root)
+            if r.campaign_id == full_id
+        ]
 
         level = state.current_level
         if level == 0:
@@ -142,7 +152,11 @@ def render_advisor_brief(
 
         state = get_escalation_state(full_id, catalog_dir=cat_dir, db=con)
         escalations = list_escalations(campaign_id=full_id, catalog_dir=cat_dir, db=con)
-        reviews = [r for r in list_reviews(catalog_dir=cat_dir) if r.campaign_id == full_id]
+        reviews = [
+            r
+            for r in list_reviews(catalog_dir=cat_dir, workspace_root=ws_root)
+            if r.campaign_id == full_id
+        ]
 
         members = union_campaign_member_ids(con, full_id, cat_dir)
         member_runs = member_runs_chronological(con, members, cat_dir)
@@ -198,7 +212,9 @@ def render_advisor_brief(
         duration_hours = total_duration_s / 3600.0
 
         # Status matrix entry
-        status_entry = format_project_status_entry(full_id, catalog_dir=cat_dir, db=con)
+        status_entry = format_project_status_entry(
+            full_id, catalog_dir=cat_dir, db=con, workspace_root=ws_root
+        )
 
         level_names = {
             0: "Nominal (Level 0)",

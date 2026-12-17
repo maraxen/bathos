@@ -14,6 +14,26 @@ import os
 import sys
 from pathlib import Path
 
+# Hard ceiling on what this hook injects into the session (matches the generator's default
+# `byte_cap`). The cache is already packed within the cap, but a hand-edited or stale cache from
+# an older generator must not be able to flood the session with step-back holds or anything else.
+BYTE_CAP = 2048
+
+
+def _cap_context(text: object, cap: int = BYTE_CAP) -> object:
+    """Trim ``text`` to ``cap`` UTF-8 bytes on a line boundary (priority order is line order)."""
+    if not isinstance(text, str) or len(text.encode("utf-8")) <= cap:
+        return text
+    kept: list[str] = []
+    used = 0
+    for line in text.split("\n"):
+        size = len(line.encode("utf-8")) + (1 if kept else 0)
+        if used + size > cap:
+            break
+        kept.append(line)
+        used += size
+    return "\n".join(kept)
+
 
 def _find_cache_file(start_dir: Path) -> Path | None:
     env_root = os.environ.get("BTH_WORKSPACE_ROOT")
@@ -69,13 +89,16 @@ def main() -> None:
         data = json.loads(cache_path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             if "hookSpecificOutput" in data:
+                hso = data["hookSpecificOutput"]
+                if isinstance(hso, dict) and "additionalContext" in hso:
+                    hso["additionalContext"] = _cap_context(hso["additionalContext"])
                 sys.stdout.write(json.dumps(data) + "\n")
             elif "additionalContext" in data:
                 sys.stdout.write(
                     json.dumps({
                         "hookSpecificOutput": {
                             "hookEventName": "SessionStart",
-                            "additionalContext": data["additionalContext"],
+                            "additionalContext": _cap_context(data["additionalContext"]),
                         }
                     })
                     + "\n"
