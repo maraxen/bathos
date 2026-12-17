@@ -587,8 +587,9 @@ def run_stepback_triggers(
         previous_level = state.current_level
         new_escalation_id: str | None = None
 
-        if hasattr(cisternal, "codepath"):
-            cisternal.codepath(
+        codepath = getattr(cisternal, "codepath", None)
+        if callable(codepath):
+            codepath(
                 "stepback.trigger.evaluated",
                 regime="fired" if fired else "quiet",
                 guard_class="none",
@@ -603,8 +604,9 @@ def run_stepback_triggers(
             if previous_level == 0:
                 target_level = 1
                 reason = f"Event triggers fired: {', '.join(active)}"
-                if hasattr(cisternal, "codepath"):
-                    cisternal.codepath(
+                codepath = getattr(cisternal, "codepath", None)
+                if callable(codepath):
+                    codepath(
                         "stepback.trigger.escalate_l0_to_l1",
                         regime="advisory_warning",
                         guard_class="none",
@@ -615,8 +617,9 @@ def run_stepback_triggers(
                 if hold_reason and latest_run_id and latest_run_id != seen_run:
                     target_level = 2
                     reason = f"Event triggers persisted into a new run: {hold_reason}"
-                    if hasattr(cisternal, "codepath"):
-                        cisternal.codepath(
+                    codepath = getattr(cisternal, "codepath", None)
+                    if callable(codepath):
+                        codepath(
                             "stepback.trigger.escalate_l1_to_l2",
                             regime="streak_or_multi_trigger",
                             guard_class="none",
@@ -770,8 +773,9 @@ def dispatch_stepback_run(
         save_dispatch_ticket(ticket, cat_dir)
         res["dispatch_ticket_id"] = ticket.ticket_id
         res["dispatched_at"] = ticket.dispatched_at
-        if hasattr(cisternal, "codepath"):
-            cisternal.codepath(
+        codepath = getattr(cisternal, "codepath", None)
+        if callable(codepath):
+            codepath(
                 "stepback.dispatch.ticket_minted",
                 regime=review_path,
                 guard_class="none",
@@ -928,8 +932,9 @@ def snooze_stepback_trigger(
         save_escalation_cool(esc_rec, cat_dir)
 
         log_mode = is_log_mode(cat_dir)
-        if hasattr(cisternal, "codepath"):
-            cisternal.codepath(
+        codepath = getattr(cisternal, "codepath", None)
+        if callable(codepath):
+            codepath(
                 "stepback.snooze.persist",
                 regime="log_mode_cool_only" if log_mode else "writable_warm_ingest",
                 guard_class="none",
@@ -1137,6 +1142,7 @@ def record_stepback_review(
         rubric_version: str | None = None
         rubric_sha: str | None = None
         rubric_scores_dict: dict[str, float | int] = {}
+        rubric_scores_int: dict[str, int] = {}
         rubric_details: list[ReviewRubricScore] = []
         open_analysis_obj: OpenAnalysis | None = None
 
@@ -1147,8 +1153,9 @@ def record_stepback_review(
                     f"Scores dictionary is required for {'hybrid' if norm_path_kind == 'hybrid' else 'Path A rubric'} evaluation"
                 )
             _check_canonical_rubric(rubric_id)
-            rubric_scores_dict = {str(k): int(v) for k, v in scores.items()}
-            clean_rationales = _clean_rationales(rationales, rubric_scores_dict)
+            rubric_scores_int = {str(k): int(v) for k, v in scores.items()}
+            rubric_scores_dict = dict(rubric_scores_int)
+            clean_rationales = _clean_rationales(rationales, rubric_scores_int)
             composite, calc_rec, calc_lvl, r_sha = evaluate_rubric(rubric_scores_dict)
             final_composite = composite
             rubric_dict, _ = load_rubric()
@@ -1168,13 +1175,14 @@ def record_stepback_review(
 
         if norm_path_kind in ("rubric", "path_a"):
             if enforce_evidence:
-                if hasattr(cisternal, "codepath"):
-                    cisternal.codepath(
+                codepath = getattr(cisternal, "codepath", None)
+                if callable(codepath):
+                    codepath(
                         "stepback.record.path_a_evidence_required",
                         regime="member_runs_present",
                         guard_class="invariant",
                     )
-                _require_path_a_rationales(rubric_scores_dict, clean_rationales)
+                _require_path_a_rationales(rubric_scores_int, clean_rationales)
                 validate_campaign_evidence(
                     evidence or [], camp, member_runs, min_citations=2, raise_on_invalid=True
                 )
@@ -1302,12 +1310,14 @@ def record_stepback_review(
             esc_rec.project_slug = project_slug
         if esc_rec is not None:
             esc_rec.opened_by_review_id = rev_id
-        if pivot_anchor and hasattr(cisternal, "codepath"):
-            cisternal.codepath(
-                "stepback.record.pivot_anchor",
-                regime="review_pivot",
-                guard_class="none",
-            )
+        if pivot_anchor:
+            codepath = getattr(cisternal, "codepath", None)
+            if callable(codepath):
+                codepath(
+                    "stepback.record.pivot_anchor",
+                    regime="review_pivot",
+                    guard_class="none",
+                )
 
         review_meta: dict[str, Any] = {}
         if rubric_details:
@@ -1636,8 +1646,9 @@ def resolve_stepback(
         # STRICT AGENT INVARIANCE CHECK
         if current_lvl == 3:
             if agent_mode:
-                if hasattr(cisternal, "codepath"):
-                    cisternal.codepath(
+                codepath = getattr(cisternal, "codepath", None)
+                if callable(codepath):
+                    codepath(
                         "stepback.resolve.l3_agent_refused",
                         regime="l3_agent_refused",
                         guard_class="invariant",

@@ -178,12 +178,14 @@ def evaluate_repeated_marginal(
         # runs in window that are marginal
         offending_run_ids = [run_ids[-len(w_k) + i] for i, o in enumerate(w_k) if o == "marginal"]
 
-    if fired and hasattr(cisternal, "codepath"):
-        cisternal.codepath(
-            "stepback.trigger.repeated_marginal.fired",
-            regime=str(reason),
-            guard_class="none",
-        )
+    if fired:
+        codepath = getattr(cisternal, "codepath", None)
+        if callable(codepath):
+            codepath(
+                "stepback.trigger.repeated_marginal.fired",
+                regime=str(reason),
+                guard_class="none",
+            )
 
     return {
         "trigger": "repeated_marginal",
@@ -238,8 +240,9 @@ def evaluate_near_bound_hits(
                 resolved_bound = float(sidecar["stepback"]["bound"])
 
     if resolved_bound is None:
-        if hasattr(cisternal, "codepath"):
-            cisternal.codepath(
+        codepath = getattr(cisternal, "codepath", None)
+        if callable(codepath):
+            codepath(
                 "stepback.trigger.near_bound.no_decision_boundary",
                 regime="data_gated",
                 guard_class="none",
@@ -264,8 +267,9 @@ def evaluate_near_bound_hits(
             run_ids.append(str(rid))
 
     if len(metric_values) < 3:
-        if hasattr(cisternal, "codepath"):
-            cisternal.codepath(
+        codepath = getattr(cisternal, "codepath", None)
+        if callable(codepath):
+            codepath(
                 "stepback.trigger.near_bound.no_numeric_metric",
                 regime="data_gated",
                 guard_class="none",
@@ -316,12 +320,14 @@ def evaluate_near_bound_hits(
     elif hits >= min_hits:
         reason = "hits_exceeded"
 
-    if fired and hasattr(cisternal, "codepath"):
-        cisternal.codepath(
-            "stepback.trigger.near_bound.fired",
-            regime=str(reason),
-            guard_class="none",
-        )
+    if fired:
+        codepath = getattr(cisternal, "codepath", None)
+        if callable(codepath):
+            codepath(
+                "stepback.trigger.near_bound.fired",
+                regime=str(reason),
+                guard_class="none",
+            )
 
     return {
         "trigger": "near_bound",
@@ -1454,8 +1460,9 @@ def evaluate_all_triggers(
                 if until_epoch is not None and now > until_epoch:
                     snooze_active = False
 
-                if hasattr(cisternal, "codepath"):
-                    cisternal.codepath(
+                codepath = getattr(cisternal, "codepath", None)
+                if callable(codepath):
+                    codepath(
                         "stepback.trigger.snooze_window",
                         regime="snooze_active" if snooze_active else "snooze_expired",
                         guard_class="none",

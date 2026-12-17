@@ -2566,7 +2566,9 @@ def stepback_status_cmd(
 def _print_stepback_trigger_result(campaign_id: str, res: dict[str, object], *, title: str) -> None:
     print(f"{title}: Campaign '{campaign_id}'")
     print(f"  Fired:           {res['fired']}")
-    print(f"  Active Triggers: {', '.join(res['active_triggers']) if res['active_triggers'] else 'none'}")
+    raw_triggers = res.get("active_triggers")
+    triggers = [str(t) for t in raw_triggers] if isinstance(raw_triggers, (list, tuple)) else []
+    print(f"  Active Triggers: {', '.join(triggers) if triggers else 'none'}")
 
 
 @stepback_app.command(name="run")

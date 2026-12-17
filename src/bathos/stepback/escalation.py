@@ -194,8 +194,9 @@ def transition_escalation(
     # If de-escalating from Level 3, apply strict human chair gates
     if from_level == 3 and target_level < 3:
         if agent_detected:
-            if hasattr(cisternal, "codepath"):
-                cisternal.codepath(
+            codepath = getattr(cisternal, "codepath", None)
+            if callable(codepath):
+                codepath(
                     "stepback.escalation.l3_agent_refused",
                     regime="l3_agent_refused",
                     guard_class="invariant",
@@ -219,8 +220,9 @@ def transition_escalation(
     # authorized human at a TTY / with a chair token, may lift it.
     if from_level == 2 and target_level < 2 and not independent_review:
         if agent_detected:
-            if hasattr(cisternal, "codepath"):
-                cisternal.codepath(
+            codepath = getattr(cisternal, "codepath", None)
+            if callable(codepath):
+                codepath(
                     "stepback.escalation.l2_agent_discharge_refused",
                     regime="l2_agent_discharge_refused",
                     guard_class="invariant",
@@ -243,8 +245,9 @@ def transition_escalation(
     )
     if not permitted:
         if agent_detected and from_level == 3:
-            if hasattr(cisternal, "codepath"):
-                cisternal.codepath(
+            codepath = getattr(cisternal, "codepath", None)
+            if callable(codepath):
+                codepath(
                     "stepback.escalation.l3_agent_refused_matrix",
                     regime="l3_agent_refused",
                     guard_class="invariant",
@@ -293,12 +296,14 @@ def transition_escalation(
         state.active_escalation_id = None
         state.active_triggers = []
 
-    if from_level != target_level and hasattr(cisternal, "codepath"):
-        cisternal.codepath(
-            "stepback.escalation.transition",
-            regime=f"l{from_level}_to_l{target_level}",
-            guard_class="none",
-        )
+    if from_level != target_level:
+        codepath = getattr(cisternal, "codepath", None)
+        if callable(codepath):
+            codepath(
+                "stepback.escalation.transition",
+                regime=f"l{from_level}_to_l{target_level}",
+                guard_class="none",
+            )
 
     return state, esc_record
 

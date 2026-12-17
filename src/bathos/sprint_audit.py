@@ -852,6 +852,8 @@ def signal_stepback_turnaround_anomalies(
 
         anomaly_count = len(unminted)
         for r in agent_reviews:
+            if not r.dispatched_at:
+                continue
             t_disp = datetime.fromisoformat(r.dispatched_at.replace("Z", "+00:00"))
             t_creat = datetime.fromisoformat(r.created_at.replace("Z", "+00:00"))
             duration_s = (t_creat - t_disp).total_seconds()

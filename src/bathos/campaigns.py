@@ -1822,7 +1822,7 @@ def evaluate_campaign_stepback_outcomes(
         reviews = [
             r for r in list_reviews(catalog_dir=catalog_dir, db=db) if r.campaign_id == campaign_id
         ]
-        if not reviews:
+        if not reviews or catalog_dir is None:
             return []
         members = union_campaign_member_ids(db, campaign_id, catalog_dir)
         runs = member_runs_chronological(db, members, catalog_dir) if members else []
@@ -1834,8 +1834,9 @@ def evaluate_campaign_stepback_outcomes(
                 r
                 for r in runs
                 if reviewed_at is not None
-                and stamps.get(_run_id(r)) is not None
-                and stamps[_run_id(r)] > reviewed_at
+                and (rid := _run_id(r)) is not None
+                and (ts := stamps.get(rid)) is not None
+                and ts > reviewed_at
             ]
             ev = evaluate_downstream_outcomes(review, later)
             outcomes.append(
