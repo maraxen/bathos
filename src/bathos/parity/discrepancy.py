@@ -268,6 +268,7 @@ def hypothesis_sha256(
             {str(c) for c in resolved_predicted_cell_ids if str(c)}
         ),
         "attributions": [attribution_hypothesis_subset(a) for a in linked_attributions],
+        **({"known_from": entry["known_from"]} if "known_from" in entry else {}),
     }
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
@@ -349,7 +350,10 @@ def serialize_discrepancies_toml(doc: Mapping[str, Any]) -> bytes:
                 k in ("locations", "predicted_cells")
                 and isinstance(val, list)
                 and all(isinstance(x, Mapping) for x in val)
-            ) or (isinstance(val, Mapping) and k in ("effect", "format_citation", "setting")):
+            ) or (
+                isinstance(val, Mapping)
+                and k in ("effect", "format_citation", "setting", "known_from")
+            ):
                 nested_tables.append((k, val))
             else:
                 lines.append(f"{_toml_key(k)} = {_toml_value(val)}")
@@ -832,6 +836,39 @@ def validate_discrepancy_entry(
         if not isinstance(comp_id, str) or not comp_id.strip():
             issues.append(f"discrepancy {did!r} component_id must be a non-empty string")
 
+    if "known_from" in entry and entry["known_from"] is not None:
+        kf = entry["known_from"]
+        if kind != "code_defect":
+            issues.append(
+                f"discrepancy {did!r} known_from is only valid when kind='code_defect', got {kind!r}"
+            )
+        if not isinstance(kf, Mapping):
+            issues.append(f"discrepancy {did!r} known_from must be a table/object")
+        else:
+            kf_rid = kf.get("record_id")
+            if not isinstance(kf_rid, str) or not kf_rid.strip():
+                issues.append(f"discrepancy {did!r} known_from missing non-empty 'record_id'")
+            else:
+                try:
+                    validate_safe_store_segment(kf_rid, "known_from.record_id")
+                except ValueError as exc:
+                    issues.append(f"discrepancy {did!r} {exc}")
+            kf_did = kf.get("discrepancy_id")
+            if not isinstance(kf_did, str) or not kf_did.strip():
+                issues.append(f"discrepancy {did!r} known_from missing non-empty 'discrepancy_id'")
+            if "result_sha256" in kf and kf["result_sha256"] is not None:
+                rsha = kf["result_sha256"]
+                if not isinstance(rsha, str) or not is_sha256_hex(rsha.strip().lower()):
+                    issues.append(
+                        f"discrepancy {did!r} known_from.result_sha256 must be 64-hex sha256, got {rsha!r}"
+                    )
+            if (
+                "created" in kf
+                and kf["created"] is not None
+                and (not isinstance(kf["created"], str) or not kf["created"].strip())
+            ):
+                issues.append(f"discrepancy {did!r} known_from.created must be a non-empty string")
+
     if kind == "code_defect" and require_code_defect_locations:
         locs = normalize_locations(entry.get("locations"))
         if not locs:
@@ -1167,6 +1204,8 @@ def check_redacted_discrepancy_leaks(
                 )
         if "setting" in entry:
             _scan_nested_strings_for_leaks(entry["setting"], f"{did}.setting", leaks)
+        if "known_from" in entry:
+            _scan_nested_strings_for_leaks(entry["known_from"], f"{did}.known_from", leaks)
         for lidx, raw_loc in enumerate(entry.get("locations", [])):
             if not isinstance(raw_loc, Mapping):
                 continue
@@ -1271,6 +1310,11 @@ def redact_discrepancies_for_implementer(
             raw_pc = entry["predicted_cells"]
             item["predicted_cells"] = (
                 _strip_nested_code_expressions(raw_pc) if strip_quoted_code else raw_pc
+            )
+        if isinstance(entry.get("known_from"), Mapping):
+            raw_kf = dict(entry["known_from"])
+            item["known_from"] = (
+                _strip_nested_code_expressions(raw_kf) if strip_quoted_code else raw_kf
             )
         redacted_entries.append(item)
 

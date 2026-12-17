@@ -45,6 +45,11 @@ DATA_TIER_RANK: dict[str, int] = {tier: idx for idx, tier in enumerate(DATA_TIER
 
 PAIRINGS = frozenset({"fixture", "live"})
 POOLING_RULES = frozenset({"all_runs", "per_input"})
+INPUT_CLASSES_ORDER = ("random", "bounded_random", "exemplar", "representative")
+INPUT_CLASSES = frozenset(INPUT_CLASSES_ORDER)
+INPUT_ASSERTION_ROLES = frozenset(
+    {"user", "record_user", "benchmark_author", "port_author", "domain_expert", "reviewer"}
+)
 
 REFERENCE_ROLES = frozenset({"comparator", "specification"})
 SPECIFICATION_KINDS = frozenset({"paper", "supplement", "documentation", "functional_spec"})
@@ -1000,6 +1005,83 @@ def compute_cell_id(
 
 def _is_nonempty_str(val: Any) -> bool:
     return isinstance(val, str) and bool(val.strip())
+
+
+def _validate_known_from_ref(
+    kf: Any,
+    prefix: str,
+    issues: list[ValidationIssue],
+    *,
+    code_prefix: str = "G01",
+) -> None:
+    """Validate a cross-record ``known_from`` reference table."""
+    if not isinstance(kf, Mapping):
+        issues.append(
+            ValidationIssue(prefix, f"{code_prefix}_TYPE", "known_from must be a table/object")
+        )
+        return
+    _require_fields(kf, prefix, ("record_id", "discrepancy_id"), issues)
+    _require_nonempty_str_fields(kf, prefix, ("record_id", "discrepancy_id"), issues)
+    rid = kf.get("record_id")
+    if isinstance(rid, str) and rid.strip():
+        seg = rid.strip()
+        if (
+            seg != rid
+            or "\x00" in seg
+            or "/" in seg
+            or "\\" in seg
+            or ".." in seg
+            or seg.startswith(".")
+        ):
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.record_id",
+                    f"{code_prefix}_VALUE",
+                    f"invalid known_from.record_id {rid!r}",
+                )
+            )
+    if "result_sha256" in kf and kf["result_sha256"] is not None:
+        rsha = kf["result_sha256"]
+        if not isinstance(rsha, str) or not is_sha256_hex(rsha.strip().lower()):
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.result_sha256",
+                    f"{code_prefix}_SHA256" if code_prefix == "RESULT" else f"{code_prefix}_VALUE",
+                    f"known_from.result_sha256 must be 64-hex sha256, got {rsha!r}",
+                )
+            )
+    if "created" in kf and kf["created"] is not None:
+        _require_nonempty_str_fields(kf, prefix, ("created",), issues)
+
+
+def _validate_input_assertion(
+    raw_ia: Any,
+    prefix: str,
+    issues: list[ValidationIssue],
+) -> None:
+    """Validate ``[[cell_plan]].input_assertion`` fields per Spec 261214 OD-9."""
+    if not isinstance(raw_ia, Mapping):
+        issues.append(ValidationIssue(prefix, "G01_TYPE", "input_assertion must be a table"))
+        return
+    _require_fields(raw_ia, prefix, ("asserter", "role", "covers", "not_covers"), issues)
+    _require_nonempty_str_fields(
+        raw_ia, prefix, ("asserter", "role", "covers", "not_covers"), issues
+    )
+    ia_role = raw_ia.get("role")
+    if ia_role is not None and (
+        not isinstance(ia_role, str)
+        or (
+            ia_role not in INPUT_ASSERTION_ROLES
+            and not (ia_role.startswith("other:") and bool(ia_role[len("other:") :].strip()))
+        )
+    ):
+        issues.append(
+            ValidationIssue(
+                f"{prefix}.role",
+                "G01_ENUM",
+                f"invalid input_assertion.role {ia_role!r}",
+            )
+        )
 
 
 def is_sha256_hex(val: Any) -> bool:
@@ -3933,6 +4015,17 @@ def validate_declaration(
                         f"{prefix}.pooling_rule", "G01_ENUM", f"invalid pooling_rule {pr!r}"
                     )
                 )
+            ic = cell.get("input_class")
+            if ic is not None and (not isinstance(ic, str) or ic not in INPUT_CLASSES):
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.input_class", "G01_ENUM", f"invalid input_class {ic!r}"
+                    )
+                )
+            if "input_assertion" in cell and cell["input_assertion"] is not None:
+                _validate_input_assertion(
+                    cell["input_assertion"], f"{prefix}.input_assertion", issues
+                )
 
             if "dump_keys" in cell:
                 issues.append(
@@ -3996,6 +4089,12 @@ def validate_declaration(
                                     f"invalid reference_defect behaviour {beh!r}; expected 'bug_compatible' or 'corrected'",
                                 )
                             )
+                        if "known_from" in incompat and incompat["known_from"] is not None:
+                            _validate_known_from_ref(
+                                incompat["known_from"],
+                                f"{prefix}.incompatibility.known_from",
+                                issues,
+                            )
                     else:
                         _require_fields(
                             incompat,
@@ -4006,6 +4105,14 @@ def validate_declaration(
                         _require_nonempty_str_fields(
                             incompat, f"{prefix}.incompatibility", ("class", "evidence"), issues
                         )
+                        if "known_from" in incompat and incompat["known_from"] is not None:
+                            issues.append(
+                                ValidationIssue(
+                                    f"{prefix}.incompatibility.known_from",
+                                    "G01_FORBIDDEN_FIELD",
+                                    "known_from is only valid on incompatibility.class='reference_defect'",
+                                )
+                            )
                     if icls is not None and (
                         not isinstance(icls, str)
                         or (icls not in INCOMPATIBILITY_CLASSES and not icls.startswith("other:"))
@@ -4769,6 +4876,13 @@ def validate_result_structure(result: Mapping[str, Any]) -> list[ValidationIssue
                         "reference_source must be a string or null",
                     )
                 )
+            if "known_from" in cell and cell["known_from"] is not None:
+                _validate_known_from_ref(
+                    cell["known_from"],
+                    f"result.cells[{idx}].known_from",
+                    issues,
+                    code_prefix="RESULT",
+                )
 
     counts = result.get("cell_counts")
     if isinstance(counts, Mapping):
@@ -4799,6 +4913,16 @@ def validate_result_structure(result: Mapping[str, Any]) -> list[ValidationIssue
                         "result.cell_counts.dirty_runs",
                         "RESULT_TYPE",
                         "dirty_runs must be non-negative int",
+                    )
+                )
+        if "known_defect_deviations" in counts and counts["known_defect_deviations"] is not None:
+            kd = counts["known_defect_deviations"]
+            if isinstance(kd, bool) or not isinstance(kd, int) or kd < 0:
+                issues.append(
+                    ValidationIssue(
+                        "result.cell_counts.known_defect_deviations",
+                        "RESULT_TYPE",
+                        "known_defect_deviations must be non-negative int",
                     )
                 )
 

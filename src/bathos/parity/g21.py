@@ -6,8 +6,10 @@ evaluation stage in ``bathos.parity.grader``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import tomllib
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
@@ -22,6 +24,7 @@ from bathos.parity.discrepancy import (
     find_linked_attributions,
     hypothesis_sha256,
     normalize_locations,
+    parse_discrepancies_toml,
     verify_published_values_transcription,
 )
 from bathos.parity.grader_core import GradeContext, _aware
@@ -33,14 +36,20 @@ from bathos.parity.judgement import (
     validate_recorded_judgement,
     validate_recorded_judgement_without_actor_check,
 )
-from bathos.parity.ledger import KIND_ATTRIBUTION, KIND_DISCREPANCY
+from bathos.parity.ledger import (
+    KIND_ATTRIBUTION,
+    KIND_DECLARATION,
+    KIND_DISCREPANCY,
+    KIND_REGISTRATION,
+    ParityLedgerEntry,
+)
 from bathos.parity.schema import compute_cell_id, is_sha256_hex
 from bathos.parity.selectors import (
     SelectorEmptyMatchError,
     SelectorSchemaError,
     resolve_cell_selector,
 )
-from bathos.parity.store import ParityStore
+from bathos.parity.store import ParityStore, validate_safe_store_segment
 from bathos.schema import Run
 
 FLAG_AUTHORITY_JUDGEMENT_MISSING = "authority_judgement_missing"
@@ -450,6 +459,342 @@ def _run_script_fingerprints(run: Run | None) -> set[str]:
     return fps
 
 
+_KNOWN_FROM_FORBIDDEN_SRC_FLAGS = frozenset(
+    {
+        FLAG_DEVIATION_AFTER_RESULTS,
+        FLAG_DEVIATION_UNEVIDENCED,
+        FLAG_DISCREPANCY_BASIS_MISMATCH,
+        FLAG_PREDICTION_REFUTED,
+        FLAG_ATTRIBUTION_UNVERIFIED,
+        FLAG_DISCREPANCY_CELL_LINK_MISMATCH,
+        FLAG_UNDECLARED_PAPER_CODE_GAP,
+    }
+)
+
+
+def _known_from_fail(reason: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "reason": reason,
+        "source_record_id": None,
+        "source_discrepancy_id": None,
+        "source_result_sha256": None,
+        "source_created": None,
+    }
+
+
+def _load_source_record_result(
+    *,
+    store: ParityStore,
+    src_rid: str,
+    pinned_sha: Any,
+    reg_payload: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Load and verify the source record's result JSON from CAS or ``results/<src_rid>.json``."""
+    raw_bytes: bytes | None = None
+    eff_sha: str | None = None
+    reg_sha = (
+        str(reg_payload.get("result_sha256") or "").strip().lower()
+        if isinstance(reg_payload, Mapping)
+        else ""
+    )
+
+    if pinned_sha is not None:
+        if not isinstance(pinned_sha, str) or not is_sha256_hex(pinned_sha.strip().lower()):
+            return None, None, "known_from.result_sha256 must be 64-hex sha256"
+        norm_pin = pinned_sha.strip().lower()
+        if reg_sha and reg_sha != norm_pin:
+            return None, None, "known_from.result_sha256 mismatches registered source result"
+        try:
+            raw_bytes = store.get_bytes(norm_pin)
+        except (FileNotFoundError, OSError, ValueError):
+            return None, None, f"source result blob {norm_pin} missing or corrupt"
+        if hashlib.sha256(raw_bytes).hexdigest() != norm_pin:
+            return None, None, f"source result blob {norm_pin} digest mismatch"
+        eff_sha = norm_pin
+    elif reg_sha:
+        if not is_sha256_hex(reg_sha):
+            return None, None, "registered source result_sha256 is invalid"
+        try:
+            raw_bytes = store.get_bytes(reg_sha)
+        except (FileNotFoundError, OSError, ValueError):
+            return None, None, f"registered source result blob {reg_sha} missing"
+        if hashlib.sha256(raw_bytes).hexdigest() != reg_sha:
+            return None, None, f"registered source result blob {reg_sha} digest mismatch"
+        eff_sha = reg_sha
+    else:
+        res_file = store.root / "results" / f"{src_rid}.json"
+        if not res_file.is_file():
+            return None, None, f"source record {src_rid!r} result not found in store"
+        try:
+            raw_bytes = res_file.read_bytes()
+        except OSError as exc:
+            return None, None, f"cannot read source result {res_file}: {exc}"
+        eff_sha = hashlib.sha256(raw_bytes).hexdigest()
+
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, None, f"malformed source result JSON: {exc}"
+    if not isinstance(parsed, dict):
+        return None, None, "source result JSON must be an object"
+    if str(parsed.get("record_id", "")).strip() != src_rid:
+        return None, None, f"source result record_id mismatches {src_rid!r}"
+    return parsed, eff_sha, None
+
+
+def verify_known_code_defect_from_other_record(
+    *,
+    entry: Mapping[str, Any],
+    record_id: str,
+    ledger_entries: Sequence[ParityLedgerEntry],
+    store: ParityStore,
+    results_start: datetime | None = None,
+    ledger_high_water_mark: str | None = None,
+) -> dict[str, Any]:
+    """Verify a ``code_defect`` deviation credited via ``known_from`` from another record (#4133)."""
+    if str(entry.get("kind", "")).strip() != "code_defect":
+        return _known_from_fail("known_from is only valid for kind='code_defect'")
+
+    kf = entry.get("known_from")
+    if not isinstance(kf, Mapping):
+        return _known_from_fail("known_from must be a table/object")
+
+    raw_src_rid = kf.get("record_id")
+    raw_src_did = kf.get("discrepancy_id")
+    if not isinstance(raw_src_rid, str) or not raw_src_rid.strip():
+        return _known_from_fail("known_from.record_id must be a non-empty string")
+    if not isinstance(raw_src_did, str) or not raw_src_did.strip():
+        return _known_from_fail("known_from.discrepancy_id must be a non-empty string")
+    try:
+        src_rid = validate_safe_store_segment(raw_src_rid, "known_from.record_id")
+    except ValueError as exc:
+        return _known_from_fail(str(exc))
+    src_did = raw_src_did.strip()
+    if src_rid == record_id:
+        return _known_from_fail("known_from.record_id cannot reference the current record")
+
+    bounded = [
+        e
+        for e in ledger_entries
+        if ledger_high_water_mark is None or e.entry_id <= ledger_high_water_mark
+    ]
+
+    src_decl_entries = [e for e in bounded if e.kind == KIND_DECLARATION and e.record_id == src_rid]
+    if not src_decl_entries:
+        return _known_from_fail(f"source record {src_rid!r} has no anchored declaration")
+    try:
+        src_first_decl = tomllib.loads(
+            store.get_bytes(src_decl_entries[0].declaration_sha256).decode("utf-8")
+        )
+    except (
+        FileNotFoundError,
+        OSError,
+        UnicodeDecodeError,
+        tomllib.TOMLDecodeError,
+        ValueError,
+    ) as exc:
+        return _known_from_fail(f"cannot load source record {src_rid!r} first declaration: {exc}")
+    src_parity = src_first_decl.get("parity") if isinstance(src_first_decl, Mapping) else None
+    if not isinstance(src_parity, Mapping) or src_parity.get("prior_runs"):
+        return _known_from_fail(
+            f"source record {src_rid!r} must have empty prior_runs to independently establish a defect"
+        )
+    if str(src_parity.get("mode", "")).strip() != "confirmatory":
+        return _known_from_fail(f"source record {src_rid!r} must be confirmatory")
+
+    req_created = str(kf.get("created") or "").strip()
+    src_disc_matches: list[tuple[ParityLedgerEntry, dict[str, Any]]] = []
+    for e in bounded:
+        if e.kind != KIND_DISCREPANCY or e.record_id != src_rid:
+            continue
+        if req_created and e.entry_id != req_created:
+            continue
+        try:
+            pl = json.loads(e.payload)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(pl, dict) and str(pl.get("discrepancy_id", "")).strip() == src_did:
+            src_disc_matches.append((e, pl))
+    if not src_disc_matches:
+        return _known_from_fail(
+            f"source discrepancy {src_did!r} not found in KIND_DISCREPANCY ledger for {src_rid!r}"
+        )
+    src_disc_entry, src_disc_pl = src_disc_matches[-1]
+    if str(src_disc_pl.get("kind", "")).strip() != "code_defect":
+        return _known_from_fail(
+            f"source discrepancy {src_did!r} in {src_rid!r} is not kind='code_defect'"
+        )
+    src_pb = str(src_disc_pl.get("prediction_basis") or "").strip()
+    if src_pb == "post_hoc":
+        return _known_from_fail(
+            f"source discrepancy {src_did!r} in {src_rid!r} was post_hoc, not pre-registered"
+        )
+
+    src_disc_ts = _aware(src_disc_entry.appended_at)
+    cur_decl_entries = [
+        e for e in bounded if e.kind == KIND_DECLARATION and e.record_id == record_id
+    ]
+    if cur_decl_entries and not (src_disc_ts < _aware(cur_decl_entries[0].appended_at)):
+        return _known_from_fail(
+            f"source discrepancy {src_did!r} was anchored at/after {record_id!r} first declaration"
+        )
+    if results_start is not None and not (src_disc_ts < results_start):
+        return _known_from_fail(
+            f"source discrepancy {src_did!r} was anchored at/after {record_id!r} results start"
+        )
+
+    src_reg_pl: dict[str, Any] | None = None
+    for e in bounded:
+        if e.kind == KIND_REGISTRATION and e.record_id == src_rid:
+            try:
+                rpl = json.loads(e.payload)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(rpl, dict):
+                src_reg_pl = rpl
+
+    src_result, src_res_sha, load_err = _load_source_record_result(
+        store=store,
+        src_rid=src_rid,
+        pinned_sha=kf.get("result_sha256"),
+        reg_payload=src_reg_pl,
+    )
+    if load_err is not None or src_result is None or src_res_sha is None:
+        return _known_from_fail(load_err or "source result missing")
+
+    g21_active = any(
+        isinstance(g, Mapping) and g.get("code") == "G21" and g.get("stage") != "not_active"
+        for g in (src_result.get("gates") or ())
+    )
+    if not g21_active:
+        return _known_from_fail(f"source record {src_rid!r} result did not run G21")
+
+    src_amendments = src_result.get("amendments")
+    if isinstance(src_amendments, Sequence) and not isinstance(src_amendments, (str, bytes)):
+        for am in src_amendments:
+            if (
+                isinstance(am, Mapping)
+                and str(am.get("entry_id", "")) == f"discrepancy:{src_did}"
+                and str(am.get("status", "")) != "cleared"
+            ):
+                return _known_from_fail(
+                    f"source discrepancy {src_did!r} has uncleared post-results amendment in {src_rid!r}"
+                )
+
+    established_cell = False
+    for sc in src_result.get("cells") or ():
+        if not isinstance(sc, Mapping):
+            continue
+        sc_dids = [str(x) for x in (sc.get("discrepancy_ids") or ()) if str(x)]
+        if src_did not in sc_dids and sc.get("reproduces_defect") != src_did:
+            continue
+        if sc.get("known_from") is not None:
+            return _known_from_fail(
+                f"source record {src_rid!r} credited {src_did!r} via known_from rather than independent establishment"
+            )
+        sc_flags = {str(f) for f in (sc.get("flags") or ())}
+        if sc_flags & _KNOWN_FROM_FORBIDDEN_SRC_FLAGS:
+            continue
+        sc_ver = sc.get("verdict")
+        if (
+            sc_ver == "declared_deviation" and sc.get("deviation_category") in ("defect", "mixed")
+        ) or (sc.get("reproduces_defect") == src_did and sc_ver in ("pass", "fail")):
+            established_cell = True
+            break
+    if not established_cell:
+        return _known_from_fail(
+            f"source record {src_rid!r} result has no clean established code_defect cell for {src_did!r}"
+        )
+
+    src_gi = src_result.get("grade_inputs")
+    src_disc_sha = (
+        str(src_gi.get("discrepancies_sha256") or "").strip().lower()
+        if isinstance(src_gi, Mapping)
+        else ""
+    )
+    if not is_sha256_hex(src_disc_sha):
+        return _known_from_fail(f"source record {src_rid!r} result missing discrepancies_sha256")
+    try:
+        src_disc_doc = parse_discrepancies_toml(store.get_bytes(src_disc_sha))
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        return _known_from_fail(f"cannot load source discrepancies {src_disc_sha}: {exc}")
+
+    src_entry = next(
+        (
+            e
+            for e in (src_disc_doc.get("discrepancy") or ())
+            if isinstance(e, Mapping) and str(e.get("id", "")).strip() == src_did
+        ),
+        None,
+    )
+    if src_entry is None:
+        return _known_from_fail(
+            f"source discrepancy {src_did!r} absent from source discrepancies blob"
+        )
+    if str(src_entry.get("kind", "")).strip() != "code_defect":
+        return _known_from_fail(f"source discrepancy {src_did!r} is not kind='code_defect'")
+    if src_entry.get("known_from") is not None:
+        return _known_from_fail(
+            f"source discrepancy {src_did!r} itself uses known_from (chaining forbidden)"
+        )
+
+    if src_pb == "pre_ablation":
+        src_linked = find_linked_attributions(src_disc_doc, src_did)
+        raw_pcells = src_disc_pl.get("resolved_predicted_cell_ids") or ()
+        src_pcells = (
+            [str(c) for c in raw_pcells]
+            if isinstance(raw_pcells, Sequence) and not isinstance(raw_pcells, (str, bytes))
+            else []
+        )
+        cur_hyp = hypothesis_sha256(
+            src_entry,
+            resolved_predicted_cell_ids=src_pcells,
+            linked_attributions=src_linked,
+        )
+        if cur_hyp != str(src_disc_pl.get("hypothesis_sha256", "")):
+            return _known_from_fail(
+                f"source discrepancy {src_did!r} hypothesis_sha256 mismatches ledger freeze"
+            )
+    else:
+        src_entry_sha = discrepancy_entry_sha256(src_entry)
+        frozen_sha = str(
+            src_disc_pl.get("entry_sha256") or src_disc_entry.declaration_sha256 or ""
+        ).strip()
+        if src_entry_sha != src_disc_entry.declaration_sha256 or (
+            frozen_sha and src_entry_sha != frozen_sha
+        ):
+            return _known_from_fail(
+                f"source discrepancy {src_did!r} entry_sha256 mismatches ledger freeze"
+            )
+
+    src_ats = {
+        str(loc.get("at") or "").strip()
+        for loc in normalize_locations(src_entry.get("locations"))
+        if str(loc.get("at") or "").strip()
+    }
+    cur_locs = normalize_locations(entry.get("locations"))
+    cur_ats = {
+        str(loc.get("at") or "").strip() for loc in cur_locs if str(loc.get("at") or "").strip()
+    }
+    if src_ats:
+        if not (src_ats & cur_ats):
+            return _known_from_fail(
+                f"discrepancy locations do not match source {src_did!r} locations"
+            )
+    elif not cur_locs:
+        return _known_from_fail("discrepancy missing locations matching source code_defect")
+
+    return {
+        "ok": True,
+        "reason": None,
+        "source_record_id": src_rid,
+        "source_discrepancy_id": src_did,
+        "source_result_sha256": src_res_sha,
+        "source_created": src_disc_entry.entry_id,
+    }
+
+
 def _verify_discrepancy_basis(
     *,
     entry: Mapping[str, Any],
@@ -460,12 +805,37 @@ def _verify_discrepancy_basis(
     results_start: datetime | None,
     first_has_prior_runs: bool,
     cell_evidence_run_ids: Sequence[str] = (),
+    store: ParityStore | None = None,
 ) -> dict[str, Any]:
     """Verify ledger freeze, prediction_basis hash integrity, and dual-clock invariants (§4.1–§4.2)."""
     entry_id = str(entry.get("id", "")).strip()
     created_id = str(entry.get("created", "")).strip()
     raw_pb = entry.get("prediction_basis")
     entry_pb = str(raw_pb).strip() if isinstance(raw_pb, str) else ""
+
+    known_from_res: dict[str, Any] | None = None
+    if "known_from" in entry and entry["known_from"] is not None:
+        eff_store = store if store is not None else ParityStore(grade_context.store_root)
+        known_from_res = verify_known_code_defect_from_other_record(
+            entry=entry,
+            record_id=grade_context.record_id,
+            ledger_entries=grade_context.ledger_entries,
+            store=eff_store,
+            results_start=results_start,
+            ledger_high_water_mark=grade_context.ledger_high_water_mark,
+        )
+        if not known_from_res["ok"]:
+            return {
+                "ok": False,
+                "basis_flag": FLAG_DISCREPANCY_BASIS_MISMATCH,
+                "frozen_basis": entry_pb,
+                "frozen_predicted_cell_ids": [],
+                "disc_ledger_entry": None,
+                "created_at": None,
+                "pre_results_ok": False,
+                "pre_ablation_ok": False,
+                "known_from_verified": None,
+            }
 
     disc_ledger_entry = None
     if (
@@ -516,6 +886,7 @@ def _verify_discrepancy_basis(
             "created_at": None,
             "pre_results_ok": False,
             "pre_ablation_ok": False,
+            "known_from_verified": None,
         }
 
     created_at = _aware(disc_ledger_entry.appended_at)
@@ -524,7 +895,7 @@ def _verify_discrepancy_basis(
     ]
     cell_first_start = min((_aware(r.timestamp) for r in cell_runs), default=None)
     pre_results_ok = (
-        not first_has_prior_runs
+        (not first_has_prior_runs or bool(known_from_res and known_from_res["ok"]))
         and (results_start is None or created_at < results_start)
         and (cell_first_start is None or created_at < cell_first_start)
     )
@@ -544,6 +915,7 @@ def _verify_discrepancy_basis(
             "created_at": created_at,
             "pre_results_ok": False,
             "pre_ablation_ok": False,
+            "known_from_verified": None,
         }
 
     if frozen_pb == "pre_results":
@@ -560,6 +932,9 @@ def _verify_discrepancy_basis(
             "created_at": created_at,
             "pre_results_ok": ok,
             "pre_ablation_ok": False,
+            "known_from_verified": known_from_res
+            if (ok and known_from_res and known_from_res["ok"])
+            else None,
         }
 
     if frozen_pb == "pre_ablation":
@@ -661,6 +1036,9 @@ def _verify_discrepancy_basis(
             "created_at": created_at,
             "pre_results_ok": ok and pre_results_ok,
             "pre_ablation_ok": ok,
+            "known_from_verified": known_from_res
+            if (ok and known_from_res and known_from_res["ok"])
+            else None,
         }
 
     # post_hoc or legacy omitted prediction_basis
@@ -677,6 +1055,7 @@ def _verify_discrepancy_basis(
             "created_at": created_at,
             "pre_results_ok": False,
             "pre_ablation_ok": False,
+            "known_from_verified": None,
         }
 
     return {
@@ -688,6 +1067,9 @@ def _verify_discrepancy_basis(
         "created_at": created_at,
         "pre_results_ok": pre_results_ok,
         "pre_ablation_ok": False,
+        "known_from_verified": known_from_res
+        if (pre_results_ok and known_from_res and known_from_res["ok"])
+        else None,
     }
 
 
@@ -717,6 +1099,7 @@ def _satisfies_317_6(
         results_start=results_start,
         first_has_prior_runs=first_has_prior_runs,
         cell_evidence_run_ids=cell_row.get("evidence_run_ids", ()),
+        store=store,
     )
     if not basis["ok"]:
         return False
@@ -971,6 +1354,7 @@ def evaluate_g21_record(
             results_start=results_start,
             first_has_prior_runs=first_has_prior_runs,
             cell_evidence_run_ids=rel_ev_rids,
+            store=store,
         )
         basis_info_by_did[did] = binfo
         eff_pcells = list(binfo["frozen_predicted_cell_ids"]) or disk_pcells
@@ -1059,6 +1443,7 @@ def evaluate_g21_record(
             all_317_6_ok = True
             cats_found: set[str] = set()
             bug_compat_did = ""
+            multi_kf: dict[str, Any] | None = None
 
             for d_sub in cited_ids:
                 e_sub = entries_by_id[d_sub]
@@ -1071,10 +1456,22 @@ def evaluate_g21_record(
                     results_start=results_start,
                     first_has_prior_runs=first_has_prior_runs,
                     cell_evidence_run_ids=cell_row.get("evidence_run_ids", ()),
+                    store=store,
                 )
                 if not cb_sub["ok"] and cb_sub["basis_flag"] == FLAG_DISCREPANCY_BASIS_MISMATCH:
                     basis_mismatch_hit = True
                     break
+                if cb_sub.get("known_from_verified") and multi_kf is None:
+                    kf_v = cb_sub["known_from_verified"]
+                    multi_kf = {
+                        "record_id": kf_v["source_record_id"],
+                        "discrepancy_id": kf_v["source_discrepancy_id"],
+                        **(
+                            {"result_sha256": kf_v["source_result_sha256"]}
+                            if kf_v.get("source_result_sha256")
+                            else {}
+                        ),
+                    }
 
                 k_sub = str(e_sub.get("kind", "")).strip()
                 wf_sub = str(e_sub.get("we_follow", "")).strip()
@@ -1199,6 +1596,8 @@ def evaluate_g21_record(
                 else (next(iter(cats_found)) if cats_found else "defect")
             )
             cell_row["discrepancy_ids"] = list(cited_ids)
+            if multi_kf is not None:
+                cell_row["known_from"] = multi_kf
             continue
 
         did = cited_ids[0]
@@ -1217,10 +1616,35 @@ def evaluate_g21_record(
             results_start=results_start,
             first_has_prior_runs=first_has_prior_runs,
             cell_evidence_run_ids=cell_row.get("evidence_run_ids", ()),
+            store=store,
         )
         if not cell_basis["ok"] and cell_basis["basis_flag"] == FLAG_DISCREPANCY_BASIS_MISMATCH:
             _fail_cell(cell_row, FLAG_DISCREPANCY_BASIS_MISMATCH, discrepancy_ids=[did])
             continue
+        if (
+            is_ref_defect
+            and isinstance(incompat, Mapping)
+            and incompat.get("known_from") is not None
+        ):
+            e_kf = entry.get("known_from")
+            i_kf = incompat["known_from"]
+            if not isinstance(e_kf, Mapping) or dict(e_kf) != dict(i_kf):
+                _fail_cell(cell_row, FLAG_DISCREPANCY_BASIS_MISMATCH, discrepancy_ids=[did])
+                continue
+        kf_verified = cell_basis.get("known_from_verified")
+        kf_cell_meta = (
+            {
+                "record_id": kf_verified["source_record_id"],
+                "discrepancy_id": kf_verified["source_discrepancy_id"],
+                **(
+                    {"result_sha256": kf_verified["source_result_sha256"]}
+                    if kf_verified.get("source_result_sha256")
+                    else {}
+                ),
+            }
+            if isinstance(kf_verified, Mapping)
+            else None
+        )
 
         kind = str(entry.get("kind", "")).strip()
         we_follow = str(entry.get("we_follow", "")).strip()
@@ -1241,6 +1665,8 @@ def evaluate_g21_record(
             if behaviour == "bug_compatible":
                 cell_row["reproduces_defect"] = did
                 cell_row["discrepancy_ids"] = [did]
+                if kf_cell_meta is not None:
+                    cell_row["known_from"] = kf_cell_meta
                 continue
 
             # corrected
@@ -1291,6 +1717,8 @@ def evaluate_g21_record(
                     cell_row["flags"] = [f for f in cell_row["flags"] if f != "kind_shortfall"]
             cell_row["deviation_category"] = DEVIATION_CATEGORIES["code_defect"]
             cell_row["discrepancy_ids"] = [did]
+            if kf_cell_meta is not None:
+                cell_row["known_from"] = kf_cell_meta
             continue
 
         # Non-incompatibility discrepancy citation
@@ -1403,6 +1831,8 @@ def evaluate_g21_record(
                 cell_row["flags"] = [f for f in cell_row["flags"] if f != "kind_shortfall"]
             cell_row["deviation_category"] = DEVIATION_CATEGORIES.get(kind, "defect")
             cell_row["discrepancy_ids"] = [did]
+            if kf_cell_meta is not None:
+                cell_row["known_from"] = kf_cell_meta
             continue
 
         # Any other entry kind (contradiction / omission / ambiguity / un-incompat code_defect) on a deviation cell

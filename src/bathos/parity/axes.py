@@ -583,6 +583,14 @@ def compute_axes_and_clauses(
         cell_counts["deviation_inputs_affected"] = len(affected_input_keys)
         cell_counts["deviation_inputs_total"] = len(total_input_keys)
 
+    known_defect_cnt = sum(
+        1
+        for c in all_counted
+        if c.get("verdict") == "declared_deviation" and isinstance(c.get("known_from"), Mapping)
+    )
+    if known_defect_cnt > 0:
+        cell_counts["known_defect_deviations"] = known_defect_cnt
+
     counted_sup_ids = sorted(
         {
             str(rid)

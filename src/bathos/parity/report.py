@@ -42,12 +42,15 @@ from bathos.parity.pins import build_staleness_report_section
 from bathos.parity.provenance import _is_clean_room_decl, project_implementer_view
 from bathos.parity.schema import (
     ENVIRONMENT_STORE_KEYS,
+    INPUT_CLASSES,
+    INPUT_CLASSES_ORDER,
     PROBE_CONTRACT_VERSION_RE,
     WEIGHTS_CHECKPOINT_STATUSES_GRADABLE,
     SchemaVersionError,
     ValidationIssue,
     canonical_json,
     check_schema_version,
+    compute_cell_id,
     evidence_run_counts_as_dirty,
     get_probe_contract_version,
     parse_base_record_ref,
@@ -681,6 +684,11 @@ def build_parity_report(
     amendments_t2 = (
         opt["amendments"] if "amendments" in opt else _build_amendments_section(result=result)
     )
+    input_classes_t2 = (
+        opt["input_classes"]
+        if "input_classes" in opt
+        else _build_input_classes_section(declaration=declaration, cells=cells_sorted)
+    )
     # Report body WITHOUT badge (§9.3.3 no hash cycle)
     probe_ver = result.get("probe_contract_version")
     if not isinstance(probe_ver, str) or not probe_ver.strip():
@@ -775,6 +783,7 @@ def build_parity_report(
         "amendments": amendments_t2,
         "audit": audit_t2,
         "provenance": provenance_t2,
+        "input_classes": input_classes_t2,
         "cell_counts": result["cell_counts"],
         "clauses": result["clauses"],
         **(
@@ -1476,6 +1485,11 @@ def _build_discrepancies_section(
             ),
             **({"judgement_id": jid} if jid else {}),
             **({"judge_actor": judge_actor} if judge_actor is not None else {}),
+            **(
+                {"known_from": dict(entry["known_from"])}
+                if isinstance(entry.get("known_from"), Mapping)
+                else {}
+            ),
             "linked_cell_ids": [str(c.get("cell_id", "")) for c in linked],
             "cell_verdicts": {str(c.get("cell_id", "")): c.get("verdict") for c in linked},
         }
@@ -1771,6 +1785,124 @@ def _build_amendments_section(*, result: Mapping[str, Any]) -> Any:
     return []
 
 
+_INPUT_CLASS_EVIDENCE_DESC: dict[str, str] = {
+    "random": "random: code path only",
+    "bounded_random": "bounded random: declared domain",
+    "exemplar": "exemplar: inspected cases",
+    "representative": "representative: stated use",
+}
+
+
+def _build_input_classes_section(
+    *,
+    declaration: Mapping[str, Any],
+    cells: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Build deterministic T2 ``input_classes`` summary from cell_plan and passing verdicts."""
+    plan_by_cell_id: dict[str, Mapping[str, Any]] = {}
+    for pc in declaration.get("cell_plan", ()) or ():
+        if not isinstance(pc, Mapping):
+            continue
+        try:
+            cid = compute_cell_id(
+                str(pc["component_id"]),
+                str(pc["use_id"]),
+                pc["knob_setting"],
+                pc["axis_value"],
+                str(pc["data_tier"]),
+                str(pc["pairing"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+        plan_by_cell_id[cid] = pc
+
+    counted_set: set[str] = set()
+    uncounted_notes: list[str] = []
+    representative_cells: list[dict[str, Any]] = []
+
+    for cell_row in cells:
+        if not isinstance(cell_row, Mapping):
+            continue
+        cid = str(cell_row.get("cell_id", ""))
+        verdict = str(cell_row.get("verdict", ""))
+        pc = plan_by_cell_id.get(cid)
+        if pc is None:
+            continue
+        raw_cls = pc.get("input_class")
+        ic = raw_cls if isinstance(raw_cls, str) and raw_cls in INPUT_CLASSES else None
+        if ic == "representative":
+            csha_raw = pc.get("corpus_sha256")
+            csha = csha_raw.strip() if isinstance(csha_raw, str) and csha_raw.strip() else None
+            has_corpus = pc.get("pooling_rule") == "per_input" and csha is not None
+            ia = pc.get("input_assertion")
+            has_assertion = isinstance(ia, Mapping) and all(
+                isinstance(ia.get(k), str) and bool(ia[k].strip())
+                for k in ("asserter", "role", "covers", "not_covers")
+            )
+            rep_counted = verdict == "pass" and has_corpus and has_assertion
+            rep_entry: dict[str, Any] = {
+                "cell_id": cid,
+                "verdict": verdict,
+                "counted": rep_counted,
+                "registered_corpus": has_corpus,
+                "has_assertion": has_assertion,
+            }
+            if csha is not None:
+                rep_entry["corpus_sha256"] = csha
+            if isinstance(ia, Mapping):
+                for ak in ("asserter", "role", "covers", "not_covers"):
+                    if ia.get(ak) is not None:
+                        rep_entry[ak] = str(ia[ak])
+            representative_cells.append(rep_entry)
+
+            if verdict == "pass":
+                if not has_corpus:
+                    note_txt = "representative (declared, no registered corpus)"
+                    if note_txt not in uncounted_notes:
+                        uncounted_notes.append(note_txt)
+                elif not has_assertion:
+                    note_txt = "representative (declared, no assertion)"
+                    if note_txt not in uncounted_notes:
+                        uncounted_notes.append(note_txt)
+                else:
+                    counted_set.add("representative")
+        elif ic is not None and verdict == "pass":
+            counted_set.add(ic)
+
+    counted_classes = [c for c in INPUT_CLASSES_ORDER if c in counted_set]
+    n = len(counted_classes)
+    has_non_generator = any(c in ("exemplar", "representative") for c in counted_classes)
+    is_generator_only = bool(counted_classes) and not has_non_generator
+    is_several = n >= 2 and has_non_generator
+    ev_parts = [_INPUT_CLASS_EVIDENCE_DESC[c] for c in counted_classes]
+
+    if n == 0:
+        line = "input classes: 0 of 4 (not declared)"
+    elif is_several:
+        line = f"input classes: {n} of 4 — several ({'; '.join(ev_parts)})"
+    elif is_generator_only:
+        line = f"input classes: {n} of 4 ({'; '.join(ev_parts)}); not counted as breadth"
+    else:
+        line = f"input classes: {n} of 4 ({'; '.join(ev_parts)})"
+
+    if uncounted_notes:
+        line += "; " + "; ".join(uncounted_notes)
+    line += "; assertion text and axes are not machine-checked"
+
+    return {
+        "line": line,
+        "count": n,
+        "total": 4,
+        "counted_classes": counted_classes,
+        "breadth": has_non_generator,
+        "several": is_several,
+        "uncounted_notes": uncounted_notes,
+        "representative_cells": representative_cells,
+        "variants_label": "variants (settings, inputs)",
+        "note": "assertion text and axes are not machine-checked",
+    }
+
+
 def _format_discrepancies_summary(val: Any) -> str:
     """Format T2 ``discrepancies`` field (dict or legacy string) safely for MD/HTML."""
     if isinstance(val, Mapping):
@@ -1938,6 +2070,23 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
     )
     impl_rev_disp = format_impl_revision(str(tool["revision"]))
     weights_prov = _weights_provenance_text(report)
+    ic_obj = report.get("input_classes")
+    if isinstance(ic_obj, Mapping):
+        ic_line = str(ic_obj.get("line") or "input classes: 0 of 4 (not declared)")
+        ic_var_label = str(ic_obj.get("variants_label") or "variants (settings, inputs)")
+        ic_rep_cells = [
+            rc for rc in (ic_obj.get("representative_cells") or ()) if isinstance(rc, Mapping)
+        ]
+    elif isinstance(ic_obj, str):
+        ic_line = ic_obj
+        ic_var_label = "variants (settings, inputs)"
+        ic_rep_cells = []
+    else:
+        ic_line = (
+            "input classes: 0 of 4 (not declared); assertion text and axes are not machine-checked"
+        )
+        ic_var_label = "variants (settings, inputs)"
+        ic_rep_cells = []
 
     lines: list[str] = [
         f"# Comparison Report: `{report['record_id']}`",
@@ -1954,6 +2103,7 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
         f"- **Implementation:** `{tool['name']}@{impl_rev_disp}` ({tool['licence']})",
         f"- **Coverage:** {counts['passing']}/{counts['required']} passing "
         f"(not_run={counts['not_run']}, not_covered={counts['not_covered']}, waived={counts['waived']})",
+        f"- **Input classes ({ic_var_label}):** {ic_line}",
         f"- **Gates:** {_render_gates_summary(report['gates'])}",
         f"- **Prior records on pair:** {_format_prior_records_summary(report['prior_records_on_pair'])}",
         f"- **Discrepancies:** {_format_discrepancies_summary(report['discrepancies'])}",
@@ -1963,6 +2113,32 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
         f"- **Provenance:** {_format_provenance_summary(report.get('provenance', 'not computed'))}",
         f"- **Metric Ledger:** {_format_metric_ledger_summary(report.get('metric_ledger', 'not computed'))}",
         *([f"- **Weights provenance:** {weights_prov}"] if weights_prov is not None else []),
+        *(
+            [
+                "",
+                "## Input Classes",
+                "",
+                *[
+                    (
+                        f"- `{rc.get('cell_id')}` (verdict={rc.get('verdict')}, "
+                        f"counted={rc.get('counted')}): "
+                        + (
+                            f"asserter={rc.get('asserter')}, role={rc.get('role')}, "
+                            f"covers={rc.get('covers')}, not_covers={rc.get('not_covers')}"
+                            if rc.get("has_assertion")
+                            else (
+                                "representative (declared, no registered corpus)"
+                                if not rc.get("registered_corpus")
+                                else "representative (declared, no assertion)"
+                            )
+                        )
+                    )
+                    for rc in ic_rep_cells
+                ],
+            ]
+            if ic_rep_cells
+            else []
+        ),
         "",
         "## Uses",
         "",
@@ -2157,6 +2333,43 @@ def render_report_html(report: Mapping[str, Any]) -> str:
         if weights_prov is not None
         else ""
     )
+    ic_obj = report.get("input_classes")
+    if isinstance(ic_obj, Mapping):
+        ic_line = str(ic_obj.get("line") or "input classes: 0 of 4 (not declared)")
+        ic_var_label = str(ic_obj.get("variants_label") or "variants (settings, inputs)")
+        ic_rep_cells = [
+            rc for rc in (ic_obj.get("representative_cells") or ()) if isinstance(rc, Mapping)
+        ]
+    elif isinstance(ic_obj, str):
+        ic_line = ic_obj
+        ic_var_label = "variants (settings, inputs)"
+        ic_rep_cells = []
+    else:
+        ic_line = (
+            "input classes: 0 of 4 (not declared); assertion text and axes are not machine-checked"
+        )
+        ic_var_label = "variants (settings, inputs)"
+        ic_rep_cells = []
+    if ic_rep_cells:
+        ic_items_html = "".join(
+            f"<li><code>{_e(rc.get('cell_id'))}</code> (verdict={_e(rc.get('verdict'))}, "
+            f"counted={_e(rc.get('counted'))}): "
+            + (
+                f"asserter={_e(rc.get('asserter'))}, role={_e(rc.get('role'))}, "
+                f"covers={_e(rc.get('covers'))}, not_covers={_e(rc.get('not_covers'))}"
+                if rc.get("has_assertion")
+                else (
+                    "representative (declared, no registered corpus)"
+                    if not rc.get("registered_corpus")
+                    else "representative (declared, no assertion)"
+                )
+            )
+            + "</li>"
+            for rc in ic_rep_cells
+        )
+        ic_rep_section_html = f"<h2>Input Classes</h2><ul>{ic_items_html}</ul>"
+    else:
+        ic_rep_section_html = ""
 
     rows_html: list[str] = []
     for c in cells:
@@ -2268,6 +2481,7 @@ th {{ background: #f6f8fa; }}
   <li><strong>Evidence level:</strong> {_e(report.get("evidence_level", "self_reported"))}</li>
   <li><strong>Implementation:</strong> <code>{_e(tool["name"])}@{_e(impl_rev_disp)}</code></li>
   <li><strong>Coverage:</strong> {_e(counts["passing"])}/{_e(counts["required"])} passing (not_run={_e(counts["not_run"])}, not_covered={_e(counts["not_covered"])}, waived={_e(counts["waived"])})</li>
+  <li><strong>Input classes ({_e(ic_var_label)}):</strong> {_e(ic_line)}</li>
   <li><strong>Gates:</strong> {_e(_render_gates_summary(report["gates"]))}</li>
   <li><strong>Prior records on pair:</strong> {_e(_format_prior_records_summary(report["prior_records_on_pair"]))}</li>
   <li><strong>Discrepancies:</strong> {_e(_format_discrepancies_summary(report["discrepancies"]))}</li>
@@ -2278,6 +2492,7 @@ th {{ background: #f6f8fa; }}
   <li><strong>Metric Ledger:</strong> {_e(_format_metric_ledger_summary(report.get("metric_ledger", "not computed")))}</li>
   {weights_prov_html}
 </ul>
+{ic_rep_section_html}
 <h2>Cell Verdict Matrix</h2>
 <table>
 <thead><tr><th>cell_id</th><th>component</th><th>use</th><th>tier</th><th>pairing</th><th>kind</th><th>verdict</th><th>max_abs_diff</th><th>flags</th></tr></thead>

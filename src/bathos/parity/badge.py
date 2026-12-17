@@ -592,6 +592,11 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
     dev_tok = _deviation_summary_token(report_body)
     if dev_tok is not None:
         quals.append(dev_tok)
+    known_def_k = (
+        int(counts.get("known_defect_deviations") or 0) if isinstance(counts, Mapping) else 0
+    )
+    if known_def_k > 0:
+        quals.append(f"known-defect deviations ({known_def_k})")
     attr_tok = _attribution_summary_token(report_body)
     if attr_tok is not None:
         quals.append(attr_tok)
@@ -1191,6 +1196,38 @@ def validate_badge(
                             errors.append(
                                 f"{label} has {len(claims)} 'deviations:' segments; expected one"
                             )
+
+    # Known-defect deviations from another record (#4133)
+    raw_kd = (
+        cell_counts.get("known_defect_deviations") if isinstance(cell_counts, Mapping) else None
+    )
+    if raw_kd is not None:
+        if not isinstance(raw_kd, int) or isinstance(raw_kd, bool) or raw_kd < 0:
+            errors.append(
+                f"cell_counts.known_defect_deviations {raw_kd!r} must be a non-negative integer"
+            )
+            kd_k = 0
+        else:
+            kd_k = raw_kd
+    else:
+        kd_k = 0
+    if any(s.startswith("known-defect deviations (") for s in t0_segs):
+        errors.append("T0 must not contain 'known-defect deviations (<k>)' qualifier")
+    kd_claims = [s for s in t1_segs if "known-defect deviations" in s]
+    kd_exact = [s for s in kd_claims if re.fullmatch(r"known-defect deviations \((\d+)\)", s)]
+    for s in kd_claims:
+        if s not in kd_exact:
+            errors.append(
+                f"T1 has a known-defect-deviations segment that is not 'known-defect deviations (<k>)': {s!r}"
+            )
+    if len(kd_exact) > 1:
+        errors.append(f"T1 has {len(kd_exact)} 'known-defect deviations (k)' tokens; expected one")
+    if kd_k > 0:
+        expected_kd_tok = f"known-defect deviations ({kd_k})"
+        if expected_kd_tok not in t1_segs:
+            errors.append(f"T1 missing {expected_kd_tok!r} qualifier")
+    elif kd_exact:
+        errors.append("T1 must not contain 'known-defect deviations (k)' when k = 0")
 
     # Attribution / prediction badge token parity (R11, #4126)
     expected_attr_tok = _attribution_summary_token(report_body)

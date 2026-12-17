@@ -1089,8 +1089,20 @@ def classify_declaration_diff(
                     evidence={},
                 )
             )
-        for ckey in ("corpus_sha256", "pooling_rule", "reference_members"):
-            if old_c.get(ckey) != new_c.get(ckey):
+        for ckey in (
+            "corpus_sha256",
+            "pooling_rule",
+            "reference_members",
+            "input_class",
+            "input_assertion",
+        ):
+            ov = old_c.get(ckey)
+            nv = new_c.get(ckey)
+            if isinstance(ov, Mapping):
+                ov = dict(ov)
+            if isinstance(nv, Mapping):
+                nv = dict(nv)
+            if ov != nv:
                 entries.append(
                     AmendmentEntry(
                         entry_id=f"cell_plan:{cid}.{ckey}",
@@ -1159,6 +1171,24 @@ def classify_declaration_diff(
                         },
                     )
                 )
+
+    for cid, new_c in new_cells.items():
+        if cid in old_cells:
+            continue
+        if new_c.get("input_class") is not None or new_c.get("input_assertion") is not None:
+            entries.append(
+                AmendmentEntry(
+                    entry_id=f"cell_added_labelled:{cid}",
+                    kind="cell_plan_changed",
+                    route=None,
+                    status="uncleared",
+                    from_baseline_diff=True,
+                    scope_cell_ids=(cid,),
+                    record_level=False,
+                    detail=f"cell {cid} added with input_class/input_assertion after baseline",
+                    evidence={},
+                )
+            )
 
     # Waivers added
     old_waivers = {
@@ -2453,6 +2483,7 @@ def _post_results_discrepancies(
     clock_runs_by_id: Mapping[str, Run],
     results_start: datetime | None,
     first_has_prior_runs: bool,
+    store: ParityStore | None = None,
 ) -> list[tuple[str, str, datetime | None, tuple[str, ...]]]:
     """Return ``(disc_id, created_id, created_at, scope_cell_ids)`` for post-results discrepancies cited by cells."""
     if not isinstance(discrepancy_doc, Mapping):
@@ -2505,9 +2536,27 @@ def _post_results_discrepancies(
             if str(rid) in clock_runs_by_id
         ]
         cell_first_start = min(cell_starts, default=None)
+        known_from_ok = False
+        if (
+            first_has_prior_runs
+            and d_entry.get("known_from") is not None
+            and str(d_entry.get("prediction_basis") or "").strip() != "post_hoc"
+        ):
+            from bathos.parity.g21 import verify_known_code_defect_from_other_record
+
+            eff_store = store if store is not None else ParityStore(grade_context.store_root)
+            kf_res = verify_known_code_defect_from_other_record(
+                entry=d_entry,
+                record_id=grade_context.record_id,
+                ledger_entries=grade_context.ledger_entries,
+                store=eff_store,
+                results_start=results_start,
+                ledger_high_water_mark=grade_context.ledger_high_water_mark,
+            )
+            known_from_ok = bool(kf_res.get("ok"))
         anchored_pre_results = (
             created_at is not None
-            and not first_has_prior_runs
+            and (not first_has_prior_runs or known_from_ok)
             and (results_start is None or created_at < results_start)
             and (cell_first_start is None or created_at < cell_first_start)
         )
@@ -2927,6 +2976,7 @@ def evaluate_g26_record(
         clock_runs_by_id=clock_runs_by_id,
         results_start=results_start,
         first_has_prior_runs=first_has_prior_runs,
+        store=store,
     )
     disc_meta: dict[str, tuple[str, datetime | None, tuple[str, ...]]] = {}
     for did, created_id, created_at, scope_cids in post_discs:
