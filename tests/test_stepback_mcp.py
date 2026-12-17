@@ -359,3 +359,25 @@ async def test_mcp_human_chair_invariance_unconditional_refusal(mcp_test_env):
     # Verify state is STILL Level 3
     state = get_escalation_state(camp_id, catalog_dir=cat_dir)
     assert state.current_level == 3
+
+
+@pytest.mark.parametrize("bad_score", [True, 4.9, "3", None])
+def test_record_stepback_review_rejects_non_int_and_bool_scores(mcp_test_env, bad_score):
+    """record_stepback_review must reject bool, float, str, and None scores before evaluate_rubric."""
+    from bathos.errors import StepBackInvalidSchemaError
+    from bathos.stepback.engine import record_stepback_review
+
+    bad_scores = {
+        "question_importance": bad_score,
+        "decision_impact": 4,
+        "marginal_value": 4,
+        "novelty_vs_literature": 4,
+        "opportunity_cost": 4,
+    }
+    with pytest.raises(StepBackInvalidSchemaError, match="score must be integer"):
+        record_stepback_review(
+            campaign_id=mcp_test_env["campaign_id"],
+            path_kind="rubric",
+            scores=bad_scores,
+            catalog_dir=mcp_test_env["catalog_dir"],
+        )

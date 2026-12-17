@@ -297,8 +297,9 @@ def test_adversarial_guards_near_bound_decision_boundary_and_numeric_metric(
     assert res_no_metric["reason"] == "no_numeric_metric"
     assert ("stepback.trigger.near_bound.no_numeric_metric", {"regime": "data_gated", "guard_class": "none"}) in emitted
 
-    # Now remove cisternal.codepath completely and confirm all trigger paths execute without error.
-    monkeypatch.delattr(cisternal, "codepath", raising=False)
+    # Replace cisternal.codepath with None so __getattr__ does not re-bind it,
+    # exercising the non-callable fallback branch across all trigger paths.
+    monkeypatch.setattr(cisternal, "codepath", None, raising=False)
     assert evaluate_near_bound_hits(runs_with_metrics, bound=None)["reason"] == "no_decision_boundary"
     assert evaluate_near_bound_hits(non_numeric_runs, bound=0.5)["reason"] == "no_numeric_metric"
     assert evaluate_repeated_marginal([{"run_id": f"m{i}", "outcome": "marginal"} for i in range(3)])["fired"] is True

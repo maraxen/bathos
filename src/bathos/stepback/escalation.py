@@ -190,6 +190,7 @@ def transition_escalation(
     from_level = state.current_level
 
     agent_detected = is_agent_environment() if agent_mode is None else bool(agent_mode)
+    chair_verified = False
 
     # If de-escalating from Level 3, apply strict human chair gates
     if from_level == 3 and target_level < 3:
@@ -207,6 +208,7 @@ def transition_escalation(
 
         try:
             require_human_chair(interactive_tty=interactive_tty, chair_token=chair_token)
+            chair_verified = True
         except StepBackUnauthorizedChairError:
             if as_human_chair:
                 raise StepBackUnauthorizedChairError(
@@ -237,21 +239,15 @@ def transition_escalation(
                 "Discharging a Level 2 hold requires an independent approving review or human authorization"
             )
 
+    effective_human_chair = as_human_chair or chair_verified
     permitted, msg = can_transition(
         from_level,
         target_level,
-        is_human_chair=as_human_chair,
+        is_human_chair=effective_human_chair,
         is_agent=agent_detected,
     )
     if not permitted:
         if agent_detected and from_level == 3:
-            codepath = getattr(cisternal, "codepath", None)
-            if callable(codepath):
-                codepath(
-                    "stepback.escalation.l3_agent_refused_matrix",
-                    regime="l3_agent_refused",
-                    guard_class="invariant",
-                )
             raise StepBackAgentOverrideRefusedError(msg)
         raise StepBackUnauthorizedChairError(msg)
 
@@ -283,8 +279,10 @@ def transition_escalation(
     if from_level > target_level:
         esc_record.deescalated_to = target_level
         esc_record.resolved_at = now_iso
-        esc_record.resolved_by = reviewer_id or ("human_chair" if as_human_chair else "reviewer")
-        esc_record.resolved_kind = "chair" if as_human_chair else "human"
+        esc_record.resolved_by = reviewer_id or (
+            "human_chair" if effective_human_chair else "reviewer"
+        )
+        esc_record.resolved_kind = "chair" if effective_human_chair else "human"
         esc_record.resolution_note = reason
 
     # Update state

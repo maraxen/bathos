@@ -103,16 +103,17 @@ class TestBathosImportBoundary:
 
         data = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         deps: list[str] = list(data["project"]["dependencies"])
-        cisternal_reqs = [Requirement(d) for d in deps if Requirement(d).name == "cisternal"]
+        cisternal_reqs = [Requirement(d) for d in deps if Requirement(d).name.lower() == "cisternal"]
         assert cisternal_reqs, deps
         assert any(
-            spec.operator in {">=", "=="} and Version(spec.version) >= Version("0.1.16")
+            (spec.operator in {">=", "==", "~="} and Version(spec.version) >= Version("0.1.18"))
+            or (spec.operator == ">" and Version(spec.version) >= Version("0.1.17"))
             for req in cisternal_reqs
             for spec in req.specifier
         ), deps
-        assert any(d.startswith("cisternal-core") for d in deps), deps
+        assert any(Requirement(d).name.lower() == "cisternal-core" for d in deps), deps
         for dep in deps:
-            pkg = dep.split("[", 1)[0].split(">", 1)[0].split("<", 1)[0].split("=", 1)[0].strip()
+            pkg = Requirement(dep).name.lower()
             assert pkg not in {"affigit", "affigit-core", "affigit-wire", "maraxiom", "xtrax"}, dep
 
 

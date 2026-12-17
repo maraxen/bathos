@@ -1153,7 +1153,13 @@ def record_stepback_review(
                     f"Scores dictionary is required for {'hybrid' if norm_path_kind == 'hybrid' else 'Path A rubric'} evaluation"
                 )
             _check_canonical_rubric(rubric_id)
-            rubric_scores_int = {str(k): int(v) for k, v in scores.items()}
+            rubric_scores_int = {}
+            for k, v in scores.items():
+                if isinstance(v, bool) or not isinstance(v, int):
+                    raise StepBackInvalidSchemaError(
+                        f"Dimension '{k}' score must be integer, got: {v}"
+                    )
+                rubric_scores_int[str(k)] = v
             rubric_scores_dict = dict(rubric_scores_int)
             clean_rationales = _clean_rationales(rationales, rubric_scores_int)
             composite, calc_rec, calc_lvl, r_sha = evaluate_rubric(rubric_scores_dict)
