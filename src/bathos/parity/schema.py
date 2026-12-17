@@ -19,7 +19,16 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlparse
 
+from bathos.parity.npy_stdlib import BF16_DTYPE, STRING_DTYPE, normalize_dtype_str
+
 STANDARD_VERSION = "1.0.0"
+FLOATING_WIDTH_RANK: dict[str, int] = {
+    BF16_DTYPE: 1,
+    "<f2": 1,
+    "<f4": 2,
+    "<f8": 3,
+}
+PRECISION_QUALIFICATION_STATUSES = frozenset({"qualified", "unqualified"})
 PROBE_CONTRACT_VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?\Z")
 
 _SEMVER_RE = re.compile(r"^(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)\Z")
@@ -2059,6 +2068,67 @@ def _validate_use_entry(
                     )
                 )
 
+    if "tensor_dtypes" in use and use["tensor_dtypes"] is not None:
+        _validate_tensor_dtype_map(use["tensor_dtypes"], f"{prefix}.tensor_dtypes", issues)
+    for bkey in ("allow_higher_precision_cast", "strict_tensor_keys"):
+        if bkey in use and use[bkey] is not None and not isinstance(use[bkey], bool):
+            issues.append(
+                ValidationIssue(f"{prefix}.{bkey}", "G01_TYPE", f"{bkey} must be a boolean")
+            )
+
+
+def _norm_dtype_or_none(raw: Any) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    if raw == STRING_DTYPE:
+        return STRING_DTYPE
+    try:
+        return normalize_dtype_str(raw)
+    except ValueError:
+        return None
+
+
+def _validate_tensor_dtype_map(
+    raw_map: Any,
+    prefix: str,
+    issues: list[ValidationIssue],
+) -> dict[str, str]:
+    if not isinstance(raw_map, Mapping):
+        issues.append(ValidationIssue(prefix, "G01_TYPE", f"{prefix} must be a table"))
+        return {}
+    normalized: dict[str, str] = {}
+    for k, v in raw_map.items():
+        if (
+            not isinstance(k, str)
+            or not k.strip()
+            or "\x00" in k
+            or "/" in k
+            or "\\" in k
+            or ".." in k
+            or k.endswith(".offsets")
+            or k.endswith(".utf8")
+        ):
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.{k!r}",
+                    "G01_VALUE",
+                    f"invalid tensor_dtypes key {k!r}: must be non-empty safe identifier without '/', '\\\\', '..', NUL, '.offsets', or '.utf8'",
+                )
+            )
+            continue
+        norm_dt = _norm_dtype_or_none(v)
+        if norm_dt is None:
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.{k}",
+                    "G01_VALUE",
+                    f"invalid dtype {v!r} for tensor key {k!r}",
+                )
+            )
+            continue
+        normalized[k] = norm_dt
+    return normalized
+
 
 _HEX_DIGEST_RE = re.compile(r"^[0-9a-f]{8,}\Z")
 _HEX_SEQ_ASC = "0123456789abcdef" * 2
@@ -2553,6 +2623,93 @@ def _validate_component_tree(
                 )
             else:
                 _validate_seam_table(comp["reference_seam"], f"{prefix}.reference_seam", issues)
+
+        if "precision_partition" in comp and comp["precision_partition"] is not None:
+            pp = comp["precision_partition"]
+            pp_prefix = f"{prefix}.precision_partition"
+            if not isinstance(pp, Mapping):
+                issues.append(
+                    ValidationIssue(pp_prefix, "G01_TYPE", "precision_partition must be a table")
+                )
+            else:
+                _require_fields(pp, pp_prefix, ("target_dtype", "rationale"), issues)
+                _require_nonempty_str_fields(pp, pp_prefix, ("target_dtype", "rationale"), issues)
+                td = pp.get("target_dtype")
+                if _is_nonempty_str(td):
+                    try:
+                        normalize_dtype_str(str(td))
+                    except ValueError:
+                        issues.append(
+                            ValidationIssue(
+                                f"{pp_prefix}.target_dtype",
+                                "G01_VALUE",
+                                f"invalid target_dtype {td!r}",
+                            )
+                        )
+                if "preserve_dtypes" in pp and pp["preserve_dtypes"] is not None:
+                    _validate_tensor_dtype_map(
+                        pp["preserve_dtypes"], f"{pp_prefix}.preserve_dtypes", issues
+                    )
+
+        if "precision_qualification" in comp and comp["precision_qualification"] is not None:
+            pq = comp["precision_qualification"]
+            pq_prefix = f"{prefix}.precision_qualification"
+            if not isinstance(pq, Mapping):
+                issues.append(
+                    ValidationIssue(
+                        pq_prefix, "G01_TYPE", "precision_qualification must be a table"
+                    )
+                )
+            else:
+                _require_fields(
+                    pq,
+                    pq_prefix,
+                    ("baseline_use_id", "max_output_degradation_rtol"),
+                    issues,
+                )
+                _require_nonempty_str_fields(pq, pq_prefix, ("baseline_use_id",), issues)
+                rtol_val = pq.get("max_output_degradation_rtol")
+                if rtol_val is not None and (
+                    isinstance(rtol_val, bool)
+                    or not isinstance(rtol_val, (int, float))
+                    or not math.isfinite(float(rtol_val))
+                    or not (0.0 <= float(rtol_val) < 1.0)
+                ):
+                    issues.append(
+                        ValidationIssue(
+                            f"{pq_prefix}.max_output_degradation_rtol",
+                            "G01_VALUE",
+                            f"max_output_degradation_rtol must be a finite float in [0.0, 1.0), got {rtol_val!r}",
+                        )
+                    )
+                if (
+                    "max_output_degradation_atol" in pq
+                    and pq["max_output_degradation_atol"] is not None
+                ):
+                    atol_val = pq["max_output_degradation_atol"]
+                    if (
+                        isinstance(atol_val, bool)
+                        or not isinstance(atol_val, (int, float))
+                        or not math.isfinite(float(atol_val))
+                        or float(atol_val) < 0.0
+                    ):
+                        issues.append(
+                            ValidationIssue(
+                                f"{pq_prefix}.max_output_degradation_atol",
+                                "G01_VALUE",
+                                f"max_output_degradation_atol must be a finite float >= 0.0, got {atol_val!r}",
+                            )
+                        )
+                if "qualification_status" in pq and pq["qualification_status"] is not None:
+                    qs = pq["qualification_status"]
+                    if not isinstance(qs, str) or qs not in PRECISION_QUALIFICATION_STATUSES:
+                        issues.append(
+                            ValidationIssue(
+                                f"{pq_prefix}.qualification_status",
+                                "G01_ENUM",
+                                f"qualification_status must be 'qualified' or 'unqualified', got {qs!r}",
+                            )
+                        )
 
     if comp_ids and not has_root:
         issues.append(
@@ -3298,6 +3455,100 @@ def _validate_reference_settings(
                     )
                 )
     return setting_ids
+
+
+def _validate_component_precision_bindings(
+    *,
+    components: Any,
+    uses_by_id: Mapping[str, Mapping[str, Any]],
+    cell_plan: Any,
+    issues: list[ValidationIssue],
+) -> None:
+    if not isinstance(components, list):
+        return
+    plan_list = cell_plan if isinstance(cell_plan, list) else []
+    for comp_idx, comp in enumerate(components):
+        if not isinstance(comp, Mapping):
+            continue
+        comp_id = comp.get("id")
+        comp_id_s = str(comp_id) if _is_nonempty_str(comp_id) else ""
+        pq = comp.get("precision_qualification")
+        if isinstance(pq, Mapping):
+            b_uid = pq.get("baseline_use_id")
+            if _is_nonempty_str(b_uid):
+                b_uid_s = str(b_uid)
+                if b_uid_s not in uses_by_id:
+                    issues.append(
+                        ValidationIssue(
+                            f"component[{comp_idx}].precision_qualification.baseline_use_id",
+                            "G01_UNKNOWN_USE",
+                            f"unknown baseline_use_id {b_uid_s!r}",
+                        )
+                    )
+                if comp_id_s and plan_list:
+                    bound_cells = [
+                        c
+                        for c in plan_list
+                        if isinstance(c, Mapping) and str(c.get("component_id", "")) == comp_id_s
+                    ]
+                    if bound_cells and all(
+                        str(c.get("use_id", "")) == b_uid_s for c in bound_cells
+                    ):
+                        issues.append(
+                            ValidationIssue(
+                                f"component[{comp_idx}].precision_qualification.baseline_use_id",
+                                "G01_VALUE",
+                                f"precision_qualification.baseline_use_id {b_uid_s!r} must differ from the evaluated cell's use_id",
+                            )
+                        )
+
+        pp = comp.get("precision_partition")
+        preserve = (
+            pp.get("preserve_dtypes")
+            if isinstance(pp, Mapping) and isinstance(pp.get("preserve_dtypes"), Mapping)
+            else None
+        )
+        if not preserve or not comp_id_s or not plan_list:
+            continue
+        for cell_idx, cell in enumerate(plan_list):
+            if not isinstance(cell, Mapping) or str(cell.get("component_id", "")) != comp_id_s:
+                continue
+            c_uid = str(cell.get("use_id", ""))
+            candidate_uses: list[tuple[str, Mapping[str, Any]]] = []
+            if c_uid in uses_by_id:
+                candidate_uses.append((f"cell_plan[{cell_idx}]", uses_by_id[c_uid]))
+            incompat = cell.get("incompatibility")
+            if isinstance(incompat, Mapping) and isinstance(incompat.get("fallback_use"), Mapping):
+                candidate_uses.append(
+                    (
+                        f"cell_plan[{cell_idx}].incompatibility.fallback_use",
+                        incompat["fallback_use"],
+                    )
+                )
+            for u_label, u_map in candidate_uses:
+                td = u_map.get("tensor_dtypes")
+                if not isinstance(td, Mapping):
+                    continue
+                for pk, pv in preserve.items():
+                    if pk not in td:
+                        continue
+                    p_norm = _norm_dtype_or_none(pv)
+                    u_norm = _norm_dtype_or_none(td[pk])
+                    if p_norm is None or u_norm is None or u_norm == p_norm:
+                        continue
+                    if (
+                        p_norm in FLOATING_WIDTH_RANK
+                        and u_norm in FLOATING_WIDTH_RANK
+                        and FLOATING_WIDTH_RANK[u_norm] >= FLOATING_WIDTH_RANK[p_norm]
+                    ):
+                        continue
+                    issues.append(
+                        ValidationIssue(
+                            u_label,
+                            "G01_CONFLICTING_FIELDS",
+                            f"tensor_dtypes[{pk!r}]={u_norm!r} conflicts with component {comp_id_s!r} preserve_dtypes[{pk!r}]={p_norm!r}",
+                        )
+                    )
 
 
 def validate_declaration(
@@ -4349,6 +4600,13 @@ def validate_declaration(
                                 f"{nc_p}.expect_cells", "G01_SELECTOR_INVALID", str(exc)
                             )
                         )
+
+    _validate_component_precision_bindings(
+        components=data.get("component"),
+        uses_by_id=uses_by_id,
+        cell_plan=cell_plan,
+        issues=issues,
+    )
 
     if any_within_tol and not tolerances:
         issues.append(

@@ -46,7 +46,14 @@ from bathos.parity.metrics import (
     compare_tost,
     compare_within_tolerance,
 )
-from bathos.parity.npy_stdlib import STRING_DTYPE, RawArray, StringArray, decode_npz, encode_npz
+from bathos.parity.npy_stdlib import (
+    BF16_DTYPE,
+    STRING_DTYPE,
+    RawArray,
+    StringArray,
+    decode_npz,
+    encode_npz,
+)
 from bathos.parity.schema import (
     CORRELATION_RANK_METRICS,
     DATA_TIER_RANK,
@@ -88,6 +95,7 @@ _NON_FLOAT_FRIENDLY = frozenset(
         "complex128",
     }
 )
+_COMPLEX_FRIENDLY = frozenset({"complex64", "complex128"})
 _EXACT_ONLY_KINDS = frozenset({"bitwise", "behavioural"})
 _CORRELATION_METRIC_ALIASES = frozenset(CORRELATION_RANK_METRICS) | frozenset(
     {"compare_pearson", "compare_spearman", "compare_kendall", "compare_association"}
@@ -777,11 +785,14 @@ def validate_kind_declaration_rules(
         )
 
     declared_dtypes = _extract_declared_dtypes(use, tol)
+    is_custom_metric = _is_custom_metric_use(use)
     for dt in declared_dtypes:
         norm = _normalize_friendly_dtype(dt)
         if kind not in _EXACT_ONLY_KINDS and (
             norm in _NON_FLOAT_FRIENDLY or dt in _NON_FLOAT_FRIENDLY
         ):
+            if is_custom_metric and (norm in _COMPLEX_FRIENDLY or dt in _COMPLEX_FRIENDLY):
+                continue
             raise ParityValidationError(
                 _issue(
                     "G10_NON_FLOAT_KIND",
@@ -921,6 +932,7 @@ def validate_arrays_for_kind(
     array_maps: Sequence[Mapping[str, Any]],
     *,
     allow_mask_keys: Collection[str] = (),
+    allow_complex: bool = False,
 ) -> None:
     """Reject non-float arrays under tolerance/distributional/association and prevent silent int64/complex casts."""
     if parity_kind in _EXACT_ONLY_KINDS:
@@ -956,7 +968,7 @@ def validate_arrays_for_kind(
                         f"integer/boolean dtype {np_arr.dtype} for {key!r} is forbidden under {parity_kind!r} (no silent cast to float)",
                     )
                 )
-            if kind_char == "c":
+            if kind_char == "c" and not allow_complex:
                 raise ParityValidationError(
                     _issue(
                         "G10_NON_FLOAT_KIND",
@@ -981,7 +993,10 @@ def check_nonfinite_arrays(
             if isinstance(arr, StringArray) or getattr(arr, "dtype", None) == STRING_DTYPE:
                 continue
             np_arr = np.asarray(arr)
-            if np.issubdtype(np_arr.dtype, np.floating) and not np.all(np.isfinite(np_arr)):
+            if (
+                np.issubdtype(np_arr.dtype, np.floating)
+                or np.issubdtype(np_arr.dtype, np.complexfloating)
+            ) and not np.all(np.isfinite(np_arr)):
                 return f"non-finite values in {side} array {key!r}"
     return None
 
@@ -1288,6 +1303,55 @@ def _ours_entry_file_matches_loaded(
     return True
 
 
+def _manifest_side_descriptors(
+    manifest: Mapping[str, Any],
+    *,
+    side: str,
+    input_sha: str | None,
+) -> Mapping[str, Any]:
+    if input_sha is not None:
+        pi = manifest.get("per_input")
+        if isinstance(pi, Mapping):
+            inp_entry = pi.get(input_sha)
+            if isinstance(inp_entry, Mapping):
+                side_entry = inp_entry.get(side)
+                if isinstance(side_entry, Mapping):
+                    arrs = side_entry.get("arrays")
+                    if isinstance(arrs, Mapping):
+                        return arrs
+    top = manifest.get("ours_arrays" if side == "ours" else "reference_arrays")
+    return top if isinstance(top, Mapping) else {}
+
+
+def _arrays_with_manifest_dtypes(
+    arrays: Mapping[str, Any],
+    descriptors: Mapping[str, Any],
+) -> dict[str, Any]:
+    if not arrays or not descriptors:
+        return dict(arrays)
+    out: dict[str, Any] = {}
+    for k, val in arrays.items():
+        desc = descriptors.get(k)
+        if (
+            isinstance(desc, Mapping)
+            and desc.get("dtype") == BF16_DTYPE
+            and isinstance(val, np.ndarray)
+            and val.dtype == np.dtype(np.float32)
+        ):
+            u16 = np.right_shift(
+                np.ascontiguousarray(val, dtype="<f4").view(np.uint32),
+                16,
+            ).astype("<u2")
+            out[k] = RawArray(
+                dtype=BF16_DTYPE,
+                shape=tuple(int(d) for d in val.shape),
+                data=u16.tobytes("C"),
+            )
+        else:
+            out[k] = val
+    return out
+
+
 def check_g25_manifest(
     manifest: Mapping[str, Any],
     *,
@@ -1379,7 +1443,11 @@ def check_g25_manifest(
         # Normal call mode: require outcome == "returned" with non-empty matching output_sha256;
         # inspect ALL relevant call records so trailing "deferred" cannot hide an earlier mismatch.
         side_arrays = ours_arrays if side == "ours" else ref_arrays
-        expected_digests = expected_output_digests(side_arrays) if side_arrays else set()
+        side_descs = _manifest_side_descriptors(manifest, side=side, input_sha=input_sha)
+        effective_side_arrays = _arrays_with_manifest_dtypes(side_arrays, side_descs)
+        expected_digests = (
+            expected_output_digests(effective_side_arrays) if effective_side_arrays else set()
+        )
         returned_recs = [c for c in matches if str(c.get("outcome", "")) == "returned"]
         for c in returned_recs:
             out_sha = str(c.get("output_sha256") or "").strip()
@@ -1585,28 +1653,79 @@ def _shapes_cover(basis_shapes: Any, actual_arrays: Mapping[str, Any]) -> bool:
     return True
 
 
-def _dtypes_cover(basis_dtypes: Any, norm_dt: str | None, actual_arrays: Mapping[str, Any]) -> bool:
+def _dtypes_cover(
+    basis_dtypes: Any,
+    norm_dt: str | None,
+    actual_arrays: Mapping[str, Any],
+    *,
+    actual_dtypes: Mapping[str, str] | None = None,
+    array_key: str | None = None,
+) -> bool:
     if not norm_dt:
         return False
+
+    def _arr_dt(k: str, arr: Any) -> str | None:
+        if actual_dtypes is not None and k in actual_dtypes:
+            return _normalize_friendly_dtype(str(actual_dtypes[k]).strip().lower())
+        return _normalize_friendly_dtype(str(np.asarray(arr).dtype).lower())
+
     if isinstance(basis_dtypes, Sequence) and not isinstance(basis_dtypes, (str, bytes)):
         if not basis_dtypes:
             return False
         norm_set = {_normalize_friendly_dtype(str(v).strip().lower()) for v in basis_dtypes}
+        if array_key is not None:
+            if array_key in actual_arrays and not isinstance(actual_arrays[array_key], StringArray):
+                return (
+                    norm_dt in norm_set and _arr_dt(array_key, actual_arrays[array_key]) == norm_dt
+                )
+            return norm_dt in norm_set
+        actual_dt_set = {
+            _arr_dt(k, a) for k, a in actual_arrays.items() if not isinstance(a, StringArray)
+        }
+        if len(actual_dt_set) > 1:
+            return norm_dt in norm_set and actual_dt_set <= norm_set
         return norm_dt in norm_set and len(norm_set) == 1
     if not isinstance(basis_dtypes, Mapping) or not basis_dtypes:
         return False
+    if array_key is not None:
+        if array_key in basis_dtypes:
+            exp_dt = _normalize_friendly_dtype(str(basis_dtypes[array_key]).strip().lower())
+        elif len(basis_dtypes) == 1 and len(actual_arrays) == 1:
+            exp_dt = _normalize_friendly_dtype(
+                str(next(iter(basis_dtypes.values()))).strip().lower()
+            )
+        else:
+            return False
+        if exp_dt != norm_dt:
+            return False
+        if (
+            array_key in actual_arrays
+            and not isinstance(actual_arrays[array_key], StringArray)
+            and _arr_dt(array_key, actual_arrays[array_key]) != norm_dt
+        ):
+            return False
+        for k, arr in actual_arrays.items():
+            if isinstance(arr, StringArray):
+                continue
+            arr_dt = _arr_dt(k, arr)
+            if k in basis_dtypes:
+                if _normalize_friendly_dtype(str(basis_dtypes[k]).strip().lower()) != arr_dt:
+                    return False
+            elif len(basis_dtypes) != 1 and len(actual_arrays) > 1 and arr_dt in _FLOAT_EPS:
+                return False
+        return True
     for k, v in basis_dtypes.items():
         if _normalize_friendly_dtype(str(v).strip().lower()) != norm_dt:
             return False
         if k in actual_arrays and not isinstance(actual_arrays[k], StringArray):
-            arr_dt = _normalize_friendly_dtype(str(np.asarray(actual_arrays[k]).dtype).lower())
+            arr_dt = _arr_dt(k, actual_arrays[k])
             if arr_dt != norm_dt:
                 return False
     for k, arr in actual_arrays.items():
         if k not in basis_dtypes and len(basis_dtypes) != 1 and len(actual_arrays) > 1:
             return False
         if not isinstance(arr, StringArray):
-            arr_dt = _normalize_friendly_dtype(str(np.asarray(arr).dtype).lower())
+            arr_dt = _arr_dt(k, arr)
             if arr_dt != norm_dt:
                 return False
     return True
@@ -1655,6 +1774,8 @@ def evaluate_g11_cell_tolerances(
     runs_by_id: Mapping[str, Any] | None = None,
     catalog_dir: Path | None = None,
     cell_earliest_ts: str | None = None,
+    actual_dtypes: Mapping[str, str] | None = None,
+    array_key: str | None = None,
 ) -> dict[str, Any]:
     """Enforce G11 tolerance basis verification, reference-only floor, and floor_multiple."""
     basis = str(tol.get("basis", "")).strip()
@@ -1794,7 +1915,9 @@ def evaluate_g11_cell_tolerances(
     dtype_raw = str(tol.get("dtype", "float32")).strip().lower()
     norm_dt = _normalize_friendly_dtype(dtype_raw)
     be_dtypes = be.get("dtypes")
-    if be_dtypes is not None and not _dtypes_cover(be_dtypes, norm_dt, ours_arrays):
+    if be_dtypes is not None and not _dtypes_cover(
+        be_dtypes, norm_dt, ours_arrays, actual_dtypes=actual_dtypes, array_key=array_key
+    ):
         return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
 
     # Measure reference-arm floor ONLY from verified basis_evidence/<run_id>.json or sealed_dump.v1
@@ -1838,7 +1961,9 @@ def evaluate_g11_cell_tolerances(
             if not b_shapes or (ours_arrays and not _shapes_cover(b_shapes, ours_arrays)):
                 return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
             b_dtypes = loaded_b.get("dtypes")
-            if b_dtypes is None or not _dtypes_cover(b_dtypes, norm_dt, ours_arrays):
+            if b_dtypes is None or not _dtypes_cover(
+                b_dtypes, norm_dt, ours_arrays, actual_dtypes=actual_dtypes, array_key=array_key
+            ):
                 return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
             if (
                 not _is_non_bool_finite_number(loaded_b.get("floor_atol"))
@@ -3078,7 +3203,12 @@ def evaluate_approximate_kind(
 ) -> dict[str, Any]:
     """Grade ``approximate`` trade-off parity cells against tolerance / quality_budget."""
     mask_keys = _mask_keys_from_use(use)
-    validate_arrays_for_kind("approximate", [ours_arrays, ref_arrays], allow_mask_keys=mask_keys)
+    validate_arrays_for_kind(
+        "approximate",
+        [ours_arrays, ref_arrays],
+        allow_mask_keys=mask_keys,
+        allow_complex=_is_custom_metric_use(use),
+    )
     qb = use.get("quality_budget")
     qb_map = qb if isinstance(qb, Mapping) else {}
 
@@ -3310,7 +3440,12 @@ def evaluate_non_exact_kind(
             parity_mode=parity_mode,
         )
     mask_keys = _mask_keys_from_use(use)
-    validate_arrays_for_kind(parity_kind, [ours_arrays, ref_arrays], allow_mask_keys=mask_keys)
+    validate_arrays_for_kind(
+        parity_kind,
+        [ours_arrays, ref_arrays],
+        allow_mask_keys=mask_keys,
+        allow_complex=_is_custom_metric_use(use),
+    )
     eff_alpha = float(alpha if alpha is not None else use.get("alpha", 0.05))
     metric_id, impl = _metric_id_and_impl(use)
     metric_tbl = use.get("metric") if isinstance(use.get("metric"), Mapping) else None

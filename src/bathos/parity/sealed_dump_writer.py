@@ -25,6 +25,7 @@ from bathos.parity.compared_call import (
     runtime_snapshot,
 )
 from bathos.parity.npy_stdlib import (
+    BF16_DTYPE,
     DTYPE_SPECS,
     STRING_DTYPE,
     RawArray,
@@ -111,11 +112,14 @@ def _is_low_entropy_hex(raw: str) -> bool:
     if h.startswith("00000000") or h.endswith("00000000"):
         return True
     for unit_len in (2, 4, 8):
-        if len(h) >= unit_len * 2 and len(h) % unit_len == 0 and h == h[:unit_len] * (len(h) // unit_len):
+        if (
+            len(h) >= unit_len * 2
+            and len(h) % unit_len == 0
+            and h == h[:unit_len] * (len(h) // unit_len)
+        ):
             return True
     return any(
-        h[i : i + 8] in _HEX_SEQ_ASC or h[i : i + 8] in _HEX_SEQ_DESC
-        for i in range(len(h) - 7)
+        h[i : i + 8] in _HEX_SEQ_ASC or h[i : i + 8] in _HEX_SEQ_DESC for i in range(len(h) - 7)
     )
 
 
@@ -196,7 +200,9 @@ def _unwrap_runtime_entry(entry: Mapping[str, Any], *, label: str) -> dict[str, 
     rt = entry.get("runtime")
     if isinstance(rt, Mapping):
         return dict(rt)
-    raise SealedDumpError(f"Invalid runtime snapshot for {label}: missing framework or 'runtime' key")
+    raise SealedDumpError(
+        f"Invalid runtime snapshot for {label}: missing framework or 'runtime' key"
+    )
 
 
 def compute_producer_digest(
@@ -225,7 +231,9 @@ def compute_producer_digest(
             "arm_runtimes": {k: arm_runtimes[k] for k in sorted(arm_runtimes)},
         },
     }
-    raw = json.dumps(digest_payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    raw = json.dumps(digest_payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
+        "utf-8"
+    )
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -274,6 +282,12 @@ def verify_exact_ieee754_widening(low: Any, high: Any, *, label: str = "") -> No
     if math.prod(low_raw.shape) == 0:
         raise SealedDumpError(f"Empty array not allowed in IEEE-754 widening check{tag}")
 
+    if low_raw.dtype == BF16_DTYPE or high_raw.dtype == BF16_DTYPE:
+        raise SealedDumpError(
+            f"Unsupported dtype {BF16_DTYPE!r} for IEEE-754 widening check{tag}; "
+            "use verify_exact_bfloat16_widening() for explicit bfloat16 bit-shift widening"
+        )
+
     if (low_raw.dtype, high_raw.dtype) not in VALID_WIDENING_PAIRS:
         raise SealedDumpError(
             f"Invalid widening dtype pair{tag}: ({low_raw.dtype!r}, {high_raw.dtype!r}); "
@@ -293,6 +307,35 @@ def verify_exact_ieee754_widening(low: Any, high: Any, *, label: str = "") -> No
         elif high_val != low_val or math.copysign(1.0, high_val) != math.copysign(1.0, low_val):
             raise SealedDumpError(
                 f"IEEE-754 widening mismatch{tag} at index {idx}: ({low_val!r}, {high_val!r})"
+            )
+
+
+def verify_exact_bfloat16_widening(low: Any, high: Any, *, label: str = "") -> None:
+    """Verify *high* (``<f4``) is a bit-exact ``u16 << 16`` widening of *low* (``bfloat16``)."""
+    tag = f" ({label})" if label else ""
+    try:
+        low_raw = coerce_to_raw_array(low)
+        high_raw = coerce_to_raw_array(high)
+    except (TypeError, ValueError) as exc:
+        raise SealedDumpError(f"Unsupported array for bfloat16 widening check{tag}: {exc}") from exc
+
+    if low_raw.shape != high_raw.shape:
+        raise SealedDumpError(
+            f"Shape mismatch in bfloat16 widening check{tag}: {low_raw.shape} != {high_raw.shape}"
+        )
+    if math.prod(low_raw.shape) == 0:
+        raise SealedDumpError(f"Empty array not allowed in bfloat16 widening check{tag}")
+    if low_raw.dtype != BF16_DTYPE or high_raw.dtype != "<f4":
+        raise SealedDumpError(
+            f"Invalid bfloat16 widening dtype pair{tag}: ({low_raw.dtype!r}, {high_raw.dtype!r}); "
+            f"expected ('{BF16_DTYPE}', '<f4')"
+        )
+    low_iter = struct.iter_unpack("<H", low_raw.data)
+    high_iter = struct.iter_unpack("<I", high_raw.data)
+    for idx, ((u16,), (u32,)) in enumerate(zip(low_iter, high_iter, strict=True)):
+        if (u32 & 0xFFFF) != 0 or (u32 >> 16) != u16:
+            raise SealedDumpError(
+                f"bfloat16 widening mismatch{tag} at index {idx}: (0x{u16:04x}, 0x{u32:08x})"
             )
 
 
@@ -392,7 +435,10 @@ def _coerce_case_arrays(
 
 def _resolve_producer_run_id(producer_run_id: str | None) -> str | None:
     if producer_run_id is None:
-        env_val = os.environ.get("BTH_CHILD_RUN_ID", "").strip() or os.environ.get("BTH_RUN_ID", "").strip()
+        env_val = (
+            os.environ.get("BTH_CHILD_RUN_ID", "").strip()
+            or os.environ.get("BTH_RUN_ID", "").strip()
+        )
         eff: str | None = env_val or None
     else:
         if not isinstance(producer_run_id, str) or not producer_run_id.strip():
@@ -437,7 +483,10 @@ def _enforce_write_time_float64_torch_guard(arm_runtimes: Mapping[str, Mapping[s
         return
     fields = torch_block.get("fields")
     dt_field = fields.get("default_dtype") if isinstance(fields, Mapping) else None
-    if not isinstance(dt_field, Mapping) or dt_field != {"status": "captured", "value": "torch.float64"}:
+    if not isinstance(dt_field, Mapping) or dt_field != {
+        "status": "captured",
+        "value": "torch.float64",
+    }:
         raise SealedDumpError(
             "Write-time #6925 guard: float64 arm captured torch without "
             "default_dtype == {'status': 'captured', 'value': 'torch.float64'} "
@@ -462,7 +511,9 @@ def _verify_input_quantization(
     if pairs_list:
         eff_mode = input_quantization or "quantized_to_lower_arm"
         if eff_mode == "single_arm":
-            raise SealedDumpError("input_quantization='single_arm' is incompatible with non-empty input_pairs")
+            raise SealedDumpError(
+                "input_quantization='single_arm' is incompatible with non-empty input_pairs"
+            )
         recorded_pairs: list[dict[str, Any]] = []
         for idx, pair in enumerate(pairs_list):
             if not isinstance(pair, Mapping):
@@ -473,7 +524,9 @@ def _verify_input_quantization(
                     raise SealedDumpError(f"input_pairs[{idx}]['case'] is required in cases mode")
                 case_key = _validate_safe_key(raw_case, f"input_pairs[{idx}].case")
                 if case_key not in coerced_by_case:
-                    raise SealedDumpError(f"input_pairs[{idx}].case {case_key!r} not found in cases")
+                    raise SealedDumpError(
+                        f"input_pairs[{idx}].case {case_key!r} not found in cases"
+                    )
             else:
                 if raw_case is not None:
                     raise SealedDumpError(f"input_pairs[{idx}]['case'] is forbidden in arrays mode")
@@ -496,7 +549,11 @@ def _verify_input_quantization(
                 )
             low_raw = case_arrays[low_key]
             high_raw = case_arrays[high_key]
-            pair_label = f"{case_key}:{low_key}->{high_key}" if case_mode == "multi" else f"{low_key}->{high_key}"
+            pair_label = (
+                f"{case_key}:{low_key}->{high_key}"
+                if case_mode == "multi"
+                else f"{low_key}->{high_key}"
+            )
             if eff_mode == "quantized_to_lower_arm":
                 verify_exact_ieee754_widening(low_raw, high_raw, label=pair_label)
             recorded_pairs.append(
@@ -555,7 +612,11 @@ def write_sealed_dump(
     if arrays is None and cases is None:
         raise SealedDumpError("Exactly one of 'arrays' or 'cases' must be provided")
 
-    if not isinstance(upstream_repo, str) or not upstream_repo.strip() or _has_sentinel_token(upstream_repo):
+    if (
+        not isinstance(upstream_repo, str)
+        or not upstream_repo.strip()
+        or _has_sentinel_token(upstream_repo)
+    ):
         raise SealedDumpError(f"Invalid or placeholder upstream_repo: {upstream_repo!r}")
     if (
         not isinstance(upstream_commit, str)
@@ -660,7 +721,12 @@ def write_sealed_dump(
             "bundle_sha256": bundle_sha,
             "members": members_meta,
         }
-        for case_key, (bundle_filename, _bytes, bundle_sha, members_meta) in bundles_to_write.items()
+        for case_key, (
+            bundle_filename,
+            _bytes,
+            bundle_sha,
+            members_meta,
+        ) in bundles_to_write.items()
     }
 
     producer_digest = compute_producer_digest(
@@ -710,7 +776,12 @@ def write_sealed_dump(
 
     parity_store = store if isinstance(store, ParityStore) else ParityStore(store)
     case_bundle_sha256s: dict[str, str] = {}
-    for case_key, (_bundle_filename, bundle_bytes, bundle_sha, _members) in bundles_to_write.items():
+    for case_key, (
+        _bundle_filename,
+        bundle_bytes,
+        bundle_sha,
+        _members,
+    ) in bundles_to_write.items():
         stored_sha = parity_store.put_bytes(bundle_bytes)
         if stored_sha != bundle_sha:
             raise SealedDumpError(f"Internal bundle digest mismatch for case {case_key!r}")

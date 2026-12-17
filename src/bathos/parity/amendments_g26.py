@@ -43,6 +43,7 @@ from bathos.parity.judgement import (
     validate_recorded_judgement_without_actor_check,
 )
 from bathos.parity.ledger import KIND_DECLARATION, KIND_DISCREPANCY
+from bathos.parity.npy_stdlib import STRING_DTYPE, normalize_dtype_str
 from bathos.parity.schema import (
     DATA_TIER_RANK,
     STANDARD_POOL_CRITICAL_1_0_0,
@@ -362,6 +363,118 @@ def _classify_negative_control_route(
     )
 
 
+def _norm_dtype_str_safe(raw: Any) -> str:
+    if isinstance(raw, str):
+        if raw == STRING_DTYPE:
+            return STRING_DTYPE
+        try:
+            return normalize_dtype_str(raw)
+        except ValueError:
+            return raw
+    return repr(raw)
+
+
+def _norm_tensor_dtypes_map(raw: Any) -> dict[str, str] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    return {str(k): _norm_dtype_str_safe(v) for k, v in sorted(raw.items())}
+
+
+def _norm_precision_partition(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    out: dict[str, Any] = {
+        "target_dtype": _norm_dtype_str_safe(raw.get("target_dtype")),
+    }
+    if isinstance(raw.get("preserve_dtypes"), Mapping):
+        out["preserve_dtypes"] = _norm_tensor_dtypes_map(raw.get("preserve_dtypes"))
+    else:
+        out["preserve_dtypes"] = None
+    return out
+
+
+def _norm_precision_qualification(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    rtol = raw.get("max_output_degradation_rtol")
+    atol = raw.get("max_output_degradation_atol")
+    return {
+        "baseline_use_id": str(raw.get("baseline_use_id", "")),
+        "qualification_status": str(raw.get("qualification_status", "unqualified")),
+        "max_output_degradation_rtol": float(rtol) if _is_num(rtol) else rtol,
+        "max_output_degradation_atol": float(atol) if _is_num(atol) else 1e-12,
+    }
+
+
+def _extract_component_diff_entries(
+    old_decl: Mapping[str, Any],
+    new_decl: Mapping[str, Any],
+) -> list[AmendmentEntry]:
+    """Emit non-clearable entries if ``[[component]].precision_partition`` or ``precision_qualification`` changes."""
+    old_comps = {
+        str(c["id"]): c
+        for c in old_decl.get("component", ()) or ()
+        if isinstance(c, Mapping) and c.get("id")
+    }
+    new_comps = {
+        str(c["id"]): c
+        for c in new_decl.get("component", ()) or ()
+        if isinstance(c, Mapping) and c.get("id")
+    }
+
+    def _cells_for_component(decl: Mapping[str, Any], cid: str) -> tuple[str, ...]:
+        out: list[str] = []
+        for pc in decl.get("cell_plan", ()) or ():
+            if isinstance(pc, Mapping) and str(pc.get("component_id", "")) == cid:
+                out.append(_cell_id_for_plan(pc))
+        return tuple(sorted(set(out)))
+
+    entries: list[AmendmentEntry] = []
+    for comp_id in sorted(set(old_comps) | set(new_comps)):
+        old_c = old_comps.get(comp_id) or {}
+        new_c = new_comps.get(comp_id) or {}
+        scope_cells = _cells_for_component(new_decl, comp_id) or _cells_for_component(
+            old_decl, comp_id
+        )
+        old_pp = _norm_precision_partition(old_c.get("precision_partition"))
+        new_pp = _norm_precision_partition(new_c.get("precision_partition"))
+        if old_pp != new_pp:
+            entries.append(
+                AmendmentEntry(
+                    entry_id=f"component:{comp_id}.precision_partition",
+                    kind="component_precision_partition",
+                    route=None,
+                    status="uncleared",
+                    from_baseline_diff=True,
+                    scope_cell_ids=scope_cells,
+                    record_level=not scope_cells,
+                    detail=(
+                        f"component {comp_id!r} precision_partition changed from {old_pp!r} to {new_pp!r}"
+                    ),
+                    evidence={"component_id": comp_id},
+                )
+            )
+        old_pq = _norm_precision_qualification(old_c.get("precision_qualification"))
+        new_pq = _norm_precision_qualification(new_c.get("precision_qualification"))
+        if old_pq != new_pq:
+            entries.append(
+                AmendmentEntry(
+                    entry_id=f"component:{comp_id}.precision_qualification",
+                    kind="component_precision_qualification",
+                    route=None,
+                    status="uncleared",
+                    from_baseline_diff=True,
+                    scope_cell_ids=scope_cells,
+                    record_level=not scope_cells,
+                    detail=(
+                        f"component {comp_id!r} precision_qualification changed from {old_pq!r} to {new_pq!r}"
+                    ),
+                    evidence={"component_id": comp_id},
+                )
+            )
+    return entries
+
+
 def _extract_use_diff_entries(
     *,
     use_id: str,
@@ -621,6 +734,69 @@ def _extract_use_diff_entries(
                 )
             )
 
+    old_td = _norm_tensor_dtypes_map(old_u.get("tensor_dtypes"))
+    new_td = _norm_tensor_dtypes_map(new_u.get("tensor_dtypes"))
+    if old_td != new_td:
+        entries.append(
+            AmendmentEntry(
+                entry_id=f"{prefix}:{use_id}.tensor_dtypes",
+                kind="use_tensor_dtypes",
+                route=None,
+                status="uncleared",
+                from_baseline_diff=True,
+                scope_cell_ids=scope_cells,
+                record_level=not scope_cells,
+                detail=f"use {use_id!r} tensor_dtypes changed from {old_td!r} to {new_td!r}",
+                evidence={"use_id": use_id},
+            )
+        )
+    old_ahp = bool(old_u.get("allow_higher_precision_cast", False))
+    new_ahp = bool(new_u.get("allow_higher_precision_cast", False))
+    if old_ahp != new_ahp:
+        entries.append(
+            AmendmentEntry(
+                entry_id=f"{prefix}:{use_id}.allow_higher_precision_cast",
+                kind="use_tensor_dtypes",
+                route=None,
+                status="uncleared",
+                from_baseline_diff=True,
+                scope_cell_ids=scope_cells,
+                record_level=not scope_cells,
+                detail=(
+                    f"use {use_id!r} allow_higher_precision_cast changed from {old_ahp!r} to {new_ahp!r}"
+                ),
+                evidence={"use_id": use_id},
+            )
+        )
+    old_stk = (
+        bool(old_u["strict_tensor_keys"])
+        if "strict_tensor_keys" in old_u and old_u["strict_tensor_keys"] is not None
+        else old_td is not None
+    )
+    new_stk = (
+        bool(new_u["strict_tensor_keys"])
+        if "strict_tensor_keys" in new_u and new_u["strict_tensor_keys"] is not None
+        else new_td is not None
+    )
+    if (
+        (old_td is not None and new_td is not None)
+        or "strict_tensor_keys" in old_u
+        or "strict_tensor_keys" in new_u
+    ) and old_stk != new_stk:
+        entries.append(
+            AmendmentEntry(
+                entry_id=f"{prefix}:{use_id}.strict_tensor_keys",
+                kind="use_tensor_dtypes",
+                route=None,
+                status="uncleared",
+                from_baseline_diff=True,
+                scope_cell_ids=scope_cells,
+                record_level=not scope_cells,
+                detail=f"use {use_id!r} strict_tensor_keys changed from {old_stk!r} to {new_stk!r}",
+                evidence={"use_id": use_id},
+            )
+        )
+
     # Any other numeric acceptance parameters on use
     handled_num = {"floor_multiple", "threshold", "delta", "alpha", "min_n"}
     for key in sorted(set(old_u) | set(new_u)):
@@ -643,6 +819,9 @@ def _extract_use_diff_entries(
                 "negative_control",
                 "negative_controls",
                 "precision_amplification",
+                "tensor_dtypes",
+                "allow_higher_precision_cast",
+                "strict_tensor_keys",
             )
         ):
             continue
@@ -1215,6 +1394,9 @@ def classify_declaration_diff(
 
     # Reference sources & pins
     entries.extend(_classify_reference_diff(old_decl, new_decl))
+
+    # Components (precision_partition / precision_qualification)
+    entries.extend(_extract_component_diff_entries(old_decl, new_decl))
 
     # [reference_settings.*] deviation guard (#7096 P1)
     old_rs = _as_mapping(old_decl.get("reference_settings"))

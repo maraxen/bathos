@@ -28,6 +28,8 @@ from typing import Any
 from bathos.parity.compared_call import COMPARED_CALL_SCHEMA
 from bathos.parity.corpus import PER_INPUT_STATUSES, CorpusError, load_corpus_list
 from bathos.parity.npy_stdlib import (
+    BF16_DTYPE,
+    RAW_VOID_BF16_DTYPE,
     STRING_DTYPE,
     RawArray,
     StringArray,
@@ -755,19 +757,37 @@ def _verify_descriptor_against_decoded(
         errors.append(f"{field_label}.{arr_name} missing from .npz bundle")
         return
     raw = decoded[member_key]
-    recomputed = canonical_array_digest(raw.dtype, raw.shape, raw.data)
+    norm_meta_dt: str | None = None
+    if isinstance(dtype_val, str):
+        try:
+            norm_meta_dt = normalize_dtype_str(dtype_val)
+        except ValueError:
+            norm_meta_dt = None
+
+    if norm_meta_dt == BF16_DTYPE:
+        if raw.dtype != RAW_VOID_BF16_DTYPE:
+            errors.append(
+                f"{field_label}.{arr_name} dtype mismatch: manifest={dtype_val!r}, "
+                f"bundle={raw.dtype!r} (expected {RAW_VOID_BF16_DTYPE!r})"
+            )
+            return
+        recomputed = canonical_array_digest(BF16_DTYPE, raw.shape, raw.data)
+    elif raw.dtype == RAW_VOID_BF16_DTYPE:
+        errors.append(
+            f"{field_label}.{arr_name} dtype mismatch: manifest={dtype_val!r}, "
+            f"bundle={raw.dtype!r} (raw {RAW_VOID_BF16_DTYPE!r} only permitted for {BF16_DTYPE!r})"
+        )
+        return
+    else:
+        recomputed = canonical_array_digest(raw.dtype, raw.shape, raw.data)
+        if norm_meta_dt is not None and norm_meta_dt != raw.dtype:
+            errors.append(
+                f"{field_label}.{arr_name} dtype mismatch: manifest={dtype_val!r}, bundle={raw.dtype!r}"
+            )
     if recomputed != meta.get("canonical_digest"):
         errors.append(
             f"{field_label}.{arr_name} digest mismatch: manifest={meta.get('canonical_digest')}, computed={recomputed}"
         )
-    if isinstance(dtype_val, str):
-        try:
-            if normalize_dtype_str(dtype_val) != raw.dtype:
-                errors.append(
-                    f"{field_label}.{arr_name} dtype mismatch: manifest={dtype_val!r}, bundle={raw.dtype!r}"
-                )
-        except ValueError:
-            pass
     if shape_seq is not None and list(raw.shape) != shape_seq:
         errors.append(
             f"{field_label}.{arr_name} shape mismatch: manifest={shape_seq}, bundle={list(raw.shape)}"
