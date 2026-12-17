@@ -3539,7 +3539,7 @@ def _validate_component_precision_bindings(
                     if (
                         p_norm in FLOATING_WIDTH_RANK
                         and u_norm in FLOATING_WIDTH_RANK
-                        and FLOATING_WIDTH_RANK[u_norm] >= FLOATING_WIDTH_RANK[p_norm]
+                        and FLOATING_WIDTH_RANK[u_norm] > FLOATING_WIDTH_RANK[p_norm]
                     ):
                         continue
                     issues.append(

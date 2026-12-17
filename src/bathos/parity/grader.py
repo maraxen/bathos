@@ -4703,6 +4703,128 @@ def _apply_precision_qualification(
                 cell_row["flags"].append("precision_qualification_failed")
 
 
+_PRECISION_QUAL_FLAGS = frozenset(
+    {
+        "precision_partition_unqualified",
+        "precision_qualification_missing",
+        "precision_qualification_failed",
+    }
+)
+
+
+def _snapshot_holm_cells(
+    cells: Sequence[Mapping[str, Any]],
+    uses_by_id: Mapping[str, Mapping[str, Any]],
+    effective_uses_by_cell_id: Mapping[str, Mapping[str, Any]],
+) -> dict[str, tuple[str, list[str], list[str], dict[str, Any]]]:
+    snap: dict[str, tuple[str, list[str], list[str], dict[str, Any]]] = {}
+    for cell in cells:
+        cid = str(cell.get("cell_id", ""))
+        uid = str(cell.get("use_id", ""))
+        use = effective_uses_by_cell_id.get(cid) or uses_by_id.get(uid)
+        if not isinstance(use, Mapping) or str(use.get("multiplicity", "")) != "holm":
+            continue
+        snap[cid] = (
+            str(cell.get("verdict", "")),
+            list(cell.get("flags") or []),
+            list(cell.get("achieved_kinds") or []),
+            copy.deepcopy(dict(cell.get("metric_values") or {})),
+        )
+    return snap
+
+
+def _apply_precision_qualification_and_reconcile_holm(
+    *,
+    evaluated_cells: list[dict[str, Any]],
+    declaration: Mapping[str, Any],
+    store: ParityStore,
+    manifests: Sequence[Mapping[str, Any]],
+    parity_mode: str,
+    skipped_cids: set[str],
+    pre_holm_snapshot: Mapping[str, tuple[str, list[str], list[str], dict[str, Any]]],
+    uses_by_id: Mapping[str, Mapping[str, Any]],
+    raw_pairs_by_cell_id: Mapping[str, tuple[dict[str, Any], dict[str, Any]]],
+    p_values_by_cell_id: Mapping[str, float],
+    effective_uses_by_cell_id: Mapping[str, Mapping[str, Any]],
+    evidence_script_paths: Sequence[Path],
+    evidence_script_shas: Sequence[str],
+    record_root: Path | None,
+    prefer_cas_metrics: bool,
+    target_repo_roots: Sequence[str | Path],
+    reference_repo_roots: Sequence[str | Path],
+    loaded_files: Sequence[Mapping[str, Any]],
+    record_id: str,
+) -> None:
+    """Run precision qualification after G06/G07/G21/G23/G26 and recompute Holm siblings if needed."""
+    pre_qual_flags = {
+        str(c.get("cell_id", "")): {f for f in (c.get("flags") or []) if f in _PRECISION_QUAL_FLAGS}
+        for c in evaluated_cells
+    }
+    _apply_precision_qualification(
+        evaluated_cells=evaluated_cells,
+        declaration=declaration,
+        store=store,
+        manifests=manifests,
+        parity_mode=parity_mode,
+        skipped_cids=skipped_cids,
+    )
+
+    def _effective_uid(c: Mapping[str, Any]) -> str:
+        cid = str(c.get("cell_id", ""))
+        uid = str(c.get("use_id", ""))
+        use = effective_uses_by_cell_id.get(cid) or uses_by_id.get(uid)
+        if isinstance(use, Mapping):
+            return str(use.get("id") or uid)
+        return uid
+
+    affected_holm_uids: set[str] = set()
+    for cell in evaluated_cells:
+        cid = str(cell.get("cell_id", ""))
+        uid = str(cell.get("use_id", ""))
+        use = effective_uses_by_cell_id.get(cid) or uses_by_id.get(uid)
+        if not isinstance(use, Mapping) or str(use.get("multiplicity", "")) != "holm":
+            continue
+        now_qual_flags = {f for f in (cell.get("flags") or []) if f in _PRECISION_QUAL_FLAGS}
+        if now_qual_flags - pre_qual_flags.get(cid, set()):
+            affected_holm_uids.add(_effective_uid(cell))
+
+    if not affected_holm_uids:
+        return
+
+    recompute_cells: list[dict[str, Any]] = []
+    for cell in evaluated_cells:
+        if _effective_uid(cell) not in affected_holm_uids:
+            continue
+        cid = str(cell.get("cell_id", ""))
+        cur_flags = set(cell.get("flags") or [])
+        if cid in pre_holm_snapshot and cur_flags <= {"kind_shortfall"}:
+            verdict, flags, achieved, mv = pre_holm_snapshot[cid]
+            cell["verdict"] = verdict
+            cell["flags"] = list(flags)
+            cell["achieved_kinds"] = list(achieved)
+            cell["metric_values"] = copy.deepcopy(mv)
+            recompute_cells.append(cell)
+
+    if recompute_cells:
+        apply_holm_multiplicity_to_cells(
+            recompute_cells,
+            uses_by_id,
+            raw_pairs_by_cell_id,
+            p_values_by_cell_id=p_values_by_cell_id,
+            effective_uses_by_cell_id=effective_uses_by_cell_id,
+            evidence_script_paths=evidence_script_paths,
+            evidence_script_shas=evidence_script_shas,
+            record_root=record_root,
+            store=store,
+            prefer_cas_metrics=prefer_cas_metrics,
+            target_repo_roots=target_repo_roots,
+            reference_repo_roots=reference_repo_roots,
+            loaded_files=loaded_files,
+            record_id=record_id,
+            parity_mode=parity_mode,
+        )
+
+
 def _build_result_payload(
     *,
     declaration: Mapping[str, Any],
@@ -5344,6 +5466,11 @@ def _build_result_payload(
     all_ev_paths = [p for paths, _ in evidence_script_refs_by_cell.values() for p in paths]
     all_ev_shas = [s for _, shas in evidence_script_refs_by_cell.values() for s in shas]
     all_loaded_files = [lf for lf in loaded_files_cache.values() if isinstance(lf, Mapping)]
+    main_pre_holm = _snapshot_holm_cells(
+        evaluated_cells,
+        uses_by_id,
+        effective_uses_by_cell_id,
+    )
     apply_holm_multiplicity_to_cells(
         evaluated_cells,
         uses_by_id,
@@ -5360,14 +5487,6 @@ def _build_result_payload(
         loaded_files=all_loaded_files,
         record_id=record_id,
         parity_mode=parity_mode_str,
-    )
-    _apply_precision_qualification(
-        evaluated_cells=evaluated_cells,
-        declaration=declaration,
-        store=store,
-        manifests=manifests,
-        parity_mode=parity_mode_str,
-        skipped_cids=skipped_cids_local,
     )
     nc_loaded_files_by_run: dict[str, Mapping[str, Any]] = {}
     for nc_rid in nc_run_ids:
@@ -5653,6 +5772,28 @@ def _build_result_payload(
     if g26.union_violation_reason is not None:
         raise ParityGradeError(g26.union_violation_reason)
 
+    _apply_precision_qualification_and_reconcile_holm(
+        evaluated_cells=evaluated_cells,
+        declaration=declaration,
+        store=store,
+        manifests=manifests,
+        parity_mode=parity_mode_str,
+        skipped_cids=skipped_cids_local,
+        pre_holm_snapshot=main_pre_holm,
+        uses_by_id=uses_by_id,
+        raw_pairs_by_cell_id=raw_pairs_by_cell_id,
+        p_values_by_cell_id=p_values_by_cell_id,
+        effective_uses_by_cell_id=effective_uses_by_cell_id,
+        evidence_script_paths=all_ev_paths,
+        evidence_script_shas=all_ev_shas,
+        record_root=(decl_path.parent if decl_path is not None else None),
+        prefer_cas_metrics=prefer_cas_metrics_main,
+        target_repo_roots=target_repo_roots,
+        reference_repo_roots=reference_repo_roots,
+        loaded_files=all_loaded_files,
+        record_id=record_id,
+    )
+
     effective_baseline_sha = registered_sha if registered_sha is not None else baseline_sha
     effective_baseline_decl = registered_decl if registered_sha is not None else first_decl
     clauses, gates, cell_counts = compute_axes_and_clauses(
@@ -5885,6 +6026,7 @@ def _build_result_payload(
                         declared_cell_runs=declared_cell_runs,
                         expected_project_slug=expected_project_slug,
                         sealed_dump_cache=sealed_dump_cache,
+                        sealed_dump_dtypes_cache=sealed_dump_dtypes_cache,
                         hooks=all_hooks,
                         context=grade_context,
                         context_hooks=all_context_hooks,
@@ -5919,6 +6061,11 @@ def _build_result_payload(
             first_loaded_files = [
                 lf for lf in loaded_files_cache.values() if isinstance(lf, Mapping)
             ]
+            first_pre_holm = _snapshot_holm_cells(
+                first_cells,
+                first_uses,
+                first_eff_uses,
+            )
             apply_holm_multiplicity_to_cells(
                 first_cells,
                 first_uses,
@@ -6016,6 +6163,27 @@ def _build_result_payload(
                 evidence_script_shas=first_ev_shas,
                 parity_mode=dual_mode_eff,
                 pinned_nc_run_ids_by_use=first_nc_run_ids_by_use or None,
+            )
+            _apply_precision_qualification_and_reconcile_holm(
+                evaluated_cells=first_cells,
+                declaration=dual_decl,
+                store=store,
+                manifests=manifests,
+                parity_mode=dual_mode_eff,
+                skipped_cids=set(),
+                pre_holm_snapshot=first_pre_holm,
+                uses_by_id=first_uses,
+                raw_pairs_by_cell_id=first_raw_pairs,
+                p_values_by_cell_id=first_p_values,
+                effective_uses_by_cell_id=first_eff_uses,
+                evidence_script_paths=first_ev_paths,
+                evidence_script_shas=first_ev_shas,
+                record_root=(decl_path.parent if decl_path is not None else None),
+                prefer_cas_metrics=True,
+                target_repo_roots=dual_target_roots,
+                reference_repo_roots=dual_ref_roots,
+                loaded_files=first_loaded_files,
+                record_id=record_id,
             )
             for c in first_cells:
                 c.pop("_supplementary", None)

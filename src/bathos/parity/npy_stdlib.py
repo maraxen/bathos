@@ -409,7 +409,13 @@ def coerce_to_raw_array(array_like: Any) -> RawArray:
     tobytes_fn = getattr(array_like, "tobytes", None)
     if dtype_obj is not None and shape_obj is not None:
         raw_descr = getattr(dtype_obj, "str", None) or str(dtype_obj)
-        norm_dtype = normalize_dtype_str(str(raw_descr))
+        if str(raw_descr) == RAW_VOID_BF16_DTYPE:
+            dtype_hint = getattr(dtype_obj, "name", None) or str(dtype_obj)
+            if str(dtype_hint) == RAW_VOID_BF16_DTYPE:
+                dtype_hint = str(dtype_obj)
+            norm_dtype = normalize_dtype_str(str(dtype_hint))
+        else:
+            norm_dtype = normalize_dtype_str(str(raw_descr))
         shape = tuple(int(d) for d in shape_obj)
         if callable(tobytes_fn):
             try:

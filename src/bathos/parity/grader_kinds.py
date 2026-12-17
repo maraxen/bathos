@@ -2660,7 +2660,10 @@ def _compute_ref_scale(
         arr = np.asarray(ref_arrays[k])
         if arr.dtype.kind == "b" or not np.issubdtype(arr.dtype, np.number):
             continue
-        f = arr.astype(np.float64, copy=False)
+        if np.issubdtype(arr.dtype, np.complexfloating):
+            f = np.abs(arr).astype(np.float64, copy=False)
+        else:
+            f = arr.astype(np.float64, copy=False)
         if f.size == 0 or not np.all(np.isfinite(f)):
             continue
         scales.append(float(np.sqrt(np.mean(f * f))))

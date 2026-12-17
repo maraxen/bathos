@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import struct
+import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,8 @@ from bathos.parity.badge import lint_rendered_text
 from bathos.parity.corpus import store_corpus_list
 from bathos.parity.declare import declare_parity_record
 from bathos.parity.evidence import validate_cell_evidence, write_cell_evidence
-from bathos.parity.grader import grade_parity_record
+from bathos.parity.grader import _extract_entries_with_dtypes, grade_parity_record
+from bathos.parity.grader_env import _normalize_friendly_dtype
 from bathos.parity.grader_kinds import (
     evaluate_g11_cell_tolerances,
     validate_arrays_for_kind,
@@ -43,6 +45,7 @@ from bathos.parity.report import build_parity_report, render_report_markdown
 from bathos.parity.schema import ParityValidationError, compute_cell_id, validate_declaration
 from bathos.parity.sealed_dump import (
     SealedDumpError,
+    build_dump_digest_manifest,
     load_sealed_dump_arrays,
     load_sealed_dump_manifest,
 )
@@ -54,7 +57,7 @@ from bathos.parity.sealed_dump_writer import (
 )
 from bathos.parity.store import ParityStore
 from bathos.schema import Run
-from tests._parity_clock import freeze_ledger_clock
+from tests._parity_clock import LEDGER_CLOCK, freeze_ledger_clock, set_ledger_clock
 from tests._parity_compared_calls import matching_both_sides, seed_passing_nc
 from tests._parity_env_seed import install_code_key_seed
 from tests._parity_judgements import (
@@ -93,6 +96,7 @@ def _record_run(
     decl_path: Path | None = None,
     decl_sha: str | None = None,
     project_slug: str = "demo",
+    git_dirty: bool = False,
 ) -> Run:
     resolved_decl_sha = decl_sha
     if resolved_decl_sha is None and decl_path is not None:
@@ -104,7 +108,7 @@ def _record_run(
         argv=["bth", "run", "parity.py"],
         git_hash=_IMPL_REV,
         git_branch="main",
-        git_dirty=False,
+        git_dirty=git_dirty,
         declaration_blob_sha256=resolved_decl_sha,
         epistemic_class="confirmatory",
         stage_name="validation",
@@ -126,6 +130,7 @@ def _make_base_decl_dict(
     *,
     record_id: str = "prec-4130-demo",
     mode: str = "confirmatory",
+    references: list[dict[str, Any]] | None = None,
     uses: list[dict[str, Any]] | None = None,
     components: list[dict[str, Any]] | None = None,
     tolerances: list[dict[str, Any]] | None = None,
@@ -149,7 +154,9 @@ def _make_base_decl_dict(
             "repo": "https://github.com/org/demo",
             "licence": "MIT",
         },
-        "reference": [
+        "reference": references
+        if references is not None
+        else [
             {
                 "id": "ref1",
                 "role": "comparator",
@@ -486,6 +493,60 @@ class TestWireAndStdlibDtypes:
         with pytest.raises(SealedDumpError, match="bfloat16 widening mismatch"):
             verify_exact_bfloat16_widening(bf_vals, f32_dirty)
 
+        # Direct |V2 refusal in load_sealed_dump_arrays, build_dump_digest_manifest, and _extract_entries_with_dtypes
+        raw_v2_np = np.frombuffer(bf_vals.data, dtype="|V2")
+        v2_npy_buf = io.BytesIO()
+        np.save(v2_npy_buf, raw_v2_np, allow_pickle=False)
+        v2_npz_buf = io.BytesIO()
+        with zipfile.ZipFile(v2_npz_buf, "w") as zf:
+            zf.writestr("x.npy", v2_npy_buf.getvalue())
+        v2_npz_bytes = v2_npz_buf.getvalue()
+        with pytest.raises(SealedDumpError, match="bfloat16"):
+            build_dump_digest_manifest(
+                v2_npz_bytes,
+                expected_sha256=hashlib.sha256(v2_npz_bytes).hexdigest(),
+            )
+        with pytest.raises(ValueError, match="bfloat16"):
+            _extract_entries_with_dtypes({"x": raw_v2_np}, None)
+
+        # Mutate sealed dump manifest member dtype from bfloat16 -> |V2; load_sealed_dump_arrays must refuse
+        man_path = store.root / "sealed_dumps" / f"{sd.dump_sha256}.manifest.json"
+        if man_path.is_file():
+            man_data = json.loads(man_path.read_text(encoding="utf-8"))
+            man_data["members"]["bf"]["dtype"] = RAW_VOID_BF16_DTYPE
+            man_path.write_text(json.dumps(man_data), encoding="utf-8")
+            with pytest.raises(SealedDumpError, match="bfloat16"):
+                load_sealed_dump_arrays(store, sd.dump_sha256)
+
+    def test_jax_prefix_and_ml_dtypes_v2_fallback(self) -> None:
+        assert _normalize_friendly_dtype("jax.numpy.bfloat16") == BF16_DTYPE
+        assert _normalize_friendly_dtype("torch.bfloat16") == BF16_DTYPE
+
+        class _FakeMlDtypesBf16Dtype:
+            str = RAW_VOID_BF16_DTYPE
+            name = "bfloat16"
+
+            def __str__(self) -> str:
+                return "bfloat16"
+
+        class _FakeMlDtypesArray:
+            dtype = _FakeMlDtypesBf16Dtype()
+            shape = (2,)
+
+            def tobytes(self, order: str = "C") -> bytes:
+                _ = order
+                return _bf16_raw([1.0, -2.0]).data
+
+        coerced = coerce_to_raw_array(_FakeMlDtypesArray())
+        assert coerced.dtype == BF16_DTYPE
+        assert coerced.shape == (2,)
+        assert coerced.data == _bf16_raw([1.0, -2.0]).data
+
+        # Unannotated opaque |V2 ndarray remains refused
+        opaque_v2 = np.frombuffer(b"\x80\x3f\x00\xc0", dtype=RAW_VOID_BF16_DTYPE)
+        with pytest.raises(ValueError, match="Unsupported"):
+            coerce_to_raw_array(opaque_v2)
+
     def test_grader_bf16_nan_degeneracy_and_cross_side_aliasing(self, tmp_path: Path) -> None:
         decl = _make_base_decl_dict(
             record_id="bf16-aliasing-v1",
@@ -737,6 +798,16 @@ class TestSchemaAndDtypeEnforcement:
         }
         conflict["use"][0]["tensor_dtypes"] = {"residual": "bfloat16"}
         assert any(i.code == "G01_CONFLICTING_FIELDS" for i in validate_declaration(conflict))
+
+        # Cross-family float16 vs bfloat16 (equal rank 1) ALSO conflicts
+        cross_family = _make_base_decl_dict()
+        cross_family["component"][0]["precision_partition"] = {
+            "target_dtype": "bfloat16",
+            "preserve_dtypes": {"residual": "float16"},
+            "rationale": "preserve float16 residual",
+        }
+        cross_family["use"][0]["tensor_dtypes"] = {"residual": "bfloat16"}
+        assert any(i.code == "G01_CONFLICTING_FIELDS" for i in validate_declaration(cross_family))
 
     def test_tensor_dtypes_enforcement_and_holm_non_blocking(self, tmp_path: Path) -> None:
         # Test exact match, missing key, undeclared key, cross-family f16!=bf16, upcast fail vs upcast allow
@@ -1612,3 +1683,667 @@ class TestPrecisionQualificationAndG26:
         assert by_id["component:model.precision_qualification"].route is None
         cid = compute_cell_id("model", "u1", {}, "default", "smoke", "fixture")
         assert cid in by_id["component:model.precision_partition"].scope_cell_ids
+
+    def test_baseline_g06_g07_or_g23_failure_blocks_precision_qualification(
+        self, tmp_path: Path
+    ) -> None:
+        inp_sha = hashlib.sha256(b"inp_gate").hexdigest()
+        cid_low = compute_cell_id("model", "u_bf16", {}, "default", "smoke", "fixture")
+        cid_base = compute_cell_id("model", "u_f32_base", {}, "default", "smoke", "fixture")
+        bf_ok = _bf16_raw([1.0, 2.0])
+        f32_ok = np.array([1.0, 2.0], dtype=np.float32)
+
+        # Sub-case A: baseline run fails G06/G07 (git_dirty=True -> dirty_checkout)
+        d_dirty = self._qual_decl(mode="confirmatory", qual_status="qualified")
+        dp1, cat1, st1 = _setup_declared_record(tmp_path / "dirty_base", d_dirty)
+        _record_run(cat1, "r_low_ok", decl_path=dp1)
+        _record_run(cat1, "r_base_dirty", decl_path=dp1, git_dirty=True)
+        write_cell_evidence(
+            store=st1,
+            record_id="qual-4130-v1",
+            cell_id=cid_low,
+            run_id="r_low_ok",
+            input_sha256={"ours": [inp_sha], "reference": [inp_sha]},
+            ours_arrays={"y": bf_ok},
+            reference_arrays={"y": bf_ok},
+            compared_calls=matching_both_sides({"y": bf_ok}, {"y": bf_ok}),
+        )
+        write_cell_evidence(
+            store=st1,
+            record_id="qual-4130-v1",
+            cell_id=cid_base,
+            run_id="r_base_dirty",
+            input_sha256={"ours": [inp_sha], "reference": [inp_sha]},
+            ours_arrays={"y": f32_ok},
+            reference_arrays={"y": f32_ok},
+            compared_calls=matching_both_sides({"y": f32_ok}, {"y": f32_ok}),
+        )
+        g_dirty = grade_parity_record(
+            dp1,
+            parity_store=st1.root,
+            catalog_dir=cat1,
+            evidence_run_ids=["r_low_ok", "r_base_dirty"],
+            track_run=False,
+        )
+        c_low1 = next(c for c in g_dirty.result["cells"] if c["cell_id"] == cid_low)
+        c_base1 = next(c for c in g_dirty.result["cells"] if c["cell_id"] == cid_base)
+        assert c_base1["verdict"] != "pass"
+        assert c_low1["verdict"] == "fail"
+        assert "precision_qualification_missing" in c_low1["flags"]
+
+        # Sub-case B: baseline use has no passing NC (fails G23 use_not_discriminated)
+        dp2_dir = tmp_path / "g23_base"
+        dp2_dir.mkdir(parents=True, exist_ok=True)
+        dp2 = dp2_dir / "parity.toml"
+        dp2.write_text(_decl_dict_to_toml(d_dirty), encoding="utf-8")
+        st2 = ParityStore(dp2_dir / "store")
+        cat2 = dp2_dir / "catalog"
+        cat2.mkdir(parents=True, exist_ok=True)
+        decl_res2 = declare_parity_record(
+            dp2,
+            parity_store=st2.root,
+            repo_root=Path(__file__).resolve().parents[1],
+        )
+        # Seed NC ONLY for u_bf16, NOT for u_f32_base
+        seed_passing_nc(
+            st2,
+            cat2,
+            "qual-4130-v1",
+            "u_bf16",
+            nc_run_id="nc_u_bf16",
+            decl_sha=decl_res2.declaration_sha256,
+        )
+        _record_run(cat2, "r_low2", decl_path=dp2)
+        _record_run(cat2, "r_base2", decl_path=dp2)
+        write_cell_evidence(
+            store=st2,
+            record_id="qual-4130-v1",
+            cell_id=cid_low,
+            run_id="r_low2",
+            input_sha256={"ours": [inp_sha], "reference": [inp_sha]},
+            ours_arrays={"y": bf_ok},
+            reference_arrays={"y": bf_ok},
+            compared_calls=matching_both_sides({"y": bf_ok}, {"y": bf_ok}),
+        )
+        write_cell_evidence(
+            store=st2,
+            record_id="qual-4130-v1",
+            cell_id=cid_base,
+            run_id="r_base2",
+            input_sha256={"ours": [inp_sha], "reference": [inp_sha]},
+            ours_arrays={"y": f32_ok},
+            reference_arrays={"y": f32_ok},
+            compared_calls=matching_both_sides({"y": f32_ok}, {"y": f32_ok}),
+        )
+        g_g23 = grade_parity_record(
+            dp2,
+            parity_store=st2.root,
+            catalog_dir=cat2,
+            evidence_run_ids=["r_low2", "r_base2"],
+            track_run=False,
+        )
+        c_low2 = next(c for c in g_g23.result["cells"] if c["cell_id"] == cid_low)
+        c_base2 = next(c for c in g_g23.result["cells"] if c["cell_id"] == cid_base)
+        assert "use_not_discriminated" in c_base2["flags"]
+        assert c_base2["verdict"] != "pass"
+        assert c_low2["verdict"] == "fail"
+        assert "precision_qualification_missing" in c_low2["flags"]
+
+    def test_sealed_dump_bfloat16_and_dual_display_precision_qualification(
+        self, tmp_path: Path
+    ) -> None:
+        store = ParityStore(tmp_path / "store")
+        script_p = tmp_path / "prod.py"
+        script_p.write_text("# prod\n", encoding="utf-8")
+        bf_ref = _bf16_raw([1.0, 2.0])
+        f32_ref = np.array([1.0, 2.0], dtype=np.float32)
+        with sealed_dump_arm("f32", frameworks=["none"]) as arm32:
+            pass
+        sd = write_sealed_dump(
+            store=store,
+            upstream_repo="org/upstream",
+            upstream_commit=_REF_COMMIT,
+            producer_script=script_p,
+            producer_run_id="run-sd-dual",
+            arrays={"bf_out": bf_ref, "f32_out": f32_ref},
+            arm_runtimes={"f32": arm32},
+            input_quantization="single_arm",
+        )
+        ref_decl = [
+            {
+                "id": "sd_ref",
+                "role": "comparator",
+                "kind": "sealed_dump",
+                "licence": "MIT",
+                "identity": {
+                    "dump_sha256": sd.dump_sha256,
+                    "upstream_commit": _REF_COMMIT,
+                    "producer_run_id": "run-sd-dual",
+                },
+            }
+        ]
+
+        d_v1 = self._qual_decl(mode="confirmatory", qual_status="unqualified")
+        d_v1["parity"]["record_id"] = "sd-dual-4130-v1"
+        d_v1["reference"] = ref_decl
+        d_v1["cell_plan"][0]["reference_members"] = {"y": "bf_out"}
+        d_v1["cell_plan"][1]["reference_members"] = {"y": "f32_out"}
+
+        decl_path = tmp_path / "parity.toml"
+        decl_path.write_text(_decl_dict_to_toml(d_v1), encoding="utf-8")
+        cat = tmp_path / "catalog"
+        cat.mkdir(parents=True, exist_ok=True)
+        v1_res = declare_parity_record(
+            decl_path,
+            parity_store=store.root,
+            repo_root=Path(__file__).resolve().parents[1],
+        )
+        for u in d_v1["use"]:
+            seed_passing_nc(
+                store,
+                cat,
+                "sd-dual-4130-v1",
+                u["id"],
+                nc_run_id=f"nc_{u['id']}",
+                decl_sha=v1_res.declaration_sha256,
+            )
+
+        inp_sha = hashlib.sha256(b"sd_inp").hexdigest()
+        cid_low = compute_cell_id("model", "u_bf16", {}, "default", "smoke", "fixture")
+        cid_base = compute_cell_id("model", "u_f32_base", {}, "default", "smoke", "fixture")
+        _record_run(
+            cat,
+            "r_v1_low",
+            ts=(LEDGER_CLOCK + timedelta(minutes=10)).isoformat(),
+            decl_path=decl_path,
+        )
+        _record_run(
+            cat,
+            "r_v1_base",
+            ts=(LEDGER_CLOCK + timedelta(minutes=11)).isoformat(),
+            decl_path=decl_path,
+        )
+        write_cell_evidence(
+            store=store,
+            record_id="sd-dual-4130-v1",
+            cell_id=cid_low,
+            run_id="r_v1_low",
+            input_sha256={"ours": [inp_sha], "reference": [inp_sha]},
+            ours_arrays={"y": bf_ref},
+            reference_dump_sha256=sd.dump_sha256,
+            reference_dump_keys={"y": "bf_out"},
+            compared_calls=matching_both_sides({"y": bf_ref}),
+        )
+        write_cell_evidence(
+            store=store,
+            record_id="sd-dual-4130-v1",
+            cell_id=cid_base,
+            run_id="r_v1_base",
+            input_sha256={"ours": [inp_sha], "reference": [inp_sha]},
+            ours_arrays={"y": f32_ref},
+            reference_dump_sha256=sd.dump_sha256,
+            reference_dump_keys={"y": "f32_out"},
+            compared_calls=matching_both_sides({"y": f32_ref}),
+        )
+
+        # Amend after v1 results exist: mark qualification_status = "qualified"
+        set_ledger_clock(LEDGER_CLOCK + timedelta(hours=2))
+        d_v2 = json.loads(json.dumps(d_v1))
+        d_v2["component"][0]["precision_qualification"]["qualification_status"] = "qualified"
+        decl_path.write_text(_decl_dict_to_toml(d_v2), encoding="utf-8")
+        declare_parity_record(
+            decl_path,
+            parity_store=store.root,
+            repo_root=Path(__file__).resolve().parents[1],
+        )
+        _record_run(
+            cat,
+            "r_v2_low",
+            ts=(LEDGER_CLOCK + timedelta(hours=3)).isoformat(),
+            decl_path=decl_path,
+        )
+        _record_run(
+            cat,
+            "r_v2_base",
+            ts=(LEDGER_CLOCK + timedelta(hours=3, minutes=1)).isoformat(),
+            decl_path=decl_path,
+        )
+        write_cell_evidence(
+            store=store,
+            record_id="sd-dual-4130-v1",
+            cell_id=cid_low,
+            run_id="r_v2_low",
+            input_sha256={"ours": [inp_sha], "reference": [inp_sha]},
+            ours_arrays={"y": bf_ref},
+            reference_dump_sha256=sd.dump_sha256,
+            reference_dump_keys={"y": "bf_out"},
+            compared_calls=matching_both_sides({"y": bf_ref}),
+        )
+        write_cell_evidence(
+            store=store,
+            record_id="sd-dual-4130-v1",
+            cell_id=cid_base,
+            run_id="r_v2_base",
+            input_sha256={"ours": [inp_sha], "reference": [inp_sha]},
+            ours_arrays={"y": f32_ref},
+            reference_dump_sha256=sd.dump_sha256,
+            reference_dump_keys={"y": "f32_out"},
+            compared_calls=matching_both_sides({"y": f32_ref}),
+        )
+
+        g_v2 = grade_parity_record(
+            decl_path,
+            parity_store=store.root,
+            catalog_dir=cat,
+            track_run=False,
+        )
+        c_v2_low = next(c for c in g_v2.result["cells"] if c["cell_id"] == cid_low)
+        assert c_v2_low["verdict"] == "pass"
+        assert [f for f in c_v2_low["flags"] if f != "ordering_other_version"] == []
+        assert c_v2_low["precision_evidence"]["passed"] is True
+
+        # dual_display_result evaluates v1 ("as first declared"): bf16 sealed_dump dtypes stay clean,
+        # AND v1's "unqualified" status MUST still fail in dual_display_result!
+        dual = g_v2.result["dual_display_result"]
+        assert dual is not None
+        assert dual["clauses"][0]["axes"]["result"]["value"] == "FAILS"
+        assert dual["cell_counts"]["required"] == 2
+        assert dual["cell_counts"]["passing"] == 1
+
+        # Part B: when v1 IS qualified against sealed_dump bfloat16 and v2 tightens rtol so v2 fails,
+        # dual_display_result (first_cells) MUST pass using sealed_dump_dtypes_cache (no false <f4 mismatch)!
+        set_ledger_clock(LEDGER_CLOCK)
+        b_dir = tmp_path / "dual_pass"
+        b_dir.mkdir(parents=True, exist_ok=True)
+        b_store = ParityStore(b_dir / "store")
+        with sealed_dump_arm("f32", frameworks=["none"]) as arm32_b:
+            pass
+        sd_b = write_sealed_dump(
+            store=b_store,
+            upstream_repo="org/upstream",
+            upstream_commit=_REF_COMMIT,
+            producer_script=script_p,
+            producer_run_id="run-sd-dual-b",
+            arrays={"bf_out": bf_ref, "f32_out": f32_ref},
+            arm_runtimes={"f32": arm32_b},
+            input_quantization="single_arm",
+        )
+        d_b1 = self._qual_decl(mode="confirmatory", qual_status="qualified", max_rtol=0.1)
+        d_b1["parity"]["record_id"] = "sd-dual-pass-4130-v1"
+        d_b1["reference"] = [
+            {
+                "id": "sd_ref",
+                "role": "comparator",
+                "kind": "sealed_dump",
+                "licence": "MIT",
+                "identity": {
+                    "dump_sha256": sd_b.dump_sha256,
+                    "upstream_commit": _REF_COMMIT,
+                    "producer_run_id": "run-sd-dual-b",
+                },
+            }
+        ]
+        d_b1["cell_plan"][0]["reference_members"] = {"y": "bf_out"}
+        d_b1["cell_plan"][1]["reference_members"] = {"y": "f32_out"}
+        b_decl_path = b_dir / "parity.toml"
+        b_decl_path.write_text(_decl_dict_to_toml(d_b1), encoding="utf-8")
+        b_cat = b_dir / "catalog"
+        b_cat.mkdir(parents=True, exist_ok=True)
+        b1_res = declare_parity_record(
+            b_decl_path,
+            parity_store=b_store.root,
+            repo_root=Path(__file__).resolve().parents[1],
+        )
+        for u in d_b1["use"]:
+            seed_passing_nc(
+                b_store,
+                b_cat,
+                "sd-dual-pass-4130-v1",
+                u["id"],
+                nc_run_id=f"nc_{u['id']}",
+                decl_sha=b1_res.declaration_sha256,
+            )
+        bf_ours_slightly_off = _bf16_raw(
+            [1.0, 2.02]
+        )  # ~1% diff from 2.0: within tol_bf16 & rtol=0.1
+        _record_run(
+            b_cat,
+            "rb_v1_low",
+            ts=(LEDGER_CLOCK + timedelta(minutes=10)).isoformat(),
+            decl_path=b_decl_path,
+        )
+        _record_run(
+            b_cat,
+            "rb_v1_base",
+            ts=(LEDGER_CLOCK + timedelta(minutes=11)).isoformat(),
+            decl_path=b_decl_path,
+        )
+        write_cell_evidence(
+            store=b_store,
+            record_id="sd-dual-pass-4130-v1",
+            cell_id=cid_low,
+            run_id="rb_v1_low",
+            input_sha256={"ours": [inp_sha], "reference": [inp_sha]},
+            ours_arrays={"y": bf_ours_slightly_off},
+            reference_dump_sha256=sd_b.dump_sha256,
+            reference_dump_keys={"y": "bf_out"},
+            compared_calls=matching_both_sides({"y": bf_ours_slightly_off}),
+        )
+        write_cell_evidence(
+            store=b_store,
+            record_id="sd-dual-pass-4130-v1",
+            cell_id=cid_base,
+            run_id="rb_v1_base",
+            input_sha256={"ours": [inp_sha], "reference": [inp_sha]},
+            ours_arrays={"y": f32_ref},
+            reference_dump_sha256=sd_b.dump_sha256,
+            reference_dump_keys={"y": "f32_out"},
+            compared_calls=matching_both_sides({"y": f32_ref}),
+        )
+        set_ledger_clock(LEDGER_CLOCK + timedelta(hours=2))
+        d_b2 = json.loads(json.dumps(d_b1))
+        d_b2["component"][0]["precision_qualification"]["max_output_degradation_rtol"] = 0.001
+        b_decl_path.write_text(_decl_dict_to_toml(d_b2), encoding="utf-8")
+        declare_parity_record(
+            b_decl_path,
+            parity_store=b_store.root,
+            repo_root=Path(__file__).resolve().parents[1],
+        )
+        _record_run(
+            b_cat,
+            "rb_v2_low",
+            ts=(LEDGER_CLOCK + timedelta(hours=3)).isoformat(),
+            decl_path=b_decl_path,
+        )
+        _record_run(
+            b_cat,
+            "rb_v2_base",
+            ts=(LEDGER_CLOCK + timedelta(hours=3, minutes=1)).isoformat(),
+            decl_path=b_decl_path,
+        )
+        write_cell_evidence(
+            store=b_store,
+            record_id="sd-dual-pass-4130-v1",
+            cell_id=cid_low,
+            run_id="rb_v2_low",
+            input_sha256={"ours": [inp_sha], "reference": [inp_sha]},
+            ours_arrays={"y": bf_ours_slightly_off},
+            reference_dump_sha256=sd_b.dump_sha256,
+            reference_dump_keys={"y": "bf_out"},
+            compared_calls=matching_both_sides({"y": bf_ours_slightly_off}),
+        )
+        write_cell_evidence(
+            store=b_store,
+            record_id="sd-dual-pass-4130-v1",
+            cell_id=cid_base,
+            run_id="rb_v2_base",
+            input_sha256={"ours": [inp_sha], "reference": [inp_sha]},
+            ours_arrays={"y": f32_ref},
+            reference_dump_sha256=sd_b.dump_sha256,
+            reference_dump_keys={"y": "f32_out"},
+            compared_calls=matching_both_sides({"y": f32_ref}),
+        )
+        g_b2 = grade_parity_record(
+            b_decl_path,
+            parity_store=b_store.root,
+            catalog_dir=b_cat,
+            track_run=False,
+        )
+        c_b2_low = next(c for c in g_b2.result["cells"] if c["cell_id"] == cid_low)
+        assert c_b2_low["verdict"] == "fail"
+        assert "precision_qualification_failed" in c_b2_low["flags"]
+        dual_b = g_b2.result["dual_display_result"]
+        assert dual_b is not None
+        assert dual_b["clauses"][0]["axes"]["result"]["value"] == "PASSES"
+        assert dual_b["cell_counts"]["required"] == 2
+        assert dual_b["cell_counts"]["passing"] == 2
+
+    def test_complex_custom_approximate_rtol_magnitude(self, tmp_path: Path) -> None:
+        metrics_dir = tmp_path / "metrics"
+        metrics_dir.mkdir(parents=True, exist_ok=True)
+        metric_file = metrics_dir / "cplx_metric.py"
+        metric_file.write_text(
+            "import numpy as np\n"
+            "def cplx_rms(ours, ref, **kwargs):\n"
+            "    _ = kwargs\n"
+            "    diffs = [np.abs(np.asarray(ours[k]) - np.asarray(ref[k])) for k in sorted(ours)]\n"
+            "    val = float(np.sqrt(np.mean(np.concatenate([d.ravel() for d in diffs]) ** 2)))\n"
+            "    return {'value': val, 'ci_low': val, 'ci_high': val, 'n_ours': 4, 'n_ref': 4}\n",
+            encoding="utf-8",
+        )
+        m_sha = hashlib.sha256(metric_file.read_bytes()).hexdigest()
+
+        decl = _make_base_decl_dict(
+            record_id="cplx-approx-4130-v1",
+            uses=[
+                {
+                    "id": "u_cplx",
+                    "purpose": "complex custom approximate with rtol",
+                    "output_type": "logits",
+                    "quantity": "wavefunction",
+                    "parity_kind": "approximate",
+                    "metric": {
+                        "id": "cplx_rms",
+                        "source": "file_pinned",
+                        "impl": f"file:metrics/cplx_metric.py:cplx_rms@{m_sha}",
+                        "file": "metrics/cplx_metric.py",
+                        "attr": "cplx_rms",
+                        "sha256": m_sha,
+                    },
+                    "quality_metric": "cplx_rms",
+                    "quality_budget": {"atol": 0.0, "rtol": 0.01},
+                    "gained_quantity": "memory",
+                    "gained_measurement": "MB",
+                    "judgement_id": SCAFFOLD_USE_JUDGEMENT,
+                    "negative_control": {"kind": "corrupt", "impl": "nc.py", "expect": "fail"},
+                    "tensor_dtypes": {"z": "complex64"},
+                }
+            ],
+            cell_plan=[
+                {
+                    "use_id": "u_cplx",
+                    "component_id": "model",
+                    "knob_setting": {},
+                    "axis_value": "default",
+                    "data_tier": "smoke",
+                    "pairing": "fixture",
+                    "pooling_rule": "all_runs",
+                }
+            ],
+        )
+        decl_path, cat, store = _setup_declared_record(tmp_path, decl)
+        cid = compute_cell_id("model", "u_cplx", {}, "default", "smoke", "fixture")
+        inp_sha = hashlib.sha256(b"cplx_inp").hexdigest()
+
+        # Purely imaginary values: .real == 0.0, |z| = 10.0 and 20.0 (rms = sqrt(250) ~ 15.81)
+        # Difference = 0.05j -> rms diff = 0.05 <= 0.0 + 0.01 * 15.81 (~0.1581) -> MUST pass!
+        z_ref = np.array([0.0 + 10.0j, 0.0 - 20.0j, 0.0 + 10.0j, 0.0 - 20.0j], dtype=np.complex64)
+        z_ours = np.array(
+            [0.0 + 10.05j, 0.0 - 20.05j, 0.0 + 10.05j, 0.0 - 20.05j], dtype=np.complex64
+        )
+        _record_run(cat, "r_cplx", decl_path=decl_path)
+        write_cell_evidence(
+            store=store,
+            record_id="cplx-approx-4130-v1",
+            cell_id=cid,
+            run_id="r_cplx",
+            input_sha256={"ours": [inp_sha], "reference": [inp_sha]},
+            ours_arrays={"z": z_ours},
+            reference_arrays={"z": z_ref},
+            compared_calls=matching_both_sides({"z": z_ours}, {"z": z_ref}),
+        )
+        g = grade_parity_record(
+            decl_path,
+            parity_store=store.root,
+            catalog_dir=cat,
+            evidence_run_ids=["r_cplx"],
+            track_run=False,
+        )
+        cell = g.result["cells"][0]
+        assert cell["verdict"] == "pass"
+        assert cell["flags"] == []
+
+    def test_holm_sibling_when_precision_qualification_fails(self, tmp_path: Path) -> None:
+        uses = [
+            {
+                "id": "u_holm",
+                "purpose": "distributional holm check",
+                "output_type": "logits",
+                "quantity": "logits",
+                "parity_kind": "distributional",
+                "metric": {
+                    "id": "ci_within_margin",
+                    "impl": "bathos.parity.metrics:compare_ci_within_margin",
+                },
+                "delta": 0.195,
+                "independent_unit": "sample",
+                "procedure": "ci_within_margin",
+                "alpha": 0.05,
+                "multiplicity": "holm",
+                "judgement_id": SCAFFOLD_USE_JUDGEMENT,
+                "negative_control": {"kind": "corrupt", "impl": "nc.py", "expect": "fail"},
+            },
+            {
+                "id": "u_f32_base",
+                "purpose": "baseline",
+                "output_type": "logits",
+                "quantity": "logits",
+                "parity_kind": "within_tolerance",
+                "metric": {
+                    "id": "within_tolerance",
+                    "impl": "bathos.parity.metrics:compare_within_tolerance",
+                },
+                "judgement_id": SCAFFOLD_USE_JUDGEMENT,
+                "negative_control": {"kind": "corrupt", "impl": "nc.py", "expect": "fail"},
+            },
+        ]
+        components = [
+            {
+                "id": "comp_gated",
+                "kind": "layer",
+                "parent": "",
+                "order": 0,
+                "seam": {"adapter": "python_callable", "locator": "demo.pkg:gated"},
+                "precision_partition": {"target_dtype": "bfloat16", "rationale": "gated"},
+                "precision_qualification": {
+                    "baseline_use_id": "u_f32_base",
+                    "max_output_degradation_rtol": 0.05,
+                    "max_output_degradation_atol": 1e-4,
+                    "qualification_status": "qualified",
+                },
+            },
+            {
+                "id": "comp_sibling",
+                "kind": "layer",
+                "parent": "",
+                "order": 1,
+                "seam": {"adapter": "python_callable", "locator": "demo.pkg:sibling"},
+            },
+        ]
+        cell_plan = [
+            {
+                "use_id": "u_holm",
+                "component_id": "comp_gated",
+                "knob_setting": {},
+                "axis_value": "default",
+                "data_tier": "smoke",
+                "pairing": "fixture",
+                "pooling_rule": "all_runs",
+            },
+            {
+                "use_id": "u_holm",
+                "component_id": "comp_sibling",
+                "knob_setting": {},
+                "axis_value": "default",
+                "data_tier": "smoke",
+                "pairing": "fixture",
+                "pooling_rule": "all_runs",
+            },
+            {
+                "use_id": "u_f32_base",
+                "component_id": "comp_gated",
+                "knob_setting": {},
+                "axis_value": "default",
+                "data_tier": "smoke",
+                "pairing": "fixture",
+                "pooling_rule": "all_runs",
+                "tolerance_id": "tol_f32",
+            },
+        ]
+        tolerances = [
+            {
+                "id": "tol_f32",
+                "dtype": "float32",
+                "applies_to": ["comp_gated"],
+                "atol": 1e-4,
+                "rtol": 1e-4,
+                "basis": "owner_stated",
+                "judgement_id": SCAFFOLD_TOLERANCE_JUDGEMENT,
+            }
+        ]
+        decl = _make_base_decl_dict(
+            record_id="holm-qual-4130-v1",
+            uses=uses,
+            components=components,
+            tolerances=tolerances,
+            cell_plan=cell_plan,
+        )
+        decl_path, cat, store = _setup_declared_record(tmp_path, decl)
+        cid_gated = compute_cell_id("comp_gated", "u_holm", {}, "default", "smoke", "fixture")
+        cid_sibling = compute_cell_id("comp_sibling", "u_holm", {}, "default", "smoke", "fixture")
+        cid_base = compute_cell_id("comp_gated", "u_f32_base", {}, "default", "smoke", "fixture")
+
+        inp_sha = hashlib.sha256(b"holm_inp").hexdigest()
+        # 20 samples on [0, 1]: compare_ci_within_margin passes at alpha=0.05 (m=1) but is
+        # inconclusive at alpha=0.025 (m=2)!
+        arr_pass = np.linspace(0.0, 1.0, 20, dtype=np.float32)
+        arr_degraded = np.linspace(0.5, 1.5, 20, dtype=np.float32)
+
+        _record_run(cat, "r_gated", decl_path=decl_path)
+        _record_run(cat, "r_sibling", decl_path=decl_path)
+        _record_run(cat, "r_base", decl_path=decl_path)
+        write_cell_evidence(
+            store=store,
+            record_id="holm-qual-4130-v1",
+            cell_id=cid_gated,
+            run_id="r_gated",
+            input_sha256={"ours": [inp_sha], "reference": [inp_sha]},
+            ours_arrays={"y": arr_degraded},
+            reference_arrays={"y": arr_degraded},
+            compared_calls=matching_both_sides({"y": arr_degraded}, {"y": arr_degraded}),
+        )
+        write_cell_evidence(
+            store=store,
+            record_id="holm-qual-4130-v1",
+            cell_id=cid_sibling,
+            run_id="r_sibling",
+            input_sha256={"ours": [inp_sha], "reference": [inp_sha]},
+            ours_arrays={"y": arr_pass},
+            reference_arrays={"y": arr_pass},
+            compared_calls=matching_both_sides({"y": arr_pass}, {"y": arr_pass}),
+        )
+        write_cell_evidence(
+            store=store,
+            record_id="holm-qual-4130-v1",
+            cell_id=cid_base,
+            run_id="r_base",
+            input_sha256={"ours": [inp_sha], "reference": [inp_sha]},
+            ours_arrays={"y": arr_pass},
+            reference_arrays={"y": arr_pass},
+            compared_calls=matching_both_sides({"y": arr_pass}, {"y": arr_pass}),
+        )
+
+        g = grade_parity_record(
+            decl_path,
+            parity_store=store.root,
+            catalog_dir=cat,
+            evidence_run_ids=["r_gated", "r_sibling", "r_base"],
+            track_run=False,
+        )
+        by_cid = {c["cell_id"]: c for c in g.result["cells"]}
+        assert by_cid[cid_gated]["verdict"] == "fail"
+        assert "precision_qualification_failed" in by_cid[cid_gated]["flags"]
+        # Gated cell is excluded from Holm family -> non-gated sibling runs at alpha=0.05 (m=1) and passes!
+        assert by_cid[cid_sibling]["verdict"] == "pass"
+        assert by_cid[cid_sibling]["flags"] == []
+        assert by_cid[cid_sibling]["metric_values"]["alpha_adjusted"] == pytest.approx(0.05)
