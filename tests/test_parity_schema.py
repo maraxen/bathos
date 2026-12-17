@@ -36,7 +36,9 @@ def _load_json_schema(name: str) -> dict:
     return load_schema(name)
 
 
-def _run_bth_cli(*args: str, env_extra: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+def _run_bth_cli(
+    *args: str, env_extra: dict[str, str] | None = None, cwd: Path | None = None
+) -> subprocess.CompletedProcess[str]:
     src_dir = str(Path(__file__).resolve().parent.parent / "src")
     env = dict(os.environ)
     env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
@@ -58,12 +60,19 @@ def _minimal_valid_decl() -> dict:
 
 def _init_git_repo(repo_dir: Path) -> str:
     subprocess.run(["git", "init"], cwd=str(repo_dir), check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo_dir), check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"], cwd=str(repo_dir), check=True
+    )
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(repo_dir), check=True)
     readme = repo_dir / "README.md"
     readme.write_text("demo\n", encoding="utf-8")
     subprocess.run(["git", "add", "README.md"], cwd=str(repo_dir), check=True)
-    subprocess.run(["git", "commit", "--no-verify", "-m", "init"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "--no-verify", "-m", "init"],
+        cwd=str(repo_dir),
+        check=True,
+        capture_output=True,
+    )
     return subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=str(repo_dir), check=True, capture_output=True, text=True
     ).stdout.strip()
@@ -82,8 +91,12 @@ class TestParitySchemaCore:
         jsonschema.validate(instance=decl, schema=_load_json_schema("parity_declaration.v1.json"))
 
     def test_cell_id_deterministic(self) -> None:
-        c1 = compute_cell_id("model", "score", {"a": 1, "b": 2}, {"input": "1ubq"}, "toy", "fixture")
-        c2 = compute_cell_id("model", "score", {"b": 2, "a": 1}, {"input": "1ubq"}, "toy", "fixture")
+        c1 = compute_cell_id(
+            "model", "score", {"a": 1, "b": 2}, {"input": "1ubq"}, "toy", "fixture"
+        )
+        c2 = compute_cell_id(
+            "model", "score", {"b": 2, "a": 1}, {"input": "1ubq"}, "toy", "fixture"
+        )
         assert c1 == c2
         assert len(c1) == 16
 
@@ -199,7 +212,9 @@ class TestParitySchemaCore:
 
         bad_neg = copy.deepcopy(res)
         bad_neg["cell_counts"]["dirty_runs"] = -1
-        assert any(i.path == "result.cell_counts.dirty_runs" for i in validate_result_structure(bad_neg))
+        assert any(
+            i.path == "result.cell_counts.dirty_runs" for i in validate_result_structure(bad_neg)
+        )
 
 
 class TestWP03aNegativeControls:
@@ -326,13 +341,17 @@ class TestWP03aNegativeControls:
         assert disc_toml not in sweep_paths
         # P2 walker gaps: extra_paths, discover_sidecar, archive_sweep
         assert discover_sidecar(script) is None
-        extra_sweep = [p for p, _k in iter_sweep_artifacts(tmp_path, extra_paths=[parity_decl, disc_toml])]
+        extra_sweep = [
+            p for p, _k in iter_sweep_artifacts(tmp_path, extra_paths=[parity_decl, disc_toml])
+        ]
         assert parity_decl not in extra_sweep and disc_toml not in extra_sweep
         assert _find_companion_sidecars(tmp_path, script) == []
         cat_dir = tmp_path / "cat"
         init_catalog(cat_dir)
         stale_parity = exp_dir / "stale.parity.bth.toml"
-        stale_parity.write_text(render_declaration_scaffold("stale-v1") + "\n[status]\nstale = true\n", encoding="utf-8")
+        stale_parity.write_text(
+            render_declaration_scaffold("stale-v1") + "\n[status]\nstale = true\n", encoding="utf-8"
+        )
         cands = scan_archive_candidates(tmp_path, cat_dir, "demo")
         assert all(Path(c["path"]).name != "stale.parity.bth.toml" for c in cands)
 
@@ -340,7 +359,10 @@ class TestWP03aNegativeControls:
         # Empty string rejected on required string fields
         decl = _minimal_valid_decl()
         decl["implementation"]["name"] = ""
-        assert any(i.code == "G01_EMPTY_FIELD" and "implementation.name" in i.path for i in validate_declaration(decl))
+        assert any(
+            i.code == "G01_EMPTY_FIELD" and "implementation.name" in i.path
+            for i in validate_declaration(decl)
+        )
 
         # Non-64-hex registry_id rejected
         decl_reg = _minimal_valid_decl()
@@ -362,9 +384,17 @@ class TestWP03aNegativeControls:
             if kind == "experimental_data":
                 d["use"][0]["parity_kind"] = "association"
                 d["use"][0].update(
-                    {"pairing_unit": "item", "min_n": 3, "interval": "ci", "threshold": 0.5, "multiplicity": "none"}
+                    {
+                        "pairing_unit": "item",
+                        "min_n": 3,
+                        "interval": "ci",
+                        "threshold": 0.5,
+                        "multiplicity": "none",
+                    }
                 )
-            assert validate_declaration(d), f"Expected validation failure for incomplete {kind} identity"
+            assert validate_declaration(d), (
+                f"Expected validation failure for incomplete {kind} identity"
+            )
 
         # Kind-specific [[use]] required fields
         for kind in ("association", "distributional", "behavioural", "approximate"):
@@ -376,7 +406,10 @@ class TestWP03aNegativeControls:
         # Missing [[tolerance]] when within_tolerance (top-level or fallback_use)
         d_tol = _minimal_valid_decl()
         del d_tol["tolerance"]
-        assert any(i.code == "G01_MISSING_SECTION" and i.path == "tolerance" for i in validate_declaration(d_tol))
+        assert any(
+            i.code == "G01_MISSING_SECTION" and i.path == "tolerance"
+            for i in validate_declaration(d_tol)
+        )
 
         d_fb_tol = _minimal_valid_decl()
         del d_fb_tol["tolerance"]
@@ -389,7 +422,10 @@ class TestWP03aNegativeControls:
             "evidence": "note",
             "fallback_use": fb_use,
         }
-        assert any(i.code == "G01_MISSING_SECTION" and i.path == "tolerance" for i in validate_declaration(d_fb_tol))
+        assert any(
+            i.code == "G01_MISSING_SECTION" and i.path == "tolerance"
+            for i in validate_declaration(d_fb_tol)
+        )
 
         # Empty applies_to rejected
         d_app = _minimal_valid_decl()
@@ -416,7 +452,9 @@ class TestWP03aNegativeControls:
     def test_cli_validate_and_scaffold_end_to_end(self, tmp_path: Path) -> None:
         decl_path = tmp_path / "demo.parity.bth.toml"
         out_path = tmp_path / "scaffolded.parity.bth.toml"
-        proc_scaf = _run_bth_cli("parity", "scaffold", "cli-demo-v1", "--out", str(out_path), cwd=tmp_path)
+        proc_scaf = _run_bth_cli(
+            "parity", "scaffold", "cli-demo-v1", "--out", str(out_path), cwd=tmp_path
+        )
         assert proc_scaf.returncode == 0
         assert out_path.is_file()
 
@@ -431,7 +469,9 @@ class TestWP03aNegativeControls:
         assert strict_json["ok"] is False
         assert any(i["code"] == "G01_PLACEHOLDER" for i in strict_json["issues"])
 
-        proc_val_draft = _run_bth_cli("parity", "validate", str(out_path), "--draft", "--json", cwd=tmp_path)
+        proc_val_draft = _run_bth_cli(
+            "parity", "validate", str(out_path), "--draft", "--json", cwd=tmp_path
+        )
         assert proc_val_draft.returncode == 0
         draft_json = json.loads(proc_val_draft.stdout)
         assert draft_json["ok"] is True
@@ -441,7 +481,9 @@ class TestWP03aNegativeControls:
         assert "WARNING (draft):" in proc_val_draft.stderr
 
         # materialized declaration passes strict validate + --json
-        decl_path.write_text(materialize_test_declaration(out_path.read_text(encoding="utf-8")), encoding="utf-8")
+        decl_path.write_text(
+            materialize_test_declaration(out_path.read_text(encoding="utf-8")), encoding="utf-8"
+        )
         proc_val = _run_bth_cli("parity", "validate", str(decl_path), "--json", cwd=tmp_path)
         assert proc_val.returncode == 0
         assert json.loads(proc_val.stdout)["ok"] is True
@@ -497,7 +539,9 @@ class TestParityDeclarationSchema:
             decl = _minimal_valid_decl()
             decl["tolerance"][0][field] = bad_val
             issues = validate_declaration(decl)
-            assert any(i.code == "G01_VALUE" and f"tolerance[0].{field}" in i.path for i in issues), (field, bad_val, issues)
+            assert any(
+                i.code == "G01_VALUE" and f"tolerance[0].{field}" in i.path for i in issues
+            ), (field, bad_val, issues)
 
         # 2. floor_multiple = inf on [[tolerance]] and [[use]]
         decl_fm_tol = _minimal_valid_decl()
@@ -556,7 +600,9 @@ class TestParityDeclarationSchema:
 
 
 class TestImplementationWeightsSchema:
-    @pytest.mark.parametrize("status", ["rederived", "attested_only", "attested_only_source_deleted"])
+    @pytest.mark.parametrize(
+        "status", ["rederived", "attested_only", "attested_only_source_deleted"]
+    )
     def test_valid_weights_statuses_accepted(self, status: str) -> None:
         decl = _minimal_valid_decl()
         decl["implementation"]["loads_trained_parameters"] = True
@@ -631,7 +677,9 @@ class TestImplementationWeightsSchema:
         # Non-bool loads_trained_parameters -> rejected
         decl_bad_type = _minimal_valid_decl()
         decl_bad_type["implementation"]["loads_trained_parameters"] = "yes"
-        assert any("loads_trained_parameters" in i.path for i in validate_declaration(decl_bad_type))
+        assert any(
+            "loads_trained_parameters" in i.path for i in validate_declaration(decl_bad_type)
+        )
 
         # True without [implementation.weights] -> rejected
         decl_true_missing = _minimal_valid_decl()
@@ -696,7 +744,9 @@ class TestPendingConversionAndPreResultsSchema:
             bad = copy.deepcopy(decl)
             bad["implementation"]["weights"][forbidden_k] = forbidden_v
             issues = validate_declaration(bad)
-            assert any(i.code == "G01_FORBIDDEN_FIELD" and forbidden_k in i.path for i in issues), issues
+            assert any(i.code == "G01_FORBIDDEN_FIELD" and forbidden_k in i.path for i in issues), (
+                issues
+            )
             with pytest.raises(jsonschema.ValidationError):
                 jsonschema.validate(instance=bad, schema=decl_schema)
 
@@ -757,7 +807,9 @@ class TestPendingConversionAndPreResultsSchema:
             "badge": None,
         }
         res_issues = validate_result_structure(res)
-        assert any(i.code == "RESULT_ENUM" and "source_checkpoint_status" in i.path for i in res_issues), res_issues
+        assert any(
+            i.code == "RESULT_ENUM" and "source_checkpoint_status" in i.path for i in res_issues
+        ), res_issues
 
     def test_amendment_phase_schema_and_jsonschema(self) -> None:
         decl_schema = _load_json_schema("parity_declaration.v1.json")
@@ -783,7 +835,10 @@ class TestPendingConversionAndPreResultsSchema:
         d_bad_phase = _minimal_valid_decl()
         d_bad_phase["parity"]["supersedes"] = "demo-record-v1@c4e8a1b93f27"
         d_bad_phase["amendment"] = {"phase": "mid_results", "reason": "fix"}
-        assert any(i.code == "G01_ENUM" and i.path == "amendment.phase" for i in validate_declaration(d_bad_phase))
+        assert any(
+            i.code == "G01_ENUM" and i.path == "amendment.phase"
+            for i in validate_declaration(d_bad_phase)
+        )
         with pytest.raises(jsonschema.ValidationError):
             jsonschema.validate(instance=d_bad_phase, schema=decl_schema)
 
@@ -808,7 +863,9 @@ class TestHardenedPlaceholderDetection:
             d = _minimal_valid_decl()
             d["registry"]["registry_id"] = bad_hex
             issues = detect_placeholders(d)
-            assert any(i.code == "G01_PLACEHOLDER" and i.path == "registry.registry_id" for i in issues), (label, issues)
+            assert any(
+                i.code == "G01_PLACEHOLDER" and i.path == "registry.registry_id" for i in issues
+            ), (label, issues)
 
         # supersedes 12-hex suffix & tolerance[*].basis_evidence.dump_sha256 & cell_plan[*].corpus_sha256
         d_extra_hex = _minimal_valid_decl()
@@ -861,7 +918,11 @@ class TestHardenedPlaceholderDetection:
                 "judgement_id": "jdg_0000000000000005",
             }
         ]
-        d_jdg["amendment"] = {"reason": "fix", "judgement_id": "jdg_0000000000000006", "derived_from_observation": "o1"}
+        d_jdg["amendment"] = {
+            "reason": "fix",
+            "judgement_id": "jdg_0000000000000006",
+            "derived_from_observation": "o1",
+        }
         jdg_paths = {i.path for i in detect_placeholders(d_jdg)}
         assert {
             "reference[0].permitted_use_basis",
@@ -901,7 +962,9 @@ class TestHardenedPlaceholderDetection:
             "implementation.repo",
         } <= bad_paths
 
-    def test_declare_refuses_placeholders_even_via_cli(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_declare_refuses_placeholders_even_via_cli(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         repo = tmp_path / "repo"
         repo.mkdir()
         _init_git_repo(repo)
@@ -912,7 +975,13 @@ class TestHardenedPlaceholderDetection:
         decl_path.write_text(render_declaration_scaffold("demo-scaffold-v1"), encoding="utf-8")
 
         proc_decl = _run_bth_cli(
-            "parity", "declare", str(decl_path), "--parity-store", str(store_dir), "--json", cwd=repo
+            "parity",
+            "declare",
+            str(decl_path),
+            "--parity-store",
+            str(store_dir),
+            "--json",
+            cwd=repo,
         )
         assert proc_decl.returncode == 1
         err_json = json.loads(proc_decl.stdout)
@@ -925,3 +994,101 @@ class TestHardenedPlaceholderDetection:
         assert "--draft" in proc_val.stderr
 
 
+class TestInputClassesSchemaSpec261214:
+    """Spec 261214 Part 1 Task 1: input_class, input_assertion, A6, FR-1..FR-3, FR-6."""
+
+    def test_input_class_cell_id(self) -> None:
+        base = _minimal_valid_decl()
+        expected_id = compute_cell_id(
+            base["cell_plan"][0]["component_id"],
+            base["cell_plan"][0]["use_id"],
+            base["cell_plan"][0]["knob_setting"],
+            base["cell_plan"][0]["axis_value"],
+            base["cell_plan"][0]["data_tier"],
+            base["cell_plan"][0]["pairing"],
+        )
+        labelled = copy.deepcopy(base)
+        labelled["cell_plan"][0]["input_class"] = "representative"
+        labelled["cell_plan"][0]["input_assertion"] = {
+            "asserter": "Dr. Researcher",
+            "role": "record_user",
+            "covers": "core benchmark cases",
+            "not_covers": "adversarial outliers",
+        }
+        assert validate_declaration(labelled) == []
+        recomputed = compute_cell_id(
+            labelled["cell_plan"][0]["component_id"],
+            labelled["cell_plan"][0]["use_id"],
+            labelled["cell_plan"][0]["knob_setting"],
+            labelled["cell_plan"][0]["axis_value"],
+            labelled["cell_plan"][0]["data_tier"],
+            labelled["cell_plan"][0]["pairing"],
+        )
+        assert recomputed == expected_id
+
+    def test_input_class_duplicate(self) -> None:
+        decl = _minimal_valid_decl()
+        c0 = copy.deepcopy(decl["cell_plan"][0])
+        c1 = copy.deepcopy(decl["cell_plan"][0])
+        c0["input_class"] = "random"
+        c1["input_class"] = "exemplar"
+        decl["cell_plan"] = [c0, c1]
+        codes = {i.code for i in validate_declaration(decl)}
+        assert "G01_DUPLICATE_CELL" in codes
+
+    def test_input_class_enum(self) -> None:
+        from bathos.parity.schema import INPUT_CLASSES
+
+        expected_classes = {"random", "bounded_random", "exemplar", "representative"}
+        assert set(INPUT_CLASSES) == expected_classes
+        for valid_cls in ("random", "bounded_random", "exemplar", "representative"):
+            decl = _minimal_valid_decl()
+            decl["cell_plan"][0]["input_class"] = valid_cls
+            assert validate_declaration(decl) == []
+
+        for bad_cls in ("exemplars", "Representative", "", 123):
+            decl = _minimal_valid_decl()
+            decl["cell_plan"][0]["input_class"] = bad_cls
+            issues = validate_declaration(decl)
+            assert any(i.code == "G01_ENUM" and i.path.endswith(".input_class") for i in issues), (
+                bad_cls
+            )
+
+        # input_assertion role validation (OD-9)
+        ok_other = _minimal_valid_decl()
+        ok_other["cell_plan"][0]["input_class"] = "representative"
+        ok_other["cell_plan"][0]["input_assertion"] = {
+            "asserter": "Alice",
+            "role": "other:consortium_lead",
+            "covers": "proteins 50-300aa",
+            "not_covers": "membrane complexes",
+        }
+        assert validate_declaration(ok_other) == []
+
+        bad_role = copy.deepcopy(ok_other)
+        bad_role["cell_plan"][0]["input_assertion"]["role"] = "other:"
+        assert any(i.code == "G01_ENUM" for i in validate_declaration(bad_role))
+
+    def test_input_class_version_and_a6(self) -> None:
+        from bathos.parity.schema import ALL_G_CODES, STANDARD_VERSION
+
+        assert STANDARD_VERSION == "1.0.0"
+        assert len(ALL_G_CODES) == 26
+        decl = _minimal_valid_decl()
+        assert decl["parity"]["schema_version"] == "1.0.0"
+        decl["cell_plan"][0]["input_class"] = "bounded_random"
+        # A6: unknown key on cell is accepted at 1.0.0
+        decl["cell_plan"][0]["custom_unknown_note"] = "accepted_at_1_0_0"
+        assert validate_declaration(decl) == []
+        jsonschema.validate(instance=decl, schema=_load_json_schema("parity_declaration.v1.json"))
+
+    def test_input_class_corpus_hash(self) -> None:
+        decl = _minimal_valid_decl()
+        decl["cell_plan"][0]["input_class"] = "representative"
+        decl["cell_plan"][0]["pooling_rule"] = "all_runs"
+        # Documentation rule only: schema accepts representative with all_runs
+        assert validate_declaration(decl) == []
+        # FR-6: no second hash field; content_sha256 is treated purely as an unknown key
+        decl_extra = copy.deepcopy(decl)
+        decl_extra["cell_plan"][0]["content_sha256"] = "a" * 64
+        assert validate_declaration(decl_extra) == []

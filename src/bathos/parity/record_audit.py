@@ -2494,6 +2494,24 @@ def _check_discrepancies_and_attributions(
                         discrepancy_id=did,
                     )
 
+        if "known_from" in entry and entry["known_from"] is not None:
+            from bathos.parity.g21 import verify_known_code_defect_from_other_record
+
+            kf_check = verify_known_code_defect_from_other_record(
+                entry=entry,
+                record_id=record_id,
+                ledger_entries=ledger_entries,
+                store=store,
+                ledger_high_water_mark=l_mark,
+            )
+            if not kf_check["ok"]:
+                _add_break(
+                    breaks,
+                    "DISCREPANCY_JUDGEMENT_INVALID",
+                    f"Discrepancy {did!r} known_from verification failed: {kf_check['reason']}",
+                    discrepancy_id=did,
+                )
+
     if _record_is_clean_room(declaration, result_obj):
         try:
             view = redact_discrepancies_for_implementer(

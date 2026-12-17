@@ -76,7 +76,9 @@ def _ledger_clock_frozen(monkeypatch: pytest.MonkeyPatch) -> None:
     freeze_ledger_clock(monkeypatch)
 
 
-def _run_bth_cli(*args: str, env_extra: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+def _run_bth_cli(
+    *args: str, env_extra: dict[str, str] | None = None, cwd: Path | None = None
+) -> subprocess.CompletedProcess[str]:
     src_dir = str(Path(__file__).resolve().parent.parent / "src")
     env = dict(os.environ)
     env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
@@ -98,7 +100,12 @@ def _init_git_repo(repo_dir: Path) -> str:
     subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo_dir), check=True)
     (repo_dir / "f.txt").write_text("x\n", encoding="utf-8")
     subprocess.run(["git", "add", "f.txt"], cwd=str(repo_dir), check=True)
-    subprocess.run(["git", "commit", "--no-verify", "-m", "init"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "--no-verify", "-m", "init"],
+        cwd=str(repo_dir),
+        check=True,
+        capture_output=True,
+    )
     return subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=str(repo_dir), check=True, capture_output=True, text=True
     ).stdout.strip()
@@ -107,13 +114,20 @@ def _init_git_repo(repo_dir: Path) -> str:
 def _cell_id(decl: dict, idx: int = 0) -> str:
     c = decl["cell_plan"][idx]
     return compute_cell_id(
-        c["component_id"], c["use_id"], c["knob_setting"], c["axis_value"], c["data_tier"], c["pairing"]
+        c["component_id"],
+        c["use_id"],
+        c["knob_setting"],
+        c["axis_value"],
+        c["data_tier"],
+        c["pairing"],
     )
 
 
 class TestWorkedBadgeExamples:
     def test_example_1_ring0_and_example_20_loosened(self) -> None:
-        decl = tomllib.loads(render_declaration_scaffold("aminx-frustrampnn-score-v1", impl_name="aminx"))
+        decl = tomllib.loads(
+            render_declaration_scaffold("aminx-frustrampnn-score-v1", impl_name="aminx")
+        )
         decl["reference"][0] = {
             "id": "frustrampnn-1ubq",
             "role": "comparator",
@@ -126,7 +140,12 @@ class TestWorkedBadgeExamples:
             "licence": "MIT",
         }
         decl["waiver"] = [
-            {"cell_selector": f"k{i}", "reason_code": "out_of_scope", "reason_text": "out of scope", "judgement_id": "jdg_w"}
+            {
+                "cell_selector": f"k{i}",
+                "reason_code": "out_of_scope",
+                "reason_text": "out of scope",
+                "judgement_id": "jdg_w",
+            }
             for i in range(3)
         ]
         cells = [
@@ -217,24 +236,40 @@ class TestWorkedBadgeExamples:
             "PROVISIONAL · PASSES WITHIN-TOLERANCE 4/4 · knobs not computed · amended · "
             "as first declared: FAILS WITHIN-TOLERANCE 0/4, retrospective"
         ) in t0_20
-        assert (
-            "as first declared: FAILS WITHIN-TOLERANCE 0/4, retrospective"
-        ) in t1_20
+        assert ("as first declared: FAILS WITHIN-TOLERANCE 0/4, retrospective") in t1_20
         assert validate_badge(t0_20, t1_20, body) == []
 
     def test_example_15_and_16_singular_knob_and_clause_axis_split(self) -> None:
         decl = tomllib.loads(render_declaration_scaffold("ex15-v1", impl_name="aminx"))
         cells_15 = [
-            {"cell_id": f"{i:016x}", "data_tier": "toy", "pairing": "fixture", "declared_kind": "within_tolerance", "verdict": "not_run" if i == 0 else "pass", "overlays": []}
+            {
+                "cell_id": f"{i:016x}",
+                "data_tier": "toy",
+                "pairing": "fixture",
+                "declared_kind": "within_tolerance",
+                "verdict": "not_run" if i == 0 else "pass",
+                "overlays": [],
+            }
             for i in range(4)
         ]
         all_active = set(ALL_G_CODES)
         cl15, g15, cnt15 = compute_axes_and_clauses(
-            declaration=decl, cells=cells_15, active_g_codes=all_active, has_registered_declaration=True, knobs_uncovered=1
+            declaration=decl,
+            cells=cells_15,
+            active_g_codes=all_active,
+            has_registered_declaration=True,
+            knobs_uncovered=1,
         )
         body15 = {
             "standard_version": "1.0.0",
-            "parity_metadata": {"layer_under_test": "model", "badge_min_tier": "toy", "instrumentation": "instrumented", "mode": "confirmatory", "has_owner_stated_tolerance": False, "control": False},
+            "parity_metadata": {
+                "layer_under_test": "model",
+                "badge_min_tier": "toy",
+                "instrumentation": "instrumented",
+                "mode": "confirmatory",
+                "has_owner_stated_tolerance": False,
+                "control": False,
+            },
             "tool": {"name": "aminx", "revision": "1234567890ab" + "0" * 28, "third_party": False},
             "references": decl["reference"],
             "cells": cells_15,
@@ -249,11 +284,29 @@ class TestWorkedBadgeExamples:
 
         # Example 16: differing stale axes across two kinds
         cells_16 = [
-            {"cell_id": "a" * 16, "data_tier": "toy", "pairing": "fixture", "declared_kind": "within_tolerance", "verdict": "fail", "overlays": ["stale(code)"]},
-            {"cell_id": "b" * 16, "data_tier": "toy", "pairing": "fixture", "declared_kind": "behavioural", "verdict": "pass", "overlays": []},
+            {
+                "cell_id": "a" * 16,
+                "data_tier": "toy",
+                "pairing": "fixture",
+                "declared_kind": "within_tolerance",
+                "verdict": "fail",
+                "overlays": ["stale(code)"],
+            },
+            {
+                "cell_id": "b" * 16,
+                "data_tier": "toy",
+                "pairing": "fixture",
+                "declared_kind": "behavioural",
+                "verdict": "pass",
+                "overlays": [],
+            },
         ]
         cl16, g16, cnt16 = compute_axes_and_clauses(
-            declaration=decl, cells=cells_16, active_g_codes=all_active, has_registered_declaration=True, knobs_uncovered=0
+            declaration=decl,
+            cells=cells_16,
+            active_g_codes=all_active,
+            has_registered_declaration=True,
+            knobs_uncovered=0,
         )
         body16 = {**body15, "cells": cells_16, "cell_counts": cnt16, "clauses": cl16, "gates": g16}
         t0_16 = render_t0(body16, "d" * 64)
@@ -281,7 +334,9 @@ def _after_declare(fixed: datetime) -> datetime:
     return datetime.now(UTC) + timedelta(hours=1) + (fixed - datetime(2026, 11, 24, tzinfo=UTC))
 
 
-def _build_graded_fixture(tmp_path: Path, *, run_evidence: bool = True) -> tuple[Path, Path, Path, Path]:
+def _build_graded_fixture(
+    tmp_path: Path, *, run_evidence: bool = True
+) -> tuple[Path, Path, Path, Path]:
     repo = tmp_path / "repo"
     repo.mkdir()
     _init_git_repo(repo)
@@ -304,7 +359,22 @@ def _build_graded_fixture(tmp_path: Path, *, run_evidence: bool = True) -> tuple
     if run_evidence:
         cid = _cell_id(decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r1", exit_code=0, status="completed", outcome="pass"),
+            Run(
+                project_slug="demo",
+                command="bth run ev.py",
+                argv=[],
+                git_hash="0" * 40,
+                git_branch="main",
+                git_dirty=False,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                env_completeness="complete",
+                id="r1",
+                exit_code=0,
+                status="completed",
+                outcome="pass",
+            ),
             cat_dir,
         )
         ours_arr = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
@@ -321,25 +391,51 @@ def _build_graded_fixture(tmp_path: Path, *, run_evidence: bool = True) -> tuple
             compared_calls=keyed_both_sides(
                 store_dir, "r1", ours_arrays=ours_arr, ref_arrays=ref_arr
             ),
-            witnesses={"reference_checkout": {"commit": "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f", "dirty": False, "status": "ok"}},
-            ref_env_blob_sha256=complete_reference_env_blob(store_dir),  # G07: a live reference needs its env
+            witnesses={
+                "reference_checkout": {
+                    "commit": "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f",
+                    "dirty": False,
+                    "status": "ok",
+                }
+            },
+            ref_env_blob_sha256=complete_reference_env_blob(
+                store_dir
+            ),  # G07: a live reference needs its env
         )
     graded = grade_parity_record(
-        decl_path, parity_store=store_dir, catalog_dir=cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False
+        decl_path,
+        parity_store=store_dir,
+        catalog_dir=cat_dir,
+        as_of="2026-11-24T12:00:00Z",
+        track_run=False,
     )
     return decl_path, graded.result_path, store_dir, cat_dir
 
 
 class TestReportGenerationAndNegativeControls:
-    def _build_graded_fixture(self, tmp_path: Path, *, run_evidence: bool = True) -> tuple[Path, Path, Path, Path]:
+    def _build_graded_fixture(
+        self, tmp_path: Path, *, run_evidence: bool = True
+    ) -> tuple[Path, Path, Path, Path]:
         return _build_graded_fixture(tmp_path, run_evidence=run_evidence)
 
     def test_determinism_hash_links_and_not_computed_sections(self, tmp_path: Path) -> None:
         decl_path, res_path, store_dir, cat_dir = self._build_graded_fixture(tmp_path)
         out1 = tmp_path / "r1.parity.report.json"
         out2 = tmp_path / "r2.parity.report.json"
-        _, rep1 = build_parity_report(res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir, output_path=out1)
-        _, rep2 = build_parity_report(res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir, output_path=out2)
+        _, rep1 = build_parity_report(
+            res_path,
+            decl_path=decl_path,
+            parity_store=store_dir,
+            catalog_dir=cat_dir,
+            output_path=out1,
+        )
+        _, rep2 = build_parity_report(
+            res_path,
+            decl_path=decl_path,
+            parity_store=store_dir,
+            catalog_dir=cat_dir,
+            output_path=out2,
+        )
 
         # Determinism
         assert out1.read_bytes() == out2.read_bytes()
@@ -348,7 +444,10 @@ class TestReportGenerationAndNegativeControls:
         disk_report = json.loads(out1.read_text(encoding="utf-8"))
         badge = disk_report["badge"]
         body_without_badge = {k: v for k, v in disk_report.items() if k != "badge"}
-        assert hashlib.sha256(canonical_report_bytes(body_without_badge)).hexdigest() == badge["t2_sha256"]
+        assert (
+            hashlib.sha256(canonical_report_bytes(body_without_badge)).hexdigest()
+            == badge["t2_sha256"]
+        )
         assert hashlib.sha256(badge["t1"].encode("utf-8")).hexdigest() == badge["t1_sha256"]
 
         # Discrepancies, staleness, and G26 amendments are populated structurally (shadow); audit and provenance remain 'not computed'
@@ -379,26 +478,50 @@ class TestReportGenerationAndNegativeControls:
 
         # NC: hash-cycle test — changing badge must not alter h2
         mutated = json.loads(out1.read_text(encoding="utf-8"))
-        mutated["badge"] = {"t0": "changed", "t1": "changed", "t1_sha256": "0" * 64, "t2_sha256": "0" * 64}
+        mutated["badge"] = {
+            "t0": "changed",
+            "t1": "changed",
+            "t1_sha256": "0" * 64,
+            "t2_sha256": "0" * 64,
+        }
         body_after = {k: v for k, v in mutated.items() if k != "badge"}
         assert hashlib.sha256(canonical_report_bytes(body_after)).hexdigest() == badge["t2_sha256"]
 
     def test_nc_bare_parity_and_unprefixed_passes_lints(self) -> None:
         # Bare 'parity' without kind word/'record'/'report' fails lint
-        issues_bare = lint_rendered_text("Our model achieves parity with upstream.", checks_pending=False)
+        issues_bare = lint_rendered_text(
+            "Our model achieves parity with upstream.", checks_pending=False
+        )
         assert issues_bare
         assert lint_rendered_text("Our parity report shows 4/4.", checks_pending=False) == []
 
         # PASSES without PROVISIONAL while checks_pending=True fails lint
         issues_prov = lint_rendered_text("PASSES WITHIN-TOLERANCE 4/4", checks_pending=True)
         assert issues_prov
-        assert lint_rendered_text("PROVISIONAL · PASSES WITHIN-TOLERANCE 4/4", checks_pending=True) == []
+        assert (
+            lint_rendered_text("PROVISIONAL · PASSES WITHIN-TOLERANCE 4/4", checks_pending=True)
+            == []
+        )
 
     def test_nc_badge_validation_rejects_omitted_axis(self) -> None:
         decl = tomllib.loads(render_declaration_scaffold("bad-t0-v1", impl_name="aminx"))
-        cells = [{"cell_id": "0" * 16, "data_tier": "toy", "pairing": "fixture", "declared_kind": "within_tolerance", "verdict": "pass", "overlays": []}]
+        cells = [
+            {
+                "cell_id": "0" * 16,
+                "data_tier": "toy",
+                "pairing": "fixture",
+                "declared_kind": "within_tolerance",
+                "verdict": "pass",
+                "overlays": [],
+            }
+        ]
         clauses, gates, counts = compute_axes_and_clauses(
-            declaration=decl, cells=cells, active_g_codes=RING0_ACTIVE_G_CODES, baseline_sha="a" * 64, graded_sha="a" * 64, knobs_uncovered=None
+            declaration=decl,
+            cells=cells,
+            active_g_codes=RING0_ACTIVE_G_CODES,
+            baseline_sha="a" * 64,
+            graded_sha="a" * 64,
+            knobs_uncovered=None,
         )
         body = {
             "tool": {"name": "aminx", "revision": "1234567890ab"},
@@ -413,8 +536,12 @@ class TestReportGenerationAndNegativeControls:
         errs = validate_badge(bad_t0, t1, body)
         assert any("knobs not computed" in e or "retrospective" in e for e in errs)
 
-    def test_nc_not_run_and_not_covered_render_partial(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        decl_path, res_path, store_dir, cat_dir = self._build_graded_fixture(tmp_path, run_evidence=False)
+    def test_nc_not_run_and_not_covered_render_partial(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        decl_path, res_path, store_dir, cat_dir = self._build_graded_fixture(
+            tmp_path, run_evidence=False
+        )
         monkeypatch.setenv("BTH_CATALOG_DIR", str(cat_dir))
         _, rep = build_parity_report(res_path, decl_path=decl_path, parity_store=store_dir)
         t0 = rep["badge"]["t0"]
@@ -439,7 +566,9 @@ class TestReportGenerationAndNegativeControls:
         # Keep the revision 11 count from the original result: the forgery is a verdict, not a missing field.
         res_obj["cell_counts"] = {**cnt, "dirty_runs": res_obj["cell_counts"]["dirty_runs"]}
         nc_res_path = tmp_path / "nc.parity.result.json"
-        nc_res_path.write_text(json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        nc_res_path.write_text(
+            json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
         with pytest.raises(ParityVerifyError):
             build_parity_report(nc_res_path, decl_path=decl_path, parity_store=store_dir)
 
@@ -464,20 +593,43 @@ class TestReportGenerationAndNegativeControls:
         assert "not_covered" in html_doc
 
     def test_full_ex20_grade_to_report_build_and_t3_fidelity(self, tmp_path: Path) -> None:
-        decl_path, _res_path, store_dir, cat_dir = self._build_graded_fixture(tmp_path, run_evidence=False)
+        decl_path, _res_path, store_dir, cat_dir = self._build_graded_fixture(
+            tmp_path, run_evidence=False
+        )
         decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
         cid = _cell_id(decl)
         # First declaration has strict atol=1e-6; evidence fails strict, passes after loosening
-        strict_toml = decl_path.read_text(encoding="utf-8").replace("atol = 1e-4", "atol = 1e-6").replace("rtol = 1e-4", "rtol = 0.0")
+        strict_toml = (
+            decl_path.read_text(encoding="utf-8")
+            .replace("atol = 1e-4", "atol = 1e-6")
+            .replace("rtol = 1e-4", "rtol = 0.0")
+        )
         decl_path.write_text(strict_toml, encoding="utf-8")
         res_dir = tmp_path / "ex20"
         res_dir.mkdir()
         (res_dir / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
         d20 = res_dir / "ex20.parity.bth.toml"
         d20.write_text(strict_toml.replace("demo-report-v1", "aminx-parity-v1"), encoding="utf-8")
-        first_decl_res = declare_parity_record(d20, parity_store=store_dir, repo_root=decl_path.parent)
+        first_decl_res = declare_parity_record(
+            d20, parity_store=store_dir, repo_root=decl_path.parent
+        )
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(d20), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-ex20", exit_code=0, status="completed", outcome="pass"),
+            Run(
+                project_slug="demo",
+                command="bth run ev.py",
+                argv=[],
+                git_hash="0" * 40,
+                git_branch="main",
+                git_dirty=False,
+                declaration_blob_sha256=_sha_file(d20),
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                env_completeness="complete",
+                id="r-ex20",
+                exit_code=0,
+                status="completed",
+                outcome="pass",
+            ),
             cat_dir,
         )
         ours_ex20 = {"scores": np.array([1.001], dtype=np.float32)}
@@ -492,9 +644,19 @@ class TestReportGenerationAndNegativeControls:
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
             compared_calls=matching_both_sides(ours_ex20, ref_ex20),
         )
-        d20.write_text(d20.read_text(encoding="utf-8").replace("atol = 1e-6", "atol = 1e-2"), encoding="utf-8")
-        graded = grade_parity_record(d20, parity_store=store_dir, catalog_dir=cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False)
-        _, rep = build_parity_report(graded.result_path, decl_path=d20, parity_store=store_dir, catalog_dir=cat_dir)
+        d20.write_text(
+            d20.read_text(encoding="utf-8").replace("atol = 1e-6", "atol = 1e-2"), encoding="utf-8"
+        )
+        graded = grade_parity_record(
+            d20,
+            parity_store=store_dir,
+            catalog_dir=cat_dir,
+            as_of="2026-11-24T12:00:00Z",
+            track_run=False,
+        )
+        _, rep = build_parity_report(
+            graded.result_path, decl_path=d20, parity_store=store_dir, catalog_dir=cat_dir
+        )
         assert "as registered: FAILS WITHIN-TOLERANCE 0/1" in rep["badge"]["t0"]
         assert "as registered: FAILS WITHIN-TOLERANCE 0/1" in rep["badge"]["t1"]
 
@@ -509,45 +671,93 @@ class TestReportGenerationAndNegativeControls:
         rep_schema = load_schema("parity_report.v1.json")
         jsonschema.validate(instance=rep, schema=rep_schema)
 
-        t3_data = json.loads((ParityStore(store_dir).root / "bundles" / "aminx-parity-v1.parity.bundle.json").read_text(encoding="utf-8"))
+        t3_data = json.loads(
+            (
+                ParityStore(store_dir).root / "bundles" / "aminx-parity-v1.parity.bundle.json"
+            ).read_text(encoding="utf-8")
+        )
         decl_shas = {d["sha256"] for d in t3_data["declarations"]}
         assert first_decl_res.declaration_sha256 in decl_shas
         # Distinct ours and reference entries even when input sha is shared
-        assert {(i["sha256"], i["side"]) for i in t3_data["inputs"]} == {("a" * 64, "ours"), ("a" * 64, "reference")}
-        assert {(a["side"], a["name"]) for a in t3_data["arrays"]} == {("ours", "scores"), ("reference", "scores")}
+        assert {(i["sha256"], i["side"]) for i in t3_data["inputs"]} == {
+            ("a" * 64, "ours"),
+            ("a" * 64, "reference"),
+        }
+        assert {(a["side"], a["name"]) for a in t3_data["arrays"]} == {
+            ("ours", "scores"),
+            ("reference", "scores"),
+        }
 
-    def test_report_lint_error_from_renderers_and_non_provisional_bypass_blocked(self, tmp_path: Path) -> None:
+    def test_report_lint_error_from_renderers_and_non_provisional_bypass_blocked(
+        self, tmp_path: Path
+    ) -> None:
         decl_path, res_path, store_dir, cat_dir = self._build_graded_fixture(tmp_path)
-        _, rep = build_parity_report(res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir)
+        _, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
 
         # NON-PROVISIONAL must NOT satisfy PROVISIONAL check
-        assert lint_rendered_text("NON-PROVISIONAL · PASSES WITHIN-TOLERANCE 1/1", checks_pending=True)
+        assert lint_rendered_text(
+            "NON-PROVISIONAL · PASSES WITHIN-TOLERANCE 1/1", checks_pending=True
+        )
         assert lint_rendered_text("Our parity records show 4/4.", checks_pending=False) == []
 
         # render_report_markdown & render_report_html raise ReportLintError on bare "parity"
-        bad_rep = _recompute_badge(json.loads(json.dumps(rep)) | {"discrepancies": "achieves parity on toy"})
+        bad_rep = _recompute_badge(
+            json.loads(json.dumps(rep)) | {"discrepancies": "achieves parity on toy"}
+        )
         with pytest.raises(ReportLintError, match="bare 'parity'"):
             render_report_markdown(bad_rep)
         with pytest.raises(ReportLintError, match="bare 'parity'"):
             render_report_html(bad_rep)
 
         # build_parity_report raises ReportLintError when bare 'parity' enters rendered badge via tool name
-        bad_decl = decl_path.read_text(encoding="utf-8").replace('name = "aminx"', 'name = "tool achieves parity"')
+        bad_decl = decl_path.read_text(encoding="utf-8").replace(
+            'name = "aminx"', 'name = "tool achieves parity"'
+        )
         bad_dpath = decl_path.parent / "bad_lint.parity.bth.toml"
         bad_dpath.write_text(bad_decl, encoding="utf-8")
-        g_bad = grade_parity_record(bad_dpath, parity_store=store_dir, catalog_dir=cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False)
+        g_bad = grade_parity_record(
+            bad_dpath,
+            parity_store=store_dir,
+            catalog_dir=cat_dir,
+            as_of="2026-11-24T12:00:00Z",
+            track_run=False,
+        )
         with pytest.raises(ReportLintError):
-            build_parity_report(g_bad.result_path, decl_path=bad_dpath, parity_store=store_dir, catalog_dir=cat_dir)
+            build_parity_report(
+                g_bad.result_path, decl_path=bad_dpath, parity_store=store_dir, catalog_dir=cat_dir
+            )
 
     def test_validate_badge_failures_exploratory_and_nonhex_rev(self) -> None:
         decl = tomllib.loads(render_declaration_scaffold("badge-checks-v1", impl_name="aminx!"))
-        cells = [{"cell_id": "0" * 16, "data_tier": "toy", "pairing": "fixture", "declared_kind": "within_tolerance", "verdict": "pass", "overlays": []}]
+        cells = [
+            {
+                "cell_id": "0" * 16,
+                "data_tier": "toy",
+                "pairing": "fixture",
+                "declared_kind": "within_tolerance",
+                "verdict": "pass",
+                "overlays": [],
+            }
+        ]
         clauses, gates, counts = compute_axes_and_clauses(
-            declaration=decl, cells=cells, active_g_codes=RING0_ACTIVE_G_CODES, baseline_sha="a" * 64, graded_sha="b" * 64
+            declaration=decl,
+            cells=cells,
+            active_g_codes=RING0_ACTIVE_G_CODES,
+            baseline_sha="a" * 64,
+            graded_sha="b" * 64,
         )
         body = {
             "standard_version": "1.0.0",
-            "parity_metadata": {"layer_under_test": "model", "badge_min_tier": "toy", "instrumentation": "instrumented", "mode": "exploratory", "has_owner_stated_tolerance": True, "control": False},
+            "parity_metadata": {
+                "layer_under_test": "model",
+                "badge_min_tier": "toy",
+                "instrumentation": "instrumented",
+                "mode": "exploratory",
+                "has_owner_stated_tolerance": True,
+                "control": False,
+            },
             "tool": {"name": "aminx!", "revision": "failed:not_a_repo", "third_party": False},
             "references": decl["reference"],
             "cells": cells,
@@ -568,18 +778,31 @@ class TestReportGenerationAndNegativeControls:
         t1_ok = render_t1(body, "b" * 64)
         t0_ok = render_t0(body, "c" * 64)
         assert validate_badge(t0_ok, t1_ok, body) == []
-        assert any("EXPLORATORY" in e for e in validate_badge(t0_ok.replace("EXPLORATORY · ", ""), t1_ok, body))
-        assert any("owner-stated tolerance" in e for e in validate_badge(t0_ok, t1_ok.replace("owner-stated tolerance · ", ""), body))
+        assert any(
+            "EXPLORATORY" in e
+            for e in validate_badge(t0_ok.replace("EXPLORATORY · ", ""), t1_ok, body)
+        )
+        assert any(
+            "owner-stated tolerance" in e
+            for e in validate_badge(t0_ok, t1_ok.replace("owner-stated tolerance · ", ""), body)
+        )
 
     def test_html_xss_md_pipe_escaping_and_mismatched_decl_rejected(self, tmp_path: Path) -> None:
         decl_path, res_path, store_dir, cat_dir = self._build_graded_fixture(tmp_path)
-        _, rep = build_parity_report(res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir)
+        _, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
 
         # Mismatched declaration rejected by build_parity_report
         other_decl = decl_path.parent / "other.parity.bth.toml"
-        other_decl.write_text(decl_path.read_text(encoding="utf-8").replace("demo-report-v1", "other-report-v1"), encoding="utf-8")
+        other_decl.write_text(
+            decl_path.read_text(encoding="utf-8").replace("demo-report-v1", "other-report-v1"),
+            encoding="utf-8",
+        )
         with pytest.raises(ValueError, match="record_id"):
-            build_parity_report(res_path, decl_path=other_decl, parity_store=store_dir, catalog_dir=cat_dir)
+            build_parity_report(
+                res_path, decl_path=other_decl, parity_store=store_dir, catalog_dir=cat_dir
+            )
 
         # HTML escapes <script> and MD escapes | in table cells
         xss_rep = json.loads(json.dumps(rep))
@@ -615,25 +838,65 @@ class TestReportGenerationAndNegativeControls:
             ],
             exit_on_error=False,
         )
-        app(["parity", "report", "render", str(rep_out), "--format", "md", "--out", str(md_out)], exit_on_error=False)
+        app(
+            ["parity", "report", "render", str(rep_out), "--format", "md", "--out", str(md_out)],
+            exit_on_error=False,
+        )
         assert rep_out.is_file()
         assert md_out.is_file()
 
         # Subprocess HTML render + CLI error paths exit 1 cleanly
-        proc_html = _run_bth_cli("parity", "report", "render", str(rep_out), "--format", "html", "--out", str(html_out), cwd=tmp_path)
+        proc_html = _run_bth_cli(
+            "parity",
+            "report",
+            "render",
+            str(rep_out),
+            "--format",
+            "html",
+            "--out",
+            str(html_out),
+            cwd=tmp_path,
+        )
         assert proc_html.returncode == 0 and "<table>" in html_out.read_text(encoding="utf-8")
 
-        assert _run_bth_cli("parity", "report", "render", str(rep_out), "--format", "xml", cwd=tmp_path).returncode == 1
-        assert _run_bth_cli("parity", "report", "render", str(tmp_path / "missing.json"), cwd=tmp_path).returncode == 1
+        assert (
+            _run_bth_cli(
+                "parity", "report", "render", str(rep_out), "--format", "xml", cwd=tmp_path
+            ).returncode
+            == 1
+        )
+        assert (
+            _run_bth_cli(
+                "parity", "report", "render", str(tmp_path / "missing.json"), cwd=tmp_path
+            ).returncode
+            == 1
+        )
         bad_json = tmp_path / "bad.json"
         bad_json.write_text("{not-json", encoding="utf-8")
-        assert _run_bth_cli("parity", "report", "render", str(bad_json), cwd=tmp_path).returncode == 1
-        assert _run_bth_cli("parity", "report", "build", str(bad_json), "--decl-path", str(decl_path), cwd=tmp_path).returncode == 1
+        assert (
+            _run_bth_cli("parity", "report", "render", str(bad_json), cwd=tmp_path).returncode == 1
+        )
+        assert (
+            _run_bth_cli(
+                "parity",
+                "report",
+                "build",
+                str(bad_json),
+                "--decl-path",
+                str(decl_path),
+                cwd=tmp_path,
+            ).returncode
+            == 1
+        )
 
 
 class TestReportCoreAndDisclosureTiers:
-    def test_b2_edit_result_then_build_report_refused(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path, run_evidence=False)
+    def test_b2_edit_result_then_build_report_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(
+            tmp_path, run_evidence=False
+        )
         monkeypatch.setenv("BTH_CATALOG_DIR", str(cat_dir))
         res_obj = json.loads(res_path.read_text(encoding="utf-8"))
         # Hand-edit axes.result.value to PASSES and cells[0]["verdict"] to pass
@@ -647,24 +910,42 @@ class TestReportCoreAndDisclosureTiers:
         decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
         rep_path = decl_path.parent / "demo.parity.report.json"
         _, rep = build_parity_report(
-            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir, output_path=rep_path
+            res_path,
+            decl_path=decl_path,
+            parity_store=store_dir,
+            catalog_dir=cat_dir,
+            output_path=rep_path,
         )
         # S4: parity_store recorded in report_body and T3 bundle
         from bathos.parity.pathdisplay import display_path
 
-        assert rep["parity_store"] == {"path": display_path(str(store_dir.resolve())), "layer": "cli_arg"}
+        assert rep["parity_store"] == {
+            "path": display_path(str(store_dir.resolve())),
+            "layer": "cli_arg",
+        }
         store = ParityStore(store_dir)
         t3_obj = json.loads(store.get_bytes(rep["bundle_sha256"]).decode("utf-8"))
         assert t3_obj["parity_store"] == rep["parity_store"]
 
         # API verify succeeds (with companion discovery and explicit args)
         info = verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)
-        assert info["verified"] is True and info["result_verified"] is True and info["present_members"] >= 1
+        assert (
+            info["verified"] is True
+            and info["result_verified"] is True
+            and info["present_members"] >= 1
+        )
 
         # CLI `bth parity report verify` succeeds + --json
         proc_v = _run_bth_cli(
-            "parity", "report", "verify", str(rep_path),
-            "--parity-store", str(store_dir), "--catalog-dir", str(cat_dir), "--json",
+            "parity",
+            "report",
+            "verify",
+            str(rep_path),
+            "--parity-store",
+            str(store_dir),
+            "--catalog-dir",
+            str(cat_dir),
+            "--json",
             cwd=tmp_path,
         )
         assert proc_v.returncode == 0
@@ -702,15 +983,30 @@ class TestReportCoreAndDisclosureTiers:
         store.blob_path(rep["bundle_sha256"]).unlink()
         with pytest.raises(ParityReportVerifyError, match="TIER_LINK_BROKEN:T3"):
             verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)
-        assert _run_bth_cli(
-            "parity", "report", "verify", str(rep_path),
-            "--parity-store", str(store_dir), "--catalog-dir", str(cat_dir),
-            cwd=tmp_path,
-        ).returncode == 1
+        assert (
+            _run_bth_cli(
+                "parity",
+                "report",
+                "verify",
+                str(rep_path),
+                "--parity-store",
+                str(store_dir),
+                "--catalog-dir",
+                str(cat_dir),
+                cwd=tmp_path,
+            ).returncode
+            == 1
+        )
 
     def test_s7_rev9_badge_multiclause_smoke_and_within_tolerance_lint(self) -> None:
         # Rev 9 L2260: `parity within-tolerance` and `parity within tolerance` allowed; bare `parity` rejected
-        assert lint_rendered_text("Achieved parity within-tolerance and parity within tolerance.", checks_pending=False) == []
+        assert (
+            lint_rendered_text(
+                "Achieved parity within-tolerance and parity within tolerance.",
+                checks_pending=False,
+            )
+            == []
+        )
         assert lint_rendered_text("Achieved parity on smoke.", checks_pending=False)
         assert lint_rendered_text("Achieved within-tolerance parity.", checks_pending=False)
 
@@ -718,8 +1014,22 @@ class TestReportCoreAndDisclosureTiers:
         decl = tomllib.loads(render_declaration_scaffold("rev9-mc-v1", impl_name="aminx"))
         decl["parity"]["badge_min_tier"] = "smoke"
         cells = [
-            {"cell_id": "a" * 16, "data_tier": "smoke", "pairing": "fixture", "declared_kind": "within_tolerance", "verdict": "not_run", "overlays": []},
-            {"cell_id": "b" * 16, "data_tier": "smoke", "pairing": "fixture", "declared_kind": "behavioural", "verdict": "pass", "overlays": []},
+            {
+                "cell_id": "a" * 16,
+                "data_tier": "smoke",
+                "pairing": "fixture",
+                "declared_kind": "within_tolerance",
+                "verdict": "not_run",
+                "overlays": [],
+            },
+            {
+                "cell_id": "b" * 16,
+                "data_tier": "smoke",
+                "pairing": "fixture",
+                "declared_kind": "behavioural",
+                "verdict": "pass",
+                "overlays": [],
+            },
         ]
         clauses, gates, counts = compute_axes_and_clauses(
             declaration=decl,
@@ -732,7 +1042,14 @@ class TestReportCoreAndDisclosureTiers:
         )
         body = {
             "standard_version": "1.0.0",
-            "parity_metadata": {"layer_under_test": "model", "badge_min_tier": "smoke", "instrumentation": "instrumented", "mode": "confirmatory", "has_owner_stated_tolerance": False, "control": False},
+            "parity_metadata": {
+                "layer_under_test": "model",
+                "badge_min_tier": "smoke",
+                "instrumentation": "instrumented",
+                "mode": "confirmatory",
+                "has_owner_stated_tolerance": False,
+                "control": False,
+            },
             "tool": {"name": "aminx", "revision": "1234567890ab" + "0" * 28, "third_party": False},
             "references": decl["reference"],
             "cells": cells,
@@ -745,7 +1062,10 @@ class TestReportCoreAndDisclosureTiers:
         t1 = render_t1(body, "a" * 64)
         h1 = hashlib.sha256(t1.encode("utf-8")).hexdigest()
         t0 = render_t0(body, h1)
-        assert "NO RESULT WITHIN-TOLERANCE 0/1, partial (1 not run); PASSES BEHAVIOURAL 1/1 · partial (2 knobs uncovered)" in t0
+        assert (
+            "NO RESULT WITHIN-TOLERANCE 0/1, partial (1 not run); PASSES BEHAVIOURAL 1/1 · partial (2 knobs uncovered)"
+            in t0
+        )
         assert "tier smoke" in t1
         assert "knobs 3/5" in t1
         assert validate_badge(t0, t1, body) == []
@@ -781,7 +1101,9 @@ class TestReportCoreAndDisclosureTiers:
                 git_branch="main",
                 git_dirty=False,
                 declaration_blob_sha256=_sha_file(decl_path),
-                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                env_completeness="complete",
                 id="r-fail",
                 exit_code=0,
                 status="completed",
@@ -873,7 +1195,9 @@ class TestReportCoreAndDisclosureTiers:
 
         # 1. upstream_live with reference_arrays in manifest -> reference_source=="evidence_bundle", reference_self_reported==True
         (tmp_path / "live").mkdir()
-        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path / "live", run_evidence=True)
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(
+            tmp_path / "live", run_evidence=True
+        )
         res_obj = json.loads(res_path.read_text(encoding="utf-8"))
         assert res_obj["cells"][0]["reference_source"] == "evidence_bundle"
         assert res_obj["cells"][0]["evidence_level"] == "self_reported"
@@ -915,7 +1239,22 @@ class TestReportCoreAndDisclosureTiers:
         declare_parity_record(s_decl_path, parity_store=s_store_dir)
         s_cid = _cell_id(s_decl)
         write_run(
-            Run(project_slug="demo", command="bth run ev.py", argv=[], git_hash="0" * 40, git_branch="main", git_dirty=False, declaration_blob_sha256=_sha_file(s_decl_path), epistemic_class="confirmatory", stage_name="validation", env_completeness="complete", id="r-sealed", exit_code=0, status="completed", outcome="pass"),
+            Run(
+                project_slug="demo",
+                command="bth run ev.py",
+                argv=[],
+                git_hash="0" * 40,
+                git_branch="main",
+                git_dirty=False,
+                declaration_blob_sha256=_sha_file(s_decl_path),
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                env_completeness="complete",
+                id="r-sealed",
+                exit_code=0,
+                status="completed",
+                outcome="pass",
+            ),
             s_cat_dir,
         )
         s_ours = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
@@ -930,12 +1269,19 @@ class TestReportCoreAndDisclosureTiers:
             compared_calls=matching_both_sides(s_ours, s_ours),
         )
         g_sealed = grade_parity_record(
-            s_decl_path, parity_store=s_store_dir, catalog_dir=s_cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False
+            s_decl_path,
+            parity_store=s_store_dir,
+            catalog_dir=s_cat_dir,
+            as_of="2026-11-24T12:00:00Z",
+            track_run=False,
         )
         assert g_sealed.result["cells"][0]["reference_source"] == "sealed_dump"
         assert g_sealed.result["cells"][0]["evidence_level"] == "self_reported"
         _, rep_sealed = build_parity_report(
-            g_sealed.result_path, decl_path=s_decl_path, parity_store=s_store_dir, catalog_dir=s_cat_dir
+            g_sealed.result_path,
+            decl_path=s_decl_path,
+            parity_store=s_store_dir,
+            catalog_dir=s_cat_dir,
         )
         assert rep_sealed["parity_metadata"]["reference_self_reported"] is False
         assert "reference self-reported" not in rep_sealed["badge"]["t0"]
@@ -943,7 +1289,9 @@ class TestReportCoreAndDisclosureTiers:
 
         # 3. Derived evidence_level: "none" when not_run; "reexecuted" when reexecuted hook propagates
         (tmp_path / "nr").mkdir()
-        nr_decl_path, nr_res_path, nr_store, nr_cat = _build_graded_fixture(tmp_path / "nr", run_evidence=False)
+        nr_decl_path, nr_res_path, nr_store, nr_cat = _build_graded_fixture(
+            tmp_path / "nr", run_evidence=False
+        )
         nr_res = json.loads(nr_res_path.read_text(encoding="utf-8"))
         assert nr_res["cells"][0]["evidence_level"] == "none"
 
@@ -982,7 +1330,7 @@ class TestReportCoreAndDisclosureTiers:
         wsha = hashlib.sha256(wbytes).hexdigest()
 
         decl_text = decl_path.read_text(encoding="utf-8") + (
-            '\n[implementation.weights]\n'
+            "\n[implementation.weights]\n"
             'artifact_path = "data/weights/example.eqx.zst"\n'
             f'artifact_sha256 = "{wsha}"\n'
             'source_checkpoint_status = "attested_only_source_deleted"\n'
@@ -1013,13 +1361,19 @@ class TestReportCoreAndDisclosureTiers:
         t1_missing = " · ".join(s for s in t1_segs if s != "weights attested-only")
         errs = validate_badge(rep["badge"]["t0"], t1_missing, report_body)
         assert any("weights attested-only" in e for e in errs)
-        errs_t0 = validate_badge(rep["badge"]["t0"] + " · weights attested-only", rep["badge"]["t1"], report_body)
+        errs_t0 = validate_badge(
+            rep["badge"]["t0"] + " · weights attested-only", rep["badge"]["t1"], report_body
+        )
         assert any("T0 must not contain 'weights attested-only'" in e for e in errs_t0)
 
         md = render_report_markdown(rep)
         html_doc = render_report_html(rep)
         # Assert "Weights provenance" line specifically in T2 body isolated from T1 badge line
-        md_body_lines = [ln for ln in md.splitlines() if not ln.startswith("- **T0 Badge:**") and not ln.startswith("- **T1 Badge:**")]
+        md_body_lines = [
+            ln
+            for ln in md.splitlines()
+            if not ln.startswith("- **T0 Badge:**") and not ln.startswith("- **T1 Badge:**")
+        ]
         assert any("Weights provenance" in ln and "attested-only" in ln for ln in md_body_lines)
         assert "<strong>Weights provenance:</strong> attested-only" in html_doc
 
@@ -1032,7 +1386,7 @@ class TestReportCoreAndDisclosureTiers:
         wfile_local.parent.mkdir(parents=True)
         wfile_local.write_bytes(wbytes)
         decl_local_text = decl_local.read_text(encoding="utf-8") + (
-            '\n[implementation.weights]\n'
+            "\n[implementation.weights]\n"
             'artifact_path = "data/weights/example.eqx.zst"\n'
             f'artifact_sha256 = "{wsha}"\n'
             'source_checkpoint_status = "rederived"\n'
@@ -1058,9 +1412,14 @@ class TestReportCoreAndDisclosureTiers:
         assert "weights attested-only" not in rep_local["badge"]["t0"].split(" · ")
         md_local = render_report_markdown(rep_local)
         md_local_body_lines = [
-            ln for ln in md_local.splitlines() if not ln.startswith("- **T0 Badge:**") and not ln.startswith("- **T1 Badge:**")
+            ln
+            for ln in md_local.splitlines()
+            if not ln.startswith("- **T0 Badge:**") and not ln.startswith("- **T1 Badge:**")
         ]
-        assert any("Weights provenance" in ln and "rederived" in ln and "attested-only" not in ln for ln in md_local_body_lines)
+        assert any(
+            "Weights provenance" in ln and "rederived" in ln and "attested-only" not in ln
+            for ln in md_local_body_lines
+        )
         html_local = render_report_html(rep_local)
         assert "<strong>Weights provenance:</strong> rederived" in html_local
 
@@ -1081,7 +1440,9 @@ class TestReportCoreAndDisclosureTiers:
                 git_branch="main",
                 git_dirty=False,
                 declaration_blob_sha256=_sha_file(decl_path),
-                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                env_completeness="complete",
                 id="r-reexec-manifest",
                 exit_code=0,
                 status="completed",
@@ -1103,18 +1464,28 @@ class TestReportCoreAndDisclosureTiers:
             evidence_level="reexecuted",
         )
         g_re = grade_parity_record(
-            decl_path, parity_store=store_dir, catalog_dir=cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False
+            decl_path,
+            parity_store=store_dir,
+            catalog_dir=cat_dir,
+            as_of="2026-11-24T12:00:00Z",
+            track_run=False,
         )
         assert g_re.result["cells"][0]["evidence_level"] == "reexecuted"
-        _, rep_re = build_parity_report(g_re.result_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir)
+        _, rep_re = build_parity_report(
+            g_re.result_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
         assert rep_re["evidence_level"] == "reexecuted"
         assert "reexecuted" in rep_re["badge"]["t0"].split(" · ")
         assert "reexecuted" in rep_re["badge"]["t1"].split(" · ")
 
         # 2. All-not_run record (evidence_level == "none") prints 'no evidence', never 'self-reported'
         (tmp_path / "none").mkdir()
-        d_none, r_none, st_none, cat_none = _build_graded_fixture(tmp_path / "none", run_evidence=False)
-        _, rep_none = build_parity_report(r_none, decl_path=d_none, parity_store=st_none, catalog_dir=cat_none)
+        d_none, r_none, st_none, cat_none = _build_graded_fixture(
+            tmp_path / "none", run_evidence=False
+        )
+        _, rep_none = build_parity_report(
+            r_none, decl_path=d_none, parity_store=st_none, catalog_dir=cat_none
+        )
         assert rep_none["evidence_level"] == "none"
         t0_none = rep_none["badge"]["t0"].split(" · ")
         t1_none = rep_none["badge"]["t1"].split(" · ")
@@ -1127,7 +1498,9 @@ class TestReportCoreAndDisclosureTiers:
         errs = validate_badge(bad_t0, rep_none["badge"]["t1"], body_none)
         assert any("no evidence" in e for e in errs)
 
-    def test_item_d_report_requires_grader_version(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_item_d_report_requires_grader_version(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
         monkeypatch.setattr("bathos.parity.report.grade_parity_record", lambda *_a, **_k: None)
         res_obj = json.loads(res_path.read_text(encoding="utf-8"))
@@ -1140,7 +1513,9 @@ class TestReportCoreAndDisclosureTiers:
             mut_path = tmp_path / "no_ver.parity.result.json"
             mut_path.write_text(json.dumps(mut, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             with pytest.raises(ParityReportVerifyError, match="grader_version"):
-                build_parity_report(mut_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir)
+                build_parity_report(
+                    mut_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+                )
 
     def test_item_e_superseded_runs_t1_qualifier(self, tmp_path: Path) -> None:
         from datetime import UTC, datetime
@@ -1148,7 +1523,9 @@ class TestReportCoreAndDisclosureTiers:
         from bathos.compact import compact
         from bathos.supersession import add_supersession_edge
 
-        decl_path, _res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path, run_evidence=False)
+        decl_path, _res_path, store_dir, cat_dir = _build_graded_fixture(
+            tmp_path, run_evidence=False
+        )
         decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
         cid = _cell_id(decl)
         write_run(
@@ -1160,7 +1537,9 @@ class TestReportCoreAndDisclosureTiers:
                 git_branch="main",
                 git_dirty=False,
                 declaration_blob_sha256=_sha_file(decl_path),
-                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                env_completeness="complete",
                 id="r-fail-e",
                 timestamp=_after_declare(datetime(2026, 11, 25, 9, 0, tzinfo=UTC)),
                 exit_code=1,
@@ -1178,7 +1557,9 @@ class TestReportCoreAndDisclosureTiers:
                 git_branch="main",
                 git_dirty=False,
                 declaration_blob_sha256=_sha_file(decl_path),
-                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                env_completeness="complete",
                 id="r-pass-e",
                 timestamp=_after_declare(datetime(2026, 11, 25, 10, 0, tzinfo=UTC)),
                 exit_code=0,
@@ -1210,11 +1591,24 @@ class TestReportCoreAndDisclosureTiers:
             compared_calls=matching_both_sides(ours_e, ref_e),
         )
         compact(cat_dir)
-        add_supersession_edge("run", "r-fail-e", "run", "r-pass-e", "retried after transient failure", catalog_dir=cat_dir)
-        graded = grade_parity_record(
-            decl_path, parity_store=store_dir, catalog_dir=cat_dir, as_of="2026-11-25T11:00:00Z", track_run=False
+        add_supersession_edge(
+            "run",
+            "r-fail-e",
+            "run",
+            "r-pass-e",
+            "retried after transient failure",
+            catalog_dir=cat_dir,
         )
-        _, rep = build_parity_report(graded.result_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir)
+        graded = grade_parity_record(
+            decl_path,
+            parity_store=store_dir,
+            catalog_dir=cat_dir,
+            as_of="2026-11-25T11:00:00Z",
+            track_run=False,
+        )
+        _, rep = build_parity_report(
+            graded.result_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
         assert rep["parity_metadata"]["superseded_runs_count"] == 1
         t0_segs = rep["badge"]["t0"].split(" · ")
         t1_segs = rep["badge"]["t1"].split(" · ")
@@ -1222,7 +1616,9 @@ class TestReportCoreAndDisclosureTiers:
         assert not any(s.startswith("superseded runs (") for s in t0_segs)
         body = {k: v for k, v in rep.items() if k != "badge"}
         t1_missing = " · ".join(s for s in t1_segs if s != "superseded runs (1)")
-        assert any("superseded runs (1)" in e for e in validate_badge(rep["badge"]["t0"], t1_missing, body))
+        assert any(
+            "superseded runs (1)" in e for e in validate_badge(rep["badge"]["t0"], t1_missing, body)
+        )
 
     def test_finding2_verify_report_refuses_tampered_parity_metadata_with_recomputed_tier_hashes(
         self, tmp_path: Path
@@ -1239,7 +1635,7 @@ class TestReportCoreAndDisclosureTiers:
         decl_path.write_text(
             decl_path.read_text(encoding="utf-8")
             + (
-                '\n[implementation.weights]\n'
+                "\n[implementation.weights]\n"
                 'artifact_path = "data/weights/example.eqx.zst"\n'
                 f'artifact_sha256 = "{wsha}"\n'
                 'source_checkpoint_status = "attested_only"\n'
@@ -1261,7 +1657,10 @@ class TestReportCoreAndDisclosureTiers:
             catalog_dir=cat_dir,
         )
         # Positive check
-        assert verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)["verified"] is True
+        assert (
+            verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)["verified"]
+            is True
+        )
 
         # Mutate parity_metadata + evidence_level and recompute T0/T1/T2 hashes so in-memory chain passes
         tampered = json.loads(rep_path.read_text(encoding="utf-8"))
@@ -1290,7 +1689,7 @@ class TestReportCoreAndDisclosureTiers:
         decl_path.write_text(
             decl_path.read_text(encoding="utf-8")
             + (
-                '\n[implementation.weights]\n'
+                "\n[implementation.weights]\n"
                 'artifact_path = "data/weights/w.bin"\n'
                 f'artifact_sha256 = "{wsha}"\n'
                 'source_checkpoint_status = "attested_only"\n'
@@ -1299,19 +1698,31 @@ class TestReportCoreAndDisclosureTiers:
         )
         declare_parity_record(decl_path, parity_store=store_dir)
         graded = grade_parity_record(
-            decl_path, parity_store=store_dir, catalog_dir=cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False
+            decl_path,
+            parity_store=store_dir,
+            catalog_dir=cat_dir,
+            as_of="2026-11-24T12:00:00Z",
+            track_run=False,
         )
-        _, rep = build_parity_report(graded.result_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir)
+        _, rep = build_parity_report(
+            graded.result_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
         assert "weights attested-only" in rep["badge"]["t1"].split(" · ")
         assert "weights attested-only" not in rep["badge"]["t0"].split(" · ")
         md = render_report_markdown(rep)
-        md_body_lines = [ln for ln in md.splitlines() if not ln.startswith("- **T0 Badge:**") and not ln.startswith("- **T1 Badge:**")]
+        md_body_lines = [
+            ln
+            for ln in md.splitlines()
+            if not ln.startswith("- **T0 Badge:**") and not ln.startswith("- **T1 Badge:**")
+        ]
         assert any("Weights provenance" in ln for ln in md_body_lines)
 
         # 2. Missing [implementation.weights] omits Weights provenance line
         (tmp_path / "none").mkdir()
         d_none, r_none, st_none, cat_none = _build_graded_fixture(tmp_path / "none")
-        _, rep_none = build_parity_report(r_none, decl_path=d_none, parity_store=st_none, catalog_dir=cat_none)
+        _, rep_none = build_parity_report(
+            r_none, decl_path=d_none, parity_store=st_none, catalog_dir=cat_none
+        )
         assert "Weights provenance" not in render_report_markdown(rep_none)
 
         # 3. Invalid weights_status in report fails closed
@@ -1327,19 +1738,27 @@ class TestReportCoreAndDisclosureTiers:
         # 4. Omitted source_checkpoint_status in [implementation.weights] fails closed in build_parity_report
         bad_decl = decl_path.parent / "bad_weights.parity.bth.toml"
         bad_decl.write_text(
-            decl_path.read_text(encoding="utf-8").replace('source_checkpoint_status = "attested_only"\n', ""),
+            decl_path.read_text(encoding="utf-8").replace(
+                'source_checkpoint_status = "attested_only"\n', ""
+            ),
             encoding="utf-8",
         )
         res_for_bad = json.loads(graded.result_path.read_text(encoding="utf-8"))
         res_for_bad["record_sha256"] = hashlib.sha256(bad_decl.read_bytes()).hexdigest()
         bad_res_path = decl_path.parent / "bad_weights.parity.result.json"
-        bad_res_path.write_text(json.dumps(res_for_bad, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        bad_res_path.write_text(
+            json.dumps(res_for_bad, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr("bathos.parity.report.grade_parity_record", lambda *_a, **_k: None)
             with pytest.raises(ParityReportVerifyError, match="source_checkpoint_status"):
-                build_parity_report(bad_res_path, decl_path=bad_decl, parity_store=store_dir, catalog_dir=cat_dir)
+                build_parity_report(
+                    bad_res_path, decl_path=bad_decl, parity_store=store_dir, catalog_dir=cat_dir
+                )
 
-    def test_finding4_dirty_evidence_run_labels_t0_t1_t2_and_enforced_in_memory(self, tmp_path: Path) -> None:
+    def test_finding4_dirty_evidence_run_labels_t0_t1_t2_and_enforced_in_memory(
+        self, tmp_path: Path
+    ) -> None:
         from bathos.parity.report import verify_report_tier_chain_in_memory
 
         repo = tmp_path / "repo"
@@ -1369,7 +1788,9 @@ class TestReportCoreAndDisclosureTiers:
                 git_branch="main",
                 git_dirty=True,
                 declaration_blob_sha256=_sha_file(decl_path),
-                epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                env_completeness="complete",
                 id="r-dirty-1",
                 exit_code=0,
                 status="completed",
@@ -1393,7 +1814,11 @@ class TestReportCoreAndDisclosureTiers:
         # G07: a dirty implementation tree needs a pin snapshot (the pin-record copy, WP12c).
         write_pin_copy(store_dir, "r-dirty-1")
         graded = grade_parity_record(
-            decl_path, parity_store=store_dir, catalog_dir=cat_dir, as_of="2026-11-24T12:00:00Z", track_run=False
+            decl_path,
+            parity_store=store_dir,
+            catalog_dir=cat_dir,
+            as_of="2026-11-24T12:00:00Z",
+            track_run=False,
         )
         assert graded.result["cells"][0]["verdict"] == "pass"
         assert graded.result["has_dirty_evidence_run"] is True
@@ -1424,19 +1849,29 @@ class TestReportCoreAndDisclosureTiers:
         # Enforced by validate_badge if 'dirty runs (1)' is stripped from T1
         body = {k: v for k, v in rep.items() if k != "badge"}
         t1_no_qual = " · ".join(s for s in rep["badge"]["t1"].split(" · ") if s != "dirty runs (1)")
-        assert any("dirty runs (1)" in e for e in validate_badge(rep["badge"]["t0"], t1_no_qual, body))
+        assert any(
+            "dirty runs (1)" in e for e in validate_badge(rep["badge"]["t0"], t1_no_qual, body)
+        )
         tampered_t1 = dict(rep)
         tampered_t1["badge"] = {**rep["badge"], "t1": t1_no_qual}
         with pytest.raises(ParityReportVerifyError):
             verify_report_tier_chain_in_memory(tampered_t1)
 
-        assert verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)["verified"] is True
+        assert (
+            verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)["verified"]
+            is True
+        )
 
         # Revision 11: k is recomputed from environment.evidence_runs[] (spec §9.3.4). The rendered badge
         # carries k = 1; a body with three dirty runs must fail validation on the token...
         three_dirty = copy.deepcopy(body)
         three_dirty["environment"]["evidence_runs"] = [
-            {**body["environment"]["evidence_runs"][0], "run_id": f"dirty-{i}", "git_dirty": True, "is_hidden": False}
+            {
+                **body["environment"]["evidence_runs"][0],
+                "run_id": f"dirty-{i}",
+                "git_dirty": True,
+                "is_hidden": False,
+            }
             for i in range(3)
         ]
         errs_three = validate_badge(rep["badge"]["t0"], rep["badge"]["t1"], three_dirty)
@@ -1454,9 +1889,14 @@ class TestReportCoreAndDisclosureTiers:
         # A run whose git_hash is "unknown" counts as dirty (spec §3.11.2), so the k = 1 token still validates.
         unknown = copy.deepcopy(body)
         unknown["environment"]["evidence_runs"] = [
-            {**er, "git_dirty": False, "git_hash": "unknown"} for er in body["environment"]["evidence_runs"]
+            {**er, "git_dirty": False, "git_hash": "unknown"}
+            for er in body["environment"]["evidence_runs"]
         ]
-        assert not [e for e in validate_badge(rep["badge"]["t0"], rep["badge"]["t1"], unknown) if "dirty runs" in e]
+        assert not [
+            e
+            for e in validate_badge(rep["badge"]["t0"], rep["badge"]["t1"], unknown)
+            if "dirty runs" in e
+        ]
 
 
 class TestRing1Findings5And6Report:
@@ -1584,7 +2024,9 @@ class TestRing1Findings5And6Report:
         monkeypatch.setattr("bathos.parity.grader._package_version", lambda: "9.9.9-other")
         with pytest.raises(ParityVerifyError) as exc_info:
             verify_parity_report(rep, parity_store=store_dir, catalog_dir=cat_dir)
-        assert str(exc_info.value).startswith(f"recorded under grader {recorded!r}, this is grader '9.9.9-other': ")
+        assert str(exc_info.value).startswith(
+            f"recorded under grader {recorded!r}, this is grader '9.9.9-other': "
+        )
 
     def test_report_verify_names_pre_revision11_result_first(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -1619,7 +2061,16 @@ class TestRing1Findings5And6Report:
         )
         with pytest.raises(SystemExit) as sysexit:
             app(
-                ["parity", "report", "verify", str(rep_path), "--parity-store", str(store_dir), "--catalog-dir", str(cat_dir)],
+                [
+                    "parity",
+                    "report",
+                    "verify",
+                    str(rep_path),
+                    "--parity-store",
+                    str(store_dir),
+                    "--catalog-dir",
+                    str(cat_dir),
+                ],
                 exit_on_error=False,
             )
         assert sysexit.value.code == 1
@@ -1656,7 +2107,9 @@ class TestRing1Findings5And6Report:
         out_p, rep = built
         assert out_p == res_out.resolve()
         assert built.environment_note == "VERIFIED (environment differs: numpy 2.5.1 vs 2.5.5)"
-        assert built.environment_differs == [{"field": "numpy", "replay": "2.5.1", "recorded": "2.5.5"}]
+        assert built.environment_differs == [
+            {"field": "numpy", "replay": "2.5.1", "recorded": "2.5.5"}
+        ]
         assert "environment_note" not in rep
 
         cli_out = tmp_path / "cli_np.parity.report.json"
@@ -1774,7 +2227,13 @@ class TestRing1Findings5And6Report:
         )
         assert lines[0] == expected_note
         assert built_out.is_file()
-        info = verify_parity_report(built_out, result_path=res_path, decl_path=decl_path, parity_store=moved, catalog_dir=cat_dir)
+        info = verify_parity_report(
+            built_out,
+            result_path=res_path,
+            decl_path=decl_path,
+            parity_store=moved,
+            catalog_dir=cat_dir,
+        )
         assert info["verified"] is True
         assert info["environment_note"] == expected_note
 
@@ -1793,7 +2252,9 @@ class TestRing1Findings5And6Report:
         rep["parity_store"]["note"] = "extra"
         rep = _recompute_badge(rep)
         rep_path.write_bytes(canonical_report_bytes(rep))
-        with pytest.raises(ParityReportVerifyError, match="content keys outside the environment fields") as exc_info:
+        with pytest.raises(
+            ParityReportVerifyError, match="content keys outside the environment fields"
+        ) as exc_info:
             verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)
         assert "['note']" in str(exc_info.value)
 
@@ -1812,7 +2273,9 @@ class TestRing1Findings5And6Report:
         assert info["result_verified"] is True
         assert [d["field"] for d in info["environment_differs"]] == ["report.parity_store.layer"]
         assert info["environment_differs"][0]["recorded"] == "other"
-        assert info["environment_note"].startswith("VERIFIED (environment differs: report.parity_store.layer ")
+        assert info["environment_note"].startswith(
+            "VERIFIED (environment differs: report.parity_store.layer "
+        )
 
     def test_report_verify_under_moved_store_is_environment(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1837,7 +2300,9 @@ class TestRing1Findings5And6Report:
         from bathos.parity.pathdisplay import display_path
 
         assert info["environment_differs"][0]["replay"] == display_path(str(moved.resolve()))
-        assert info["environment_note"].startswith("VERIFIED (environment differs: parity_store.path ")
+        assert info["environment_note"].startswith(
+            "VERIFIED (environment differs: parity_store.path "
+        )
 
     def test_store_under_home_writes_tilde_path_and_verifies_legacy_raw_path(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1862,7 +2327,10 @@ class TestRing1Findings5And6Report:
         )
         assert rep["parity_store"]["path"] == res_obj["parity_store"]["path"]
         assert str(fake_home) not in rep["parity_store"]["path"]
-        assert verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)["verified"] is True
+        assert (
+            verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)["verified"]
+            is True
+        )
 
         # Legacy record with raw /home/... store path still verifies as an environment difference.
         raw_path = str(store_dir.resolve())
@@ -1885,7 +2353,10 @@ class TestRing1Findings5And6Report:
         info = verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)
         assert info["verified"] is True
         assert info["environment_note"].startswith("VERIFIED (environment differs: ")
-        assert any(d["field"] == "parity_store.path" and d["recorded"] == raw_path for d in info["environment_differs"])
+        assert any(
+            d["field"] == "parity_store.path" and d["recorded"] == raw_path
+            for d in info["environment_differs"]
+        )
 
     def test_report_build_refuses_result_without_revision11_fields(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1905,7 +2376,9 @@ class TestRing1Findings5And6Report:
                 er.pop(key, None)
         res.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         with pytest.raises(ParityReportVerifyError, match="git_hash") as exc_info:
-            build_parity_report(res, decl_path=decl, parity_store=store_dir, catalog_dir=cat_dir, write=False)
+            build_parity_report(
+                res, decl_path=decl, parity_store=store_dir, catalog_dir=cat_dir, write=False
+            )
         assert "revision 11" in str(exc_info.value)
 
     def test_validate_badge_reports_bad_dirty_tokens_as_errors(
@@ -1916,7 +2389,9 @@ class TestRing1Findings5And6Report:
         real_np = str(real_get_backend_identity()["numpy_version"])
         sub = tmp_path / "tok"
         sub.mkdir()
-        _decl, _res, rep_path, _store, _cat = self._build_report_with_backend(sub, monkeypatch, recorded_numpy=real_np)
+        _decl, _res, rep_path, _store, _cat = self._build_report_with_backend(
+            sub, monkeypatch, recorded_numpy=real_np
+        )
         rep = json.loads(rep_path.read_text(encoding="utf-8"))
         body = {k: v for k, v in rep.items() if k != "badge"}
         t0, t1 = rep["badge"]["t0"], rep["badge"]["t1"]
@@ -2014,7 +2489,9 @@ class TestRing1Findings5And6Report:
                     outcome="pass",
                     # G03/G05: a run is evidence only if it cites the declared version and is confirmatory.
                     declaration_blob_sha256=_sha_file(decl_path),
-                    epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
+                    epistemic_class="confirmatory",
+                    stage_name="validation",
+                    env_completeness="complete",
                 ),
                 cat_dir,
             )
@@ -2032,7 +2509,9 @@ class TestRing1Findings5And6Report:
                     input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
                     compared_calls=matching_both_sides({"scores": _oa_f6}),
                 )
-        seed_passing_nc(store_dir, cat_dir, "aminx-frustrampnn-score-v1", "score-main", project_slug="aminx")
+        seed_passing_nc(
+            store_dir, cat_dir, "aminx-frustrampnn-score-v1", "score-main", project_slug="aminx"
+        )
         return repo, store_dir, cat_dir, decl_path
 
     def test_finding6_aminx_multi_run_single_store_badges_and_supersession(
@@ -2046,7 +2525,11 @@ class TestRing1Findings5And6Report:
         sub_a.mkdir()
         _ra, store_a, cat_a, decl_a = self._setup_aminx_report_env(sub_a, monkeypatch)
         ga = grade_parity_record(
-            decl_a, parity_store=store_a, catalog_dir=cat_a, as_of="2026-11-25T11:00:00Z", track_run=False
+            decl_a,
+            parity_store=store_a,
+            catalog_dir=cat_a,
+            as_of="2026-11-25T11:00:00Z",
+            track_run=False,
         )
         # The dirty run carries a full pin snapshot (G07), so the fixture depicts a passing dirty run.
         assert all(c["verdict"] == "pass" for c in ga.result["cells"])
@@ -2058,7 +2541,10 @@ class TestRing1Findings5And6Report:
         assert "+dirty" not in rep_a["badge"]["t0"] and "+dirty" not in rep_a["badge"]["t1"]
         assert "dirty runs (1)" in rep_a["badge"]["t0"].split(" · ")
         assert "dirty runs (1)" in rep_a["badge"]["t1"].split(" · ")
-        assert verify_parity_report(rep_path_a, parity_store=store_a, catalog_dir=cat_a)["verified"] is True
+        assert (
+            verify_parity_report(rep_path_a, parity_store=store_a, catalog_dir=cat_a)["verified"]
+            is True
+        )
 
         # (b) Valid forward supersession edge (211bdde3 supersedes 1559f25c) -> clean T0 without +dirty, T1 has superseded runs (1)
         sub_b = tmp_path / "valid_edge"
@@ -2074,7 +2560,11 @@ class TestRing1Findings5And6Report:
             catalog_dir=cat_b,
         )
         gb = grade_parity_record(
-            decl_b, parity_store=store_b, catalog_dir=cat_b, as_of="2026-11-25T11:00:00Z", track_run=False
+            decl_b,
+            parity_store=store_b,
+            catalog_dir=cat_b,
+            as_of="2026-11-25T11:00:00Z",
+            track_run=False,
         )
         rep_path_b, rep_b = build_parity_report(
             gb.result_path, decl_path=decl_b, parity_store=store_b, catalog_dir=cat_b
@@ -2085,16 +2575,25 @@ class TestRing1Findings5And6Report:
         assert not any(s.startswith("dirty runs (") for s in rep_b["badge"]["t0"].split(" · "))
         assert not any(s.startswith("dirty runs (") for s in rep_b["badge"]["t1"].split(" · "))
         assert "superseded runs (1)" in rep_b["badge"]["t1"].split(" · ")
-        assert verify_parity_report(rep_path_b, parity_store=store_b, catalog_dir=cat_b)["verified"] is True
+        assert (
+            verify_parity_report(rep_path_b, parity_store=store_b, catalog_dir=cat_b)["verified"]
+            is True
+        )
 
         # (c) Invalid supersession edges (empty reason "" and reverse chronological) do NOT supersede 1559f25c
         sub_c1 = tmp_path / "invalid_empty"
         sub_c1.mkdir()
         _rc1, store_c1, cat_c1, decl_c1 = self._setup_aminx_report_env(sub_c1, monkeypatch)
         compact(cat_c1)
-        add_supersession_edge("run", self.RUN_MID_DIRTY, "run", self.RUN_LATEST_CLEAN, "", catalog_dir=cat_c1)
+        add_supersession_edge(
+            "run", self.RUN_MID_DIRTY, "run", self.RUN_LATEST_CLEAN, "", catalog_dir=cat_c1
+        )
         gc1 = grade_parity_record(
-            decl_c1, parity_store=store_c1, catalog_dir=cat_c1, as_of="2026-11-25T11:00:00Z", track_run=False
+            decl_c1,
+            parity_store=store_c1,
+            catalog_dir=cat_c1,
+            as_of="2026-11-25T11:00:00Z",
+            track_run=False,
         )
         _, rep_c1 = build_parity_report(
             gc1.result_path, decl_path=decl_c1, parity_store=store_c1, catalog_dir=cat_c1
@@ -2102,7 +2601,9 @@ class TestRing1Findings5And6Report:
         assert "aminx@f530f9190000 vs " in rep_c1["badge"]["t0"]
         assert "+dirty" not in rep_c1["badge"]["t0"]
         assert "dirty runs (1)" in rep_c1["badge"]["t1"].split(" · ")
-        assert not any(s.startswith("superseded runs (") for s in rep_c1["badge"]["t1"].split(" · "))
+        assert not any(
+            s.startswith("superseded runs (") for s in rep_c1["badge"]["t1"].split(" · ")
+        )
 
         sub_c2 = tmp_path / "invalid_reverse"
         sub_c2.mkdir()
@@ -2117,7 +2618,11 @@ class TestRing1Findings5And6Report:
             catalog_dir=cat_c2,
         )
         gc2 = grade_parity_record(
-            decl_c2, parity_store=store_c2, catalog_dir=cat_c2, as_of="2026-11-25T11:00:00Z", track_run=False
+            decl_c2,
+            parity_store=store_c2,
+            catalog_dir=cat_c2,
+            as_of="2026-11-25T11:00:00Z",
+            track_run=False,
         )
         _, rep_c2 = build_parity_report(
             gc2.result_path, decl_path=decl_c2, parity_store=store_c2, catalog_dir=cat_c2
@@ -2125,7 +2630,9 @@ class TestRing1Findings5And6Report:
         assert "aminx@f530f9190000 vs " in rep_c2["badge"]["t0"]
         assert "+dirty" not in rep_c2["badge"]["t0"]
         assert "dirty runs (1)" in rep_c2["badge"]["t1"].split(" · ")
-        assert not any(s.startswith("superseded runs (") for s in rep_c2["badge"]["t1"].split(" · "))
+        assert not any(
+            s.startswith("superseded runs (") for s in rep_c2["badge"]["t1"].split(" · ")
+        )
 
     def test_finding6_partial_cell_supersession_and_other_cell_dirty_report_badges(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2150,9 +2657,13 @@ class TestRing1Findings5And6Report:
             dump_sha = hashlib.sha256(dump_bytes).hexdigest()
             dump_p = sub / "frustrampnn_1ubq.npz"
             dump_p.write_bytes(dump_bytes)
-            ingest_sealed_dump(dump_p, expected_sha256=dump_sha, store=store, stem="frustrampnn_1ubq")
+            ingest_sealed_dump(
+                dump_p, expected_sha256=dump_sha, store=store, stem="frustrampnn_1ubq"
+            )
             raw_toml = materialize_test_declaration(
-                render_declaration_scaffold("aminx-frustrampnn-score-v1", impl_name="aminx").replace(
+                render_declaration_scaffold(
+                    "aminx-frustrampnn-score-v1", impl_name="aminx"
+                ).replace(
                     "0000000000000000000000000000000000000000000000000000000000000000",
                     dump_sha,
                     1,
@@ -2174,9 +2685,19 @@ class TestRing1Findings5And6Report:
             decl_path = repo / "aminx-frustrampnn-score-v1.parity.bth.toml"
             decl_path.write_text(raw_toml, encoding="utf-8")
             decl = tomllib.loads(raw_toml)
-            monkeypatch.setattr("bathos.parity.declare._capture_git_head", lambda _d: self.COMMIT_F530)
+            monkeypatch.setattr(
+                "bathos.parity.declare._capture_git_head", lambda _d: self.COMMIT_F530
+            )
             declare_parity_record(decl_path, parity_store=store_dir)
-            return store, store_dir, cat_dir, decl_path, dump_sha, _cell_id(decl, 0), _cell_id(decl, 1)
+            return (
+                store,
+                store_dir,
+                cat_dir,
+                decl_path,
+                dump_sha,
+                _cell_id(decl, 0),
+                _cell_id(decl, 1),
+            )
 
         # 1. Hidden failed dirty run in cell 0 + active dirty run in cell 1 -> +dirty & dirty evidence run kept
         sub1 = tmp_path / "other_cell_dirty"
@@ -2186,9 +2707,30 @@ class TestRing1Findings5And6Report:
         r_clean_c0 = "211bdde3000000000000000000000022"
         r_dirty_c1 = "1559f25c000000000000000000000023"
         for rid, is_dirty, status, outcome, ts, cid in (
-            (r_fail_dirty, True, "failed", "fail", datetime(2026, 11, 25, 8, 0, tzinfo=UTC), cid1_0),
-            (r_clean_c0, False, "completed", "pass", datetime(2026, 11, 25, 9, 0, tzinfo=UTC), cid1_0),
-            (r_dirty_c1, True, "completed", "pass", datetime(2026, 11, 25, 10, 0, tzinfo=UTC), cid1_1),
+            (
+                r_fail_dirty,
+                True,
+                "failed",
+                "fail",
+                datetime(2026, 11, 25, 8, 0, tzinfo=UTC),
+                cid1_0,
+            ),
+            (
+                r_clean_c0,
+                False,
+                "completed",
+                "pass",
+                datetime(2026, 11, 25, 9, 0, tzinfo=UTC),
+                cid1_0,
+            ),
+            (
+                r_dirty_c1,
+                True,
+                "completed",
+                "pass",
+                datetime(2026, 11, 25, 10, 0, tzinfo=UTC),
+                cid1_1,
+            ),
         ):
             write_run(
                 Run(
@@ -2205,7 +2747,9 @@ class TestRing1Findings5And6Report:
                     outcome=outcome,
                     # G03/G05: a run is evidence only if it cites the declared version and is confirmatory.
                     declaration_blob_sha256=_sha_file(decl1),
-                    epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
+                    epistemic_class="confirmatory",
+                    stage_name="validation",
+                    env_completeness="complete",
                 ),
                 cat1,
             )
@@ -2222,11 +2766,19 @@ class TestRing1Findings5And6Report:
                 input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
                 compared_calls=matching_both_sides({"scores": _oa_p1}),
             )
-        seed_passing_nc(store_dir1, cat1, "aminx-frustrampnn-score-v1", "score-main", project_slug="aminx")
+        seed_passing_nc(
+            store_dir1, cat1, "aminx-frustrampnn-score-v1", "score-main", project_slug="aminx"
+        )
         compact(cat1)
-        add_supersession_edge("run", r_fail_dirty, "run", r_clean_c0, "retried failed dirty run", catalog_dir=cat1)
+        add_supersession_edge(
+            "run", r_fail_dirty, "run", r_clean_c0, "retried failed dirty run", catalog_dir=cat1
+        )
         g1 = grade_parity_record(
-            decl1, parity_store=store_dir1, catalog_dir=cat1, as_of="2026-11-25T11:00:00Z", track_run=False
+            decl1,
+            parity_store=store_dir1,
+            catalog_dir=cat1,
+            as_of="2026-11-25T11:00:00Z",
+            track_run=False,
         )
         # The active dirty run in cell 1 has a pin snapshot (G07): its cell passes.
         assert {c["cell_id"]: c["verdict"] for c in g1.result["cells"]}[cid1_1] == "pass"
@@ -2237,7 +2789,10 @@ class TestRing1Findings5And6Report:
         assert "+dirty" not in rep1["badge"]["t0"]
         assert "dirty runs (1)" in rep1["badge"]["t1"].split(" · ")
         assert "superseded runs (1)" in rep1["badge"]["t1"].split(" · ")
-        assert verify_parity_report(rep_p1, parity_store=store_dir1, catalog_dir=cat1)["verified"] is True
+        assert (
+            verify_parity_report(rep_p1, parity_store=store_dir1, catalog_dir=cat1)["verified"]
+            is True
+        )
 
         # 2. Partial-cell supersession: R_dirty superseded in cell 0 only while cell 1 still grades R_dirty
         sub2 = tmp_path / "partial_cell"
@@ -2262,7 +2817,9 @@ class TestRing1Findings5And6Report:
                     outcome="pass",
                     # G03/G05: a run is evidence only if it cites the declared version and is confirmatory.
                     declaration_blob_sha256=_sha_file(decl2),
-                    epistemic_class="confirmatory", stage_name="validation", env_completeness="complete",
+                    epistemic_class="confirmatory",
+                    stage_name="validation",
+                    env_completeness="complete",
                 ),
                 cat2,
             )
@@ -2280,13 +2837,24 @@ class TestRing1Findings5And6Report:
                     input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
                     compared_calls=matching_both_sides({"scores": _oa_p2}),
                 )
-        seed_passing_nc(store_dir2, cat2, "aminx-frustrampnn-score-v1", "score-main", project_slug="aminx")
+        seed_passing_nc(
+            store_dir2, cat2, "aminx-frustrampnn-score-v1", "score-main", project_slug="aminx"
+        )
         compact(cat2)
         add_supersession_edge(
-            "run", self.RUN_MID_DIRTY, "run", self.RUN_LATEST_CLEAN, "partial rerun for cell 0", catalog_dir=cat2
+            "run",
+            self.RUN_MID_DIRTY,
+            "run",
+            self.RUN_LATEST_CLEAN,
+            "partial rerun for cell 0",
+            catalog_dir=cat2,
         )
         g2 = grade_parity_record(
-            decl2, parity_store=store_dir2, catalog_dir=cat2, as_of="2026-11-25T11:00:00Z", track_run=False
+            decl2,
+            parity_store=store_dir2,
+            catalog_dir=cat2,
+            as_of="2026-11-25T11:00:00Z",
+            track_run=False,
         )
         # Cell 1 still grades the dirty run, whose pin snapshot (G07) lets it pass.
         assert {c["cell_id"]: c["verdict"] for c in g2.result["cells"]}[cid2_1] == "pass"
@@ -2301,7 +2869,10 @@ class TestRing1Findings5And6Report:
         assert "dirty runs (1)" in rep2["badge"]["t0"].split(" · ")
         assert "dirty runs (1)" in rep2["badge"]["t1"].split(" · ")
         assert "superseded runs (1)" in rep2["badge"]["t1"].split(" · ")
-        assert verify_parity_report(rep_p2, parity_store=store_dir2, catalog_dir=cat2)["verified"] is True
+        assert (
+            verify_parity_report(rep_p2, parity_store=store_dir2, catalog_dir=cat2)["verified"]
+            is True
+        )
 
 
 def test_report_and_badge_refuse_pending_conversion_weights(
@@ -2321,7 +2892,9 @@ def test_report_and_badge_refuse_pending_conversion_weights(
         _weights_provenance_text({"parity_metadata": {"weights_status": "pending_conversion"}})
 
     (tmp_path / "pend").mkdir()
-    decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path / "pend", run_evidence=False)
+    decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(
+        tmp_path / "pend", run_evidence=False
+    )
     decl_path.write_text(
         decl_path.read_text(encoding="utf-8")
         + (
@@ -2336,7 +2909,9 @@ def test_report_and_badge_refuse_pending_conversion_weights(
     res_obj["record_sha256"] = hashlib.sha256(decl_path.read_bytes()).hexdigest()
     res_path.write_text(json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     with pytest.raises(ParityGradeError, match="pending_conversion"):
-        build_parity_report(res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir)
+        build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
 
     with monkeypatch.context() as mp:
         mp.setattr(
@@ -2345,15 +2920,21 @@ def test_report_and_badge_refuse_pending_conversion_weights(
             lambda *_a, **_k: SimpleNamespace(environment_note=None, environment_differs=[]),
         )
         with pytest.raises(ParityReportVerifyError, match="source_checkpoint_status"):
-            build_parity_report(res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir)
+            build_parity_report(
+                res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+            )
 
     # Also verify validate_report_structure rejects pending_conversion in parity_metadata.weights_status
     (tmp_path / "ok").mkdir()
     decl_ok, res_ok, store_ok, cat_ok = _build_graded_fixture(tmp_path / "ok", run_evidence=False)
-    _, rep_ok = build_parity_report(res_ok, decl_path=decl_ok, parity_store=store_ok, catalog_dir=cat_ok)
+    _, rep_ok = build_parity_report(
+        res_ok, decl_path=decl_ok, parity_store=store_ok, catalog_dir=cat_ok
+    )
     rep_ok["parity_metadata"]["weights_status"] = "pending_conversion"
     rep_issues = validate_report_structure(rep_ok)
-    assert any(i.code == "REPORT_ENUM" and "weights_status" in i.path for i in rep_issues), rep_issues
+    assert any(i.code == "REPORT_ENUM" and "weights_status" in i.path for i in rep_issues), (
+        rep_issues
+    )
 
 
 def test_report_forwards_g17_consistency_flags_and_first_divergence(
@@ -2410,7 +2991,10 @@ def test_report_forwards_g17_consistency_flags_and_first_divergence(
     middle = base_toml[use_start:cell_start].replace(
         'applies_to = ["model"]', 'applies_to = ["model", "stage1", "stage2"]'
     )
-    decl_path.write_text(base_toml[:use_start] + comp_block + middle + cells_block + base_toml[env_start:], encoding="utf-8")
+    decl_path.write_text(
+        base_toml[:use_start] + comp_block + middle + cells_block + base_toml[env_start:],
+        encoding="utf-8",
+    )
 
     declare_parity_record(decl_path, parity_store=store_dir)
     decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
@@ -2453,13 +3037,23 @@ def test_report_forwards_g17_consistency_flags_and_first_divergence(
             ours_arrays={"scores": o_arr},
             reference_arrays={"scores": arr.copy()},
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
-            compared_calls=keyed_both_sides(store_dir, rid, ours_arrays={"scores": o_arr}, ref_arrays={"scores": arr.copy()}),
-            witnesses={"reference_checkout": {"commit": "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f", "dirty": False, "status": "ok"}},
+            compared_calls=keyed_both_sides(
+                store_dir, rid, ours_arrays={"scores": o_arr}, ref_arrays={"scores": arr.copy()}
+            ),
+            witnesses={
+                "reference_checkout": {
+                    "commit": "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f",
+                    "dirty": False,
+                    "status": "ok",
+                }
+            },
             ref_env_blob_sha256=env_sha,
         )
     seed_passing_nc(store_dir, cat_dir, "g17-rep-v1", "score-main", decl_sha=_sha_file(decl_path))
 
-    graded = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
+    graded = grade_parity_record(
+        decl_path, parity_store=store_dir, catalog_dir=cat_dir, track_run=False
+    )
     assert any(f["flag"] == "masked_divergence" for f in graded.result["consistency_flags"]), [
         (c["component_id"], c["verdict"], c["flags"]) for c in graded.result["cells"]
     ]
@@ -2477,7 +3071,10 @@ def test_report_forwards_g17_consistency_flags_and_first_divergence(
 
     schema_obj = load_schema("parity_report.v1.json")
     jsonschema.validate(instance=rep, schema=schema_obj)
-    assert verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)["verified"] is True
+    assert (
+        verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)["verified"]
+        is True
+    )
 
     # Legacy/un-checked result missing G17 keys (or with None) falls back cleanly to [] / "not computed"
     from types import SimpleNamespace
@@ -2513,7 +3110,11 @@ def test_wp30a_report_verify_cli_catalog_dir_overrides_env_and_missing_returns_c
     decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
     rep_path = decl_path.parent / "demo.parity.report.json"
     build_parity_report(
-        res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir, output_path=rep_path
+        res_path,
+        decl_path=decl_path,
+        parity_store=store_dir,
+        catalog_dir=cat_dir,
+        output_path=rep_path,
     )
     wrong_cat = tmp_path / "wrong_empty_cat"
     init_catalog(wrong_cat)
@@ -2553,3 +3154,187 @@ def test_wp30a_report_verify_cli_catalog_dir_overrides_env_and_missing_returns_c
     ok_payload = json.loads(proc_ok.stdout)
     assert ok_payload["verified"] is True
     assert ok_payload["result_verified"] is True
+
+
+class TestInputClassesReportSpec261214:
+    """Spec 261214 Part 1 Task 3: input_classes report section, renderers, A8, FR-4, OD-6."""
+
+    def test_input_class_line(self, tmp_path: Path) -> None:
+        from bathos.parity.report import _build_input_classes_section
+
+        (tmp_path / "unlabelled").mkdir()
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path / "unlabelled")
+        _, rep_unlabelled = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        assert "input classes: 0 of 4 (not declared)" in rep_unlabelled["input_classes"]["line"]
+        assert "several" not in rep_unlabelled["input_classes"]["line"]
+        md_u = render_report_markdown(rep_unlabelled)
+        html_u = render_report_html(rep_unlabelled)
+        assert rep_unlabelled["input_classes"]["line"] in md_u
+        assert rep_unlabelled["input_classes"]["line"] in html_u
+        assert "variants (settings, inputs)" in md_u
+        assert "variants (settings, inputs)" in html_u
+        assert "knob_setting" not in md_u
+        assert "knob_setting" not in html_u
+
+        def _make_decl_and_cells(cell_specs: list[dict]) -> tuple[dict, list[dict]]:
+            cplan = []
+            cells = []
+            for idx, spec in enumerate(cell_specs):
+                pc = {
+                    "component_id": "model",
+                    "use_id": "score-main",
+                    "knob_setting": {"idx": idx},
+                    "axis_value": {"case": f"c{idx}"},
+                    "data_tier": "toy",
+                    "pairing": "fixture",
+                    "pooling_rule": spec.get("pooling_rule", "all_runs"),
+                }
+                if "corpus_sha256" in spec:
+                    pc["corpus_sha256"] = spec["corpus_sha256"]
+                if "input_class" in spec:
+                    pc["input_class"] = spec["input_class"]
+                if "input_assertion" in spec:
+                    pc["input_assertion"] = spec["input_assertion"]
+                cplan.append(pc)
+                cid = compute_cell_id(
+                    pc["component_id"],
+                    pc["use_id"],
+                    pc["knob_setting"],
+                    pc["axis_value"],
+                    pc["data_tier"],
+                    pc["pairing"],
+                )
+                cells.append({"cell_id": cid, "verdict": spec.get("verdict", "pass")})
+            return {"cell_plan": cplan}, cells
+
+        # Only random passing -> not counted as breadth, no "several"
+        d_rand, c_rand = _make_decl_and_cells([{"input_class": "random"}])
+        ic_rand = _build_input_classes_section(declaration=d_rand, cells=c_rand)
+        assert ic_rand["count"] == 1
+        assert "not counted as breadth" in ic_rand["line"]
+        assert "several" not in ic_rand["line"]
+        assert "random: code path only" in ic_rand["line"]
+
+        # OD-6: random + bounded_random -> generator-only, not counted as breadth, no "several"
+        d_gen, c_gen = _make_decl_and_cells(
+            [{"input_class": "random"}, {"input_class": "bounded_random"}]
+        )
+        ic_gen = _build_input_classes_section(declaration=d_gen, cells=c_gen)
+        assert ic_gen["count"] == 2
+        assert ic_gen["breadth"] is False
+        assert "not counted as breadth" in ic_gen["line"]
+        assert "several" not in ic_gen["line"]
+
+        # Clean: bounded_random + asserted representative with corpus -> "several" form
+        d_clean, c_clean = _make_decl_and_cells(
+            [
+                {"input_class": "bounded_random"},
+                {
+                    "input_class": "representative",
+                    "pooling_rule": "per_input",
+                    "corpus_sha256": "a" * 64,
+                    "input_assertion": {
+                        "asserter": "Dr. Researcher",
+                        "role": "record_user",
+                        "covers": "canonical test set",
+                        "not_covers": "synthetic edge inputs",
+                    },
+                },
+            ]
+        )
+        ic_clean = _build_input_classes_section(declaration=d_clean, cells=c_clean)
+        assert ic_clean["count"] == 2
+        assert ic_clean["breadth"] is True
+        assert "several" in ic_clean["line"]
+        assert "bounded random: declared domain" in ic_clean["line"]
+        assert "representative: stated use" in ic_clean["line"]
+        assert "not machine-checked" in ic_clean["line"]
+
+    def test_input_class_bytes_and_a8(self, tmp_path: Path) -> None:
+        from bathos.parity.schema import validate_report_schema_layer
+
+        (tmp_path / "a8").mkdir()
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path / "a8")
+        res_bytes_before = res_path.read_bytes()
+        _, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        # Result file bytes stay completely untouched (A8)
+        assert res_path.read_bytes() == res_bytes_before
+        # validate_report_structure & JSON schema layer both accept input_classes
+        assert validate_report_structure(rep) == []
+        assert validate_report_schema_layer(rep) == []
+        assert len(ALL_G_CODES) == 26
+        rep_path = res_path.with_name("demo-report-v1.parity.report.json")
+        assert (
+            verify_parity_report(rep_path, parity_store=store_dir, catalog_dir=cat_dir)["verified"]
+            is True
+        )
+
+    def test_input_class_assertion_fixtures(self, tmp_path: Path) -> None:
+        from bathos.parity.report import _build_input_classes_section
+
+        (tmp_path / "assert").mkdir()
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path / "assert")
+        _, base_rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+        cid = _cell_id(decl, 0)
+
+        # 1. representative with all_runs and no corpus -> not counted, prints no registered corpus
+        decl_no_corp = copy.deepcopy(decl)
+        decl_no_corp["cell_plan"][0]["pooling_rule"] = "all_runs"
+        decl_no_corp["cell_plan"][0]["input_class"] = "representative"
+        ic_no_corp = _build_input_classes_section(
+            declaration=decl_no_corp, cells=[{"cell_id": cid, "verdict": "pass"}]
+        )
+        assert ic_no_corp["count"] == 0
+        assert "representative (declared, no registered corpus)" in ic_no_corp["line"]
+
+        # 2. representative with per_input + corpus_sha256, no assertion -> not counted, prints no assertion
+        decl_no_assert = copy.deepcopy(decl)
+        decl_no_assert["cell_plan"][0]["pooling_rule"] = "per_input"
+        decl_no_assert["cell_plan"][0]["corpus_sha256"] = "b" * 64
+        decl_no_assert["cell_plan"][0]["input_class"] = "representative"
+        ic_no_assert = _build_input_classes_section(
+            declaration=decl_no_assert, cells=[{"cell_id": cid, "verdict": "pass"}]
+        )
+        assert ic_no_assert["count"] == 0
+        assert "representative (declared, no assertion)" in ic_no_assert["line"]
+
+        # 3. representative with corpus + assertion -> counted and renders asserter/role/covers/not_covers
+        decl_full = copy.deepcopy(decl_no_assert)
+        decl_full["cell_plan"][0]["input_assertion"] = {
+            "asserter": "Prof. Domain",
+            "role": "domain_expert",
+            "covers": "CASP15 targets",
+            "not_covers": "cyclic peptides",
+        }
+        ic_full = _build_input_classes_section(
+            declaration=decl_full, cells=[{"cell_id": cid, "verdict": "pass"}]
+        )
+        assert ic_full["count"] == 1
+        assert ic_full["representative_cells"][0]["asserter"] == "Prof. Domain"
+        assert ic_full["representative_cells"][0]["role"] == "domain_expert"
+        assert ic_full["representative_cells"][0]["covers"] == "CASP15 targets"
+        assert ic_full["representative_cells"][0]["not_covers"] == "cyclic peptides"
+
+        # Render via MD & HTML cleanly without ReportLintError
+        syn = {k: v for k, v in base_rep.items() if k != "badge"}
+        syn["input_classes"] = ic_full
+        h2 = hashlib.sha256(canonical_report_bytes(syn)).hexdigest()
+        t1 = render_t1(syn, h2)
+        h1 = hashlib.sha256(t1.encode("utf-8")).hexdigest()
+        t0 = render_t0(syn, h1)
+        syn["badge"] = {"t0": t0, "t1": t1, "t1_sha256": h1, "t2_sha256": h2}
+        md_out = render_report_markdown(syn)
+        html_out = render_report_html(syn)
+        for text in (md_out, html_out):
+            assert "Prof. Domain" in text
+            assert "domain_expert" in text
+            assert "CASP15 targets" in text
+            assert "cyclic peptides" in text
+            assert "knob_setting" not in text
