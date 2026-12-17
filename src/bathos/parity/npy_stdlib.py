@@ -13,6 +13,7 @@ import io
 import json
 import math
 import struct
+import sys
 import zipfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -20,6 +21,8 @@ from typing import Any
 
 _NPY_MAGIC = b"\x93NUMPY"
 STRING_DTYPE = "str.utf8"
+BF16_DTYPE = "bfloat16"
+RAW_VOID_BF16_DTYPE = "|V2"
 
 # Little-endian canonical numpy dtype.str -> (itemsize, struct format char)
 DTYPE_SPECS: dict[str, tuple[int, str]] = {
@@ -35,6 +38,8 @@ DTYPE_SPECS: dict[str, tuple[int, str]] = {
     "<f2": (2, "e"),
     "<f4": (4, "f"),
     "<f8": (8, "d"),
+    "<c8": (8, "ff"),
+    "<c16": (16, "dd"),
 }
 
 _FRIENDLY_DTYPE_ALIASES: dict[str, str] = {
@@ -84,6 +89,18 @@ _FRIENDLY_DTYPE_ALIASES: dict[str, str] = {
     "f8": "<f8",
     "<f8": "<f8",
     "=f8": "<f8",
+    "bf16": BF16_DTYPE,
+    "bfloat16": BF16_DTYPE,
+    "torch.bfloat16": BF16_DTYPE,
+    "jax.numpy.bfloat16": BF16_DTYPE,
+    "complex64": "<c8",
+    "c8": "<c8",
+    "<c8": "<c8",
+    "=c8": "<c8",
+    "complex128": "<c16",
+    "c16": "<c16",
+    "<c16": "<c16",
+    "=c16": "<c16",
 }
 
 _BIG_TO_LITTLE: dict[str, str] = {
@@ -96,6 +113,8 @@ _BIG_TO_LITTLE: dict[str, str] = {
     ">f2": "<f2",
     ">f4": "<f4",
     ">f8": "<f8",
+    ">c8": "<c8",
+    ">c16": "<c16",
 }
 
 
@@ -114,6 +133,33 @@ def normalize_dtype_str(descr: str) -> str:
     raise ValueError(f"Unsupported or unknown numeric dtype descriptor: {descr!r}")
 
 
+def _dtype_itemsize(norm_dtype: str) -> int:
+    if norm_dtype in (BF16_DTYPE, RAW_VOID_BF16_DTYPE):
+        return 2
+    return DTYPE_SPECS[norm_dtype][0]
+
+
+def _scalar_endian_size(norm_dtype: str) -> int:
+    if norm_dtype == "<c8":
+        return 4
+    if norm_dtype == "<c16":
+        return 8
+    return _dtype_itemsize(norm_dtype)
+
+
+def _float_to_bf16_bytes(val: Any) -> bytes:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"bfloat16 elements must be int or float, got {val!r}")
+    f32_bytes = struct.pack("<f", float(val))
+    (bits,) = struct.unpack("<I", f32_bytes)
+    if (bits & 0x7FFFFFFF) > 0x7F800000:
+        bf16 = ((bits >> 16) | 0x0040) & 0xFFFF
+    else:
+        rounding_bias = 0x00007FFF + ((bits >> 16) & 1)
+        bf16 = ((bits + rounding_bias) >> 16) & 0xFFFF
+    return struct.pack("<H", bf16)
+
+
 def _swap_endianness(data: bytes, itemsize: int) -> bytes:
     if itemsize <= 1:
         return data
@@ -124,6 +170,7 @@ def _swap_endianness(data: bytes, itemsize: int) -> bytes:
 
 
 _INT_DTYPES = frozenset({"|i1", "|u1", "<i2", "<u2", "<i4", "<u4", "<i8", "<u8"})
+_COMPLEX_DTYPES = frozenset({"<c8", "<c16"})
 
 
 @dataclass(frozen=True)
@@ -137,9 +184,13 @@ class RawArray:
     def __post_init__(self) -> None:
         if self.dtype == STRING_DTYPE:
             raise ValueError("RawArray does not accept 'str.utf8'; use StringArray")
-        norm_dtype = normalize_dtype_str(self.dtype)
+        norm_dtype = (
+            RAW_VOID_BF16_DTYPE
+            if self.dtype == RAW_VOID_BF16_DTYPE
+            else normalize_dtype_str(self.dtype)
+        )
         object.__setattr__(self, "dtype", norm_dtype)
-        itemsize, _fmt = DTYPE_SPECS[norm_dtype]
+        itemsize = _dtype_itemsize(norm_dtype)
         expected_len = itemsize
         for dim in self.shape:
             if isinstance(dim, bool) or dim < 0:
@@ -157,8 +208,11 @@ class RawArray:
     def from_sequence(cls, values: Any, dtype: str = "<f4") -> RawArray:
         """Build a :class:`RawArray` from nested Python sequences without NumPy."""
         norm_dtype = normalize_dtype_str(dtype)
-        _itemsize, fmt = DTYPE_SPECS[norm_dtype]
         shape, flat = _flatten_sequence(values)
+        if norm_dtype == BF16_DTYPE:
+            packed = b"".join(_float_to_bf16_bytes(v) for v in flat)
+            return cls(dtype=norm_dtype, shape=shape, data=packed)
+        _itemsize, fmt = DTYPE_SPECS[norm_dtype]
         if norm_dtype == "|b1":
             for v in flat:
                 if not (isinstance(v, bool) or (isinstance(v, int) and v in (0, 1))):
@@ -166,7 +220,17 @@ class RawArray:
         elif norm_dtype in _INT_DTYPES:
             for v in flat:
                 if isinstance(v, bool):
-                    raise ValueError(f"bool value {v!r} is not allowed for integer dtype {norm_dtype}")
+                    raise ValueError(
+                        f"bool value {v!r} is not allowed for integer dtype {norm_dtype}"
+                    )
+        elif norm_dtype in _COMPLEX_DTYPES:
+            packed_parts: list[bytes] = []
+            for v in flat:
+                if isinstance(v, bool) or not isinstance(v, (int, float, complex)):
+                    raise ValueError(f"complex ({norm_dtype}) elements must be numeric, got {v!r}")
+                c = complex(v)
+                packed_parts.append(struct.pack(f"<{fmt}", c.real, c.imag))
+            return cls(dtype=norm_dtype, shape=shape, data=b"".join(packed_parts))
         packed = b"".join(struct.pack(f"<{fmt}", v) for v in flat)
         return cls(dtype=norm_dtype, shape=shape, data=packed)
 
@@ -324,7 +388,9 @@ def _flatten_sequence(obj: Any) -> tuple[tuple[int, ...], list[Any]]:
     for item in obj:
         sub_shape, sub_flat = _flatten_sequence(item)
         if sub_shape != first_shape:
-            raise ValueError(f"Ragged nested sequence: expected subshape {first_shape}, got {sub_shape}")
+            raise ValueError(
+                f"Ragged nested sequence: expected subshape {first_shape}, got {sub_shape}"
+            )
         flat.extend(sub_flat)
     return (len(obj), *first_shape), flat
 
@@ -337,29 +403,56 @@ def coerce_to_raw_array(array_like: Any) -> RawArray:
         dtype_s, shape_s, raw_s = array_like
         return RawArray(dtype=str(dtype_s), shape=tuple(int(d) for d in shape_s), data=bytes(raw_s))
 
-    # Duck-type NumPy / JAX / array objects without importing numpy
+    # Duck-type NumPy / JAX / PyTorch array objects without importing numpy or torch
     dtype_obj = getattr(array_like, "dtype", None)
     shape_obj = getattr(array_like, "shape", None)
     tobytes_fn = getattr(array_like, "tobytes", None)
-    if dtype_obj is not None and shape_obj is not None and callable(tobytes_fn):
+    if dtype_obj is not None and shape_obj is not None:
         raw_descr = getattr(dtype_obj, "str", None) or str(dtype_obj)
-        norm_dtype = normalize_dtype_str(str(raw_descr))
+        if str(raw_descr) == RAW_VOID_BF16_DTYPE:
+            dtype_hint = getattr(dtype_obj, "name", None) or str(dtype_obj)
+            if str(dtype_hint) == RAW_VOID_BF16_DTYPE:
+                dtype_hint = str(dtype_obj)
+            norm_dtype = normalize_dtype_str(str(dtype_hint))
+        else:
+            norm_dtype = normalize_dtype_str(str(raw_descr))
         shape = tuple(int(d) for d in shape_obj)
-        try:
-            raw_bytes = bytes(tobytes_fn("C"))
-        except TypeError:
-            raw_bytes = bytes(tobytes_fn())
-        if str(raw_descr).startswith(">"):
-            itemsize, _fmt = DTYPE_SPECS[norm_dtype]
-            raw_bytes = _swap_endianness(raw_bytes, itemsize)
-        return RawArray(dtype=norm_dtype, shape=shape, data=raw_bytes)
+        if callable(tobytes_fn):
+            try:
+                raw_bytes = bytes(tobytes_fn("C"))
+            except TypeError:
+                raw_bytes = bytes(tobytes_fn())
+            if str(raw_descr).startswith(">"):
+                raw_bytes = _swap_endianness(raw_bytes, _scalar_endian_size(norm_dtype))
+            return RawArray(dtype=norm_dtype, shape=shape, data=raw_bytes)
+        obj = array_like
+        if hasattr(obj, "detach"):
+            obj = obj.detach()
+        if hasattr(obj, "cpu"):
+            obj = obj.cpu()
+        if hasattr(obj, "contiguous"):
+            obj = obj.contiguous()
+        if norm_dtype == BF16_DTYPE:
+            torch_mod = sys.modules.get("torch")
+            if (
+                torch_mod is not None
+                and hasattr(torch_mod, "uint16")
+                and callable(getattr(obj, "view", None))
+            ):
+                np_view = obj.view(torch_mod.uint16).numpy()
+                return RawArray(dtype=norm_dtype, shape=shape, data=bytes(np_view.tobytes("C")))
+        elif callable(getattr(obj, "numpy", None)):
+            np_arr = obj.numpy()
+            return RawArray(dtype=norm_dtype, shape=shape, data=bytes(np_arr.tobytes("C")))
 
     raise TypeError(
         f"Cannot encode object of type {type(array_like).__name__} without NumPy: pass RawArray or ndarray"
     )
 
 
-def canonical_array_digest(dtype_str: str, shape: Sequence[int], raw_le_c_bytes: bytes | memoryview) -> str:
+def canonical_array_digest(
+    dtype_str: str, shape: Sequence[int], raw_le_c_bytes: bytes | memoryview
+) -> str:
     """Compute canonical sha256 over ``(little-endian dtype.str, canonical JSON shape, LE C bytes)``."""
     norm_dtype = STRING_DTYPE if dtype_str == STRING_DTYPE else normalize_dtype_str(dtype_str)
     shape_list = [int(d) for d in shape]
@@ -376,7 +469,8 @@ def canonical_array_digest(dtype_str: str, shape: Sequence[int], raw_le_c_bytes:
 def encode_npy(array_like: Any) -> bytes:
     """Encode an array as a standard `.npy` v1.0 or v2.0 byte payload without NumPy."""
     raw = coerce_to_raw_array(array_like)
-    header_dict = f"{{'descr': {raw.dtype!r}, 'fortran_order': False, 'shape': {raw.shape!r}, }}"
+    npy_descr = RAW_VOID_BF16_DTYPE if raw.dtype == BF16_DTYPE else raw.dtype
+    header_dict = f"{{'descr': {npy_descr!r}, 'fortran_order': False, 'shape': {raw.shape!r}, }}"
     header_bytes = header_dict.encode("latin1") + b"\n"
 
     # v1.0: magic (6) + version (2) + hdr_len (2) = 10 prefix bytes; pad to multiple of 64
@@ -419,19 +513,22 @@ def decode_npy(data: bytes) -> RawArray:
     if not isinstance(header, dict):
         raise ValueError("Malformed .npy header dictionary")
     if header.get("fortran_order"):
-        raise ValueError("Fortran-ordered .npy arrays are not supported in stdlib canonical decoder")
+        raise ValueError(
+            "Fortran-ordered .npy arrays are not supported in stdlib canonical decoder"
+        )
 
     try:
         raw_descr = str(header["descr"])
         raw_shape = header["shape"]
     except KeyError as exc:
         raise ValueError(f"Malformed .npy header: missing required key {exc}") from exc
-    norm_dtype = normalize_dtype_str(raw_descr)
     shape = tuple(int(d) for d in raw_shape)
     payload = data[hdr_end:]
+    if raw_descr == RAW_VOID_BF16_DTYPE:
+        return RawArray(dtype=RAW_VOID_BF16_DTYPE, shape=shape, data=payload)
+    norm_dtype = normalize_dtype_str(raw_descr)
     if raw_descr.startswith(">"):
-        itemsize, _fmt = DTYPE_SPECS[norm_dtype]
-        payload = _swap_endianness(payload, itemsize)
+        payload = _swap_endianness(payload, _scalar_endian_size(norm_dtype))
     return RawArray(dtype=norm_dtype, shape=shape, data=payload)
 
 
@@ -457,7 +554,9 @@ def encode_npz(arrays: Mapping[str, Any], *, compress: bool = True) -> bytes:
             for suffix, part_arr in ((".offsets.npy", off_arr), (".utf8.npy", utf_arr)):
                 mname = f"{base}{suffix}"
                 if mname in members_to_write:
-                    raise ValueError(f"Duplicate/colliding array member name in .npz archive: {mname!r}")
+                    raise ValueError(
+                        f"Duplicate/colliding array member name in .npz archive: {mname!r}"
+                    )
                 members_to_write[mname] = encode_npy(part_arr)
         else:
             member_name = key if key.endswith(".npy") else f"{key}.npy"

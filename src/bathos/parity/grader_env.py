@@ -251,7 +251,7 @@ def _normalize_friendly_dtype(raw: Any) -> str | None:
     if not isinstance(raw, str):
         return None
     s = raw.strip().lower()
-    for prefix in ("torch.", "numpy.", "np."):
+    for prefix in ("torch.", "jax.numpy.", "numpy.", "np."):
         if s.startswith(prefix):
             s = s[len(prefix) :]
             break
@@ -271,7 +271,11 @@ def _tol_matches(
     if tol_dtype not in (friendly_dtype, raw_dtype_str) and tol_friendly != friendly_dtype:
         return False
     applies_to = tol.get("applies_to")
-    if not isinstance(applies_to, Sequence) or isinstance(applies_to, (str, bytes)) or not applies_to:
+    if (
+        not isinstance(applies_to, Sequence)
+        or isinstance(applies_to, (str, bytes))
+        or not applies_to
+    ):
         return False
     return comp_id in applies_to or "*" in applies_to
 
@@ -292,7 +296,9 @@ def select_tolerance(
     if tol_id:
         for tol in tolerances:
             if tol.get("id") == tol_id:
-                if _tol_matches(tol, friendly_dtype=friendly, raw_dtype_str=arr_dtype_str, comp_id=comp_id):
+                if _tol_matches(
+                    tol, friendly_dtype=friendly, raw_dtype_str=arr_dtype_str, comp_id=comp_id
+                ):
                     return dict(tol)
                 return None
         return None
@@ -305,7 +311,9 @@ def select_tolerance(
 _select_tolerance = select_tolerance
 
 
-def _manifest_raw_dtypes(usable_manifests: Sequence[Mapping[str, Any]], *, prefer_reference: bool = False) -> list[str]:
+def _manifest_raw_dtypes(
+    usable_manifests: Sequence[Mapping[str, Any]], *, prefer_reference: bool = False
+) -> list[str]:
     """Collect raw array dtype strings from cell-evidence manifests."""
     out: list[str] = []
     seen: set[str] = set()
@@ -339,7 +347,9 @@ def _fallback_tolerance_without_arrays(
     tolerances = declaration.get("tolerance", [])
     if not isinstance(tolerances, list) or not tolerances:
         return []
-    comp_id = str(plan_cell.get("component_id", "model")) if isinstance(plan_cell, Mapping) else "model"
+    comp_id = (
+        str(plan_cell.get("component_id", "model")) if isinstance(plan_cell, Mapping) else "model"
+    )
     tol_id = plan_cell.get("tolerance_id") if isinstance(plan_cell, Mapping) else None
     matched: list[Mapping[str, Any]] = []
     for tol in tolerances:
@@ -348,8 +358,10 @@ def _fallback_tolerance_without_arrays(
         if tol_id and tol.get("id") != tol_id:
             continue
         applies_to = tol.get("applies_to")
-        if isinstance(applies_to, Sequence) and not isinstance(applies_to, (str, bytes)) and (
-            comp_id in applies_to or "*" in applies_to
+        if (
+            isinstance(applies_to, Sequence)
+            and not isinstance(applies_to, (str, bytes))
+            and (comp_id in applies_to or "*" in applies_to)
         ):
             matched.append(tol)
             break
@@ -449,7 +461,9 @@ def requires_gpu_deterministic_ops(
     if eps is None:
         return False
     limit = TIGHT_ULP_EPS_MULTIPLE * eps
-    return (atol <= limit and rtol <= limit) or (atol == 0.0 and rtol <= ATOL_ZERO_RTOL_TIGHT_CEILING)
+    return (atol <= limit and rtol <= limit) or (
+        atol == 0.0 and rtol <= ATOL_ZERO_RTOL_TIGHT_CEILING
+    )
 
 
 def requires_gpu_tf32_disabled(
@@ -471,7 +485,11 @@ def is_jax_gpu(runtime_block: Mapping[str, Any] | None) -> bool:
     """True when a JAX compared-call runtime block executed on GPU (respecting ``default_device``)."""
     if not isinstance(runtime_block, Mapping):
         return False
-    jax_block = runtime_block["jax"] if "jax" in runtime_block and "fields" not in runtime_block else runtime_block
+    jax_block = (
+        runtime_block["jax"]
+        if "jax" in runtime_block and "fields" not in runtime_block
+        else runtime_block
+    )
     if not isinstance(jax_block, Mapping) or jax_block.get("status") != "captured":
         return False
     fields = jax_block.get("fields")
@@ -495,7 +513,9 @@ def is_torch_gpu(runtime_block: Mapping[str, Any] | None) -> bool:
     if not isinstance(runtime_block, Mapping):
         return False
     torch_block = (
-        runtime_block["torch"] if "torch" in runtime_block and "fields" not in runtime_block else runtime_block
+        runtime_block["torch"]
+        if "torch" in runtime_block and "fields" not in runtime_block
+        else runtime_block
     )
     if not isinstance(torch_block, Mapping) or torch_block.get("status") != "captured":
         return False
@@ -602,7 +622,11 @@ def _load_run_env_blob(
 ) -> Mapping[str, Any] | None:
     if run is None:
         return None
-    inline = run.get("env_blob_inline") if isinstance(run, Mapping) else getattr(run, "env_blob_inline", None)
+    inline = (
+        run.get("env_blob_inline")
+        if isinstance(run, Mapping)
+        else getattr(run, "env_blob_inline", None)
+    )
     if isinstance(inline, str) and inline.strip():
         try:
             parsed = json.loads(inline)
@@ -610,7 +634,11 @@ def _load_run_env_blob(
                 return parsed
         except (ValueError, TypeError):
             return None
-    sha = run.get("env_blob_sha256") if isinstance(run, Mapping) else getattr(run, "env_blob_sha256", None)
+    sha = (
+        run.get("env_blob_sha256")
+        if isinstance(run, Mapping)
+        else getattr(run, "env_blob_sha256", None)
+    )
     return _load_blob_by_sha(sha, store_root, cache)
 
 
@@ -655,7 +683,9 @@ def _check_runtime_gpu(
                         if isinstance(xla_field, Mapping) and xla_field.get("status") == "captured"
                         else None
                     )
-                    cc_det = xla_gpu_deterministic_ops_enabled(xla_val if isinstance(xla_val, str) else None)
+                    cc_det = xla_gpu_deterministic_ops_enabled(
+                        xla_val if isinstance(xla_val, str) else None
+                    )
                     if not cc_det:
                         flags.add(FLAG_GPU_NONDETERMINISTIC_OPS)
                     elif isinstance(env_blob, Mapping):
@@ -675,7 +705,10 @@ def _check_runtime_gpu(
                         if isinstance(dmp, Mapping) and dmp.get("status") == "captured"
                         else None
                     )
-                    if not (isinstance(dmp_val, str) and dmp_val.strip().lower() in {"highest", "float32"}):
+                    if not (
+                        isinstance(dmp_val, str)
+                        and dmp_val.strip().lower() in {"highest", "float32"}
+                    ):
                         flags.add(FLAG_GPU_TF32_ENABLED)
 
     if "torch" in declared_side_fws:
@@ -822,7 +855,9 @@ def _check_sealed_dump_v1(
             norm_arm = _ARM_ALIASES.get(str(raw_arm).strip().lower(), str(raw_arm).strip().lower())
             arm_runtimes[norm_arm] = unwrapped
 
-    raw_prod_rt = producer.get("runtime") if isinstance(producer, Mapping) else dump_manifest.get("runtime")
+    raw_prod_rt = (
+        producer.get("runtime") if isinstance(producer, Mapping) else dump_manifest.get("runtime")
+    )
     prod_rt = raw_prod_rt if isinstance(raw_prod_rt, Mapping) else None
 
     ref_members: Mapping[str, Any] | None = None
@@ -857,9 +892,7 @@ def _check_sealed_dump_v1(
 
     if need_det_ops or need_tf32_off:
         prod_env_sha = (
-            producer.get("env_blob_sha256")
-            if isinstance(producer, Mapping)
-            else None
+            producer.get("env_blob_sha256") if isinstance(producer, Mapping) else None
         ) or dump_manifest.get("env_blob_sha256")
         prod_env_blob = _load_blob_by_sha(prod_env_sha, store_root, cache)
         gpu_rts: list[Mapping[str, Any]] = []
@@ -874,7 +907,8 @@ def _check_sealed_dump_v1(
         if not gpu_rts and arm_runtimes:
             knob_dt = (
                 _normalize_friendly_dtype(plan_cell.get("knob_setting", {}).get("dtype"))
-                if isinstance(plan_cell, Mapping) and isinstance(plan_cell.get("knob_setting"), Mapping)
+                if isinstance(plan_cell, Mapping)
+                and isinstance(plan_cell.get("knob_setting"), Mapping)
                 else None
             )
             if knob_dt and knob_dt in arm_runtimes:
@@ -997,12 +1031,16 @@ def _records(manifests: Iterable[Mapping[str, Any]], side: str) -> list[Mapping[
     return out
 
 
-def _index_digest(store_root: Path | str, dirname: str, run_id: str, key: str, cache: dict[Any, Any]) -> str | None:
+def _index_digest(
+    store_root: Path | str, dirname: str, run_id: str, key: str, cache: dict[Any, Any]
+) -> str | None:
     """The digest an index file ``<store>/<dirname>/<run_id>.json`` names under *key*, or None."""
     ck = ("index", dirname, run_id)
     if ck not in cache:
         try:
-            body = json.loads((Path(store_root) / dirname / f"{run_id}.json").read_text(encoding="utf-8"))
+            body = json.loads(
+                (Path(store_root) / dirname / f"{run_id}.json").read_text(encoding="utf-8")
+            )
             cache[ck] = body if isinstance(body, Mapping) else {}
         except (OSError, ValueError):
             cache[ck] = {}
@@ -1016,7 +1054,10 @@ def discover_code_key_providers() -> dict[str, Any]:
         eps = importlib.metadata.entry_points(group=CODE_KEY_ENTRY_POINT_GROUP)
         return {
             str(ep.name): ep
-            for ep in sorted(eps, key=lambda item: (str(getattr(item, "name", "")), str(getattr(item, "value", ""))))
+            for ep in sorted(
+                eps,
+                key=lambda item: (str(getattr(item, "name", "")), str(getattr(item, "value", ""))),
+            )
             if getattr(ep, "name", None)
         }
     except Exception:  # noqa: BLE001
@@ -1069,7 +1110,8 @@ def _accepts_deferred_store_kwargs(provider_fn: Any) -> bool:
         return True
     return all(
         name in params
-        and params[name].kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        and params[name].kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
         for name in ("store_root", "run_id", "pointer")
     )
 
@@ -1151,7 +1193,9 @@ def our_code_keys(
                 prov_name,
                 entry_q,
                 str(_row_code_digest(pointer) or ""),
-                str(entry_file_sha or "") if is_exe_row else str(pointer.get("constants_digest") or ""),
+                str(entry_file_sha or "")
+                if is_exe_row
+                else str(pointer.get("constants_digest") or ""),
             )
             if row_key not in rows:
                 row_obj = {"package": pkg_name or f"{prov_name}:{entry_q}", **dict(pointer)}
@@ -1187,7 +1231,10 @@ def our_code_keys(
                                     else {"status": "absent", "reason": "invalid_provider_response"}
                                 )
                         except Exception as exc:  # noqa: BLE001
-                            cache[ck] = {"status": "absent", "reason": f"provider_error:{type(exc).__name__}"}
+                            cache[ck] = {
+                                "status": "absent",
+                                "reason": f"provider_error:{type(exc).__name__}",
+                            }
                     cached_res = cache[ck]
                     if cached_res.get("__unsupported_deferred__") is True:
                         fallback = pointer.get("fallback")
@@ -1203,8 +1250,14 @@ def our_code_keys(
                                 }
                             continue
                     else:
-                        is_exe_cached = _is_executable_key_row(cached_res) and not _is_graph_key_row(cached_res)
-                        row_kind = "graph" if _is_graph_key_row(cached_res) else ("executable" if is_exe_cached else "deferred")
+                        is_exe_cached = _is_executable_key_row(
+                            cached_res
+                        ) and not _is_graph_key_row(cached_res)
+                        row_kind = (
+                            "graph"
+                            if _is_graph_key_row(cached_res)
+                            else ("executable" if is_exe_cached else "deferred")
+                        )
                         entry_file_sha_cached = (
                             (rec.get("entry") or {}).get("file_sha256")
                             if is_exe_cached and isinstance(rec.get("entry"), Mapping)
@@ -1264,7 +1317,9 @@ def _row_flag(row: Mapping[str, Any]) -> str | None:
     is_graph = _is_graph_key_row(row)
     is_exe = _is_executable_key_row(row)
     valid_statuses = ("ok", "complete") if is_graph else ("ok",)
-    if row.get("status") not in valid_statuses or not (isinstance(digest, str) and _HEX64.fullmatch(digest)):
+    if row.get("status") not in valid_statuses or not (
+        isinstance(digest, str) and _HEX64.fullmatch(digest)
+    ):
         return FLAG_CODE_KEY_ABSENT
     if is_exe:
         entry_sha = row.get("entry_file_sha256")
@@ -1276,7 +1331,9 @@ def _row_flag(row: Mapping[str, Any]) -> str | None:
         return None
     if is_graph:
         const_dig = row.get("constants_digest")
-        if const_dig is not None and not (isinstance(const_dig, str) and _HEX64.fullmatch(const_dig)):
+        if const_dig is not None and not (
+            isinstance(const_dig, str) and _HEX64.fullmatch(const_dig)
+        ):
             return FLAG_CODE_KEY_ABSENT
         scope = row.get("scope")
         if scope == "main_script_only":
@@ -1321,9 +1378,19 @@ def _lookup_dotted_in_mapping(root: Mapping[str, Any], parts: Sequence[str]) -> 
             return False, None
         if part in cur:
             cur = cur[part]
-        elif idx == 1 and parts[0] == "plugins" and isinstance(cur.get("plugins"), Mapping) and part in cur["plugins"]:
+        elif (
+            idx == 1
+            and parts[0] == "plugins"
+            and isinstance(cur.get("plugins"), Mapping)
+            and part in cur["plugins"]
+        ):
             cur = cur["plugins"][part]
-        elif idx == 1 and parts[0] == "env" and isinstance(cur.get("values"), Mapping) and part in cur["values"]:
+        elif (
+            idx == 1
+            and parts[0] == "env"
+            and isinstance(cur.get("values"), Mapping)
+            and part in cur["values"]
+        ):
             cur = cur["values"][part]
         elif isinstance(cur.get("fields"), Mapping) and part in cur["fields"]:
             cur = cur["fields"][part]
@@ -1362,7 +1429,11 @@ def _lookup_pool_critical_value(
 
     plugins_grp = _lookup_blob_group(blob, groups, "plugins")
     if isinstance(plugins_grp, Mapping):
-        inner = plugins_grp.get("plugins") if isinstance(plugins_grp.get("plugins"), Mapping) else plugins_grp
+        inner = (
+            plugins_grp.get("plugins")
+            if isinstance(plugins_grp.get("plugins"), Mapping)
+            else plugins_grp
+        )
         if isinstance(inner, Mapping):
             for pname in sorted(inner):
                 pentry = inner[pname]
@@ -1487,7 +1558,11 @@ def _static_pool_critical_signature(
     py_grp = _lookup_blob_group(blob, groups, "python")
     acc_grp = _lookup_blob_group(blob, groups, "accelerators")
     env_grp = _lookup_blob_group(blob, groups, "env")
-    tp_grp = env_grp if isinstance(env_grp, Mapping) else _lookup_blob_group(blob, groups, "threads_precision")
+    tp_grp = (
+        env_grp
+        if isinstance(env_grp, Mapping)
+        else _lookup_blob_group(blob, groups, "threads_precision")
+    )
     plugins_grp = _lookup_blob_group(blob, groups, "plugins")
     rust_grp = _lookup_blob_group(blob, groups, "rust_kernel")
     extracted: dict[str, Any] = {}
@@ -1588,7 +1663,13 @@ def resolve_chained_base_result(
                 raw_bytes = None
 
     if raw_bytes is None:
-        out = {"status": "unresolved", "result": None, "result_sha256": None, "base_id": base_id, "decl_prefix": decl_prefix}
+        out = {
+            "status": "unresolved",
+            "result": None,
+            "result_sha256": None,
+            "base_id": base_id,
+            "decl_prefix": decl_prefix,
+        }
         cache[ck] = out
         return out
 
@@ -1596,12 +1677,24 @@ def resolve_chained_base_result(
     try:
         parsed = json.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        out = {"status": "mismatch", "result": None, "result_sha256": actual_sha, "base_id": base_id, "decl_prefix": decl_prefix}
+        out = {
+            "status": "mismatch",
+            "result": None,
+            "result_sha256": actual_sha,
+            "base_id": base_id,
+            "decl_prefix": decl_prefix,
+        }
         cache[ck] = out
         return out
 
     if not isinstance(parsed, Mapping) or not parsed.get("clauses"):
-        out = {"status": "unresolved", "result": parsed if isinstance(parsed, Mapping) else None, "result_sha256": actual_sha, "base_id": base_id, "decl_prefix": decl_prefix}
+        out = {
+            "status": "unresolved",
+            "result": parsed if isinstance(parsed, Mapping) else None,
+            "result_sha256": actual_sha,
+            "base_id": base_id,
+            "decl_prefix": decl_prefix,
+        }
         cache[ck] = out
         return out
 
@@ -1672,7 +1765,10 @@ def _verify_in_house_same_repo_reference(
     ancestor of *obs_commit*, and ``git diff --quiet <exp_commit> <obs_commit> -- <paths>``
     confirms the entrypoint module is byte-identical.
     """
-    if str(ref_entry.get("kind", "")) != "reference_implementation" or ref_entry.get("in_house") is not True:
+    if (
+        str(ref_entry.get("kind", "")) != "reference_implementation"
+        or ref_entry.get("in_house") is not True
+    ):
         return None
     if obs_dirty is not False:
         return None
@@ -1919,10 +2015,16 @@ def _g06(
         pairs: list[tuple[str, str]] = []
         for row, flag in judged:
             if flag is None or (flag == FLAG_CODE_KEY_SCRIPT_SCOPE and has_package_row):
-                sig = _graph_key_signature(row) if _is_graph_key_row(row) else str(_row_code_digest(row))
+                sig = (
+                    _graph_key_signature(row)
+                    if _is_graph_key_row(row)
+                    else str(_row_code_digest(row))
+                )
                 pairs.append((str(row.get("package", "")), sig))
             else:
-                flags.append(flag)  # absent and invalid rows, or a script row with no package row beside it
+                flags.append(
+                    flag
+                )  # absent and invalid rows, or a script row with no package row beside it
         if pairs:
             signatures.add(tuple(sorted(pairs)))
     if len(signatures) > 1:
@@ -2048,7 +2150,9 @@ def _g07(
         if any(name not in DECLARABLE_FRAMEWORKS for name in names):
             flags.update({FLAG_UNKNOWN_FRAMEWORK, FLAG_RUNTIME_PARTIAL})
 
-    eff_kind = declared_kind if declared_kind is not None else _infer_declared_kind(declaration, plan_cell)
+    eff_kind = (
+        declared_kind if declared_kind is not None else _infer_declared_kind(declaration, plan_cell)
+    )
     requires_f64 = cell_requires_float64(plan_cell, declaration, usable_manifests)
     if eff_kind == "bitwise":
         need_det_ops = True
@@ -2073,9 +2177,7 @@ def _g07(
         else ()
     )
     custom_pc = tuple(
-        k.strip()
-        for k in declared_pc
-        if k.strip() and k.strip() not in _BUILTIN_POOL_CRITICAL_KEYS
+        k.strip() for k in declared_pc if k.strip() and k.strip() not in _BUILTIN_POOL_CRITICAL_KEYS
     )
 
     runtime_by_side: dict[str, set[frozenset[str]]] = {side: set() for side in sides}
@@ -2110,7 +2212,11 @@ def _g07(
                     flags.add(FLAG_ENV_INCOMPLETE)
         for side in sides:
             records = _records(manifests, side)
-            if side == "ours" and custom_pc and _custom_pool_critical_missing(ours_env_blob, records, custom_pc):
+            if (
+                side == "ours"
+                and custom_pc
+                and _custom_pool_critical_missing(ours_env_blob, records, custom_pc)
+            ):
                 flags.add(FLAG_ENV_INCOMPLETE)
             side_fws = declared.get(side, ())
             flags.update(_side_runtime_flags(records, side_fws))
@@ -2118,7 +2224,10 @@ def _g07(
             if side == "ours" or proc_mode == "same_process":
                 side_blobs: list[Mapping[str, Any] | None] = [ours_env_blob for _ in manifests]
             else:
-                side_blobs = [_load_blob_by_sha(m.get("ref_env_blob_sha256"), store_root, cache) for m in manifests]
+                side_blobs = [
+                    _load_blob_by_sha(m.get("ref_env_blob_sha256"), store_root, cache)
+                    for m in manifests
+                ]
             for sb in side_blobs:
                 if isinstance(sb, Mapping):
                     sig = _static_pool_critical_signature(sb, pool_critical=declared_pc)
@@ -2132,7 +2241,11 @@ def _g07(
                 for rec in m_records:
                     rt = rec.get("runtime")
                     if requires_f64 and "torch" in side_fws:
-                        flags.update(_check_torch_default_dtype_block(rt if isinstance(rt, Mapping) else None))
+                        flags.update(
+                            _check_torch_default_dtype_block(
+                                rt if isinstance(rt, Mapping) else None
+                            )
+                        )
                     if isinstance(rt, Mapping) and rt:
                         flags.update(
                             _check_runtime_gpu(
@@ -2147,9 +2260,8 @@ def _g07(
         git_hash = raw_hash if isinstance(raw_hash, str) else ""
         git_prov = getattr(run, "git_provenance_source", None)
         if git_prov == "standalone":
-            if (
-                getattr(run, "env_completeness", None) != "complete"
-                or not getattr(run, "env_blob_sha256", None)
+            if getattr(run, "env_completeness", None) != "complete" or not getattr(
+                run, "env_blob_sha256", None
             ):
                 flags.add(FLAG_GIT_STATE_UNUSABLE)
         elif not _FULL_SHA.fullmatch(git_hash) or git_prov == "none":
@@ -2225,13 +2337,19 @@ def _evidence(
         entry: dict[str, Any] = {
             "run_id": run_id,
             "code_keys": keys,
-            "loaded_record_sha256": _index_digest(store_root, "loaded", run_id, "record_sha256", cache),
+            "loaded_record_sha256": _index_digest(
+                store_root, "loaded", run_id, "record_sha256", cache
+            ),
         }
         run = runs_by_id.get(run_id)
         if getattr(run, "git_dirty", False):
-            entry["pin_copy_sha256"] = _index_digest(store_root, "pins", run_id, "pin_sha256", cache)
+            entry["pin_copy_sha256"] = _index_digest(
+                store_root, "pins", run_id, "pin_sha256", cache
+            )
             pin = _pin_copy(store_root, run_id, cache)
-            entry["pin_copy"] = dict(pin) if pin is not None else None  # a copy: the cache is shared
+            entry["pin_copy"] = (
+                dict(pin) if pin is not None else None
+            )  # a copy: the cache is shared
         if reference_runs_code:
             entry["ref_env_blob_sha256"] = sorted(
                 {str(m.get("ref_env_blob_sha256")) for m in manifests}

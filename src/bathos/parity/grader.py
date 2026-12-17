@@ -159,13 +159,27 @@ from bathos.parity.ledger import (
     read_entries,
     verify_chain,
 )
-from bathos.parity.metrics import compare_bitwise, compare_within_tolerance, get_backend_identity
-from bathos.parity.npy_stdlib import STRING_DTYPE, RawArray, StringArray
+from bathos.parity.metrics import (
+    BitwiseComparisonResult,
+    ElementwiseComparisonResult,
+    compare_bitwise,
+    compare_within_tolerance,
+    get_backend_identity,
+)
+from bathos.parity.npy_stdlib import (
+    BF16_DTYPE,
+    RAW_VOID_BF16_DTYPE,
+    STRING_DTYPE,
+    RawArray,
+    StringArray,
+    normalize_dtype_str,
+)
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.pins import evaluate_g22_record, populate_record_pin_sets
 from bathos.parity.schema import (
     DATA_TIER_RANK,
     ENVIRONMENT_BACKEND_KEYS,
+    FLOATING_WIDTH_RANK,
     PARITY_KINDS_ORDER,
     STANDARD_VERSION,
     WEIGHTS_CHECKPOINT_STATUSES_GRADABLE,
@@ -189,6 +203,7 @@ from bathos.parity.sealed_dump import (
     SealedDumpError,
     compute_sealed_dump_floor,
     load_sealed_dump_arrays,
+    load_sealed_dump_manifest,
 )
 from bathos.parity.store import (
     ParityStore,
@@ -710,6 +725,33 @@ def _qualifying_superseded_runs_for_cell(
     return set(adj.keys())
 
 
+PRECISION_BLOCKING_FLAGS = frozenset(
+    {
+        "tensor_dtype_missing_key",
+        "tensor_dtype_undeclared_key",
+        "tensor_dtype_mismatch",
+        "tensor_dtype_upcast_mismatch",
+        "precision_partition_unqualified",
+        "precision_qualification_missing",
+        "precision_qualification_failed",
+    }
+)
+
+
+def _canonical_wire_dtype(dt: str) -> str:
+    if dt == STRING_DTYPE:
+        return STRING_DTYPE
+    try:
+        return normalize_dtype_str(dt)
+    except ValueError:
+        return dt
+
+
+def _decode_bf16_void_array(arr: np.ndarray) -> np.ndarray:
+    raw_u16 = np.ascontiguousarray(arr).view(np.uint16)
+    return (np.asarray(raw_u16, dtype=np.uint32) << 16).view(np.dtype(np.float32))
+
+
 def _load_bundle_arrays(store: ParityStore, bundle_sha: str) -> dict[str, np.ndarray]:
     npz_bytes = store.get_bytes(bundle_sha)
     with np.load(io.BytesIO(npz_bytes), allow_pickle=False) as z:
@@ -730,18 +772,25 @@ def _array_le_dtype(val: np.ndarray | StringArray) -> Any:
     return STRING_DTYPE if isinstance(val, StringArray) else val.dtype.newbyteorder("<")
 
 
-def _extract_entries_from_npz(
+def _extract_entries_with_dtypes(
     raw_npz: Mapping[str, np.ndarray],
     descriptors: Mapping[str, Mapping[str, Any]] | None,
-) -> dict[str, np.ndarray | StringArray]:
+) -> tuple[dict[str, np.ndarray | StringArray], dict[str, str]]:
     if descriptors is None:
         out: dict[str, np.ndarray | StringArray] = {}
+        dtypes_out: dict[str, str] = {}
         for k, arr in raw_npz.items():
+            if arr.dtype == np.dtype(RAW_VOID_BF16_DTYPE):
+                raise ValueError(
+                    f"Raw {RAW_VOID_BF16_DTYPE} array {k!r} without bfloat16 descriptor"
+                )
             if arr.dtype == np.bool_:
                 RawArray("|b1", arr.shape, arr.tobytes("C"))
             out[k] = arr
-        return out
+            dtypes_out[k] = _array_dtype_str(arr)
+        return out, dtypes_out
     out = {}
+    dtypes_out = {}
     for arr_name in sorted(descriptors):
         meta = descriptors[arr_name]
         if meta.get("dtype") == STRING_DTYPE:
@@ -755,13 +804,44 @@ def _extract_entries_from_npz(
                 RawArray("|u1", utf_arr.shape, utf_arr.tobytes("C")),
                 shape=meta["shape"],
             )
+            dtypes_out[arr_name] = STRING_DTYPE
         else:
             mkey = str(meta["member_name"])[:-4]
             arr = raw_npz[mkey]
-            if arr.dtype == np.bool_:
-                RawArray("|b1", arr.shape, arr.tobytes("C"))
-            out[arr_name] = arr
-    return out
+            norm_meta_dt = _canonical_wire_dtype(str(meta.get("dtype", "")))
+            if norm_meta_dt == BF16_DTYPE:
+                if arr.dtype != np.dtype(RAW_VOID_BF16_DTYPE):
+                    raise ValueError(
+                        f"Expected {RAW_VOID_BF16_DTYPE} for bfloat16 array {arr_name!r}, got {arr.dtype}"
+                    )
+                out[arr_name] = _decode_bf16_void_array(arr)
+                dtypes_out[arr_name] = BF16_DTYPE
+            else:
+                if arr.dtype == np.dtype(RAW_VOID_BF16_DTYPE):
+                    raise ValueError(
+                        f"Raw {RAW_VOID_BF16_DTYPE} array {arr_name!r} without bfloat16 descriptor"
+                    )
+                if arr.dtype == np.bool_:
+                    RawArray("|b1", arr.shape, arr.tobytes("C"))
+                out[arr_name] = arr
+                dtypes_out[arr_name] = _array_dtype_str(arr)
+    return out, dtypes_out
+
+
+def _extract_entries_from_npz(
+    raw_npz: Mapping[str, np.ndarray],
+    descriptors: Mapping[str, Mapping[str, Any]] | None,
+) -> dict[str, np.ndarray | StringArray]:
+    return _extract_entries_with_dtypes(raw_npz, descriptors)[0]
+
+
+def _load_bundle_entries_with_dtypes(
+    store: ParityStore,
+    bundle_sha: str,
+    descriptors: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[dict[str, np.ndarray | StringArray], dict[str, str]]:
+    raw_npz = _load_bundle_arrays(store, bundle_sha)
+    return _extract_entries_with_dtypes(raw_npz, descriptors)
 
 
 def _load_bundle_entries(
@@ -769,8 +849,155 @@ def _load_bundle_entries(
     bundle_sha: str,
     descriptors: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, np.ndarray | StringArray]:
-    raw_npz = _load_bundle_arrays(store, bundle_sha)
-    return _extract_entries_from_npz(raw_npz, descriptors)
+    return _load_bundle_entries_with_dtypes(store, bundle_sha, descriptors)[0]
+
+
+def _compare_bitwise_with_dtypes(
+    ours_a: np.ndarray | StringArray,
+    ref_a: np.ndarray | StringArray,
+    ours_dt: str,
+    ref_dt: str,
+    *,
+    allow_all_nonfinite_matching_masks: bool = False,
+) -> BitwiseComparisonResult:
+    bw = compare_bitwise(
+        ours_a, ref_a, allow_all_nonfinite_matching_masks=allow_all_nonfinite_matching_masks
+    )
+    c_ours = _canonical_wire_dtype(ours_dt)
+    c_ref = _canonical_wire_dtype(ref_dt)
+    if c_ours != c_ref:
+        return BitwiseComparisonResult(
+            equal=False,
+            dtype_ours=c_ours,
+            dtype_ref=c_ref,
+            shape_ours=bw.shape_ours,
+            shape_ref=bw.shape_ref,
+            n_differing_bytes=bw.n_differing_bytes,
+            n_bytes=bw.n_bytes,
+            degenerate=bw.degenerate,
+            reason=bw.reason or f"dtype mismatch: ours={c_ours} vs ref={c_ref}",
+        )
+    return bw
+
+
+def _compare_within_tolerance_with_dtypes(
+    ours_a: np.ndarray | StringArray,
+    ref_a: np.ndarray | StringArray,
+    ours_dt: str,
+    ref_dt: str,
+    *,
+    atol: float,
+    rtol: float,
+    allow_all_nonfinite_matching_masks: bool = False,
+) -> ElementwiseComparisonResult:
+    ew = compare_within_tolerance(
+        ours_a,
+        ref_a,
+        atol=atol,
+        rtol=rtol,
+        allow_all_nonfinite_matching_masks=allow_all_nonfinite_matching_masks,
+    )
+    c_ours = _canonical_wire_dtype(ours_dt)
+    c_ref = _canonical_wire_dtype(ref_dt)
+    if c_ours != c_ref:
+        return ElementwiseComparisonResult(
+            within_tolerance=False,
+            max_abs_diff=None,
+            max_rel_diff=None,
+            mean_abs_diff=None,
+            n_exceeding=ew.n_elements,
+            n_elements=ew.n_elements,
+            atol=atol,
+            rtol=rtol,
+            dtype_ours=c_ours,
+            dtype_ref=c_ref,
+            shape_ours=ew.shape_ours,
+            shape_ref=ew.shape_ref,
+            nonfinite_mismatch=ew.nonfinite_mismatch,
+            degenerate=ew.degenerate,
+            dtype_mismatch=True,
+            reason=ew.reason or f"dtype mismatch: ours={c_ours} vs ref={c_ref}",
+        )
+    return ew
+
+
+def _find_component(declaration: Mapping[str, Any], component_id: str) -> Mapping[str, Any] | None:
+    for comp in declaration.get("component", ()) or ():
+        if isinstance(comp, Mapping) and str(comp.get("id", "")) == component_id:
+            return comp
+    return None
+
+
+def evaluate_tensor_dtypes(
+    ours_actual_dtypes: Mapping[str, str],
+    *,
+    effective_use: Mapping[str, Any] | None,
+    component: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Enforce ``[[use]].tensor_dtypes`` and ``[[component]].precision_partition.preserve_dtypes``."""
+    use_td = effective_use.get("tensor_dtypes") if isinstance(effective_use, Mapping) else None
+    pp = (
+        component.get("precision_partition")
+        if isinstance(component, Mapping)
+        and isinstance(component.get("precision_partition"), Mapping)
+        else None
+    )
+    pres_td = (
+        pp.get("preserve_dtypes")
+        if pp is not None and isinstance(pp.get("preserve_dtypes"), Mapping)
+        else None
+    )
+    if not isinstance(use_td, Mapping) and not isinstance(pres_td, Mapping):
+        return {"flags": [], "upcast_keys": []}
+
+    expected: dict[str, str] = {}
+    if isinstance(pres_td, Mapping):
+        for k, v in pres_td.items():
+            expected[str(k)] = _canonical_wire_dtype(str(v))
+    if isinstance(use_td, Mapping):
+        for k, v in use_td.items():
+            expected[str(k)] = _canonical_wire_dtype(str(v))
+
+    allow_upcast = (
+        bool(effective_use.get("allow_higher_precision_cast", False))
+        if isinstance(effective_use, Mapping)
+        else False
+    )
+    has_use_td = isinstance(use_td, Mapping)
+    strict_keys = (
+        bool(effective_use["strict_tensor_keys"])
+        if isinstance(effective_use, Mapping)
+        and effective_use.get("strict_tensor_keys") is not None
+        else has_use_td
+    )
+
+    norm_actual = {str(k): _canonical_wire_dtype(str(v)) for k, v in ours_actual_dtypes.items()}
+    flags: list[str] = []
+    upcast_keys: list[str] = []
+
+    if any(k not in norm_actual for k in expected):
+        flags.append("tensor_dtype_missing_key")
+    if strict_keys and any(k not in expected for k in norm_actual):
+        flags.append("tensor_dtype_undeclared_key")
+
+    for k in sorted(set(expected) & set(norm_actual)):
+        exp_dt = expected[k]
+        act_dt = norm_actual[k]
+        if act_dt == exp_dt:
+            continue
+        if (
+            act_dt in FLOATING_WIDTH_RANK
+            and exp_dt in FLOATING_WIDTH_RANK
+            and FLOATING_WIDTH_RANK[act_dt] > FLOATING_WIDTH_RANK[exp_dt]
+        ):
+            if allow_upcast:
+                upcast_keys.append(k)
+            elif "tensor_dtype_upcast_mismatch" not in flags:
+                flags.append("tensor_dtype_upcast_mismatch")
+        elif "tensor_dtype_mismatch" not in flags:
+            flags.append("tensor_dtype_mismatch")
+
+    return {"flags": flags, "upcast_keys": upcast_keys}
 
 
 def _reject_non_float_for_kind(
@@ -1393,6 +1620,7 @@ def _evaluate_per_input_manifest(
     ref_entry: Mapping[str, Any],
     store: ParityStore,
     sealed_dump_cache: dict[str, dict[str, np.ndarray | StringArray]],
+    sealed_dump_dtypes_cache: dict[str, dict[str, str]] | None = None,
     rid: str,
     m_sha: Any,
     input_key: tuple[tuple[str, ...], tuple[str, ...]],
@@ -1558,7 +1786,22 @@ def _evaluate_per_input_manifest(
                 sealed_dump_cache[authoritative_dump_sha] = load_sealed_dump_arrays(
                     store, authoritative_dump_sha
                 )
+            if (
+                sealed_dump_dtypes_cache is not None
+                and authoritative_dump_sha not in sealed_dump_dtypes_cache
+            ):
+                sd_man = load_sealed_dump_manifest(store, authoritative_dump_sha)
+                sealed_dump_dtypes_cache[authoritative_dump_sha] = {
+                    str(k): str(v.get("dtype", ""))
+                    for k, v in (sd_man.get("members") or {}).items()
+                    if isinstance(v, Mapping)
+                }
             dump_all_pi = sealed_dump_cache[authoritative_dump_sha]
+            dump_dtypes_pi = (
+                sealed_dump_dtypes_cache.get(authoritative_dump_sha, {})
+                if sealed_dump_dtypes_cache is not None
+                else {}
+            )
         except (
             SealedDumpError,
             FileNotFoundError,
@@ -1615,6 +1858,9 @@ def _evaluate_per_input_manifest(
                 "reference_source": ref_source,
                 "evidence_level": manifest_ev_level,
             }
+    else:
+        dump_dtypes_pi = {}
+    comp_obj = _find_component(declaration, str(plan_cell.get("component_id", "")))
     decision_fn = (
         resolve_decision_fn(use_obj.get("decision_function"))
         if declared_kind == "behavioural"
@@ -1644,6 +1890,8 @@ def _evaluate_per_input_manifest(
     saw_degenerate = False
     saw_missing_tol = False
     g11_fail_flags: set[str] = set()
+    tensor_dtype_fail_flags: set[str] = set()
+    upcast_keys_pi: set[str] = set()
     saw_fixture_mismatch = False
     saw_input_mismatch = False
     saw_digest_mismatch = False
@@ -1784,12 +2032,15 @@ def _evaluate_per_input_manifest(
 
         # both_accepted
         try:
-            ours_entries = _extract_entries_from_npz(ours_npz, ours_side.get("arrays"))
-            ref_entries_bundle = (
-                _extract_entries_from_npz(ref_npz, ref_side.get("arrays"))
-                if (ref_kind != "sealed_dump" and isinstance(ref_side, Mapping))
-                else {}
+            ours_entries, ours_actual_dtypes = _extract_entries_with_dtypes(
+                ours_npz, ours_side.get("arrays")
             )
+            if ref_kind != "sealed_dump" and isinstance(ref_side, Mapping):
+                ref_entries_bundle, ref_actual_dtypes_bundle = _extract_entries_with_dtypes(
+                    ref_npz, ref_side.get("arrays")
+                )
+            else:
+                ref_entries_bundle, ref_actual_dtypes_bundle = {}, {}
         except (ValueError, KeyError):
             saw_fixture_mismatch = True
             n_fail += 1
@@ -1797,6 +2048,23 @@ def _evaluate_per_input_manifest(
             all_within_tol = False
             per_input_results[inp_sha] = {"agreed": False, "status": "digest_mismatch"}
             continue
+
+        dt_res_pi = evaluate_tensor_dtypes(
+            ours_actual_dtypes, effective_use=use_obj, component=comp_obj
+        )
+        if dt_res_pi["flags"]:
+            tensor_dtype_fail_flags.update(dt_res_pi["flags"])
+            n_fail += 1
+            all_bitwise = False
+            all_within_tol = False
+            per_input_results[inp_sha] = {
+                "agreed": False,
+                "status": dt_res_pi["flags"][0],
+                "flags": list(dt_res_pi["flags"]),
+            }
+            continue
+        if dt_res_pi["upcast_keys"]:
+            upcast_keys_pi.update(dt_res_pi["upcast_keys"])
 
         ref_dump_keys_pi: dict[str, str] = {}
         if ref_kind == "sealed_dump":
@@ -1823,9 +2091,14 @@ def _evaluate_per_input_manifest(
             ref_entries = {
                 out_name: dump_all_pi[ref_key] for out_name, ref_key in required_map.items()
             }
+            ref_actual_dtypes = {
+                out_name: dump_dtypes_pi.get(ref_key) or _array_dtype_str(dump_all_pi[ref_key])
+                for out_name, ref_key in required_map.items()
+            }
             ref_dump_keys_pi = required_map
         else:
             ref_entries = ref_entries_bundle
+            ref_actual_dtypes = ref_actual_dtypes_bundle
 
         if set(ours_entries.keys()) != set(ref_entries.keys()):
             saw_fixture_mismatch = True
@@ -1841,7 +2114,10 @@ def _evaluate_per_input_manifest(
         )
         _reject_non_float_for_kind(declared_kind, use_id, ref_entries, allow_mask_keys=mask_keys_pi)
         validate_arrays_for_kind(
-            declared_kind, [ours_entries, ref_entries], allow_mask_keys=mask_keys_pi
+            declared_kind,
+            [ours_entries, ref_entries],
+            allow_mask_keys=mask_keys_pi,
+            allow_complex=_is_custom_metric_use(use_obj),
         )
         ours_batches_nd.append(dict(ours_entries))
         ref_batches_nd.append(dict(ref_entries))
@@ -1918,7 +2194,15 @@ def _evaluate_per_input_manifest(
         for arr_name in sorted(ours_entries):
             ours_a = ours_entries[arr_name]
             ref_a = ref_entries[arr_name]
-            bw = compare_bitwise(ours_a, ref_a, allow_all_nonfinite_matching_masks=bug_compatible)
+            ours_dt = ours_actual_dtypes.get(arr_name, _array_dtype_str(ours_a))
+            ref_dt = ref_actual_dtypes.get(arr_name, _array_dtype_str(ref_a))
+            bw = _compare_bitwise_with_dtypes(
+                ours_a,
+                ref_a,
+                ours_dt,
+                ref_dt,
+                allow_all_nonfinite_matching_masks=bug_compatible,
+            )
             if not bw.equal:
                 inp_bw_ok = False
                 all_bitwise = False
@@ -1935,7 +2219,7 @@ def _evaluate_per_input_manifest(
                 inp_tol_ok = False
                 all_within_tol = False
                 continue
-            tol = _select_tolerance(declaration, plan_cell, _array_dtype_str(ref_a))
+            tol = _select_tolerance(declaration, plan_cell, ref_dt)
             if tol is not None:
                 last_tol_nd = tol
             if tol is not None:
@@ -1949,6 +2233,8 @@ def _evaluate_per_input_manifest(
                     runs_by_id=runs_by_id,
                     catalog_dir=catalog_dir,
                     cell_earliest_ts=cell_earliest_ts,
+                    actual_dtypes=ours_actual_dtypes,
+                    array_key=arr_name,
                 )
                 if g11_pi.get("verdict") == "fail":
                     saw_missing_tol = True
@@ -1956,9 +2242,11 @@ def _evaluate_per_input_manifest(
                     inp_tol_ok = False
                     all_within_tol = False
                     continue
-                ew = compare_within_tolerance(
+                ew = _compare_within_tolerance_with_dtypes(
                     ours_a,
                     ref_a,
+                    ours_dt,
+                    ref_dt,
                     atol=float(tol["atol"]),
                     rtol=float(tol["rtol"]),
                     allow_all_nonfinite_matching_masks=bug_compatible,
@@ -2023,6 +2311,10 @@ def _evaluate_per_input_manifest(
         if saw_digest_mismatch:
             verdict = "fail"
             flags = ["digest_mismatch"]
+        elif tensor_dtype_fail_flags:
+            verdict = "fail"
+            flags = sorted(tensor_dtype_fail_flags)
+            achieved = []
         elif saw_fixture_mismatch:
             verdict = "fail"
             flags = ["fixture_mismatch"]
@@ -2070,6 +2362,10 @@ def _evaluate_per_input_manifest(
         if saw_digest_mismatch:
             verdict = "fail"
             flags = ["digest_mismatch"]
+        elif tensor_dtype_fail_flags:
+            verdict = "fail"
+            flags = sorted(tensor_dtype_fail_flags)
+            achieved = []
         elif saw_fixture_mismatch:
             verdict = "fail"
             flags = ["fixture_mismatch"]
@@ -2120,6 +2416,8 @@ def _evaluate_per_input_manifest(
         "per_input_results": per_input_results,
         "input_counts": input_counts,
     }
+    if upcast_keys_pi:
+        out_eval["_precision_evidence"] = {"upcast_keys": sorted(upcast_keys_pi)}
     if metric_values_out:
         out_eval["_metric_values_extra"] = metric_values_out
     checks_pi = evaluate_manifest_checks(
@@ -2148,6 +2446,7 @@ def _evaluate_single_manifest(
     ref_entry: Mapping[str, Any],
     store: ParityStore,
     sealed_dump_cache: dict[str, dict[str, np.ndarray | StringArray]],
+    sealed_dump_dtypes_cache: dict[str, dict[str, str]] | None = None,
     floor_cache: dict[tuple[str, str | None], bool] | None = None,
     bug_compatible: bool = False,
     effective_use: Mapping[str, Any] | None = None,
@@ -2238,6 +2537,7 @@ def _evaluate_single_manifest(
             ref_entry=ref_entry,
             store=store,
             sealed_dump_cache=sealed_dump_cache,
+            sealed_dump_dtypes_cache=sealed_dump_dtypes_cache,
             rid=rid,
             m_sha=m_sha,
             input_key=input_key,
@@ -2254,12 +2554,14 @@ def _evaluate_single_manifest(
         )
 
     ours_arrays: dict[str, np.ndarray | StringArray] = {}
+    ours_actual_dtypes: dict[str, str] = {}
     ref_arrays: dict[str, np.ndarray | StringArray] = {}
+    ref_actual_dtypes: dict[str, str] = {}
     missing_ours: list[str] = []
     load_flag: str | None = None
 
     try:
-        ours_arrays = _load_bundle_entries(
+        ours_arrays, ours_actual_dtypes = _load_bundle_entries_with_dtypes(
             store, str(manifest["ours_bundle_sha256"]), manifest.get("ours_arrays")
         )
     except (FileNotFoundError, ValueError, KeyError, zipfile.BadZipFile, EOFError, OSError):
@@ -2283,7 +2585,22 @@ def _evaluate_single_manifest(
                         sealed_dump_cache[authoritative_dump_sha] = load_sealed_dump_arrays(
                             store, authoritative_dump_sha
                         )
+                    if (
+                        sealed_dump_dtypes_cache is not None
+                        and authoritative_dump_sha not in sealed_dump_dtypes_cache
+                    ):
+                        sd_man = load_sealed_dump_manifest(store, authoritative_dump_sha)
+                        sealed_dump_dtypes_cache[authoritative_dump_sha] = {
+                            str(k): str(v.get("dtype", ""))
+                            for k, v in (sd_man.get("members") or {}).items()
+                            if isinstance(v, Mapping)
+                        }
                     dump_all = sealed_dump_cache[authoritative_dump_sha]
+                    dump_dtypes = (
+                        sealed_dump_dtypes_cache.get(authoritative_dump_sha, {})
+                        if sealed_dump_dtypes_cache is not None
+                        else {}
+                    )
                 except (
                     SealedDumpError,
                     FileNotFoundError,
@@ -2322,10 +2639,15 @@ def _evaluate_single_manifest(
                             out_name: dump_all[ref_key]
                             for out_name, ref_key in required_map.items()
                         }
+                        ref_actual_dtypes = {
+                            out_name: dump_dtypes.get(ref_key)
+                            or _array_dtype_str(dump_all[ref_key])
+                            for out_name, ref_key in required_map.items()
+                        }
                         missing_ours = []
         elif manifest.get("reference_bundle_sha256"):
             try:
-                ref_arrays = _load_bundle_entries(
+                ref_arrays, ref_actual_dtypes = _load_bundle_entries_with_dtypes(
                     store,
                     str(manifest["reference_bundle_sha256"]),
                     manifest.get("reference_arrays"),
@@ -2424,17 +2746,64 @@ def _evaluate_single_manifest(
             "evidence_level": manifest_ev_level,
         }
 
+    comp_obj = _find_component(declaration, str(plan_cell.get("component_id", "")))
+    dt_check = evaluate_tensor_dtypes(ours_actual_dtypes, effective_use=use_obj, component=comp_obj)
+    if dt_check["flags"]:
+        return {
+            "run_id": rid,
+            "manifest_sha256": m_sha,
+            "verdict": "fail",
+            "flags": list(dt_check["flags"]),
+            "achieved_kinds": [],
+            "max_abs_diff": None,
+            "max_rel_diff": None,
+            "saw_nonfinite_abs": True,
+            "saw_nonfinite_rel": True,
+            "per_array_metrics": {},
+            "tolerance_ref": plan_cell.get("tolerance_id"),
+            "n": sum(
+                0 if isinstance(a, StringArray) else int(np.asarray(a).size)
+                for a in ours_arrays.values()
+            ),
+            "nondegeneracy": {"status": "not_checked"},
+            "input_key": input_key,
+            "input_sha256": inp,
+            "reference_source": ref_source,
+            "evidence_level": manifest_ev_level,
+        }
+    prec_ev_single: dict[str, Any] | None = (
+        {"upcast_keys": list(dt_check["upcast_keys"])} if dt_check["upcast_keys"] else None
+    )
+
     mask_keys_sm = _mask_keys_from_use(use_obj) if _is_custom_metric_use(use_obj) else ()
     _reject_non_float_for_kind(declared_kind, use_id, ours_arrays, allow_mask_keys=mask_keys_sm)
     _reject_non_float_for_kind(declared_kind, use_id, ref_arrays, allow_mask_keys=mask_keys_sm)
-    validate_arrays_for_kind(declared_kind, [ours_arrays, ref_arrays], allow_mask_keys=mask_keys_sm)
+    validate_arrays_for_kind(
+        declared_kind,
+        [ours_arrays, ref_arrays],
+        allow_mask_keys=mask_keys_sm,
+        allow_complex=_is_custom_metric_use(use_obj),
+    )
 
     # Run G11 tolerance validation on declared tolerance even when precision_amplification triggers
     # or when declared_kind == "approximate" with a referenced tolerance.
     tol_for_cell: Mapping[str, Any] | None = None
-    if ref_arrays:
-        first_ref_a = next(iter(ref_arrays.values()))
-        tol_for_cell = _select_tolerance(declaration, plan_cell, _array_dtype_str(first_ref_a))
+    tol_by_key: dict[str, Mapping[str, Any]] = {}
+    for arr_name in sorted(ref_arrays):
+        ref_a = ref_arrays[arr_name]
+        if (
+            _is_exact_only_value(ref_a)
+            or arr_name in mask_keys_sm
+            or arr_name == "mask"
+            or arr_name.endswith("_mask")
+        ):
+            continue
+        ref_dt = ref_actual_dtypes.get(arr_name, _array_dtype_str(ref_a))
+        t_k = _select_tolerance(declaration, plan_cell, ref_dt)
+        if t_k is not None:
+            tol_by_key[arr_name] = t_k
+            if tol_for_cell is None:
+                tol_for_cell = t_k
     if tol_for_cell is None and plan_cell.get("tolerance_id"):
         tid = str(plan_cell["tolerance_id"])
         tol_for_cell = next(
@@ -2445,38 +2814,46 @@ def _evaluate_single_manifest(
             ),
             None,
         )
-    if (pa_triggered or declared_kind == "approximate") and tol_for_cell is not None:
-        g11_decl_res = evaluate_g11_cell_tolerances(
-            store,
-            use=g11_use_obj,
-            tol=tol_for_cell,
-            cell=plan_cell,
-            ours_arrays=ours_arrays,
-            floor_cache=g11_floor_cache,
-            runs_by_id=runs_by_id,
-            catalog_dir=catalog_dir,
-            cell_earliest_ts=cell_earliest_ts,
+    if pa_triggered or declared_kind == "approximate":
+        g11_checks: list[tuple[str | None, Mapping[str, Any]]] = (
+            list(tol_by_key.items())
+            if tol_by_key
+            else ([(None, tol_for_cell)] if tol_for_cell is not None else [])
         )
-        if g11_decl_res.get("verdict") == "fail":
-            return {
-                "run_id": rid,
-                "manifest_sha256": m_sha,
-                "verdict": "fail",
-                "flags": list(g11_decl_res.get("flags") or ["basis_insufficient"]),
-                "achieved_kinds": [],
-                "max_abs_diff": None,
-                "max_rel_diff": None,
-                "saw_nonfinite_abs": True,
-                "saw_nonfinite_rel": True,
-                "per_array_metrics": {},
-                "tolerance_ref": plan_cell.get("tolerance_id"),
-                "n": sum(int(np.asarray(a).size) for a in ours_arrays.values()),
-                "nondegeneracy": {"status": "not_checked"},
-                "input_key": input_key,
-                "input_sha256": inp,
-                "reference_source": ref_source,
-                "evidence_level": manifest_ev_level,
-            }
+        for arr_key_chk, tol_chk in g11_checks:
+            g11_decl_res = evaluate_g11_cell_tolerances(
+                store,
+                use=g11_use_obj,
+                tol=tol_chk,
+                cell=plan_cell,
+                ours_arrays=ours_arrays,
+                floor_cache=g11_floor_cache,
+                runs_by_id=runs_by_id,
+                catalog_dir=catalog_dir,
+                cell_earliest_ts=cell_earliest_ts,
+                actual_dtypes=ours_actual_dtypes,
+                array_key=arr_key_chk,
+            )
+            if g11_decl_res.get("verdict") == "fail":
+                return {
+                    "run_id": rid,
+                    "manifest_sha256": m_sha,
+                    "verdict": "fail",
+                    "flags": list(g11_decl_res.get("flags") or ["basis_insufficient"]),
+                    "achieved_kinds": [],
+                    "max_abs_diff": None,
+                    "max_rel_diff": None,
+                    "saw_nonfinite_abs": True,
+                    "saw_nonfinite_rel": True,
+                    "per_array_metrics": {},
+                    "tolerance_ref": plan_cell.get("tolerance_id"),
+                    "n": sum(int(np.asarray(a).size) for a in ours_arrays.values()),
+                    "nondegeneracy": {"status": "not_checked"},
+                    "input_key": input_key,
+                    "input_sha256": inp,
+                    "reference_source": ref_source,
+                    "evidence_level": manifest_ev_level,
+                }
 
     if declared_kind in ("association", "distributional", "approximate"):
         ev_res: dict[str, Any]
@@ -2550,6 +2927,8 @@ def _evaluate_single_manifest(
             "_loaded_files": loaded_files,
             "_witnesses": manifest.get("witnesses"),
         }
+        if prec_ev_single is not None:
+            out_non_exact["_precision_evidence"] = prec_ev_single
         checks_ne = evaluate_manifest_checks(
             manifest=manifest,
             declaration=declaration,
@@ -2592,8 +2971,12 @@ def _evaluate_single_manifest(
                     crashed = True
         else:
             agreed = bool(common) and all(
-                compare_bitwise(
-                    ours_arrays[k], ref_arrays[k], allow_all_nonfinite_matching_masks=bug_compatible
+                _compare_bitwise_with_dtypes(
+                    ours_arrays[k],
+                    ref_arrays[k],
+                    ours_actual_dtypes.get(k, _array_dtype_str(ours_arrays[k])),
+                    ref_actual_dtypes.get(k, _array_dtype_str(ref_arrays[k])),
+                    allow_all_nonfinite_matching_masks=bug_compatible,
                 ).equal
                 for k in common
             )
@@ -2663,6 +3046,8 @@ def _evaluate_single_manifest(
                 "both_rejected": 0,
             },
         }
+        if prec_ev_single is not None:
+            out_beh["_precision_evidence"] = prec_ev_single
         checks_beh = evaluate_manifest_checks(
             manifest=manifest,
             declaration=declaration,
@@ -2717,7 +3102,16 @@ def _evaluate_single_manifest(
     for arr_name in sorted(ours_arrays):
         ours_a = ours_arrays[arr_name]
         ref_a = ref_arrays[arr_name]
-        bw = compare_bitwise(ours_a, ref_a, allow_all_nonfinite_matching_masks=bug_compatible)
+        ours_dt = ours_actual_dtypes.get(arr_name, _array_dtype_str(ours_a))
+        ref_dt = ref_actual_dtypes.get(arr_name, _array_dtype_str(ref_a))
+        dt_mismatch_actual = _canonical_wire_dtype(ours_dt) != _canonical_wire_dtype(ref_dt)
+        bw = _compare_bitwise_with_dtypes(
+            ours_a,
+            ref_a,
+            ours_dt,
+            ref_dt,
+            allow_all_nonfinite_matching_masks=bug_compatible,
+        )
         if not bw.equal:
             all_bitwise = False
         if bw.degenerate or ours_a.size == 0 or ref_a.size == 0:
@@ -2726,7 +3120,7 @@ def _evaluate_single_manifest(
             if reason_txt not in degenerate_reasons:
                 degenerate_reasons.append(reason_txt)
 
-        tol = _select_tolerance(declaration, plan_cell, _array_dtype_str(ref_a))
+        tol = _select_tolerance(declaration, plan_cell, ref_dt)
         exact_only = _is_exact_only_value(ours_a) or _is_exact_only_value(ref_a)
         if exact_only:
             saw_exact_only = True
@@ -2734,7 +3128,8 @@ def _evaluate_single_manifest(
             total_elems += int(ours_a.size)
             per_array_metrics[arr_name] = {
                 "bitwise_equal": bw.equal,
-                "dtype_mismatch": _array_le_dtype(ours_a) != _array_le_dtype(ref_a),
+                "dtype_mismatch": dt_mismatch_actual
+                or (_array_le_dtype(ours_a) != _array_le_dtype(ref_a)),
                 "degenerate": bw.degenerate,
             }
         elif tol is not None:
@@ -2749,6 +3144,8 @@ def _evaluate_single_manifest(
                 runs_by_id=runs_by_id,
                 catalog_dir=catalog_dir,
                 cell_earliest_ts=cell_earliest_ts,
+                actual_dtypes=ours_actual_dtypes,
+                array_key=arr_name,
             )
             if g11_res.get("verdict") == "fail":
                 g11_basis_insufficient = True
@@ -2798,9 +3195,11 @@ def _evaluate_single_manifest(
                                 floor_cache[fcache_key] = ok_floor
                         if not ok_floor:
                             floor_confounded = True
-            ew = compare_within_tolerance(
+            ew = _compare_within_tolerance_with_dtypes(
                 ours_a,
                 ref_a,
+                ours_dt,
+                ref_dt,
                 atol=float(tol["atol"]),
                 rtol=float(tol["rtol"]),
                 allow_all_nonfinite_matching_masks=bug_compatible,
@@ -2827,7 +3226,7 @@ def _evaluate_single_manifest(
             per_array_metrics[arr_name] = {
                 "bitwise_equal": bw.equal,
                 "within_tolerance": ew.within_tolerance,
-                "dtype_mismatch": ew.dtype_mismatch,
+                "dtype_mismatch": dt_mismatch_actual or ew.dtype_mismatch,
                 "degenerate": ew.degenerate or bw.degenerate,
                 "max_abs_diff": fin_abs,
                 "max_rel_diff": fin_rel,
@@ -2844,7 +3243,8 @@ def _evaluate_single_manifest(
             total_elems += int(ours_a.size)
             per_array_metrics[arr_name] = {
                 "bitwise_equal": bw.equal,
-                "dtype_mismatch": _array_le_dtype(ours_a) != _array_le_dtype(ref_a),
+                "dtype_mismatch": dt_mismatch_actual
+                or (_array_le_dtype(ours_a) != _array_le_dtype(ref_a)),
                 "degenerate": bw.degenerate,
                 "tolerance_missing": True,
             }
@@ -2853,7 +3253,8 @@ def _evaluate_single_manifest(
             total_elems += int(ours_a.size)
             per_array_metrics[arr_name] = {
                 "bitwise_equal": bw.equal,
-                "dtype_mismatch": _array_le_dtype(ours_a) != _array_le_dtype(ref_a),
+                "dtype_mismatch": dt_mismatch_actual
+                or (_array_le_dtype(ours_a) != _array_le_dtype(ref_a)),
                 "degenerate": bw.degenerate,
             }
 
@@ -2926,6 +3327,8 @@ def _evaluate_single_manifest(
         "evidence_level": manifest_ev_level,
         "_raw_pair": (dict(ours_arrays), dict(ref_arrays)),
     }
+    if prec_ev_single is not None:
+        out_exact["_precision_evidence"] = prec_ev_single
     checks_ex = evaluate_manifest_checks(
         manifest=manifest,
         declaration=declaration,
@@ -2942,7 +3345,14 @@ def _evaluate_single_manifest(
 
 def _aggregate_evals(evals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     verdicts = [str(ev["verdict"]) for ev in evals]
-    if "fail" in verdicts:
+    agg_flags: list[str] = []
+    for ev in evals:
+        for fl in ev["flags"]:
+            if fl not in agg_flags:
+                agg_flags.append(fl)
+
+    has_prec_blocking = any(fl in PRECISION_BLOCKING_FLAGS for fl in agg_flags)
+    if "fail" in verdicts or has_prec_blocking:
         agg_verdict = "fail"
     elif "inconclusive" in verdicts:
         agg_verdict = "inconclusive"
@@ -2951,7 +3361,7 @@ def _aggregate_evals(evals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
     kind_sets = [set(ev["achieved_kinds"]) for ev in evals]
     common_kinds = set.intersection(*kind_sets) if kind_sets else set()
-    agg_kinds = [k for k in PARITY_KINDS_ORDER if k in common_kinds]
+    agg_kinds = [] if has_prec_blocking else [k for k in PARITY_KINDS_ORDER if k in common_kinds]
 
     saw_nf_abs = any(bool(ev["saw_nonfinite_abs"]) or ev["max_abs_diff"] is None for ev in evals)
     saw_nf_rel = any(bool(ev["saw_nonfinite_rel"]) or ev["max_rel_diff"] is None for ev in evals)
@@ -2963,12 +3373,6 @@ def _aggregate_evals(evals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     if not saw_nf_rel:
         rel_vals = [float(ev["max_rel_diff"]) for ev in evals if ev["max_rel_diff"] is not None]
         agg_rel = max(rel_vals) if rel_vals else None
-
-    agg_flags: list[str] = []
-    for ev in evals:
-        for fl in ev["flags"]:
-            if fl not in agg_flags:
-                agg_flags.append(fl)
 
     deg_reasons: list[str] = []
     for ev in evals:
@@ -3011,6 +3415,7 @@ def _evaluate_cell(
     declared_cell_runs: Mapping[str, Sequence[str]],
     expected_project_slug: str,
     sealed_dump_cache: dict[str, dict[str, np.ndarray | StringArray]],
+    sealed_dump_dtypes_cache: dict[str, dict[str, str]] | None = None,
     hooks: Sequence[CellOverlayHook],
     context: GradeContext | None = None,
     context_hooks: Sequence[ContextCellHook] = (),
@@ -3331,6 +3736,7 @@ def _evaluate_cell(
                 ref_entry=ref_entry,
                 store=store,
                 sealed_dump_cache=sealed_dump_cache,
+                sealed_dump_dtypes_cache=sealed_dump_dtypes_cache,
                 floor_cache=floor_cache,
                 bug_compatible=bug_compatible,
                 effective_use=effective_use,
@@ -3403,6 +3809,14 @@ def _evaluate_cell(
 
         base_row["cell_evidence_sha256"] = latest_manifest.get("manifest_sha256")
         base_row["cell_evidence_sha256s"] = [m.get("manifest_sha256") for m in usable_manifests]
+        agg_upcast_keys: set[str] = set()
+        for ev in per_run_evals:
+            pe_ev = ev.get("_precision_evidence")
+            if isinstance(pe_ev, Mapping):
+                for uk in pe_ev.get("upcast_keys") or ():
+                    agg_upcast_keys.add(str(uk))
+        if agg_upcast_keys:
+            base_row["precision_evidence"] = {"upcast_keys": sorted(agg_upcast_keys)}
         base_row["run_verdicts"] = [
             {
                 "run_id": ev["run_id"],
@@ -3440,6 +3854,7 @@ def _evaluate_cell(
                 "metric_mismatch",
                 "degenerate_capture",
                 "crashed",
+                *PRECISION_BLOCKING_FLAGS,
             }
             metric_tbl = effective_use.get("metric")
             layout = (
@@ -3555,6 +3970,7 @@ def _evaluate_cell(
                 "legacy_npz_unverified_input_quantization",
                 "metric_mismatch",
                 "crashed",
+                *PRECISION_BLOCKING_FLAGS,
             }
             if (
                 pooled_ours
@@ -3671,6 +4087,7 @@ def _evaluate_cell(
                 "basis_insufficient",
                 "input_quantization_confounded",
                 "degenerate_capture",
+                *PRECISION_BLOCKING_FLAGS,
             }
             if declared_kind == "behavioural" and not any(f in blocking_pi for f in flags):
                 raw_thr = effective_use.get("threshold", 1.0)
@@ -3960,6 +4377,452 @@ def _cell_referenced_shas(
                 _add(be.get("dump_sha256"))
 
     return shas
+
+
+def _extract_cell_ours_arrays_by_key(
+    cell_row: Mapping[str, Any],
+    *,
+    store: ParityStore,
+    manifests_by_sha: Mapping[str, Mapping[str, Any]],
+    bundle_npz_cache: dict[str, dict[str, np.ndarray]],
+) -> tuple[list[str], dict[Any, list[dict[str, np.ndarray | StringArray]]], bool]:
+    """Load all unique ``cell_evidence_sha256s`` manifests' ``ours`` arrays keyed by input."""
+    raw_shas = cell_row.get("cell_evidence_sha256s")
+    candidates: list[str] = []
+    if isinstance(raw_shas, Sequence) and not isinstance(raw_shas, (str, bytes)):
+        for s in raw_shas:
+            if isinstance(s, str) and s.strip() and s.strip() not in candidates:
+                candidates.append(s.strip())
+    single_sha = cell_row.get("cell_evidence_sha256")
+    if isinstance(single_sha, str) and single_sha.strip() and single_sha.strip() not in candidates:
+        candidates.append(single_sha.strip())
+    if not candidates:
+        return [], {}, True
+
+    by_key: dict[Any, list[dict[str, np.ndarray | StringArray]]] = {}
+    for m_sha in candidates:
+        man: Mapping[str, Any] | None = manifests_by_sha.get(m_sha)
+        if man is None:
+            try:
+                man = json.loads(store.get_bytes(m_sha).decode("utf-8"))
+            except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError):
+                return candidates, {}, True
+        if not isinstance(man, Mapping):
+            return candidates, {}, True
+        bsha = man.get("ours_bundle_sha256")
+        if man.get("per_input") is not None:
+            pi_map = man["per_input"]
+            if not isinstance(pi_map, Mapping):
+                return candidates, {}, True
+            raw_npz: dict[str, np.ndarray] | None = None
+            if isinstance(bsha, str) and bsha.strip():
+                try:
+                    if bsha not in bundle_npz_cache:
+                        bundle_npz_cache[bsha] = _load_bundle_arrays(store, bsha)
+                    raw_npz = bundle_npz_cache[bsha]
+                except (
+                    FileNotFoundError,
+                    ValueError,
+                    KeyError,
+                    zipfile.BadZipFile,
+                    EOFError,
+                    OSError,
+                ):
+                    return candidates, {}, True
+            for inp_sha, pi_entry in pi_map.items():
+                if not isinstance(pi_entry, Mapping):
+                    continue
+                ours_side = pi_entry.get("ours")
+                if not isinstance(ours_side, Mapping) or ours_side.get("status") != "accepted":
+                    continue
+                if raw_npz is None:
+                    return candidates, {}, True
+                try:
+                    arrs, _ = _extract_entries_with_dtypes(raw_npz, ours_side.get("arrays"))
+                except (ValueError, KeyError):
+                    return candidates, {}, True
+                by_key.setdefault(str(inp_sha), []).append(arrs)
+        else:
+            if not isinstance(bsha, str) or not bsha.strip():
+                return candidates, {}, True
+            try:
+                if bsha not in bundle_npz_cache:
+                    bundle_npz_cache[bsha] = _load_bundle_arrays(store, bsha)
+                raw_npz = bundle_npz_cache[bsha]
+                arrs, _ = _extract_entries_with_dtypes(raw_npz, man.get("ours_arrays"))
+            except (
+                FileNotFoundError,
+                ValueError,
+                KeyError,
+                zipfile.BadZipFile,
+                EOFError,
+                OSError,
+            ):
+                return candidates, {}, True
+            inp = man.get("input_sha256")
+            inp_ours = (
+                tuple(sorted(str(x) for x in inp.get("ours", [])))
+                if isinstance(inp, Mapping)
+                else ()
+            )
+            by_key.setdefault(inp_ours, []).append(arrs)
+    return candidates, by_key, False
+
+
+def _apply_precision_qualification(
+    *,
+    evaluated_cells: list[dict[str, Any]],
+    declaration: Mapping[str, Any],
+    store: ParityStore,
+    manifests: Sequence[Mapping[str, Any]],
+    parity_mode: str,
+    skipped_cids: set[str],
+) -> None:
+    """Enforce component-level ``precision_partition`` and ``precision_qualification`` gates (§4.4)."""
+    components_by_id = {
+        str(c["id"]): c
+        for c in declaration.get("component", ()) or ()
+        if isinstance(c, Mapping) and c.get("id")
+    }
+    if not components_by_id:
+        return
+
+    plan_by_cid: dict[str, Mapping[str, Any]] = {}
+    for pc in declaration.get("cell_plan", ()) or ():
+        if not isinstance(pc, Mapping):
+            continue
+        cid = compute_cell_id(
+            str(pc["component_id"]),
+            str(pc["use_id"]),
+            pc["knob_setting"],
+            pc["axis_value"],
+            str(pc["data_tier"]),
+            str(pc["pairing"]),
+        )
+        plan_by_cid[cid] = pc
+
+    cells_by_cid = {str(c["cell_id"]): c for c in evaluated_cells}
+    manifests_by_sha = {
+        str(m["manifest_sha256"]): m
+        for m in manifests
+        if isinstance(m, Mapping) and m.get("manifest_sha256")
+    }
+    bundle_npz_cache: dict[str, dict[str, np.ndarray]] = {}
+
+    def _cell_match_sig(row: Mapping[str, Any]) -> tuple[str, str, str, str, str, str]:
+        return (
+            str(row.get("component_id", "")),
+            canonical_json(row.get("knob_setting")),
+            canonical_json(row.get("axis_value")),
+            str(row.get("data_tier", "")),
+            str(row.get("pairing", "")),
+            str(row.get("pooling_rule", "")),
+        )
+
+    for cell_row in evaluated_cells:
+        cid = str(cell_row.get("cell_id", ""))
+        if cid in skipped_cids:
+            continue
+        if str(cell_row.get("verdict", "")) in ("waived", "not_covered", "not_run"):
+            continue
+        comp_id = str(cell_row.get("component_id", ""))
+        comp = components_by_id.get(comp_id)
+        if comp is None:
+            continue
+        pp = (
+            comp.get("precision_partition")
+            if isinstance(comp.get("precision_partition"), Mapping)
+            else None
+        )
+        pq = (
+            comp.get("precision_qualification")
+            if isinstance(comp.get("precision_qualification"), Mapping)
+            else None
+        )
+        if pp is None and pq is None:
+            continue
+        use_id = str(cell_row.get("use_id", ""))
+        if pq is not None and use_id == str(pq.get("baseline_use_id", "")):
+            continue
+
+        qual_status = (
+            str(pq.get("qualification_status", "unqualified")) if pq is not None else "unqualified"
+        )
+        pe = dict(cell_row.get("precision_evidence") or {})
+        if qual_status != "qualified":
+            pe["qualification_status"] = qual_status
+            if parity_mode == "confirmatory":
+                cell_row["verdict"] = "fail"
+                cell_row["achieved_kinds"] = []
+                if "precision_partition_unqualified" not in cell_row["flags"]:
+                    cell_row["flags"].append("precision_partition_unqualified")
+            cell_row["precision_evidence"] = pe
+            continue
+
+        assert pq is not None
+        baseline_use_id = str(pq.get("baseline_use_id", ""))
+        deg_rtol = float(pq.get("max_output_degradation_rtol", 0.0))
+        deg_atol = float(
+            pq["max_output_degradation_atol"]
+            if pq.get("max_output_degradation_atol") is not None
+            else 1e-12
+        )
+
+        target_sig = _cell_match_sig(cell_row)
+        matching_baselines = [
+            cand
+            for cand in evaluated_cells
+            if str(cand.get("use_id", "")) == baseline_use_id
+            and _cell_match_sig(cand) == target_sig
+        ]
+        # Also verify plan_cell pooling_rule matches (already in signature)
+        _ = plan_by_cid, cells_by_cid
+        if not matching_baselines or any(
+            str(b.get("verdict", "")) != "pass" for b in matching_baselines
+        ):
+            cell_row["verdict"] = "fail"
+            cell_row["achieved_kinds"] = []
+            if "precision_qualification_missing" not in cell_row["flags"]:
+                cell_row["flags"].append("precision_qualification_missing")
+            pe["qualification_status"] = "qualified"
+            pe["baseline_use_id"] = baseline_use_id
+            pe["passed"] = False
+            cell_row["precision_evidence"] = pe
+            continue
+
+        low_shas, low_by_key, low_err = _extract_cell_ours_arrays_by_key(
+            cell_row,
+            store=store,
+            manifests_by_sha=manifests_by_sha,
+            bundle_npz_cache=bundle_npz_cache,
+        )
+        base_row = matching_baselines[0]
+        base_shas, base_by_key, base_err = _extract_cell_ours_arrays_by_key(
+            base_row,
+            store=store,
+            manifests_by_sha=manifests_by_sha,
+            bundle_npz_cache=bundle_npz_cache,
+        )
+        if low_err or base_err or not low_by_key or not base_by_key:
+            cell_row["verdict"] = "fail"
+            cell_row["achieved_kinds"] = []
+            if "precision_qualification_missing" not in cell_row["flags"]:
+                cell_row["flags"].append("precision_qualification_missing")
+            pe["qualification_status"] = "qualified"
+            pe["baseline_use_id"] = baseline_use_id
+            pe["baseline_cell_id"] = str(base_row.get("cell_id", ""))
+            pe["passed"] = False
+            cell_row["precision_evidence"] = pe
+            continue
+
+        missing_baseline_key = False
+        qual_failed = False
+        compared_pairs = 0
+        max_abs_deg = 0.0
+        max_rel_deg = 0.0
+
+        for ikey, low_list in low_by_key.items():
+            base_list = base_by_key.get(ikey)
+            if not base_list:
+                missing_baseline_key = True
+                continue
+            for low_arrs in low_list:
+                for base_arrs in base_list:
+                    common_keys = sorted(set(low_arrs) & set(base_arrs))
+                    for ak in common_keys:
+                        lv = low_arrs[ak]
+                        bv = base_arrs[ak]
+                        if isinstance(lv, StringArray) or isinstance(bv, StringArray):
+                            continue
+                        la = np.asarray(lv)
+                        ba = np.asarray(bv)
+                        l_fc = np.issubdtype(la.dtype, np.floating) or np.issubdtype(
+                            la.dtype, np.complexfloating
+                        )
+                        b_fc = np.issubdtype(ba.dtype, np.floating) or np.issubdtype(
+                            ba.dtype, np.complexfloating
+                        )
+                        if not l_fc and not b_fc:
+                            continue
+                        compared_pairs += 1
+                        if l_fc != b_fc or la.shape != ba.shape or la.size == 0:
+                            qual_failed = True
+                            continue
+                        fin_l = np.isfinite(la)
+                        fin_b = np.isfinite(ba)
+                        if not np.array_equal(fin_l, fin_b) or not np.any(fin_b):
+                            qual_failed = True
+                            continue
+                        work_dt = (
+                            np.complex128
+                            if (np.iscomplexobj(la) or np.iscomplexobj(ba))
+                            else np.float64
+                        )
+                        la_f = la[fin_b].astype(work_dt)
+                        ba_f = ba[fin_b].astype(work_dt)
+                        diff = np.abs(la_f - ba_f)
+                        base_abs = np.abs(ba_f)
+                        bound = deg_atol + deg_rtol * base_abs
+                        if bool(np.any(diff > bound)):
+                            qual_failed = True
+                        cur_abs = float(np.max(diff))
+                        max_abs_deg = max(max_abs_deg, cur_abs)
+                        nz = base_abs > 0.0
+                        if bool(np.any(nz)):
+                            cur_rel = float(np.max(diff[nz] / base_abs[nz]))
+                            max_rel_deg = max(max_rel_deg, cur_rel)
+
+        if compared_pairs == 0 and not qual_failed:
+            missing_baseline_key = True
+
+        pe.update(
+            {
+                "qualification_status": "qualified",
+                "baseline_use_id": baseline_use_id,
+                "baseline_cell_id": str(base_row.get("cell_id", "")),
+                "checked_manifests": len(low_shas),
+                "checked_baseline_manifests": len(base_shas),
+                "max_output_degradation_atol": deg_atol,
+                "max_output_degradation_rtol": deg_rtol,
+                "observed_max_abs_degradation": max_abs_deg if compared_pairs > 0 else None,
+                "observed_max_rel_degradation": max_rel_deg if compared_pairs > 0 else None,
+                "passed": (not missing_baseline_key and not qual_failed),
+            }
+        )
+        cell_row["precision_evidence"] = pe
+
+        if missing_baseline_key:
+            cell_row["verdict"] = "fail"
+            cell_row["achieved_kinds"] = []
+            if "precision_qualification_missing" not in cell_row["flags"]:
+                cell_row["flags"].append("precision_qualification_missing")
+        if qual_failed:
+            cell_row["verdict"] = "fail"
+            cell_row["achieved_kinds"] = []
+            if "precision_qualification_failed" not in cell_row["flags"]:
+                cell_row["flags"].append("precision_qualification_failed")
+
+
+_PRECISION_QUAL_FLAGS = frozenset(
+    {
+        "precision_partition_unqualified",
+        "precision_qualification_missing",
+        "precision_qualification_failed",
+    }
+)
+
+
+def _snapshot_holm_cells(
+    cells: Sequence[Mapping[str, Any]],
+    uses_by_id: Mapping[str, Mapping[str, Any]],
+    effective_uses_by_cell_id: Mapping[str, Mapping[str, Any]],
+) -> dict[str, tuple[str, list[str], list[str], dict[str, Any]]]:
+    snap: dict[str, tuple[str, list[str], list[str], dict[str, Any]]] = {}
+    for cell in cells:
+        cid = str(cell.get("cell_id", ""))
+        uid = str(cell.get("use_id", ""))
+        use = effective_uses_by_cell_id.get(cid) or uses_by_id.get(uid)
+        if not isinstance(use, Mapping) or str(use.get("multiplicity", "")) != "holm":
+            continue
+        snap[cid] = (
+            str(cell.get("verdict", "")),
+            list(cell.get("flags") or []),
+            list(cell.get("achieved_kinds") or []),
+            copy.deepcopy(dict(cell.get("metric_values") or {})),
+        )
+    return snap
+
+
+def _apply_precision_qualification_and_reconcile_holm(
+    *,
+    evaluated_cells: list[dict[str, Any]],
+    declaration: Mapping[str, Any],
+    store: ParityStore,
+    manifests: Sequence[Mapping[str, Any]],
+    parity_mode: str,
+    skipped_cids: set[str],
+    pre_holm_snapshot: Mapping[str, tuple[str, list[str], list[str], dict[str, Any]]],
+    uses_by_id: Mapping[str, Mapping[str, Any]],
+    raw_pairs_by_cell_id: Mapping[str, tuple[dict[str, Any], dict[str, Any]]],
+    p_values_by_cell_id: Mapping[str, float],
+    effective_uses_by_cell_id: Mapping[str, Mapping[str, Any]],
+    evidence_script_paths: Sequence[Path],
+    evidence_script_shas: Sequence[str],
+    record_root: Path | None,
+    prefer_cas_metrics: bool,
+    target_repo_roots: Sequence[str | Path],
+    reference_repo_roots: Sequence[str | Path],
+    loaded_files: Sequence[Mapping[str, Any]],
+    record_id: str,
+) -> None:
+    """Run precision qualification after G06/G07/G21/G23/G26 and recompute Holm siblings if needed."""
+    pre_qual_flags = {
+        str(c.get("cell_id", "")): {f for f in (c.get("flags") or []) if f in _PRECISION_QUAL_FLAGS}
+        for c in evaluated_cells
+    }
+    _apply_precision_qualification(
+        evaluated_cells=evaluated_cells,
+        declaration=declaration,
+        store=store,
+        manifests=manifests,
+        parity_mode=parity_mode,
+        skipped_cids=skipped_cids,
+    )
+
+    def _effective_uid(c: Mapping[str, Any]) -> str:
+        cid = str(c.get("cell_id", ""))
+        uid = str(c.get("use_id", ""))
+        use = effective_uses_by_cell_id.get(cid) or uses_by_id.get(uid)
+        if isinstance(use, Mapping):
+            return str(use.get("id") or uid)
+        return uid
+
+    affected_holm_uids: set[str] = set()
+    for cell in evaluated_cells:
+        cid = str(cell.get("cell_id", ""))
+        uid = str(cell.get("use_id", ""))
+        use = effective_uses_by_cell_id.get(cid) or uses_by_id.get(uid)
+        if not isinstance(use, Mapping) or str(use.get("multiplicity", "")) != "holm":
+            continue
+        now_qual_flags = {f for f in (cell.get("flags") or []) if f in _PRECISION_QUAL_FLAGS}
+        if now_qual_flags - pre_qual_flags.get(cid, set()):
+            affected_holm_uids.add(_effective_uid(cell))
+
+    if not affected_holm_uids:
+        return
+
+    recompute_cells: list[dict[str, Any]] = []
+    for cell in evaluated_cells:
+        if _effective_uid(cell) not in affected_holm_uids:
+            continue
+        cid = str(cell.get("cell_id", ""))
+        cur_flags = set(cell.get("flags") or [])
+        if cid in pre_holm_snapshot and cur_flags <= {"kind_shortfall"}:
+            verdict, flags, achieved, mv = pre_holm_snapshot[cid]
+            cell["verdict"] = verdict
+            cell["flags"] = list(flags)
+            cell["achieved_kinds"] = list(achieved)
+            cell["metric_values"] = copy.deepcopy(mv)
+            recompute_cells.append(cell)
+
+    if recompute_cells:
+        apply_holm_multiplicity_to_cells(
+            recompute_cells,
+            uses_by_id,
+            raw_pairs_by_cell_id,
+            p_values_by_cell_id=p_values_by_cell_id,
+            effective_uses_by_cell_id=effective_uses_by_cell_id,
+            evidence_script_paths=evidence_script_paths,
+            evidence_script_shas=evidence_script_shas,
+            record_root=record_root,
+            store=store,
+            prefer_cas_metrics=prefer_cas_metrics,
+            target_repo_roots=target_repo_roots,
+            reference_repo_roots=reference_repo_roots,
+            loaded_files=loaded_files,
+            record_id=record_id,
+            parity_mode=parity_mode,
+        )
 
 
 def _build_result_payload(
@@ -4424,6 +5287,7 @@ def _build_result_payload(
             except (tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
                 registered_decl = None
     sealed_dump_cache: dict[str, dict[str, np.ndarray | StringArray]] = {}
+    sealed_dump_dtypes_cache: dict[str, dict[str, str]] = {}
     floor_cache: dict[tuple[str, str | None], bool] = {}
     g11_floor_cache: dict[str, dict[str, Any]] = {}
     raw_pairs_by_cell_id: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
@@ -4485,6 +5349,7 @@ def _build_result_payload(
     loaded_files_cache: dict[str, Mapping[str, Any] | None] = {}
     evidence_script_refs_by_cell: dict[str, tuple[list[Path], list[str]]] = {}
     cell_ev_levels: dict[str, tuple[str, ...]] = {}
+    skipped_cids_local: set[str] = set()
     evaluated_cells: list[dict[str, Any]] = []
     for plan_cell in declaration.get("cell_plan", []):
         uid = str(plan_cell["use_id"])
@@ -4509,6 +5374,7 @@ def _build_result_payload(
                 stored_cell=stored_c,
             )
             if ref_shas & eff_withheld:
+                skipped_cids_local.add(cid)
                 if skipped_cells_out is not None and cid not in skipped_cells_out:
                     skipped_cells_out.append(cid)
                 evaluated_cells.append(stored_c)
@@ -4531,6 +5397,7 @@ def _build_result_payload(
                 declared_cell_runs=declared_cell_runs,
                 expected_project_slug=expected_project_slug,
                 sealed_dump_cache=sealed_dump_cache,
+                sealed_dump_dtypes_cache=sealed_dump_dtypes_cache,
                 hooks=all_hooks,
                 context=grade_context,
                 context_hooks=all_context_hooks,
@@ -4599,6 +5466,11 @@ def _build_result_payload(
     all_ev_paths = [p for paths, _ in evidence_script_refs_by_cell.values() for p in paths]
     all_ev_shas = [s for _, shas in evidence_script_refs_by_cell.values() for s in shas]
     all_loaded_files = [lf for lf in loaded_files_cache.values() if isinstance(lf, Mapping)]
+    main_pre_holm = _snapshot_holm_cells(
+        evaluated_cells,
+        uses_by_id,
+        effective_uses_by_cell_id,
+    )
     apply_holm_multiplicity_to_cells(
         evaluated_cells,
         uses_by_id,
@@ -4900,6 +5772,28 @@ def _build_result_payload(
     if g26.union_violation_reason is not None:
         raise ParityGradeError(g26.union_violation_reason)
 
+    _apply_precision_qualification_and_reconcile_holm(
+        evaluated_cells=evaluated_cells,
+        declaration=declaration,
+        store=store,
+        manifests=manifests,
+        parity_mode=parity_mode_str,
+        skipped_cids=skipped_cids_local,
+        pre_holm_snapshot=main_pre_holm,
+        uses_by_id=uses_by_id,
+        raw_pairs_by_cell_id=raw_pairs_by_cell_id,
+        p_values_by_cell_id=p_values_by_cell_id,
+        effective_uses_by_cell_id=effective_uses_by_cell_id,
+        evidence_script_paths=all_ev_paths,
+        evidence_script_shas=all_ev_shas,
+        record_root=(decl_path.parent if decl_path is not None else None),
+        prefer_cas_metrics=prefer_cas_metrics_main,
+        target_repo_roots=target_repo_roots,
+        reference_repo_roots=reference_repo_roots,
+        loaded_files=all_loaded_files,
+        record_id=record_id,
+    )
+
     effective_baseline_sha = registered_sha if registered_sha is not None else baseline_sha
     effective_baseline_decl = registered_decl if registered_sha is not None else first_decl
     clauses, gates, cell_counts = compute_axes_and_clauses(
@@ -5132,6 +6026,7 @@ def _build_result_payload(
                         declared_cell_runs=declared_cell_runs,
                         expected_project_slug=expected_project_slug,
                         sealed_dump_cache=sealed_dump_cache,
+                        sealed_dump_dtypes_cache=sealed_dump_dtypes_cache,
                         hooks=all_hooks,
                         context=grade_context,
                         context_hooks=all_context_hooks,
@@ -5166,6 +6061,11 @@ def _build_result_payload(
             first_loaded_files = [
                 lf for lf in loaded_files_cache.values() if isinstance(lf, Mapping)
             ]
+            first_pre_holm = _snapshot_holm_cells(
+                first_cells,
+                first_uses,
+                first_eff_uses,
+            )
             apply_holm_multiplicity_to_cells(
                 first_cells,
                 first_uses,
@@ -5263,6 +6163,27 @@ def _build_result_payload(
                 evidence_script_shas=first_ev_shas,
                 parity_mode=dual_mode_eff,
                 pinned_nc_run_ids_by_use=first_nc_run_ids_by_use or None,
+            )
+            _apply_precision_qualification_and_reconcile_holm(
+                evaluated_cells=first_cells,
+                declaration=dual_decl,
+                store=store,
+                manifests=manifests,
+                parity_mode=dual_mode_eff,
+                skipped_cids=set(),
+                pre_holm_snapshot=first_pre_holm,
+                uses_by_id=first_uses,
+                raw_pairs_by_cell_id=first_raw_pairs,
+                p_values_by_cell_id=first_p_values,
+                effective_uses_by_cell_id=first_eff_uses,
+                evidence_script_paths=first_ev_paths,
+                evidence_script_shas=first_ev_shas,
+                record_root=(decl_path.parent if decl_path is not None else None),
+                prefer_cas_metrics=True,
+                target_repo_roots=dual_target_roots,
+                reference_repo_roots=dual_ref_roots,
+                loaded_files=first_loaded_files,
+                record_id=record_id,
             )
             for c in first_cells:
                 c.pop("_supplementary", None)

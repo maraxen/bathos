@@ -15,6 +15,8 @@ from typing import Any
 import numpy as np
 
 from bathos.parity.npy_stdlib import (
+    BF16_DTYPE,
+    RAW_VOID_BF16_DTYPE,
     STRING_DTYPE,
     RawArray,
     StringArray,
@@ -85,6 +87,13 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def _raw_to_ndarray(raw: RawArray) -> np.ndarray:
+    if raw.dtype == BF16_DTYPE:
+        u16 = np.frombuffer(raw.data, dtype=np.uint16).reshape(raw.shape)
+        return (np.asarray(u16, dtype=np.uint32) << 16).view(np.dtype(np.float32)).copy()
+    if raw.dtype == RAW_VOID_BF16_DTYPE:
+        raise SealedDumpError(
+            f"Unannotated raw {RAW_VOID_BF16_DTYPE!r} array refused without '{BF16_DTYPE}' manifest"
+        )
     return np.frombuffer(raw.data, dtype=np.dtype(raw.dtype)).reshape(raw.shape).copy()
 
 
@@ -211,25 +220,40 @@ def _verify_case_bundle_bytes(
         if arr_key not in decoded:
             raise SealedDumpError(f"Member {case_key}/{arr_key} missing from bundle")
         raw = decoded[arr_key]
-        actual_digest = canonical_array_digest(raw.dtype, raw.shape, raw.data)
+        meta_dtype = meta.get("dtype")
+        if meta_dtype == BF16_DTYPE:
+            if raw.dtype != RAW_VOID_BF16_DTYPE:
+                raise SealedDumpError(
+                    f"Member {case_key}/{arr_key} dtype mismatch: {raw.dtype!r} != {RAW_VOID_BF16_DTYPE!r} for {BF16_DTYPE!r}"
+                )
+            raw_logical = RawArray(dtype=BF16_DTYPE, shape=raw.shape, data=raw.data)
+            actual_digest = canonical_array_digest(BF16_DTYPE, raw.shape, raw.data)
+        elif raw.dtype == RAW_VOID_BF16_DTYPE:
+            raise SealedDumpError(
+                f"Member {case_key}/{arr_key} dtype mismatch: {raw.dtype!r} != {meta_dtype!r} "
+                f"(raw {RAW_VOID_BF16_DTYPE!r} only permitted for {BF16_DTYPE!r})"
+            )
+        else:
+            raw_logical = raw
+            actual_digest = canonical_array_digest(raw.dtype, raw.shape, raw.data)
+            if raw.dtype != meta_dtype:
+                raise SealedDumpError(
+                    f"Member {case_key}/{arr_key} dtype mismatch: {raw.dtype!r} != {meta_dtype!r}"
+                )
         if actual_digest != meta.get("canonical_digest"):
             raise SealedDumpError(
                 f"Member {case_key}/{arr_key} canonical_digest mismatch: "
                 f"computed {actual_digest} != manifest {meta.get('canonical_digest')}"
             )
-        if raw.dtype != meta.get("dtype"):
+        if list(raw_logical.shape) != list(meta.get("shape", [])):
             raise SealedDumpError(
-                f"Member {case_key}/{arr_key} dtype mismatch: {raw.dtype!r} != {meta.get('dtype')!r}"
+                f"Member {case_key}/{arr_key} shape mismatch: {list(raw_logical.shape)} != {meta.get('shape')!r}"
             )
-        if list(raw.shape) != list(meta.get("shape", [])):
-            raise SealedDumpError(
-                f"Member {case_key}/{arr_key} shape mismatch: {list(raw.shape)} != {meta.get('shape')!r}"
-            )
-        logical_decoded[arr_key] = raw
+        logical_decoded[arr_key] = raw_logical
         flat_entries[logical_key] = {
             "canonical_digest": actual_digest,
-            "dtype": raw.dtype,
-            "shape": list(raw.shape),
+            "dtype": raw_logical.dtype,
+            "shape": list(raw_logical.shape),
             "bundle_sha256": actual_bundle_sha,
             "case": None if case_mode == "single" else case_key,
             "member_name": f"{arr_key}.npy",
@@ -333,7 +357,9 @@ def _verify_and_decode_v1_from_store(
         for arr_key, raw in decoded.items():
             logical_key = arr_key if case_mode == "single" else f"{case_key}/{arr_key}"
             if logical_key in logical_arrays:
-                raise SealedDumpError(f"Duplicate logical member key in sealed_dump.v1: {logical_key!r}")
+                raise SealedDumpError(
+                    f"Duplicate logical member key in sealed_dump.v1: {logical_key!r}"
+                )
             logical_arrays[logical_key] = raw
         flat_members.update(flat_entries)
 
@@ -343,7 +369,11 @@ def _verify_and_decode_v1_from_store(
 def _verify_and_decode_v1_from_dir(
     dump_dir: Path, expected_sha256: str
 ) -> tuple[
-    bytes, dict[str, Any], dict[str, bytes], dict[str, RawArray | StringArray], dict[str, dict[str, Any]]
+    bytes,
+    dict[str, Any],
+    dict[str, bytes],
+    dict[str, RawArray | StringArray],
+    dict[str, dict[str, Any]],
 ]:
     if not dump_dir.is_dir():
         raise SealedDumpError(f"Sealed dump directory not found: {dump_dir}")
@@ -397,13 +427,18 @@ def _verify_and_decode_v1_from_dir(
         expected_bundle_sha = _validate_sha256_hex(
             case_entry.get("bundle_sha256"), label=f"cases.{case_key}.bundle_sha256"
         )
-        if manifest_sha_map is not None and manifest_sha_map.get(bundle_filename) != expected_bundle_sha:
+        if (
+            manifest_sha_map is not None
+            and manifest_sha_map.get(bundle_filename) != expected_bundle_sha
+        ):
             raise SealedDumpError(
                 f"MANIFEST.sha256 entry for {bundle_filename!r} missing or mismatched in {dump_dir}"
             )
         bundle_path = (dump_dir / bundle_filename).resolve()
         if dump_dir.resolve() not in bundle_path.parents or not bundle_path.is_file():
-            raise SealedDumpError(f"Missing or unsafe bundle file {bundle_filename!r} in {dump_dir}")
+            raise SealedDumpError(
+                f"Missing or unsafe bundle file {bundle_filename!r} in {dump_dir}"
+            )
         bundle_bytes = bundle_path.read_bytes()
         decoded, flat_entries = _verify_case_bundle_bytes(
             case_key=case_key,
@@ -415,7 +450,9 @@ def _verify_and_decode_v1_from_dir(
         for arr_key, raw in decoded.items():
             logical_key = arr_key if case_mode == "single" else f"{case_key}/{arr_key}"
             if logical_key in logical_arrays:
-                raise SealedDumpError(f"Duplicate logical member key in sealed_dump.v1: {logical_key!r}")
+                raise SealedDumpError(
+                    f"Duplicate logical member key in sealed_dump.v1: {logical_key!r}"
+                )
             logical_arrays[logical_key] = raw
         flat_members.update(flat_entries)
 
@@ -436,13 +473,19 @@ def build_dump_digest_manifest(
     try:
         decoded = decode_npz(npz_bytes)
     except Exception as exc:
-        raise SealedDumpError(f"Corrupt sealed dump archive ({expected_sha256[:12]}): {exc}") from exc
+        raise SealedDumpError(
+            f"Corrupt sealed dump archive ({expected_sha256[:12]}): {exc}"
+        ) from exc
 
     member_digests: dict[str, str] = {}
     member_shapes: dict[str, tuple[int, ...]] = {}
     member_dtypes: dict[str, str] = {}
     for key in sorted(decoded):
         raw = decoded[key]
+        if raw.dtype == RAW_VOID_BF16_DTYPE:
+            raise SealedDumpError(
+                f"Legacy sealed dump {expected_sha256[:12]} member {key!r} has raw {RAW_VOID_BF16_DTYPE!r} without bfloat16 manifest"
+            )
         member_digests[key] = canonical_array_digest(raw.dtype, raw.shape, raw.data)
         member_shapes[key] = raw.shape
         member_dtypes[key] = raw.dtype
@@ -468,7 +511,9 @@ def _record_from_flat_members(
         path=path,
         dump_sha256=dump_sha256,
         member_digests={k: str(v["canonical_digest"]) for k, v in sorted(flat_members.items())},
-        member_shapes={k: tuple(int(d) for d in v["shape"]) for k, v in sorted(flat_members.items())},
+        member_shapes={
+            k: tuple(int(d) for d in v["shape"]) for k, v in sorted(flat_members.items())
+        },
         member_dtypes={k: str(v["dtype"]) for k, v in sorted(flat_members.items())},
     )
 
@@ -549,10 +594,14 @@ def ingest_sealed_dump_dir(
     for expected_bsha, bbytes in bundle_bytes_by_sha.items():
         stored_bsha = parity_store.put_bytes(bbytes)
         if stored_bsha != expected_bsha:
-            raise SealedDumpError(f"Bundle digest mismatch during ingest: {stored_bsha} != {expected_bsha}")
+            raise SealedDumpError(
+                f"Bundle digest mismatch during ingest: {stored_bsha} != {expected_bsha}"
+            )
     stored_msha = parity_store.put_bytes(manifest_bytes)
     if stored_msha != norm_expected:
-        raise SealedDumpError(f"Manifest digest mismatch during ingest: {stored_msha} != {norm_expected}")
+        raise SealedDumpError(
+            f"Manifest digest mismatch during ingest: {stored_msha} != {norm_expected}"
+        )
     manifest_path = _sealed_dump_manifest_path(parity_store, norm_expected)
     atomic_write_json(manifest_path, {"dump_sha256": norm_expected, "manifest": manifest})
     return load_sealed_dump_manifest(parity_store, norm_expected)
@@ -581,7 +630,9 @@ def ingest_sealed_dump(
         raise SealedDumpError(f"Sealed dump file not found: {dump_p}")
     raw_bytes = dump_p.read_bytes()
     if dump_p.name == "sealed_dump.manifest.json" or raw_bytes.startswith(b"{"):
-        loaded = ingest_sealed_dump_dir(dump_p.parent, expected_sha256=norm_expected, store=parity_store)
+        loaded = ingest_sealed_dump_dir(
+            dump_p.parent, expected_sha256=norm_expected, store=parity_store
+        )
         return _record_from_flat_members(
             stem=stem or dump_p.parent.name,
             path=dump_p,
@@ -615,11 +666,14 @@ def load_sealed_dump_manifest(store: ParityStore, dump_sha256: str) -> dict[str,
             try:
                 cached = json.loads(manifest_path.read_text(encoding="utf-8"))
             except Exception as exc:
-                raise SealedDumpError(f"Malformed sealed dump manifest {manifest_path}: {exc}") from exc
-            if not isinstance(cached, dict) or str(cached.get("dump_sha256", "")).lower() != norm_sha:
                 raise SealedDumpError(
-                    f"Sealed dump manifest {manifest_path} dump_sha256 mismatch"
-                )
+                    f"Malformed sealed dump manifest {manifest_path}: {exc}"
+                ) from exc
+            if (
+                not isinstance(cached, dict)
+                or str(cached.get("dump_sha256", "")).lower() != norm_sha
+            ):
+                raise SealedDumpError(f"Sealed dump manifest {manifest_path} dump_sha256 mismatch")
             if cached.get("members") != expected_payload["members"]:
                 raise SealedDumpError(
                     f"Sealed dump manifest {manifest_path} members do not match verified blob {norm_sha}"
@@ -629,12 +683,16 @@ def load_sealed_dump_manifest(store: ParityStore, dump_sha256: str) -> dict[str,
         return expected_payload
 
     if blob.startswith(b"{"):
-        manifest, _logical_arrays, flat_members = _verify_and_decode_v1_from_store(store, blob, norm_sha)
+        manifest, _logical_arrays, flat_members = _verify_and_decode_v1_from_store(
+            store, blob, norm_sha
+        )
         if manifest_path.is_file():
             try:
                 cached = json.loads(manifest_path.read_text(encoding="utf-8"))
             except Exception as exc:
-                raise SealedDumpError(f"Malformed sealed dump manifest {manifest_path}: {exc}") from exc
+                raise SealedDumpError(
+                    f"Malformed sealed dump manifest {manifest_path}: {exc}"
+                ) from exc
             if (
                 not isinstance(cached, dict)
                 or str(cached.get("dump_sha256", "")).lower() != norm_sha
@@ -650,7 +708,9 @@ def load_sealed_dump_manifest(store: ParityStore, dump_sha256: str) -> dict[str,
     raise SealedDumpError(f"Unrecognized sealed dump format for {norm_sha}")
 
 
-def load_sealed_dump_arrays(store: ParityStore, dump_sha256: str) -> dict[str, np.ndarray | StringArray]:
+def load_sealed_dump_arrays(
+    store: ParityStore, dump_sha256: str
+) -> dict[str, np.ndarray | StringArray]:
     """Verify and load all arrays from sealed dump *dump_sha256* stored in *store*."""
     norm_sha = _validate_sha256_hex(dump_sha256)
     try:
@@ -671,7 +731,9 @@ def load_sealed_dump_arrays(store: ParityStore, dump_sha256: str) -> dict[str, n
                 with np.load(io.BytesIO(blob), allow_pickle=False) as z:
                     return {k: np.asarray(z[k]) for k in sorted(z.files)}
             except (zipfile.BadZipFile, ValueError, EOFError, OSError) as np_exc:
-                raise SealedDumpError(f"Corrupt sealed dump archive {norm_sha}: {np_exc}") from np_exc
+                raise SealedDumpError(
+                    f"Corrupt sealed dump archive {norm_sha}: {np_exc}"
+                ) from np_exc
         except (zipfile.BadZipFile, EOFError, OSError) as exc:
             raise SealedDumpError(f"Corrupt sealed dump archive {norm_sha}: {exc}") from exc
         return {k: _raw_to_ndarray(raw) for k, raw in sorted(decoded.items())}
@@ -686,7 +748,9 @@ def load_sealed_dump_arrays(store: ParityStore, dump_sha256: str) -> dict[str, n
     raise SealedDumpError(f"Corrupt sealed dump archive {norm_sha}: unrecognized magic bytes")
 
 
-def load_sealed_dump_array(store: ParityStore, dump_sha256: str, key: str) -> np.ndarray | StringArray:
+def load_sealed_dump_array(
+    store: ParityStore, dump_sha256: str, key: str
+) -> np.ndarray | StringArray:
     """Verify and load one named array *key* from sealed dump *dump_sha256*."""
     norm_sha = _validate_sha256_hex(dump_sha256)
     arrays = load_sealed_dump_arrays(store, norm_sha)
@@ -733,13 +797,27 @@ def _resolve_floor_pairs(
         if not stem_pairs:
             raise SealedDumpError("stem_pairs must be non-empty when provided")
         for low_k, high_k in stem_pairs:
-            full_low = f"{case}/{low_k}" if (case_mode == "multi" and case is not None and "/" not in low_k) else low_k
-            full_high = f"{case}/{high_k}" if (case_mode == "multi" and case is not None and "/" not in high_k) else high_k
+            full_low = (
+                f"{case}/{low_k}"
+                if (case_mode == "multi" and case is not None and "/" not in low_k)
+                else low_k
+            )
+            full_high = (
+                f"{case}/{high_k}"
+                if (case_mode == "multi" and case is not None and "/" not in high_k)
+                else high_k
+            )
             if full_low not in logical_arrays:
-                raise SealedDumpError(f"Floor lower array key {full_low!r} missing from sealed dump")
+                raise SealedDumpError(
+                    f"Floor lower array key {full_low!r} missing from sealed dump"
+                )
             if full_high not in logical_arrays:
-                raise SealedDumpError(f"Floor higher array key {full_high!r} missing from sealed dump")
-            resolved.append((f"{full_low}->{full_high}", logical_arrays[full_low], logical_arrays[full_high]))
+                raise SealedDumpError(
+                    f"Floor higher array key {full_high!r} missing from sealed dump"
+                )
+            resolved.append(
+                (f"{full_low}->{full_high}", logical_arrays[full_low], logical_arrays[full_high])
+            )
         return resolved
 
     target_cases = [case] if case is not None else sorted(cases.keys())
@@ -755,7 +833,9 @@ def _resolve_floor_pairs(
             arm, stem_name = parsed
             bucket = by_stem.setdefault(stem_name, {})
             if arm in bucket:
-                raise SealedDumpError(f"Duplicate arm {arm!r} for stem {stem_name!r} in case {ckey!r}")
+                raise SealedDumpError(
+                    f"Duplicate arm {arm!r} for stem {stem_name!r} in case {ckey!r}"
+                )
             bucket[arm] = logical_arrays[full_key]
         for stem_name, arms_map in sorted(by_stem.items()):
             if len(arms_map) != 2:
@@ -860,16 +940,18 @@ def compute_sealed_dump_floor(
         if 0 in low_raw.shape:
             raise SealedDumpError(f"Empty output tensor not allowed for floor {pair_name!r}")
         eps_low = _WIDENING_EPS_LOW.get((low_raw.dtype, high_raw.dtype))
-        if eps_low is None or not isinstance(low_raw, RawArray) or not isinstance(high_raw, RawArray):
+        if (
+            eps_low is None
+            or not isinstance(low_raw, RawArray)
+            or not isinstance(high_raw, RawArray)
+        ):
             raise SealedDumpError(
                 f"Invalid output widening dtype pair for {pair_name!r}: ({low_raw.dtype!r}, {high_raw.dtype!r})"
             )
         a_low = _raw_to_ndarray(low_raw).astype(np.float64)
         a_high = _raw_to_ndarray(high_raw).astype(np.float64)
         if not (np.all(np.isfinite(a_low)) and np.all(np.isfinite(a_high))):
-            raise SealedDumpError(
-                f"Non-finite elements found in floor output tensor {pair_name!r}"
-            )
+            raise SealedDumpError(f"Non-finite elements found in floor output tensor {pair_name!r}")
         abs_diff = np.abs(a_low - a_high)
         floor_atol = float(np.max(abs_diff))
         abs_high = np.abs(a_high)
@@ -967,9 +1049,7 @@ def load_sealed_reference_array(
         manifest=manifest,
     )
     if key not in arrays:
-        raise SealedDumpError(
-            f"Key {key!r} missing from sealed dump {recorded_dump_sha256[:12]}"
-        )
+        raise SealedDumpError(f"Key {key!r} missing from sealed dump {recorded_dump_sha256[:12]}")
     return arrays[key]
 
 
