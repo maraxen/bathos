@@ -129,7 +129,9 @@ def _seed_complete_env_blob(store: Path, *, git_sha: str = _IMPL_COMMIT) -> str:
     return pstore.put_bytes((json.dumps(blob, sort_keys=True) + "\n").encode("utf-8"))
 
 
-def _seed_prod_registry(store: Path, *, drift_status: str = "pass", drift_timestamp: str | None = None) -> str:
+def _seed_prod_registry(
+    store: Path, *, drift_status: str = "pass", drift_timestamp: str | None = None
+) -> str:
     axes = (
         AxisEntry(
             name="input",
@@ -170,7 +172,9 @@ def _seed_judgement(
         "subject": subject,
         "choice": "Fixture choice",
         "rationale": "Fixture rationale for WP50 test.",
-        "alternatives": [{"option": "alternative_a", "why_set_aside": "Not applicable in fixture."}],
+        "alternatives": [
+            {"option": "alternative_a", "why_set_aside": "Not applicable in fixture."}
+        ],
         "wrong_if": "Fixture assumption fails.",
         "actor": {
             "kind": "agent",
@@ -298,7 +302,9 @@ def _build_ready_fixture(
     record_dispatch_actor(store, "dsp_a1b2c3d4e5f60001", agent_name="wp50-judge")
     record_dispatch_actor(store, "dsp_0000000000000099", agent_name="nc-runner")
     reg_id = _seed_prod_registry(store, drift_status=drift_status)
-    msd = _seed_stage_records(base_dir / "mode_state", stage=stage_default, overrides=stage_overrides)
+    msd = _seed_stage_records(
+        base_dir / "mode_state", stage=stage_default, overrides=stage_overrides
+    )
     env_sha = _seed_complete_env_blob(store, git_sha=commit)
     ref_env_sha = complete_reference_env_blob(store)
 
@@ -327,9 +333,9 @@ def _build_ready_fixture(
             'parity_kind = "within_tolerance"\n'
             'metric = { id = "max_abs_diff", impl = "bathos.parity.metrics:within_tolerance@builtin" }',
             'parity_kind = "behavioural"\n'
-            f'threshold = {use_behavioural_threshold}\n'
+            f"threshold = {use_behavioural_threshold}\n"
             f"{basis_line}"
-            'min_n = 1\n'
+            "min_n = 1\n"
             'interval = "clopper_pearson"\n'
             'multiplicity = "none"\n'
             'decision_function = "tests.test_parity_wp50:wp50_decision_fn"\n'
@@ -339,10 +345,10 @@ def _build_ready_fixture(
     if include_probed_assumption:
         raw = (
             raw
-            + '\n[[assumption]]\n'
+            + "\n[[assumption]]\n"
             + 'id = "a_probed"\n'
             + 'text = "Reference and implementation share identical input preprocessing"\n'
-            + 'load_bearing = true\n'
+            + "load_bearing = true\n"
             + 'status = "probed"\n'
             + 'evidence = "verified on production_shape inputs"\n'
         )
@@ -552,14 +558,18 @@ def test_nc2_provisional_badge_c1_unmet_at_both_bars(
     for g in res_obj["gates"]:
         if g["code"] == "G26":
             g["stage"] = "not_active"
-    fx["res_path"].write_text(json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    fx["res_path"].write_text(
+        json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
     rep_obj = json.loads(fx["rep_path"].read_text(encoding="utf-8"))
     rep_obj["clauses"] = res_obj["clauses"]
     rep_obj["gates"] = res_obj["gates"]
     rep_obj["badge"]["t0"] = "PROVISIONAL · " + rep_obj["badge"]["t0"]
     rep_obj["badge"]["t1"] = "PROVISIONAL (1 checks pending) · " + rep_obj["badge"]["t1"]
-    fx["rep_path"].write_text(json.dumps(rep_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    fx["rep_path"].write_text(
+        json.dumps(rep_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
     for bar in ("preprint", "submission"):
         ev = evaluate_readiness(
@@ -582,9 +592,7 @@ def test_nc2_provisional_badge_c1_unmet_at_both_bars(
 # ---------------------------------------------------------------------------
 
 
-def test_nc3_badge_min_tier_toy_c10_unmet(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_nc3_badge_min_tier_toy_c10_unmet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install_code_key_seed(monkeypatch)
     fx = _build_ready_fixture(
         tmp_path / "nc3",
@@ -690,7 +698,9 @@ def test_nc6_stale_declared_deviation_cell_c10_unmet(
         "stale_count": 1,
         "axis_basis_pending": [],
     }
-    fx["res_path"].write_text(json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    fx["res_path"].write_text(
+        json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
     for bar in ("preprint", "submission"):
         ev = evaluate_readiness(
@@ -732,7 +742,9 @@ def test_nc5_chained_record_whose_base_is_amended_c11_unmet_both_bars(
         "freshness": "current",
         "registration": "amended",
     }
-    fx["res_path"].write_text(json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    fx["res_path"].write_text(
+        json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
     for bar in ("preprint", "submission"):
         ev = evaluate_readiness(
@@ -857,7 +869,7 @@ def test_nc10_retrospective_with_first_declaration_waivers_only_c11_met_both_bar
     store = base_dir / "store"
     _seed_judgement(store, "jdg_a1b2c3d4e5f61011", subject="waiver:out-of-scope-knob")
     waiver_toml = (
-        '\n[[waiver]]\n'
+        "\n[[waiver]]\n"
         'cell_selector = { component_id = "model", knob_setting = { temperature = "1.0" } }\n'
         'reason_code = "out_of_scope"\n'
         'reason_text = "Out-of-scope sampling temperature knob"\n'
@@ -924,7 +936,7 @@ def test_nc11_retrospective_waivers_plus_labelled_owner_stated_tolerance(
     store = base_dir / "store"
     _seed_judgement(store, "jdg_a1b2c3d4e5f61012", subject="waiver:out-of-scope-knob")
     waiver_toml = (
-        '\n[[waiver]]\n'
+        "\n[[waiver]]\n"
         'cell_selector = { component_id = "model", knob_setting = { temperature = "1.0" } }\n'
         'reason_code = "out_of_scope"\n'
         'reason_text = "Out-of-scope sampling temperature knob"\n'
@@ -1007,7 +1019,7 @@ def test_nc12_retrospective_owner_stated_threshold_c11_unmet_both_bars(
     store = base_dir / "store"
     _seed_judgement(store, "jdg_a1b2c3d4e5f61013", subject="waiver:out-of-scope-knob")
     waiver_toml = (
-        '\n[[waiver]]\n'
+        "\n[[waiver]]\n"
         'cell_selector = { component_id = "model", knob_setting = { temperature = "1.0" } }\n'
         'reason_code = "out_of_scope"\n'
         'reason_text = "Out-of-scope knob"\n'
@@ -1108,9 +1120,7 @@ def test_nc7_hand_edited_table_row_c9_unmet(
 # ---------------------------------------------------------------------------
 
 
-def test_nc8_exploratory_mode_c3_unmet(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_nc8_exploratory_mode_c3_unmet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install_code_key_seed(monkeypatch)
     fx = _build_ready_fixture(
         tmp_path / "nc8",
@@ -1147,7 +1157,9 @@ def test_nc13_evidence_path_outside_configured_store_refused_both_bars(
     outside_path = "/tmp/wp50_outside_evidence/rogue_dump.npz"
     res_obj = json.loads(fx["res_path"].read_text(encoding="utf-8"))
     res_obj["cells"][0]["evidence_paths"] = [outside_path]
-    fx["res_path"].write_text(json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    fx["res_path"].write_text(
+        json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
     for bar in ("preprint", "submission"):
         ev = evaluate_readiness(
@@ -1243,7 +1255,9 @@ def test_c2_allows_transcript_unavailable_and_bundle_absent_with_counts_stated(
     h1 = hashlib.sha256(t1.encode("utf-8")).hexdigest()
     t0 = render_t0(body, h1)
     rep_obj["badge"] = {"t0": t0, "t1": t1, "t1_sha256": h1, "t2_sha256": h2}
-    fx["rep_path"].write_text(json.dumps(rep_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    fx["rep_path"].write_text(
+        json.dumps(rep_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
     ev = evaluate_readiness(
         fx["record_id"],
@@ -1262,13 +1276,13 @@ def test_c2_allows_transcript_unavailable_and_bundle_absent_with_counts_stated(
     assert "BUNDLE_MEMBER_ABSENT" in ev["criteria"]["C2"]["summary"]
 
 
-def test_c4_c5_c6_c7_c8_c10_unmet_paths(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_c4_c5_c6_c7_c8_c10_unmet_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install_code_key_seed(monkeypatch)
 
     # C4: missing negative control
-    fx4 = _build_ready_fixture(tmp_path / "c4", record_id="wp50-c4-v1", seed_nc=False, register_record=False)
+    fx4 = _build_ready_fixture(
+        tmp_path / "c4", record_id="wp50-c4-v1", seed_nc=False, register_record=False
+    )
     ev4 = evaluate_readiness(
         fx4["record_id"],
         bar="preprint",
@@ -1334,10 +1348,10 @@ def test_c4_c5_c6_c7_c8_c10_unmet_paths(
 
     # C10: load-bearing unprobed assumption
     unprobed_toml = (
-        '\n[[assumption]]\n'
+        "\n[[assumption]]\n"
         'id = "a_unprobed"\n'
         'text = "Batch norm statistics match"\n'
-        'load_bearing = true\n'
+        "load_bearing = true\n"
         'status = "unprobed"\n'
         'probe = "Probe BN stats on held-out inputs"\n'
     )
@@ -1566,6 +1580,7 @@ def test_c4_rejects_non_failing_nc_and_cli_gate_nc_status(
         record_id=fx["record_id"],
         use_id="score-main",
         run_id=orig_nc["run_id"],
+        nc_run_id=f"{orig_nc['run_id']}-same",
         actor=orig_nc["actor"],
         ours_arrays={"scores": same_arr},
         reference_arrays={"scores": same_arr},
@@ -1591,6 +1606,7 @@ def test_c4_rejects_non_failing_nc_and_cli_gate_nc_status(
         record_id=fx["record_id"],
         use_id="score-main",
         run_id=orig_nc["run_id"],
+        nc_run_id=f"{orig_nc['run_id']}-restored",
         actor=orig_nc["actor"],
         ours_arrays={"scores": np.array([1.0, 2.0, 3.0], dtype=np.float32)},
         reference_arrays={"scores": np.array([10.0, 20.0, 30.0], dtype=np.float32)},
@@ -1649,7 +1665,9 @@ def test_c10_toy_declared_deviation_still_refused(
             "discrepancy_ids": [],
         }
     )
-    fx["res_path"].write_text(json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    fx["res_path"].write_text(
+        json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
     for bar in ("preprint", "submission"):
         ev = evaluate_readiness(

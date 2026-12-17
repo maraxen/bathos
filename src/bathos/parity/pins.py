@@ -51,6 +51,7 @@ from bathos.parity.grader_env import (
 )
 from bathos.parity.schema import (
     ENVIRONMENT_BACKEND_KEYS,
+    canonical_json,
     parse_base_record_ref,
     resolve_authoritative_reference,
 )
@@ -267,7 +268,9 @@ def _load_sealed_dump_meta(store: ParityStore, dump_sha256: str) -> dict[str, An
                 cases=raw["cases"],
                 input_quantization_mode=str(raw.get("input_quantization_mode", "single_arm")),
                 runtime=producer.get("runtime"),
-                arm_runtimes=producer.get("arm_runtimes") if isinstance(producer.get("arm_runtimes"), Mapping) else {},
+                arm_runtimes=producer.get("arm_runtimes")
+                if isinstance(producer.get("arm_runtimes"), Mapping)
+                else {},
             )
     return {
         "producer_key": prod_digest,
@@ -309,7 +312,9 @@ def _reference_pin(
         else:
             pin["producer_key"] = None
     elif rkind == "upstream_live":
-        is_release = any(k in ident for k in ("package", "distribution", "version", "artifact_sha256"))
+        is_release = any(
+            k in ident for k in ("package", "distribution", "version", "artifact_sha256")
+        )
         if is_release:
             pkg = ident.get("package") or ident.get("distribution")
             dist = ident.get("distribution") or ident.get("package")
@@ -354,18 +359,24 @@ def _weights_pins(declaration: Mapping[str, Any], ref_pin: Mapping[str, Any]) ->
     ours_pin: dict[str, Any] | None = None
     if isinstance(w_ours, Mapping):
         ours_pin = {
-            "artifact_sha256": _norm_sha(w_ours.get("artifact_sha256")) or w_ours.get("artifact_sha256"),
+            "artifact_sha256": _norm_sha(w_ours.get("artifact_sha256"))
+            or w_ours.get("artifact_sha256"),
             "artifact_path": w_ours.get("artifact_path"),
             "source_checkpoint_status": w_ours.get("source_checkpoint_status"),
             **({"hf_repo": w_ours["hf_repo"]} if w_ours.get("hf_repo") is not None else {}),
-            **({"hf_revision": w_ours["hf_revision"]} if w_ours.get("hf_revision") is not None else {}),
+            **(
+                {"hf_revision": w_ours["hf_revision"]}
+                if w_ours.get("hf_revision") is not None
+                else {}
+            ),
         }
     ref_sec = resolve_authoritative_reference(declaration) if declaration.get("reference") else {}
     w_ref = ref_sec.get("weights") if isinstance(ref_sec, Mapping) else None
     ref_w_pin: dict[str, Any] | None = None
     if isinstance(w_ref, Mapping):
         ref_w_pin = {
-            "artifact_sha256": _norm_sha(w_ref.get("artifact_sha256")) or w_ref.get("artifact_sha256"),
+            "artifact_sha256": _norm_sha(w_ref.get("artifact_sha256"))
+            or w_ref.get("artifact_sha256"),
             "artifact_path": w_ref.get("artifact_path"),
         }
     elif ref_pin.get("producer_weights_sha256"):
@@ -390,7 +401,10 @@ def _collect_declaration_entries(
             and (
                 w.get("cell_selector") == cell_id
                 or w.get("cell_selector") == f"cell:{cell_id}"
-                or (isinstance(w.get("cell_selector"), Mapping) and w["cell_selector"].get("cell_id") == cell_id)
+                or (
+                    isinstance(w.get("cell_selector"), Mapping)
+                    and w["cell_selector"].get("cell_id") == cell_id
+                )
             )
         }
     )
@@ -404,7 +418,9 @@ def _collect_declaration_entries(
     return {
         "cell_id": cell_id,
         "use_id": str(plan_cell.get("use_id", "")),
-        "tolerance_id": str(plan_cell["tolerance_id"]) if plan_cell.get("tolerance_id") is not None else None,
+        "tolerance_id": str(plan_cell["tolerance_id"])
+        if plan_cell.get("tolerance_id") is not None
+        else None,
         "waiver_ids": waiver_ids,
         "discrepancy_ids": sorted(str(d) for d in discrepancy_ids if str(d).strip()),
         "incompatibility_class": incompatibility_class,
@@ -447,7 +463,11 @@ def _summarize_code_key_rows(
                     if isinstance(ent, Mapping) and str(ent.get("qualname") or ""):
                         entry_meta_by_qual[str(ent["qualname"])] = ent
                     ck_raw = cc.get("code_key")
-                    if isinstance(ck_raw, Mapping) and isinstance(ck_raw.get("entry_file"), str) and ck_raw["entry_file"].strip():
+                    if (
+                        isinstance(ck_raw, Mapping)
+                        and isinstance(ck_raw.get("entry_file"), str)
+                        and ck_raw["entry_file"].strip()
+                    ):
                         entry_files.add(ck_raw["entry_file"].strip())
                     elif isinstance(ent, Mapping):
                         ef = ent.get("file")
@@ -477,7 +497,12 @@ def _summarize_code_key_rows(
                             loaded_modules.append({"module": mname, "path": mpath, "sha256": msha})
 
         for row in rows:
-            dig = row.get("code_digest") or row.get("graph_key") or row.get("key") or row.get("implementation_sha256")
+            dig = (
+                row.get("code_digest")
+                or row.get("graph_key")
+                or row.get("key")
+                or row.get("implementation_sha256")
+            )
             cdig = _norm_sha(row.get("constants_digest"))
             if cdig:
                 constants_digests.add(cdig)
@@ -568,12 +593,22 @@ def build_cell_pin_set(
     ref_pin = _reference_pin(declaration, store, chained_base=chained_base)
     weights_pin = _weights_pins(declaration, ref_pin)
     reg_sec = declaration.get("registry", {})
-    raw_reg_id = str(reg_sec.get("registry_id", "")).strip().lower() if isinstance(reg_sec, Mapping) else ""
+    raw_reg_id = (
+        str(reg_sec.get("registry_id", "")).strip().lower() if isinstance(reg_sec, Mapping) else ""
+    )
     registry_id = raw_reg_id or None
 
     raw_inp = cell_row.get("input_sha256")
-    inp_ours = sorted(str(x).strip().lower() for x in (raw_inp.get("ours", ()) if isinstance(raw_inp, Mapping) else ()) if str(x).strip())
-    inp_ref = sorted(str(x).strip().lower() for x in (raw_inp.get("reference", ()) if isinstance(raw_inp, Mapping) else ()) if str(x).strip())
+    inp_ours = sorted(
+        str(x).strip().lower()
+        for x in (raw_inp.get("ours", ()) if isinstance(raw_inp, Mapping) else ())
+        if str(x).strip()
+    )
+    inp_ref = sorted(
+        str(x).strip().lower()
+        for x in (raw_inp.get("reference", ()) if isinstance(raw_inp, Mapping) else ())
+        if str(x).strip()
+    )
 
     # Pool-critical environment fields (excluding git_sha & hostname)
     env_by_side: dict[str, list[dict[str, Any]]] = {"ours": [], "reference": []}
@@ -635,7 +670,13 @@ def build_cell_pin_set(
         incompatibility_class=cell_row.get("incompatibility_class"),
     )
     verdict = str(cell_row.get("verdict", ""))
-    needs_evidence_pins = verdict in ("pass", "fail", "inconclusive", "contested", "declared_deviation") and bool(usable_manifests)
+    needs_evidence_pins = verdict in (
+        "pass",
+        "fail",
+        "inconclusive",
+        "contested",
+        "declared_deviation",
+    ) and bool(usable_manifests)
     has_code_pin = any(r.get("status") in ("ok", "complete") for r in code_key_pin["rows"])
     has_ref_pin = bool(ref_pin.get("kind"))
     is_complete = bool(
@@ -645,8 +686,9 @@ def build_cell_pin_set(
         and has_ref_pin
         and (not needs_evidence_pins or (has_code_pin and adapters))
     )
+    ref_settings_pins = _canonical_reference_settings_pins(declaration)
 
-    return {
+    out_pin_set: dict[str, Any] = {
         "schema_version": PIN_SET_SCHEMA_VERSION,
         "standard_version": str(standard_version),
         "grader_version": str(grader_version),
@@ -665,6 +707,202 @@ def build_cell_pin_set(
         "incomparable_reasons": incomp_reasons,
         "is_complete": is_complete,
     }
+    if ref_settings_pins:
+        out_pin_set["reference_settings"] = ref_settings_pins
+    return out_pin_set
+
+
+def _canonical_reference_settings_pins(declaration: Mapping[str, Any]) -> dict[str, str]:
+    raw_rs = declaration.get("reference_settings")
+    if not isinstance(raw_rs, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for sid, row in sorted(raw_rs.items(), key=lambda item: str(item[0])):
+        sid_s = str(sid).strip()
+        if sid_s and isinstance(row, Mapping):
+            out[sid_s] = hashlib.sha256(canonical_json(row).encode("utf-8")).hexdigest()
+    return out
+
+
+def _canonical_node_graph_pin_sort_key(entry: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    scope_json = json.dumps(entry.get("scope"), sort_keys=True, separators=(",", ":"), default=str)
+    return (
+        str(entry.get("qualname") or ""),
+        scope_json,
+        str(entry.get("code_digest") or ""),
+        str(entry.get("constants_digest") or ""),
+    )
+
+
+def _canonicalize_node_graph_pins(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    dedup: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        scope_raw = entry.get("scope")
+        norm_sc = _normalize_scope(scope_raw)
+        scope_val: Any = (
+            norm_sc
+            if norm_sc
+            else (dict(scope_raw) if isinstance(scope_raw, Mapping) else scope_raw)
+        )
+        cd = _norm_sha(entry.get("code_digest") or entry.get("graph_key")) or str(
+            entry.get("code_digest") or entry.get("graph_key") or ""
+        )
+        cstd = (
+            _norm_sha(entry.get("constants_digest"))
+            if entry.get("constants_digest") is not None
+            else None
+        )
+        item = {
+            "qualname": str(entry.get("qualname") or ""),
+            "scope": scope_val,
+            "code_digest": cd,
+            "constants_digest": cstd,
+        }
+        dedup[_canonical_node_graph_pin_sort_key(item)] = item
+    return [dedup[k] for k in sorted(dedup)]
+
+
+def collect_component_node_graph_pins(
+    *,
+    declaration: Mapping[str, Any],
+    evaluated_cells: Sequence[Mapping[str, Any]],
+    manifests_by_cell: Mapping[str, Sequence[Mapping[str, Any]]],
+    store: ParityStore,
+    cache: dict[Any, Any] | None = None,
+) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:
+    """Collect sorted ``compared_calls`` graph pins for components with ``track_node_graph = true`` (#7096 P4).
+
+    Returns ``(component_node_graph_pins, unavailable_cell_ids)``.
+    """
+    cache = cache if cache is not None else {}
+    tracked_comps = {
+        str(comp["id"]).strip()
+        for comp in (declaration.get("component") or ())
+        if isinstance(comp, Mapping)
+        and comp.get("track_node_graph") is True
+        and isinstance(comp.get("id"), str)
+        and comp["id"].strip()
+    }
+    if not tracked_comps:
+        return {}, set()
+
+    from bathos.parity.schema import compute_cell_id
+
+    comp_by_cid: dict[str, str] = {}
+    for pc in declaration.get("cell_plan") or ():
+        if isinstance(pc, Mapping):
+            cid = compute_cell_id(
+                str(pc["component_id"]),
+                str(pc["use_id"]),
+                pc["knob_setting"],
+                pc["axis_value"],
+                str(pc["data_tier"]),
+                str(pc["pairing"]),
+            )
+            comp_by_cid[cid] = str(pc["component_id"]).strip()
+
+    pins_by_comp: dict[str, list[dict[str, Any]]] = {c: [] for c in sorted(tracked_comps)}
+    unavailable_cids: set[str] = set()
+
+    for cell in evaluated_cells:
+        cid = str(cell.get("cell_id") or "")
+        comp_id = str(cell.get("component_id") or comp_by_cid.get(cid) or "").strip()
+        if comp_id not in tracked_comps:
+            continue
+        verdict = str(cell.get("verdict") or "")
+        if verdict in ("waived", "not_covered", "not_run"):
+            continue
+        usable_shas = {
+            str(rv.get("manifest_sha256"))
+            for rv in (cell.get("run_verdicts") or ())
+            if isinstance(rv, Mapping) and rv.get("manifest_sha256")
+        }
+        usable_rids = {
+            str(rv.get("run_id"))
+            for rv in (cell.get("run_verdicts") or ())
+            if isinstance(rv, Mapping) and rv.get("run_id")
+        }
+        all_cell_manifests = manifests_by_cell.get(cid, ())
+        if usable_shas:
+            manifests = [
+                m for m in all_cell_manifests if str(m.get("manifest_sha256", "")) in usable_shas
+            ]
+        elif usable_rids:
+            manifests = [m for m in all_cell_manifests if str(m.get("run_id", "")) in usable_rids]
+        else:
+            manifests = list(all_cell_manifests)
+
+        if not manifests:
+            continue
+        for m in manifests:
+            rid = str(m.get("run_id") or "").strip()
+            ours_calls = [
+                cc
+                for cc in (m.get("compared_calls") or ())
+                if isinstance(cc, Mapping) and cc.get("side") == "ours"
+            ]
+            if not ours_calls:
+                unavailable_cids.add(cid)
+                continue
+            cached_ck_rows = our_code_keys([m], store.root, rid, cache=cache) if rid else []
+            for cc in ours_calls:
+                ck = cc.get("code_key")
+                row: Mapping[str, Any] | None = ck if isinstance(ck, Mapping) else None
+                if row is None or row.get("coverage") != "graph_key":
+                    qn = str((cc.get("entry") or {}).get("qualname") or cc.get("qualname") or "")
+                    row = next(
+                        (
+                            r
+                            for r in cached_ck_rows
+                            if r.get("coverage") == "graph_key"
+                            and (
+                                not qn
+                                or not r.get("entry_qualname")
+                                or r.get("entry_qualname") == qn
+                            )
+                        ),
+                        None,
+                    )
+                if (
+                    row is None
+                    or row.get("coverage") != "graph_key"
+                    or row.get("provider") == "file_hash"
+                ):
+                    unavailable_cids.add(cid)
+                    continue
+                if row.get("status") not in (None, "ok", "complete"):
+                    unavailable_cids.add(cid)
+                    continue
+                dig = _norm_sha(
+                    row.get("code_digest") or row.get("graph_key") or row.get("key")
+                ) or str(row.get("code_digest") or row.get("graph_key") or row.get("key") or "")
+                if not dig:
+                    unavailable_cids.add(cid)
+                    continue
+                ent = cc.get("entry") if isinstance(cc.get("entry"), Mapping) else {}
+                qualname = str(
+                    ent.get("qualname")
+                    or row.get("entry_qualname")
+                    or cc.get("qualname")
+                    or cc.get("function")
+                    or ""
+                )
+                cstd_raw = row.get("constants_digest")
+                cstd = _norm_sha(cstd_raw) if cstd_raw is not None else None
+                pins_by_comp[comp_id].append(
+                    {
+                        "qualname": qualname,
+                        "scope": _normalize_scope(row.get("scope")) or row.get("scope"),
+                        "code_digest": dig,
+                        "constants_digest": cstd,
+                    }
+                )
+
+    for comp_id in list(pins_by_comp):
+        pins_by_comp[comp_id] = _canonicalize_node_graph_pins(pins_by_comp[comp_id])
+    return pins_by_comp, unavailable_cids
 
 
 # ---------------------------------------------------------------------------
@@ -729,14 +967,20 @@ def _file_exists_at_rev(repo: Path, rel_path: str, rev: str | None) -> bool:
     return proc.returncode == 0
 
 
-def _module_file(repo: Path, module: str, *, roots: Sequence[str], rev: str | None = None) -> str | None:
+def _module_file(
+    repo: Path, module: str, *, roots: Sequence[str], rev: str | None = None
+) -> str | None:
     parts = module.split(".")
     for root in roots:
         base_prefix = _norm_rel(root).rstrip("/")
         rel_file = f"{base_prefix}/{'/'.join(parts)}.py" if base_prefix else f"{'/'.join(parts)}.py"
         if _file_exists_at_rev(repo, rel_file, rev):
             return rel_file
-        rel_pkg = f"{base_prefix}/{'/'.join(parts)}/__init__.py" if base_prefix else f"{'/'.join(parts)}/__init__.py"
+        rel_pkg = (
+            f"{base_prefix}/{'/'.join(parts)}/__init__.py"
+            if base_prefix
+            else f"{'/'.join(parts)}/__init__.py"
+        )
         if _file_exists_at_rev(repo, rel_pkg, rev):
             return rel_pkg
     return None
@@ -806,7 +1050,9 @@ class _LoweredMasker(ast.NodeTransformer):
         if node.name in self._masked and node.name not in self._external:
             return ast.FunctionDef(
                 name="__lowered_fn__",
-                args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
+                args=ast.arguments(
+                    posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]
+                ),
                 body=[ast.Pass()],
                 decorator_list=[],
                 returns=None,
@@ -819,7 +1065,9 @@ class _LoweredMasker(ast.NodeTransformer):
         if node.name in self._masked and node.name not in self._external:
             return ast.AsyncFunctionDef(
                 name="__lowered_fn__",
-                args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
+                args=ast.arguments(
+                    posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]
+                ),
                 body=[ast.Pass()],
                 decorator_list=[],
                 returns=None,
@@ -935,7 +1183,11 @@ def _analyze_python_source(
         elif isinstance(node, ast.Call):
             name = _call_name(node)
             if name in _DYNAMIC_CALLS:
-                literal = bool(node.args) and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
+                literal = (
+                    bool(node.args)
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                )
                 if name in {"import_module", "__import__"} and literal:
                     assert isinstance(node.args[0], ast.Constant)
                     mod_str = str(node.args[0].value)
@@ -970,9 +1222,14 @@ def _analyze_python_source(
     ext_digests: dict[str, str] = {}
     if ext_leaf_names:
         for stmt in ast.walk(tree):
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name in ext_leaf_names:
+            if (
+                isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and stmt.name in ext_leaf_names
+            ):
                 ext_dump = ast.dump(stmt, annotate_fields=True, include_attributes=False)
-                ext_digests[f"{path}::{stmt.name}"] = hashlib.sha256(ext_dump.encode("utf-8")).hexdigest()
+                ext_digests[f"{path}::{stmt.name}"] = hashlib.sha256(
+                    ext_dump.encode("utf-8")
+                ).hexdigest()
 
     return found_mods, dynamic_lines, pkgs, full_sha, host_sha, ext_digests
 
@@ -1055,7 +1312,9 @@ def changed_packages_in_uv_lock(
 
     old_map = _pkg_map(old_data)
     curr_map = _pkg_map(curr_data)
-    return {name for name in (set(old_map) | set(curr_map)) if old_map.get(name) != curr_map.get(name)}
+    return {
+        name for name in (set(old_map) | set(curr_map)) if old_map.get(name) != curr_map.get(name)
+    }
 
 
 def compute_python_closure(
@@ -1269,7 +1528,15 @@ def invoke_code_key_plugins_subprocess(
     env = dict(os.environ)
     try:
         proc = subprocess.run(
-            [py_exe, "-c", script, str(target_root), entry_file, entry_qualname, json.dumps(dict(shapes or {}))],
+            [
+                py_exe,
+                "-c",
+                script,
+                str(target_root),
+                entry_file,
+                entry_qualname,
+                json.dumps(dict(shapes or {})),
+            ],
             capture_output=True,
             text=True,
             env=env,
@@ -1304,7 +1571,11 @@ def _materialize_rev_to_temp(repo: Path, rev: str, rel_paths: Iterable[str], des
 
 def _default_decl_from_result(result_path: Path) -> Path:
     name = result_path.name
-    stem = name[: -len(".parity.result.json")] if name.endswith(".parity.result.json") else result_path.stem
+    stem = (
+        name[: -len(".parity.result.json")]
+        if name.endswith(".parity.result.json")
+        else result_path.stem
+    )
     return result_path.parent / f"{stem}.parity.bth.toml"
 
 
@@ -1318,7 +1589,11 @@ def _parse_reference_heads(raw_heads: Sequence[str] | Mapping[str, str] | None) 
     if raw_heads is None:
         return {}
     if isinstance(raw_heads, Mapping):
-        return {str(k).strip(): str(v).strip() for k, v in raw_heads.items() if str(k).strip() and str(v).strip()}
+        return {
+            str(k).strip(): str(v).strip()
+            for k, v in raw_heads.items()
+            if str(k).strip() and str(v).strip()
+        }
     out: dict[str, str] = {}
     for item in raw_heads:
         s = str(item).strip()
@@ -1328,7 +1603,9 @@ def _parse_reference_heads(raw_heads: Sequence[str] | Mapping[str, str] | None) 
         src_s = src.strip()
         rev_s = rev.strip()
         if not src_s or not rev_s:
-            raise ParityStaleError(f"Invalid --reference-head {item!r}: expected non-empty <source>=<rev>")
+            raise ParityStaleError(
+                f"Invalid --reference-head {item!r}: expected non-empty <source>=<rev>"
+            )
         out[src_s] = rev_s
     return out
 
@@ -1429,7 +1706,9 @@ def _resolve_record_artifacts(
                         break
 
     if result_obj is None:
-        raise ParityStaleError(f"No graded result found for parity record {raw_rec!r} in {store.root}")
+        raise ParityStaleError(
+            f"No graded result found for parity record {raw_rec!r} in {store.root}"
+        )
 
     declaration: Mapping[str, Any] | None = _declaration
     if declaration is None:
@@ -1442,7 +1721,9 @@ def _resolve_record_artifacts(
     return store, d_p, res_p, declaration, result_obj
 
 
-def _resolve_repo_root(decl_path: Path | None, result_path: Path | None, repo_root: Path | str | None) -> Path | None:
+def _resolve_repo_root(
+    decl_path: Path | None, result_path: Path | None, repo_root: Path | str | None
+) -> Path | None:
     if repo_root is not None:
         return Path(repo_root).resolve()
     for base in (decl_path, result_path):
@@ -1577,7 +1858,9 @@ def _check_code_key_staleness(
     rows = [r for r in (ck_pin.get("rows") or ()) if isinstance(r, Mapping)]
     recorded_scopes = [s for s in (ck_pin.get("scopes") or ()) if isinstance(s, Mapping)]
     recorded_consts = list(ck_pin.get("constants_digests") or ())
-    external_bodies = [eb for eb in (ck_pin.get("external_bodies") or ()) if isinstance(eb, Mapping)]
+    external_bodies = [
+        eb for eb in (ck_pin.get("external_bodies") or ()) if isinstance(eb, Mapping)
+    ]
     entry_files = [str(f) for f in (ck_pin.get("entry_files") or ()) if str(f).strip()]
     layer = str(ck_pin.get("layer_under_test") or "")
     closure_only_layer = layer in ("pipeline", "api", "cli")
@@ -1590,7 +1873,9 @@ def _check_code_key_staleness(
     target_closure: ClosureResult | None = None
     materialize_files: list[str] = []
     loaded_mods = ck_pin.get("loaded_modules") or ()
-    loaded_paths = [str(m.get("path") or "") for m in loaded_mods if isinstance(m, Mapping) and m.get("path")]
+    loaded_paths = [
+        str(m.get("path") or "") for m in loaded_mods if isinstance(m, Mapping) and m.get("path")
+    ]
     loaded_repo_paths: set[str] = set()
     unresolvable_entries: list[str] = []
 
@@ -1610,7 +1895,9 @@ def _check_code_key_staleness(
                 in_repo_lex = abs_ef is not None and (
                     abs_ef.is_relative_to(repo_abs) or abs_ef.is_relative_to(repo_res)
                 )
-                if in_repo_lex or not (ext_p.is_absolute() and ext_p.is_file() and against_rev is None):
+                if in_repo_lex or not (
+                    ext_p.is_absolute() and ext_p.is_file() and against_rev is None
+                ):
                     unresolvable_entries.append(ef)
 
     if repo_root is not None and unresolvable_entries:
@@ -1657,52 +1944,67 @@ def _check_code_key_staleness(
             return overlays, reasons, incomparable
 
         loaded_repo_paths = {
-            rel_lp
-            for lp in loaded_paths
-            if (rel_lp := _to_repo_rel(lp, repo_root)) is not None
+            rel_lp for lp in loaded_paths if (rel_lp := _to_repo_rel(lp, repo_root)) is not None
         }
         base_mat = (
-            set(target_closure.files)
-            | set(repo_entry_files)
-            | loaded_repo_paths
-            | set(ext_by_file)
+            set(target_closure.files) | set(repo_entry_files) | loaded_repo_paths | set(ext_by_file)
         )
         materialize_files = sorted(base_mat | _parent_init_paths(base_mat, roots))
 
     # 1. Explicit or plugin-derived target_code_keys check (graph_key, constants_digest, scope)
     resolved_target_ck = dict(target_code_keys) if isinstance(target_code_keys, Mapping) else None
-    if resolved_target_ck is None and against_rev is not None and repo_root is not None and repo_entry_files and not closure_only_layer:
+    if (
+        resolved_target_ck is None
+        and against_rev is not None
+        and repo_root is not None
+        and repo_entry_files
+        and not closure_only_layer
+    ):
         eps: list[Any] = []
         try:
             eps = list(importlib.metadata.entry_points(group="bathos.code_key"))
         except Exception as exc:  # noqa: BLE001
-            overlays.append(format_stale_overlay("code_key:plugin", "ok", f"{type(exc).__name__}: {exc}"))
+            overlays.append(
+                format_stale_overlay("code_key:plugin", "ok", f"{type(exc).__name__}: {exc}")
+            )
             reasons.append("code_key_plugin_failed")
         if eps and rows:
             qn_row = next((r for r in rows if str(r.get("entry_qualname") or "").strip()), rows[0])
             qn = str(qn_row.get("entry_qualname") or "").strip()
             raw_ep_file = str(qn_row.get("entry_file") or "")
-            entry_rel = (_to_repo_rel(raw_ep_file, repo_root) if raw_ep_file else None) or repo_entry_files[0]
+            entry_rel = (
+                _to_repo_rel(raw_ep_file, repo_root) if raw_ep_file else None
+            ) or repo_entry_files[0]
             if not qn:
                 if ck_pin.get("has_graph_key"):
-                    overlays.append(format_stale_overlay("code_key:plugin", "ok", "missing_entry_qualname"))
+                    overlays.append(
+                        format_stale_overlay("code_key:plugin", "ok", "missing_entry_qualname")
+                    )
                     reasons.append("code_key_plugin_failed")
             else:
                 try:
                     with tempfile.TemporaryDirectory() as tmpd:
                         tdir = Path(tmpd)
-                        _materialize_rev_to_temp(repo_root, against_rev, materialize_files or repo_entry_files, tdir)
+                        _materialize_rev_to_temp(
+                            repo_root, against_rev, materialize_files or repo_entry_files, tdir
+                        )
                         sub_rows = invoke_code_key_plugins_subprocess(
                             target_root=tdir,
                             entry_file=entry_rel,
                             entry_qualname=qn,
                         )
                 except Exception as exc:  # noqa: BLE001
-                    overlays.append(format_stale_overlay("code_key:plugin", "ok", f"{type(exc).__name__}: {exc}"))
+                    overlays.append(
+                        format_stale_overlay(
+                            "code_key:plugin", "ok", f"{type(exc).__name__}: {exc}"
+                        )
+                    )
                     reasons.append("code_key_plugin_failed")
                 else:
                     if sub_rows is None:
-                        overlays.append(format_stale_overlay("code_key:plugin", "ok", "subprocess_failed"))
+                        overlays.append(
+                            format_stale_overlay("code_key:plugin", "ok", "subprocess_failed")
+                        )
                         reasons.append("code_key_plugin_failed")
                     else:
                         for sr in sub_rows:
@@ -1718,7 +2020,9 @@ def _check_code_key_staleness(
                                 ),
                                 "no_ok_row",
                             )
-                            overlays.append(format_stale_overlay("code_key:plugin", "ok", fail_detail))
+                            overlays.append(
+                                format_stale_overlay("code_key:plugin", "ok", fail_detail)
+                            )
                             reasons.append("code_key_plugin_failed")
 
     graph_key_matched = False
@@ -1726,11 +2030,15 @@ def _check_code_key_staleness(
         tgt_scope = resolved_target_ck.get("scope")
         scope_ok = True
         for rsc in recorded_scopes:
-            ok, sc_reason = compare_code_key_scopes(rsc, tgt_scope if isinstance(tgt_scope, Mapping) else None)
+            ok, sc_reason = compare_code_key_scopes(
+                rsc, tgt_scope if isinstance(tgt_scope, Mapping) else None
+            )
             if not ok:
                 scope_ok = False
                 incomparable = True
-                overlays.append(format_stale_overlay("code_key", "scope", sc_reason or "incomparable"))
+                overlays.append(
+                    format_stale_overlay("code_key", "scope", sc_reason or "incomparable")
+                )
                 reasons.append(sc_reason or "incomparable_scope")
         tgt_dig = _norm_sha(
             resolved_target_ck.get("code_digest")
@@ -1748,7 +2056,9 @@ def _check_code_key_staleness(
             overlays.append(format_stale_overlay("code_key:graph_key", rec_graph_digs[0], tgt_dig))
             reasons.append("graph_key_changed")
         elif tgt_const is not None and recorded_consts and tgt_const not in recorded_consts:
-            overlays.append(format_stale_overlay("code_key:constants_digest", recorded_consts[0], tgt_const))
+            overlays.append(
+                format_stale_overlay("code_key:constants_digest", recorded_consts[0], tgt_const)
+            )
             reasons.append("constants_digest_changed")
         elif (
             tgt_dig is not None
@@ -1774,7 +2084,9 @@ def _check_code_key_staleness(
 
         if not target_closure.sound:
             overlays.append(
-                format_stale_overlay("code_key:dynamic_import", "sound", target_closure.dynamic_sites[0])
+                format_stale_overlay(
+                    "code_key:dynamic_import", "sound", target_closure.dynamic_sites[0]
+                )
             )
             reasons.append("dynamic_import_in_closure")
 
@@ -1806,24 +2118,40 @@ def _check_code_key_staleness(
             if base_closure is not None:
                 if not base_closure.sound:
                     overlays.append(
-                        format_stale_overlay("code_key:dynamic_import", "sound", base_closure.dynamic_sites[0])
+                        format_stale_overlay(
+                            "code_key:dynamic_import", "sound", base_closure.dynamic_sites[0]
+                        )
                     )
                     reasons.append("dynamic_import_in_closure")
                 # Check external callback bodies first (NC 7)
                 for ext_k, base_ext_sha in base_closure.external_body_digests.items():
                     tgt_ext_sha = target_closure.external_body_digests.get(ext_k)
                     if tgt_ext_sha != base_ext_sha:
-                        overlays.append(format_stale_overlay("code_key:closure", base_ext_sha, tgt_ext_sha))
+                        overlays.append(
+                            format_stale_overlay("code_key:closure", base_ext_sha, tgt_ext_sha)
+                        )
                         reasons.append("external_body_closure_changed")
                 # Check closure files
                 all_closure_files = set(base_closure.files) | set(target_closure.files)
                 for fpath in sorted(all_closure_files):
                     if target_files and fpath in target_files:
                         continue
-                    base_map = base_closure.host_ast_digests if use_graph_clearing else base_closure.ast_digests
-                    tgt_map = target_closure.host_ast_digests if use_graph_clearing else target_closure.ast_digests
+                    base_map = (
+                        base_closure.host_ast_digests
+                        if use_graph_clearing
+                        else base_closure.ast_digests
+                    )
+                    tgt_map = (
+                        target_closure.host_ast_digests
+                        if use_graph_clearing
+                        else target_closure.ast_digests
+                    )
                     if base_map.get(fpath) != tgt_map.get(fpath):
-                        overlays.append(format_stale_overlay("code_key:closure", base_map.get(fpath), tgt_map.get(fpath)))
+                        overlays.append(
+                            format_stale_overlay(
+                                "code_key:closure", base_map.get(fpath), tgt_map.get(fpath)
+                            )
+                        )
                         reasons.append(f"closure_changed:{fpath}")
                 # Check uv.lock dependencies reachable by closure
                 if uv_changed_packages is not None or against_rev is not None:
@@ -1840,7 +2168,9 @@ def _check_code_key_staleness(
     # Direct file-hash override map check
     if target_files:
         for fpath, new_sha in sorted(target_files.items()):
-            norm_fpath = (_to_repo_rel(fpath, repo_root) if repo_root is not None else None) or _norm_rel(fpath)
+            norm_fpath = (
+                _to_repo_rel(fpath, repo_root) if repo_root is not None else None
+            ) or _norm_rel(fpath)
             for r in rows:
                 raw_rf = r.get("entry_file")
                 norm_rf = (
@@ -1849,8 +2179,14 @@ def _check_code_key_staleness(
                     if isinstance(raw_rf, str) and raw_rf.strip()
                     else None
                 )
-                if norm_rf == norm_fpath and r.get("entry_file_sha256") and r["entry_file_sha256"] != new_sha:
-                    overlays.append(format_stale_overlay("code_key:closure", r["entry_file_sha256"], new_sha))
+                if (
+                    norm_rf == norm_fpath
+                    and r.get("entry_file_sha256")
+                    and r["entry_file_sha256"] != new_sha
+                ):
+                    overlays.append(
+                        format_stale_overlay("code_key:closure", r["entry_file_sha256"], new_sha)
+                    )
                     reasons.append(f"closure_file_changed:{norm_fpath}")
 
     _ = store
@@ -1872,8 +2208,10 @@ def _check_cell_pins(
     target_backend: Mapping[str, Any] | None,
     target_inputs: Mapping[str, Sequence[str]] | None,
     target_weights: Mapping[str, Any] | None,
-    producer_script_path: Path | None,
-    uv_changed_packages: set[str] | None,
+    target_node_graph_pins: Mapping[str, Any] | None = None,
+    target_reference_settings: Mapping[str, Any] | None = None,
+    producer_script_path: Path | None = None,
+    uv_changed_packages: set[str] | None = None,
 ) -> tuple[list[str], list[str], bool]:
     """Compare one cell's ``pin_set`` against target revisions. Returns ``(overlays, reasons, incomparable)``."""
     pin_set = cell.get("pin_set")
@@ -1900,10 +2238,18 @@ def _check_cell_pins(
                 cur_ver = str(ref_pin.get("version") or "")
                 cur_sha = str(ref_pin.get("artifact_sha256") or "")
                 if head_override != cur_ver and head_override.lower() != cur_sha.lower():
-                    _add(format_stale_overlay("reference", cur_ver or cur_sha, head_override), "reference_release_changed")
+                    _add(
+                        format_stale_overlay("reference", cur_ver or cur_sha, head_override),
+                        "reference_release_changed",
+                    )
         else:
-            if head_override is not None and not _commits_equal(ref_pin.get("commit"), head_override):
-                _add(format_stale_overlay("reference", ref_pin.get("commit"), head_override), "reference_commit_changed")
+            if head_override is not None and not _commits_equal(
+                ref_pin.get("commit"), head_override
+            ):
+                _add(
+                    format_stale_overlay("reference", ref_pin.get("commit"), head_override),
+                    "reference_commit_changed",
+                )
     elif rkind == "sealed_dump":
         dump_sha = _norm_sha(ref_pin.get("dump_sha256"))
         if head_override is not None and dump_sha is not None and head_override.lower() != dump_sha:
@@ -1912,17 +2258,32 @@ def _check_cell_pins(
             cur_script_sha = hashlib.sha256(producer_script_path.read_bytes()).hexdigest()
             rec_script_sha = _norm_sha(ref_pin.get("producer_script_sha256"))
             if rec_script_sha is not None and cur_script_sha != rec_script_sha:
-                _add(format_stale_overlay("fixture:producer_script", rec_script_sha, cur_script_sha), "fixture_producer_script_changed")
+                _add(
+                    format_stale_overlay("fixture:producer_script", rec_script_sha, cur_script_sha),
+                    "fixture_producer_script_changed",
+                )
         elif dump_sha is not None and store is not None:
             sd_meta = _load_sealed_dump_meta(store, dump_sha)
             rec_pk = _norm_sha(ref_pin.get("producer_key"))
             if sd_meta is not None and rec_pk is not None and sd_meta.get("producer_key") != rec_pk:
-                _add(format_stale_overlay("fixture:producer_key", rec_pk, sd_meta.get("producer_key")), "fixture_producer_key_changed")
+                _add(
+                    format_stale_overlay(
+                        "fixture:producer_key", rec_pk, sd_meta.get("producer_key")
+                    ),
+                    "fixture_producer_key_changed",
+                )
     elif rkind == "chained_record":
         base_id = str(ref_pin.get("base_record_id") or "").strip()
         rec_base_sha = _norm_sha(ref_pin.get("base_result_sha256"))
-        if head_override is not None and rec_base_sha is not None and head_override.lower() != rec_base_sha:
-            _add(format_stale_overlay("reference", rec_base_sha, head_override), "chained_base_result_replaced")
+        if (
+            head_override is not None
+            and rec_base_sha is not None
+            and head_override.lower() != rec_base_sha
+        ):
+            _add(
+                format_stale_overlay("reference", rec_base_sha, head_override),
+                "chained_base_result_replaced",
+            )
         elif base_id and rec_base_sha is not None and store is not None:
             with contextlib.suppress(ValueError):
                 seg = validate_safe_store_segment(base_id, "base_record_id")
@@ -1930,26 +2291,44 @@ def _check_cell_pins(
                 if res_file.is_file():
                     cur_base_sha = hashlib.sha256(res_file.read_bytes()).hexdigest()
                     if cur_base_sha != rec_base_sha:
-                        _add(format_stale_overlay("reference", rec_base_sha, cur_base_sha), "chained_base_result_replaced")
+                        _add(
+                            format_stale_overlay("reference", rec_base_sha, cur_base_sha),
+                            "chained_base_result_replaced",
+                        )
 
     # 2. Registry pin
     rec_reg_id = str(pin_set.get("registry_id") or "").strip().lower()
-    if target_registry_id is not None and rec_reg_id and target_registry_id.strip().lower() != rec_reg_id:
-        _add(format_stale_overlay("registry", rec_reg_id, target_registry_id.strip().lower()), "registry_id_changed")
+    if (
+        target_registry_id is not None
+        and rec_reg_id
+        and target_registry_id.strip().lower() != rec_reg_id
+    ):
+        _add(
+            format_stale_overlay("registry", rec_reg_id, target_registry_id.strip().lower()),
+            "registry_id_changed",
+        )
 
     # 3. Pool-critical env pin (git_sha & hostname excluded!)
     if target_env is not None:
         tgt_env_pin = extract_pool_critical_env(target_env)
         rec_ours_envs = (pin_set.get("pool_critical_env") or {}).get("ours") or ()
         if tgt_env_pin is not None and rec_ours_envs and tgt_env_pin not in rec_ours_envs:
-            _add(format_stale_overlay("environment", "recorded", "changed"), "pool_critical_env_changed")
+            _add(
+                format_stale_overlay("environment", "recorded", "changed"),
+                "pool_critical_env_changed",
+            )
 
     # 4. Comparison backend pin (numpy_version excluded!)
     if target_backend is not None:
         tgt_bk = strip_environment_backend_keys(target_backend)
         rec_bk = strip_environment_backend_keys(pin_set.get("comparison_backend"))
         if tgt_bk and rec_bk and tgt_bk != rec_bk:
-            _add(format_stale_overlay("comparison_backend", rec_bk.get("file_sha256"), tgt_bk.get("file_sha256")), "comparison_backend_changed")
+            _add(
+                format_stale_overlay(
+                    "comparison_backend", rec_bk.get("file_sha256"), tgt_bk.get("file_sha256")
+                ),
+                "comparison_backend_changed",
+            )
 
     # 5. Inputs & Weights pins
     if target_inputs is not None:
@@ -1958,11 +2337,23 @@ def _check_cell_pins(
             if side in target_inputs:
                 tgt_side = sorted(str(x).strip().lower() for x in target_inputs[side])
                 if tgt_side != list(rec_inps.get(side) or ()):
-                    _add(format_stale_overlay(f"inputs:{side}", "recorded", "changed"), f"inputs_{side}_changed")
+                    _add(
+                        format_stale_overlay(f"inputs:{side}", "recorded", "changed"),
+                        f"inputs_{side}_changed",
+                    )
     if target_weights is not None:
         rec_w = pin_set.get("weights") or {}
-        if "ours" in target_weights and target_weights["ours"] != (rec_w.get("ours") or {}).get("artifact_sha256"):
-            _add(format_stale_overlay("weights:ours", (rec_w.get("ours") or {}).get("artifact_sha256"), target_weights["ours"]), "weights_changed")
+        if "ours" in target_weights and target_weights["ours"] != (rec_w.get("ours") or {}).get(
+            "artifact_sha256"
+        ):
+            _add(
+                format_stale_overlay(
+                    "weights:ours",
+                    (rec_w.get("ours") or {}).get("artifact_sha256"),
+                    target_weights["ours"],
+                ),
+                "weights_changed",
+            )
 
     # 6. Code key + AST closure check
     ck_ovs, ck_reasons, ck_incomp = _check_code_key_staleness(
@@ -1985,10 +2376,59 @@ def _check_cell_pins(
     if ck_incomp:
         incomparable = True
 
+    # 7. Node-graph pin drift (#7096 P4)
+    comp_id = str(cell.get("component_id") or "").strip()
+    rec_ng = pin_set.get("node_graph_pins")
+    if (
+        target_node_graph_pins is not None
+        and comp_id
+        and comp_id in target_node_graph_pins
+        and rec_ng is not None
+    ):
+        tgt_ng = _canonicalize_node_graph_pins(target_node_graph_pins[comp_id] or ())
+        if _canonicalize_node_graph_pins(rec_ng) != tgt_ng:
+            _add(format_stale_overlay("node_graph", "recorded", "changed"), "node_graph_changed")
+    elif (
+        target_code_keys is not None
+        and isinstance(rec_ng, Sequence)
+        and not isinstance(rec_ng, (str, bytes))
+    ):
+        tgt_digs: list[str] = []
+        for v in target_code_keys.values():
+            if isinstance(v, Mapping) and (v.get("code_digest") or v.get("graph_key")):
+                tgt_digs.append(str(_norm_sha(v.get("code_digest") or v.get("graph_key")) or ""))
+            elif isinstance(v, str) and v.strip():
+                tgt_digs.append(str(_norm_sha(v) or v.strip()))
+        rec_digs = [
+            str(item.get("code_digest") or "") for item in rec_ng if isinstance(item, Mapping)
+        ]
+        if tgt_digs and rec_digs and any(d not in tgt_digs for d in rec_digs):
+            _add(format_stale_overlay("node_graph", "recorded", "changed"), "node_graph_changed")
+
+    # 8. [reference_settings.*] pin drift (#7096 P1)
+    if target_reference_settings is not None:
+        rec_rs = (
+            pin_set.get("reference_settings")
+            if isinstance(pin_set.get("reference_settings"), Mapping)
+            else {}
+        )
+        tgt_rs = {
+            str(sid).strip(): hashlib.sha256(canonical_json(row).encode("utf-8")).hexdigest()
+            for sid, row in target_reference_settings.items()
+            if str(sid).strip() and isinstance(row, Mapping)
+        }
+        if dict(rec_rs) != tgt_rs:
+            _add(
+                format_stale_overlay("reference_settings", "recorded", "changed"),
+                "setting_deviation_undeclared",
+            )
+
     return overlays, reasons, incomparable
 
 
-def _load_runs_for_result(catalog_dir: Path | None, result_obj: Mapping[str, Any]) -> dict[str, Run]:
+def _load_runs_for_result(
+    catalog_dir: Path | None, result_obj: Mapping[str, Any]
+) -> dict[str, Run]:
     if catalog_dir is None or not catalog_dir.exists():
         return {}
     from bathos.parity.grader import _load_runs_by_id
@@ -2052,12 +2492,20 @@ def _chained_base_is_stale(
     visited: set[str],
 ) -> tuple[bool, str | None]:
     """Return ``(base_stale, base_record_id)`` checking stored axes and recursive base staleness (§9.3.2)."""
-    gi = result_obj.get("grade_inputs") if isinstance(result_obj.get("grade_inputs"), Mapping) else {}
+    gi = (
+        result_obj.get("grade_inputs")
+        if isinstance(result_obj.get("grade_inputs"), Mapping)
+        else {}
+    )
     cb = gi.get("chained_base") if isinstance(gi, Mapping) else None
     if isinstance(cb, Mapping) and cb.get("freshness") == "stale":
         return True, str(cb.get("record_id") or "") or None
 
-    ref_entry = resolve_authoritative_reference(declaration) if declaration and declaration.get("reference") else {}
+    ref_entry = (
+        resolve_authoritative_reference(declaration)
+        if declaration and declaration.get("reference")
+        else {}
+    )
     if not isinstance(ref_entry, Mapping) or ref_entry.get("kind") != "chained_record":
         return False, None
     raw_ident = ref_entry.get("identity")
@@ -2098,7 +2546,11 @@ def _chained_base_is_stale(
 
     # Recursively assess staleness of the base record (A -> B -> C transitive chain!)
     # Run even when base_res_path is None and base_res_obj came from store.get_bytes(base_sha).
-    base_decl = None if base_res_path is not None else _resolve_decl_for_base(store, base_res_obj, decl_prefix)
+    base_decl = (
+        None
+        if base_res_path is not None
+        else _resolve_decl_for_base(store, base_res_obj, decl_prefix)
+    )
     sub = assess_record_staleness(
         base_res_path if base_res_path is not None else base_id,
         parity_store=store.root,
@@ -2139,6 +2591,8 @@ def assess_record_staleness(
     target_backend: Mapping[str, Any] | None = None,
     target_inputs: Mapping[str, Sequence[str]] | None = None,
     target_weights: Mapping[str, Any] | None = None,
+    target_node_graph_pins: Mapping[str, Any] | None = None,
+    target_reference_settings: Mapping[str, Any] | None = None,
     producer_script_path: Path | str | None = None,
     uv_changed_packages: set[str] | None = None,
     _visited: set[str] | None = None,
@@ -2188,6 +2642,8 @@ def assess_record_staleness(
                 target_backend=target_backend,
                 target_inputs=target_inputs,
                 target_weights=target_weights,
+                target_node_graph_pins=target_node_graph_pins,
+                target_reference_settings=target_reference_settings,
                 producer_script_path=prod_path,
                 uv_changed_packages=uv_changed_packages,
             )
@@ -2293,8 +2749,8 @@ def populate_record_pin_sets(
     chained_base: Mapping[str, Any] | None = None,
     cache: dict[Any, Any] | None = None,
     evaluated_cell_ids: Mapping[str, Any] | None = None,
-) -> None:
-    """Populate ``pin_set`` on every freshly evaluated cell of a parity record (WP45)."""
+) -> dict[str, Any]:
+    """Populate ``pin_set`` on every freshly evaluated cell and return record-level ``pin_sets`` (#7096 P4)."""
     from bathos.parity.schema import compute_cell_id
 
     plan_by_id: dict[str, Mapping[str, Any]] = {}
@@ -2309,6 +2765,14 @@ def populate_record_pin_sets(
                 str(pc["pairing"]),
             )
             plan_by_id[cid] = pc
+
+    ng_pins_by_comp, ng_unavail_cids = collect_component_node_graph_pins(
+        declaration=declaration,
+        evaluated_cells=evaluated_cells,
+        manifests_by_cell=manifests_by_cell,
+        store=store,
+        cache=cache,
+    )
 
     for cell in evaluated_cells:
         cid = str(cell.get("cell_id", ""))
@@ -2329,13 +2793,17 @@ def populate_record_pin_sets(
         }
         all_cell_manifests = manifests_by_cell.get(cid, ())
         if usable_shas:
-            usable_manifests = [m for m in all_cell_manifests if str(m.get("manifest_sha256", "")) in usable_shas]
+            usable_manifests = [
+                m for m in all_cell_manifests if str(m.get("manifest_sha256", "")) in usable_shas
+            ]
         elif usable_rids:
-            usable_manifests = [m for m in all_cell_manifests if str(m.get("run_id", "")) in usable_rids]
+            usable_manifests = [
+                m for m in all_cell_manifests if str(m.get("run_id", "")) in usable_rids
+            ]
         else:
             usable_manifests = []
 
-        cell["pin_set"] = build_cell_pin_set(
+        pin_set = build_cell_pin_set(
             declaration=declaration,
             plan_cell=plan_cell,
             cell_row=cell,
@@ -2349,6 +2817,20 @@ def populate_record_pin_sets(
             chained_base=chained_base,
             cache=cache,
         )
+        comp_id = str(plan_cell.get("component_id") or "").strip()
+        if comp_id in ng_pins_by_comp:
+            pin_set["node_graph_pins"] = list(ng_pins_by_comp[comp_id])
+        if cid in ng_unavail_cids:
+            pin_set["graph_key_unavailable"] = True
+        cell["pin_set"] = pin_set
+
+    record_pin_sets: dict[str, Any] = {}
+    if ng_pins_by_comp:
+        record_pin_sets["component_node_graph_pins"] = ng_pins_by_comp
+    ref_s_pins = _canonical_reference_settings_pins(declaration)
+    if ref_s_pins:
+        record_pin_sets["reference_settings"] = ref_s_pins
+    return record_pin_sets
 
 
 def evaluate_g22_record(
@@ -2357,12 +2839,25 @@ def evaluate_g22_record(
     declaration: Mapping[str, Any],
     store: ParityStore,
 ) -> None:
-    """Apply deterministic G22 pin checks during grading over ``R ∪ D`` (never mutates verdicts)."""
+    """Apply deterministic G22 pin checks during grading over ``R ∪ D`` (never mutates verdicts except fail-closed GRAPH_KEY_UNAVAILABLE)."""
     _ = declaration
     for cell in evaluated_cells:
+        pin_set = cell.get("pin_set")
+        if (
+            isinstance(pin_set, Mapping)
+            and pin_set.get("graph_key_unavailable")
+            and cell.get("verdict") not in ("waived", "not_covered")
+        ):
+            flags = cell.setdefault("flags", [])
+            if isinstance(flags, list) and "graph_key_unavailable" not in flags:
+                flags.append("graph_key_unavailable")
+            cell["verdict"] = "fail"
+            overlays = cell.setdefault("overlays", [])
+            ov_ng = format_stale_overlay("node_graph", "graph_key", "unavailable")
+            if ov_ng not in overlays:
+                overlays.append(ov_ng)
         if cell.get("verdict") not in R_AND_D_VERDICTS:
             continue
-        pin_set = cell.get("pin_set")
         if not isinstance(pin_set, Mapping):
             continue
         overlays = cell.setdefault("overlays", [])
@@ -2450,12 +2945,20 @@ def make_staleness_overlay_hook(
         if needed_rids:
             cat_dir = (
                 explicit_cat_dir
-                or (context.catalog_dir if context is not None and context.catalog_dir is not None else None)
+                or (
+                    context.catalog_dir
+                    if context is not None and context.catalog_dir is not None
+                    else None
+                )
                 or default_catalog_dir()
             )
-            portable_ctx = getattr(context, "portable_context", None) if context is not None else None
+            portable_ctx = (
+                getattr(context, "portable_context", None) if context is not None else None
+            )
             if (cat_dir is not None and cat_dir.exists()) or portable_ctx is not None:
-                resolved_runs.update(_load_runs_by_id(cat_dir, needed_rids, portable_context=portable_ctx))
+                resolved_runs.update(
+                    _load_runs_by_id(cat_dir, needed_rids, portable_context=portable_ctx)
+                )
 
         _ = declaration
         ovs, _reasons, _incomp = _check_cell_pins(
@@ -2579,7 +3082,9 @@ def build_staleness_report_section(
     for c in sorted(cells, key=lambda item: str(item.get("cell_id", ""))):
         if c.get("verdict") not in R_AND_D_VERDICTS:
             continue
-        stale_ovs = [str(ov) for ov in (c.get("overlays") or ()) if str(ov).startswith(STALE_OVERLAY_PREFIX)]
+        stale_ovs = [
+            str(ov) for ov in (c.get("overlays") or ()) if str(ov).startswith(STALE_OVERLAY_PREFIX)
+        ]
         pin_set = c.get("pin_set") if isinstance(c.get("pin_set"), Mapping) else {}
         if pin_set.get("incomparable_reasons") or any("incomparable" in ov for ov in stale_ovs):
             incomparable = True
@@ -2594,16 +3099,18 @@ def build_staleness_report_section(
             reasons.update(stale_ovs)
 
     base_stale = any(
-        bool((cl.get("axes") or {}).get("freshness", {}).get("base_stale"))
-        for cl in clauses
+        bool((cl.get("axes") or {}).get("freshness", {}).get("base_stale")) for cl in clauses
     )
     if base_stale:
         reasons.add("base_record_stale")
 
     stale_count = len(stale_cells)
-    is_stale = stale_count > 0 or base_stale or any(
-        (cl.get("axes") or {}).get("freshness", {}).get("value") == "stale"
-        for cl in clauses
+    is_stale = (
+        stale_count > 0
+        or base_stale
+        or any(
+            (cl.get("axes") or {}).get("freshness", {}).get("value") == "stale" for cl in clauses
+        )
     )
     if is_stale:
         if base_stale and stale_count > 0:
@@ -2866,13 +3373,18 @@ def query_cell_blast_radius_flags(
     if not cat_exists and not validity_map:
         return [], False
 
-    usable_rids, hidden_rids, aux_rids = collect_cell_run_ids(cell, context=context, verdict=verdict)
+    usable_rids, hidden_rids, aux_rids = collect_cell_run_ids(
+        cell, context=context, verdict=verdict
+    )
     all_rids = [*usable_rids, *hidden_rids, *aux_rids]
-    if not all_rids:
+    rec_id = str(getattr(context, "record_id", "") or "").strip() if context is not None else ""
+    if not all_rids and not (cat_exists and catalog_dir is not None and rec_id):
         return [], False
 
     records_by_run = (
-        read_run_blast_radius_records(catalog_dir, all_rids) if cat_exists and catalog_dir is not None else {}
+        read_run_blast_radius_records(catalog_dir, all_rids)
+        if all_rids and cat_exists and catalog_dir is not None
+        else {}
     )
     matched_flags: list[str] = []
     saw_affected_hidden = False
@@ -2912,7 +3424,98 @@ def query_cell_blast_radius_flags(
     for rid in sorted(hidden_rids):
         _check_run(rid, allow_unverifiable=has_direct_verdict_without_rv)
 
+    # Also resolve standalone parity_setting / parity_record ledger anchors (#7096 P5)
+    rec_id = str(getattr(context, "record_id", "") or "").strip() if context is not None else ""
+    if cat_exists and catalog_dir is not None and rec_id:
+        prec_records = read_parity_record_blast_radius_records(catalog_dir, [rec_id]).get(
+            rec_id, []
+        )
+        if prec_records:
+            cell_dids = {str(d) for d in (cell.get("discrepancy_ids") or ()) if str(d).strip()}
+            for rec in fold_active_blast_anchors(prec_records):
+                if rec.to_state == "unverifiable" and not usable_rids:
+                    continue
+                if rec.anchor_kind == "parity_setting":
+                    _, val = _anchor_key(rec)
+                    if "@" in val:
+                        target_did = val.rsplit("@", 1)[1].strip()
+                        if target_did and target_did not in cell_dids:
+                            continue
+                if rec.to_state == "affected":
+                    saw_affected_hidden = True
+                flag = format_blast_radius_flag(rec)
+                if flag not in matched_flags:
+                    matched_flags.append(flag)
+
     return matched_flags, saw_affected_hidden
+
+
+def read_parity_record_blast_radius_records(
+    cat: Path,
+    record_ids: Sequence[str],
+) -> dict[str, list[BlastRadiusRecord]]:
+    """Read full unfolded blast-radius ledger history for standalone parity records (#7096 P5)."""
+    target_ids = sorted({str(r) for r in record_ids if r})
+    if not target_ids or not cat.exists():
+        return {}
+    target_set = set(target_ids)
+    by_pk: dict[str, BlastRadiusRecord] = {}
+
+    def _query_db(con: duckdb.DuckDBPyConnection) -> list[BlastRadiusRecord]:
+        placeholders = ", ".join("?" for _ in target_ids)
+        for cols in (_LEDGER_RECORD_COLUMNS, _LEDGER_RECORD_COLUMNS_LEGACY):
+            cols_sql = ", ".join(cols)
+            try:
+                rows = con.execute(
+                    f"SELECT {cols_sql} FROM blast_radius_ledger "  # noqa: S608
+                    f"WHERE entity_type IN ('parity_record', 'parity_setting') AND entity_id IN ({placeholders}) "
+                    "ORDER BY amended_at ASC, id ASC",
+                    target_ids,
+                ).fetchall()
+                return [_record_from_values(dict(zip(cols, row, strict=True))) for row in rows]
+            except duckdb.BinderException:
+                continue
+            except duckdb.Error as exc:
+                if _is_missing_ledger_table(exc):
+                    return []
+                raise
+        return []
+
+    if is_log_mode(cat):
+        con = connect_read(cat, read_only=True, wire_validity=False, missing="empty")
+        try:
+            for rec in _query_db(con):
+                by_pk[rec.id] = rec
+        finally:
+            con.close()
+    else:
+        db_path = cat / "bathos.db"
+        if db_path.exists():
+            try:
+                con = connect_read(cat, read_only=True, wire_validity=False)
+            except duckdb.ConnectionException as exc:
+                if "different configuration" not in str(exc).lower():
+                    raise
+                con = connect_read(cat, read_only=False, wire_validity=False)
+            try:
+                for rec in _query_db(con):
+                    by_pk[rec.id] = rec
+            finally:
+                con.close()
+        if (cat / "blast_radius").is_dir():
+            for rec in read_ledger_fragments(cat):
+                if (
+                    rec.entity_type in ("parity_record", "parity_setting")
+                    and rec.entity_id in target_set
+                ):
+                    by_pk.setdefault(rec.id, rec)
+
+    grouped: dict[str, list[BlastRadiusRecord]] = {}
+    for rec in by_pk.values():
+        grouped.setdefault(rec.entity_id, []).append(rec)
+    for rid_list in grouped.values():
+        rid_list.sort(key=lambda r: (r.amended_at or "", r.id or ""))
+    return grouped
 
 
 def _knob_signature(knob: KnobEntry) -> tuple[Any, ...]:

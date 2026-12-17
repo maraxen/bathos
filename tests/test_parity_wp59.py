@@ -84,7 +84,12 @@ def _init_git_repo(repo_dir: Path, *, slug: str = "repo") -> str:
     subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo_dir), check=True)
     (repo_dir / "f.txt").write_text("x\n", encoding="utf-8")
     subprocess.run(["git", "add", "f.txt", ".bth.toml"], cwd=str(repo_dir), check=True)
-    subprocess.run(["git", "commit", "--no-verify", "-m", "init"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "--no-verify", "-m", "init"],
+        cwd=str(repo_dir),
+        check=True,
+        capture_output=True,
+    )
     return subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=str(repo_dir), check=True, capture_output=True, text=True
     ).stdout.strip()
@@ -106,7 +111,9 @@ def _base_decl_toml(
     if rejects_with is not None:
         extra_use += f"rejects_with = {json.dumps(rejects_with)}\n"
     if parity_kind == "behavioural":
-        extra_use += 'decision_function = "tests.test_parity_wp59:_sample_decision"\nthreshold = 1.0\n'
+        extra_use += (
+            'decision_function = "tests.test_parity_wp59:_sample_decision"\nthreshold = 1.0\n'
+        )
     tol_block = ""
     tol_cell = ""
     if with_tolerance or parity_kind == "within_tolerance":
@@ -160,15 +167,15 @@ def _base_decl_toml(
         "[[cell_plan]]\n"
         'use_id = "u1"\n'
         'component_id = "root"\n'
-        'knob_setting = { k = 1 }\n'
-        'axis_value = { len = 4 }\n'
+        "knob_setting = { k = 1 }\n"
+        "axis_value = { len = 4 }\n"
         'data_tier = "smoke"\n'
         'pairing = "live"\n'
         f'pooling_rule = "{pooling_rule}"\n'
         f"{corpus_line}"
         f"{tol_cell}\n"
         "[environment]\n"
-        'pool_critical = []\n'
+        "pool_critical = []\n"
         'frameworks = { ours = ["none"], reference = ["none"] }\n'
     )
 
@@ -457,7 +464,9 @@ class TestMetricsAndG10:
 
         # 1. Bitwise on [""] + bool + int64 > 2^53 passes and is NOT degenerate
         decl_bw = repo / "bw.parity.bth.toml"
-        decl_bw.write_text(_base_decl_toml(record_id="bw-nonfloat-v1", parity_kind="bitwise"), encoding="utf-8")
+        decl_bw.write_text(
+            _base_decl_toml(record_id="bw-nonfloat-v1", parity_kind="bitwise"), encoding="utf-8"
+        )
         res_bw = declare_parity_record(decl_bw, parity_store=store_dir)
         cid_bw = compute_cell_id("root", "u1", {"k": 1}, {"len": 4}, "smoke", "live")
         t_run = datetime.now(UTC) + timedelta(minutes=5)
@@ -498,7 +507,9 @@ class TestMetricsAndG10:
             ),
         )
         seed_passing_nc(store_dir, cat_dir, "bw-nonfloat-v1", "u1")
-        g_bw = grade_parity_record(decl_bw, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
+        g_bw = grade_parity_record(
+            decl_bw, parity_store=store_dir, catalog_dir=cat_dir, track_run=False
+        )
         cell_bw = g_bw.result["cells"][0]
         assert cell_bw["verdict"] == "pass", cell_bw
         assert cell_bw["achieved_kinds"] == ["bitwise"]
@@ -507,7 +518,8 @@ class TestMetricsAndG10:
         # 2. within_tolerance on str.utf8 / bool / int64 refused by G10
         decl_wt = repo / "wt.parity.bth.toml"
         decl_wt.write_text(
-            _base_decl_toml(record_id="wt-nonfloat-v1", parity_kind="within_tolerance"), encoding="utf-8"
+            _base_decl_toml(record_id="wt-nonfloat-v1", parity_kind="within_tolerance"),
+            encoding="utf-8",
         )
         res_wt = declare_parity_record(decl_wt, parity_store=store_dir)
         write_run(
@@ -541,7 +553,9 @@ class TestMetricsAndG10:
             compared_calls=matching_both_sides({"ids": i64_arr}, {"ids": i64_arr}),
         )
         with pytest.raises(ParityValidationError, match="G10_NON_FLOAT_KIND"):
-            grade_parity_record(decl_wt, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
+            grade_parity_record(
+                decl_wt, parity_store=store_dir, catalog_dir=cat_dir, track_run=False
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -581,11 +595,15 @@ class TestCorpusAndPerInput:
 
     def test_rejection_vs_crash_semantics(self) -> None:
         assert classify_per_input_outcome(["ValueError"], exception_name="ValueError") == "rejected"
-        assert classify_per_input_outcome(["ValueError"], exception_name="RuntimeError") == "crashed"
+        assert (
+            classify_per_input_outcome(["ValueError"], exception_name="RuntimeError") == "crashed"
+        )
         assert classify_per_input_outcome([2], exit_status=2) == "rejected"
         assert classify_per_input_outcome([2], exit_status=1) == "crashed"
         assert classify_per_input_outcome([2], exit_status=-9) == "crashed"
-        assert classify_per_input_outcome(["ValueError"], returned=True, timed_out=True) == "crashed"
+        assert (
+            classify_per_input_outcome(["ValueError"], returned=True, timed_out=True) == "crashed"
+        )
         assert classify_per_input_outcome(["ValueError"], returned=True, signal_num=11) == "crashed"
 
         # Comparison table (§3.4)
@@ -648,7 +666,11 @@ class TestCorpusAndPerInput:
             if idx % 10 == 0:
                 per_input[inp_sha] = {
                     "ours": {"accepted": False, "crashed": False, "reason": "ValueError: ours bad"},
-                    "reference": {"accepted": False, "crashed": False, "reason": "exit_status=2 ref bad"},
+                    "reference": {
+                        "accepted": False,
+                        "crashed": False,
+                        "reason": "exit_status=2 ref bad",
+                    },
                 }
             else:
                 sa = StringArray.from_sequence([f"RES_{idx}", ""])
@@ -674,7 +696,9 @@ class TestCorpusAndPerInput:
             else:
                 sa_c = StringArray.from_sequence([f"RES_{idx}", ""])
                 ids_c = np.array([2**53 + idx], dtype=np.int64)
-                for rec_c in matching_both_sides({"res": sa_c, "ids": ids_c}, {"res": sa_c, "ids": ids_c}):
+                for rec_c in matching_both_sides(
+                    {"res": sa_c, "ids": ids_c}, {"res": sa_c, "ids": ids_c}
+                ):
                     rc = dict(rec_c)
                     rc["input_sha256"] = inp_sha
                     calls_100.append(rc)
@@ -690,16 +714,18 @@ class TestCorpusAndPerInput:
             input_sha256={"ours": corpus, "reference": corpus},
             compared_calls=calls_100,
         )
-        seed_passing_nc(store_dir, cat_dir, "corpus-100-v1", "u1")
         files_after = store.usage_stats()[0]
         # A103: O(1) store files added (2 packed .npz bundles + 1 manifest blob + 1 index JSON = 4 files)
         assert files_after - files_before <= 5
+        seed_passing_nc(store_dir, cat_dir, "corpus-100-v1", "u1")
         assert validate_cell_evidence(manifest, store=store, corpus_sha256=csha) == []
 
         ce_schema = load_schema("cell_evidence.v1.json")
         jsonschema.validate(instance=manifest, schema=ce_schema)
 
-        graded = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
+        graded = grade_parity_record(
+            decl_path, parity_store=store_dir, catalog_dir=cat_dir, track_run=False
+        )
         cell = graded.result["cells"][0]
         assert cell["verdict"] == "pass"
         assert cell["input_counts"] == {
@@ -767,9 +793,7 @@ class TestCorpusAndPerInput:
                 },
                 corpus_sha256=csha,
                 input_sha256={"ours": [extra_sha], "reference": [extra_sha]},
-                compared_calls=matching_both_sides(
-                    {"x": np.array([1.0])}, {"x": np.array([1.0])}
-                ),
+                compared_calls=matching_both_sides({"x": np.array([1.0])}, {"x": np.array([1.0])}),
             )
 
         # Path traversal in packed array key refused
@@ -860,7 +884,9 @@ class TestCorpusAndPerInput:
             compared_calls=sub_calls,
         )
         seed_passing_nc(store_dir, cat_dir, "corpus-sub-v1", "u1")
-        g_sub = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
+        g_sub = grade_parity_record(
+            decl_path, parity_store=store_dir, catalog_dir=cat_dir, track_run=False
+        )
         c_sub = g_sub.result["cells"][0]
         assert c_sub["verdict"] == "fail"
         assert "kind_shortfall" in c_sub["flags"]
@@ -886,8 +912,8 @@ class TestCorpusAndPerInput:
             "\n[[cell_plan]]\n"
             'use_id = "u1"\n'
             'component_id = "root"\n'
-            'knob_setting = { k = 2 }\n'
-            'axis_value = { len = 4 }\n'
+            "knob_setting = { k = 2 }\n"
+            "axis_value = { len = 4 }\n"
             'data_tier = "smoke"\n'
             'pairing = "live"\n'
             'pooling_rule = "per_input"\n'
@@ -924,7 +950,9 @@ class TestCorpusAndPerInput:
             payload=meta,
             store=store,
         )
-        g_ov = grade_parity_record(overlap_path, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
+        g_ov = grade_parity_record(
+            overlap_path, parity_store=store_dir, catalog_dir=cat_dir, track_run=False
+        )
         for ov_cell in g_ov.result["cells"]:
             assert ov_cell["verdict"] == "inconclusive"
             assert "input_mismatch" in ov_cell["flags"]
@@ -952,7 +980,9 @@ class TestCorpusAndPerInput:
         assert any(i.code == "G10_PER_INPUT_KIND" for i in issues)
 
         # per_input without corpus_sha256 or without min_n -> validation error
-        no_corpus = _base_decl_toml(record_id="no-corpus-v1", parity_kind="bitwise", pooling_rule="per_input")
+        no_corpus = _base_decl_toml(
+            record_id="no-corpus-v1", parity_kind="bitwise", pooling_rule="per_input"
+        )
         issues2 = validate_declaration(tomllib.loads(no_corpus))
         assert any("corpus_sha256" in i.path for i in issues2)
         assert any(i.code == "G01_MIN_N" for i in issues2)
@@ -979,7 +1009,9 @@ class TestCorpusAndPerInput:
 
 
 class TestRunInputDigests:
-    def _setup_project(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, parity_toml: str = "") -> tuple[Path, Path, Path, Path]:
+    def _setup_project(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, parity_toml: str = ""
+    ) -> tuple[Path, Path, Path, Path]:
         proj = tmp_path / "proj"
         proj.mkdir()
         _init_git_repo(proj)

@@ -328,6 +328,20 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     PARITY_RECORD_CONFIG_ERROR = "parity_record_config_error"
     PARITY_REGRADE_ERROR = "parity_regrade_error"
     PARITY_SUPERSEDE_ERROR = "parity_supersede_error"
+    # Parity attribution & traceability (#4126, #4127, #4128, #7096).
+    SELECTOR_INVALID = "selector_invalid"
+    NC_EXPECT_CELLS_FAILED = "nc_expect_cells_failed"
+    NC_EVIDENCE_UNVERIFIED = "nc_evidence_unverified"
+    DISCREPANCY_BASIS_MISMATCH = "discrepancy_basis_mismatch"
+    FLAG_PREDICTION_REFUTED = "flag_prediction_refuted"
+    DISCREPANCY_JUDGEMENT_INVALID = "discrepancy_judgement_invalid"
+    FLAG_ATTRIBUTION_UNVERIFIED = "flag_attribution_unverified"
+    CODE_DEFECT_NO_LOCATIONS = "code_defect_no_locations"
+    PARITY_UMBRELLA_DISCREPANCY = "parity_umbrella_discrepancy"
+    SETTING_DEVIATION_UNDECLARED = "setting_deviation_undeclared"
+    NODE_GRAPH_CHANGED = "node_graph_changed"
+    GRAPH_KEY_UNAVAILABLE = "graph_key_unavailable"
+    SINGLE_SEED_CONTRAST_UNSCATTERED = "single_seed_contrast_unscattered"
 
     # Unified .bth/ provenance taxonomy (#4146) & pristine-worktree cited runs (#4134).
     PROVENANCE_PATH_IGNORED = "provenance_path_ignored"
@@ -581,6 +595,20 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.PROVENANCE_PATH_IGNORED: "Narrow `.git/info/exclude` or `.gitignore` (run `bth doctor --fix-ignores`) so committed `.bth/` provenance paths can be tracked.",
     BathosErrorCode.DIRTY_WORKING_TREE: "Clean tracked/untracked files shown, update `.git/info/exclude` (`bth doctor --fix-ignores`), or run with `--bth-pristine`.",
     BathosErrorCode.BTH_DOCTOR_ERROR: "Inspect reported rules from `git check-ignore -v` (edit `.gitignore` or global excludes manually if outside `.git/info/exclude`).",
+    # Parity attribution & traceability (#4126, #4127, #4128, #7096).
+    BathosErrorCode.SELECTOR_INVALID: "Fix the cell selector keys/types (`cell_ids`, `use_id`, `component_id`, `knob_setting`, `axis_value`/`axis_values`, `data_tier`, `pairing`) and ensure every selector matches at least one planned cell.",
+    BathosErrorCode.NC_EXPECT_CELLS_FAILED: "Ensure negative control evidence tests the complete required domain, recomputes failures matching expect_cells, and does not include baseline-failing cells under domain_scope='agreeing_only'.",
+    BathosErrorCode.NC_EVIDENCE_UNVERIFIED: "Ensure active negative_controls/<record>/<use_id>.json and all pinned nc_run_ids_by_use / first_nc_run_ids_by_use snapshots exist, are untampered, and link to completed runs.",
+    BathosErrorCode.DISCREPANCY_BASIS_MISMATCH: "Match the discrepancy's frozen ledger entry for its declared prediction_basis (full discrepancy_entry_sha256 for pre_results/post_hoc; hypothesis_sha256 before arm runs and Stage-B KIND_ATTRIBUTION for pre_ablation).",
+    BathosErrorCode.FLAG_PREDICTION_REFUTED: "A pre-registered pre_ablation or pre_results discrepancy prediction achieved zero recall (all predicted cells agreed); investigate the discrepancy or re-register as post_hoc.",
+    BathosErrorCode.DISCREPANCY_JUDGEMENT_INVALID: "Ensure discrepancy/waiver judgements exist in the record's judgements ledger, have valid non-empty hashes, and satisfy clean-room redaction parity.",
+    BathosErrorCode.FLAG_ATTRIBUTION_UNVERIFIED: "Provide a valid [[attribution]] suite with pinned run_id per non-baseline arm passing G24/G25/G06/G07 and matching baseline inputs/reference.",
+    BathosErrorCode.CODE_DEFECT_NO_LOCATIONS: "Add at least one [[discrepancy.locations]] entry (source, at, says) for every code_defect discrepancy.",
+    BathosErrorCode.PARITY_UMBRELLA_DISCREPANCY: "Split multi-location code_defect entries into separate defect-level discrepancies or attach a resolve_discrepancy judgement.",
+    BathosErrorCode.SETTING_DEVIATION_UNDECLARED: "Declare a linked [[discrepancy]] (kind='policy_difference' or 'code_defect') with setting_id='<id>' before mutating [reference_settings.<id>].",
+    BathosErrorCode.NODE_GRAPH_CHANGED: "Inspect the changed compared_call node graph pins and either link a [[discrepancy]] or record a clean-refactor amend judgement.",
+    BathosErrorCode.GRAPH_KEY_UNAVAILABLE: "Ensure every compared_call under [[component]] with track_node_graph=true emits coverage='graph_key' rather than file_hash/WASM fallback.",
+    BathosErrorCode.SINGLE_SEED_CONTRAST_UNSCATTERED: "Provide [provenance].n_seeds >= 2, cite dispersion (scatter_ref/sigma_est/se_est), or mark [experiment].deterministic = true for comparative/stochastic sidecars.",
 }
 
 
@@ -988,6 +1016,12 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "PristineRequiresCommittedCodeError": BathosErrorCode.DIRTY_WORKING_TREE,
     "PristineUnsupportedError": BathosErrorCode.INVALID_PARAM,
     "BthDoctorError": BathosErrorCode.BTH_DOCTOR_ERROR,
+    # Parity attribution & traceability (#4126, #4127, #4128, #7096).
+    "SelectorSchemaError": BathosErrorCode.SELECTOR_INVALID,
+    "SelectorEmptyMatchError": BathosErrorCode.SELECTOR_INVALID,
+    "DiscrepancyCellLinkMismatchError": BathosErrorCode.SELECTOR_INVALID,
+    "CodeDefectMissingLocationsError": BathosErrorCode.CODE_DEFECT_NO_LOCATIONS,
+    "AttributionError": BathosErrorCode.FLAG_ATTRIBUTION_UNVERIFIED,
 }
 
 

@@ -312,19 +312,33 @@ def _eval_g06(payload: Mapping[str, Any], disabled: bool) -> bool:
                         if isinstance(ck, Mapping):
                             if ck.get("scope") == "main_script_only":
                                 has_script_row = True
-                            elif ck.get("scope") == "package" and ck.get("coverage") == "exit_hook_only":
+                            elif (
+                                ck.get("scope") == "package"
+                                and ck.get("coverage") == "exit_hook_only"
+                            ):
                                 has_package_row = True
         raw_ident = ref_entry.get("identity")
         ident: Mapping[str, Any] = raw_ident if isinstance(raw_ident, Mapping) else {}
         decl_commit = str(ident.get("commit", "")).strip().lower()
         abbreviated_commit = False
         for m in manifests:
-            rc = (m.get("witnesses") or {}).get("reference_checkout") if isinstance(m.get("witnesses"), Mapping) else None
+            rc = (
+                (m.get("witnesses") or {}).get("reference_checkout")
+                if isinstance(m.get("witnesses"), Mapping)
+                else None
+            )
             if isinstance(rc, Mapping):
                 obs_c = str(rc.get("commit", "")).strip().lower()
-                if obs_c and decl_commit and len(obs_c) != len(decl_commit) and decl_commit.startswith(obs_c):
+                if (
+                    obs_c
+                    and decl_commit
+                    and len(obs_c) != len(decl_commit)
+                    and decl_commit.startswith(obs_c)
+                ):
                     abbreviated_commit = True
-        is_chained_with_base = ref_kind == "chained_record" and isinstance(sec.get("chained_base_result"), Mapping)
+        is_chained_with_base = ref_kind == "chained_record" and isinstance(
+            sec.get("chained_base_result"), Mapping
+        )
         return (has_script_row and has_package_row) or abbreviated_commit or is_chained_with_base
 
     with tempfile.TemporaryDirectory(prefix="pf3_g06_") as tmp_dir:
@@ -393,9 +407,15 @@ def _eval_g10(payload: Mapping[str, Any], disabled: bool) -> bool:
             for a in [*ours_arrays.values(), *ref_arrays.values()]
         )
         thr = use.get("threshold")
-        sub_unit_thr = isinstance(thr, (int, float)) and not isinstance(thr, bool) and float(thr) < 1.0
+        sub_unit_thr = (
+            isinstance(thr, (int, float)) and not isinstance(thr, bool) and float(thr) < 1.0
+        )
         mult = str(use.get("multiplicity", "")).strip()
-        assoc_corr = parity_kind == "association" and metric_id in {"spearman", "pearson", "kendall"}
+        assoc_corr = parity_kind == "association" and metric_id in {
+            "spearman",
+            "pearson",
+            "kendall",
+        }
         exact_non_float = parity_kind in {"bitwise", "behavioural"} and has_non_float
         behav_mult = parity_kind == "behavioural" and sub_unit_thr and mult in {"holm", "none"}
         return assoc_corr or exact_non_float or behav_mult
@@ -424,7 +444,9 @@ def _eval_g11(payload: Mapping[str, Any], disabled: bool) -> bool:
         # stay within their stated bounds still lack authenticated floor verification.
         basis = str(tol.get("basis", "")).strip()
         be = tol.get("basis_evidence")
-        if basis not in {"published_precision", "decomposition_floor"} or not isinstance(be, Mapping):
+        if basis not in {"published_precision", "decomposition_floor"} or not isinstance(
+            be, Mapping
+        ):
             return False
         atol = float(tol.get("atol", 0.0))
         rtol = float(tol.get("rtol", 0.0))
@@ -439,7 +461,10 @@ def _eval_g11(payload: Mapping[str, Any], disabled: bool) -> bool:
             mult = float(use.get("floor_multiple") or tol.get("floor_multiple") or 4.0)
             f_atol = float(be_doc.get("floor_atol", 0.0))
             f_rtol = float(be_doc.get("floor_rtol", 0.0))
-            return atol <= mult * max(f_atol, 2.0**-23) + 1e-18 and rtol <= mult * max(f_rtol, 2.0**-23) + 1e-18
+            return (
+                atol <= mult * max(f_atol, 2.0**-23) + 1e-18
+                and rtol <= mult * max(f_rtol, 2.0**-23) + 1e-18
+            )
         return False
 
     with tempfile.TemporaryDirectory(prefix="pf3_g11_") as tmp_dir:
@@ -448,7 +473,9 @@ def _eval_g11(payload: Mapping[str, Any], disabled: bool) -> bool:
         if isinstance(be_doc, Mapping):
             be_dir = store.root / "basis_evidence"
             be_dir.mkdir(parents=True, exist_ok=True)
-            rid = str(be_doc.get("run_id") or tol.get("basis_evidence", {}).get("run_id") or "r-basis")
+            rid = str(
+                be_doc.get("run_id") or tol.get("basis_evidence", {}).get("run_id") or "r-basis"
+            )
             (be_dir / f"{rid}.json").write_text(json.dumps(dict(be_doc)), encoding="utf-8")
 
         runs_by_id: dict[str, Run] | None = None
@@ -523,7 +550,9 @@ def _eval_g12(payload: Mapping[str, Any], disabled: bool) -> bool:
 
     plugin_spec = sec.get("plugin")
     if isinstance(plugin_spec, Mapping):
-        ours_arrays = _deserialize_arrays_map(plugin_spec.get("ours_arrays") or sec.get("ours_arrays"))
+        ours_arrays = _deserialize_arrays_map(
+            plugin_spec.get("ours_arrays") or sec.get("ours_arrays")
+        )
         ref_arrays = _deserialize_arrays_map(plugin_spec.get("ref_arrays") or sec.get("ref_arrays"))
         with tempfile.TemporaryDirectory(prefix="pf3_g12_") as tmp_dir:
             tmp = Path(tmp_dir)
@@ -546,7 +575,9 @@ def _eval_g12(payload: Mapping[str, Any], disabled: bool) -> bool:
                         rel_pin = str(plugin_spec["pin_sha_file"])
                         target_f = site_dir / rel_pin
                         sha = hashlib.sha256(target_f.read_bytes()).hexdigest()
-                        attr_part = impl.split(":", 1)[1].split("@", 1)[0] if ":" in impl else "metric"
+                        attr_part = (
+                            impl.split(":", 1)[1].split("@", 1)[0] if ":" in impl else "metric"
+                        )
                         impl = f"file:{rel_pin}:{attr_part}@{sha}"
                     if plugin_spec.get("is_evidence_script_dir"):
                         ev_f = site_dir / str(plugin_spec.get("evidence_script_name", "run_ev.py"))
@@ -588,7 +619,11 @@ def _eval_g13(payload: Mapping[str, Any], disabled: bool) -> bool:
     if disabled:
         # Without G13 C-NP & seam-aware nondegeneracy verification, valid C-NP witnesses
         # and seam-permitted constant arrays cannot be cleared.
-        c_np = (manifest.get("witnesses") or {}).get("c_np") if isinstance(manifest.get("witnesses"), Mapping) else None
+        c_np = (
+            (manifest.get("witnesses") or {}).get("c_np")
+            if isinstance(manifest.get("witnesses"), Mapping)
+            else None
+        )
         cnp_guarded = False
         if isinstance(c_np, Mapping):
             off1 = c_np.get("off_1_sha256")
@@ -629,7 +664,11 @@ def _eval_g14(payload: Mapping[str, Any], disabled: bool) -> bool:
     if disabled:
         # Without G14 RNG stream & C-RNG0 witness verification, complete draw-site
         # witnesses remain uncertified.
-        rng_s = (manifest.get("witnesses") or {}).get("rng_streams") if isinstance(manifest.get("witnesses"), Mapping) else None
+        rng_s = (
+            (manifest.get("witnesses") or {}).get("rng_streams")
+            if isinstance(manifest.get("witnesses"), Mapping)
+            else None
+        )
         if not isinstance(rng_s, Mapping):
             return False
         sites = rng_s.get("sites") or ()
@@ -667,7 +706,9 @@ def _eval_g15(payload: Mapping[str, Any], disabled: bool) -> bool:
         return has_complete_checks
 
     # Explicit no-relax invariant probe when payload tests post-check verdict/flag relaxation.
-    if isinstance(sec.get("before_cells"), Sequence) and isinstance(sec.get("after_cells"), Sequence):
+    if isinstance(sec.get("before_cells"), Sequence) and isinstance(
+        sec.get("after_cells"), Sequence
+    ):
         try:
             assert_no_relax_invariant(sec["before_cells"], sec["after_cells"])
         except SupplementaryNoRelaxError:
@@ -694,7 +735,9 @@ def _eval_g15(payload: Mapping[str, Any], disabled: bool) -> bool:
                 if isinstance(chk, dict):
                     for key in ("impl",):
                         val = str(chk.get(key, ""))
-                        chk[key] = val.replace("{SUPP_PY}", sup_py.as_posix()).replace("{SHA}", f_sha)
+                        chk[key] = val.replace("{SUPP_PY}", sup_py.as_posix()).replace(
+                            "{SHA}", f_sha
+                        )
                     for ctrl_k in ("positive_control", "negative_control"):
                         ctrl = chk.get(ctrl_k)
                         if isinstance(ctrl, dict) and "impl" in ctrl:
@@ -762,9 +805,11 @@ def _eval_g19(payload: Mapping[str, Any], disabled: bool) -> bool:
         )
 
     if "discrepancy_entry" in sec:
+        # Legacy WP35e PF3 G19 fixture predates #4126 [[discrepancy.locations]]; G19 checks reference/schema validity here.
         issues = validate_discrepancy_entry(
             sec["discrepancy_entry"],
             references=sec.get("references", ()),
+            require_code_defect_locations=False,
         )
         if issues:
             return True
@@ -780,7 +825,10 @@ def _eval_g19(payload: Mapping[str, Any], disabled: bool) -> bool:
             bounds: AxisBounds | None = None
             if isinstance(b_raw, Mapping):
                 bounds = AxisBounds(
-                    shapes={str(k): (int(v[0]), int(v[1])) for k, v in (b_raw.get("shapes") or {}).items()},
+                    shapes={
+                        str(k): (int(v[0]), int(v[1]))
+                        for k, v in (b_raw.get("shapes") or {}).items()
+                    },
                     padding_bins=tuple(int(x) for x in (b_raw.get("padding_bins") or ())),
                     batch_sizes=tuple(int(x) for x in (b_raw.get("batch_sizes") or ())),
                     dataset_sha256=str(b_raw.get("dataset_sha256", "")),
@@ -812,15 +860,27 @@ def _eval_g21(payload: Mapping[str, Any], disabled: bool) -> bool:
         return False
 
     declaration = copy.deepcopy(dict(sec.get("declaration") or {}))
-    first_decl = copy.deepcopy(dict(sec["first_decl"])) if isinstance(sec.get("first_decl"), Mapping) else None
+    first_decl = (
+        copy.deepcopy(dict(sec["first_decl"]))
+        if isinstance(sec.get("first_decl"), Mapping)
+        else None
+    )
     evaluated_cells = [copy.deepcopy(dict(c)) for c in sec.get("cells", ())]
-    disc_doc = copy.deepcopy(dict(sec["discrepancy_doc"])) if isinstance(sec.get("discrepancy_doc"), Mapping) else None
+    disc_doc = (
+        copy.deepcopy(dict(sec["discrepancy_doc"]))
+        if isinstance(sec.get("discrepancy_doc"), Mapping)
+        else None
+    )
     expected_slug = str(sec.get("expected_project_slug", "demo-proj"))
 
     # Fill canonical cell_id from cell_plan when requested by fixture
     plan_cells = declaration.get("cell_plan") or []
     for idx, pc in enumerate(plan_cells):
-        if isinstance(pc, Mapping) and idx < len(evaluated_cells) and not evaluated_cells[idx].get("cell_id"):
+        if (
+            isinstance(pc, Mapping)
+            and idx < len(evaluated_cells)
+            and not evaluated_cells[idx].get("cell_id")
+        ):
             evaluated_cells[idx]["cell_id"] = compute_cell_id(
                 str(pc["component_id"]),
                 str(pc["use_id"]),
@@ -838,13 +898,19 @@ def _eval_g21(payload: Mapping[str, Any], disabled: bool) -> bool:
             return True
         if disc_doc is not None:
             entries = disc_doc.get("discrepancy") or ()
-            has_repro = any(isinstance(e, Mapping) and e.get("reproduction_run_id") for e in entries)
+            has_repro = any(
+                isinstance(e, Mapping) and e.get("reproduction_run_id") for e in entries
+            )
             results_s = str(sec.get("results_start") or "")
             all_pre_or_route_p = all(
                 isinstance(e, Mapping)
                 and (
                     (not results_s or str(e.get("ledger_appended_at", "")) < results_s)
-                    or ("amendment" in declaration and isinstance(first_decl, Mapping) and "holdout" in first_decl)
+                    or (
+                        "amendment" in declaration
+                        and isinstance(first_decl, Mapping)
+                        and "holdout" in first_decl
+                    )
                 )
                 for e in entries
             )
@@ -945,7 +1011,9 @@ def _eval_g23(payload: Mapping[str, Any], disabled: bool) -> bool:
         actor_diff = bool(nc_actor) and nc_actor != cm_actor
         per_in = nc_spec.get("per_input")
         if isinstance(per_in, Mapping):
-            disc_ok = any(isinstance(v, Mapping) and v.get("agreed") is False for v in per_in.values())
+            disc_ok = any(
+                isinstance(v, Mapping) and v.get("agreed") is False for v in per_in.values()
+            )
         else:
             disc_ok = nc_spec.get("ours_arrays") != nc_spec.get("ref_arrays")
         return defect_ok and actor_diff and disc_ok
@@ -1007,14 +1075,31 @@ def _eval_g24(payload: Mapping[str, Any], disabled: bool) -> bool:
         # carrying a g24_dispatch witness remains unverified.
         if ref_kind != "reference_implementation":
             return False
-        g24 = (manifest.get("witnesses") or {}).get("g24_dispatch") if isinstance(manifest.get("witnesses"), Mapping) else None
+        g24 = (
+            (manifest.get("witnesses") or {}).get("g24_dispatch")
+            if isinstance(manifest.get("witnesses"), Mapping)
+            else None
+        )
         if not isinstance(g24, Mapping):
             return False
         dc = g24.get("dispatch_count", 0)
-        ok_counts = isinstance(dc, int) and not isinstance(dc, bool) and dc > 0 and g24.get("delegated_to_reference") is False and g24.get("passed") is True
-        ok_ck = g24.get("ours_code_key") is None or g24.get("reference_code_key") is None or (
-            (g24["ours_code_key"].get("code_digest") or g24["ours_code_key"].get("graph_key"))
-            != (g24["reference_code_key"].get("code_digest") or g24["reference_code_key"].get("graph_key"))
+        ok_counts = (
+            isinstance(dc, int)
+            and not isinstance(dc, bool)
+            and dc > 0
+            and g24.get("delegated_to_reference") is False
+            and g24.get("passed") is True
+        )
+        ok_ck = (
+            g24.get("ours_code_key") is None
+            or g24.get("reference_code_key") is None
+            or (
+                (g24["ours_code_key"].get("code_digest") or g24["ours_code_key"].get("graph_key"))
+                != (
+                    g24["reference_code_key"].get("code_digest")
+                    or g24["reference_code_key"].get("graph_key")
+                )
+            )
         )
         return ok_counts and ok_ck
 
@@ -1043,7 +1128,9 @@ def _eval_g25(payload: Mapping[str, Any], disabled: bool) -> bool:
     ours_arrays = _deserialize_arrays_map(sec.get("ours_arrays"))
     ref_arrays = _deserialize_arrays_map(sec.get("ref_arrays"))
     use = dict(sec.get("use") or {})
-    loaded_files = dict(sec["loaded_files"]) if isinstance(sec.get("loaded_files"), Mapping) else None
+    loaded_files = (
+        dict(sec["loaded_files"]) if isinstance(sec.get("loaded_files"), Mapping) else None
+    )
 
     if sec.get("auto_fill_digests"):
         ours_dig = _array_digest(next(iter(ours_arrays.values()))) if ours_arrays else ""
@@ -1071,7 +1158,8 @@ def _eval_g25(payload: Mapping[str, Any], disabled: bool) -> bool:
                     run_id=str(manifest.get("run_id", "r-g25")),
                     ours_arrays=ours_arrays or None,
                     reference_arrays=ref_arrays or None,
-                    input_sha256=manifest.get("input_sha256") or {"ours": ["a" * 64], "reference": ["a" * 64]},
+                    input_sha256=manifest.get("input_sha256")
+                    or {"ours": ["a" * 64], "reference": ["a" * 64]},
                     compared_calls=manifest.get("compared_calls"),
                     input_transforms=manifest.get("input_transforms"),
                 )
@@ -1170,7 +1258,11 @@ def run_pf3_promotion(
 ) -> FamilyPromotionReport:
     """Run WP35e ``PF3`` gate-family evaluation over the repository or supplied cases."""
     root = Path(repo_root).resolve()
-    ms_dir = Path(mode_state_dir).resolve() if mode_state_dir is not None else (root / ".praxia" / "mode_state")
+    ms_dir = (
+        Path(mode_state_dir).resolve()
+        if mode_state_dir is not None
+        else (root / ".praxia" / "mode_state")
+    )
     loaded_cases = list(cases) if cases is not None else load_family_corpus(root, PF3_FAMILY)
     return evaluate_family_promotion(
         PF3_FAMILY,

@@ -60,6 +60,7 @@ from bathos.parity.declare import (
 from bathos.parity.discrepancy import (
     collect_discrepancy_run_ids,
     discover_discrepancies_path,
+    load_discrepancy_snapshots,
     parse_discrepancies_toml,
 )
 from bathos.parity.evidence import (
@@ -75,6 +76,7 @@ from bathos.parity.evidence import (
 )
 from bathos.parity.exit_shim import ExitShimError, load_loaded_files
 from bathos.parity.g21 import (
+    _run_script_fingerprints,
     evaluate_g21_record,
     is_bug_compatible_cell,
 )
@@ -113,6 +115,7 @@ from bathos.parity.grader_env import check_cell as check_cell_env
 from bathos.parity.grader_env import select_tolerance as _select_tolerance
 from bathos.parity.grader_kinds import (
     _is_custom_metric_use,
+    _is_nc_snapshot_path,
     _mask_keys_from_use,
     apply_holm_multiplicity_to_cells,
     check_fallback_declared_after_results,
@@ -122,6 +125,7 @@ from bathos.parity.grader_kinds import (
     check_stored_metric_mismatch,
     clopper_pearson_ci,
     collect_nc_run_ids,
+    collect_nc_run_ids_by_use,
     decisions_equal,
     evaluate_g11_cell_tolerances,
     evaluate_non_exact_kind,
@@ -194,7 +198,7 @@ from bathos.parity.store import (
     resolve_start_dir,
     validate_safe_store_segment,
 )
-from bathos.query import AmbiguousRunId, _fold_once, _resolve_backend, get_run
+from bathos.query import AmbiguousRunId, _fold_once, _resolve_backend, get_run, list_runs
 from bathos.schema import Run
 from bathos.validity import ValidityResult, resolve_validity
 from bathos.workspace import resolve_workspace
@@ -825,7 +829,11 @@ def _get_scipy_version() -> str:
 def extract_declared_metrics(declaration: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """Extract canonical ``declared_metrics`` metadata keyed by ``use_id`` for non-builtin metrics."""
     parity_sec = declaration.get("parity")
-    parity_mode = str(parity_sec.get("mode", "confirmatory")).strip() if isinstance(parity_sec, Mapping) else "confirmatory"
+    parity_mode = (
+        str(parity_sec.get("mode", "confirmatory")).strip()
+        if isinstance(parity_sec, Mapping)
+        else "confirmatory"
+    )
     uses: list[tuple[str, Mapping[str, Any]]] = []
     for u in declaration.get("use", ()) or ():
         if isinstance(u, Mapping) and u.get("id"):
@@ -879,7 +887,9 @@ def extract_declared_metrics(declaration: Mapping[str, Any]) -> dict[str, dict[s
     return out
 
 
-def _collect_repo_roots_for_isolation(declaration: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+def _collect_repo_roots_for_isolation(
+    declaration: Mapping[str, Any],
+) -> tuple[list[str], list[str]]:
     target_roots: list[str] = []
     impl_sec = declaration.get("implementation")
     if isinstance(impl_sec, Mapping):
@@ -937,7 +947,9 @@ def _check_metric_env_blobs_corroboration(
         pkgs = blob.get("packages") if isinstance(blob, Mapping) else None
         if not isinstance(pkgs, Mapping):
             continue
-        norm_pkgs = {canonicalize_name(str(k)): str(v) for k, v in pkgs.items() if isinstance(k, str)}
+        norm_pkgs = {
+            canonicalize_name(str(k)): str(v) for k, v in pkgs.items() if isinstance(k, str)
+        }
         for m in ep_metrics:
             pkg_norm = canonicalize_name(str(m["package"]).partition("[")[0])
             if pkg_norm not in norm_pkgs:
@@ -1190,25 +1202,101 @@ def _extract_evidence_script_refs(
 
 
 def _collect_nc_run_ids_by_use(store: ParityStore, record_id: str) -> dict[str, list[str]]:
-    safe_rid = validate_safe_store_segment(record_id, "record_id")
-    nc_dir = store.root / "negative_controls" / safe_rid
-    if not nc_dir.is_dir():
-        return {}
-    by_use: dict[str, list[str]] = {}
-    for p in sorted(nc_dir.glob("*.json")):
-        try:
-            payload = json.loads(p.read_text(encoding="utf-8"))
-        except (ValueError, UnicodeDecodeError, OSError):
-            continue
-        if not isinstance(payload, Mapping):
-            continue
-        uid = str(payload.get("use_id") or "").strip()
-        rid = str(payload.get("run_id") or "").strip()
-        if uid and rid:
-            bucket = by_use.setdefault(uid, [])
-            if rid not in bucket:
-                bucket.append(rid)
-    return by_use
+    return collect_nc_run_ids_by_use(store, record_id)
+
+
+def _resolve_first_nc_run_ids_by_use(
+    store: ParityStore,
+    *,
+    record_id: str,
+    nc_run_ids_by_use: Mapping[str, list[str]],
+    stored_result: Mapping[str, Any] | None,
+    recorded_first: Mapping[str, Sequence[str]] | None,
+    replay: bool,
+    effective_baseline_sha: str | None,
+    decl_sha: str,
+    effective_baseline_decl: Mapping[str, Any] | None,
+    ledger_entries: Sequence[Any],
+    catalog_dir: Path | None,
+    standalone_runs: Mapping[str, Run],
+) -> dict[str, list[str]]:
+    if replay and recorded_first is not None:
+        return {str(k): [str(r) for r in v] for k, v in recorded_first.items()}
+    if isinstance(stored_result, Mapping):
+        gi = stored_result.get("grade_inputs")
+        if isinstance(gi, Mapping):
+            prev_first = gi.get("first_nc_run_ids_by_use")
+            if isinstance(prev_first, Mapping) and prev_first:
+                return {
+                    str(k): [str(r) for r in v]
+                    for k, v in prev_first.items()
+                    if isinstance(v, Sequence)
+                }
+            prev_curr = gi.get("nc_run_ids_by_use")
+            if isinstance(prev_curr, Mapping) and prev_curr:
+                return {
+                    str(k): [str(r) for r in v]
+                    for k, v in prev_curr.items()
+                    if isinstance(v, Sequence)
+                }
+
+    if effective_baseline_sha and decl_sha != effective_baseline_sha:
+        am_ts: datetime | None = None
+        after_base = False
+        for ent in ledger_entries:
+            if ent.kind == KIND_DECLARATION and ent.record_id == record_id:
+                if ent.declaration_sha256 == effective_baseline_sha:
+                    after_base = True
+                    continue
+                if after_base and ent.appended_at:
+                    am_ts = _aware(ent.appended_at)
+                    break
+        safe_rid = validate_safe_store_segment(record_id, "record_id")
+        nc_dir = store.root / "negative_controls" / safe_rid
+        if am_ts is not None and nc_dir.is_dir():
+            snaps_by_use: dict[str, list[tuple[datetime, str]]] = {}
+            cand_rids: list[str] = []
+            snap_payloads: list[tuple[str, str]] = []
+            for p in sorted(nc_dir.glob("*.json")):
+                try:
+                    pl = json.loads(p.read_text(encoding="utf-8"))
+                except (ValueError, UnicodeDecodeError, OSError):
+                    continue
+                if not isinstance(pl, Mapping) or not _is_nc_snapshot_path(p, pl):
+                    continue
+                uid = str(pl.get("use_id") or "").strip()
+                nc_rid = str(pl.get("nc_run_id") or pl.get("run_id") or "").strip()
+                if uid and nc_rid:
+                    snap_payloads.append((uid, nc_rid))
+                    if nc_rid not in cand_rids:
+                        cand_rids.append(nc_rid)
+            if cand_rids:
+                snap_runs = (
+                    _load_runs_by_id(catalog_dir, cand_rids) if catalog_dir is not None else {}
+                )
+                for uid, nc_rid in snap_payloads:
+                    r_obj = snap_runs.get(nc_rid) or standalone_runs.get(nc_rid)
+                    if r_obj is None:
+                        continue
+                    r_dt = _aware(r_obj.timestamp)
+                    if r_dt < am_ts:
+                        snaps_by_use.setdefault(uid, []).append((r_dt, nc_rid))
+                if snaps_by_use:
+                    base_use_ids = {
+                        str(u["id"])
+                        for u in (effective_baseline_decl or {}).get("use", ())
+                        if isinstance(u, Mapping) and u.get("id")
+                    }
+                    out: dict[str, list[str]] = {}
+                    for uid in sorted(base_use_ids or set(snaps_by_use)):
+                        if uid in snaps_by_use:
+                            snaps_by_use[uid].sort(key=lambda x: x[0])
+                            out[uid] = [snaps_by_use[uid][-1][1]]
+                        elif uid in nc_run_ids_by_use:
+                            out[uid] = list(nc_run_ids_by_use[uid])
+                    if out:
+                        return out
+    return {k: list(v) for k, v in nc_run_ids_by_use.items()}
 
 
 def _resolve_decision_fn(spec: str) -> Callable[[Any], Any] | None:
@@ -1748,9 +1836,13 @@ def _evaluate_per_input_manifest(
             continue
 
         mask_keys_pi = _mask_keys_from_use(use_obj) if _is_custom_metric_use(use_obj) else ()
-        _reject_non_float_for_kind(declared_kind, use_id, ours_entries, allow_mask_keys=mask_keys_pi)
+        _reject_non_float_for_kind(
+            declared_kind, use_id, ours_entries, allow_mask_keys=mask_keys_pi
+        )
         _reject_non_float_for_kind(declared_kind, use_id, ref_entries, allow_mask_keys=mask_keys_pi)
-        validate_arrays_for_kind(declared_kind, [ours_entries, ref_entries], allow_mask_keys=mask_keys_pi)
+        validate_arrays_for_kind(
+            declared_kind, [ours_entries, ref_entries], allow_mask_keys=mask_keys_pi
+        )
         ours_batches_nd.append(dict(ours_entries))
         ref_batches_nd.append(dict(ref_entries))
         input_keys_nd.append(inp_sha)
@@ -3355,7 +3447,11 @@ def _evaluate_cell(
                 if isinstance(metric_tbl, Mapping)
                 else "concat_axis0"
             )
-            if not any(f in blocking_pool for f in flags) and declared_kind in ("association", "distributional", "approximate"):
+            if not any(f in blocking_pool for f in flags) and declared_kind in (
+                "association",
+                "distributional",
+                "approximate",
+            ):
                 try:
                     pooled_ours, pooled_ref = pool_arrays_for_use(
                         [ev["_raw_pair"] for ev in raw_evals],
@@ -3402,7 +3498,9 @@ def _evaluate_cell(
                     flags = sorted(set(non_ks) | set(pooled_ev["flags"]))
                     for ev_item in raw_evals:
                         if (
-                            check_stored_metric_mismatch(ev_item.get("_witnesses"), pooled_ev["metric_values"])
+                            check_stored_metric_mismatch(
+                                ev_item.get("_witnesses"), pooled_ev["metric_values"]
+                            )
                             and "metric_mismatch" not in flags
                         ):
                             flags = sorted(set(flags) | {"metric_mismatch"})
@@ -3901,6 +3999,10 @@ def _build_result_payload(
     recorded_first_proving_run_id: str | None = None,
     recorded_first_proving_sha256: str | None = None,
     recorded_discrepancies_sha256: str | None = None,
+    recorded_registered_discrepancies_sha256: str | None = None,
+    has_recorded_registered_discrepancies_key: bool = False,
+    recorded_nc_run_ids_by_use: Mapping[str, Sequence[str]] | None = None,
+    recorded_first_nc_run_ids_by_use: Mapping[str, Sequence[str]] | None = None,
     reexec_meta_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     record_id = str(declaration["parity"]["record_id"])
@@ -4065,10 +4167,71 @@ def _build_result_payload(
             if portable_context is not None
             else _load_runs_by_id(catalog_dir, aux_run_ids)
         )
+        for rid in aux_run_ids:
+            if rid not in aux_runs_by_id and rid in standalone_runs:
+                aux_runs_by_id[rid] = standalone_runs[rid]
     else:
         aux_runs_by_id = {}
+    if (
+        not replay
+        and catalog_dir is not None
+        and portable_context is None
+        and isinstance(discrepancy_doc, Mapping)
+    ):
+        arm_script_fps: set[str] = set()
+        for attr in discrepancy_doc.get("attribution") or ():
+            if not isinstance(attr, Mapping):
+                continue
+            for arm in attr.get("arms") or ():
+                if isinstance(arm, Mapping) and arm.get("run_id"):
+                    r_arm = aux_runs_by_id.get(str(arm["run_id"]).strip())
+                    arm_script_fps.update(_run_script_fingerprints(r_arm))
+        for disc_e in discrepancy_doc.get("discrepancy") or ():
+            if not isinstance(disc_e, Mapping):
+                continue
+            for rk in ("our_test_run_id", "reproduction_run_id"):
+                rv = disc_e.get(rk)
+                if isinstance(rv, str) and rv.strip():
+                    r_disc = aux_runs_by_id.get(rv.strip())
+                    arm_script_fps.update(_run_script_fingerprints(r_disc))
+        if arm_script_fps and catalog_dir.is_dir():
+            for cand in list_runs(
+                catalog_dir,
+                project=expected_project_slug,
+                status="completed",
+                limit=1000,
+                include_superseded=True,
+            ):
+                if _run_script_fingerprints(cand) & arm_script_fps:
+                    aux_runs_by_id.setdefault(cand.id, cand)
     nc_run_ids = collect_nc_run_ids(store, record_id)
-    nc_run_ids_by_use = _collect_nc_run_ids_by_use(store, record_id)
+    if replay and recorded_nc_run_ids_by_use is not None:
+        nc_run_ids_by_use = {
+            str(k): [str(r) for r in v] for k, v in sorted(recorded_nc_run_ids_by_use.items())
+        }
+        pinned_nc_for_main: dict[str, list[str]] | None = nc_run_ids_by_use
+        for rids in nc_run_ids_by_use.values():
+            for rid in rids:
+                if rid not in nc_run_ids:
+                    nc_run_ids.append(rid)
+    else:
+        nc_run_ids_by_use = _collect_nc_run_ids_by_use(store, record_id)
+        pinned_nc_for_main = None
+    if replay and recorded_first_nc_run_ids_by_use is not None:
+        for rids in recorded_first_nc_run_ids_by_use.values():
+            for rid in rids:
+                s_rid = str(rid)
+                if s_rid not in nc_run_ids:
+                    nc_run_ids.append(s_rid)
+    elif isinstance(stored_result, Mapping):
+        prev_first_nc = (stored_result.get("grade_inputs") or {}).get("first_nc_run_ids_by_use")
+        if isinstance(prev_first_nc, Mapping):
+            for rids in prev_first_nc.values():
+                if isinstance(rids, Sequence) and not isinstance(rids, (str, bytes)):
+                    for rid in rids:
+                        s_rid = str(rid)
+                        if s_rid not in nc_run_ids:
+                            nc_run_ids.append(s_rid)
     nc_runs_by_id = (
         _load_runs_by_id(catalog_dir, nc_run_ids, portable_context=portable_context)
         if nc_run_ids and portable_context is not None
@@ -4286,7 +4449,9 @@ def _build_result_payload(
         )
     declared_metrics = extract_declared_metrics(declaration)
     target_repo_roots, reference_repo_roots = _collect_repo_roots_for_isolation(declaration)
-    parity_mode_str = str((declaration.get("parity") or {}).get("mode", "confirmatory")).strip() or "confirmatory"
+    parity_mode_str = (
+        str((declaration.get("parity") or {}).get("mode", "confirmatory")).strip() or "confirmatory"
+    )
     prefer_cas_metrics_main = bool(replay or portable_context is not None)
     if declared_metrics:
         active_metric_shas = {
@@ -4305,7 +4470,9 @@ def _build_result_payload(
                 if m_info.get("source") == "entry_point":
                     u_obj = uses_by_id.get(m_uid)
                     if isinstance(u_obj, Mapping) and isinstance(u_obj.get("metric"), Mapping):
-                        verify_entry_point_metric_installed(u_obj["metric"], parity_mode=parity_mode_str)
+                        verify_entry_point_metric_installed(
+                            u_obj["metric"], parity_mode=parity_mode_str
+                        )
     stored_cells_by_id: dict[str, dict[str, Any]] = {}
     stored_ev_runs_by_id: dict[str, dict[str, Any]] = {}
     if isinstance(stored_result, Mapping):
@@ -4463,25 +4630,6 @@ def _build_result_payload(
         if (catalog_dir is not None or portable_context is not None)
         else None
     )
-    check_g23_use_discrimination(
-        store,
-        record_id=record_id,
-        cells=evaluated_cells,
-        uses_by_id=uses_by_id,
-        tols_by_id=tols_by_id,
-        terminal_run_ids=terminal_run_ids,
-        effective_uses_by_cell_id=effective_uses_by_cell_id,
-        nc_loaded_files_by_run_id=nc_loaded_files_by_run,
-        judgement_mark=judgement_mark,
-        enforce_judgement_mark=True,
-        record_root=(decl_path.parent if decl_path is not None else None),
-        prefer_cas_metrics=prefer_cas_metrics_main,
-        target_repo_roots=target_repo_roots,
-        reference_repo_roots=reference_repo_roots,
-        evidence_script_paths=all_ev_paths,
-        evidence_script_shas=all_ev_shas,
-        parity_mode=parity_mode_str,
-    )
 
     all_superseded_runs = sorted(
         {str(rid) for c in evaluated_cells for rid in c.get("superseded_run_ids", [])}
@@ -4624,7 +4772,7 @@ def _build_result_payload(
                         if "base_record_unresolved" not in c["flags"]:
                             c["flags"].append("base_record_unresolved")
 
-    evaluate_g21_record(
+    g21_res = evaluate_g21_record(
         declaration=declaration,
         first_decl=first_decl,
         evaluated_cells=evaluated_cells,
@@ -4637,8 +4785,11 @@ def _build_result_payload(
         judgement_mark=judgement_mark,
         results_start=results_start,
         first_has_prior_runs=first_has_prior_runs,
+        baseline_manifests_by_cell=manifests_by_cell,
+        effective_uses_by_cell_id=effective_uses_by_cell_id,
+        tols_by_id=tols_by_id,
     )
-    populate_record_pin_sets(
+    record_pin_sets = populate_record_pin_sets(
         evaluated_cells=evaluated_cells,
         declaration=declaration,
         manifests_by_cell=manifests_by_cell,
@@ -4666,6 +4817,26 @@ def _build_result_payload(
         declaration=declaration,
         decl_path=decl_path,
         grade_context=grade_context,
+    )
+    check_g23_use_discrimination(
+        store,
+        record_id=record_id,
+        cells=evaluated_cells,
+        uses_by_id=uses_by_id,
+        tols_by_id=tols_by_id,
+        terminal_run_ids=terminal_run_ids,
+        effective_uses_by_cell_id=effective_uses_by_cell_id,
+        nc_loaded_files_by_run_id=nc_loaded_files_by_run,
+        judgement_mark=judgement_mark,
+        enforce_judgement_mark=True,
+        record_root=(decl_path.parent if decl_path is not None else None),
+        prefer_cas_metrics=prefer_cas_metrics_main,
+        target_repo_roots=target_repo_roots,
+        reference_repo_roots=reference_repo_roots,
+        evidence_script_paths=all_ev_paths,
+        evidence_script_shas=all_ev_shas,
+        parity_mode=parity_mode_str,
+        pinned_nc_run_ids_by_use=pinned_nc_for_main,
     )
     knob_cov = evaluate_knob_coverage(
         store,
@@ -4757,10 +4928,87 @@ def _build_result_payload(
     if unprobed_k:
         cell_counts["unprobed_assumptions"] = unprobed_k
 
+    # Resolve historical pre-results discrepancy snapshot for dual_display_result (#4128)
+    registered_disc_sha: str | None = None
+    has_reg_disc_pin = False
+    if replay:
+        if has_recorded_registered_discrepancies_key:
+            has_reg_disc_pin = True
+            if recorded_registered_discrepancies_sha256 is not None:
+                if not store.has(recorded_registered_discrepancies_sha256):
+                    raise ParityVerifyError(
+                        f"Missing registered discrepancies CAS blob {recorded_registered_discrepancies_sha256!r} "
+                        f"in store {store.root}"
+                    )
+                registered_disc_sha = recorded_registered_discrepancies_sha256
+        else:
+            registered_disc_sha = disc_sha
+            has_reg_disc_pin = False
+    elif (
+        isinstance(stored_result, Mapping)
+        and isinstance(stored_result.get("grade_inputs"), Mapping)
+        and "registered_discrepancies_sha256" in stored_result["grade_inputs"]
+    ):
+        has_reg_disc_pin = True
+        prev_reg_disc = stored_result["grade_inputs"]["registered_discrepancies_sha256"]
+        if (
+            isinstance(prev_reg_disc, str)
+            and prev_reg_disc.strip()
+            and store.has(prev_reg_disc.strip().lower())
+        ):
+            registered_disc_sha = prev_reg_disc.strip().lower()
+    else:
+        has_reg_disc_pin = disc_sha is not None
+        if results_start is None:
+            registered_disc_sha = disc_sha
+        else:
+            snaps = load_discrepancy_snapshots(store, record_id)
+            eligible_snaps = [
+                s
+                for s in snaps
+                if isinstance(s.get("discrepancies_sha256"), str)
+                and store.has(str(s["discrepancies_sha256"]))
+                and isinstance(s.get("appended_at"), str)
+                and _aware(s["appended_at"]) < results_start
+                and (
+                    grade_context.ledger_high_water_mark is None
+                    or not s.get("max_entry_id")
+                    or str(s["max_entry_id"]) <= grade_context.ledger_high_water_mark
+                )
+            ]
+            if eligible_snaps:
+                registered_disc_sha = str(eligible_snaps[-1]["discrepancies_sha256"])
+            elif (
+                disc_sha is not None
+                and isinstance(discrepancy_doc, Mapping)
+                and not first_has_prior_runs
+            ):
+                ledger_by_eid = {
+                    e.entry_id: e
+                    for e in grade_context.ledger_entries
+                    if e.kind == "discrepancy" and e.record_id == record_id
+                }
+                entries_list = list(discrepancy_doc.get("discrepancy") or ())
+                if entries_list and all(
+                    isinstance(ent, Mapping)
+                    and str(ent.get("created", "")).strip() in ledger_by_eid
+                    and _aware(ledger_by_eid[str(ent["created"]).strip()].appended_at)
+                    < results_start
+                    for ent in entries_list
+                ):
+                    registered_disc_sha = disc_sha
+
+    dual_discrepancy_doc: dict[str, Any] | None = (
+        parse_discrepancies_toml(store.get_bytes(registered_disc_sha))
+        if registered_disc_sha is not None
+        else (None if has_reg_disc_pin else discrepancy_doc)
+    )
+
     # Dual display: whenever registration is AMENDED or graded differs from registered/first (§3.17.3, WP55)
     dual_display_result: dict[str, Any] | None = None
     first_reg_check: RegistryDriftCheckResult | None = None
     first_knob_cov_res: Any = None
+    first_nc_run_ids_by_use: dict[str, list[str]] = {}
     any_clause_amended = any(
         cl["axes"]["registration"]["value"] == "amended"
         and not cl["axes"]["registration"].get("from_base")
@@ -4915,7 +5163,9 @@ def _build_result_payload(
             first_cells.sort(key=lambda c: str(c["cell_id"]))
             first_ev_paths = [p for paths, _ in first_ev_refs.values() for p in paths]
             first_ev_shas = [s for _, shas in first_ev_refs.values() for s in shas]
-            first_loaded_files = [lf for lf in loaded_files_cache.values() if isinstance(lf, Mapping)]
+            first_loaded_files = [
+                lf for lf in loaded_files_cache.values() if isinstance(lf, Mapping)
+            ]
             apply_holm_multiplicity_to_cells(
                 first_cells,
                 first_uses,
@@ -4932,6 +5182,67 @@ def _build_result_payload(
                 loaded_files=first_loaded_files,
                 record_id=record_id,
                 parity_mode=dual_mode_eff,
+            )
+            first_nc_run_ids_by_use = _resolve_first_nc_run_ids_by_use(
+                store,
+                record_id=record_id,
+                nc_run_ids_by_use=nc_run_ids_by_use,
+                stored_result=stored_result,
+                recorded_first=recorded_first_nc_run_ids_by_use,
+                replay=replay,
+                effective_baseline_sha=effective_baseline_sha,
+                decl_sha=decl_sha,
+                effective_baseline_decl=effective_baseline_decl,
+                ledger_entries=grade_context.ledger_entries,
+                catalog_dir=catalog_dir,
+                standalone_runs=standalone_runs,
+            )
+            extra_first_nc = [
+                rid
+                for rids in first_nc_run_ids_by_use.values()
+                for rid in rids
+                if rid not in nc_runs_by_id
+            ]
+            if extra_first_nc:
+                loaded_extra_nc = (
+                    _load_runs_by_id(catalog_dir, extra_first_nc, portable_context=portable_context)
+                    if portable_context is not None
+                    else (
+                        _load_runs_by_id(catalog_dir, extra_first_nc)
+                        if catalog_dir is not None
+                        else {}
+                    )
+                )
+                for rid in extra_first_nc:
+                    r_obj = loaded_extra_nc.get(rid) or standalone_runs.get(rid)
+                    if r_obj is not None:
+                        nc_runs_by_id[rid] = r_obj
+                        if terminal_run_ids is not None and r_obj.status == "completed":
+                            terminal_run_ids.add(rid)
+                    nc_lf = _load_loaded_files_for_run(store, rid, loaded_files_cache)
+                    if nc_lf is not None:
+                        nc_loaded_files_by_run[rid] = nc_lf
+            evaluate_g21_record(
+                declaration=dual_decl,
+                first_decl=first_decl,
+                evaluated_cells=first_cells,
+                discrepancy_doc=dual_discrepancy_doc,
+                store=store,
+                grade_context=grade_context,
+                all_runs_by_id=all_runs_by_id,
+                clock_runs_by_id=clock_runs_by_id,
+                expected_project_slug=expected_project_slug,
+                judgement_mark=judgement_mark,
+                results_start=results_start,
+                first_has_prior_runs=first_has_prior_runs,
+            )
+            _apply_post_cell_hooks(
+                first_cells,
+                declaration=dual_decl,
+                hooks=all_hooks,
+                context=grade_context,
+                context_hooks=all_context_hooks,
+                cell_ev_levels=first_ev_levels,
             )
             check_g23_use_discrimination(
                 store,
@@ -4951,28 +5262,7 @@ def _build_result_payload(
                 evidence_script_paths=first_ev_paths,
                 evidence_script_shas=first_ev_shas,
                 parity_mode=dual_mode_eff,
-            )
-            evaluate_g21_record(
-                declaration=dual_decl,
-                first_decl=first_decl,
-                evaluated_cells=first_cells,
-                discrepancy_doc=discrepancy_doc,
-                store=store,
-                grade_context=grade_context,
-                all_runs_by_id=all_runs_by_id,
-                clock_runs_by_id=clock_runs_by_id,
-                expected_project_slug=expected_project_slug,
-                judgement_mark=judgement_mark,
-                results_start=results_start,
-                first_has_prior_runs=first_has_prior_runs,
-            )
-            _apply_post_cell_hooks(
-                first_cells,
-                declaration=dual_decl,
-                hooks=all_hooks,
-                context=grade_context,
-                context_hooks=all_context_hooks,
-                cell_ev_levels=first_ev_levels,
+                pinned_nc_run_ids_by_use=first_nc_run_ids_by_use or None,
             )
             for c in first_cells:
                 c.pop("_supplementary", None)
@@ -5127,8 +5417,18 @@ def _build_result_payload(
     if first_knob_cov_res is not None and first_knob_cov_res.proving_run_id is not None:
         grade_inputs["first_proving_run_id"] = first_knob_cov_res.proving_run_id
         grade_inputs["first_proving_result_sha256"] = first_knob_cov_res.proving_result_sha256
+    if nc_run_ids_by_use:
+        grade_inputs["nc_run_ids_by_use"] = {
+            str(k): list(v) for k, v in sorted(nc_run_ids_by_use.items())
+        }
+    if first_nc_run_ids_by_use:
+        grade_inputs["first_nc_run_ids_by_use"] = {
+            str(k): list(v) for k, v in sorted(first_nc_run_ids_by_use.items())
+        }
     if disc_sha is not None:
         grade_inputs["discrepancies_sha256"] = disc_sha
+    if has_reg_disc_pin or disc_sha is not None or registered_disc_sha is not None:
+        grade_inputs["registered_discrepancies_sha256"] = registered_disc_sha
     if declared_metrics:
         grade_inputs["declared_metrics_sha256"] = hashlib.sha256(
             canonical_json(declared_metrics).encode("utf-8")
@@ -5217,8 +5517,14 @@ def _build_result_payload(
     }
     if all_superseded_runs:
         payload["superseded_run_ids"] = all_superseded_runs
+    if record_pin_sets:
+        payload["pin_sets"] = record_pin_sets
     if declared_metrics:
         payload["declared_metrics"] = declared_metrics
+    if isinstance(g21_res.get("adjudications"), Mapping) and g21_res["adjudications"]:
+        payload["discrepancy_adjudications"] = dict(g21_res["adjudications"])
+    if isinstance(g21_res.get("attribution"), Mapping) and g21_res["attribution"].get("present"):
+        payload["attribution"] = dict(g21_res["attribution"])
     if standalone_receipt is not None and any(
         rid in standalone_run_ids for rid in referenced_run_ids
     ):
@@ -5488,7 +5794,9 @@ def _strip_environment_for_compare(
         rmv = rc.get("metric_values")
         ec = rec_cells.get(cid)
         emv = ec.get("metric_values") if isinstance(ec, Mapping) else None
-        is_plugin_cell = uid in declared_m or (isinstance(rmv, Mapping) and rmv.get("plugin_metric") is True)
+        is_plugin_cell = uid in declared_m or (
+            isinstance(rmv, Mapping) and rmv.get("plugin_metric") is True
+        )
         if not is_plugin_cell or not isinstance(rmv, dict) or not isinstance(emv, Mapping):
             continue
         for fk in ("value", "ci_low", "ci_high", "p_value"):
@@ -5765,6 +6073,34 @@ def grade_parity_record(
                     f"Result JSON at {out_p} has invalid grade_inputs.discrepancies_sha256"
                 )
             replay_disc_sha = raw_disc_sha.strip().lower()
+
+        has_reg_disc_pin = "registered_discrepancies_sha256" in recorded_inputs
+        raw_reg_disc_sha = recorded_inputs.get("registered_discrepancies_sha256")
+        replay_reg_disc_sha: str | None = None
+        if raw_reg_disc_sha is not None:
+            if not isinstance(raw_reg_disc_sha, str) or not raw_reg_disc_sha.strip():
+                raise ParityVerifyError(
+                    f"Result JSON at {out_p} has invalid grade_inputs.registered_discrepancies_sha256"
+                )
+            replay_reg_disc_sha = raw_reg_disc_sha.strip().lower()
+
+        def _opt_nc_map(key: str) -> dict[str, list[str]] | None:
+            raw_m = recorded_inputs.get(key)
+            if raw_m is None:
+                return None
+            if not isinstance(raw_m, Mapping):
+                raise ParityVerifyError(f"Result JSON at {out_p} has invalid grade_inputs.{key}")
+            parsed_m: dict[str, list[str]] = {}
+            for uk, rids in raw_m.items():
+                if not isinstance(rids, Sequence) or isinstance(rids, (str, bytes)):
+                    raise ParityVerifyError(
+                        f"Result JSON at {out_p} has invalid grade_inputs.{key}[{uk!r}]"
+                    )
+                parsed_m[str(uk)] = [str(r) for r in rids]
+            return parsed_m
+
+        replay_nc_run_ids_by_use = _opt_nc_map("nc_run_ids_by_use")
+        replay_first_nc_run_ids_by_use = _opt_nc_map("first_nc_run_ids_by_use")
         skipped_cells_list: list[str] = []
         eff_withheld_shas = frozenset(
             s.strip().lower() for s in (withheld_shas or ()) if isinstance(s, str) and s.strip()
@@ -5812,6 +6148,10 @@ def grade_parity_record(
             recorded_first_proving_run_id=replay_first_proving_run_id,
             recorded_first_proving_sha256=replay_first_proving_sha256,
             recorded_discrepancies_sha256=replay_disc_sha,
+            recorded_registered_discrepancies_sha256=replay_reg_disc_sha,
+            has_recorded_registered_discrepancies_key=has_reg_disc_pin,
+            recorded_nc_run_ids_by_use=replay_nc_run_ids_by_use,
+            recorded_first_nc_run_ids_by_use=replay_first_nc_run_ids_by_use,
             reexec_meta_out=reexec_meta if reexecute else None,
         )
         replayed_bytes = serialize_result(replayed)
@@ -5909,6 +6249,17 @@ def grade_parity_record(
     if any(bool(m.get("requires_scipy")) for m in fresh_decl_metrics.values()):
         fresh_backend["scipy_version"] = _get_scipy_version()
 
+    baseline_stored_result: Mapping[str, Any] | None = None
+    try:
+        safe_rid = validate_safe_store_segment(record_id, "record_id")
+        res_file = store.root / "results" / f"{safe_rid}.json"
+        if res_file.is_file():
+            loaded_res = json.loads(res_file.read_text(encoding="utf-8"))
+            if isinstance(loaded_res, Mapping):
+                baseline_stored_result = loaded_res
+    except (ValueError, OSError, json.JSONDecodeError):
+        baseline_stored_result = None
+
     effective_as_of = as_of or datetime.now(UTC).isoformat()
     payload = _build_result_payload(
         declaration=declaration,
@@ -5931,6 +6282,7 @@ def grade_parity_record(
         ledger_mark=ledger_mark,
         judgement_mark=judgement_mark,
         portable_context=portable_context,
+        stored_result=baseline_stored_result,
     )
     out_bytes = serialize_result(payload)
     atomic_write_bytes(out_p, out_bytes)

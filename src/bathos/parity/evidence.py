@@ -63,7 +63,9 @@ def _normalize_array_key(name: str) -> str:
     return norm
 
 
-def _check_string_key_collisions(keys: Sequence[str], str_keys: set[str], *, context: str = "") -> None:
+def _check_string_key_collisions(
+    keys: Sequence[str], str_keys: set[str], *, context: str = ""
+) -> None:
     key_set = set(keys)
     prefix = f"{context}: " if context else ""
     for sk in sorted(str_keys):
@@ -79,7 +81,9 @@ def _check_string_key_collisions(keys: Sequence[str], str_keys: set[str], *, con
                 )
 
 
-def _build_array_descriptor(norm_name: str, value: Any, *, member_prefix: str = "") -> tuple[Any, dict[str, Any]]:
+def _build_array_descriptor(
+    norm_name: str, value: Any, *, member_prefix: str = ""
+) -> tuple[Any, dict[str, Any]]:
     pref = f"{member_prefix}/" if member_prefix else ""
     if isinstance(value, StringArray):
         if norm_name.endswith(".offsets") or norm_name.endswith(".utf8"):
@@ -147,7 +151,10 @@ def _expected_output_digests_from_descriptors(
     if not descriptors:
         return set()
     items = sorted(
-        ((str(k), _array_tag_digest(str(meta["canonical_digest"]))) for k, meta in descriptors.items()),
+        (
+            (str(k), _array_tag_digest(str(meta["canonical_digest"])))
+            for k, meta in descriptors.items()
+        ),
         key=lambda kv: kv[0],
     )
     map_bytes = json.dumps(
@@ -169,9 +176,7 @@ def _check_shape_against_descriptors(
     *,
     label: str,
 ) -> None:
-    expected_shapes = {
-        str(k): [int(d) for d in meta["shape"]] for k, meta in descriptors.items()
-    }
+    expected_shapes = {str(k): [int(d) for d in meta["shape"]] for k, meta in descriptors.items()}
     if isinstance(rec_shape, list):
         if len(descriptors) != 1:
             raise CellEvidenceError(
@@ -312,13 +317,17 @@ def _safe_evidence_dir(store: ParityStore, record_id: str) -> Path:
     return rec_dir
 
 
-def _safe_evidence_index_path(store: ParityStore, record_id: str, run_id: str, cell_id: str) -> Path:
+def _safe_evidence_index_path(
+    store: ParityStore, record_id: str, run_id: str, cell_id: str
+) -> Path:
     rec_dir = _safe_evidence_dir(store, record_id)
     run_seg = validate_safe_store_segment(run_id, "run_id")
     cell_seg = validate_safe_store_segment(cell_id, "cell_id")
     target = (rec_dir / run_seg / f"{cell_seg}.json").resolve()
     if rec_dir not in target.parents:
-        raise CellEvidenceError(f"Evidence path escapes record directory: {record_id!r}/{run_id!r}/{cell_id!r}")
+        raise CellEvidenceError(
+            f"Evidence path escapes record directory: {record_id!r}/{run_id!r}/{cell_id!r}"
+        )
     return target
 
 
@@ -340,9 +349,13 @@ def _normalize_per_input_side(
             )
         status = str(raw_status)
         if raw_accepted is not None and bool(raw_accepted) != (status == "accepted"):
-            raise CellEvidenceError(f"per_input[{inp_sha}].{side} accepted conflicts with status={status!r}")
+            raise CellEvidenceError(
+                f"per_input[{inp_sha}].{side} accepted conflicts with status={status!r}"
+            )
         if raw_crashed is not None and bool(raw_crashed) != (status == "crashed"):
-            raise CellEvidenceError(f"per_input[{inp_sha}].{side} crashed conflicts with status={status!r}")
+            raise CellEvidenceError(
+                f"per_input[{inp_sha}].{side} crashed conflicts with status={status!r}"
+            )
     else:
         if not isinstance(raw_accepted, bool):
             raise CellEvidenceError(f"per_input[{inp_sha}].{side}.accepted must be a bool")
@@ -350,7 +363,9 @@ def _normalize_per_input_side(
             raise CellEvidenceError(f"per_input[{inp_sha}].{side}.crashed must be a bool")
         if raw_accepted:
             if raw_crashed:
-                raise CellEvidenceError(f"per_input[{inp_sha}].{side} cannot be both accepted and crashed")
+                raise CellEvidenceError(
+                    f"per_input[{inp_sha}].{side} cannot be both accepted and crashed"
+                )
             status = "accepted"
         else:
             status = "crashed" if raw_crashed else "rejected"
@@ -376,12 +391,16 @@ def _normalize_per_input_side(
                     f"per_input[{inp_sha}].{side}: duplicate array key {raw_name!r} after normalization"
                 )
             seen_norm.add(norm_name)
-            val_obj, desc = _build_array_descriptor(norm_name, arrays_in[raw_name], member_prefix=inp_sha)
+            val_obj, desc = _build_array_descriptor(
+                norm_name, arrays_in[raw_name], member_prefix=inp_sha
+            )
             if isinstance(val_obj, StringArray):
                 str_keys.add(norm_name)
             desc_map[norm_name] = desc
             packed_arrays[f"{inp_sha}/{norm_name}"] = val_obj
-        _check_string_key_collisions(list(desc_map.keys()), str_keys, context=f"per_input[{inp_sha}].{side}")
+        _check_string_key_collisions(
+            list(desc_map.keys()), str_keys, context=f"per_input[{inp_sha}].{side}"
+        )
         return {
             "status": "accepted",
             "accepted": True,
@@ -433,6 +452,7 @@ def write_cell_evidence(
     per_input: Mapping[str, Mapping[str, Any]] | None = None,
     corpus_sha256: str | None = None,
     input_shapes: Mapping[str, int] | None = None,
+    _index_target_override: Path | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Write cell arrays (`.npz`) and a validated ``cell_evidence.v1`` manifest to *store*.
 
@@ -447,7 +467,11 @@ def write_cell_evidence(
     safe_record_id = validate_safe_store_segment(record_id, "record_id")
     safe_cell_id = validate_safe_store_segment(cell_id, "cell_id")
     safe_run_id = validate_safe_store_segment(run_id, "run_id")
-    index_target = _safe_evidence_index_path(parity_store, safe_record_id, safe_run_id, safe_cell_id)
+    index_target = (
+        _index_target_override
+        if _index_target_override is not None
+        else _safe_evidence_index_path(parity_store, safe_record_id, safe_run_id, safe_cell_id)
+    )
 
     ours_bundle_sha: str | None = None
     ours_desc: dict[str, dict[str, Any]] | None = None
@@ -461,14 +485,18 @@ def write_cell_evidence(
 
     if per_input is not None:
         if ours_arrays is not None or reference_arrays is not None:
-            raise CellEvidenceError("Cannot pass both per_input and top-level ours_arrays/reference_arrays")
+            raise CellEvidenceError(
+                "Cannot pass both per_input and top-level ours_arrays/reference_arrays"
+            )
         if not isinstance(per_input, Mapping) or not per_input:
             raise CellEvidenceError("per_input must be a non-empty mapping keyed by input sha256")
         norm_per_input = {}
         has_ref_side: bool | None = None
         for inp_sha in sorted(per_input):
             if not isinstance(inp_sha, str) or not _HEX64_RE.match(inp_sha):
-                raise CellEvidenceError(f"Invalid per_input key {inp_sha!r}: must be 64 lowercase hex")
+                raise CellEvidenceError(
+                    f"Invalid per_input key {inp_sha!r}: must be 64 lowercase hex"
+                )
             entry = per_input[inp_sha]
             if not isinstance(entry, Mapping):
                 raise CellEvidenceError(f"per_input[{inp_sha}] must be a mapping")
@@ -522,7 +550,9 @@ def write_cell_evidence(
         norm_top_input_shapes = _normalize_input_shapes(input_shapes, field_label="input_shapes")
     if corpus_sha256 is not None and norm_per_input is not None:
         if not _HEX64_RE.match(corpus_sha256):
-            raise CellEvidenceError(f"Invalid cell_evidence.v1 manifest: invalid corpus_sha256: {corpus_sha256!r}")
+            raise CellEvidenceError(
+                f"Invalid cell_evidence.v1 manifest: invalid corpus_sha256: {corpus_sha256!r}"
+            )
         try:
             corpus_set = set(load_corpus_list(parity_store, corpus_sha256))
         except CorpusError as exc:
@@ -569,7 +599,9 @@ def write_cell_evidence(
         "input_sha256": norm_inputs,
         "ours_bundle_sha256": ours_bundle_sha,
         "ours_arrays": ours_desc,
-        "adapter": dict(adapter) if adapter is not None else {"name": "bathos.stdlib", "version": "1.0.0"},
+        "adapter": dict(adapter)
+        if adapter is not None
+        else {"name": "bathos.stdlib", "version": "1.0.0"},
         "created_at": datetime.now(UTC).isoformat(),
     }
     if norm_per_input is not None:
@@ -830,7 +862,9 @@ def _validate_per_input_records(
             errors.append(f"per_input key {inp_sha!r} must be a 64-hex sha256 string")
             continue
         if corpus_set is not None and inp_sha not in corpus_set:
-            errors.append(f"per_input contains input {inp_sha} outside declared corpus_sha256 {corpus_sha256}")
+            errors.append(
+                f"per_input contains input {inp_sha} outside declared corpus_sha256 {corpus_sha256}"
+            )
         if not isinstance(entry, Mapping):
             errors.append(f"per_input[{inp_sha}] must be a mapping")
             continue
@@ -857,7 +891,9 @@ def _validate_per_input_records(
             accepted = side_obj.get("accepted")
             crashed = side_obj.get("crashed")
             if status not in PER_INPUT_STATUSES:
-                errors.append(f"{label}.status must be one of {sorted(PER_INPUT_STATUSES)}, got {status!r}")
+                errors.append(
+                    f"{label}.status must be one of {sorted(PER_INPUT_STATUSES)}, got {status!r}"
+                )
                 continue
             if not isinstance(accepted, bool) or accepted != (status == "accepted"):
                 errors.append(f"{label}.accepted conflicts with status={status!r}")
@@ -888,7 +924,9 @@ def _validate_per_input_records(
                     if isinstance(meta, Mapping):
                         accepted_descriptors[side].append((inp_sha, arr_name, meta))
                 try:
-                    _check_string_key_collisions([str(k) for k in arrays_map], str_keys, context=label)
+                    _check_string_key_collisions(
+                        [str(k) for k in arrays_map], str_keys, context=label
+                    )
                 except CellEvidenceError as exc:
                     errors.append(str(exc))
             else:
@@ -896,11 +934,15 @@ def _validate_per_input_records(
                     errors.append(f"{label}.arrays must be absent when status={status!r}")
                 reason = side_obj.get("reason")
                 if not isinstance(reason, str) or not reason.strip():
-                    errors.append(f"{label}.reason must be a non-empty string when status={status!r}")
+                    errors.append(
+                        f"{label}.reason must be a non-empty string when status={status!r}"
+                    )
                 if "refusal_code" in side_obj and side_obj["refusal_code"] is not None:
                     rc = side_obj["refusal_code"]
                     if not isinstance(rc, str) or not rc.strip():
-                        errors.append(f"{label}.refusal_code must be a non-empty string when present")
+                        errors.append(
+                            f"{label}.refusal_code must be a non-empty string when present"
+                        )
 
     if len(set(saw_ref_values)) > 1:
         errors.append("per_input entries must consistently include or omit 'reference'")
@@ -910,10 +952,14 @@ def _validate_per_input_records(
         bundle_label = "ours_bundle_sha256" if side == "ours" else "reference_bundle_sha256"
         if not exp_keys:
             if bundle_sha is not None:
-                errors.append(f"{bundle_label} must be null when all {side} per_input entries failed/rejected")
+                errors.append(
+                    f"{bundle_label} must be null when all {side} per_input entries failed/rejected"
+                )
             continue
         if not isinstance(bundle_sha, str) or not _HEX64_RE.match(bundle_sha):
-            errors.append(f"missing or invalid '{bundle_label}' for accepted {side} per_input arrays")
+            errors.append(
+                f"missing or invalid '{bundle_label}' for accepted {side} per_input arrays"
+            )
             continue
         if store is not None:
             try:
@@ -923,7 +969,9 @@ def _validate_per_input_records(
                 continue
             extra = sorted(set(decoded.keys()) - exp_keys)
             if extra:
-                errors.append(f"{side} per_input bundle {bundle_sha} has undeclared member(s): {extra}")
+                errors.append(
+                    f"{side} per_input bundle {bundle_sha} has undeclared member(s): {extra}"
+                )
             for inp_sha, arr_name, meta in accepted_descriptors[side]:
                 _verify_descriptor_against_decoded(
                     arr_name,
@@ -958,7 +1006,11 @@ def validate_cell_evidence(
     else:
         for side in ("ours", "reference"):
             digests = inp.get(side)
-            if not isinstance(digests, Sequence) or isinstance(digests, (str, bytes)) or not digests:
+            if (
+                not isinstance(digests, Sequence)
+                or isinstance(digests, (str, bytes))
+                or not digests
+            ):
                 errors.append(f"input_sha256.{side} must be a non-empty list of sha256 digests")
             else:
                 for d in digests:
@@ -1023,7 +1075,9 @@ def validate_cell_evidence(
             errors.append("missing adapter.version")
 
     ev_level = manifest.get("evidence_level")
-    if ev_level is not None and (not isinstance(ev_level, str) or ev_level not in VALID_EVIDENCE_LEVELS):
+    if ev_level is not None and (
+        not isinstance(ev_level, str) or ev_level not in VALID_EVIDENCE_LEVELS
+    ):
         errors.append(
             f"invalid 'evidence_level': {ev_level!r} (expected one of {sorted(VALID_EVIDENCE_LEVELS)})"
         )
@@ -1047,7 +1101,9 @@ def _validate_input_shapes_mapping(
     errors: list[str],
 ) -> dict[str, int] | None:
     if not isinstance(raw_shapes, Mapping) or not raw_shapes:
-        errors.append(f"{field_label} must be a non-empty mapping of dimension name to non-negative int")
+        errors.append(
+            f"{field_label} must be a non-empty mapping of dimension name to non-negative int"
+        )
         return None
     norm: dict[str, int] = {}
     ok = True
@@ -1089,7 +1145,9 @@ def _validate_witnesses(manifest: Mapping[str, Any], errors: list[str]) -> None:
         else:
             commit = rc.get("commit")
             if commit is not None and (not isinstance(commit, str) or not commit.strip()):
-                errors.append("witnesses.reference_checkout.commit must be a non-empty string or null")
+                errors.append(
+                    "witnesses.reference_checkout.commit must be a non-empty string or null"
+                )
             dirty = rc.get("dirty")
             if dirty is not None and not isinstance(dirty, bool):
                 errors.append("witnesses.reference_checkout.dirty must be a boolean or null")
@@ -1101,10 +1159,17 @@ def _validate_witnesses(manifest: Mapping[str, Any], errors: list[str]) -> None:
             kind = rr.get("kind")
             if kind not in ("wheel", "executable"):
                 errors.append("witnesses.reference_release.kind must be 'wheel' or 'executable'")
-            for sha_key in ("wheel_sha256", "entry_file_sha256", "record_entry_sha256", "executable_sha256"):
+            for sha_key in (
+                "wheel_sha256",
+                "entry_file_sha256",
+                "record_entry_sha256",
+                "executable_sha256",
+            ):
                 val = rr.get(sha_key)
                 if val is not None and (not isinstance(val, str) or not _HEX64_RE.match(val)):
-                    errors.append(f"witnesses.reference_release.{sha_key} must be 64 lowercase hex or null")
+                    errors.append(
+                        f"witnesses.reference_release.{sha_key} must be 64 lowercase hex or null"
+                    )
 
     c_np = witnesses.get("c_np")
     if c_np is not None:
@@ -1139,7 +1204,11 @@ def _validate_witnesses(manifest: Mapping[str, Any], errors: list[str]) -> None:
                 if bool_key in c_np and not isinstance(c_np[bool_key], bool):
                     errors.append(f"witnesses.c_np.{bool_key} must be a boolean")
             for str_key in ("repro_floor_status", "reason"):
-                if str_key in c_np and c_np[str_key] is not None and not isinstance(c_np[str_key], str):
+                if (
+                    str_key in c_np
+                    and c_np[str_key] is not None
+                    and not isinstance(c_np[str_key], str)
+                ):
                     errors.append(f"witnesses.c_np.{str_key} must be a string or null")
             if "missing_components" in c_np and c_np["missing_components"] is not None:
                 mc = c_np["missing_components"]
@@ -1159,7 +1228,11 @@ def _validate_witnesses(manifest: Mapping[str, Any], errors: list[str]) -> None:
                 errors.append("witnesses.rng_streams.passed must be a boolean")
             if rng_s.get("status") not in ("pass", "fail"):
                 errors.append("witnesses.rng_streams.status must be 'pass' or 'fail'")
-            if "reason" in rng_s and rng_s["reason"] is not None and not isinstance(rng_s["reason"], str):
+            if (
+                "reason" in rng_s
+                and rng_s["reason"] is not None
+                and not isinstance(rng_s["reason"], str)
+            ):
                 errors.append("witnesses.rng_streams.reason must be a string or null")
             sites = rng_s.get("sites")
             if sites is not None:
@@ -1196,8 +1269,14 @@ def _validate_witnesses(manifest: Mapping[str, Any], errors: list[str]) -> None:
                 else:
                     if not isinstance(crng.get("passed"), bool):
                         errors.append("witnesses.rng_streams.c_rng0.passed must be a boolean")
-                    if "reason" in crng and crng["reason"] is not None and not isinstance(crng["reason"], str):
-                        errors.append("witnesses.rng_streams.c_rng0.reason must be a string or null")
+                    if (
+                        "reason" in crng
+                        and crng["reason"] is not None
+                        and not isinstance(crng["reason"], str)
+                    ):
+                        errors.append(
+                            "witnesses.rng_streams.c_rng0.reason must be a string or null"
+                        )
                     for list_k in ("random_primitives", "generator_constructions"):
                         if list_k in crng and crng[list_k] is not None:
                             lv = crng[list_k]
@@ -1219,7 +1298,9 @@ def _validate_witnesses(manifest: Mapping[str, Any], errors: list[str]) -> None:
                 if int_k in g24 or int_k == "dispatch_count":
                     iv = g24.get(int_k)
                     if isinstance(iv, bool) or not isinstance(iv, int) or iv < 0:
-                        errors.append(f"witnesses.g24_dispatch.{int_k} must be a non-negative integer")
+                        errors.append(
+                            f"witnesses.g24_dispatch.{int_k} must be a non-negative integer"
+                        )
             for bool_k in ("delegated_to_reference", "passed"):
                 if (bool_k in g24 or bool_k == "passed") and not isinstance(g24.get(bool_k), bool):
                     errors.append(f"witnesses.g24_dispatch.{bool_k} must be a boolean")
@@ -1227,11 +1308,21 @@ def _validate_witnesses(manifest: Mapping[str, Any], errors: list[str]) -> None:
                 if str_k in g24 and g24[str_k] is not None and not isinstance(g24[str_k], str):
                     errors.append(f"witnesses.g24_dispatch.{str_k} must be a string or null")
             for opt_bool in ("marker_present_in_lowering", "code_keys_differ"):
-                if opt_bool in g24 and g24[opt_bool] is not None and not isinstance(g24[opt_bool], bool):
+                if (
+                    opt_bool in g24
+                    and g24[opt_bool] is not None
+                    and not isinstance(g24[opt_bool], bool)
+                ):
                     errors.append(f"witnesses.g24_dispatch.{opt_bool} must be a boolean or null")
             for ck_k in ("ours_code_key", "reference_code_key"):
-                if ck_k in g24 and g24[ck_k] is not None and not isinstance(g24[ck_k], (Mapping, str)):
-                    errors.append(f"witnesses.g24_dispatch.{ck_k} must be a mapping, string, or null")
+                if (
+                    ck_k in g24
+                    and g24[ck_k] is not None
+                    and not isinstance(g24[ck_k], (Mapping, str))
+                ):
+                    errors.append(
+                        f"witnesses.g24_dispatch.{ck_k} must be a mapping, string, or null"
+                    )
 
 
 #: Reason strings for a compared-call problem (spec 261123 §3.11.1; the G25 row in §5).
@@ -1272,7 +1363,9 @@ def _record_shape_errors(index: int, rec: Any) -> list[str]:
             problems.append(f"{where}.entry.qualname must be a non-empty string")
         fsha = entry.get("file_sha256")
         if not (isinstance(fsha, str) and (_HEX64_RE.match(fsha) or _is_failed(fsha))):
-            problems.append(f"{where}.entry.file_sha256 must be 64 lowercase hex or failed:<reason>")
+            problems.append(
+                f"{where}.entry.file_sha256 must be 64 lowercase hex or failed:<reason>"
+            )
     inp = rec.get("input_sha256")
     if not (isinstance(inp, str) and (_HEX64_RE.match(inp) or _is_failed(inp))):
         problems.append(f"{where}.input_sha256 must be 64 lowercase hex or failed:<reason>")
@@ -1282,7 +1375,9 @@ def _record_shape_errors(index: int, rec: Any) -> list[str]:
     out_sha = rec.get("output_sha256")
     if outcome == "returned":
         if not (isinstance(out_sha, str) and (_HEX64_RE.match(out_sha) or _is_failed(out_sha))):
-            problems.append(f"{where}.output_sha256 must be 64 lowercase hex or failed:<reason> when returned")
+            problems.append(
+                f"{where}.output_sha256 must be 64 lowercase hex or failed:<reason> when returned"
+            )
     elif out_sha is not None and not _is_failed(out_sha):
         problems.append(f"{where}.output_sha256 must be null unless the recorder failed")
     if "exit_status" in rec and rec["exit_status"] is not None:
@@ -1304,7 +1399,10 @@ def _record_shape_errors(index: int, rec: Any) -> list[str]:
 
 def _running_sides(manifest: Mapping[str, Any]) -> list[str]:
     running = ["ours"]
-    if manifest.get("reference_arrays") is not None or manifest.get("reference_bundle_sha256") is not None:
+    if (
+        manifest.get("reference_arrays") is not None
+        or manifest.get("reference_bundle_sha256") is not None
+    ):
         running.append("reference")
     else:
         per_input = manifest.get("per_input")
@@ -1330,7 +1428,11 @@ def compared_call_findings(manifest: Mapping[str, Any]) -> dict[str, Any]:
         return {"predates": True, "malformed": [], "not_invoked": []}
     records = manifest.get("compared_calls")
     if not isinstance(records, list):
-        return {"predates": False, "malformed": ["compared_calls must be a list of records"], "not_invoked": []}
+        return {
+            "predates": False,
+            "malformed": ["compared_calls must be a list of records"],
+            "not_invoked": [],
+        }
     malformed: list[str] = []
     for index, rec in enumerate(records):
         malformed.extend(_record_shape_errors(index, rec))
@@ -1338,7 +1440,9 @@ def compared_call_findings(manifest: Mapping[str, Any]) -> dict[str, Any]:
         side
         for side in _running_sides(manifest)
         if not any(
-            isinstance(r, Mapping) and r.get("side") == side and r.get("outcome") in _INVOKING_OUTCOMES
+            isinstance(r, Mapping)
+            and r.get("side") == side
+            and r.get("outcome") in _INVOKING_OUTCOMES
             for r in records
         )
     ]
@@ -1418,5 +1522,11 @@ def load_cell_evidence_for_record(store: ParityStore, record_id: str) -> list[di
                 f"Evidence index {json_file} cell_id {idx_obj.get('cell_id')!r} does not match filename {expected_cell_id!r}"
             )
         manifests.append(idx_obj)
-    manifests.sort(key=lambda m: (str(m.get("created_at", "")), str(m.get("run_id", "")), str(m.get("cell_id", ""))))
+    manifests.sort(
+        key=lambda m: (
+            str(m.get("created_at", "")),
+            str(m.get("run_id", "")),
+            str(m.get("cell_id", "")),
+        )
+    )
     return manifests

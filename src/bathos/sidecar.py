@@ -320,7 +320,6 @@ def review_tier(review: ReviewBlock | None) -> str:
     return "C0"
 
 
-
 STAGE_KINDS = frozenset(
     {
         "input_molecules",
@@ -585,6 +584,15 @@ class PortProvenanceBlock:
 
 
 @dataclass
+class StageSpec:
+    """One `[stages.<name>]` intermediate stage outcome spec (#7096 P2)."""
+
+    result_schema: dict[str, str] = field(default_factory=dict)
+    outcomes: dict[str, OutcomeSpec] = field(default_factory=dict)
+    allow_stage_fail: bool = False
+
+
+@dataclass
 class Sidecar:
     kind: SidecarKind
     result_schema: dict[str, str]
@@ -709,6 +717,16 @@ class Sidecar:
     source_sha256: str = ""
     # total run-start anchoring budget in seconds, `[provenance] anchor_timeout_s`
     anchor_timeout_s: float = DEFAULT_ANCHOR_TIMEOUT_S
+    # intermediate stage outcome checks (#7096 P2)
+    stages: dict[str, StageSpec] = field(default_factory=dict)
+    allow_stage_fail: bool = False
+    # P3 seed-scatter provenance & determinism flags (#7096 P3)
+    deterministic: bool = False
+    stochastic: bool = False
+    provenance_n_seeds: int | None = None
+    provenance_scatter_ref: str = ""
+    provenance_sigma_est: float | None = None
+    provenance_se_est: float | None = None
 
     def to_declaration(self) -> dict[str, typing.Any]:
         """Serialize this Sidecar to a JSON-safe declaration dict (symmetric with `from_declaration`)."""
@@ -1056,6 +1074,10 @@ PROVENANCE_KEYS: frozenset[str] = frozenset(
         "env_capture",
         "probe_timeout_s",
         "shim_hash_budget_s",
+        "n_seeds",
+        "scatter_ref",
+        "sigma_est",
+        "se_est",
     }
 )
 
@@ -1077,9 +1099,7 @@ PORT_PROVENANCE_ENTRY_KEYS: frozenset[str] = frozenset(
 )
 PORT_PROVENANCE_KEYS: frozenset[str] = PORT_PROVENANCE_ENTRY_KEYS | frozenset({"modules"})
 
-PARITY_COMPARISON_KINDS: frozenset[str] = frozenset(
-    {"reference", "self_consistency", "golden_pin"}
-)
+PARITY_COMPARISON_KINDS: frozenset[str] = frozenset({"reference", "self_consistency", "golden_pin"})
 PARITY_LAYERS_UNDER_TEST: frozenset[str] = frozenset(
     {"kernel", "module", "model", "pipeline", "api", "cli"}
 )
@@ -1368,6 +1388,9 @@ EXPERIMENT_KEYS: frozenset[str] = frozenset(
         "reopen_reason",
         "declared_levels",
         "excluded_levels",
+        "deterministic",
+        "stochastic",
+        "allow_stage_fail",
     }
 )
 
@@ -1397,9 +1420,7 @@ def _parse_port_provenance_entry(
         if isinstance(val, bool):
             read_upstream = val
         else:
-            errors.append(
-                f"{where}.read_upstream_source must be a bool, got {type(val).__name__}"
-            )
+            errors.append(f"{where}.read_upstream_source must be a bool, got {type(val).__name__}")
 
     return (
         PortProvenanceEntry(
@@ -1536,7 +1557,11 @@ def parse_sidecar(path: Path) -> Sidecar:
             if k in data
             and not (
                 k == "assumptions"
-                and ("claim" in data or path.name == "claim.bth.toml" or path.name.endswith(".claim.toml"))
+                and (
+                    "claim" in data
+                    or path.name == "claim.bth.toml"
+                    or path.name.endswith(".claim.toml")
+                )
                 and "project" not in data
             )
         )
@@ -1573,6 +1598,9 @@ def parse_sidecar(path: Path) -> Sidecar:
 
         # Parse novel field
         novel = bool(section.get("novel", False))
+        deterministic = bool(section.get("deterministic", False))
+        stochastic = bool(section.get("stochastic", False))
+        allow_stage_fail_exp = bool(section.get("allow_stage_fail", False))
 
         question = section.get("question")
         if question is not None:
@@ -1597,6 +1625,9 @@ def parse_sidecar(path: Path) -> Sidecar:
             claim_discriminates=_str_list(section.get("claim_discriminates")),
             claim_isolates=_str_list(section.get("claim_isolates")),
             unknown_experiment_keys=sorted(set(section) - EXPERIMENT_KEYS),
+            deterministic=deterministic,
+            stochastic=stochastic,
+            allow_stage_fail=allow_stage_fail_exp,
         )
         popper = data.get("popper", {})
         if popper:
@@ -1851,6 +1882,27 @@ def parse_sidecar(path: Path) -> Sidecar:
             raw_dfo = prov_data.get("derived_from_observation")
             if raw_dfo is not None:
                 sidecar.derived_from_observation = str(raw_dfo).strip()
+            raw_n_seeds = prov_data.get("n_seeds")
+            if (
+                raw_n_seeds is not None
+                and not isinstance(raw_n_seeds, bool)
+                and isinstance(raw_n_seeds, int)
+            ):
+                sidecar.provenance_n_seeds = raw_n_seeds
+            raw_scatter_ref = prov_data.get("scatter_ref")
+            if isinstance(raw_scatter_ref, str) and raw_scatter_ref.strip():
+                sidecar.provenance_scatter_ref = raw_scatter_ref.strip()
+            for est_key, attr_name in (
+                ("sigma_est", "provenance_sigma_est"),
+                ("se_est", "provenance_se_est"),
+            ):
+                raw_est = prov_data.get(est_key)
+                if (
+                    raw_est is not None
+                    and not isinstance(raw_est, bool)
+                    and isinstance(raw_est, (int, float))
+                ):
+                    setattr(sidecar, attr_name, float(raw_est))
             if "anchor_timeout_s" in prov_data:
                 raw_budget = prov_data["anchor_timeout_s"]
                 if (
@@ -1871,6 +1923,32 @@ def parse_sidecar(path: Path) -> Sidecar:
 
     if "port_provenance" in data:
         sidecar.port_provenance = _parse_port_provenance_block(data.get("port_provenance"), path)
+
+    # Parse [stages.<name>] intermediate stage blocks (#7096 P2)
+    if "stages" in data:
+        stages_raw = data.get("stages")
+        if not isinstance(stages_raw, dict):
+            raise SidecarError(f"{path}: [stages] must be a table")
+        if "allow_stage_fail" in stages_raw:
+            sidecar.allow_stage_fail = sidecar.allow_stage_fail or bool(
+                stages_raw["allow_stage_fail"]
+            )
+        for st_name, st_tbl in stages_raw.items():
+            if st_name == "allow_stage_fail":
+                continue
+            if not isinstance(st_tbl, dict):
+                raise SidecarError(f"{path}: [stages.{st_name}] must be a table")
+            st_schema = st_tbl.get("result_schema", {})
+            if not isinstance(st_schema, dict):
+                raise SidecarError(f"{path}: [stages.{st_name}].result_schema must be a table")
+            st_outcomes = _parse_outcomes_map(
+                st_tbl.get("outcomes", {}), path, prefix=f"stages.{st_name}.outcomes"
+            )
+            sidecar.stages[str(st_name)] = StageSpec(
+                result_schema=dict(st_schema),
+                outcomes=st_outcomes,
+                allow_stage_fail=bool(st_tbl.get("allow_stage_fail", False)),
+            )
 
     # Parse [parity] block (optional, WP19): names the parity record this run is a pilot or
     # evidence run of. Reading never fails on it: a stored sidecar must still display, lint and
@@ -1917,7 +1995,9 @@ def parse_sidecar(path: Path) -> Sidecar:
                 )
         if "required_capabilities" in parity_data:
             raw_caps = parity_data.get("required_capabilities")
-            if isinstance(raw_caps, list) and all(isinstance(c, str) and c.strip() for c in raw_caps):
+            if isinstance(raw_caps, list) and all(
+                isinstance(c, str) and c.strip() for c in raw_caps
+            ):
                 sidecar.parity_required_capabilities = [c.strip() for c in raw_caps]
             else:
                 logger.warning(
@@ -2127,15 +2207,11 @@ def _parse_parity_regime_lenient(raw: object) -> tuple[dict[str, Any], str]:
             if not bad_item:
                 parsed[key] = items
         else:
-            errors.append(
-                f"{key} must be a scalar or list of scalars, got {type(raw_v).__name__}"
-            )
+            errors.append(f"{key} must be a scalar or list of scalars, got {type(raw_v).__name__}")
     return parsed, "; ".join(errors)
 
 
-def _parse_str_list_field(
-    raw_val: object, field_name: str, malformed: dict[str, str]
-) -> list[str]:
+def _parse_str_list_field(raw_val: object, field_name: str, malformed: dict[str, str]) -> list[str]:
     """Parse a list-of-non-empty-strings TOML field, recording shape issues in `malformed`."""
     if raw_val is None:
         return []
@@ -2145,9 +2221,7 @@ def _parse_str_list_field(
     out: list[str] = []
     for idx, item in enumerate(raw_val):
         if not isinstance(item, str):
-            malformed[field_name] = (
-                f"entry [{idx}] must be a string, got {type(item).__name__}"
-            )
+            malformed[field_name] = f"entry [{idx}] must be a string, got {type(item).__name__}"
             return []
         stripped = item.strip()
         if not stripped:
@@ -2171,9 +2245,7 @@ def _parse_hypothesis(raw: object, path: Path) -> HypothesisSpec:
     if raw_pilot is None:
         discriminating_pilot = ""
     elif not isinstance(raw_pilot, str):
-        malformed["discriminating_pilot"] = (
-            f"must be a string, got {type(raw_pilot).__name__}"
-        )
+        malformed["discriminating_pilot"] = f"must be a string, got {type(raw_pilot).__name__}"
         discriminating_pilot = ""
     else:
         discriminating_pilot = raw_pilot.strip()
@@ -2184,18 +2256,18 @@ def _parse_hypothesis(raw: object, path: Path) -> HypothesisSpec:
     if has_canonical_source:
         raw_src = raw["which_source_may_lose"]
         if not isinstance(raw_src, str):
-            malformed["which_source_may_lose"] = (
-                f"must be a string, got {type(raw_src).__name__}"
-            )
+            malformed["which_source_may_lose"] = f"must be a string, got {type(raw_src).__name__}"
         else:
             which_source_may_lose = raw_src.strip()
     if has_alias_source:
         raw_alias = raw["source_may_lose"]
         if not isinstance(raw_alias, str):
-            malformed["which_source_may_lose"] = (
-                f"must be a string, got {type(raw_alias).__name__}"
-            )
-        elif has_canonical_source and which_source_may_lose and raw_alias.strip() != which_source_may_lose:
+            malformed["which_source_may_lose"] = f"must be a string, got {type(raw_alias).__name__}"
+        elif (
+            has_canonical_source
+            and which_source_may_lose
+            and raw_alias.strip() != which_source_may_lose
+        ):
             malformed["which_source_may_lose"] = (
                 "conflicting 'which_source_may_lose' and 'source_may_lose' values"
             )
@@ -2207,8 +2279,10 @@ def _parse_hypothesis(raw: object, path: Path) -> HypothesisSpec:
     pitfalls: list[str] = []
     remediations: list[str] = []
 
-    if isinstance(raw_pitfalls, list) and raw_pitfalls and all(
-        isinstance(item, dict) for item in raw_pitfalls
+    if (
+        isinstance(raw_pitfalls, list)
+        and raw_pitfalls
+        and all(isinstance(item, dict) for item in raw_pitfalls)
     ):
         for idx, item in enumerate(raw_pitfalls):
             extra_item_keys = set(item) - {"pitfall", "description", "name", "remediation"}
@@ -2234,9 +2308,7 @@ def _parse_hypothesis(raw: object, path: Path) -> HypothesisSpec:
             pitfalls.append(p_val.strip())
             remediations.append(r_val.strip())
         if raw_remediations is not None:
-            remediations.extend(
-                _parse_str_list_field(raw_remediations, "remediations", malformed)
-            )
+            remediations.extend(_parse_str_list_field(raw_remediations, "remediations", malformed))
     else:
         pitfalls = _parse_str_list_field(raw_pitfalls, "pitfalls", malformed)
         remediations = _parse_str_list_field(raw_remediations, "remediations", malformed)
@@ -2398,12 +2470,8 @@ def _parse_outputs(raw, path: Path) -> OutputsBlock:
         problem = check_root_syntax(value)
         if problem:
             raise SidecarError(f"{path}: [outputs].roots entry {value!r} {problem}")
-    include = (
-        _parse_outputs_glob_list(raw["include"], "include", path) if "include" in raw else ()
-    )
-    exclude = (
-        _parse_outputs_glob_list(raw["exclude"], "exclude", path) if "exclude" in raw else ()
-    )
+    include = _parse_outputs_glob_list(raw["include"], "include", path) if "include" in raw else ()
+    exclude = _parse_outputs_glob_list(raw["exclude"], "exclude", path) if "exclude" in raw else ()
     return OutputsBlock(roots=tuple(roots), include=include, exclude=exclude)
 
 
@@ -2647,9 +2715,7 @@ def _strict_int(
     min_value: int = 1,
 ) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        raise SidecarError(
-            f"{path}: {where} must be an integer, got {type(value).__name__}"
-        )
+        raise SidecarError(f"{path}: {where} must be an integer, got {type(value).__name__}")
     if value < min_value:
         raise SidecarError(f"{path}: {where} must be >= {min_value}, got {value}")
     return value
@@ -2666,9 +2732,7 @@ def _strict_float(
     le: float | None = None,
 ) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise SidecarError(
-            f"{path}: {where} must be a number, got {type(value).__name__}"
-        )
+        raise SidecarError(f"{path}: {where} must be a number, got {type(value).__name__}")
     try:
         num = float(value)
     except OverflowError as exc:
@@ -2743,9 +2807,7 @@ def _parse_stoichiometry_stage(raw, index: int, path: Path) -> StoichiometryStag
 
     name = raw.get("name")
     if not isinstance(name, str) or not _STAGE_NAME_RE.match(name):
-        raise SidecarError(
-            f"{path}: {where}.name must match ^[a-z][a-z0-9_]*$, got {name!r}"
-        )
+        raise SidecarError(f"{path}: {where}.name must match ^[a-z][a-z0-9_]*$, got {name!r}")
 
     kind = raw.get("kind")
     if not isinstance(kind, str) or kind not in STAGE_KINDS:
@@ -2769,9 +2831,7 @@ def _parse_stoichiometry_stage(raw, index: int, path: Path) -> StoichiometryStag
 
     enzyme = raw.get("enzyme", "")
     if not isinstance(enzyme, str):
-        raise SidecarError(
-            f"{path}: {where}.enzyme must be a string, got {type(enzyme).__name__}"
-        )
+        raise SidecarError(f"{path}: {where}.enzyme must be a string, got {type(enzyme).__name__}")
 
     removes_species = _strict_str_tuple(
         path, f"{where}.removes_species", raw.get("removes_species"), default=()
@@ -2818,9 +2878,7 @@ def _parse_stoichiometry_stage(raw, index: int, path: Path) -> StoichiometryStag
         raise SidecarError(f"{path}: {where} (barcode_collision) requires 'barcode_diversity'")
 
     sampling_fraction = (
-        _strict_float(
-            path, f"{where}.sampling_fraction", raw["sampling_fraction"], gt=0.0, le=1.0
-        )
+        _strict_float(path, f"{where}.sampling_fraction", raw["sampling_fraction"], gt=0.0, le=1.0)
         if raw.get("sampling_fraction") is not None
         else None
     )
@@ -2948,9 +3006,7 @@ def _parse_stoichiometry(raw, path: Path) -> StoichiometryBlock:
         else 3.0
     )
     min_template_ratio = (
-        _strict_float(
-            path, "[stoichiometry].min_template_ratio", raw["min_template_ratio"], gt=0.0
-        )
+        _strict_float(path, "[stoichiometry].min_template_ratio", raw["min_template_ratio"], gt=0.0)
         if raw.get("min_template_ratio") is not None
         else 10.0
     )
@@ -2980,9 +3036,7 @@ def _parse_stoichiometry(raw, path: Path) -> StoichiometryBlock:
         seen_names.add(stage.name)
         parsed_stages.append(stage)
 
-    subpools = (
-        _parse_stoichiometry_subpools(raw["subpools"], path) if "subpools" in raw else {}
-    )
+    subpools = _parse_stoichiometry_subpools(raw["subpools"], path) if "subpools" in raw else {}
 
     return StoichiometryBlock(
         stages=tuple(parsed_stages),
@@ -3130,8 +3184,7 @@ def premise_backs_excluded_level(premise: PremiseSpec, key: str, _reason: str = 
     if "." in norm_key:
         parts = [p.strip() for p in norm_key.split(".") if p.strip()]
         if len(parts) >= 2 and all(
-            re.search(rf"(?<![a-z0-9_]){re.escape(part)}(?![a-z0-9_])", haystack)
-            for part in parts
+            re.search(rf"(?<![a-z0-9_]){re.escape(part)}(?![a-z0-9_])", haystack) for part in parts
         ):
             return True
     else:
@@ -3172,13 +3225,9 @@ def _parse_premise_id_tuple(
                 f"(matching {_PREMISE_ID_RE.pattern}), got {item!r}"
             )
         if forbid_id is not None and item == forbid_id:
-            raise SidecarError(
-                f"{path}: {where} cannot reference itself ({forbid_id!r})"
-            )
+            raise SidecarError(f"{path}: {where} cannot reference itself ({forbid_id!r})")
         if item in seen:
-            raise SidecarError(
-                f"{path}: {where} contains duplicate premise ID {item!r}"
-            )
+            raise SidecarError(f"{path}: {where} contains duplicate premise ID {item!r}")
         seen.add(item)
         out.append(item)
     return tuple(out)
@@ -3428,9 +3477,7 @@ def _parse_premises(raw: object, path: Path) -> tuple[PremiseSpec, ...]:
             pid = raw_id
 
         if not _PREMISE_ID_RE.fullmatch(pid):
-            raise SidecarError(
-                f"{path}: {where}.id {pid!r} must match {_PREMISE_ID_RE.pattern}"
-            )
+            raise SidecarError(f"{path}: {where}.id {pid!r} must match {_PREMISE_ID_RE.pattern}")
         if pid in seen_ids:
             raise SidecarError(f"{path}: duplicate premise id {pid!r}")
         seen_ids.add(pid)
@@ -3491,9 +3538,7 @@ def _parse_premises(raw: object, path: Path) -> tuple[PremiseSpec, ...]:
                 )
             raw_date = entry["date"]
             if isinstance(raw_date, datetime):
-                raise SidecarError(
-                    f"{path}: {where}.date must be YYYY-MM-DD date, not datetime"
-                )
+                raise SidecarError(f"{path}: {where}.date must be YYYY-MM-DD date, not datetime")
             if isinstance(raw_date, date):
                 parsed_date = raw_date.isoformat()
             elif isinstance(raw_date, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_date.strip()):
@@ -3534,9 +3579,7 @@ def _parse_premises(raw: object, path: Path) -> tuple[PremiseSpec, ...]:
                     )
                 source = raw_source.strip()
         if decided_by == "inherited" and not source:
-            raise SidecarError(
-                f"{path}: {where}.source is required when decided_by='inherited'"
-            )
+            raise SidecarError(f"{path}: {where}.source is required when decided_by='inherited'")
 
         sensitivity_check: str | None = None
         if "sensitivity_check" in entry and entry["sensitivity_check"] is not None:
@@ -3572,22 +3615,30 @@ def _parse_premises(raw: object, path: Path) -> tuple[PremiseSpec, ...]:
     return tuple(parsed)
 
 
-def _parse_outcomes(data: dict, path: Path | None = None) -> dict[str, OutcomeSpec]:
-    outcomes_data = data.get("outcomes", {})
+def _parse_outcomes_map(
+    outcomes_data: Any,
+    path: Path | None = None,
+    *,
+    prefix: str = "outcomes",
+) -> dict[str, OutcomeSpec]:
+    if outcomes_data is None:
+        return {}
+    if not isinstance(outcomes_data, dict):
+        raise SidecarError(f"{path}: [{prefix}] must be a table")
     parsed: dict[str, OutcomeSpec] = {}
     for label, spec in outcomes_data.items():
         if not isinstance(spec, dict):
-            raise SidecarError(f"{path}: [outcomes.{label}] must be a table")
+            raise SidecarError(f"{path}: [{prefix}.{label}] must be a table")
         raw_tc = spec.get("threshold_convention", "")
         if raw_tc is not None and not isinstance(raw_tc, str):
             raise SidecarError(
-                f"{path}: [outcomes.{label}].threshold_convention must be a string, "
+                f"{path}: [{prefix}.{label}].threshold_convention must be a string, "
                 f"got {type(raw_tc).__name__}"
             )
         raw_tcv = spec.get("threshold_convention_version", "")
         if raw_tcv is not None and not isinstance(raw_tcv, str):
             raise SidecarError(
-                f"{path}: [outcomes.{label}].threshold_convention_version must be a string, "
+                f"{path}: [{prefix}.{label}].threshold_convention_version must be a string, "
                 f"got {type(raw_tcv).__name__}"
             )
         parsed[label] = OutcomeSpec(
@@ -3599,7 +3650,7 @@ def _parse_outcomes(data: dict, path: Path | None = None) -> dict[str, OutcomeSp
             source=spec.get("source", ""),
             multiple_comparisons_correction=spec.get("multiple_comparisons_correction", ""),
             premises=_parse_premise_id_tuple(
-                spec.get("premises"), f"outcomes.{label}.premises", path
+                spec.get("premises"), f"{prefix}.{label}.premises", path
             ),
             threshold_convention=(raw_tc or "").strip(),
             threshold_convention_version=(raw_tcv or "").strip(),
@@ -3607,14 +3658,16 @@ def _parse_outcomes(data: dict, path: Path | None = None) -> dict[str, OutcomeSp
     return parsed
 
 
+def _parse_outcomes(data: dict, path: Path | None = None) -> dict[str, OutcomeSpec]:
+    return _parse_outcomes_map(data.get("outcomes", {}), path, prefix="outcomes")
+
+
 def _opt_strict_str(raw: dict, key: str, path: Path, section: str) -> str:
     if key not in raw or raw[key] is None:
         return ""
     val = raw[key]
     if not isinstance(val, str):
-        raise SidecarError(
-            f"{path}: {section}.{key} must be a string, got {type(val).__name__}"
-        )
+        raise SidecarError(f"{path}: {section}.{key} must be a string, got {type(val).__name__}")
     return val.strip()
 
 
@@ -3631,15 +3684,11 @@ def _parse_strict_str_tuple(
         s = raw.strip()
         return (s,) if s else ()
     if not isinstance(raw, list):
-        raise SidecarError(
-            f"{path}: {where} must be a list of strings, got {type(raw).__name__}"
-        )
+        raise SidecarError(f"{path}: {where} must be a list of strings, got {type(raw).__name__}")
     out: list[str] = []
     for idx, item in enumerate(raw):
         if not isinstance(item, str) or not item.strip():
-            raise SidecarError(
-                f"{path}: {where}[{idx}] must be a non-empty string, got {item!r}"
-            )
+            raise SidecarError(f"{path}: {where}[{idx}] must be a non-empty string, got {item!r}")
         out.append(item.strip())
     return tuple(out)
 
@@ -4016,9 +4065,7 @@ def _parse_factors_and_exclusions(
             elif isinstance(levels, str):
                 declared[str(factor)] = [levels]
             else:
-                raise SidecarError(
-                    f"{path}: {where}.{factor} must be a list of level names"
-                )
+                raise SidecarError(f"{path}: {where}.{factor} must be a list of level names")
 
     def _merge_excluded(src: object, where: str) -> None:
         if src is None:
@@ -4233,7 +4280,11 @@ def _struct_row_projection(
             if isinstance(result_schema, dict) and isinstance(result_schema.get(k), dict)
             else None
         )
-        expr = _sql_struct_expr(v, schema_dict=sub_schema) if isinstance(v, dict) else _sql_scalar_expr(v)
+        expr = (
+            _sql_struct_expr(v, schema_dict=sub_schema)
+            if isinstance(v, dict)
+            else _sql_scalar_expr(v)
+        )
         parts.append(f"{expr} AS {_quote_sql_ident(k)}")
     if result_schema:
         for k, spec_val in result_schema.items():
@@ -4396,11 +4447,7 @@ def compute_continuous_evalue(
                     u0 = z0 / scale
                     u1 = z1 / scale
                     diff = u0 * u0 - u1 * u1
-                    log_e = (
-                        log_scale
-                        if diff == 0.0
-                        else log_scale + 0.5 * scale * (scale * diff)
-                    )
+                    log_e = log_scale if diff == 0.0 else log_scale + 0.5 * scale * (scale * diff)
             elif not math.isfinite(z0) and math.isfinite(z1):
                 log_e = 700.0
             elif math.isfinite(z0) and not math.isfinite(z1):
@@ -5057,9 +5104,7 @@ def snapshot_sidecar_file(
     if run_id:
         try:
             parsed = parse_sidecar(Path(sidecar_path))
-            snapshot_sidecar_declaration(
-                parsed, catalog_dir, run_id=run_id, sha256=target_sha
-            )
+            snapshot_sidecar_declaration(parsed, catalog_dir, run_id=run_id, sha256=target_sha)
         except Exception as e:  # noqa: BLE001 -- best-effort supplementary per-run pointer
             logger.debug("Could not write per-run sidecar snapshot for %s: %s", run_id, e)
     return dest
@@ -5176,13 +5221,9 @@ def resolve_sidecar_for_run(
         if path_obj.is_file():
             sidecar = parse_sidecar(path_obj)
             if catalog_dir is not None:
-                snapshot_sidecar_file(
-                    path_obj, catalog_dir, sha256=sidecar_sha256, run_id=run_id
-                )
+                snapshot_sidecar_file(path_obj, catalog_dir, sha256=sidecar_sha256, run_id=run_id)
             return sidecar
-    return load_frozen_sidecar(
-        catalog_dir, sidecar_sha256=sidecar_sha256, run_id=run_id, db=db
-    )
+    return load_frozen_sidecar(catalog_dir, sidecar_sha256=sidecar_sha256, run_id=run_id, db=db)
 
 
 def is_in_enforced_dir(script_path: Path) -> bool:
@@ -5253,7 +5294,11 @@ def evaluate_adversarial_check_detailed(
     when a declared check could not be evaluated (status None), or "" otherwise. The error lets
     the runner record the failure in outcome_error_reason instead of dropping it silently.
     """
-    if not outcome_label or outcome_label in ("error", "unknown", "invalid_measurement", "invariant_fail") or not result:
+    if (
+        not outcome_label
+        or outcome_label in ("error", "unknown", "invalid_measurement", "invariant_fail")
+        or not result
+    ):
         return None, ""
     spec = sidecar.outcomes.get(outcome_label)
     check = getattr(spec, "adversarial_check", None) if spec else None
@@ -5269,13 +5314,74 @@ def evaluate_adversarial_check_detailed(
     return ("passed" if value else "fired"), ""
 
 
+def evaluate_stage_outcomes(sidecar: Sidecar, result: dict) -> tuple[dict[str, str], str | None]:
+    """Evaluate `[stages.<name>.outcomes.*]` before top-level `[outcomes.*]` (#7096 P2).
+
+    Returns ``(stage_outcomes, blocking_failed_stage)`` where ``blocking_failed_stage`` is the
+    first stage whose outcome evaluated to ``"fail"`` (unless stage recovery is permitted).
+    """
+    if not sidecar.stages or not result:
+        return {}, None
+    stage_outcomes: dict[str, str] = {}
+    first_failed_stage: str | None = None
+    blocking_failed_stage: str | None = None
+    stages_payload = result.get("stages") if isinstance(result.get("stages"), dict) else {}
+    con = duckdb.connect(":memory:")
+    try:
+        for st_name, st_spec in sidecar.stages.items():
+            if not st_spec.outcomes:
+                continue
+            st_sub = stages_payload.get(st_name) if isinstance(stages_payload, dict) else None
+            st_data = {**result, **st_sub} if isinstance(st_sub, dict) else result
+            st_schema = st_spec.result_schema or sidecar.result_schema
+            matched = "unknown"
+            for label, spec in st_spec.outcomes.items():
+                try:
+                    value = _condition_value(
+                        spec.condition, st_data, con=con, result_schema=st_schema
+                    )
+                    if value:
+                        matched = label
+                        break
+                except Exception as e:
+                    raise SidecarError(
+                        f"Failed to evaluate stage {st_name!r} outcome '{label}': {e}"
+                    ) from e
+            stage_outcomes[st_name] = matched
+            if matched == "fail":
+                if first_failed_stage is None:
+                    first_failed_stage = st_name
+                if (
+                    not st_spec.allow_stage_fail
+                    and not sidecar.allow_stage_fail
+                    and blocking_failed_stage is None
+                ):
+                    blocking_failed_stage = st_name
+    finally:
+        con.close()
+    return stage_outcomes, (
+        blocking_failed_stage if blocking_failed_stage is not None else first_failed_stage
+    )
+
+
 def evaluate_outcome(sidecar: Sidecar, result: dict) -> str:
-    """Evaluate DuckDB SQL fragments against result dict; return matching label or 'unknown'.
+    """Evaluate `[stages.<name>.outcomes]` then top-level `[outcomes]`; return matching label or 'unknown'.
 
     Nested dict fields are addressable with dotted struct access (`a.b`); see _condition_value.
 
     Raises SidecarError if a SQL condition is malformed.
     """
+    if sidecar.stages and result:
+        stage_outcomes, failed_stage = evaluate_stage_outcomes(sidecar, result)
+        if (
+            failed_stage is not None
+            and not sidecar.allow_stage_fail
+            and not sidecar.stages[failed_stage].allow_stage_fail
+        ):
+            return "fail"
+        if not sidecar.outcomes and stage_outcomes:
+            return "fail" if failed_stage is not None else "pass"
+
     if not sidecar.outcomes or not result:
         return "unknown"
 

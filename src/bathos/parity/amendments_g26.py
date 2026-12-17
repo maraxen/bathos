@@ -16,6 +16,7 @@ doi:10.1525/collabra.117094; spec §3.17.7, §2.5 — no rule changes):
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
@@ -34,9 +35,11 @@ import numpy as np
 from bathos.observations import get_observation
 from bathos.parity.exit_shim import ExitShimError, load_loaded_files
 from bathos.parity.grader_core import GradeContext, _aware
-from bathos.parity.grader_kinds import decisions_equal, resolve_decision_fn
+from bathos.parity.grader_kinds import _nc_path, decisions_equal, resolve_decision_fn
 from bathos.parity.judgement import (
     JudgementError,
+    parse_actor,
+    same_actor,
     validate_recorded_judgement_without_actor_check,
 )
 from bathos.parity.ledger import KIND_DECLARATION, KIND_DISCREPANCY
@@ -48,6 +51,11 @@ from bathos.parity.schema import (
     normalize_repo_url,
 )
 from bathos.parity.sealed_dump import SealedDumpError, compute_sealed_dump_floor
+from bathos.parity.selectors import (
+    SelectorEmptyMatchError,
+    SelectorSchemaError,
+    resolve_cell_selector,
+)
 from bathos.parity.store import ParityStore
 from bathos.schema import Run
 
@@ -56,6 +64,7 @@ OWNED_G_CODES: frozenset[str] = frozenset({"G26"})
 ROUTE_V = "V"
 ROUTE_P = "P"
 ROUTE_R = "R"
+ROUTE_NC_TIGHTEN = "NC-Tighten"
 
 STANDARD_FLOOR_MULTIPLE = 4.0
 STANDARD_DRIFT_MAX_AGE_DAYS = 30
@@ -189,7 +198,9 @@ def _cells_for_use(decl: Mapping[str, Any], use_id: str) -> tuple[str, ...]:
     )
 
 
-def _cells_for_tolerance(decl: Mapping[str, Any], tol_id: str, tol_obj: Mapping[str, Any] | None = None) -> tuple[str, ...]:
+def _cells_for_tolerance(
+    decl: Mapping[str, Any], tol_id: str, tol_obj: Mapping[str, Any] | None = None
+) -> tuple[str, ...]:
     cids: set[str] = set()
     applies_to = set(str(x) for x in (tol_obj or {}).get("applies_to", ()) or ())
     for pc in decl.get("cell_plan", ()) or ():
@@ -231,14 +242,124 @@ def _normalize_negative_controls(use_obj: Mapping[str, Any]) -> Any:
         raw_list = use_obj.get("negative_controls")
         if not isinstance(raw_list, Sequence) or isinstance(raw_list, (str, bytes)):
             return ("plural", raw_list)
-        norm_items = [
-            dict(item) if isinstance(item, Mapping) else item
-            for item in raw_list
-        ]
+        norm_items = [dict(item) if isinstance(item, Mapping) else item for item in raw_list]
         norm_items.sort(key=lambda x: str(x.get("id", "")) if isinstance(x, Mapping) else str(x))
         return ("plural", norm_items)
     neg = use_obj.get("negative_control")
     return ("singular", dict(neg) if isinstance(neg, Mapping) else neg)
+
+
+def _classify_nc_item_route(
+    old_nc: Mapping[str, Any],
+    new_nc: Mapping[str, Any],
+    *,
+    use_id: str,
+    old_cell_plan: Sequence[Mapping[str, Any]] = (),
+    new_cell_plan: Sequence[Mapping[str, Any]] = (),
+) -> str | None:
+    """Classify a negative_control change into ``ROUTE_NC_TIGHTEN``, ``ROUTE_P``, or ``None`` (legacy #4097)."""
+    old_ec = old_nc.get("expect_cells")
+    new_ec = new_nc.get("expect_cells")
+    has_expect_fields = any(
+        nc.get(k) is not None
+        for nc in (old_nc, new_nc)
+        for k in ("expect_cells", "expect_cells_mode", "domain_scope")
+    )
+    if not has_expect_fields:
+        return None
+
+    for nc_field in ("kind", "impl", "expect"):
+        if old_nc.get(nc_field) != new_nc.get(nc_field):
+            return ROUTE_P
+
+    if old_ec is None and new_ec is not None:
+        return ROUTE_NC_TIGHTEN
+    if old_ec is not None and new_ec is None:
+        return ROUTE_P
+
+    old_ds = str(old_nc.get("domain_scope") or "agreeing_only")
+    new_ds = str(new_nc.get("domain_scope") or "agreeing_only")
+    if old_ds != new_ds:
+        return ROUTE_P
+
+    if old_ec is not None and new_ec is not None:
+        old_use_cells = [
+            c
+            for c in old_cell_plan
+            if isinstance(c, Mapping) and str(c.get("use_id", "")) == use_id
+        ]
+        new_use_cells = [
+            c
+            for c in new_cell_plan
+            if isinstance(c, Mapping) and str(c.get("use_id", "")) == use_id
+        ]
+        if old_use_cells and new_use_cells:
+            try:
+                old_resolved = resolve_cell_selector(old_ec, old_use_cells, allow_domain_scope=True)
+                new_resolved = resolve_cell_selector(new_ec, new_use_cells, allow_domain_scope=True)
+            except (SelectorSchemaError, SelectorEmptyMatchError):
+                return ROUTE_P
+            if old_resolved != new_resolved:
+                return ROUTE_P
+        elif canonical_json(old_ec) != canonical_json(new_ec):
+            return ROUTE_P
+
+    old_mode = str(old_nc.get("expect_cells_mode") or "exact")
+    new_mode = str(new_nc.get("expect_cells_mode") or "exact")
+    if old_mode == "subset" and new_mode == "exact":
+        return ROUTE_NC_TIGHTEN
+    if old_mode == "exact" and new_mode == "subset":
+        return ROUTE_P
+    return ROUTE_P
+
+
+def _classify_negative_control_route(
+    *,
+    use_id: str,
+    old_u: Mapping[str, Any],
+    new_u: Mapping[str, Any],
+    old_cell_plan: Sequence[Mapping[str, Any]] = (),
+    new_cell_plan: Sequence[Mapping[str, Any]] = (),
+) -> str | None:
+    if ("negative_controls" in old_u) != ("negative_controls" in new_u):
+        return ROUTE_P
+    if "negative_controls" in old_u and "negative_controls" in new_u:
+        old_list = [x for x in (old_u.get("negative_controls") or ()) if isinstance(x, Mapping)]
+        new_list = [x for x in (new_u.get("negative_controls") or ()) if isinstance(x, Mapping)]
+        old_by_id = {str(x.get("id", "")): x for x in old_list}
+        new_by_id = {str(x.get("id", "")): x for x in new_list}
+        if set(old_by_id) != set(new_by_id):
+            return ROUTE_P
+        routes = [
+            _classify_nc_item_route(
+                old_by_id[nc_id],
+                new_by_id[nc_id],
+                use_id=use_id,
+                old_cell_plan=old_cell_plan,
+                new_cell_plan=new_cell_plan,
+            )
+            for nc_id in sorted(old_by_id)
+            if old_by_id[nc_id] != new_by_id[nc_id]
+        ]
+        if not routes:
+            return None
+        if ROUTE_P in routes:
+            return ROUTE_P
+        if all(r is None for r in routes):
+            return None
+        return ROUTE_NC_TIGHTEN
+
+    old_nc = old_u.get("negative_control")
+    new_nc = new_u.get("negative_control")
+    if not isinstance(old_nc, Mapping) or not isinstance(new_nc, Mapping):
+        return ROUTE_P
+    return _classify_nc_item_route(
+        old_nc,
+        new_nc,
+        use_id=use_id,
+        old_cell_plan=old_cell_plan,
+        new_cell_plan=new_cell_plan,
+    )
 
 
 def _extract_use_diff_entries(
@@ -248,6 +369,8 @@ def _extract_use_diff_entries(
     new_u: Mapping[str, Any],
     scope_cells: tuple[str, ...],
     prefix: str = "use",
+    old_cell_plan: Sequence[Mapping[str, Any]] = (),
+    new_cell_plan: Sequence[Mapping[str, Any]] = (),
 ) -> list[AmendmentEntry]:
     entries: list[AmendmentEntry] = []
     if old_u.get("parity_kind") != new_u.get("parity_kind"):
@@ -297,8 +420,16 @@ def _extract_use_diff_entries(
 
     # Numeric & acceptance parameters
     if _is_num(old_u.get("floor_multiple")) or _is_num(new_u.get("floor_multiple")):
-        old_fm = float(old_u["floor_multiple"]) if _is_num(old_u.get("floor_multiple")) else STANDARD_FLOOR_MULTIPLE
-        new_fm = float(new_u["floor_multiple"]) if _is_num(new_u.get("floor_multiple")) else STANDARD_FLOOR_MULTIPLE
+        old_fm = (
+            float(old_u["floor_multiple"])
+            if _is_num(old_u.get("floor_multiple"))
+            else STANDARD_FLOOR_MULTIPLE
+        )
+        new_fm = (
+            float(new_u["floor_multiple"])
+            if _is_num(new_u.get("floor_multiple"))
+            else STANDARD_FLOOR_MULTIPLE
+        )
         if new_fm > old_fm + 1e-12:
             entries.append(
                 AmendmentEntry(
@@ -420,11 +551,18 @@ def _extract_use_diff_entries(
             )
 
     if _normalize_negative_controls(old_u) != _normalize_negative_controls(new_u):
+        nc_route = _classify_negative_control_route(
+            use_id=use_id,
+            old_u=old_u,
+            new_u=new_u,
+            old_cell_plan=old_cell_plan,
+            new_cell_plan=new_cell_plan,
+        )
         entries.append(
             AmendmentEntry(
                 entry_id=f"{prefix}:{use_id}.negative_control",
                 kind="negative_control",
-                route=None,
+                route=nc_route,
                 status="uncleared",
                 from_baseline_diff=True,
                 scope_cell_ids=scope_cells,
@@ -433,7 +571,7 @@ def _extract_use_diff_entries(
                     f"use {use_id!r} negative control(s) changed from "
                     f"{_normalize_negative_controls(old_u)!r} to {_normalize_negative_controls(new_u)!r}"
                 ),
-                evidence={},
+                evidence={"use_id": use_id},
             )
         )
 
@@ -450,7 +588,11 @@ def _extract_use_diff_entries(
                 nm = new_mut.get(dt)
                 if isinstance(om, Mapping) and isinstance(nm, Mapping):
                     for k in ("atol", "rtol"):
-                        if _is_num(om.get(k)) and _is_num(nm.get(k)) and float(nm[k]) > float(om[k]) + 1e-18:
+                        if (
+                            _is_num(om.get(k))
+                            and _is_num(nm.get(k))
+                            and float(nm[k]) > float(om[k]) + 1e-18
+                        ):
                             loosened_mut = True
             if loosened_mut:
                 entries.append(
@@ -466,7 +608,9 @@ def _extract_use_diff_entries(
                         evidence={},
                     )
                 )
-        if isinstance(old_pa.get("fallback_use"), Mapping) and isinstance(new_pa.get("fallback_use"), Mapping):
+        if isinstance(old_pa.get("fallback_use"), Mapping) and isinstance(
+            new_pa.get("fallback_use"), Mapping
+        ):
             entries.extend(
                 _extract_use_diff_entries(
                     use_id=f"{use_id}.pa_fallback",
@@ -480,21 +624,26 @@ def _extract_use_diff_entries(
     # Any other numeric acceptance parameters on use
     handled_num = {"floor_multiple", "threshold", "delta", "alpha", "min_n"}
     for key in sorted(set(old_u) | set(new_u)):
-        if key in _USE_NON_CRITERIA_KEYS or key in handled_num or key in (
-            "parity_kind",
-            "metric",
-            "decision_fn",
-            "decision_function",
-            "decision",
-            "multiplicity",
-            "interval",
-            "procedure",
-            "independent_unit",
-            "paired",
-            "alternative",
-            "negative_control",
-            "negative_controls",
-            "precision_amplification",
+        if (
+            key in _USE_NON_CRITERIA_KEYS
+            or key in handled_num
+            or key
+            in (
+                "parity_kind",
+                "metric",
+                "decision_fn",
+                "decision_function",
+                "decision",
+                "multiplicity",
+                "interval",
+                "procedure",
+                "independent_unit",
+                "paired",
+                "alternative",
+                "negative_control",
+                "negative_controls",
+                "precision_amplification",
+            )
         ):
             continue
         ov = old_u.get(key)
@@ -523,7 +672,11 @@ def _is_reference_owned_by_us(
 ) -> bool:
     if old_ref.get("in_house") is True or new_ref.get("in_house") is True:
         return True
-    impl_repo = (decl.get("implementation") or {}).get("repo") if isinstance(decl.get("implementation"), Mapping) else None
+    impl_repo = (
+        (decl.get("implementation") or {}).get("repo")
+        if isinstance(decl.get("implementation"), Mapping)
+        else None
+    )
     new_ident = _as_mapping(new_ref.get("identity"))
     old_ident = _as_mapping(old_ref.get("identity"))
     ref_repo = new_ident.get("repo") or old_ident.get("repo")
@@ -535,8 +688,16 @@ def _classify_reference_diff(
     new_decl: Mapping[str, Any],
 ) -> list[AmendmentEntry]:
     entries: list[AmendmentEntry] = []
-    old_refs = {str(r["id"]): r for r in old_decl.get("reference", ()) or () if isinstance(r, Mapping) and r.get("id")}
-    new_refs = {str(r["id"]): r for r in new_decl.get("reference", ()) or () if isinstance(r, Mapping) and r.get("id")}
+    old_refs = {
+        str(r["id"]): r
+        for r in old_decl.get("reference", ()) or ()
+        if isinstance(r, Mapping) and r.get("id")
+    }
+    new_refs = {
+        str(r["id"]): r
+        for r in new_decl.get("reference", ()) or ()
+        if isinstance(r, Mapping) and r.get("id")
+    }
 
     old_rs = _as_mapping(old_decl.get("reference_set"))
     new_rs = _as_mapping(new_decl.get("reference_set"))
@@ -596,15 +757,23 @@ def _classify_reference_diff(
             continue
 
         rkind = str(new_r.get("kind", ""))
-        weights_changed = dict(old_w) != dict(new_w) or old_ident.get("weights_sha256") != new_ident.get("weights_sha256")
+        weights_changed = dict(old_w) != dict(new_w) or old_ident.get(
+            "weights_sha256"
+        ) != new_ident.get("weights_sha256")
         r_eligible = False
         reason_detail = f"reference {rid!r} pin/identity changed"
 
         if rkind == "upstream_live":
-            is_release_old = "package" in old_ident or "version" in old_ident or "artifact_sha256" in old_ident
-            is_release_new = "package" in new_ident or "version" in new_ident or "artifact_sha256" in new_ident
+            is_release_old = (
+                "package" in old_ident or "version" in old_ident or "artifact_sha256" in old_ident
+            )
+            is_release_new = (
+                "package" in new_ident or "version" in new_ident or "artifact_sha256" in new_ident
+            )
             if not is_release_old and not is_release_new:
-                if _repos_equal(old_ident.get("repo"), new_ident.get("repo")) and old_ident.get("commit") != new_ident.get("commit"):
+                if _repos_equal(old_ident.get("repo"), new_ident.get("repo")) and old_ident.get(
+                    "commit"
+                ) != new_ident.get("commit"):
                     r_eligible = True
             elif is_release_old and is_release_new:
                 pkg_old = old_ident.get("package") or old_ident.get("distribution")
@@ -615,12 +784,16 @@ def _classify_reference_diff(
                 ):
                     r_eligible = True
         elif rkind == "sealed_dump":
-            if old_ident.get("upstream_commit") != new_ident.get("upstream_commit") and old_ident.get("dump_sha256") != new_ident.get("dump_sha256"):
+            if old_ident.get("upstream_commit") != new_ident.get(
+                "upstream_commit"
+            ) and old_ident.get("dump_sha256") != new_ident.get("dump_sha256"):
                 r_eligible = True
             else:
                 reason_detail = f"sealed_dump {rid!r} changed at same upstream_commit (not Route R)"
         elif rkind == "reference_implementation":
-            if _repos_equal(old_ident.get("repo"), new_ident.get("repo")) and old_ident.get("commit") != new_ident.get("commit"):
+            if _repos_equal(old_ident.get("repo"), new_ident.get("repo")) and old_ident.get(
+                "commit"
+            ) != new_ident.get("commit"):
                 if not _is_reference_owned_by_us(old_r, new_r, new_decl):
                     r_eligible = True
                 else:
@@ -634,7 +807,10 @@ def _classify_reference_diff(
         entries.append(
             AmendmentEntry(
                 entry_id=f"reference:{rid}",
-                kind="reference_pin" if rkind in ("upstream_live", "sealed_dump", "reference_implementation", "own_prior_version") else "reference_source",
+                kind="reference_pin"
+                if rkind
+                in ("upstream_live", "sealed_dump", "reference_implementation", "own_prior_version")
+                else "reference_source",
                 route=ROUTE_R if r_eligible else None,
                 status="uncleared",
                 from_baseline_diff=True,
@@ -748,15 +924,33 @@ def classify_declaration_diff(
         )
 
     # Tolerances
-    old_tols = {str(t["id"]): t for t in old_decl.get("tolerance", ()) or () if isinstance(t, Mapping) and t.get("id")}
-    new_tols = {str(t["id"]): t for t in new_decl.get("tolerance", ()) or () if isinstance(t, Mapping) and t.get("id")}
+    old_tols = {
+        str(t["id"]): t
+        for t in old_decl.get("tolerance", ()) or ()
+        if isinstance(t, Mapping) and t.get("id")
+    }
+    new_tols = {
+        str(t["id"]): t
+        for t in new_decl.get("tolerance", ()) or ()
+        if isinstance(t, Mapping) and t.get("id")
+    }
     for tid, old_t in old_tols.items():
         new_t = new_tols.get(tid)
         if new_t is None:
             continue
-        scope_cells = _cells_for_tolerance(new_decl, tid, new_t) or _cells_for_tolerance(old_decl, tid, old_t)
-        old_fm = float(old_t["floor_multiple"]) if _is_num(old_t.get("floor_multiple")) else STANDARD_FLOOR_MULTIPLE
-        new_fm = float(new_t["floor_multiple"]) if _is_num(new_t.get("floor_multiple")) else STANDARD_FLOOR_MULTIPLE
+        scope_cells = _cells_for_tolerance(new_decl, tid, new_t) or _cells_for_tolerance(
+            old_decl, tid, old_t
+        )
+        old_fm = (
+            float(old_t["floor_multiple"])
+            if _is_num(old_t.get("floor_multiple"))
+            else STANDARD_FLOOR_MULTIPLE
+        )
+        new_fm = (
+            float(new_t["floor_multiple"])
+            if _is_num(new_t.get("floor_multiple"))
+            else STANDARD_FLOOR_MULTIPLE
+        )
         fm_raised = new_fm > old_fm + 1e-12
         if fm_raised:
             entries.append(
@@ -779,7 +973,11 @@ def classify_declaration_diff(
         old_basis = str(old_t.get("basis", ""))
         new_basis = str(new_t.get("basis", ""))
         widened = (new_atol > old_atol + 1e-18) or (new_rtol > old_rtol + 1e-18)
-        basis_changed_non_tighter = old_basis != new_basis and not (new_atol <= old_atol + 1e-18 and new_rtol <= old_rtol + 1e-18 and new_basis == "decomposition_floor")
+        basis_changed_non_tighter = old_basis != new_basis and not (
+            new_atol <= old_atol + 1e-18
+            and new_rtol <= old_rtol + 1e-18
+            and new_basis == "decomposition_floor"
+        )
         if widened or basis_changed_non_tighter:
             can_route_v = new_basis == "decomposition_floor" and not fm_raised
             entries.append(
@@ -797,18 +995,45 @@ def classify_declaration_diff(
             )
 
     # Uses
-    old_uses = {str(u["id"]): u for u in old_decl.get("use", ()) or () if isinstance(u, Mapping) and u.get("id")}
-    new_uses = {str(u["id"]): u for u in new_decl.get("use", ()) or () if isinstance(u, Mapping) and u.get("id")}
+    old_uses = {
+        str(u["id"]): u
+        for u in old_decl.get("use", ()) or ()
+        if isinstance(u, Mapping) and u.get("id")
+    }
+    new_uses = {
+        str(u["id"]): u
+        for u in new_decl.get("use", ()) or ()
+        if isinstance(u, Mapping) and u.get("id")
+    }
+    old_cell_plan = [c for c in old_decl.get("cell_plan", ()) or () if isinstance(c, Mapping)]
+    new_cell_plan = [c for c in new_decl.get("cell_plan", ()) or () if isinstance(c, Mapping)]
     for uid, old_u in old_uses.items():
         new_u = new_uses.get(uid)
         if new_u is None:
             continue
         scope_cells = _cells_for_use(new_decl, uid) or _cells_for_use(old_decl, uid)
-        entries.extend(_extract_use_diff_entries(use_id=uid, old_u=old_u, new_u=new_u, scope_cells=scope_cells))
+        entries.extend(
+            _extract_use_diff_entries(
+                use_id=uid,
+                old_u=old_u,
+                new_u=new_u,
+                scope_cells=scope_cells,
+                old_cell_plan=old_cell_plan,
+                new_cell_plan=new_cell_plan,
+            )
+        )
 
     # Cell plan: deleted/de-counted/modified cells (added cells are free!)
-    old_cells = {_cell_id_for_plan(pc): pc for pc in old_decl.get("cell_plan", ()) or () if isinstance(pc, Mapping)}
-    new_cells = {_cell_id_for_plan(pc): pc for pc in new_decl.get("cell_plan", ()) or () if isinstance(pc, Mapping)}
+    old_cells = {
+        _cell_id_for_plan(pc): pc
+        for pc in old_decl.get("cell_plan", ()) or ()
+        if isinstance(pc, Mapping)
+    }
+    new_cells = {
+        _cell_id_for_plan(pc): pc
+        for pc in new_decl.get("cell_plan", ()) or ()
+        if isinstance(pc, Mapping)
+    }
     for cid, old_c in old_cells.items():
         new_c = new_cells.get(cid)
         if new_c is None:
@@ -829,7 +1054,9 @@ def classify_declaration_diff(
                     json.dumps(nc.get("axis_value"), sort_keys=True),
                     str(nc.get("pairing")),
                 )
-                if nsig == sig and DATA_TIER_RANK.get(str(nc.get("data_tier", "toy")), 0) >= DATA_TIER_RANK.get(str(old_c.get("data_tier", "toy")), 0):
+                if nsig == sig and DATA_TIER_RANK.get(
+                    str(nc.get("data_tier", "toy")), 0
+                ) >= DATA_TIER_RANK.get(str(old_c.get("data_tier", "toy")), 0):
                     upgraded = True
                     break
             if not upgraded:
@@ -877,9 +1104,19 @@ def classify_declaration_diff(
                         evidence={},
                     )
                 )
-        old_incompat = old_c.get("incompatibility") if isinstance(old_c.get("incompatibility"), Mapping) else {}
-        new_incompat = new_c.get("incompatibility") if isinstance(new_c.get("incompatibility"), Mapping) else {}
-        if isinstance(old_incompat.get("fallback_use"), Mapping) and isinstance(new_incompat.get("fallback_use"), Mapping):
+        old_incompat = (
+            old_c.get("incompatibility")
+            if isinstance(old_c.get("incompatibility"), Mapping)
+            else {}
+        )
+        new_incompat = (
+            new_c.get("incompatibility")
+            if isinstance(new_c.get("incompatibility"), Mapping)
+            else {}
+        )
+        if isinstance(old_incompat.get("fallback_use"), Mapping) and isinstance(
+            new_incompat.get("fallback_use"), Mapping
+        ):
             entries.extend(
                 _extract_use_diff_entries(
                     use_id=f"{cid}.fallback_use",
@@ -891,10 +1128,19 @@ def classify_declaration_diff(
             )
         old_tid = old_c.get("tolerance_id")
         new_tid = new_c.get("tolerance_id")
-        if old_tid != new_tid and old_tid and new_tid and old_tid in old_tols and new_tid in new_tols:
+        if (
+            old_tid != new_tid
+            and old_tid
+            and new_tid
+            and old_tid in old_tols
+            and new_tid in new_tols
+        ):
             ot = old_tols[str(old_tid)]
             nt = new_tols[str(new_tid)]
-            if float(nt.get("atol", 0.0)) > float(ot.get("atol", 0.0)) + 1e-18 or float(nt.get("rtol", 0.0)) > float(ot.get("rtol", 0.0)) + 1e-18:
+            if (
+                float(nt.get("atol", 0.0)) > float(ot.get("atol", 0.0)) + 1e-18
+                or float(nt.get("rtol", 0.0)) > float(ot.get("rtol", 0.0)) + 1e-18
+            ):
                 entries.append(
                     AmendmentEntry(
                         entry_id=f"tolerance:{new_tid}",
@@ -905,12 +1151,19 @@ def classify_declaration_diff(
                         scope_cell_ids=(cid,),
                         record_level=False,
                         detail=f"cell {cid} switched to looser tolerance {new_tid!r}",
-                        evidence={"tol_id": str(new_tid), "allowed_floor_multiple": float(ot.get("floor_multiple", STANDARD_FLOOR_MULTIPLE))},
+                        evidence={
+                            "tol_id": str(new_tid),
+                            "allowed_floor_multiple": float(
+                                ot.get("floor_multiple", STANDARD_FLOOR_MULTIPLE)
+                            ),
+                        },
                     )
                 )
 
     # Waivers added
-    old_waivers = {_waiver_key(w) for w in old_decl.get("waiver", ()) or () if isinstance(w, Mapping)}
+    old_waivers = {
+        _waiver_key(w) for w in old_decl.get("waiver", ()) or () if isinstance(w, Mapping)
+    }
     for idx, w in enumerate(new_decl.get("waiver", ()) or ()):
         if not isinstance(w, Mapping):
             continue
@@ -932,6 +1185,32 @@ def classify_declaration_diff(
 
     # Reference sources & pins
     entries.extend(_classify_reference_diff(old_decl, new_decl))
+
+    # [reference_settings.*] deviation guard (#7096 P1)
+    old_rs = _as_mapping(old_decl.get("reference_settings"))
+    new_rs = _as_mapping(new_decl.get("reference_settings"))
+    for sid in sorted(set(old_rs) | set(new_rs)):
+        sid_s = str(sid).strip()
+        if not sid_s:
+            continue
+        old_row = old_rs.get(sid)
+        new_row = new_rs.get(sid)
+        old_can = canonical_json(old_row) if isinstance(old_row, Mapping) else None
+        new_can = canonical_json(new_row) if isinstance(new_row, Mapping) else None
+        if old_can != new_can:
+            entries.append(
+                AmendmentEntry(
+                    entry_id=f"reference_settings.{sid_s}",
+                    kind="reference_setting",
+                    route=ROUTE_P,
+                    status="uncleared",
+                    from_baseline_diff=True,
+                    scope_cell_ids=(),
+                    record_level=True,
+                    detail=f"setting_deviation_undeclared: [reference_settings.{sid_s}] modified/added/removed",
+                    evidence={"setting_id": sid_s, "error_code": "setting_deviation_undeclared"},
+                )
+            )
     return entries
 
 
@@ -993,14 +1272,23 @@ def _first_declaration_judged_entries(
             )
         )
 
-    graded_tols = {str(t["id"]): t for t in graded_decl.get("tolerance", ()) or () if isinstance(t, Mapping) and t.get("id")}
+    graded_tols = {
+        str(t["id"]): t
+        for t in graded_decl.get("tolerance", ()) or ()
+        if isinstance(t, Mapping) and t.get("id")
+    }
     for tol in first_decl.get("tolerance", ()) or ():
         if not isinstance(tol, Mapping) or not tol.get("id"):
             continue
         tid = str(tol["id"])
         g_tol = graded_tols.get(tid, tol)
-        scope_cells = _cells_for_tolerance(graded_decl, tid, g_tol) or _cells_for_tolerance(first_decl, tid, tol)
-        if _is_num(tol.get("floor_multiple")) and float(tol["floor_multiple"]) > STANDARD_FLOOR_MULTIPLE + 1e-12:
+        scope_cells = _cells_for_tolerance(graded_decl, tid, g_tol) or _cells_for_tolerance(
+            first_decl, tid, tol
+        )
+        if (
+            _is_num(tol.get("floor_multiple"))
+            and float(tol["floor_multiple"]) > STANDARD_FLOOR_MULTIPLE + 1e-12
+        ):
             entries.append(
                 AmendmentEntry(
                     entry_id=f"first:tolerance:{tid}.floor_multiple",
@@ -1034,7 +1322,10 @@ def _first_declaration_judged_entries(
         if not isinstance(u, Mapping) or not u.get("id"):
             continue
         uid = str(u["id"])
-        if _is_num(u.get("floor_multiple")) and float(u["floor_multiple"]) > STANDARD_FLOOR_MULTIPLE + 1e-12:
+        if (
+            _is_num(u.get("floor_multiple"))
+            and float(u["floor_multiple"]) > STANDARD_FLOOR_MULTIPLE + 1e-12
+        ):
             scope_cells = _cells_for_use(graded_decl, uid) or _cells_for_use(first_decl, uid)
             entries.append(
                 AmendmentEntry(
@@ -1134,8 +1425,10 @@ def _collect_impl_file_hashes(
                     continue
                 mname = str(mod.get("module", ""))
                 sha = str(mod.get("sha256", ""))
-                if len(sha) == 64 and impl_pkg_norm and (
-                    mname == impl_pkg_norm or mname.startswith(impl_pkg_norm + ".")
+                if (
+                    len(sha) == 64
+                    and impl_pkg_norm
+                    and (mname == impl_pkg_norm or mname.startswith(impl_pkg_norm + "."))
                 ):
                     hashes.add(sha)
 
@@ -1261,7 +1554,9 @@ def _lookup_run(
         try:
             from bathos.query import get_run
 
-            return get_run(run_id, catalog_dir=catalog_dir, allow_cool_fallback=True, include_superseded=True)
+            return get_run(
+                run_id, catalog_dir=catalog_dir, allow_cool_fallback=True, include_superseded=True
+            )
         except Exception:
             return None
     return None
@@ -1302,7 +1597,10 @@ def _entry_anchor_time(
         if baseline_decl is not None and store.has(e.declaration_sha256):
             try:
                 d_obj = tomllib.loads(store.get_bytes(e.declaration_sha256).decode("utf-8"))
-                if any(ent.entry_id == entry_id for ent in classify_declaration_diff(baseline_decl, d_obj)):
+                if any(
+                    ent.entry_id == entry_id
+                    for ent in classify_declaration_diff(baseline_decl, d_obj)
+                ):
                     return _aware(e.appended_at)
             except Exception:
                 return _aware(e.appended_at)
@@ -1329,7 +1627,11 @@ def _evaluate_route_v_tolerance(
 ) -> AmendmentEntry:
     tol_id = str(entry.evidence.get("tol_id") or "")
     tol = next(
-        (t for t in declaration.get("tolerance", ()) or () if isinstance(t, Mapping) and str(t.get("id", "")) == tol_id),
+        (
+            t
+            for t in declaration.get("tolerance", ()) or ()
+            if isinstance(t, Mapping) and str(t.get("id", "")) == tol_id
+        ),
         None,
     )
     if tol is None or str(tol.get("basis", "")) != "decomposition_floor":
@@ -1339,35 +1641,59 @@ def _evaluate_route_v_tolerance(
     base_allowed_fm = STANDARD_FLOOR_MULTIPLE
     if registered_decl is not None:
         reg_tol = next(
-            (t for t in registered_decl.get("tolerance", ()) or () if isinstance(t, Mapping) and str(t.get("id", "")) == tol_id),
+            (
+                t
+                for t in registered_decl.get("tolerance", ()) or ()
+                if isinstance(t, Mapping) and str(t.get("id", "")) == tol_id
+            ),
             None,
         )
         if reg_tol is not None and _is_num(reg_tol.get("floor_multiple")):
             base_allowed_fm = float(reg_tol["floor_multiple"])
 
-    tol_fm = float(tol["floor_multiple"]) if _is_num(tol.get("floor_multiple")) else STANDARD_FLOOR_MULTIPLE
+    tol_fm = (
+        float(tol["floor_multiple"])
+        if _is_num(tol.get("floor_multiple"))
+        else STANDARD_FLOOR_MULTIPLE
+    )
     # Check per-use floor_multiple per scope cell; never allow removing registered use.floor_multiple
     # or mismatching across multiple uses in scope (P2-2).
     eff_fm = tol_fm
     violated_fm: tuple[float, float] | None = None
     for cid in entry.scope_cell_ids:
         pc = next(
-            (p for p in declaration.get("cell_plan", ()) or () if isinstance(p, Mapping) and _cell_id_for_plan(p) == cid),
+            (
+                p
+                for p in declaration.get("cell_plan", ()) or ()
+                if isinstance(p, Mapping) and _cell_id_for_plan(p) == cid
+            ),
             None,
         )
         if pc is None:
             continue
         use_id_s = str(pc.get("use_id", ""))
         u = next(
-            (uu for uu in declaration.get("use", ()) or () if isinstance(uu, Mapping) and str(uu.get("id", "")) == use_id_s),
+            (
+                uu
+                for uu in declaration.get("use", ()) or ()
+                if isinstance(uu, Mapping) and str(uu.get("id", "")) == use_id_s
+            ),
             None,
         )
-        cell_eff_fm = max(tol_fm, float(u["floor_multiple"])) if u is not None and _is_num(u.get("floor_multiple")) else tol_fm
+        cell_eff_fm = (
+            max(tol_fm, float(u["floor_multiple"]))
+            if u is not None and _is_num(u.get("floor_multiple"))
+            else tol_fm
+        )
         eff_fm = max(eff_fm, cell_eff_fm)
         cell_allowed_fm = base_allowed_fm
         if registered_decl is not None:
             reg_u = next(
-                (ru for ru in registered_decl.get("use", ()) or () if isinstance(ru, Mapping) and str(ru.get("id", "")) == use_id_s),
+                (
+                    ru
+                    for ru in registered_decl.get("use", ()) or ()
+                    if isinstance(ru, Mapping) and str(ru.get("id", "")) == use_id_s
+                ),
                 None,
             )
             if reg_u is not None and _is_num(reg_u.get("floor_multiple")):
@@ -1390,7 +1716,11 @@ def _evaluate_route_v_tolerance(
             scope_cell_ids=entry.scope_cell_ids,
             record_level=entry.record_level,
             detail=f"{entry.detail}; floor_multiple {bad_eff} exceeds allowed {bad_allowed}",
-            evidence={**entry.evidence, "floor_multiple": bad_eff, "allowed_floor_multiple": bad_allowed},
+            evidence={
+                **entry.evidence,
+                "floor_multiple": bad_eff,
+                "allowed_floor_multiple": bad_allowed,
+            },
         )
 
     be = tol.get("basis_evidence")
@@ -1427,7 +1757,9 @@ def _evaluate_route_v_tolerance(
                 evidence=entry.evidence,
             )
 
-    case_arg = str(be["case"]).strip() if isinstance(be.get("case"), str) and be["case"].strip() else None
+    case_arg = (
+        str(be["case"]).strip() if isinstance(be.get("case"), str) and be["case"].strip() else None
+    )
     raw_sp = be.get("stem_pairs")
     stem_pairs = (
         [(str(p[0]), str(p[1])) for p in raw_sp if isinstance(p, Sequence) and len(p) == 2]
@@ -1483,7 +1815,11 @@ def _evaluate_route_v_repro_floor(
     """Recompute ``reference_repro_floor`` between two independent reference-only runs on registered inputs."""
     use_id = str(entry.evidence.get("use_id") or "")
     use_obj = next(
-        (u for u in declaration.get("use", ()) or () if isinstance(u, Mapping) and str(u.get("id", "")) == use_id),
+        (
+            u
+            for u in declaration.get("use", ()) or ()
+            if isinstance(u, Mapping) and str(u.get("id", "")) == use_id
+        ),
         None,
     )
     if use_obj is None:
@@ -1491,7 +1827,11 @@ def _evaluate_route_v_repro_floor(
 
     repro_cfg = use_obj.get("reference_repro_floor")
     if not isinstance(repro_cfg, Mapping):
-        repro_cfg = use_obj.get("basis_evidence") if isinstance(use_obj.get("basis_evidence"), Mapping) else None
+        repro_cfg = (
+            use_obj.get("basis_evidence")
+            if isinstance(use_obj.get("basis_evidence"), Mapping)
+            else None
+        )
     if not isinstance(repro_cfg, Mapping):
         return entry
     run_ids = repro_cfg.get("run_ids")
@@ -1518,13 +1858,23 @@ def _evaluate_route_v_repro_floor(
 
     record_id = str((declaration.get("parity") or {}).get("record_id", ""))
     all_manifests = load_cell_evidence_for_record(store, record_id)
-    man_a = [m for m in all_manifests if str(m.get("run_id", "")) == rid_a and str(m.get("cell_id", "")) in entry.scope_cell_ids]
-    man_b = [m for m in all_manifests if str(m.get("run_id", "")) == rid_b and str(m.get("cell_id", "")) in entry.scope_cell_ids]
+    man_a = [
+        m
+        for m in all_manifests
+        if str(m.get("run_id", "")) == rid_a and str(m.get("cell_id", "")) in entry.scope_cell_ids
+    ]
+    man_b = [
+        m
+        for m in all_manifests
+        if str(m.get("run_id", "")) == rid_b and str(m.get("cell_id", "")) in entry.scope_cell_ids
+    ]
     if not man_a or not man_b:
         return entry
 
     # Verify runs ran on registered inputs (not held-out inputs!)
-    holdout_pool = set(str(x) for x in ((registered_decl or {}).get("holdout") or {}).get("pool", ()) or ())
+    holdout_pool = set(
+        str(x) for x in ((registered_decl or {}).get("holdout") or {}).get("pool", ()) or ()
+    )
     dec_fn = resolve_decision_fn(use_obj.get("decision_function") or use_obj.get("decision_fn"))
 
     def _decode_manifest_refs(mans: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -1536,14 +1886,20 @@ def _evaluate_route_v_repro_floor(
             npz_map: dict[str, np.ndarray] = {}
             bundle_sha = m.get("reference_bundle_sha256")
             if isinstance(bundle_sha, str) and bundle_sha.strip():
-                with np.load(io.BytesIO(store.get_bytes(bundle_sha.strip())), allow_pickle=False) as z:
+                with np.load(
+                    io.BytesIO(store.get_bytes(bundle_sha.strip())), allow_pickle=False
+                ) as z:
                     npz_map = {k: np.asarray(z[k]) for k in sorted(z.files)}
             for inp_k, rec in raw_pi.items():
                 if not isinstance(rec, Mapping):
                     out[str(inp_k)] = rec
                     continue
                 ref_side = rec.get("reference")
-                if isinstance(ref_side, Mapping) and isinstance(ref_side.get("arrays"), Mapping) and npz_map:
+                if (
+                    isinstance(ref_side, Mapping)
+                    and isinstance(ref_side.get("arrays"), Mapping)
+                    and npz_map
+                ):
                     arr_meta = ref_side["arrays"]
                     extracted: dict[str, Any] = {}
                     for aname, meta in arr_meta.items():
@@ -1552,7 +1908,9 @@ def _evaluate_route_v_repro_floor(
                         if mkey and mkey in npz_map:
                             extracted[str(aname)] = npz_map[mkey]
                     if extracted:
-                        out[str(inp_k)] = extracted[next(iter(extracted))] if len(extracted) == 1 else extracted
+                        out[str(inp_k)] = (
+                            extracted[next(iter(extracted))] if len(extracted) == 1 else extracted
+                        )
                         continue
                 if ref_side is not None:
                     out[str(inp_k)] = ref_side
@@ -1586,7 +1944,11 @@ def _evaluate_route_v_repro_floor(
                 scope_cell_ids=entry.scope_cell_ids,
                 record_level=entry.record_level,
                 detail=f"re-derived by reference_repro_floor (repro_rate={repro_rate:.4f})",
-                evidence={"procedure": "reference_repro_floor", "run_ids": [rid_a, rid_b], "repro_rate": repro_rate},
+                evidence={
+                    "procedure": "reference_repro_floor",
+                    "run_ids": [rid_a, rid_b],
+                    "repro_rate": repro_rate,
+                },
             )
     return entry
 
@@ -1649,7 +2011,11 @@ def _evaluate_route_p_entry(
         return entry, obs_states, reexec_states, None
 
     am = declaration.get("amendment")
-    if not isinstance(am, Mapping) or not str(am.get("judgement_id", "")).strip() or judgement_mark is None:
+    if (
+        not isinstance(am, Mapping)
+        or not str(am.get("judgement_id", "")).strip()
+        or judgement_mark is None
+    ):
         return entry, obs_states, reexec_states, None
     am_jid = str(am["judgement_id"]).strip()
     try:
@@ -1666,7 +2032,11 @@ def _evaluate_route_p_entry(
         if not isinstance(item, Mapping):
             continue
         bo = item.get("bears_on")
-        if isinstance(bo, Sequence) and not isinstance(bo, (str, bytes)) and _bears_on_matches(bo, candidates):
+        if (
+            isinstance(bo, Sequence)
+            and not isinstance(bo, (str, bytes))
+            and _bears_on_matches(bo, candidates)
+        ):
             oid = str(item.get("observation_id", "")).strip()
             if oid:
                 matched_obs_ids.append(oid)
@@ -1683,7 +2053,9 @@ def _evaluate_route_p_entry(
             except Exception:
                 obs = None
         elif replay and portable_context is not None and isinstance(stored_result, Mapping):
-            saved_states = (stored_result.get("grade_inputs") or {}).get("route_p_observation_states", {})
+            saved_states = (stored_result.get("grade_inputs") or {}).get(
+                "route_p_observation_states", {}
+            )
             if isinstance(saved_states, Mapping) and oid in saved_states:
                 st = str(saved_states[oid])
                 obs_states[oid] = st
@@ -1733,10 +2105,14 @@ def _evaluate_route_p_entry(
     pool_set = {str(x) for x in pool}
 
     # 3. Confirmation runs & reference-only held-out re-executions (NC10, §3.17.5 bullet 4)
-    in_scope_cells = [c for c in evaluated_cells if str(c.get("cell_id", "")) in entry.scope_cell_ids]
+    in_scope_cells = [
+        c for c in evaluated_cells if str(c.get("cell_id", "")) in entry.scope_cell_ids
+    ]
     if not in_scope_cells:
         in_scope_cells = [c for c in evaluated_cells]
-    is_bitwise_only = bool(in_scope_cells) and all(c.get("declared_kind") == "bitwise" for c in in_scope_cells)
+    is_bitwise_only = bool(in_scope_cells) and all(
+        c.get("declared_kind") == "bitwise" for c in in_scope_cells
+    )
     min_floor = max(1, floor) if is_bitwise_only else max(2, floor)
 
     candidate_runs: dict[str, Run] = {}
@@ -1748,7 +2124,9 @@ def _evaluate_route_p_entry(
         try:
             from bathos.query import list_runs
 
-            for r_obj in list_runs(catalog_dir, project=expected_slug_norm, status="completed", limit=10_000):
+            for r_obj in list_runs(
+                catalog_dir, project=expected_slug_norm, status="completed", limit=10_000
+            ):
                 if r_obj is not None and r_obj.id not in candidate_runs:
                     candidate_runs[r_obj.id] = r_obj
         except Exception as exc:
@@ -1767,8 +2145,10 @@ def _evaluate_route_p_entry(
         if conf_of in candidates and is_post_entry and "reproduced" not in meta and not repro_obs:
             conf_runs.append(run)
 
-        if is_post_entry and (repro_obs in valid_obs_runs or conf_of in candidates) and (
-            "reproduced" in meta or repro_obs in valid_obs_runs
+        if (
+            is_post_entry
+            and (repro_obs in valid_obs_runs or conf_of in candidates)
+            and ("reproduced" in meta or repro_obs in valid_obs_runs)
         ):
             ok_reexec_ref, why_re = _is_reference_only_run(
                 run=run,
@@ -1798,7 +2178,9 @@ def _evaluate_route_p_entry(
                 reexec_states[run.id] = "reproduced_unverified"
 
     if replay and portable_context is not None and isinstance(stored_result, Mapping):
-        saved_reexec = (stored_result.get("grade_inputs") or {}).get("route_p_ref_reexec_states", {})
+        saved_reexec = (stored_result.get("grade_inputs") or {}).get(
+            "route_p_ref_reexec_states", {}
+        )
         if isinstance(saved_reexec, Mapping):
             for rr_id, rr_st in saved_reexec.items():
                 reexec_states[str(rr_id)] = str(rr_st)
@@ -1863,7 +2245,9 @@ def _evaluate_route_p_entry(
         return entry, obs_states, reexec_states, None
 
     # Every in-scope counted cell must have confirmation manifests run & >= min_floor held-out inputs
-    badge_min = str((declaration.get("parity") or {}).get("badge_min_tier", STANDARD_BADGE_MIN_TIER))
+    badge_min = str(
+        (declaration.get("parity") or {}).get("badge_min_tier", STANDARD_BADGE_MIN_TIER)
+    )
     min_rank = DATA_TIER_RANK.get(badge_min, 2)
     counted_cells = [
         c
@@ -1875,18 +2259,22 @@ def _evaluate_route_p_entry(
             else (bool(c.get("exploratory", False)) and anchor_decl is not None)
         )
     ]
-    if any(c.get("verdict") in ("fail", "not_run", "inconclusive", "contested") for c in counted_cells if str(c.get("cell_id")) not in entry.scope_cell_ids):
+    if any(
+        c.get("verdict") in ("fail", "not_run", "inconclusive", "contested")
+        for c in counted_cells
+        if str(c.get("cell_id")) not in entry.scope_cell_ids
+    ):
         return entry, obs_states, reexec_states, None
 
     for sc in in_scope_cells:
         sc_cid = str(sc.get("cell_id", ""))
         sc_use = str(sc.get("use_id", ""))
         same_use_cids = {
-            str(c.get("cell_id", ""))
-            for c in evaluated_cells
-            if str(c.get("use_id", "")) == sc_use
+            str(c.get("cell_id", "")) for c in evaluated_cells if str(c.get("use_id", "")) == sc_use
         }
-        sc_manifests = [m for m in manifests_by_cell.get(sc_cid, ()) if str(m.get("run_id", "")) in conf_rids]
+        sc_manifests = [
+            m for m in manifests_by_cell.get(sc_cid, ()) if str(m.get("run_id", "")) in conf_rids
+        ]
         if not sc_manifests and sc.get("pooling_rule") == "per_input":
             # Corpus cell: held-out inputs form a separate confirmation cell of the same use (§3.4, §3.17.5)
             sc_manifests = [
@@ -1922,14 +2310,40 @@ def _evaluate_route_p_entry(
                             run_pool_items.add(str(pk))
         if len(run_pool_items) < min_floor:
             return entry, obs_states, reexec_states, None
-        # Also verify non-confirmation failure didn't occur on an unrelated flaw (unless it's a deviation cell whose only fail flag is deviation_declared_after_results)
+        # Also verify non-confirmation failure didn't occur on an unrelated flaw (unless it's a deviation cell whose only fail flag is deviation_declared_after_results, or a diagnostic bug_compatible cell)
         flags = set(sc.get("flags", ()))
         bad_flags = flags - {"deviation_declared_after_results", "ordering_other_version"}
         if entry.kind == "deviation":
             bad_flags.discard("kind_shortfall")
-        if sc.get("verdict") in ("inconclusive", "contested", "not_run") or (
-            sc.get("verdict") == "fail" and "deviation_declared_after_results" not in flags
-        ) or (bad_flags & {"digest_mismatch", "fixture_mismatch", "invariant_fail", "kind_shortfall"}):
+        is_diag_repro = bool(sc.get("reproduces_defect")) and sc.get("verdict") == "fail"
+        if (
+            sc.get("verdict") in ("inconclusive", "contested", "not_run")
+            or (
+                sc.get("verdict") == "fail"
+                and "deviation_declared_after_results" not in flags
+                and not is_diag_repro
+            )
+            or (
+                bad_flags
+                & {"digest_mismatch", "fixture_mismatch", "invariant_fail", "kind_shortfall"}
+            )
+        ):
+            return entry, obs_states, reexec_states, None
+
+    if entry.kind == "negative_control":
+        nc_ok, _nc_rids = _verify_nc_rerun_after_ts(
+            entry=entry,
+            declaration=declaration,
+            evaluated_cells=evaluated_cells,
+            store=store,
+            all_runs_by_id=all_runs_by_id,
+            clock_runs_by_id=clock_runs_by_id,
+            catalog_dir=catalog_dir,
+            entry_ts=entry_ts,
+            record_id=str((declaration.get("parity") or {}).get("record_id", "")),
+            amend_actor=None,
+        )
+        if not nc_ok:
             return entry, obs_states, reexec_states, None
 
     return (
@@ -1945,7 +2359,9 @@ def _evaluate_route_p_entry(
             evidence={
                 "observation_ids": sorted(obs_states),
                 "confirmation_run_ids": sorted(conf_rids),
-                "ref_reexec_run_ids": sorted(k for k, v in reexec_states.items() if v == "reproduced"),
+                "ref_reexec_run_ids": sorted(
+                    k for k, v in reexec_states.items() if v == "reproduced"
+                ),
             },
         ),
         obs_states,
@@ -1971,7 +2387,9 @@ def _evaluate_route_r_entry(
     if has_other_post_baseline_changes:
         return entry
 
-    badge_min = str((declaration.get("parity") or {}).get("badge_min_tier", STANDARD_BADGE_MIN_TIER))
+    badge_min = str(
+        (declaration.get("parity") or {}).get("badge_min_tier", STANDARD_BADGE_MIN_TIER)
+    )
     min_rank = DATA_TIER_RANK.get(badge_min, 2)
     counted = [
         c
@@ -2062,7 +2480,9 @@ def _post_results_discrepancies(
                 dids.append(raw_id.strip())
         if isinstance(pc.get("discrepancy_id"), str) and pc["discrepancy_id"].strip():
             dids.append(pc["discrepancy_id"].strip())
-        if isinstance(pc.get("discrepancy_ids"), Sequence) and not isinstance(pc.get("discrepancy_ids"), (str, bytes)):
+        if isinstance(pc.get("discrepancy_ids"), Sequence) and not isinstance(
+            pc.get("discrepancy_ids"), (str, bytes)
+        ):
             for x in pc["discrepancy_ids"]:
                 if isinstance(x, str) and x.strip():
                     dids.append(x.strip())
@@ -2091,9 +2511,304 @@ def _post_results_discrepancies(
             and (results_start is None or created_at < results_start)
             and (cell_first_start is None or created_at < cell_first_start)
         )
+        # Diagnostic bug_compatible (reproduces_defect) cells keeping verdict == 'fail'
+        # backed by pre_ablation + [[attribution]] are NOT post-results deviation conversions (§4.2).
+        raw_attrs = (
+            discrepancy_doc.get("attribution") if isinstance(discrepancy_doc, Mapping) else ()
+        )
+        has_linked_attr = (
+            isinstance(raw_attrs, Sequence)
+            and not isinstance(raw_attrs, (str, bytes))
+            and any(
+                isinstance(a, Mapping)
+                and (
+                    did in {str(c) for c in (a.get("causes") or ())}
+                    or str(a.get("discrepancy_id", "")) == did
+                )
+                for a in raw_attrs
+            )
+        )
+        all_diag_repro = bool(scope_cids) and all(
+            cells_map.get(cid, {}).get("reproduces_defect") == did
+            and cells_map.get(cid, {}).get("verdict") == "fail"
+            and "discrepancy_basis_mismatch" not in (cells_map.get(cid, {}).get("flags") or ())
+            for cid in scope_cids
+        )
+        if (
+            all_diag_repro
+            and str(d_entry.get("prediction_basis", "")).strip() == "pre_ablation"
+            and has_linked_attr
+        ):
+            continue
         if not anchored_pre_results:
             out.append((did, created_id, created_at, tuple(sorted(scope_cids))))
     return out
+
+
+def _extract_use_id_from_nc_entry(entry: AmendmentEntry) -> str:
+    ev_uid = str((entry.evidence or {}).get("use_id") or "").strip()
+    if ev_uid:
+        return ev_uid
+    eid = entry.entry_id
+    if eid.startswith("use:") and eid.endswith(".negative_control"):
+        return eid[len("use:") : -len(".negative_control")]
+    return ""
+
+
+def _verify_nc_rerun_after_ts(
+    *,
+    entry: AmendmentEntry,
+    declaration: Mapping[str, Any],
+    evaluated_cells: Sequence[Mapping[str, Any]],
+    store: ParityStore,
+    all_runs_by_id: Mapping[str, Run],
+    clock_runs_by_id: Mapping[str, Run],
+    catalog_dir: Path | None,
+    entry_ts: datetime | None,
+    record_id: str,
+    amend_actor: Any | None,
+) -> tuple[bool, list[str]]:
+    use_id = _extract_use_id_from_nc_entry(entry)
+    if not use_id or not record_id:
+        return False, []
+    use_obj = next(
+        (
+            u
+            for u in declaration.get("use", ()) or ()
+            if isinstance(u, Mapping) and str(u.get("id", "")) == use_id
+        ),
+        None,
+    )
+    if not isinstance(use_obj, Mapping):
+        return False, []
+
+    for c in evaluated_cells:
+        if str(c.get("use_id", "")) == use_id:
+            flags = set(c.get("flags", ()) or ())
+            if "use_not_discriminated" in flags or any(f.startswith("nc_") for f in flags):
+                return False, []
+
+    neg_list = use_obj.get("negative_controls")
+    if isinstance(neg_list, Sequence) and not isinstance(neg_list, (str, bytes)):
+        nc_ids: list[str | None] = [
+            str(item["id"]).strip()
+            for item in neg_list
+            if isinstance(item, Mapping) and isinstance(item.get("id"), str) and item["id"].strip()
+        ]
+        if not nc_ids or len(nc_ids) != len(neg_list):
+            return False, []
+    else:
+        nc_ids = [None]
+
+    nc_rids: list[str] = []
+    for nc_id in nc_ids:
+        try:
+            json_p, _ = _nc_path(store, record_id, use_id, nc_id=nc_id)
+        except ValueError:
+            return False, []
+        if not json_p.is_file():
+            return False, []
+        try:
+            nc_obj = json.loads(json_p.read_text(encoding="utf-8"))
+        except (ValueError, UnicodeDecodeError, OSError):
+            return False, []
+        if not isinstance(nc_obj, Mapping):
+            return False, []
+        nc_rid = str(nc_obj.get("nc_run_id") or nc_obj.get("run_id") or "").strip()
+        if not nc_rid:
+            return False, []
+        if amend_actor is not None:
+            try:
+                nc_actor = parse_actor(nc_obj.get("actor"))
+            except JudgementError:
+                return False, []
+            if same_actor(amend_actor, nc_actor):
+                return False, []
+        run_obj = _lookup_run(
+            nc_rid, all_runs_by_id={**clock_runs_by_id, **all_runs_by_id}, catalog_dir=catalog_dir
+        )
+        if run_obj is None or run_obj.status != "completed":
+            return False, []
+        if entry_ts is not None and _aware(run_obj.timestamp) < entry_ts:
+            return False, []
+        nc_rids.append(nc_rid)
+    return True, nc_rids
+
+
+def _evaluate_route_nc_tighten_entry(
+    entry: AmendmentEntry,
+    *,
+    entry_ts: datetime | None,
+    declaration: Mapping[str, Any],
+    evaluated_cells: Sequence[Mapping[str, Any]],
+    store: ParityStore,
+    all_runs_by_id: Mapping[str, Run],
+    clock_runs_by_id: Mapping[str, Run],
+    catalog_dir: Path | None,
+    judgement_mark: str | None,
+    record_id: str,
+) -> AmendmentEntry:
+    if str((declaration.get("parity") or {}).get("mode", "")) != "confirmatory":
+        return entry
+    am = declaration.get("amendment")
+    if (
+        not isinstance(am, Mapping)
+        or not str(am.get("judgement_id", "")).strip()
+        or judgement_mark is None
+    ):
+        return entry
+    am_jid = str(am["judgement_id"]).strip()
+    try:
+        am_rec = validate_recorded_judgement_without_actor_check(
+            store.root, am_jid, "amend", up_to=judgement_mark
+        )
+    except JudgementError:
+        return entry
+    nc_ok, nc_rids = _verify_nc_rerun_after_ts(
+        entry=entry,
+        declaration=declaration,
+        evaluated_cells=evaluated_cells,
+        store=store,
+        all_runs_by_id=all_runs_by_id,
+        clock_runs_by_id=clock_runs_by_id,
+        catalog_dir=catalog_dir,
+        entry_ts=entry_ts,
+        record_id=record_id,
+        amend_actor=am_rec.actor,
+    )
+    if not nc_ok:
+        return entry
+    return AmendmentEntry(
+        entry_id=entry.entry_id,
+        kind=entry.kind,
+        route=ROUTE_NC_TIGHTEN,
+        status="cleared",
+        from_baseline_diff=entry.from_baseline_diff,
+        scope_cell_ids=entry.scope_cell_ids,
+        record_level=entry.record_level,
+        detail=f"NC tightening verified with amend judgement {am_jid!r} and NC re-run(s) {nc_rids}",
+        evidence={
+            **(dict(entry.evidence) if entry.evidence else {}),
+            "judgement_id": am_jid,
+            "nc_run_ids": nc_rids,
+        },
+    )
+
+
+def _evaluate_reference_setting_entry(
+    entry: AmendmentEntry,
+    *,
+    discrepancy_doc: Mapping[str, Any] | None,
+) -> AmendmentEntry:
+    """Clear a ``[reference_settings.*]`` edit iff a linked discrepancy cites ``setting_id`` (#7096 P1)."""
+    sid = str(entry.evidence.get("setting_id") or "").strip()
+    if not sid or not isinstance(discrepancy_doc, Mapping):
+        return entry
+    for disc in discrepancy_doc.get("discrepancy") or ():
+        if not isinstance(disc, Mapping):
+            continue
+        if str(disc.get("kind") or "").strip() not in ("policy_difference", "code_defect"):
+            continue
+        if str(disc.get("setting_id") or "").strip() == sid:
+            did = str(disc.get("id") or "").strip()
+            return AmendmentEntry(
+                entry_id=entry.entry_id,
+                kind=entry.kind,
+                route=ROUTE_P,
+                status="cleared",
+                from_baseline_diff=entry.from_baseline_diff,
+                scope_cell_ids=entry.scope_cell_ids,
+                record_level=entry.record_level,
+                detail=f"[reference_settings.{sid}] deviation linked to discrepancy {did!r}",
+                evidence={**entry.evidence, "discrepancy_id": did},
+            )
+    return entry
+
+
+def _evaluate_node_graph_entry(
+    entry: AmendmentEntry,
+    *,
+    discrepancy_doc: Mapping[str, Any] | None,
+    declaration: Mapping[str, Any],
+    store: ParityStore,
+    runs_by_id: Mapping[str, Run],
+    judgement_mark: str | None,
+    record_id: str,
+) -> AmendmentEntry:
+    """Clear ``NODE_GRAPH_CHANGED`` via linked ``[[discrepancy]]`` or clean-refactor ``amend`` judgement (#7096 P4)."""
+    comp_id = str(entry.evidence.get("component_id") or "").strip()
+    if isinstance(discrepancy_doc, Mapping) and comp_id:
+        ref_setting_ids = {
+            str(k).strip() for k in (declaration.get("reference_settings") or ()) if str(k).strip()
+        }
+        for disc in discrepancy_doc.get("discrepancy") or ():
+            if not isinstance(disc, Mapping):
+                continue
+            d_comp = str(disc.get("component_id") or "").strip()
+            d_sid = str(disc.get("setting_id") or "").strip()
+            if d_comp == comp_id or (d_sid and d_sid in ref_setting_ids):
+                did = str(disc.get("id") or "").strip()
+                return AmendmentEntry(
+                    entry_id=entry.entry_id,
+                    kind=entry.kind,
+                    route=ROUTE_P,
+                    status="cleared",
+                    from_baseline_diff=entry.from_baseline_diff,
+                    scope_cell_ids=entry.scope_cell_ids,
+                    record_level=entry.record_level,
+                    detail=f"node_graph drift on component {comp_id!r} cleared by discrepancy {did!r}",
+                    evidence={**entry.evidence, "discrepancy_id": did},
+                )
+
+    if comp_id:
+        impl_actors = []
+        for r in runs_by_id.values():
+            meta = _parse_meta(getattr(r, "metadata", None))
+            raw_act = meta.get("actor") if isinstance(meta.get("actor"), Mapping) else meta
+            if isinstance(raw_act, Mapping):
+                with contextlib.suppress(JudgementError):
+                    impl_actors.append(parse_actor(raw_act))
+        subjects = {
+            f"component:{comp_id}",
+            f"record:{record_id}/component:{comp_id}",
+            f"node_graph:{comp_id}",
+            f"record:{record_id}",
+        }
+        from bathos.parity.judgement import read_judgements
+
+        try:
+            all_jdgs = read_judgements(store.root, up_to=judgement_mark)
+        except Exception:
+            all_jdgs = []
+        for jdg in reversed(all_jdgs):
+            if jdg.step != "amend" or jdg.subject not in subjects:
+                continue
+            jid = jdg.id.strip()
+            if not jid:
+                continue
+            try:
+                validate_recorded_judgement_without_actor_check(
+                    store.root,
+                    jid,
+                    "amend",
+                    up_to=judgement_mark,
+                )
+            except JudgementError:
+                continue
+            if any(same_actor(jdg.actor, ia) for ia in impl_actors):
+                continue
+            return AmendmentEntry(
+                entry_id=entry.entry_id,
+                kind=entry.kind,
+                route=ROUTE_P,
+                status="cleared",
+                from_baseline_diff=entry.from_baseline_diff,
+                scope_cell_ids=entry.scope_cell_ids,
+                record_level=entry.record_level,
+                detail=f"node_graph clean-refactor cleared by amend judgement {jid!r}",
+                evidence={**entry.evidence, "judgement_id": jid},
+            )
+    return entry
 
 
 def evaluate_g26_record(
@@ -2177,7 +2892,11 @@ def evaluate_g26_record(
             if e.declaration_sha256 == decl_sha:
                 break
             # Only versions after results exist can add judged post-results entries
-            if not first_has_prior_runs and results_start is not None and _aware(e.appended_at) < results_start:
+            if (
+                not first_has_prior_runs
+                and results_start is not None
+                and _aware(e.appended_at) < results_start
+            ):
                 continue
             if store.has(e.declaration_sha256):
                 try:
@@ -2224,6 +2943,46 @@ def evaluate_g26_record(
             detail=f"discrepancy {did!r} declared after results",
             evidence={"discrepancy_id": did, "created_id": created_id},
         )
+
+    # 4. Node-graph pin drift vs baseline ParityResult.pin_sets (#7096 P4)
+    if isinstance(stored_result, Mapping):
+        base_pin_sets = stored_result.get("pin_sets")
+        base_ng_map = (
+            base_pin_sets.get("component_node_graph_pins")
+            if isinstance(base_pin_sets, Mapping)
+            else None
+        )
+        if isinstance(base_ng_map, Mapping):
+            cur_ng_by_comp: dict[str, Any] = {}
+            cells_by_comp: dict[str, list[str]] = {}
+            for c_row in evaluated_cells:
+                cid_s = str(c_row.get("cell_id") or "")
+                comp_s = str(c_row.get("component_id") or "").strip()
+                if not comp_s:
+                    continue
+                cells_by_comp.setdefault(comp_s, []).append(cid_s)
+                pset = c_row.get("pin_set")
+                if (
+                    isinstance(pset, Mapping)
+                    and "node_graph_pins" in pset
+                    and comp_s not in cur_ng_by_comp
+                ):
+                    cur_ng_by_comp[comp_s] = pset["node_graph_pins"]
+            for comp_s, base_pins in sorted(base_ng_map.items()):
+                comp_k = str(comp_s).strip()
+                if comp_k in cur_ng_by_comp and cur_ng_by_comp[comp_k] != base_pins:
+                    eid = f"node_graph.{comp_k}"
+                    raw_entries[eid] = AmendmentEntry(
+                        entry_id=eid,
+                        kind="node_graph",
+                        route=ROUTE_P,
+                        status="uncleared",
+                        from_baseline_diff=True,
+                        scope_cell_ids=tuple(sorted(cells_by_comp.get(comp_k, ()))),
+                        record_level=not bool(cells_by_comp.get(comp_k)),
+                        detail=f"node_graph_changed: component {comp_k!r} compared_calls node graph pins drifted from baseline",
+                        evidence={"component_id": comp_k, "error_code": "node_graph_changed"},
+                    )
 
     if not raw_entries:
         return G26Evaluation(
@@ -2315,6 +3074,18 @@ def evaluate_g26_record(
                     impl_output_shas=impl_output_shas,
                     impl_run_ids=impl_run_ids,
                 )
+        elif ent.kind == "reference_setting":
+            ent = _evaluate_reference_setting_entry(ent, discrepancy_doc=discrepancy_doc)
+        elif ent.kind == "node_graph":
+            ent = _evaluate_node_graph_entry(
+                ent,
+                discrepancy_doc=discrepancy_doc,
+                declaration=declaration,
+                store=store,
+                runs_by_id=all_runs_by_id,
+                judgement_mark=judgement_mark,
+                record_id=grade_context.record_id,
+            )
         elif ent.route == ROUTE_P:
             if eid in disc_meta:
                 created_id, created_at, _ = disc_meta[eid]
@@ -2360,13 +3131,37 @@ def evaluate_g26_record(
             reexec_states_all.update(rx_st)
             if u_err is not None and union_error is None:
                 union_error = u_err
+        elif ent.route == ROUTE_NC_TIGHTEN:
+            e_ts = _entry_anchor_time(
+                eid,
+                grade_context=grade_context,
+                baseline_sha=eff_base_sha,
+                baseline_decl=eff_base_decl,
+                decl_sha=decl_sha,
+                store=store,
+            )
+            ent = _evaluate_route_nc_tighten_entry(
+                ent,
+                entry_ts=e_ts,
+                declaration=declaration,
+                evaluated_cells=evaluated_cells,
+                store=store,
+                all_runs_by_id=all_runs_by_id,
+                clock_runs_by_id=clock_runs_by_id,
+                catalog_dir=catalog_dir,
+                judgement_mark=judgement_mark,
+                record_id=grade_context.record_id,
+            )
         evaluated_entries.append(ent)
 
     # Check if any non-R post-baseline diff entry is uncleared (blocks Route R's "unchanged criteria")
-    has_other_post_baseline = any(
-        e.from_baseline_diff and e.route != ROUTE_R and e.status != "cleared"
-        for e in evaluated_entries
-    ) or force_amended
+    has_other_post_baseline = (
+        any(
+            e.from_baseline_diff and e.route != ROUTE_R and e.status != "cleared"
+            for e in evaluated_entries
+        )
+        or force_amended
+    )
 
     # Second pass: evaluate Route R entries
     final_entries: list[AmendmentEntry] = []
@@ -2430,6 +3225,35 @@ def evaluate_g26_record(
                 non_diag = [f for f in flags if f != "ordering_other_version"]
                 if not non_diag:
                     cell["verdict"] = "declared_deviation"
+
+    # Enforce uncleared [reference_settings.*] / node_graph drift on evaluated_cells (#7096 P1/P4)
+    uncleared_ref_setting = any(
+        e.kind == "reference_setting" and e.status != "cleared" for e in final_entries
+    )
+    uncleared_ng_cids: set[str] = set()
+    uncleared_ng_rec = False
+    for e in final_entries:
+        if e.kind == "node_graph" and e.status != "cleared":
+            if e.scope_cell_ids:
+                uncleared_ng_cids.update(e.scope_cell_ids)
+            else:
+                uncleared_ng_rec = True
+    if uncleared_ref_setting or uncleared_ng_cids or uncleared_ng_rec:
+        for cell in evaluated_cells:
+            if cell.get("verdict") in ("waived", "not_covered") or (
+                cell.get("verdict") == "not_run" and not cell.get("evidence_run_ids")
+            ):
+                continue
+            cid_s = str(cell.get("cell_id") or "")
+            flags = cell.setdefault("flags", [])
+            if uncleared_ref_setting:
+                if isinstance(flags, list) and "setting_deviation_undeclared" not in flags:
+                    flags.append("setting_deviation_undeclared")
+                cell["verdict"] = "fail"
+            if uncleared_ng_rec or cid_s in uncleared_ng_cids:
+                if isinstance(flags, list) and "node_graph_changed" not in flags:
+                    flags.append("node_graph_changed")
+                cell["verdict"] = "fail"
 
     uncleared = tuple(e for e in final_entries if e.status != "cleared")
     cleared_v = tuple(e for e in final_entries if e.status == "cleared" and e.route == ROUTE_V)
