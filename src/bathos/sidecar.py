@@ -1064,7 +1064,7 @@ HOLDOUT_SPLIT_UNIT_RANKS: dict[str, int] = {
 FORBIDDEN_SPLIT_UNITS: frozenset[str] = frozenset({"frame", "time"})
 FORBIDDEN_HOLDOUT_KINDS: frozenset[str] = frozenset({"frame_split", "time_split"})
 HOLDOUT_KEYS: frozenset[str] = frozenset(
-    {"kind", "unit", "split_manifest", "description", "attestation"}
+    {"kind", "unit", "split_manifest", "description", "attestation", "pool", "floor"}
 )
 PROVENANCE_KEYS: frozenset[str] = frozenset(
     {
@@ -1179,6 +1179,8 @@ class HoldoutSpec:
     split_manifest: str = ""
     description: str = ""
     attestation: str = ""
+    pool: list[str] = field(default_factory=list)
+    floor: int | None = None
 
 
 def holdout_rank(holdout: HoldoutSpec, *, split_timing_ok: bool | None = None) -> int | None:
@@ -2086,17 +2088,35 @@ def parse_sidecar(path: Path) -> Sidecar:
                     f"{path}: [parity] corpus_file must be a non-empty string (got {raw_cf!r})"
                 )
 
-    # Parse [holdout] block (optional, experiment sidecars, spec 261015 §3.4)
+    # Parse [holdout] block (optional, experiment/benchmark sidecars, spec 261015 §3.4, #4025)
     if "holdout" in data:
         holdout_data = data.get("holdout")
         if not isinstance(holdout_data, dict):
             raise SidecarError(f"{path}: [holdout] must be a table")
+        raw_pool = holdout_data.get("pool")
+        parsed_pool: list[str] = []
+        if raw_pool is not None:
+            if not isinstance(raw_pool, list) or any(
+                not isinstance(item, str) or not item.strip() for item in raw_pool
+            ):
+                raise SidecarError(f"{path}: [holdout].pool must be a list of non-empty strings")
+            parsed_pool = [item.strip() for item in raw_pool]
+        raw_floor = holdout_data.get("floor")
+        parsed_floor: int | None = None
+        if raw_floor is not None:
+            if isinstance(raw_floor, bool) or not isinstance(raw_floor, int):
+                raise SidecarError(
+                    f"{path}: [holdout].floor must be an integer, got {type(raw_floor).__name__}"
+                )
+            parsed_floor = raw_floor
         sidecar.holdout = HoldoutSpec(
             kind=str(holdout_data.get("kind", "") or "").strip(),
             unit=str(holdout_data.get("unit", "") or "").strip(),
             split_manifest=str(holdout_data.get("split_manifest", "") or "").strip(),
             description=str(holdout_data.get("description", "") or "").strip(),
             attestation=str(holdout_data.get("attestation", "") or "").strip(),
+            pool=parsed_pool,
+            floor=parsed_floor,
         )
         for key in holdout_data:
             if key not in HOLDOUT_KEYS:

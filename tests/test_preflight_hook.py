@@ -292,3 +292,151 @@ def test_end_to_end_real_bth_denies_unmet_validation_sidecar(tmp_path, monkeypat
         "REQUIRES_UNMET" in spec["permissionDecisionReason"]
         or "artifact" in spec["permissionDecisionReason"]
     )
+
+
+# ── Debt #4083: maintenance allowlist, anti-smuggling, and HK-04 hook detection ──────────
+
+
+@pytest.mark.parametrize(
+    "job_cmd",
+    [
+        "uv tool install --force git+https://github.com/maraxen/bathos@abc",
+        "uv tool install --force .",
+        "uv tool upgrade bathos",
+        "uv tool uninstall bathos",
+        "uv pip install -e .",
+        "uv sync --offline",
+        "uv venv .venv",
+        "uv python install 3.13",
+        "uv cache prune",
+        "pip install --no-deps .",
+        "pip3 show bathos",
+        "bth capability-probe",
+        "bth --version",
+        "bth verify",
+        "nvidia-smi && uv tool install --force . && hostname",
+        "lscpu; which uv; module list",
+    ],
+)
+def test_preflight_command_allows_maintenance_allowlist_under_enforcement(
+    tmp_path, monkeypatch, job_cmd
+):
+    monkeypatch.chdir(tmp_path)
+    _project(tmp_path)  # requires_enforce_after in the past
+    result = runner.invoke(app, ["preflight", "--command", job_cmd, "--json"])
+    assert result.exit_code == 0, f"{job_cmd!r} -> {result.output}"
+    payload = json.loads(result.output.strip().splitlines()[-1])
+    assert payload["status"] == "pass"
+    assert payload["error_code"] is None
+
+
+@pytest.mark.parametrize(
+    "job_cmd",
+    [
+        "uv tool install --force . && python scripts/experiments/run_nvt.py",
+        "uv tool install --force . && python3 -c 'print(1)'",
+        "uv tool install --force . && bash run.sh",
+        "uv tool install --force . && sh deploy.sh",
+        "uv tool install --force . && srun hostname",
+        "uv tool install $(python evil.py)",
+        "uv tool install --force evil.py",
+        "uv run python -m pip list",
+        "python -m pip install foo",
+        "sbatch job.sh",
+    ],
+)
+def test_preflight_command_blocks_smuggled_or_non_maintenance_commands(
+    tmp_path, monkeypatch, job_cmd
+):
+    monkeypatch.chdir(tmp_path)
+    _project(tmp_path)  # requires_enforce_after in the past
+    _script(tmp_path)  # ensure scripts/experiments/run_nvt.py exists without sidecar
+    result = runner.invoke(app, ["preflight", "--command", job_cmd, "--json"])
+    assert result.exit_code == 1, f"{job_cmd!r} unexpectedly passed: {result.output}"
+    payload = json.loads(result.output.strip().splitlines()[-1])
+    assert payload["status"] == "block"
+    assert payload["error_code"] == "no_sidecar"
+
+
+def test_end_to_end_real_bth_allows_uv_tool_install_across_surfaces(tmp_path, monkeypatch):
+    _project(tmp_path)  # requires_enforce_after in the past
+    venv_bin = str(Path(sys.executable).parent)
+    monkeypatch.setenv("PATH", venv_bin + ":" + __import__("os").environ.get("PATH", ""))
+    monkeypatch.setattr(shutil, "which", _REAL_WHICH)
+
+    for payload in (
+        {
+            "tool_name": "Bash",
+            "tool_input": {
+                "command": 'myxcel submit-job --preset engaging --command "uv tool install --force git+https://github.com/maraxen/bathos@abc"'
+            },
+            "cwd": str(tmp_path),
+        },
+        {
+            "tool_name": "mcp__plugin_myxcel_myxcel__submit_job",
+            "tool_input": {"command": "uv tool install --force ."},
+            "cwd": str(tmp_path),
+        },
+        {
+            "tool_name": "Bash",
+            "tool_input": {"command": 'sbatch --wrap "uv tool install --force ."'},
+            "cwd": str(tmp_path),
+        },
+    ):
+        assert hook.run(payload) is None
+
+    # Smuggling negative control: uv tool install + un-sidecared experiment script -> still denied
+    smuggled = {
+        "tool_name": "Bash",
+        "tool_input": {
+            "command": 'myxcel submit-job --command "uv tool install --force . && python scripts/experiments/run_nvt.py"'
+        },
+        "cwd": str(tmp_path),
+    }
+    _script(tmp_path)
+    out = hook.run(smuggled)
+    assert out is not None
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "NO_SIDECAR" in out["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize(
+    "bash_cmd",
+    [
+        'myxcel --verbose submit-job --command "uv run python scripts/experiments/x.py"',
+        'myxcel --host engaging submit_job --command "uv run python scripts/experiments/x.py"',
+        'myxcel --host=engaging submit-job --command "uv run python scripts/experiments/x.py"',
+        'uvx myxcel submit-job --command "uv run python scripts/experiments/x.py"',
+        'uvx --from myxcel myxcel submit-job --command "uv run python scripts/experiments/x.py"',
+        'uv tool run myxcel submit-job --command "uv run python scripts/experiments/x.py"',
+        'python -m myxcel submit-job --command "uv run python scripts/experiments/x.py"',
+        'python3 -u -m myxcel submit-job --command "uv run python scripts/experiments/x.py"',
+    ],
+)
+def test_hk04_preflight_hook_detects_pre_subcommand_flags_and_launchers(bash_cmd):
+    jobs = hook.submission_commands("Bash", {"command": bash_cmd})
+    assert jobs == ["uv run python scripts/experiments/x.py"]
+
+
+def test_hk04_non_submit_myxcel_with_flag_value_is_ignored():
+    assert hook.submission_commands("Bash", {"command": "myxcel status --note submit-job"}) == []
+
+
+def test_submit_maintenance_command_still_blocked_with_targeted_hint(tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(tmp_path / "catalog"))
+    _project(tmp_path)
+    with (
+        patch("bathos.cluster.push_project") as mock_push,
+        patch("bathos.cluster.submit_job") as mock_submit,
+    ):
+        result = runner.invoke(
+            app, ["submit", "--no-wait", "--", "uv", "tool", "install", "--force", "."]
+        )
+    assert result.exit_code != 0
+    assert "BLOCKED NO_SIDECAR" in result.stderr
+    assert "myxcel submit-job" in result.stderr
+    mock_push.assert_not_called()
+    mock_submit.assert_not_called()

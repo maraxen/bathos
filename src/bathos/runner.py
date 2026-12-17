@@ -68,6 +68,7 @@ from bathos.sidecar import (
     SanityBlock,
     Sidecar,
     SidecarError,
+    SidecarKind,
     breakdown_summary_columns,
     derive_pass_labels,
     effective_label,
@@ -1942,6 +1943,7 @@ def run_script(
     pristine: bool = False,
     pristine_root: str = "",
     pristine_share: Sequence[str] | None = None,
+    heldout_fast_path: bool = False,
 ) -> int:
     """Public entry point: one call is one `bth run` unit of work (runlog
     Mode section). `unit_of_work()` fixes the log-mode flag for the whole
@@ -2015,6 +2017,7 @@ def run_script(
             pristine=pristine,
             pristine_root=pristine_root,
             pristine_share=pristine_share,
+            heldout_fast_path=heldout_fast_path,
         )
     return exit_code
 
@@ -2045,6 +2048,7 @@ def _run_script_impl(
     pristine: bool = False,
     pristine_root: str = "",
     pristine_share: Sequence[str] | None = None,
+    heldout_fast_path: bool = False,
 ) -> int:
     cwd = Path.cwd() if cwd is None else cwd
     # Resolve the lock/ignore settings FIRST, before any run record or event is written: a malformed config or an
@@ -2469,6 +2473,7 @@ def _run_script_impl(
             pristine_ctx=pristine_ctx,
             run_id_pre=run_id_pre,
             preflight_ignore_failures=preflight_ignore_failures,
+            heldout_fast_path=heldout_fast_path,
         )
     finally:
         if pristine_ctx is not None:
@@ -2508,6 +2513,7 @@ def _run_script_body(
     pristine_ctx: Any,
     run_id_pre: str | None,
     preflight_ignore_failures: list[tuple[Path, str]],
+    heldout_fast_path: bool = False,
 ) -> int:
     # Git provenance (hash/branch/dirty and the lock file's git_sha) comes from the checkout
     # the executed script lives in, not necessarily the run's cwd (backlog #5609).
@@ -3249,6 +3255,22 @@ def _run_script_body(
     if inputs is not None and any(not isinstance(x, str) or not str(x).strip() for x in inputs):
         sidecar_inputs_err = sidecar_inputs_err or "cli_inputs_invalid"
 
+    if heldout_fast_path:
+        if no_sidecar or sidecar is None or sidecar.holdout is None or not sidecar.holdout.pool:
+            fp_msg = "--heldout-fast-path requires a sidecar declaring [holdout].pool"
+            event(
+                "run.error", phase="holdout_fast_path", exc_type="ValidationError", exc_msg=fp_msg
+            )
+            print(f"Error: heldout_fast_path_rejected: {fp_msg}", file=sys.stderr)
+            collected = run_advisories_var.get(None)
+            if collected is not None:
+                collected.append({"code": "heldout_fast_path_rejected", "message": fp_msg})
+            return 1
+        if not cli_inputs and not sidecar_inputs and not sidecar_corpus_file:
+            sidecar_inputs = list(sidecar.holdout.pool)
+        run_env["BTH_HELDOUT_FAST_PATH"] = "1"
+        run_env["BTH_HELDOUT_POOL"] = json.dumps(list(sidecar.holdout.pool))
+
     if sidecar_inputs_err or sidecar_inputs or sidecar_corpus_file or cli_inputs:
         from bathos.errors import ParityStoreError
         from bathos.parity.corpus import (
@@ -3309,6 +3331,100 @@ def _run_script_body(
             if collected is not None:
                 collected.append({"code": "input_digests_invalid", "message": err_msg})
             return 1
+
+    # Debt #4025 Part B: auto-populate heldout_inputs from input_digests, verify no exploratory
+    # overlap, and enforce held-out fast-path preconditions when --heldout-fast-path is used.
+    auto_heldout_inputs: list[str] = []
+    if sidecar is not None and sidecar.holdout is not None and not no_sidecar:
+        from bathos.protocol_parity import verify_holdout_overlap_and_fast_path
+
+        sidecar_base_dir = (
+            bundle.path.parent
+            if (bundle is not None and bundle.found and bundle.path)
+            else durable_root
+        )
+        hg = verify_holdout_overlap_and_fast_path(
+            sidecar=sidecar,
+            sidecar_dir=sidecar_base_dir,
+            catalog_dir=catalog_dir,
+            project_slug=project_slug,
+            run_input_digests=run_input_digests,
+            git_hash=git.hash,
+            heldout_fast_path=heldout_fast_path,
+            derived_from=derived_from,
+            linked_obs_run_id=linked_obs.run_id if linked_obs is not None else None,
+        )
+        if not hg.ok:
+            hg_msg = "; ".join(hg.errors)
+            err_code = (
+                "heldout_fast_path_rejected" if heldout_fast_path else "holdout_overlap_detected"
+            )
+            event("run.error", phase="holdout_fast_path", exc_type="HoldoutError", exc_msg=hg_msg)
+            print(f"Error: {err_code}: {hg_msg}", file=sys.stderr)
+            collected = run_advisories_var.get(None)
+            if collected is not None:
+                collected.append({"code": err_code, "message": hg_msg})
+            return 1
+        auto_heldout_inputs = list(hg.heldout_inputs)
+        if holdout_record is None:
+            holdout_record = {
+                "kind": sidecar.holdout.kind,
+                "unit": sidecar.holdout.unit,
+                "split_manifest": sidecar.holdout.split_manifest,
+                "rank": effective_holdout_rank,
+                "holdout_verified": hg.verified,
+            }
+        else:
+            holdout_record["holdout_verified"] = hg.verified
+        if auto_heldout_inputs:
+            holdout_record["heldout_inputs"] = auto_heldout_inputs
+            initial_meta["heldout_inputs"] = auto_heldout_inputs
+        if heldout_fast_path:
+            holdout_record["fast_path"] = True
+            holdout_record["pool_size"] = len(hg.pool_digests)
+            if sidecar.holdout.floor is not None:
+                holdout_record["floor"] = sidecar.holdout.floor
+            if hg.valid_ref_reexec is not None:
+                holdout_record["valid_ref_reexec"] = hg.valid_ref_reexec
+        initial_meta["holdout"] = holdout_record
+        initial_meta["holdout_verified"] = bool(holdout_record.get("holdout_verified", False))
+
+    # Debt #4025 Part A: automatic baseline-protocol parity verification against cited baseline_ref
+    # / requires_pass_stem without duplicating hyperparameter tables in every sidecar.
+    protocol_parity_dict: dict[str, Any] | None = None
+    if sidecar is not None and not no_sidecar:
+        from bathos.protocol_parity import check_baseline_protocol_parity
+
+        pp_res = check_baseline_protocol_parity(
+            sidecar=sidecar,
+            argv=argv,
+            catalog_dir=catalog_dir,
+            project_slug=project_slug,
+            project_root=durable_root,
+            candidate_input_digests=run_input_digests,
+        )
+        if pp_res.status != "not_applicable":
+            protocol_parity_dict = pp_res.to_dict()
+            initial_meta["protocol_parity"] = protocol_parity_dict
+        if pp_res.status == "mismatch":
+            pp_msg = "; ".join(pp_res.mismatches)
+            if epistemic_class not in ("exploratory", "calibrating") or (
+                sidecar.kind == SidecarKind.BENCHMARK
+            ):
+                event(
+                    "run.protocol_parity_mismatch",
+                    baseline_run_id=pp_res.baseline_run_id,
+                    mismatches=list(pp_res.mismatches),
+                )
+                print(f"Error: protocol_parity_mismatch: {pp_msg}", file=sys.stderr)
+                collected = run_advisories_var.get(None)
+                if collected is not None:
+                    collected.append({"code": "protocol_parity_mismatch", "message": pp_msg})
+                return 1
+            _advise(
+                "protocol_parity_mismatch",
+                f"protocol parity mismatch vs baseline {pp_res.baseline_run_id}: {pp_msg}",
+            )
 
     # WP19 (spec 261123 §7.3): every run records its prereg status. --no-sidecar is `bypassed`;
     # otherwise the sidecar is checked against HEAD, and a parity-bound sidecar is also anchored to
@@ -4245,8 +4361,10 @@ def _run_script_body(
     # WP28 / Debt #3995: ingest and validate schema-conformant ProbeRecord JSON files from
     # <BTH_OUTPUT_DIR>/probe_records/*.probe.json (stack-agnostic; fails closed on invalid records).
     # Unconditionally strip runner-owned keys from script-emitted metadata so a script cannot
-    # spoof unvalidated `probe_records` or `probe_ingest_error` via $BTH_RESULTS_PATH.
-    metadata = _without_metadata_keys(metadata, "probe_records", "probe_ingest_error")
+    # spoof unvalidated `probe_records`, `probe_ingest_error`, or `anti_dilution` via $BTH_RESULTS_PATH.
+    metadata = _without_metadata_keys(
+        metadata, "probe_records", "probe_ingest_error", "anti_dilution"
+    )
     from bathos.errors import ProbeIngestError
     from bathos.probe_ingest import ingest_probe_records
 
@@ -4495,7 +4613,13 @@ def _run_script_body(
         metadata = _with_metadata_key(metadata, "derived_from_observation", linked_obs.id)
     if holdout_record is not None:
         metadata = _with_metadata_key(metadata, "holdout", holdout_record)
-        metadata = _with_metadata_key(metadata, "holdout_verified", False)
+        metadata = _with_metadata_key(
+            metadata, "holdout_verified", bool(holdout_record.get("holdout_verified", False))
+        )
+    if auto_heldout_inputs:
+        metadata = _with_metadata_key(metadata, "heldout_inputs", auto_heldout_inputs)
+    if protocol_parity_dict is not None:
+        metadata = _with_metadata_key(metadata, "protocol_parity", protocol_parity_dict)
     if deciding_check_for and deciding_check_for.strip():
         metadata = _with_metadata_key(metadata, "deciding_check_for", deciding_check_for.strip())
     if sanity_check_record is not None:
@@ -4575,6 +4699,51 @@ def _run_script_body(
                     )
         except Exception as e:
             event("run.error", phase="ratchet", exc_type=type(e).__name__, exc_msg=str(e))
+
+    # Debt #4024: compute runtime anti-dilution & per-component nondegeneracy diagnostics
+    # without requiring extra [result_schema] TOML declarations.
+    try:
+        from bathos.sidecar import near_bound as _near_bound_fn
+        from bathos.validate import compute_anti_dilution_diagnostics
+
+        nb_hits = (
+            _near_bound_fn(sidecar, _parse_result_dict(metadata))
+            if (sidecar is not None and sidecar.breakdown is not None and exit_code == 0)
+            else []
+        )
+        probe_list = probe_ingest.to_metadata_list() if probe_ingest.records else []
+        anti_dilution = compute_anti_dilution_diagnostics(
+            _parse_result_dict(metadata),
+            sidecar=sidecar,
+            probe_records=probe_list,
+            near_bound_hits=nb_hits,
+        )
+        has_signal = (
+            anti_dilution["dilution_ratio"] is not None
+            or bool(anti_dilution["degenerate_components"])
+            or bool(anti_dilution["component_nondegeneracy"])
+            or bool(anti_dilution["advisories"])
+        )
+        if has_signal:
+            metadata = _with_metadata_key(
+                metadata, "anti_dilution", anti_dilution, preserve_non_dict=True
+            )
+            if (
+                anti_dilution["dilution_status"] in ("diluted", "degenerate")
+                or anti_dilution["degenerate_components"]
+                or anti_dilution["advisories"]
+            ):
+                event(
+                    "run.anti_dilution_advisory",
+                    run_uuid=run.id,
+                    dilution_status=anti_dilution["dilution_status"],
+                    dilution_ratio=anti_dilution["dilution_ratio"],
+                    degenerate_components=anti_dilution["degenerate_components"],
+                )
+                for adv_msg in anti_dilution["advisories"]:
+                    _advise("anti_dilution", adv_msg)
+    except Exception as e:
+        event("run.error", phase="anti_dilution", exc_type=type(e).__name__, exc_msg=str(e))
 
     run = dataclasses.replace(
         run,

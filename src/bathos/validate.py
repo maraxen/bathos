@@ -6,6 +6,7 @@ import logging
 import math
 import re
 import tomllib
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -2193,6 +2194,244 @@ def check_factor_coverage(
     return errors, warnings
 
 
+def _finite_numeric(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def _is_component_exempt(
+    name: str,
+    payload: Mapping[str, Any] | None,
+    excluded_levels: Mapping[str, str],
+) -> bool:
+    if payload is not None and (
+        payload.get("allow_constant") is True or payload.get("expected_value") is not None
+    ):
+        return True
+    reason = excluded_levels.get(name) or excluded_levels.get(f"component.{name}")
+    return isinstance(reason, str) and bool(reason.strip())
+
+
+def compute_anti_dilution_diagnostics(
+    result: Mapping[str, Any],
+    *,
+    sidecar: Sidecar | None = None,
+    probe_records: Sequence[Mapping[str, Any]] | None = None,
+    near_bound_hits: Sequence[Any] | None = None,
+) -> dict[str, Any]:
+    """Compute runtime dilution and per-component nondegeneracy diagnostics (#4024).
+
+    Never requires extra ``[result_schema]`` declarations. Uses ``n_units`` /
+    ``n_units_informative``, structured component/factor payloads, and ingested
+    ``probe_records`` while keeping semantic exemptions minimal (``allow_constant``,
+    ``expected_value``, or ``excluded_levels``).
+    """
+    excluded: dict[str, str] = dict(sidecar.excluded_levels) if sidecar is not None else {}
+    if isinstance(result.get("excluded_levels"), Mapping):
+        for k, v in result["excluded_levels"].items():
+            if isinstance(v, str) and v.strip():
+                excluded.setdefault(str(k), v.strip())
+
+    advisories: list[str] = []
+    n_units_raw = result.get("n_units")
+    n_inf_raw = result.get("n_units_informative")
+    n_units_val = _finite_numeric(n_units_raw)
+    n_inf_val = _finite_numeric(n_inf_raw)
+
+    dilution_ratio: float | None = None
+    dilution_status = "not_reported"
+    if n_units_val is not None and n_units_val > 0:
+        if n_inf_val is None:
+            dilution_status = "missing_informative"
+            advisories.append(
+                f"n_units={n_units_raw} reported without n_units_informative; cannot verify anti-dilution"
+            )
+        elif 0 <= n_inf_val <= n_units_val:
+            dilution_ratio = n_inf_val / n_units_val
+            if n_inf_val == 0:
+                dilution_status = "degenerate"
+                advisories.append(
+                    f"dilution_ratio=0.0% (0/{n_units_raw} informative units): result is fully diluted/degenerate"
+                )
+            elif dilution_ratio < 0.5:
+                dilution_status = "diluted"
+                advisories.append(
+                    f"dilution_ratio={dilution_ratio:.1%} ({n_inf_raw}/{n_units_raw} informative units) < 50%"
+                )
+            else:
+                dilution_status = "ok"
+
+    component_nondegeneracy: dict[str, str] = {}
+    degenerate_components: list[str] = []
+
+    component_containers: list[tuple[str, Mapping[str, Any]]] = []
+    for key in ("per_component", "components"):
+        val = result.get(key)
+        if isinstance(val, Mapping):
+            component_containers.append((key, val))
+    if sidecar is not None:
+        for factor in sidecar.declared_levels:
+            val = result.get(f"per_{factor}")
+            if isinstance(val, Mapping):
+                component_containers.append((f"per_{factor}", val))
+
+    for container_name, mapping in component_containers:
+        for comp_name, comp_val in sorted(mapping.items()):
+            comp_id = (
+                f"{container_name}.{comp_name}"
+                if container_name != "per_component"
+                else str(comp_name)
+            )
+            comp_map = comp_val if isinstance(comp_val, Mapping) else None
+            if (
+                _is_component_exempt(str(comp_name), comp_map, excluded)
+                or _is_component_exempt(comp_id, comp_map, excluded)
+                or _is_component_exempt(f"{container_name}.{comp_name}", comp_map, excluded)
+            ):
+                component_nondegeneracy[comp_id] = "exempt"
+                continue
+
+            reason: str | None = None
+            if comp_map is not None:
+                if comp_map.get("degenerate") is True:
+                    reason = "marked_degenerate"
+                else:
+                    c_units = _finite_numeric(comp_map.get("n_units"))
+                    c_inf = _finite_numeric(comp_map.get("n_units_informative"))
+                    if c_units is not None and c_units > 0 and c_inf is not None and c_inf == 0:
+                        reason = "zero_informative_units"
+                    elif isinstance(comp_map.get("values"), Sequence) and not isinstance(
+                        comp_map.get("values"), (str, bytes)
+                    ):
+                        nums = [_finite_numeric(x) for x in comp_map["values"]]
+                        finite_nums = [x for x in nums if x is not None]
+                        if len(finite_nums) != len(comp_map["values"]):
+                            reason = "nonfinite_values"
+                        elif len(finite_nums) >= 2 and all(
+                            math.isclose(x, finite_nums[0], rel_tol=1e-12, abs_tol=1e-12)
+                            for x in finite_nums[1:]
+                        ):
+                            reason = "constant_across_units"
+                    else:
+                        for mk, mv in comp_map.items():
+                            if mk in (
+                                "n_units",
+                                "n_units_informative",
+                                "allow_constant",
+                                "expected_value",
+                            ):
+                                continue
+                            if (
+                                isinstance(mv, (int, float))
+                                and not isinstance(mv, bool)
+                                and not math.isfinite(float(mv))
+                            ):
+                                reason = f"nonfinite_{mk}"
+                                break
+            elif isinstance(comp_val, Sequence) and not isinstance(comp_val, (str, bytes)):
+                nums = [_finite_numeric(x) for x in comp_val]
+                finite_nums = [x for x in nums if x is not None]
+                if len(finite_nums) != len(comp_val):
+                    reason = "nonfinite_values"
+                elif len(finite_nums) >= 2 and all(
+                    math.isclose(x, finite_nums[0], rel_tol=1e-12, abs_tol=1e-12)
+                    for x in finite_nums[1:]
+                ):
+                    reason = "constant_across_units"
+
+            if reason is not None:
+                component_nondegeneracy[comp_id] = f"degenerate:{reason}"
+                degenerate_components.append(comp_id)
+                advisories.append(f"component {comp_id!r} degenerate ({reason})")
+            else:
+                component_nondegeneracy[comp_id] = "nondegenerate"
+
+    if probe_records:
+        probe_metric_series: dict[str, list[float]] = {}
+        for idx, prec in enumerate(probe_records):
+            if not isinstance(prec, Mapping):
+                continue
+            pid = str(prec.get("probe_id") or f"probe_{idx}")
+            cfg = prec.get("config") if isinstance(prec.get("config"), Mapping) else {}
+            if _is_component_exempt(pid, cfg, excluded):
+                component_nondegeneracy[f"probe:{pid}"] = "exempt"
+                continue
+            metrics_raw = prec.get("metrics")
+            metrics = metrics_raw if isinstance(metrics_raw, Mapping) else {}
+            for mname, mval in metrics.items():
+                fval = _finite_numeric(mval)
+                if fval is None and isinstance(mval, (int, float)) and not isinstance(mval, bool):
+                    comp_key = f"probe:{pid}.{mname}"
+                    component_nondegeneracy[comp_key] = "degenerate:nonfinite_metric"
+                    degenerate_components.append(comp_key)
+                    advisories.append(f"probe {pid!r} metric {mname!r} is non-finite")
+                elif fval is not None:
+                    probe_metric_series.setdefault(str(mname), []).append(fval)
+
+        for mname, vals in sorted(probe_metric_series.items()):
+            if len(vals) >= 2 and all(
+                math.isclose(v, vals[0], rel_tol=1e-12, abs_tol=1e-12) for v in vals[1:]
+            ):
+                comp_key = f"probe_metric:{mname}"
+                if not _is_component_exempt(mname, None, excluded):
+                    component_nondegeneracy[comp_key] = "degenerate:constant_across_probes"
+                    degenerate_components.append(comp_key)
+                    advisories.append(
+                        f"probe metric {mname!r} is constant ({vals[0]!r}) across {len(vals)} probe records"
+                    )
+
+    if near_bound_hits and (dilution_status in ("diluted", "degenerate") or degenerate_components):
+        advisories.append(
+            "near_bound aggregate sits near its threshold while dilution or degenerate sub-components were detected"
+        )
+
+    return {
+        "dilution_ratio": dilution_ratio,
+        "n_units": n_units_val,
+        "n_units_informative": n_inf_val,
+        "dilution_status": dilution_status,
+        "degenerate_components": sorted(set(degenerate_components)),
+        "component_nondegeneracy": component_nondegeneracy,
+        "advisories": advisories,
+    }
+
+
+def validate_composite_sidecar_advisories(
+    sidecar: Sidecar,
+    sidecar_path: Path | None = None,
+) -> list[str]:
+    """Return read-only anti-dilution and orthogonal decomposition advisories for composite sidecars (#4024)."""
+    if sidecar.kind not in (SidecarKind.EXPERIMENT, SidecarKind.BENCHMARK):
+        return []
+    n_factors = len(sidecar.declared_levels)
+    n_aggs = len(sidecar.breakdown.aggregates) if sidecar.breakdown is not None else 0
+    is_composite = (
+        n_factors >= 2
+        or n_aggs >= 2
+        or ("n_units" in sidecar.result_schema and len(sidecar.result_schema) >= 3)
+    )
+    if not is_composite:
+        return []
+
+    advisories: list[str] = []
+    prefix = f"{sidecar_path.name}: " if sidecar_path is not None else ""
+    schema_keys = set(sidecar.result_schema)
+    has_per_factor = any(k.startswith("per_") for k in schema_keys)
+    if n_factors >= 2 and not sidecar.claim_isolates and not has_per_factor:
+        advisories.append(
+            f"{prefix}composite sidecar declares {n_factors} factors ({', '.join(sorted(sidecar.declared_levels))}) "
+            "without [experiment].claim_isolates or per_<factor> decomposition (consider orthogonal arm isolation)"
+        )
+    if n_aggs >= 2 and "n_units_informative" not in schema_keys:
+        advisories.append(
+            f"{prefix}composite [breakdown] declares {n_aggs} aggregates without 'n_units_informative' "
+            "(emit n_units and n_units_informative at runtime to track anti-dilution ratio)"
+        )
+    return advisories
+
+
 def validate_claim_discriminability(
     sidecar: Sidecar, claim, sidecar_path: Path | None = None
 ) -> list[ValidationError]:
@@ -3438,10 +3677,12 @@ def validate_holdout_and_observation(
     if holdout is None and not obs_id:
         return None
 
-    if sidecar.kind != SidecarKind.EXPERIMENT:
+    if sidecar.kind not in (SidecarKind.EXPERIMENT, SidecarKind.BENCHMARK):
         if holdout is not None:
             errors.append(
-                ValidationError("holdout", "[holdout] is only valid on [experiment] sidecars")
+                ValidationError(
+                    "holdout", "[holdout] is only valid on [experiment] or [benchmark] sidecars"
+                )
             )
         if obs_id:
             errors.append(
@@ -3450,6 +3691,14 @@ def validate_holdout_and_observation(
                     "[provenance].derived_from_observation is only valid on [experiment] sidecars",
                 )
             )
+        return None
+    if obs_id and sidecar.kind != SidecarKind.EXPERIMENT:
+        errors.append(
+            ValidationError(
+                "provenance.derived_from_observation",
+                "[provenance].derived_from_observation is only valid on [experiment] sidecars",
+            )
+        )
         return None
 
     if obs_id and holdout is None:
@@ -3475,6 +3724,37 @@ def validate_holdout_and_observation(
                         f"holdout.{hfield}",
                         f"unfilled placeholder in holdout.{hfield} {hval!r}: "
                         "template '${...}' must be filled in before the sidecar is valid",
+                    )
+                )
+
+        if any("${" in item for item in holdout.pool):
+            has_placeholder = True
+            errors.append(
+                ValidationError(
+                    "holdout.pool",
+                    "unfilled placeholder in holdout.pool: template '${...}' must be filled in",
+                )
+            )
+        if holdout.floor is not None:
+            if holdout.floor < 1:
+                errors.append(
+                    ValidationError(
+                        "holdout.floor",
+                        f"[holdout].floor must be >= 1, got {holdout.floor}",
+                    )
+                )
+            if not holdout.pool:
+                errors.append(
+                    ValidationError(
+                        "holdout.pool",
+                        "[holdout].floor requires a non-empty [holdout].pool",
+                    )
+                )
+            elif holdout.floor > len(holdout.pool):
+                errors.append(
+                    ValidationError(
+                        "holdout.floor",
+                        f"[holdout].floor ({holdout.floor}) exceeds [holdout].pool size ({len(holdout.pool)})",
                     )
                 )
 
