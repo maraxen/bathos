@@ -5549,6 +5549,91 @@ def test_file_pinned_decision_function_runs_in_subprocess(
     assert "_bth_decision" not in imported
 
 
+def test_unresolvable_file_pinned_decision_function_fails_g23_nc(tmp_path: Path) -> None:
+    """An unresolvable file:-pinned decision_function must not count as G23 NC discrimination."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
+    pinned = repo / "pinned_decision.py"
+    pinned.write_text(
+        "import numpy as np\n"
+        "def decide(x):\n"
+        "    a = np.asarray(x).reshape(-1)\n"
+        "    return float(a[0])\n",
+        encoding="utf-8",
+    )
+    sha = hashlib.sha256(pinned.read_bytes()).hexdigest()
+
+    store_dir = tmp_path / "store"
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    record_id = "dec-unresolvable-nc-v1"
+    raw = render_test_declaration(record_id).replace(
+        'kind = "sealed_dump"\n'
+        'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
+        'kind = "upstream_live"\n'
+        'identity = { repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
+    )
+    raw = raw.replace(
+        'parity_kind = "within_tolerance"\n'
+        'metric = { id = "max_abs_diff", impl = "bathos.parity.metrics:within_tolerance@builtin" }',
+        'parity_kind = "behavioural"\n'
+        'metric = { id = "beh", impl = "bathos.parity.metrics:compare_bitwise" }\n'
+        f'decision_function = "file:pinned_decision.py:decide@{sha}"\n'
+        "threshold = 1.0\n"
+        "min_n = 1",
+    )
+    decl_path = repo / "unresolvable.parity.bth.toml"
+    decl_path.write_text(raw, encoding="utf-8")
+    declare_parity_record(decl_path, parity_store=store_dir, repo_root=repo)
+    decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+    cid = _cell_id_from_decl(decl)
+    arr = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    write_run(
+        Run(
+            project_slug="demo",
+            command="bth run ev.py",
+            argv=[],
+            git_hash="0" * 40,
+            git_branch="main",
+            git_dirty=False,
+            declaration_blob_sha256=_sha_file(decl_path),
+            epistemic_class="confirmatory",
+            stage_name="validation",
+            env_completeness="complete",
+            id="r-unresolvable",
+            exit_code=0,
+            status="completed",
+            outcome="pass",
+        ),
+        cat,
+    )
+    write_cell_evidence(
+        store=store_dir,
+        record_id=record_id,
+        cell_id=cid,
+        run_id="r-unresolvable",
+        ours_arrays={"scores": arr},
+        reference_arrays={"scores": arr.copy()},
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=matching_both_sides({"scores": arr}, {"scores": arr.copy()}),
+    )
+    seed_passing_nc(store_dir, cat, record_id, decl["use"][0]["id"], decl_sha=_sha_file(decl_path))
+
+    pinned.unlink()
+    cas_blob = ParityStore(store_dir).blob_path(sha)
+    if cas_blob.is_file():
+        cas_blob.unlink()
+
+    graded = grade_parity_record(
+        decl_path, parity_store=store_dir, catalog_dir=cat, track_run=False
+    )
+    cell = graded.result["cells"][0]
+    assert "use_not_discriminated" in cell["flags"]
+    assert cell["verdict"] != "pass"
+
+
 def _agreement_use(*, threshold: float = 0.97, metric: str = "exact_match_rate") -> dict[str, Any]:
     return {
         "id": "ss-agree",

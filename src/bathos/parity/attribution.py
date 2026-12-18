@@ -12,7 +12,7 @@ import numpy as np
 
 from bathos.parity.evidence import CellEvidenceError, validate_cell_evidence, write_cell_evidence
 from bathos.parity.grader_checks import evaluate_g17_components, evaluate_g24_witness
-from bathos.parity.grader_kinds import _arrays_fail_use_rule
+from bathos.parity.grader_kinds import DecisionFunctionResolutionError, _arrays_fail_use_rule
 from bathos.parity.npy_stdlib import RawArray, decode_npz
 from bathos.parity.schema import compute_cell_id, is_sha256_hex, resolve_authoritative_reference
 from bathos.parity.selectors import (
@@ -312,16 +312,19 @@ def _arm_cell_failed(
     ours_arrs = _decode_manifest_side(store, manifest, "ours")
     ref_arrs = _decode_manifest_side(store, manifest, "reference")
     if ours_arrs and ref_arrs:
-        return _arrays_fail_use_rule(
-            ours_arrs,
-            ref_arrs,
-            use=use_obj,
-            tol=tol_obj,
-            store=store,
-            record_id=record_id,
-            parity_mode=parity_mode,
-            prefer_cas_metrics=True,
-        )
+        try:
+            return _arrays_fail_use_rule(
+                ours_arrs,
+                ref_arrs,
+                use=use_obj,
+                tol=tol_obj,
+                store=store,
+                record_id=record_id,
+                parity_mode=parity_mode,
+                prefer_cas_metrics=True,
+            )
+        except DecisionFunctionResolutionError:
+            return True
     raw_pi = manifest.get("per_input")
     if isinstance(raw_pi, Mapping) and raw_pi:
         for pi_entry in raw_pi.values():
@@ -343,16 +346,20 @@ def _arm_cell_failed(
             ):
                 o_dec = _decode_npz_arrays(store.get_bytes(o_sha))
                 r_dec = _decode_npz_arrays(store.get_bytes(r_sha))
-                if _arrays_fail_use_rule(
-                    o_dec,
-                    r_dec,
-                    use=use_obj,
-                    tol=tol_obj,
-                    store=store,
-                    record_id=record_id,
-                    parity_mode=parity_mode,
-                    prefer_cas_metrics=True,
-                ):
+                try:
+                    arm_failed = _arrays_fail_use_rule(
+                        o_dec,
+                        r_dec,
+                        use=use_obj,
+                        tol=tol_obj,
+                        store=store,
+                        record_id=record_id,
+                        parity_mode=parity_mode,
+                        prefer_cas_metrics=True,
+                    )
+                except DecisionFunctionResolutionError:
+                    return True
+                if arm_failed:
                     return True
         return False
     return True

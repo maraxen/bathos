@@ -1301,6 +1301,10 @@ def _run_file_pinned_decision(
         return _decode_decision_output(tmp)
 
 
+class DecisionFunctionResolutionError(ValueError):
+    """Raised when a declared decision_function cannot be resolved or evaluated."""
+
+
 def resolve_decision_fn(
     spec: Any,
     *,
@@ -4513,7 +4517,9 @@ def _arrays_fail_use_rule(
                 prefer_cas_metrics=prefer_cas_metrics,
             )
             if dec is None:
-                return True
+                raise DecisionFunctionResolutionError(
+                    f"decision_function {fn_spec!r} is unresolvable"
+                )
             common = sorted(set(ours_arrays) & set(ref_arrays))
             if not common:
                 return True
@@ -4526,8 +4532,10 @@ def _arrays_fail_use_rule(
             try:
                 dec_o = dec(o_val)
                 dec_r = dec(r_val)
-            except Exception:
-                return True
+            except Exception as exc:
+                raise DecisionFunctionResolutionError(
+                    f"decision_function {fn_spec!r} raised during evaluation"
+                ) from exc
             return not decisions_equal(dec_o, dec_r)
         for k in sorted(set(ours_arrays) & set(ref_arrays)):
             if not compare_bitwise(ours_arrays[k], ref_arrays[k]).equal:
@@ -4616,22 +4624,25 @@ def _nc_failed_gating_metric(
         if g25_res.get("flags"):
             return False
 
-    return _arrays_fail_use_rule(
-        ours_arrays,
-        ref_arrays,
-        use=use,
-        tol=tol,
-        loaded_files=loaded_files,
-        record_root=record_root,
-        store=store,
-        prefer_cas_metrics=prefer_cas_metrics,
-        target_repo_roots=target_repo_roots,
-        reference_repo_roots=reference_repo_roots,
-        evidence_script_paths=evidence_script_paths,
-        evidence_script_shas=evidence_script_shas,
-        record_id=record_id,
-        parity_mode=parity_mode,
-    )
+    try:
+        return _arrays_fail_use_rule(
+            ours_arrays,
+            ref_arrays,
+            use=use,
+            tol=tol,
+            loaded_files=loaded_files,
+            record_root=record_root,
+            store=store,
+            prefer_cas_metrics=prefer_cas_metrics,
+            target_repo_roots=target_repo_roots,
+            reference_repo_roots=reference_repo_roots,
+            evidence_script_paths=evidence_script_paths,
+            evidence_script_shas=evidence_script_shas,
+            record_id=record_id,
+            parity_mode=parity_mode,
+        )
+    except DecisionFunctionResolutionError:
+        return False
 
 
 def _iter_active_nc_payloads(
@@ -4987,22 +4998,34 @@ def _evaluate_expect_cells_for_nc(
             )
 
         if cell_ours and cell_ref:
-            failed = _arrays_fail_use_rule(
-                cell_ours,
-                cell_ref,
-                use=eff_use,
-                tol=cell_tol,
-                loaded_files=loaded_files,
-                record_root=record_root,
-                store=store,
-                prefer_cas_metrics=prefer_cas_metrics,
-                target_repo_roots=target_repo_roots,
-                reference_repo_roots=reference_repo_roots,
-                evidence_script_paths=evidence_script_paths,
-                evidence_script_shas=evidence_script_shas,
-                record_id=record_id,
-                parity_mode=parity_mode,
-            )
+            try:
+                failed = _arrays_fail_use_rule(
+                    cell_ours,
+                    cell_ref,
+                    use=eff_use,
+                    tol=cell_tol,
+                    loaded_files=loaded_files,
+                    record_root=record_root,
+                    store=store,
+                    prefer_cas_metrics=prefer_cas_metrics,
+                    target_repo_roots=target_repo_roots,
+                    reference_repo_roots=reference_repo_roots,
+                    evidence_script_paths=evidence_script_paths,
+                    evidence_script_shas=evidence_script_shas,
+                    record_id=record_id,
+                    parity_mode=parity_mode,
+                )
+            except DecisionFunctionResolutionError as exc:
+                return (
+                    False,
+                    ["use_not_discriminated"],
+                    {
+                        "expected_cells": sorted(resolved_expect),
+                        "domain_cells": sorted(domain_ids),
+                        "decision_function_unresolved": str(exc),
+                        "unresolved_cell": cid,
+                    },
+                )
         elif not is_custom and isinstance(cs_per_input, Mapping) and cs_per_input:
             failed = _per_input_fails_use_rule(cs_per_input, use=eff_use)
         else:
@@ -5215,22 +5238,26 @@ def check_g23_use_discrimination(
                             if fl not in use_fail_flags:
                                 use_fail_flags.append(fl)
                     elif header_ok and nc_obj is not None and npz_p is not None:
-                        one_ok = _nc_failed_gating_metric(
-                            nc_obj,
-                            npz_p,
-                            use=eff_use,
-                            tol=use_tol_map.get(uid) or use_tol_map.get(str(c.get("use_id", ""))),
-                            loaded_files=nc_lf,
-                            record_root=record_root,
-                            store=store,
-                            prefer_cas_metrics=prefer_cas_metrics,
-                            target_repo_roots=target_repo_roots,
-                            reference_repo_roots=reference_repo_roots,
-                            evidence_script_paths=evidence_script_paths,
-                            evidence_script_shas=evidence_script_shas,
-                            record_id=record_id,
-                            parity_mode=parity_mode,
-                        )
+                        try:
+                            one_ok = _nc_failed_gating_metric(
+                                nc_obj,
+                                npz_p,
+                                use=eff_use,
+                                tol=use_tol_map.get(uid)
+                                or use_tol_map.get(str(c.get("use_id", ""))),
+                                loaded_files=nc_lf,
+                                record_root=record_root,
+                                store=store,
+                                prefer_cas_metrics=prefer_cas_metrics,
+                                target_repo_roots=target_repo_roots,
+                                reference_repo_roots=reference_repo_roots,
+                                evidence_script_paths=evidence_script_paths,
+                                evidence_script_shas=evidence_script_shas,
+                                record_id=record_id,
+                                parity_mode=parity_mode,
+                            )
+                        except DecisionFunctionResolutionError:
+                            one_ok = False
 
                     if not one_ok:
                         ok = False

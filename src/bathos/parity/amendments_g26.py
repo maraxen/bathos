@@ -35,7 +35,12 @@ import numpy as np
 from bathos.observations import get_observation
 from bathos.parity.exit_shim import ExitShimError, load_loaded_files
 from bathos.parity.grader_core import GradeContext, _aware
-from bathos.parity.grader_kinds import _nc_path, decisions_equal, resolve_decision_fn
+from bathos.parity.grader_kinds import (
+    DecisionFunctionResolutionError,
+    _nc_path,
+    decisions_equal,
+    resolve_decision_fn,
+)
 from bathos.parity.judgement import (
     JudgementError,
     parse_actor,
@@ -2143,16 +2148,28 @@ def _evaluate_route_v_repro_floor(
 
     if str(use_obj.get("parity_kind")) == "behavioural" and _is_num(use_obj.get("threshold")):
         agree = 0
-        for inp in common_inputs:
-            val_a = pi_a[inp]
-            val_b = pi_b[inp]
-            if dec_fn is None:
-                return entry
-            try:
-                if decisions_equal(dec_fn(val_a), dec_fn(val_b)):
-                    agree += 1
-            except Exception:
-                return entry
+        df_spec = use_obj.get("decision_function") or use_obj.get("decision_fn")
+        try:
+            if df_spec is not None and dec_fn is None:
+                raise DecisionFunctionResolutionError(
+                    f"decision_function {df_spec!r} is unresolvable"
+                )
+            for inp in common_inputs:
+                val_a = pi_a[inp]
+                val_b = pi_b[inp]
+                if dec_fn is None:
+                    return entry
+                try:
+                    if decisions_equal(dec_fn(val_a), dec_fn(val_b)):
+                        agree += 1
+                except DecisionFunctionResolutionError:
+                    raise
+                except Exception as exc:
+                    raise DecisionFunctionResolutionError(
+                        f"decision_function {df_spec!r} raised during evaluation"
+                    ) from exc
+        except DecisionFunctionResolutionError:
+            return entry
         repro_rate = agree / len(common_inputs)
         new_thr = float(use_obj["threshold"])
         if new_thr >= repro_rate - 1e-12:

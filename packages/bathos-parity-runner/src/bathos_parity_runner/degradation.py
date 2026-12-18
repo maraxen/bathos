@@ -116,12 +116,17 @@ def enforce_use_restriction(
                     f"{where}: permitted_use_basis={basis_str!r} has been superseded"
                 )
         subject = str(rec.get("subject") or "").strip()
+        if not subject:
+            raise UseRestrictionRefusedError(
+                f"{where}: permitted_use_basis={basis_str!r} has an empty subject"
+            )
         entry_name = str(entry.get("name") or "").strip()
         entry_id = str(entry.get("id") or "").strip()
         match_tokens = {tok for tok in (entry_name, entry_id) if tok}
-        if subject and match_tokens:
+        if match_tokens:
             matched = any(
-                tok == subject or tok in subject or subject in tok for tok in match_tokens
+                subject == tok or subject == f"reference:{tok}" or subject == f"target:{tok}"
+                for tok in match_tokens
             )
             if not matched:
                 shown = entry_name or entry_id

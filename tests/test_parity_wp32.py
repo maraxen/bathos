@@ -1577,7 +1577,7 @@ determinism_reruns = 1
     agent_jdg = _make_judgement(
         "jdg_7a1b2c3d4e5f6789",
         step="select_authoritative_source",
-        subject="ref_impl prop-target",
+        subject="ref_impl",
         actor_kind="agent",
     )
     decl["reference"][0]["permitted_use_basis"] = "jdg_7a1b2c3d4e5f6789"
@@ -1594,14 +1594,28 @@ determinism_reruns = 1
     assert not invoked.exists()
 
     # 3. Owner-confirmed judgement (actor.kind == "person") -> allowed and executes!
-    owner_jdg = _make_judgement(
+    owner_ref_jdg = _make_judgement(
         "jdg_7a1b2c3d4e5f6789",
         step="select_authoritative_source",
-        subject="ref_impl prop-target",
+        subject="ref_impl",
         actor_kind="person",
     )
+    owner_tgt_jdg = _make_judgement(
+        "jdg_6a1b2c3d4e5f6789",
+        step="select_authoritative_source",
+        subject="prop-target",
+        actor_kind="person",
+    )
+    adapter_toml.write_text(
+        adapter_toml.read_text(encoding="utf-8").replace(
+            'permitted_use_basis = "jdg_7a1b2c3d4e5f6789"',
+            'permitted_use_basis = "jdg_6a1b2c3d4e5f6789"',
+        ),
+        encoding="utf-8",
+    )
     jdg_owner_path = _write_judgements_jsonl(
-        tmp_path / "judgements_owner.jsonl", [*_default_judgements(), owner_jdg]
+        tmp_path / "judgements_owner.jsonl",
+        [*_default_judgements(), owner_ref_jdg, owner_tgt_jdg],
     )
     res = run_standalone_bundle(
         declaration=decl,
@@ -1967,3 +1981,44 @@ def test_use_restriction_denied_revoked_expired_superseded_and_mismatched_subjec
     )
     with pytest.raises(UseRestrictionRefusedError, match="does not match"):
         enforce_use_restriction(decl, judgements_by_id={jid: mismatched})
+
+
+def test_use_restriction_rejects_empty_subject() -> None:
+    from bathos_parity_runner.degradation import (
+        UseRestrictionRefusedError,
+        enforce_use_restriction,
+    )
+
+    decl = _make_control_declaration(record_id="wp32-empty-subject")
+    decl["reference"][0]["use_restriction"] = "non-commercial"
+    jid = "jdg_7a1b2c3d4e5f6789"
+    decl["reference"][0]["permitted_use_basis"] = jid
+
+    empty = _make_judgement(
+        jid, step="select_authoritative_source", subject="ref_impl", choice="allowed"
+    )
+    empty["subject"] = ""
+    with pytest.raises(UseRestrictionRefusedError):
+        enforce_use_restriction(decl, judgements_by_id={jid: empty})
+
+    missing = _make_judgement(
+        jid, step="select_authoritative_source", subject="ref_impl", choice="allowed"
+    )
+    missing.pop("subject")
+    with pytest.raises(UseRestrictionRefusedError):
+        enforce_use_restriction(decl, judgements_by_id={jid: missing})
+
+
+def test_use_restriction_rejects_substring_subject() -> None:
+    from bathos_parity_runner.degradation import (
+        UseRestrictionRefusedError,
+        enforce_use_restriction,
+    )
+
+    decl = _make_control_declaration(record_id="wp32-substring-subject")
+    decl["reference"][0]["use_restriction"] = "non-commercial"
+    jid = "jdg_7a1b2c3d4e5f6789"
+    decl["reference"][0]["permitted_use_basis"] = jid
+    rec = _make_judgement(jid, step="select_authoritative_source", subject="ref", choice="allowed")
+    with pytest.raises(UseRestrictionRefusedError, match="does not match"):
+        enforce_use_restriction(decl, judgements_by_id={jid: rec})
