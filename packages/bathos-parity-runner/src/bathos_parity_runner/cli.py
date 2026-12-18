@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -100,7 +101,11 @@ def main(argv: list[str] | None = None) -> int:
         if not cmd:
             sys.stderr.write("error: extract-cli-help requires a command\n")
             return 2
-        candidates = extract_cli_help_from_command(cmd)
+        try:
+            candidates = extract_cli_help_from_command(cmd)
+        except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+            sys.stderr.write(f"error: {exc}\n")
+            return 1
         sys.stdout.write(json.dumps({"candidates": candidates}, indent=2) + "\n")
         return 0
 

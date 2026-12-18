@@ -89,7 +89,11 @@ def evaluate_c_np_witness(
 
     c_np = witnesses["c_np"]
     if not isinstance(c_np, Mapping):
-        return False, "c_np_failed", {"present": True, "status": "failed", "reason": "malformed_c_np"}
+        return (
+            False,
+            "c_np_failed",
+            {"present": True, "status": "failed", "reason": "malformed_c_np"},
+        )
 
     status = str(c_np.get("status", "")).strip()
     passed = c_np.get("passed")
@@ -112,7 +116,12 @@ def evaluate_c_np_witness(
             if not (isinstance(on_sha, str) and bool(on_sha) and on_sha == off1):
                 digests_ok = False
         else:
-            if not (within_floor_flag and has_tolerance and passed is True and repro_status != "no_repro_floor"):
+            if not (
+                within_floor_flag
+                and has_tolerance
+                and passed is True
+                and repro_status != "no_repro_floor"
+            ):
                 digests_ok = False
 
     if (
@@ -200,7 +209,9 @@ def evaluate_batches_nondegeneracy(
         rtol = float(tol.get("rtol", 0.0)) if isinstance(tol, Mapping) else 0.0
         if allow_all_nonfinite_matching_masks:
             # Check individual tensor pairs with bug-compatible nonfinite mask tolerance
-            allow_const = bool(seam.get("allow_constant", False)) if isinstance(seam, Mapping) else False
+            allow_const = (
+                bool(seam.get("allow_constant", False)) if isinstance(seam, Mapping) else False
+            )
             exp_val = seam.get("expected_value") if isinstance(seam, Mapping) else None
             from bathos.parity.components import check_tensor_nondegeneracy
 
@@ -254,7 +265,9 @@ def evaluate_manifest_nondegeneracy(
     )
 
 
-def find_component_seam(declaration: Mapping[str, Any], component_id: str) -> Mapping[str, Any] | None:
+def find_component_seam(
+    declaration: Mapping[str, Any], component_id: str
+) -> Mapping[str, Any] | None:
     """Return the declared ``seam`` table for *component_id* if present."""
     for comp in declaration.get("component", ()) or ():
         if isinstance(comp, Mapping) and str(comp.get("id", "")) == component_id:
@@ -277,36 +290,63 @@ def evaluate_rng_witnesses(
 ) -> tuple[bool, list[str], dict[str, Any]]:
     """Evaluate G14 RNG stream consumption and C-RNG0 witnesses on *manifest*."""
     witnesses = manifest.get("witnesses")
-    if not isinstance(witnesses, Mapping):
-        return True, [], {"present": False}
-
+    rng_cfg = None
     strategy = "deterministic"
     if isinstance(declaration, Mapping) and isinstance(use_obj, Mapping) and use_obj.get("id"):
         try:
-            strategy = resolve_rng_for_use(declaration, str(use_obj["id"])).strategy
+            rng_cfg = resolve_rng_for_use(declaration, str(use_obj["id"]))
+            strategy = rng_cfg.strategy
         except Exception:
-            strategy = "deterministic"
+            return (
+                False,
+                ["rng_check_failed"],
+                {
+                    "present": False,
+                    "reasons": ["rng_config_unresolvable"],
+                },
+            )
 
     failed_reasons: list[str] = []
     present = False
+    requires_streams = strategy == "injected_stream"
+
+    if not isinstance(witnesses, Mapping):
+        if requires_streams:
+            return (
+                False,
+                ["rng_check_failed"],
+                {
+                    "present": False,
+                    "reasons": ["missing_rng_witnesses"],
+                },
+            )
+        return True, [], {"present": False}
 
     rng_s = witnesses.get("rng_streams")
-    if isinstance(rng_s, Mapping):
+    if isinstance(rng_s, Mapping) and rng_s:
         present = True
         if rng_s.get("passed") is False:
             failed_reasons.append(str(rng_s.get("reason") or "rng_streams_failed"))
         if rng_s.get("status") == "fail":
             failed_reasons.append("rng_streams_status_fail")
-        for site in rng_s.get("sites") or ():
+        sites = rng_s.get("sites") or ()
+        seen_sites: set[str] = set()
+        for site in sites:
             if not isinstance(site, Mapping):
                 failed_reasons.append("malformed_site")
                 continue
             sid = str(site.get("site_id", "<unknown>"))
+            seen_sites.add(sid)
             cur = site.get("cursor")
             length = site.get("length")
             overflow = bool(site.get("overflow", False))
             st = site.get("status")
-            if isinstance(cur, int) and not isinstance(cur, bool) and isinstance(length, int) and not isinstance(length, bool):
+            if (
+                isinstance(cur, int)
+                and not isinstance(cur, bool)
+                and isinstance(length, int)
+                and not isinstance(length, bool)
+            ):
                 if cur < length:
                     failed_reasons.append(f"site:{sid}:stream_unused")
                 elif cur > length:
@@ -315,6 +355,20 @@ def evaluate_rng_witnesses(
                 failed_reasons.append(f"site:{sid}:overflow")
             if st in ("unused", "exhausted"):
                 failed_reasons.append(f"site:{sid}:{st}")
+        if requires_streams and rng_cfg is not None:
+            required_sites = {s.id for s in rng_cfg.draw_sites}
+            missing_sites = sorted(required_sites - seen_sites)
+            if not sites:
+                failed_reasons.append("rng_streams_empty")
+            for sid in missing_sites:
+                failed_reasons.append(f"site:{sid}:missing")
+            declared_bundle = rng_cfg.stream_bundle_sha256
+            if declared_bundle:
+                witness_bundle = rng_s.get("stream_bundle_sha256")
+                if not isinstance(witness_bundle, str) or not witness_bundle.strip():
+                    failed_reasons.append("stream_bundle_sha256_missing")
+                elif witness_bundle.strip().lower() != declared_bundle.strip().lower():
+                    failed_reasons.append("stream_bundle_sha256_mismatch")
         crng = rng_s.get("c_rng0")
         if isinstance(crng, Mapping):
             if crng.get("passed") is False:
@@ -324,6 +378,8 @@ def evaluate_rng_witnesses(
                     failed_reasons.append("c_rng0_random_primitives")
                 if crng.get("generator_constructions"):
                     failed_reasons.append("c_rng0_generator_constructions")
+    elif requires_streams:
+        failed_reasons.append("missing_rng_streams")
 
     legacy_rng = witnesses.get("rng")
     if isinstance(legacy_rng, Mapping):
@@ -348,7 +404,11 @@ def evaluate_rng_witnesses(
             failed_reasons.append("legacy_c_rng0_failed")
 
     if failed_reasons:
-        return False, ["rng_check_failed"], {"present": present, "reasons": list(dict.fromkeys(failed_reasons))}
+        return (
+            False,
+            ["rng_check_failed"],
+            {"present": present, "reasons": list(dict.fromkeys(failed_reasons))},
+        )
     return True, [], {"present": present, "reasons": []}
 
 
@@ -368,7 +428,11 @@ def evaluate_g24_witness(
 
     if g24 is None:
         if ref_kind == "reference_implementation":
-            return False, ["own_path_not_shown"], {"present": False, "reason": "missing_g24_dispatch"}
+            return (
+                False,
+                ["own_path_not_shown"],
+                {"present": False, "reason": "missing_g24_dispatch"},
+            )
         return True, [], {"present": False}
 
     if not isinstance(g24, Mapping):
@@ -376,7 +440,11 @@ def evaluate_g24_witness(
 
     reasons: list[str] = []
     dispatch_count = g24.get("dispatch_count")
-    if isinstance(dispatch_count, bool) or not isinstance(dispatch_count, int) or dispatch_count <= 0:
+    if (
+        isinstance(dispatch_count, bool)
+        or not isinstance(dispatch_count, int)
+        or dispatch_count <= 0
+    ):
         reasons.append("dispatch_count_zero")
     if g24.get("delegated_to_reference") is True:
         reasons.append("delegated_to_reference")
@@ -392,7 +460,12 @@ def evaluate_g24_witness(
     if g24.get("ours_code_key") is not None and g24.get("reference_code_key") is not None:
         nk_o = _normalize_code_key_value(g24.get("ours_code_key"))
         nk_r = _normalize_code_key_value(g24.get("reference_code_key"))
-        if nk_o is not None and nk_r is not None and nk_o == nk_r and "code_keys_equal" not in reasons:
+        if (
+            nk_o is not None
+            and nk_r is not None
+            and nk_o == nk_r
+            and "code_keys_equal" not in reasons
+        ):
             reasons.append("code_keys_equal")
 
     if reasons:
@@ -474,11 +547,20 @@ def apply_manifest_checks_to_eval(
     if isinstance(nondeg, Mapping) and nondeg.get("status") != "not_checked":
         cur_nd = eval_out.get("nondegeneracy")
         if nondeg.get("status") == "degenerate":
-            merged_reasons = list(dict.fromkeys([*(cur_nd.get("reasons") or () if isinstance(cur_nd, Mapping) else ()), *(nondeg.get("reasons") or ())]))
+            merged_reasons = list(
+                dict.fromkeys(
+                    [
+                        *(cur_nd.get("reasons") or () if isinstance(cur_nd, Mapping) else ()),
+                        *(nondeg.get("reasons") or ()),
+                    ]
+                )
+            )
             eval_out["nondegeneracy"] = {"status": "degenerate", "reasons": merged_reasons}
             # Shape/dtype mismatches are already S3 `kind_shortfall` failures; only flag `degenerate_capture`
             # when an actual nondegeneracy violation (all-zero, constant, all-nonfinite, empty, etc.) occurs.
-            has_true_degeneracy = any(not _is_kind_mismatch_only_reason(str(r)) for r in merged_reasons)
+            has_true_degeneracy = any(
+                not _is_kind_mismatch_only_reason(str(r)) for r in merged_reasons
+            )
             if has_true_degeneracy:
                 if "degenerate_capture" not in flags:
                     flags.append("degenerate_capture")
@@ -582,10 +664,19 @@ def apply_default_supplementary_checks(
         else getattr(grade_context, "checks_admissibility", None)
     )
     already_ran = bool(
-        (isinstance(raw_sup, Sequence) and not isinstance(raw_sup, (str, bytes)) and len(raw_sup) > 0)
-        or (isinstance(raw_cadm, Sequence) and not isinstance(raw_cadm, (str, bytes)) and len(raw_cadm) > 0)
+        (
+            isinstance(raw_sup, Sequence)
+            and not isinstance(raw_sup, (str, bytes))
+            and len(raw_sup) > 0
+        )
+        or (
+            isinstance(raw_cadm, Sequence)
+            and not isinstance(raw_cadm, (str, bytes))
+            and len(raw_cadm) > 0
+        )
         or any(
-            isinstance(c.get("_supplementary"), list) or isinstance(c.get("_checks_admissibility"), list)
+            isinstance(c.get("_supplementary"), list)
+            or isinstance(c.get("_checks_admissibility"), list)
             for c in evaluated_cells
         )
     )
@@ -607,10 +698,14 @@ def apply_default_supplementary_checks(
         return list(res["supplementary"]), list(res["checks_admissibility"])
 
     payload_supplementary = (
-        list(raw_sup) if isinstance(raw_sup, Sequence) and not isinstance(raw_sup, (str, bytes)) else []
+        list(raw_sup)
+        if isinstance(raw_sup, Sequence) and not isinstance(raw_sup, (str, bytes))
+        else []
     )
     payload_checks_admissibility = (
-        list(raw_cadm) if isinstance(raw_cadm, Sequence) and not isinstance(raw_cadm, (str, bytes)) else []
+        list(raw_cadm)
+        if isinstance(raw_cadm, Sequence) and not isinstance(raw_cadm, (str, bytes))
+        else []
     )
     for c in evaluated_cells:
         if isinstance(c.get("_supplementary"), list):
@@ -649,7 +744,11 @@ def evaluate_g17_components(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Compute G17 informational component tree, consistency flags, and first divergence."""
     raw_comps = declaration.get("component")
-    if isinstance(raw_comps, Sequence) and not isinstance(raw_comps, (str, bytes)) and len(raw_comps) > 0:
+    if (
+        isinstance(raw_comps, Sequence)
+        and not isinstance(raw_comps, (str, bytes))
+        and len(raw_comps) > 0
+    ):
         tree = validate_component_tree(raw_comps)
         comp_records = tree.to_records()
         c_flags = [f.to_dict() for f in detect_consistency_flags(tree, evaluated_cells)]
@@ -743,7 +842,14 @@ def _resolve_reexec_argv(run: Run) -> list[str]:
         while idx < len(rest) and rest[idx].startswith("-"):
             opt = rest[idx]
             idx += 1
-            if "=" not in opt and opt in ("--stage", "--stage-name", "--sidecar", "--derived-from", "--tag", "--campaign"):
+            if "=" not in opt and opt in (
+                "--stage",
+                "--stage-name",
+                "--sidecar",
+                "--derived-from",
+                "--tag",
+                "--campaign",
+            ):
                 idx += 1
         if idx < len(rest) and rest[idx].endswith(".py"):
             return [sys.executable, *rest[idx:]]
@@ -905,7 +1011,7 @@ def _run_subprocess_for_evidence(
     env["BTH_PARITY_RECORD_ID"] = record_id
     env["BTH_PARITY_RUN_ID"] = run_id
 
-    src_dir = (Path(__file__).resolve().parents[2])
+    src_dir = Path(__file__).resolve().parents[2]
     existing_pp = env.get("PYTHONPATH", "")
     if str(src_dir) not in existing_pp.split(os.pathsep):
         env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else str(src_dir)
@@ -925,9 +1031,7 @@ def _run_subprocess_for_evidence(
             f"Failed to launch re-execution for run {run_id!r} ({cmd_argv!r}): {exc}"
         ) from exc
     except subprocess.TimeoutExpired as exc:
-        raise ParityReexecuteError(
-            f"Re-execution of run {run_id!r} timed out after 300s"
-        ) from exc
+        raise ParityReexecuteError(f"Re-execution of run {run_id!r} timed out after 300s") from exc
 
     if proc.returncode != 0:
         raise ParityReexecuteError(
@@ -1031,7 +1135,11 @@ def run_reexecution(
             rid = str(m.get("run_id", ""))
             candidates = reexec_by_run_id.get(rid, ())
             re_m = next(
-                (rm for rm in candidates if str(rm.get("cell_id", "")) == cid and str(rm.get("run_id", "")) == rid),
+                (
+                    rm
+                    for rm in candidates
+                    if str(rm.get("cell_id", "")) == cid and str(rm.get("run_id", "")) == rid
+                ),
                 None,
             )
             if re_m is None:

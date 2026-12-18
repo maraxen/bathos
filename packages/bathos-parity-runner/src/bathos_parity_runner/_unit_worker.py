@@ -37,6 +37,7 @@ def compute_unit_input_digest(
     adapter_sha256: str,
     declaration_sha256: str,
     ref_adapter_sha256: str = "",
+    ref_arrays_sha256: str = "",
 ) -> str:
     """Deterministic SHA-256 over all inputs governing a single cell execution unit."""
     payload = {
@@ -46,6 +47,7 @@ def compute_unit_input_digest(
         "adapter_sha256": adapter_sha256,
         "ref_adapter_sha256": ref_adapter_sha256,
         "declaration_sha256": declaration_sha256,
+        "ref_arrays_sha256": ref_arrays_sha256,
     }
     return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
 

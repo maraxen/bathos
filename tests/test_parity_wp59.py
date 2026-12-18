@@ -111,9 +111,7 @@ def _base_decl_toml(
     if rejects_with is not None:
         extra_use += f"rejects_with = {json.dumps(rejects_with)}\n"
     if parity_kind == "behavioural":
-        extra_use += (
-            'decision_function = "tests.test_parity_wp59:_sample_decision"\nthreshold = 1.0\n'
-        )
+        extra_use += 'decision_function = "bathos.parity.decisions:identity"\nthreshold = 1.0\n'
     tol_block = ""
     tol_cell = ""
     if with_tolerance or parity_kind == "within_tolerance":

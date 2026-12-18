@@ -23,7 +23,7 @@ _FLAG_LINE_RE = re.compile(
 )
 _FLAG_TOKEN_RE = re.compile(
     r"(?P<flag>--[A-Za-z0-9][A-Za-z0-9_-]*|-[A-Za-z0-9])"
-    r"(?:\s+(?P<arg>(?:\{[^}]+\}|\[[^\]]+\]|<[^>]+>|[A-Z][A-Z0-9_-]*)))?"
+    r"(?:(?:\s+|=)(?P<arg>(?:\{[^}]+\}|\[[^\]]+\]|<[^>]+>|[A-Z][A-Z0-9_-]*)))?"
 )
 _CLICK_SLASH_PAIR_RE = re.compile(
     r"(--[A-Za-z0-9][A-Za-z0-9_-]*)\s*/\s*(--no-[A-Za-z0-9][A-Za-z0-9_-]*)"

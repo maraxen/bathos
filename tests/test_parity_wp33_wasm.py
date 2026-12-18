@@ -1574,3 +1574,46 @@ output_format = "json"
     pack_unit(bad_dir)
     with pytest.raises(ParityIngestError, match="must be a JSON object"):
         ingest_parity_bundle(bad_dir, parity_store=store.root)
+
+
+def test_wasm_map_field_absent_from_arg_names_fails_closed() -> None:
+    from bathos_parity_runner.adapter import AdapterExecutionError, _prepare_wasm_export_calls
+
+    with pytest.raises(AdapterExecutionError, match="map_field"):
+        _prepare_wasm_export_calls(
+            inputs={"vec": [1.0, 2.0], "scale": 3.0},
+            knobs={},
+            io_spec={"map_field": "vec", "arg_names": ["scale"]},
+            target={},
+            wasm_sec={},
+        )
+
+
+def test_wasm_map_field_must_be_list_and_named_args_must_exist() -> None:
+    from bathos_parity_runner.adapter import AdapterExecutionError, _prepare_wasm_export_calls
+
+    with pytest.raises(AdapterExecutionError, match="map_field"):
+        _prepare_wasm_export_calls(
+            inputs={"vec": 1.0},
+            knobs={},
+            io_spec={"map_field": "vec"},
+            target={},
+            wasm_sec={},
+        )
+    with pytest.raises(AdapterExecutionError, match="Missing WASM argument"):
+        _prepare_wasm_export_calls(
+            inputs={"vec": [1.0]},
+            knobs={},
+            io_spec={"map_field": "vec", "arg_names": ["vec", "missing"]},
+            target={},
+            wasm_sec={},
+        )
+    mapped, calls = _prepare_wasm_export_calls(
+        inputs={"vec": [1.0, 2.0], "scale": 3.0},
+        knobs={},
+        io_spec={"map_field": "vec", "arg_names": ["vec", "scale"]},
+        target={},
+        wasm_sec={},
+    )
+    assert mapped is True
+    assert calls == [[1.0, 3.0], [2.0, 3.0]]

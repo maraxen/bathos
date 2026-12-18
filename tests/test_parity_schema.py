@@ -1092,3 +1092,82 @@ class TestInputClassesSchemaSpec261214:
         decl_extra = copy.deepcopy(decl)
         decl_extra["cell_plan"][0]["content_sha256"] = "a" * 64
         assert validate_declaration(decl_extra) == []
+
+    def test_unpinned_decision_function_is_refused(self) -> None:
+        decl = _minimal_valid_decl()
+        decl["use"][0]["parity_kind"] = "behavioural"
+        decl["use"][0]["decision_function"] = "os:system"
+        decl["use"][0]["threshold"] = 1.0
+        issues = validate_declaration(decl)
+        assert issues
+        assert any("decision_function" in i.path for i in issues)
+
+    def test_builtin_decision_function_is_accepted(self) -> None:
+        decl = _minimal_valid_decl()
+        decl["use"][0]["parity_kind"] = "behavioural"
+        decl["use"][0]["decision_function"] = "bathos.parity.decisions:identity"
+        decl["use"][0]["threshold"] = 1.0
+        decl["use"][0]["metric"] = {
+            "id": "beh",
+            "impl": "bathos.parity.metrics:compare_bitwise",
+        }
+        issues = validate_declaration(decl)
+        assert not any("decision_function" in i.path for i in issues)
+
+    def test_file_pinned_decision_function_is_accepted(self) -> None:
+        decl = _minimal_valid_decl()
+        decl["use"][0]["parity_kind"] = "behavioural"
+        decl["use"][0]["decision_function"] = "file:decide.py:decide@" + ("ab" * 32)
+        decl["use"][0]["threshold"] = 1.0
+        decl["use"][0]["metric"] = {
+            "id": "beh",
+            "impl": "bathos.parity.metrics:compare_bitwise",
+        }
+        issues = validate_declaration(decl)
+        assert not any("decision_function" in i.path for i in issues)
+
+    def test_decision_function_path_traversal_is_refused(self) -> None:
+        decl = _minimal_valid_decl()
+        decl["use"][0]["parity_kind"] = "behavioural"
+        decl["use"][0]["decision_function"] = "file:../decide.py:decide@" + ("ab" * 32)
+        decl["use"][0]["threshold"] = 1.0
+        decl["use"][0]["metric"] = {
+            "id": "beh",
+            "impl": "bathos.parity.metrics:compare_bitwise",
+        }
+        issues = validate_declaration(decl)
+        assert issues
+        assert any("decision_function" in i.path for i in issues)
+
+    def test_unpinned_file_decision_function_is_refused(self) -> None:
+        decl = _minimal_valid_decl()
+        decl["use"][0]["parity_kind"] = "behavioural"
+        decl["use"][0]["decision_function"] = "file:m.py:fn"
+        decl["use"][0]["threshold"] = 1.0
+        decl["use"][0]["metric"] = {
+            "id": "beh",
+            "impl": "bathos.parity.metrics:compare_bitwise",
+        }
+        issues = validate_declaration(decl)
+        assert issues
+        assert any("decision_function" in i.path for i in issues)
+
+    def test_approximate_agreement_budget_is_accepted(self) -> None:
+        decl = _minimal_valid_decl()
+        decl["use"][0]["parity_kind"] = "approximate"
+        decl["use"][0]["quality_metric"] = "exact_match_rate"
+        decl["use"][0]["quality_budget"] = 0.97
+        decl["use"][0]["gained_quantity"] = "latency"
+        decl["use"][0]["gained_measurement"] = "ms"
+        issues = validate_declaration(decl)
+        assert not any("quality_budget" in i.path or "quality_metric" in i.path for i in issues)
+
+    def test_approximate_agreement_budget_out_of_range_is_refused(self) -> None:
+        decl = _minimal_valid_decl()
+        decl["use"][0]["parity_kind"] = "approximate"
+        decl["use"][0]["quality_metric"] = "agreement_rate"
+        decl["use"][0]["quality_budget"] = 1.5
+        decl["use"][0]["gained_quantity"] = "latency"
+        decl["use"][0]["gained_measurement"] = "ms"
+        issues = validate_declaration(decl)
+        assert any("quality_budget" in i.path for i in issues)
