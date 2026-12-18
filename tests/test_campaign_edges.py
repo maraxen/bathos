@@ -219,7 +219,9 @@ def test_add_run_edge_flag_on_emits_event_only(warm_db, tmp_catalog: Path, monke
 
 
 class TestCampaignAndRunEdgeMcpTools:
-    def test_campaign_and_run_edges_mcp_roundtrip_legacy(self, warm_db, tmp_catalog: Path, monkeypatch):
+    def test_campaign_and_run_edges_mcp_roundtrip_legacy(
+        self, warm_db, tmp_catalog: Path, monkeypatch
+    ):
         import asyncio
 
         from bathos import mcp_auth
@@ -302,7 +304,9 @@ class TestCampaignAndRunEdgeMcpTools:
         assert r_cycle["ok"] is False
         assert r_cycle["error_code"] == "campaign_error"
 
-    def test_campaign_and_run_edges_mcp_auth_and_validation(self, warm_db, tmp_catalog: Path, monkeypatch):
+    def test_campaign_and_run_edges_mcp_auth_and_validation(
+        self, warm_db, tmp_catalog: Path, monkeypatch
+    ):
         import asyncio
 
         from bathos import mcp_auth
@@ -341,9 +345,7 @@ class TestCampaignAndRunEdgeMcpTools:
         assert missing_get["ok"] is False
         assert missing_get["error_code"] == "invalid_param"
 
-    def test_campaign_and_run_edges_mcp_log_mode_roundtrip(
-        self, tmp_catalog: Path, monkeypatch
-    ):
+    def test_campaign_and_run_edges_mcp_log_mode_roundtrip(self, tmp_catalog: Path, monkeypatch):
         import asyncio
 
         from bathos import mcp_auth
@@ -366,15 +368,18 @@ class TestCampaignAndRunEdgeMcpTools:
         token = mcp_auth.get_or_create_token()
 
         proj = tmp_catalog.parent
-        assert asyncio.run(
-            mcp_add_campaign_edge_tool(
-                child_campaign_id="lc-child",
-                parent_campaign_id="lc-parent",
-                catalog_dir=str(tmp_catalog),
-                project_root=str(proj),
-                token=token,
-            )
-        )["ok"] is True
+        assert (
+            asyncio.run(
+                mcp_add_campaign_edge_tool(
+                    child_campaign_id="lc-child",
+                    parent_campaign_id="lc-parent",
+                    catalog_dir=str(tmp_catalog),
+                    project_root=str(proj),
+                    token=token,
+                )
+            )["ok"]
+            is True
+        )
         assert asyncio.run(
             mcp_get_campaign_parents_tool(
                 campaign_id="lc-child",
@@ -383,15 +388,18 @@ class TestCampaignAndRunEdgeMcpTools:
             )
         )["parents"] == ["lc-parent"]
 
-        assert asyncio.run(
-            mcp_add_run_edge_tool(
-                child_run_id="lr-child",
-                parent_run_id="lr-parent",
-                catalog_dir=str(tmp_catalog),
-                project_root=str(proj),
-                token=token,
-            )
-        )["ok"] is True
+        assert (
+            asyncio.run(
+                mcp_add_run_edge_tool(
+                    child_run_id="lr-child",
+                    parent_run_id="lr-parent",
+                    catalog_dir=str(tmp_catalog),
+                    project_root=str(proj),
+                    token=token,
+                )
+            )["ok"]
+            is True
+        )
         assert asyncio.run(
             mcp_get_run_parents_tool(
                 run_id="lr-child",
@@ -462,9 +470,25 @@ class TestCampaignAndRunEdgesHardening:
                 add_run_edge(None, "rB", "rA", tmp_catalog, cwd=cwd)
         reset_writers_for_test()
 
-    def test_mcp_edge_tools_missing_catalog_and_missing_tables_envelopes(
-        self, tmp_catalog: Path
+    def test_log_mode_cycle_detected_when_catalog_dir_none(
+        self, warm_db, tmp_catalog: Path, monkeypatch
     ):
+        from bathos.runlog.writer import reset_writers_for_test
+
+        monkeypatch.setenv("BTH_LOG_MODE", "1")
+        monkeypatch.setenv("BTH_CATALOG_DIR", str(tmp_catalog))
+        cwd = tmp_catalog.parent
+
+        add_campaign_edge(warm_db, "cycle-a", "cycle-b", catalog_dir=None, cwd=cwd)
+        with pytest.raises(CycleRejectedError):
+            add_campaign_edge(warm_db, "cycle-b", "cycle-a", catalog_dir=None, cwd=cwd)
+
+        add_run_edge(warm_db, "run-cycle-a", "run-cycle-b", catalog_dir=None, cwd=cwd)
+        with pytest.raises(CycleRejectedError):
+            add_run_edge(warm_db, "run-cycle-b", "run-cycle-a", catalog_dir=None, cwd=cwd)
+        reset_writers_for_test()
+
+    def test_mcp_edge_tools_missing_catalog_and_missing_tables_envelopes(self, tmp_catalog: Path):
         from bathos.mcp import (
             add_campaign_edge_tool,
             add_run_edge_tool,
@@ -502,9 +526,7 @@ class TestCampaignAndRunEdgesHardening:
         assert a_c["error_code"] == "catalog_error"
         assert a_c["resolution_hint"]
 
-        a_r = add_run_edge_tool(
-            child_run_id="a", parent_run_id="b", catalog_dir=str(tmp_catalog)
-        )
+        a_r = add_run_edge_tool(child_run_id="a", parent_run_id="b", catalog_dir=str(tmp_catalog))
         assert a_r["ok"] is False
         assert a_r["error_code"] == "catalog_error"
         assert a_r["resolution_hint"]

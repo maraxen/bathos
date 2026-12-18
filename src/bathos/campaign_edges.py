@@ -153,7 +153,10 @@ def _uningested_edges(
                     obj = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
-                if not isinstance(obj, dict) or obj.get("kind") not in ("edge.added", "edge.imported"):
+                if not isinstance(obj, dict) or obj.get("kind") not in (
+                    "edge.added",
+                    "edge.imported",
+                ):
                     continue
                 data = obj.get("data") or {}
                 entity = obj.get("entity") or []
@@ -162,7 +165,12 @@ def _uningested_edges(
                     continue
                 raw_src = data.get("src") or (entity[0] if len(entity) >= 1 else None)
                 raw_dst = data.get("dst") or (entity[1] if len(entity) >= 2 else None)
-                if not isinstance(raw_src, str) or not isinstance(raw_dst, str) or not raw_src or not raw_dst:
+                if (
+                    not isinstance(raw_src, str)
+                    or not isinstance(raw_dst, str)
+                    or not raw_src
+                    or not raw_dst
+                ):
                     continue
                 try:
                     src = _resolve_edge_node_id(read_db, resolve_table, raw_src)
@@ -251,23 +259,33 @@ def add_campaign_edge(
     runlog project/root when the flag is on (defaults to `Path.cwd()` via
     `resolve_log_root`).
     """
+    from bathos.config import default_catalog_dir
     from bathos.runlog.emit import emit_or_legacy, unit_of_work
 
     with unit_of_work(catalog_dir) as log_mode:
+        eff_catalog_dir = (
+            (catalog_dir if catalog_dir is not None else default_catalog_dir())
+            if log_mode
+            else catalog_dir
+        )
         lock_ctx = (
-            _edge_write_lock(catalog_dir)
-            if log_mode and catalog_dir is not None
+            _edge_write_lock(eff_catalog_dir)
+            if log_mode and eff_catalog_dir is not None
             else contextlib.nullcontext()
         )
         with lock_ctx:
             owns_db = db is None
-            read_db = _open_read_db(catalog_dir) if owns_db else db
+            read_db = (
+                _open_read_db(catalog_dir if catalog_dir is not None else eff_catalog_dir)
+                if owns_db
+                else db
+            )
             try:
                 child_id = _resolve_edge_node_id(read_db, "campaigns", child_campaign_id)
                 parent_id = _resolve_edge_node_id(read_db, "campaigns", parent_campaign_id)
                 extra_edges = (
-                    _uningested_edges(read_db, catalog_dir, "campaign", "campaigns", cwd=cwd)
-                    if log_mode and catalog_dir is not None
+                    _uningested_edges(read_db, eff_catalog_dir, "campaign", "campaigns", cwd=cwd)
+                    if log_mode and eff_catalog_dir is not None
                     else None
                 )
                 if _would_create_cycle(
@@ -306,9 +324,7 @@ def add_campaign_edge(
             )
 
 
-def get_campaign_parents(
-    db, campaign_id: str, catalog_dir: Path | None = None
-) -> list[str]:
+def get_campaign_parents(db, campaign_id: str, catalog_dir: Path | None = None) -> list[str]:
     """All recorded parent campaign IDs for `campaign_id`, sorted for a deterministic
     round-trip (insertion order is not preserved by this query)."""
     from bathos.runlog.mode import is_log_mode
@@ -351,23 +367,33 @@ def add_run_edge(
     AC-25: behind the runlog flag, emits `edge.added` instead of the INSERT;
     flag off performs only the legacy INSERT, unchanged.
     """
+    from bathos.config import default_catalog_dir
     from bathos.runlog.emit import emit_or_legacy, unit_of_work
 
     with unit_of_work(catalog_dir) as log_mode:
+        eff_catalog_dir = (
+            (catalog_dir if catalog_dir is not None else default_catalog_dir())
+            if log_mode
+            else catalog_dir
+        )
         lock_ctx = (
-            _edge_write_lock(catalog_dir)
-            if log_mode and catalog_dir is not None
+            _edge_write_lock(eff_catalog_dir)
+            if log_mode and eff_catalog_dir is not None
             else contextlib.nullcontext()
         )
         with lock_ctx:
             owns_db = db is None
-            read_db = _open_read_db(catalog_dir) if owns_db else db
+            read_db = (
+                _open_read_db(catalog_dir if catalog_dir is not None else eff_catalog_dir)
+                if owns_db
+                else db
+            )
             try:
                 child_id = _resolve_edge_node_id(read_db, "runs", child_run_id)
                 parent_id = _resolve_edge_node_id(read_db, "runs", parent_run_id)
                 extra_edges = (
-                    _uningested_edges(read_db, catalog_dir, "run", "runs", cwd=cwd)
-                    if log_mode and catalog_dir is not None
+                    _uningested_edges(read_db, eff_catalog_dir, "run", "runs", cwd=cwd)
+                    if log_mode and eff_catalog_dir is not None
                     else None
                 )
                 if _would_create_cycle(
@@ -379,9 +405,7 @@ def add_run_edge(
                     parent_id,
                     extra_edges=extra_edges,
                 ):
-                    msg = (
-                        f"adding edge {child_id!r} -> {parent_id!r} would create a cycle in the run DAG"
-                    )
+                    msg = f"adding edge {child_id!r} -> {parent_id!r} would create a cycle in the run DAG"
                     raise CycleRejectedError(msg)
             finally:
                 if owns_db:

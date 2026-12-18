@@ -926,7 +926,9 @@ def test_reproduction_prerequisite_exact_stem_and_hashpin_warm_and_cool(tmp_path
     from bathos.prereg import check_reproduction_prerequisite
     from bathos.schema import Run
 
-    def _run_for(cmd: str, argv: list[str], *, outcome: str = "pass", sc_sha: str = "", sr_sha: str = "") -> Run:
+    def _run_for(
+        cmd: str, argv: list[str], *, outcome: str = "pass", sc_sha: str = "", sr_sha: str = ""
+    ) -> Run:
         return Run(
             project_slug="proj",
             command=cmd,
@@ -946,9 +948,27 @@ def test_reproduction_prerequisite_exact_stem_and_hashpin_warm_and_cool(tmp_path
     # 1. Cool-tier negative controls: substring lookalikes and CLI-arg mentions must NOT match "baseline"
     cool_only = tmp_path / "cool_cat"
     init_catalog(cool_only)
-    write_run(_run_for("python scripts/experiments/baseline_v2.py", ["python", "scripts/experiments/baseline_v2.py"]), cool_only)
-    write_run(_run_for("python scripts/experiments/my_baseline.py", ["python", "scripts/experiments/my_baseline.py"]), cool_only)
-    write_run(_run_for("python scripts/experiments/other.py --tag baseline", ["python", "scripts/experiments/other.py", "--tag", "baseline"]), cool_only)
+    write_run(
+        _run_for(
+            "python scripts/experiments/baseline_v2.py",
+            ["python", "scripts/experiments/baseline_v2.py"],
+        ),
+        cool_only,
+    )
+    write_run(
+        _run_for(
+            "python scripts/experiments/my_baseline.py",
+            ["python", "scripts/experiments/my_baseline.py"],
+        ),
+        cool_only,
+    )
+    write_run(
+        _run_for(
+            "python scripts/experiments/other.py --tag baseline",
+            ["python", "scripts/experiments/other.py", "--tag", "baseline"],
+        ),
+        cool_only,
+    )
     assert check_reproduction_prerequisite("baseline", cool_only) is False
 
     # Add exact stem passing run AFTER lookalike -> cool-tier finds exact stem
@@ -965,15 +985,33 @@ def test_reproduction_prerequisite_exact_stem_and_hashpin_warm_and_cool(tmp_path
     assert check_reproduction_prerequisite(f"baseline@sha256:{good_sc_sha}", cool_only) is True
     assert check_reproduction_prerequisite(f"baseline@sha256:{other_sha}", cool_only) is False
     assert check_reproduction_prerequisite("baseline@badpin", cool_only) is False
-    assert check_reproduction_prerequisite("baseline", cool_only, expected_sidecar_sha256=good_sc_sha) is True
-    assert check_reproduction_prerequisite("baseline", cool_only, expected_sidecar_sha256=other_sha) is False
-    assert check_reproduction_prerequisite("baseline", cool_only, expected_script_sha256=good_sr_sha) is True
-    assert check_reproduction_prerequisite("baseline", cool_only, expected_script_sha256=other_sha) is False
+    assert (
+        check_reproduction_prerequisite("baseline", cool_only, expected_sidecar_sha256=good_sc_sha)
+        is True
+    )
+    assert (
+        check_reproduction_prerequisite("baseline", cool_only, expected_sidecar_sha256=other_sha)
+        is False
+    )
+    assert (
+        check_reproduction_prerequisite("baseline", cool_only, expected_script_sha256=good_sr_sha)
+        is True
+    )
+    assert (
+        check_reproduction_prerequisite("baseline", cool_only, expected_script_sha256=other_sha)
+        is False
+    )
 
     # 2. Warm-tier: lookalike only -> False; lookalike + exact stem -> True (verifies no SQL LIMIT 1 truncation)
     warm_only = tmp_path / "warm_cat"
     init_catalog(warm_only)
-    write_run(_run_for("python scripts/experiments/baseline_v2.py", ["python", "scripts/experiments/baseline_v2.py"]), warm_only)
+    write_run(
+        _run_for(
+            "python scripts/experiments/baseline_v2.py",
+            ["python", "scripts/experiments/baseline_v2.py"],
+        ),
+        warm_only,
+    )
     compact(warm_only)
     assert check_reproduction_prerequisite("baseline", warm_only) is False
 
@@ -990,15 +1028,24 @@ def test_reproduction_prerequisite_exact_stem_and_hashpin_warm_and_cool(tmp_path
     assert check_reproduction_prerequisite("baseline", warm_only) is True
     assert check_reproduction_prerequisite(f"baseline@sha256:{good_sc_sha}", warm_only) is True
     assert check_reproduction_prerequisite(f"baseline@sha256:{other_sha}", warm_only) is False
-    assert check_reproduction_prerequisite("baseline", warm_only, expected_script_sha256=good_sr_sha) is True
-    assert check_reproduction_prerequisite("baseline", warm_only, expected_script_sha256=other_sha) is False
+    assert (
+        check_reproduction_prerequisite("baseline", warm_only, expected_script_sha256=good_sr_sha)
+        is True
+    )
+    assert (
+        check_reproduction_prerequisite("baseline", warm_only, expected_script_sha256=other_sha)
+        is False
+    )
 
 
 def test_extract_script_token_wrappers_and_sidecar_stem_bypass():
     """Wrapper value args resolve properly and --sidecar cannot bypass a mismatched script stem."""
     from bathos.prereg import _extract_script_token, _matches_exact_stem
 
-    assert _extract_script_token("timeout 60 python scripts/experiments/baseline.py") == "scripts/experiments/baseline.py"
+    assert (
+        _extract_script_token("timeout 60 python scripts/experiments/baseline.py")
+        == "scripts/experiments/baseline.py"
+    )
     assert _extract_script_token("timeout -k 5 60s python baseline.py") == "baseline.py"
     assert _extract_script_token("nice -n 10 python baseline.py") == "baseline.py"
     assert _extract_script_token("env -u FOO BAR=/tmp/x python baseline.py") == "baseline.py"
@@ -1027,4 +1074,103 @@ def test_extract_script_token_wrappers_and_sidecar_stem_bypass():
             sidecar_path="scripts/experiments/baseline.bth.toml",
         )
         is True
+    )
+
+
+def test_check_sidecar_drift_matches_relative_command(tmp_path):
+    """Relative script invocations must still hit the first-run sidecar baseline."""
+    from bathos.catalog import write_run
+    from bathos.compact import compact
+    from bathos.prereg import check_sidecar_drift
+    from bathos.schema import Run
+
+    script = tmp_path / "scripts" / "experiments" / "exp.py"
+    script.parent.mkdir(parents=True)
+    script.touch()
+
+    catalog_dir = tmp_path / "catalog"
+    catalog_dir.mkdir()
+
+    run = Run(
+        project_slug="test",
+        command="python scripts/experiments/exp.py",
+        argv=["python", "scripts/experiments/exp.py"],
+        git_hash="abc123",
+        git_branch="main",
+        git_dirty=False,
+        sidecar_sha256="original_sha_abc",
+        sidecar_path=str(script.parent / "exp.bth.toml"),
+    )
+    write_run(run, catalog_dir)
+    compact(catalog_dir)
+
+    assert check_sidecar_drift(script, catalog_dir, "edited_sha_xyz") is True
+    assert check_sidecar_drift(script, catalog_dir, "original_sha_abc") is False
+
+
+def test_check_sidecar_drift_cool_parquet_fallback_when_warm_misses(tmp_path):
+    """Warm/index miss must fall back to cool-tier Parquet, not list_runs."""
+    from bathos.catalog import write_run
+    from bathos.compact import compact
+    from bathos.prereg import check_sidecar_drift
+    from bathos.schema import Run
+
+    script = tmp_path / "scripts" / "experiments" / "exp.py"
+    script.parent.mkdir(parents=True)
+    script.touch()
+
+    catalog_dir = tmp_path / "catalog"
+    catalog_dir.mkdir()
+    compact(catalog_dir)  # warm DB exists and is readable, but does not contain the run
+
+    run = Run(
+        project_slug="test",
+        command="uv run python scripts/experiments/exp.py",
+        argv=["uv", "run", "python", "scripts/experiments/exp.py"],
+        git_hash="abc123",
+        git_branch="main",
+        git_dirty=False,
+        sidecar_sha256="cool_sha_abc",
+        sidecar_path="scripts/experiments/exp.bth.toml",
+    )
+    write_run(run, catalog_dir)
+
+    assert check_sidecar_drift(script, catalog_dir, "edited_sha_xyz") is True
+    assert check_sidecar_drift(script, catalog_dir, "cool_sha_abc") is False
+
+
+def test_matches_exact_stem_srun_and_python_m_sidecar_fallback():
+    """Launchers omitted from wrappers and python -m must still honor sidecar_path."""
+    from bathos.prereg import _extract_script_token, _matches_exact_stem
+
+    assert (
+        _extract_script_token("srun python scripts/experiments/baseline.py")
+        == "scripts/experiments/baseline.py"
+    )
+    assert _extract_script_token("python -m pkg.mod --arg val") == "pkg.mod"
+    assert (
+        _matches_exact_stem(
+            "baseline",
+            command="srun python -m pkg.mod --arg val --sidecar baseline.bth.toml",
+            sidecar_path="scripts/experiments/baseline.bth.toml",
+        )
+        is True
+    )
+    assert (
+        _matches_exact_stem(
+            "baseline",
+            command="python -m pkg.mod --arg val --sidecar baseline.bth.toml",
+            sidecar_path="scripts/experiments/baseline.bth.toml",
+        )
+        is True
+    )
+    # Guard: --sidecar baseline.bth.toml with a mismatched .py script stays rejected.
+    assert (
+        _matches_exact_stem(
+            "baseline",
+            command="bth run --sidecar scripts/experiments/baseline.bth.toml -- python scripts/experiments/rogue.py",
+            argv=["python", "scripts/experiments/rogue.py"],
+            sidecar_path="scripts/experiments/baseline.bth.toml",
+        )
+        is False
     )

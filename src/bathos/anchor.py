@@ -213,6 +213,15 @@ class CatalogAnchorStore:
         con.execute(_ANCHORS_TABLE_SCHEMA)
         return con
 
+    def _connect_for_read(self) -> duckdb.DuckDBPyConnection:
+        """Read path: log mode uses index.db via connect_read (never creates bathos.db)."""
+        from bathos.index import connect_read
+        from bathos.runlog.mode import is_log_mode
+
+        if is_log_mode(self._catalog_dir):
+            return connect_read(self._catalog_dir, read_only=True)
+        return self._connect()
+
     def insert(self, record: AnchorRecord, *, cwd: Path | None = None) -> AnchorRecord:
         """AC-25: behind the runlog flag, emits `anchor.recorded` instead of the
         INSERT-or-UPDATE below (both branches -- a fresh anchor and a re-anchor
@@ -278,7 +287,7 @@ class CatalogAnchorStore:
         return record
 
     def get(self, path: str, sha256: str) -> AnchorRecord | None:
-        con = self._connect()
+        con = self._connect_for_read()
         try:
             row = con.execute(
                 "SELECT path, sha256, kind, label, content_hash, campaign_id, anchored_at "
@@ -299,7 +308,7 @@ class CatalogAnchorStore:
         content_hash: str | None = None,
         campaign_id: str | None = None,
     ) -> list[AnchorRecord]:
-        con = self._connect()
+        con = self._connect_for_read()
         try:
             clauses = []
             params: list[str] = []
@@ -407,9 +416,7 @@ def read_anchor_fragments(catalog_dir: Path | str) -> list[AnchorRecord]:
         return []
 
     tables = [pq.read_table(f) for f in parquet_files]
-    combined = concat_tables_normalized(
-        tables, timestamp_columns=(), promote_options="permissive"
-    )
+    combined = concat_tables_normalized(tables, timestamp_columns=(), promote_options="permissive")
     pydict = combined.to_pydict()
 
     latest: dict[tuple[str, str], AnchorRecord] = {}

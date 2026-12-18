@@ -39,11 +39,17 @@ def verify_cool(catalog_dir: Path) -> VerifyResult:
     - No .bak files are present (signals interrupted migration)
     - No .tmp files are present (signals interrupted write)
     - Row count in each fragment is >= 1
+    - Present columns are type-compatible with COOL_SCHEMA (timestamp, string lists, ...)
+    - Fragments remain mergeable after timestamp/string-list normalization
     """
     runs_dir = catalog_dir / "runs"
     errors = []
     warnings = []
-    stats = {"fragments_checked": 0, "fragments_readable": 0}
+    stats = {
+        "fragments_checked": 0,
+        "fragments_readable": 0,
+        "schema_drift_fragments": 0,
+    }
 
     if not runs_dir.exists():
         return VerifyResult(tier="cool", ok=True, errors=[], warnings=[], stats=stats)
@@ -62,18 +68,31 @@ def verify_cool(catalog_dir: Path) -> VerifyResult:
 
     # Check each fragment (iter_run_fragments excludes .tmp.parquet sentinel markers)
     fragments = iter_run_fragments(runs_dir)
+    readable_tables: list[tuple[Path, object]] = []
     for frag in fragments:
         stats["fragments_checked"] += 1
         try:
             tbl = pq.read_table(str(frag))
             if len(tbl) > 0:
                 stats["fragments_readable"] += 1
+                readable_tables.append((frag, tbl))
+                drift = _cool_fragment_schema_drift(tbl)
+                if drift:
+                    stats["schema_drift_fragments"] += 1
+                    msg = f"Schema drift in {frag}: {drift}"
+                    warnings.append(msg)
+                    logger.warning(msg)
             else:
                 errors.append(f"Empty fragment: {frag}")
                 logger.error(f"Empty fragment: {frag}")
         except Exception as e:
             errors.append(f"Unreadable fragment {frag}: {e}")
             logger.error(f"Unreadable fragment {frag}: {e}")
+
+    merge_issue = _cool_fragments_merge_issue(readable_tables)
+    if merge_issue:
+        warnings.append(merge_issue)
+        logger.warning(merge_issue)
 
     return VerifyResult(
         tier="cool",
@@ -82,6 +101,62 @@ def verify_cool(catalog_dir: Path) -> VerifyResult:
         warnings=warnings,
         stats=stats,
     )
+
+
+_COOL_STRING_LIST_COLUMNS = ("argv", "output_paths", "tags")
+
+
+def _cool_fragment_schema_drift(tbl) -> str:
+    """Return a typed drift summary for columns present on `tbl`, else ''."""
+    import pyarrow as pa
+
+    from bathos.schema import COOL_SCHEMA, STRING_LIST_TYPE, UTC_TIMESTAMP_TYPE
+
+    expected = {col.name: col.type for col in COOL_SCHEMA}
+    issues: list[str] = []
+    for col in tbl.schema:
+        want = expected.get(col.name)
+        if want is None:
+            continue
+        got = col.type
+        if got == want:
+            continue
+        if col.name == "timestamp" or pa.types.is_timestamp(want):
+            if (
+                pa.types.is_timestamp(got)
+                or pa.types.is_string(got)
+                or pa.types.is_large_string(got)
+                or pa.types.is_null(got)
+            ):
+                issues.append(f"{col.name} {got} != {UTC_TIMESTAMP_TYPE}")
+            else:
+                issues.append(f"{col.name} incompatible type {got} (want {want})")
+            continue
+        if col.name in _COOL_STRING_LIST_COLUMNS or want == STRING_LIST_TYPE:
+            issues.append(f"{col.name} {got} != {STRING_LIST_TYPE}")
+            continue
+        issues.append(f"{col.name} {got} != {want}")
+    return "; ".join(issues)
+
+
+def _cool_fragments_merge_issue(readable_tables: list[tuple[Path, object]]) -> str:
+    """Warn when fragments cannot concat even after timestamp/list normalization."""
+    if len(readable_tables) < 2:
+        return ""
+    from bathos.schema import concat_tables_normalized
+
+    tables = [tbl for _path, tbl in readable_tables]
+    try:
+        concat_tables_normalized(
+            tables,
+            timestamp_columns=("timestamp",),
+            string_list_columns=_COOL_STRING_LIST_COLUMNS,
+            promote_options="permissive",
+        )
+    except Exception as exc:
+        paths = ", ".join(str(path) for path, _tbl in readable_tables)
+        return f"Cool fragments are not mergeable after schema normalization ({paths}): {exc}"
+    return ""
 
 
 def verify_warm(catalog_dir: Path) -> VerifyResult:
@@ -451,9 +526,7 @@ def _watermark_findings(catalog_dir: Path) -> list[dict]:
     if not rows:
         return []
 
-    root_dirs = {
-        (kind, root_id): log_dir for kind, root_id, log_dir in discover_roots(catalog_dir)
-    }
+    root_dirs = {(kind, root_id): log_dir for kind, root_id, log_dir in discover_roots(catalog_dir)}
 
     findings: list[dict] = []
     for root_kind, root_id, path, _size, byte_offset in rows:
@@ -489,7 +562,9 @@ def _watermark_findings(catalog_dir: Path) -> list[dict]:
     return findings
 
 
-_SEGMENT_RE = re.compile(r"^(?P<host>[^.]+)\.(?P<pid>\d+)\.(?P<start_ns>\d+)(?:\.slurm-.*)?\.jsonl$")
+_SEGMENT_RE = re.compile(
+    r"^(?P<host>[^.]+)\.(?P<pid>\d+)\.(?P<start_ns>\d+)(?:\.slurm-.*)?\.jsonl$"
+)
 
 _UNTERMINATED_TAIL_STALE_DAYS = 7
 
@@ -532,9 +607,7 @@ def _unterminated_tail_findings(catalog_dir: Path) -> list[dict]:
     if not rows:
         return []
 
-    root_dirs = {
-        (kind, root_id): log_dir for kind, root_id, log_dir in discover_roots(catalog_dir)
-    }
+    root_dirs = {(kind, root_id): log_dir for kind, root_id, log_dir in discover_roots(catalog_dir)}
     now = datetime.now(UTC)
     siblings_by_dir: dict[Path, list[tuple[str, tuple[str, int, int] | None]]] = {}
 
@@ -554,8 +627,7 @@ def _unterminated_tail_findings(catalog_dir: Path) -> list[dict]:
             host, pid, start_ns = parsed
             if base not in siblings_by_dir:
                 siblings_by_dir[base] = [
-                    (sib.name, _parse_segment_name(sib.name))
-                    for sib in base.glob("*.jsonl")
+                    (sib.name, _parse_segment_name(sib.name)) for sib in base.glob("*.jsonl")
                 ]
             for sib_name, sib_parsed in siblings_by_dir[base]:
                 if sib_name == path:
@@ -695,9 +767,7 @@ def _orphaned_campaign_run_findings(catalog_dir: Path) -> list[dict]:
     try:
         valid_cids = [
             r[0]
-            for r in con.execute(
-                "SELECT id FROM campaigns WHERE mode IS NOT NULL"
-            ).fetchall()
+            for r in con.execute("SELECT id FROM campaigns WHERE mode IS NOT NULL").fetchall()
             if r[0]
         ]
         orphans = con.execute(
@@ -1101,7 +1171,9 @@ def _iter_legacy_file_readers(catalog_dir: Path):
         campaign_id = payload["id"]
         ts = payload.get("concluded_at") or payload.get("started_at") or ""
         return [
-            ImportCandidate("campaign.imported", [campaign_id], payload, ts, "campaign_json", locator)
+            ImportCandidate(
+                "campaign.imported", [campaign_id], payload, ts, "campaign_json", locator
+            )
         ]
 
     runs_dir = catalog_dir / "runs"
@@ -1145,7 +1217,13 @@ def _iter_legacy_file_readers(catalog_dir: Path):
 
     for dirname, glob, kind, id_field, ts_field in (
         ("ledger", "ledger_*.parquet", "trust_ledger.imported", "id", "amended_at"),
-        ("archived_items", "archived_*.parquet", "archived_item.imported", "record_id", "recorded_at"),
+        (
+            "archived_items",
+            "archived_*.parquet",
+            "archived_item.imported",
+            "record_id",
+            "recorded_at",
+        ),
         ("blast_radius", "blast_radius_*.parquet", "blast_radius.imported", "id", "amended_at"),
     ):
         frag_dir = catalog_dir / dirname

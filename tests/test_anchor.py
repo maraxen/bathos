@@ -259,7 +259,13 @@ def test_catalog_anchor_store_insert_flag_on_emits_event_only(catalog_dir, monke
     record = AnchorRecord(path="sidecars/y.json", sha256="b" * 64, kind="figure")
     store.insert(record, cwd=catalog_dir.parent)
 
-    assert store.get("sidecars/y.json", "b" * 64) is None  # no legacy INSERT
+    fetched = store.get("sidecars/y.json", "b" * 64)
+    assert fetched is not None
+    assert fetched.kind == "figure"
+    assert fetched.path == "sidecars/y.json"
+    found = store.find(kind="figure")
+    assert any(r.sha256 == "b" * 64 for r in found)
+    assert not (catalog_dir / "bathos.db").exists()
 
     lines = _read_jsonl_dir(Path.home() / ".bth" / "log" / "unaffiliated")
     recorded = [line for line in lines if line["kind"] == "anchor.recorded"]

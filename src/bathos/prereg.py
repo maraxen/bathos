@@ -184,6 +184,98 @@ def check_first_of_kind(script_path: Path, catalog_dir: Path, git_hash: str) -> 
     return not any(script_str in (r.command or "") and r.git_hash == git_hash for r in runs)
 
 
+def _norm_path_str(value: str) -> str:
+    return (value or "").replace("\\", "/").strip()
+
+
+def _script_rel_suffixes(script_path: Path) -> list[str]:
+    """Path suffixes of `script_path`, longest first, including cwd-relative forms."""
+    resolved = _norm_path_str(str(script_path.resolve()))
+    parts = [p for p in resolved.split("/") if p]
+    suffixes: list[str] = []
+    for i in range(len(parts)):
+        suffixes.append("/".join(parts[i:]))
+    given = _norm_path_str(str(script_path))
+    if given and given not in suffixes:
+        suffixes.append(given)
+    try:
+        cwd_rel = _norm_path_str(str(script_path.resolve().relative_to(Path.cwd().resolve())))
+        if cwd_rel and cwd_rel not in suffixes:
+            suffixes.append(cwd_rel)
+    except ValueError:
+        pass
+    suffixes.sort(key=len, reverse=True)
+    return suffixes
+
+
+def _token_matches_script(token: str, script_path: Path) -> bool:
+    """True when `token` names `script_path` without basename-only subdir collisions."""
+    tok = _norm_path_str(token)
+    if not tok:
+        return False
+    resolved = _norm_path_str(str(script_path.resolve()))
+    if tok == resolved:
+        return True
+    if "/" in tok:
+        return resolved.endswith("/" + tok) or tok.endswith("/" + resolved)
+    return Path(tok).name == script_path.name
+
+
+def _run_matches_script(
+    script_path: Path,
+    *,
+    command: str = "",
+    argv: object = None,
+    sidecar_path: str = "",
+) -> bool:
+    """Match a catalog run to `script_path` via resolved/relative path, token, or sidecar."""
+    resolved = _norm_path_str(str(script_path.resolve()))
+    cmd = _norm_path_str(command)
+    if resolved and resolved in cmd:
+        return True
+
+    tok = _extract_script_token(command, argv)
+    if tok and _token_matches_script(tok, script_path):
+        return True
+
+    for suf in _script_rel_suffixes(script_path):
+        if "/" in suf and suf in cmd:
+            return True
+
+    if sidecar_path:
+        suffix, exact = _sidecar_match_keys(script_path)
+        sp = _norm_path_str(sidecar_path)
+        if sp == exact or sp.endswith(suffix):
+            return True
+        if "/" not in sp and sp == f"{script_path.stem}.bth.toml":
+            return True
+    return False
+
+
+def _baseline_from_run_rows(script_path: Path, rows: list[tuple]) -> str | None:
+    """Earliest sidecar_sha256 among rows that match `script_path`."""
+    matched: list[tuple[object, str]] = []
+    for row in rows:
+        sha = row[0] if row else ""
+        command = row[1] if len(row) > 1 else ""
+        argv = row[2] if len(row) > 2 else None
+        sidecar_path = row[3] if len(row) > 3 else ""
+        timestamp = row[4] if len(row) > 4 else None
+        if not sha:
+            continue
+        if _run_matches_script(
+            script_path,
+            command=command or "",
+            argv=argv,
+            sidecar_path=sidecar_path or "",
+        ):
+            matched.append((timestamp, sha))
+    if not matched:
+        return None
+    matched.sort(key=lambda item: (item[0] is None, item[0]))
+    return matched[0][1]
+
+
 def check_sidecar_drift(script_path: Path, catalog_dir: Path, current_sidecar_sha256: str) -> bool:
     """Return True if `current_sidecar_sha256` drifted from the script's first-run manifest.
 
@@ -195,39 +287,48 @@ def check_sidecar_drift(script_path: Path, catalog_dir: Path, current_sidecar_sh
     Returns False (no drift) if the script has no prior run carrying a sidecar hash yet —
     the current run establishes the baseline, nothing to compare against.
 
-    Mirrors check_first_of_kind's warm (DuckDB) → cool (Parquet, via list_runs) fallback;
-    unlike check_first_of_kind this never raises on backend failure, since B2-04's own
-    call site chooses deny-vs-warn by agent_mode after this returns, not on a gate-internal
-    error.
+    Prior runs match by resolved path, repo/cwd-relative script path, normalized script
+    token, or sidecar_path. Warm/index is queried first; if that yields no match, the
+    fallback scans cool-tier Parquet via `bathos.catalog.read_runs` rather than
+    `list_runs` (which `_resolve_backend` would route back to warm/index). Never raises
+    on backend failure, since B2-04's own call site chooses deny-vs-warn by agent_mode
+    after this returns, not on a gate-internal error.
     """
     if not current_sidecar_sha256:
         return False
 
-    script_str = str(script_path.resolve())
     baseline: str | None = None
     try:
         if catalog_readable(catalog_dir):
             con = connect_read(catalog_dir, read_only=True)
             try:
-                rows = con.execute(
-                    "SELECT sidecar_sha256 FROM runs WHERE command LIKE ? AND sidecar_sha256 != '' "
-                    "ORDER BY timestamp ASC LIMIT 1",
-                    [f"%{script_str}%"],
-                ).fetchall()
-                if rows:
-                    baseline = rows[0][0]
+                try:
+                    rows = con.execute(
+                        "SELECT sidecar_sha256, command, argv, sidecar_path, timestamp "
+                        "FROM runs WHERE sidecar_sha256 IS NOT NULL AND sidecar_sha256 != '' "
+                        "ORDER BY timestamp ASC"
+                    ).fetchall()
+                except Exception:
+                    rows = [
+                        (sha, cmd, None, "", ts)
+                        for sha, cmd, ts in con.execute(
+                            "SELECT sidecar_sha256, command, timestamp FROM runs "
+                            "WHERE sidecar_sha256 IS NOT NULL AND sidecar_sha256 != '' "
+                            "ORDER BY timestamp ASC"
+                        ).fetchall()
+                    ]
+                baseline = _baseline_from_run_rows(script_path, list(rows))
             finally:
                 con.close()
         if baseline is None:
-            from bathos.query import list_runs
+            from bathos.catalog import read_runs
 
-            candidates = [
-                r
-                for r in list_runs(catalog_dir, limit=100_000)
-                if script_str in (r.command or "") and r.sidecar_sha256
+            cool_rows = [
+                (r.sidecar_sha256, r.command, r.argv, r.sidecar_path, r.timestamp)
+                for r in read_runs(catalog_dir)
+                if r.sidecar_sha256
             ]
-            if candidates:
-                baseline = min(candidates, key=lambda r: r.timestamp).sidecar_sha256
+            baseline = _baseline_from_run_rows(script_path, cool_rows)
     except Exception as e:
         logger.warning(f"Sidecar drift check failed: {e}")
         return False
@@ -382,7 +483,24 @@ def check_component_sidecar_drift(
 
 
 _STEM_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_RUNNER_WRAPPER_EXECUTABLES = frozenset({"env", "timeout", "nice", "taskset", "stdbuf", "ionice", "numactl", "nohup", "setsid"})
+_RUNNER_WRAPPER_EXECUTABLES = frozenset(
+    {
+        "env",
+        "timeout",
+        "nice",
+        "taskset",
+        "stdbuf",
+        "ionice",
+        "numactl",
+        "nohup",
+        "setsid",
+        "srun",
+        "mpirun",
+        "mpiexec",
+        "orterun",
+        "torchrun",
+    }
+)
 _RUNNER_INTERPRETERS = frozenset({"python", "python3", "uv", "run", "bash", "sh"})
 _WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
     "timeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
@@ -404,7 +522,9 @@ _WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
     ),
     "taskset": frozenset({"-c", "--cpu-list", "-p", "--pid"}),
     "stdbuf": frozenset({"-i", "--input", "-o", "--output", "-e", "--error"}),
-    "ionice": frozenset({"-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"}),
+    "ionice": frozenset(
+        {"-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"}
+    ),
     "numactl": frozenset(
         {
             "-C",
@@ -417,6 +537,106 @@ _WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
             "--preferred",
             "-i",
             "--interleave",
+        }
+    ),
+    "srun": frozenset(
+        {
+            "-n",
+            "--ntasks",
+            "-N",
+            "--nodes",
+            "-c",
+            "--cpus-per-task",
+            "-p",
+            "--partition",
+            "-A",
+            "--account",
+            "-t",
+            "--time",
+            "-J",
+            "--job-name",
+            "-o",
+            "--output",
+            "-e",
+            "--error",
+            "-w",
+            "--nodelist",
+            "-x",
+            "--exclude",
+            "-D",
+            "--chdir",
+            "--gres",
+            "--mem",
+            "--export",
+            "-q",
+            "--qos",
+        }
+    ),
+    "mpirun": frozenset(
+        {
+            "-n",
+            "-np",
+            "-N",
+            "--host",
+            "-H",
+            "--hostfile",
+            "-machinefile",
+            "-wdir",
+            "-x",
+            "--bind-to",
+            "--map-by",
+            "-mca",
+        }
+    ),
+    "mpiexec": frozenset(
+        {
+            "-n",
+            "-np",
+            "-N",
+            "--host",
+            "-H",
+            "--hostfile",
+            "-machinefile",
+            "-wdir",
+            "-x",
+            "--bind-to",
+            "--map-by",
+            "-mca",
+        }
+    ),
+    "orterun": frozenset(
+        {
+            "-n",
+            "-np",
+            "-N",
+            "--host",
+            "-H",
+            "--hostfile",
+            "-machinefile",
+            "-wdir",
+            "-x",
+            "--bind-to",
+            "--map-by",
+            "-mca",
+        }
+    ),
+    "torchrun": frozenset(
+        {
+            "--nproc_per_node",
+            "--nnodes",
+            "--node_rank",
+            "--master_addr",
+            "--master_port",
+            "--rdzv_backend",
+            "--rdzv_endpoint",
+            "--rdzv_id",
+            "--max_restarts",
+            "--monitor_interval",
+            "--role",
+            "--tee",
+            "--log_dir",
+            "--redirects",
+            "--local_ranks_filter",
         }
     ),
 }
@@ -541,6 +761,7 @@ def _extract_script_token(command: str, argv: object = None) -> str | None:
         return None
 
     i = 0
+    module_tok: str | None = None
     while i < len(tokens):
         tok = tokens[i]
         base = Path(tok.replace("\\", "/")).name.lower()
@@ -553,6 +774,14 @@ def _extract_script_token(command: str, argv: object = None) -> str | None:
         if base in _RUNNER_INTERPRETERS or base.startswith("python3."):
             i += 1
             continue
+        if tok == "-m":
+            # python -m <mod> ... : consume the module, keep scanning for a .py script.
+            if i + 1 < len(tokens):
+                module_tok = tokens[i + 1]
+                i += 2
+            else:
+                i += 1
+            continue
         if tok in _RUNNER_VALUE_FLAGS:
             i += 2
             continue
@@ -562,8 +791,13 @@ def _extract_script_token(command: str, argv: object = None) -> str | None:
         if _is_env_assignment(tok):
             i += 1
             continue
+        tok_norm = tok.replace("\\", "/")
+        if module_tok is not None and not (tok_norm.endswith(".py") or "/" in tok_norm):
+            # Remaining bare words after `python -m mod` are module CLI values, not scripts.
+            i += 1
+            continue
         return tok
-    return None
+    return module_tok
 
 
 def _matches_exact_stem(
@@ -583,13 +817,17 @@ def _matches_exact_stem(
     script_tok = _extract_script_token(command, argv)
     if script_tok:
         tok_norm = script_tok.replace("\\", "/").strip()
-        if has_sep:
-            tok_no_ext = tok_norm[:-3] if tok_norm.endswith(".py") else tok_norm
-            return tok_no_ext == target_stem or tok_no_ext.endswith("/" + target_stem)
+        tok_is_py = tok_norm.endswith(".py")
+        if tok_is_py:
+            if has_sep:
+                tok_no_ext = tok_norm[:-3]
+                return tok_no_ext == target_stem or tok_no_ext.endswith("/" + target_stem)
 
-        tok_name = tok_norm.rsplit("/", 1)[-1]
-        tok_stem = Path(tok_name).stem
-        return tok_stem == target_stem
+            tok_name = tok_norm.rsplit("/", 1)[-1]
+            tok_stem = Path(tok_name).stem
+            return tok_stem == target_stem
+        # Non-.py tokens (launchers, `python -m` leftovers, flag values) are not a
+        # conflicting script path: fall through and verify sidecar_path.
 
     if sidecar_path:
         sp_norm = sidecar_path.replace("\\", "/").strip()
@@ -702,12 +940,21 @@ def check_reproduction_prerequisite(
         if not runs_dir.exists():
             return False
 
-        want_cols = ["command", "argv", "sidecar_path", "outcome", "sidecar_sha256", "script_sha256"]
+        want_cols = [
+            "command",
+            "argv",
+            "sidecar_path",
+            "outcome",
+            "sidecar_sha256",
+            "script_sha256",
+        ]
         for parquet_file in sorted(runs_dir.glob("**/*.parquet")):
             try:
                 avail = set(pq.read_schema(str(parquet_file)).names)
                 read_cols = [c for c in want_cols if c in avail]
-                if "outcome" not in read_cols or ("command" not in read_cols and "sidecar_path" not in read_cols):
+                if "outcome" not in read_cols or (
+                    "command" not in read_cols and "sidecar_path" not in read_cols
+                ):
                     continue
                 table = pq.read_table(str(parquet_file), columns=read_cols)
                 data = table.to_pydict()
@@ -895,10 +1142,7 @@ def gate_check(
     gate_ready = (
         epistemic_cls == "confirmatory"
         or sidecar.kind in (SidecarKind.BENCHMARK, SidecarKind.VALIDATION)
-        or (
-            epistemic_cls == "legacy"
-            and _legacy_is_calibration_or_provenance_annotated(sidecar)
-        )
+        or (epistemic_cls == "legacy" and _legacy_is_calibration_or_provenance_annotated(sidecar))
     )
     has_direction = getattr(sidecar, "direction", None) is not None
     try:
@@ -998,7 +1242,10 @@ def gate_check(
                     f = parse_finding_file(p)
                     if f.question_slug == sidecar.question_slug:
                         act_status = resolve_finding_status(f, catalog_dir=catalog_dir)
-                        if act_status == "settled" and not getattr(sidecar, "reopen_reason", "").strip():
+                        if (
+                            act_status == "settled"
+                            and not getattr(sidecar, "reopen_reason", "").strip()
+                        ):
                             from bathos.errors import RESOLUTION_HINTS, BathosErrorCode
 
                             payload = _gate_failure_payload(
@@ -1014,7 +1261,9 @@ def gate_check(
                             payload.resolution_hint = RESOLUTION_HINTS[
                                 BathosErrorCode.FINDING_REOPEN_REASON_REQUIRED
                             ]
-                            return GateResult(ok=False, mode=mode, bundle=bundle, error_payload=payload)
+                            return GateResult(
+                                ok=False, mode=mode, bundle=bundle, error_payload=payload
+                            )
                 except Exception as exc:
                     logger.debug("Skipping unreadable finding file %s: %s", p, exc)
 

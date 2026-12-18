@@ -785,3 +785,64 @@ def test_archived_items_15_to_17_col_migration_and_compact_preserves_fields(tmp_
     assert migrated is not None
     assert migrated.script_sha256 == sha
     assert migrated.run_ids == ["run-1", "run-2"]
+
+
+def test_archive_experiment_bundle_log_mode_decodes_json_output_paths(tmp_path, monkeypatch):
+    """Log-mode index.db stores output_paths as a JSON VARCHAR, not a Python list."""
+    import hashlib
+
+    import duckdb
+
+    from bathos.artifact_archive import archive_experiment_bundle
+    from bathos.index import index_db_path, init_index_schema
+    from bathos.runlog.mode import cutover_marker_path
+    from bathos.runlog.writer import reset_writers_for_test
+
+    repo, script, _sidecar = _make_scripted_repo(tmp_path)
+    catalog_dir = tmp_path / "catalog"
+    catalog_dir.mkdir()
+    cutover_marker_path(catalog_dir).write_text('{"at":"2026-01-01T00:00:00Z","segments":[]}')
+    monkeypatch.setenv("BTH_LOG_MODE", "1")
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(catalog_dir))
+
+    script_sha256 = hashlib.sha256(script.read_bytes()).hexdigest()
+    output_rel = "outputs/result.txt"
+    output_path = repo / output_rel
+    output_path.parent.mkdir(parents=True)
+    output_path.write_text("payload\n")
+    decoy_bracket = repo / "["
+    decoy_letter = repo / "o"
+    decoy_bracket.write_text("do-not-touch\n")
+    decoy_letter.write_text("do-not-touch\n")
+
+    con = duckdb.connect(str(index_db_path(catalog_dir)))
+    try:
+        init_index_schema(con)
+        con.execute(
+            "INSERT INTO runs (id, project_slug, command, script_sha256, output_paths) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [
+                "run-log-1",
+                "testproj",
+                "python scripts/experiments/run_thing.py",
+                script_sha256,
+                '["outputs/result.txt"]',
+            ],
+        )
+    finally:
+        con.close()
+
+    item = archive_experiment_bundle(
+        project_root=repo,
+        script_path=script,
+        catalog_dir=catalog_dir,
+        project_slug="testproj",
+        verdict="v",
+        reason="r",
+    )
+    assert output_rel in item.paths
+    assert not output_path.exists()
+    assert decoy_bracket.exists()
+    assert decoy_letter.exists()
+    assert not (catalog_dir / "bathos.db").exists()
+    reset_writers_for_test()
