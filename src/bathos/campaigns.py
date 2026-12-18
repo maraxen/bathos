@@ -1222,7 +1222,13 @@ def _add_run_to_campaign_impl(
         )
         refuse_on_findings(
             check_runs(
-                fetch_member_runs(db, [run_id], catalog_dir, log_mode=log_mode),
+                fetch_member_runs(
+                    db,
+                    [run_id],
+                    catalog_dir,
+                    cool_runs=[] if log_mode else None,
+                    log_mode=log_mode,
+                ),
                 gate_root,
                 db=db,
                 log_mode=log_mode,
@@ -2861,7 +2867,13 @@ def _conclude_campaign_impl(
             precomputed_gate_runs
             if precomputed_gate_runs is not None
             else (
-                fetch_member_runs(db, rb_member_ids, catalog_dir, log_mode=rb_log_mode)
+                fetch_member_runs(
+                    db,
+                    rb_member_ids,
+                    catalog_dir,
+                    cool_runs=[] if rb_log_mode else None,
+                    log_mode=rb_log_mode,
+                )
                 if rb_member_ids
                 else {}
             )
@@ -3672,7 +3684,13 @@ def review_campaign(
 
         rb_log_mode = _log_mode(catalog_dir)
         rb_fetched = (
-            fetch_member_runs(db, member_run_ids, catalog_dir, log_mode=rb_log_mode)
+            fetch_member_runs(
+                db,
+                member_run_ids,
+                catalog_dir,
+                cool_runs=[] if rb_log_mode else None,
+                log_mode=rb_log_mode,
+            )
             if member_run_ids
             else {}
         )

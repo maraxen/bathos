@@ -272,9 +272,22 @@ def _run_matches_script(
     if tok and _token_matches_script(tok, script_path):
         return True
 
-    for suf in _script_rel_suffixes(script_path):
-        if "/" in suf and any(_token_has_path_suffix(t, suf) for t in tokens):
-            return True
+    # Suffix-match only the extracted script token. Scanning every argv token
+    # would treat `--input scripts/experiments/exp.py` (or `--input=...`) as the
+    # executed script after a different `other.py` was already identified.
+    if tok is not None:
+        for suf in _script_rel_suffixes(script_path):
+            if "/" in suf and _token_has_path_suffix(tok, suf):
+                return True
+    else:
+        for suf in _script_rel_suffixes(script_path):
+            if "/" not in suf:
+                continue
+            for t in tokens:
+                if t.startswith("-") or _is_env_assignment(t):
+                    continue
+                if _token_has_path_suffix(t, suf):
+                    return True
 
     if sidecar_path:
         suffix, exact = _sidecar_match_keys(script_path)
@@ -735,11 +748,12 @@ def _parse_requires_pass_spec(requires_pass_stem: str) -> tuple[str, str | None,
     return stem_part.strip(), pin, malformed
 
 
+_ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
 def _is_env_assignment(tok: str) -> bool:
-    if "=" not in tok or tok.endswith(".py"):
-        return False
-    name, _, _ = tok.partition("=")
-    return bool(name) and "/" not in name and "\\" not in name and not name.startswith(".")
+    """True for a shell `KEY=VAL` assignment, including values that end in `.py`."""
+    return bool(_ENV_ASSIGNMENT_RE.match(tok))
 
 
 def _advance_wrapper_args(base: str, tokens: list[str], i: int) -> int:

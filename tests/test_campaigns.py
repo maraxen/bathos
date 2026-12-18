@@ -2027,3 +2027,127 @@ hypothesis_ids = ["H_primary", "H_null"]
 
     assert fetch_cool_runs, "claim-bound conclude must call fetch_member_runs"
     assert all(cool_runs == [] and log_mode is True for cool_runs, log_mode in fetch_cool_runs)
+
+
+def test_log_mode_remaining_fetch_member_runs_pass_empty_cool_runs(
+    tmp_catalog: Path, tmp_path: Path, monkeypatch
+):
+    """Log-mode add/conclude-ratchet/review must pass cool_runs=[] (never None)."""
+    from dataclasses import asdict
+
+    from bathos.campaigns import Campaign
+    from bathos.runlog.emit import emit_event, run_event_data
+    from bathos.runlog.ingest import run_ingest
+    from bathos.runlog.writer import reset_writers_for_test
+
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(tmp_catalog))
+    init_catalog(tmp_catalog)
+    compact(tmp_catalog)
+
+    campaign_id = "55555555-5555-5555-5555-555555555555"
+    ratchet_campaign_id = "66666666-6666-6666-6666-666666666666"
+    run = Run(
+        project_slug="prolix",
+        command="python x.py",
+        argv=["python", "x.py"],
+        git_hash="abc",
+        git_branch="main",
+        git_dirty=False,
+        status="completed",
+        exit_code=0,
+        outcome="pass",
+    )
+    write_run(run, tmp_catalog)
+    db = duckdb.connect(str(tmp_catalog / "bathos.db"))
+    try:
+        db.execute(
+            "INSERT INTO campaigns (id, project_slug, name, mode, status, started_at) "
+            "VALUES (?, 'prolix', 'Ratchet', 'exploration', 'open', current_timestamp)",
+            [ratchet_campaign_id],
+        )
+        db.execute(
+            "INSERT INTO campaign_runs (campaign_id, run_id) VALUES (?, ?)",
+            [ratchet_campaign_id, run.id],
+        )
+        db.commit()
+    finally:
+        db.close()
+    compact(tmp_catalog)
+
+    monkeypatch.setenv("BTH_LOG_MODE", "1")
+    campaign = Campaign(
+        id=campaign_id,
+        project_slug="prolix",
+        name="Claim Add",
+        mode="exploration",
+        started_at=datetime.now(UTC).isoformat(),
+    )
+    emit_event(
+        kind="campaign.created",
+        entity=[campaign_id],
+        data=asdict(campaign),
+        cwd=tmp_catalog.parent,
+    )
+    emit_event(
+        kind="campaign.claim_bound",
+        entity=[campaign_id],
+        data={"claim_path": "claim.toml", "claim_sha256": "abc"},
+        cwd=tmp_catalog.parent,
+    )
+    emit_event(
+        kind="run.started",
+        entity=[run.id],
+        data=run_event_data(run),
+        cwd=tmp_catalog.parent,
+        hard_fail=True,
+    )
+    emit_event(
+        kind="run.finished",
+        entity=[run.id],
+        data=run_event_data(run),
+        cwd=tmp_catalog.parent,
+    )
+    run_ingest(tmp_catalog)
+
+    fetch_cool_runs: list[object] = []
+    from bathos.breakdown_gate import fetch_member_runs as _real_fetch_member_runs
+
+    def _spy_fetch(db, run_ids, catalog_dir, *, cool_runs=None, log_mode=False):
+        import inspect
+
+        caller = inspect.currentframe().f_back
+        if caller is not None and caller.f_code.co_filename.endswith("campaigns.py"):
+            fetch_cool_runs.append((cool_runs, log_mode, caller.f_lineno))
+        return _real_fetch_member_runs(
+            db, run_ids, catalog_dir, cool_runs=cool_runs, log_mode=log_mode
+        )
+
+    monkeypatch.setattr("bathos.breakdown_gate.fetch_member_runs", _spy_fetch)
+
+    db = duckdb.connect(str(tmp_catalog / "bathos.db"))
+    try:
+        add_run_to_campaign(
+            db, campaign_id, run.id, catalog_dir=tmp_catalog, cwd=tmp_catalog.parent
+        )
+        conclude_campaign(
+            db,
+            ratchet_campaign_id,
+            "pass",
+            "done",
+            catalog_dir=tmp_catalog,
+            workspace_root=tmp_path,
+        )
+        review_campaign(
+            db,
+            ratchet_campaign_id,
+            catalog_dir=tmp_catalog,
+            workspace_root=tmp_path,
+        )
+    finally:
+        db.close()
+        reset_writers_for_test()
+
+    assert len(fetch_cool_runs) >= 3, "add/conclude-ratchet/review must each call fetch_member_runs"
+    assert all(
+        cool_runs == [] and log_mode is True for cool_runs, log_mode, _lineno in fetch_cool_runs
+    )
