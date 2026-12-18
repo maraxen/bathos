@@ -4452,6 +4452,29 @@ def _per_input_fails_use_rule(
     return agree < total
 
 
+def _verify_behavioural_decision_fn_resolvable(
+    use: Mapping[str, Any],
+    *,
+    record_root: Path | None,
+    store: ParityStore | None,
+    prefer_cas_metrics: bool,
+) -> None:
+    """Fail closed when a behavioural use declares an unresolvable decision_function."""
+    if use.get("parity_kind") != "behavioural" or use.get("decision_function") is None:
+        return
+    fn_spec = use["decision_function"]
+    if (
+        resolve_decision_fn(
+            fn_spec,
+            record_root=record_root,
+            store=store,
+            prefer_cas_metrics=prefer_cas_metrics,
+        )
+        is None
+    ):
+        raise DecisionFunctionResolutionError(f"decision_function {fn_spec!r} is unresolvable")
+
+
 def _decode_nc_npz(npz_path: Path) -> dict[str, Any] | None:
     if not npz_path.exists():
         return None
@@ -4599,20 +4622,12 @@ def _nc_failed_gating_metric(
     is_custom = _is_custom_metric_use(use)
     per_input = nc_payload.get("per_input")
     if not is_custom and isinstance(per_input, Mapping) and per_input:
-        if use.get("parity_kind") == "behavioural" and use.get("decision_function") is not None:
-            fn_spec = use["decision_function"]
-            if (
-                resolve_decision_fn(
-                    fn_spec,
-                    record_root=record_root,
-                    store=store,
-                    prefer_cas_metrics=prefer_cas_metrics,
-                )
-                is None
-            ):
-                raise DecisionFunctionResolutionError(
-                    f"decision_function {fn_spec!r} is unresolvable"
-                )
+        _verify_behavioural_decision_fn_resolvable(
+            use,
+            record_root=record_root,
+            store=store,
+            prefer_cas_metrics=prefer_cas_metrics,
+        )
         return _per_input_fails_use_rule(per_input, use=use)
 
     raw = _decode_nc_npz(npz_path)
@@ -5041,7 +5056,25 @@ def _evaluate_expect_cells_for_nc(
                     },
                 )
         elif not is_custom and isinstance(cs_per_input, Mapping) and cs_per_input:
-            failed = _per_input_fails_use_rule(cs_per_input, use=eff_use)
+            try:
+                _verify_behavioural_decision_fn_resolvable(
+                    eff_use,
+                    record_root=record_root,
+                    store=store,
+                    prefer_cas_metrics=prefer_cas_metrics,
+                )
+                failed = _per_input_fails_use_rule(cs_per_input, use=eff_use)
+            except DecisionFunctionResolutionError as exc:
+                return (
+                    False,
+                    ["use_not_discriminated"],
+                    {
+                        "expected_cells": sorted(resolved_expect),
+                        "domain_cells": sorted(domain_ids),
+                        "decision_function_unresolved": str(exc),
+                        "unresolved_cell": cid,
+                    },
+                )
         else:
             return (
                 False,

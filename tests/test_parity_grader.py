@@ -5728,6 +5728,143 @@ def test_unresolvable_file_pinned_decision_function_with_per_input_nc_fails_g23(
     assert cell["verdict"] != "pass"
 
 
+def test_unresolvable_file_pinned_decision_function_with_expect_cells_per_input_fails_g23(
+    tmp_path: Path,
+) -> None:
+    """A behavioural expect_cells NC with cell_specs[].per_input must fail G23 when decision_function cannot resolve."""
+    from bathos.parity.grader_kinds import (
+        check_g23_use_discrimination,
+        write_negative_control_evidence,
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
+    pinned = repo / "pinned_decision.py"
+    pinned.write_text(
+        "import numpy as np\n"
+        "def decide(x):\n"
+        "    a = np.asarray(x).reshape(-1)\n"
+        "    return float(a[0])\n",
+        encoding="utf-8",
+    )
+    sha = hashlib.sha256(pinned.read_bytes()).hexdigest()
+
+    store_dir = tmp_path / "store"
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    record_id = "dec-unresolvable-nc-expect-cells-pi-v1"
+    raw = render_test_declaration(record_id).replace(
+        'kind = "sealed_dump"\n'
+        'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
+        'kind = "upstream_live"\n'
+        'identity = { repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
+    )
+    raw = raw.replace(
+        'parity_kind = "within_tolerance"\n'
+        'metric = { id = "max_abs_diff", impl = "bathos.parity.metrics:within_tolerance@builtin" }',
+        'parity_kind = "behavioural"\n'
+        'metric = { id = "beh", impl = "bathos.parity.metrics:compare_bitwise" }\n'
+        f'decision_function = "file:pinned_decision.py:decide@{sha}"\n'
+        "threshold = 1.0\n"
+        "min_n = 1",
+    )
+    raw = raw.replace(
+        'negative_control = { kind = "mutant", impl = "tests/parity/mutants.py::example_mutant@c4e8a1b93f27", expect = "fail" }',
+        'negative_control = { kind = "mutant", impl = "tests/parity/mutants.py::example_mutant@c4e8a1b93f27", expect = "fail", '
+        'expect_cells = [{ use_id = "score-main", axis_values = [{ input = "example" }] }], '
+        'expect_cells_mode = "exact", domain_scope = "agreeing_only" }',
+    )
+    decl_path = repo / "unresolvable-expect-cells-per-input.parity.bth.toml"
+    decl_path.write_text(raw, encoding="utf-8")
+    declare_parity_record(decl_path, parity_store=store_dir, repo_root=repo)
+    decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+    cid = _cell_id_from_decl(decl)
+    use_id = decl["use"][0]["id"]
+    nc_run_id = "nc-unresolvable-expect-cells-pi"
+    write_run(
+        Run(
+            project_slug="demo",
+            command="bth run nc.py",
+            argv=[],
+            git_hash="0" * 40,
+            git_branch="main",
+            git_dirty=False,
+            declaration_blob_sha256=_sha_file(decl_path),
+            epistemic_class="confirmatory",
+            stage_name="validation",
+            env_completeness="complete",
+            id=nc_run_id,
+            timestamp=datetime.now(UTC) + timedelta(minutes=2),
+            exit_code=0,
+            status="completed",
+            outcome="pass",
+        ),
+        cat,
+    )
+    write_negative_control_evidence(
+        store=store_dir,
+        record_id=record_id,
+        use_id=use_id,
+        run_id=nc_run_id,
+        actor={
+            "kind": "agent",
+            "name": "nc-runner-independent",
+            "model": "claude-model-x",
+            "session_id": "sess-nc",
+            "dispatch_id": "dsp_0000000000000099",
+            "agent_id": "agt-nc",
+        },
+        n_crashed=0,
+        defect_location="implementation",
+        cell_specs=[
+            {
+                "cell_id": cid,
+                "per_input": {"a" * 64: {"agreed": False}},
+            }
+        ],
+    )
+
+    pinned.unlink()
+    cas_blob = ParityStore(store_dir).blob_path(sha)
+    if cas_blob.is_file():
+        cas_blob.unlink()
+
+    plan = decl["cell_plan"][0]
+    cells = [
+        {
+            "cell_id": cid,
+            "use_id": use_id,
+            "component_id": plan["component_id"],
+            "knob_setting": plan["knob_setting"],
+            "axis_value": plan["axis_value"],
+            "data_tier": plan["data_tier"],
+            "pairing": plan["pairing"],
+            "verdict": "pass",
+            "flags": [],
+            "achieved_kinds": ["behavioural"],
+        }
+    ]
+    diag_out: dict[str, Any] = {}
+    check_g23_use_discrimination(
+        ParityStore(store_dir),
+        record_id=record_id,
+        cells=cells,
+        uses_by_id={use_id: decl["use"][0]},
+        tols_by_id={},
+        terminal_run_ids={nc_run_id},
+        record_root=repo,
+        g23_diagnostics_out=diag_out,
+    )
+    cell = cells[0]
+    assert "use_not_discriminated" in cell["flags"]
+    assert cell["verdict"] != "pass"
+    diag = diag_out[use_id]
+    assert "decision_function_unresolved" in diag
+    assert diag["unresolved_cell"] == cid
+
+
 def _agreement_use(*, threshold: float = 0.97, metric: str = "exact_match_rate") -> dict[str, Any]:
     return {
         "id": "ss-agree",
