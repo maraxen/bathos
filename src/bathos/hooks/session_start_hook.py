@@ -18,6 +18,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+from bathos.hooks.latch_index import indexed_store_for_session, write_latch_index
+
 # Hard ceiling on what this hook injects into the session (matches the generator's default
 # `byte_cap`). The cache is already packed within the cap, but a hand-edited or stale cache from
 # an older generator must not be able to flood the session with step-back holds or anything else.
@@ -37,9 +39,6 @@ def _cap_context(text: object, cap: int = BYTE_CAP) -> object:
         kept.append(line)
         used += size
     return "\n".join(kept)
-
-
-from bathos.hooks.latch_index import write_latch_index
 
 MARKER_NAME = ".bathos-cleanroom.toml"
 _BATHOS_PIN_RE = re.compile(r"^bathos==([A-Za-z0-9_.+-]+)$")
@@ -80,18 +79,24 @@ def _maybe_latch_cleanroom(payload: dict, start_dir: Path) -> None:
         _diag("bth is not on PATH; cannot latch clean-room session")
         return
     worktree = str(marker.parent)
+    latch_cmd = [
+        bth,
+        "cleanroom",
+        "policy",
+        "latch",
+        "--session-id",
+        session_id,
+        "--worktree",
+        worktree,
+    ]
+    # Marker parity_store is a fallback only: pass it when env/pyproject/XDG do not override.
+    if _configured_parity_store(start_dir) is None:
+        marker_store = _marker_parity_store(marker)
+        if marker_store is not None:
+            latch_cmd.extend(["--parity-store", str(marker_store)])
     try:
         proc = subprocess.run(
-            [
-                bth,
-                "cleanroom",
-                "policy",
-                "latch",
-                "--session-id",
-                session_id,
-                "--worktree",
-                worktree,
-            ],
+            latch_cmd,
             cwd=worktree,
             capture_output=True,
             text=True,
@@ -105,9 +110,12 @@ def _maybe_latch_cleanroom(payload: dict, start_dir: Path) -> None:
         detail = (proc.stderr or proc.stdout or "").strip()[:300]
         _diag(f"clean-room latch exited {proc.returncode}: {detail}")
         return
-    store = _resolve_marker_store(marker, start_dir)
-    if store is not None:
-        write_latch_index(session_id, store, worktree=worktree)
+    # `bth cleanroom policy latch` already writes the authoritative index. Only fill
+    # a missing/unlive record so mocked-subprocess tests still get a fallback write.
+    if indexed_store_for_session(session_id) is None:
+        store = _resolve_marker_store(marker, start_dir)
+        if store is not None:
+            write_latch_index(session_id, store, worktree=worktree)
 
 
 def _resolve_store_path(raw: str, *, base_dir: Path) -> Path:
@@ -120,19 +128,24 @@ def _resolve_store_path(raw: str, *, base_dir: Path) -> Path:
         return expanded
 
 
-def _resolve_marker_store(marker: Path, start_dir: Path) -> Path | None:
-    env = os.environ.get("BTH_PARITY_STORE", "").strip()
-    if env and env.lower() != "none":
-        return _resolve_store_path(env, base_dir=start_dir)
+def _marker_parity_store(marker: Path) -> Path | None:
     try:
         raw = tomllib.loads(marker.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        raw = {}
+        return None
     nested = raw.get("cleanroom") if isinstance(raw, dict) else None
     table = nested if isinstance(nested, dict) else raw if isinstance(raw, dict) else {}
     store = table.get("parity_store") if isinstance(table, dict) else None
     if isinstance(store, str) and store.strip():
         return _resolve_store_path(store.strip(), base_dir=marker.parent)
+    return None
+
+
+def _configured_parity_store(start_dir: Path) -> Path | None:
+    """Resolve env -> pyproject.toml -> XDG, matching cleanroom_mcp policy_latch_payload."""
+    env = os.environ.get("BTH_PARITY_STORE", "").strip()
+    if env and env.lower() != "none":
+        return _resolve_store_path(env, base_dir=start_dir)
     try:
         search_from = start_dir.resolve()
     except OSError:
@@ -164,6 +177,13 @@ def _resolve_marker_store(marker: Path, start_dir: Path) -> Path | None:
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, AttributeError):
             pass
     return None
+
+
+def _resolve_marker_store(marker: Path, start_dir: Path) -> Path | None:
+    configured = _configured_parity_store(start_dir)
+    if configured is not None:
+        return configured
+    return _marker_parity_store(marker)
 
 
 def _mcp_config_paths(home: Path) -> list[Path]:

@@ -140,3 +140,32 @@ def test_unmarked_directory_does_not_invoke_cleanroom_latch(tmp_path, monkeypatc
     )
     assert code == 0
     assert calls == []
+
+
+def test_session_start_hook_emits_mcp_pin_skew_warning(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "home"
+    gemini = home / ".gemini" / "config" / "plugins" / "bathos"
+    gemini.mkdir(parents=True)
+    (gemini / "mcp_config.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "bathos": {
+                        "command": "uvx",
+                        "args": ["--from", "bathos==0.0.1", "bth-mcp"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(home))
+    out, err, code = _run_main(
+        monkeypatch,
+        capsys,
+        {"cwd": str(tmp_path), "session_id": "sess-mcp-skew"},
+        tmp_path,
+    )
+    assert code == 0
+    assert "MCP version skew" in err
+    assert "bathos==0.0.1" in err
