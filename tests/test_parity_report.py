@@ -25,6 +25,7 @@ from bathos.parity.badge import (
     lint_rendered_text,
     render_t0,
     render_t1,
+    split_t1_groups,
     validate_badge,
 )
 from bathos.parity.declare import declare_parity_record
@@ -196,15 +197,20 @@ class TestWorkedBadgeExamples:
         assert t0 == (
             f"PROVISIONAL · PASSES WITHIN-TOLERANCE 4/4 · knobs not computed · retrospective · "
             f"aminx@1234567890ab vs sealed dump frustrampnn-1ubq@3a03cdc300bf (dump ded4dbb6f472) · "
-            f"owner-stated tolerance · self-reported · std 1.0.0 · T1 {h1[:12]}"
+            f"owner-stated tolerance · risk flags (2) · self-reported · std 1.0.0 · T1 {h1[:12]}"
         )
         assert t1 == (
             "PROVISIONAL (21 checks pending) · PASSES WITHIN-TOLERANCE 4/4 · retrospective · "
             "aminx@1234567890ab vs sealed dump frustrampnn-1ubq@3a03cdc300bf (dump ded4dbb6f472) · "
+            "‖ · owner-stated tolerance · waived (3) · ‖ · "
             "layer model · tier toy · pairing fixture · knobs not computed · "
-            "gates: 0 enforce, 0 advisory, 3 shadow, 23 not active · waived (3) · "
-            f"owner-stated tolerance · self-reported · std 1.0.0 · T2 {h2[:12]}"
+            "gates: 0 enforce, 0 advisory, 3 shadow, 23 not active · "
+            f"self-reported · std 1.0.0 · T2 {h2[:12]}"
         )
+        t1_groups = t1.split(" · ‖ · ")
+        assert len(t1_groups) == 3
+        assert "owner-stated tolerance" in t1_groups[1]
+        assert "layer model" in t1_groups[2]
         assert validate_badge(t0, t1, body) == []
 
         # Example 20: tolerance loosened after first declaration (Rev 9: no knobs not computed inside dual-display)
@@ -702,14 +708,14 @@ class TestReportGenerationAndNegativeControls:
         )
         assert lint_rendered_text("Our parity records show 4/4.", checks_pending=False) == []
 
-        # render_report_markdown & render_report_html raise ReportLintError on bare "parity"
-        bad_rep = _recompute_badge(
+        # Author-authored discrepancy prose may contain bare "parity"; generated badges still lint.
+        prose_rep = _recompute_badge(
             json.loads(json.dumps(rep)) | {"discrepancies": "achieves parity on toy"}
         )
-        with pytest.raises(ReportLintError, match="bare 'parity'"):
-            render_report_markdown(bad_rep)
-        with pytest.raises(ReportLintError, match="bare 'parity'"):
-            render_report_html(bad_rep)
+        md_prose = render_report_markdown(prose_rep)
+        html_prose = render_report_html(prose_rep)
+        assert "achieves parity on toy" in md_prose
+        assert "achieves parity on toy" in html_prose
 
         # build_parity_report raises ReportLintError when bare 'parity' enters rendered badge via tool name
         bad_decl = decl_path.read_text(encoding="utf-8").replace(
@@ -3338,3 +3344,413 @@ class TestInputClassesReportSpec261214:
             assert "CASP15 targets" in text
             assert "cyclic peptides" in text
             assert "knob_setting" not in text
+
+
+class TestStage5ReportBadgeOverhaul:
+    """Debt #4153 Stage 5: badge grouping, T2 traceability, lint scope, exploratory counts."""
+
+    def test_author_prose_bare_parity_and_valid_passes_renders(self, tmp_path: Path) -> None:
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
+        _, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        mutated = json.loads(json.dumps(rep))
+        if mutated.get("uses"):
+            mutated["uses"][0]["purpose"] = "Check encoder parity with PyTorch"
+        mutated["what_this_run_can_and_cannot_establish"] = {
+            "can_establish": ["VALID encoder outputs PASSES smoke checks"],
+            "cannot_establish": ["Unmeasured production shapes"],
+        }
+        disc = mutated.get("discrepancies")
+        if isinstance(disc, dict):
+            disc = dict(disc)
+            disc["entries"] = [
+                {
+                    "id": "D-author",
+                    "kind": "declared_deviation",
+                    "we_follow": "reference",
+                    "measured": False,
+                    "reason": "Check encoder parity with PyTorch; result is VALID",
+                    "linked_cell_ids": [],
+                    "cell_verdicts": {},
+                }
+            ]
+            mutated["discrepancies"] = disc
+        ss = mutated.get("shared_stages")
+        if isinstance(ss, dict):
+            ss = dict(ss)
+            ss["statement"] = "Shared tokenizer parity with PyTorch is VALID for this smoke run"
+            mutated["shared_stages"] = ss
+        mutated = _recompute_badge(mutated)
+        md = render_report_markdown(mutated)
+        html_doc = render_report_html(mutated)
+        assert "Check encoder parity with PyTorch" in md
+        assert "VALID encoder outputs PASSES smoke checks" in md
+        assert "Check encoder parity with PyTorch" in html_doc
+        assert "VALID encoder outputs PASSES smoke checks" in html_doc
+
+    def test_t2_traceability_sections_and_html_parity(self, tmp_path: Path) -> None:
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
+        _, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        md = render_report_markdown(rep)
+        html_doc = render_report_html(rep)
+        for heading in (
+            "## Discrepancies",
+            "## Tolerances & Thresholds",
+            "## Waivers & Not-Covered Cells",
+            "## Amendments & Dual-Display Lineage",
+            "## Staleness & Environment Diff",
+            "## Audit & T3 Bundle Member Verification",
+        ):
+            assert heading in md
+        for heading in (
+            "Discrepancies",
+            "Tolerances &amp; Thresholds",
+            "Waivers &amp; Not-Covered Cells",
+            "Amendments &amp; Dual-Display Lineage",
+            "Staleness &amp; Environment Diff",
+            "Audit &amp; T3 Bundle Member Verification",
+        ):
+            assert heading in html_doc
+        assert "tolerance_ref" in md and "tolerance_ref" in html_doc
+        assert "evidence_run_ids" in md and "evidence_run_ids" in html_doc
+        assert "discrepancy_ids" in md and "discrepancy_ids" in html_doc
+        assert "waiver_id" in md and "waiver_id" in html_doc
+        assert "max_abs_diff=" in md and "max_abs_diff=" in html_doc
+        assert "consistency_flags=" in md and "consistency_flags=" in html_doc
+        assert "<details>" in html_doc
+        assert "Verdict & Clauses:" in md
+        assert "Provenance &amp; Contract Metadata:" in html_doc
+
+    def test_exploratory_inputs_excluded_from_input_class_counts(self) -> None:
+        from bathos.parity.report import _build_input_classes_section
+
+        plan = []
+        cells = []
+        for idx, exploratory in enumerate((False, True)):
+            pc = {
+                "component_id": "model",
+                "use_id": "score-main",
+                "knob_setting": {"idx": idx},
+                "axis_value": {"case": f"c{idx}"},
+                "data_tier": "toy",
+                "pairing": "fixture",
+                "pooling_rule": "all_runs",
+                "input_class": "exemplar",
+                "exploratory": exploratory,
+            }
+            plan.append(pc)
+            cid = compute_cell_id(
+                pc["component_id"],
+                pc["use_id"],
+                pc["knob_setting"],
+                pc["axis_value"],
+                pc["data_tier"],
+                pc["pairing"],
+            )
+            cells.append({"cell_id": cid, "verdict": "pass", "exploratory": exploratory})
+        ic = _build_input_classes_section(declaration={"cell_plan": plan}, cells=cells)
+        assert ic["count"] == 1
+        assert ic["counted_classes"] == ["exemplar"]
+        assert "exemplar: inspected cases" in ic["line"]
+
+    def test_declared_deviations_not_duplicated_when_split_token_present(self) -> None:
+        from bathos.parity.badge import render_t1
+
+        body = {
+            "standard_version": "1.0.0",
+            "parity_metadata": {
+                "layer_under_test": "model",
+                "badge_min_tier": "toy",
+                "mode": "confirmatory",
+            },
+            "tool": {"name": "aminx", "revision": "1234567890ab"},
+            "references": [],
+            "cells": [],
+            "cell_counts": {
+                "declared_deviations": 2,
+                "deviations_by_category": {"defect": 1, "policy": 1, "mixed": 0},
+                "deviation_inputs_affected": 2,
+                "deviation_inputs_total": 3,
+            },
+            "clauses": [
+                {
+                    "kinds": ["within_tolerance"],
+                    "passing": 1,
+                    "required": 1,
+                    "axes": {
+                        "result": {"value": "PASSES"},
+                        "coverage": {"value": "full"},
+                        "assurance": {"value": "gated"},
+                        "freshness": {"value": "current"},
+                        "registration": {"value": "prospective"},
+                    },
+                }
+            ],
+            "gates": [],
+        }
+        t1 = render_t1(body, "a" * 64)
+        assert "deviations: defect 1, policy 1 (2 of 3 inputs)" in t1
+        assert "declared deviations (2)" not in t1
+
+    def test_clean_badge_keeps_provenance_out_of_risk_group(self, tmp_path: Path) -> None:
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
+        _, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        clean = json.loads(json.dumps(rep))
+        clean["parity_metadata"]["has_owner_stated_tolerance"] = False
+        clean["parity_metadata"]["registry_unverified"] = False
+        for cell in clean["cells"]:
+            cell["flags"] = [f for f in (cell.get("flags") or []) if f != "registry_unverified"]
+        clean = _recompute_badge(clean)
+        t1 = clean["badge"]["t1"]
+        groups = split_t1_groups(t1)
+        assert groups["risk"] == []
+        assert groups["provenance"]
+        assert any(tok.startswith("layer ") for tok in groups["provenance"])
+        assert (
+            validate_badge(
+                clean["badge"]["t0"], t1, {k: v for k, v in clean.items() if k != "badge"}
+            )
+            == []
+        )
+
+        md = render_report_markdown(clean)
+        html_doc = render_report_html(clean)
+        md_prov = next(
+            line
+            for line in md.splitlines()
+            if line.startswith("  - **Provenance & Contract Metadata:**")
+        )
+        assert "layer model" in md_prov
+        assert "—" not in md_prov.split(":**", 1)[1]
+        md_risk_lines = [line for line in md.splitlines() if "Risk / Caveat Flags:" in line]
+        assert md_risk_lines == [] or all(
+            line.split(":**", 1)[1].strip() in {"", "—"} for line in md_risk_lines
+        )
+        assert "layer model" not in "".join(md_risk_lines)
+
+        assert "Provenance &amp; Contract Metadata:" in html_doc
+        html_prov = html_doc.split("Provenance &amp; Contract Metadata:</strong> ", 1)[1].split(
+            "</div>", 1
+        )[0]
+        assert "layer model" in html_prov
+        assert html_prov.strip() != "—"
+        if "Risk / Caveat Flags:" in html_doc:
+            html_risk = html_doc.split("Risk / Caveat Flags:</strong> ", 1)[1].split("</div>", 1)[0]
+            assert html_risk.strip() in {"", "—"}
+            assert "layer model" not in html_risk
+        else:
+            assert "Risk / Caveat Flags:" not in html_doc
+
+    def test_t2_html_escapes_script_in_discrepancy_tolerance_and_waiver(
+        self, tmp_path: Path
+    ) -> None:
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
+        _, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        payload = "<script>alert(1)</script>"
+        xss_rep = json.loads(json.dumps(rep))
+        disc = dict(xss_rep.get("discrepancies") or {})
+        disc["entries"] = [
+            {
+                "id": "D-xss",
+                "kind": "declared_deviation",
+                "we_follow": "reference",
+                "measured": False,
+                "reason": payload,
+                "linked_cell_ids": [],
+                "cell_verdicts": {},
+            }
+        ]
+        xss_rep["discrepancies"] = disc
+        tols = [dict(t) for t in (xss_rep.get("tolerances") or [])]
+        assert tols
+        tols[0]["basis"] = payload
+        xss_rep["tolerances"] = tols
+        xss_rep["waivers"] = [
+            {
+                "id": "W-xss",
+                "reason_code": "out_of_scope",
+                "reason_text": payload,
+                "judgement_id": "jdg_xss",
+            }
+        ]
+        xss_rep = _recompute_badge(xss_rep)
+        html_doc = render_report_html(xss_rep)
+        assert "<details>" in html_doc
+        details = html_doc.split("<details>", 1)[1]
+        assert payload not in html_doc
+        assert payload not in details
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in details
+        waiver_details = html_doc.split("Waivers &amp; Not-Covered Cells", 1)[1]
+        assert payload not in waiver_details
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in waiver_details
+
+    def test_t3_summary_counts_and_displays_metadata_only(self, tmp_path: Path) -> None:
+        from bathos.parity.report import _summarize_t3_members
+
+        summary = _summarize_t3_members(
+            {
+                "declarations": [{"sha256": "a" * 64, "status": "present"}],
+                "metric_artifacts": [
+                    {
+                        "use_id": "score-main",
+                        "sha256": "b" * 64,
+                        "status": "metadata_only",
+                    }
+                ],
+                "inputs": [{"sha256": "c" * 64, "status": "absent"}],
+                "arrays": [{"sha256": "d" * 64, "status": "withheld", "reason": "portable"}],
+            }
+        )
+        assert summary["present"] == 1
+        assert summary["absent"] == 1
+        assert summary["withheld"] == 1
+        assert summary["metadata_only"] == 1
+        assert any(m.get("status") == "metadata_only" for m in summary["members"])
+
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
+        _, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        t3_manifest = {
+            "declarations": [{"sha256": "a" * 64, "status": "present"}],
+            "metric_artifacts": [
+                {
+                    "use_id": "score-main",
+                    "sha256": "b" * 64,
+                    "status": "metadata_only",
+                }
+            ],
+            "inputs": [{"sha256": "c" * 64, "status": "absent"}],
+            "arrays": [{"sha256": "d" * 64, "status": "withheld", "reason": "portable"}],
+        }
+        md = render_report_markdown(rep, t3_manifest=t3_manifest)
+        html_doc = render_report_html(rep, t3_manifest=t3_manifest)
+        assert "metadata_only=1" in md
+        assert "metadata_only=1" in html_doc
+        t3_line = next(line for line in md.splitlines() if line.startswith("- **T3 members:**"))
+        assert "present=" in t3_line
+        assert "absent=" in t3_line
+        assert "withheld=" in t3_line
+        assert "metadata_only=1" in t3_line
+
+    def test_t2_waiver_renders_reason_text_in_markdown_and_html(self, tmp_path: Path) -> None:
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
+        _, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        mutated = json.loads(json.dumps(rep))
+        mutated["waivers"] = [
+            {
+                "judgement_id": "jdg_reason_text",
+                "reason_code": "out_of_scope",
+                "reason_text": "canonical checkpoint only",
+                "cell_selector": "cell:deadbeefdeadbeef",
+            }
+        ]
+        mutated = _recompute_badge(mutated)
+        md = render_report_markdown(mutated)
+        html_doc = render_report_html(mutated)
+        assert "canonical checkpoint only" in md
+        assert "out_of_scope" in md
+        assert "canonical checkpoint only" in html_doc
+        assert "out_of_scope" in html_doc
+        details = html_doc.split("<details>", 1)[1]
+        assert "canonical checkpoint only" in details
+
+    def test_cell_matrix_resolves_mapping_and_knob_waiver_selectors(self, tmp_path: Path) -> None:
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
+        _, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        mutated = json.loads(json.dumps(rep))
+        cell = dict(mutated["cells"][0])
+        cell.pop("waiver_id", None)
+        cell.pop("waiver_ids", None)
+        cell["verdict"] = "waived"
+        mutated["cells"] = [cell]
+        mutated["waived_cells"] = [cell]
+        knob_setting = cell.get("knob_setting") or {}
+        knob_name = next(iter(knob_setting), "score")
+        mutated["waivers"] = [
+            {
+                "judgement_id": "jdg_map_waiver",
+                "reason_code": "out_of_scope",
+                "reason_text": "mapping selector waiver",
+                "cell_selector": {
+                    "component_id": cell["component_id"],
+                    "use_id": cell["use_id"],
+                    "knob_setting": dict(knob_setting) if knob_setting else {knob_name: True},
+                },
+            }
+        ]
+        if not knob_setting:
+            cell["knob_setting"] = {knob_name: True}
+            mutated["cells"] = [cell]
+            mutated["waived_cells"] = [cell]
+        mutated = _recompute_badge(mutated)
+        md = render_report_markdown(mutated)
+        html_doc = render_report_html(mutated)
+        matrix_row = next(
+            line for line in md.splitlines() if line.startswith(f"| `{cell['cell_id']}`")
+        )
+        assert "jdg_map_waiver" in matrix_row
+        assert "jdg_map_waiver" in html_doc
+        assert matrix_row.rstrip().endswith("|")
+        assert "—" not in matrix_row.split("|")[-2]
+
+        knob_mut = json.loads(json.dumps(mutated))
+        knob_cell = dict(knob_mut["cells"][0])
+        knob_cell["knob_setting"] = {knob_name: knob_setting.get(knob_name, True)}
+        knob_mut["cells"] = [knob_cell]
+        knob_mut["waived_cells"] = [knob_cell]
+        knob_mut["waivers"] = [
+            {
+                "judgement_id": "jdg_knob_waiver",
+                "reason_code": "out_of_scope",
+                "reason_text": "knob selector waiver",
+                "cell_selector": f"knob:{knob_name}",
+            }
+        ]
+        knob_mut = _recompute_badge(knob_mut)
+        knob_md = render_report_markdown(knob_mut)
+        knob_row = next(
+            line for line in knob_md.splitlines() if line.startswith(f"| `{knob_cell['cell_id']}`")
+        )
+        assert "jdg_knob_waiver" in knob_row
+        assert "—" not in knob_row.split("|")[-2]
+
+    def test_t3_summary_counts_grade_runs(self) -> None:
+        from bathos.parity.report import _summarize_t3_members
+
+        summary = _summarize_t3_members(
+            {
+                "declarations": [{"sha256": "a" * 64, "status": "present"}],
+                "grade_runs": [{"run_id": "grade-run-1", "status": "present"}],
+                "inputs": [{"sha256": "c" * 64, "status": "absent"}],
+            }
+        )
+        assert summary["present"] == 2
+        assert summary["absent"] == 1
+        assert any(m.get("section") == "grade_runs" for m in summary["members"])
+
+    def test_build_parity_report_does_not_embed_t3_members_in_t2(self, tmp_path: Path) -> None:
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
+        _, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        assert "t3_members" not in rep
+        body = {k: v for k, v in rep.items() if k != "badge"}
+        assert "t3_members" not in body
+        md = render_report_markdown(rep)
+        html_doc = render_report_html(rep)
+        assert "T3 member verification: not computed" in md
+        assert f"- **T3 bundle:** `{rep['bundle_sha256']}`" in md
+        assert "T3 member verification: not computed" in html_doc
+        assert f"**T3 bundle:** `{rep['bundle_sha256']}`" in html_doc
