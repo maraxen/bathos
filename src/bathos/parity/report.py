@@ -2043,7 +2043,7 @@ def _summarize_t3_members(manifest: Mapping[str, Any] | None) -> dict[str, Any]:
     """Compact T3 member verification summary for Stage 5 report rendering."""
     members: list[dict[str, Any]] = []
     if not isinstance(manifest, Mapping):
-        return {"present": 0, "absent": 0, "withheld": 0, "members": members}
+        return {"present": 0, "absent": 0, "withheld": 0, "metadata_only": 0, "members": members}
     sections = (
         "declarations",
         "inputs",
@@ -2055,7 +2055,7 @@ def _summarize_t3_members(manifest: Mapping[str, Any] | None) -> dict[str, Any]:
         "metric_artifacts",
         "compared_calls",
     )
-    counts = {"present": 0, "absent": 0, "withheld": 0}
+    counts = {"present": 0, "absent": 0, "withheld": 0, "metadata_only": 0}
     for section in sections:
         for item in manifest.get(section) or ():
             if not isinstance(item, Mapping):
@@ -2332,7 +2332,8 @@ def _render_t2_traceability_markdown(report: Mapping[str, Any]) -> list[str]:
     if isinstance(t3, Mapping):
         lines.append(
             f"- **T3 members:** present={t3.get('present', 0)}, "
-            f"absent={t3.get('absent', 0)}, withheld={t3.get('withheld', 0)}"
+            f"absent={t3.get('absent', 0)}, withheld={t3.get('withheld', 0)}, "
+            f"metadata_only={t3.get('metadata_only', 0)}"
         )
         for member in t3.get("members") or ():
             if isinstance(member, Mapping):

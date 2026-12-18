@@ -25,6 +25,7 @@ from bathos.parity.badge import (
     lint_rendered_text,
     render_t0,
     render_t1,
+    split_t1_groups,
     validate_badge,
 )
 from bathos.parity.declare import declare_parity_record
@@ -3493,3 +3494,147 @@ class TestStage5ReportBadgeOverhaul:
         t1 = render_t1(body, "a" * 64)
         assert "deviations: defect 1, policy 1 (2 of 3 inputs)" in t1
         assert "declared deviations (2)" not in t1
+
+    def test_clean_badge_keeps_provenance_out_of_risk_group(self, tmp_path: Path) -> None:
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
+        _, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        clean = json.loads(json.dumps(rep))
+        clean["parity_metadata"]["has_owner_stated_tolerance"] = False
+        clean["parity_metadata"]["registry_unverified"] = False
+        for cell in clean["cells"]:
+            cell["flags"] = [f for f in (cell.get("flags") or []) if f != "registry_unverified"]
+        clean = _recompute_badge(clean)
+        t1 = clean["badge"]["t1"]
+        groups = split_t1_groups(t1)
+        assert groups["risk"] == []
+        assert groups["provenance"]
+        assert any(tok.startswith("layer ") for tok in groups["provenance"])
+        assert (
+            validate_badge(
+                clean["badge"]["t0"], t1, {k: v for k, v in clean.items() if k != "badge"}
+            )
+            == []
+        )
+
+        md = render_report_markdown(clean)
+        html_doc = render_report_html(clean)
+        md_prov = next(
+            line
+            for line in md.splitlines()
+            if line.startswith("  - **Provenance & Contract Metadata:**")
+        )
+        assert "layer model" in md_prov
+        assert "—" not in md_prov.split(":**", 1)[1]
+        md_risk_lines = [line for line in md.splitlines() if "Risk / Caveat Flags:" in line]
+        assert md_risk_lines == [] or all(
+            line.split(":**", 1)[1].strip() in {"", "—"} for line in md_risk_lines
+        )
+        assert "layer model" not in "".join(md_risk_lines)
+
+        assert "Provenance &amp; Contract Metadata:" in html_doc
+        html_prov = html_doc.split("Provenance &amp; Contract Metadata:</strong> ", 1)[1].split(
+            "</div>", 1
+        )[0]
+        assert "layer model" in html_prov
+        assert html_prov.strip() != "—"
+        if "Risk / Caveat Flags:" in html_doc:
+            html_risk = html_doc.split("Risk / Caveat Flags:</strong> ", 1)[1].split("</div>", 1)[0]
+            assert html_risk.strip() in {"", "—"}
+            assert "layer model" not in html_risk
+        else:
+            assert "Risk / Caveat Flags:" not in html_doc
+
+    def test_t2_html_escapes_script_in_discrepancy_tolerance_and_waiver(
+        self, tmp_path: Path
+    ) -> None:
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
+        _, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        payload = "<script>alert(1)</script>"
+        xss_rep = json.loads(json.dumps(rep))
+        disc = dict(xss_rep.get("discrepancies") or {})
+        disc["entries"] = [
+            {
+                "id": "D-xss",
+                "kind": "declared_deviation",
+                "we_follow": "reference",
+                "measured": False,
+                "reason": payload,
+                "linked_cell_ids": [],
+                "cell_verdicts": {},
+            }
+        ]
+        xss_rep["discrepancies"] = disc
+        tols = [dict(t) for t in (xss_rep.get("tolerances") or [])]
+        assert tols
+        tols[0]["basis"] = payload
+        xss_rep["tolerances"] = tols
+        xss_rep["waivers"] = [
+            {
+                "id": "W-xss",
+                "reason": payload,
+                "reason_code": "out_of_scope",
+                "judgement_id": "jdg_xss",
+            }
+        ]
+        xss_rep = _recompute_badge(xss_rep)
+        html_doc = render_report_html(xss_rep)
+        assert "<details>" in html_doc
+        details = html_doc.split("<details>", 1)[1]
+        assert payload not in html_doc
+        assert payload not in details
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in details
+
+    def test_t3_summary_counts_and_displays_metadata_only(self, tmp_path: Path) -> None:
+        from bathos.parity.report import _summarize_t3_members
+
+        summary = _summarize_t3_members(
+            {
+                "declarations": [{"sha256": "a" * 64, "status": "present"}],
+                "metric_artifacts": [
+                    {
+                        "use_id": "score-main",
+                        "sha256": "b" * 64,
+                        "status": "metadata_only",
+                    }
+                ],
+                "inputs": [{"sha256": "c" * 64, "status": "absent"}],
+                "arrays": [{"sha256": "d" * 64, "status": "withheld", "reason": "portable"}],
+            }
+        )
+        assert summary["present"] == 1
+        assert summary["absent"] == 1
+        assert summary["withheld"] == 1
+        assert summary["metadata_only"] == 1
+        assert any(m.get("status") == "metadata_only" for m in summary["members"])
+
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
+        _, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        mutated = json.loads(json.dumps(rep))
+        t3 = dict(mutated.get("t3_members") or {})
+        members = list(t3.get("members") or [])
+        members.append(
+            {
+                "section": "metric_artifacts",
+                "id": "bbbbbbbbbbbbbbbb",
+                "status": "metadata_only",
+            }
+        )
+        t3["members"] = members
+        t3["metadata_only"] = 1
+        mutated["t3_members"] = t3
+        mutated = _recompute_badge(mutated)
+        md = render_report_markdown(mutated)
+        html_doc = render_report_html(mutated)
+        assert "metadata_only=1" in md
+        assert "metadata_only=1" in html_doc
+        t3_line = next(line for line in md.splitlines() if line.startswith("- **T3 members:**"))
+        assert "present=" in t3_line
+        assert "absent=" in t3_line
+        assert "withheld=" in t3_line
+        assert "metadata_only=1" in t3_line

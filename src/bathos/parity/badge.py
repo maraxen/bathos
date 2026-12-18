@@ -795,6 +795,17 @@ def split_t1_groups(t1: str) -> dict[str, list[str]]:
     """Split a rendered T1 badge into verdict / risk / provenance token groups."""
     segs = [s for s in t1.split(" · ") if s]
     groups: dict[str, list[str]] = {"verdict": [], "risk": [], "provenance": []}
+    sep_count = sum(1 for seg in segs if seg == _T1_GROUP_SEP)
+    # Canonical T1 always emits two separators (verdict ‖ risk ‖ provenance). A single
+    # separator is the legacy clean-badge form: empty risk, remainder is provenance.
+    if sep_count <= 1:
+        bucket = "verdict"
+        for seg in segs:
+            if seg == _T1_GROUP_SEP:
+                bucket = "provenance"
+                continue
+            groups[bucket].append(seg)
+        return groups
     bucket = "verdict"
     for seg in segs:
         if seg == _T1_GROUP_SEP:
@@ -883,9 +894,8 @@ def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
     provenance.append(f"T2 {h2_full[:12]}")
 
     parts = list(verdict)
-    if risk:
-        parts.append(_T1_GROUP_SEP)
-        parts.extend(risk)
+    parts.append(_T1_GROUP_SEP)
+    parts.extend(risk)
     parts.append(_T1_GROUP_SEP)
     parts.extend(provenance)
     return " · ".join(parts)
