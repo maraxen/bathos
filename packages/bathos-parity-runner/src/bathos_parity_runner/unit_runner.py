@@ -100,11 +100,15 @@ def _verify_completed_unit(unit_dir: Path, expected_input_digest: str) -> dict[s
     if not isinstance(out_digests, dict):
         return None
     ours_expected = out_digests.get("ours")
-    if not isinstance(ours_expected, dict) or not _verify_side_on_disk(unit_dir / "ours", ours_expected):
+    if not isinstance(ours_expected, dict) or not _verify_side_on_disk(
+        unit_dir / "ours", ours_expected
+    ):
         return None
     ref_expected = out_digests.get("reference")
-    if isinstance(ref_expected, dict) and ref_expected and not _verify_side_on_disk(
-        unit_dir / "reference", ref_expected
+    if (
+        isinstance(ref_expected, dict)
+        and ref_expected
+        and not _verify_side_on_disk(unit_dir / "reference", ref_expected)
     ):
         return None
     return stamp
@@ -141,6 +145,12 @@ def run_cell_unit(
     """Execute one unit in its own subprocess, or resume if stamp + digests verify."""
     units_root.mkdir(parents=True, exist_ok=True)
     unit_dir = units_root / unit_id
+    ref_arrays_sha256 = ""
+    if ref_arrays:
+        per_name = {k: canonical_digest_for_value(ref_arrays[k]) for k in sorted(ref_arrays)}
+        ref_arrays_sha256 = hashlib.sha256(
+            json.dumps(per_name, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
     input_digest = compute_unit_input_digest(
         cell_id=cell_id,
         inputs=inputs,
@@ -148,6 +158,7 @@ def run_cell_unit(
         adapter_sha256=ours_adapter.manifest_sha256,
         ref_adapter_sha256=ref_adapter.manifest_sha256 if ref_adapter is not None else "",
         declaration_sha256=declaration_sha256,
+        ref_arrays_sha256=ref_arrays_sha256,
     )
 
     if resume and unit_dir.is_dir():

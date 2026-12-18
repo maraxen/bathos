@@ -7,7 +7,6 @@ import base64
 import contextlib
 import csv
 import hashlib
-import importlib
 import io
 import json
 import math
@@ -62,6 +61,7 @@ from bathos.parity.schema import (
     ValidationIssue,
     is_sha256_hex,
     normalize_repo_url,
+    parse_decision_function_spec,
     parse_use_metric_spec,
 )
 from bathos.parity.sealed_dump import (
@@ -927,15 +927,51 @@ def validate_kind_declaration_rules(
             validate_kind_declaration_rules(decl, fb, None)
 
 
+_AGREEMENT_QUALITY_METRICS = frozenset({"exact_match_rate", "agreement_rate"})
+
+
+def is_agreement_approximate_use(use: Mapping[str, Any] | None) -> bool:
+    """True when an approximate use declares a lower-bounded categorical agreement metric."""
+    if not isinstance(use, Mapping):
+        return False
+    qm = str(use.get("quality_metric") or "").strip()
+    mid, _impl = _metric_id_and_impl(use)
+    return qm in _AGREEMENT_QUALITY_METRICS or mid in _AGREEMENT_QUALITY_METRICS
+
+
+def agreement_threshold_from_use(use: Mapping[str, Any]) -> float | None:
+    qb = use.get("quality_budget")
+    raw: Any = None
+    if isinstance(qb, Mapping):
+        for key in ("threshold", "min_agreement", "lower_bound"):
+            if qb.get(key) is not None:
+                raw = qb.get(key)
+                break
+    elif isinstance(qb, (int, float)) and not isinstance(qb, bool):
+        raw = qb
+    if raw is None:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    return val
+
+
 def validate_arrays_for_kind(
     parity_kind: str,
     array_maps: Sequence[Mapping[str, Any]],
     *,
     allow_mask_keys: Collection[str] = (),
     allow_complex: bool = False,
+    allow_categorical: bool = False,
 ) -> None:
     """Reject non-float arrays under tolerance/distributional/association and prevent silent int64/complex casts."""
     if parity_kind in _EXACT_ONLY_KINDS:
+        return
+    if allow_categorical and parity_kind == "approximate":
         return
     mask_key_set = {str(k) for k in allow_mask_keys if str(k)}
     for amap in array_maps:
@@ -1105,21 +1141,203 @@ def expected_output_digests(arrays: Mapping[str, Any]) -> set[str]:
     return digests
 
 
-def resolve_decision_fn(spec: Any) -> Callable[[Any], Any] | None:
-    """Resolve a ``module:attr`` decision function callable safely, returning None on failure."""
-    if not isinstance(spec, str) or ":" not in spec:
+def _decision_identity(value: Any) -> Any:
+    return value
+
+
+def _decision_sign(value: Any) -> tuple[bool, ...]:
+    arr = np.asarray(value)
+    return tuple(bool(x > 0.0) for x in arr.ravel().tolist())
+
+
+def _decision_positive(value: Any) -> bool:
+    arr = np.asarray(value).reshape(-1)
+    if arr.size == 0:
+        raise ValueError("positive decision_function requires a non-empty array")
+    return bool(float(arr[0]) > 0.0)
+
+
+def _decision_argmax(value: Any) -> int:
+    arr = np.asarray(value)
+    if arr.size == 0:
+        raise ValueError("argmax decision_function requires a non-empty array")
+    return int(np.argmax(arr))
+
+
+_DECISION_BUILTINS: dict[str, Callable[[Any], Any]] = {
+    "identity": _decision_identity,
+    "sign": _decision_sign,
+    "positive": _decision_positive,
+    "argmax": _decision_argmax,
+    "argmax_class": _decision_argmax,
+}
+
+_DECISION_CHILD_CODE = r"""
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+src = Path(cfg["module_path"])
+spec = importlib.util.spec_from_file_location("_bth_decision", src)
+if spec is None or spec.loader is None:
+    raise SystemExit("cannot load decision module")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+fn = getattr(mod, cfg["attr_name"], None)
+if not callable(fn):
+    raise SystemExit("decision attr is not callable")
+kind = cfg["input_kind"]
+in_path = Path(cfg["input_path"])
+if kind == "json":
+    arg = json.loads(in_path.read_text(encoding="utf-8"))
+else:
+    loaded = np.load(in_path, allow_pickle=False)
+    if kind == "npz_value":
+        arg = loaded["__value__"]
+    else:
+        arg = {k: loaded[k] for k in loaded.files}
+out = fn(arg)
+out_dir = Path(cfg["output_dir"])
+meta = {"kind": "json"}
+if isinstance(out, np.ndarray):
+    np.savez(out_dir / "out.npz", __value__=out)
+    meta["kind"] = "npz_value"
+elif isinstance(out, np.generic):
+    meta["value"] = out.item()
+elif isinstance(out, tuple):
+    meta["value"] = list(out)
+    meta["as_tuple"] = True
+else:
+    meta["value"] = out
+(out_dir / "out.json").write_text(json.dumps(meta), encoding="utf-8")
+"""
+
+
+def _encode_decision_input(value: Any, tmp: Path) -> tuple[str, Path]:
+    npz_path = tmp / "input.npz"
+    json_path = tmp / "input.json"
+    if isinstance(value, StringArray):
+        npz_path.write_bytes(encode_npz({"__value__": value}))
+        return "npz_value", npz_path
+    if isinstance(value, np.ndarray):
+        np.savez(npz_path, __value__=value)
+        return "npz_value", npz_path
+    if isinstance(value, Mapping):
+        arrays: dict[str, Any] = {}
+        for key, item in value.items():
+            if isinstance(item, (np.ndarray, StringArray)):
+                arrays[str(key)] = item
+            else:
+                arrays = {}
+                break
+        if arrays:
+            if any(isinstance(v, StringArray) for v in arrays.values()):
+                npz_path.write_bytes(encode_npz(arrays))
+            else:
+                np.savez(npz_path, **arrays)
+            return "npz_map", npz_path
+    json_path.write_text(json.dumps(value, default=str), encoding="utf-8")
+    return "json", json_path
+
+
+def _decode_decision_output(out_dir: Path) -> Any:
+    meta = json.loads((out_dir / "out.json").read_text(encoding="utf-8"))
+    kind = str(meta.get("kind", "json"))
+    if kind == "npz_value":
+        loaded = np.load(out_dir / "out.npz", allow_pickle=False)
+        return loaded["__value__"]
+    value = meta.get("value")
+    if meta.get("as_tuple") and isinstance(value, list):
+        return tuple(value)
+    return value
+
+
+def _run_file_pinned_decision(
+    *,
+    module_bytes: bytes,
+    attr_name: str,
+    value: Any,
+) -> Any:
+    sanitized_env = {k: os.environ[k] for k in _PLUGIN_ENV_ALLOWLIST if k in os.environ}
+    sanitized_env["OMP_NUM_THREADS"] = "1"
+    sanitized_env["PYTHONHASHSEED"] = "0"
+    with tempfile.TemporaryDirectory(prefix="bth_decision_") as tmp_dir:
+        tmp = Path(tmp_dir)
+        module_path = tmp / "staged_decision.py"
+        module_path.write_bytes(module_bytes)
+        input_kind, input_path = _encode_decision_input(value, tmp)
+        cfg_path = tmp / "req.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "module_path": str(module_path),
+                    "attr_name": attr_name,
+                    "input_kind": input_kind,
+                    "input_path": str(input_path),
+                    "output_dir": str(tmp),
+                }
+            ),
+            encoding="utf-8",
+        )
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-E", "-s", "-P", "-c", _DECISION_CHILD_CODE, str(cfg_path)],
+                capture_output=True,
+                text=True,
+                env=sanitized_env,
+                cwd=str(tmp),
+                timeout=30,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("file_pinned decision_function timed out") from exc
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "decision subprocess failed").strip()
+            raise RuntimeError(err)
+        return _decode_decision_output(tmp)
+
+
+def resolve_decision_fn(
+    spec: Any,
+    *,
+    record_root: Path | None = None,
+    store: ParityStore | None = None,
+    prefer_cas_metrics: bool = False,
+) -> Callable[[Any], Any] | None:
+    """Resolve a fail-closed decision function: allowlisted builtin or SHA-pinned file.
+
+    Arbitrary ``module:attr`` strings are refused and never imported in-process.
+    """
+    parsed, issues = parse_decision_function_spec(spec)
+    if issues:
         return None
-    mod_name, _, attr_name = spec.partition(":")
-    if not mod_name.strip() or not attr_name.strip():
+    source = parsed["source"]
+    if source == "builtin":
+        return _DECISION_BUILTINS.get(parsed["name"])
+    if source != "file_pinned":
         return None
     try:
-        mod = importlib.import_module(mod_name.strip())
-        fn: Any = mod
-        for part in attr_name.strip().split("."):
-            fn = getattr(fn, part)
-        return fn if callable(fn) else None
+        module_bytes = resolve_file_pinned_metric_bytes(
+            rel_file=parsed["file"],
+            expected_sha256=parsed["sha256"],
+            record_root=record_root,
+            store=store,
+            prefer_cas_metrics=bool(prefer_cas_metrics and record_root is None),
+        )
     except Exception:
         return None
+    attr_name = parsed["attr"]
+
+    def _pinned(value: Any) -> Any:
+        return _run_file_pinned_decision(
+            module_bytes=module_bytes, attr_name=attr_name, value=value
+        )
+
+    return _pinned
 
 
 def decisions_equal(dec_o: Any, dec_r: Any) -> bool:
@@ -3206,12 +3424,18 @@ def evaluate_approximate_kind(
 ) -> dict[str, Any]:
     """Grade ``approximate`` trade-off parity cells against tolerance / quality_budget."""
     mask_keys = _mask_keys_from_use(use)
+    agreement_mode = is_agreement_approximate_use(use)
     validate_arrays_for_kind(
         "approximate",
         [ours_arrays, ref_arrays],
         allow_mask_keys=mask_keys,
         allow_complex=_is_custom_metric_use(use),
+        allow_categorical=agreement_mode,
     )
+    if agreement_mode:
+        return _evaluate_agreement_approximate(
+            use=use, ours_arrays=ours_arrays, ref_arrays=ref_arrays
+        )
     qb = use.get("quality_budget")
     qb_map = qb if isinstance(qb, Mapping) else {}
 
@@ -3399,6 +3623,91 @@ def evaluate_approximate_kind(
     if degenerate_reasons:
         mv["degenerate_reasons"] = degenerate_reasons
     return {"verdict": verdict, "flags": flags_out, "metric_values": mv, "p_value": None}
+
+
+def _label_sequence(arr: Any) -> tuple[list[Any], tuple[int, ...]]:
+    if isinstance(arr, StringArray) or getattr(arr, "dtype", None) == STRING_DTYPE:
+        values = list(arr.values) if hasattr(arr, "values") else list(arr)
+        shape = tuple(getattr(arr, "shape", (len(values),)))
+        return values, shape
+    np_arr = np.asarray(arr)
+    return np_arr.reshape(-1).tolist(), tuple(int(x) for x in np_arr.shape)
+
+
+def _evaluate_agreement_approximate(
+    *,
+    use: Mapping[str, Any],
+    ours_arrays: Mapping[str, Any],
+    ref_arrays: Mapping[str, Any],
+) -> dict[str, Any]:
+    threshold = agreement_threshold_from_use(use)
+    metric_id, _impl = _metric_id_and_impl(use)
+    quality_metric = str(use.get("quality_metric") or metric_id or "exact_match_rate")
+    base_mv: dict[str, Any] = {
+        "metric_id": metric_id or quality_metric,
+        "quality_metric": use.get("quality_metric"),
+        "quality_budget": use.get("quality_budget"),
+        "threshold": threshold,
+        "gained_quantity": use.get("gained_quantity"),
+        "gained_measurement": use.get("gained_measurement"),
+    }
+    if threshold is None or not (0.0 < threshold <= 1.0):
+        return {
+            "verdict": "inconclusive",
+            "flags": ["statistic_undefined"],
+            "metric_values": {**base_mv, "reason": "agreement threshold must be in (0, 1]"},
+            "p_value": 1.0,
+        }
+    common = sorted(set(ours_arrays) & set(ref_arrays))
+    if not common:
+        return {
+            "verdict": "fail",
+            "flags": ["kind_shortfall"],
+            "metric_values": {**base_mv, "reason": "no common arrays", "agreement": 0.0, "n": 0},
+            "p_value": None,
+        }
+    matches = 0
+    total = 0
+    for key in common:
+        ours_vals, ours_shape = _label_sequence(ours_arrays[key])
+        ref_vals, ref_shape = _label_sequence(ref_arrays[key])
+        if ours_shape != ref_shape or len(ours_vals) != len(ref_vals):
+            return {
+                "verdict": "fail",
+                "flags": ["kind_shortfall"],
+                "metric_values": {
+                    **base_mv,
+                    "reason": f"shape mismatch for {key!r}",
+                    "agreement": 0.0,
+                    "n": 0,
+                },
+                "p_value": None,
+            }
+        if not ours_vals:
+            return {
+                "verdict": "fail",
+                "flags": ["kind_shortfall"],
+                "metric_values": {
+                    **base_mv,
+                    "reason": f"empty array {key!r}",
+                    "agreement": 0.0,
+                    "n": 0,
+                },
+                "p_value": None,
+            }
+        for left, right in zip(ours_vals, ref_vals, strict=True):
+            total += 1
+            if left == right:
+                matches += 1
+    agreement = matches / total if total else 0.0
+    passed = agreement >= threshold
+    mv = {**base_mv, "agreement": agreement, "n": total, "matches": matches}
+    return {
+        "verdict": "pass" if passed else "fail",
+        "flags": [] if passed else ["kind_shortfall"],
+        "metric_values": mv,
+        "p_value": None,
+    }
 
 
 def evaluate_non_exact_kind(
@@ -4165,7 +4474,12 @@ def _arrays_fail_use_rule(
     if kind == "behavioural":
         fn_spec = use.get("decision_function")
         if fn_spec is not None:
-            dec = resolve_decision_fn(fn_spec)
+            dec = resolve_decision_fn(
+                fn_spec,
+                record_root=record_root,
+                store=store,
+                prefer_cas_metrics=prefer_cas_metrics,
+            )
             if dec is None:
                 return False
             common = sorted(set(ours_arrays) & set(ref_arrays))

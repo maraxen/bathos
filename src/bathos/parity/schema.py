@@ -990,6 +990,127 @@ def parse_use_metric_spec(
     }
 
 
+DECISION_FUNCTION_BUILTINS = frozenset({"identity", "sign", "positive", "argmax", "argmax_class"})
+_DECISION_BUILTIN_PREFIX = "bathos.parity.decisions:"
+
+
+def parse_decision_function_spec(
+    spec: Any, *, prefix: str = "decision_function"
+) -> tuple[dict[str, str], list[ValidationIssue]]:
+    """Parse a fail-closed ``decision_function`` spec: builtin allowlist or ``file:`` SHA pin."""
+    issues: list[ValidationIssue] = []
+    parsed: dict[str, str] = {
+        "source": "",
+        "name": "",
+        "file": "",
+        "attr": "",
+        "sha256": "",
+        "impl": "",
+    }
+    if not isinstance(spec, str) or not spec.strip():
+        issues.append(
+            ValidationIssue(
+                prefix, "G01_EMPTY_FIELD", "decision_function must be a non-empty string"
+            )
+        )
+        return parsed, issues
+    impl = spec.strip()
+    parsed["impl"] = impl
+
+    builtin_name = ""
+    if impl in DECISION_FUNCTION_BUILTINS:
+        builtin_name = impl
+    elif impl.startswith(_DECISION_BUILTIN_PREFIX):
+        rest = impl[len(_DECISION_BUILTIN_PREFIX) :]
+        name_raw, has_at, suffix = rest.partition("@")
+        builtin_name = name_raw.strip()
+        if has_at and suffix.strip() not in {"", "builtin"}:
+            issues.append(
+                ValidationIssue(
+                    prefix,
+                    "G12_PLUGIN_INVALID_IMPL",
+                    f"builtin decision_function suffix must be @builtin, got {impl!r}",
+                )
+            )
+        if builtin_name not in DECISION_FUNCTION_BUILTINS:
+            issues.append(
+                ValidationIssue(
+                    prefix,
+                    "G12_PLUGIN_INVALID_IMPL",
+                    f"unknown builtin decision_function {builtin_name!r}",
+                )
+            )
+            builtin_name = ""
+    if builtin_name:
+        parsed["source"] = "builtin"
+        parsed["name"] = builtin_name
+        return parsed, issues
+
+    if impl.startswith("file:"):
+        rest = impl[len("file:") :]
+        if ":" not in rest:
+            issues.append(
+                ValidationIssue(
+                    prefix,
+                    "G12_PLUGIN_INVALID_IMPL",
+                    f"file_pinned decision_function missing ':<attr>@<sha256>': {impl!r}",
+                )
+            )
+            return parsed, issues
+        rel_file, attr_pin = rest.split(":", 1)
+        attr_raw, has_at, sha_raw = attr_pin.partition("@")
+        attr_name = attr_raw.strip()
+        sha_norm = sha_raw.strip().lower()
+        parts = rel_file.split("/")
+        if (
+            not rel_file
+            or rel_file.startswith("/")
+            or "\\" in rel_file
+            or not rel_file.endswith(".py")
+            or any(p in ("", ".", "..") for p in parts)
+            or PurePosixPath(rel_file).is_absolute()
+        ):
+            issues.append(
+                ValidationIssue(
+                    prefix,
+                    "G12_PLUGIN_INVALID_IMPL",
+                    f"file_pinned decision_function path must be relative POSIX .py without '..': {rel_file!r}",
+                )
+            )
+        if not attr_name or not attr_name.isidentifier():
+            issues.append(
+                ValidationIssue(
+                    prefix,
+                    "G12_PLUGIN_INVALID_IMPL",
+                    f"file_pinned decision_function attr must be a valid Python identifier, got {attr_name!r}",
+                )
+            )
+        if not has_at or not is_sha256_hex(sha_norm):
+            issues.append(
+                ValidationIssue(
+                    prefix,
+                    "G12_PLUGIN_INVALID_IMPL",
+                    f"file_pinned decision_function requires @<64hex> sha256 pin, got {impl!r}",
+                )
+            )
+        if not issues:
+            parsed["source"] = "file_pinned"
+            parsed["file"] = rel_file
+            parsed["attr"] = attr_name
+            parsed["sha256"] = sha_norm
+        return parsed, issues
+
+    issues.append(
+        ValidationIssue(
+            prefix,
+            "G12_PLUGIN_REFUSED",
+            "decision_function must be an allowlisted builtin "
+            f"({_DECISION_BUILTIN_PREFIX}<name>) or file:<rel.py>:<attr>@<sha256>, got {impl!r}",
+        )
+    )
+    return parsed, issues
+
+
 def compute_cell_id(
     component_id: str,
     use_id: str,
@@ -1848,6 +1969,12 @@ def _validate_use_entry(
     elif kind == "behavioural":
         _require_fields(use, prefix, ("decision_function", "threshold"), issues)
         _require_nonempty_str_fields(use, prefix, ("decision_function",), issues)
+        df_spec = use.get("decision_function")
+        if isinstance(df_spec, str) and df_spec.strip():
+            _parsed_df, df_issues = parse_decision_function_spec(
+                df_spec, prefix=f"{prefix}.decision_function"
+            )
+            issues.extend(df_issues)
         thr = use.get("threshold")
         if thr is not None and (
             isinstance(thr, bool)
@@ -1872,6 +1999,38 @@ def _validate_use_entry(
         _require_nonempty_str_fields(
             use, prefix, ("quality_metric", "gained_quantity", "gained_measurement"), issues
         )
+        qm = str(use.get("quality_metric") or "").strip()
+        metric_tbl = use.get("metric")
+        metric_id = (
+            str(metric_tbl.get("id") or "").strip() if isinstance(metric_tbl, Mapping) else ""
+        )
+        if qm in {"exact_match_rate", "agreement_rate"} or metric_id in {
+            "exact_match_rate",
+            "agreement_rate",
+        }:
+            qb = use.get("quality_budget")
+            raw_thr: Any = None
+            if isinstance(qb, Mapping):
+                for key in ("threshold", "min_agreement", "lower_bound"):
+                    if qb.get(key) is not None:
+                        raw_thr = qb.get(key)
+                        break
+            else:
+                raw_thr = qb
+            if (
+                isinstance(raw_thr, bool)
+                or not isinstance(raw_thr, (int, float))
+                or not math.isfinite(float(raw_thr))
+                or not (0.0 < float(raw_thr) <= 1.0)
+            ):
+                issues.append(
+                    ValidationIssue(
+                        f"{prefix}.quality_budget",
+                        "G01_VALUE",
+                        "agreement quality_budget must be a finite threshold in (0, 1], "
+                        f"got {qb!r}",
+                    )
+                )
 
     if "rejects_with" in use and use["rejects_with"] is not None:
         rw = use["rejects_with"]

@@ -110,7 +110,11 @@ from bathos.parity.grader_core import (
     registered_declaration_sha,
     unprobed_assumption_ids,
 )
-from bathos.parity.grader_env import PARTIALLY_APPLIED, resolve_chained_base_result
+from bathos.parity.grader_env import (
+    PARTIALLY_APPLIED,
+    _manifest_raw_dtypes,
+    resolve_chained_base_result,
+)
 from bathos.parity.grader_env import check_cell as check_cell_env
 from bathos.parity.grader_env import select_tolerance as _select_tolerance
 from bathos.parity.grader_kinds import (
@@ -130,6 +134,7 @@ from bathos.parity.grader_kinds import (
     evaluate_g11_cell_tolerances,
     evaluate_non_exact_kind,
     has_valid_input_transform,
+    is_agreement_approximate_use,
     pool_arrays_for_use,
     resolve_decision_fn,
     resolve_precision_amplification,
@@ -1006,8 +1011,11 @@ def _reject_non_float_for_kind(
     arrays_map: Mapping[str, np.ndarray | StringArray],
     *,
     allow_mask_keys: Sequence[str] = (),
+    allow_categorical: bool = False,
 ) -> None:
     if declared_kind in ("bitwise", "behavioural"):
+        return
+    if allow_categorical and declared_kind == "approximate":
         return
     mask_set = {str(k) for k in allow_mask_keys if str(k)}
     for arr_name, val in sorted(arrays_map.items()):
@@ -1526,8 +1534,13 @@ def _resolve_first_nc_run_ids_by_use(
     return {k: list(v) for k, v in nc_run_ids_by_use.items()}
 
 
-def _resolve_decision_fn(spec: str) -> Callable[[Any], Any] | None:
-    return resolve_decision_fn(spec)
+def _resolve_decision_fn(
+    spec: str,
+    *,
+    record_root: Path | None = None,
+    store: ParityStore | None = None,
+) -> Callable[[Any], Any] | None:
+    return resolve_decision_fn(spec, record_root=record_root, store=store)
 
 
 def _has_unknown_input_prefix(raw_map: Mapping[str, Any], corpus_set: set[str]) -> bool:
@@ -1634,6 +1647,7 @@ def _evaluate_per_input_manifest(
     runs_by_id: Mapping[str, Run] | None = None,
     catalog_dir: Path | None = None,
     cell_earliest_ts: str | None = None,
+    record_root: Path | None = None,
 ) -> dict[str, Any]:
     use_id = str(plan_cell["use_id"])
     use_obj = effective_use or next(
@@ -1862,7 +1876,11 @@ def _evaluate_per_input_manifest(
         dump_dtypes_pi = {}
     comp_obj = _find_component(declaration, str(plan_cell.get("component_id", "")))
     decision_fn = (
-        resolve_decision_fn(use_obj.get("decision_function"))
+        resolve_decision_fn(
+            use_obj.get("decision_function"),
+            record_root=record_root,
+            store=store,
+        )
         if declared_kind == "behavioural"
         else None
     )
@@ -2109,15 +2127,27 @@ def _evaluate_per_input_manifest(
             continue
 
         mask_keys_pi = _mask_keys_from_use(use_obj) if _is_custom_metric_use(use_obj) else ()
+        allow_cat_pi = declared_kind == "approximate" and is_agreement_approximate_use(use_obj)
         _reject_non_float_for_kind(
-            declared_kind, use_id, ours_entries, allow_mask_keys=mask_keys_pi
+            declared_kind,
+            use_id,
+            ours_entries,
+            allow_mask_keys=mask_keys_pi,
+            allow_categorical=allow_cat_pi,
         )
-        _reject_non_float_for_kind(declared_kind, use_id, ref_entries, allow_mask_keys=mask_keys_pi)
+        _reject_non_float_for_kind(
+            declared_kind,
+            use_id,
+            ref_entries,
+            allow_mask_keys=mask_keys_pi,
+            allow_categorical=allow_cat_pi,
+        )
         validate_arrays_for_kind(
             declared_kind,
             [ours_entries, ref_entries],
             allow_mask_keys=mask_keys_pi,
             allow_complex=_is_custom_metric_use(use_obj),
+            allow_categorical=allow_cat_pi,
         )
         ours_batches_nd.append(dict(ours_entries))
         ref_batches_nd.append(dict(ref_entries))
@@ -2457,6 +2487,7 @@ def _evaluate_single_manifest(
     catalog_dir: Path | None = None,
     cell_earliest_ts: str | None = None,
     loaded_files_cache: dict[str, Mapping[str, Any] | None] | None = None,
+    record_root: Path | None = None,
 ) -> dict[str, Any]:
     rid = str(manifest["run_id"])
     m_sha = manifest.get("manifest_sha256")
@@ -2551,6 +2582,7 @@ def _evaluate_single_manifest(
             runs_by_id=runs_by_id,
             catalog_dir=catalog_dir,
             cell_earliest_ts=cell_earliest_ts,
+            record_root=record_root,
         )
 
     ours_arrays: dict[str, np.ndarray | StringArray] = {}
@@ -2776,13 +2808,27 @@ def _evaluate_single_manifest(
     )
 
     mask_keys_sm = _mask_keys_from_use(use_obj) if _is_custom_metric_use(use_obj) else ()
-    _reject_non_float_for_kind(declared_kind, use_id, ours_arrays, allow_mask_keys=mask_keys_sm)
-    _reject_non_float_for_kind(declared_kind, use_id, ref_arrays, allow_mask_keys=mask_keys_sm)
+    allow_cat_sm = declared_kind == "approximate" and is_agreement_approximate_use(use_obj)
+    _reject_non_float_for_kind(
+        declared_kind,
+        use_id,
+        ours_arrays,
+        allow_mask_keys=mask_keys_sm,
+        allow_categorical=allow_cat_sm,
+    )
+    _reject_non_float_for_kind(
+        declared_kind,
+        use_id,
+        ref_arrays,
+        allow_mask_keys=mask_keys_sm,
+        allow_categorical=allow_cat_sm,
+    )
     validate_arrays_for_kind(
         declared_kind,
         [ours_arrays, ref_arrays],
         allow_mask_keys=mask_keys_sm,
         allow_complex=_is_custom_metric_use(use_obj),
+        allow_categorical=allow_cat_sm,
     )
 
     # Run G11 tolerance validation on declared tolerance even when precision_amplification triggers
@@ -2951,7 +2997,7 @@ def _evaluate_single_manifest(
         crashed = False
         dec_undef = False
         if fn_spec is not None:
-            dec_fn = resolve_decision_fn(fn_spec)
+            dec_fn = resolve_decision_fn(fn_spec, record_root=record_root, store=store)
             if dec_fn is None:
                 dec_undef = True
             else:
@@ -3590,15 +3636,20 @@ def _evaluate_cell(
         extra_flags.append("wrong_project_run")
     extra_flags.extend(sorted(ordering_flags))
 
-    tol_for_pa = next(
-        (
-            t
-            for t in declaration.get("tolerance", ())
-            if isinstance(t, Mapping)
-            and str(t.get("id", "")) == str(plan_cell.get("tolerance_id", ""))
-        ),
-        None,
-    )
+    if plan_cell.get("tolerance_id"):
+        tol_for_pa = next(
+            (
+                t
+                for t in declaration.get("tolerance", ())
+                if isinstance(t, Mapping)
+                and str(t.get("id", "")) == str(plan_cell.get("tolerance_id", ""))
+            ),
+            None,
+        )
+    else:
+        raw_dtypes = _manifest_raw_dtypes(usable_manifests, prefer_reference=True)
+        ref_dt_pa = raw_dtypes[0] if raw_dtypes else ""
+        tol_for_pa = _select_tolerance(declaration, plan_cell, ref_dt_pa)
     orig_use_obj = use_obj
     pa_info = resolve_precision_amplification(
         store,
@@ -3747,6 +3798,7 @@ def _evaluate_cell(
                 catalog_dir=catalog_dir,
                 cell_earliest_ts=cell_earliest_ts,
                 loaded_files_cache=loaded_files_cache,
+                record_root=(decl_path.parent if decl_path is not None else None),
             )
             for m in usable_manifests
         ]
@@ -3854,6 +3906,9 @@ def _evaluate_cell(
                 "metric_mismatch",
                 "degenerate_capture",
                 "crashed",
+                "c_np_failed",
+                "rng_check_failed",
+                "own_path_not_shown",
                 *PRECISION_BLOCKING_FLAGS,
             }
             metric_tbl = effective_use.get("metric")
@@ -3969,7 +4024,11 @@ def _evaluate_cell(
                 "input_quantization_confounded",
                 "legacy_npz_unverified_input_quantization",
                 "metric_mismatch",
+                "degenerate_capture",
                 "crashed",
+                "c_np_failed",
+                "rng_check_failed",
+                "own_path_not_shown",
                 *PRECISION_BLOCKING_FLAGS,
             }
             if (
@@ -4087,6 +4146,9 @@ def _evaluate_cell(
                 "basis_insufficient",
                 "input_quantization_confounded",
                 "degenerate_capture",
+                "c_np_failed",
+                "rng_check_failed",
+                "own_path_not_shown",
                 *PRECISION_BLOCKING_FLAGS,
             }
             if declared_kind == "behavioural" and not any(f in blocking_pi for f in flags):
@@ -5903,6 +5965,7 @@ def _build_result_payload(
     first_reg_check: RegistryDriftCheckResult | None = None
     first_knob_cov_res: Any = None
     first_nc_run_ids_by_use: dict[str, list[str]] = {}
+    preserved_first_grade_inputs: dict[str, Any] = {}
     any_clause_amended = any(
         cl["axes"]["registration"]["value"] == "amended"
         and not cl["axes"]["registration"].get("from_base")
@@ -5951,6 +6014,38 @@ def _build_result_payload(
         )
         if first_has_withheld and isinstance(stored_dual, Mapping):
             dual_display_result = dict(stored_dual)
+            stored_gi = (
+                stored_result.get("grade_inputs") if isinstance(stored_result, Mapping) else None
+            )
+            if isinstance(stored_gi, Mapping):
+                for first_key in (
+                    "first_drift_run_id",
+                    "first_drift_result_sha256",
+                    "first_proving_run_id",
+                    "first_proving_result_sha256",
+                    "first_nc_run_ids_by_use",
+                ):
+                    if first_key in stored_gi:
+                        preserved_first_grade_inputs[first_key] = stored_gi[first_key]
+            if recorded_first_drift_run_id is not None:
+                preserved_first_grade_inputs.setdefault(
+                    "first_drift_run_id", recorded_first_drift_run_id
+                )
+                preserved_first_grade_inputs.setdefault(
+                    "first_drift_result_sha256", recorded_first_drift_sha256
+                )
+            if recorded_first_proving_run_id is not None:
+                preserved_first_grade_inputs.setdefault(
+                    "first_proving_run_id", recorded_first_proving_run_id
+                )
+                preserved_first_grade_inputs.setdefault(
+                    "first_proving_result_sha256", recorded_first_proving_sha256
+                )
+            if recorded_first_nc_run_ids_by_use:
+                preserved_first_grade_inputs.setdefault(
+                    "first_nc_run_ids_by_use",
+                    {str(k): list(v) for k, v in sorted(recorded_first_nc_run_ids_by_use.items())},
+                )
         else:
             dual_mode = str((dual_decl.get("parity") or {}).get("mode", "")).strip()
             dual_orderings: dict[str, RunOrdering] = {}
@@ -6346,6 +6441,8 @@ def _build_result_payload(
         grade_inputs["first_nc_run_ids_by_use"] = {
             str(k): list(v) for k, v in sorted(first_nc_run_ids_by_use.items())
         }
+    for first_key, first_val in preserved_first_grade_inputs.items():
+        grade_inputs.setdefault(first_key, first_val)
     if disc_sha is not None:
         grade_inputs["discrepancies_sha256"] = disc_sha
     if has_reg_disc_pin or disc_sha is not None or registered_disc_sha is not None:

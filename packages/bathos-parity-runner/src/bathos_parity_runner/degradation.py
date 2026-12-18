@@ -54,7 +54,9 @@ def enforce_use_restriction(
             )
 
         if isinstance(basis, Mapping):
-            actor_kind = str(basis.get("actor_kind") or basis.get("confirmed_by") or "").strip().lower()
+            actor_kind = (
+                str(basis.get("actor_kind") or basis.get("confirmed_by") or "").strip().lower()
+            )
             basis_id = str(basis.get("judgement_id") or basis.get("basis") or "").strip()
             if actor_kind == "agent" or actor_kind not in {"person", "owner", "human"}:
                 raise UseRestrictionRefusedError(
@@ -88,6 +90,42 @@ def enforce_use_restriction(
                 f"{where}: permitted_use_basis={basis_str!r} was recorded by actor.kind={actor_kind!r}; "
                 f"agent-only basis is refused for use_restriction={restriction!r}"
             )
+        choice = str(rec.get("choice") or "").strip()
+        if not choice:
+            raise UseRestrictionRefusedError(
+                f"{where}: permitted_use_basis={basis_str!r} has an empty choice"
+            )
+        choice_l = choice.lower()
+        if choice_l in {
+            "denied",
+            "deny",
+            "revoked",
+            "revoke",
+            "expired",
+            "rejected",
+        } or choice_l.startswith(("denied", "revoked", "expired")):
+            raise UseRestrictionRefusedError(
+                f"{where}: permitted_use_basis={basis_str!r} choice={choice!r} is not an allowing judgement"
+            )
+        for other in judgements.values():
+            if (
+                isinstance(other, Mapping)
+                and str(other.get("supersedes") or "").strip() == basis_str
+            ):
+                raise UseRestrictionRefusedError(
+                    f"{where}: permitted_use_basis={basis_str!r} has been superseded"
+                )
+        subject = str(rec.get("subject") or "").strip()
+        entry_name = str(entry.get("name") or "").strip()
+        if (
+            subject
+            and entry_name
+            and entry_name not in subject
+            and subject not in {entry_name, str(entry.get("id") or "")}
+        ):
+            raise UseRestrictionRefusedError(
+                f"{where}: permitted_use_basis={basis_str!r} subject={subject!r} does not match {entry_name!r}"
+            )
 
     refs = declaration.get("reference")
     if isinstance(refs, list):
@@ -115,7 +153,11 @@ def validate_stochastic_uses(
     det_map = det if isinstance(det, Mapping) else {}
 
     stochastic = bool(det_map.get("stochastic", target_map.get("stochastic", False)))
-    seed_knob = det_map.get("seed_knob") if det_map.get("seed_knob") is not None else target_map.get("seed_knob")
+    seed_knob = (
+        det_map.get("seed_knob")
+        if det_map.get("seed_knob") is not None
+        else target_map.get("seed_knob")
+    )
     has_seed = isinstance(seed_knob, str) and bool(seed_knob.strip())
     if not stochastic or has_seed:
         return
@@ -182,7 +224,9 @@ def build_establish_statement(
             f"Same-input repeatability on the target executable across {determinism_k} repeated runs."
         )
     if stochastic and not has_seed_knob:
-        can_establish.append("Distributional parity comparisons only (no fixed-seed pointwise identity).")
+        can_establish.append(
+            "Distributional parity comparisons only (no fixed-seed pointwise identity)."
+        )
 
     cannot_establish = [
         "Internal layer/component causality or first-divergence localization "

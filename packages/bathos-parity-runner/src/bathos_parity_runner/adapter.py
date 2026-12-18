@@ -700,7 +700,9 @@ def capture_foreign_env(adapter: ParsedAdapter, *, base_dir: Path | None = None)
     return base_env
 
 
-def _coerce_parsed_scalar(raw: str) -> Any:
+def _coerce_parsed_scalar(raw: str | None) -> Any:
+    if raw is None:
+        return None
     val = raw.strip()
     low = val.lower()
     if low == "true":
@@ -877,13 +879,14 @@ def invoke_adapter(
             if isinstance(out_flag, str) and out_flag:
                 argv.extend([out_flag, str(out_file)])
 
+        stdin_bytes = None if stdin_text is None else stdin_text.encode("utf-8")
         try:
             proc = subprocess.run(
                 argv,
                 cwd=str(workdir),
-                input=stdin_text,
+                input=stdin_bytes,
                 capture_output=True,
-                text=True,
+                text=False,
                 timeout=eff_timeout,
                 env=env,
                 check=False,
@@ -892,11 +895,13 @@ def invoke_adapter(
             raise AdapterExecutionError(
                 f"cli adapter timed out after {eff_timeout}s: {' '.join(argv)}"
             ) from exc
+        stderr_txt = (proc.stderr or b"").decode("utf-8", errors="replace")
+        stdout_txt = (proc.stdout or b"").decode("utf-8", errors="replace")
         if proc.returncode != 0:
             raise AdapterExecutionError(
-                f"cli adapter exited {proc.returncode}: {proc.stderr.strip() or proc.stdout.strip()}"
+                f"cli adapter exited {proc.returncode}: {stderr_txt.strip() or stdout_txt.strip()}"
             )
-        raw_out = out_file.read_bytes() if out_file is not None else proc.stdout.encode("utf-8")
+        raw_out = out_file.read_bytes() if out_file is not None else (proc.stdout or b"")
         return parse_adapter_output(raw_out, io_spec)
 
     if adapter.kind == "python_callable":
@@ -1230,6 +1235,22 @@ def _prepare_wasm_export_calls(
             raise AdapterExecutionError(
                 f"wasm map_field {mf!r} must refer to a list in cell inputs"
             )
+        if isinstance(arg_names, list) and arg_names:
+            calls: list[list[Any]] = []
+            for elem in inputs[mf]:
+                row: list[Any] = []
+                for name in arg_names:
+                    key = str(name)
+                    if key == mf:
+                        row.append(elem)
+                        continue
+                    if key not in lookup:
+                        raise AdapterExecutionError(
+                            f"Missing WASM argument {key!r} in inputs/knobs"
+                        )
+                    row.append(lookup[key])
+                calls.append(row)
+            return True, calls
         extra: list[Any] = []
         if isinstance(arg_names, list):
             for name in arg_names:
@@ -1317,14 +1338,14 @@ def _invoke_wasm_adapter(
         if not rs_path.is_file():
             raise AdapterExecutionError(f"WASM runner_script not found: {rs_path}")
         argv = [*engine_info["argv_prefix"], *flags, str(rs_path), str(wasm_path)]
-        stdin_payload = json.dumps({"inputs": dict(inputs), "knobs": dict(knobs)})
+        stdin_payload = json.dumps({"inputs": dict(inputs), "knobs": dict(knobs)}).encode("utf-8")
         try:
             proc = subprocess.run(
                 argv,
                 cwd=str(workdir),
                 input=stdin_payload,
                 capture_output=True,
-                text=True,
+                text=False,
                 timeout=eff_timeout,
                 env=env,
                 check=False,
@@ -1333,12 +1354,14 @@ def _invoke_wasm_adapter(
             raise AdapterExecutionError(
                 f"wasm runner_script timed out after {eff_timeout}s"
             ) from exc
+        stderr_txt = (proc.stderr or b"").decode("utf-8", errors="replace")
+        stdout_txt = (proc.stdout or b"").decode("utf-8", errors="replace")
         if proc.returncode != 0:
             raise AdapterExecutionError(
                 f"wasm runner_script failed (rc={proc.returncode}): "
-                f"{proc.stderr.strip() or proc.stdout.strip()}"
+                f"{stderr_txt.strip() or stdout_txt.strip()}"
             )
-        return parse_adapter_output(proc.stdout.encode("utf-8"), io_spec)
+        return parse_adapter_output(proc.stdout or b"", io_spec)
 
     if engine == "node":
         workdir.mkdir(parents=True, exist_ok=True)
@@ -1524,24 +1547,27 @@ def _invoke_wasm_adapter(
             stdin_text = None
         else:
             stdin_text = json.dumps(payload_obj)
+        stdin_bytes = None if stdin_text is None else stdin_text.encode("utf-8")
         try:
             proc = subprocess.run(
                 argv,
                 cwd=str(workdir),
-                input=stdin_text,
+                input=stdin_bytes,
                 capture_output=True,
-                text=True,
+                text=False,
                 timeout=eff_timeout,
                 env=env,
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
             raise AdapterExecutionError(f"wasm(browser) timed out after {eff_timeout}s") from exc
+        stderr_txt = (proc.stderr or b"").decode("utf-8", errors="replace")
+        stdout_txt = (proc.stdout or b"").decode("utf-8", errors="replace")
         if proc.returncode != 0:
             raise AdapterExecutionError(
                 f"wasm(browser) failed (rc={proc.returncode}): "
-                f"{proc.stderr.strip() or proc.stdout.strip()}"
+                f"{stderr_txt.strip() or stdout_txt.strip()}"
             )
-        return parse_adapter_output(proc.stdout.encode("utf-8"), io_spec)
+        return parse_adapter_output(proc.stdout or b"", io_spec)
 
     raise AdapterManifestError(f"Unsupported WASM engine: {engine!r}")

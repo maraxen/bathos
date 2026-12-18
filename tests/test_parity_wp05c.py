@@ -68,7 +68,12 @@ def _init_repo(repo_dir: Path) -> str:
     subprocess.run(["git", "config", "user.name", "T"], cwd=str(repo_dir), check=True)
     (repo_dir / "impl.py").write_text("def run(x):\n    return x\n", encoding="utf-8")
     subprocess.run(["git", "add", ".bth.toml", "impl.py"], cwd=str(repo_dir), check=True)
-    subprocess.run(["git", "commit", "--no-verify", "-m", "init"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "--no-verify", "-m", "init"],
+        cwd=str(repo_dir),
+        check=True,
+        capture_output=True,
+    )
     return subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=str(repo_dir), check=True, capture_output=True, text=True
     ).stdout.strip()
@@ -77,7 +82,12 @@ def _init_repo(repo_dir: Path) -> str:
 def _cell_id(decl: dict[str, Any], idx: int = 0) -> str:
     c = decl["cell_plan"][idx]
     return compute_cell_id(
-        c["component_id"], c["use_id"], c["knob_setting"], c["axis_value"], c["data_tier"], c["pairing"]
+        c["component_id"],
+        c["use_id"],
+        c["knob_setting"],
+        c["axis_value"],
+        c["data_tier"],
+        c["pairing"],
     )
 
 
@@ -94,7 +104,11 @@ def _matching_calls(
     rows = [{"module": package, "sha256": "a" * 64}]
     store_loaded_files(
         run_id=run_id,
-        merged={"schema": MERGED_SCHEMA, "modules": rows, "code_keys": file_hash_code_keys(rows, [package])},
+        merged={
+            "schema": MERGED_SCHEMA,
+            "modules": rows,
+            "code_keys": file_hash_code_keys(rows, [package]),
+        },
         cwd=store,
         environ={"BTH_PARITY_STORE": str(store)},
     )
@@ -171,10 +185,16 @@ def _seed_passing_nc(
     defect_location: str = "implementation",
     per_input: dict[str, Any] | None = None,
 ) -> None:
-    _write_terminal_run(cat, decl_path, nc_run_id, timestamp=datetime.now(UTC) + timedelta(minutes=2))
+    _write_terminal_run(
+        cat, decl_path, nc_run_id, timestamp=datetime.now(UTC) + timedelta(minutes=2)
+    )
     if per_input is None:
-        o_arr = ours_arr if ours_arr is not None else np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
-        r_arr = ref_arr if ref_arr is not None else np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float32)
+        o_arr = (
+            ours_arr if ours_arr is not None else np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+        )
+        r_arr = (
+            ref_arr if ref_arr is not None else np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float32)
+        )
         calls = _matching_calls({"scores": o_arr}, {"scores": r_arr}, store=store, run_id=nc_run_id)
         write_negative_control_evidence(
             store=store,
@@ -313,7 +333,14 @@ class TestA102ClopperPearson:
         assert lower_tail == pytest.approx(alpha / 2.0, abs=1e-10)
 
     def test_invalid_inputs_rejected(self) -> None:
-        for bad in ((-1, 10, 0.05), (11, 10, 0.05), (0, 0, 0.05), (5, 10, 0.0), (5, 10, 1.0), (5, 10, float("nan"))):
+        for bad in (
+            (-1, 10, 0.05),
+            (11, 10, 0.05),
+            (0, 0, 0.05),
+            (5, 10, 0.0),
+            (5, 10, 1.0),
+            (5, 10, float("nan")),
+        ):
             with pytest.raises((ValueError, ParityValidationError)):
                 clopper_pearson_ci(*bad)
 
@@ -350,7 +377,7 @@ class TestG10KindChecksAndNCs:
             'output_type = "scores"\n'
             'quantity = "scores"\n'
             'parity_kind = "behavioural"\n'
-            'decision_function = "tests.test_parity_wp05c:_sample_decision_sign"\n'
+            'decision_function = "bathos.parity.decisions:sign"\n'
             "threshold = 0.9\n"
             f'judgement_id = "{SCAFFOLD_USE_JUDGEMENT}"\n'
             'metric = { id = "spearman", impl = "bathos.parity.metrics:compare_spearman" }\n'
@@ -399,18 +426,26 @@ class TestG10KindChecksAndNCs:
             ours_arrays={"scores": arr},
             reference_arrays={"scores": arr.copy()},
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
-            compared_calls=_matching_calls({"scores": arr}, {"scores": arr}, store=store, run_id="r-bw"),
-            witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+            compared_calls=_matching_calls(
+                {"scores": arr}, {"scores": arr}, store=store, run_id="r-bw"
+            ),
+            witnesses={
+                "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+            },
             ref_env_blob_sha256=env_sha,
         )
         _seed_passing_nc(store, cat, decl_path, "g10-bw-tol-v1", "score-main")
-        graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+        graded = grade_parity_record(
+            decl_path, parity_store=store, catalog_dir=cat, track_run=False
+        )
         cell = graded.result["cells"][0]
         assert cell["verdict"] == "pass"
         assert cell["achieved_kinds"] == ["bitwise", "within_tolerance"]
         assert graded.result["clauses"][0]["axes"]["assurance"]["pending_count"] == 0
 
-    def test_nc_association_identical_fail_all_tied_and_holm_ten_cells(self, tmp_path: Path) -> None:
+    def test_nc_association_identical_fail_all_tied_and_holm_ten_cells(
+        self, tmp_path: Path
+    ) -> None:
         # 1. Identical non-constant outputs -> pass; all-tied -> inconclusive(statistic_undefined); below threshold -> fail
         repo = tmp_path / "repo"
         _init_repo(repo)
@@ -474,8 +509,12 @@ class TestG10KindChecksAndNCs:
                 ours_arrays={"scores": oa},
                 reference_arrays={"scores": ra},
                 input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
-                compared_calls=_matching_calls({"scores": oa}, {"scores": ra}, store=store, run_id=rid),
-                witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+                compared_calls=_matching_calls(
+                    {"scores": oa}, {"scores": ra}, store=store, run_id=rid
+                ),
+                witnesses={
+                    "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+                },
                 ref_env_blob_sha256=env_sha,
             )
         _seed_passing_nc(
@@ -487,7 +526,9 @@ class TestG10KindChecksAndNCs:
             ours_arr=x_neg,
             ref_arr=y_neg,
         )
-        graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+        graded = grade_parity_record(
+            decl_path, parity_store=store, catalog_dir=cat, track_run=False
+        )
         by_axis = {c["axis_value"]: c for c in graded.result["cells"]}
         assert by_axis["identical"]["verdict"] == "pass"
         assert by_axis["identical"]["achieved_kinds"] == ["association"]
@@ -583,12 +624,20 @@ class TestG10KindChecksAndNCs:
                 ours_arrays={"scores": oa},
                 reference_arrays={"scores": ra},
                 input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
-                compared_calls=_matching_calls({"scores": oa}, {"scores": ra}, store=store2, run_id=rid),
-                witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+                compared_calls=_matching_calls(
+                    {"scores": oa}, {"scores": ra}, store=store2, run_id=rid
+                ),
+                witnesses={
+                    "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+                },
                 ref_env_blob_sha256=env_sha2,
             )
-        _seed_passing_nc(store2, cat2, decl_path2, "g10-holm10-v1", "assoc-u", ours_arr=x_s, ref_arr=-x_s)
-        g_holm = grade_parity_record(decl_path2, parity_store=store2, catalog_dir=cat2, track_run=False)
+        _seed_passing_nc(
+            store2, cat2, decl_path2, "g10-holm10-v1", "assoc-u", ours_arr=x_s, ref_arr=-x_s
+        )
+        g_holm = grade_parity_record(
+            decl_path2, parity_store=store2, catalog_dir=cat2, track_run=False
+        )
         by_ax2 = {c["axis_value"]: c for c in g_holm.result["cells"]}
         assert by_ax2["c0"]["verdict"] == "pass"
         assert by_ax2["c8"]["verdict"] == "inconclusive"
@@ -662,12 +711,20 @@ class TestG10KindChecksAndNCs:
                 ours_arrays={"samples": oa},
                 reference_arrays={"samples": ra},
                 input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
-                compared_calls=_matching_calls({"samples": oa}, {"samples": ra}, store=store, run_id=rid),
-                witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+                compared_calls=_matching_calls(
+                    {"samples": oa}, {"samples": ra}, store=store, run_id=rid
+                ),
+                witnesses={
+                    "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+                },
                 ref_env_blob_sha256=env_sha,
             )
-        _seed_passing_nc(store, cat, decl_path, "g10-dist-v1", "dist-u", ours_arr=out_o, ref_arr=out_r)
-        graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+        _seed_passing_nc(
+            store, cat, decl_path, "g10-dist-v1", "dist-u", ours_arr=out_o, ref_arr=out_r
+        )
+        graded = grade_parity_record(
+            decl_path, parity_store=store, catalog_dir=cat, track_run=False
+        )
         by_ax = {c["axis_value"]: c for c in graded.result["cells"]}
         assert by_ax["pass"]["verdict"] == "pass"
         assert by_ax["pass"]["achieved_kinds"] == ["distributional"]
@@ -687,7 +744,9 @@ class TestG10KindChecksAndNCs:
         decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
         cid = _cell_id(decl)
         arr = np.array([1.0, 2.0], dtype=np.float32)
-        _write_terminal_run(cat, decl_path, "r-before", timestamp=datetime.now(UTC) + timedelta(seconds=10))
+        _write_terminal_run(
+            cat, decl_path, "r-before", timestamp=datetime.now(UTC) + timedelta(seconds=10)
+        )
         env_sha = complete_reference_env_blob(store)
         write_cell_evidence(
             store=store,
@@ -697,8 +756,12 @@ class TestG10KindChecksAndNCs:
             ours_arrays={"scores": arr},
             reference_arrays={"scores": arr},
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
-            compared_calls=_matching_calls({"scores": arr}, {"scores": arr}, store=store, run_id="r-before"),
-            witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+            compared_calls=_matching_calls(
+                {"scores": arr}, {"scores": arr}, store=store, run_id="r-before"
+            ),
+            witnesses={
+                "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+            },
             ref_env_blob_sha256=env_sha,
         )
         # Amend after results adding an incompatibility fallback_use -> G10 validation error
@@ -731,7 +794,9 @@ class TestG10KindChecksAndNCs:
             'precedent = { followed = [], departure_reason = "fb" } } }\n'
         )
         txt = decl_path.read_text(encoding="utf-8")
-        decl_path.write_text(txt.replace("[environment]", fb_toml + "\n[environment]"), encoding="utf-8")
+        decl_path.write_text(
+            txt.replace("[environment]", fb_toml + "\n[environment]"), encoding="utf-8"
+        )
         amend_parity_record(
             decl_path,
             judgement_id="jdg_abcd000000000001",
@@ -785,8 +850,12 @@ class TestG10KindChecksAndNCs:
             ours_arrays={"scores": s_arr},
             reference_arrays={"scores": s_arr},
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
-            compared_calls=_matching_calls({"scores": s_arr}, {"scores": s_arr}, store=store, run_id="r-str"),
-            witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+            compared_calls=_matching_calls(
+                {"scores": s_arr}, {"scores": s_arr}, store=store, run_id="r-str"
+            ),
+            witnesses={
+                "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+            },
             ref_env_blob_sha256=env_sha,
         )
         with pytest.raises(ParityValidationError, match="G10_NON_FLOAT_KIND"):
@@ -822,19 +891,29 @@ class TestWP05cCorpusCells:
         init_catalog(cat)
         store_obj = ParityStore(store)
 
-        inputs_a = sorted([hashlib.sha256(f"{name}-a-{i}".encode()).hexdigest() for i in range(n_total)])
+        inputs_a = sorted(
+            [hashlib.sha256(f"{name}-a-{i}".encode()).hexdigest() for i in range(n_total)]
+        )
         csha_a = store_corpus_list(store_obj, inputs_a)
         if n_cells > 1:
             if shared_first_input:
                 inputs_list = [sorted(inputs_a)]
                 for ci in range(1, n_cells):
-                    others = [hashlib.sha256(f"{name}-c{ci}-{j}".encode()).hexdigest() for j in range(1, n_total)]
+                    others = [
+                        hashlib.sha256(f"{name}-c{ci}-{j}".encode()).hexdigest()
+                        for j in range(1, n_total)
+                    ]
                     inputs_list.append(sorted([inputs_a[0], *others]))
             else:
                 inputs_list = [sorted(inputs_a)]
                 for ci in range(1, n_cells):
                     inputs_list.append(
-                        sorted([hashlib.sha256(f"{name}-c{ci}-{j}".encode()).hexdigest() for j in range(n_total)])
+                        sorted(
+                            [
+                                hashlib.sha256(f"{name}-c{ci}-{j}".encode()).hexdigest()
+                                for j in range(n_total)
+                            ]
+                        )
                     )
             csha_list = [store_corpus_list(store_obj, lst) for lst in inputs_list]
         else:
@@ -849,7 +928,7 @@ class TestWP05cCorpusCells:
                 'purpose = "corpus decision"\n'
                 'output_type = "scores"\nquantity = "decisions"\n'
                 'parity_kind = "behavioural"\n'
-                'decision_function = "tests.test_parity_wp05c:_sample_decision_sign"\n'
+                'decision_function = "bathos.parity.decisions:sign"\n'
                 f"threshold = {threshold}\n"
                 f"min_n = {min_n}\n"
                 'interval = "clopper_pearson"\n'
@@ -901,7 +980,7 @@ class TestWP05cCorpusCells:
             disc_path.write_text(
                 '[[discrepancy]]\nid = "D-01"\nkind = "code_defect"\nwe_follow = "ours"\n'
                 'reason = "known defect"\n'
-                '[discrepancy.effect]\nmeasured = true\n',
+                "[discrepancy.effect]\nmeasured = true\n",
                 encoding="utf-8",
             )
         decl_path = _make_base_upstream_decl(
@@ -959,11 +1038,16 @@ class TestWP05cCorpusCells:
             for idx_i, inp_sha in enumerate(inp_list[:present_count]):
                 agrees = idx_i < n_agree
                 oa = np.array([1.0, 2.0], dtype=np.float32)
-                ra = np.array([1.0, 2.0], dtype=np.float32) if agrees else np.array([-1.0, -2.0], dtype=np.float32)
+                ra = (
+                    np.array([1.0, 2.0], dtype=np.float32)
+                    if agrees
+                    else np.array([-1.0, -2.0], dtype=np.float32)
+                )
                 per_input[inp_sha] = {
                     "ours": {"status": "accepted", "arrays": {"scores": oa}},
                     "reference": {"status": "accepted", "arrays": {"scores": ra}},
                 }
+
             # Matching compared_calls per side covering all stored arrays
             def _eo(x: Any) -> Any:
                 return x
@@ -980,7 +1064,11 @@ class TestWP05cCorpusCells:
             rows = [{"module": "aminx", "sha256": "a" * 64}]
             store_loaded_files(
                 run_id=rid,
-                merged={"schema": MERGED_SCHEMA, "modules": rows, "code_keys": file_hash_code_keys(rows, ["aminx"])},
+                merged={
+                    "schema": MERGED_SCHEMA,
+                    "modules": rows,
+                    "code_keys": file_hash_code_keys(rows, ["aminx"]),
+                },
                 cwd=store,
                 environ={"BTH_PARITY_STORE": str(store)},
             )
@@ -989,7 +1077,12 @@ class TestWP05cCorpusCells:
                     cco.call(_eo, side_map["ours"]["arrays"]["scores"])
                 ro = dict(cco.records[0])
                 ro["input_sha256"] = inp_sha
-                ro["code_key"] = {"status": "deferred", "provider": "file_hash", "source": "loaded_files", "package": "aminx"}
+                ro["code_key"] = {
+                    "status": "deferred",
+                    "provider": "file_hash",
+                    "source": "loaded_files",
+                    "package": "aminx",
+                }
                 calls.append(ro)
                 with compared_call(side="reference", frameworks=["none"]) as ccr:
                     ccr.call(_er, side_map["reference"]["arrays"]["scores"])
@@ -1006,7 +1099,9 @@ class TestWP05cCorpusCells:
                 per_input=per_input,
                 compared_calls=calls,
                 corpus_sha256=csha_list[ci],
-                witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+                witnesses={
+                    "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+                },
                 ref_env_blob_sha256=env_sha,
             )
 
@@ -1032,14 +1127,22 @@ class TestWP05cCorpusCells:
 
     def test_behavioural_threshold_one_with_one_disagreeing_fails(self, tmp_path: Path) -> None:
         dp, st, ct = self._build_corpus_case(
-            tmp_path, "beh1", parity_kind="behavioural", n_total=10, n_agree=9, min_n=5, threshold=1.0
+            tmp_path,
+            "beh1",
+            parity_kind="behavioural",
+            n_total=10,
+            n_agree=9,
+            min_n=5,
+            threshold=1.0,
         )
         g = grade_parity_record(dp, parity_store=st, catalog_dir=ct, track_run=False)
         cell = g.result["cells"][0]
         assert cell["verdict"] == "fail"
         assert "kind_shortfall" in cell["flags"]
 
-    def test_behavioural_clopper_pearson_pass_inconclusive_fail_and_badge_tolerated(self, tmp_path: Path) -> None:
+    def test_behavioural_clopper_pearson_pass_inconclusive_fail_and_badge_tolerated(
+        self, tmp_path: Path
+    ) -> None:
         # 196/200 @ 0.94 -> pass (lower bound ~0.9496), T1 shows tolerated failing inputs (4 of 200), T0 does NOT
         dp_p, st_p, ct_p = self._build_corpus_case(
             tmp_path,
@@ -1057,7 +1160,9 @@ class TestWP05cCorpusCells:
         assert cell_p["metric_values"]["ci_low"] == pytest.approx(0.949586, abs=1e-4)
         assert gp.result["cell_counts"]["tolerated_failing"] == 4
         assert gp.result["cell_counts"]["tolerated_total"] == 200
-        _, rep_p = build_parity_report(gp.result_path, decl_path=dp_p, parity_store=st_p, catalog_dir=ct_p)
+        _, rep_p = build_parity_report(
+            gp.result_path, decl_path=dp_p, parity_store=st_p, catalog_dir=ct_p
+        )
         assert "tolerated failing inputs (4 of 200)" in rep_p["badge"]["t1"]
         assert "tolerated failing inputs" not in rep_p["badge"]["t0"]
 
@@ -1088,7 +1193,9 @@ class TestWP05cCorpusCells:
         )
         gf = grade_parity_record(dp_f, parity_store=st_f, catalog_dir=ct_f, track_run=False)
         assert gf.result["cells"][0]["verdict"] == "fail"
-        assert gf.result["cells"][0]["metric_values"]["ci_high"] == pytest.approx(0.975765, abs=1e-4)
+        assert gf.result["cells"][0]["metric_values"]["ci_high"] == pytest.approx(
+            0.975765, abs=1e-4
+        )
 
     def test_behavioural_holm_ten_cells_and_shared_input_dedup(self, tmp_path: Path) -> None:
         # 196/200 with multiplicity="holm" across 10 cells -> wider interval (alpha/10=0.005, lo ~0.937 < 0.94 -> inconclusive!)
@@ -1119,13 +1226,15 @@ class TestWP05cCorpusCells:
         store_obj = ParityStore(store)
         inputs_1 = sorted([hashlib.sha256(f"d1-{i}".encode()).hexdigest() for i in range(200)])
         # Share the 4 failing inputs (indices 196..199) in inputs_2 too!
-        inputs_2 = sorted([*inputs_1[196:], *[hashlib.sha256(f"d2-{i}".encode()).hexdigest() for i in range(196)]])
+        inputs_2 = sorted(
+            [*inputs_1[196:], *[hashlib.sha256(f"d2-{i}".encode()).hexdigest() for i in range(196)]]
+        )
         csha1 = store_corpus_list(store_obj, inputs_1)
         csha2 = store_corpus_list(store_obj, inputs_2)
         uses_toml = (
             "[[use]]\n"
             'id = "u1"\npurpose = "d1"\noutput_type = "scores"\nquantity = "d"\n'
-            'parity_kind = "behavioural"\ndecision_function = "tests.test_parity_wp05c:_sample_decision_sign"\n'
+            'parity_kind = "behavioural"\ndecision_function = "bathos.parity.decisions:sign"\n'
             'threshold = 0.94\nmin_n = 100\ninterval = "clopper_pearson"\nmultiplicity = "none"\n'
             f'judgement_id = "{SCAFFOLD_USE_JUDGEMENT}"\n'
             'metric = { id = "rate", impl = "bathos.parity.metrics:compare_bitwise" }\n'
@@ -1133,7 +1242,7 @@ class TestWP05cCorpusCells:
             'precedent = { followed = [], departure_reason = "first" }\n\n'
             "[[use]]\n"
             'id = "u2"\npurpose = "d2"\noutput_type = "scores"\nquantity = "d"\n'
-            'parity_kind = "behavioural"\ndecision_function = "tests.test_parity_wp05c:_sample_decision_sign"\n'
+            'parity_kind = "behavioural"\ndecision_function = "bathos.parity.decisions:sign"\n'
             'threshold = 0.94\nmin_n = 100\ninterval = "clopper_pearson"\nmultiplicity = "none"\n'
             f'judgement_id = "{SCAFFOLD_USE_JUDGEMENT}"\n'
             'metric = { id = "rate", impl = "bathos.parity.metrics:compare_bitwise" }\n'
@@ -1147,7 +1256,12 @@ class TestWP05cCorpusCells:
             f'data_tier = "toy"\npairing = "fixture"\npooling_rule = "per_input"\ncorpus_sha256 = "{csha2}"\n'
         )
         dp_d = _make_base_upstream_decl(
-            repo, store, record_id="corp-dedup-v1", use_override=uses_toml, tol_override="", cell_override=cells_toml
+            repo,
+            store,
+            record_id="corp-dedup-v1",
+            use_override=uses_toml,
+            tol_override="",
+            cell_override=cells_toml,
         )
         declare_parity_record(dp_d, parity_store=store)
         seed_default_test_registry(store)
@@ -1156,12 +1270,18 @@ class TestWP05cCorpusCells:
         failing_set = set(inputs_1[196:])
         from bathos.parity.exit_shim import MERGED_SCHEMA, file_hash_code_keys, store_loaded_files
 
-        for ci, (rid, csha, inp_lst) in enumerate([("r-d1", csha1, inputs_1), ("r-d2", csha2, inputs_2)]):
+        for ci, (rid, csha, inp_lst) in enumerate(
+            [("r-d1", csha1, inputs_1), ("r-d2", csha2, inputs_2)]
+        ):
             _write_terminal_run(cat, dp_d, rid)
             rows = [{"module": "aminx", "sha256": "a" * 64}]
             store_loaded_files(
                 run_id=rid,
-                merged={"schema": MERGED_SCHEMA, "modules": rows, "code_keys": file_hash_code_keys(rows, ["aminx"])},
+                merged={
+                    "schema": MERGED_SCHEMA,
+                    "modules": rows,
+                    "code_keys": file_hash_code_keys(rows, ["aminx"]),
+                },
                 cwd=store,
                 environ={"BTH_PARITY_STORE": str(store)},
             )
@@ -1170,7 +1290,11 @@ class TestWP05cCorpusCells:
             for inp_sha in inp_lst:
                 ag = inp_sha not in failing_set
                 oa = np.array([1.0, 2.0], dtype=np.float32)
-                ra = np.array([1.0, 2.0], dtype=np.float32) if ag else np.array([-1.0, -2.0], dtype=np.float32)
+                ra = (
+                    np.array([1.0, 2.0], dtype=np.float32)
+                    if ag
+                    else np.array([-1.0, -2.0], dtype=np.float32)
+                )
                 pi[inp_sha] = {
                     "ours": {"status": "accepted", "arrays": {"scores": oa}},
                     "reference": {"status": "accepted", "arrays": {"scores": ra}},
@@ -1179,7 +1303,12 @@ class TestWP05cCorpusCells:
                     cco.call(lambda x: x, oa)
                 ro = dict(cco.records[0])
                 ro["input_sha256"] = inp_sha
-                ro["code_key"] = {"status": "deferred", "provider": "file_hash", "source": "loaded_files", "package": "aminx"}
+                ro["code_key"] = {
+                    "status": "deferred",
+                    "provider": "file_hash",
+                    "source": "loaded_files",
+                    "package": "aminx",
+                }
                 calls.append(ro)
                 with compared_call(side="reference", frameworks=["none"]) as ccr:
                     ccr.call(lambda x: x, ra)
@@ -1195,18 +1324,42 @@ class TestWP05cCorpusCells:
                 per_input=pi,
                 compared_calls=calls,
                 corpus_sha256=csha,
-                witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+                witnesses={
+                    "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+                },
                 ref_env_blob_sha256=env_sha,
             )
-        _seed_passing_nc(store, cat, dp_d, "corp-dedup-v1", "u1", nc_run_id="nc-1", ours_arr=np.array([1.0], dtype=np.float32), ref_arr=np.array([-1.0], dtype=np.float32))
-        _seed_passing_nc(store, cat, dp_d, "corp-dedup-v1", "u2", nc_run_id="nc-2", ours_arr=np.array([1.0], dtype=np.float32), ref_arr=np.array([-1.0], dtype=np.float32))
+        _seed_passing_nc(
+            store,
+            cat,
+            dp_d,
+            "corp-dedup-v1",
+            "u1",
+            nc_run_id="nc-1",
+            ours_arr=np.array([1.0], dtype=np.float32),
+            ref_arr=np.array([-1.0], dtype=np.float32),
+        )
+        _seed_passing_nc(
+            store,
+            cat,
+            dp_d,
+            "corp-dedup-v1",
+            "u2",
+            nc_run_id="nc-2",
+            ours_arr=np.array([1.0], dtype=np.float32),
+            ref_arr=np.array([-1.0], dtype=np.float32),
+        )
         gd = grade_parity_record(dp_d, parity_store=store, catalog_dir=cat, track_run=False)
         assert gd.result["cell_counts"]["tolerated_failing"] == 4
         assert gd.result["cell_counts"]["tolerated_total"] == 396  # 200 + 200 - 4 shared!
-        _, rep_d = build_parity_report(gd.result_path, decl_path=dp_d, parity_store=store, catalog_dir=cat)
+        _, rep_d = build_parity_report(
+            gd.result_path, decl_path=dp_d, parity_store=store, catalog_dir=cat
+        )
         assert "tolerated failing inputs (4 of 396)" in rep_d["badge"]["t1"]
 
-    def test_fewer_than_min_n_missing_input_extra_input_and_shared_input(self, tmp_path: Path) -> None:
+    def test_fewer_than_min_n_missing_input_extra_input_and_shared_input(
+        self, tmp_path: Path
+    ) -> None:
         # 1. Fewer than min_n -> inconclusive(statistic_undefined) even for bitwise!
         dp_m, st_m, ct_m = self._build_corpus_case(
             tmp_path, "min_n_bw", parity_kind="bitwise", n_total=3, n_agree=3, min_n=5
@@ -1217,19 +1370,38 @@ class TestWP05cCorpusCells:
 
         # 2. Missing input from corpus_sha256 counts as not agreeing (drops failing input -> still lowers rate / fails!)
         dp_drop, st_drop, ct_drop = self._build_corpus_case(
-            tmp_path, "drop_fail", parity_kind="behavioural", n_total=10, n_agree=9, min_n=5, threshold=1.0, drop_missing_count=1
+            tmp_path,
+            "drop_fail",
+            parity_kind="behavioural",
+            n_total=10,
+            n_agree=9,
+            min_n=5,
+            threshold=1.0,
+            drop_missing_count=1,
         )
-        gdrop = grade_parity_record(dp_drop, parity_store=st_drop, catalog_dir=ct_drop, track_run=False)
+        gdrop = grade_parity_record(
+            dp_drop, parity_store=st_drop, catalog_dir=ct_drop, track_run=False
+        )
         assert gdrop.result["cells"][0]["verdict"] == "fail"
         assert gdrop.result["cells"][0]["input_counts"]["missing"] == 1
         assert gdrop.result["cells"][0]["input_counts"]["agreeing"] == 9
 
         # 3. Shared input across two corpus cells of one use -> inconclusive(input_mismatch) on both
         dp_sh, st_sh, ct_sh = self._build_corpus_case(
-            tmp_path, "shared", parity_kind="bitwise", n_total=4, n_agree=4, min_n=1, n_cells=2, shared_first_input=True
+            tmp_path,
+            "shared",
+            parity_kind="bitwise",
+            n_total=4,
+            n_agree=4,
+            min_n=1,
+            n_cells=2,
+            shared_first_input=True,
         )
         gsh = grade_parity_record(dp_sh, parity_store=st_sh, catalog_dir=ct_sh, track_run=False)
-        assert all(c["verdict"] == "inconclusive" and "input_mismatch" in c["flags"] for c in gsh.result["cells"])
+        assert all(
+            c["verdict"] == "inconclusive" and "input_mismatch" in c["flags"]
+            for c in gsh.result["cells"]
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1303,7 +1475,15 @@ class TestG11AndPrecisionAmplification:
         out_64 = np.array([1.0, 2.0, 3.0], dtype=np.float64)
         dump_sha = self._make_sealed_f32_f64_dump(tmp_path, store, out_32=out_32, out_64=out_64)
 
-        def _write_tol_decl(rec_id: str, atol: float, rtol: float, *, use_fm: float | None = None, tier_basis: str = "toy", shape_val: list[int] | None = None) -> Path:
+        def _write_tol_decl(
+            rec_id: str,
+            atol: float,
+            rtol: float,
+            *,
+            use_fm: float | None = None,
+            tier_basis: str = "toy",
+            shape_val: list[int] | None = None,
+        ) -> Path:
             shape_list = shape_val if shape_val is not None else [3]
             use_fm_line = f"floor_multiple = {use_fm}\n" if use_fm is not None else ""
             raw = without_declared_frameworks(
@@ -1315,9 +1495,14 @@ class TestG11AndPrecisionAmplification:
             raw = raw.replace('data_tier = "production_shape"', 'data_tier = "toy"').replace(
                 'badge_min_tier = "production_shape"', 'badge_min_tier = "toy"'
             )
-            raw = raw.replace('producer_run_id = "run_prod_71c2"', 'producer_run_id = "run-basis-dump"')
+            raw = raw.replace(
+                'producer_run_id = "run_prod_71c2"', 'producer_run_id = "run-basis-dump"'
+            )
             if use_fm_line:
-                raw = raw.replace('parity_kind = "within_tolerance"\n', f'parity_kind = "within_tolerance"\n{use_fm_line}')
+                raw = raw.replace(
+                    'parity_kind = "within_tolerance"\n',
+                    f'parity_kind = "within_tolerance"\n{use_fm_line}',
+                )
             tol_block = (
                 "[[tolerance]]\n"
                 'id = "f32-owner"\n'
@@ -1363,7 +1548,9 @@ class TestG11AndPrecisionAmplification:
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
             reference_dump_sha256=dump_sha,
             reference_dump_keys={"scores": "case1/f32_scores"},
-            compared_calls=_matching_calls({"scores": ours_ok}, None, store=store_dir, run_id="r-g11-ok"),
+            compared_calls=_matching_calls(
+                {"scores": ours_ok}, None, store=store_dir, run_id="r-g11-ok"
+            ),
         )
         _seed_passing_nc(store_dir, cat, dp_ok, "g11-eps-ok-v1", "score-main")
         g_ok = grade_parity_record(dp_ok, parity_store=store_dir, catalog_dir=cat, track_run=False)
@@ -1384,11 +1571,17 @@ class TestG11AndPrecisionAmplification:
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
             reference_dump_sha256=dump_sha,
             reference_dump_keys={"scores": "case1/f32_scores"},
-            compared_calls=_matching_calls({"scores": ours_inf}, None, store=store_dir, run_id="r-g11-ba"),
+            compared_calls=_matching_calls(
+                {"scores": ours_inf}, None, store=store_dir, run_id="r-g11-ba"
+            ),
         )
-        _seed_passing_nc(store_dir, cat, dp_bad_atol, "g11-bad-atol-v1", "score-main", nc_run_id="nc-ba")
+        _seed_passing_nc(
+            store_dir, cat, dp_bad_atol, "g11-bad-atol-v1", "score-main", nc_run_id="nc-ba"
+        )
         with pytest.raises(ParityValidationError, match="G11_TOLERANCE_EXCEEDS_FLOOR"):
-            grade_parity_record(dp_bad_atol, parity_store=store_dir, catalog_dir=cat, track_run=False)
+            grade_parity_record(
+                dp_bad_atol, parity_store=store_dir, catalog_dir=cat, track_run=False
+            )
 
         # Basis at lower tier ("smoke" < "toy") -> fail(basis_insufficient)
         dp_tier = _write_tol_decl("g11-tier-v1", atol=1e-7, rtol=1e-7, tier_basis="smoke")
@@ -1404,7 +1597,9 @@ class TestG11AndPrecisionAmplification:
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
             reference_dump_sha256=dump_sha,
             reference_dump_keys={"scores": "case1/f32_scores"},
-            compared_calls=_matching_calls({"scores": out_32}, None, store=store_dir, run_id="r-g11-t"),
+            compared_calls=_matching_calls(
+                {"scores": out_32}, None, store=store_dir, run_id="r-g11-t"
+            ),
         )
         _seed_passing_nc(store_dir, cat, dp_tier, "g11-tier-v1", "score-main", nc_run_id="nc-t")
         gt = grade_parity_record(dp_tier, parity_store=store_dir, catalog_dir=cat, track_run=False)
@@ -1425,14 +1620,18 @@ class TestG11AndPrecisionAmplification:
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
             reference_dump_sha256=dump_sha,
             reference_dump_keys={"scores": "case1/f32_scores"},
-            compared_calls=_matching_calls({"scores": out_32}, None, store=store_dir, run_id="r-g11-s"),
+            compared_calls=_matching_calls(
+                {"scores": out_32}, None, store=store_dir, run_id="r-g11-s"
+            ),
         )
         _seed_passing_nc(store_dir, cat, dp_shp, "g11-shape-v1", "score-main", nc_run_id="nc-s")
         gs = grade_parity_record(dp_shp, parity_store=store_dir, catalog_dir=cat, track_run=False)
         assert gs.result["cells"][0]["verdict"] == "fail"
         assert "basis_insufficient" in gs.result["cells"][0]["flags"]
 
-    def test_precision_amplification_trigger_unused_no_f64_and_ref_only_floor(self, tmp_path: Path) -> None:
+    def test_precision_amplification_trigger_unused_no_f64_and_ref_only_floor(
+        self, tmp_path: Path
+    ) -> None:
         repo = tmp_path / "repo"
         _init_repo(repo)
         store_dir = tmp_path / "store"
@@ -1443,7 +1642,9 @@ class TestG11AndPrecisionAmplification:
         # 1. Ref floor = 4e-3 > max_useful_tolerance = 1e-3 -> triggers fallback_use + badge!
         out_32_hi = np.array([1.004, 2.0, 3.0], dtype=np.float32)
         out_64_hi = np.array([1.0, 2.0, 3.0], dtype=np.float64)
-        dump_hi = self._make_sealed_f32_f64_dump(tmp_path, store, out_32=out_32_hi, out_64=out_64_hi)
+        dump_hi = self._make_sealed_f32_f64_dump(
+            tmp_path, store, out_32=out_32_hi, out_64=out_64_hi
+        )
 
         def _pa_decl(rec_id: str, dump_sha: str, max_atol: float = 1e-3) -> Path:
             raw = without_declared_frameworks(
@@ -1493,7 +1694,9 @@ class TestG11AndPrecisionAmplification:
         base_grid = np.linspace(0.0, 0.5, 200, dtype=np.float64)
         out32_200 = (base_grid + 1.004).astype(np.float32)
         out64_200 = base_grid + 1.0
-        dump_hi200 = self._make_sealed_f32_f64_dump(tmp_path, store, out_32=out32_200, out_64=out64_200)
+        dump_hi200 = self._make_sealed_f32_f64_dump(
+            tmp_path, store, out_32=out32_200, out_64=out64_200
+        )
         dp_trig = _pa_decl("pa-trig2-v1", dump_hi200, max_atol=1e-3)
         declare_parity_record(dp_trig, parity_store=store_dir)
         decl_t = tomllib.loads(dp_trig.read_text(encoding="utf-8"))
@@ -1507,7 +1710,9 @@ class TestG11AndPrecisionAmplification:
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
             reference_dump_sha256=dump_hi200,
             reference_dump_keys={"scores": "case1/f32_scores"},
-            compared_calls=_matching_calls({"scores": ours_dist}, None, store=store_dir, run_id="r-pa-trig"),
+            compared_calls=_matching_calls(
+                {"scores": ours_dist}, None, store=store_dir, run_id="r-pa-trig"
+            ),
         )
         _seed_passing_nc(
             store_dir,
@@ -1519,14 +1724,21 @@ class TestG11AndPrecisionAmplification:
             ours_arr=(base_grid + 10.0).astype(np.float32),
             ref_arr=out32_200,
         )
-        g_trig = grade_parity_record(dp_trig, parity_store=store_dir, catalog_dir=cat, track_run=False)
+        g_trig = grade_parity_record(
+            dp_trig, parity_store=store_dir, catalog_dir=cat, track_run=False
+        )
         cell_t = g_trig.result["cells"][0]
         assert cell_t["verdict"] == "pass"
         assert cell_t["declared_kind"] == "distributional"
         assert cell_t["fallback_from"] == "within_tolerance"
         assert cell_t["incompatibility_class"] == "precision_amplification"
-        _, rep_t = build_parity_report(g_trig.result_path, decl_path=dp_trig, parity_store=store_dir, catalog_dir=cat)
-        assert "DISTRIBUTIONAL (fallback from WITHIN-TOLERANCE: precision_amplification)" in rep_t["badge"]["t0"]
+        _, rep_t = build_parity_report(
+            g_trig.result_path, decl_path=dp_trig, parity_store=store_dir, catalog_dir=cat
+        )
+        assert (
+            "DISTRIBUTIONAL (fallback from WITHIN-TOLERANCE: precision_amplification)"
+            in rep_t["badge"]["t0"]
+        )
 
         # 2. Ref floor = 1e-6 <= max_useful_tolerance = 1e-3, even with inflated ours error (5e-3) -> NO trigger, unused fallback reported!
         out32_lo = (base_grid + 1.000001).astype(np.float32)
@@ -1546,7 +1758,9 @@ class TestG11AndPrecisionAmplification:
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
             reference_dump_sha256=dump_lo,
             reference_dump_keys={"scores": "case1/f32_scores"},
-            compared_calls=_matching_calls({"scores": ours_big}, None, store=store_dir, run_id="r-pa-un"),
+            compared_calls=_matching_calls(
+                {"scores": ours_big}, None, store=store_dir, run_id="r-pa-un"
+            ),
         )
         _seed_passing_nc(store_dir, cat, dp_un, "pa-unused-v1", "score-main", nc_run_id="nc-pa-un")
         g_un = grade_parity_record(dp_un, parity_store=store_dir, catalog_dir=cat, track_run=False)
@@ -1574,14 +1788,22 @@ class TestG11AndPrecisionAmplification:
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
             reference_dump_sha256=dump_f32only,
             reference_dump_keys={"scores": "case1/f32_scores"},
-            compared_calls=_matching_calls({"scores": out_32_hi}, None, store=store_dir, run_id="r-pa-nf"),
+            compared_calls=_matching_calls(
+                {"scores": out_32_hi}, None, store=store_dir, run_id="r-pa-nf"
+            ),
         )
-        _seed_passing_nc(store_dir, cat, dp_nof64, "pa-nof64-v1", "score-main", nc_run_id="nc-pa-nf")
-        g_nf = grade_parity_record(dp_nof64, parity_store=store_dir, catalog_dir=cat, track_run=False)
+        _seed_passing_nc(
+            store_dir, cat, dp_nof64, "pa-nof64-v1", "score-main", nc_run_id="nc-pa-nf"
+        )
+        g_nf = grade_parity_record(
+            dp_nof64, parity_store=store_dir, catalog_dir=cat, track_run=False
+        )
         assert g_nf.result["cells"][0]["declared_kind"] == "within_tolerance"
         assert g_nf.result["cells"][0]["verdict"] == "pass"
         assert g_nf.result["cells"][0]["precision_amplification"]["triggered"] is False
-        _, rep_nf = build_parity_report(g_nf.result_path, decl_path=dp_nof64, parity_store=store_dir, catalog_dir=cat)
+        _, rep_nf = build_parity_report(
+            g_nf.result_path, decl_path=dp_nof64, parity_store=store_dir, catalog_dir=cat
+        )
         assert "owner-stated tolerance" in rep_nf["badge"]["t0"]
 
 
@@ -1614,8 +1836,12 @@ class TestG12MetricRecomputationAndPlugins:
             ours_arrays={"scores": oa},
             reference_arrays={"scores": ra},
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
-            compared_calls=_matching_calls({"scores": oa}, {"scores": ra}, store=store, run_id="r-mm"),
-            witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+            compared_calls=_matching_calls(
+                {"scores": oa}, {"scores": ra}, store=store, run_id="r-mm"
+            ),
+            witnesses={
+                "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+            },
             ref_env_blob_sha256=env_sha,
             witnesses_extra=None,
         ) if False else write_cell_evidence(
@@ -1626,8 +1852,13 @@ class TestG12MetricRecomputationAndPlugins:
             ours_arrays={"scores": oa},
             reference_arrays={"scores": ra},
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
-            compared_calls=_matching_calls({"scores": oa}, {"scores": ra}, store=store, run_id="r-mm"),
-            witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}, "metric_values": {"max_abs_diff": 0.0}},
+            compared_calls=_matching_calls(
+                {"scores": oa}, {"scores": ra}, store=store, run_id="r-mm"
+            ),
+            witnesses={
+                "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"},
+                "metric_values": {"max_abs_diff": 0.0},
+            },
             ref_env_blob_sha256=env_sha,
         )
         _seed_passing_nc(store, cat, dp, "g12-mismatch-v1", "score-main")
@@ -1700,8 +1931,12 @@ class TestG12MetricRecomputationAndPlugins:
             ours_arrays={"scores": x},
             reference_arrays={"scores": y},
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
-            compared_calls=_matching_calls({"scores": x}, {"scores": y}, store=store, run_id="r-plug"),
-            witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+            compared_calls=_matching_calls(
+                {"scores": x}, {"scores": y}, store=store, run_id="r-plug"
+            ),
+            witnesses={
+                "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+            },
             ref_env_blob_sha256=env_sha,
         )
         _seed_passing_nc(store, cat, dp, "g12-plug-v1", "plug-u", ours_arr=x, ref_arr=-x)
@@ -1765,13 +2000,19 @@ class TestG23NegativeControlDiscrimination:
             ours_arrays={"scores": arr},
             reference_arrays={"scores": arr},
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
-            compared_calls=_matching_calls({"scores": arr}, {"scores": arr}, store=store, run_id=f"r-{name}"),
-            witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+            compared_calls=_matching_calls(
+                {"scores": arr}, {"scores": arr}, store=store, run_id=f"r-{name}"
+            ),
+            witnesses={
+                "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+            },
             ref_env_blob_sha256=env_sha,
         )
         return dp, store, cat, decl
 
-    def test_nc_did_not_fail_same_actor_and_script_output_only_give_inconclusive(self, tmp_path: Path) -> None:
+    def test_nc_did_not_fail_same_actor_and_script_output_only_give_inconclusive(
+        self, tmp_path: Path
+    ) -> None:
         # 1. Negative control did NOT fail (outputs match) -> inconclusive(use_not_discriminated)
         dp1, st1, ct1, _ = self._setup_one_use(tmp_path, "pass_nc")
         arr = np.array([1.0, 2.0, 3.0], dtype=np.float32)
@@ -1792,7 +2033,12 @@ class TestG23NegativeControlDiscrimination:
         # 3. Mutant applied only to evidence script's output -> inconclusive(use_not_discriminated)
         dp3, st3, ct3, _ = self._setup_one_use(tmp_path, "script_out")
         _seed_passing_nc(
-            st3, ct3, dp3, "g23-script_out-v1", "score-main", defect_location="evidence_script_output"
+            st3,
+            ct3,
+            dp3,
+            "g23-script_out-v1",
+            "score-main",
+            defect_location="evidence_script_output",
         )
         g3 = grade_parity_record(dp3, parity_store=st3, catalog_dir=ct3, track_run=False)
         assert g3.result["cells"][0]["verdict"] == "inconclusive"
@@ -1822,8 +2068,12 @@ class TestG25InvocationAndDigestIntegrity:
         env_sha = complete_reference_env_blob(store)
         # Script writes valid manifest, then manifest is tampered on disk so ours_arrays != compared_calls
         # (grade-time G25 backstop catches digest_mismatch even if ingest check was bypassed).
-        calls_valid = _matching_calls({"scores": ref_actual}, {"scores": ref_actual}, store=store, run_id="r-spoof")
-        calls_spoofed = _matching_calls({"scores": ours_actual}, {"scores": ref_actual}, store=store, run_id="r-spoof")
+        calls_valid = _matching_calls(
+            {"scores": ref_actual}, {"scores": ref_actual}, store=store, run_id="r-spoof"
+        )
+        calls_spoofed = _matching_calls(
+            {"scores": ours_actual}, {"scores": ref_actual}, store=store, run_id="r-spoof"
+        )
         _, manifest = write_cell_evidence(
             store=store,
             record_id="g25-spoof-v1",
@@ -1833,7 +2083,9 @@ class TestG25InvocationAndDigestIntegrity:
             reference_arrays={"scores": ref_actual},
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
             compared_calls=calls_valid,
-            witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+            witnesses={
+                "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+            },
             ref_env_blob_sha256=env_sha,
         )
         import json
@@ -1843,7 +2095,9 @@ class TestG25InvocationAndDigestIntegrity:
         tampered = dict(manifest)
         tampered["compared_calls"] = calls_spoofed
         new_msha = ParityStore(store).put_bytes(
-            (json.dumps(tampered, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+            (
+                json.dumps(tampered, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
+            ).encode("utf-8")
         )
         atomic_write_json(
             store / "evidence" / "g25-spoof-v1" / "r-spoof" / f"{cid}.json",
@@ -1875,9 +2129,16 @@ class TestG25InvocationAndDigestIntegrity:
             run_id="r-inp",
             ours_arrays={"scores": arr},
             reference_arrays={"scores": arr},
-            input_sha256={"ours": ["a" * 64], "reference": ["b" * 64]},  # mismatched with no transform!
-            compared_calls=_matching_calls({"scores": arr}, {"scores": arr}, store=store, run_id="r-inp"),
-            witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+            input_sha256={
+                "ours": ["a" * 64],
+                "reference": ["b" * 64],
+            },  # mismatched with no transform!
+            compared_calls=_matching_calls(
+                {"scores": arr}, {"scores": arr}, store=store, run_id="r-inp"
+            ),
+            witnesses={
+                "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+            },
             ref_env_blob_sha256=env_sha,
         )
         _seed_passing_nc(store, cat, dp, "g25-inp-v1", "score-main")
@@ -1885,7 +2146,9 @@ class TestG25InvocationAndDigestIntegrity:
         assert g.result["cells"][0]["verdict"] == "inconclusive"
         assert "input_mismatch" in g.result["cells"][0]["flags"]
 
-    def test_nc_rejection_without_call_record_and_unexpected_exception_crash(self, tmp_path: Path) -> None:
+    def test_nc_rejection_without_call_record_and_unexpected_exception_crash(
+        self, tmp_path: Path
+    ) -> None:
         repo = tmp_path / "repo"
         _init_repo(repo)
         store = tmp_path / "store"
@@ -1925,7 +2188,9 @@ class TestG25InvocationAndDigestIntegrity:
         # Case 1: rejection record with NO compared-call record for that input -> inconclusive(side_not_invoked)
         _write_terminal_run(cat, dp, "r-rej-nocall")
         arr = np.array([1.0, 2.0], dtype=np.float32)
-        calls_only_a = _matching_calls({"scores": arr}, {"scores": arr}, store=store, run_id="r-rej-nocall")
+        calls_only_a = _matching_calls(
+            {"scores": arr}, {"scores": arr}, store=store, run_id="r-rej-nocall"
+        )
         for c in calls_only_a:
             c["input_sha256"] = inp_a
         write_cell_evidence(
@@ -1946,17 +2211,27 @@ class TestG25InvocationAndDigestIntegrity:
             },
             compared_calls=calls_only_a,
             corpus_sha256=csha,
-            witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+            witnesses={
+                "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+            },
             ref_env_blob_sha256=env_sha,
         )
         _seed_passing_nc(store, cat, dp, "g25-rej-v1", "rej-u", ours_arr=arr, ref_arr=-arr)
-        g1 = grade_parity_record(dp, parity_store=store, catalog_dir=cat, evidence_run_ids=["r-rej-nocall"], track_run=False)
+        g1 = grade_parity_record(
+            dp,
+            parity_store=store,
+            catalog_dir=cat,
+            evidence_run_ids=["r-rej-nocall"],
+            track_run=False,
+        )
         assert g1.result["cells"][0]["verdict"] == "inconclusive"
         assert "side_not_invoked" in g1.result["cells"][0]["flags"]
 
         # Case 2: rejection whose call record shows RuntimeError (NOT in rejects_with=["ValueError"]) -> crashed & disagrees -> fail!
         _write_terminal_run(cat, dp, "r-rej-crash")
-        calls_crash = _matching_calls({"scores": arr}, {"scores": arr}, store=store, run_id="r-rej-crash")
+        calls_crash = _matching_calls(
+            {"scores": arr}, {"scores": arr}, store=store, run_id="r-rej-crash"
+        )
         for c in calls_crash:
             c["input_sha256"] = inp_a
 
@@ -1970,7 +2245,12 @@ class TestG25InvocationAndDigestIntegrity:
             cco.call(_bad_ours, 0)
         ro_c = dict(cco.records[0])
         ro_c["input_sha256"] = inp_b
-        ro_c["code_key"] = {"status": "deferred", "provider": "file_hash", "source": "loaded_files", "package": "aminx"}
+        ro_c["code_key"] = {
+            "status": "deferred",
+            "provider": "file_hash",
+            "source": "loaded_files",
+            "package": "aminx",
+        }
         with compared_call(side="reference", frameworks=["none"]) as ccr, pytest.raises(ValueError):
             ccr.call(_good_ref_rej, 0)
         rr_c = dict(ccr.records[0])
@@ -1995,10 +2275,18 @@ class TestG25InvocationAndDigestIntegrity:
             },
             compared_calls=calls_crash,
             corpus_sha256=csha,
-            witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+            witnesses={
+                "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+            },
             ref_env_blob_sha256=env_sha,
         )
-        g2 = grade_parity_record(dp, parity_store=store, catalog_dir=cat, evidence_run_ids=["r-rej-crash"], track_run=False)
+        g2 = grade_parity_record(
+            dp,
+            parity_store=store,
+            catalog_dir=cat,
+            evidence_run_ids=["r-rej-crash"],
+            track_run=False,
+        )
         assert g2.result["cells"][0]["verdict"] == "fail"
         assert g2.result["cells"][0]["per_input_results"][inp_b]["status"] == "crashed"
         assert g2.result["cells"][0]["per_input_results"][inp_b]["agreed"] is False
@@ -2038,7 +2326,13 @@ class TestWP05cAdversarialRemediation:
                 "declared_kind": "behavioural",
                 "verdict": "inconclusive",
                 "flags": ["judgement_missing"],
-                "input_counts": {"total": 20, "agreeing": 20, "failing": 0, "missing": 0, "crashed": 0},
+                "input_counts": {
+                    "total": 20,
+                    "agreeing": 20,
+                    "failing": 0,
+                    "missing": 0,
+                    "crashed": 0,
+                },
                 "achieved_kinds": [],
             },
             {
@@ -2047,7 +2341,13 @@ class TestWP05cAdversarialRemediation:
                 "declared_kind": "behavioural",
                 "verdict": "contested",
                 "flags": [],
-                "input_counts": {"total": 20, "agreeing": 20, "failing": 0, "missing": 0, "crashed": 0},
+                "input_counts": {
+                    "total": 20,
+                    "agreeing": 20,
+                    "failing": 0,
+                    "missing": 0,
+                    "crashed": 0,
+                },
                 "achieved_kinds": [],
             },
             {
@@ -2056,7 +2356,13 @@ class TestWP05cAdversarialRemediation:
                 "declared_kind": "behavioural",
                 "verdict": "inconclusive",
                 "flags": [],
-                "input_counts": {"total": 20, "agreeing": 19, "failing": 1, "missing": 0, "crashed": 1},
+                "input_counts": {
+                    "total": 20,
+                    "agreeing": 19,
+                    "failing": 1,
+                    "missing": 0,
+                    "crashed": 1,
+                },
                 "achieved_kinds": [],
             },
             {
@@ -2065,7 +2371,13 @@ class TestWP05cAdversarialRemediation:
                 "declared_kind": "behavioural",
                 "verdict": "waived",
                 "flags": [],
-                "input_counts": {"total": 20, "agreeing": 20, "failing": 0, "missing": 0, "crashed": 0},
+                "input_counts": {
+                    "total": 20,
+                    "agreeing": 20,
+                    "failing": 0,
+                    "missing": 0,
+                    "crashed": 0,
+                },
                 "achieved_kinds": [],
             },
             {
@@ -2074,7 +2386,13 @@ class TestWP05cAdversarialRemediation:
                 "declared_kind": "behavioural",
                 "verdict": "pass",
                 "flags": [],
-                "input_counts": {"total": 20, "agreeing": 20, "failing": 0, "missing": 0, "crashed": 0},
+                "input_counts": {
+                    "total": 20,
+                    "agreeing": 20,
+                    "failing": 0,
+                    "missing": 0,
+                    "crashed": 0,
+                },
                 "achieved_kinds": ["behavioural"],
             },
             {
@@ -2083,7 +2401,13 @@ class TestWP05cAdversarialRemediation:
                 "declared_kind": "behavioural",
                 "verdict": "pass",
                 "flags": [],
-                "input_counts": {"total": 20, "agreeing": 20, "failing": 0, "missing": 0, "crashed": 0},
+                "input_counts": {
+                    "total": 20,
+                    "agreeing": 20,
+                    "failing": 0,
+                    "missing": 0,
+                    "crashed": 0,
+                },
                 "achieved_kinds": ["behavioural"],
             },
         ]
@@ -2119,8 +2443,12 @@ class TestWP05cAdversarialRemediation:
             ours_arrays={"scores": arr},
             reference_arrays={"scores": arr},
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
-            compared_calls=_matching_calls({"scores": arr}, {"scores": arr}, store=store, run_id="r-p01"),
-            witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+            compared_calls=_matching_calls(
+                {"scores": arr}, {"scores": arr}, store=store, run_id="r-p01"
+            ),
+            witnesses={
+                "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+            },
             ref_env_blob_sha256=env_sha,
         )
         _seed_passing_nc(store, cat, dp, "p01-seam-v1", "score-main", nc_run_id="nc-p01")
@@ -2133,7 +2461,9 @@ class TestWP05cAdversarialRemediation:
             seen_ctx["validity_keys"] = sorted(ctx.validity_by_id.keys())
             seen_ctx["eval_cells"] = list(ctx.evaluation_cell_ids or [])
             ctx.supplementary_results["supplementary"] = [{"id": "sup-1", "status": "pass"}]
-            ctx.supplementary_results["checks_admissibility"] = [{"id": "sup-1", "admissible": True}]
+            ctx.supplementary_results["checks_admissibility"] = [
+                {"id": "sup-1", "admissible": True}
+            ]
             cell_row["verdict"] = "contested"
             return ["blast_radius_affected"]
 
@@ -2307,7 +2637,9 @@ class TestWP05cAdversarialRemediation:
         cid = _cell_id(decl)
         _write_terminal_run(cat, dp, "r-pi-noinp")
         env_sha = complete_reference_env_blob(store)
-        calls_no_inp = _matching_calls({"scores": oa}, {"scores": oa}, store=store, run_id="r-pi-noinp")
+        calls_no_inp = _matching_calls(
+            {"scores": oa}, {"scores": oa}, store=store, run_id="r-pi-noinp"
+        )
         # Intentionally leave out input_sha256 on calls_no_inp
         write_cell_evidence(
             store=store,
@@ -2323,7 +2655,9 @@ class TestWP05cAdversarialRemediation:
             },
             compared_calls=calls_no_inp,
             corpus_sha256=csha,
-            witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+            witnesses={
+                "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+            },
             ref_env_blob_sha256=env_sha,
         )
         _seed_passing_nc(store, cat, dp, "p02-noinpsha-v1", "u-pi")
@@ -2331,7 +2665,9 @@ class TestWP05cAdversarialRemediation:
         assert g.result["cells"][0]["verdict"] == "inconclusive"
         assert "side_not_invoked" in g.result["cells"][0]["flags"]
 
-    def test_p0_3_g11_decomposition_floor_shapes_and_pa_confounded_dump(self, tmp_path: Path) -> None:
+    def test_p0_3_g11_decomposition_floor_shapes_and_pa_confounded_dump(
+        self, tmp_path: Path
+    ) -> None:
         from bathos.parity.grader_kinds import (
             _shapes_cover,
             evaluate_g11_cell_tolerances,
@@ -2357,7 +2693,12 @@ class TestWP05cAdversarialRemediation:
                 "rtol": 1e-7,
                 "basis": "decomposition_floor",
                 "floor_multiple": 4.0,
-                "basis_evidence": {"run_id": "nonexistent-basis", "data_tier": "toy", "shapes": {"scores": [2]}, "dtypes": {"scores": "float32"}},
+                "basis_evidence": {
+                    "run_id": "nonexistent-basis",
+                    "data_tier": "toy",
+                    "shapes": {"scores": [2]},
+                    "dtypes": {"scores": "float32"},
+                },
             },
             cell={"data_tier": "toy"},
             ours_arrays={"scores": arr},
@@ -2386,7 +2727,12 @@ class TestWP05cAdversarialRemediation:
                 "rtol": 1e-7,
                 "basis": "decomposition_floor",
                 "floor_multiple": 4.0,
-                "basis_evidence": {"run_id": "r-basis-bad-dt", "data_tier": "toy", "shapes": {"scores": [2]}, "dtypes": {"scores": "float32"}},
+                "basis_evidence": {
+                    "run_id": "r-basis-bad-dt",
+                    "data_tier": "toy",
+                    "shapes": {"scores": [2]},
+                    "dtypes": {"scores": "float32"},
+                },
             },
             cell={"data_tier": "toy"},
             ours_arrays={"scores": arr},
@@ -2401,7 +2747,10 @@ class TestWP05cAdversarialRemediation:
         x_64_distinct = np.array([0.2501, -0.5, 1.25], dtype=np.float64)
         out_32 = np.array([1.004, 2.0, 3.0], dtype=np.float32)
         out_64 = np.array([1.0, 2.0, 3.0], dtype=np.float64)
-        with sealed_dump_arm("f32", frameworks=["none"]) as arm32, sealed_dump_arm("f64", frameworks=["none"]) as arm64:
+        with (
+            sealed_dump_arm("f32", frameworks=["none"]) as arm32,
+            sealed_dump_arm("f64", frameworks=["none"]) as arm64,
+        ):
             pass
         unq_res = write_sealed_dump(
             store=store,
@@ -2409,7 +2758,14 @@ class TestWP05cAdversarialRemediation:
             upstream_commit=_REF_COMMIT,
             producer_script=script_p,
             producer_run_id="run-unq-dump",
-            cases={"case1": {"f32_x": x_32, "f64_x": x_64_distinct, "f32_scores": out_32, "f64_scores": out_64}},
+            cases={
+                "case1": {
+                    "f32_x": x_32,
+                    "f64_x": x_64_distinct,
+                    "f32_scores": out_32,
+                    "f64_scores": out_64,
+                }
+            },
             arm_runtimes={"f32": arm32, "f64": arm64},
             input_quantization="unquantized_distinct",
             input_pairs=[{"case": "case1", "lower_key": "f32_x", "higher_key": "f64_x"}],
@@ -2426,7 +2782,10 @@ class TestWP05cAdversarialRemediation:
         pa_res = resolve_precision_amplification(
             store,
             use=pa_use,
-            tol={"dtype": "float32", "basis_evidence": {"dump_sha256": unq_res.dump_sha256, "case": "case1"}},
+            tol={
+                "dtype": "float32",
+                "basis_evidence": {"dump_sha256": unq_res.dump_sha256, "case": "case1"},
+            },
             manifests=[],
         )
         assert pa_res["confounded"] is True
@@ -2434,7 +2793,10 @@ class TestWP05cAdversarialRemediation:
         assert pa_res["confound_flag"] == "input_quantization_confounded"
 
         # 5. PA checks max(floor, eps_dtype) > max_useful_tolerance even when floor_atol=0
-        with sealed_dump_arm("f32", frameworks=["none"]) as a32_0, sealed_dump_arm("f64", frameworks=["none"]) as a64_0:
+        with (
+            sealed_dump_arm("f32", frameworks=["none"]) as a32_0,
+            sealed_dump_arm("f64", frameworks=["none"]) as a64_0,
+        ):
             pass
         z32 = np.array([1.0, 2.0, 3.0], dtype=np.float32)
         z64 = np.array([1.0, 2.0, 3.0], dtype=np.float64)
@@ -2444,7 +2806,14 @@ class TestWP05cAdversarialRemediation:
             upstream_commit=_REF_COMMIT,
             producer_script=script_p,
             producer_run_id="run-zero-floor",
-            cases={"case1": {"f32_x": x_32, "f64_x": x_32.astype(np.float64), "f32_scores": z32, "f64_scores": z64}},
+            cases={
+                "case1": {
+                    "f32_x": x_32,
+                    "f64_x": x_32.astype(np.float64),
+                    "f32_scores": z32,
+                    "f64_scores": z64,
+                }
+            },
             arm_runtimes={"f32": a32_0, "f64": a64_0},
             input_pairs=[{"case": "case1", "lower_key": "f32_x", "higher_key": "f64_x"}],
             out_dir=tmp_path / "dump_zero_dir",
@@ -2456,10 +2825,17 @@ class TestWP05cAdversarialRemediation:
                 "parity_kind": "within_tolerance",
                 "precision_amplification": {
                     "max_useful_tolerance": {"float32": {"atol": 1e-8, "rtol": 1e-8}},
-                    "fallback_use": {"id": "u-pa-fb", "parity_kind": "distributional", "delta": 0.5},
+                    "fallback_use": {
+                        "id": "u-pa-fb",
+                        "parity_kind": "distributional",
+                        "delta": 0.5,
+                    },
                 },
             },
-            tol={"dtype": "float32", "basis_evidence": {"dump_sha256": zero_floor_res.dump_sha256, "case": "case1"}},
+            tol={
+                "dtype": "float32",
+                "basis_evidence": {"dump_sha256": zero_floor_res.dump_sha256, "case": "case1"},
+            },
             manifests=[],
         )
         assert pa_eps["triggered"] is True
@@ -2478,12 +2854,22 @@ class TestWP05cAdversarialRemediation:
         nc_dir = store.root / "negative_controls" / "rec-corrupt"
         nc_dir.mkdir(parents=True, exist_ok=True)
         (nc_dir / "u1.json").write_text("{broken json", encoding="utf-8")
-        cells = [{"cell_id": "c1", "use_id": "u1", "verdict": "pass", "flags": [], "achieved_kinds": ["bitwise"]}]
+        cells = [
+            {
+                "cell_id": "c1",
+                "use_id": "u1",
+                "verdict": "pass",
+                "flags": [],
+                "achieved_kinds": ["bitwise"],
+            }
+        ]
         check_g23_use_discrimination(
             store,
             record_id="rec-corrupt",
             cells=cells,
-            uses_by_id={"u1": {"id": "u1", "parity_kind": "bitwise", "judgement_id": SCAFFOLD_USE_JUDGEMENT}},
+            uses_by_id={
+                "u1": {"id": "u1", "parity_kind": "bitwise", "judgement_id": SCAFFOLD_USE_JUDGEMENT}
+            },
             tols_by_id={},
             terminal_run_ids={"r-nc"},
         )
@@ -2493,13 +2879,24 @@ class TestWP05cAdversarialRemediation:
         # 2. Missing choose_metric judgement fails closed (actor_ok=False) even on not_run/inconclusive
         cells_nr = [
             {"cell_id": "c-nr", "use_id": "u-nojdg", "verdict": "not_run", "flags": []},
-            {"cell_id": "c-inc", "use_id": "u-nojdg", "verdict": "inconclusive", "flags": ["input_mismatch"]},
+            {
+                "cell_id": "c-inc",
+                "use_id": "u-nojdg",
+                "verdict": "inconclusive",
+                "flags": ["input_mismatch"],
+            },
         ]
         check_g23_use_discrimination(
             store,
             record_id="rec-nojdg",
             cells=cells_nr,
-            uses_by_id={"u-nojdg": {"id": "u-nojdg", "parity_kind": "bitwise", "judgement_id": "jdg_missing0000001"}},
+            uses_by_id={
+                "u-nojdg": {
+                    "id": "u-nojdg",
+                    "parity_kind": "bitwise",
+                    "judgement_id": "jdg_missing0000001",
+                }
+            },
             tols_by_id={},
             terminal_run_ids={"r-nc"},
         )
@@ -2523,8 +2920,8 @@ class TestWP05cAdversarialRemediation:
                 "[[use]]\n"
                 'id = "beh-u"\npurpose = "beh"\noutput_type = "scores"\nquantity = "scores"\n'
                 'parity_kind = "behavioural"\n'
-                'decision_function = "beh_mod:decide_ok"\n'
-                "threshold = 0.8\nalpha = 0.05\nmultiplicity = \"none\"\nmin_n = 5\n"
+                'decision_function = "bathos.parity.decisions:identity"\n'
+                'threshold = 0.8\nalpha = 0.05\nmultiplicity = "none"\nmin_n = 5\n'
                 f'judgement_id = "{SCAFFOLD_USE_JUDGEMENT}"\n'
                 'metric = { id = "beh", impl = "bathos.parity.metrics:compare_bitwise" }\n'
                 'negative_control = { kind = "mutant", impl = "m.py::m@abc", expect = "fail" }\n'
@@ -2540,8 +2937,18 @@ class TestWP05cAdversarialRemediation:
         declare_parity_record(dp_b, parity_store=st_b)
         seed_default_test_registry(st_b)
         pi_nc = {h: {"agreed": idx < 6} for idx, h in enumerate(inp_list)}
-        _seed_passing_nc(st_b, ct_b, dp_b, "p04-beh-v1", "beh-u", nc_run_id="nc-beh-inc", per_input=pi_nc)
-        c_beh = [{"cell_id": "c-b", "use_id": "beh-u", "verdict": "pass", "flags": [], "achieved_kinds": ["behavioural"]}]
+        _seed_passing_nc(
+            st_b, ct_b, dp_b, "p04-beh-v1", "beh-u", nc_run_id="nc-beh-inc", per_input=pi_nc
+        )
+        c_beh = [
+            {
+                "cell_id": "c-b",
+                "use_id": "beh-u",
+                "verdict": "pass",
+                "flags": [],
+                "achieved_kinds": ["behavioural"],
+            }
+        ]
         check_g23_use_discrimination(
             ParityStore(st_b),
             record_id="p04-beh-v1",
@@ -2576,8 +2983,12 @@ class TestWP05cAdversarialRemediation:
             ours_arrays={"scores": arr_p},
             reference_arrays={"scores": arr_p},
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
-            compared_calls=_matching_calls({"scores": arr_p}, {"scores": arr_p}, store=st_p, run_id="r-port-ev"),
-            witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+            compared_calls=_matching_calls(
+                {"scores": arr_p}, {"scores": arr_p}, store=st_p, run_id="r-port-ev"
+            ),
+            witnesses={
+                "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+            },
             ref_env_blob_sha256=env_p,
         )
         _seed_passing_nc(st_p, ct_p, dp_p, "p04-port-v1", "score-main", nc_run_id="nc-port-1")
@@ -2633,7 +3044,12 @@ class TestWP05cAdversarialRemediation:
 
         # Unregistered & unpinned -> refused
         with pytest.raises(ParityValidationError, match="G01_UNPINNED_METRIC|G12_PLUGIN_REFUSED"):
-            run_plugin_metric_subprocess(impl="unreg_plugin:ok_m", metric_id="ok_m", ours_arrays={"a": x}, ref_arrays={"a": x})
+            run_plugin_metric_subprocess(
+                impl="unreg_plugin:ok_m",
+                metric_id="ok_m",
+                ours_arrays={"a": x},
+                ref_arrays={"a": x},
+            )
 
         # Pinned but NaN -> refused (allow_nan=False)
         with pytest.raises(ParityValidationError, match="G12_PLUGIN_REFUSED"):
@@ -2741,8 +3157,12 @@ class TestWP05cAdversarialRemediation:
                 ours_arrays={"scores": a},
                 reference_arrays={"scores": a},
                 input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
-                compared_calls=_matching_calls({"scores": a}, {"scores": a}, store=store, run_id=rid),
-                witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+                compared_calls=_matching_calls(
+                    {"scores": a}, {"scores": a}, store=store, run_id=rid
+                ),
+                witnesses={
+                    "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+                },
                 ref_env_blob_sha256=env_sha,
             )
         _seed_passing_nc(
@@ -2760,10 +3180,14 @@ class TestWP05cAdversarialRemediation:
         assert cell["metric_values"]["n"] == 12
         assert cell["verdict"] == "pass"
 
-    def test_p1_7_behavioural_exact_boundary_ci_lo_equals_threshold(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_p1_7_behavioural_exact_boundary_ci_lo_equals_threshold(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         mod_dir = tmp_path / "beh_mod_p17"
         mod_dir.mkdir()
-        (mod_dir / "beh_p17.py").write_text("def decide(x):\n    return bool(float(x[0]) > 0.0)\n", encoding="utf-8")
+        (mod_dir / "beh_p17.py").write_text(
+            "def decide(x):\n    return bool(float(x[0]) > 0.0)\n", encoding="utf-8"
+        )
         monkeypatch.syspath_prepend(str(mod_dir))
 
         repo = tmp_path / "repo_b17"
@@ -2784,8 +3208,8 @@ class TestWP05cAdversarialRemediation:
                 "[[use]]\n"
                 'id = "beh-eq"\npurpose = "eq"\noutput_type = "scores"\nquantity = "scores"\n'
                 'parity_kind = "behavioural"\n'
-                'decision_function = "beh_p17:decide"\n'
-                f"threshold = {ci_lo_exact!r}\nalpha = 0.05\nmultiplicity = \"none\"\nmin_n = 5\n"
+                'decision_function = "bathos.parity.decisions:positive"\n'
+                f'threshold = {ci_lo_exact!r}\nalpha = 0.05\nmultiplicity = "none"\nmin_n = 5\n'
                 f'judgement_id = "{SCAFFOLD_USE_JUDGEMENT}"\n'
                 'metric = { id = "beh", impl = "bathos.parity.metrics:compare_bitwise" }\n'
                 'negative_control = { kind = "mutant", impl = "m.py::m@abc", expect = "fail" }\n'
@@ -2815,13 +3239,25 @@ class TestWP05cAdversarialRemediation:
         calls: list[dict[str, Any]] = []
         for idx, h in enumerate(inp_list):
             oa = np.array([1.0, 2.0], dtype=np.float32)
-            ra = np.array([1.0, 2.0], dtype=np.float32) if idx < n_ok else np.array([-1.0, -2.0], dtype=np.float32)
-            pi[h] = {"ours": {"status": "accepted", "arrays": {"scores": oa}}, "reference": {"status": "accepted", "arrays": {"scores": ra}}}
+            ra = (
+                np.array([1.0, 2.0], dtype=np.float32)
+                if idx < n_ok
+                else np.array([-1.0, -2.0], dtype=np.float32)
+            )
+            pi[h] = {
+                "ours": {"status": "accepted", "arrays": {"scores": oa}},
+                "reference": {"status": "accepted", "arrays": {"scores": ra}},
+            }
             with compared_call(side="ours", frameworks=["none"]) as cco:
                 cco.call(_eo, oa)
             ro = dict(cco.records[0])
             ro["input_sha256"] = h
-            ro["code_key"] = {"status": "deferred", "provider": "file_hash", "source": "loaded_files", "package": "aminx"}
+            ro["code_key"] = {
+                "status": "deferred",
+                "provider": "file_hash",
+                "source": "loaded_files",
+                "package": "aminx",
+            }
             with compared_call(side="reference", frameworks=["none"]) as ccr:
                 ccr.call(_er, ra)
             rr = dict(ccr.records[0])
@@ -2832,7 +3268,11 @@ class TestWP05cAdversarialRemediation:
         rows = [{"module": "aminx", "sha256": "a" * 64}]
         store_loaded_files(
             run_id="r-b17",
-            merged={"schema": MERGED_SCHEMA, "modules": rows, "code_keys": file_hash_code_keys(rows, ["aminx"])},
+            merged={
+                "schema": MERGED_SCHEMA,
+                "modules": rows,
+                "code_keys": file_hash_code_keys(rows, ["aminx"]),
+            },
             cwd=store,
             environ={"BTH_PARITY_STORE": str(store)},
         )
@@ -2845,7 +3285,9 @@ class TestWP05cAdversarialRemediation:
             per_input=pi,
             compared_calls=calls,
             corpus_sha256=csha,
-            witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+            witnesses={
+                "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+            },
             ref_env_blob_sha256=env_sha,
         )
         _seed_passing_nc(
@@ -2907,8 +3349,12 @@ class TestWP05cAdversarialRemediation:
             ours_arrays={"scores": oa},
             reference_arrays={"scores": ra},
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
-            compared_calls=_matching_calls({"scores": oa}, {"scores": ra}, store=store, run_id="r-app"),
-            witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+            compared_calls=_matching_calls(
+                {"scores": oa}, {"scores": ra}, store=store, run_id="r-app"
+            ),
+            witnesses={
+                "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+            },
             ref_env_blob_sha256=env_sha,
         )
         _seed_passing_nc(
@@ -2930,7 +3376,14 @@ class TestWP05cAdversarialRemediation:
         r_nobound = evaluate_g11_cell_tolerances(
             ps,
             use={"id": "u1"},
-            tol={"id": "tp", "dtype": "float32", "atol": 1e-3, "rtol": 0.0, "basis": "published_precision", "basis_evidence": {"citation": "Paper 2024"}},
+            tol={
+                "id": "tp",
+                "dtype": "float32",
+                "atol": 1e-3,
+                "rtol": 0.0,
+                "basis": "published_precision",
+                "basis_evidence": {"citation": "Paper 2024"},
+            },
             cell={"data_tier": "toy"},
             ours_arrays={"scores": oa},
         )
@@ -2947,13 +3400,20 @@ class TestWP05cAdversarialRemediation:
                     "atol": 1e-2,
                     "rtol": 0.0,
                     "basis": "published_precision",
-                    "basis_evidence": {"citation": "Paper 2024", "unit": 1e-3, "max_atol": 1e-3, "max_rtol": 1e-3},
+                    "basis_evidence": {
+                        "citation": "Paper 2024",
+                        "unit": 1e-3,
+                        "max_atol": 1e-3,
+                        "max_rtol": 1e-3,
+                    },
                 },
                 cell={"data_tier": "toy"},
                 ours_arrays={"scores": oa},
             )
 
-    def test_p1_9_decision_function_array_nan_and_exception_safety(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_p1_9_decision_function_array_nan_and_exception_safety(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         from bathos.parity.grader_kinds import decisions_equal
 
         # Multi-element numpy arrays & matching NaNs
@@ -2991,8 +3451,8 @@ class TestWP05cAdversarialRemediation:
                 "[[use]]\n"
                 'id = "beh-arr"\npurpose = "arr"\noutput_type = "scores"\nquantity = "scores"\n'
                 'parity_kind = "behavioural"\n'
-                'decision_function = "beh_p19:multi_arr"\n'
-                "threshold = 1.0\nalpha = 0.05\nmultiplicity = \"none\"\nmin_n = 1\n"
+                'decision_function = "bathos.parity.decisions:sign"\n'
+                'threshold = 1.0\nalpha = 0.05\nmultiplicity = "none"\nmin_n = 1\n'
                 f'judgement_id = "{SCAFFOLD_USE_JUDGEMENT}"\n'
                 'metric = { id = "beh", impl = "bathos.parity.metrics:compare_bitwise" }\n'
                 'negative_control = { kind = "mutant", impl = "m.py::m@abc", expect = "fail" }\n'
@@ -3022,10 +3482,17 @@ class TestWP05cAdversarialRemediation:
             cell_id=cid,
             run_id="r-b19",
             input_sha256={"ours": [inp_a], "reference": [inp_a]},
-            per_input={inp_a: {"ours": {"status": "accepted", "arrays": {"scores": oa}}, "reference": {"status": "accepted", "arrays": {"scores": ra}}}},
+            per_input={
+                inp_a: {
+                    "ours": {"status": "accepted", "arrays": {"scores": oa}},
+                    "reference": {"status": "accepted", "arrays": {"scores": ra}},
+                }
+            },
             compared_calls=calls,
             corpus_sha256=csha,
-            witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+            witnesses={
+                "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+            },
             ref_env_blob_sha256=env_sha,
         )
         _seed_passing_nc(
@@ -3041,6 +3508,15 @@ class TestWP05cAdversarialRemediation:
         assert g.result["cells"][0]["verdict"] == "pass"
 
         # Decision function exception -> crashed per_input status & fail (no unhandled crash)
+        boom_src = (
+            "def boom(x):\n"
+            "    if float(x[0]) < 0:\n"
+            "        raise RuntimeError('bad decision')\n"
+            "    return True\n"
+        )
+        boom_path = repo / "beh_p19.py"
+        boom_path.write_text(boom_src, encoding="utf-8")
+        boom_sha = hashlib.sha256(boom_path.read_bytes()).hexdigest()
         dp_boom = _make_base_upstream_decl(
             repo,
             store,
@@ -3049,8 +3525,8 @@ class TestWP05cAdversarialRemediation:
                 "[[use]]\n"
                 'id = "beh-boom"\npurpose = "boom"\noutput_type = "scores"\nquantity = "scores"\n'
                 'parity_kind = "behavioural"\n'
-                'decision_function = "beh_p19:boom"\n'
-                "threshold = 1.0\nalpha = 0.05\nmultiplicity = \"none\"\nmin_n = 1\n"
+                f'decision_function = "file:beh_p19.py:boom@{boom_sha}"\n'
+                'threshold = 1.0\nalpha = 0.05\nmultiplicity = "none"\nmin_n = 1\n'
                 f'judgement_id = "{SCAFFOLD_USE_JUDGEMENT}"\n'
                 'metric = { id = "beh", impl = "bathos.parity.metrics:compare_bitwise" }\n'
                 'negative_control = { kind = "mutant", impl = "m.py::m@abc", expect = "fail" }\n'
@@ -3068,7 +3544,9 @@ class TestWP05cAdversarialRemediation:
         cid_b = _cell_id(decl_b)
         ra_neg = np.array([-1.0, 2.0], dtype=np.float32)
         _write_terminal_run(cat, dp_boom, "r-b19-boom")
-        calls_b = _matching_calls({"scores": oa}, {"scores": ra_neg}, store=store, run_id="r-b19-boom")
+        calls_b = _matching_calls(
+            {"scores": oa}, {"scores": ra_neg}, store=store, run_id="r-b19-boom"
+        )
         for c in calls_b:
             c["input_sha256"] = inp_a
         write_cell_evidence(
@@ -3077,10 +3555,17 @@ class TestWP05cAdversarialRemediation:
             cell_id=cid_b,
             run_id="r-b19-boom",
             input_sha256={"ours": [inp_a], "reference": [inp_a]},
-            per_input={inp_a: {"ours": {"status": "accepted", "arrays": {"scores": oa}}, "reference": {"status": "accepted", "arrays": {"scores": ra_neg}}}},
+            per_input={
+                inp_a: {
+                    "ours": {"status": "accepted", "arrays": {"scores": oa}},
+                    "reference": {"status": "accepted", "arrays": {"scores": ra_neg}},
+                }
+            },
             compared_calls=calls_b,
             corpus_sha256=csha,
-            witnesses={"reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}},
+            witnesses={
+                "reference_checkout": {"commit": _REF_COMMIT, "dirty": False, "status": "ok"}
+            },
             ref_env_blob_sha256=env_sha,
         )
         _seed_passing_nc(
