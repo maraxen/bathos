@@ -4756,6 +4756,7 @@ def capability_probe_tool(
         "commit_source": report.commit_source,
         "parity_ring": report.parity_ring,
         "capabilities": list(report.capabilities),
+        "warnings": list(report.warnings),
     }
 
 

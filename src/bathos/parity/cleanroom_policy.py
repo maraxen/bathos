@@ -1305,6 +1305,9 @@ def latch_cleanroom_session(
             "policy_path": latch.policy_path,
         },
     )
+    from bathos.hooks.latch_index import write_latch_index
+
+    write_latch_index(sid, resolved_store.root, worktree=latch.worktree_root)
     return latch
 
 

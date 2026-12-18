@@ -379,6 +379,55 @@ def test_detect_mcp_version_skew_reports_pinned_bathos_mismatch(
     assert warnings, "probe_capabilities must surface MCP version-skew warnings"
 
 
+def test_capability_probe_tool_and_cli_surface_mcp_version_skew_warnings(
+    tmp_path: Path, tmp_catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4180: capability_probe_tool and bth capability-probe must surface MCP version-skew warnings."""
+    import bathos
+
+    home = tmp_path / "home"
+    gemini = home / ".gemini" / "config" / "plugins" / "bathos"
+    gemini.mkdir(parents=True)
+    (gemini / "mcp_config.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "bathos": {
+                        "command": "uvx",
+                        "args": ["--from", "bathos==0.0.1", "bth-mcp"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(tmp_catalog))
+
+    mcp_payload = capability_probe_tool(catalog_dir=str(tmp_catalog))
+    assert "warnings" in mcp_payload
+    assert any(
+        "MCP version skew" in warning and "bathos==0.0.1" in warning
+        for warning in mcp_payload["warnings"]
+    ), mcp_payload["warnings"]
+
+    runner = CyclopticRunner()
+    json_res = runner.invoke(app, ["capability-probe", "--json"])
+    assert json_res.exit_code == 0, json_res.output
+    cli_payload = json.loads(json_res.stdout)
+    assert "warnings" in cli_payload
+    assert any(
+        "MCP version skew" in warning and "bathos==0.0.1" in warning
+        for warning in cli_payload["warnings"]
+    ), cli_payload["warnings"]
+    assert cli_payload["bathos_version"] == bathos.__version__
+
+    text_res = runner.invoke(app, ["capability-probe"])
+    assert text_res.exit_code == 0, text_res.output
+    assert "MCP version skew" in text_res.output
+    assert "bathos==0.0.1" in text_res.output
+
+
 # ---------------------------------------------------------------------------
 # 4. envcap_probe.py & env_capture.py bathos stamp
 # ---------------------------------------------------------------------------

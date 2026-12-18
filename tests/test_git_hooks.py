@@ -226,3 +226,22 @@ class TestPreserveDollarZeroForSymlinkDispatchers:
             f"'pre-commit', got {target}"
         )
         assert target.name == "pre-commit"
+
+    def test_installed_symlink_execution_preserves_hook_basename_in_dollar_zero(
+        self, repo, tmp_path
+    ):
+        default_hooks = repo / ".git" / "hooks"
+        recorded = tmp_path / "dollar_zero.txt"
+        dispatcher = tmp_path / "dispatcher.sh"
+        dispatcher.write_text(f'#!/bin/sh\nbasename "$0" > "{recorded}"\n')
+        dispatcher.chmod(0o755)
+        pre_commit = default_hooks / "pre-commit"
+        pre_commit.symlink_to(dispatcher)
+        _git(["config", "core.hooksPath", str(default_hooks)], repo)
+
+        managed = tmp_path / "managed"
+        install_managed_hooks(repo, managed, {"post-commit": "#!/bin/sh\nexit 0\n"})
+
+        link = managed / "pre-commit"
+        subprocess.run([str(link)], check=True, capture_output=True)
+        assert recorded.read_text(encoding="utf-8").strip() == "pre-commit"

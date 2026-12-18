@@ -63,6 +63,67 @@ def test_cleanroom_marker_triggers_policy_latch(tmp_path, monkeypatch, capsys):
     assert any("cleanroom" in " ".join(c) and "latch" in " ".join(c) for c in calls), calls
 
 
+def test_marked_worktree_missing_session_id_emits_stderr_and_skips_latch(
+    tmp_path, monkeypatch, capsys
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    (repo / ".bathos-cleanroom.toml").write_text(
+        'record_id = "rec"\ndeny_policy_sha256 = "' + ("a" * 64) + '"\nmode = "enforce"\n',
+        encoding="utf-8",
+    )
+    calls: list[list[str]] = []
+
+    def _fake_run(args, **_kw):
+        calls.append(list(args))
+        raise AssertionError("latch must not run without a session_id")
+
+    monkeypatch.setattr(hook.subprocess, "run", _fake_run)
+    monkeypatch.setattr(hook.shutil, "which", lambda _name: "/fake/bin/bth")
+    out, err, code = _run_main(
+        monkeypatch,
+        capsys,
+        {"cwd": str(repo)},
+        repo,
+    )
+    assert code == 0
+    assert calls == []
+    assert "bth-session-start-hook" in err
+    assert "session_id" in err.lower() or "session id" in err.lower()
+
+
+def test_marked_worktree_latch_command_failure_emits_stderr(tmp_path, monkeypatch, capsys):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    (repo / ".bathos-cleanroom.toml").write_text(
+        'record_id = "rec"\ndeny_policy_sha256 = "' + ("a" * 64) + '"\nmode = "enforce"\n',
+        encoding="utf-8",
+    )
+
+    def _fake_run(_args, **_kw):
+        class _P:
+            returncode = 2
+            stdout = ""
+            stderr = "latch refused"
+
+        return _P()
+
+    monkeypatch.setattr(hook.subprocess, "run", _fake_run)
+    monkeypatch.setattr(hook.shutil, "which", lambda _name: "/fake/bin/bth")
+    out, err, code = _run_main(
+        monkeypatch,
+        capsys,
+        {"cwd": str(repo), "session_id": "sess-latch-fail"},
+        repo,
+    )
+    assert code == 0
+    assert "bth-session-start-hook" in err
+    assert "latch" in err.lower()
+    assert "2" in err or "refused" in err.lower() or "fail" in err.lower()
+
+
 def test_unmarked_directory_does_not_invoke_cleanroom_latch(tmp_path, monkeypatch, capsys):
     calls: list[list[str]] = []
 

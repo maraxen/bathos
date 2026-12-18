@@ -469,6 +469,22 @@ def test_nested_shell_and_command_substitution_submissions_are_detected(bash_cmd
     assert any(expected_substr in job for job in jobs)
 
 
+@pytest.mark.parametrize(
+    "bash_cmd",
+    [
+        "if true; then sbatch job.sh; fi",
+        "{ sbatch job.sh; }",
+        'eval "sbatch job.sh"',
+        "sudo -n sbatch job.sh",
+    ],
+)
+def test_compound_shell_eval_and_sudo_boolean_flag_still_find_sbatch(bash_cmd):
+    """Review: then/{ /eval /sudo -n must not hide a raw sbatch submission."""
+    jobs = hook.submission_commands("Bash", {"command": bash_cmd})
+    assert jobs, f"{bash_cmd!r} was not detected as a submission"
+    assert any("job.sh" in job for job in jobs)
+
+
 def test_submit_maintenance_command_still_blocked_with_targeted_hint(tmp_path, monkeypatch):
     from unittest.mock import patch
 

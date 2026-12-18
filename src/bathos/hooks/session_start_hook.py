@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 # Hard ceiling on what this hook injects into the session (matches the generator's default
@@ -37,8 +39,10 @@ def _cap_context(text: object, cap: int = BYTE_CAP) -> object:
     return "\n".join(kept)
 
 
+from bathos.hooks.latch_index import write_latch_index
+
 MARKER_NAME = ".bathos-cleanroom.toml"
-_PIN_PREFIX = "bathos=="
+_BATHOS_PIN_RE = re.compile(r"^bathos==([A-Za-z0-9_.+-]+)$")
 
 
 def _diag(message: str) -> None:
@@ -100,6 +104,103 @@ def _maybe_latch_cleanroom(payload: dict, start_dir: Path) -> None:
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[:300]
         _diag(f"clean-room latch exited {proc.returncode}: {detail}")
+        return
+    store = _resolve_marker_store(marker, start_dir)
+    if store is not None:
+        write_latch_index(session_id, store, worktree=worktree)
+
+
+def _resolve_store_path(raw: str, *, base_dir: Path) -> Path:
+    expanded = Path(raw).expanduser()
+    if not expanded.is_absolute():
+        expanded = base_dir / expanded
+    try:
+        return expanded.resolve()
+    except OSError:
+        return expanded
+
+
+def _resolve_marker_store(marker: Path, start_dir: Path) -> Path | None:
+    env = os.environ.get("BTH_PARITY_STORE", "").strip()
+    if env and env.lower() != "none":
+        return _resolve_store_path(env, base_dir=start_dir)
+    try:
+        raw = tomllib.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        raw = {}
+    nested = raw.get("cleanroom") if isinstance(raw, dict) else None
+    table = nested if isinstance(nested, dict) else raw if isinstance(raw, dict) else {}
+    store = table.get("parity_store") if isinstance(table, dict) else None
+    if isinstance(store, str) and store.strip():
+        return _resolve_store_path(store.strip(), base_dir=marker.parent)
+    try:
+        search_from = start_dir.resolve()
+    except OSError:
+        search_from = start_dir
+    for directory in (search_from, *search_from.parents):
+        cand = directory / "pyproject.toml"
+        if not cand.is_file():
+            continue
+        try:
+            data = tomllib.loads(cand.read_text(encoding="utf-8"))
+            pinned = (
+                data.get("tool", {}).get("bathos", {}).get("parity", {}).get("store")
+                if isinstance(data, dict)
+                else None
+            )
+            if isinstance(pinned, str) and pinned.strip() and pinned.strip().lower() != "none":
+                return _resolve_store_path(pinned.strip(), base_dir=cand.parent)
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, AttributeError):
+            pass
+        break
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    cfg = xdg / "bathos" / "config.toml"
+    if cfg.is_file():
+        try:
+            data = tomllib.loads(cfg.read_text(encoding="utf-8"))
+            pinned = data.get("parity", {}).get("store") if isinstance(data, dict) else None
+            if isinstance(pinned, str) and pinned.strip() and pinned.strip().lower() != "none":
+                return _resolve_store_path(pinned.strip(), base_dir=cfg.parent)
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, AttributeError):
+            pass
+    return None
+
+
+def _mcp_config_paths(home: Path) -> list[Path]:
+    paths = [
+        home / ".gemini" / "config" / "plugins" / "bathos" / "mcp_config.json",
+        home / ".claude.json",
+    ]
+    plugins = home / ".claude" / "plugins"
+    if plugins.is_dir():
+        paths.extend(sorted(plugins.rglob("mcp*.json")))
+    return paths
+
+
+def _pinned_bathos_versions(config_path: Path) -> list[str]:
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        _diag(f"could not read MCP config {config_path}: {exc}")
+        return []
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    if not isinstance(servers, dict):
+        return []
+    pinned: list[str] = []
+    for server in servers.values():
+        if not isinstance(server, dict):
+            continue
+        args = server.get("args") or []
+        if isinstance(args, list):
+            for arg in args:
+                match = _BATHOS_PIN_RE.match(str(arg))
+                if match:
+                    pinned.append(match.group(1))
+        command = str(server.get("command") or "")
+        match = _BATHOS_PIN_RE.match(command)
+        if match:
+            pinned.append(match.group(1))
+    return pinned
 
 
 def _warn_mcp_version_skew() -> None:
@@ -111,18 +212,14 @@ def _warn_mcp_version_skew() -> None:
     except Exception:  # noqa: BLE001
         return
     home = Path.home()
-    candidates = [
-        home / ".gemini" / "config" / "plugins" / "bathos" / "mcp_config.json",
-        home / ".claude.json",
-    ]
-    for path in candidates:
+    for path in _mcp_config_paths(home):
         try:
             if not path.is_file():
                 continue
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except OSError as exc:
             _diag(f"could not read MCP config {path}: {exc}")
             continue
+<<<<<<< HEAD
         servers = data.get("mcpServers") if isinstance(data, dict) else None
         if not isinstance(servers, dict):
             continue
@@ -141,6 +238,14 @@ def _warn_mcp_version_skew() -> None:
                             f"MCP version skew: {path} pins bathos=={pinned} "
                             f"but installed bathos is {installed}"
                         )
+=======
+        for pinned in _pinned_bathos_versions(path):
+            if pinned and pinned != installed:
+                _diag(
+                    f"MCP version skew: {path} pins bathos=={pinned} "
+                    f"but installed bathos is {installed}"
+                )
+>>>>>>> 60da2467 (fix(hooks,cleanroom,capability): close W1-C review findings and forward capability_probe warnings (#4153, #4204, #4180))
 
 
 def _find_cache_file(start_dir: Path) -> Path | None:
