@@ -179,7 +179,7 @@ Ten new MCP tools extend bathos with result-validity management, findings regist
 
 1. **`defect_declare`** (`@require_write_token`):
    - Declares an instrument defect or estimand change in `.bth/instruments/<pkg>.toml` (project) or `${XDG_CONFIG_HOME:-~/.config}/bathos/instruments/<pkg>.toml` (user-global).
-   - Parameters: `package`, `defect_id`, `introduced`, `fixed`, `severity` (`void` | `suspect`), `kind` (`defect` | `estimand_change`), `summary`, `predicate` (optional DuckDB SQL), `hide_inferred` (OD-1), `user_global` (bool).
+   - Parameters: `package`, `defect_id`, `introduced`, `fixed`, `commit_introduced`, `commit_fixed`, `severity` (`void` | `suspect`), `kind` (`defect` | `estimand_change`), `summary`, `predicate` (optional DuckDB SQL), `hide_inferred` (OD-1), `revision`, `evidence`, `user_scope` (bool; store in the user registry instead of the project), `catalog_dir`, `project_root`.
    - CLI mirror: `bth instrument declare-defect`.
 2. **`defect_list`** (read-only):
    - Lists active instrument defects and estimand changes across project-local and user registries.
@@ -187,13 +187,13 @@ Ten new MCP tools extend bathos with result-validity management, findings regist
    - CLI mirror: `bth instrument list-defects`.
 3. **`finding_create`** (`@require_write_token`):
    - Scaffolds and registers a durable finding in `.bth/findings/<slug>.toml`.
-   - Parameters: `slug`, `question`, `answer`, `status` (`tentative` | `settled`), `supporting_runs` (list[str]), `reopen_reason` (str, required if question already settled), `supersedes` (str | list[str], optional predecessor slug(s) or UUID(s)).
+   - Parameters: `question_slug`, `question`, `answer`, `status` (`tentative` | `settled`), `supporting_runs` (list[str]), `reopen_reason` (str, required if question already settled), `supersedes` (str, optional predecessor slug or UUID; comma-separated for multiple), `allow_mixed_estimand`, `catalog_dir`, `project_root`.
    - Enforces settling gate (requires completed confirmatory run; `spike` runs cannot settle with `spike_tier_cannot_settle`), reopen guard (`finding_reopen_reason_required`), and OD-6 estimand boundary check (`estimand_boundary_mixed`).
    - CLI mirror: `bth findings create`.
 4. **`finding_update`** (`@require_write_token`):
-   - Updates an existing finding's status, answer, supporting runs, or supersedes target in `.bth/findings/<slug>.toml`.
-   - Parameters: `slug_or_id`, `status` (`tentative` | `settled`), `answer`, `supporting_runs` (list[str]), `supersedes` (str | list[str], optional predecessor slug(s) or UUID(s)), `allow_mixed_estimand` (str), `catalog_dir` (optional).
-   - Enforces settling gate (requires completed confirmatory run; `spike` runs cannot settle with `spike_tier_cannot_settle`), predecessor supersession edge activation, and OD-6 estimand boundary check (`estimand_boundary_mixed`).
+   - Updates an existing finding's status, answer, or supporting runs in `.bth/findings/<slug>.toml`.
+   - Parameters: `slug_or_id`, `status` (`tentative` | `settled`), `answer`, `supporting_runs` (list[str]), `allow_mixed_estimand` (str), `catalog_dir` (optional), `project_root`.
+   - Enforces settling gate (requires completed confirmatory run; `spike` runs cannot settle with `spike_tier_cannot_settle`) and OD-6 estimand boundary check (`estimand_boundary_mixed`).
    - CLI mirror: `bth findings update`.
 5. **`finding_get`** (read-only):
    - Retrieves finding details by slug or ID with dynamic status evaluation (downgrades to `needs-recheck` if supporting runs become hidden or suspect; exposes `superseded_by`).
@@ -205,7 +205,7 @@ Ten new MCP tools extend bathos with result-validity management, findings regist
    - CLI mirror: `bth findings list`.
 7. **`supersede_add`** (MCP tool name: `supersede_edge_add`, `@require_write_token`):
    - Records typed supersession edges between runs, findings, or artifacts in `supersession_edges`.
-   - Parameters: `from_type`, `from_id`, `superseded_by_type`, `superseded_by_id`, `reason`.
+   - Parameters: `entity_type`, `entity_id`, `superseded_by_type`, `superseded_by_id`, `reason`, `catalog_dir`, `project_root`.
    - CLI mirror: `bth supersede add`.
 8. **`session_start_summary`** (MCP tool name: `session_start`, read-only):
    - Produces a fast (<50ms, byte-capped at 2KB) context payload of active beliefs, open questions, and degraded findings (`needs-recheck`) for session-start hooks.

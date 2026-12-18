@@ -116,6 +116,10 @@ bth parity register decl.parity.bth.toml \
   --json
 ```
 
+### 6a. Run an independent subagent review (before citing)
+
+For confirmatory, pre-publication, claim-backing, or amended records, dispatch a fresh read-only subagent on the final commit SHA with ONLY primary artifacts (`decl.parity.bth.toml`, `result.parity.result.json`, `report.parity.report.json`, `bth parity audit` output, and source diffs) — withholding authoring chat history and advocacy prose. Require an explicit `VERDICT: CLEAR` or `BLOCKED` citing exact `file:line` / `cell_id` evidence, record judgement-step actor/dispatch metadata via `bth judgement add`, and preserve any dissenting findings rather than averaging them out. See [references/parity-cleanroom-and-ledger.md](references/parity-cleanroom-and-ledger.md#independent-subagent-review-protocol-4142).
+
 ### 7. Build, verify, render, and audit the T0–T3 report
 
 ```bash
