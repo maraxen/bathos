@@ -3575,8 +3575,8 @@ class TestStage5ReportBadgeOverhaul:
         xss_rep["waivers"] = [
             {
                 "id": "W-xss",
-                "reason": payload,
                 "reason_code": "out_of_scope",
+                "reason_text": payload,
                 "judgement_id": "jdg_xss",
             }
         ]
@@ -3587,6 +3587,9 @@ class TestStage5ReportBadgeOverhaul:
         assert payload not in html_doc
         assert payload not in details
         assert "&lt;script&gt;alert(1)&lt;/script&gt;" in details
+        waiver_details = html_doc.split("Waivers &amp; Not-Covered Cells", 1)[1]
+        assert payload not in waiver_details
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in waiver_details
 
     def test_t3_summary_counts_and_displays_metadata_only(self, tmp_path: Path) -> None:
         from bathos.parity.report import _summarize_t3_members
@@ -3638,3 +3641,103 @@ class TestStage5ReportBadgeOverhaul:
         assert "absent=" in t3_line
         assert "withheld=" in t3_line
         assert "metadata_only=1" in t3_line
+
+    def test_t2_waiver_renders_reason_text_in_markdown_and_html(self, tmp_path: Path) -> None:
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
+        _, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        mutated = json.loads(json.dumps(rep))
+        mutated["waivers"] = [
+            {
+                "judgement_id": "jdg_reason_text",
+                "reason_code": "out_of_scope",
+                "reason_text": "canonical checkpoint only",
+                "cell_selector": "cell:deadbeefdeadbeef",
+            }
+        ]
+        mutated = _recompute_badge(mutated)
+        md = render_report_markdown(mutated)
+        html_doc = render_report_html(mutated)
+        assert "canonical checkpoint only" in md
+        assert "out_of_scope" in md
+        assert "canonical checkpoint only" in html_doc
+        assert "out_of_scope" in html_doc
+        details = html_doc.split("<details>", 1)[1]
+        assert "canonical checkpoint only" in details
+
+    def test_cell_matrix_resolves_mapping_and_knob_waiver_selectors(self, tmp_path: Path) -> None:
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
+        _, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        mutated = json.loads(json.dumps(rep))
+        cell = dict(mutated["cells"][0])
+        cell.pop("waiver_id", None)
+        cell.pop("waiver_ids", None)
+        cell["verdict"] = "waived"
+        mutated["cells"] = [cell]
+        mutated["waived_cells"] = [cell]
+        knob_setting = cell.get("knob_setting") or {}
+        knob_name = next(iter(knob_setting), "score")
+        mutated["waivers"] = [
+            {
+                "judgement_id": "jdg_map_waiver",
+                "reason_code": "out_of_scope",
+                "reason_text": "mapping selector waiver",
+                "cell_selector": {
+                    "component_id": cell["component_id"],
+                    "use_id": cell["use_id"],
+                    "knob_setting": dict(knob_setting) if knob_setting else {knob_name: True},
+                },
+            }
+        ]
+        if not knob_setting:
+            cell["knob_setting"] = {knob_name: True}
+            mutated["cells"] = [cell]
+            mutated["waived_cells"] = [cell]
+        mutated = _recompute_badge(mutated)
+        md = render_report_markdown(mutated)
+        html_doc = render_report_html(mutated)
+        matrix_row = next(
+            line for line in md.splitlines() if line.startswith(f"| `{cell['cell_id']}`")
+        )
+        assert "jdg_map_waiver" in matrix_row
+        assert "jdg_map_waiver" in html_doc
+        assert matrix_row.rstrip().endswith("|")
+        assert "—" not in matrix_row.split("|")[-2]
+
+        knob_mut = json.loads(json.dumps(mutated))
+        knob_cell = dict(knob_mut["cells"][0])
+        knob_cell["knob_setting"] = {knob_name: knob_setting.get(knob_name, True)}
+        knob_mut["cells"] = [knob_cell]
+        knob_mut["waived_cells"] = [knob_cell]
+        knob_mut["waivers"] = [
+            {
+                "judgement_id": "jdg_knob_waiver",
+                "reason_code": "out_of_scope",
+                "reason_text": "knob selector waiver",
+                "cell_selector": f"knob:{knob_name}",
+            }
+        ]
+        knob_mut = _recompute_badge(knob_mut)
+        knob_md = render_report_markdown(knob_mut)
+        knob_row = next(
+            line for line in knob_md.splitlines() if line.startswith(f"| `{knob_cell['cell_id']}`")
+        )
+        assert "jdg_knob_waiver" in knob_row
+        assert "—" not in knob_row.split("|")[-2]
+
+    def test_t3_summary_counts_grade_runs(self) -> None:
+        from bathos.parity.report import _summarize_t3_members
+
+        summary = _summarize_t3_members(
+            {
+                "declarations": [{"sha256": "a" * 64, "status": "present"}],
+                "grade_runs": [{"run_id": "grade-run-1", "status": "present"}],
+                "inputs": [{"sha256": "c" * 64, "status": "absent"}],
+            }
+        )
+        assert summary["present"] == 2
+        assert summary["absent"] == 1
+        assert any(m.get("section") == "grade_runs" for m in summary["members"])

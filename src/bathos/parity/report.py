@@ -36,6 +36,7 @@ from bathos.parity.grader import (
     grade_parity_record,
 )
 from bathos.parity.grader_env import resolve_chained_base_result
+from bathos.parity.grader_registry import waiver_matches_cell
 from bathos.parity.judgement import JudgementError, load_judgement
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.pins import build_staleness_report_section
@@ -2031,14 +2032,6 @@ def _worst_cells(cells: list[Mapping[str, Any]], limit: int = 5) -> list[Mapping
     return sorted(cells, key=_score)[:limit]
 
 
-def _render_gates_summary(gates: list[Mapping[str, Any]]) -> str:
-    enf = sum(1 for g in gates if g.get("stage") == "enforce")
-    adv = sum(1 for g in gates if g.get("stage") == "advisory")
-    shd = sum(1 for g in gates if g.get("stage") == "shadow")
-    na = sum(1 for g in gates if g.get("stage") == "not_active")
-    return f"{enf} enforce, {adv} advisory, {shd} shadow, {na} not active"
-
-
 def _summarize_t3_members(manifest: Mapping[str, Any] | None) -> dict[str, Any]:
     """Compact T3 member verification summary for Stage 5 report rendering."""
     members: list[dict[str, Any]] = []
@@ -2050,6 +2043,7 @@ def _summarize_t3_members(manifest: Mapping[str, Any] | None) -> dict[str, Any]:
         "arrays",
         "sealed_dumps",
         "evidence_runs",
+        "grade_runs",
         "env_blobs",
         "judgements",
         "metric_artifacts",
@@ -2096,7 +2090,47 @@ def _fmt_seq(val: Any) -> str:
     return str(val)
 
 
-def _cell_waiver_id(cell: Mapping[str, Any], waivers: Sequence[Any]) -> str:
+def _report_instrumentation(report: Mapping[str, Any]) -> str:
+    pmeta = report.get("parity_metadata")
+    if isinstance(pmeta, Mapping) and pmeta.get("instrumentation"):
+        return str(pmeta.get("instrumentation"))
+    return "instrumented"
+
+
+def _waiver_reason_fields(waiver: Mapping[str, Any]) -> tuple[str, str]:
+    reason_code = str(waiver.get("reason_code") or "—")
+    reason_text = waiver.get("reason_text")
+    if not (isinstance(reason_text, str) and reason_text.strip()):
+        reason_text = waiver.get("reason")
+    text = str(reason_text).strip() if reason_text not in (None, "") else "—"
+    return reason_code, text
+
+
+def _waiver_selector_hits_cell(
+    waiver: Mapping[str, Any],
+    cell: Mapping[str, Any],
+    *,
+    instrumentation: str,
+) -> bool:
+    if waiver_matches_cell(waiver, cell, instrumentation=instrumentation):
+        return True
+    sel = waiver.get("cell_selector")
+    if not isinstance(sel, str):
+        return False
+    s = sel.strip()
+    if not s.startswith("knob:"):
+        return False
+    name = s[len("knob:") :].strip()
+    ks = cell.get("knob_setting")
+    return bool(name) and isinstance(ks, Mapping) and name in ks
+
+
+def _cell_waiver_id(
+    cell: Mapping[str, Any],
+    waivers: Sequence[Any],
+    *,
+    instrumentation: str = "instrumented",
+) -> str:
     raw = cell.get("waiver_id")
     if isinstance(raw, str) and raw.strip():
         return raw.strip()
@@ -2107,16 +2141,11 @@ def _cell_waiver_id(cell: Mapping[str, Any], waivers: Sequence[Any]) -> str:
             return joined
     if str(cell.get("verdict", "")) != "waived":
         return "—"
-    cid = str(cell.get("cell_id", ""))
     matched: list[str] = []
     for idx, waiver in enumerate(waivers):
         if not isinstance(waiver, Mapping):
             continue
-        sel = waiver.get("cell_selector")
-        hit = (isinstance(sel, str) and sel.strip() in {cid, f"cell:{cid}"}) or (
-            isinstance(sel, Mapping) and str(sel.get("cell_id", "")) == cid
-        )
-        if hit:
+        if _waiver_selector_hits_cell(waiver, cell, instrumentation=instrumentation):
             matched.append(str(waiver.get("id") or waiver.get("judgement_id") or idx))
     return ", ".join(matched) if matched else "—"
 
@@ -2221,10 +2250,13 @@ def _render_t2_traceability_markdown(report: Mapping[str, Any]) -> list[str]:
     waivers = [w for w in (report.get("waivers") or ()) if isinstance(w, Mapping)]
     if not waivers:
         lines.append("- No waivers declared.")
+    instrumentation = _report_instrumentation(report)
     for waiver in waivers:
+        reason_code, reason_text = _waiver_reason_fields(waiver)
         lines.append(
             f"- waiver `{waiver.get('id') or waiver.get('judgement_id') or 'waiver'}` "
-            f"reason={waiver.get('reason') or waiver.get('reason_code') or '—'} "
+            f"reason_code={_md_cell(reason_code)} "
+            f"reason_text={_md_cell(reason_text)} "
             f"judgement_id={waiver.get('judgement_id') or '—'}"
         )
     waived_cells = [c for c in (report.get("waived_cells") or ()) if isinstance(c, Mapping)]
@@ -2232,7 +2264,7 @@ def _render_t2_traceability_markdown(report: Mapping[str, Any]) -> list[str]:
     lines.append(f"- **Waived cells:** {len(waived_cells)}")
     for cell in waived_cells:
         lines.append(
-            f"  - `{cell.get('cell_id')}` waiver_id={_cell_waiver_id(cell, waivers)} "
+            f"  - `{cell.get('cell_id')}` waiver_id={_cell_waiver_id(cell, waivers, instrumentation=instrumentation)} "
             f"flags={_fmt_seq(cell.get('flags'))}"
         )
     lines.append(f"- **Not-covered cells:** {len(nc_cells)}")
@@ -2450,6 +2482,7 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
         ]
     )
     waivers = report.get("waivers") or ()
+    instrumentation = _report_instrumentation(report)
     for c in cells:
         ktxt = format_kind_set(
             [c["declared_kind"]],
@@ -2464,7 +2497,7 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
             f"{_md_cell(c['data_tier'])} | {_md_cell(c['pairing'])} | {_md_cell(ktxt)} | "
             f"**{_md_cell(c['verdict'])}** | {_md_cell(abs_s)} | {_md_cell(flags_s)} | "
             f"{_md_cell(c.get('tolerance_ref') or '—')} | {_md_cell(_fmt_seq(c.get('evidence_run_ids')))} | "
-            f"{_md_cell(_fmt_seq(c.get('discrepancy_ids')))} | {_md_cell(_cell_waiver_id(c, waivers))} |"
+            f"{_md_cell(_fmt_seq(c.get('discrepancy_ids')))} | {_md_cell(_cell_waiver_id(c, waivers, instrumentation=instrumentation))} |"
         )
 
     lines.extend(["", "## Five Worst Cells", ""])
@@ -2694,6 +2727,7 @@ def render_report_html(report: Mapping[str, Any]) -> str:
 
     rows_html: list[str] = []
     waivers = report.get("waivers") or ()
+    instrumentation = _report_instrumentation(report)
     for c in cells:
         bg = _VERDICT_COLORS.get(str(c["verdict"]), "#ffffff")
         ktxt = format_kind_set(
@@ -2718,7 +2752,7 @@ def render_report_html(report: Mapping[str, Any]) -> str:
             f"<td>{_e(c.get('tolerance_ref') or '—')}</td>"
             f"<td>{_e(_fmt_seq(c.get('evidence_run_ids')))}</td>"
             f"<td>{_e(_fmt_seq(c.get('discrepancy_ids')))}</td>"
-            f"<td>{_e(_cell_waiver_id(c, waivers))}</td>"
+            f"<td>{_e(_cell_waiver_id(c, waivers, instrumentation=instrumentation))}</td>"
             f"</tr>"
         )
 
