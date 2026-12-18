@@ -30,7 +30,8 @@ class RepairAction:
     Attributes:
         action: Action type: "delete_tmp", "quarantine_bak", "quarantine_corrupt",
                 "backup_warm", "rebuild_warm", "reexport_from_warm",
-                "quarantine_archive", "reconcile_campaign_runs", "refold_output_copies"
+                "quarantine_archive", "reconcile_campaign_runs", "refold_output_copies",
+                "normalize_cool_schema"
         path: Source path of the file/database affected
         detail: Human-readable description of the action
         dry_run: Always True for scan(); can be False for repair()
@@ -268,6 +269,19 @@ def _actions_from_cool_verify(result) -> tuple[list[RepairAction], list[str]]:
                         detail=detail,
                     )
                 )
+
+    for warning in result.warnings:
+        if warning.startswith("Schema drift in "):
+            path_part = warning.split(": ", 1)[0].replace("Schema drift in ", "").strip()
+            actions.append(
+                RepairAction(
+                    action="normalize_cool_schema",
+                    path=path_part,
+                    detail=f"Normalize drifted Arrow schema: {path_part}",
+                )
+            )
+        else:
+            warnings.append(warning)
 
     return actions, warnings
 
@@ -792,6 +806,9 @@ def _execute_repair_action(
     elif action.action == "refold_output_copies":
         _handle_refold_output_copies(action, catalog_dir)
 
+    elif action.action == "normalize_cool_schema":
+        _handle_normalize_cool_schema(action, manifest)
+
     else:
         raise ValueError(f"Unknown repair action: {action.action}")
 
@@ -900,9 +917,7 @@ def _match_campaign_event(ev: dict, missing_cids: set[str]) -> str | None:
     return None
 
 
-def _resolve_backfill_cwd(
-    catalog_dir: Path, events: list[dict], project_slug: str
-) -> Path:
+def _resolve_backfill_cwd(catalog_dir: Path, events: list[dict], project_slug: str) -> Path:
     """Pick a project root for `emit_event` from the matched events or registered roots."""
     for ev in events:
         main_root = ev.get("main_root")
@@ -970,10 +985,7 @@ def _collect_campaign_backfill_candidates(catalog_dir: Path) -> list[dict]:
         missing_cids = {
             cid
             for cid in (phantom_cids | orphan_cr_cids | bad_run_cids)
-            if not (
-                len(cid) >= 4
-                and len([v for v in valid_cids if v.startswith(cid)]) == 1
-            )
+            if not (len(cid) >= 4 and len([v for v in valid_cids if v.startswith(cid)]) == 1)
         }
         if not missing_cids:
             return []
@@ -1010,8 +1022,7 @@ def _collect_campaign_backfill_candidates(catalog_dir: Path) -> list[dict]:
     # Also scan raw JSONL event logs on disk (covers un-ingested segments or
     # events in segments whose watermark already moved past them).
     seen_eids_per_cid: dict[str, set[str]] = {
-        cid: {ev["eid"] for ev in evs if ev.get("eid")}
-        for cid, evs in events_by_cid.items()
+        cid: {ev["eid"] for ev in evs if ev.get("eid")} for cid, evs in events_by_cid.items()
     }
     for _root_kind, _root_id, log_dir in discover_roots(catalog_dir):
         if not log_dir.is_dir():
@@ -1059,13 +1070,10 @@ def _collect_campaign_backfill_candidates(catalog_dir: Path) -> list[dict]:
 
         creation_evs = [e for e in evs if e.get("kind") in _CAMPAIGN_CREATION_KINDS]
         has_uningested_creation = any(
-            e.get("source") == "disk" and e.get("eid") not in db_eids
-            for e in creation_evs
+            e.get("source") == "disk" and e.get("eid") not in db_eids for e in creation_evs
         )
         target_cid = cid
-        has_uningested = any(
-            e.get("source") == "disk" and e.get("eid") not in db_eids for e in evs
-        )
+        has_uningested = any(e.get("source") == "disk" and e.get("eid") not in db_eids for e in evs)
 
         if creation_evs:
             # Prefer an unambiguous full campaign ID if creation event came from a prefix match.
@@ -1106,10 +1114,11 @@ def _collect_campaign_backfill_candidates(catalog_dir: Path) -> list[dict]:
                 for e in evs
             )
             is_conf = any(
-                e.get("kind") in ("campaign.claim_bound", "campaign.claim_bypassed")
-                for e in evs
+                e.get("kind") in ("campaign.claim_bound", "campaign.claim_bypassed") for e in evs
             )
-            payload["mode"] = "sequential" if is_seq else ("confirmation" if is_conf else "exploration")
+            payload["mode"] = (
+                "sequential" if is_seq else ("confirmation" if is_conf else "exploration")
+            )
 
         if not payload.get("project_slug"):
             slug = next(
@@ -1187,7 +1196,9 @@ def _backfill_phantom_campaigns_from_logs(catalog_dir: Path) -> int:
     if wait_for_ingest:
         wait_cids = {c["phantom_cid"] for c in wait_for_ingest}
         remaining = [
-            c for c in _collect_campaign_backfill_candidates(catalog_dir) if c["phantom_cid"] in wait_cids
+            c
+            for c in _collect_campaign_backfill_candidates(catalog_dir)
+            if c["phantom_cid"] in wait_cids
         ]
         resolved_by_ingest = len(wait_cids) - len({c["phantom_cid"] for c in remaining})
         if resolved_by_ingest > 0:
@@ -1238,9 +1249,7 @@ def _handle_reconcile_campaign_runs(action: RepairAction, catalog_dir: Path) -> 
         action.detail = f"Warm database not found: {db_path}"
         return
     try:
-        valid_cids = {
-            r[0] for r in con.execute("SELECT id FROM campaigns").fetchall() if r[0]
-        }
+        valid_cids = {r[0] for r in con.execute("SELECT id FROM campaigns").fetchall() if r[0]}
         orphans = con.execute(
             "SELECT cr.campaign_id, cr.run_id, cr.evalue, cr.seq_position "
             "FROM campaign_runs cr "
@@ -1281,6 +1290,51 @@ def _handle_reconcile_campaign_runs(action: RepairAction, catalog_dir: Path) -> 
         f"Reconciled bathos.db campaign_runs: {reassigned} reassigned, {deleted} orphan(s) removed"
     )
     logger.info(action.detail)
+
+
+def _handle_normalize_cool_schema(
+    action: RepairAction, manifest: RepairManifest | None = None
+) -> None:
+    """Rewrite a cool fragment so drifted Arrow types match COOL_SCHEMA.
+
+    Non-fatal: a fragment that cannot be normalized is left in place and a warning
+    is recorded on the repair manifest.
+    """
+    import pyarrow.parquet as pq
+
+    from bathos.schema import (
+        concat_tables_normalized,
+        normalize_string_list_column,
+        normalize_timestamp_column,
+    )
+
+    path = Path(action.path)
+    if not path.exists():
+        logger.warning(f"Normalize target not found: {path}")
+        return
+    try:
+        tbl = pq.read_table(path)
+        if "timestamp" in tbl.column_names:
+            tbl = normalize_timestamp_column(tbl, "timestamp")
+        for col_name in ("argv", "output_paths", "tags"):
+            if col_name in tbl.column_names:
+                tbl = normalize_string_list_column(tbl, col_name)
+        # Round-trip through concat_tables_normalized so a single drifted fragment
+        # is rewritten with the same rules catalog.read_runs uses to merge.
+        tbl = concat_tables_normalized(
+            [tbl],
+            timestamp_columns=("timestamp",),
+            string_list_columns=("argv", "output_paths", "tags"),
+        )
+        tmp_path = path.with_name(path.name + ".norm.tmp.parquet")
+        pq.write_table(tbl, tmp_path)
+        tmp_path.replace(path)
+        logger.info(f"Normalized cool fragment schema: {path}")
+    except Exception as exc:
+        msg = f"Could not normalize cool fragment {path}: {exc}"
+        logger.warning(msg)
+        if manifest is not None:
+            manifest.warnings.append(msg)
 
 
 def _handle_refold_output_copies(action: RepairAction, catalog_dir: Path) -> None:

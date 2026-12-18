@@ -351,34 +351,46 @@ def union_campaign_member_ids(
         except duckdb.Error:
             pass
     if catalog_dir is not None:
-        if cool_runs is None and db is not None and _log_mode(catalog_dir):
+        if cool_runs is None and _log_mode(catalog_dir):
             # In log mode, index.db already holds folded runs (including runs.campaign_id);
             # avoid scanning legacy cool-tier Parquet fragments on every claim/campaign call.
+            read_db = db
+            owns_db = False
+            if read_db is None:
+                read_db = connect_read(catalog_dir, read_only=True)
+                owns_db = True
             known_ids: set[str] | None = None
             try:
-                rows = db.execute(
-                    "SELECT id, campaign_id FROM runs "
-                    "WHERE campaign_id IS NOT NULL AND campaign_id != ''"
-                ).fetchall()
-            except duckdb.Error:
-                rows = []
-            for rid, r_cid in rows:
-                if not rid or not r_cid:
-                    continue
-                if r_cid == campaign_id:
-                    ids.add(rid)
-                elif campaign_id.startswith(r_cid) and len(r_cid) >= 4:
-                    if known_ids is None:
-                        known_ids = _known_campaign_ids(db, catalog_dir)
-                        known_ids.add(campaign_id)
-                    if _resolve_existing_campaign_id(known_ids, r_cid) == campaign_id:
+                try:
+                    rows = read_db.execute(
+                        "SELECT id, campaign_id FROM runs "
+                        "WHERE campaign_id IS NOT NULL AND campaign_id != ''"
+                    ).fetchall()
+                except duckdb.Error:
+                    rows = []
+                for rid, r_cid in rows:
+                    if not rid or not r_cid:
+                        continue
+                    if r_cid == campaign_id:
                         ids.add(rid)
+                    elif campaign_id.startswith(r_cid) and len(r_cid) >= 4:
+                        if known_ids is None:
+                            known_ids = _known_campaign_ids(read_db, catalog_dir)
+                            known_ids.add(campaign_id)
+                        if _resolve_existing_campaign_id(known_ids, r_cid) == campaign_id:
+                            ids.add(rid)
+            finally:
+                if owns_db:
+                    read_db.close()
             return sorted(ids)
 
         from bathos.catalog import read_runs
 
         known_ids = None
-        for run in cool_runs if cool_runs is not None else read_runs(catalog_dir):
+        cool_pool = cool_runs
+        if cool_pool is None:
+            cool_pool = [] if _log_mode(catalog_dir) else read_runs(catalog_dir)
+        for run in cool_pool:
             if not run.campaign_id:
                 continue
             if run.campaign_id == campaign_id:
@@ -481,9 +493,7 @@ def create_campaign(
 
     clean_avenue = (avenue_id or "").strip()
     if clean_avenue and not AVENUE_ID_RE.fullmatch(clean_avenue):
-        raise CampaignError(
-            f"avenue_id {clean_avenue!r} must match {AVENUE_ID_RE.pattern}"
-        )
+        raise CampaignError(f"avenue_id {clean_avenue!r} must match {AVENUE_ID_RE.pattern}")
     clean_role = (metric_role or "").strip()
     if clean_role not in ("", "intermediate", "end"):
         raise CampaignError(
@@ -755,8 +765,7 @@ def _unimported_legacy_campaign(catalog_dir: Path | None, campaign_id: str) -> b
         return False
     cat_path = Path(catalog_dir)
     if any(
-        c.id == campaign_id or c.id.startswith(campaign_id)
-        for c in read_cool_campaigns(cat_path)
+        c.id == campaign_id or c.id.startswith(campaign_id) for c in read_cool_campaigns(cat_path)
     ):
         return True
     from bathos.index import connect_legacy
@@ -770,10 +779,7 @@ def _unimported_legacy_campaign(catalog_dir: Path | None, campaign_id: str) -> b
             continue
         try:
             rows = opened.execute("SELECT id FROM campaigns").fetchall()
-            if any(
-                r[0] and (r[0] == campaign_id or r[0].startswith(campaign_id))
-                for r in rows
-            ):
+            if any(r[0] and (r[0] == campaign_id or r[0].startswith(campaign_id)) for r in rows):
                 return True
         except duckdb.Error:
             pass
@@ -796,9 +802,7 @@ def _parse_run_metadata_dict(raw_meta: object) -> dict[str, object]:
     return {}
 
 
-def _read_run_metadata_for_evalue(
-    db, run_id: str, raw_meta: object = None
-) -> dict[str, object]:
+def _read_run_metadata_for_evalue(db, run_id: str, raw_meta: object = None) -> dict[str, object]:
     """Resolve run result metadata for continuous e-value lookup.
 
     Prefers ``raw_meta`` (from `runs.metadata` or cool `Run.metadata`), falling back
@@ -872,7 +876,9 @@ def _check_exploratory_parity_run_for_claim_campaign(
     decl_candidates: list[Path] = []
     if parity_decl_rel:
         decl_candidates.append((gate_root / parity_decl_rel).resolve())
-        sc_path = getattr(resolved_sidecar, "source_path", None) if resolved_sidecar is not None else None
+        sc_path = (
+            getattr(resolved_sidecar, "source_path", None) if resolved_sidecar is not None else None
+        )
         if sc_path is not None:
             decl_candidates.append((Path(sc_path).parent / parity_decl_rel).resolve())
 
@@ -883,7 +889,10 @@ def _check_exploratory_parity_run_for_claim_campaign(
             except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
                 continue
             parity_sec = parsed.get("parity") if isinstance(parsed, dict) else None
-            if isinstance(parity_sec, dict) and str(parity_sec.get("mode") or "").strip() == "exploratory":
+            if (
+                isinstance(parity_sec, dict)
+                and str(parity_sec.get("mode") or "").strip() == "exploratory"
+            ):
                 rec_label = str(parity_sec.get("record_id") or parity_rec_id or cand.name)
                 raise CampaignError(
                     f"Cannot add run {run_id[:8]} to claim-bound campaign {campaign_id[:8]}: "
@@ -900,14 +909,19 @@ def _check_exploratory_parity_run_for_claim_campaign(
     if store_res.path is None:
         return
 
-    store = ParityStore(store_res.path, max_files=store_res.max_files, max_bytes=store_res.max_bytes)
+    store = ParityStore(
+        store_res.path, max_files=store_res.max_files, max_bytes=store_res.max_bytes
+    )
     if decl_blob_sha and store.has(decl_blob_sha):
         try:
             parsed_blob = tomllib.loads(store.get_bytes(decl_blob_sha).decode("utf-8"))
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
             parsed_blob = {}
         parity_sec = parsed_blob.get("parity") if isinstance(parsed_blob, dict) else None
-        if isinstance(parity_sec, dict) and str(parity_sec.get("mode") or "").strip() == "exploratory":
+        if (
+            isinstance(parity_sec, dict)
+            and str(parity_sec.get("mode") or "").strip() == "exploratory"
+        ):
             rec_label = str(parity_sec.get("record_id") or parity_rec_id or decl_blob_sha[:12])
             raise CampaignError(
                 f"Cannot add run {run_id[:8]} to claim-bound campaign {campaign_id[:8]}: "
@@ -923,14 +937,28 @@ def _check_exploratory_parity_run_for_claim_campaign(
         reg_file = store.root / "registrations" / f"{parity_rec_id}.json"
         if reg_file.is_file():
             try:
-                latest_sha = str(json.loads(reg_file.read_text(encoding="utf-8")).get("declaration_sha256") or "").strip().lower()
+                latest_sha = (
+                    str(
+                        json.loads(reg_file.read_text(encoding="utf-8")).get("declaration_sha256")
+                        or ""
+                    )
+                    .strip()
+                    .lower()
+                )
             except (OSError, ValueError, TypeError):
                 latest_sha = ""
     if not latest_sha:
         first_file = store.root / "declarations" / parity_rec_id / "first.json"
         if first_file.is_file():
             try:
-                latest_sha = str(json.loads(first_file.read_text(encoding="utf-8")).get("declaration_sha256") or "").strip().lower()
+                latest_sha = (
+                    str(
+                        json.loads(first_file.read_text(encoding="utf-8")).get("declaration_sha256")
+                        or ""
+                    )
+                    .strip()
+                    .lower()
+                )
             except (OSError, ValueError, TypeError):
                 latest_sha = ""
     if latest_sha and store.has(latest_sha):
@@ -939,7 +967,10 @@ def _check_exploratory_parity_run_for_claim_campaign(
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
             parsed = {}
         parity_sec = parsed.get("parity") if isinstance(parsed, dict) else None
-        if isinstance(parity_sec, dict) and str(parity_sec.get("mode") or "").strip() == "exploratory":
+        if (
+            isinstance(parity_sec, dict)
+            and str(parity_sec.get("mode") or "").strip() == "exploratory"
+        ):
             raise CampaignError(
                 f"Cannot add run {run_id[:8]} to claim-bound campaign {campaign_id[:8]}: "
                 f"run belongs to exploratory parity record {parity_rec_id!r} (spec §3.13, §3.17.2, WP51)"
@@ -966,8 +997,10 @@ def _add_run_to_campaign_impl(
             db, campaign_id, catalog_dir=None if log_mode else catalog_dir
         )
     except CampaignError as e:
-        if log_mode and "not found" in str(e) and _unimported_legacy_campaign(
-            catalog_dir, campaign_id
+        if (
+            log_mode
+            and "not found" in str(e)
+            and _unimported_legacy_campaign(catalog_dir, campaign_id)
         ):
             raise CampaignError(
                 f"Campaign not found in the log index: {campaign_id}. It exists only as a "
@@ -1048,18 +1081,12 @@ def _add_run_to_campaign_impl(
 
     run_project_slug = ""
     try:
-        rproj_row = db.execute(
-            "SELECT project_slug FROM runs WHERE id = ?", [run_id]
-        ).fetchone()
+        rproj_row = db.execute("SELECT project_slug FROM runs WHERE id = ?", [run_id]).fetchone()
         if rproj_row and rproj_row[0]:
             run_project_slug = str(rproj_row[0])
     except (duckdb.BinderException, duckdb.CatalogException):
         pass
-    if (
-        campaign_project_slug
-        and run_project_slug
-        and campaign_project_slug != run_project_slug
-    ):
+    if campaign_project_slug and run_project_slug and campaign_project_slug != run_project_slug:
         print(
             f"Warning: cross-project attachment: run {run_id} belongs to project "
             f"{run_project_slug!r}, but campaign {campaign_id} belongs to project "
@@ -1195,7 +1222,13 @@ def _add_run_to_campaign_impl(
         )
         refuse_on_findings(
             check_runs(
-                fetch_member_runs(db, [run_id], catalog_dir, log_mode=log_mode),
+                fetch_member_runs(
+                    db,
+                    [run_id],
+                    catalog_dir,
+                    cool_runs=[] if log_mode else None,
+                    log_mode=log_mode,
+                ),
                 gate_root,
                 db=db,
                 log_mode=log_mode,
@@ -1258,9 +1291,7 @@ def _add_run_to_campaign_impl(
 
         # Threshold lock logic (only locks for non-error/non-unknown/non-epistemic outcomes)
         is_neutral_outcome = (
-            run_outcome is None
-            or run_outcome == "error"
-            or run_outcome in NEUTRAL_OUTCOME_LABELS
+            run_outcome is None or run_outcome == "error" or run_outcome in NEUTRAL_OUTCOME_LABELS
         )
         if not is_neutral_outcome:
             if campaign_threshold is None and sidecar_stopping_threshold is not None:
@@ -1355,9 +1386,7 @@ def link_cool_runs_to_campaigns(
     from bathos.sidecar import SidecarError, resolve_sidecar_for_run
 
     logger = logging.getLogger(__name__)
-    known_campaign_ids = {
-        r[0] for r in db.execute("SELECT id FROM campaigns").fetchall() if r[0]
-    }
+    known_campaign_ids = {r[0] for r in db.execute("SELECT id FROM campaigns").fetchall() if r[0]}
 
     members = []
     resolved_cids: dict[str, str] = {}
@@ -1562,7 +1591,9 @@ def link_cool_runs_to_campaigns(
 
 def _campaign_threshold_met(db, campaign_id: str, stopping_threshold: float) -> bool:
     """Return True if all scripts in the campaign have E_n >= stopping_threshold."""
-    excluded = ", ".join(f"'{lbl}'" for lbl in sorted({"error", "unknown", *EPISTEMIC_OUTCOME_LABELS}))
+    excluded = ", ".join(
+        f"'{lbl}'" for lbl in sorted({"error", "unknown", *EPISTEMIC_OUTCOME_LABELS})
+    )
     rows = db.execute(
         f"""
         SELECT EXP(SUM(LN(cr.evalue)) FILTER (WHERE r.outcome NOT IN ({excluded})))
@@ -2023,7 +2054,7 @@ def _conclude_campaign_impl(
     from bathos.runlog.emit import current_mode as _current_mode
 
     # Flag on: events only -- the cool->warm ingest/link is a legacy write (spec "Mode").
-    if catalog_dir is not None and not _current_mode():
+    if catalog_dir is not None and not _log_mode(catalog_dir):
         from bathos.catalog import read_runs
 
         ingest_cool_campaigns(db, catalog_dir)
@@ -2299,7 +2330,10 @@ def _conclude_campaign_impl(
         # One scan of the cool tier serves the membership union and the breakdown gate below.
         from bathos.catalog import read_runs as _read_cool_runs
 
-        cool_runs = _read_cool_runs(catalog_dir) if catalog_dir is not None else None
+        if catalog_dir is None or _log_mode(catalog_dir):
+            cool_runs = None
+        else:
+            cool_runs = _read_cool_runs(catalog_dir)
         members = union_campaign_member_ids(db, full_id, catalog_dir, cool_runs=cool_runs)
         if not members:
             raise CampaignError(
@@ -2321,8 +2355,10 @@ def _conclude_campaign_impl(
         )
 
         gate_log_mode = _log_mode(catalog_dir)
+        # log_mode: empty cool pool skips fetch_member_runs' global read_runs() fallback.
+        gate_cool_runs = [] if gate_log_mode else cool_runs
         gate_runs = fetch_member_runs(
-            db, members, catalog_dir, cool_runs=cool_runs, log_mode=gate_log_mode
+            db, members, catalog_dir, cool_runs=gate_cool_runs, log_mode=gate_log_mode
         )
         precomputed_gate_runs = gate_runs
         gate_findings = check_runs(gate_runs, workspace_root, db=db, log_mode=gate_log_mode)
@@ -2438,7 +2474,9 @@ def _conclude_campaign_impl(
         for confound in parity_confounds:
             if confound.get("partial_coverage"):
                 notes = [
-                    m for m in (confound.get("regime_mismatches") or []) if str(m).startswith("partial_coverage:")
+                    m
+                    for m in (confound.get("regime_mismatches") or [])
+                    if str(m).startswith("partial_coverage:")
                 ]
                 if notes:
                     print(f"WARNING: Parity confound '{confound['label']}': {'; '.join(notes)}")
@@ -2740,8 +2778,11 @@ def _conclude_campaign_impl(
             if campaign_mode in ("confirmation", "sequential"):
                 if force_verdict:
                     print(f"Scope premise sensitivity gate bypassed — {prem_details}")
+
                     def _no_claim_bypass_legacy_write() -> None:
-                        db.execute("UPDATE campaigns SET claim_mode='bypassed' WHERE id=?", [full_id])
+                        db.execute(
+                            "UPDATE campaigns SET claim_mode='bypassed' WHERE id=?", [full_id]
+                        )
 
                     emit_or_legacy(
                         kind="campaign.claim_bypassed",
@@ -2778,7 +2819,9 @@ def _conclude_campaign_impl(
                     print(f"Measure/calibration/estimand gate bypassed — {me_details}")
 
                     def _no_claim_me_bypass_legacy_write() -> None:
-                        db.execute("UPDATE campaigns SET claim_mode='bypassed' WHERE id=?", [full_id])
+                        db.execute(
+                            "UPDATE campaigns SET claim_mode='bypassed' WHERE id=?", [full_id]
+                        )
 
                     emit_or_legacy(
                         kind="campaign.claim_bypassed",
@@ -2824,7 +2867,13 @@ def _conclude_campaign_impl(
             precomputed_gate_runs
             if precomputed_gate_runs is not None
             else (
-                fetch_member_runs(db, rb_member_ids, catalog_dir, log_mode=rb_log_mode)
+                fetch_member_runs(
+                    db,
+                    rb_member_ids,
+                    catalog_dir,
+                    cool_runs=[] if rb_log_mode else None,
+                    log_mode=rb_log_mode,
+                )
                 if rb_member_ids
                 else {}
             )
@@ -3003,7 +3052,9 @@ def _conclude_campaign_impl(
     stepback_bypassed = False
     stepback_downgraded = False
     if esc_state.current_level >= 2:
-        level_name = "Hold (Level 2)" if esc_state.current_level == 2 else "Human Chair Escalation (Level 3)"
+        level_name = (
+            "Hold (Level 2)" if esc_state.current_level == 2 else "Human Chair Escalation (Level 3)"
+        )
         eff_mode = campaign_mode
         if eff_mode is None and catalog_dir is not None:
             cool_c = next((c for c in read_cool_campaigns(catalog_dir) if c.id == full_id), None)
@@ -3113,7 +3164,9 @@ def _conclude_campaign_impl(
         "outcome_label": outcome_label,
         "conclusion": conclusion,
         "negative_check": negative_check,
-        "stepback_status": "bypassed" if stepback_bypassed else ("hold_downgraded" if stepback_downgraded else "nominal"),
+        "stepback_status": "bypassed"
+        if stepback_bypassed
+        else ("hold_downgraded" if stepback_downgraded else "nominal"),
     }
     if stepback_outcomes:
         concluded_data["stepback_outcomes"] = stepback_outcomes
@@ -3364,12 +3417,24 @@ def review_campaign(
         except duckdb.Error:
             rows = []
     by_id = {r[0]: r for r in rows}
-    if catalog_dir is not None:
+    if catalog_dir is not None and not _log_mode(catalog_dir):
         from bathos.catalog import read_runs
 
         for r in read_runs(catalog_dir):
             if r.campaign_id == campaign_id and r.id not in by_id:
                 by_id[r.id] = (r.id, r.sidecar_mode, r.outcome, r.outcome_is_residual)
+    elif catalog_dir is not None and db is not None:
+        try:
+            extra_rows = db.execute(
+                "SELECT id, sidecar_mode, outcome, outcome_is_residual FROM runs "
+                "WHERE campaign_id = ?",
+                [campaign_id],
+            ).fetchall()
+        except duckdb.Error:
+            extra_rows = []
+        for r in extra_rows:
+            if r[0] and r[0] not in by_id:
+                by_id[r[0]] = r
     rows = list(by_id.values())
 
     if not rows:
@@ -3483,9 +3548,7 @@ def review_campaign(
             from bathos.blast_radius import fold_blast_radius_state_using_conn
 
             blast_radius_status = fold_blast_radius_state_using_conn(db, "campaign", campaign_id)
-            claim_blast_radius_status = fold_blast_radius_state_using_conn(
-                db, "claim", campaign_id
-            )
+            claim_blast_radius_status = fold_blast_radius_state_using_conn(db, "claim", campaign_id)
         else:
             from bathos.blast_radius import fold_blast_radius_state
 
@@ -3516,7 +3579,9 @@ def review_campaign(
                     )
                 if v.estimand_marker:
                     pkg = v.estimand_marker.split(":")[0]
-                    validity_summary["estimand_epochs"].setdefault(pkg, set()).add(v.estimand_marker)
+                    validity_summary["estimand_epochs"].setdefault(pkg, set()).add(
+                        v.estimand_marker
+                    )
             validity_summary["estimand_epochs"] = {
                 k: sorted(v) for k, v in validity_summary["estimand_epochs"].items()
             }
@@ -3563,16 +3628,17 @@ def review_campaign(
             )
             superseded_claims = _collect_claims_from_banners(supersession_banners)
             all_verdicts = discover_verdicts(
-                verdict_workspace_root, include_findings=True, include_docs=True, attach_banners=True
+                verdict_workspace_root,
+                include_findings=True,
+                include_docs=True,
+                attach_banners=True,
             )
             linked_verdicts = [
                 v
                 for v in all_verdicts
                 if any(_id_or_path_matches(campaign_id, cid) for cid in v.campaign_ids)
                 or any(
-                    _id_or_path_matches(rid, v_rid)
-                    for rid in member_run_ids
-                    for v_rid in v.run_ids
+                    _id_or_path_matches(rid, v_rid) for rid in member_run_ids for v_rid in v.run_ids
                 )
             ]
             verdict_summary = {
@@ -3618,7 +3684,13 @@ def review_campaign(
 
         rb_log_mode = _log_mode(catalog_dir)
         rb_fetched = (
-            fetch_member_runs(db, member_run_ids, catalog_dir, log_mode=rb_log_mode)
+            fetch_member_runs(
+                db,
+                member_run_ids,
+                catalog_dir,
+                cool_runs=[] if rb_log_mode else None,
+                log_mode=rb_log_mode,
+            )
             if member_run_ids
             else {}
         )
@@ -3675,7 +3747,9 @@ def review_campaign(
                 "unresolved_undecidable_runs": [
                     {
                         "run_id": u["run"]["id"],
-                        "epistemic_outcome": u["run"].get("metadata", {}).get("epistemic_outcome", {}),
+                        "epistemic_outcome": u["run"]
+                        .get("metadata", {})
+                        .get("epistemic_outcome", {}),
                     }
                     for u in all_blk["unresolved_undecidable_runs"]
                     if scope_matches_target(
@@ -3687,7 +3761,9 @@ def review_campaign(
                 "active_stopped_runs": [
                     {
                         "run_id": s["run"]["id"],
-                        "epistemic_outcome": s["run"].get("metadata", {}).get("epistemic_outcome", {}),
+                        "epistemic_outcome": s["run"]
+                        .get("metadata", {})
+                        .get("epistemic_outcome", {}),
                     }
                     for s in all_blk["active_stopped_runs"]
                     if scope_matches_target(

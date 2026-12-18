@@ -323,9 +323,7 @@ def test_review_campaign_surfaces_blast_radius_status(populated_warm_catalog: Pa
 
     db = duckdb.connect(str(populated_warm_catalog / "bathos.db"))
     try:
-        campaign = create_campaign(
-            db, name="BR Test", project_slug="prolix", mode="exploration"
-        )
+        campaign = create_campaign(db, name="BR Test", project_slug="prolix", mode="exploration")
         runs = db.execute("SELECT id FROM runs WHERE project_slug = 'prolix'").fetchall()
         for (run_id,) in runs:
             add_run_to_campaign(db, campaign.id, run_id)
@@ -1134,7 +1132,9 @@ def test_add_run_to_campaign_flag_on_emits_threshold_set_and_run_added(
 
     monkeypatch.setenv("BTH_CATALOG_DIR", str(tmp_catalog))
     init_catalog(tmp_catalog)
-    compact(tmp_catalog)  # creates the `campaigns`/`campaign_runs` table schema (legacy compact: flag off)
+    compact(
+        tmp_catalog
+    )  # creates the `campaigns`/`campaign_runs` table schema (legacy compact: flag off)
     db = duckdb.connect(str(tmp_catalog / "bathos.db"))
     try:
         # Insert the campaign row directly (flag-off) so this test isolates
@@ -1315,9 +1315,7 @@ def test_conclude_campaign_recovery_insert_flag_off_is_legacy_only(
         )
         campaigns_mod.write_campaign_cool(cool_only, populated_warm_catalog)
 
-        conclude_campaign(
-            db, cool_only.id, "pass", "done", catalog_dir=populated_warm_catalog
-        )
+        conclude_campaign(db, cool_only.id, "pass", "done", catalog_dir=populated_warm_catalog)
 
         row = db.execute(
             "SELECT status, name FROM campaigns WHERE id = ?", [cool_only.id]
@@ -1361,9 +1359,7 @@ def test_conclude_campaign_recovery_insert_flag_on_emits_created_event_only(
             workspace_root=populated_warm_catalog.parent,
         )
 
-        row = db.execute(
-            "SELECT status FROM campaigns WHERE id = ?", [cool_only.id]
-        ).fetchone()
+        row = db.execute("SELECT status FROM campaigns WHERE id = ?", [cool_only.id]).fetchone()
         assert row is None  # no legacy INSERT
 
         lines = _read_jsonl_dir(Path.home() / ".bth" / "log" / "unaffiliated")
@@ -1434,9 +1430,7 @@ hypothesis_ids = ["H_primary", "H_null"]
             db, campaign.id, "pass", "bypassed", workspace_root=tmp_path, force_verdict=True
         )
 
-        row = db.execute(
-            "SELECT claim_mode FROM campaigns WHERE id = ?", [campaign.id]
-        ).fetchone()
+        row = db.execute("SELECT claim_mode FROM campaigns WHERE id = ?", [campaign.id]).fetchone()
         assert row[0] == "bypassed"
         assert not (fake_home / ".bth" / "log" / "unaffiliated").exists()
     finally:
@@ -1459,9 +1453,7 @@ def test_conclude_campaign_claim_bypassed_flag_on_emits_event_only(
         # so it isolates conclude_campaign's own claim_bypassed site below --
         # register_claim/add_run_to_campaign are themselves wired sites (AC-25)
         # and must not confound this test's target event.
-        campaign = create_campaign(
-            db, name="Bypass On", project_slug="prolix", mode="confirmation"
-        )
+        campaign = create_campaign(db, name="Bypass On", project_slug="prolix", mode="confirmation")
         claim_path = tmp_path / "bypass_on.claim.toml"
         claim_path.write_text("""[claim]
 headline = "Test claim"
@@ -1575,7 +1567,9 @@ def test_link_cool_runs_resolves_prefix_and_skips_orphans(tmp_catalog: Path):
         db.close()
 
 
-def test_campaign_member_sidecar_survives_disappeared_tmp_worktree(tmp_catalog: Path, tmp_path: Path):
+def test_campaign_member_sidecar_survives_disappeared_tmp_worktree(
+    tmp_catalog: Path, tmp_path: Path
+):
     """tech_debt #3118: sidecar snapshotted at run/add time survives /tmp worktree removal."""
     import hashlib
     import shutil
@@ -1683,7 +1677,9 @@ def test_conclude_campaign_scope_premises_downgrade_bypass_and_exploration(tmp_p
         cat = ws / "catalog"
         init_catalog(cat)
         compact(cat)
-        (ws / ".bth.toml").write_text(f'[project]\nslug = "proj"\nroot = "."\ncatalog_dir = "{cat}"\n')
+        (ws / ".bth.toml").write_text(
+            f'[project]\nslug = "proj"\nroot = "."\ncatalog_dir = "{cat}"\n'
+        )
 
         sc_dir = ws / "scripts" / "experiments"
         sc_dir.mkdir(parents=True)
@@ -1703,7 +1699,9 @@ def test_conclude_campaign_scope_premises_downgrade_bypass_and_exploration(tmp_p
 
         db = duckdb.connect(str(cat / "bathos.db"))
         try:
-            camp = create_campaign(db, name=f"camp-{mode}", project_slug="proj", mode=mode, catalog_dir=cat)
+            camp = create_campaign(
+                db, name=f"camp-{mode}", project_slug="proj", mode=mode, catalog_dir=cat
+            )
             run_ts = datetime.fromisoformat(camp.started_at) + timedelta(minutes=1)
             run = Run(
                 id=f"run-{mode}-{force_verdict}",
@@ -1735,7 +1733,9 @@ def test_conclude_campaign_scope_premises_downgrade_bypass_and_exploration(tmp_p
                 force_verdict=force_verdict,
                 workspace_root=ws,
             )
-            row = db.execute("SELECT outcome_label, claim_mode FROM campaigns WHERE id = ?", [camp.id]).fetchone()
+            row = db.execute(
+                "SELECT outcome_label, claim_mode FROM campaigns WHERE id = ?", [camp.id]
+            ).fetchone()
             assert row is not None
             assert row[0] == expected_outcome
             if mode == "confirmation" and force_verdict:
@@ -1816,7 +1816,9 @@ def test_conclude_campaign_downgrades_on_parity_regime_scope_differs(
             exit_code=0,
             outcome="pass",
             parity_run_type="literature_parity",
-            metadata=json.dumps({"parity_regime": {"multichain": False, "scored_scope": "designable_only"}}),
+            metadata=json.dumps(
+                {"parity_regime": {"multichain": False, "scored_scope": "designable_only"}}
+            ),
         )
         prod_run = Run(
             id="prod_scope_wide",
@@ -1890,3 +1892,262 @@ parity_run_id = "parity_scope_narrow"
         assert row[0] == "confounded"
     finally:
         db.close()
+
+
+def test_log_mode_campaign_reads_do_not_call_cool_read_runs(
+    populated_warm_catalog: Path, monkeypatch
+):
+    """In log mode, review/union/conclude must read index.db rather than cool Parquet."""
+    from bathos.campaigns import union_campaign_member_ids
+    from bathos.runlog.writer import reset_writers_for_test
+
+    campaign_id = "44444444-4444-4444-4444-444444444444"
+    db = duckdb.connect(str(populated_warm_catalog / "bathos.db"))
+    try:
+        db.execute(
+            "INSERT INTO campaigns (id, project_slug, name, mode, status, started_at) "
+            "VALUES (?, 'prolix', 'Log Mode Reads', 'exploration', 'open', current_timestamp)",
+            [campaign_id],
+        )
+        run_id = db.execute("SELECT id FROM runs LIMIT 1").fetchone()[0]
+        db.execute(
+            "INSERT INTO campaign_runs (campaign_id, run_id) VALUES (?, ?)",
+            [campaign_id, run_id],
+        )
+    finally:
+        db.close()
+
+    monkeypatch.setenv("BTH_LOG_MODE", "1")
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(populated_warm_catalog))
+
+    import inspect
+
+    from bathos.catalog import read_runs as _real_read_runs
+
+    calls: list[int] = []
+
+    def _spy(*args, **kwargs):
+        caller = inspect.currentframe().f_back
+        if caller is not None and caller.f_code.co_filename.endswith("campaigns.py"):
+            calls.append(caller.f_lineno)
+        return _real_read_runs(*args, **kwargs)
+
+    monkeypatch.setattr("bathos.catalog.read_runs", _spy)
+
+    db = duckdb.connect(str(populated_warm_catalog / "bathos.db"))
+    try:
+        review_campaign(db, campaign_id, catalog_dir=populated_warm_catalog)
+        union_campaign_member_ids(db, campaign_id, populated_warm_catalog)
+        conclude_campaign(
+            db,
+            campaign_id,
+            "pass",
+            "done",
+            catalog_dir=populated_warm_catalog,
+            workspace_root=populated_warm_catalog.parent,
+        )
+    finally:
+        db.close()
+        reset_writers_for_test()
+
+    assert calls == []
+
+
+def test_log_mode_claim_bound_conclude_passes_empty_cool_runs(
+    populated_warm_catalog: Path, tmp_path, monkeypatch
+):
+    """Log-mode claim-bound conclude must pass cool_runs=[] so fetch_member_runs skips read_runs()."""
+    from bathos.claim import register_claim
+    from bathos.runlog.writer import reset_writers_for_test
+
+    fake_home = tmp_path / "fake_home"
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    db = duckdb.connect(str(populated_warm_catalog / "bathos.db"))
+    try:
+        campaign = create_campaign(
+            db, name="Log Mode Cool Runs", project_slug="prolix", mode="exploration"
+        )
+        claim_path = tmp_path / "log_mode.claim.toml"
+        claim_path.write_text("""[claim]
+headline = "Test claim"
+kill_condition = "Outcome != expected"
+
+[[hypotheses]]
+id = "H_primary"
+label = "Primary hypothesis"
+
+[[hypotheses]]
+id = "H_null"
+label = "Null hypothesis"
+
+[claim.union_gate]
+[[claim.union_gate.clauses]]
+id = "C_main"
+description = "Main clause"
+hypothesis_ids = ["H_primary", "H_null"]
+""")
+        register_claim(claim_path, campaign.id, db, tmp_path)
+        run_id = db.execute("SELECT id FROM runs LIMIT 1").fetchone()[0]
+        db.execute(
+            "INSERT INTO campaign_runs (campaign_id, run_id) VALUES (?, ?)",
+            [campaign.id, run_id],
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    monkeypatch.setenv("BTH_LOG_MODE", "1")
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(populated_warm_catalog))
+
+    fetch_cool_runs: list[object] = []
+    from bathos.breakdown_gate import fetch_member_runs as _real_fetch_member_runs
+
+    def _spy_fetch(db, run_ids, catalog_dir, *, cool_runs=None, log_mode=False):
+        fetch_cool_runs.append((cool_runs, log_mode))
+        return _real_fetch_member_runs(
+            db, run_ids, catalog_dir, cool_runs=cool_runs, log_mode=log_mode
+        )
+
+    monkeypatch.setattr("bathos.breakdown_gate.fetch_member_runs", _spy_fetch)
+
+    db = duckdb.connect(str(populated_warm_catalog / "bathos.db"))
+    try:
+        conclude_campaign(
+            db,
+            campaign.id,
+            "pass",
+            "done",
+            catalog_dir=populated_warm_catalog,
+            workspace_root=tmp_path,
+        )
+    finally:
+        db.close()
+        reset_writers_for_test()
+
+    assert fetch_cool_runs, "claim-bound conclude must call fetch_member_runs"
+    assert all(cool_runs == [] and log_mode is True for cool_runs, log_mode in fetch_cool_runs)
+
+
+def test_log_mode_remaining_fetch_member_runs_pass_empty_cool_runs(
+    tmp_catalog: Path, tmp_path: Path, monkeypatch
+):
+    """Log-mode add/conclude-ratchet/review must pass cool_runs=[] (never None)."""
+    from dataclasses import asdict
+
+    from bathos.campaigns import Campaign
+    from bathos.runlog.emit import emit_event, run_event_data
+    from bathos.runlog.ingest import run_ingest
+    from bathos.runlog.writer import reset_writers_for_test
+
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(tmp_catalog))
+    init_catalog(tmp_catalog)
+    compact(tmp_catalog)
+
+    campaign_id = "55555555-5555-5555-5555-555555555555"
+    ratchet_campaign_id = "66666666-6666-6666-6666-666666666666"
+    run = Run(
+        project_slug="prolix",
+        command="python x.py",
+        argv=["python", "x.py"],
+        git_hash="abc",
+        git_branch="main",
+        git_dirty=False,
+        status="completed",
+        exit_code=0,
+        outcome="pass",
+    )
+    write_run(run, tmp_catalog)
+    db = duckdb.connect(str(tmp_catalog / "bathos.db"))
+    try:
+        db.execute(
+            "INSERT INTO campaigns (id, project_slug, name, mode, status, started_at) "
+            "VALUES (?, 'prolix', 'Ratchet', 'exploration', 'open', current_timestamp)",
+            [ratchet_campaign_id],
+        )
+        db.execute(
+            "INSERT INTO campaign_runs (campaign_id, run_id) VALUES (?, ?)",
+            [ratchet_campaign_id, run.id],
+        )
+        db.commit()
+    finally:
+        db.close()
+    compact(tmp_catalog)
+
+    monkeypatch.setenv("BTH_LOG_MODE", "1")
+    campaign = Campaign(
+        id=campaign_id,
+        project_slug="prolix",
+        name="Claim Add",
+        mode="exploration",
+        started_at=datetime.now(UTC).isoformat(),
+    )
+    emit_event(
+        kind="campaign.created",
+        entity=[campaign_id],
+        data=asdict(campaign),
+        cwd=tmp_catalog.parent,
+    )
+    emit_event(
+        kind="campaign.claim_bound",
+        entity=[campaign_id],
+        data={"claim_path": "claim.toml", "claim_sha256": "abc"},
+        cwd=tmp_catalog.parent,
+    )
+    emit_event(
+        kind="run.started",
+        entity=[run.id],
+        data=run_event_data(run),
+        cwd=tmp_catalog.parent,
+        hard_fail=True,
+    )
+    emit_event(
+        kind="run.finished",
+        entity=[run.id],
+        data=run_event_data(run),
+        cwd=tmp_catalog.parent,
+    )
+    run_ingest(tmp_catalog)
+
+    fetch_cool_runs: list[object] = []
+    from bathos.breakdown_gate import fetch_member_runs as _real_fetch_member_runs
+
+    def _spy_fetch(db, run_ids, catalog_dir, *, cool_runs=None, log_mode=False):
+        import inspect
+
+        caller = inspect.currentframe().f_back
+        if caller is not None and caller.f_code.co_filename.endswith("campaigns.py"):
+            fetch_cool_runs.append((cool_runs, log_mode, caller.f_lineno))
+        return _real_fetch_member_runs(
+            db, run_ids, catalog_dir, cool_runs=cool_runs, log_mode=log_mode
+        )
+
+    monkeypatch.setattr("bathos.breakdown_gate.fetch_member_runs", _spy_fetch)
+
+    db = duckdb.connect(str(tmp_catalog / "bathos.db"))
+    try:
+        add_run_to_campaign(
+            db, campaign_id, run.id, catalog_dir=tmp_catalog, cwd=tmp_catalog.parent
+        )
+        conclude_campaign(
+            db,
+            ratchet_campaign_id,
+            "pass",
+            "done",
+            catalog_dir=tmp_catalog,
+            workspace_root=tmp_path,
+        )
+        review_campaign(
+            db,
+            ratchet_campaign_id,
+            catalog_dir=tmp_catalog,
+            workspace_root=tmp_path,
+        )
+    finally:
+        db.close()
+        reset_writers_for_test()
+
+    assert len(fetch_cool_runs) >= 3, "add/conclude-ratchet/review must each call fetch_member_runs"
+    assert all(
+        cool_runs == [] and log_mode is True for cool_runs, log_mode, _lineno in fetch_cool_runs
+    )

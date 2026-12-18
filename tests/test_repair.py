@@ -483,7 +483,6 @@ class TestIntegration:
                 del os.environ["BTH_CATALOG_DIR"]
 
 
-
 # =============================================================================
 # TESTS: WARM->COOL RE-EXPORT (P2 Feature)
 # =============================================================================
@@ -631,7 +630,6 @@ class TestReexportFromWarm:
         finally:
             if "BTH_CATALOG_DIR" in os.environ:
                 del os.environ["BTH_CATALOG_DIR"]
-
 
     def test_reexport_from_warm_executes(self, tmp_path: Path):
         """Repair with reexport_from_warm action writes missing runs back to cool.
@@ -782,7 +780,6 @@ class TestReexportFromWarm:
         finally:
             if "BTH_CATALOG_DIR" in os.environ:
                 del os.environ["BTH_CATALOG_DIR"]
-
 
     def test_reexport_compact_preserves_run_count(self, tmp_path: Path):
         """Spec check 3: After repair(from_warm=True), compact() must produce the same run count as original warm DB.
@@ -955,7 +952,6 @@ class TestReexportFromWarm:
             if "BTH_CATALOG_DIR" in os.environ:
                 del os.environ["BTH_CATALOG_DIR"]
 
-
     def test_reexport_idempotent(self, tmp_path: Path):
         """Spec check 4: Re-running repair(from_warm=True) must be a no-op.
 
@@ -1108,7 +1104,6 @@ class TestReexportFromWarm:
             if "BTH_CATALOG_DIR" in os.environ:
                 del os.environ["BTH_CATALOG_DIR"]
 
-
     def test_reexport_null_metadata_warning(self, tmp_path: Path):
         """Spec check 5: Runs with NULL metadata should be skipped and added to manifest.warnings.
 
@@ -1247,7 +1242,6 @@ class TestReexportFromWarm:
         finally:
             if "BTH_CATALOG_DIR" in os.environ:
                 del os.environ["BTH_CATALOG_DIR"]
-
 
     def test_reexport_dry_run_no_files_created(self, tmp_path: Path):
         """Spec: dry_run=True for reexport does not create cool fragments.
@@ -1465,7 +1459,9 @@ class TestCampaignEventLogBackfill:
         catalog = tmp_path / "catalog"
         catalog.mkdir(parents=True)
         cutover_marker_path(catalog).write_text(
-            json.dumps({"at": "2026-01-01T00:00:00Z", "bathos": "test", "attempt": "1", "segments": []})
+            json.dumps(
+                {"at": "2026-01-01T00:00:00Z", "bathos": "test", "attempt": "1", "segments": []}
+            )
         )
         return repo, pid, catalog
 
@@ -1735,3 +1731,49 @@ class TestCampaignEventLogBackfill:
         con.close()
         counts = reconcile_index_campaign_runs(catalog)
         assert counts["deleted_phantom_campaigns"] == 1
+
+
+def test_repair_normalizes_cool_timestamp_string_drift(tmp_path: Path):
+    """Drifted timestamp-as-string fragments are warned and rewritten non-fatally."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from bathos.schema import UTC_TIMESTAMP_TYPE
+    from bathos.verify import verify_cool
+
+    catalog = tmp_path / ".bth" / "catalog"
+    catalog.mkdir(parents=True)
+    init_catalog(catalog)
+    slug_dir = catalog / "runs" / "myslug"
+    slug_dir.mkdir(parents=True, exist_ok=True)
+    frag = slug_dir / "run_drift.parquet"
+    schema = pa.schema(
+        [
+            pa.field("id", pa.string()),
+            pa.field("project_slug", pa.string()),
+            pa.field("timestamp", pa.string()),
+        ]
+    )
+    tbl = pa.table(
+        {
+            "id": ["run_drift"],
+            "project_slug": ["myslug"],
+            "timestamp": ["2026-06-01T12:00:00+00:00"],
+        },
+        schema=schema,
+    )
+    pq.write_table(tbl, frag)
+
+    cool = verify_cool(catalog)
+    assert any("Schema drift" in w for w in cool.warnings)
+
+    actions, _warnings = scan(catalog, tier="cool")
+    assert any(a.action == "normalize_cool_schema" and a.path == str(frag) for a in actions)
+
+    manifest = repair(catalog, tier="cool", dry_run=False)
+    assert any(a.action == "normalize_cool_schema" and not a.dry_run for a in manifest.actions)
+    rewritten = pq.read_table(frag)
+    assert rewritten.schema.field("timestamp").type == UTC_TIMESTAMP_TYPE
+    assert rewritten.column("id")[0].as_py() == "run_drift"
+    ts = rewritten.column("timestamp")[0].as_py()
+    assert ts == datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
