@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from bathos.branch_records import (
     scan_branch_artifacts,
@@ -49,7 +52,9 @@ def _init_repo(root: Path, slug: str = "proj") -> Path:
     _git(root, "init", "-b", "main")
     _git(root, "config", "user.email", "t@t.com")
     _git(root, "config", "user.name", "Test")
-    (root / ".bth.toml").write_text(f'[project]\nslug = "{slug}"\nroot = "{root}"\n', encoding="utf-8")
+    (root / ".bth.toml").write_text(
+        f'[project]\nslug = "{slug}"\nroot = "{root}"\n', encoding="utf-8"
+    )
     (root / "README.md").write_text("base\n", encoding="utf-8")
     _git(root, "add", ".")
     _git(root, "commit", "-m", "base")
@@ -98,10 +103,14 @@ def test_off_head_files_all_5_categories_and_remotes_and_ref_sorting(tmp_path: P
     )
     # Ignored paths
     (ws / "tests" / "fixtures").mkdir(parents=True)
-    (ws / "tests" / "fixtures" / "ignored.bth.toml").write_text('[experiment]\nhypothesis = "X"\n', encoding="utf-8")
+    (ws / "tests" / "fixtures" / "ignored.bth.toml").write_text(
+        '[experiment]\nhypothesis = "X"\n', encoding="utf-8"
+    )
     (ws / ".bth" / "cache").mkdir(parents=True)
     (ws / ".bth" / "cache" / "ignored.toml").write_text("x = 1\n", encoding="utf-8")
-    (ws / "scripts" / "experiments" / "e.bth.12345678.bth.lock.toml").write_text("x = 1\n", encoding="utf-8")
+    (ws / "scripts" / "experiments" / "e.bth.12345678.bth.lock.toml").write_text(
+        "x = 1\n", encoding="utf-8"
+    )
 
     _git(ws, "add", ".")
     _git(ws, "commit", "-m", "feat x artifacts")
@@ -213,11 +222,18 @@ def test_closure_divergence_and_all_history_deleted_artifact(tmp_path: Path):
     _git(ws, "checkout", "main")
 
     rep = scan_branch_records(ws, include_history=True)
-    assert any(d.avenue_id == "branch-only-av" and d.kind == "missing_on_head" for d in rep.closure_divergences)
-    assert any(a.path == ".bth/findings/ephemeral.toml" and a.deleted_on_branch for a in rep.off_head_files)
+    assert any(
+        d.avenue_id == "branch-only-av" and d.kind == "missing_on_head"
+        for d in rep.closure_divergences
+    )
+    assert any(
+        a.path == ".bth/findings/ephemeral.toml" and a.deleted_on_branch for a in rep.off_head_files
+    )
 
 
-def test_ancestor_vs_non_ancestor_campaigns_citations_and_cli_exit_behavior(tmp_path: Path, monkeypatch):
+def test_ancestor_vs_non_ancestor_campaigns_citations_and_cli_exit_behavior(
+    tmp_path: Path, monkeypatch
+):
     ws = _init_repo(tmp_path / "repo", slug="proj-a")
     cat = tmp_path / "catalog"
     init_catalog(cat)
@@ -314,7 +330,9 @@ def test_ancestor_vs_non_ancestor_campaigns_citations_and_cli_exit_behavior(tmp_
     compact(cat)
 
     # Hide r_void via supersession
-    add_supersession_edge("run", r_void.id, "run", r_repl.id, "voided", catalog_dir=cat, workspace_root=ws)
+    add_supersession_edge(
+        "run", r_void.id, "run", r_repl.id, "voided", catalog_dir=cat, workspace_root=ws
+    )
 
     # Campaign containing r_unmerged
     from bathos.index import connect_read
@@ -414,14 +432,18 @@ Cites run:{r_unmerged.id[:8]} and finding:off_f.
     assert json.loads(res_nocheck.stdout)["branch_warning_count"] == 0
 
 
-def test_offline_shallow_unborn_detached_timeout_and_missing_git_resilience(tmp_path: Path, monkeypatch):
+def test_offline_shallow_unborn_detached_timeout_and_missing_git_resilience(
+    tmp_path: Path, monkeypatch
+):
     cat = tmp_path / "catalog"
     init_catalog(cat)
 
     # 1. Non-git directory
     nongit = tmp_path / "nongit"
     nongit.mkdir()
-    (nongit / ".bth.toml").write_text(f'[project]\nslug = "ng"\nroot = "{nongit}"\n', encoding="utf-8")
+    (nongit / ".bth.toml").write_text(
+        f'[project]\nslug = "ng"\nroot = "{nongit}"\n', encoding="utf-8"
+    )
     rep_ng = scan_branch_records(nongit, cat)
     assert rep_ng.git_available is False
     assert rep_ng.branch_warning_count == 0
@@ -434,7 +456,9 @@ def test_offline_shallow_unborn_detached_timeout_and_missing_git_resilience(tmp_
     unborn = tmp_path / "unborn"
     unborn.mkdir()
     _git(unborn, "init")
-    (unborn / ".bth.toml").write_text(f'[project]\nslug = "ub"\nroot = "{unborn}"\n', encoding="utf-8")
+    (unborn / ".bth.toml").write_text(
+        f'[project]\nslug = "ub"\nroot = "{unborn}"\n', encoding="utf-8"
+    )
     rep_ub = scan_branch_records(unborn, cat)
     assert rep_ub.git_available is False
     assert "unborn_head" in rep_ub.notices
@@ -557,9 +581,15 @@ def test_session_start_tail_packing_never_starves_findings_or_collides_with_aler
     for r in (r_conf, r_void, r_repl):
         write_run(r, cat)
 
-    create_finding("q-settled", "Q1?", "A1", [r_conf.id], status="settled", catalog_dir=cat, workspace_root=ws)
-    create_finding("q-recheck", "Q2?", "A2", [r_void.id], status="settled", catalog_dir=cat, workspace_root=ws)
-    add_supersession_edge("run", r_void.id, "run", r_repl.id, "voided", catalog_dir=cat, workspace_root=ws)
+    create_finding(
+        "q-settled", "Q1?", "A1", [r_conf.id], status="settled", catalog_dir=cat, workspace_root=ws
+    )
+    create_finding(
+        "q-recheck", "Q2?", "A2", [r_void.id], status="settled", catalog_dir=cat, workspace_root=ws
+    )
+    add_supersession_edge(
+        "run", r_void.id, "run", r_repl.id, "voided", catalog_dir=cat, workspace_root=ws
+    )
     create_finding("q-open", "Q3?", "", status="open", catalog_dir=cat, workspace_root=ws)
 
     # Many avenues + off-HEAD branch files
@@ -622,3 +652,121 @@ def test_session_start_tail_packing_never_starves_findings_or_collides_with_aler
         )
     )
     assert mcp_chk["ok"] is True
+
+
+def test_scan_catalog_branch_ancestry_surfaces_query_and_toml_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    ws = _init_repo(tmp_path / "repo", slug="proj-a")
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    monkeypatch.chdir(ws)
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(cat))
+    monkeypatch.setenv("BTH_WORKSPACE_ROOT", str(ws))
+    monkeypatch.setenv("BTH_PROJECT_SLUG", "proj-a")
+
+    _git(ws, "checkout", "-b", "feat/unmerged")
+    (ws / "u.txt").write_text("unmerged\n", encoding="utf-8")
+    _git(ws, "add", ".")
+    _git(ws, "commit", "-m", "unmerged work")
+    unmerged_sha = _git(ws, "rev-parse", "HEAD")
+    _git(ws, "checkout", "main")
+
+    write_run(
+        Run(
+            id="22222222-bbbb-2222-2222-222222222222",
+            project_slug="proj-a",
+            command="python u.py",
+            argv=["python", "u.py"],
+            git_hash=unmerged_sha,
+            git_branch="feat/unmerged",
+            git_dirty=False,
+            status="completed",
+            exit_code=0,
+        ),
+        cat,
+    )
+    compact(cat)
+
+    findings = ws / ".bth" / "findings"
+    findings.mkdir(parents=True)
+    (findings / "broken.toml").write_text("this is not toml {{{\n", encoding="utf-8")
+    (ws / ".bth" / "closures.toml").write_text("also not toml [[[\n", encoding="utf-8")
+
+    caplog.set_level(logging.WARNING, logger="bathos.branch_records")
+    scan = scan_catalog_branch_ancestry(ws, cat, project="proj-a")
+    joined = " ".join(scan.notices)
+    assert "broken.toml" in joined or "findings" in joined
+    assert "closures.toml" in joined or "closures" in joined
+    assert any(
+        "toml" in rec.message.lower() or "finding" in rec.message.lower() for rec in caplog.records
+    )
+    assert any(
+        "closure" in rec.message.lower() or "toml" in rec.message.lower() for rec in caplog.records
+    )
+
+    def _boom_runs(*_a, **_k):
+        raise RuntimeError("duckdb lock on list_runs")
+
+    monkeypatch.setattr("bathos.branch_records.list_runs", _boom_runs)
+    caplog.clear()
+    scan_runs = scan_catalog_branch_ancestry(ws, cat, project="proj-a")
+    assert any("list_runs" in n or "catalog" in n.lower() for n in scan_runs.notices)
+    assert any(
+        "list_runs" in rec.message or "catalog" in rec.message.lower() for rec in caplog.records
+    )
+
+    monkeypatch.undo()
+    monkeypatch.chdir(ws)
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(cat))
+    monkeypatch.setenv("BTH_WORKSPACE_ROOT", str(ws))
+    monkeypatch.setenv("BTH_PROJECT_SLUG", "proj-a")
+
+    def _boom_campaigns(*_a, **_k):
+        raise RuntimeError("duckdb lock on list_campaigns")
+
+    monkeypatch.setattr("bathos.campaigns.list_campaigns", _boom_campaigns)
+    caplog.clear()
+    scan_camps = scan_catalog_branch_ancestry(ws, cat, project="proj-a")
+    assert any("list_campaigns" in n or "campaign" in n.lower() for n in scan_camps.notices)
+    assert any(
+        "list_campaigns" in rec.message or "campaign" in rec.message.lower()
+        for rec in caplog.records
+    )
+
+    clean = _init_repo(tmp_path / "clean", slug="proj-clean")
+    clean_scan = scan_catalog_branch_ancestry(clean, cat, project="proj-clean")
+    assert not any("toml" in n.lower() or "closures" in n.lower() for n in clean_scan.notices)
+
+
+def test_scan_catalog_branch_ancestry_malformed_supporting_runs_shape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    ws = _init_repo(tmp_path / "repo", slug="proj-a")
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    monkeypatch.chdir(ws)
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(cat))
+    monkeypatch.setenv("BTH_WORKSPACE_ROOT", str(ws))
+    monkeypatch.setenv("BTH_PROJECT_SLUG", "proj-a")
+
+    findings = ws / ".bth" / "findings"
+    findings.mkdir(parents=True)
+    (findings / "shape.toml").write_text(
+        'id = "finding-shape"\nquestion_slug = "shape"\nstatus = "tentative"\n'
+        "supporting_runs = 1\n",
+        encoding="utf-8",
+    )
+    (ws / ".bth" / "closures.toml").write_text("avenues = 1\n", encoding="utf-8")
+
+    caplog.set_level(logging.WARNING, logger="bathos.branch_records")
+    scan = scan_catalog_branch_ancestry(ws, cat, project="proj-a")
+    joined = " ".join(scan.notices)
+    assert "supporting_runs" in joined
+    assert "avenues" in joined
+    assert any("supporting_runs" in rec.message for rec in caplog.records)
+    assert any("avenues" in rec.message for rec in caplog.records)
+
+    missing_closures = _init_repo(tmp_path / "no-closures", slug="proj-b")
+    missing_scan = scan_catalog_branch_ancestry(missing_closures, cat, project="proj-b")
+    assert not any("closures" in n.lower() for n in missing_scan.notices)

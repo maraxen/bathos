@@ -69,10 +69,7 @@ class FindingsLedger:
         enriched: dict[str, Any] = {**finding, "run_id": run_id}
         finding_sha = hashlib.sha256(canonical_json(enriched).encode("utf-8")).hexdigest()
         record_id = str(
-            finding.get("record_id")
-            or finding.get("seam_id")
-            or finding.get("seam")
-            or run_id
+            finding.get("record_id") or finding.get("seam_id") or finding.get("seam") or run_id
         )
         pair_key = str(finding.get("invariant") or "")
 

@@ -492,3 +492,247 @@ def test_confirmatory_calibration_gate_failures_and_exempt_guards(tmp_path: Path
         parse_sidecar(mismatch_sc), catalog_dir=cat, workspace_root=tmp_path, gate_ready=True
     )
     assert any("convention" in m for _, m in errs3)
+
+
+def _validation_gate_sidecar(path: Path, probe_id: str) -> Path:
+    return _write_sidecar(
+        path,
+        f"""
+        [experiment]
+        stage_name = "validation"
+        hypothesis = "h"
+        [calibration_gate]
+        status = "established"
+        probe_run = "{probe_id}"
+        metrics = ["score"]
+        [outcomes.pass]
+        condition = "score > 0.5"
+        decision = "accept"
+        reasoning = "r"
+        [outcomes.fail]
+        condition = "score <= 0.5"
+        decision = "reject"
+        reasoning = "r"
+        is_residual = true
+        [result_schema]
+        score = "float"
+        """,
+    )
+
+
+def test_calibration_gate_metric_coverage_fails_closed_and_runs_with_db(
+    tmp_path: Path,
+) -> None:
+    cat = tmp_path / "cat"
+    init_catalog(cat)
+    exp_dir = tmp_path / "scripts" / "experiments"
+    exp_dir.mkdir(parents=True)
+
+    empty_metric_sc = _write_sidecar(
+        exp_dir / "empty_metric.bth.toml",
+        """
+        [experiment]
+        stage_name = "calibration"
+        [calibrate]
+        quantity = "snr"
+        baseline_floor_field = "floor"
+        positive_ceiling_field = "ceiling"
+        [result_schema]
+        label = "str"
+        floor = "str"
+        ceiling = "str"
+        """,
+    )
+    empty_metric_probe = _make_cal_run(
+        cat, empty_metric_sc, {"label": "x", "floor": 0.1, "ceiling": 0.9}
+    )
+    target_sc = _validation_gate_sidecar(exp_dir / "target.bth.toml", empty_metric_probe.id)
+    errs, _ = evaluate_calibration_gate(
+        parse_sidecar(target_sc), catalog_dir=cat, workspace_root=tmp_path, gate_ready=True
+    )
+    assert any("do not cover target metric" in m or "not covered" in m for _, m in errs)
+
+    good_sc = _write_sidecar(
+        exp_dir / "good_probe.bth.toml",
+        """
+        [experiment]
+        stage_name = "calibration"
+        [calibrate]
+        quantity = "snr"
+        metric = "other"
+        baseline_floor_field = "floor"
+        positive_ceiling_field = "ceiling"
+        [result_schema]
+        other = "float"
+        floor = "float"
+        ceiling = "float"
+        """,
+    )
+    good_probe = _make_cal_run(cat, good_sc, {"other": 0.8, "floor": 0.1, "ceiling": 0.9})
+    compact(cat)
+    from bathos.index import connect_read
+
+    db = connect_read(cat, read_only=True)
+    try:
+        db_target = _validation_gate_sidecar(exp_dir / "db_target.bth.toml", good_probe.id)
+        db_errs, _ = evaluate_calibration_gate(
+            parse_sidecar(db_target),
+            catalog_dir=None,
+            workspace_root=tmp_path,
+            gate_ready=True,
+            db=db,
+        )
+    finally:
+        db.close()
+    assert any(m == "calibration probe(s) do not cover target metric(s): score" for _, m in db_errs)
+
+
+def test_calibration_gate_unresolvable_sidecar_fails_closed(tmp_path: Path) -> None:
+    cat = tmp_path / "cat"
+    init_catalog(cat)
+    exp_dir = tmp_path / "scripts" / "experiments"
+    exp_dir.mkdir(parents=True)
+    probe_sc = _write_sidecar(
+        exp_dir / "probe.bth.toml",
+        """
+        [experiment]
+        stage_name = "calibration"
+        [calibrate]
+        quantity = "snr"
+        metric = "score"
+        baseline_floor_field = "floor"
+        positive_ceiling_field = "ceiling"
+        [result_schema]
+        score = "float"
+        floor = "float"
+        ceiling = "float"
+        """,
+    )
+    probe = _make_cal_run(cat, probe_sc, {"score": 0.8, "floor": 0.1, "ceiling": 0.9})
+    probe_sc.write_text(
+        probe_sc.read_text(encoding="utf-8") + "\n# edited after the run\n",
+        encoding="utf-8",
+    )
+
+    summary = summarize_calibration_probe(probe.id, cat, workspace_root=tmp_path)
+    assert summary.established is False
+    assert any(
+        "sidecar" in r or "unverifiable" in r or "sha256" in r for r in summary.uncertain_reasons
+    )
+
+    target_sc = _validation_gate_sidecar(exp_dir / "target.bth.toml", probe.id)
+    errs, _ = evaluate_calibration_gate(
+        parse_sidecar(target_sc), catalog_dir=cat, workspace_root=tmp_path, gate_ready=True
+    )
+    assert any(
+        "unverifiable" in m or "sha256" in m or "changed since the run" in m for _, m in errs
+    )
+
+
+def test_calibration_gate_excluded_levels_match_declared_factor_keys(tmp_path: Path) -> None:
+    cat = tmp_path / "cat"
+    init_catalog(cat)
+    exp_dir = tmp_path / "scripts" / "experiments"
+    exp_dir.mkdir(parents=True)
+
+    nested_probe_sc = _write_sidecar(
+        exp_dir / "nested_probe.bth.toml",
+        """
+        [experiment]
+        stage_name = "calibration"
+        [calibrate]
+        quantity = "snr"
+        metric = "score"
+        baseline_floor_field = "floor"
+        positive_ceiling_field = "ceiling"
+        [factors.levels]
+        temp = ["300K", "400K"]
+        [factors.excluded_levels.temp]
+        "400K" = "unstable"
+        [result_schema]
+        score = "float"
+        floor = "float"
+        ceiling = "float"
+        """,
+    )
+    nested_probe = _make_cal_run(cat, nested_probe_sc, {"score": 0.8, "floor": 0.1, "ceiling": 0.9})
+    nested_target = _write_sidecar(
+        exp_dir / "nested_target.bth.toml",
+        f"""
+        [experiment]
+        stage_name = "validation"
+        hypothesis = "h"
+        [calibration_gate]
+        status = "established"
+        probe_run = "{nested_probe.id}"
+        metrics = ["score"]
+        [factors.levels]
+        temp = ["300K", "400K"]
+        [outcomes.pass]
+        condition = "score > 0.5"
+        decision = "accept"
+        reasoning = "r"
+        [outcomes.fail]
+        condition = "score <= 0.5"
+        decision = "reject"
+        reasoning = "r"
+        is_residual = true
+        [result_schema]
+        score = "float"
+        """,
+    )
+    nested_errs, _ = evaluate_calibration_gate(
+        parse_sidecar(nested_target), catalog_dir=cat, workspace_root=tmp_path, gate_ready=True
+    )
+    assert any("excluded" in m for _, m in nested_errs)
+
+    flat_probe_sc = _write_sidecar(
+        exp_dir / "flat_probe.bth.toml",
+        """
+        [experiment]
+        stage_name = "calibration"
+        [calibrate]
+        quantity = "snr"
+        metric = "score"
+        baseline_floor_field = "floor"
+        positive_ceiling_field = "ceiling"
+        [factors.levels]
+        temp = ["300K", "400K"]
+        [factors.excluded_levels]
+        "400K" = "unstable"
+        [result_schema]
+        score = "float"
+        floor = "float"
+        ceiling = "float"
+        """,
+    )
+    flat_probe = _make_cal_run(cat, flat_probe_sc, {"score": 0.8, "floor": 0.1, "ceiling": 0.9})
+    flat_target = _write_sidecar(
+        exp_dir / "flat_target.bth.toml",
+        f"""
+        [experiment]
+        stage_name = "validation"
+        hypothesis = "h"
+        [calibration_gate]
+        status = "established"
+        probe_run = "{flat_probe.id}"
+        metrics = ["score"]
+        [factors.levels]
+        temp = ["300K", "400K"]
+        [outcomes.pass]
+        condition = "score > 0.5"
+        decision = "accept"
+        reasoning = "r"
+        [outcomes.fail]
+        condition = "score <= 0.5"
+        decision = "reject"
+        reasoning = "r"
+        is_residual = true
+        [result_schema]
+        score = "float"
+        """,
+    )
+    flat_errs, _ = evaluate_calibration_gate(
+        parse_sidecar(flat_target), catalog_dir=cat, workspace_root=tmp_path, gate_ready=True
+    )
+    assert any("excluded" in m for _, m in flat_errs)

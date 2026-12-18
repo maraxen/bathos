@@ -80,9 +80,7 @@ def build_matrix(
     }
     if admissibility is not None:
         out["admissibility"] = {
-            inv: (
-                val.to_dict() if isinstance(val, InvariantAdmissibilityResult) else dict(val)
-            )
+            inv: (val.to_dict() if isinstance(val, InvariantAdmissibilityResult) else dict(val))
             for inv, val in admissibility.items()
         }
     return out
