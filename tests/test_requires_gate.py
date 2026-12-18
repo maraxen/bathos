@@ -763,3 +763,11 @@ def test_ablation_stage_blocks_unmet_requires_when_enforced(tmp_path):
     outcome = _check(sc)
     assert outcome.status == "block"
     assert outcome.error_code == GateErrorCode.REQUIRES_UNMET
+
+
+def test_empty_quoted_token_does_not_break_maintenance_exemption():
+    """#4204: an empty quoted argument is data, not a shell control operator."""
+    from bathos.requires_gate import is_maintenance_command_exempt
+
+    assert is_maintenance_command_exempt('uv sync --offline ""') is True
+    assert is_maintenance_command_exempt('nvidia-smi ""') is True

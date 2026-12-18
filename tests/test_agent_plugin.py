@@ -28,9 +28,13 @@ def test_packaged_snapshot_matches_manifest() -> None:
     from cisternal.cli import app
 
     argv = [
-        "assets", "snapshot", "--check",
-        "--manifest", str(ROOT / ".praxia" / "manifest.toml"),
-        "--out", str(ROOT / "src" / "bathos" / "agent_plugin.json"),
+        "assets",
+        "snapshot",
+        "--check",
+        "--manifest",
+        str(ROOT / ".praxia" / "manifest.toml"),
+        "--out",
+        str(ROOT / "src" / "bathos" / "agent_plugin.json"),
     ]
     assert _exit_code(app, argv) == 0, "agent_plugin.json is stale; see module docstring"
 

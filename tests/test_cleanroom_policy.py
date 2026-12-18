@@ -1412,3 +1412,110 @@ url = "github.example.com/upstream/ledger-lib"
     )
     assert os.path.realpath(good_file) in bcmd
     assert str(evil_symlink) not in bcmd
+
+
+def _mark_worktree(fx: dict[str, Any], tmp_path: Path, record_id: str) -> Path:
+    policy_file = tmp_path / f"{record_id}.policy.toml"
+    gen = generate_cleanroom_policy(
+        record_id=record_id,
+        mode="enforce",
+        worktree=fx["worktree"],
+        upstream_checkouts=[fx["upstream_real"]],
+        upstream_packages=["upstream-pkg"],
+        parity_store_root=fx["store"].root,
+        verifier_only_toml_dir=fx["verifier_toml_dir"],
+        fingerprint_store_root=fx["fingerprint_store"],
+        home_dir=fx["home"],
+        policy_path=policy_file,
+    )
+    policy_file.write_text(gen.toml_text, encoding="utf-8")
+    write_cleanroom_marker(
+        fx["worktree"],
+        record_id=record_id,
+        deny_policy_sha256=gen.sha256,
+        mode="enforce",
+        policy_path=policy_file,
+        parity_store=fx["store"].root,
+    )
+    return policy_file
+
+
+def test_marked_worktree_missing_session_id_does_not_silently_allow(
+    tmp_path: Path,
+) -> None:
+    """CR-02: an active marker with empty session_id must deny or log, never silently allow."""
+    fx = _setup_cleanroom_fixture(tmp_path)
+    _mark_worktree(fx, tmp_path, "rec-cr02")
+    res = evaluate_cleanroom_hook(
+        {
+            "session_id": "",
+            "tool_name": "Read",
+            "tool_input": {"file_path": str(fx["worktree"] / "src" / "impl.py")},
+            "cwd": str(fx["worktree"]),
+        },
+        store=fx["store"],
+    )
+    assert res.active is True
+    assert res.allowed is False
+    assert res.hook_output is not None
+    assert res.hook_output["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_marked_worktree_ambiguous_cwd_does_not_silently_allow(tmp_path: Path) -> None:
+    """CR-02: an active marker with unusable cwd must not silently bypass."""
+    fx = _setup_cleanroom_fixture(tmp_path)
+    _mark_worktree(fx, tmp_path, "rec-cr02-cwd")
+    res = evaluate_cleanroom_hook(
+        {
+            "session_id": "sess-cr02-cwd",
+            "tool_name": "Read",
+            "tool_input": {"file_path": str(fx["upstream_real"] / "secret_ref.py")},
+            "cwd": str(tmp_path / "does-not-exist"),
+        },
+        store=fx["store"],
+    )
+    assert res.active is True
+    assert res.allowed is False
+    assert res.hook_output is not None
+    assert res.hook_output["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_cleanroom_hook_fast_path_exits_zero_without_marker(tmp_path: Path) -> None:
+    from bathos.hooks import cleanroom_hook
+
+    payload = {
+        "cwd": str(tmp_path),
+        "session_id": "sess-fast",
+        "tool_name": "Read",
+        "tool_input": {"file_path": str(tmp_path / "a.py")},
+    }
+    assert cleanroom_hook.run(payload) is None
+
+
+def test_cleanroom_hook_denies_when_marker_active_and_eval_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bathos.hooks import cleanroom_hook
+
+    fx = _setup_cleanroom_fixture(tmp_path)
+    _mark_worktree(fx, tmp_path, "rec-hook-fail")
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("policy exploded")
+
+    monkeypatch.setattr(cleanroom_hook, "_evaluate_active", _boom)
+    out = cleanroom_hook.run(
+        {
+            "cwd": str(fx["worktree"]),
+            "session_id": "sess-hook-fail",
+            "tool_name": "Read",
+            "tool_input": {"file_path": str(fx["upstream_real"] / "secret_ref.py")},
+        }
+    )
+    assert out is not None
+    spec = out["hookSpecificOutput"]
+    assert spec["permissionDecision"] == "deny"
+    assert (
+        "fail" in spec["permissionDecisionReason"].lower()
+        or "error" in spec["permissionDecisionReason"].lower()
+    )

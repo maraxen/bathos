@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -35,6 +37,112 @@ def _cap_context(text: object, cap: int = BYTE_CAP) -> object:
     return "\n".join(kept)
 
 
+MARKER_NAME = ".bathos-cleanroom.toml"
+_PIN_PREFIX = "bathos=="
+
+
+def _diag(message: str) -> None:
+    sys.stderr.write(f"bth-session-start-hook: {message}\n")
+
+
+def _find_cleanroom_marker(start_dir: Path) -> Path | None:
+    try:
+        curr = start_dir.resolve()
+    except OSError as exc:
+        _diag(f"could not resolve cwd {start_dir}: {exc}")
+        return None
+    for directory in (curr, *curr.parents):
+        cand = directory / MARKER_NAME
+        if cand.is_file():
+            return cand
+        if os.path.lexists(directory / ".git"):
+            return None
+    return None
+
+
+def _maybe_latch_cleanroom(payload: dict, start_dir: Path) -> None:
+    marker = _find_cleanroom_marker(start_dir)
+    if marker is None:
+        return
+    session_id = str(payload.get("session_id") or "").strip()
+    if not session_id:
+        _diag(
+            f"{MARKER_NAME} found at {marker} but session_id is missing; "
+            "clean-room policy was not latched"
+        )
+        return
+    bth = shutil.which("bth")
+    if bth is None:
+        _diag("bth is not on PATH; cannot latch clean-room session")
+        return
+    worktree = str(marker.parent)
+    try:
+        proc = subprocess.run(
+            [
+                bth,
+                "cleanroom",
+                "policy",
+                "latch",
+                "--session-id",
+                session_id,
+                "--worktree",
+                worktree,
+            ],
+            cwd=worktree,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        _diag(f"clean-room latch failed: {exc}")
+        return
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:300]
+        _diag(f"clean-room latch exited {proc.returncode}: {detail}")
+
+
+def _warn_mcp_version_skew() -> None:
+    """Light stdlib scan of exported MCP configs for a stale bathos== pin."""
+    try:
+        from importlib.metadata import version as pkg_version
+
+        installed = pkg_version("bathos")
+    except Exception:  # noqa: BLE001
+        return
+    home = Path.home()
+    candidates = [
+        home / ".gemini" / "config" / "plugins" / "bathos" / "mcp_config.json",
+        home / ".claude.json",
+    ]
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            _diag(f"could not read MCP config {path}: {exc}")
+            continue
+        servers = data.get("mcpServers") if isinstance(data, dict) else None
+        if not isinstance(servers, dict):
+            continue
+        bathos_cfg = servers.get("bathos")
+        if not isinstance(bathos_cfg, dict):
+            continue
+        args = bathos_cfg.get("args") or []
+        if not isinstance(args, list):
+            continue
+        for arg in args:
+            text = str(arg)
+            if text.startswith(_PIN_PREFIX):
+                pinned = text[len(_PIN_PREFIX) :]
+                    if pinned and pinned != installed:
+                        _diag(
+                            f"MCP version skew: {path} pins bathos=={pinned} "
+                            f"but installed bathos is {installed}"
+                        )
+
+
 def _find_cache_file(start_dir: Path) -> Path | None:
     env_root = os.environ.get("BTH_WORKSPACE_ROOT")
     if env_root:
@@ -42,7 +150,11 @@ def _find_cache_file(start_dir: Path) -> Path | None:
         if p.is_file():
             return p
 
-    curr = start_dir.resolve()
+    try:
+        curr = start_dir.resolve()
+    except OSError as exc:
+        _diag(f"could not resolve cwd {start_dir}: {exc}")
+        return None
     for d in [curr, *curr.parents]:
         cand = d / ".bth" / "cache" / "session_start.json"
         if cand.is_file():
@@ -63,24 +175,39 @@ def _find_cache_file(start_dir: Path) -> Path | None:
                         cand = commondir.parent / ".bth" / "cache" / "session_start.json"
                         if cand.is_file():
                             return cand
-            except Exception:  # noqa: S110  # fail-open stdlib hook; avoid logging overhead/stderr noise
-                pass
+            except OSError as exc:
+                _diag(f"could not read git worktree metadata at {git_file}: {exc}")
+            except Exception as exc:  # noqa: BLE001
+                _diag(f"git-root cache lookup failed at {d}: {type(exc).__name__}: {exc}")
     return None
 
 
 def main() -> None:
     try:
-        payload = {}
+        payload: dict = {}
         if not sys.stdin.isatty():
             try:
                 raw = sys.stdin.read()
                 if raw.strip():
-                    payload = json.loads(raw)
-            except Exception:  # noqa: S110  # fail-open stdlib hook; avoid logging overhead/stderr noise
-                pass
+                    loaded = json.loads(raw)
+                    if isinstance(loaded, dict):
+                        payload = loaded
+                    else:
+                        _diag("stdin JSON is not an object")
+            except json.JSONDecodeError as exc:
+                _diag(f"malformed stdin JSON: {exc}")
+            except OSError as exc:
+                _diag(f"could not read stdin: {exc}")
 
         cwd_str = payload.get("cwd") if isinstance(payload, dict) else None
-        start_dir = Path(cwd_str).resolve() if cwd_str else Path.cwd()
+        try:
+            start_dir = Path(cwd_str).resolve() if cwd_str else Path.cwd()
+        except OSError as exc:
+            _diag(f"could not resolve session cwd: {exc}")
+            start_dir = Path.cwd()
+
+        _maybe_latch_cleanroom(payload, start_dir)
+        _warn_mcp_version_skew()
 
         cache_path = _find_cache_file(start_dir)
         if cache_path is None or not cache_path.is_file():
@@ -95,12 +222,14 @@ def main() -> None:
                 sys.stdout.write(json.dumps(data) + "\n")
             elif "additionalContext" in data:
                 sys.stdout.write(
-                    json.dumps({
-                        "hookSpecificOutput": {
-                            "hookEventName": "SessionStart",
-                            "additionalContext": _cap_context(data["additionalContext"]),
+                    json.dumps(
+                        {
+                            "hookSpecificOutput": {
+                                "hookEventName": "SessionStart",
+                                "additionalContext": _cap_context(data["additionalContext"]),
+                            }
                         }
-                    })
+                    )
                     + "\n"
                 )
         sys.exit(0)

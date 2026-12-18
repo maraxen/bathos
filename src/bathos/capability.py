@@ -20,6 +20,8 @@ data-presence check would always read "not live" and be useless for its own stat
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,6 +52,71 @@ class CapabilityReport:
     commit_source: str = ""
     parity_ring: int = PARITY_RING
     capabilities: tuple[str, ...] = PARITY_CAPABILITIES
+    warnings: tuple[str, ...] = ()
+
+
+_BATHOS_PIN_RE = re.compile(r"^bathos==([A-Za-z0-9_.+-]+)$")
+
+
+def _mcp_config_paths(home: Path) -> list[Path]:
+    paths = [
+        home / ".gemini" / "config" / "plugins" / "bathos" / "mcp_config.json",
+        home / ".claude.json",
+    ]
+    plugins = home / ".claude" / "plugins"
+    if plugins.is_dir():
+        paths.extend(sorted(plugins.rglob("mcp*.json")))
+    return paths
+
+
+def _pinned_bathos_versions(config_path: Path) -> list[str]:
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return []
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    if not isinstance(servers, dict):
+        return []
+    pinned: list[str] = []
+    for server in servers.values():
+        if not isinstance(server, dict):
+            continue
+        args = server.get("args") or []
+        if not isinstance(args, list):
+            continue
+        for arg in args:
+            match = _BATHOS_PIN_RE.match(str(arg))
+            if match:
+                pinned.append(match.group(1))
+        command = str(server.get("command") or "")
+        match = _BATHOS_PIN_RE.match(command)
+        if match:
+            pinned.append(match.group(1))
+    return pinned
+
+
+def detect_mcp_version_skew(
+    *,
+    home: Path | None = None,
+    installed_version: str | None = None,
+) -> list[dict[str, str]]:
+    """Return exported MCP configs whose ``bathos==<ver>`` pin differs from this install."""
+    root = Path.home() if home is None else Path(home)
+    installed = installed_version or get_bathos_identity().version
+    findings: list[dict[str, str]] = []
+    for path in _mcp_config_paths(root):
+        if not path.is_file():
+            continue
+        for pinned in _pinned_bathos_versions(path):
+            if pinned != installed:
+                findings.append(
+                    {
+                        "path": str(path),
+                        "pinned_version": pinned,
+                        "installed_version": installed,
+                    }
+                )
+    return findings
 
 
 def _warm_runs_columns(catalog_dir: Path) -> set[str] | None:
@@ -103,6 +170,16 @@ def probe_capabilities(catalog_dir: Path) -> CapabilityReport:
     seed_live, missing = check_seed_live(catalog_dir)
     stats_live, reason = check_stats_battery_live()
     identity = get_bathos_identity()
+    warnings: list[str] = []
+    try:
+        for item in detect_mcp_version_skew(installed_version=identity.version):
+            warnings.append(
+                "MCP version skew: "
+                f"{item['path']} pins bathos=={item['pinned_version']} "
+                f"but installed bathos is {item['installed_version']}"
+            )
+    except OSError:
+        pass
     return CapabilityReport(
         seed_live=seed_live,
         missing_seed_columns=missing,
@@ -114,6 +191,7 @@ def probe_capabilities(catalog_dir: Path) -> CapabilityReport:
         commit_source=identity.commit_source,
         parity_ring=identity.parity_ring,
         capabilities=identity.capabilities,
+        warnings=tuple(warnings),
     )
 
 
@@ -159,5 +237,6 @@ __all__ = [
     "check_capability_requirements",
     "check_seed_live",
     "check_stats_battery_live",
+    "detect_mcp_version_skew",
     "probe_capabilities",
 ]

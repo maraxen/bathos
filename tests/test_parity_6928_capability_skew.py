@@ -192,7 +192,12 @@ def test_identity_vcs_direct_url_and_wheel_release_and_not_found() -> None:
     fake_vcs = SimpleNamespace(
         version="0.18.0",
         read_text=lambda name: (
-            json.dumps({"url": "https://github.com/maraxen/bathos", "vcs_info": {"vcs": "git", "commit_id": vcs_sha}})
+            json.dumps(
+                {
+                    "url": "https://github.com/maraxen/bathos",
+                    "vcs_info": {"vcs": "git", "commit_id": vcs_sha},
+                }
+            )
             if name == "direct_url.json"
             else None
         ),
@@ -244,7 +249,9 @@ def test_capability_probe_cli_and_mcp_short_circuit_without_duckdb() -> None:
     assert ident.commit is not None
 
     with (
-        patch("bathos.capability.probe_capabilities", side_effect=AssertionError("must not probe DB")),
+        patch(
+            "bathos.capability.probe_capabilities", side_effect=AssertionError("must not probe DB")
+        ),
         patch("bathos.index.connect_read", side_effect=AssertionError("must not open duckdb")),
     ):
         res = runner.invoke(
@@ -267,9 +274,7 @@ def test_capability_probe_cli_and_mcp_short_circuit_without_duckdb() -> None:
         assert payload["bathos_commit"] == ident.commit
 
         # Mismatched ring / capability / commit fail fast with capability_skew
-        bad_ring = runner.invoke(
-            app, ["capability-probe", "--require-parity-ring", "99", "--json"]
-        )
+        bad_ring = runner.invoke(app, ["capability-probe", "--require-parity-ring", "99", "--json"])
         assert bad_ring.exit_code == 1
         assert json.loads(bad_ring.stdout)["error_code"] == "capability_skew"
 
@@ -286,7 +291,9 @@ def test_capability_probe_cli_and_mcp_short_circuit_without_duckdb() -> None:
         assert json.loads(bad_commit.stdout)["error_code"] == "capability_skew"
 
         # MCP sync + async wrapper short-circuit identically
-        mcp_ok = capability_probe_tool(require_parity_ring=1, require_capabilities="parity_amend_wp04")
+        mcp_ok = capability_probe_tool(
+            require_parity_ring=1, require_capabilities="parity_amend_wp04"
+        )
         assert mcp_ok["ok"] is True
         mcp_fail = asyncio.run(
             mcp_capability_probe_tool(require_parity_ring=99, require_capabilities="missing_cap")
@@ -304,6 +311,72 @@ def test_capability_probe_default_includes_identity_and_catalog(tmp_catalog: Pat
     assert res["parity_ring"] == 1
     assert "parity_sealed_dump_v1" in res["capabilities"]
     assert res["seed_live"] is False
+
+
+def test_detect_mcp_version_skew_reports_pinned_bathos_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4180: exported MCP configs pinning bathos==<old> must be reported against the install."""
+    import bathos
+    from bathos.capability import detect_mcp_version_skew
+
+    home = tmp_path / "home"
+    gemini = home / ".gemini" / "config" / "plugins" / "bathos"
+    gemini.mkdir(parents=True)
+    (gemini / "mcp_config.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "bathos": {
+                        "command": "uvx",
+                        "args": ["--from", "bathos==0.0.1", "bth-mcp"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    claude = home / ".claude.json"
+    claude.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "bathos": {
+                        "command": "uvx",
+                        "args": ["--from", f"bathos=={bathos.__version__}", "bth-mcp"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    plugin_dir = home / ".claude" / "plugins" / "marketplaces" / "bathos"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "bathos": {
+                        "command": "uvx",
+                        "args": ["--from", "bathos==0.1.0", "bth-mcp"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    findings = detect_mcp_version_skew(home=home, installed_version=bathos.__version__)
+    pinned = {(item["path"], item["pinned_version"]) for item in findings}
+    assert any(ver == "0.0.1" for _path, ver in pinned)
+    assert any(ver == "0.1.0" for _path, ver in pinned)
+    assert all(item["installed_version"] == bathos.__version__ for item in findings)
+    assert all(item["pinned_version"] != bathos.__version__ for item in findings)
+
+    monkeypatch.setenv("HOME", str(home))
+    report = probe_capabilities(tmp_path / "catalog")
+    warnings = getattr(report, "warnings", ())
+    assert warnings, "probe_capabilities must surface MCP version-skew warnings"
 
 
 # ---------------------------------------------------------------------------
@@ -488,7 +561,12 @@ def test_bth_submit_single_string_parity_wraps_probe(
     (exp_dir / "exp.py").write_text("print(1)\n", encoding="utf-8")
     (exp_dir / "exp.bth.toml").write_text(_PARITY_SIDECAR, encoding="utf-8")
 
-    submit_ret = {"slurm_job_id": "777", "script_path": "/tmp/j.sh", "preset_used": {}, "job_name": "j"}
+    submit_ret = {
+        "slurm_job_id": "777",
+        "script_path": "/tmp/j.sh",
+        "preset_used": {},
+        "job_name": "j",
+    }
     with (
         patch("bathos.cluster.push_project"),
         patch("bathos.cluster.submit_job", return_value=submit_ret) as mock_submit,
@@ -580,16 +658,24 @@ def test_runner_check1_refuses_pre_probe_pre_spawn(
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / ".bth.toml").write_text(f'[project]\nslug = "testproj"\nroot = "{repo}"\n', encoding="utf-8")
-    (repo / "demo.parity.bth.toml").write_text('[parity]\nrecord_id = "demo-parity-v1"\n', encoding="utf-8")
+    (repo / ".bth.toml").write_text(
+        f'[project]\nslug = "testproj"\nroot = "{repo}"\n', encoding="utf-8"
+    )
+    (repo / "demo.parity.bth.toml").write_text(
+        '[parity]\nrecord_id = "demo-parity-v1"\n', encoding="utf-8"
+    )
     marker = tmp_path / "spawned.txt"
     script = repo / "exp.py"
-    script.write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n", encoding="utf-8")
+    script.write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n", encoding="utf-8"
+    )
     sc = repo / "exp.bth.toml"
     sc.write_text(_PARITY_SIDECAR + "min_parity_ring = 99\n", encoding="utf-8")
 
     monkeypatch.setenv("BTH_PARITY_STORE", "none")
-    with patch("bathos.env_capture.capture_env", side_effect=AssertionError("must fail before probe")):
+    with patch(
+        "bathos.env_capture.capture_env", side_effect=AssertionError("must fail before probe")
+    ):
         rc = run_script(
             [sys.executable, str(script)],
             "testproj",
@@ -624,8 +710,12 @@ def test_runner_check2_refuses_stale_ring0_wheel_and_skewed_child_before_spawn(
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / ".bth.toml").write_text(f'[project]\nslug = "testproj"\nroot = "{repo}"\n', encoding="utf-8")
-    (repo / "demo.parity.bth.toml").write_text('[parity]\nrecord_id = "demo-parity-v1"\n', encoding="utf-8")
+    (repo / ".bth.toml").write_text(
+        f'[project]\nslug = "testproj"\nroot = "{repo}"\n', encoding="utf-8"
+    )
+    (repo / "demo.parity.bth.toml").write_text(
+        '[parity]\nrecord_id = "demo-parity-v1"\n', encoding="utf-8"
+    )
     marker = tmp_path / "spawned.txt"
     script = repo / "exp.py"
     script.write_text(
@@ -684,7 +774,10 @@ def test_runner_check2_refuses_stale_ring0_wheel_and_skewed_child_before_spawn(
         )
     assert rc == 1
     assert not marker.exists()
-    assert json.loads(capsys.readouterr().err.strip().splitlines()[-1])["error_code"] == "capability_skew"
+    assert (
+        json.loads(capsys.readouterr().err.strip().splitlines()[-1])["error_code"]
+        == "capability_skew"
+    )
 
     # 2. Shadowed child with mismatched commit
     skewed_child = {
@@ -726,7 +819,9 @@ def test_runner_check2_refuses_stale_ring0_wheel_and_skewed_child_before_spawn(
     assert not marker.exists()
 
     # 4. allow_child_version_skew = true IS allowed in exploratory mode
-    sc.write_text(_EXPLORATORY_PARITY_SIDECAR + "allow_child_version_skew = true\n", encoding="utf-8")
+    sc.write_text(
+        _EXPLORATORY_PARITY_SIDECAR + "allow_child_version_skew = true\n", encoding="utf-8"
+    )
     with patch("bathos.env_capture.capture_env", return_value=_fake_capture(stale_child)):
         rc4 = run_script(
             [sys.executable, str(script)],
@@ -798,7 +893,11 @@ def test_grader_run_env_fields_extracts_bathos_only_when_present(tmp_path: Path)
         {
             "schema": "bathos.env_blob/1",
             "git": {"status": "captured"},
-            "bathos": {"status": "captured", "launcher": ident_dict, "child": {"status": "captured"}},
+            "bathos": {
+                "status": "captured",
+                "launcher": ident_dict,
+                "child": {"status": "captured"},
+            },
         }
     )
     blob_only_sha = store.put_bytes(blob_only)
@@ -855,7 +954,12 @@ def test_grade_parity_record_emits_bathos_fields_conditionally(
     decl_sha = hashlib.sha256(decl_path.read_bytes()).hexdigest()
     c = decl["cell_plan"][0]
     cell_id = compute_cell_id(
-        c["component_id"], c["use_id"], c["knob_setting"], c["axis_value"], c["data_tier"], c["pairing"]
+        c["component_id"],
+        c["use_id"],
+        c["knob_setting"],
+        c["axis_value"],
+        c["data_tier"],
+        c["pairing"],
     )
     declare_parity_record(decl_path, parity_store=store, repo_root=repo)
 

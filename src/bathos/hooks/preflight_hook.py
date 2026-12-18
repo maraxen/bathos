@@ -70,6 +70,7 @@ _PYTHON_VALUE_FLAGS = {"-W", "-X"}
 _MYXCEL_BOOL_FLAGS = {"-v", "--verbose", "-q", "--quiet", "--json", "--debug", "--dry-run"}
 CONTROL = {";", "&&", "||", "|", "&", "(", ")", ";;", "|&"}
 MYXCEL_SUBMIT = {"submit-job", "submit_job"}
+_SHELLS = {"sh", "bash", "zsh", "dash"}
 
 
 class HookInternalError(Exception):
@@ -88,7 +89,7 @@ def _segment_tokens(text: str) -> list[list[str]]:
             tokens = line.split()
         current: list[str] = []
         for tok in tokens:
-            if tok in CONTROL or set(tok) <= set(";&|()"):
+            if tok in CONTROL or (tok and set(tok) <= set(";&|()")):
                 if current:
                     segments.append(current)
                 current = []
@@ -226,14 +227,75 @@ def _job_command_for_segment(tokens: list[str]) -> str | None:
     return None
 
 
+def _command_substitutions(text: str) -> list[str]:
+    """Return inner command strings from `$(...)` and backtick substitutions."""
+    found: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text.startswith("$(", i):
+            depth = 1
+            j = i + 2
+            while j < n and depth:
+                if text.startswith("$(", j):
+                    depth += 1
+                    j += 2
+                    continue
+                if text[j] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        found.append(text[i + 2 : j])
+                        break
+                j += 1
+            i = j + 1
+            continue
+        if text[i] == "`":
+            j = text.find("`", i + 1)
+            if j != -1:
+                found.append(text[i + 1 : j])
+                i = j + 1
+                continue
+        i += 1
+    return found
+
+
+def _nested_shell_command(tokens: list[str]) -> str | None:
+    """The `-c` script of `sh`/`bash`/`zsh`/`dash`, including combined flags like `-lc`."""
+    idx = _command_word_index(tokens)
+    if idx is None:
+        return None
+    word = os.path.basename(tokens[idx])
+    if word not in _SHELLS:
+        return None
+    k = idx + 1
+    while k < len(tokens):
+        tok = tokens[k]
+        if tok == "--":
+            return None
+        if tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]):
+            if k + 1 < len(tokens):
+                return tokens[k + 1]
+            return None
+        if tok.startswith("-"):
+            k += 1
+            continue
+        return None
+    return None
+
+
 def submission_commands(tool_name: str, tool_input: dict[str, Any]) -> list[str]:
     """Job command strings for every submission this tool call makes. Empty when there are none."""
     if tool_name == BASH_TOOL:
         command = tool_input.get("command")
         if not isinstance(command, str):
             return []
-        found = []
+        found: list[str] = []
+        for inner in _command_substitutions(command):
+            found.extend(submission_commands(BASH_TOOL, {"command": inner}))
         for tokens in _segment_tokens(command):
+            nested = _nested_shell_command(tokens)
+            if nested:
+                found.extend(submission_commands(BASH_TOOL, {"command": nested}))
             job = _job_command_for_segment(tokens)
             if job is not None:
                 found.append(job)

@@ -427,6 +427,48 @@ def test_hk04_non_submit_myxcel_with_flag_value_is_ignored():
     assert hook.submission_commands("Bash", {"command": "myxcel status --note submit-job"}) == []
 
 
+def test_empty_quoted_token_is_not_a_shell_control_operator():
+    """F-L1176-6: `""` must stay an argument, not split the sbatch segment."""
+    jobs = hook.submission_commands("Bash", {"command": 'sbatch job.sh "" extra'})
+    assert len(jobs) == 1
+    assert "job.sh" in jobs[0]
+    assert "extra" in jobs[0]
+
+
+@pytest.mark.parametrize(
+    "bash_cmd",
+    [
+        "timeout 60 sbatch job.sh",
+        "nice -n 5 sbatch job.sh",
+        "env -i sbatch job.sh",
+        "env FOO=1 sbatch job.sh",
+        'timeout 60 myxcel submit-job --command "uv run python scripts/experiments/x.py"',
+    ],
+)
+def test_wrapper_options_and_arguments_still_find_the_submit_command(bash_cmd):
+    jobs = hook.submission_commands("Bash", {"command": bash_cmd})
+    assert jobs, f"{bash_cmd!r} was not detected as a submission"
+
+
+@pytest.mark.parametrize(
+    "bash_cmd, expected_substr",
+    [
+        ('sh -c "sbatch job.sh"', "job.sh"),
+        ('bash -c "sbatch job.sh"', "job.sh"),
+        (
+            "bash -c 'myxcel submit-job --command \"uv run python scripts/experiments/x.py\"'",
+            "x.py",
+        ),
+        ("echo $(sbatch job.sh)", "sbatch"),
+        ('echo "$(sbatch job.sh)"', "sbatch"),
+    ],
+)
+def test_nested_shell_and_command_substitution_submissions_are_detected(bash_cmd, expected_substr):
+    jobs = hook.submission_commands("Bash", {"command": bash_cmd})
+    assert jobs, f"{bash_cmd!r} nested submission was not detected"
+    assert any(expected_substr in job for job in jobs)
+
+
 def test_submit_maintenance_command_still_blocked_with_targeted_hint(tmp_path, monkeypatch):
     from unittest.mock import patch
 

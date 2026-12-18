@@ -109,9 +109,7 @@ def _read_state(managed_dir: Path) -> dict | None:
     return json.loads(state_path.read_text())
 
 
-def install_managed_hooks(
-    repo_root: Path, managed_dir: Path, hook_scripts: dict[str, str]
-) -> None:
+def install_managed_hooks(repo_root: Path, managed_dir: Path, hook_scripts: dict[str, str]) -> None:
     """Point `core.hooksPath` at `managed_dir`, preserving whatever hooks were
     already active.
 
@@ -161,8 +159,7 @@ def install_managed_hooks(
         original = chain_source_dir / name
         if original.exists() and name in preexisting_names:
             content = (
-                f"#!/bin/sh\n{_shell_quote(str(original))} \"$@\" || true\n"
-                f"{_strip_shebang(script)}"
+                f'#!/bin/sh\n{_shell_quote(str(original))} "$@" || true\n{_strip_shebang(script)}'
             )
         else:
             content = script
@@ -174,7 +171,13 @@ def install_managed_hooks(
         link = managed_dir / name
         if link.exists() or link.is_symlink():
             link.unlink()
-        link.symlink_to(original.resolve())
+        # Keep `$0` as the original hook path for multi-hook dispatchers. Resolving a
+        # symlink would make `$0` the dispatcher target (e.g. `_dispatch`) instead of
+        # the hook name (`pre-commit`, `commit-msg`, ...).
+        if original.is_symlink():
+            link.symlink_to(original)
+        else:
+            link.symlink_to(original.resolve())
 
     subprocess.run(
         ["git", "config", "core.hooksPath", str(managed_dir)],

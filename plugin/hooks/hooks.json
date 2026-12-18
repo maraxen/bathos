@@ -4,6 +4,15 @@
       {
         "hooks": [
           {
+            "command": "bth-cleanroom-hook",
+            "type": "command"
+          }
+        ],
+        "matcher": ".*"
+      },
+      {
+        "hooks": [
+          {
             "command": "bth-preflight-hook",
             "type": "command"
           }
