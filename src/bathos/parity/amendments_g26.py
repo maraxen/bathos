@@ -2023,6 +2023,8 @@ def _evaluate_route_v_repro_floor(
     impl_file_hashes: set[str],
     impl_output_shas: set[str],
     impl_run_ids: frozenset[str],
+    decl_path: Path | None = None,
+    prefer_cas_metrics: bool = False,
 ) -> AmendmentEntry:
     """Recompute ``reference_repro_floor`` between two independent reference-only runs on registered inputs."""
     use_id = str(entry.evidence.get("use_id") or "")
@@ -2087,7 +2089,12 @@ def _evaluate_route_v_repro_floor(
     holdout_pool = set(
         str(x) for x in ((registered_decl or {}).get("holdout") or {}).get("pool", ()) or ()
     )
-    dec_fn = resolve_decision_fn(use_obj.get("decision_function") or use_obj.get("decision_fn"))
+    dec_fn = resolve_decision_fn(
+        use_obj.get("decision_function") or use_obj.get("decision_fn"),
+        record_root=(decl_path.parent if decl_path is not None else None),
+        store=store,
+        prefer_cas_metrics=prefer_cas_metrics,
+    )
 
     def _decode_manifest_refs(mans: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -2139,11 +2146,13 @@ def _evaluate_route_v_repro_floor(
         for inp in common_inputs:
             val_a = pi_a[inp]
             val_b = pi_b[inp]
-            if dec_fn is not None:
+            if dec_fn is None:
+                return entry
+            try:
                 if decisions_equal(dec_fn(val_a), dec_fn(val_b)):
                     agree += 1
-            elif val_a == val_b:
-                agree += 1
+            except Exception:
+                return entry
         repro_rate = agree / len(common_inputs)
         new_thr = float(use_obj["threshold"])
         if new_thr >= repro_rate - 1e-12:
@@ -3305,6 +3314,8 @@ def evaluate_g26_record(
                     impl_file_hashes=impl_file_hashes,
                     impl_output_shas=impl_output_shas,
                     impl_run_ids=impl_run_ids,
+                    decl_path=decl_path,
+                    prefer_cas_metrics=bool(replay or portable_context is not None),
                 )
         elif ent.kind == "reference_setting":
             ent = _evaluate_reference_setting_entry(ent, discrepancy_doc=discrepancy_doc)

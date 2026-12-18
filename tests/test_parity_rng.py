@@ -521,3 +521,15 @@ class TestG14InjectedStreamFailClosed:
         assert ok is True
         assert flags == []
         assert detail["present"] is False
+
+    def test_malformed_rng_config_fails_closed(self) -> None:
+        from bathos.parity.grader_checks import evaluate_rng_witnesses
+
+        ok, flags, detail = evaluate_rng_witnesses(
+            {"witnesses": {"c_rng0": {"passed": True, "status": "pass"}}},
+            use_obj=_USE_SAMPLE,
+            declaration={"rng": {"strategy": "not_a_real_strategy"}},
+        )
+        assert ok is False
+        assert flags == ["rng_check_failed"]
+        assert detail["present"] is False

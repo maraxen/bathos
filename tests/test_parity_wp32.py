@@ -1577,7 +1577,7 @@ determinism_reruns = 1
     agent_jdg = _make_judgement(
         "jdg_7a1b2c3d4e5f6789",
         step="select_authoritative_source",
-        subject="prop-target",
+        subject="ref_impl prop-target",
         actor_kind="agent",
     )
     decl["reference"][0]["permitted_use_basis"] = "jdg_7a1b2c3d4e5f6789"
@@ -1597,7 +1597,7 @@ determinism_reruns = 1
     owner_jdg = _make_judgement(
         "jdg_7a1b2c3d4e5f6789",
         step="select_authoritative_source",
-        subject="prop-target",
+        subject="ref_impl prop-target",
         actor_kind="person",
     )
     jdg_owner_path = _write_judgements_jsonl(
@@ -1926,3 +1926,44 @@ def test_nc_p2_determinism_section_table_basis_compared_call_tamper_and_cli_prev
         ]
     )
     assert rc == 1
+
+
+def test_use_restriction_denied_revoked_expired_superseded_and_mismatched_subject() -> None:
+    from bathos_parity_runner.degradation import (
+        UseRestrictionRefusedError,
+        enforce_use_restriction,
+    )
+
+    decl = _make_control_declaration(record_id="wp32-jdg-status")
+    decl["reference"][0]["use_restriction"] = "non-commercial"
+    jid = "jdg_7a1b2c3d4e5f6789"
+    decl["reference"][0]["permitted_use_basis"] = jid
+
+    for choice in ("denied", "revoked", "expired"):
+        rec = _make_judgement(
+            jid, step="select_authoritative_source", subject="ref_impl", choice=choice
+        )
+        with pytest.raises(UseRestrictionRefusedError, match="not an allowing judgement"):
+            enforce_use_restriction(decl, judgements_by_id={jid: rec})
+
+    allowing = _make_judgement(
+        jid, step="select_authoritative_source", subject="ref_impl", choice="allowed"
+    )
+    successor = _make_judgement(
+        "jdg_8b2c3d4e5f678901",
+        step="select_authoritative_source",
+        subject="ref_impl",
+        choice="allowed",
+    )
+    successor["supersedes"] = jid
+    with pytest.raises(UseRestrictionRefusedError, match="superseded"):
+        enforce_use_restriction(decl, judgements_by_id={jid: allowing, successor["id"]: successor})
+
+    mismatched = _make_judgement(
+        jid,
+        step="select_authoritative_source",
+        subject="some-other-reference",
+        choice="allowed",
+    )
+    with pytest.raises(UseRestrictionRefusedError, match="does not match"):
+        enforce_use_restriction(decl, judgements_by_id={jid: mismatched})

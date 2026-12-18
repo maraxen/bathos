@@ -320,6 +320,7 @@ def _arm_cell_failed(
             store=store,
             record_id=record_id,
             parity_mode=parity_mode,
+            prefer_cas_metrics=True,
         )
     raw_pi = manifest.get("per_input")
     if isinstance(raw_pi, Mapping) and raw_pi:
@@ -350,6 +351,7 @@ def _arm_cell_failed(
                     store=store,
                     record_id=record_id,
                     parity_mode=parity_mode,
+                    prefer_cas_metrics=True,
                 ):
                     return True
         return False

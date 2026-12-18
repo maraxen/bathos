@@ -1236,6 +1236,11 @@ def _prepare_wasm_export_calls(
                 f"wasm map_field {mf!r} must refer to a list in cell inputs"
             )
         if isinstance(arg_names, list) and arg_names:
+            named = [str(name) for name in arg_names]
+            if mf not in named:
+                raise AdapterExecutionError(
+                    f"wasm map_field {mf!r} is absent from arg_names {named!r}"
+                )
             calls: list[list[Any]] = []
             for elem in inputs[mf]:
                 row: list[Any] = []

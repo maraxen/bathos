@@ -1326,10 +1326,22 @@ def resolve_decision_fn(
             expected_sha256=parsed["sha256"],
             record_root=record_root,
             store=store,
-            prefer_cas_metrics=bool(prefer_cas_metrics and record_root is None),
+            prefer_cas_metrics=prefer_cas_metrics,
         )
     except Exception:
-        return None
+        if store is not None and not prefer_cas_metrics:
+            try:
+                module_bytes = resolve_file_pinned_metric_bytes(
+                    rel_file=parsed["file"],
+                    expected_sha256=parsed["sha256"],
+                    record_root=record_root,
+                    store=store,
+                    prefer_cas_metrics=True,
+                )
+            except Exception:
+                return None
+        else:
+            return None
     attr_name = parsed["attr"]
 
     def _pinned(value: Any) -> Any:
@@ -3625,6 +3637,14 @@ def evaluate_approximate_kind(
     return {"verdict": verdict, "flags": flags_out, "metric_values": mv, "p_value": None}
 
 
+def _invalid_agreement_label(val: Any) -> bool:
+    if isinstance(val, (bool, np.bool_)):
+        return False
+    if isinstance(val, (float, np.floating)):
+        return not math.isfinite(float(val))
+    return False
+
+
 def _label_sequence(arr: Any) -> tuple[list[Any], tuple[int, ...]]:
     if isinstance(arr, StringArray) or getattr(arr, "dtype", None) == STRING_DTYPE:
         values = list(arr.values) if hasattr(arr, "values") else list(arr)
@@ -3696,6 +3716,18 @@ def _evaluate_agreement_approximate(
                 "p_value": None,
             }
         for left, right in zip(ours_vals, ref_vals, strict=True):
+            if _invalid_agreement_label(left) or _invalid_agreement_label(right):
+                return {
+                    "verdict": "fail",
+                    "flags": ["kind_shortfall"],
+                    "metric_values": {
+                        **base_mv,
+                        "reason": f"non-finite categorical label in {key!r}",
+                        "agreement": 0.0,
+                        "n": 0,
+                    },
+                    "p_value": None,
+                }
             total += 1
             if left == right:
                 matches += 1
@@ -4481,10 +4513,10 @@ def _arrays_fail_use_rule(
                 prefer_cas_metrics=prefer_cas_metrics,
             )
             if dec is None:
-                return False
+                return True
             common = sorted(set(ours_arrays) & set(ref_arrays))
             if not common:
-                return False
+                return True
             o_val = (
                 ours_arrays[common[0]] if len(common) == 1 else {k: ours_arrays[k] for k in common}
             )
@@ -4495,7 +4527,7 @@ def _arrays_fail_use_rule(
                 dec_o = dec(o_val)
                 dec_r = dec(r_val)
             except Exception:
-                return False
+                return True
             return not decisions_equal(dec_o, dec_r)
         for k in sorted(set(ours_arrays) & set(ref_arrays)):
             if not compare_bitwise(ours_arrays[k], ref_arrays[k]).equal:

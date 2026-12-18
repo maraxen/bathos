@@ -338,7 +338,7 @@ def _build_ready_fixture(
             "min_n = 1\n"
             'interval = "clopper_pearson"\n'
             'multiplicity = "none"\n'
-            'decision_function = "tests.test_parity_wp50:wp50_decision_fn"\n'
+            'decision_function = "bathos.parity.decisions:positive"\n'
             'metric = { id = "beh_agree", impl = "bathos.parity.metrics:compare_behavioural" }',
         )
         raw = raw.replace('tolerance_id = "f32-owner"\n', "")

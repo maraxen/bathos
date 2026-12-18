@@ -297,8 +297,14 @@ def evaluate_rng_witnesses(
             rng_cfg = resolve_rng_for_use(declaration, str(use_obj["id"]))
             strategy = rng_cfg.strategy
         except Exception:
-            rng_cfg = None
-            strategy = "deterministic"
+            return (
+                False,
+                ["rng_check_failed"],
+                {
+                    "present": False,
+                    "reasons": ["rng_config_unresolvable"],
+                },
+            )
 
     failed_reasons: list[str] = []
     present = False

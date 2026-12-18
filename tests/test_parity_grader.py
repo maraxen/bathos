@@ -5635,3 +5635,386 @@ def test_numeric_approximate_still_rejects_string_arrays() -> None:
             ours_arrays={"ss": StringArray.from_sequence(["H", "E"])},
             ref_arrays={"ss": StringArray.from_sequence(["H", "E"])},
         )
+
+
+def test_approximate_agreement_nan_labels_fail_closed() -> None:
+    from bathos.parity.grader_kinds import evaluate_approximate_kind
+
+    ours = np.array([1.0, np.nan, 0.0], dtype=np.float64)
+    ref = np.array([1.0, np.nan, 0.0], dtype=np.float64)
+    result = evaluate_approximate_kind(
+        use=_agreement_use(threshold=0.97),
+        ours_arrays={"labels": ours},
+        ref_arrays={"labels": ref},
+    )
+    assert result["verdict"] != "pass"
+    reason = str(result["metric_values"].get("reason") or "")
+    assert (
+        "nan" in reason.lower() or "non-finite" in reason.lower() or "nonfinite" in reason.lower()
+    )
+
+
+def test_approximate_agreement_bool_arrays() -> None:
+    from bathos.parity.grader_kinds import evaluate_approximate_kind
+
+    ours = np.array([True, False, True], dtype=bool)
+    ref = np.array([True, False, True], dtype=bool)
+    passed = evaluate_approximate_kind(
+        use=_agreement_use(threshold=0.97),
+        ours_arrays={"flags": ours},
+        ref_arrays={"flags": ref},
+    )
+    assert passed["verdict"] == "pass"
+    assert passed["metric_values"]["agreement"] == pytest.approx(1.0)
+
+    ref_mismatch = np.array([True, True, True], dtype=bool)
+    failed = evaluate_approximate_kind(
+        use=_agreement_use(threshold=0.97),
+        ours_arrays={"flags": ours},
+        ref_arrays={"flags": ref_mismatch},
+    )
+    assert failed["verdict"] == "fail"
+    assert failed["metric_values"]["agreement"] == pytest.approx(2.0 / 3.0)
+
+
+def _grade_agreement_ss(
+    tmp_path: Path,
+    *,
+    record_id: str,
+    ours_labels: list[str],
+    ref_labels: list[str],
+) -> dict[str, Any]:
+    from bathos.parity.npy_stdlib import StringArray
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
+    store_dir = tmp_path / "store"
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    raw = render_test_declaration(record_id).replace(
+        'kind = "sealed_dump"\n'
+        'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
+        'kind = "upstream_live"\n'
+        'identity = { repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
+    )
+    raw = raw.replace(
+        'parity_kind = "within_tolerance"\n'
+        'metric = { id = "max_abs_diff", impl = "bathos.parity.metrics:within_tolerance@builtin" }',
+        'parity_kind = "approximate"\n'
+        'metric = { id = "exact_match_rate", impl = "bathos.parity.metrics:compare_bitwise" }\n'
+        'quality_metric = "exact_match_rate"\n'
+        "quality_budget = 0.97\n"
+        'gained_quantity = "latency"\n'
+        'gained_measurement = "ms"',
+    )
+    raw = raw.replace('tolerance_id = "f32-owner"\n', "")
+    decl_path = repo / "ss.parity.bth.toml"
+    decl_path.write_text(raw, encoding="utf-8")
+    declare_parity_record(decl_path, parity_store=store_dir, repo_root=repo)
+    decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+    cid = _cell_id_from_decl(decl)
+    ours = StringArray.from_sequence(ours_labels)
+    ref = StringArray.from_sequence(ref_labels)
+    write_run(
+        Run(
+            project_slug="demo",
+            command="bth run ev.py",
+            argv=[],
+            git_hash="0" * 40,
+            git_branch="main",
+            git_dirty=False,
+            declaration_blob_sha256=_sha_file(decl_path),
+            epistemic_class="confirmatory",
+            stage_name="validation",
+            env_completeness="complete",
+            id="r-ss",
+            exit_code=0,
+            status="completed",
+            outcome="pass",
+        ),
+        cat,
+    )
+    write_cell_evidence(
+        store=store_dir,
+        record_id=record_id,
+        cell_id=cid,
+        run_id="r-ss",
+        ours_arrays={"ss": ours},
+        reference_arrays={"ss": ref},
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=matching_both_sides({"ss": ours}, {"ss": ref}),
+    )
+    seed_passing_nc(store_dir, cat, record_id, decl["use"][0]["id"], decl_sha=_sha_file(decl_path))
+    graded = grade_parity_record(
+        decl_path, parity_store=store_dir, catalog_dir=cat, track_run=False
+    )
+    return graded.result["cells"][0]
+
+
+def test_grade_parity_record_e3_secondary_structure_agreement(tmp_path: Path) -> None:
+    labels = ["H", "E", "C", "H"] * 25
+    pass_ref = list(labels)
+    pass_ref[0] = "C"
+    pass_ref[1] = "C"  # 98/100 = 0.98
+    passed = _grade_agreement_ss(
+        tmp_path / "pass",
+        record_id="e3-ss-pass-v1",
+        ours_labels=labels,
+        ref_labels=pass_ref,
+    )
+    assert passed["verdict"] == "pass"
+    assert passed["metric_values"]["agreement"] == pytest.approx(0.98)
+
+    fail_ref = list(labels)
+    fail_ref[:4] = ["C", "C", "H", "E"]  # 96/100 = 0.96
+    failed = _grade_agreement_ss(
+        tmp_path / "fail",
+        record_id="e3-ss-fail-v1",
+        ours_labels=labels,
+        ref_labels=fail_ref,
+    )
+    assert failed["verdict"] == "fail"
+    assert failed["metric_values"]["agreement"] == pytest.approx(0.96)
+
+
+def test_pooling_does_not_overwrite_degenerate_capture(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
+    store_dir = tmp_path / "store"
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    record_id = "pool-degenerate-v1"
+    raw = render_test_declaration(record_id).replace(
+        'kind = "sealed_dump"\n'
+        'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
+        'kind = "upstream_live"\n'
+        'identity = { repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
+    )
+    raw = _rewrite_decl_for_pooling(raw, record_id=record_id, kind="approximate")
+    decl_path = repo / "pool-deg.parity.bth.toml"
+    decl_path.write_text(raw, encoding="utf-8")
+    declare_parity_record(decl_path, parity_store=store_dir, repo_root=repo)
+    decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+    cid = _cell_id_from_decl(decl)
+    store = ParityStore(store_dir)
+    nan_arr = np.array([np.nan, np.nan, np.nan], dtype=np.float32)
+    inp = "a" * 64
+    for idx, run_id in enumerate(("r-deg-a", "r-deg-b")):
+        write_run(
+            Run(
+                project_slug="demo",
+                command="bth run ev.py",
+                argv=[],
+                git_hash="0" * 40,
+                git_branch="main",
+                git_dirty=False,
+                declaration_blob_sha256=_sha_file(decl_path),
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                env_completeness="complete",
+                id=run_id,
+                timestamp=_after_declare(datetime(2026, 11, 24, 10, idx, 0, tzinfo=UTC)),
+                exit_code=0,
+                status="completed",
+                outcome="pass",
+            ),
+            cat,
+        )
+        write_cell_evidence(
+            store=store,
+            record_id=record_id,
+            cell_id=cid,
+            run_id=run_id,
+            ours_arrays={"scores": nan_arr},
+            reference_arrays={"scores": nan_arr.copy()},
+            input_sha256={"ours": [inp], "reference": [inp]},
+            compared_calls=matching_both_sides({"scores": nan_arr}, {"scores": nan_arr.copy()}),
+        )
+    seed_passing_nc(store, cat, record_id, decl["use"][0]["id"], decl_sha=_sha_file(decl_path))
+    graded = grade_parity_record(
+        decl_path, parity_store=store_dir, catalog_dir=cat, track_run=False
+    )
+    cell = graded.result["cells"][0]
+    assert "degenerate_capture" in cell["flags"]
+    assert cell["verdict"] != "pass"
+
+
+def test_evaluate_cell_selects_tolerance_when_tolerance_id_omitted(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
+    store_dir = tmp_path / "store"
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    record_id = "tol-omit-v1"
+    raw = render_test_declaration(record_id).replace(
+        'kind = "sealed_dump"\n'
+        'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
+        'kind = "upstream_live"\n'
+        'identity = { repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
+    )
+    raw = raw.replace('tolerance_id = "f32-owner"\n', "")
+    decl_path = repo / "tol-omit.parity.bth.toml"
+    decl_path.write_text(raw, encoding="utf-8")
+    declare_parity_record(decl_path, parity_store=store_dir, repo_root=repo)
+    decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+    assert "tolerance_id" not in decl["cell_plan"][0]
+    cid = _cell_id_from_decl(decl)
+    arr = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    write_run(
+        Run(
+            project_slug="demo",
+            command="bth run ev.py",
+            argv=[],
+            git_hash="0" * 40,
+            git_branch="main",
+            git_dirty=False,
+            declaration_blob_sha256=_sha_file(decl_path),
+            epistemic_class="confirmatory",
+            stage_name="validation",
+            env_completeness="complete",
+            id="r-tol",
+            exit_code=0,
+            status="completed",
+            outcome="pass",
+        ),
+        cat,
+    )
+    write_cell_evidence(
+        store=store_dir,
+        record_id=record_id,
+        cell_id=cid,
+        run_id="r-tol",
+        ours_arrays={"scores": arr},
+        reference_arrays={"scores": arr.copy()},
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=matching_both_sides({"scores": arr}, {"scores": arr.copy()}),
+    )
+    seed_passing_nc(store_dir, cat, record_id, decl["use"][0]["id"], decl_sha=_sha_file(decl_path))
+    graded = grade_parity_record(
+        decl_path, parity_store=store_dir, catalog_dir=cat, track_run=False
+    )
+    cell = graded.result["cells"][0]
+    assert cell["verdict"] == "pass"
+    assert cell["tolerance_ref"] == "f32-owner"
+
+
+def test_fl1870_5_withheld_replay_preserves_first_grade_inputs(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
+    store = tmp_path / "store"
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    record_id = "fl1870-5-v1"
+    raw = render_test_declaration(record_id).replace(
+        'kind = "sealed_dump"\n'
+        'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
+        'kind = "upstream_live"\n'
+        'identity = { repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f" }',
+    )
+    strict_toml = raw.replace("atol = 1e-4", "atol = 1e-6").replace("rtol = 1e-4", "rtol = 0.0")
+    decl_path = repo / "fl1870.parity.bth.toml"
+    decl_path.write_text(strict_toml, encoding="utf-8")
+    declare_parity_record(decl_path, parity_store=store, repo_root=repo)
+    decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+    cid = _cell_id_from_decl(decl)
+    ours = np.array([1.001], dtype=np.float32)
+    ref = np.array([1.0], dtype=np.float32)
+    write_run(
+        Run(
+            project_slug="demo",
+            command="bth run ev.py",
+            argv=[],
+            git_hash="0" * 40,
+            git_branch="main",
+            git_dirty=False,
+            declaration_blob_sha256=_sha_file(decl_path),
+            epistemic_class="confirmatory",
+            stage_name="validation",
+            env_completeness="complete",
+            id="r1",
+            timestamp=LEDGER_CLOCK + timedelta(hours=1),
+            exit_code=0,
+            status="completed",
+            outcome="pass",
+        ),
+        cat,
+    )
+    write_cell_evidence(
+        store=store,
+        record_id=record_id,
+        cell_id=cid,
+        run_id="r1",
+        ours_arrays={"scores": ours},
+        reference_arrays={"scores": ref},
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=matching_both_sides({"scores": ours}, {"scores": ref}),
+    )
+    seed_passing_nc(store, cat, record_id, decl["use"][0]["id"], decl_sha=_sha_file(decl_path))
+    grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+
+    loose_toml = strict_toml.replace("atol = 1e-6", "atol = 1e-2")
+    decl_path.write_text(loose_toml, encoding="utf-8")
+    set_ledger_clock(LEDGER_CLOCK + timedelta(hours=2))
+    declare_parity_record(decl_path, parity_store=store, repo_root=repo)
+    write_run(
+        Run(
+            project_slug="demo",
+            command="bth run ev.py",
+            argv=[],
+            git_hash="0" * 40,
+            git_branch="main",
+            git_dirty=False,
+            declaration_blob_sha256=_sha_file(decl_path),
+            epistemic_class="confirmatory",
+            stage_name="validation",
+            env_completeness="complete",
+            id="r-loose-v2",
+            timestamp=LEDGER_CLOCK + timedelta(hours=3),
+            exit_code=0,
+            status="completed",
+            outcome="pass",
+        ),
+        cat,
+    )
+    write_cell_evidence(
+        store=store,
+        record_id=record_id,
+        cell_id=cid,
+        run_id="r-loose-v2",
+        ours_arrays={"scores": ours},
+        reference_arrays={"scores": ref},
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=matching_both_sides({"scores": ours}, {"scores": ref}),
+    )
+    seed_passing_nc(store, cat, record_id, decl["use"][0]["id"], decl_sha=_sha_file(decl_path))
+    second = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+    assert second.result["dual_display_result"] is not None
+    stored_gi = dict(second.result["grade_inputs"])
+    verified = grade_parity_record(
+        decl_path,
+        parity_store=store,
+        catalog_dir=cat,
+        track_run=False,
+        verify=True,
+        withheld_shas=["a" * 64],
+    )
+    replay_gi = verified.result["grade_inputs"]
+    for key in (
+        "first_drift_run_id",
+        "first_drift_result_sha256",
+        "first_proving_run_id",
+        "first_proving_result_sha256",
+        "first_nc_run_ids_by_use",
+    ):
+        if key in stored_gi:
+            assert replay_gi.get(key) == stored_gi[key]
+    assert verified.result["dual_display_result"] is not None

@@ -1126,6 +1126,32 @@ class TestInputClassesSchemaSpec261214:
         issues = validate_declaration(decl)
         assert not any("decision_function" in i.path for i in issues)
 
+    def test_decision_function_path_traversal_is_refused(self) -> None:
+        decl = _minimal_valid_decl()
+        decl["use"][0]["parity_kind"] = "behavioural"
+        decl["use"][0]["decision_function"] = "file:../decide.py:decide@" + ("ab" * 32)
+        decl["use"][0]["threshold"] = 1.0
+        decl["use"][0]["metric"] = {
+            "id": "beh",
+            "impl": "bathos.parity.metrics:compare_bitwise",
+        }
+        issues = validate_declaration(decl)
+        assert issues
+        assert any("decision_function" in i.path for i in issues)
+
+    def test_unpinned_file_decision_function_is_refused(self) -> None:
+        decl = _minimal_valid_decl()
+        decl["use"][0]["parity_kind"] = "behavioural"
+        decl["use"][0]["decision_function"] = "file:m.py:fn"
+        decl["use"][0]["threshold"] = 1.0
+        decl["use"][0]["metric"] = {
+            "id": "beh",
+            "impl": "bathos.parity.metrics:compare_bitwise",
+        }
+        issues = validate_declaration(decl)
+        assert issues
+        assert any("decision_function" in i.path for i in issues)
+
     def test_approximate_agreement_budget_is_accepted(self) -> None:
         decl = _minimal_valid_decl()
         decl["use"][0]["parity_kind"] = "approximate"

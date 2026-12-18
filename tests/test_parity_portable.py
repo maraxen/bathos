@@ -81,7 +81,9 @@ def _run_bth_cli(
         }
     else:
         env = dict(os.environ)
-        env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        env["PYTHONPATH"] = src_dir + (
+            os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+        )
     if env_extra:
         env.update(env_extra)
     return subprocess.run(
@@ -105,7 +107,12 @@ def _init_git_repo(repo_dir: Path, slug: str = "demo-proj") -> str:
     subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo_dir), check=True)
     (repo_dir / "f.txt").write_text("x\n", encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True)
-    subprocess.run(["git", "commit", "--no-verify", "-m", "init"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "--no-verify", "-m", "init"],
+        cwd=str(repo_dir),
+        check=True,
+        capture_output=True,
+    )
     return subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=str(repo_dir), check=True, capture_output=True, text=True
     ).stdout.strip()
@@ -114,7 +121,12 @@ def _init_git_repo(repo_dir: Path, slug: str = "demo-proj") -> str:
 def _cell_id(decl: dict[str, Any], idx: int = 0) -> str:
     c = decl["cell_plan"][idx]
     return compute_cell_id(
-        c["component_id"], c["use_id"], c["knob_setting"], c["axis_value"], c["data_tier"], c["pairing"]
+        c["component_id"],
+        c["use_id"],
+        c["knob_setting"],
+        c["axis_value"],
+        c["data_tier"],
+        c["pairing"],
     )
 
 
@@ -422,7 +434,15 @@ def _emit_toml_body(lines: list[str], prefix: list[str], tbl: dict[str, Any]) ->
     nested: list[tuple[str, dict[str, Any]]] = []
     for k, v in tbl.items():
         if isinstance(v, dict):
-            if k in ("identity", "knob_setting", "axis_value", "metric", "basis_evidence", "fallback_use", "frameworks"):
+            if k in (
+                "identity",
+                "knob_setting",
+                "axis_value",
+                "metric",
+                "basis_evidence",
+                "fallback_use",
+                "frameworks",
+            ):
                 lines.append(f"{k} = {_toml_inline(v)}")
             else:
                 nested.append((k, v))
@@ -505,11 +525,15 @@ class TestPortableRecordExportImport:
             assert rec["post_hwm_ledger_id"] is not None
             assert f"store/ledger/entry_{rec['post_hwm_ledger_id']}.parquet" not in names
             assert rec["post_hwm_judgement_id"] is not None
-            assert f"store/judgements/ledger/entry_{rec['post_hwm_judgement_id']}.parquet" not in names
+            assert (
+                f"store/judgements/ledger/entry_{rec['post_hwm_judgement_id']}.parquet" not in names
+            )
             assert "store/ledger/.lock" not in names
             assert "store/ledger/ledger_index.json" not in names
 
-            p_manifest = json.loads(tf.extractfile(PORTABLE_MANIFEST_FILENAME).read().decode("utf-8"))
+            p_manifest = json.loads(
+                tf.extractfile(PORTABLE_MANIFEST_FILENAME).read().decode("utf-8")
+            )
             assert p_manifest["bundle_sha256"] == rec["report"]["bundle_sha256"]
             assert p_manifest["project_slug"] == "demo-proj"
             assert all(r["source"] == "exporter_statement" for r in p_manifest["run_records"])
@@ -571,7 +595,9 @@ class TestPortableRecordExportImport:
         tampered_tar = tmp_path / "tampered.tar"
         target_member = f"record/{rec['result_path'].name}"
 
-        def _corrupt(entries: list[tuple[tarfile.TarInfo, bytes]]) -> list[tuple[tarfile.TarInfo, bytes]]:
+        def _corrupt(
+            entries: list[tuple[tarfile.TarInfo, bytes]],
+        ) -> list[tuple[tarfile.TarInfo, bytes]]:
             out = []
             for info, data in entries:
                 if info.name == target_member:
@@ -595,7 +621,9 @@ class TestPortableRecordExportImport:
 
         extra_tar = tmp_path / "extra.tar"
 
-        def _add_extra(entries: list[tuple[tarfile.TarInfo, bytes]]) -> list[tuple[tarfile.TarInfo, bytes]]:
+        def _add_extra(
+            entries: list[tuple[tarfile.TarInfo, bytes]],
+        ) -> list[tuple[tarfile.TarInfo, bytes]]:
             ti = tarfile.TarInfo(name="store/sneaky/extra.txt")
             payload = b"sneaky"
             ti.size = len(payload)
@@ -639,7 +667,10 @@ class TestPortableRecordExportImport:
                 ti.pax_headers = {"path": "../evil.txt"}
                 tf.addfile(ti, io.BytesIO(b"hi"))
         else:
-            def _mutate(entries: list[tuple[tarfile.TarInfo, bytes]]) -> list[tuple[tarfile.TarInfo, bytes]]:
+
+            def _mutate(
+                entries: list[tuple[tarfile.TarInfo, bytes]],
+            ) -> list[tuple[tarfile.TarInfo, bytes]]:
                 if attack == "duplicate":
                     first_info, first_data = entries[0]
                     dup = tarfile.TarInfo(name=first_info.name)
@@ -681,7 +712,9 @@ class TestPortableRecordExportImport:
             import_portable_record(bad_tar, parity_store=clean_store)
         assert not clean_store.exists()
 
-    def test_nc_withheld_member_verifies_chain_and_skips_only_referencing_cell(self, tmp_path: Path) -> None:
+    def test_nc_withheld_member_verifies_chain_and_skips_only_referencing_cell(
+        self, tmp_path: Path
+    ) -> None:
         rec = _make_graded_record(tmp_path, num_cells=2)
         withheld_input_sha = rec["input_shas"][0]
         withheld_cell_id = rec["cell_ids"][0]
@@ -736,9 +769,13 @@ class TestPortableRecordExportImport:
                 item["reason"] = "non-redistributable"
         new_t3_bytes = canonical_report_bytes(t3_obj)
         new_bundle_sha = direct_store.put_bytes(new_t3_bytes)
-        atomic_write_bytes(direct_store.root / "bundles" / f"{rec['record_id']}.parity.bundle.json", new_t3_bytes)
+        atomic_write_bytes(
+            direct_store.root / "bundles" / f"{rec['record_id']}.parity.bundle.json", new_t3_bytes
+        )
 
-        rep_obj = json.loads(clean_out.joinpath(rec["report_path"].name).read_text(encoding="utf-8"))
+        rep_obj = json.loads(
+            clean_out.joinpath(rec["report_path"].name).read_text(encoding="utf-8")
+        )
         rep_body = {k: v for k, v in rep_obj.items() if k != "badge"}
         rep_body["bundle_sha256"] = new_bundle_sha
         from bathos.parity.badge import render_t0, render_t1
@@ -779,7 +816,12 @@ class TestPortableRecordExportImport:
         t0_b = render_t0(rep_body, h1_b)
         bad_rep = rec["proj"] / "bad_withheld_reason.parity.report.json"
         bad_rep.write_bytes(
-            canonical_report_bytes({**rep_body, "badge": {"t0": t0_b, "t1": t1_b, "t1_sha256": h1_b, "t2_sha256": h2_b}})
+            canonical_report_bytes(
+                {
+                    **rep_body,
+                    "badge": {"t0": t0_b, "t1": t1_b, "t1_sha256": h1_b, "t2_sha256": h2_b},
+                }
+            )
         )
         with pytest.raises(ParityReportVerifyError, match="missing non-empty reason"):
             verify_parity_report(
@@ -808,7 +850,12 @@ class TestPortableRecordExportImport:
         t0_t = render_t0(rep_body_t, h1_t)
         tampered_rep = rec["proj"] / "tampered_non_withheld.parity.report.json"
         tampered_rep.write_bytes(
-            canonical_report_bytes({**rep_body_t, "badge": {"t0": t0_t, "t1": t1_t, "t1_sha256": h1_t, "t2_sha256": h2_t}})
+            canonical_report_bytes(
+                {
+                    **rep_body_t,
+                    "badge": {"t0": t0_t, "t1": t1_t, "t1_sha256": h1_t, "t2_sha256": h2_t},
+                }
+            )
         )
         with pytest.raises(Exception):
             verify_parity_report(
@@ -823,7 +870,10 @@ class TestPortableRecordExportImport:
         rec = _make_graded_record(tmp_path, num_cells=1, with_weights=True)
         tar_default = tmp_path / "weights_omitted.tar"
         exp_default = export_portable_record(
-            rec["report_path"], tar_default, parity_store=rec["store_dir"], catalog_dir=rec["cat_dir"]
+            rec["report_path"],
+            tar_default,
+            parity_store=rec["store_dir"],
+            catalog_dir=rec["cat_dir"],
         )
         assert exp_default["weights_included"] is False
         with tarfile.open(tar_default, "r:") as tf:
@@ -832,7 +882,9 @@ class TestPortableRecordExportImport:
             assert pm["weights"]["metadata"]["artifact_sha256"] == rec["weights_sha"]
 
         imp_default = import_portable_record(
-            tar_default, parity_store=tmp_path / "store_no_weights", out_dir=tmp_path / "out_no_weights"
+            tar_default,
+            parity_store=tmp_path / "store_no_weights",
+            out_dir=tmp_path / "out_no_weights",
         )
         assert imp_default["verified"] is True
         assert imp_default["weights_included"] is False
@@ -851,7 +903,9 @@ class TestPortableRecordExportImport:
             assert "weights/model.bin" in tf.getnames()
 
         imp_with = import_portable_record(
-            tar_with, parity_store=tmp_path / "store_with_weights", out_dir=tmp_path / "out_with_weights"
+            tar_with,
+            parity_store=tmp_path / "store_with_weights",
+            out_dir=tmp_path / "out_with_weights",
         )
         assert imp_with["verified"] is True
         assert imp_with["weights_included"] is True
@@ -892,7 +946,10 @@ class TestPortableRecordExportImport:
             clean_env=True,
         )
         assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
-        assert f"VERIFIED (environment differs: numpy {np.__version__} vs 0.0.1-exporter" in proc.stdout
+        assert (
+            f"VERIFIED (environment differs: numpy {np.__version__} vs 0.0.1-exporter"
+            in proc.stdout
+        )
 
     def test_cli_export_command_end_to_end(self, tmp_path: Path) -> None:
         rec = _make_graded_record(tmp_path, num_cells=1, with_weights=True)
@@ -912,3 +969,156 @@ class TestPortableRecordExportImport:
         assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
         assert "weights_included=True" in proc.stdout
         assert cli_tar.is_file()
+
+    def test_file_pinned_decision_function_export_and_verify(self, tmp_path: Path) -> None:
+        proj = tmp_path / "proj"
+        store_dir = tmp_path / "exporter_store"
+        cat_dir = tmp_path / "exporter_catalog"
+        init_catalog(cat_dir)
+        head = _init_git_repo(proj, slug="demo-proj")
+        pinned = proj / "pinned_decision.py"
+        pinned.write_text(
+            "import numpy as np\n"
+            "def decide(x):\n"
+            "    a = np.asarray(x).reshape(-1)\n"
+            "    return float(a[0])\n",
+            encoding="utf-8",
+        )
+        sha = hashlib.sha256(pinned.read_bytes()).hexdigest()
+        record_id = "portable-dec-v1"
+        decl_text = render_test_declaration(record_id, impl_name="aminx")
+        decl_data = tomllib.loads(without_declared_frameworks(decl_text))
+        decl_data["parity"]["badge_min_tier"] = "toy"
+        store = ParityStore(store_dir)
+        ours_arr = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+        dump_sha = store.put_bytes(_npz_bytes({"logits": ours_arr}))
+        decl_data["reference"] = [
+            {
+                "id": "sealed-ref",
+                "role": "comparator",
+                "kind": "sealed_dump",
+                "identity": {
+                    "dump_sha256": dump_sha,
+                    "producer_run_id": "run_prod_sealed",
+                    "upstream_commit": TEST_UPSTREAM_COMMIT,
+                },
+                "licence": "MIT",
+            }
+        ]
+        decl_data["use"][0]["parity_kind"] = "behavioural"
+        decl_data["use"][0]["decision_function"] = f"file:pinned_decision.py:decide@{sha}"
+        decl_data["use"][0]["threshold"] = 1.0
+        decl_data["use"][0]["min_n"] = 1
+        decl_data["use"][0]["metric"] = {
+            "id": "beh",
+            "impl": "bathos.parity.metrics:compare_bitwise",
+        }
+        decl_data["cell_plan"][0].pop("tolerance_id", None)
+        decl_path = proj / "portable-dec.parity.bth.toml"
+        decl_path.write_text(_dump_toml_dict(decl_data), encoding="utf-8")
+        dec_res = declare_parity_record(decl_path, parity_store=store_dir, repo_root=proj)
+        assert store.has(sha)
+        env_blob = json.dumps(
+            {
+                "schema": "bathos.env_blob/1",
+                "groups": {
+                    "python": {"version": "3.13.0"},
+                    "accelerators": {"jax": None, "torch": None},
+                    "threads_precision": {},
+                    "git": {"status": "ok", "commit": head, "dirty": False},
+                },
+                "bathos": {"launcher": {"commit": head, "version": "0.19.1"}},
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+        env_sha = store.put_bytes(env_blob)
+        cid = _cell_id(decl_data)
+        in_sha = store.put_bytes(b"input-payload-0")
+        write_run(
+            Run(
+                id="run_ev_0",
+                project_slug="demo-proj",
+                command="python run_cell_0.py",
+                argv=["python", "run_cell_0.py"],
+                git_hash=head,
+                git_branch="main",
+                git_dirty=False,
+                git_provenance_source="git",
+                timestamp=datetime(2026, 12, 6, 12, 0, 0, tzinfo=UTC),
+                duration_s=0.1,
+                exit_code=0,
+                status="completed",
+                outcome="pass",
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                declaration_blob_sha256=dec_res.declaration_sha256,
+                env_blob_sha256=env_sha,
+                env_completeness="complete",
+            ),
+            cat_dir,
+        )
+        store_loaded_files(
+            run_id="run_ev_0",
+            merged={
+                "schema": "bathos.loaded_files/4",
+                "code_keys": [
+                    {
+                        "package": "aminx",
+                        "status": "ok",
+                        "code_digest": "e1f2a3b4c5d67890123456789abcdef0123456789abcdef0123456789abcdef0",
+                        "scope": "package",
+                        "coverage": "full",
+                    }
+                ],
+            },
+            cwd=proj,
+            environ={"BTH_PARITY_STORE": str(store_dir)},
+        )
+        cc_records = matching_both_sides({"logits": ours_arr})
+        for cc_rec in cc_records:
+            if cc_rec.get("side") == "ours":
+                cc_rec["code_key"] = {
+                    "status": "deferred",
+                    "provider": "file_hash",
+                    "package": "aminx",
+                }
+        write_cell_evidence(
+            store=store_dir,
+            record_id=record_id,
+            cell_id=cid,
+            run_id="run_ev_0",
+            ours_arrays={"logits": ours_arr},
+            reference_dump_sha256=dump_sha,
+            input_sha256={"ours": [in_sha], "reference": [in_sha]},
+            compared_calls=cc_records,
+        )
+        seed_passing_nc(store_dir, cat_dir, record_id, str(decl_data["use"][0]["id"]))
+        res = grade_parity_record(
+            decl_path, parity_store=store_dir, catalog_dir=cat_dir, track_run=False
+        )
+        declared = res.result.get("declared_metrics") or {}
+        assert any(
+            isinstance(info, dict) and str(info.get("sha256", "")).lower() == sha
+            for info in declared.values()
+        )
+        agreeing = (res.result["cells"][0].get("metric_values") or {}).get("agreeing")
+        assert agreeing == 1
+        rep_path, _report = build_parity_report(
+            res.result_path,
+            decl_path=decl_path,
+            parity_store=store_dir,
+            catalog_dir=cat_dir,
+        )
+        out_tar = tmp_path / "decision.tar"
+        export_portable_record(rep_path, out_tar, parity_store=store_dir, catalog_dir=cat_dir)
+        with tarfile.open(out_tar, "r:") as tf:
+            names = tf.getnames()
+        assert any(sha in name for name in names)
+        imported = import_portable_record(
+            out_tar,
+            parity_store=tmp_path / "importer_store",
+            out_dir=tmp_path / "imported_record",
+        )
+        assert imported["verified"] is True
+        imported_store = ParityStore(tmp_path / "importer_store")
+        assert imported_store.has(sha)

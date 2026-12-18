@@ -197,6 +197,7 @@ from bathos.parity.schema import (
     evidence_run_counts_as_dirty,
     get_probe_contract_version,
     is_sha256_hex,
+    parse_decision_function_spec,
     parse_use_metric_spec,
     resolve_authoritative_reference,
     revision11_missing_fields,
@@ -1119,6 +1120,29 @@ def extract_declared_metrics(declaration: Mapping[str, Any]) -> dict[str, dict[s
             entry["file"] = parsed["file"]
             entry["attr"] = parsed["attr"]
         out[uid] = entry
+    for uid, u in sorted(uses, key=lambda item: item[0]):
+        df = u.get("decision_function")
+        if not isinstance(df, str) or not df.strip():
+            continue
+        parsed_df, df_issues = parse_decision_function_spec(df)
+        if df_issues or parsed_df.get("source") != "file_pinned":
+            continue
+        sha = str(parsed_df["sha256"]).lower()
+        key = uid if uid not in out else f"{uid}::decision_function"
+        out[key] = {
+            "use_id": uid,
+            "metric_id": "decision_function",
+            "source": "file_pinned",
+            "impl": parsed_df["impl"],
+            "sha256": sha,
+            "file": parsed_df["file"],
+            "attr": parsed_df["attr"],
+            "requires_scipy": False,
+            "stochastic": False,
+            "pooling_layout": "concat_axis0",
+            "kwargs": {},
+            "kwargs_sha256": hashlib.sha256(b"{}").hexdigest(),
+        }
     return out
 
 
@@ -1539,8 +1563,11 @@ def _resolve_decision_fn(
     *,
     record_root: Path | None = None,
     store: ParityStore | None = None,
+    prefer_cas_metrics: bool = False,
 ) -> Callable[[Any], Any] | None:
-    return resolve_decision_fn(spec, record_root=record_root, store=store)
+    return resolve_decision_fn(
+        spec, record_root=record_root, store=store, prefer_cas_metrics=prefer_cas_metrics
+    )
 
 
 def _has_unknown_input_prefix(raw_map: Mapping[str, Any], corpus_set: set[str]) -> bool:
@@ -1648,6 +1675,7 @@ def _evaluate_per_input_manifest(
     catalog_dir: Path | None = None,
     cell_earliest_ts: str | None = None,
     record_root: Path | None = None,
+    prefer_cas_metrics: bool = False,
 ) -> dict[str, Any]:
     use_id = str(plan_cell["use_id"])
     use_obj = effective_use or next(
@@ -1880,6 +1908,7 @@ def _evaluate_per_input_manifest(
             use_obj.get("decision_function"),
             record_root=record_root,
             store=store,
+            prefer_cas_metrics=prefer_cas_metrics,
         )
         if declared_kind == "behavioural"
         else None
@@ -2488,6 +2517,7 @@ def _evaluate_single_manifest(
     cell_earliest_ts: str | None = None,
     loaded_files_cache: dict[str, Mapping[str, Any] | None] | None = None,
     record_root: Path | None = None,
+    prefer_cas_metrics: bool = False,
 ) -> dict[str, Any]:
     rid = str(manifest["run_id"])
     m_sha = manifest.get("manifest_sha256")
@@ -2583,6 +2613,7 @@ def _evaluate_single_manifest(
             catalog_dir=catalog_dir,
             cell_earliest_ts=cell_earliest_ts,
             record_root=record_root,
+            prefer_cas_metrics=prefer_cas_metrics,
         )
 
     ours_arrays: dict[str, np.ndarray | StringArray] = {}
@@ -2933,6 +2964,9 @@ def _evaluate_single_manifest(
                 evidence_script_paths=ev_paths,
                 evidence_script_shas=ev_shas,
                 allow_all_nonfinite_matching_masks=bug_compatible,
+                record_root=record_root,
+                store=store,
+                prefer_cas_metrics=prefer_cas_metrics,
             )
         ev_flags = list(ev_res["flags"])
         if (
@@ -2997,7 +3031,12 @@ def _evaluate_single_manifest(
         crashed = False
         dec_undef = False
         if fn_spec is not None:
-            dec_fn = resolve_decision_fn(fn_spec, record_root=record_root, store=store)
+            dec_fn = resolve_decision_fn(
+                fn_spec,
+                record_root=record_root,
+                store=store,
+                prefer_cas_metrics=prefer_cas_metrics,
+            )
             if dec_fn is None:
                 dec_undef = True
             else:
@@ -3799,6 +3838,7 @@ def _evaluate_cell(
                 cell_earliest_ts=cell_earliest_ts,
                 loaded_files_cache=loaded_files_cache,
                 record_root=(decl_path.parent if decl_path is not None else None),
+                prefer_cas_metrics=prefer_cas_metrics,
             )
             for m in usable_manifests
         ]
@@ -4046,6 +4086,9 @@ def _evaluate_cell(
                     evidence_script_paths=ev_paths_cell,
                     evidence_script_shas=ev_shas_cell,
                     allow_all_nonfinite_matching_masks=bug_compatible,
+                    record_root=(decl_path.parent if decl_path is not None else None),
+                    store=store,
+                    prefer_cas_metrics=prefer_cas_metrics,
                 )
                 base_row["metric_values"].update(dict(pooled_ev["metric_values"]))
                 if p_values_out is not None and pooled_ev.get("p_value") is not None:

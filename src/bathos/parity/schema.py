@@ -2918,6 +2918,25 @@ def _validate_rng_entry(entry: Any, prefix: str, issues: list[ValidationIssue]) 
         issues.append(
             ValidationIssue(f"{prefix}.strategy", "G01_ENUM", f"invalid rng strategy {strat!r}")
         )
+    if isinstance(strat, str) and strat.strip() == "injected_stream":
+        sites = entry.get("draw_sites")
+        if not isinstance(sites, list) or not sites:
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.draw_sites",
+                    "G01_MISSING_FIELD",
+                    "injected_stream requires a non-empty draw_sites list",
+                )
+            )
+        sbs = entry.get("stream_bundle_sha256")
+        if not isinstance(sbs, str) or not is_sha256_hex(sbs):
+            issues.append(
+                ValidationIssue(
+                    f"{prefix}.stream_bundle_sha256",
+                    "G01_MISSING_FIELD",
+                    "injected_stream requires a 64-hex stream_bundle_sha256",
+                )
+            )
 
     if "stream_bundle_sha256" in entry and entry["stream_bundle_sha256"] is not None:
         sbs = entry["stream_bundle_sha256"]

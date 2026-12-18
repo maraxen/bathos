@@ -117,15 +117,17 @@ def enforce_use_restriction(
                 )
         subject = str(rec.get("subject") or "").strip()
         entry_name = str(entry.get("name") or "").strip()
-        if (
-            subject
-            and entry_name
-            and entry_name not in subject
-            and subject not in {entry_name, str(entry.get("id") or "")}
-        ):
-            raise UseRestrictionRefusedError(
-                f"{where}: permitted_use_basis={basis_str!r} subject={subject!r} does not match {entry_name!r}"
+        entry_id = str(entry.get("id") or "").strip()
+        match_tokens = {tok for tok in (entry_name, entry_id) if tok}
+        if subject and match_tokens:
+            matched = any(
+                tok == subject or tok in subject or subject in tok for tok in match_tokens
             )
+            if not matched:
+                shown = entry_name or entry_id
+                raise UseRestrictionRefusedError(
+                    f"{where}: permitted_use_basis={basis_str!r} subject={subject!r} does not match {shown!r}"
+                )
 
     refs = declaration.get("reference")
     if isinstance(refs, list):
