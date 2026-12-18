@@ -123,16 +123,19 @@ def enforce_use_restriction(
         entry_name = str(entry.get("name") or "").strip()
         entry_id = str(entry.get("id") or "").strip()
         match_tokens = {tok for tok in (entry_name, entry_id) if tok}
-        if match_tokens:
-            matched = any(
-                subject == tok or subject == f"reference:{tok}" or subject == f"target:{tok}"
-                for tok in match_tokens
+        if not match_tokens:
+            raise UseRestrictionRefusedError(
+                f"{where}: restricted entry has no name or id to match judgement subject"
             )
-            if not matched:
-                shown = entry_name or entry_id
-                raise UseRestrictionRefusedError(
-                    f"{where}: permitted_use_basis={basis_str!r} subject={subject!r} does not match {shown!r}"
-                )
+        matched = any(
+            subject == tok or subject == f"reference:{tok}" or subject == f"target:{tok}"
+            for tok in match_tokens
+        )
+        if not matched:
+            shown = entry_name or entry_id
+            raise UseRestrictionRefusedError(
+                f"{where}: permitted_use_basis={basis_str!r} subject={subject!r} does not match {shown!r}"
+            )
 
     refs = declaration.get("reference")
     if isinstance(refs, list):

@@ -4599,6 +4599,20 @@ def _nc_failed_gating_metric(
     is_custom = _is_custom_metric_use(use)
     per_input = nc_payload.get("per_input")
     if not is_custom and isinstance(per_input, Mapping) and per_input:
+        if use.get("parity_kind") == "behavioural" and use.get("decision_function") is not None:
+            fn_spec = use["decision_function"]
+            if (
+                resolve_decision_fn(
+                    fn_spec,
+                    record_root=record_root,
+                    store=store,
+                    prefer_cas_metrics=prefer_cas_metrics,
+                )
+                is None
+            ):
+                raise DecisionFunctionResolutionError(
+                    f"decision_function {fn_spec!r} is unresolvable"
+                )
         return _per_input_fails_use_rule(per_input, use=use)
 
     raw = _decode_nc_npz(npz_path)

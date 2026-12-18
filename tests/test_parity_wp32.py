@@ -2022,3 +2022,30 @@ def test_use_restriction_rejects_substring_subject() -> None:
     rec = _make_judgement(jid, step="select_authoritative_source", subject="ref", choice="allowed")
     with pytest.raises(UseRestrictionRefusedError, match="does not match"):
         enforce_use_restriction(decl, judgements_by_id={jid: rec})
+
+
+def test_use_restriction_refuses_nameless_idless_restricted_target() -> None:
+    from bathos_parity_runner.degradation import (
+        UseRestrictionRefusedError,
+        enforce_use_restriction,
+    )
+
+    decl = _make_control_declaration(record_id="wp32-nameless-target")
+    jid = "jdg_7a1b2c3d4e5f6789"
+    allowing = _make_judgement(
+        jid, step="select_authoritative_source", subject="prop-target", choice="allowed"
+    )
+    with pytest.raises(
+        UseRestrictionRefusedError,
+        match="restricted entry has no name or id to match judgement subject",
+    ):
+        enforce_use_restriction(
+            decl,
+            adapter_manifest={
+                "target": {
+                    "use_restriction": "non-commercial",
+                    "permitted_use_basis": jid,
+                }
+            },
+            judgements_by_id={jid: allowing},
+        )
