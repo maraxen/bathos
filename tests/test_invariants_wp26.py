@@ -466,6 +466,19 @@ def test_check_provenance_annassign_constants_and_explicit_empty_tokens(tmp_path
     assert res_empty["unprovenanced"][0]["constant"] == "MAGIC_CUTOFF"
 
 
+def _assert_intra_package_seams(seams: list[dict]) -> None:
+    assert seams, "expected at least one intra-package seam; empty list is not a pass"
+    assert all(s["producer_package"] != "helpers" for s in seams)
+    assert all(s["producer_package"] != "sibling" for s in seams)
+    assert all(s["consumer_package"] == "my_pkg" for s in seams)
+    assert all(s["producer_package"] == "my_pkg" for s in seams)
+
+
+def _write_config_module(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("class Config:\n    value = 1\n", encoding="utf-8")
+
+
 def test_derive_seams_relative_import_from_dot_helpers_is_intra_package(tmp_path: Path) -> None:
     pkg = tmp_path / "my_pkg"
     pkg.mkdir()
@@ -478,9 +491,7 @@ def test_derive_seams_relative_import_from_dot_helpers_is_intra_package(tmp_path
         target_package="my_pkg", target_source_root=tmp_path, max_seams_threshold=10
     )
     seams = derive_seams(cfg)
-    assert all(s["producer_package"] != "helpers" for s in seams)
-    assert all(s["consumer_package"] == "my_pkg" for s in seams)
-    assert all(s["producer_package"] == "my_pkg" for s in seams)
+    _assert_intra_package_seams(seams)
 
     # Package-as-root: files sit directly under target_source_root.
     root_pkg = tmp_path / "pkg_root"
@@ -494,6 +505,53 @@ def test_derive_seams_relative_import_from_dot_helpers_is_intra_package(tmp_path
         target_package="my_pkg", target_source_root=root_pkg, max_seams_threshold=10
     )
     root_seams = derive_seams(root_cfg)
-    assert all(s["producer_package"] != "helpers" for s in root_seams)
-    assert all(s["producer_package"] == "my_pkg" for s in root_seams)
-    assert all(s["consumer_package"] == "my_pkg" for s in root_seams)
+    _assert_intra_package_seams(root_seams)
+
+
+def test_derive_seams_nested_relative_imports_are_intra_package(tmp_path: Path) -> None:
+    """Nested relative imports stay inside my_pkg under parent and package-as-root layouts."""
+
+    def _populate(pkg_dir: Path) -> None:
+        _write_config_module(pkg_dir / "sibling.py")
+        _write_config_module(pkg_dir / "sub" / "helpers.py")
+        (pkg_dir / "sub").mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "sub" / "consumer.py").write_text(
+            "from .helpers import Config\n_ = Config\n",
+            encoding="utf-8",
+        )
+        (pkg_dir / "sub" / "up_consumer.py").write_text(
+            "from ..sibling import Config\n_ = Config\n",
+            encoding="utf-8",
+        )
+        (pkg_dir / "sub" / "deep").mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "sub" / "deep" / "consumer.py").write_text(
+            "from ...sibling import Config\n_ = Config\n",
+            encoding="utf-8",
+        )
+
+    parent_root = tmp_path / "parent_layout"
+    parent_pkg = parent_root / "my_pkg"
+    parent_pkg.mkdir(parents=True)
+    _populate(parent_pkg)
+    parent_seams = derive_seams(
+        InvariantsConfig(
+            target_package="my_pkg", target_source_root=parent_root, max_seams_threshold=20
+        )
+    )
+    _assert_intra_package_seams(parent_seams)
+    parent_producers = {m for s in parent_seams for m in s["producer_modules"]}
+    assert "my_pkg.sub.helpers" in parent_producers
+    assert "my_pkg.sibling" in parent_producers
+
+    root_pkg = tmp_path / "package_as_root"
+    root_pkg.mkdir()
+    _populate(root_pkg)
+    root_seams = derive_seams(
+        InvariantsConfig(
+            target_package="my_pkg", target_source_root=root_pkg, max_seams_threshold=20
+        )
+    )
+    _assert_intra_package_seams(root_seams)
+    root_producers = {m for s in root_seams for m in s["producer_modules"]}
+    assert "my_pkg.sub.helpers" in root_producers
+    assert "my_pkg.sibling" in root_producers

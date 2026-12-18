@@ -737,3 +737,36 @@ def test_scan_catalog_branch_ancestry_surfaces_query_and_toml_errors(
     clean = _init_repo(tmp_path / "clean", slug="proj-clean")
     clean_scan = scan_catalog_branch_ancestry(clean, cat, project="proj-clean")
     assert not any("toml" in n.lower() or "closures" in n.lower() for n in clean_scan.notices)
+
+
+def test_scan_catalog_branch_ancestry_malformed_supporting_runs_shape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    ws = _init_repo(tmp_path / "repo", slug="proj-a")
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    monkeypatch.chdir(ws)
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(cat))
+    monkeypatch.setenv("BTH_WORKSPACE_ROOT", str(ws))
+    monkeypatch.setenv("BTH_PROJECT_SLUG", "proj-a")
+
+    findings = ws / ".bth" / "findings"
+    findings.mkdir(parents=True)
+    (findings / "shape.toml").write_text(
+        'id = "finding-shape"\nquestion_slug = "shape"\nstatus = "tentative"\n'
+        "supporting_runs = 1\n",
+        encoding="utf-8",
+    )
+    (ws / ".bth" / "closures.toml").write_text("avenues = 1\n", encoding="utf-8")
+
+    caplog.set_level(logging.WARNING, logger="bathos.branch_records")
+    scan = scan_catalog_branch_ancestry(ws, cat, project="proj-a")
+    joined = " ".join(scan.notices)
+    assert "supporting_runs" in joined
+    assert "avenues" in joined
+    assert any("supporting_runs" in rec.message for rec in caplog.records)
+    assert any("avenues" in rec.message for rec in caplog.records)
+
+    missing_closures = _init_repo(tmp_path / "no-closures", slug="proj-b")
+    missing_scan = scan_catalog_branch_ancestry(missing_closures, cat, project="proj-b")
+    assert not any("closures" in n.lower() for n in missing_scan.notices)

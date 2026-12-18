@@ -874,6 +874,27 @@ def _load_toml_or_notice(path: Path, notices: list[str], *, kind: str) -> dict[s
     return data if isinstance(data, dict) else None
 
 
+def _toml_list_field(
+    value: Any,
+    notices: list[str],
+    *,
+    kind: str,
+    field: str,
+    source: str,
+) -> list[Any]:
+    """Return a TOML array field, warning and continuing when the parsed shape is wrong."""
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    _warn_scan_notice(
+        notices,
+        f"{kind}_invalid_shape:{source}:{field}",
+        TypeError(f"expected a list, got {type(value).__name__}"),
+    )
+    return []
+
+
 def _safe_project_slug(root: Path, project: str | None) -> tuple[str | None, bool]:
     """Resolve project_slug without letting git-based workspace detection raise on timeout/error."""
     if project:
@@ -1152,8 +1173,21 @@ def scan_catalog_branch_ancestry(
     if closures_path.is_file():
         cdata = _load_toml_or_notice(closures_path, notices, kind="closures_toml")
         if cdata is not None:
-            for av in cdata.get("avenues", []):
-                if isinstance(av, dict) and av.get("id"):
+            for av in _toml_list_field(
+                cdata.get("avenues", []),
+                notices,
+                kind="closures_toml",
+                field="avenues",
+                source=closures_path.name,
+            ):
+                if not isinstance(av, dict):
+                    _warn_scan_notice(
+                        notices,
+                        f"closures_toml_invalid_shape:{closures_path.name}:avenues[]",
+                        TypeError(f"expected a table, got {type(av).__name__}"),
+                    )
+                    continue
+                if av.get("id"):
                     local_avenue_ids.add(str(av["id"]).strip().lower())
 
     # 1. Tracked decision docs at HEAD
@@ -1215,7 +1249,13 @@ def scan_catalog_branch_ancestry(
             if st in ("superseded", "void"):
                 continue
             f_slug = str(fdata.get("question_slug") or p.stem)
-            for s_rid in fdata.get("supporting_runs", []):
+            for s_rid in _toml_list_field(
+                fdata.get("supporting_runs", []),
+                notices,
+                kind="findings_toml",
+                field="supporting_runs",
+                source=p.name,
+            ):
                 nr = _match_run_prefix(str(s_rid), non_ancestor_by_id)
                 if nr is not None:
                     _add_cite(
@@ -1232,13 +1272,30 @@ def scan_catalog_branch_ancestry(
     if closures_path.is_file():
         cdata = _load_toml_or_notice(closures_path, notices, kind="closures_toml")
         if cdata is not None:
-            for av in cdata.get("avenues", []):
+            for av in _toml_list_field(
+                cdata.get("avenues", []),
+                notices,
+                kind="closures_toml",
+                field="avenues",
+                source=closures_path.name,
+            ):
                 if not isinstance(av, dict):
+                    _warn_scan_notice(
+                        notices,
+                        f"closures_toml_invalid_shape:{closures_path.name}:avenues[]",
+                        TypeError(f"expected a table, got {type(av).__name__}"),
+                    )
                     continue
                 aid = str(av.get("id", "")).strip()
                 if not aid:
                     continue
-                for s_rid in av.get("run_ids", []):
+                for s_rid in _toml_list_field(
+                    av.get("run_ids", []),
+                    notices,
+                    kind="closures_toml",
+                    field="run_ids",
+                    source=closures_path.name,
+                ):
                     nr = _match_run_prefix(str(s_rid), non_ancestor_by_id)
                     if nr is not None:
                         _add_cite(
@@ -1250,7 +1307,13 @@ def scan_catalog_branch_ancestry(
                             (nr.git_branch,) if nr.git_branch else (),
                             nr.git_hash,
                         )
-                for fid in av.get("finding_ids", []):
+                for fid in _toml_list_field(
+                    av.get("finding_ids", []),
+                    notices,
+                    kind="closures_toml",
+                    field="finding_ids",
+                    source=closures_path.name,
+                ):
                     f_str = str(fid).strip()
                     if f_str.lower() not in local_finding_keys:
                         art = next(
@@ -1267,7 +1330,13 @@ def scan_catalog_branch_ancestry(
                                 art.branches,
                                 art.commit_sha,
                             )
-                for vid in av.get("verdict_ids", []):
+                for vid in _toml_list_field(
+                    av.get("verdict_ids", []),
+                    notices,
+                    kind="closures_toml",
+                    field="verdict_ids",
+                    source=closures_path.name,
+                ):
                     v_str = str(vid).strip()
                     nc = non_ancestor_campaign_by_key.get(v_str.lower())
                     if nc is not None:

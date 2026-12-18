@@ -584,7 +584,7 @@ def test_calibration_gate_metric_coverage_fails_closed_and_runs_with_db(
         )
     finally:
         db.close()
-    assert any("do not cover target metric" in m or "score" in m for _, m in db_errs)
+    assert any(m == "calibration probe(s) do not cover target metric(s): score" for _, m in db_errs)
 
 
 def test_calibration_gate_unresolvable_sidecar_fails_closed(tmp_path: Path) -> None:
