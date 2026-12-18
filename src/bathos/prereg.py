@@ -265,10 +265,22 @@ def _run_matches_script(
     """Match a catalog run to `script_path` via resolved/relative path, token, or sidecar."""
     resolved = _norm_path_str(str(script_path.resolve()))
     tokens = _command_argv_tokens(command, argv)
-    if resolved and any(_norm_path_str(tok) == resolved for tok in tokens):
+    tok = _extract_script_token(command, argv)
+    # Exact resolved-path equality must use the extracted script token. Scanning
+    # every argv token would treat `--input /abs/.../exp.py` as the executed
+    # script after a different `other.py` was already identified.
+    if tok is not None:
+        if resolved and _norm_path_str(tok) == resolved:
+            return True
+        if resolved:
+            try:
+                if _norm_path_str(str(Path(tok).resolve())) == resolved:
+                    return True
+            except (OSError, RuntimeError, ValueError):
+                pass
+    elif resolved and any(_norm_path_str(t) == resolved for t in tokens):
         return True
 
-    tok = _extract_script_token(command, argv)
     if tok and _token_matches_script(tok, script_path):
         return True
 

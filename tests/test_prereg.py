@@ -1270,6 +1270,41 @@ def test_run_matches_script_rejects_flag_value_path_after_other_script(tmp_path)
     )
 
 
+def test_run_matches_script_rejects_resolved_flag_value_after_other_script(tmp_path):
+    """An absolute --input path must not match once a different script token was extracted."""
+    from bathos.prereg import _run_matches_script
+
+    script = tmp_path / "scripts" / "experiments" / "exp.py"
+    script.parent.mkdir(parents=True)
+    script.touch()
+    resolved = str(script.resolve())
+
+    assert (
+        _run_matches_script(
+            script,
+            command=f"python other.py --input {resolved}",
+            argv=["python", "other.py", "--input", resolved],
+        )
+        is False
+    )
+    assert (
+        _run_matches_script(
+            script,
+            command=f"python other.py --input={resolved}",
+            argv=["python", "other.py", f"--input={resolved}"],
+        )
+        is False
+    )
+    assert (
+        _run_matches_script(
+            script,
+            command=f"python {resolved}",
+            argv=["python", resolved],
+        )
+        is True
+    )
+
+
 def test_extract_script_token_skips_env_assignment_ending_in_py():
     """KEY=VAL.py is a shell env assignment, not the executed script token."""
     from bathos.prereg import _extract_script_token, _is_env_assignment
