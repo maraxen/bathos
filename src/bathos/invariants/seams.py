@@ -123,7 +123,12 @@ def _resolve_import_from(
         return producer_pkg, node.module
 
     # Relative import (`from . import foo`, `from .sub import bar`, `from ..other import baz`).
-    pkg_parts = consumer_parts[:-1]
+    # Files sitting directly under ``target_source_root`` belong to ``target_package``;
+    # ``consumer_parts[:-1]`` would otherwise be empty and treat ``.helpers`` as a top-level package.
+    if len(consumer_parts) <= 1:
+        pkg_parts = [target_package] if target_package else []
+    else:
+        pkg_parts = consumer_parts[:-1]
     ascend = node.level - 1
     if ascend > len(pkg_parts):
         base_parts: list[str] = []

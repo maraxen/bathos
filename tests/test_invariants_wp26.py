@@ -149,7 +149,9 @@ def test_nc_passing_static_check_maps_to_unasserted_never_pass(raw_verdict: str)
 
 
 def test_verdict_mapping_fail_na_inadmissible_and_unavailable() -> None:
-    assert map_hypothesis_to_verdict({"verdict": "U1-HYPOTHESIS-FAIL"})["verdict"] == "ASSERTED-FAIL"
+    assert (
+        map_hypothesis_to_verdict({"verdict": "U1-HYPOTHESIS-FAIL"})["verdict"] == "ASSERTED-FAIL"
+    )
 
     inadm = map_hypothesis_to_verdict({"verdict": "U1-HYPOTHESIS-PASS", "admitted": False})
     assert inadm["verdict"] == "UNASSERTED"
@@ -216,14 +218,18 @@ def test_derive_seams_and_scoping_cap(tmp_path: Path) -> None:
         "    _ = ModelConfig\n",
         encoding="utf-8",
     )
-    cfg = InvariantsConfig(target_package="my_pkg", target_source_root=tmp_path, max_seams_threshold=10)
+    cfg = InvariantsConfig(
+        target_package="my_pkg", target_source_root=tmp_path, max_seams_threshold=10
+    )
     seams = derive_seams(cfg)
     symbols = [p[0] for s in seams for p in s["member_pairs"]]
     assert "ModelConfig" in symbols
     assert "UnusedConfig" not in symbols
     assert "Optional" not in symbols
 
-    capped = InvariantsConfig(target_package="my_pkg", target_source_root=tmp_path, max_seams_threshold=0)
+    capped = InvariantsConfig(
+        target_package="my_pkg", target_source_root=tmp_path, max_seams_threshold=0
+    )
     with pytest.raises(SeamExplosionError, match="SEAM EXPLOSION"):
         derive_seams(capped)
 
@@ -266,8 +272,8 @@ def test_nc_checker_whose_known_negative_is_not_flagged_is_inadmissible() -> Non
 def test_u1_through_u4_plugins_and_admissibility(tmp_path: Path) -> None:
     consumer = tmp_path / "consumer.py"
     consumer.write_text(
-        '# ref: DOI 10.1000/1\nMY_CONST = 1\n'
-        '# provenance: standard IUPAC 20-AA alphabet\n'
+        "# ref: DOI 10.1000/1\nMY_CONST = 1\n"
+        "# provenance: standard IUPAC 20-AA alphabet\n"
         'CANONICAL_ALPHABET = "ACDEFGHIKLMNPQRSTVWY"\n'
         "def run(cfg):\n    return cfg.batch_size\n",
         encoding="utf-8",
@@ -282,7 +288,9 @@ def test_u1_through_u4_plugins_and_admissibility(tmp_path: Path) -> None:
     assert u1_adm.admitted is True and u1_adm.status == "admissible"
 
     # Direct run_reachability_admissibility compat dict check
-    u1_dict = run_reachability_admissibility(_SampleConfig, [consumer], known_positive_field="batch_size")
+    u1_dict = run_reachability_admissibility(
+        _SampleConfig, [consumer], known_positive_field="batch_size"
+    )
     assert u1_dict["status"] == "admissible"
 
     # U2
@@ -307,7 +315,9 @@ def test_u1_through_u4_plugins_and_admissibility(tmp_path: Path) -> None:
     assert u4.admissibility().status == "admissible"
 
     # Explicit direct checker imports sanity
-    assert check_reachability(_SampleConfig, [consumer])["verdict"] == "REACHABILITY-HYPOTHESIS-FAIL"
+    assert (
+        check_reachability(_SampleConfig, [consumer])["verdict"] == "REACHABILITY-HYPOTHESIS-FAIL"
+    )
     assert check_provenance([consumer])["verdict"] == "PROVENANCE-HYPOTHESIS-PASS"
     assert (
         check_reconstructability(lambda x: {"v": x}, lambda d: d["v"], "x")["verdict"]
@@ -426,3 +436,64 @@ def test_portability_guard_config_and_duplication(tmp_path: Path) -> None:
         min_ast_nodes=4,
     )
     assert len(dup["candidates"]) >= 1
+
+
+def test_check_provenance_annassign_constants_and_explicit_empty_tokens(tmp_path: Path) -> None:
+    unprovenanced = tmp_path / "ann_unprov.py"
+    unprovenanced.write_text("MAGIC_CUTOFF: float = 42.0\n", encoding="utf-8")
+    res_unprov = check_provenance([unprovenanced])
+    assert res_unprov["total_constants"] == 1
+    assert res_unprov["verdict"] == "PROVENANCE-HYPOTHESIS-FAIL"
+    assert res_unprov["unprovenanced"][0]["constant"] == "MAGIC_CUTOFF"
+
+    provenanced = tmp_path / "ann_prov.py"
+    provenanced.write_text("# ref: DOI 10.1000/182\nMAGIC_CUTOFF: float = 42.0\n", encoding="utf-8")
+    res_prov = check_provenance([provenanced])
+    assert res_prov["total_constants"] == 1
+    assert res_prov["verdict"] == "PROVENANCE-HYPOTHESIS-PASS"
+    assert res_prov["unprovenanced"] == []
+
+    skipped = tmp_path / "ann_skip.py"
+    skipped.write_text("DIM_TEMP: float = 1.0\nDEFAULT_RATE: float = 0.1\n", encoding="utf-8")
+    res_skip = check_provenance([skipped])
+    assert res_skip["total_constants"] == 0
+
+    tokenless = tmp_path / "assign_tokenless.py"
+    tokenless.write_text("# provenance\nMAGIC_CUTOFF = 42.0\n", encoding="utf-8")
+    res_empty = check_provenance([tokenless], provenance_tokens=[])
+    assert res_empty["total_constants"] == 1
+    assert res_empty["verdict"] == "PROVENANCE-HYPOTHESIS-FAIL"
+    assert res_empty["unprovenanced"][0]["constant"] == "MAGIC_CUTOFF"
+
+
+def test_derive_seams_relative_import_from_dot_helpers_is_intra_package(tmp_path: Path) -> None:
+    pkg = tmp_path / "my_pkg"
+    pkg.mkdir()
+    (pkg / "helpers.py").write_text("class Config:\n    value = 1\n", encoding="utf-8")
+    (pkg / "consumer.py").write_text(
+        "from .helpers import Config\n_ = Config\n",
+        encoding="utf-8",
+    )
+    cfg = InvariantsConfig(
+        target_package="my_pkg", target_source_root=tmp_path, max_seams_threshold=10
+    )
+    seams = derive_seams(cfg)
+    assert all(s["producer_package"] != "helpers" for s in seams)
+    assert all(s["consumer_package"] == "my_pkg" for s in seams)
+    assert all(s["producer_package"] == "my_pkg" for s in seams)
+
+    # Package-as-root: files sit directly under target_source_root.
+    root_pkg = tmp_path / "pkg_root"
+    root_pkg.mkdir()
+    (root_pkg / "helpers.py").write_text("class Config:\n    value = 1\n", encoding="utf-8")
+    (root_pkg / "consumer.py").write_text(
+        "from .helpers import Config\n_ = Config\n",
+        encoding="utf-8",
+    )
+    root_cfg = InvariantsConfig(
+        target_package="my_pkg", target_source_root=root_pkg, max_seams_threshold=10
+    )
+    root_seams = derive_seams(root_cfg)
+    assert all(s["producer_package"] != "helpers" for s in root_seams)
+    assert all(s["producer_package"] == "my_pkg" for s in root_seams)
+    assert all(s["consumer_package"] == "my_pkg" for s in root_seams)

@@ -11,7 +11,6 @@ uncertain, expired, hidden, polarity-inconsistent, or mismatched.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import math
@@ -25,7 +24,6 @@ from bathos.sidecar import (
     CalibrateBlock,
     Sidecar,
     SidecarKind,
-    parse_sidecar,
     parse_source,
     resolve_epistemic_class,
 )
@@ -364,12 +362,7 @@ def _resolve_run_and_sidecar(
             if isinstance(res, Sidecar):
                 resolved_sidecar = res
             elif isinstance(res, Unresolvable):
-                sp = getattr(run_obj, "sidecar_path", "") or ""
-                if sp:
-                    cand = Path(sp) if Path(sp).is_absolute() else (ws / sp)
-                    if cand.is_file():
-                        with contextlib.suppress(Exception):
-                            resolved_sidecar = parse_sidecar(cand)
+                return run_obj, None, f"sidecar_unverifiable: {res.reason}"
         finally:
             if owns_db and local_db is not None:
                 local_db.close()
@@ -397,6 +390,12 @@ def summarize_calibration_probe(
             run_id=rid,
             established=False,
             uncertain_reasons=(lookup_err or "calibration_run_not_found",),
+        )
+    if lookup_err:
+        return CalibrationProbeSummary(
+            run_id=getattr(run_obj, "id", ""),
+            established=False,
+            uncertain_reasons=(lookup_err,),
         )
 
     if result_dict is None:
@@ -472,7 +471,11 @@ def summarize_calibration_probe(
     # Polarity resolution
     polarity = cal.polarity
     if not polarity:
-        if baseline_floor is not None and positive_ceiling is not None and baseline_floor != positive_ceiling:
+        if (
+            baseline_floor is not None
+            and positive_ceiling is not None
+            and baseline_floor != positive_ceiling
+        ):
             polarity = (
                 "lower_is_better" if positive_ceiling < baseline_floor else "higher_is_better"
             )
@@ -605,8 +608,7 @@ def _legacy_is_calibration_or_provenance_annotated(sidecar: Sidecar) -> bool:
         return True
     for meta in sidecar.result_schema_meta.values():
         if isinstance(meta, dict) and (
-            meta.get("calibration_uncertain") is True
-            or bool(meta.get("calibration_probe_run"))
+            meta.get("calibration_uncertain") is True or bool(meta.get("calibration_probe_run"))
         ):
             return True
     for spec in sidecar.outcomes.values():
@@ -616,6 +618,21 @@ def _legacy_is_calibration_or_provenance_annotated(sidecar: Sidecar) -> bool:
         if src is not None and src.kind == "run":
             return True
     return bool(sidecar.regression_threshold_convention)
+
+
+def _excluded_key_conflicts_with_declared(
+    excl_key: str, declared_levels: dict[str, list[str]]
+) -> bool:
+    """Return True when a probe exclusion key overlaps target declared factors/levels."""
+    if "." in excl_key:
+        factor, level = excl_key.split(".", 1)
+        declared = declared_levels.get(factor)
+        if declared is None:
+            return False
+        return (not declared) or (level in declared)
+    if excl_key in declared_levels:
+        return True
+    return any(excl_key in levels for levels in declared_levels.values())
 
 
 def _probe_max_snr(summary: CalibrationProbeSummary) -> float | None:
@@ -705,7 +722,7 @@ def evaluate_calibration_gate(
         run_obj, probe_sidecar, lookup_err = _resolve_run_and_sidecar(
             ref, catalog_dir, workspace_root=workspace_root, db=db
         )
-        if run_obj is None:
+        if run_obj is None or lookup_err:
             _emit_gate_issue(field, f"calibration probe {ref!r}: {lookup_err or 'not found'}")
             return None
         summary = summarize_calibration_probe(
@@ -759,11 +776,11 @@ def evaluate_calibration_gate(
                 or summary.dynamic_range_ratio < cg.min_dynamic_range_ratio
             )
         ):
-                _emit_gate_issue(
-                    field,
-                    f"calibration probe {run_obj.id[:8]} dynamic_range_ratio="
-                    f"{summary.dynamic_range_ratio!r} < min_dynamic_range_ratio={cg.min_dynamic_range_ratio}",
-                )
+            _emit_gate_issue(
+                field,
+                f"calibration probe {run_obj.id[:8]} dynamic_range_ratio="
+                f"{summary.dynamic_range_ratio!r} < min_dynamic_range_ratio={cg.min_dynamic_range_ratio}",
+            )
 
         if (
             probe_sidecar is not None
@@ -801,18 +818,20 @@ def evaluate_calibration_gate(
 
         # Scope / regime mismatch check when both declare explicit regime/scope
         if probe_sidecar is not None:
-            for factor, probe_excl in probe_sidecar.excluded_levels.items():
-                if factor in sidecar.declared_levels:
+            for excl_key, probe_excl in probe_sidecar.excluded_levels.items():
+                if _excluded_key_conflicts_with_declared(excl_key, sidecar.declared_levels):
                     _emit_gate_issue(
                         field,
-                        f"calibration probe {run_obj.id[:8]} excluded factor {factor!r} ({probe_excl}) "
+                        f"calibration probe {run_obj.id[:8]} excluded factor {excl_key!r} ({probe_excl}) "
                         "which target sidecar declares in scope",
                     )
 
         return summary
 
     if cg is not None:
-        eff_status = cg.status or ("established" if (cg.probe_run or cg.probe_runs) else "unestablished")
+        eff_status = cg.status or (
+            "established" if (cg.probe_run or cg.probe_runs) else "unestablished"
+        )
         if eff_status in ("uncertain", "unestablished"):
             errors.append(
                 (
@@ -855,11 +874,11 @@ def evaluate_calibration_gate(
                     if summ is not None:
                         verified_summaries.append(summ)
 
-                # Verify target metrics coverage when catalog checks ran
-                if catalog_dir is not None and verified_summaries:
+                # Verify target metrics coverage whenever probe summaries were verified
+                if verified_summaries:
                     target_metrics = list(cg.metrics) or list(uncertain_cols)
                     covered_metrics = {s.metric for s in verified_summaries if s.metric}
-                    if target_metrics and covered_metrics:
+                    if target_metrics:
                         missing_metrics = [m for m in target_metrics if m not in covered_metrics]
                         if missing_metrics:
                             errors.append(
@@ -872,7 +891,11 @@ def evaluate_calibration_gate(
     # Check per-column calibration_uncertain / calibration_probe_run in [result_schema_meta]
     for col in uncertain_cols:
         meta = sidecar.result_schema_meta.get(col, {})
-        col_probe_ref = str(meta.get("calibration_probe_run", "") or "").strip() if isinstance(meta, dict) else ""
+        col_probe_ref = (
+            str(meta.get("calibration_probe_run", "") or "").strip()
+            if isinstance(meta, dict)
+            else ""
+        )
         if cg is None and not col_probe_ref:
             errors.append(
                 (
@@ -883,7 +906,9 @@ def evaluate_calibration_gate(
             )
             continue
         if col_probe_ref:
-            summ = _verify_probe_ref(col_probe_ref, f"result_schema_meta.{col}.calibration_probe_run")
+            summ = _verify_probe_ref(
+                col_probe_ref, f"result_schema_meta.{col}.calibration_probe_run"
+            )
             if summ is not None and summ.metric and summ.metric != col:
                 errors.append(
                     (
@@ -892,10 +917,12 @@ def evaluate_calibration_gate(
                     )
                 )
         elif cg is not None:
-            eff_status = cg.status or ("established" if (cg.probe_run or cg.probe_runs) else "unestablished")
-            if eff_status == "established" and catalog_dir is not None and verified_summaries:
+            eff_status = cg.status or (
+                "established" if (cg.probe_run or cg.probe_runs) else "unestablished"
+            )
+            if eff_status == "established" and verified_summaries:
                 covered = {s.metric for s in verified_summaries if s.metric}
-                if covered and col not in covered:
+                if col not in covered:
                     errors.append(
                         (
                             f"result_schema_meta.{col}.calibration_uncertain",

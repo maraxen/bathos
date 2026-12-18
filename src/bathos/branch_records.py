@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fnmatch
+import logging
 import os
 import subprocess
 import tomllib
@@ -20,6 +21,8 @@ from bathos.query import list_runs
 from bathos.telemetry import event
 from bathos.validity import resolve_validity
 from bathos.workspace import resolve_workspace
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_INCLUDE_REMOTES: tuple[str, ...] = ("origin",)
 _DEFAULT_MAX_REFS = 64
@@ -267,7 +270,11 @@ def load_branch_awareness_config(project_root: Path) -> BranchAwarenessConfig:
         extra_globs = ()
 
     raw_timeout = sec.get("timeout_s", _DEFAULT_TIMEOUT_S)
-    if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0:
+    if (
+        isinstance(raw_timeout, (int, float))
+        and not isinstance(raw_timeout, bool)
+        and raw_timeout > 0
+    ):
         timeout_s = float(raw_timeout)
     else:
         timeout_s = _DEFAULT_TIMEOUT_S
@@ -319,7 +326,9 @@ def _resolve_git_context(
     if not project_root.exists():
         return None, "", "", "root_missing", notices
 
-    rc, out, timed_out, missing = _run_git(["rev-parse", "--show-toplevel"], project_root, timeout_s)
+    rc, out, timed_out, missing = _run_git(
+        ["rev-parse", "--show-toplevel"], project_root, timeout_s
+    )
     if missing:
         return None, "", "", "git_unavailable", notices
     if timed_out:
@@ -330,7 +339,9 @@ def _resolve_git_context(
 
     toplevel = Path(out.decode("utf-8", errors="replace").strip())
 
-    rc_head, out_head, timed_out, _ = _run_git(["rev-parse", "--verify", "HEAD"], toplevel, timeout_s)
+    rc_head, out_head, timed_out, _ = _run_git(
+        ["rev-parse", "--verify", "HEAD"], toplevel, timeout_s
+    )
     if timed_out:
         notices.append("scan_timed_out")
         return None, "", "", "scan_timed_out", notices
@@ -344,9 +355,7 @@ def _resolve_git_context(
     )
     if timed_out_br:
         notices.append("scan_timed_out")
-    head_branch = (
-        out_br.decode("utf-8", errors="replace").strip() if rc_br == 0 else "(detached)"
-    )
+    head_branch = out_br.decode("utf-8", errors="replace").strip() if rc_br == 0 else "(detached)"
     if not head_branch:
         head_branch = "(detached)"
 
@@ -389,7 +398,11 @@ def _classify_artifact_path(rel_path: str, extra_globs: tuple[str, ...] = ()) ->
         or name.endswith(".claim.bth.toml")
         or name.endswith(".attestation.bth.toml")
         or norm == ".bth/charter.toml"
-        or (len(parts) >= 2 and parts[-2] == "verdicts" and (name.endswith(".md") or name.endswith(".toml")))
+        or (
+            len(parts) >= 2
+            and parts[-2] == "verdicts"
+            and (name.endswith(".md") or name.endswith(".toml"))
+        )
     ):
         return "verdict"
 
@@ -489,7 +502,9 @@ def _scan_closure_divergences(
         if branch_blob == head_closures_blob:
             continue
 
-        rc_show, raw_show, to_s, _ = _run_git(["show", f"{sha}:.bth/closures.toml"], toplevel, timeout_s)
+        rc_show, raw_show, to_s, _ = _run_git(
+            ["show", f"{sha}:.bth/closures.toml"], toplevel, timeout_s
+        )
         if to_s:
             timed_out_any = True
             continue
@@ -543,7 +558,9 @@ def scan_branch_artifacts(
     root = Path(project_root).resolve()
     cfg = load_branch_awareness_config(root)
 
-    toplevel, head_sha, head_branch, fail_reason, notices = _resolve_git_context(root, cfg.timeout_s)
+    toplevel, head_sha, head_branch, fail_reason, notices = _resolve_git_context(
+        root, cfg.timeout_s
+    )
     if toplevel is None:
         return BranchArtifactScan(
             git_available=False,
@@ -651,7 +668,9 @@ def scan_branch_artifacts(
                 if "scan_timed_out" not in notices:
                     notices.append("scan_timed_out")
                 continue
-            candidate_paths = [p for p in _split_z(out_lt) if p not in head_paths] if rc_lt == 0 else []
+            candidate_paths = (
+                [p for p in _split_z(out_lt) if p not in head_paths] if rc_lt == 0 else []
+            )
 
         for rel_path in candidate_paths:
             cat = _classify_artifact_path(rel_path, cfg.extra_globs)
@@ -745,7 +764,11 @@ def scan_branch_artifacts(
                     active_paths = {a.path for a in artifacts}
                     seen_hist: set[str] = set()
                     for rel_path in _split_z(out_log):
-                        if rel_path in head_paths or rel_path in active_paths or rel_path in seen_hist:
+                        if (
+                            rel_path in head_paths
+                            or rel_path in active_paths
+                            or rel_path in seen_hist
+                        ):
                             continue
                         cat = _classify_artifact_path(rel_path, cfg.extra_globs)
                         if cat is None:
@@ -818,7 +841,9 @@ def _read_head_doc_citations(
     return docs, False
 
 
-def _match_run_prefix(cited: str, non_ancestor_by_id: dict[str, NonAncestorRun]) -> NonAncestorRun | None:
+def _match_run_prefix(
+    cited: str, non_ancestor_by_id: dict[str, NonAncestorRun]
+) -> NonAncestorRun | None:
     cl = cited.strip().lower()
     if not cl:
         return None
@@ -829,6 +854,24 @@ def _match_run_prefix(cited: str, non_ancestor_by_id: dict[str, NonAncestorRun])
             if rid.lower().startswith(cl):
                 return nr
     return None
+
+
+def _warn_scan_notice(notices: list[str], message: str, exc: BaseException) -> None:
+    """Log a scan failure and append a structured diagnostic to ``notices``."""
+    logger.warning("%s: %s", message, exc)
+    notices.append(f"{message}: {exc}")
+
+
+def _load_toml_or_notice(path: Path, notices: list[str], *, kind: str) -> dict[str, Any] | None:
+    """Load TOML, treating a missing file as clean and warning on corrupt/unreadable files."""
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, tomllib.TOMLDecodeError, ValueError) as exc:
+        _warn_scan_notice(notices, f"{kind}_unreadable:{path.name}", exc)
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _safe_project_slug(root: Path, project: str | None) -> tuple[str | None, bool]:
@@ -899,7 +942,7 @@ def scan_catalog_branch_ancestry(
 
     all_project_runs = []
     if has_cat:
-        with contextlib.suppress(Exception):
+        try:
             all_project_runs = [
                 r
                 for r in list_runs(
@@ -910,6 +953,8 @@ def scan_catalog_branch_ancestry(
                 )
                 if r.project_slug == project_slug
             ]
+        except Exception as exc:
+            _warn_scan_notice(notices, "catalog_list_runs_failed", exc)
 
     if all_project_runs:
         if exclude_hidden:
@@ -997,18 +1042,20 @@ def scan_catalog_branch_ancestry(
                     )
                 )
 
-    non_ancestor_by_id: dict[str, NonAncestorRun] = {nr.run_id.lower(): nr for nr in non_ancestor_runs}
+    non_ancestor_by_id: dict[str, NonAncestorRun] = {
+        nr.run_id.lower(): nr for nr in non_ancestor_runs
+    }
 
     # Campaigns
     if has_cat and non_ancestor_by_id:
-        with contextlib.suppress(Exception):
+        try:
             from bathos.campaigns import list_campaigns
 
             con = connect_read(cat_dir, missing="empty", wire_validity=False)
             try:
                 campaigns = list_campaigns(con, project_slug=project_slug, catalog_dir=cat_dir)
                 campaign_members: dict[str, set[str]] = {}
-                with contextlib.suppress(Exception):
+                try:
                     has_cr = con.execute(
                         "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'campaign_runs'"
                     ).fetchone()
@@ -1018,6 +1065,8 @@ def scan_catalog_branch_ancestry(
                         ).fetchall():
                             if cid and rid:
                                 campaign_members.setdefault(str(cid), set()).add(str(rid))
+                except Exception as exc:
+                    _warn_scan_notice(notices, "catalog_campaign_runs_query_failed", exc)
                 for r in all_project_runs:
                     if r.campaign_id:
                         campaign_members.setdefault(r.campaign_id, set()).add(r.id)
@@ -1044,6 +1093,8 @@ def scan_catalog_branch_ancestry(
                         )
             finally:
                 con.close()
+        except Exception as exc:
+            _warn_scan_notice(notices, "catalog_list_campaigns_failed", exc)
 
     non_ancestor_campaign_by_key: dict[str, NonAncestorCampaign] = {}
     for nc in non_ancestor_campaigns:
@@ -1088,18 +1139,19 @@ def scan_catalog_branch_ancestry(
     if fdir.is_dir():
         for p in fdir.glob("*.toml"):
             local_finding_keys.add(p.stem.lower())
-            with contextlib.suppress(Exception):
-                fdata = tomllib.loads(p.read_text(encoding="utf-8"))
-                if fdata.get("id"):
-                    local_finding_keys.add(str(fdata["id"]).strip().lower())
-                if fdata.get("question_slug"):
-                    local_finding_keys.add(str(fdata["question_slug"]).strip().lower())
+            fdata = _load_toml_or_notice(p, notices, kind="findings_toml")
+            if fdata is None:
+                continue
+            if fdata.get("id"):
+                local_finding_keys.add(str(fdata["id"]).strip().lower())
+            if fdata.get("question_slug"):
+                local_finding_keys.add(str(fdata["question_slug"]).strip().lower())
 
     local_avenue_ids: set[str] = set()
     closures_path = root / ".bth" / "closures.toml"
     if closures_path.is_file():
-        with contextlib.suppress(Exception):
-            cdata = tomllib.loads(closures_path.read_text(encoding="utf-8"))
+        cdata = _load_toml_or_notice(closures_path, notices, kind="closures_toml")
+        if cdata is not None:
             for av in cdata.get("avenues", []):
                 if isinstance(av, dict) and av.get("id"):
                     local_avenue_ids.add(str(av["id"]).strip().lower())
@@ -1128,9 +1180,7 @@ def scan_catalog_branch_ancestry(
                 _add_cite("doc", doc_path, "campaign", cid, nc.campaign_id, nc.branches)
         for fid in cites.finding_ids:
             if fid.lower() not in local_finding_keys:
-                art = next(
-                    (v for k, v in finding_keys.items() if k.lower() == fid.lower()), None
-                )
+                art = next((v for k, v in finding_keys.items() if k.lower() == fid.lower()), None)
                 if art is not None:
                     _add_cite(
                         "doc",
@@ -1143,9 +1193,7 @@ def scan_catalog_branch_ancestry(
                     )
         for aid in cites.avenue_ids:
             if aid.lower() not in local_avenue_ids:
-                info = next(
-                    (v for k, v in avenue_keys.items() if k.lower() == aid.lower()), None
-                )
+                info = next((v for k, v in avenue_keys.items() if k.lower() == aid.lower()), None)
                 if info is not None:
                     _add_cite(
                         "doc",
@@ -1160,29 +1208,30 @@ def scan_catalog_branch_ancestry(
     # 2. Local .bth/findings/*.toml (supporting_runs)
     if fdir.is_dir():
         for p in sorted(fdir.glob("*.toml")):
-            with contextlib.suppress(Exception):
-                fdata = tomllib.loads(p.read_text(encoding="utf-8"))
-                st = str(fdata.get("status", "")).lower()
-                if st in ("superseded", "void"):
-                    continue
-                f_slug = str(fdata.get("question_slug") or p.stem)
-                for s_rid in fdata.get("supporting_runs", []):
-                    nr = _match_run_prefix(str(s_rid), non_ancestor_by_id)
-                    if nr is not None:
-                        _add_cite(
-                            "finding",
-                            f_slug,
-                            "run",
-                            str(s_rid),
-                            nr.run_id,
-                            (nr.git_branch,) if nr.git_branch else (),
-                            nr.git_hash,
-                        )
+            fdata = _load_toml_or_notice(p, notices, kind="findings_toml")
+            if fdata is None:
+                continue
+            st = str(fdata.get("status", "")).lower()
+            if st in ("superseded", "void"):
+                continue
+            f_slug = str(fdata.get("question_slug") or p.stem)
+            for s_rid in fdata.get("supporting_runs", []):
+                nr = _match_run_prefix(str(s_rid), non_ancestor_by_id)
+                if nr is not None:
+                    _add_cite(
+                        "finding",
+                        f_slug,
+                        "run",
+                        str(s_rid),
+                        nr.run_id,
+                        (nr.git_branch,) if nr.git_branch else (),
+                        nr.git_hash,
+                    )
 
     # 3. Local .bth/closures.toml (run_ids, finding_ids, verdict_ids)
     if closures_path.is_file():
-        with contextlib.suppress(Exception):
-            cdata = tomllib.loads(closures_path.read_text(encoding="utf-8"))
+        cdata = _load_toml_or_notice(closures_path, notices, kind="closures_toml")
+        if cdata is not None:
             for av in cdata.get("avenues", []):
                 if not isinstance(av, dict):
                     continue

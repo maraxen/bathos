@@ -67,6 +67,22 @@ def _has_provenance(
     return False, ""
 
 
+def _module_constant_names(node: ast.AST) -> list[str]:
+    """Return module-level assignment target names for ``Assign`` and valued ``AnnAssign``."""
+    names: list[str] = []
+    if isinstance(node, ast.Assign):
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                names.append(target.id)
+    elif (
+        isinstance(node, ast.AnnAssign)
+        and node.value is not None
+        and isinstance(node.target, ast.Name)
+    ):
+        names.append(node.target.id)
+    return names
+
+
 @cisternal.tool(registry="bathos.invariants", name="check_provenance")
 def check_provenance(
     module_paths: Iterable[Path],
@@ -74,7 +90,11 @@ def check_provenance(
 ) -> dict[str, Any]:
     """Assert module-level uppercase constants carry nearby provenance citations."""
     with cisternal.span("bathos.invariants.check_provenance"):
-        tokens = provenance_tokens or list(DEFAULT_PROVENANCE_TOKENS)
+        tokens = (
+            list(DEFAULT_PROVENANCE_TOKENS)
+            if provenance_tokens is None
+            else list(provenance_tokens)
+        )
         unprovenanced: list[dict[str, Any]] = []
         total_constants = 0
 
@@ -91,21 +111,21 @@ def check_provenance(
 
             src_lines = text.splitlines()
             for node in tree.body:
-                if isinstance(node, ast.Assign):
-                    for target in node.targets:
-                        if isinstance(target, ast.Name) and target.id.isupper():
-                            if target.id.startswith("DIM_") or target.id.startswith("DEFAULT_"):
-                                continue
-                            total_constants += 1
-                            has_prov, _ = _has_provenance(src_lines, node.lineno - 1, tokens)
-                            if not has_prov:
-                                unprovenanced.append(
-                                    {
-                                        "module": str(path),
-                                        "constant": target.id,
-                                        "line": node.lineno,
-                                    }
-                                )
+                for name in _module_constant_names(node):
+                    if not name.isupper():
+                        continue
+                    if name.startswith("DIM_") or name.startswith("DEFAULT_"):
+                        continue
+                    total_constants += 1
+                    has_prov, _ = _has_provenance(src_lines, node.lineno - 1, tokens)
+                    if not has_prov:
+                        unprovenanced.append(
+                            {
+                                "module": str(path),
+                                "constant": name,
+                                "line": node.lineno,
+                            }
+                        )
 
         passed = len(unprovenanced) == 0 and total_constants > 0
         res = {
