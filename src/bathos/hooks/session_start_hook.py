@@ -40,6 +40,7 @@ def _cap_context(text: object, cap: int = BYTE_CAP) -> object:
         used += size
     return "\n".join(kept)
 
+
 MARKER_NAME = ".bathos-cleanroom.toml"
 _BATHOS_PIN_RE = re.compile(r"^bathos==([A-Za-z0-9_.+-]+)$")
 
@@ -240,33 +241,12 @@ def _warn_mcp_version_skew() -> None:
         except OSError as exc:
             _diag(f"could not read MCP config {path}: {exc}")
             continue
-<<<<<<< HEAD
-        servers = data.get("mcpServers") if isinstance(data, dict) else None
-        if not isinstance(servers, dict):
-            continue
-        bathos_cfg = servers.get("bathos")
-        if not isinstance(bathos_cfg, dict):
-            continue
-        args = bathos_cfg.get("args") or []
-        if not isinstance(args, list):
-            continue
-        for arg in args:
-            text = str(arg)
-            if text.startswith(_PIN_PREFIX):
-                pinned = text[len(_PIN_PREFIX) :]
-                    if pinned and pinned != installed:
-                        _diag(
-                            f"MCP version skew: {path} pins bathos=={pinned} "
-                            f"but installed bathos is {installed}"
-                        )
-=======
         for pinned in _pinned_bathos_versions(path):
             if pinned and pinned != installed:
                 _diag(
                     f"MCP version skew: {path} pins bathos=={pinned} "
                     f"but installed bathos is {installed}"
                 )
->>>>>>> 60da2467 (fix(hooks,cleanroom,capability): close W1-C review findings and forward capability_probe warnings (#4153, #4204, #4180))
 
 
 def _find_cache_file(start_dir: Path) -> Path | None:
