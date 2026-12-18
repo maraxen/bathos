@@ -2469,6 +2469,8 @@ def capability_probe_cmd(
     from bathos.mcp import capability_probe_tool
 
     payload = capability_probe_tool(catalog_dir=catalog_dir)
+    warnings = list(payload.get("warnings") or [])
+    payload["warnings"] = warnings
     if json_output:
         print(json.dumps(payload, indent=2))
     else:
@@ -2479,6 +2481,9 @@ def capability_probe_cmd(
             f"seed_live={payload['seed_live']} "
             f"stats_battery_live={payload['stats_battery_live']}"
         )
+        if warnings:
+            for warning in warnings:
+                print(f"WARNING: {warning}")
 
 
 # ---------------------------------------------------------------------------

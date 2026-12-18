@@ -113,6 +113,14 @@ matcher  = ".*"
 script   = "bth-session-start-hook"
 surfaces = ["claude"]
 
+# Clean-room PreToolUse fast path (CR-01 / #4153 Stage 2). Matcher covers the WP23
+# policy surface (Read/Grep/Glob/Bash/WebFetch and related tools). stdlib-only until a
+# `.bathos-cleanroom.toml` marker or session latch is found.
+[[plugin.hook_specs]]
+event    = "PreToolUse"
+matcher  = ".*"
+script   = "bth-cleanroom-hook"
+surfaces = ["claude"]
 
 # Tool families and CLI verbs for the guidance-coverage lints in cisternal's assets validator
 # (cisternal.assets.validate). Declaring a family lets the validator check that every tool in it

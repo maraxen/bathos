@@ -3,11 +3,17 @@ test the generic install/uninstall/chain mechanics only."""
 
 from __future__ import annotations
 
+import os
 import subprocess
+from pathlib import Path
 
 import pytest
 
 from bathos.git_hooks import install_managed_hooks, uninstall_managed_hooks
+
+
+def os_readlink(path: Path) -> str:
+    return os.readlink(path)
 
 
 def _git(args, cwd):
@@ -26,8 +32,10 @@ def repo(tmp_path):
 
 def _get_hooks_path(repo):
     result = subprocess.run(
-        ["git", "config", "--get", "core.hooksPath"], cwd=repo,
-        capture_output=True, text=True,
+        ["git", "config", "--get", "core.hooksPath"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
     )
     return result.stdout.strip() if result.returncode == 0 else None
 
@@ -41,9 +49,7 @@ class TestInstallFreshRepo:
     def test_installed_hook_is_executable_and_runs(self, repo, tmp_path):
         managed = tmp_path / "managed"
         marker = tmp_path / "marker.txt"
-        install_managed_hooks(
-            repo, managed, {"post-commit": f"#!/bin/sh\ntouch {marker}\n"}
-        )
+        install_managed_hooks(repo, managed, {"post-commit": f"#!/bin/sh\ntouch {marker}\n"})
         (repo / "f.txt").write_text("x")
         _git(["add", "f.txt"], repo)
         _git(["commit", "-m", "test"], repo)
@@ -60,9 +66,7 @@ class TestPreservesExistingDefaultHooks:
 
         managed = tmp_path / "managed"
         bathos_marker = tmp_path / "bathos_ran.txt"
-        install_managed_hooks(
-            repo, managed, {"post-commit": f"#!/bin/sh\ntouch {bathos_marker}\n"}
-        )
+        install_managed_hooks(repo, managed, {"post-commit": f"#!/bin/sh\ntouch {bathos_marker}\n"})
         (repo / "f.txt").write_text("x")
         _git(["add", "f.txt"], repo)
         _git(["commit", "-m", "test"], repo)
@@ -98,9 +102,7 @@ class TestPreservesExistingCoreHooksPath:
 
         managed = tmp_path / "managed"
         bathos_marker = tmp_path / "bathos_ran.txt"
-        install_managed_hooks(
-            repo, managed, {"post-commit": f"#!/bin/sh\ntouch {bathos_marker}\n"}
-        )
+        install_managed_hooks(repo, managed, {"post-commit": f"#!/bin/sh\ntouch {bathos_marker}\n"})
         (repo / "f.txt").write_text("x")
         _git(["add", "f.txt"], repo)
         _git(["commit", "-m", "test"], repo)
@@ -198,3 +200,48 @@ class TestIdempotentInstall:
         # Exactly one line -- not two (which would mean the second install
         # chained to the first install's already-bathos-owned wrapper).
         assert marker.read_text().count("x") == 1
+
+
+class TestPreserveDollarZeroForSymlinkDispatchers:
+    """GH-02: resolving a pre-existing hook symlink rewrites `$0` for multi-hook dispatchers."""
+
+    def test_symlinked_hook_keeps_dollar_zero_as_the_hook_name(self, repo, tmp_path):
+        default_hooks = repo / ".git" / "hooks"
+        dispatcher = tmp_path / "dispatcher.sh"
+        dispatcher.write_text("#!/bin/sh\nexit 0\n")
+        dispatcher.chmod(0o755)
+        pre_commit = default_hooks / "pre-commit"
+        pre_commit.symlink_to(dispatcher)
+        # Isolate from a machine-global core.hooksPath so install sees this repo's hook.
+        _git(["config", "core.hooksPath", str(default_hooks)], repo)
+
+        managed = tmp_path / "managed"
+        install_managed_hooks(repo, managed, {"post-commit": "#!/bin/sh\nexit 0\n"})
+
+        link = managed / "pre-commit"
+        assert link.is_symlink()
+        target = Path(os_readlink(link))
+        assert target == pre_commit, (
+            f"managed symlink must keep the original hook path so $0 stays "
+            f"'pre-commit', got {target}"
+        )
+        assert target.name == "pre-commit"
+
+    def test_installed_symlink_execution_preserves_hook_basename_in_dollar_zero(
+        self, repo, tmp_path
+    ):
+        default_hooks = repo / ".git" / "hooks"
+        recorded = tmp_path / "dollar_zero.txt"
+        dispatcher = tmp_path / "dispatcher.sh"
+        dispatcher.write_text(f'#!/bin/sh\nbasename "$0" > "{recorded}"\n')
+        dispatcher.chmod(0o755)
+        pre_commit = default_hooks / "pre-commit"
+        pre_commit.symlink_to(dispatcher)
+        _git(["config", "core.hooksPath", str(default_hooks)], repo)
+
+        managed = tmp_path / "managed"
+        install_managed_hooks(repo, managed, {"post-commit": "#!/bin/sh\nexit 0\n"})
+
+        link = managed / "pre-commit"
+        subprocess.run([str(link)], check=True, capture_output=True)
+        assert recorded.read_text(encoding="utf-8").strip() == "pre-commit"

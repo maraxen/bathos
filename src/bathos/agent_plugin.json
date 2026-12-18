@@ -34,6 +34,16 @@
       {
         "content": "",
         "event": "PreToolUse",
+        "matcher": ".*",
+        "script": "bth-cleanroom-hook",
+        "surfaces": [
+          "claude"
+        ],
+        "tier": ""
+      },
+      {
+        "content": "",
+        "event": "PreToolUse",
         "matcher": "Bash|mcp__.*__submit_job",
         "script": "bth-preflight-hook",
         "surfaces": [

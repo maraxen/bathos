@@ -1412,3 +1412,338 @@ url = "github.example.com/upstream/ledger-lib"
     )
     assert os.path.realpath(good_file) in bcmd
     assert str(evil_symlink) not in bcmd
+
+
+def _mark_worktree(fx: dict[str, Any], tmp_path: Path, record_id: str) -> Path:
+    policy_file = tmp_path / f"{record_id}.policy.toml"
+    gen = generate_cleanroom_policy(
+        record_id=record_id,
+        mode="enforce",
+        worktree=fx["worktree"],
+        upstream_checkouts=[fx["upstream_real"]],
+        upstream_packages=["upstream-pkg"],
+        parity_store_root=fx["store"].root,
+        verifier_only_toml_dir=fx["verifier_toml_dir"],
+        fingerprint_store_root=fx["fingerprint_store"],
+        home_dir=fx["home"],
+        policy_path=policy_file,
+    )
+    policy_file.write_text(gen.toml_text, encoding="utf-8")
+    write_cleanroom_marker(
+        fx["worktree"],
+        record_id=record_id,
+        deny_policy_sha256=gen.sha256,
+        mode="enforce",
+        policy_path=policy_file,
+        parity_store=fx["store"].root,
+    )
+    return policy_file
+
+
+def test_marked_worktree_missing_session_id_does_not_silently_allow(
+    tmp_path: Path,
+) -> None:
+    """CR-02: an active marker with empty session_id must deny or log, never silently allow."""
+    fx = _setup_cleanroom_fixture(tmp_path)
+    _mark_worktree(fx, tmp_path, "rec-cr02")
+    res = evaluate_cleanroom_hook(
+        {
+            "session_id": "",
+            "tool_name": "Read",
+            "tool_input": {"file_path": str(fx["worktree"] / "src" / "impl.py")},
+            "cwd": str(fx["worktree"]),
+        },
+        store=fx["store"],
+    )
+    assert res.active is True
+    assert res.allowed is False
+    assert res.hook_output is not None
+    assert res.hook_output["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_marked_worktree_ambiguous_cwd_does_not_silently_allow(tmp_path: Path) -> None:
+    """CR-02: an active marker with unusable cwd must not silently bypass."""
+    fx = _setup_cleanroom_fixture(tmp_path)
+    _mark_worktree(fx, tmp_path, "rec-cr02-cwd")
+    res = evaluate_cleanroom_hook(
+        {
+            "session_id": "sess-cr02-cwd",
+            "tool_name": "Read",
+            "tool_input": {"file_path": str(fx["upstream_real"] / "secret_ref.py")},
+            "cwd": str(tmp_path / "does-not-exist"),
+        },
+        store=fx["store"],
+    )
+    assert res.active is True
+    assert res.allowed is False
+    assert res.hook_output is not None
+    assert res.hook_output["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_cleanroom_hook_fast_path_exits_zero_without_marker(tmp_path: Path) -> None:
+    from bathos.hooks import cleanroom_hook
+
+    payload = {
+        "cwd": str(tmp_path),
+        "session_id": "sess-fast",
+        "tool_name": "Read",
+        "tool_input": {"file_path": str(tmp_path / "a.py")},
+    }
+    assert cleanroom_hook.run(payload) is None
+
+
+def _isolate_latch_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    index_dir = tmp_path / "latch_index"
+    index_dir.mkdir()
+    monkeypatch.setenv("BTH_CLEANROOM_LATCH_INDEX_DIR", str(index_dir))
+    return index_dir
+
+
+def test_cleanroom_hook_latch_only_session_stays_active_after_cwd_leaves_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Latched sessions must remain enforced after cwd leaves the marked worktree."""
+    from bathos.hooks import cleanroom_hook
+
+    _isolate_latch_index(tmp_path, monkeypatch)
+    fx = _setup_cleanroom_fixture(tmp_path)
+    _mark_worktree(fx, tmp_path, "rec-hook-latch-cwd")
+    latch_cleanroom_session("sess-hook-latch-cwd", cwd=fx["worktree"], store=fx["store"])
+
+    outside = tmp_path / "outside_unmarked"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    payload = {
+        "session_id": "sess-hook-latch-cwd",
+        "tool_name": "Read",
+        "tool_input": {"file_path": str(fx["upstream_real"] / "secret_ref.py")},
+        "cwd": str(outside),
+    }
+    assert cleanroom_hook.is_cleanroom_active(payload) is True
+    out = cleanroom_hook.run(payload)
+    assert out is not None
+    spec = out["hookSpecificOutput"]
+    assert spec["permissionDecision"] == "deny"
+
+
+def test_cleanroom_hook_invalid_json_fails_closed_when_session_latched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import io
+    import sys
+
+    from bathos.hooks import cleanroom_hook
+
+    _isolate_latch_index(tmp_path, monkeypatch)
+    fx = _setup_cleanroom_fixture(tmp_path)
+    _mark_worktree(fx, tmp_path, "rec-hook-badjson")
+    latch_cleanroom_session("sess-hook-badjson", cwd=fx["worktree"], store=fx["store"])
+
+    outside = tmp_path / "outside_badjson"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("{not json"))
+    cleanroom_hook.main()
+    captured = capsys.readouterr()
+    assert captured.out.strip()
+    denied = json.loads(captured.out)
+    assert denied["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_cleanroom_hook_cr02_missing_session_id_and_unusable_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bathos.hooks import cleanroom_hook
+
+    _isolate_latch_index(tmp_path, monkeypatch)
+    fx = _setup_cleanroom_fixture(tmp_path)
+    _mark_worktree(fx, tmp_path, "rec-hook-cr02")
+
+    missing_sid = cleanroom_hook.run(
+        {
+            "session_id": "",
+            "tool_name": "Read",
+            "tool_input": {"file_path": str(fx["worktree"] / "src" / "impl.py")},
+            "cwd": str(fx["worktree"]),
+        }
+    )
+    assert missing_sid is not None
+    assert missing_sid["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    monkeypatch.chdir(fx["worktree"])
+    bad_cwd = cleanroom_hook.run(
+        {
+            "session_id": "sess-hook-cr02",
+            "tool_name": "Read",
+            "tool_input": {"file_path": str(fx["upstream_real"] / "secret_ref.py")},
+            "cwd": str(tmp_path / "does-not-exist"),
+        }
+    )
+    assert bad_cwd is not None
+    assert bad_cwd["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_unmarked_cleanroom_hook_run_never_imports_parity_or_cisternal(tmp_path: Path) -> None:
+    script = f"""
+import sys
+from bathos.hooks import cleanroom_hook
+out = cleanroom_hook.run({{
+    "cwd": {str(tmp_path)!r},
+    "session_id": "sess-unmarked-import",
+    "tool_name": "Read",
+    "tool_input": {{"file_path": {str(tmp_path / "a.py")!r}}},
+}})
+assert out is None, out
+loaded = [m for m in sys.modules if m == "cisternal" or m.startswith("cisternal.") or m == "bathos.parity" or m.startswith("bathos.parity.")]
+assert not loaded, loaded
+print("UNMARKED_STDLIB_OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=str(Path(__file__).resolve().parent.parent),
+        env={**os.environ, "BTH_CLEANROOM_LATCH_INDEX_DIR": str(tmp_path / "empty_latch_index")},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "UNMARKED_STDLIB_OK" in proc.stdout
+
+
+def test_cleanroom_hook_denies_when_marker_active_and_eval_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bathos.hooks import cleanroom_hook
+
+    fx = _setup_cleanroom_fixture(tmp_path)
+    _mark_worktree(fx, tmp_path, "rec-hook-fail")
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("policy exploded")
+
+    monkeypatch.setattr(cleanroom_hook, "_evaluate_active", _boom)
+    out = cleanroom_hook.run(
+        {
+            "cwd": str(fx["worktree"]),
+            "session_id": "sess-hook-fail",
+            "tool_name": "Read",
+            "tool_input": {"file_path": str(fx["upstream_real"] / "secret_ref.py")},
+        }
+    )
+    assert out is not None
+    spec = out["hookSpecificOutput"]
+    assert spec["permissionDecision"] == "deny"
+    assert (
+        "fail" in spec["permissionDecisionReason"].lower()
+        or "error" in spec["permissionDecisionReason"].lower()
+    )
+
+
+def test_session_start_does_not_corrupt_latch_index_when_marker_and_pyproject_stores_differ(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """SessionStart must keep the store that `bth cleanroom policy latch` actually used.
+
+    Marker `parity_store` is a fallback only. When the worktree `pyproject.toml` pins a
+    different store, overwriting the latch index with the marker path would drop
+    enforcement after cwd leaves the marked worktree.
+    """
+    import io
+    import sys
+
+    from bathos.hooks import cleanroom_hook, session_start_hook
+    from bathos.hooks.latch_index import indexed_store_for_session, read_latch_index
+
+    _isolate_latch_index(tmp_path, monkeypatch)
+    monkeypatch.delenv("BTH_PARITY_STORE", raising=False)
+    xdg = tmp_path / "xdg"
+    xdg.mkdir()
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+
+    fx = _setup_cleanroom_fixture(tmp_path)
+    custom_store = tmp_path / "custom"
+    proj_store = tmp_path / "proj-store"
+    custom_store.mkdir()
+    proj_store.mkdir()
+
+    policy_file = tmp_path / "rec-ss-store.policy.toml"
+    gen = generate_cleanroom_policy(
+        record_id="rec-ss-store",
+        mode="enforce",
+        worktree=fx["worktree"],
+        upstream_checkouts=[fx["upstream_real"]],
+        upstream_packages=["upstream-pkg"],
+        parity_store_root=proj_store,
+        verifier_only_toml_dir=fx["verifier_toml_dir"],
+        fingerprint_store_root=fx["fingerprint_store"],
+        home_dir=fx["home"],
+        policy_path=policy_file,
+    )
+    policy_file.write_text(gen.toml_text, encoding="utf-8")
+    write_cleanroom_marker(
+        fx["worktree"],
+        record_id="rec-ss-store",
+        deny_policy_sha256=gen.sha256,
+        mode="enforce",
+        policy_path=policy_file,
+        parity_store=custom_store,
+    )
+    (fx["worktree"] / "pyproject.toml").write_text(
+        f'[tool.bathos.parity]\nstore = "{proj_store}"\n',
+        encoding="utf-8",
+    )
+    sub = fx["worktree"] / "packages" / "subpkg"
+    sub.mkdir(parents=True)
+    (sub / "pyproject.toml").write_text('[project]\nname = "subpkg"\n', encoding="utf-8")
+
+    session_id = "sess-ss-store-conflict"
+    payload = {"cwd": str(sub), "session_id": session_id}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    monkeypatch.chdir(sub)
+    try:
+        session_start_hook.main()
+    except SystemExit as exc:
+        assert int(exc.code or 0) == 0
+    capsys.readouterr()
+
+    indexed = indexed_store_for_session(session_id)
+    assert indexed is not None
+    assert indexed.resolve() == proj_store.resolve()
+    record = read_latch_index(session_id)
+    assert record is not None
+    assert Path(str(record["parity_store"])).resolve() == proj_store.resolve()
+    assert Path(str(record["parity_store"])).resolve() != custom_store.resolve()
+
+    outside = tmp_path / "outside_unmarked_ss"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    hook_payload = {
+        "session_id": session_id,
+        "tool_name": "Read",
+        "tool_input": {"file_path": str(fx["upstream_real"] / "secret_ref.py")},
+        "cwd": str(outside),
+    }
+    assert cleanroom_hook.is_cleanroom_active(hook_payload) is True
+    out = cleanroom_hook.run(hook_payload)
+    assert out is not None
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_cleanroom_hook_run_non_object_json_denies_when_latched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A non-object JSON payload such as `[1, 2]` must fail closed while a session is latched."""
+    from bathos.hooks import cleanroom_hook
+
+    _isolate_latch_index(tmp_path, monkeypatch)
+    fx = _setup_cleanroom_fixture(tmp_path)
+    _mark_worktree(fx, tmp_path, "rec-hook-nonobject")
+    latch_cleanroom_session("sess-hook-nonobject", cwd=fx["worktree"], store=fx["store"])
+
+    outside = tmp_path / "outside_nonobject"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    payload = json.loads("[1, 2]")
+    out = cleanroom_hook.run(payload)
+    assert out is not None
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"

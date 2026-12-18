@@ -1305,6 +1305,9 @@ def latch_cleanroom_session(
             "policy_path": latch.policy_path,
         },
     )
+    from bathos.hooks.latch_index import write_latch_index
+
+    write_latch_index(sid, resolved_store.root, worktree=latch.worktree_root)
     return latch
 
 
@@ -1341,6 +1344,23 @@ class HookEvaluationResult:
     latch: SessionLatch | None = None
 
 
+def _fail_closed_hook_result(reason: str) -> HookEvaluationResult:
+    """Deny a tool call when clean-room activation cannot be evaluated safely."""
+    return HookEvaluationResult(
+        active=True,
+        allowed=False,
+        hook_output={
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }
+        },
+        decision=None,
+        latch=None,
+    )
+
+
 def evaluate_cleanroom_hook(
     payload: Mapping[str, Any] | str,
     *,
@@ -1359,11 +1379,19 @@ def evaluate_cleanroom_hook(
     """
     parsed: dict[str, Any] = json.loads(payload) if isinstance(payload, str) else dict(payload)
     session_id = str(parsed.get("session_id") or "").strip()
-    eff_cwd = cwd or (str(parsed.get("cwd")) if parsed.get("cwd") else None) or os.getcwd()
+    raw_cwd = cwd or (str(parsed.get("cwd")) if parsed.get("cwd") else None)
+    if raw_cwd:
+        cwd_path = Path(raw_cwd)
+        cwd_ambiguous = not cwd_path.is_dir()
+        eff_cwd = str(cwd_path)
+    else:
+        eff_cwd = os.getcwd()
+        cwd_ambiguous = not Path(eff_cwd).is_dir()
 
     resolved_store = store
+    store_start = Path(eff_cwd) if Path(eff_cwd).is_dir() else Path.cwd()
     if resolved_store is None:
-        res = resolve_parity_store(start_dir=Path(eff_cwd))
+        res = resolve_parity_store(start_dir=store_start)
         if res.path is not None:
             resolved_store = ParityStore(res.path)
 
@@ -1371,8 +1399,29 @@ def evaluate_cleanroom_hook(
     if resolved_store is not None and session_id:
         latch = load_session_latch(resolved_store, session_id)
 
+    if cwd_ambiguous and (latch is not None or store is not None):
+        return _fail_closed_hook_result(
+            "Clean-room policy hook failed closed: cwd is missing or not a directory "
+            "while a clean-room latch or parity store is in play"
+        )
+
+    marker_file = None
     if latch is None:
-        marker_file = find_cleanroom_marker(eff_cwd)
+        search_cwd = eff_cwd if Path(eff_cwd).is_dir() else os.getcwd()
+        marker_file = find_cleanroom_marker(search_cwd)
+        if marker_file is None and cwd_ambiguous:
+            marker_file = find_cleanroom_marker(os.getcwd())
+        marker_active = marker_file is not None
+        if cwd_ambiguous and marker_active:
+            return _fail_closed_hook_result(
+                "Clean-room policy hook failed closed: cwd is missing or not a directory "
+                f"while {CLEANROOM_MARKER_FILENAME} is active"
+            )
+        if marker_active and not session_id:
+            return _fail_closed_hook_result(
+                "Clean-room policy hook failed closed: session_id is missing while "
+                f"{CLEANROOM_MARKER_FILENAME} is active"
+            )
         if marker_file is None:
             return HookEvaluationResult(
                 active=False,
