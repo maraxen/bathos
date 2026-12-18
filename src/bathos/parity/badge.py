@@ -539,7 +539,8 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
         "EXCEPT DECLARED DEVIATIONS" in str(cl["axes"]["result"]["value"]) for cl in clauses
     )
     dev_cnt = int(counts.get("declared_deviations") or 0)
-    if dev_cnt > 0 and not any_step5:
+    dev_tok = _deviation_summary_token(report_body)
+    if dev_cnt > 0 and not any_step5 and dev_tok is None:
         quals.append(f"declared deviations ({dev_cnt})")
 
     late_dev_cnt = sum(1 for c in cells if "deviation_declared_after_results" in c.get("flags", []))
@@ -589,7 +590,6 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
     dirty_k = _dirty_runs_count(report_body)
     if dirty_k > 0:
         quals.append(f"dirty runs ({dirty_k})")
-    dev_tok = _deviation_summary_token(report_body)
     if dev_tok is not None:
         quals.append(dev_tok)
     known_def_k = (
@@ -702,6 +702,108 @@ def _has_plugin_metric(report_body: Mapping[str, Any]) -> bool:
     return _declared_metric_tokens(report_body)[0]
 
 
+_T1_GROUP_SEP = "‖"
+_RISK_EXACT = frozenset(
+    {
+        "black-box",
+        "no RNG injection",
+        "owner-stated tolerance",
+        "registry unverified",
+        "weights attested-only",
+        "self-attested ordering",
+    }
+)
+_RISK_PREFIXES = (
+    "contested (",
+    "declared deviations (",
+    "deviations declared after results (",
+    "waived (",
+    "incompatibility declared (",
+    "amendments after results (",
+    "amended, re-derived from reference (",
+    "amended, confirmed on held-out inputs (",
+    "amended, re-run under unchanged criteria (",
+    "superseded runs (",
+    "unprobed assumptions (",
+    "dirty runs (",
+    "deviations:",
+    "known-defect deviations (",
+    "attribution:",
+    "predictions:",
+    "tolerated failing inputs (",
+)
+_NEUTRAL_EXACT = frozenset(
+    {
+        "kinds declared by us",
+        "in-house reference",
+        "control",
+        "legacy",
+        "plugin metric",
+        "sha256-pinned metric",
+        "self-reported",
+        "reexecuted",
+        "no evidence",
+        "reference self-reported",
+    }
+)
+
+
+def _is_risk_qualifier(token: str) -> bool:
+    if token in _RISK_EXACT:
+        return True
+    return token.startswith(_RISK_PREFIXES)
+
+
+def _risk_qualifiers(report_body: Mapping[str, Any]) -> list[str]:
+    """Return caveat/disqualifier tokens, with high-severity flags first."""
+    raw = [tok for tok in _qualifiers(report_body) if _is_risk_qualifier(tok)]
+    priority = (
+        "owner-stated tolerance",
+        "registry unverified",
+        "weights attested-only",
+        "dirty runs (",
+        "self-attested ordering",
+        "amendments after results (",
+        "deviations declared after results (",
+    )
+
+    def _rank(tok: str) -> tuple[int, int]:
+        for idx, key in enumerate(priority):
+            if tok == key or tok.startswith(key):
+                return (0, idx)
+        return (1, 0)
+
+    indexed = list(enumerate(raw))
+    indexed.sort(key=lambda pair: (*_rank(pair[1]), pair[0]))
+    return [tok for _, tok in indexed]
+
+
+def _neutral_qualifiers(report_body: Mapping[str, Any]) -> list[str]:
+    return [
+        tok
+        for tok in _qualifiers(report_body)
+        if not _is_risk_qualifier(tok)
+        and (tok in _NEUTRAL_EXACT or tok.startswith("shared stages ("))
+    ]
+
+
+def _t0_risk_flag_count(report_body: Mapping[str, Any]) -> int:
+    return len(_risk_qualifiers(report_body))
+
+
+def split_t1_groups(t1: str) -> dict[str, list[str]]:
+    """Split a rendered T1 badge into verdict / risk / provenance token groups."""
+    segs = [s for s in t1.split(" · ") if s]
+    groups: dict[str, list[str]] = {"verdict": [], "risk": [], "provenance": []}
+    bucket = "verdict"
+    for seg in segs:
+        if seg == _T1_GROUP_SEP:
+            bucket = "risk" if bucket == "verdict" else "provenance"
+            continue
+        groups[bucket].append(seg)
+    return groups
+
+
 def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
     """Render the full T1 badge line carrying ``T2 <h2[:12]>`` (§9.3.4)."""
     parity_meta = report_body.get("parity_metadata", {})
@@ -710,9 +812,9 @@ def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
     counts = report_body.get("cell_counts", {})
     gates = report_body.get("gates", [])
 
-    parts: list[str] = []
+    verdict: list[str] = []
     if parity_meta.get("mode") == "exploratory":
-        parts.append("EXPLORATORY")
+        verdict.append("EXPLORATORY")
 
     # With no clauses there is no computed assurance: the pending count is every applicable check the
     # grader has not activated, derived from the same constants the grader uses (not a literal).
@@ -730,21 +832,21 @@ def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
         k_pend = int(assur.get("pending_count") or 0)
         base_pend = assur.get("base_pending_count")
         if base_pend is not None:
-            parts.append(f"PROVISIONAL ({k_pend} checks pending, base {int(base_pend)})")
+            verdict.append(f"PROVISIONAL ({k_pend} checks pending, base {int(base_pend)})")
         elif k_pend > 0:
-            parts.append(f"PROVISIONAL ({k_pend} checks pending)")
+            verdict.append(f"PROVISIONAL ({k_pend} checks pending)")
 
     clauses_txt, shared_tokens = _render_clauses_and_shared_tokens(
         clauses,
         include_knobs_not_computed_in_axes=False,  # T1 puts 'knobs not computed' once in knobs segment
         force_inline_for_segment=False,
     )
-    parts.append(clauses_txt)
-    parts.extend(shared_tokens)
+    verdict.append(clauses_txt)
+    verdict.extend(shared_tokens)
 
     dual_txt = _render_dual_display(report_body.get("dual_display_result"))
     if dual_txt:
-        parts.append(dual_txt)
+        verdict.append(dual_txt)
 
     impl_name = str(tool.get("name", "unknown"))
     impl_rev = format_impl_revision(str(tool.get("revision", "000000000000")))
@@ -753,30 +855,39 @@ def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
         chained_base=report_body.get("chained_base"),
         reference_set=report_body.get("reference_set"),
     )
-    parts.append(f"{impl_name}@{impl_rev} vs {ref_qual}")
+    verdict.append(f"{impl_name}@{impl_rev} vs {ref_qual}")
 
-    parts.append(f"layer {parity_meta.get('layer_under_test', 'model')}")
-    parts.append(f"tier {parity_meta.get('badge_min_tier', 'toy')}")
-    parts.append(f"pairing {_pairing_summary(report_body)}")
+    risk = _risk_qualifiers(report_body)
 
+    provenance: list[str] = [
+        f"layer {parity_meta.get('layer_under_test', 'model')}",
+        f"tier {parity_meta.get('badge_min_tier', 'toy')}",
+        f"pairing {_pairing_summary(report_body)}",
+    ]
     cov_knobs = counts.get("registry_knobs_covered")
     tot_knobs = counts.get("registry_knobs_non_excluded")
     if cov_knobs is not None and tot_knobs is not None:
-        parts.append(f"knobs {int(cov_knobs)}/{int(tot_knobs)}")
+        provenance.append(f"knobs {int(cov_knobs)}/{int(tot_knobs)}")
     else:
-        parts.append("knobs not computed")
+        provenance.append("knobs not computed")
 
     enf, adv, shd, na = _gate_counts(gates)
-    parts.append(f"gates: {enf} enforce, {adv} advisory, {shd} shadow, {na} not active")
-
-    parts.extend(_qualifiers(report_body))
+    provenance.append(f"gates: {enf} enforce, {adv} advisory, {shd} shadow, {na} not active")
+    provenance.extend(_neutral_qualifiers(report_body))
 
     std_ver = str(report_body.get("standard_version", STANDARD_VERSION))
-    parts.append(f"std {std_ver}")
+    provenance.append(f"std {std_ver}")
     probe_ver = report_body.get("probe_contract_version")
     if isinstance(probe_ver, str) and probe_ver.strip():
-        parts.append(f"probe {probe_ver.strip()}")
-    parts.append(f"T2 {h2_full[:12]}")
+        provenance.append(f"probe {probe_ver.strip()}")
+    provenance.append(f"T2 {h2_full[:12]}")
+
+    parts = list(verdict)
+    if risk:
+        parts.append(_T1_GROUP_SEP)
+        parts.extend(risk)
+    parts.append(_T1_GROUP_SEP)
+    parts.extend(provenance)
     return " · ".join(parts)
 
 
@@ -835,6 +946,9 @@ def render_t0(report_body: Mapping[str, Any], h1_full: str) -> str:
     unexp_tok = _t0_unexplained_warning_token(report_body)
     if unexp_tok is not None:
         parts.append(unexp_tok)
+    risk_k = _t0_risk_flag_count(report_body)
+    if risk_k > 0:
+        parts.append(f"risk flags ({risk_k})")
 
     ev_level = str(report_body.get("evidence_level", "self_reported"))
     parts.append(_evidence_token(ev_level))
@@ -1376,31 +1490,31 @@ def validate_badge(
             elif cnt == 0 and any(s.startswith(prefix) for s in t1_segs):
                 errors.append(f"T1 must not contain {prefix}...) when count is 0")
 
-    # §9.3.4 revision 11 T1 qualifier order:
-    # in-house reference -> plugin metric -> sha256-pinned metric -> dirty runs -> deviations: -> tolerated failing inputs -> shared stages
+    # Stage 5 T1 grouping: risk/caveat tokens appear before provenance/contract metadata.
+    # Relative order among remaining revision-11 tokens is preserved inside each bucket.
     r11_checks: list[tuple[str, int]] = []
     for idx, seg in enumerate(t1_segs):
-        if seg == "in-house reference":
-            r11_checks.append(("in-house reference", idx))
-        elif seg == "plugin metric":
-            r11_checks.append(("plugin metric", idx))
-        elif seg == "sha256-pinned metric":
-            r11_checks.append(("sha256-pinned metric", idx))
-        elif re.fullmatch(r"dirty runs \(\d+\)", seg):
+        if re.fullmatch(r"dirty runs \(\d+\)", seg):
             r11_checks.append(("dirty runs", idx))
         elif seg.startswith("deviations:"):
             r11_checks.append(("deviations:", idx))
         elif seg.startswith("tolerated failing inputs ("):
             r11_checks.append(("tolerated failing inputs", idx))
+        elif seg == "in-house reference":
+            r11_checks.append(("in-house reference", idx))
+        elif seg == "plugin metric":
+            r11_checks.append(("plugin metric", idx))
+        elif seg == "sha256-pinned metric":
+            r11_checks.append(("sha256-pinned metric", idx))
         elif re.fullmatch(r"shared stages \(\d+\)", seg):
             r11_checks.append(("shared stages", idx))
     r11_order = {
-        "in-house reference": 0,
-        "plugin metric": 1,
-        "sha256-pinned metric": 2,
-        "dirty runs": 3,
-        "deviations:": 4,
-        "tolerated failing inputs": 5,
+        "dirty runs": 0,
+        "deviations:": 1,
+        "tolerated failing inputs": 2,
+        "in-house reference": 3,
+        "plugin metric": 4,
+        "sha256-pinned metric": 5,
         "shared stages": 6,
     }
     for pos in range(len(r11_checks) - 1):
@@ -1410,6 +1524,27 @@ def validate_badge(
             errors.append(
                 f"T1 revision-11 qualifiers out of order ({name_a!r} before {name_b!r}; expected §9.3.4 order)"
             )
+    if "‖" in t1_segs:
+        layer_idx = next((i for i, seg in enumerate(t1_segs) if seg.startswith("layer ")), None)
+        if layer_idx is not None:
+            for tok in (
+                "dirty runs",
+                "owner-stated tolerance",
+                "registry unverified",
+                "weights attested-only",
+                "self-attested ordering",
+            ):
+                tok_idx = next(
+                    (
+                        i
+                        for i, seg in enumerate(t1_segs)
+                        if seg == tok
+                        or (tok == "dirty runs" and re.fullmatch(r"dirty runs \(\d+\)", seg))
+                    ),
+                    None,
+                )
+                if tok_idx is not None and tok_idx > layer_idx:
+                    errors.append(f"T1 risk flag {tok!r} must appear before provenance metadata")
 
     dual = report_body.get("dual_display_result")
     am_obj = report_body.get("amendments")

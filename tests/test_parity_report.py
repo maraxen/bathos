@@ -196,15 +196,20 @@ class TestWorkedBadgeExamples:
         assert t0 == (
             f"PROVISIONAL · PASSES WITHIN-TOLERANCE 4/4 · knobs not computed · retrospective · "
             f"aminx@1234567890ab vs sealed dump frustrampnn-1ubq@3a03cdc300bf (dump ded4dbb6f472) · "
-            f"owner-stated tolerance · self-reported · std 1.0.0 · T1 {h1[:12]}"
+            f"owner-stated tolerance · risk flags (2) · self-reported · std 1.0.0 · T1 {h1[:12]}"
         )
         assert t1 == (
             "PROVISIONAL (21 checks pending) · PASSES WITHIN-TOLERANCE 4/4 · retrospective · "
             "aminx@1234567890ab vs sealed dump frustrampnn-1ubq@3a03cdc300bf (dump ded4dbb6f472) · "
+            "‖ · owner-stated tolerance · waived (3) · ‖ · "
             "layer model · tier toy · pairing fixture · knobs not computed · "
-            "gates: 0 enforce, 0 advisory, 3 shadow, 23 not active · waived (3) · "
-            f"owner-stated tolerance · self-reported · std 1.0.0 · T2 {h2[:12]}"
+            "gates: 0 enforce, 0 advisory, 3 shadow, 23 not active · "
+            f"self-reported · std 1.0.0 · T2 {h2[:12]}"
         )
+        t1_groups = t1.split(" · ‖ · ")
+        assert len(t1_groups) == 3
+        assert "owner-stated tolerance" in t1_groups[1]
+        assert "layer model" in t1_groups[2]
         assert validate_badge(t0, t1, body) == []
 
         # Example 20: tolerance loosened after first declaration (Rev 9: no knobs not computed inside dual-display)
@@ -702,14 +707,14 @@ class TestReportGenerationAndNegativeControls:
         )
         assert lint_rendered_text("Our parity records show 4/4.", checks_pending=False) == []
 
-        # render_report_markdown & render_report_html raise ReportLintError on bare "parity"
-        bad_rep = _recompute_badge(
+        # Author-authored discrepancy prose may contain bare "parity"; generated badges still lint.
+        prose_rep = _recompute_badge(
             json.loads(json.dumps(rep)) | {"discrepancies": "achieves parity on toy"}
         )
-        with pytest.raises(ReportLintError, match="bare 'parity'"):
-            render_report_markdown(bad_rep)
-        with pytest.raises(ReportLintError, match="bare 'parity'"):
-            render_report_html(bad_rep)
+        md_prose = render_report_markdown(prose_rep)
+        html_prose = render_report_html(prose_rep)
+        assert "achieves parity on toy" in md_prose
+        assert "achieves parity on toy" in html_prose
 
         # build_parity_report raises ReportLintError when bare 'parity' enters rendered badge via tool name
         bad_decl = decl_path.read_text(encoding="utf-8").replace(
@@ -3338,3 +3343,153 @@ class TestInputClassesReportSpec261214:
             assert "CASP15 targets" in text
             assert "cyclic peptides" in text
             assert "knob_setting" not in text
+
+
+class TestStage5ReportBadgeOverhaul:
+    """Debt #4153 Stage 5: badge grouping, T2 traceability, lint scope, exploratory counts."""
+
+    def test_author_prose_bare_parity_and_valid_passes_renders(self, tmp_path: Path) -> None:
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
+        _, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        mutated = json.loads(json.dumps(rep))
+        if mutated.get("uses"):
+            mutated["uses"][0]["purpose"] = "Check encoder parity with PyTorch"
+        mutated["what_this_run_can_and_cannot_establish"] = {
+            "can_establish": ["VALID encoder outputs PASSES smoke checks"],
+            "cannot_establish": ["Unmeasured production shapes"],
+        }
+        disc = mutated.get("discrepancies")
+        if isinstance(disc, dict):
+            disc = dict(disc)
+            disc["entries"] = [
+                {
+                    "id": "D-author",
+                    "kind": "declared_deviation",
+                    "we_follow": "reference",
+                    "measured": False,
+                    "reason": "Check encoder parity with PyTorch; result is VALID",
+                    "linked_cell_ids": [],
+                    "cell_verdicts": {},
+                }
+            ]
+            mutated["discrepancies"] = disc
+        ss = mutated.get("shared_stages")
+        if isinstance(ss, dict):
+            ss = dict(ss)
+            ss["statement"] = "Shared tokenizer parity with PyTorch is VALID for this smoke run"
+            mutated["shared_stages"] = ss
+        mutated = _recompute_badge(mutated)
+        md = render_report_markdown(mutated)
+        html_doc = render_report_html(mutated)
+        assert "Check encoder parity with PyTorch" in md
+        assert "VALID encoder outputs PASSES smoke checks" in md
+        assert "Check encoder parity with PyTorch" in html_doc
+        assert "VALID encoder outputs PASSES smoke checks" in html_doc
+
+    def test_t2_traceability_sections_and_html_parity(self, tmp_path: Path) -> None:
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
+        _, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        md = render_report_markdown(rep)
+        html_doc = render_report_html(rep)
+        for heading in (
+            "## Discrepancies",
+            "## Tolerances & Thresholds",
+            "## Waivers & Not-Covered Cells",
+            "## Amendments & Dual-Display Lineage",
+            "## Staleness & Environment Diff",
+            "## Audit & T3 Bundle Member Verification",
+        ):
+            assert heading in md
+        for heading in (
+            "Discrepancies",
+            "Tolerances &amp; Thresholds",
+            "Waivers &amp; Not-Covered Cells",
+            "Amendments &amp; Dual-Display Lineage",
+            "Staleness &amp; Environment Diff",
+            "Audit &amp; T3 Bundle Member Verification",
+        ):
+            assert heading in html_doc
+        assert "tolerance_ref" in md and "tolerance_ref" in html_doc
+        assert "evidence_run_ids" in md and "evidence_run_ids" in html_doc
+        assert "discrepancy_ids" in md and "discrepancy_ids" in html_doc
+        assert "waiver_id" in md and "waiver_id" in html_doc
+        assert "max_abs_diff=" in md and "max_abs_diff=" in html_doc
+        assert "consistency_flags=" in md and "consistency_flags=" in html_doc
+        assert "<details>" in html_doc
+        assert "Verdict & Clauses:" in md
+        assert "Provenance &amp; Contract Metadata:" in html_doc
+
+    def test_exploratory_inputs_excluded_from_input_class_counts(self) -> None:
+        from bathos.parity.report import _build_input_classes_section
+
+        plan = []
+        cells = []
+        for idx, exploratory in enumerate((False, True)):
+            pc = {
+                "component_id": "model",
+                "use_id": "score-main",
+                "knob_setting": {"idx": idx},
+                "axis_value": {"case": f"c{idx}"},
+                "data_tier": "toy",
+                "pairing": "fixture",
+                "pooling_rule": "all_runs",
+                "input_class": "exemplar",
+                "exploratory": exploratory,
+            }
+            plan.append(pc)
+            cid = compute_cell_id(
+                pc["component_id"],
+                pc["use_id"],
+                pc["knob_setting"],
+                pc["axis_value"],
+                pc["data_tier"],
+                pc["pairing"],
+            )
+            cells.append({"cell_id": cid, "verdict": "pass", "exploratory": exploratory})
+        ic = _build_input_classes_section(declaration={"cell_plan": plan}, cells=cells)
+        assert ic["count"] == 1
+        assert ic["counted_classes"] == ["exemplar"]
+        assert "exemplar: inspected cases" in ic["line"]
+
+    def test_declared_deviations_not_duplicated_when_split_token_present(self) -> None:
+        from bathos.parity.badge import render_t1
+
+        body = {
+            "standard_version": "1.0.0",
+            "parity_metadata": {
+                "layer_under_test": "model",
+                "badge_min_tier": "toy",
+                "mode": "confirmatory",
+            },
+            "tool": {"name": "aminx", "revision": "1234567890ab"},
+            "references": [],
+            "cells": [],
+            "cell_counts": {
+                "declared_deviations": 2,
+                "deviations_by_category": {"defect": 1, "policy": 1, "mixed": 0},
+                "deviation_inputs_affected": 2,
+                "deviation_inputs_total": 3,
+            },
+            "clauses": [
+                {
+                    "kinds": ["within_tolerance"],
+                    "passing": 1,
+                    "required": 1,
+                    "axes": {
+                        "result": {"value": "PASSES"},
+                        "coverage": {"value": "full"},
+                        "assurance": {"value": "gated"},
+                        "freshness": {"value": "current"},
+                        "registration": {"value": "prospective"},
+                    },
+                }
+            ],
+            "gates": [],
+        }
+        t1 = render_t1(body, "a" * 64)
+        assert "deviations: defect 1, policy 1 (2 of 3 inputs)" in t1
+        assert "declared deviations (2)" not in t1
