@@ -89,8 +89,9 @@ def _maybe_latch_cleanroom(payload: dict, start_dir: Path) -> None:
         "--worktree",
         worktree,
     ]
-    # Marker parity_store is a fallback only: pass it when env/pyproject/XDG do not override.
-    if _configured_parity_store(start_dir) is None:
+    # Marker parity_store is a fallback only: pass it when env/pyproject/XDG do not override
+    # at the worktree passed as `--worktree` (`marker.parent`).
+    if _configured_parity_store(marker.parent) is None:
         marker_store = _marker_parity_store(marker)
         if marker_store is not None:
             latch_cmd.extend(["--parity-store", str(marker_store)])
@@ -113,7 +114,7 @@ def _maybe_latch_cleanroom(payload: dict, start_dir: Path) -> None:
     # `bth cleanroom policy latch` already writes the authoritative index. Only fill
     # a missing/unlive record so mocked-subprocess tests still get a fallback write.
     if indexed_store_for_session(session_id) is None:
-        store = _resolve_marker_store(marker, start_dir)
+        store = _resolve_marker_store(marker, marker.parent)
         if store is not None:
             write_latch_index(session_id, store, worktree=worktree)
 

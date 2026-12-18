@@ -1692,11 +1692,14 @@ def test_session_start_does_not_corrupt_latch_index_when_marker_and_pyproject_st
         f'[tool.bathos.parity]\nstore = "{proj_store}"\n',
         encoding="utf-8",
     )
+    sub = fx["worktree"] / "packages" / "subpkg"
+    sub.mkdir(parents=True)
+    (sub / "pyproject.toml").write_text('[project]\nname = "subpkg"\n', encoding="utf-8")
 
     session_id = "sess-ss-store-conflict"
-    payload = {"cwd": str(fx["worktree"]), "session_id": session_id}
+    payload = {"cwd": str(sub), "session_id": session_id}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
-    monkeypatch.chdir(fx["worktree"])
+    monkeypatch.chdir(sub)
     try:
         session_start_hook.main()
     except SystemExit as exc:
