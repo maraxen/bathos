@@ -3618,22 +3618,20 @@ class TestStage5ReportBadgeOverhaul:
         _, rep = build_parity_report(
             res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
         )
-        mutated = json.loads(json.dumps(rep))
-        t3 = dict(mutated.get("t3_members") or {})
-        members = list(t3.get("members") or [])
-        members.append(
-            {
-                "section": "metric_artifacts",
-                "id": "bbbbbbbbbbbbbbbb",
-                "status": "metadata_only",
-            }
-        )
-        t3["members"] = members
-        t3["metadata_only"] = 1
-        mutated["t3_members"] = t3
-        mutated = _recompute_badge(mutated)
-        md = render_report_markdown(mutated)
-        html_doc = render_report_html(mutated)
+        t3_manifest = {
+            "declarations": [{"sha256": "a" * 64, "status": "present"}],
+            "metric_artifacts": [
+                {
+                    "use_id": "score-main",
+                    "sha256": "b" * 64,
+                    "status": "metadata_only",
+                }
+            ],
+            "inputs": [{"sha256": "c" * 64, "status": "absent"}],
+            "arrays": [{"sha256": "d" * 64, "status": "withheld", "reason": "portable"}],
+        }
+        md = render_report_markdown(rep, t3_manifest=t3_manifest)
+        html_doc = render_report_html(rep, t3_manifest=t3_manifest)
         assert "metadata_only=1" in md
         assert "metadata_only=1" in html_doc
         t3_line = next(line for line in md.splitlines() if line.startswith("- **T3 members:**"))
@@ -3741,3 +3739,18 @@ class TestStage5ReportBadgeOverhaul:
         assert summary["present"] == 2
         assert summary["absent"] == 1
         assert any(m.get("section") == "grade_runs" for m in summary["members"])
+
+    def test_build_parity_report_does_not_embed_t3_members_in_t2(self, tmp_path: Path) -> None:
+        decl_path, res_path, store_dir, cat_dir = _build_graded_fixture(tmp_path)
+        _, rep = build_parity_report(
+            res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
+        )
+        assert "t3_members" not in rep
+        body = {k: v for k, v in rep.items() if k != "badge"}
+        assert "t3_members" not in body
+        md = render_report_markdown(rep)
+        html_doc = render_report_html(rep)
+        assert "T3 member verification: not computed" in md
+        assert f"- **T3 bundle:** `{rep['bundle_sha256']}`" in md
+        assert "T3 member verification: not computed" in html_doc
+        assert f"**T3 bundle:** `{rep['bundle_sha256']}`" in html_doc

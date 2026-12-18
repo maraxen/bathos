@@ -18,6 +18,7 @@ from bathos.parity.axes import extract_chained_base_axes
 from bathos.parity.badge import (
     BadgeValidationError,
     ReportLintError,
+    format_impl_revision,
     format_kind_set,
     format_prior_records_on_pair,
     lint_rendered_text,
@@ -549,7 +550,7 @@ def build_parity_report(
         if pinned_store_meta is not None
         else {"path": display_path(str(store.root)), "layer": store_res.source}
     )
-    bundle_sha, _t3_manifest = build_t3_bundle_manifest(
+    bundle_sha, _ = build_t3_bundle_manifest(
         result=result,
         declaration=declaration,
         store=store,
@@ -785,7 +786,6 @@ def build_parity_report(
         "audit": audit_t2,
         "provenance": provenance_t2,
         "input_classes": input_classes_t2,
-        "t3_members": _summarize_t3_members(_t3_manifest),
         "cell_counts": result["cell_counts"],
         "clauses": result["clauses"],
         **(
@@ -2204,7 +2204,24 @@ def _md_mapping_lines(obj: Mapping[str, Any], keys: Sequence[str]) -> list[str]:
     return lines
 
 
-def _render_t2_traceability_markdown(report: Mapping[str, Any]) -> list[str]:
+def _t3_members_for_render(
+    report: Mapping[str, Any],
+    t3_manifest: Mapping[str, Any] | None,
+) -> Mapping[str, Any] | None:
+    """Resolve a T3 member summary for rendering without reading disk."""
+    if t3_manifest is not None:
+        return _summarize_t3_members(t3_manifest)
+    t3 = report.get("t3_members")
+    if isinstance(t3, Mapping):
+        return t3
+    return None
+
+
+def _render_t2_traceability_markdown(
+    report: Mapping[str, Any],
+    *,
+    t3_manifest: Mapping[str, Any] | None = None,
+) -> list[str]:
     lines: list[str] = []
 
     disc = report.get("discrepancies")
@@ -2360,7 +2377,7 @@ def _render_t2_traceability_markdown(report: Mapping[str, Any]) -> list[str]:
             f"absent_members={audit.get('absent_member_count', 0)}"
         )
         lines.append(f"- **audited_at:** {audit.get('audited_at') or '—'}")
-    t3 = report.get("t3_members")
+    t3 = _t3_members_for_render(report, t3_manifest)
     if isinstance(t3, Mapping):
         lines.append(
             f"- **T3 members:** present={t3.get('present', 0)}, "
@@ -2375,14 +2392,21 @@ def _render_t2_traceability_markdown(report: Mapping[str, Any]) -> list[str]:
                     f"status={member.get('status')}{reason}"
                 )
     else:
+        lines.append(f"- **T3 bundle:** `{report.get('bundle_sha256')}`")
         lines.append("- T3 member verification: not computed")
     return lines
 
 
-def render_report_markdown(report: Mapping[str, Any]) -> str:
+def render_report_markdown(
+    report: Mapping[str, Any],
+    *,
+    t3_manifest: Mapping[str, Any] | None = None,
+) -> str:
     """Render deterministic Markdown summary + matrix strictly from report JSON (§9.2)."""
     verify_report_tier_chain_in_memory(report)
     badge = report["badge"]
+    tool = report["tool"]
+    impl_rev_disp = format_impl_revision(str(tool["revision"]))
     counts = report["cell_counts"]
     cells = report["cells"]
     clauses_list = report.get("clauses", [])
@@ -2416,6 +2440,9 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
         *_format_t1_group_lines_md(str(badge["t1"])),
         f"- **T2 Hash:** `{badge['t2_sha256']}`",
         f"- **T3 Bundle Hash:** `{report['bundle_sha256']}`",
+        f"- **Versions:** standard `{report.get('standard_version', '1.0.0')}`, probe contract `{report.get('probe_contract_version', get_probe_contract_version())}`",
+        f"- **Evidence level:** {report.get('evidence_level', 'self_reported')}",
+        f"- **Implementation:** `{tool['name']}@{impl_rev_disp}` ({tool['licence']})",
         f"- **Coverage:** {counts['passing']}/{counts['required']} passing "
         f"(not_run={counts['not_run']}, not_covered={counts['not_covered']}, waived={counts['waived']})",
         f"- **Input classes ({ic_var_label}):** {ic_line}",
@@ -2596,7 +2623,7 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
                     f"({hop.get('repo_commit_agreement', 'unknown')}: {hop.get('note', '')})"
                 )
 
-    lines.extend(_render_t2_traceability_markdown(report))
+    lines.extend(_render_t2_traceability_markdown(report, t3_manifest=t3_manifest))
 
     est_block = report.get("what_this_run_can_and_cannot_establish")
     if isinstance(est_block, Mapping):
@@ -2645,8 +2672,13 @@ def _html_details(title: str, body: str) -> str:
     return f"<details><summary>{title}</summary>{body}</details>"
 
 
-def _html_t2_traceability(report: Mapping[str, Any], esc: Callable[[Any], str]) -> str:
-    md_lines = _render_t2_traceability_markdown(report)
+def _html_t2_traceability(
+    report: Mapping[str, Any],
+    esc: Callable[[Any], str],
+    *,
+    t3_manifest: Mapping[str, Any] | None = None,
+) -> str:
+    md_lines = _render_t2_traceability_markdown(report, t3_manifest=t3_manifest)
     sections: list[tuple[str, list[str]]] = []
     current_title = ""
     current_body: list[str] = []
@@ -2667,10 +2699,16 @@ def _html_t2_traceability(report: Mapping[str, Any], esc: Callable[[Any], str]) 
     return "".join(chunks)
 
 
-def render_report_html(report: Mapping[str, Any]) -> str:
+def render_report_html(
+    report: Mapping[str, Any],
+    *,
+    t3_manifest: Mapping[str, Any] | None = None,
+) -> str:
     """Render deterministic self-contained HTML summary + verdict matrix strictly from report JSON (§9.2)."""
     verify_report_tier_chain_in_memory(report)
     badge = report["badge"]
+    tool = report["tool"]
+    impl_rev_disp = format_impl_revision(str(tool["revision"]))
     counts = report["cell_counts"]
     cells = report["cells"]
     clauses_list = report.get("clauses", [])
@@ -2854,6 +2892,9 @@ details {{ margin: 0.75rem 0; }}
 <ul>
   <li><strong>T2 Body SHA-256:</strong> <code>{_e(badge["t2_sha256"])}</code></li>
   <li><strong>T3 Bundle SHA-256:</strong> <code>{_e(report["bundle_sha256"])}</code></li>
+  <li><strong>Versions:</strong> standard <code>{_e(report.get("standard_version", "1.0.0"))}</code>, probe contract <code>{_e(report.get("probe_contract_version", get_probe_contract_version()))}</code></li>
+  <li><strong>Evidence level:</strong> {_e(report.get("evidence_level", "self_reported"))}</li>
+  <li><strong>Implementation:</strong> <code>{_e(tool["name"])}@{_e(impl_rev_disp)}</code></li>
   <li><strong>Coverage:</strong> {_e(counts["passing"])}/{_e(counts["required"])} passing (not_run={_e(counts["not_run"])}, not_covered={_e(counts["not_covered"])}, waived={_e(counts["waived"])})</li>
   <li><strong>Input classes ({_e(ic_var_label)}):</strong> {_e(ic_line)}</li>
   <li><strong>Prior records on pair:</strong> {_e(_format_prior_records_summary(report["prior_records_on_pair"]))}</li>
@@ -2879,7 +2920,7 @@ details {{ margin: 0.75rem 0; }}
 <h2>Provenance</h2>
 {prov_html}
 {"".join(["<h2>Chained Lineage</h2><ul>", *[f"<li><code>{_e(h.get('base_record', 'unknown'))}</code> status={_e(h.get('status', 'unknown'))} ({_e(h.get('repo_commit_agreement', 'unknown'))}: {_e(h.get('note', ''))})</li>" for h in report.get("chained_lineage", []) if isinstance(h, Mapping)], "</ul>"]) if isinstance(report.get("chained_lineage"), list) and report.get("chained_lineage") else ""}
-{_html_t2_traceability(report, _e)}
+{_html_t2_traceability(report, _e, t3_manifest=t3_manifest)}
 {"".join(["<h2>What this run can and cannot establish</h2><ul>", *[f"<li><strong>Can establish:</strong> {_e(it)}</li>" for it in ((report.get("what_this_run_can_and_cannot_establish") or {}).get("can_establish") or ())], *[f"<li><strong>Cannot establish:</strong> {_e(it)}</li>" for it in ((report.get("what_this_run_can_and_cannot_establish") or {}).get("cannot_establish") or ())], "</ul>"]) if isinstance(report.get("what_this_run_can_and_cannot_establish"), Mapping) else ""}
 </body>
 </html>
