@@ -221,6 +221,40 @@ def _token_matches_script(token: str, script_path: Path) -> bool:
     return Path(tok).name == script_path.name
 
 
+def _command_argv_tokens(command: str = "", argv: object = None) -> list[str]:
+    """Normalize ``argv`` / ``command`` into shell tokens for path matching."""
+    tokens: list[str] = []
+    if isinstance(argv, str) and argv.strip():
+        try:
+            parsed = json.loads(argv)
+            if isinstance(parsed, list):
+                tokens = [str(x) for x in parsed if x is not None]
+        except (json.JSONDecodeError, TypeError):
+            tokens = []
+    elif isinstance(argv, (list, tuple)):
+        tokens = [str(x) for x in argv if x is not None]
+    if not tokens and command:
+        try:
+            tokens = shlex.split(command)
+        except ValueError:
+            tokens = command.split()
+    elif command:
+        try:
+            tokens.extend(shlex.split(command))
+        except ValueError:
+            tokens.extend(command.split())
+    return tokens
+
+
+def _token_has_path_suffix(token: str, suffix: str) -> bool:
+    """True when `token` equals `suffix` or ends with `/` + `suffix` (component boundary)."""
+    tok = _norm_path_str(token)
+    suf = _norm_path_str(suffix)
+    if not tok or not suf:
+        return False
+    return tok == suf or tok.endswith("/" + suf)
+
+
 def _run_matches_script(
     script_path: Path,
     *,
@@ -230,8 +264,8 @@ def _run_matches_script(
 ) -> bool:
     """Match a catalog run to `script_path` via resolved/relative path, token, or sidecar."""
     resolved = _norm_path_str(str(script_path.resolve()))
-    cmd = _norm_path_str(command)
-    if resolved and resolved in cmd:
+    tokens = _command_argv_tokens(command, argv)
+    if resolved and any(_norm_path_str(tok) == resolved for tok in tokens):
         return True
 
     tok = _extract_script_token(command, argv)
@@ -239,7 +273,7 @@ def _run_matches_script(
         return True
 
     for suf in _script_rel_suffixes(script_path):
-        if "/" in suf and suf in cmd:
+        if "/" in suf and any(_token_has_path_suffix(t, suf) for t in tokens):
             return True
 
     if sidecar_path:
@@ -566,7 +600,9 @@ _WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
             "-D",
             "--chdir",
             "--gres",
+            "--gpus",
             "--mem",
+            "--cpu-bind",
             "--export",
             "-q",
             "--qos",
@@ -800,6 +836,34 @@ def _extract_script_token(command: str, argv: object = None) -> str | None:
     return module_tok
 
 
+def _py_script_tokens(command: str = "", argv: object = None) -> list[str]:
+    """Return `.py` tokens from command/argv, skipping the value after `--sidecar`."""
+    tokens = _command_argv_tokens(command, argv)
+    py_tokens: list[str] = []
+    skip_next = False
+    for tok in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "--sidecar":
+            skip_next = True
+            continue
+        if tok.startswith("--sidecar="):
+            continue
+        tok_norm = tok.replace("\\", "/").strip()
+        if tok_norm.endswith(".py"):
+            py_tokens.append(tok_norm)
+    return py_tokens
+
+
+def _py_token_matches_stem(tok_norm: str, target_stem: str, *, has_sep: bool) -> bool:
+    tok_no_ext = tok_norm[:-3] if tok_norm.endswith(".py") else tok_norm
+    if has_sep:
+        return tok_no_ext == target_stem or tok_no_ext.endswith("/" + target_stem)
+    tok_name = tok_norm.rsplit("/", 1)[-1]
+    return Path(tok_name).stem == target_stem
+
+
 def _matches_exact_stem(
     stem: str,
     *,
@@ -828,6 +892,15 @@ def _matches_exact_stem(
             return tok_stem == target_stem
         # Non-.py tokens (launchers, `python -m` leftovers, flag values) are not a
         # conflicting script path: fall through and verify sidecar_path.
+
+    # Fail closed when any .py token names a different script than `target_stem`.
+    # `--sidecar <stem>.bth.toml` is excluded; a leftover launcher/flag value must
+    # not let sidecar_path override a conflicting script path in the command.
+    py_tokens = _py_script_tokens(command, argv)
+    if py_tokens and any(
+        not _py_token_matches_stem(tok, target_stem, has_sep=has_sep) for tok in py_tokens
+    ):
+        return False
 
     if sidecar_path:
         sp_norm = sidecar_path.replace("\\", "/").strip()

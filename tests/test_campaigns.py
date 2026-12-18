@@ -1951,3 +1951,79 @@ def test_log_mode_campaign_reads_do_not_call_cool_read_runs(
         reset_writers_for_test()
 
     assert calls == []
+
+
+def test_log_mode_claim_bound_conclude_passes_empty_cool_runs(
+    populated_warm_catalog: Path, tmp_path, monkeypatch
+):
+    """Log-mode claim-bound conclude must pass cool_runs=[] so fetch_member_runs skips read_runs()."""
+    from bathos.claim import register_claim
+    from bathos.runlog.writer import reset_writers_for_test
+
+    fake_home = tmp_path / "fake_home"
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    db = duckdb.connect(str(populated_warm_catalog / "bathos.db"))
+    try:
+        campaign = create_campaign(
+            db, name="Log Mode Cool Runs", project_slug="prolix", mode="exploration"
+        )
+        claim_path = tmp_path / "log_mode.claim.toml"
+        claim_path.write_text("""[claim]
+headline = "Test claim"
+kill_condition = "Outcome != expected"
+
+[[hypotheses]]
+id = "H_primary"
+label = "Primary hypothesis"
+
+[[hypotheses]]
+id = "H_null"
+label = "Null hypothesis"
+
+[claim.union_gate]
+[[claim.union_gate.clauses]]
+id = "C_main"
+description = "Main clause"
+hypothesis_ids = ["H_primary", "H_null"]
+""")
+        register_claim(claim_path, campaign.id, db, tmp_path)
+        run_id = db.execute("SELECT id FROM runs LIMIT 1").fetchone()[0]
+        db.execute(
+            "INSERT INTO campaign_runs (campaign_id, run_id) VALUES (?, ?)",
+            [campaign.id, run_id],
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    monkeypatch.setenv("BTH_LOG_MODE", "1")
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(populated_warm_catalog))
+
+    fetch_cool_runs: list[object] = []
+    from bathos.breakdown_gate import fetch_member_runs as _real_fetch_member_runs
+
+    def _spy_fetch(db, run_ids, catalog_dir, *, cool_runs=None, log_mode=False):
+        fetch_cool_runs.append((cool_runs, log_mode))
+        return _real_fetch_member_runs(
+            db, run_ids, catalog_dir, cool_runs=cool_runs, log_mode=log_mode
+        )
+
+    monkeypatch.setattr("bathos.breakdown_gate.fetch_member_runs", _spy_fetch)
+
+    db = duckdb.connect(str(populated_warm_catalog / "bathos.db"))
+    try:
+        conclude_campaign(
+            db,
+            campaign.id,
+            "pass",
+            "done",
+            catalog_dir=populated_warm_catalog,
+            workspace_root=tmp_path,
+        )
+    finally:
+        db.close()
+        reset_writers_for_test()
+
+    assert fetch_cool_runs, "claim-bound conclude must call fetch_member_runs"
+    assert all(cool_runs == [] and log_mode is True for cool_runs, log_mode in fetch_cool_runs)

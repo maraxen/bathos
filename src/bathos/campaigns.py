@@ -2349,8 +2349,10 @@ def _conclude_campaign_impl(
         )
 
         gate_log_mode = _log_mode(catalog_dir)
+        # log_mode: empty cool pool skips fetch_member_runs' global read_runs() fallback.
+        gate_cool_runs = [] if gate_log_mode else cool_runs
         gate_runs = fetch_member_runs(
-            db, members, catalog_dir, cool_runs=cool_runs, log_mode=gate_log_mode
+            db, members, catalog_dir, cool_runs=gate_cool_runs, log_mode=gate_log_mode
         )
         precomputed_gate_runs = gate_runs
         gate_findings = check_runs(gate_runs, workspace_root, db=db, log_mode=gate_log_mode)

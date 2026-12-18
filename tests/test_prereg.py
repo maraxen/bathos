@@ -1174,3 +1174,55 @@ def test_matches_exact_stem_srun_and_python_m_sidecar_fallback():
         )
         is False
     )
+
+
+def test_run_matches_script_rejects_directory_prefix_collision(tmp_path):
+    """`experiments/exp.py` must not match a sibling directory named `other_experiments`."""
+    from bathos.prereg import _run_matches_script
+
+    script = tmp_path / "scripts" / "experiments" / "exp.py"
+    script.parent.mkdir(parents=True)
+    script.touch()
+
+    assert (
+        _run_matches_script(
+            script,
+            command="python scripts/other_experiments/exp.py",
+            argv=["python", "scripts/other_experiments/exp.py"],
+        )
+        is False
+    )
+    assert (
+        _run_matches_script(
+            script,
+            command="python scripts/experiments/exp.py",
+            argv=["python", "scripts/experiments/exp.py"],
+        )
+        is True
+    )
+
+
+def test_matches_exact_stem_srun_cpu_bind_rejects_conflicting_py():
+    """Unknown/known srun value-flags must not let --sidecar override a conflicting .py token."""
+    from bathos.prereg import _extract_script_token, _matches_exact_stem
+
+    cmd = "srun --cpu-bind cores python scripts/experiments/rogue.py --sidecar baseline.bth.toml"
+    assert _extract_script_token(cmd) == "scripts/experiments/rogue.py"
+    assert (
+        _matches_exact_stem(
+            "baseline",
+            command=cmd,
+            sidecar_path="scripts/experiments/baseline.bth.toml",
+        )
+        is False
+    )
+    assert (
+        _matches_exact_stem(
+            "baseline",
+            command="srun --cpu-bind cores python scripts/experiments/baseline.py",
+        )
+        is True
+    )
+    assert _extract_script_token("srun --gpus 1 python scripts/experiments/baseline.py") == (
+        "scripts/experiments/baseline.py"
+    )

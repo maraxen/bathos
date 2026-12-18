@@ -1774,3 +1774,6 @@ def test_repair_normalizes_cool_timestamp_string_drift(tmp_path: Path):
     assert any(a.action == "normalize_cool_schema" and not a.dry_run for a in manifest.actions)
     rewritten = pq.read_table(frag)
     assert rewritten.schema.field("timestamp").type == UTC_TIMESTAMP_TYPE
+    assert rewritten.column("id")[0].as_py() == "run_drift"
+    ts = rewritten.column("timestamp")[0].as_py()
+    assert ts == datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)

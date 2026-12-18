@@ -91,6 +91,34 @@ class TestVerifyCool:
         assert any("Schema drift" in w and "timestamp" in w for w in result.warnings)
         assert result.stats.get("schema_drift_fragments") == 1
 
+    def test_verify_cool_warns_on_list_column_string_drift(self, tmp_path):
+        """Legacy fragments storing argv as Arrow string must surface typed list drift."""
+        catalog_dir = tmp_path / "catalog"
+        runs_dir = catalog_dir / "runs" / "proj"
+        runs_dir.mkdir(parents=True)
+
+        schema = pa.schema(
+            [
+                pa.field("id", pa.string()),
+                pa.field("project_slug", pa.string()),
+                pa.field("argv", pa.string()),
+            ]
+        )
+        tbl = pa.table(
+            {
+                "id": ["run1"],
+                "project_slug": ["proj"],
+                "argv": ['["python", "run.py"]'],
+            },
+            schema=schema,
+        )
+        pq.write_table(tbl, runs_dir / "run_list_drift.parquet")
+
+        result = verify_cool(catalog_dir)
+        assert result.ok is True
+        assert any("Schema drift" in w and "argv" in w for w in result.warnings)
+        assert result.stats.get("schema_drift_fragments") == 1
+
 
 class TestVerifyWarm:
     def test_verify_warm_clean(self, tmp_path):
