@@ -3462,7 +3462,7 @@ def render_report_html(
     for idx, item in enumerate(amendments):
         if not isinstance(item, Mapping):
             continue
-        aid = str(item.get("amendment_id") or item.get("id") or idx)
+        aid = str(item.get("entry_id") or item.get("amendment_id") or item.get("id") or idx)
         jdg = str(
             item.get("judgement_id") or item.get("amendment_judgement_id") or ""
         ).strip()
@@ -3697,6 +3697,7 @@ details {{ margin: 0.75rem 0; }}
 <details><summary>Amendments &amp; Dual-Display Lineage ({len(amendments) if isinstance(amendments, list) else 0})</summary><ul>{amend_items}</ul></details>
 <details><summary>References, Uses &amp; Chained Ancestor Floor ({len(ref_items)})</summary><ul>{"".join(ref_items) or "<li>No references.</li>"}{uses_items}</ul></details>
 <details><summary>Components &amp; Input Classes ({len(comp_items)})</summary>
+<h2>Per-Component Detail</h2>
 <p><strong>First divergence:</strong> {_e(_format_first_divergence_summary(report.get("first_divergence", "not computed")))} | <strong>Consistency flags:</strong> {_e(len(report.get("consistency_flags") or ()))}</p>
 <ul>{comp_details_html}</ul>
 </details>
