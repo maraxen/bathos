@@ -596,6 +596,146 @@ def test_snooze_stepback_trigger_persistence_and_refusal(tmp_path):
         )
 
 
+def _snooze_catalog(tmp_path):
+    import duckdb
+
+    from bathos.campaigns import create_campaign
+
+    cat_dir = tmp_path / "catalog"
+    cat_dir.mkdir(parents=True)
+    db_path = cat_dir / "bathos.db"
+    con = duckdb.connect(str(db_path))
+    con.execute(
+        """
+        CREATE TABLE campaigns (
+            id TEXT PRIMARY KEY,
+            project_slug TEXT,
+            name TEXT,
+            mode TEXT,
+            question TEXT,
+            hypothesis TEXT,
+            status TEXT,
+            started_at TEXT,
+            concluded_at TEXT,
+            conclusion TEXT,
+            outcome_label TEXT,
+            parent_campaign_id TEXT,
+            stopping_threshold REAL,
+            negative_check TEXT,
+            claim_path TEXT,
+            claim_sha256 TEXT,
+            claim_mode TEXT
+        );
+        CREATE TABLE campaign_runs (campaign_id TEXT, run_id TEXT);
+        CREATE TABLE runs (id TEXT PRIMARY KEY, outcome TEXT, duration_s REAL);
+        CREATE TABLE IF NOT EXISTS stepback_escalations (
+            id TEXT PRIMARY KEY,
+            campaign_id TEXT,
+            project_slug TEXT,
+            level INTEGER,
+            status TEXT,
+            opened_at TEXT,
+            opened_by_kind TEXT,
+            trigger_name TEXT,
+            trigger_reason TEXT,
+            resolution_note TEXT,
+            review_epoch INTEGER,
+            metadata TEXT
+        );
+        """
+    )
+    camp = create_campaign(
+        con,
+        name="Snooze Codepath",
+        project_slug="snooze_proj",
+        mode="exploration",
+        catalog_dir=cat_dir,
+    )
+    con.close()
+    return cat_dir, camp
+
+
+def test_snooze_l3_refusals_emit_invariant_codepath(tmp_path, monkeypatch):
+    import cisternal
+    import pytest
+
+    from bathos.errors import StepBackAgentOverrideRefusedError
+    from bathos.stepback.catalog import save_escalation_cool
+    from bathos.stepback.engine import snooze_stepback_trigger
+    from bathos.stepback.schema import EscalationRecord, EscalationState
+
+    cat_dir, camp = _snooze_catalog(tmp_path)
+    emitted: list[tuple[str, dict]] = []
+
+    def fake_codepath(codepath_id: str, **kw):
+        emitted.append((codepath_id, kw))
+        return True
+
+    monkeypatch.setattr(cisternal, "codepath", fake_codepath, raising=False)
+
+    with pytest.raises(StepBackAgentOverrideRefusedError, match="Cannot snooze Level 3"):
+        snooze_stepback_trigger(
+            camp.id,
+            trigger_name="level_3",
+            rationale="Trying to bypass chair",
+            catalog_dir=cat_dir,
+        )
+    assert (
+        "stepback.snooze.l3_trigger_refused",
+        {"regime": "l3_snooze_refused", "guard_class": "invariant"},
+    ) in emitted
+
+    esc3 = EscalationRecord(
+        escalation_id="esc_l3_codepath",
+        campaign_id=camp.id,
+        project_slug="snooze_proj",
+        level=3,
+        status="active",
+        opened_at=datetime.now(UTC).isoformat(),
+        opened_by_kind="chair",
+        trigger_reason="Human Chair escalation",
+    )
+    save_escalation_cool(esc3, cat_dir)
+    emitted.clear()
+    with pytest.raises(StepBackAgentOverrideRefusedError, match="Cannot snooze Level 3"):
+        snooze_stepback_trigger(
+            camp.id,
+            trigger_name="repeated_marginal",
+            rationale="Attempting to snooze during L3 hold",
+            catalog_dir=cat_dir,
+        )
+    assert (
+        "stepback.snooze.l3_level_refused",
+        {"regime": "l3_snooze_refused", "guard_class": "invariant"},
+    ) in emitted
+
+    monkeypatch.setattr(
+        "bathos.stepback.engine.get_escalation_state",
+        lambda *_args, **_kwargs: EscalationState(campaign_id=camp.id, current_level=0),
+    )
+    emitted.clear()
+    with pytest.raises(StepBackAgentOverrideRefusedError, match="Cannot snooze Level 3"):
+        snooze_stepback_trigger(
+            camp.id,
+            trigger_name="repeated_marginal",
+            rationale="Active L3 cool record with stale state",
+            catalog_dir=cat_dir,
+        )
+    assert (
+        "stepback.snooze.l3_active_refused",
+        {"regime": "l3_snooze_refused", "guard_class": "invariant"},
+    ) in emitted
+
+    monkeypatch.setattr(cisternal, "codepath", None, raising=False)
+    with pytest.raises(StepBackAgentOverrideRefusedError, match="Cannot snooze Level 3"):
+        snooze_stepback_trigger(
+            camp.id,
+            trigger_name="chair",
+            rationale="codepath absent still refuses",
+            catalog_dir=cat_dir,
+        )
+
+
 def test_cli_and_mcp_snooze(tmp_path, monkeypatch):
     import asyncio
 

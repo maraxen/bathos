@@ -1000,8 +1000,15 @@ def _iter_catalog_runs(
     *,
     db: Any | None = None,
     workspace_root: Path | None = None,
+    cool_runs: list[Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Read non-hidden catalog runs across DB (index.db/bathos.db) and cool Parquet."""
+    """Read non-hidden catalog runs across DB (index.db/bathos.db) and cool Parquet.
+
+    In log mode the folded index is authoritative, so the global cool-tier
+    ``read_runs`` scan is skipped. An explicit ``cool_runs`` list (including
+    ``[]``) is used in place of that scan. Legacy mixed warm/cool catalogs
+    still merge uncompacted fragments.
+    """
     cat_dir = catalog_dir if catalog_dir is not None else default_catalog_dir()
     by_id: dict[str, dict[str, Any]] = {}
 
@@ -1089,32 +1096,45 @@ def _iter_catalog_runs(
             with contextlib.suppress(Exception):
                 con.close()
 
-    if cat_dir is not None and (cat_dir / "runs").is_dir():
-        with contextlib.suppress(Exception):
-            from bathos.catalog import read_runs
+    if cat_dir is not None:
+        pool = cool_runs
+        scan_cool = pool is None
+        if scan_cool:
+            from bathos.runlog.mode import is_log_mode
 
-            for r in read_runs(cat_dir):
-                if r.id in by_id:
-                    continue
-                by_id[r.id] = {
-                    "id": r.id,
-                    "project_slug": str(r.project_slug or ""),
-                    "command": str(r.command or ""),
-                    "argv": r.argv,
-                    "sidecar_path": str(r.sidecar_path or ""),
-                    "sidecar_sha256": str(r.sidecar_sha256 or ""),
-                    "script_sha256": str(r.script_sha256 or ""),
-                    "status": str(r.status or ""),
-                    "exit_code": r.exit_code,
-                    "outcome": str(r.outcome or ""),
-                    "campaign_id": str(r.campaign_id or ""),
-                    "parent_run_id": str(r.parent_run_id or ""),
-                    "timestamp": r.timestamp,
-                    "metadata": _parse_metadata_dict(r.metadata),
-                    "claim_discriminates": _parse_str_list_field(getattr(r, "claim_discriminates", None)),
-                    "claim_isolates": _parse_str_list_field(getattr(r, "claim_isolates", None)),
-                    "epistemic_class": str(getattr(r, "epistemic_class", "") or ""),
-                }
+            # Log mode: index.db already holds folded runs; skip legacy Parquet glob.
+            if is_log_mode(cat_dir) or not (cat_dir / "runs").is_dir():
+                pool = []
+                scan_cool = False
+        if scan_cool:
+            with contextlib.suppress(Exception):
+                from bathos.catalog import read_runs
+
+                pool = read_runs(cat_dir)
+        if pool:
+            with contextlib.suppress(Exception):
+                for r in pool:
+                    if r.id in by_id:
+                        continue
+                    by_id[r.id] = {
+                        "id": r.id,
+                        "project_slug": str(r.project_slug or ""),
+                        "command": str(r.command or ""),
+                        "argv": r.argv,
+                        "sidecar_path": str(r.sidecar_path or ""),
+                        "sidecar_sha256": str(r.sidecar_sha256 or ""),
+                        "script_sha256": str(r.script_sha256 or ""),
+                        "status": str(r.status or ""),
+                        "exit_code": r.exit_code,
+                        "outcome": str(r.outcome or ""),
+                        "campaign_id": str(r.campaign_id or ""),
+                        "parent_run_id": str(r.parent_run_id or ""),
+                        "timestamp": r.timestamp,
+                        "metadata": _parse_metadata_dict(r.metadata),
+                        "claim_discriminates": _parse_str_list_field(getattr(r, "claim_discriminates", None)),
+                        "claim_isolates": _parse_str_list_field(getattr(r, "claim_isolates", None)),
+                        "epistemic_class": str(getattr(r, "epistemic_class", "") or ""),
+                    }
 
     runs = list(by_id.values())
     if runs and cat_dir is not None:

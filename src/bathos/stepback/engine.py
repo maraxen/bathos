@@ -874,6 +874,13 @@ def snooze_stepback_trigger(
 
     clean_trigger = trigger_name.strip().lower()
     if clean_trigger in ("level_3", "l3", "chair", "human_chair"):
+        codepath = getattr(cisternal, "codepath", None)
+        if callable(codepath):
+            codepath(
+                "stepback.snooze.l3_trigger_refused",
+                regime="l3_snooze_refused",
+                guard_class="invariant",
+            )
         raise StepBackAgentOverrideRefusedError("Cannot snooze Level 3 Human Chair escalations")
 
     cap_root = workspace_root if workspace_root is not None and str(workspace_root).strip() else cwd
@@ -890,10 +897,24 @@ def snooze_stepback_trigger(
 
         state = get_escalation_state(full_id, catalog_dir=cat_dir, db=con)
         if state.current_level == 3:
+            codepath = getattr(cisternal, "codepath", None)
+            if callable(codepath):
+                codepath(
+                    "stepback.snooze.l3_level_refused",
+                    regime="l3_snooze_refused",
+                    guard_class="invariant",
+                )
             raise StepBackAgentOverrideRefusedError("Cannot snooze Level 3 Human Chair escalations")
 
         cool_escs = list_escalations(campaign_id=full_id, catalog_dir=cat_dir)
         if any(e.level == 3 and e.status == "active" for e in cool_escs):
+            codepath = getattr(cisternal, "codepath", None)
+            if callable(codepath):
+                codepath(
+                    "stepback.snooze.l3_active_refused",
+                    regime="l3_snooze_refused",
+                    guard_class="invariant",
+                )
             raise StepBackAgentOverrideRefusedError("Cannot snooze Level 3 Human Chair escalations")
 
         members = union_campaign_member_ids(con, full_id, cat_dir)

@@ -1158,11 +1158,11 @@ def _load_non_hidden_project_runs(
     *,
     db: Any | None = None,
     workspace_root: Path | None = None,
+    cool_runs: list[Any] | None = None,
 ) -> list[Any]:
     if catalog_dir is None or not _has_catalog_content(catalog_dir):
         return []
     cat_path = Path(catalog_dir)
-    from bathos.catalog import read_runs
     from bathos.query import _row_to_run, list_runs
     from bathos.validity import resolve_validity
 
@@ -1190,11 +1190,24 @@ def _load_non_hidden_project_runs(
                 include_superseded=True,
             ):
                 by_id[r.id] = r
-    with contextlib.suppress(Exception):
-        for r in read_runs(cat_path):
-            if project_slug and r.project_slug != project_slug:
-                continue
-            by_id.setdefault(r.id, r)
+    pool = cool_runs
+    if pool is None:
+        from bathos.runlog.mode import is_log_mode
+
+        # Log mode: index.db already holds folded runs; skip legacy Parquet glob.
+        if is_log_mode(cat_path):
+            pool = []
+        else:
+            from bathos.catalog import read_runs
+
+            with contextlib.suppress(Exception):
+                pool = read_runs(cat_path)
+    if pool:
+        with contextlib.suppress(Exception):
+            for r in pool:
+                if project_slug and r.project_slug != project_slug:
+                    continue
+                by_id.setdefault(r.id, r)
 
     runs = list(by_id.values())
     if not runs:

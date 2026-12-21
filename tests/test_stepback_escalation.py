@@ -49,6 +49,17 @@ def test_transition_matrix_direct_paths():
     assert can_transition(2, 3)[0] is True
 
 
+def test_transition_escalation_dead_l3_agent_branch_removed():
+    import inspect
+
+    from bathos.stepback import escalation as escalation_mod
+
+    source = inspect.getsource(escalation_mod.transition_escalation)
+    assert "if agent_detected and from_level == 3:" not in source
+    permitted_block = source.split("if not permitted:", 1)[1]
+    assert "StepBackAgentOverrideRefusedError" not in permitted_block.split("status_map", 1)[0]
+
+
 def test_level_3_human_chair_invariance_agent_refusal(monkeypatch: pytest.MonkeyPatch):
     state = EscalationState(campaign_id="camp_01", current_level=3, status="escalated")
 
