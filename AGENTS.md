@@ -10,11 +10,13 @@ bathos is a standalone experiment tracking CLI for a single researcher across 10
 
 ---
 
-## Current Status (as of 2026-12-15)
+## Current Status (as of 2026-12-21)
 
-**Latest: v0.23.1 (2026-12-15) — 7,600+ tests collected.**
+**Latest: v0.24.0 (2026-12-21) — 7,600+ tests collected.**
 
 Full version history is in [`CHANGELOG.md`](CHANGELOG.md). Summary of recent versions:
+
+- **Parity Hardening Waves 1–2, Clean-Room Policy/Audit, Precision/Input-Class Partitioning & Red-Team Harness (`v0.24.0`)** — Shipped `WP24`/`WP25`/`WP29b` clean-room policy & trace audit (`#250`, `#254`), `WP33`/`WP34` WASM adapter & modular guidance docs (`#251`, `#252`), `cisternal 0.1.16` alignment (`#249`), `parity.records`/regrade/attribution/selectors (`#257`, `#260`, `#262`), `#4109` declared parity metrics (`#258`), `#4023` margin-burn ratchets (`#255`), `#4146`/`#4134` `.bth/` taxonomy & `bth doctor` (`#261`), `#4133`/`#4130` input-class & precision partitioning (`#265`, `#266`), stepback lifecycle seams (`#263`), Stage 2/3/5 `#4153` hooks/gate-ladder/report traceability (`#268`, `#271`, `#275`), Wave 1–2 hardening across grader/storage/direction/stepback/skills (`#267`, `#270`, `#272`, `#273`, `#274`), and the `#4152` adversarial red-team test harness (`#276`)
 
 - **WP26 `bathos.invariants`, WP32 Standalone Runner & Parity Debt Remediation (`v0.23.1`)** — Folded `redsox` into `bathos.invariants` on the WP02 ledger (`WP26`, `#244`); fixed supersession-aware audit/T3 breaks, pre/post-run store mismatch warnings, and `rng.py` discovery starvation (`Debt #4106`, `#245`); resolved in-repo parity store guard + `bth parity sync`, `BTH_LOG_DIR` telemetry isolation, and Python 3.6 export compat (`#3951`, `#4088`, `#4084`, `#246`); and shipped `packages/bathos-parity-runner` (`parity-run` stdlib + `cisternal-core`) + `bth parity ingest` (`WP32`, `#247`)
 
