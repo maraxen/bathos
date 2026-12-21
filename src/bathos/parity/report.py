@@ -2187,7 +2187,6 @@ def _cell_waiver_id(
 
 _GENERATED_CHROME_STRINGS: tuple[str, ...] = (
     "Comparison Report",
-    "What This Run Can & Cannot Establish",
     "What this run can and cannot establish",
     "Cell Spotlight",
     "Cell Verdict Matrix",
@@ -2710,7 +2709,7 @@ def _render_t2_traceability_markdown(
 
 _MD_SECTION_HEADINGS: dict[str, tuple[str, ...]] = {
     "triage": (
-        "What This Run Can & Cannot Establish",
+        "What this run can and cannot establish",
         "Risk / Caveat Flags",
         "Cell Spotlight",
     ),
@@ -2835,7 +2834,7 @@ def render_report_markdown(
     l1_lines: list[str] = []
     est_block = report.get("what_this_run_can_and_cannot_establish")
     if isinstance(est_block, Mapping):
-        l1_lines.extend(["", "## What This Run Can & Cannot Establish", ""])
+        l1_lines.extend(["", "## What this run can and cannot establish", ""])
         for item in est_block.get("can_establish") or ():
             l1_lines.append(f"- Can establish: {item}")
         for item in est_block.get("cannot_establish") or ():
@@ -3552,7 +3551,7 @@ def render_report_html(
         est_block.get("can_establish") or est_block.get("cannot_establish")
     ):
         est_html = (
-            "<h2>What This Run Can &amp; Cannot Establish</h2><ul>"
+            "<h2>What this run can and cannot establish</h2><ul>"
             + "".join(
                 f"<li><strong>Can establish:</strong> {_e(it)}</li>"
                 for it in (est_block.get("can_establish") or ())
@@ -3624,10 +3623,11 @@ def render_report_html(
         f"script-src 'sha256-{script_hash}'; object-src 'none'; base-uri 'none'"
     )
 
+    l3_store_ok = bool(store_verified and t3_manifest is not None)
     l0_pills = (
         f'<span class="bth-pill">{_e(_overall_verdict_label(report))}</span>'
         f'<span class="bth-pill">{_e(report.get("evidence_level", "self_reported"))}</span>'
-        f'<span class="bth-pill">{_e("in-memory T0-T2" if not store_verified and t3_manifest is None else ("store verified" if store_verified else "T3 shown unverified"))}</span>'
+        f'<span class="bth-pill">{_e("store verified" if l3_store_ok else ("T3 shown unverified" if t3_manifest is not None else "in-memory T0-T2"))}</span>'
         f'<span class="bth-pill">std {_e(report.get("standard_version", "1.0.0"))} / probe {_e(report.get("probe_contract_version", get_probe_contract_version()))}</span>'
     )
 

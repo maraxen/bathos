@@ -147,6 +147,7 @@ def test_three_l3_banners_and_withheld_overlay(tmp_path: Path) -> None:
 
     html_gated = render_report_html(rep, store_verified=True)
     assert html.escape(L3_BANNER_STORE_VERIFIED, quote=True) not in html_gated
+    assert "store verified" not in html_gated
     assert html.escape(L3_BANNER_JSON_ONLY, quote=True) in html_gated
 
     html_ok = render_report_html(rep, t3_manifest=t3, store_verified=True)
@@ -574,7 +575,9 @@ def test_show_verify_include_t3_and_portable_context(
         "run_records": run_records,
         "validity_records": validity_records,
         "run_supersession_edges": [],
-        "withheld": [],
+        "withheld": [
+            {"sha256": "c" * 64, "section": "inputs", "reason": "licence restricted"}
+        ],
         "weights": {"included": False},
     }
     pm_path = rep_path.with_name("portable_manifest.json")
@@ -601,6 +604,8 @@ def test_show_verify_include_t3_and_portable_context(
             portable_manifest=str(pm_path),
         )
     assert captured["portable_context"] is not None
+    assert "c" * 64 in captured["portable_context"].withheld_shas
+    assert captured["portable_context"].withheld_reasons["c" * 64] == "licence restricted"
     assert verified["store_verified"] is True
     assert L3_BANNER_STORE_VERIFIED in verified["markdown"]
     assert verified["verification_banner"] == L3_BANNER_STORE_VERIFIED
